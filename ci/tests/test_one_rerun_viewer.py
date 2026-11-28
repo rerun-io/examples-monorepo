@@ -227,22 +227,23 @@ def gradio_rerun_violations(lock_text: str, manifest: dict[str, Any], locked: di
     found: list[str] = []
     pins: dict[str, tuple[str, str]] = {}
     for name, feature in manifest.get("feature", {}).items():
-        for table in [feature, *feature.get("target", {}).values()]:
-            found += [f"pixi.toml [feature.{name}]: PyPI gradio-rerun" for key in table.get("pypi-dependencies", {}) if key == "gradio-rerun"]
-            found += [f"pixi.toml [feature.{name}]: gradio-rerun-src" for key in table.get("dependencies", {}) if key == "gradio-rerun-src"]
+        tables: dict[str, dict[str, Any]] = {name: feature} | {f"{name}.target.{target}": t for target, t in feature.get("target", {}).items()}
+        for where, table in tables.items():
+            found += [f"pixi.toml [feature.{where}]: PyPI gradio-rerun" for key in table.get("pypi-dependencies", {}) if key == "gradio-rerun"]
+            found += [f"pixi.toml [feature.{where}]: gradio-rerun-src" for key in table.get("dependencies", {}) if key == "gradio-rerun-src"]
             pin: Any = table.get("dependencies", {}).get("gradio-rerun-canonical")
             if pin is None:
                 continue
             spec: dict[str, Any] = pin if isinstance(pin, dict) else {"version": pin}
             version, build, channel = str(spec.get("version", "")), str(spec.get("build", "")), str(spec.get("channel", "")).rstrip("/")
             if re.fullmatch(r"==\d+(\.\d+)*", version) and re.fullmatch(r"[A-Za-z0-9_.]+", build) and channel == CANONICAL_CHANNEL:
-                pins[name] = (version.removeprefix("=="), build)
+                pins[where] = (version.removeprefix("=="), build)
             else:
                 found.append(
-                    f"pixi.toml [feature.{name}]: gradio-rerun-canonical needs an exact version, a literal build and {CANONICAL_CHANNEL}: {spec}"
+                    f"pixi.toml [feature.{where}]: gradio-rerun-canonical needs an exact version, a literal build and {CANONICAL_CHANNEL}: {spec}"
                 )
-    if len(set(pins.values())) > 1:
-        found.append(f"pixi.toml: gradio-rerun-canonical pinned {len(set(pins.values()))} ways: {pins}")
+    if len(set(pins.values())) != 1:
+        found.append(f"pixi.toml: gradio-rerun-canonical needs exactly one valid pin, found {len(set(pins.values()))}: {pins}")
     package_section: str = lock_text.split("\npackages:\n", maxsplit=1)[1]
     found += [f"pixi.lock: source build {name}" for name in re.findall(r"^- conda_source: (gradio-rerun-src\S*)", package_section, re.M)]
     if len(set(pins.values())) == 1:
@@ -298,4 +299,10 @@ def test_the_gradio_rerun_guard_sees_every_other_source() -> None:
     split: dict[str, Any] = tomllib.loads(
         f"[feature.a.dependencies]\n{good}[feature.b.dependencies]\n{good.replace('canonical_x_2', 'canonical_z_3')}"
     )
-    assert any("pinned 2 ways" in line for line in gradio_rerun_violations("version: 6\npackages:\n", split, {}))
+    assert any("found 2" in line for line in gradio_rerun_violations("version: 6\npackages:\n", split, {}))
+    base_and_target: dict[str, Any] = tomllib.loads(
+        f"[feature.a.dependencies]\n{good}[feature.a.target.linux-64.dependencies]\n{good.replace('canonical_x_2', 'canonical_z_3')}"
+    )
+    assert any("found 2" in line for line in gradio_rerun_violations("version: 6\npackages:\n", base_and_target, {}))
+    unpinned: list[str] = gradio_rerun_violations("version: 6\npackages:\n", tomllib.loads("[feature.a.dependencies]\n"), {("a", "linux-64"): [url]})
+    assert any("found 0" in line for line in unpinned), "no pin: the source guarantee is lost, not skipped"
