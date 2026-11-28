@@ -104,9 +104,13 @@ def atomic_recording(
         if optimize:
             # Work on the unpublished artifact; a failed optimization must leave the old target intact.
             with atomic_write(temp_path) as optimized:
-                rrc.RrdReader(temp_path).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE).write_rrd(
-                    optimized, application_id=application_id, recording_id=recording_id
-                )
+                store: rrc.ChunkStore = rrc.RrdReader(temp_path).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE)
+                if default_blueprint is None:
+                    store.write_rrd(optimized, application_id=application_id, recording_id=recording_id)
+                else:  # write_rrd carries no blueprint: the optimized file must keep the layout it was given
+                    with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
+                        rewrite.save(optimized, default_blueprint=default_blueprint, write_footer=True)
+                        rewrite.send_chunks(store)
 
 
 def ensure_dataset(client: CatalogClient, name: str) -> DatasetEntry:

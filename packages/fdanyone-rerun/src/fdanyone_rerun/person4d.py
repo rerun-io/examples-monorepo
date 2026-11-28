@@ -8,9 +8,9 @@ in a crop around the projected body (``open4dgs.masks``; the weights 4DAnyone al
 ``frame_origin`` 0, so the custom viewer plays it on the run's ``video_time`` and ``frame_index`` timelines. The recording is the
 one output: no ``.asog``, checkpoint or mask files.
 
-:func:`train_person` is the one path of ``fdanyone-run --train``, ``fdanyone-log-run --train`` and the app: it shows
-the training layout (step, it/s and ETA, the RGB loss and, every ``preview_every`` steps, a render of the front view
-on ``train_step``), trains, logs the person and switches to the 4D person layout.
+:func:`train_person` is the one path of ``fdanyone-run --train``, ``fdanyone-log-run --train`` and the app: it logs
+the training (step, it/s and ETA, the RGB loss and, every ``preview_every`` steps, a render of the front view on
+``train_step``) and returns the person encoded; :func:`log_person` logs it. Layouts are the caller's.
 """
 
 import dataclasses
@@ -52,8 +52,6 @@ from fdanyone_rerun.rerun_log import (
     TRAIN_TIMELINE,
     BodyTrack,
     load_body,
-    person_blueprint,
-    training_blueprint,
 )
 
 Report = Callable[[str], None]
@@ -110,6 +108,17 @@ class PersonSummary:
     """Peak CUDA memory allocated while training."""
     seconds: dict[str, float]
     """Wall time per stage: read_and_masks, init, prior (when on), train, encode, log."""
+
+
+@dataclass(frozen=True, slots=True)
+class TrainedPerson:
+    """A trained 4D person, encoded."""
+
+    summary: PersonSummary
+    asog: bytes
+    """The Animated SOG file's bytes."""
+    fps: float
+    """The clip's frame rate (the ``.asog``'s)."""
 
 
 def read_run_clip(
@@ -223,12 +232,12 @@ def _prior_loss(clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonCo
 
 def train_person(
     output_dir: Path, config: PersonConfig, recording: rr.RecordingStream, *, report: Report = print, cancel: threading.Event | None = None
-) -> PersonSummary:
-    """Train the person of the run at ``output_dir`` and log it into ``recording`` (see the module docstring).
+) -> TrainedPerson:
+    """Train the person of the run at ``output_dir``, logging its training into ``recording``; returns it encoded
+    (:func:`log_person` logs it). The recording's id names the run (its segment).
 
     ``report`` gets the progress lines; a set ``cancel`` stops the run before the next view, stage or step (``RunCancelled``).
     """
-    recording.send_blueprint(training_blueprint())
     device: torch.device = torch.device("cuda")
     seconds: dict[str, float] = {}
 
@@ -298,11 +307,14 @@ def train_person(
 
     with stage("encode"):
         asog, stats = encode_asog(params, fps, num_frames, config.asog)
-    with stage("log"):
-        log_asog(SPLATS, parse_asog(asog, f"{recording.get_recording_id()} person"), 0.0, ASOG_CUT_FORMAT, PREVIEW_ROWS, fps=fps, recording=recording)
-    recording.send_blueprint(person_blueprint(read_camera_rig(output_dir)))
     report(
         f"4D person: {steps:,} steps at {it_per_s:.0f} it/s, {rows:,} Gaussians -> ASOG {stats.count:,} rows, {len(asog) / 1e6:.1f} MB; "
         f"peak {peak / 1e9:.1f} GB; " + ", ".join(f"{name} {value:.0f} s" for name, value in seconds.items())
     )
-    return PersonSummary(steps=steps, it_per_s=it_per_s, rows=rows, asog_rows=stats.count, asog_bytes=len(asog), peak_gpu_bytes=peak, seconds=seconds)
+    summary = PersonSummary(steps=steps, it_per_s=it_per_s, rows=rows, asog_rows=stats.count, asog_bytes=len(asog), peak_gpu_bytes=peak, seconds=seconds)
+    return TrainedPerson(summary=summary, asog=asog, fps=fps)
+
+
+def log_person(person: TrainedPerson, recording: rr.RecordingStream) -> None:
+    """The person at ``/world/person/splats``: the gsplat viewer's ``AnimatedSogSplats3D`` plus a one-pose stock preview, static."""
+    log_asog(SPLATS, parse_asog(person.asog, f"{recording.get_recording_id()} person"), 0.0, ASOG_CUT_FORMAT, PREVIEW_ROWS, fps=person.fps, recording=recording)

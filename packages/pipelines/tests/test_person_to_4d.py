@@ -16,20 +16,20 @@ def test_a_video_becomes_views_then_mattes_then_the_trained_person(tmp_path: Pat
     video: Path = tmp_path / "person.mp4"
     steps: tuple[Step, ...] = flow_steps(video=video, clip="pexels-1", seed=7, run_id="0a1b2c", catalog_url="rerun+http://127.0.0.1:1", output_root=tmp_path / "out")
     assert [(s.name, s.layer, s.dataset, s.segment, [t.task for t in s.tasks]) for s in steps] == [
-        ("views", "base", "fdanyone-views", "pexels-1__v06-seed7-0a1b2c", ["fdanyone-run", "fdanyone-register-catalog"]),
+        ("views", "base", "fdanyone-views", "pexels-1__v06-seed7-0a1b2c", ["fdanyone-run"]),
         ("mattes", "people_matte", "fdanyone-views", "pexels-1__v06-seed7-0a1b2c", ["open4dgs-masks"]),
         ("person", "asog", "open4dgs-runs", "pexels-1__v06-seed7-0a1b2c", ["open4dgs-train", "open4dgs-export"]),
     ]
     assert {t.environment for s in steps for t in s.tasks} == {"fdanyone-rerun"}, "one env: the one 4DAnyone's app trains in"
 
-    generate, register = steps[0].tasks
-    run_rrd: str = str(tmp_path / "out" / "fdanyone_run" / "pexels-1__v06-seed7-0a1b2c.rrd")
+    (generate,) = steps[0].tasks
     assert (_option(generate.arguments, "--run.video"), _option(generate.arguments, "--run.seed")) == (str(video), "7")
     assert (_option(generate.arguments, "--run.clip"), _option(generate.arguments, "--run.run-id")) == ("pexels-1", "0a1b2c"), (
-        "fdanyone-run's recording id is the segment id the later steps read"
+        "fdanyone-run's segment id is the one the later steps read"
     )
-    assert _option(generate.arguments, "--rr-config.save") == _option(register.arguments, "--rrd") == run_rrd
-    assert _option(register.arguments, "--catalog-url") == "rerun+http://127.0.0.1:1"
+    assert (_option(generate.arguments, "--catalog-url"), _option(generate.arguments, "--dataset")) == ("rerun+http://127.0.0.1:1", "fdanyone-views"), (
+        "fdanyone-run registers each stage's layer itself"
+    )
 
     (mattes,) = steps[1].tasks
     assert (_option(mattes.arguments, "--dataset"), _option(mattes.arguments, "--segment-id")) == ("fdanyone-views", "pexels-1__v06-seed7-0a1b2c")
@@ -67,10 +67,10 @@ def test_every_output_lands_under_the_output_root(tmp_path: Path, monkeypatch) -
         _option(task.arguments, name)
         for step in flow_steps(video=Path("v.mp4"), clip="c", seed=1, run_id="abcdef", catalog_url="u", output_root=Path("out"))
         for task in step.tasks
-        for name in ("--rr-config.save", "--output-dir", "--runs-root", "--prior-output-dir", "--run")
+        for name in ("--layers-dir", "--output-dir", "--runs-root", "--prior-output-dir", "--run")
         if name in task.arguments
     ]
-    assert len(paths) == 6 and all(path.startswith(str(tmp_path / "out")) for path in paths), paths
+    assert len(paths) == 5 and all(path.startswith(str(tmp_path / "out")) for path in paths), paths
 
 
 def test_every_layer_goes_on_the_flows_catalog_and_datasets(tmp_path: Path) -> None:

@@ -13,6 +13,7 @@ import dataclasses
 import fcntl
 import json
 import os
+import shutil
 import threading
 import time
 import traceback
@@ -26,10 +27,12 @@ import gradio as gr
 import rerun as rr
 from gradio_rerun import Rerun
 from simplecv.app_theme import APP_CSS, DARK_HEAD, EXAMPLES_PER_PAGE, app_title, run_table
+from simplecv.run_record import start_run
 
 from fdanyone.errors import RunCancelled
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, PACKAGE_ROOT
 from fdanyone_rerun.core import RunConfig, ViewLayout, free_gpu
+from fdanyone_rerun.layers import LayerTarget, RunLayers, merge_layers
 from fdanyone_rerun.person4d import PersonConfig, PersonSummary
 from fdanyone_rerun.stream import RunStreamer
 
@@ -172,11 +175,17 @@ def run_app(
         SLOT.recording = None
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
         saved: Path = RUNS_DIR / f"{config.segment}.rrd"
-        recording: rr.RecordingStream = rr.RecordingStream(APPLICATION_ID, recording_id=config.segment)
-        # Two sinks: the bytes the viewer gets, and the SDK's own file (appending stream reads would not be one valid .rrd).
-        stream: rr.BinaryStream = recording.binary_stream()
-        recording.set_sinks(rr.FileSink(str(saved)), stream)
-        streamer: RunStreamer = RunStreamer(config, recording, previews=True, person=person)
+        # Each stage's stream writes its layer file and the bytes the viewer gets (one byte stream per stage stream).
+        streams: list[rr.BinaryStream] = []
+
+        def live(recording: rr.RecordingStream) -> list[rr.BinaryStream]:
+            streams.append(recording.binary_stream())
+            return [streams[-1]]
+
+        layers: RunLayers = RunLayers(
+            config.segment, LayerTarget(output_dir=RUNS_DIR, dataset=APPLICATION_ID, catalog_url=None), live, start_run(config, source=Path(__file__))
+        )
+        streamer: RunStreamer = RunStreamer(config, layers, previews=True, person=person)
     except BaseException:
         _release(gpu_lock)
         raise
@@ -191,7 +200,6 @@ def run_app(
             traceback.clear_frames(error.__traceback__)  # the trace stays; the frames' tensors go
             errors.append(error)
         finally:
-            recording.disconnect()  # closes the saved .rrd, stopped runs included; the stream keeps its unread bytes
             free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
             _release(gpu_lock)
 
@@ -200,7 +208,6 @@ def run_app(
     try:
         worker.start()
     except BaseException:
-        recording.disconnect()
         _release(gpu_lock)
         raise
     SLOT.worker = worker
@@ -219,21 +226,27 @@ def run_app(
         lines_shown.extendleft(f"{stamp:6.1f} s  {line}" for line in new)
         return "\n".join(lines_shown)
 
+    def pending() -> bytes:
+        """The viewer's new bytes: every stage stream's, in the order the stages opened."""
+        return b"".join(stream.read() or b"" for stream in list(streams))
+
     try:
         while worker.is_alive():
             worker.join(PUMP_SECONDS)
             latest: str = streamer.messages[-1] if streamer.messages else "starting"
-            yield stream.read() or b"", f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()
+            yield pending(), f"{latest} ({time.perf_counter() - started:.0f} s)", skip, log_text()
         if errors:
             raise errors[0]
         wall_s: float = time.perf_counter() - started
         if streamer.stop.is_set():
-            yield stream.read() or b"", f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
+            yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
             return
+        merge_layers(layers, saved, streamer.final_layout)  # one file to download: every layer of the run
+        shutil.rmtree(layers.directory)  # the app registers nothing: the merged file is the run's one copy
         SLOT.recording = saved
         person_line: str = " and the 4D person" if person is not None else ""
         yield (
-            stream.read() or b"",
+            pending(),
             f"Done in {wall_s:.0f} s: {config.layout.num_views} views{person_line}.",
             summary_table(config.layout.num_views, wall_s, streamer.person_summary, saved),
             log_text(),

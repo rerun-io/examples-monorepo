@@ -185,35 +185,18 @@ class RerunTyroConfig:
                 executable_path=self.executable_path,
             )
 
-    def rebind(self, recording_id: str) -> rr.RecordingStream:
-        """Move this config's viewer and file onto a new recording ``recording_id`` and return it (also ``rec_stream`` and
-        the global default): for a tool whose recording id exists only after its flags are parsed, such as a run id.
+    def viewer_sinks(self) -> list[rr.GrpcSink]:
+        """Sinks that stream another recording to this config's viewer (spawned or connected): for a tool that logs
+        through several streams of its own, one per output file. Empty when headless or when ``save`` goes to a file
+        only, by ``__post_init__``'s precedence.
 
-        The new recording gets the sinks ``__post_init__`` chose, by the same precedence: ``serve`` serves it (on the port
-        the first recording frees); ``connect`` streams to the viewer only (its ``save`` is ignored there too); ``save``
-        with ``live`` (not headless) to both; ``save`` to the file; otherwise the spawned viewer, unless headless.
+        Raises:
+            ValueError: With ``serve`` (its server belongs to this config's recording).
         """
-        to_viewer: bool = not self.serve and (self.connect or (not self.headless and (self.save is None or self.live)))
-        to_file: bool = self.save is not None and not self.connect and not self.serve
-        # The old stream closes its file first: the new file sink writes the same path from the start.
-        self.rec_stream.disconnect()
-        stream: rr.RecordingStream = rr.RecordingStream(
-            self.application_id,
-            recording_id=recording_id,
-            make_default=True,
-            default_enabled=True,
-            batcher_config=file_batcher_config() if to_file and not to_viewer else None,
-        )
         if self.serve:
-            stream.serve_grpc(server_memory_limit=self.server_memory_limit)
-        elif to_viewer or to_file:
-            stream.set_sinks(
-                *([rr.GrpcSink(f"rerun+http://127.0.0.1:{self.port}/proxy")] if to_viewer else []),
-                *([rr.FileSink(str(self.save))] if to_file else []),
-            )
-        self.rec_stream = stream
-        self.recording_id = recording_id
-        return stream
+            raise ValueError("RerunTyroConfig.viewer_sinks does not support serve")
+        to_viewer: bool = self.connect or (not self.headless and (self.save is None or self.live))
+        return [rr.GrpcSink(f"rerun+http://127.0.0.1:{self.port}/proxy")] if to_viewer else []
 
 
 def log_pinhole(

@@ -26,6 +26,8 @@ from numpy import ndarray
 
 DATASET: str = "fdanyone-views"
 """Catalog dataset of 4DAnyone runs; one segment per run."""
+LIVE_DATASET: str = "fdanyone-live-dev"
+"""The scratch dataset of ``fdanyone-run``'s per-stage layers, until the production dataset is chosen."""
 SCHEMA: str = "exoego:v2"
 """The rig layout version the segment follows (``simplecv.catalog_rig_layout``)."""
 FRAME_INDEX: str = "frame_index"

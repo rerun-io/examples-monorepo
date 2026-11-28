@@ -4227,6 +4227,8 @@ PACKAGE_DIR = "packages/fdanyone-rerun"
 PYREFLY_TARGET = "src/fdanyone_rerun tests tools"
 # Weights (~21 GB) and the GVHMR run root. A value set in the shell wins, so checkouts can share one model dir.
 FDANYONE_MODEL_DIR = "${FDANYONE_MODEL_DIR:-$PIXI_PROJECT_ROOT/packages/fdanyone-rerun/data/models}"
+# The catalog fdanyone-run registers each stage's layer on (its server must read packages/fdanyone-rerun/data/layers).
+FDANYONE_CATALOG_URL = "${FDANYONE_CATALOG_URL:-rerun+http://127.0.0.1:51235}"
 
 # The weights at the revision upstream 6dcf626 pins (AntResearch/4DAnyone 4c80e87): the 4DAnyone DiT, Wan2.2 VAE,
 # Turbo-LoRA, prompt context, SMPL-X -> Goliath70 regressor and GVHMR/HMR2/ViTPose/YOLO. SMPL-X comes from the mirror
@@ -4248,10 +4250,10 @@ depends-on = ["_download-fdanyone-models", "_download-fdanyone-examples"]
 description = "Download every weight and example clip 4DAnyone needs"
 
 [feature.fdanyone-rerun.tasks.fdanyone-run]
-cmd = "python tools/run.py"
+cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
 depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
-description = "Generate novel views of the person in a video and log the run to Rerun (needs the GPU); see --help"
+description = "Generate novel views of the person in a video: each stage streams into Rerun and registers its layer on $FDANYONE_CATALOG_URL (needs the GPU); see --help"
 
 [feature.fdanyone-rerun.tasks.fdanyone-birefnet-engine]
 cmd = "python tools/birefnet_engine.py"
@@ -4261,14 +4263,14 @@ description = "Build this machine's BiRefNet TensorRT engine once (the person ma
 
 # The Space's fixed policy on its example clip: six views on one ring 15 degrees above the subject, 4DAnyone-Turbo.
 [feature.fdanyone-rerun.tasks.fdanyone-example]
-cmd = "python tools/run.py"
+cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
 depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate six views around the person in the example clip (the Space's policy) and show them in Rerun (needs the GPU)"
 
 # Upstream README's 24-view full orbit (dense coverage for 4DGS), the layout upstream benchmarks per GPU.
 [feature.fdanyone-rerun.tasks.fdanyone-orbit24]
-cmd = "python tools/run.py --run.layout.views-per-layer 24"
+cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL --run.layout.views-per-layer 24"
 depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate the 24-view full orbit of the example clip and show it in Rerun (needs the GPU)"
@@ -4278,11 +4280,6 @@ cmd = "python tools/gradio_app.py"
 depends-on = ["fdanyone-download", "open4dgs-ssim-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream into an embedded Rerun viewer (needs the GPU)"
-
-[feature.fdanyone-rerun.tasks.fdanyone-register-catalog]
-cmd = "python tools/register_catalog.py"
-cwd = "packages/fdanyone-rerun"
-description = "Register a finished run recording (already in the catalog layout) on a Rerun catalog (dataset fdanyone-views); no GPU"
 
 [feature.fdanyone-rerun.tasks.fdanyone-log-run]
 cmd = "python tools/log_run.py"

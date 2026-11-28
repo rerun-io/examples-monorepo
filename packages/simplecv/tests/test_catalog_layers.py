@@ -183,3 +183,14 @@ def test_a_segments_registered_layer_files_come_from_the_catalog(tmp_path: Path)
         register_layer(entry, [masks], "masks")
         assert registered_layer_files(entry, "segment") == {"base": base.resolve(), "masks": masks.resolve()}
         assert registered_layer_files(entry, "absent") == {}
+
+
+def test_an_optimized_recording_keeps_its_layout(tmp_path: Path) -> None:
+    """optimize rewrites the file from its chunks; the default blueprint it was given must survive that rewrite."""
+    target: Path = tmp_path / "merged.rrd"
+    layout = rrb.Blueprint(rrb.TextDocumentView(origin="/doc"))
+    with atomic_recording(target, application_id="layout-test", recording_id="seg", default_blueprint=layout, optimize=True) as recording:
+        recording.log("/doc", rr.TextDocument("hello"))
+    reader = rrc.RrdReader(target)
+    assert reader.blueprints(), "the optimized file lost its blueprint"
+    assert "/doc" in {str(chunk.entity_path) for chunk in reader.stream().to_chunks()}

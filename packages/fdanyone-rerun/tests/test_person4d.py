@@ -26,14 +26,16 @@ def _short(steps: int) -> "PersonConfig":
 def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Path) -> None:
     from rerun.chunk import RrdReader
 
-    from fdanyone_rerun.person4d import train_person
+    from fdanyone_rerun.person4d import log_person, train_person
     from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW
 
     before: set[Path] = set(example_run.rglob("*"))
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.save(tmp_path / "person.rrd")
     lines: list[str] = []
-    summary = train_person(example_run, _short(300), recording, report=lines.append)
+    person = train_person(example_run, _short(300), recording, report=lines.append)
+    log_person(person, recording)
+    summary = person.summary
     recording.flush()
     recording.disconnect()
 
