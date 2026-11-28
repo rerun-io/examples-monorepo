@@ -18,8 +18,8 @@ from einops import rearrange, repeat
 
 from fdanyone.attention import resolve_attention_backend
 from fdanyone.config import INFERENCE
-from fdanyone.model.denoise import ACTIVE_STEP
 from fdanyone.model import fused
+from fdanyone.model.denoise import ACTIVE_STEP
 from fdanyone.model.quantization import Fp8RowwiseLinear, project_fp8_shared
 
 try:
