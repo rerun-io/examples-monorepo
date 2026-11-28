@@ -49,10 +49,12 @@ as the person, BiRefNet mattes in a crop around the projected body, a body-surfa
 then TRiGS. The model is encoded as Animated SOG and logged into the run's recording; there is no other output file.
 The custom gsplat viewer (`packages/gsplat-rust-renderer`) plays it on `time`; a stock viewer shows one still pose. The
 app embeds that viewer: its gradio-rerun comes from `recipes/gradio-rerun-src` (the fdanyone envs do not take the PyPI
-wheel). CLI defaults: 25,000 steps, prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
+wheel). CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
-(built by an earlier `MoGeV2TrtPredictor` run), else through torch.
+(built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet follows the same rule with its own engine
+(`open4dgs.birefnet_trt`): build it once per machine with `pixi run -e fdanyone-rerun fdanyone-birefnet-engine` (ONNX
+export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the mattes then take 16 ms per frame instead of 42 ms.
 
 The default layout puts the rig and body in 3D beside the source camera, above a grid of the generated views.
 
@@ -119,9 +121,14 @@ RTX 5090, prod env (no beartype), busy host (load ~10 unless noted), whole CLI r
 | build | wall | own CPU | denoise | peak reserved |
 | --- | ---: | ---: | ---: | ---: |
 | default (FP8 W8A8 row-wise) | 199 s | 1,342 CPU-s | 86 s | 24.5 GB |
+| default + fused DiT glue (`dit_fused_glue`, 2026-11-27, load 4-11; `FDANYONE_DIT_FUSED=0` turns it off) | 195 s | - | 47 s | - |
 | `FDANYONE_DIT_FP8=0` (BF16) | 230 s | 1,389 CPU-s | 112 s | 29.2 GB |
 | `FDANYONE_TURBO_KEPT_STEPS=0,2,3` (3 steps, BF16) | 184 s | 1,324 CPU-s | 72 s | 29.2 GB |
 | default, 24-view orbit (RCP + 4 TCR groups, 8-view groups), busy host (load 16-38) | 767 s | 4,444 CPU-s | 85 s RCP + 389 s | 25.8 GB |
+
+The fused glue (`fdanyone/model/fused.py`, Triton) replaces the eager FP32 RMSNorm + RoPE, LayerNorm + modulation,
+gated residuals and FP8 activation quantisation of every block with one pass each; one six-view forward drops from
+19.7 to 11.6 s at equal load. What is left is GEMM and attention at the hardware peak.
 
 The 3-step Turbo schedule is opt-in: it is visibly softer (mean per-view SSIM 0.862 against the full-VAE reference,
 versus 0.897 for the default).

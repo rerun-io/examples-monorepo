@@ -4255,6 +4255,12 @@ depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate novel views of the person in a video and log the run to Rerun (needs the GPU); see --help"
 
+[feature.fdanyone-rerun.tasks.fdanyone-birefnet-engine]
+cmd = "python tools/birefnet_engine.py"
+depends-on = ["fdanyone-download"]
+cwd = "packages/fdanyone-rerun"
+description = "Build this machine's BiRefNet TensorRT engine once (the person mattes use it from the next run on; without it they run in torch)"
+
 # The Space's fixed policy on its example clip: six views on one ring 15 degrees above the subject, 4DAnyone-Turbo.
 [feature.fdanyone-rerun.tasks.fdanyone-example]
 cmd = "python tools/run.py --run.output-dir data/runs/example --run.overwrite"
@@ -4271,7 +4277,7 @@ description = "Generate the 24-view full orbit of the example clip and show it i
 
 [feature.fdanyone-rerun.tasks.fdanyone-app]
 cmd = "python tools/gradio_app.py"
-depends-on = ["fdanyone-download"]
+depends-on = ["fdanyone-download", "open4dgs-ssim-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream into an embedded Rerun viewer (needs the GPU)"
 
