@@ -15,6 +15,7 @@ from rerun.chunk import RrdReader
 
 from fdanyone_rerun.gradio_ui import app
 from fdanyone_rerun.gradio_ui.app import APP_STEPS, build, run_app
+from fdanyone_rerun.layers import RunLayers
 from fdanyone_rerun.person4d import PersonConfig
 
 
@@ -23,18 +24,20 @@ class QuickStreamer:
 
     hold: bool = False
 
-    def __init__(self, _config: object, recording: rr.RecordingStream, **_kwargs: object) -> None:
-        self.recording: rr.RecordingStream = recording
+    def __init__(self, _config: object, layers: RunLayers, **_kwargs: object) -> None:
+        self.layers: RunLayers = layers
         self.stop: threading.Event = threading.Event()
         self.messages: list[str] = ["starting"]
         self.person_summary: None = None
 
     def run(self) -> None:
         time.sleep(0.1)  # a few empty reads first
+        recording: rr.RecordingStream = self.layers.open("base")
         for k in range(3):
-            self.recording.log(f"world/p{k}", rr.Points3D([[float(k), 0.0, 0.0]]))
+            recording.log(f"world/p{k}", rr.Points3D([[float(k), 0.0, 0.0]]))
         if self.hold:
             self.stop.wait(10)
+        self.layers.close("base")
 
 
 @pytest.fixture
@@ -141,8 +144,8 @@ def test_the_settings_map_onto_the_shared_person_config(runs: Path, monkeypatch:
     seen: list[object] = []
 
     class Recording(QuickStreamer):
-        def __init__(self, config: object, recording: rr.RecordingStream, **kwargs: object) -> None:
-            super().__init__(config, recording)
+        def __init__(self, config: object, layers: RunLayers, **kwargs: object) -> None:
+            super().__init__(config, layers)
             seen.append(kwargs["person"])
 
     monkeypatch.setattr(app, "RunStreamer", Recording)

@@ -19,6 +19,9 @@ from rerun.chunk import RrdReader
 
 from simplecv.rerun_log_utils import RerunTyroConfig, file_batcher_config
 
+GRPC_SINK: type = rr.GrpcSink
+"""The real sink class, before ``rr_spy`` replaces it."""
+
 
 @pytest.fixture
 def rr_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
@@ -162,41 +165,25 @@ def test_a_save_under_a_missing_directory_gets_its_directory(rr_spy: dict[str, l
     assert save.parent.is_dir()
 
 
-def test_rebind_moves_the_file_to_the_new_recording_id(tmp_path: Path) -> None:
-    """A run that learns its id after the flags are parsed (fdanyone-run's segment id) rebinds: the saved file holds only
-    the new recording, with what was logged after the rebind."""
-    save = tmp_path / "out.rrd"
-    previous = rr.get_global_data_recording()
-    config = RerunTyroConfig(application_id="tyro-rebind", recording_id="PARSED", save=save)
-    try:
-        stream = config.rebind("segment-abc123")
-        stream.set_time("frame", sequence=0)
-        stream.log("/stats/value", rr.Scalars(1.0))
-        stream.disconnect()
-    finally:
-        rr.set_global_data_recording(previous)  # rebind makes its stream the global default; later tests expect none
-
-    reader = RrdReader(save)
-    assert [store.recording_id for store in reader.recordings()] == ["segment-abc123"]
-    assert config.rec_stream is stream and config.recording_id == "segment-abc123"
-    assert [chunk.num_rows for chunk in reader.stream().to_chunks() if str(chunk.entity_path) == "/stats/value"] == [1]
-
-
-@pytest.mark.parametrize(("flags", "expected"), [
-    ({"live": True}, ["grpc"]),
-    ({"save": "x.rrd", "live": True}, ["grpc", "file"]),
-    ({"save": "x.rrd"}, ["file"]),
-    ({"connect": True, "headless": True}, ["grpc"]),
-    ({"connect": True, "save": "x.rrd"}, ["grpc"]),  # __post_init__ connects and ignores save: rebind keeps that
-    ({"save": "x.rrd", "live": True, "headless": True}, ["file"]),
-    ({"serve": True}, ["serve"]),
+@pytest.mark.parametrize(("flags", "to_viewer"), [
+    ({"live": True}, True),
+    ({"save": "x.rrd", "live": True}, True),
+    ({"save": "x.rrd"}, False),
+    ({"headless": True}, False),
+    ({"connect": True, "headless": True}, True),
+    ({"connect": True, "save": "x.rrd"}, True),
 ])  # fmt: skip
-def test_rebind_keeps_the_config_sinks(rr_spy: dict[str, list[Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: dict[str, Any], expected: list[str]) -> None:
-    sinks: list[list[Any]] = []
-    monkeypatch.setattr(rr.RecordingStream, "set_sinks", lambda self, *given: sinks.append(list(given)))
-    monkeypatch.setattr(rr.RecordingStream, "serve_grpc", lambda self, **_: sinks.append([("serve", None)]))
+def test_viewer_sinks_reach_the_viewer_the_config_chose(
+    rr_spy: dict[str, list[Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: dict[str, Any], to_viewer: bool
+) -> None:
     if "save" in flags:
         flags = {**flags, "save": tmp_path / flags["save"]}
-    RerunTyroConfig(port=9999, **flags).rebind("segment-abc123")
+    config = RerunTyroConfig(port=9999, **flags)
+    monkeypatch.setattr(rr, "GrpcSink", GRPC_SINK)  # a real sink object: the return type is checked
+    sinks = config.viewer_sinks()
+    assert [type(sink) for sink in sinks] == ([GRPC_SINK] if to_viewer else [])
 
-    assert [kind for kind, _ in sinks[0]] == expected
+
+def test_viewer_sinks_refuse_serve(rr_spy: dict[str, list[Any]]) -> None:
+    with pytest.raises(ValueError, match="serve"):
+        RerunTyroConfig(serve=True).viewer_sinks()

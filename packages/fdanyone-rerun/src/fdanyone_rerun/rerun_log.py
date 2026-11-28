@@ -284,6 +284,31 @@ def person_blueprint(rig: CameraRig) -> rrb.Blueprint:
     return result_blueprint(len(rig.cameras), person)
 
 
+CATALOG_VIEWS: int = 6
+"""The view count the dataset's named layouts are built for (a dataset blueprint names its cameras one by one)."""
+DETECT_LAYOUT: str = "1 Detect"
+BODY_LAYOUT: str = "2 Body"
+DENOISING_LAYOUT: str = "4 Denoising"
+VIEWS_LAYOUT: str = "5 Views"
+TRAINING_LAYOUT: str = "8 Training"
+PERSON_LAYOUT: str = "9 4D person"
+"""The stage layouts' names on the catalog: numbered in stage order, so the viewer's dropdown lists them in order."""
+
+
+def stage_layouts(num_views: int, person_rig: CameraRig | None) -> list[tuple[str, rrb.Blueprint]]:
+    """Every stage's layout by name, in stage order; the person's two only with ``person_rig`` (the 4D person view
+    looks from between its first two cameras). The last one is the run's final layout."""
+    layouts: list[tuple[str, rrb.Blueprint]] = [
+        (DETECT_LAYOUT, motion_blueprint()),
+        (BODY_LAYOUT, body_blueprint()),
+        (DENOISING_LAYOUT, diffusion_blueprint(num_views)),
+        (VIEWS_LAYOUT, result_blueprint(num_views)),
+    ]
+    if person_rig is not None:
+        layouts += [(TRAINING_LAYOUT, training_blueprint()), (PERSON_LAYOUT, person_blueprint(person_rig))]
+    return layouts
+
+
 def _log_clip_frames(frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fraction, recording: rr.RecordingStream) -> None:
     """The canonical clip in the source camera, frame k at k / fps: the clock of the body and the generated views.
 

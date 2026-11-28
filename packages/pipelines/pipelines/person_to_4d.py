@@ -2,10 +2,9 @@
 
 The views go on dataset ``fdanyone-views`` as the ``base`` of segment ``<clip>__v06-seed<seed>-<run id>`` (one ring of six
 views), the mattes onto the same segment, and the person, encoded as Animated SOG, onto dataset
-``open4dgs-runs`` as the ``asog`` layer of the training run, named after the views' segment. Two stages do not publish
-their output as a layer yet: fdanyone-run writes a run recording and open4dgs-train a checkpoint that the export reads
-by path. Each shares a step with the stage that registers its output (fdanyone-register-catalog, open4dgs-export), so
-those files are scratch of the step and only layers pass between steps. Every task runs in env ``fdanyone-rerun``, which
+``open4dgs-runs`` as the ``asog`` layer of the training run, named after the views' segment. fdanyone-run registers one
+layer per stage of the views as it ends (the step checks ``base``). open4dgs-train writes a checkpoint that the export
+reads by path; they share a step, so the checkpoint is scratch of the step and only layers pass between steps. Every task runs in env ``fdanyone-rerun``, which
 composes feature ``open4dgs``: the env in which 4DAnyone's app trains its 4D person.
 """
 
@@ -27,7 +26,7 @@ LAYER_PITCH: int = 15
 NUM_FRAMES: int = 121
 """Frames 4DAnyone generates per view."""
 RUNS_SCRATCH: str = "fdanyone_run"
-"""Under the output root: fdanyone-run's recordings, scratch of the views step."""
+"""Under the output root: fdanyone-run's layer files (one per stage of the views, each registered as it ends)."""
 
 
 def views_segment(clip: str, seed: int, run_id: str) -> str:
@@ -63,15 +62,12 @@ def flow_steps(
     """
     root: Path = output_root.resolve()
     segment: str = views_segment(clip, seed, run_id)
-    run_rrd: str = str(root / RUNS_SCRATCH / f"{segment}.rrd")
     views: Step = Step("views", "base", VIEWS_DATASET, segment, (
         Task(ENVIRONMENT, "fdanyone-run", (
             "--run.video", str(video.resolve()), "--run.seed", str(seed), "--run.clip", clip, "--run.run-id", run_id,
             "--run.layout.views-per-layer", str(VIEWS_PER_LAYER), "--run.layout.layer-pitches", str(LAYER_PITCH),
-            "--no-previews", "--rr-config.headless", "--rr-config.save", run_rrd,
-        )),
-        Task(ENVIRONMENT, "fdanyone-register-catalog", (
-            "--rrd", run_rrd, "--output-dir", str(root / "views"), "--catalog-url", catalog_url,
+            "--no-previews", "--rr-config.headless",
+            "--catalog-url", catalog_url, "--dataset", VIEWS_DATASET, "--layers-dir", str(root / RUNS_SCRATCH),
         )),
     ))  # fmt: skip
     mattes: Step = Step("mattes", "people_matte", VIEWS_DATASET, segment, (

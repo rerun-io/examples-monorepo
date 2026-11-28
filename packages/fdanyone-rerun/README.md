@@ -15,39 +15,49 @@ six at a time. This package runs it and shows the run in Rerun.
 ```bash
 pixi run -e fdanyone-rerun fdanyone-example          # six views of the example clip (the Space's policy), in Rerun
 pixi run -e fdanyone-rerun fdanyone-orbit24          # the README's 24-view full orbit (dense coverage for 4DGS)
-pixi run -e fdanyone-rerun fdanyone-run --run.video my.mp4 --run.output-dir data/runs/mine --run.overwrite
-pixi run -e fdanyone-rerun fdanyone-log-run --output-dir data/runs/example --video data/source/pexels/2785536-uhd_2160_3840_25fps.mp4
+pixi run -e fdanyone-rerun fdanyone-run --run.video my.mp4  # each stage streams into Rerun and lands on the catalog
 pixi run -e fdanyone-rerun fdanyone-run --train ...             # then train the 4D person on the views (below)
-pixi run -e fdanyone-rerun fdanyone-log-run --output-dir data/runs/example --train   # train the person of a finished run
+pixi run -e fdanyone-rerun fdanyone-log-run --output-dir <upstream run dir> --video <input>   # an upstream inference.py output
 ```
 
 The first task downloads ~21 GB of weights (`fdanyone-download`) into `$FDANYONE_MODEL_DIR` (default `data/models`;
-set it in the shell to share one copy between checkouts). Add `--rr-config.headless --rr-config.save run.rrd` without a
-display. Input video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
+set it in the shell to share one copy between checkouts). The run tasks register on `$FDANYONE_CATALOG_URL` (default
+`rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
 
 `--run.layout` sets the rig: `views-per-layer`, `layer-pitches` (degrees, -15..45), `start-yaw`, `yaw-span`. The total
 view count must be a multiple of six (upstream denoises groups of six; more than six views first generate six reference
 proposals).
 
-## Recording
+## Recording and catalog
 
-Timelines `time` (seconds) and `frame`. `world` is the canonical human world (Y up):
+The run logs straight into the catalog's `exoego:v2` rig layout, so the live recording is the catalog segment
+`<clip>__v<NN>-seed<seed>-<run id>` (`--run.clip`, default the video's file name; `--run.run-id`, default random). Each
+stage writes its own layer to `--layers-dir/<segment>/<layer>.rrd` and registers it on `--catalog-url` (dataset
+`--dataset`, default the scratch `fdanyone-live-dev`) as soon as the stage ends; the viewer shows every stage live and
+switches to its layout. A 6-view run then registers the stage layouts by name on the dataset ("1 Detect" ... "9 4D
+person", the last one as default), so a reopened segment looks as the live run ended and the viewer's top-bar dropdown
+gives back each stage. Upstream's run directory is a temp directory deleted at the end of the run: everything is in the
+layers.
 
-| Entity | What |
-| --- | --- |
-| `world/body/{mesh,keypoints,skeleton}` | SMPL-X body and the MHR70 keypoints the views are conditioned on |
-| `world/source`, `world/source/video` | the source camera fitted to the body, and the input clip (`VideoStream`) |
-| `world/cameras/<NN>`, `.../video` | each generated view's camera (hue by yaw) and its video (`VideoStream`) |
-| `world/person/splats` | with `--train`: the trained 4D person as Animated SOG (`AnimatedSogSplats3D`) + a one-pose stock preview, static |
-| `train/preview`, `train/loss_rgb` | with `--train`: the front view rendered every 500 steps and the RGB loss, on `train_step` |
+| Layer | Entities | When |
+| --- | --- | --- |
+| `base` | `/world` (Y up), `/world/source/pinhole/video` (the input clip), properties `input:*` | motion recovery |
+| `body` | `/world/pred/fdanyone/people/person_00/{body/mesh,mhr70_xyz,mhr70_skeleton}`, `/world/source` (pose per frame) + `/pinhole` | conditioning |
+| `denoise` | `/previews/<NN>`: each view's x_0 estimate per step, on `diffusion_step` | denoising |
+| `views` | `/world/rig_NN/cam_00` (`cam_T_world`, yaw, pitch), `/pinhole`, `/pinhole/video` (H.264 as generated); properties `capture:*`, `episode:*`, `generation:*` | views done |
+| `train` | `/train/preview`, `/train/loss_rgb` on `train_step` | `--train` |
+| `asog` | `/world/person/splats`: Animated SOG + a one-pose stock preview; properties `person:*`, `timing:*` | `--train` |
+
+Clip data sits on `frame_index` and `video_time`; `/log` holds the progress lines of each layer's stage. Every layer
+carries its run record (`run_<layer>`, `simplecv.run_record`).
 
 ## The 4D person
 
 `--train` (and the app's second step) trains a 4D Gaussian model of the person on the generated views
 (`fdanyone_rerun.person4d`, Open4DGS / TRiGS from `packages/open4dgs`): every view at 704x1280 with the GVHMR SMPL-X body
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
-then TRiGS. The model is encoded as Animated SOG and logged into the run's recording; there is no other output file.
-The custom gsplat viewer (`packages/gsplat-rust-renderer`) plays it on `time`; a stock viewer shows one still pose. The
+then TRiGS. The model is encoded as Animated SOG and logged as the run's `asog` layer; there is no other output file.
+The custom gsplat viewer (`packages/gsplat-rust-renderer`) plays it on `video_time`; a stock viewer shows one still pose. The
 app embeds that viewer: its gradio-rerun comes from `recipes/gradio-rerun-src` (the fdanyone envs do not take the PyPI
 wheel). CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
@@ -55,32 +65,6 @@ MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engi
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet follows the same rule with its own engine
 (`open4dgs.birefnet_trt`): build it once per machine with `pixi run -e fdanyone-rerun fdanyone-birefnet-engine` (ONNX
 export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the mattes then take 16 ms per frame instead of 42 ms.
-
-The default layout puts the rig and body in 3D beside the source camera, above a grid of the generated views.
-
-## Catalog
-
-`fdanyone-register-catalog` moves a finished run recording into the shared exoego:v2 rig layout and registers it as one
-segment (`<clip>__v<NN>-seed<seed>`) of the dataset `fdanyone-views`, so downstream training (Open4DGS) reads the views
-with the simplecv catalog readers like any other multi-camera capture. No GPU; the VideoStream packets are moved as
-generated (no re-encode).
-
-```bash
-pixi run -e fdanyone-rerun fdanyone-register-catalog --rrd run.rrd --run-dir data/runs/mine   # checks the rig against cameras.json
-pixi run -e fdanyone-rerun fdanyone-register-catalog --rrd run.rrd --seed 42                  # without a run directory
-```
-
-| Entity | What |
-| --- | --- |
-| `/world/rig_NN/cam_00` | static `cam_T_world` (`ChildFromParent`), view name, yaw and pitch |
-| `/world/rig_NN/cam_00/pinhole`, `.../video` | pinhole (RDF, no distortion) and the generated view (`VideoStream`, H.264) |
-| `/world/source`, `.../pinhole/video` | the fitted source camera (per frame) and the input clip |
-| `/world/pred/fdanyone/people/person_00/body/mesh` | SMPL-X mesh per frame |
-
-Timelines `frame_index` and `video_time`; properties `capture:*`, `episode:*`, `generation:*`. Each H.264 stream has one
-keyframe, so a random-access decode starts at frame 0. Registering the same segment id again replaces it. The segment
-file goes to `--output-dir` (a path the catalog server can read) and is registered on `--catalog-url`
-(`--catalog-url None` writes the file only).
 
 ## Tests
 
