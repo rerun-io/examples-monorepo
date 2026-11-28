@@ -49,7 +49,7 @@ huggingface_hub = "*"
 tqdm = "*"
 transformers = ">=5.0.0"
 jupyterlab = "*"
-# pin-bump: hold — gradio-rerun's exact rerun-sdk pin (PyPI, below) must match.
+# pin-bump: hold — gradio-rerun-canonical's exact rerun-sdk pin (below) must match.
 # Named channel: ai-demos carries its own rerun-sdk builds, which channel priority would pick.
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
@@ -57,6 +57,11 @@ python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pand
 # datafusion stays on PyPI (below).
 pandas = ">=2"
 gradio = "==6.32.0"                                        # pin-bump: hold
+# gradio-rerun 0.44.0 with the canonical web viewer embedded (every viewer extension; packages/canonical-viewer): ai-demos
+# repackages the wheel of the rerun-canonical release built from recipes/gradio-rerun-src. conda-pypi-map-ai-demos.json
+# maps it to the PyPI name gradio-rerun, so nothing installs PyPI's copy. Version and build are pinned; the build string
+# names the monorepo commit. ci/tests/test_one_rerun_viewer.py checks every env takes it, with one pin.
+gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_23b25e2_2", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
 
 [feature.common.target.linux-aarch64.dependencies]
 xorg-libx11 = "*"
@@ -70,14 +75,6 @@ pytorch-cpu = "*"
 torchvision = "*"
 
 [feature.common.pypi-dependencies]
-# pin-bump: hold — gradio-rerun with the canonical web viewer embedded (every viewer extension; packages/canonical-viewer):
-# a wheel of recipes/gradio-rerun-src, published with the rerun-canonical release. It pins rerun-sdk exactly, so it moves
-# only together with the rerun-sdk pins; the conda rerun-sdk and gradio in [feature.common.dependencies] satisfy it
-# through pixi's conda->PyPI mapping. A wheel, not ai-demos' conda gradio-rerun-canonical: replacing the PyPI wheel
-# with a conda package of the same files makes pixi delete those files in existing envs.
-# pixi 0.83 records no hash for a URL wheel and ignores a #sha256= fragment (checked with an empty cache), so the
-# release is the anchor: its SHA256SUMS lists 9c67bf7e00b8c64ed0e49ff8d8194e696ac17c6dfa30e8af131567024428b8dd for this file.
-gradio-rerun = { url = "https://github.com/pablovela5620/ai-demos/releases/download/rerun-canonical-0.44.0-a61ddc2/gradio_rerun-0.44.0-py3-none-any.whl" }  # pin-bump: hold
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; on PyPI, as its conda build pins libprotobuf against the opencv/ffmpeg stack
 simplecv = { path = "packages/simplecv", editable = true }
 
@@ -4182,20 +4179,21 @@ description = "Run Galileo stage by stage and write the Rerun walkthrough to pac
 # ═══════════════════════════════════════════════════════════════════════════
 # One casual video of a person -> GVHMR SMPL-X motion -> synced novel-view videos from a Wan 2.2 5B DiT (4DAnyone-Turbo,
 # 4 steps). packages/fdanyone-rerun holds the run-path copy of upstream (src/fdanyone, Apache-2.0) and our code;
-# GVHMR and SageAttention build from recipes/gvhmr-src and recipes/sageattention-src.
+# GVHMR builds from recipes/gvhmr-src; SageAttention is ai-demos' prebuilt `sageattention`.
 [feature.fdanyone-rerun]
 # linux-aarch64: the DGX Spark (GB10).
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.fdanyone-rerun.dependencies]
 python = "3.12.*"
-# The app's viewer: gradio-rerun built with the canonical web viewer (recipes/gradio-rerun-src), so the 4D person
-# plays in the app. gradio restates [feature.common]'s pin, which these envs do not compose.
-gradio-rerun-src = { path = "recipes/gradio-rerun-src" }
+# The app's viewer, so the 4D person plays in the app: gradio and gradio-rerun-canonical restate [feature.common]'s pins,
+# which these envs do not compose.
+gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_23b25e2_2", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
 gradio = "==6.32.0"  # pin-bump: hold
 gvhmr-src = { path = "recipes/gvhmr-src" }
-# SageAttention's CUDA kernels (sm_120, sm_121); 4DAnyone's DiT selects it automatically when importable.
-sageattention-src = { path = "recipes/sageattention-src" }
+# Prebuilt, so a new worktree does not compile SageAttention's CUDA kernels again; d1a57a5 is the first commit with
+# sm_121 (the Spark). The build glob keeps the solve on the CUDA 13 / torch 2.12 build if ai-demos adds others.
+sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
 # TAEW2.2's decoder for the per-step denoising previews (the weights: _download-fdanyone-models).
 taehv-src = { path = "recipes/taehv-src" }
 tyro = ">=0.9.1,<0.10"
@@ -4895,7 +4893,7 @@ metrictrail-dev = { features = [
     "ffmpeg",
 ], solve-group = "metrictrail", no-default-feature = true }
 fdanyone-rerun = { features = [
-    # Not "common": its PyPI gradio-rerun wheel would install beside gradio-rerun-src (the viewer with the canonical web build).
+    # Not "common": [feature.fdanyone-rerun] restates its gradio and gradio-rerun-canonical pins.
     "catalog-common",
     "rerun-prerelease",
     "cuda",
@@ -4907,7 +4905,7 @@ fdanyone-rerun = { features = [
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
 fdanyone-rerun-dev = { features = [
-    # Not "common": its PyPI gradio-rerun wheel would install beside gradio-rerun-src (the viewer with the canonical web build).
+    # Not "common": [feature.fdanyone-rerun] restates its gradio and gradio-rerun-canonical pins.
     "catalog-common",
     "rerun-prerelease",
     "cuda",
