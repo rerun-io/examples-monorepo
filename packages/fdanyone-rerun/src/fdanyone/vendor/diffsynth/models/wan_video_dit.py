@@ -17,6 +17,8 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 
 from fdanyone.attention import resolve_attention_backend
+from fdanyone.config import INFERENCE
+from fdanyone.model.denoise import ACTIVE_STEP
 from fdanyone.model import fused
 from fdanyone.model.quantization import Fp8RowwiseLinear, project_fp8_shared
 
@@ -70,8 +72,23 @@ def get_attention_backend(backend: str = "auto") -> str:
     return resolve_attention_backend(backend, availability)
 
 
+def self_attention_backend(backend: str) -> str:
+    """``sage3`` at the denoising steps ``INFERENCE.dit_sage3_steps`` names, else ``backend``."""
+
+    if INFERENCE.dit_sage3_steps and ACTIVE_STEP.index in INFERENCE.dit_sage3_steps:
+        return "sage3"
+    return backend
+
+
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, backend: str) -> torch.Tensor:
     """Evaluate attention with the owning model's resolved backend."""
+
+    if backend == "sage3":
+        from sageattn3 import sageattn3_blackwell
+
+        # Sage3 takes BHSD (it pads the sequence to 128 itself and masks the padded keys).
+        heads = [t.unflatten(-1, (num_heads, -1)).transpose(1, 2) for t in (q, k, v)]
+        return sageattn3_blackwell(*heads, is_causal=False).transpose(1, 2).flatten(-2)
 
     if backend == "flash_attn_3":
         q = rearrange(q, "b s (n d) -> b s n d", n=num_heads)
@@ -284,7 +301,7 @@ class SelfAttention(nn.Module):
             v = self.v(x)
             q = rope_apply(q, freqs, self.num_heads)
             k = rope_apply(k, freqs, self.num_heads)
-        return self.o(attention(q, k, v, self.num_heads, self.attention_backend))
+        return self.o(attention(q, k, v, self.num_heads, self_attention_backend(self.attention_backend)))
 
 
 class CrossAttention(nn.Module):

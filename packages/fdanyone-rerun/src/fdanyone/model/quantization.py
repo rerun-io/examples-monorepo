@@ -124,8 +124,28 @@ def project_fp8_shared(
     return [out.view(*x.shape[:-1], linear.out_features) for linear, out in zip(linears, outs, strict=True)]
 
 
+class SteppedNvfp4Linear(torch.nn.Module):
+    """An FP8 linear with an NVFP4 W4A4 twin that runs at the chosen denoising steps (experiment)."""
+
+    def __init__(self, linear: torch.nn.Linear, steps: tuple[int, ...]) -> None:
+        super().__init__()
+        from fdanyone.model.nvfp4 import Nvfp4Linear
+
+        self.fp8 = Fp8RowwiseLinear(linear)
+        self.nvfp4 = Nvfp4Linear(linear)
+        self.steps: tuple[int, ...] = steps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        from fdanyone.model.denoise import ACTIVE_STEP
+
+        return self.nvfp4(x) if ACTIVE_STEP.index in self.steps else self.fp8(x)
+
+
 def quantize_dit_fp8_w8a8(dit: torch.nn.Module) -> FP8W8A8Report:
-    """Replace the approved projections with chunked row-wise FP8 W8A8 linears."""
+    """Replace the approved projections with chunked row-wise FP8 W8A8 linears (the FFN expansions with an NVFP4 twin
+    at the steps ``INFERENCE.dit_nvfp4_ffn_up_steps`` names)."""
+
+    from fdanyone.config import INFERENCE
 
     selected: list[str] = [
         fqn
@@ -135,5 +155,9 @@ def quantize_dit_fp8_w8a8(dit: torch.nn.Module) -> FP8W8A8Report:
     for fqn in selected:
         parent_name, _, child_name = fqn.rpartition(".")
         parent = dit.get_submodule(parent_name)
-        setattr(parent, child_name, Fp8RowwiseLinear(parent.get_submodule(child_name)))
+        linear = parent.get_submodule(child_name)
+        if INFERENCE.dit_nvfp4_ffn_up_steps and fqn.endswith(".ffn.0"):
+            setattr(parent, child_name, SteppedNvfp4Linear(linear, INFERENCE.dit_nvfp4_ffn_up_steps))
+        else:
+            setattr(parent, child_name, Fp8RowwiseLinear(linear))
     return FP8W8A8Report(module_count=len(selected))

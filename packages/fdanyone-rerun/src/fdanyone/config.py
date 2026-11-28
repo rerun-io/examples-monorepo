@@ -11,6 +11,13 @@ import os
 from dataclasses import dataclass
 
 
+def _env_steps(name: str) -> tuple[int, ...]:
+    """Denoising step indices from a comma list in ``name`` (``"1,2"``); empty when unset."""
+
+    value = os.environ.get(name, "").strip()
+    return tuple(int(item) for item in value.split(",")) if value else ()
+
+
 @dataclass(frozen=True)
 class InferenceConfig:
     num_frames: int = 121
@@ -39,6 +46,14 @@ class InferenceConfig:
     modulation (written frame-major for the multiview attention), gated residuals, and one FP8 row quantization per
     projection input (GELU folded into the FFN's). Same BF16 rounding points as the eager code; the FP8 path is
     bit-exact. RTX 5090, six-view group: one forward 20 -> 11.6 s. ``FDANYONE_DIT_FUSED=0`` runs the eager code."""
+    dit_sage3_steps: tuple[int, ...] = _env_steps("FDANYONE_DIT_SAGE3_STEPS")
+    """Denoising steps whose self-attention (video and multiview) runs SageAttention3 (FP4 microscaling attention,
+    ``sageattn3_blackwell``); cross-attention and the other steps keep the resolved backend. Experiment, off by default
+    (``FDANYONE_DIT_SAGE3_STEPS=1,2`` = the two middle steps); needs ``sageattn3`` importable (built from upstream)."""
+    dit_nvfp4_ffn_up_steps: tuple[int, ...] = _env_steps("FDANYONE_DIT_NVFP4_FFN_UP_STEPS")
+    """Denoising steps whose FFN expansion (``ffn.0``, blocks 3-26) runs NVFP4 W4A4 (``fdanyone.model.nvfp4``); the
+    FFN down-projections and every attention projection stay FP8. Experiment, off by default
+    (``FDANYONE_DIT_NVFP4_FFN_UP_STEPS=0,1,2,3`` = every step); needs ``dit_fp8_w8a8``."""
     dit_regional_compile: bool = False
     """``torch.compile`` each DiT block in place (static shapes). Off by default: on an RTX 5090 a cold
     max-autotune compile took ~690 s, and with upstream's six-view groups the compiled blocks ran out of the 32 GB

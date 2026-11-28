@@ -11,6 +11,15 @@ if TYPE_CHECKING:
     from fdanyone.model.loader import Denoiser
 
 
+class ActiveStep:
+    """The scheduler step the running DiT forward belongs to; per-step precision switches read it."""
+
+    index: int | None = None
+
+
+ACTIVE_STEP = ActiveStep()
+
+
 STEP_HOOKS: list[Callable[[int, tuple[int, ...] | None, Tensor], None]] = []
 """Observers of every group step: hook(step_index, view_indices, clean_estimate).
 
@@ -37,14 +46,18 @@ def denoise_group(
     timestep = denoiser.scheduler.timesteps[step_index]
     batched_timestep = timestep.unsqueeze(0).to(dtype=denoiser.dtype, device=latents.device)
     batched_timestep = torch.cat([batched_timestep] * latents.shape[0], dim=0)
-    prediction = denoiser.model(
-        x=latents,
-        x_src=source,
-        timestep=batched_timestep,
-        pose_features=pose_features,
-        null_pose_feature=null_pose_feature,
-        context=context,
-    )
+    ACTIVE_STEP.index = step_index
+    try:
+        prediction = denoiser.model(
+            x=latents,
+            x_src=source,
+            timestep=batched_timestep,
+            pose_features=pose_features,
+            null_pose_feature=null_pose_feature,
+            context=context,
+        )
+    finally:
+        ACTIVE_STEP.index = None
     if STEP_HOOKS:
         # Flow matching: x_t = (1 - sigma) x_0 + sigma noise and the model predicts noise - x_0.
         clean_estimate = latents - denoiser.scheduler.sigmas[step_index] * prediction
