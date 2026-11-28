@@ -1,3 +1,4 @@
 {
-  "libnvinfer": "tensorrt-cu13-libs"
+  "libnvinfer": "tensorrt-cu13-libs",
+  "gradio-rerun-canonical": "gradio-rerun"
 }

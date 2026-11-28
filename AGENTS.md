@@ -308,6 +308,11 @@ viewer stays inside packages/canonical-viewer (`rerun-canonical`, `viewer-probe`
 every extension and every Rerun patch. Where each kind of change goes: "Kinds of viewer change" in
 `packages/canonical-viewer/README.md`. `ci/tests/test_one_rerun_viewer.py` enforces the rule.
 
+Gradio apps embed the same viewer through ai-demos' conda `gradio-rerun-canonical` (see **Testing Rerun builds**). An
+environment installed while it took gradio-rerun from PyPI or from `recipes/gradio-rerun-src` loses the package's files
+on the first upgrade: pixi removes the old copy by its file list after installing the new one, and a second install
+does not repair it. Reinstall such an environment once: `pixi clean -e <env>`, then `pixi install --locked -e <env>`.
+
 ### Rerun 0.44 names: old -> new
 
 Do not guess Rerun names from memory. Old spellings fail or emit a `DeprecationWarning`;
@@ -397,14 +402,14 @@ as packages: `catalog` = conda `pandas` + PyPI `datafusion ==54.0.0` (its conda 
 `libprotobuf`/`libabseil` against the opencv/ffmpeg/torchcodec stack), `dataloader` = conda
 `torchvision` + `av` + `pillow` (torch comes from the environment). Lanes that also carry
 simplecv hold `python-dateutil <3` beside the pin: the conda rerun-sdk (ipykernel →
-jupyter_client) would pull 4.x, and PyPI `s3fs` → `aiobotocore` needs <3. `gradio-rerun`
-(PyPI) pins an exact `rerun-sdk`; prefix.dev's conda-to-PyPI hash mapping gives the conda
-package the `rerun-sdk` purl, so uv treats it as installed and adds no second copy (check a
-re-lock for zero PyPI `rerun-sdk` entries). The same mapping covers its `gradio>=6` with the
-conda `gradio`. `gradio-rerun` is the canonical viewer's build, not PyPI's: a wheel of
-`recipes/gradio-rerun-src` (the canonical web viewer embedded), pinned by URL to a `rerun-canonical-<tag>-<sha7>` release
-on ai-demos, at the same version as `rerun-sdk`. Keep it a PyPI wheel: replacing a PyPI package with a conda package that
-installs the same files makes pixi delete those files in existing environments.
+jupyter_client) would pull 4.x, and PyPI `s3fs` → `aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
+mapping gives the conda `rerun-sdk` its PyPI name, so uv treats it as installed and adds no second copy (check a re-lock
+for zero PyPI `rerun-sdk` entries); the same holds for `gradio`. gradio-rerun is the canonical viewer's build, not
+PyPI's: ai-demos' conda `gradio-rerun-canonical`, which repackages the wheel of `recipes/gradio-rerun-src` (the canonical
+web viewer embedded) from a `rerun-canonical-<tag>-<sha7>` release, at the same version as `rerun-sdk`.
+`conda-pypi-map-ai-demos.json` maps it to the PyPI name `gradio-rerun`, so a PyPI requirement on gradio-rerun resolves
+to it. `[feature.common]` and `[feature.fdanyone-rerun]` pin its version and build; `ci/tests/test_one_rerun_viewer.py`
+fails on a PyPI gradio-rerun, a `gradio-rerun-src` env dependency, or two different pins.
 
 To bump, in one change:
 1. every conda `rerun-sdk` pin in `pixi.toml` (`grep -n 'rerun-sdk = ' pixi.toml`) and the
@@ -413,8 +418,8 @@ To bump, in one change:
 2. `recipes/gradio-rerun-src` (gradio-rerun with the canonical web viewer) to the gradio-rerun-viewer
    release commit of that version and the matching `@rerun-io/web-viewer` npm tarball, regenerating its
    one patch (`package.json` + `pnpm-lock.yaml`); then build its wheel, publish it with the
-   rerun-canonical release, and point `gradio-rerun` in `[feature.common.pypi-dependencies]` at it —
-   never separately;
+   rerun-canonical release, raise ai-demos' `gradio-rerun-canonical` recipe to that release, and pin its new version and
+   build in `[feature.common]` and `[feature.fdanyone-rerun]` — never separately;
 3. the Rust `rerun`/`re_*` crates to match exactly (matching that release's egui family):
    `packages/robocap-live`, `packages/slam-rs`, the gsplat custom viewer
    (`packages/gsplat-rust-renderer/crates/*/Cargo.toml`), the depth-video viewer
@@ -432,8 +437,8 @@ and `[feature.hexels.dependencies]` (hexels logs recordings for that viewer). It
 the viewer's Rust port. Brush stays on its own glam; the viewer converts at the gsplat-core boundary.
 
 Several lanes restate the exact pin rather than composing `common`:
-`[feature.mv-api-catalog-register-mac]` and `[feature.slam-rs-osx]` (macOS), `[feature.fdanyone-rerun]` (gradio only:
-its envs take gradio-rerun from `recipes/gradio-rerun-src`, not `common`),
+`[feature.mv-api-catalog-register-mac]` and `[feature.slam-rs-osx]` (macOS), `[feature.fdanyone-rerun]` (gradio and
+`gradio-rerun-canonical` only: its envs do not compose `common`),
 `[feature.agent-traces]` (torch-free), `[feature.selfcap-soma]`, `[feature.depth-video-viewer]`
 (moves with its viewer's `re_*` crates) and `[feature.canonical-viewer]` (the stock viewer its parity golden
 compares against). They are tagged
