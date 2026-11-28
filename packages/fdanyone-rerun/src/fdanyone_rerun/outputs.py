@@ -7,6 +7,7 @@ import json
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 from jaxtyping import Float64
@@ -161,20 +162,20 @@ class ConditioningCamera:
     skeleton_video: str
     """Its skeleton conditioning video, relative to the conditioning directory."""
 
-    def record(self) -> CameraRecord:
-        """The camera as the published rig states it (upstream's ``output_writer`` mapping)."""
-        return CameraRecord(
-            camera_id=self.camera_id,
-            layer_index=self.layer_index,
-            pitch=int(self.pitch_degrees),
-            yaw=self.yaw_degrees,
-            K=self.K,
-            camera_to_world=self.camera_to_world,
-            image_width=self.image_width,
-            image_height=self.image_height,
-            video=f"videos/{self.camera_id:02d}.mp4",
-            skeleton_video=self.skeleton_video,
-        )
+    @property
+    def yaw(self) -> float:
+        """Yaw on the ring, degrees."""
+        return self.yaw_degrees
+
+    @property
+    def intrinsics(self) -> Float64[ndarray, "3 3"]:
+        """``K`` as an array."""
+        return np.asarray(self.K, dtype=np.float64)
+
+    @property
+    def world_T_cam(self) -> Float64[ndarray, "4 4"]:
+        """``camera_to_world`` as an array."""
+        return np.asarray(self.camera_to_world, dtype=np.float64)
 
 
 @serde
@@ -197,6 +198,10 @@ class SourceCrop:
     top: int
     width: int
     height: int
+    output_width: int
+    """The crop's size once scaled for the model (704)."""
+    output_height: int
+    """... (1280)."""
 
 
 @serde
@@ -208,7 +213,7 @@ class ConditioningMetadata:
     fps_den: int
     source_crop: SourceCrop
     source_video: str
-    """The cropped source clip (lossless), relative to the conditioning directory."""
+    """The whole canonical clip (lossless), relative to the conditioning directory; the model sees ``source_crop`` of it."""
 
     @property
     def fps(self) -> Fraction:
@@ -226,6 +231,20 @@ def read_conditioning(root: Path) -> tuple[ConditioningRig, ConditioningMetadata
         raise ValueError(f"{root}: not a 4DAnyone conditioning directory: {error}") from error
 
 
-def camera_rig(rig: ConditioningRig) -> CameraRig:
-    """The planned target rig as a :class:`CameraRig` (what upstream publishes once the views exist)."""
-    return CameraRig(camera_model="OPENCV", cameras=[camera.record() for camera in rig.cameras], front_camera_ids=rig.front_camera_ids)
+
+@runtime_checkable
+class CameraGeometry(Protocol):
+    """Where a camera sits and what it sees: what the planned ring and the published rig share."""
+
+    @property
+    def camera_id(self) -> int: ...
+    @property
+    def yaw(self) -> float: ...
+    @property
+    def image_width(self) -> int: ...
+    @property
+    def image_height(self) -> int: ...
+    @property
+    def intrinsics(self) -> Float64[ndarray, "3 3"]: ...
+    @property
+    def world_T_cam(self) -> Float64[ndarray, "4 4"]: ...

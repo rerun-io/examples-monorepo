@@ -14,7 +14,7 @@ Videos are ``rr.VideoStream`` samples (simplecv ``log_video``).
 
 import colorsys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -24,6 +24,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Float32, Float64, UInt8, UInt32
 from numpy import ndarray
+from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
 from simplecv.rerun_log_utils import log_video
 
@@ -42,7 +43,7 @@ from fdanyone_rerun.catalog import (
     person_chunk,
     pinhole_entity,
 )
-from fdanyone_rerun.outputs import CameraRig, InputRecord, RunMetadata, camera_rig, read_camera_rig, read_conditioning, read_run_metadata
+from fdanyone_rerun.outputs import CameraGeometry, CameraRig, InputRecord, RunMetadata, read_camera_rig, read_conditioning, read_run_metadata
 
 CAMERA_PLANE_DISTANCE: float = 0.35
 """Frustum depth of every camera in the 3D view, metres."""
@@ -148,9 +149,9 @@ def log_body(body: BodyTrack, fps: float, recording: rr.RecordingStream) -> None
     )
 
 
-def log_rig(rig: CameraRig, recording: rr.RecordingStream) -> None:
+def log_rig(cameras: Sequence[CameraGeometry], recording: rr.RecordingStream) -> None:
     """Every generated view's rig and camera nodes and its pinhole (hue by yaw): the ring, before any video exists."""
-    for camera in rig.cameras:
+    for camera in cameras:
         recording.send_chunks(camera_chunks(camera.camera_id, camera.world_T_cam))
         recording.log(
             pinhole_entity(camera.camera_id),
@@ -179,16 +180,15 @@ MODEL_INPUT: str = "/conditioning/model_input"
 """The crop of the source the model copies the look from (704x1280), the video at ``.../video``."""
 HIDDEN_IN_3D: list[str] = [f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"]
 """2D overlays of the source image: a 3D view would draw them (and their labels) at the source camera."""
-COCO_LINKS: list[tuple[int, int]] = [
-    (15, 13), (13, 11), (16, 14), (14, 12), (11, 12), (5, 11), (6, 12), (5, 6), (5, 7), (6, 8), (7, 9), (8, 10),
-    (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6),
-]  # fmt: skip
+COCO_LINKS: list[tuple[int, int]] = [(first, second) for first, second in COCO_133_LINKS if first < 17 and second < 17]
 """ViTPose's 17 COCO keypoints, linked as a skeleton."""
 
 
 def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
     """The person's box, the square crop ViTPose saw and its 17 keypoints over the source, per frame (GVHMR's own
     detection, kept in its motion file). Keypoints are coloured by their score: red low, green high."""
+    if motion.person_boxes_xyxy is None or motion.person_crops_xys is None:
+        return  # motion saved before the boxes were kept
     num_frames: int = motion.num_frames
     times: list[rr.TimeColumn] = _time_columns(num_frames, float(motion.fps))
     boxes: Float32[ndarray, "frames 4"] = motion.person_boxes_xyxy.numpy()
@@ -219,22 +219,25 @@ def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
 def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     """The skeleton worker's output (``root``): the planned ring, each view's skeleton video, the source crop (a box
     over the source and the cropped clip the model sees) and BiRefNet's source mask."""
+    import cv2
+
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
     from fdanyone.video import iter_rgb_video
 
     rig, metadata = read_conditioning(root)
-    fps = metadata.fps
-    log_rig(camera_rig(rig), recording)
+    log_rig(rig.cameras, recording)
     for camera in rig.cameras:
         log_video(root / camera.skeleton_video, Path(f"{pinhole_entity(camera.camera_id)}/skeleton"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
     log_video(root / SOURCE_MASK_VIDEO, Path(f"{SOURCE_MASK}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
-    with tempfile.TemporaryDirectory() as scratch:  # the lossless 4:4:4 crop, re-encoded so every viewer decodes it
-        from fdanyone.video import write_video
-
-        clip: Path = write_video(iter_rgb_video(root / metadata.source_video), Path(scratch) / "model_input.mp4", fps, crf=18, preset="ultrafast")
-        log_video(clip, Path(f"{MODEL_INPUT}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+    # What the model copies the look from: the crop of the canonical clip, at the model's size.
+    size: tuple[int, int] = (crop.output_width, crop.output_height)
+    model_input: Iterator[ndarray] = (
+        cv2.resize(frame[crop.top : crop.top + crop.height, crop.left : crop.left + crop.width], size, interpolation=cv2.INTER_AREA)
+        for frame in iter_rgb_video(root / metadata.source_video)
+    )
+    _log_clip_frames(model_input, metadata.fps, recording, f"{MODEL_INPUT}/video")
 
 
 PROGRESS: str = "/log"
@@ -284,11 +287,17 @@ def motion_blueprint() -> rrb.Blueprint:
     )
 
 
-def body_blueprint() -> rrb.Blueprint:
+def _hidden_in_3d(num_views: int) -> list[str]:
+    """What a result 3D view leaves out: the source's 2D overlays and each view's skeleton video (its generated video
+    takes the image plane)."""
+    return [*HIDDEN_IN_3D, *(f"- {pinhole_entity(view)}/skeleton" for view in range(num_views))]
+
+
+def body_blueprint(num_views: int) -> rrb.Blueprint:
     """Phase 2 (conditioning): the recovered body in 3D and over the source clip, while skeletons render."""
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *HIDDEN_IN_3D], name="Canonical world"),
+            rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *_hidden_in_3d(num_views)], name="Canonical world"),
             rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/**", f"{PERSON}/**", f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"], name="Source"),
             rrb.TextLogView(origin=PROGRESS, name="Progress"),
             column_shares=[2.0, 1.0, 1.0],
@@ -346,7 +355,7 @@ def diffusion_blueprint(num_views: int, num_references: int = 0) -> rrb.Blueprin
 def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None) -> rrb.Blueprint:
     """The rig and body in 3D (or ``world_view``) beside the source camera, above a grid of the generated views, playing on a loop."""
     top: rrb.Horizontal = rrb.Horizontal(
-        world_view if world_view is not None else rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *HIDDEN_IN_3D], name="Canonical world"),
+        world_view if world_view is not None else rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *_hidden_in_3d(num_views)], name="Canonical world"),
         rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/**", f"{PERSON}/**", f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"], name="Source"),
         column_shares=[3.0, 1.0],
     )
@@ -411,7 +420,7 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
         case "1 Detect":
             return motion_blueprint()
         case "2 Body":
-            return body_blueprint()
+            return body_blueprint(num_views)
         case "3 Skeletons":
             return skeleton_blueprint(num_views)
         case "4 Denoising":
@@ -434,8 +443,11 @@ def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int 
     return [(name, stage_layout(name, num_views, person_rig, references)) for name in names]
 
 
-def _log_clip_frames(frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fraction, recording: rr.RecordingStream) -> None:
-    """The canonical clip in the source camera, frame k at k / fps: the clock of the body and the generated views.
+def _log_clip_frames(
+    frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fraction, recording: rr.RecordingStream, entity: str = f"{SOURCE_PINHOLE}/video"
+) -> None:
+    """Frames of the canonical clip at ``entity`` (by default the source camera's), frame k at k / fps: the clock of the
+    body and the generated views.
 
     Encoded once as 4:2:0 H.264 without B-frames, which every Rerun viewer decodes (the browser's too): upstream's own
     clip is RGB-lossless High 4:4:4, which Rerun would pass through unchanged (~750 MB for a 4K clip).
@@ -443,8 +455,8 @@ def _log_clip_frames(frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fract
     from fdanyone.video import write_video
 
     with tempfile.TemporaryDirectory() as scratch:
-        clip: Path = write_video(frames, Path(scratch) / "source.mp4", fps, crf=18, preset="ultrafast")
-        log_video(clip, Path(f"{SOURCE_PINHOLE}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast")
+        log_video(clip, Path(entity), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 
 def log_canonical_clip(clip: Path, recording: rr.RecordingStream) -> None:
@@ -468,7 +480,7 @@ def log_input_clip(video: Path, record: InputRecord, recording: rr.RecordingStre
 
 def log_cameras(rig: CameraRig, output_dir: Path, recording: rr.RecordingStream) -> None:
     """Every generated view's camera and video."""
-    log_rig(rig, recording)
+    log_rig(rig.cameras, recording)
     log_view_videos(rig, output_dir, recording)
 
 

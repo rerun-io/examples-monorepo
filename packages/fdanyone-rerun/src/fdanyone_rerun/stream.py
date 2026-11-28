@@ -90,6 +90,14 @@ def _lower_priority() -> None:
     os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), os.getpriority(os.PRIO_PROCESS, 0) + LOGGER_NICENESS)
 
 
+def _link_or_copy(source: str, target: str) -> None:
+    """A hard link (no bytes move; upstream's scratch is on the same filesystem), a copy across filesystems."""
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+
+
 class RunStreamer:
     """Logs one run into its layers (:class:`RunLayers`) as it happens."""
 
@@ -196,8 +204,10 @@ class RunStreamer:
             self._wait_for_logging()  # the canonical clip lives until the run ends, and the denoiser gets the CPU
             self._end(BASE)
             if conditioning is not None:
-                # Upstream deletes its scratch when the run ends: the files are copied first, then logged beside the denoiser.
-                copy: Path = shutil.copytree(conditioning, self.output_dir.parent / "conditioning")
+                # Upstream deletes its scratch when the run ends: hard links keep what the logging reads, beside the denoiser.
+                copy: Path = shutil.copytree(
+                    conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*"), copy_function=_link_or_copy
+                )
                 self._references = len(read_conditioning(copy)[0].rcp_cameras)
                 self._skeletons = copy
                 self._begin(SKELETONS, SKELETONS_LAYOUT, progress=False)

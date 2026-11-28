@@ -29,10 +29,11 @@ class MotionResult:
     smpl_params_incam: dict[str, Any]
     K_fullimg: Any
     observed_keypoints_2d: Any
-    person_boxes_xyxy: Any
-    """The tracked person's box per frame (GVHMR's YOLO track), pixels ``x0 y0 x1 y1``."""
-    person_crops_xys: Any
-    """The square crop ViTPose and the image features saw per frame: centre ``x y`` and side, pixels."""
+    person_boxes_xyxy: Any = None
+    """The tracked person's box per frame (GVHMR's YOLO track), pixels ``x0 y0 x1 y1``; None in motion saved before
+    the boxes were kept (only the run's Rerun view reads them)."""
+    person_crops_xys: Any = None
+    """The square crop ViTPose and the image features saw per frame: centre ``x y`` and side, pixels; None as above."""
     motion_world: str = "gvhmr_gravity_aligned_y_up"
 
     @property
@@ -101,6 +102,8 @@ class MotionResult:
             raise FourDAnyoneError("observed_keypoints_2d contains non-finite values.")
         for name, width in (("person_boxes_xyxy", 4), ("person_crops_xys", 3)):
             value = getattr(self, name)
+            if value is None:
+                continue
             if not isinstance(value, torch.Tensor) or tuple(value.shape) != (self.num_frames, width):
                 raise FourDAnyoneError(f"{name} must have shape ({self.num_frames}, {width}).")
 
@@ -141,8 +144,7 @@ class MotionResult:
             },
             "K_fullimg": self.K_fullimg.detach().cpu().contiguous(),
             "observed_keypoints_2d": self.observed_keypoints_2d.detach().cpu().contiguous(),
-            "person_boxes_xyxy": self.person_boxes_xyxy.detach().cpu().contiguous(),
-            "person_crops_xys": self.person_crops_xys.detach().cpu().contiguous(),
+            **{name: getattr(self, name).detach().cpu().contiguous() for name in ("person_boxes_xyxy", "person_crops_xys") if getattr(self, name) is not None},
         }
         save_file(tensors, str(tensor_path))
         metadata = {
@@ -192,8 +194,8 @@ class MotionResult:
             smpl_params_incam={name: owned[f"smpl_params_incam.{name}"] for name in SMPL_PARAMETER_NAMES},
             K_fullimg=owned["K_fullimg"],
             observed_keypoints_2d=owned["observed_keypoints_2d"],
-            person_boxes_xyxy=owned["person_boxes_xyxy"],
-            person_crops_xys=owned["person_crops_xys"],
+            person_boxes_xyxy=owned.get("person_boxes_xyxy"),
+            person_crops_xys=owned.get("person_crops_xys"),
             motion_world=str(metadata["motion_world"]),
         )
         result.validate()

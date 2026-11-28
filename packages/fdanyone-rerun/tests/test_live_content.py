@@ -56,7 +56,7 @@ def _conditioning(root: Path) -> Path:
 
     rig = {"cameras": [camera(0, "goliath40"), camera(1, "goliath40")], "rcp_cameras": [camera(4, "rcp_goliath40")], "front_camera_ids": [0]}
     (root / "cameras.json").write_text(json.dumps(rig))
-    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64}, "source_video": "source.mkv"}))
+    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64, "output_width": 16, "output_height": 32}, "source_video": "source.mkv"}))
     write_video(frames, root / "source.mkv", Fraction(25), preset="ultrafast")
     write_video(frames, root / SOURCE_MASK_VIDEO, Fraction(25), preset="ultrafast")
     return root
@@ -79,3 +79,17 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
         assert {camera_entity(view), pinhole_entity(view), f"{pinhole_entity(view)}/skeleton"} <= entities
     assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video", f"{MODEL_INPUT}/video"} <= entities
     assert not any(entity.endswith("/video") and "/world/rig_" in entity for entity in entities), "the views' videos come later"
+    from simplecv.testing import read_video_stream_from_rrd
+
+    _, _, samples = read_video_stream_from_rrd(str(tmp_path / "skeletons.rrd"), f"{MODEL_INPUT}/video", "video_time")
+    decoder = __import__("av").CodecContext.create("h264", "r")
+    packets = [packet for sample in samples.to_pylist() for packet in decoder.parse(b"".join(bytes(blob) for blob in sample))]
+    first = next(frame for packet in [*packets, None] for frame in decoder.decode(packet))
+    assert (first.width, first.height) == (16, 32), "the model input is the crop at the model's size, not the whole clip"
+
+
+def test_the_viewer_masks_have_even_sides() -> None:
+    """A 1920x1084 clip's quarter is 480x271: odd, which 4:2:0 H.264 cannot encode (the skeleton worker would fail)."""
+    from fdanyone.skeleton.pipeline import viewer_masks
+
+    assert viewer_masks(np.zeros((2, 1084, 1920), dtype=np.uint8)).shape == (2, 270, 480)

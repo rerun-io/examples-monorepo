@@ -65,7 +65,7 @@ def test_layouts_build_for_every_rig(num_views: int) -> None:
     rig: CameraRig = _rig(num_views)
     layouts = (
         motion_blueprint(),
-        body_blueprint(),
+        body_blueprint(num_views),
         diffusion_blueprint(num_views),
         result_blueprint(num_views),
         training_blueprint(),
