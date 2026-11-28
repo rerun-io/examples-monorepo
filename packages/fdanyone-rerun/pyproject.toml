@@ -6,7 +6,7 @@ authors = [{name = "Pablo Vela", email = "pablovela5620@gmail.com"}]
 requires-python = ">=3.12"
 # Static metadata only. src/fdanyone is the run-path copy of upstream 4DAnyone (ant-research/4DAnyone 6dcf626 + speed
 # levers, Apache-2.0, see src/fdanyone/__init__.py); GVHMR comes from `recipes/gvhmr-src`, SageAttention from
-# `recipes/sageattention-src`, torch from the `cuda` feature (pixi.toml).
+# ai-demos' prebuilt `sageattention` package, torch from the `cuda` feature (pixi.toml).
 dependencies = ["simplecv"]
 
 [tool.uv.sources]
