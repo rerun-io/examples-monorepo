@@ -327,7 +327,9 @@ def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
             ),
             column_shares=[3.0, 1.0],
         ),
-        _time_panel(VIDEO_TIME, playing=True),
+        # Not playing: this layout is up while upstream encodes the conditioning, and a viewer on the same machine
+        # decoding every skeleton video on a loop slows that encode (pose conditioning 6 -> 23 s on the 5090).
+        _time_panel(VIDEO_TIME, playing=False),
         collapse_panels=True,
     )
 
