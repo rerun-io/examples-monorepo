@@ -4179,7 +4179,7 @@ description = "Run Galileo stage by stage and write the Rerun walkthrough to pac
 # ═══════════════════════════════════════════════════════════════════════════
 # One casual video of a person -> GVHMR SMPL-X motion -> synced novel-view videos from a Wan 2.2 5B DiT (4DAnyone-Turbo,
 # 4 steps). packages/fdanyone-rerun holds the run-path copy of upstream (src/fdanyone, Apache-2.0) and our code;
-# GVHMR and SageAttention build from recipes/gvhmr-src and recipes/sageattention-src.
+# GVHMR builds from recipes/gvhmr-src; SageAttention is ai-demos' prebuilt `sageattention`.
 [feature.fdanyone-rerun]
 # linux-aarch64: the DGX Spark (GB10).
 platforms = ["linux-64", "linux-aarch64"]
@@ -4191,8 +4191,9 @@ python = "3.12.*"
 gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_23b25e2_2", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
 gradio = "==6.32.0"  # pin-bump: hold
 gvhmr-src = { path = "recipes/gvhmr-src" }
-# SageAttention's CUDA kernels (sm_120, sm_121); 4DAnyone's DiT selects it automatically when importable.
-sageattention-src = { path = "recipes/sageattention-src" }
+# Prebuilt, so a new worktree does not compile SageAttention's CUDA kernels again; d1a57a5 is the first commit with
+# sm_121 (the Spark). The build glob keeps the solve on the CUDA 13 / torch 2.12 build if ai-demos adds others.
+sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
 # TAEW2.2's decoder for the per-step denoising previews (the weights: _download-fdanyone-models).
 taehv-src = { path = "recipes/taehv-src" }
 tyro = ">=0.9.1,<0.10"
