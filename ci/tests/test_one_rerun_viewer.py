@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import tomllib
+from test_one_onnxruntime import _locked_packages  # pyrefly: ignore[missing-import]  (ci/tests import)
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 CANONICAL: str = "packages/canonical-viewer/"
@@ -27,6 +28,7 @@ CHAR_LITERAL: re.Pattern[str] = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F]+\}|x[0-9a-f
 TIGHT_PUNCTUATION: re.Pattern[str] = re.compile(r"\s*(::|[<>,()=])\s*")
 # Cargo: the tables that declare dependencies, and the features that link a native or web viewer binary.
 DEPENDENCY_TABLES: tuple[str, ...] = ("dependencies", "dev-dependencies", "build-dependencies")
+CANONICAL_CHANNEL: str = "https://prefix.dev/ai-demos"
 VIEWER_FEATURES: dict[str, frozenset[str]] = {
     "rerun": frozenset({"native_viewer", "web_viewer"}),
     "re_viewer": frozenset({"default_web"}),
@@ -217,34 +219,52 @@ def test_the_guard_reads_cargo_dependencies() -> None:
     }
 
 
-def gradio_rerun_violations(lock_text: str, manifest: dict[str, Any]) -> list[str]:
-    """Every way an environment could take gradio-rerun other than ai-demos' conda gradio-rerun-canonical (the canonical
-    web viewer): a PyPI gradio-rerun in the lock, a gradio-rerun-src source build, or two different conda pins."""
-    package_section: str = lock_text.split("\npackages:\n", maxsplit=1)[1]
-    found: list[str] = [
-        f"pixi.lock: PyPI {entry.group(1)}"
-        for entry in re.finditer(r"^- pypi: (\S+)\n  name: (\S+)$", package_section, re.M)
-        if re.sub(r"[-_.]+", "-", entry.group(2).lower()) == "gradio-rerun"
-    ]
-    found += [f"pixi.lock: source build {name}" for name in re.findall(r"^- conda_source: (gradio-rerun-src\S*)", package_section, re.M)]
-    pins: set[str] = set()
+def gradio_rerun_violations(lock_text: str, manifest: dict[str, Any], locked: dict[tuple[str, str], list[str]]) -> list[str]:
+    """Every way an environment could take gradio-rerun other than the one pinned ai-demos conda gradio-rerun-canonical
+    (the canonical web viewer): a PyPI gradio-rerun or a gradio-rerun-src dependency, a pin without an exact version,
+    a literal build and the ai-demos channel, two different pins, or any locked gradio-rerun package other than the
+    pinned build, per environment and platform."""
+    found: list[str] = []
+    pins: dict[str, tuple[str, str]] = {}
     for name, feature in manifest.get("feature", {}).items():
-        tables: list[dict[str, Any]] = [feature, *feature.get("target", {}).values()]
-        for table in tables:
+        for table in [feature, *feature.get("target", {}).values()]:
             found += [f"pixi.toml [feature.{name}]: PyPI gradio-rerun" for key in table.get("pypi-dependencies", {}) if key == "gradio-rerun"]
             found += [f"pixi.toml [feature.{name}]: gradio-rerun-src" for key in table.get("dependencies", {}) if key == "gradio-rerun-src"]
-            if (pin := table.get("dependencies", {}).get("gradio-rerun-canonical")) is not None:
-                pins.add(repr(pin))
-    if len(pins) > 1:
-        found.append(f"pixi.toml: gradio-rerun-canonical pinned {len(pins)} ways: {sorted(pins)}")
+            pin: Any = table.get("dependencies", {}).get("gradio-rerun-canonical")
+            if pin is None:
+                continue
+            spec: dict[str, Any] = pin if isinstance(pin, dict) else {"version": pin}
+            version, build, channel = str(spec.get("version", "")), str(spec.get("build", "")), str(spec.get("channel", "")).rstrip("/")
+            if re.fullmatch(r"==\d+(\.\d+)*", version) and re.fullmatch(r"[A-Za-z0-9_.]+", build) and channel == CANONICAL_CHANNEL:
+                pins[name] = (version.removeprefix("=="), build)
+            else:
+                found.append(
+                    f"pixi.toml [feature.{name}]: gradio-rerun-canonical needs an exact version, a literal build and {CANONICAL_CHANNEL}: {spec}"
+                )
+    if len(set(pins.values())) > 1:
+        found.append(f"pixi.toml: gradio-rerun-canonical pinned {len(set(pins.values()))} ways: {pins}")
+    package_section: str = lock_text.split("\npackages:\n", maxsplit=1)[1]
+    found += [f"pixi.lock: source build {name}" for name in re.findall(r"^- conda_source: (gradio-rerun-src\S*)", package_section, re.M)]
+    if len(set(pins.values())) == 1:
+        version, build = next(iter(pins.values()))
+        expected: str = f"conda:{CANONICAL_CHANNEL}/noarch/gradio-rerun-canonical-{version}-{build}.conda"
+        found += [
+            f"pixi.lock {environment} {platform}: {locator}"
+            for (environment, platform), locators in sorted(locked.items())
+            for locator in locators
+            if re.search(r"gradio[-_]rerun", locator) and locator != expected
+        ]
     return found
 
 
 def test_every_env_takes_gradio_rerun_from_the_canonical_conda_package() -> None:
-    lock_text: str = (REPO_ROOT / "pixi.lock").read_text()
-    assert "\n- conda: https://prefix.dev/ai-demos/noarch/gradio-rerun-canonical-" in lock_text, "no env resolves gradio-rerun-canonical"
-    found: list[str] = gradio_rerun_violations(lock_text, tomllib.loads((REPO_ROOT / "pixi.toml").read_text()))
-    assert not found, f"gradio-rerun comes only from ai-demos' conda gradio-rerun-canonical, with one pin (AGENTS.md, 'One Rerun viewer'): {found}"
+    locked: dict[tuple[str, str], list[str]] = _locked_packages()
+    found: list[str] = gradio_rerun_violations((REPO_ROOT / "pixi.lock").read_text(), tomllib.loads((REPO_ROOT / "pixi.toml").read_text()), locked)
+    assert not found, (
+        f"gradio-rerun comes only from ai-demos' conda gradio-rerun-canonical, with one exact pin (AGENTS.md, 'One Rerun viewer'): {found}"
+    )
+    envs: set[str] = {environment for (environment, _), locators in locked.items() if any("gradio-rerun-canonical" in loc for loc in locators)}
+    assert envs, "no env resolves gradio-rerun-canonical"
 
 
 def test_the_gradio_rerun_guard_sees_every_other_source() -> None:
@@ -252,19 +272,30 @@ def test_the_gradio_rerun_guard_sees_every_other_source() -> None:
         "version: 6\npackages:\n"
         "- pypi: https://files.pythonhosted.org/gradio_rerun-0.44.0-py3-none-any.whl\n  name: gradio-rerun\n  version: 0.44.0\n"
         "- conda_source: gradio-rerun-src[0f13b6dc] @ recipes/gradio-rerun-src\n  variants:\n"
-        "- pypi: https://files.pythonhosted.org/gradio-6.whl\n  name: gradio\n"
     )
+    good: str = 'gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_x_2", channel = "https://prefix.dev/ai-demos" }\n'
+    reordered: str = 'gradio-rerun-canonical = { channel = "https://prefix.dev/ai-demos/", build = "canonical_x_2", version = "==0.44.0" }\n'
+    url: str = "conda:https://prefix.dev/ai-demos/noarch/gradio-rerun-canonical-0.44.0-canonical_x_2.conda"
+    locked: dict[tuple[str, str], list[str]] = {
+        ("a", "linux-64"): [url, "conda:https://prefix.dev/conda-forge/noarch/gradio-6.conda"],
+        ("b", "linux-64"): ["conda:https://prefix.dev/ai-demos/noarch/gradio-rerun-canonical-0.44.0-canonical_y_1.conda"],
+        ("c", "osx-arm64"): ["pypi:https://files.pythonhosted.org/gradio_rerun-0.44.0-py3-none-any.whl"],
+    }
     manifest: dict[str, Any] = tomllib.loads(
-        '[feature.a.pypi-dependencies]\ngradio-rerun = "==0.44.0"\n'
-        '[feature.b.dependencies]\ngradio-rerun-src = { path = "recipes/gradio-rerun-src" }\n'
-        'gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_x_1" }\n'
-        '[feature.c.target.linux-64.dependencies]\ngradio-rerun-canonical = { version = "==0.44.0", build = "canonical_y_2" }\n'
+        f"[feature.a.dependencies]\n{good}[feature.b.target.linux-64.dependencies]\n{reordered}"
+        '[feature.c.pypi-dependencies]\ngradio-rerun = "==0.44.0"\n'
+        '[feature.d.dependencies]\ngradio-rerun-src = { path = "recipes/gradio-rerun-src" }\n'
     )
-    found: list[str] = gradio_rerun_violations(lock, manifest)
-    assert found[:2] == [
-        "pixi.lock: PyPI https://files.pythonhosted.org/gradio_rerun-0.44.0-py3-none-any.whl",
+    assert gradio_rerun_violations(lock, manifest, locked) == [
+        "pixi.toml [feature.c]: PyPI gradio-rerun",
+        "pixi.toml [feature.d]: gradio-rerun-src",
         "pixi.lock: source build gradio-rerun-src[0f13b6dc]",
-    ]
-    assert "pixi.toml [feature.a]: PyPI gradio-rerun" in found and "pixi.toml [feature.b]: gradio-rerun-src" in found
-    assert any("pinned 2 ways" in line for line in found)
-    assert gradio_rerun_violations("version: 6\npackages:\n", tomllib.loads('[feature.a.dependencies]\ngradio = "6"\n')) == []
+        "pixi.lock b linux-64: conda:https://prefix.dev/ai-demos/noarch/gradio-rerun-canonical-0.44.0-canonical_y_1.conda",
+        "pixi.lock c osx-arm64: pypi:https://files.pythonhosted.org/gradio_rerun-0.44.0-py3-none-any.whl",
+    ], "equal pins in another key order are one pin; every other source is reported"
+    wildcard: dict[str, Any] = tomllib.loads('[feature.a.dependencies]\ngradio-rerun-canonical = "*"\n')
+    assert any("needs an exact version" in line for line in gradio_rerun_violations(lock, wildcard, {}))
+    split: dict[str, Any] = tomllib.loads(
+        f"[feature.a.dependencies]\n{good}[feature.b.dependencies]\n{good.replace('canonical_x_2', 'canonical_z_3')}"
+    )
+    assert any("pinned 2 ways" in line for line in gradio_rerun_violations("version: 6\npackages:\n", split, {}))
