@@ -4,8 +4,8 @@ run directory (``cameras.json``, ``videos/NN.mp4``, ``gvhmr/``) -> every generat
 resized with ``max_side``), with the GVHMR SMPL-X body as the clip's person (:func:`read_run_clip`) -> BiRefNet mattes
 in a crop around the projected body (``open4dgs.masks``; the weights 4DAnyone already downloads) -> body-surface init
 -> optional MoGe-2 prior -> TRiGS (``open4dgs.trigs_adapter.train_clip``) -> ASOG bytes (``open4dgs.asog.encode_asog``)
--> ``world/person/splats``: the gsplat viewer's ``AnimatedSogSplats3D`` payload plus a one-pose stock preview, static,
-``frame_origin`` 0, so the custom viewer plays it on the run's ``time`` and ``frame`` timelines. The recording is the
+-> ``/world/person/splats``: the gsplat viewer's ``AnimatedSogSplats3D`` payload plus a one-pose stock preview, static,
+``frame_origin`` 0, so the custom viewer plays it on the run's ``video_time`` and ``frame_index`` timelines. The recording is the
 one output: no ``.asog``, checkpoint or mask files.
 
 :func:`train_person` is the one path of ``fdanyone-run --train``, ``fdanyone-log-run --train`` and the app: it shows
@@ -42,15 +42,15 @@ from torch import Tensor
 from fdanyone.errors import raise_if_stopped
 from fdanyone.video import read_rgb_video
 from fdanyone_rerun.assets import model_dir
+from fdanyone_rerun.catalog import camera_entity
 from fdanyone_rerun.core import free_gpu
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_run_metadata
 from fdanyone_rerun.rerun_log import (
-    PERSON,
+    SPLATS,
     TRAIN_LOSS,
     TRAIN_PREVIEW,
     TRAIN_TIMELINE,
     BodyTrack,
-    camera_entity,
     load_body,
     person_blueprint,
     training_blueprint,
@@ -185,7 +185,7 @@ def read_run_clip(
         faces=torch.from_numpy(body.faces.astype(np.uint32)),
     )
     clip: MultiViewClip = MultiViewClip(
-        camera_names=tuple(camera_entity(camera.camera_id).removeprefix("world/") for camera in rig.cameras),
+        camera_names=tuple(camera_entity(camera.camera_id).removeprefix("/world/") for camera in rig.cameras),
         frames=tuple(frames),
         valid=tuple(torch.ones(f.shape[1:3], dtype=torch.bool) for f in frames),
         K=torch.from_numpy(np.stack(K)).float(),
@@ -252,7 +252,7 @@ def train_person(
             clip,
             clip.camera_names,
             dataset="fdanyone",
-            segment_id=output_dir.name,
+            segment_id=recording.get_recording_id(),
             samples_per_person=config.samples_per_person,
             keyframe_step=config.keyframe_step,
         )
@@ -299,7 +299,7 @@ def train_person(
     with stage("encode"):
         asog, stats = encode_asog(params, fps, num_frames, config.asog)
     with stage("log"):
-        log_asog(PERSON, parse_asog(asog, f"{output_dir.name} person"), 0.0, ASOG_CUT_FORMAT, PREVIEW_ROWS, fps=fps, recording=recording)
+        log_asog(SPLATS, parse_asog(asog, f"{recording.get_recording_id()} person"), 0.0, ASOG_CUT_FORMAT, PREVIEW_ROWS, fps=fps, recording=recording)
     recording.send_blueprint(person_blueprint(read_camera_rig(output_dir)))
     report(
         f"4D person: {steps:,} steps at {it_per_s:.0f} it/s, {rows:,} Gaussians -> ASOG {stats.count:,} rows, {len(asog) / 1e6:.1f} MB; "

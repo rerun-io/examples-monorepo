@@ -27,7 +27,7 @@ def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Pa
     from rerun.chunk import RrdReader
 
     from fdanyone_rerun.person4d import train_person
-    from fdanyone_rerun.rerun_log import PERSON, TRAIN_PREVIEW
+    from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW
 
     before: set[Path] = set(example_run.rglob("*"))
     recording = rr.RecordingStream("fdanyone-rerun-test")
@@ -42,11 +42,11 @@ def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Pa
     for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks():
         batch = chunk.to_record_batch()
         rows[str(chunk.entity_path)] = rows.get(str(chunk.entity_path), 0) + batch.num_rows
-        if str(chunk.entity_path) == f"/{PERSON}":
+        if str(chunk.entity_path) == SPLATS:
             columns |= set(batch.schema.names)
     assert any("AnimatedSogSplats3D:asog" in name for name in columns)
     assert any("GaussianSplats3D:centers" in name for name in columns)  # the stock viewer's one-pose preview
-    assert rows[f"/{TRAIN_PREVIEW}"] == 3  # steps 100, 200, 300
+    assert rows[TRAIN_PREVIEW] == 3  # steps 100, 200, 300
     assert summary.steps == 300 and summary.asog_rows > 0 and summary.asog_bytes > 0
     assert any(line.startswith("train step 300 / 300") for line in lines)
     assert set(example_run.rglob("*")) == before  # no .asog, checkpoint or mask files next to the run

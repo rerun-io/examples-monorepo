@@ -405,3 +405,28 @@ def test_log_video_encodes_on_the_cpu_with_a_warning_when_nvenc_fails(monkeypatc
         log_video(Path("clip.mp4"), Path("/video"), recording=recording)
     assert tried == [True, False, True, False]  # nothing is remembered: every video tries NVENC first
     assert [record.levelname for record in caplog.records] == ["WARNING", "WARNING"] and "libnvidia-encode" in caplog.text
+
+
+def test_log_video_frame_index_counts_samples_in_presentation_order(synthetic_h264_mp4: Path, tmp_path: Path) -> None:
+    """With ``frame_index``, every sample sits at its rank on that sequence timeline as well as at its time; the keyframe
+    flags land on the index of their sample (a catalog layout reads video by frame_index)."""
+    path: Path = tmp_path / "indexed.rrd"
+    recording: rr.RecordingStream = rr.RecordingStream("log-video-index", recording_id="index")
+    recording.save(str(path))
+    times_ns: Int64[ndarray, " n"] = log_video(synthetic_h264_mp4, Path("/cam/video"), recording=recording, frame_index="frame_index")
+    recording.disconnect()
+
+    samples: dict[int, int] = {}
+    keyframes: list[int] = []
+    for chunk in rrc.RrdReader(path).stream().to_chunks():
+        if chunk.is_static:
+            continue
+        batch = chunk.to_record_batch()
+        rows = zip(batch.column("frame_index").to_pylist(), batch.column("video_time").cast("int64").to_pylist(), strict=True)
+        if "VideoStream:sample" in batch.schema.names:
+            samples.update(rows)
+        else:
+            keyframes.extend(index for index, _ in rows)
+    assert samples == dict(enumerate(times_ns.tolist()))
+    assert keyframes and set(keyframes) <= set(samples)
+    assert keyframes[0] == 0

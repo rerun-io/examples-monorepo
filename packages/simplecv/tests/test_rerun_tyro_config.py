@@ -160,3 +160,35 @@ def test_a_save_under_a_missing_directory_gets_its_directory(rr_spy: dict[str, l
     RerunTyroConfig(save=save, live=live, port=9999)
 
     assert save.parent.is_dir()
+
+
+def test_rebind_moves_the_file_to_the_new_recording_id(tmp_path: Path) -> None:
+    """A run that learns its id after the flags are parsed (fdanyone-run's segment id) rebinds: the saved file holds only
+    the new recording, with what was logged after the rebind."""
+    save = tmp_path / "out.rrd"
+    config = RerunTyroConfig(application_id="tyro-rebind", recording_id="PARSED", save=save)
+    stream = config.rebind("segment-abc123")
+    stream.set_time("frame", sequence=0)
+    stream.log("/stats/value", rr.Scalars(1.0))
+    stream.disconnect()
+
+    reader = RrdReader(save)
+    assert [store.recording_id for store in reader.recordings()] == ["segment-abc123"]
+    assert config.rec_stream is stream
+    assert [chunk.num_rows for chunk in reader.stream().to_chunks() if str(chunk.entity_path) == "/stats/value"] == [1]
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ({"live": True}, ["grpc"]),
+    ({"save": "x.rrd", "live": True}, ["grpc", "file"]),
+    ({"save": "x.rrd"}, ["file"]),
+    ({"connect": True, "headless": True}, ["grpc"]),
+])  # fmt: skip
+def test_rebind_keeps_the_config_sinks(rr_spy: dict[str, list[Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: dict[str, Any], expected: list[str]) -> None:
+    sinks: list[list[Any]] = []
+    monkeypatch.setattr(rr.RecordingStream, "set_sinks", lambda self, *given: sinks.append(list(given)))
+    if "save" in flags:
+        flags = {**flags, "save": tmp_path / flags["save"]}
+    RerunTyroConfig(port=9999, **flags).rebind("segment-abc123")
+
+    assert [kind for kind, _ in sinks[0]] == expected

@@ -10,20 +10,22 @@ import torch
 from fdanyone.errors import RunCancelled
 from fdanyone_rerun.core import RunConfig, ViewLayout
 from fdanyone_rerun.outputs import CameraRecord, CameraRig
+from fdanyone_rerun.person4d import PersonSummary
 from fdanyone_rerun.previews import preview_latent_index
 from fdanyone_rerun.rerun_log import body_blueprint, diffusion_blueprint, motion_blueprint, person_blueprint, result_blueprint, training_blueprint
 from fdanyone_rerun.stream import GENERATION_STAGE, RunStreamer
 
 
 def _streamer(tmp_path: Path) -> tuple[RunStreamer, rr.MemoryRecording]:
-    recording = rr.RecordingStream("fdanyone-rerun-test")
+    video: Path = tmp_path / "clip.mp4"
+    video.write_bytes(b"not a video: the stubbed runs only hash it")
+    config = RunConfig(video=video, layout=ViewLayout(views_per_layer=12), run_id="0a1b2c", scratch_dir=tmp_path)
+    recording = rr.RecordingStream("fdanyone-rerun-test", recording_id=config.segment)
     memory: rr.MemoryRecording = recording.memory_recording()
-    config = RunConfig(video=tmp_path / "clip.mp4", output_dir=tmp_path / "run", layout=ViewLayout(views_per_layer=12))
     return RunStreamer(config, recording, previews=False), memory
 
 
-@pytest.mark.parametrize("num_views", [6, 12, 24])
-def test_layouts_build_for_every_rig(num_views: int) -> None:
+def _rig(num_views: int) -> CameraRig:
     cameras: list[CameraRecord] = [
         CameraRecord(
             camera_id=view,
@@ -39,7 +41,12 @@ def test_layouts_build_for_every_rig(num_views: int) -> None:
         )
         for view in range(num_views)
     ]
-    rig: CameraRig = CameraRig(camera_model="OPENCV", cameras=cameras, front_camera_ids=[0])
+    return CameraRig(camera_model="OPENCV", cameras=cameras, front_camera_ids=[0])
+
+
+@pytest.mark.parametrize("num_views", [6, 12, 24])
+def test_layouts_build_for_every_rig(num_views: int) -> None:
+    rig: CameraRig = _rig(num_views)
     layouts = (
         motion_blueprint(),
         body_blueprint(),
@@ -75,7 +82,11 @@ def test_previews_show_the_middle_latent_frame() -> None:
     assert preview_latent_index(31) == 15
 
 
-def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None], train_person: Callable[..., None]) -> None:
+def _summary() -> PersonSummary:
+    return PersonSummary(steps=10, it_per_s=5.0, rows=100, asog_rows=90, asog_bytes=1000, peak_gpu_bytes=1, seconds={"train": 2.0})
+
+
+def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None], train_person: Callable[..., PersonSummary | None]) -> list[Path]:
     """``RunStreamer.run`` with the views, the camera logging and the training replaced."""
     from fdanyone_rerun import stream
     from fdanyone_rerun.outputs import GenerationRecord, InputRecord, RunMetadata
@@ -92,11 +103,19 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
             peak_vram_reserved_bytes=0,
         ),
     )
-    monkeypatch.setattr(stream, "run_views", lambda config, **_: metadata)
-    monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: None)
+    run_dirs: list[Path] = []
+
+    def run_views(config: RunConfig, output_dir: Path, **_: object) -> RunMetadata:
+        output_dir.mkdir()  # upstream publishes its run directory there
+        run_dirs.append(output_dir)
+        return metadata
+
+    monkeypatch.setattr(stream, "run_views", run_views)
+    monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(12))
     monkeypatch.setattr(stream, "log_cameras", log_cameras)
     monkeypatch.setattr(stream, "train_person", train_person)
     monkeypatch.setattr(stream, "require_fused_ssim", lambda: None)
+    return run_dirs
 
 
 def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,8 +130,9 @@ def test_cameras_log_while_the_person_trains(tmp_path: Path, monkeypatch: pytest
         assert training.wait(timeout=10), "the cameras were logged before training started, not beside it"
         logged.set()
 
-    def train_person(output_dir: Path, config: PersonConfig, recording: rr.RecordingStream, **_: object) -> None:
+    def train_person(output_dir: Path, config: PersonConfig, recording: rr.RecordingStream, **_: object) -> PersonSummary:
         training.set()
+        return _summary()
 
     _fake_run(monkeypatch, log_cameras, train_person)
     streamer, _ = _streamer(tmp_path)
@@ -163,9 +183,38 @@ def test_a_training_run_without_the_ssim_kernel_fails_before_the_views(tmp_path:
         raise RuntimeError("hexels_mojo.fused_ssim does not import")
 
     monkeypatch.setattr(stream, "require_fused_ssim", missing_kernel)
-    monkeypatch.setattr(stream, "run_views", lambda config, **_: views.append(config))
+    monkeypatch.setattr(stream, "run_views", lambda config, output_dir, **_: views.append(config))
     streamer, _ = _streamer(tmp_path)
     streamer.person = PersonConfig()
     with pytest.raises(RuntimeError, match="fused_ssim"):
         streamer.run()
     assert not views
+
+
+def test_the_run_refuses_a_recording_that_is_not_its_segment(tmp_path: Path) -> None:
+    """The live recording is the catalog segment: its id must be the run's segment id."""
+    streamer, _ = _streamer(tmp_path)
+    streamer.recording = rr.RecordingStream("fdanyone-rerun-test", recording_id="some-other-id")
+    with pytest.raises(ValueError, match="segment id"):
+        streamer.run()
+
+
+def test_the_run_leaves_properties_in_the_recording_and_no_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No JSON outlives the run: upstream's run directory goes, and what metadata.json, cameras.json and the summary
+    held is in the recording's properties."""
+    from rerun.chunk import RrdReader
+
+    from fdanyone_rerun.person4d import PersonConfig
+
+    run_dirs: list[Path] = _fake_run(monkeypatch, lambda *args: None, lambda *args, **kwargs: _summary())
+    streamer, memory = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    streamer.on_stage("Recovering human motion with GVHMR", 0.15, None)
+    streamer.run()
+    streamer.recording.flush()
+    saved: Path = tmp_path / "run.rrd"
+    saved.write_bytes(memory.drain_as_bytes())
+
+    assert run_dirs and not run_dirs[0].exists() and not run_dirs[0].parent.exists()
+    groups: set[str] = {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks() if str(chunk.entity_path).startswith("/__properties/")}
+    assert {f"/__properties/{group}" for group in ("input", "capture", "episode", "generation", "timing", "person")} <= groups
