@@ -143,3 +143,89 @@ def read_run_metadata(output_dir: Path) -> RunMetadata:
         return from_json(RunMetadata, path.read_text(encoding="utf-8"))
     except (SerdeError, json.JSONDecodeError, ValueError) as error:
         raise ValueError(f"{path}: not a 4DAnyone run summary: {error}") from error
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class ConditioningCamera:
+    """One camera of the skeleton worker's ``cameras.json`` (a target view or an RCP reference)."""
+
+    camera_id: int
+    layer_index: int
+    pitch_degrees: float
+    yaw_degrees: float
+    K: list[list[float]]
+    camera_to_world: list[list[float]]
+    image_width: int
+    image_height: int
+    skeleton_video: str
+    """Its skeleton conditioning video, relative to the conditioning directory."""
+
+    def record(self) -> CameraRecord:
+        """The camera as the published rig states it (upstream's ``output_writer`` mapping)."""
+        return CameraRecord(
+            camera_id=self.camera_id,
+            layer_index=self.layer_index,
+            pitch=int(self.pitch_degrees),
+            yaw=self.yaw_degrees,
+            K=self.K,
+            camera_to_world=self.camera_to_world,
+            image_width=self.image_width,
+            image_height=self.image_height,
+            video=f"videos/{self.camera_id:02d}.mp4",
+            skeleton_video=self.skeleton_video,
+        )
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class ConditioningRig:
+    """The skeleton worker's ``cameras.json``: the planned ring, known before generation starts."""
+
+    cameras: list[ConditioningCamera]
+    rcp_cameras: list[ConditioningCamera]
+    """The reference (RCP) proposals' cameras; empty when the run has no reference pass."""
+    front_camera_ids: list[int]
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class SourceCrop:
+    """The fixed crop of the source the model copies the look from, in source pixels."""
+
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class ConditioningMetadata:
+    """The skeleton worker's ``metadata.json``: the fields we read."""
+
+    fps_num: int
+    fps_den: int
+    source_crop: SourceCrop
+    source_video: str
+    """The cropped source clip (lossless), relative to the conditioning directory."""
+
+    @property
+    def fps(self) -> Fraction:
+        """The clip's frame rate."""
+        return Fraction(self.fps_num, self.fps_den)
+
+
+def read_conditioning(root: Path) -> tuple[ConditioningRig, ConditioningMetadata]:
+    """Read the skeleton worker's ``cameras.json`` and ``metadata.json`` in ``root``."""
+    rig_path: Path = root / "cameras.json"
+    metadata_path: Path = root / "metadata.json"
+    try:
+        return from_json(ConditioningRig, rig_path.read_text(encoding="utf-8")), from_json(ConditioningMetadata, metadata_path.read_text(encoding="utf-8"))
+    except (SerdeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"{root}: not a 4DAnyone conditioning directory: {error}") from error
+
+
+def camera_rig(rig: ConditioningRig) -> CameraRig:
+    """The planned target rig as a :class:`CameraRig` (what upstream publishes once the views exist)."""
+    return CameraRig(camera_model="OPENCV", cameras=[camera.record() for camera in rig.cameras], front_camera_ids=rig.front_camera_ids)

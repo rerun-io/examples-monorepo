@@ -28,8 +28,12 @@ LiveSinks: TypeAlias = Callable[[rr.RecordingStream], Sequence[LogSinkLike]]
 
 BASE: str = "base"
 """The source clip, the run's input properties and the first progress lines."""
+DETECT: str = "detect"
+"""GVHMR's person detection over the source: the YOLOv8x box, the ViTPose crop and keypoints."""
 BODY: str = "body"
 """The SMPL-X body over the clip and the source camera."""
+SKELETONS: str = "skeletons"
+"""The planned camera ring, each view's skeleton video, the source crop and mask."""
 DENOISE: str = "denoise"
 """The views' x_0 previews per denoising step."""
 VIEWS: str = "views"

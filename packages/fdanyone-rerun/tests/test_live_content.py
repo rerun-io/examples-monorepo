@@ -1,0 +1,81 @@
+"""The views half's new live content, CPU only: GVHMR's detections over the source and the conditioning (ring, skeleton
+videos, source crop and mask) in their own layers."""
+
+import json
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import rerun as rr
+import torch
+from rerun.chunk import RrdReader
+
+FRAMES: int = 5
+
+
+def _entities(path: Path) -> set[str]:
+    return {str(chunk.entity_path) for chunk in RrdReader(path).stream().to_chunks()}
+
+
+def test_detections_land_on_the_source_per_frame(tmp_path: Path) -> None:
+    from fdanyone.motion.result import SMPL_PARAMETER_NAMES, MotionResult
+    from fdanyone_rerun.rerun_log import DETECTIONS, log_detections
+
+    motion = MotionResult(
+        gvhmr_revision="0" * 40, fps=Fraction(25), frame_timestamps_sec=tuple(k / 25 for k in range(FRAMES)),
+        source_frame_indices=tuple(range(FRAMES)), source_pts=(None,) * FRAMES, source_size_bytes=1, source_mtime_ns=1,
+        image_height=64, image_width=32, smpl_params_global={name: torch.zeros(1) for name in SMPL_PARAMETER_NAMES},
+        smpl_params_incam={name: torch.zeros(1) for name in SMPL_PARAMETER_NAMES}, K_fullimg=torch.eye(3).repeat(FRAMES, 1, 1),
+        observed_keypoints_2d=torch.rand(FRAMES, 17, 3), person_boxes_xyxy=torch.tensor([[2.0, 4.0, 30.0, 60.0]] * FRAMES),
+        person_crops_xys=torch.tensor([[16.0, 32.0, 40.0]] * FRAMES),
+    )  # fmt: skip
+    recording = rr.RecordingStream("fdanyone-detect-test", recording_id="detect")
+    recording.save(tmp_path / "detect.rrd")
+    log_detections(motion, recording)
+    recording.disconnect()
+
+    temporal: dict[str, int] = {}
+    for chunk in RrdReader(tmp_path / "detect.rrd").stream().to_chunks():
+        if not chunk.is_static:
+            temporal[str(chunk.entity_path)] = temporal.get(str(chunk.entity_path), 0) + chunk.num_rows
+    assert temporal == {f"{DETECTIONS}/{name}": FRAMES for name in ("person_box", "vitpose_crop", "vitpose_keypoints")}
+
+
+def _conditioning(root: Path) -> Path:
+    """A small skeleton-worker output: two target cameras, one RCP camera, their skeleton videos, the crop and the mask."""
+    from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
+    from fdanyone.video import write_video
+
+    frames = tuple(np.full((64, 32, 3), 40 * k, dtype=np.uint8) for k in range(FRAMES))
+    pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, -2.5], [0.0, 0.0, 0.0, 1.0]]
+
+    def camera(camera_id: int, folder: str) -> dict:
+        write_video(frames, root / folder / f"{camera_id:02d}.mp4", Fraction(25), preset="ultrafast")
+        return {"camera_id": camera_id, "layer_index": 0, "pitch_degrees": 15.0, "yaw_degrees": 60.0 * camera_id, "K": [[50.0, 0, 16], [0, 50.0, 32], [0, 0, 1]],
+                "camera_to_world": pose, "image_width": 32, "image_height": 64, "skeleton_video": f"{folder}/{camera_id:02d}.mp4", "position": [0, 0, 0]}  # fmt: skip
+
+    rig = {"cameras": [camera(0, "goliath40"), camera(1, "goliath40")], "rcp_cameras": [camera(4, "rcp_goliath40")], "front_camera_ids": [0]}
+    (root / "cameras.json").write_text(json.dumps(rig))
+    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64}, "source_video": "source.mkv"}))
+    write_video(frames, root / "source.mkv", Fraction(25), preset="ultrafast")
+    write_video(frames, root / SOURCE_MASK_VIDEO, Fraction(25), preset="ultrafast")
+    return root
+
+
+def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path) -> None:
+    from fdanyone_rerun.catalog import SOURCE_PINHOLE, camera_entity, pinhole_entity
+    from fdanyone_rerun.outputs import read_conditioning
+    from fdanyone_rerun.rerun_log import MODEL_INPUT, SOURCE_MASK, log_conditioning
+
+    root: Path = _conditioning(tmp_path / "conditioning")
+    assert len(read_conditioning(root)[0].rcp_cameras) == 1
+    recording = rr.RecordingStream("fdanyone-skeleton-test", recording_id="skeletons")
+    recording.save(tmp_path / "skeletons.rrd")
+    log_conditioning(root, recording)
+    recording.disconnect()
+
+    entities: set[str] = _entities(tmp_path / "skeletons.rrd")
+    for view in (0, 1):
+        assert {camera_entity(view), pinhole_entity(view), f"{pinhole_entity(view)}/skeleton"} <= entities
+    assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video", f"{MODEL_INPUT}/video"} <= entities
+    assert not any(entity.endswith("/video") and "/world/rig_" in entity for entity in entities), "the views' videos come later"
