@@ -8,8 +8,9 @@ import rerun as rr
 from rerun.chunk import RrdReader
 
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, model_dir
+from fdanyone_rerun.catalog import BODY_MESH, SOURCE, SOURCE_PINHOLE, pinhole_entity
 from fdanyone_rerun.outputs import read_camera_rig, read_run_metadata
-from fdanyone_rerun.rerun_log import camera_entity, log_run
+from fdanyone_rerun.rerun_log import log_run
 
 pytestmark = pytest.mark.integration
 
@@ -36,5 +37,5 @@ def test_logs_the_run_to_an_rrd(example_run: Path, tmp_path: Path) -> None:
     recording.flush()
     recording.disconnect()
     entities: set[str] = {str(chunk.entity_path) for chunk in RrdReader(tmp_path / "run.rrd").stream().to_chunks()}
-    expected: set[str] = {"/world/body/mesh", "/world/source", "/world/source/video"} | {f"/{camera_entity(i)}/video" for i in range(6)}
+    expected: set[str] = {BODY_MESH, SOURCE, f"{SOURCE_PINHOLE}/video"} | {f"{pinhole_entity(i)}/video" for i in range(6)}
     assert expected <= entities

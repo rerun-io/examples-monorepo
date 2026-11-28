@@ -30,7 +30,7 @@ def example_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
     from fdanyone_rerun.core import RunConfig, run_views
 
     output_dir: Path = tmp_path_factory.mktemp("fdanyone") / "example"
-    run_views(RunConfig(video=EXAMPLE_VIDEO, output_dir=output_dir))
+    run_views(RunConfig(video=EXAMPLE_VIDEO), output_dir)
     return output_dir
 
 

@@ -16,7 +16,6 @@ import os
 import threading
 import time
 import traceback
-import uuid
 from collections import deque
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
@@ -36,8 +35,7 @@ from fdanyone_rerun.stream import RunStreamer
 
 APPLICATION_ID: str = "fdanyone-rerun"
 RUNS_DIR: Path = PACKAGE_ROOT / "data" / "app-runs"
-"""One run directory per click (upstream's outputs), and beside it ``<run>.rrd``: the recording the viewer showed,
-4D person (Animated SOG) included."""
+"""``<segment>.rrd`` per click: the recording the viewer showed, 4D person (Animated SOG) included."""
 PUMP_SECONDS: float = 0.5
 """How often new recording bytes go to the viewer."""
 RUN_LOG_LINES: int = 100
@@ -155,10 +153,7 @@ def run_app(
     if video is None:
         yield None, "Choose a video first.", skip, skip
         return
-    run_id: str = uuid.uuid4().hex[:12]
-    config: RunConfig = RunConfig(
-        video=Path(video), output_dir=RUNS_DIR / run_id, layout=ViewLayout(views_per_layer=int(views_per_layer)), seed=int(seed)
-    )
+    config: RunConfig = RunConfig(video=Path(video), layout=ViewLayout(views_per_layer=int(views_per_layer)), seed=int(seed))
     person: PersonConfig | None = dataclasses.replace(PersonConfig().with_steps(int(steps)), prior=prior) if train else None
     while not SLOT.lock.acquire(timeout=PUMP_SECONDS):
         yield b"", "Waiting for the previous run to stop…", skip, skip
@@ -176,8 +171,8 @@ def run_app(
                     time.sleep(PUMP_SECONDS)
         SLOT.recording = None
         RUNS_DIR.mkdir(parents=True, exist_ok=True)
-        saved: Path = RUNS_DIR / f"{run_id}.rrd"
-        recording: rr.RecordingStream = rr.RecordingStream(APPLICATION_ID, recording_id=run_id)
+        saved: Path = RUNS_DIR / f"{config.segment}.rrd"
+        recording: rr.RecordingStream = rr.RecordingStream(APPLICATION_ID, recording_id=config.segment)
         # Two sinks: the bytes the viewer gets, and the SDK's own file (appending stream reads would not be one valid .rrd).
         stream: rr.BinaryStream = recording.binary_stream()
         recording.set_sinks(rr.FileSink(str(saved)), stream)
@@ -200,7 +195,7 @@ def run_app(
             free_gpu()  # a stopped or failed run leaves no cached GPU memory to the next job
             _release(gpu_lock)
 
-    worker: threading.Thread = threading.Thread(target=work, name=f"fdanyone-{run_id}", daemon=True)
+    worker: threading.Thread = threading.Thread(target=work, name=f"fdanyone-{config.run_id}", daemon=True)
     started: float = time.perf_counter()
     try:
         worker.start()

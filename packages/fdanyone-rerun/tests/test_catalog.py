@@ -1,4 +1,4 @@
-"""Unit tests for the run -> catalog segment mapping (no GPU, no catalog server)."""
+"""Unit tests for the run's catalog layout (no GPU, no catalog server)."""
 
 import math
 
@@ -21,51 +21,31 @@ def _look_from(yaw_deg: float, pitch_deg: float, distance: float = 2.5) -> np.nd
     return pose
 
 
-def test_segment_id_names_clip_views_and_seed() -> None:
-    from fdanyone_rerun.catalog import segment_id
+def test_segment_id_names_clip_views_seed_and_run() -> None:
+    from fdanyone_rerun.catalog import clip_name, segment_id
 
-    assert segment_id("pexels-2785536", 6, 42) == "pexels-2785536__v06-seed42"
-    assert segment_id("pexels-2785536", 18, 7) == "pexels-2785536__v18-seed7"
+    assert segment_id("pexels-2785536", 6, 42, "3fa2c1") == "pexels-2785536__v06-seed42-3fa2c1"
+    assert segment_id("pexels-2785536", 18, 7, "000000") == "pexels-2785536__v18-seed7-000000"
+    with pytest.raises(ValueError, match="clip name"):
+        segment_id("Pexels 2785536", 6, 42, "3fa2c1")
+    with pytest.raises(ValueError, match="run id"):
+        segment_id("pexels-2785536", 6, 42, "3FA2C1")
+    assert clip_name("2785536-uhd_2160_3840_25fps") == "2785536-uhd-2160-3840-25fps"
     with pytest.raises(ValueError):
-        segment_id("Pexels 2785536", 6, 42)
+        clip_name("___")
 
 
-@pytest.mark.parametrize(
-    ("run_entity", "is_pinhole", "expected"),
-    [
-        ("/world/cameras/00/video", False, "/world/rig_00/cam_00/pinhole/video"),
-        ("/world/cameras/17", True, "/world/rig_17/cam_00/pinhole"),
-        ("/world/cameras/17", False, None),
-        ("/world/source", True, "/world/source/pinhole"),
-        ("/world/source", False, "/world/source"),
-        ("/world/source/video", False, "/world/source/pinhole/video"),
-        ("/world/body/mesh", False, "/world/pred/fdanyone/people/person_00/body/mesh"),
-        ("/world/body/keypoints", False, "/world/pred/fdanyone/people/person_00/mhr70_xyz"),
-        ("/previews/03", False, None),
-        ("/log", False, None),
-    ],
-)
-def test_catalog_entity_maps_the_run_layout_onto_rigs(run_entity: str, is_pinhole: bool, expected: str | None) -> None:
-    from fdanyone_rerun.catalog import catalog_entity
-
-    assert catalog_entity(run_entity, is_pinhole=is_pinhole) == expected
-
-
-def test_catalog_entities_are_what_the_rig_reader_parses() -> None:
+def test_the_live_entities_are_what_the_rig_reader_parses() -> None:
     from simplecv.catalog_rig_layout import CatalogComponent, parse_rig_layout
 
-    from fdanyone_rerun.catalog import camera_entity, catalog_entity
+    from fdanyone_rerun.catalog import camera_entity, pinhole_entity
 
     components: list[CatalogComponent] = []
     for view in range(18):
-        node = camera_entity(view)
-        pinhole = catalog_entity(f"/world/cameras/{view:02d}", is_pinhole=True)
-        video = catalog_entity(f"/world/cameras/{view:02d}/video", is_pinhole=False)
-        assert pinhole is not None and video is not None
         components += [
-            CatalogComponent.parse(node, "Transform3D:mat3x3", True),
-            CatalogComponent.parse(pinhole, "Pinhole:image_from_camera", True),
-            CatalogComponent.parse(video, "VideoStream:sample", False),
+            CatalogComponent.parse(camera_entity(view), "Transform3D:mat3x3", True),
+            CatalogComponent.parse(pinhole_entity(view), "Pinhole:image_from_camera", True),
+            CatalogComponent.parse(f"{pinhole_entity(view)}/video", "VideoStream:sample", False),
         ]
     layout = parse_rig_layout(components)
     assert [camera.name for camera in layout.cameras] == [f"rig_{view:02d}/cam_00" for view in range(18)]
@@ -90,36 +70,17 @@ def test_cam_T_world_inverts_the_pose() -> None:
     np.testing.assert_allclose(cam_T_world(pose) @ [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 2.5, 1.0], atol=1e-12)
 
 
-def test_retime_moves_data_onto_frame_index_and_video_time() -> None:
-    from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME, retime
-
-    frames = np.arange(5)
-    chunk = rrc.Chunk.from_columns(
-        "/world/body/keypoints",
-        indexes=[rr.TimeColumn("time", duration=frames / 25.0), rr.TimeColumn("frame", sequence=frames)],
-        columns=rr.Points3D.columns(positions=np.arange(15, dtype=np.float32).reshape(5, 3)),
-    )
-    moved = retime(chunk, "/world/pred/fdanyone/people/person_00/mhr70_xyz", 25.0)
-    batch = moved.to_record_batch()
-    assert moved.entity_path == "/world/pred/fdanyone/people/person_00/mhr70_xyz"
-    assert sorted(moved.timeline_names) == [FRAME_INDEX, VIDEO_TIME]
-    assert batch.column(FRAME_INDEX).to_pylist() == list(range(5))
-    assert batch.column(VIDEO_TIME).cast("int64").to_pylist() == [0, 40_000_000, 80_000_000, 120_000_000, 160_000_000]
-    assert batch.column("Points3D:positions").to_pylist() == chunk.to_record_batch().column("Points3D:positions").to_pylist()
-
-
 def test_camera_chunks_store_cam_T_world_as_the_calibration_reader_expects() -> None:
     from simplecv.catalog_calibration import camera_models_from_static_table
 
-    from fdanyone_rerun.catalog import RunCamera, camera_chunks
+    from fdanyone_rerun.catalog import camera_chunks
 
     pose = _look_from(120.0, 15.0)
     intrinsics = np.array([[1664.0, 0.0, 352.0], [0.0, 1664.0, 640.0], [0.0, 0.0, 1.0]])
-    camera = RunCamera(view=4, world_T_cam=pose, width=704, height=1280)
     pinhole = rrc.Chunk.from_columns(
         "/world/rig_04/cam_00/pinhole", indexes=[], columns=rr.Pinhole.columns(image_from_camera=[intrinsics], resolution=[[704.0, 1280.0]])
     )
-    table = rrc.ChunkStore.from_chunks([*camera_chunks(camera, codec="h264"), pinhole]).reader(index=None).to_arrow_table()
+    table = rrc.ChunkStore.from_chunks([*camera_chunks(4, pose), pinhole]).reader(index=None).to_arrow_table()
     parsed = camera_models_from_static_table(table, ["/world/rig_04/cam_00"], "test")["/world/rig_04/cam_00"].pinhole
     assert parsed.extrinsics.cam_R_world is not None and parsed.extrinsics.cam_t_world is not None
     assert parsed.intrinsics.k_matrix is not None

@@ -24,6 +24,6 @@ def test_the_registered_views_segment_carries_its_run_record(tmp_path: Path) -> 
     from fdanyone_rerun.apis.register_catalog import Config, main
 
     with rr.server.Server() as server:
-        path: Path = main(Config(rrd=RUN_RRD, output_dir=tmp_path, seed=42, catalog_url=server.url()))
+        path: Path = main(Config(rrd=RUN_RRD, output_dir=tmp_path, catalog_url=server.url()))
         record: RunRecord = read_run_record(server.client().get_dataset(name="fdanyone-views"), path.stem, "base")
     assert (record.layer, record.segment) == ("base", path.stem) and record.wall_s > 0.0

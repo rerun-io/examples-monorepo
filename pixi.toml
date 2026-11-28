@@ -4261,14 +4261,14 @@ description = "Build this machine's BiRefNet TensorRT engine once (the person ma
 
 # The Space's fixed policy on its example clip: six views on one ring 15 degrees above the subject, 4DAnyone-Turbo.
 [feature.fdanyone-rerun.tasks.fdanyone-example]
-cmd = "python tools/run.py --run.output-dir data/runs/example --run.overwrite"
+cmd = "python tools/run.py"
 depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate six views around the person in the example clip (the Space's policy) and show them in Rerun (needs the GPU)"
 
 # Upstream README's 24-view full orbit (dense coverage for 4DGS), the layout upstream benchmarks per GPU.
 [feature.fdanyone-rerun.tasks.fdanyone-orbit24]
-cmd = "python tools/run.py --run.layout.views-per-layer 24 --run.output-dir data/runs/orbit24 --run.overwrite"
+cmd = "python tools/run.py --run.layout.views-per-layer 24"
 depends-on = ["fdanyone-download"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate the 24-view full orbit of the example clip and show it in Rerun (needs the GPU)"
@@ -4282,7 +4282,7 @@ description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream
 [feature.fdanyone-rerun.tasks.fdanyone-register-catalog]
 cmd = "python tools/register_catalog.py"
 cwd = "packages/fdanyone-rerun"
-description = "Move a finished run recording into the shared rig layout and register it on a Rerun catalog (dataset fdanyone-views); no GPU"
+description = "Register a finished run recording (already in the catalog layout) on a Rerun catalog (dataset fdanyone-views); no GPU"
 
 [feature.fdanyone-rerun.tasks.fdanyone-log-run]
 cmd = "python tools/log_run.py"

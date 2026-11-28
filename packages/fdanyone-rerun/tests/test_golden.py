@@ -17,7 +17,6 @@ from numpy import ndarray
 
 from fdanyone_rerun.assets import PACKAGE_ROOT
 from fdanyone_rerun.outputs import read_camera_rig
-from fdanyone_rerun.rerun_log import camera_entity
 
 pytestmark = pytest.mark.golden
 
@@ -51,7 +50,8 @@ def test_views_match_the_banked_reference(example_run: Path, rrd_video_frames: C
     scores: list[float] = []
     for camera in rig.cameras:
         ours: list[UInt8[ndarray, "h w 3"]] = _frames_from_mp4(example_run / camera.video)
-        reference: list[UInt8[ndarray, "h w 3"]] = rrd_video_frames(GOLDEN_RRD, f"{camera_entity(camera.camera_id)}/video", "time")
+        # The banked reference predates the catalog layout: its views sit at world/cameras/<NN>/video on ``time``.
+        reference: list[UInt8[ndarray, "h w 3"]] = rrd_video_frames(GOLDEN_RRD, f"/world/cameras/{camera.camera_id:02d}/video", "time")
         assert len(reference) == len(ours) == 121
         scores.append(float(np.mean([_ssim(ours[index], reference[index]) for index in SAMPLE_FRAMES])))
     print("per-view SSIM", [round(score, 4) for score in scores])

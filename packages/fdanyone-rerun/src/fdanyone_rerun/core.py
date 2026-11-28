@@ -7,9 +7,8 @@ step callback for one run and always detaches them.
 
 import gc
 import logging
-import shutil
+import secrets
 import threading
-import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -22,6 +21,7 @@ from fdanyone.errors import ConfigurationError
 from fdanyone.video import validate_clip_options
 from fdanyone.views import resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
+from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
 AttentionChoice: TypeAlias = Literal["auto", "sageattention", "sdpa", "flash_attn_3"]
@@ -75,8 +75,13 @@ class RunConfig:
 
     video: Path = EXAMPLE_VIDEO
     """Input video: one person, full or upper body, mild camera motion, at least 121 frames."""
-    output_dir: Path = Path("data/runs/example")
-    """Run directory (upstream's layout: videos/, skeletons/, cameras.json, metadata.json, gvhmr/)."""
+    clip: str | None = None
+    """Short name of the clip, the first part of the segment id (lower-case letters, digits, dashes); None: the video's
+    file name."""
+    run_id: str = field(default_factory=lambda: secrets.token_hex(3))
+    """Six hex digits that make the segment id unique per run (a rerun of the same clip and seed is a new segment)."""
+    scratch_dir: Path | None = None
+    """Where upstream's run directory goes while the run lasts (deleted at its end); None: the system temp directory."""
     layout: ViewLayout = field(default_factory=ViewLayout)
     """The generated camera rig."""
     seed: int = 42
@@ -85,14 +90,23 @@ class RunConfig:
     """Clip start on the input timeline, seconds."""
     attention: AttentionChoice = "auto"
     """Attention backend; auto prefers FlashAttention-3, then SageAttention, then SDPA (SDPA on GPUs <= 24 GiB)."""
-    overwrite: bool = False
-    """Delete an existing run directory first (upstream refuses to write into one)."""
 
     def __post_init__(self) -> None:
-        # Upstream's input checks, here so the CLI and the app reject a bad run before overwrite deletes anything.
+        # Upstream's input checks, and the segment id's, here so the CLI and the app reject a bad run before it starts.
         if self.seed < 0:
             raise ConfigurationError(f"seed must be non-negative, got {self.seed}.")
         validate_clip_options(start_time=self.start_time, fps=None)
+        segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
+
+    @property
+    def clip_name(self) -> str:
+        """``clip``, else the video's file name made into a clip name."""
+        return self.clip if self.clip is not None else clip_name(self.video.stem)
+
+    @property
+    def segment(self) -> str:
+        """The run's segment id: the recording id of everything the run logs."""
+        return segment_id(self.clip_name, self.layout.num_views, self.seed, self.run_id)
 
 
 class _ProgressHandler(logging.Handler):
@@ -133,58 +147,44 @@ def observers(on_stage: StageCallback | None, on_step: StepCallback | None) -> I
 
 
 def run_views(
-    config: RunConfig, *, on_stage: StageCallback | None = None, on_step: StepCallback | None = None, cancel: threading.Event | None = None
+    config: RunConfig,
+    output_dir: Path,
+    *,
+    on_stage: StageCallback | None = None,
+    on_step: StepCallback | None = None,
+    cancel: threading.Event | None = None,
 ) -> RunMetadata:
-    """Run upstream 4DAnyone on ``config`` and return the run's metadata.
-
-    The run writes upstream's output directory at ``config.output_dir``. GVHMR motion of an earlier run in the same
-    directory is reused only when ``overwrite`` is off and upstream accepts the directory.
-    """
+    """Run upstream 4DAnyone on ``config`` into ``output_dir`` (upstream's run directory, which must not exist yet) and
+    return the run's metadata."""
     from fdanyone.device import configure_inference_cuda_allocator, has_low_memory_gpu
 
     # As upstream's inference.py: the allocator policy must be set before the first CUDA allocation.
     low_memory: bool = has_low_memory_gpu(None)
     configure_inference_cuda_allocator(use_expandable_segments=low_memory)
     attention: str = "sdpa" if config.attention == "auto" and low_memory else config.attention
-
     from fdanyone.pipeline import run_pipeline
 
-    output_dir: Path = config.output_dir.expanduser().resolve()
-    # Overwrite moves the old run aside and deletes it only once this run has succeeded; a failed or stopped run puts
-    # it back (upstream publishes its output only on success, so nothing of the failed run is in the way).
-    previous: Path | None = None
-    if config.overwrite and output_dir.exists():
-        previous = output_dir.with_name(f".{output_dir.name}.previous-{uuid.uuid4().hex[:8]}")
-        output_dir.rename(previous)
     models: Path = model_dir()
-    try:
-        with observers(on_stage, on_step):
-            run_pipeline(
-                video_path=str(config.video.expanduser().resolve()),
-                output_dir=str(output_dir),
-                model_dir=str(models),
-                checkpoint_path=None,
-                mhr70_regressor_path=None,
-                gvhmr_root=str(gvhmr_root(models)),
-                gpu_ids=None,
-                attention_backend=attention,
-                start_time=config.start_time,
-                target_fps="auto",
-                seed=config.seed,
-                views_per_layer=config.layout.views_per_layer,
-                layer_pitches=list(config.layout.layer_pitches),
-                start_yaw=config.layout.start_yaw,
-                yaw_span=config.layout.yaw_span,
-                enable_rcp=True,
-                enable_tcr=True,
-                enable_turbo=True,
-                cancel=cancel,
-            )
-    except BaseException:
-        if previous is not None:
-            shutil.rmtree(output_dir, ignore_errors=True)
-            previous.rename(output_dir)
-        raise
-    if previous is not None:
-        shutil.rmtree(previous)
+    with observers(on_stage, on_step):
+        run_pipeline(
+            video_path=str(config.video.expanduser().resolve()),
+            output_dir=str(output_dir),
+            model_dir=str(models),
+            checkpoint_path=None,
+            mhr70_regressor_path=None,
+            gvhmr_root=str(gvhmr_root(models)),
+            gpu_ids=None,
+            attention_backend=attention,
+            start_time=config.start_time,
+            target_fps="auto",
+            seed=config.seed,
+            views_per_layer=config.layout.views_per_layer,
+            layer_pitches=list(config.layout.layer_pitches),
+            start_yaw=config.layout.start_yaw,
+            yaw_span=config.layout.yaw_span,
+            enable_rcp=True,
+            enable_tcr=True,
+            enable_turbo=True,
+            cancel=cancel,
+        )
     return read_run_metadata(output_dir)

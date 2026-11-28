@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+import rerun as rr
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from fdanyone_rerun.core import RunConfig
@@ -23,11 +24,13 @@ class Config:
     previews: bool = True
     """Decode each denoising step's x_0 estimate with TAEW2.2 and log it (``previews/<NN>``)."""
     train: bool = False
-    """Then train the 4D person on the views and log it as Animated SOG (``world/person/splats``)."""
+    """Then train the 4D person on the views and log it as Animated SOG (``/world/person/splats``)."""
     person: PersonConfig = field(default_factory=PersonConfig)
     """The person's training, with ``--train``."""
 
 
 def main(config: Config) -> RunMetadata:
-    """Run and stream all phases."""
-    return RunStreamer(config.run, config.rr_config.rec_stream, config.previews, config.person if config.train else None).run()
+    """Run and stream all phases into a recording whose id is the run's segment id."""
+    recording: rr.RecordingStream = config.rr_config.rebind(config.run.segment)
+    print(f"[fdanyone-rerun] segment {config.run.segment}")
+    return RunStreamer(config.run, recording, config.previews, config.person if config.train else None).run()
