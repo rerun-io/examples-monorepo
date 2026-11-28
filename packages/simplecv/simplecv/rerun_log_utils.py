@@ -189,12 +189,12 @@ class RerunTyroConfig:
         """Move this config's viewer and file onto a new recording ``recording_id`` and return it (also ``rec_stream`` and
         the global default): for a tool whose recording id exists only after its flags are parsed, such as a run id.
 
-        Raises:
-            ValueError: With ``serve`` (its server belongs to the first recording).
+        The new recording gets the sinks ``__post_init__`` chose, by the same precedence: ``serve`` serves it (on the port
+        the first recording frees); ``connect`` streams to the viewer only (its ``save`` is ignored there too); ``save``
+        with ``live`` (not headless) to both; ``save`` to the file; otherwise the spawned viewer, unless headless.
         """
-        if self.serve:
-            raise ValueError("RerunTyroConfig.rebind does not support serve")
-        to_viewer: bool = self.connect or (not self.headless and (self.save is None or self.live))
+        to_viewer: bool = not self.serve and (self.connect or (not self.headless and (self.save is None or self.live)))
+        to_file: bool = self.save is not None and not self.connect and not self.serve
         # The old stream closes its file first: the new file sink writes the same path from the start.
         self.rec_stream.disconnect()
         stream: rr.RecordingStream = rr.RecordingStream(
@@ -202,14 +202,17 @@ class RerunTyroConfig:
             recording_id=recording_id,
             make_default=True,
             default_enabled=True,
-            batcher_config=file_batcher_config() if self.save is not None and not to_viewer else None,
+            batcher_config=file_batcher_config() if to_file and not to_viewer else None,
         )
-        if to_viewer or self.save is not None:
+        if self.serve:
+            stream.serve_grpc(server_memory_limit=self.server_memory_limit)
+        elif to_viewer or to_file:
             stream.set_sinks(
                 *([rr.GrpcSink(f"rerun+http://127.0.0.1:{self.port}/proxy")] if to_viewer else []),
-                *([rr.FileSink(str(self.save))] if self.save is not None else []),
+                *([rr.FileSink(str(self.save))] if to_file else []),
             )
         self.rec_stream = stream
+        self.recording_id = recording_id
         return stream
 
 
@@ -309,15 +312,19 @@ def log_video(
                     continue
                 batch: RecordBatch = chunk.to_record_batch()
                 chunk_ns: Int64[ndarray, "rows"] = batch.column(timeline).to_numpy().astype("timedelta64[ns]").astype(np.int64)
-                if "VideoStream:sample" in batch.schema.names:
+                is_sample: bool = "VideoStream:sample" in batch.schema.names
+                first: int = sum(len(t) for t in times)
+                if is_sample:
                     times.append(chunk_ns)
                 if frame_index is None:
                     yield chunk
                     continue
-                # Samples arrive in presentation order (stream mode has no B-frames), so a time's index is its rank among
-                # the samples so far; the keyframe flags come after every sample.
-                indices: Int64[ndarray, "rows"] = np.searchsorted(np.concatenate(times), chunk_ns).astype(np.int64)
-                yield with_sequence_index(batch, chunk.entity_path, frame_index, indices)
+                # Samples arrive in presentation order (stream mode has no B-frames), so sample k sits at index k; the
+                # keyframe flags come after every sample and take the index of the sample at their time.
+                indices: Int64[ndarray, "rows"] = (
+                    np.arange(first, first + len(chunk_ns), dtype=np.int64) if is_sample else np.searchsorted(np.concatenate(times), chunk_ns).astype(np.int64)
+                )
+                yield _with_sequence_index(batch, chunk.entity_path, frame_index, indices)
 
         target_recording.send_chunks(_chunks_recording_times())
 
@@ -338,7 +345,7 @@ def log_video(
     return frame_timestamps_ns
 
 
-def with_sequence_index(batch: RecordBatch, entity_path: str, name: str, values: Int64[ndarray, "rows"]) -> rrc.Chunk:
+def _with_sequence_index(batch: RecordBatch, entity_path: str, name: str, values: Int64[ndarray, "rows"]) -> rrc.Chunk:
     """A temporal chunk (as its record batch) with one more sequence timeline ``name``, its data columns untouched."""
     index_meta: dict[bytes, bytes] = {b"rerun:kind": b"index", b"rerun:is_sorted": b"true", b"rerun:index_name": name.encode()}
     metadata: dict[bytes, bytes] = dict(batch.schema.metadata or {})

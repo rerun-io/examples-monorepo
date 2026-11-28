@@ -16,10 +16,9 @@ from fdanyone_rerun.rerun_log import body_blueprint, diffusion_blueprint, motion
 from fdanyone_rerun.stream import GENERATION_STAGE, RunStreamer
 
 
-def _streamer(tmp_path: Path) -> tuple[RunStreamer, rr.MemoryRecording]:
-    video: Path = tmp_path / "clip.mp4"
-    video.write_bytes(b"not a video: the stubbed runs only hash it")
-    config = RunConfig(video=video, layout=ViewLayout(views_per_layer=12), run_id="0a1b2c", scratch_dir=tmp_path)
+def _streamer(tmp_path: Path, video: Path | None = None) -> tuple[RunStreamer, rr.MemoryRecording]:
+    (tmp_path / "clip.mp4").write_bytes(b"not a video: the stubbed runs only hash it")
+    config = RunConfig(video=video or tmp_path / "clip.mp4", layout=ViewLayout(views_per_layer=12), run_id="0a1b2c", scratch_dir=tmp_path)
     recording = rr.RecordingStream("fdanyone-rerun-test", recording_id=config.segment)
     memory: rr.MemoryRecording = recording.memory_recording()
     return RunStreamer(config, recording, previews=False), memory
@@ -97,7 +96,7 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
             seed=0,
             attention_backend="sdpa",
             inference_steps=4,
-            elapsed_seconds={},
+            elapsed_seconds={"target_denoise": 0.5},
             total_elapsed_seconds=1.0,
             peak_vram_allocated_bytes=0,
             peak_vram_reserved_bytes=0,
@@ -207,7 +206,8 @@ def test_the_run_leaves_properties_in_the_recording_and_no_run_directory(tmp_pat
     from fdanyone_rerun.person4d import PersonConfig
 
     run_dirs: list[Path] = _fake_run(monkeypatch, lambda *args: None, lambda *args, **kwargs: _summary())
-    streamer, memory = _streamer(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    streamer, memory = _streamer(tmp_path, Path("~/clip.mp4"))  # the run reads the path upstream reads: ~ expanded
     streamer.person = PersonConfig()
     streamer.on_stage("Recovering human motion with GVHMR", 0.15, None)
     streamer.run()
@@ -218,3 +218,10 @@ def test_the_run_leaves_properties_in_the_recording_and_no_run_directory(tmp_pat
     assert run_dirs and not run_dirs[0].exists() and not run_dirs[0].parent.exists()
     groups: set[str] = {str(chunk.entity_path) for chunk in RrdReader(saved).stream().to_chunks() if str(chunk.entity_path).startswith("/__properties/")}
     assert {f"/__properties/{group}" for group in ("input", "capture", "episode", "generation", "timing", "person")} <= groups
+    timing: set[str] = {
+        name.removeprefix("property:timing:")
+        for chunk in RrdReader(saved).stream().to_chunks()
+        if str(chunk.entity_path) == "/__properties/timing"
+        for name in chunk.to_record_batch().schema.names
+    }
+    assert {"motion_s", "views_target_denoise_s", "views_total_s", "person_s", "person_train_s"} <= {name.split(":")[-1] for name in timing}, timing

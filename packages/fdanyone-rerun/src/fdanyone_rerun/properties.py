@@ -6,33 +6,23 @@ Groups: ``input`` (the video and the clip window), ``capture`` and ``episode`` (
 ``generation`` (the denoiser), ``timing`` (seconds per stage) and ``person`` (the 4D person's training).
 """
 
-import hashlib
 from pathlib import Path
 
 import rerun as rr
 
+from fdanyone.io import sha256_file
 from fdanyone_rerun.catalog import SCHEMA, ViewPose, view_pose
 from fdanyone_rerun.outputs import CameraRig, RunMetadata
 from fdanyone_rerun.person4d import PersonSummary
 
 MODEL: str = "4DAnyone-Turbo (FP8 W8A8, 4 steps)"
-HASH_BLOCK: int = 1 << 22
-
-
-def file_sha256(path: Path) -> str:
-    """SHA-256 of a file, read in 4 MiB blocks."""
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        while block := file.read(HASH_BLOCK):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def send_input(recording: rr.RecordingStream, *, video: Path, clip: str, run_id: str, start_time: float) -> None:
     """``input``: the source video (name and SHA-256), the clip name and the clip's start; at the start of the run."""
     recording.send_property(
         "input",
-        rr.AnyValues(video=video.name, video_sha256=file_sha256(video), clip=clip, run_id=run_id, start_time_s=start_time),
+        rr.AnyValues(video=video.name, video_sha256=sha256_file(video), clip=clip, run_id=run_id, start_time_s=start_time),
     )
 
 

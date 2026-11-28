@@ -8,7 +8,6 @@
    plays in 3D as Animated SOG (``person_blueprint``; ``fdanyone_rerun.person4d``).
 """
 
-import re
 import shutil
 import tempfile
 import threading
@@ -46,10 +45,16 @@ from fdanyone_rerun.rerun_log import (
     result_blueprint,
 )
 
+MOTION_STAGE: str = "Recovering human motion with GVHMR"
+"""Upstream's progress label when the motion worker starts."""
 CONDITIONING_STAGE: str = "Building foreground masks and skeletons"
 """Upstream's progress label once GVHMR's motion is saved in the run directory."""
 GENERATION_STAGE: str = "Generating target-view videos"
 """Upstream's progress label when denoising starts."""
+PUBLISH_STAGE: str = "Saving and validating generated videos"
+"""Upstream's progress label when the generated videos are written."""
+STAGE_TIMINGS: dict[str, str] = {MOTION_STAGE: "motion", CONDITIONING_STAGE: "conditioning", GENERATION_STAGE: "generation", PUBLISH_STAGE: "publish"}
+"""The ``timing`` property's key for the stage each upstream label starts; other labels do not start a stage."""
 
 
 class RunStreamer:
@@ -95,7 +100,8 @@ class RunStreamer:
     def on_stage(self, label: str, fraction: float, canonical_clip: Path | None) -> None:
         """Upstream's stage callback: log the canonical clip once it exists, and switch the layout at phase boundaries."""
         raise_if_stopped(self.stop)
-        self._next_stage(re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_"))
+        if label in STAGE_TIMINGS:
+            self._next_stage(STAGE_TIMINGS[label])
         self.message(f"{fraction:4.0%} {label}")
         # Upstream starts its next worker when this returns: the clip and the body log beside GVHMR and the skeletons.
         if canonical_clip is not None:
@@ -157,10 +163,13 @@ class RunStreamer:
                 require_fused_ssim()  # before the views: a missing kernel would otherwise fail the run minutes later, at training
             self.recording.send_blueprint(motion_blueprint())
             self.recording.log("/world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
-            send_input(self.recording, video=self.config.video, clip=self.config.clip_name, run_id=self.config.run_id, start_time=self.config.start_time)
+            send_input(self.recording, video=self.config.video.expanduser().resolve(), clip=self.config.clip_name, run_id=self.config.run_id, start_time=self.config.start_time)
             metadata: RunMetadata = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
             rig: CameraRig = read_camera_rig(self.output_dir)
             send_views(self.recording, metadata=metadata, rig=rig, clip=self.config.clip_name)
+            # Upstream's own breakdown of the views half, beside the stage clock (both go out with the next timing update).
+            self.seconds.update({f"views_{name}": value for name, value in metadata.generation.elapsed_seconds.items()})
+            self.seconds["views_total"] = metadata.generation.total_elapsed_seconds
             # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
             self._logging.append(self._logger.submit(log_cameras, rig, self.output_dir, self.recording))
             self.recording.send_blueprint(result_blueprint(self.config.layout.num_views))
@@ -178,5 +187,8 @@ class RunStreamer:
             self._next_stage("done")
         finally:
             self._logger.shutdown(wait=True, cancel_futures=True)  # a failed or stopped run leaves no logging behind
-            shutil.rmtree(scratch, ignore_errors=True)  # no run directory outlives the run: the recording holds it all
+            try:
+                shutil.rmtree(scratch)  # no run directory outlives the run: the recording holds it all
+            except OSError as error:  # a cleanup failure must not hide the run's own error, but it is reported
+                print(f"[fdanyone-rerun] could not delete the run's scratch directory {scratch}: {error}")
         return metadata
