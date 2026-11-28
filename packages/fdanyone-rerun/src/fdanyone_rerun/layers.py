@@ -20,7 +20,7 @@ import rerun.blueprint as rrb
 import rerun.catalog as rrcat
 from rerun.chunk import RrdReader
 from rerun.sinks import LogSinkLike
-from simplecv.catalog_layers import register_layer, register_named_blueprint
+from simplecv.catalog_layers import atomic_recording, ensure_dataset, register_layer, register_named_blueprint
 from simplecv.run_record import RunStart, write_run_record
 
 LiveSinks: TypeAlias = Callable[[rr.RecordingStream], Sequence[LogSinkLike]]
@@ -63,6 +63,8 @@ class RunLayers:
         self.directory.mkdir(parents=True, exist_ok=False)  # a segment is one run: its files are never written twice
         self._live: LiveSinks = live
         self._open: dict[str, rr.RecordingStream] = {}
+        self._closed: set[str] = set()
+        """Every layer ever opened: a layer file is written once."""
         self._lock: threading.Lock = threading.Lock()
         """Stages open and close on the run's thread and on its logging thread."""
         self._entry: rrcat.DatasetEntry | None = None
@@ -82,21 +84,35 @@ class RunLayers:
     def open(self, layer: str) -> rr.RecordingStream:
         """A new stream for ``layer``: its file and the live viewer. Only the base layer carries the recording's own
         properties (name, start time), so no two layers hold the same property group."""
+        with self._lock:  # reserved before any sink exists: a rejected open touches no file and no viewer
+            if layer in self._open or layer in self._closed:
+                raise ValueError(f"layer {layer!r} of {self.segment} is already open or written")
+            self._closed.add(layer)
         stream: rr.RecordingStream = self._stream(send_properties=layer == BASE)
         stream.set_sinks(*self._live(stream), rr.FileSink(str(self.path(layer))))
         with self._lock:
-            if layer in self._open:
-                raise ValueError(f"layer {layer!r} of {self.segment} is already open")
             self._open[layer] = stream
         return stream
 
+    def stream(self, layer: str) -> rr.RecordingStream:
+        """The open stream of ``layer``.
+
+        Raises:
+            KeyError: If ``layer`` is not open.
+        """
+        with self._lock:
+            return self._open[layer]
+
     def close(self, layer: str) -> Path:
         """Finish ``layer``: its run record, its file, and (with a catalog) its registration. Returns the file."""
-        with self._lock:
-            stream: rr.RecordingStream = self._open.pop(layer)
-        write_run_record(stream, self.run.finish(layer, self.segment))
-        stream.flush()
-        stream.disconnect()
+        stream: rr.RecordingStream = self.stream(layer)
+        try:
+            write_run_record(stream, self.run.finish(layer, self.segment))
+            stream.flush()
+        finally:  # the layer stays owned (abort sees it) until its stream is closed, whatever failed
+            stream.disconnect()
+            with self._lock:
+                del self._open[layer]
         path: Path = self.path(layer)
         path.chmod(0o644)
         if self.target.catalog_url is not None:
@@ -121,7 +137,7 @@ class RunLayers:
             raise ValueError("this run has no catalog")
         with self._lock:
             if self._entry is None:
-                self._entry = rrcat.CatalogClient(self.target.catalog_url).create_dataset(self.target.dataset, exist_ok=True)
+                self._entry = ensure_dataset(rrcat.CatalogClient(self.target.catalog_url), self.target.dataset)
             return self._entry
 
     def segment_url(self) -> str:
@@ -141,12 +157,13 @@ def register_blueprints(layers: RunLayers, blueprints: Sequence[tuple[str, rrb.B
         register_named_blueprint(layers.entry(), path.as_uri(), name, set_default=name == default)
 
 
-def merge_layers(layers: RunLayers, out: Path) -> Path:
-    """Every layer file the run wrote, merged into one recording at ``out`` (one file to download or open)."""
-    recording: rr.RecordingStream = rr.RecordingStream(layers.target.dataset, recording_id=layers.segment, send_properties=False)
-    recording.save(str(out))
-    for path in sorted(layers.directory.glob("*.rrd"), key=lambda path: path.stat().st_mtime):
-        recording.send_chunks(RrdReader(path).stream())
-    recording.flush()
-    recording.disconnect()
+def merge_layers(layers: RunLayers, out: Path, layout: rrb.Blueprint | None) -> Path:
+    """Every layer file the run wrote, merged into one optimized recording at ``out`` (one file to download and open
+    whole: per-frame logging leaves many small chunks, which the viewer walks every frame), with ``layout`` (the run's
+    final one) embedded: a layer file carries none."""
+    paths: list[Path] = sorted(layers.directory.glob("*.rrd"), key=lambda path: path.stat().st_mtime)
+    # A run stopped before its first layer leaves nothing to optimize (and an empty file the optimizer cannot read).
+    with atomic_recording(out, application_id=layers.target.dataset, recording_id=layers.segment, send_properties=False, optimize=bool(paths), default_blueprint=layout) as recording:
+        for path in paths:
+            recording.send_chunks(RrdReader(path).stream())
     return out

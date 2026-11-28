@@ -13,6 +13,7 @@ import dataclasses
 import fcntl
 import json
 import os
+import shutil
 import threading
 import time
 import traceback
@@ -240,7 +241,8 @@ def run_app(
         if streamer.stop.is_set():
             yield pending(), f"Stopped after {wall_s:.0f} s", "Stopped.", log_text()
             return
-        merge_layers(layers, saved)  # one file to download: every layer of the run
+        merge_layers(layers, saved, streamer.final_layout)  # one file to download: every layer of the run
+        shutil.rmtree(layers.directory)  # the app registers nothing: the merged file is the run's one copy
         SLOT.recording = saved
         person_line: str = " and the 4D person" if person is not None else ""
         yield (

@@ -295,18 +295,35 @@ PERSON_LAYOUT: str = "9 4D person"
 """The stage layouts' names on the catalog: numbered in stage order, so the viewer's dropdown lists them in order."""
 
 
+def stage_layout(name: str, num_views: int, rig: CameraRig | None = None) -> rrb.Blueprint:
+    """The layout a stage shows live and the dataset carries by ``name``: one source for both.
+
+    Raises:
+        ValueError: For an unknown name, or the person's layout without the rig it looks from.
+    """
+    match name:
+        case "1 Detect":
+            return motion_blueprint()
+        case "2 Body":
+            return body_blueprint()
+        case "4 Denoising":
+            return diffusion_blueprint(num_views)
+        case "5 Views":
+            return result_blueprint(num_views)
+        case "8 Training":
+            return training_blueprint()
+        case "9 4D person" if rig is not None:
+            return person_blueprint(rig)
+    raise ValueError(f"no stage layout {name!r} (the person's needs its camera rig)")
+
+
 def stage_layouts(num_views: int, person_rig: CameraRig | None) -> list[tuple[str, rrb.Blueprint]]:
     """Every stage's layout by name, in stage order; the person's two only with ``person_rig`` (the 4D person view
     looks from between its first two cameras). The last one is the run's final layout."""
-    layouts: list[tuple[str, rrb.Blueprint]] = [
-        (DETECT_LAYOUT, motion_blueprint()),
-        (BODY_LAYOUT, body_blueprint()),
-        (DENOISING_LAYOUT, diffusion_blueprint(num_views)),
-        (VIEWS_LAYOUT, result_blueprint(num_views)),
-    ]
+    names: tuple[str, ...] = (DETECT_LAYOUT, BODY_LAYOUT, DENOISING_LAYOUT, VIEWS_LAYOUT)
     if person_rig is not None:
-        layouts += [(TRAINING_LAYOUT, training_blueprint()), (PERSON_LAYOUT, person_blueprint(person_rig))]
-    return layouts
+        names += (TRAINING_LAYOUT, PERSON_LAYOUT)
+    return [(name, stage_layout(name, num_views, person_rig)) for name in names]
 
 
 def _log_clip_frames(frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fraction, recording: rr.RecordingStream) -> None:

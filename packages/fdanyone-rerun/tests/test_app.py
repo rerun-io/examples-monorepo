@@ -29,6 +29,7 @@ class QuickStreamer:
         self.stop: threading.Event = threading.Event()
         self.messages: list[str] = ["starting"]
         self.person_summary: None = None
+        self.final_layout: None = None
 
     def run(self) -> None:
         time.sleep(0.1)  # a few empty reads first

@@ -73,6 +73,7 @@ def test_a_run_after_a_stop_waits_for_the_stopped_one(tmp_path: Path, monkeypatc
             self.stop: threading.Event = threading.Event()
             self.messages: list[str] = []
             self.person_summary: None = None
+            self.final_layout: None = None
 
         def on_stage(self, *_args: object) -> None:
             if self.stop.is_set():
@@ -112,6 +113,7 @@ def test_stop_stops_a_run_whose_generator_gradio_left_open(tmp_path: Path, monke
             self.stop: threading.Event = threading.Event()
             self.messages: list[str] = []
             self.person_summary: None = None
+            self.final_layout: None = None
 
         def run(self) -> None:
             if not self.stop.wait(10):

@@ -39,22 +39,23 @@ from fdanyone_rerun.person4d import PersonConfig, PersonSummary, TrainedPerson, 
 from fdanyone_rerun.previews import decode_previews
 from fdanyone_rerun.properties import send_input, send_person, send_timing, send_views
 from fdanyone_rerun.rerun_log import (
+    BODY_LAYOUT,
     CATALOG_VIEWS,
+    DENOISING_LAYOUT,
+    DETECT_LAYOUT,
     DIFFUSION_TIMELINE,
+    PERSON_LAYOUT,
     PROGRESS,
     TRAIN_TIMELINE,
-    body_blueprint,
-    diffusion_blueprint,
+    TRAINING_LAYOUT,
+    VIEWS_LAYOUT,
     load_body,
     log_body,
     log_cameras,
     log_canonical_clip,
-    motion_blueprint,
-    person_blueprint,
     preview_entity,
-    result_blueprint,
+    stage_layout,
     stage_layouts,
-    training_blueprint,
 )
 
 MOTION_STAGE: str = "Recovering human motion with GVHMR"
@@ -90,9 +91,10 @@ class RunStreamer:
         self.seconds: dict[str, float] = {}
         """Wall seconds per finished stage (the ``timing`` property)."""
         self._stage: tuple[str, float] = ("prepare", time.perf_counter())
+        self.final_layout: rrb.Blueprint | None = None
+        """The run's last layout, once it has ended (the app embeds it in its download)."""
         self._current: rr.RecordingStream | None = None
         """The layer of the stage under way: progress lines go there."""
-        self._layer: dict[str, rr.RecordingStream] = {}
         self._logger: ThreadPoolExecutor = ThreadPoolExecutor(1, thread_name_prefix="fdanyone-log")
         """Logs what needs seconds of decode and encode (source clip, body, generated videos) beside the pipeline."""
         self._logging: list[Future[None]] = []
@@ -115,27 +117,28 @@ class RunStreamer:
         recording.log(PROGRESS, rr.TextLog(text, level=rr.TextLogLevel.INFO))
         recording.reset_time()
 
-    def _begin(self, layer: str, layout: rrb.Blueprint, *, progress: bool = True) -> rr.RecordingStream:
+    def _begin(self, layer: str, layout: str, *, rig: CameraRig | None = None, progress: bool = True) -> rr.RecordingStream:
         """Open ``layer`` for the stage that starts now and show its layout (active, not the default); with ``progress``
         the progress lines go to this layer from now on."""
         recording: rr.RecordingStream = self.layers.open(layer)
-        self._layer[layer] = recording
         if progress:
             self._current = recording
-        self.layers.control.send_blueprint(layout, make_active=True, make_default=False)
+        self.layers.control.send_blueprint(stage_layout(layout, self.config.layout.num_views, rig), make_active=True, make_default=False)
         return recording
 
     def _end(self, layer: str) -> None:
         """Close (and register) ``layer`` on this thread; no progress line goes to it after."""
-        if self._current is self._layer[layer]:
+        if self._current is self.layers.stream(layer):
             self._current = None
         self.layers.close(layer)
 
     def _close_after(self, layer: str, work: Callable[[rr.RecordingStream], None]) -> None:
         """Run ``work`` on the logging thread, then close (and register) ``layer``."""
 
+        recording: rr.RecordingStream = self.layers.stream(layer)
+
         def run() -> None:
-            work(self._layer[layer])
+            work(recording)
             self.layers.close(layer)
 
         self._logging.append(self._logger.submit(run))
@@ -148,15 +151,15 @@ class RunStreamer:
         self.message(f"{fraction:4.0%} {label}")
         # Upstream starts its next worker when this returns: the clip and the body log beside GVHMR and the skeletons.
         if canonical_clip is not None:
-            self._logging.append(self._logger.submit(log_canonical_clip, canonical_clip, self._layer[BASE]))
+            self._logging.append(self._logger.submit(log_canonical_clip, canonical_clip, self.layers.stream(BASE)))
         if label == CONDITIONING_STAGE:
             # The body logs on the logging thread and closes there: the progress lines stay on the base layer meanwhile.
-            self._begin(BODY, body_blueprint(), progress=False)
+            self._begin(BODY, BODY_LAYOUT, progress=False)
             self._close_after(BODY, self._log_body)
         elif label == GENERATION_STAGE:
             self._wait_for_logging()  # the canonical clip lives until the run ends, and the denoiser gets the CPU
             self._end(BASE)
-            self._begin(DENOISE, diffusion_blueprint(self.config.layout.num_views))
+            self._begin(DENOISE, DENOISING_LAYOUT)
 
     def on_step(self, step_index: int, view_indices: tuple[int, ...] | None, clean_estimate: torch.Tensor) -> None:
         """Upstream's step hook: decode and log each view's preview (the RCP proposals are not shown)."""
@@ -166,7 +169,7 @@ class RunStreamer:
         # Upstream's cached TAEW2.2, shared with its target decode; loaded here, after run_views set the allocator policy.
         decoder: TAEHV = load_tiny_decoder(model_dir() / TAEW2_2, str(clean_estimate.device))
         self.message(f"denoising step {step_index + 1}: views {', '.join(f'{view:02d}' for view in view_indices)}", step=step_index)
-        recording: rr.RecordingStream = self._layer[DENOISE]
+        recording: rr.RecordingStream = self.layers.stream(DENOISE)
         recording.set_time(DIFFUSION_TIMELINE, sequence=step_index)
         for view, image in zip(view_indices, decode_previews(decoder, clean_estimate), strict=True):
             recording.log(preview_entity(view), rr.Image(image).compress(jpeg_quality=85))
@@ -207,13 +210,13 @@ class RunStreamer:
         try:
             if self.person is not None:
                 require_fused_ssim()  # before the views: a missing kernel would otherwise fail the run minutes later, at training
-            base: rr.RecordingStream = self._begin(BASE, motion_blueprint())
+            base: rr.RecordingStream = self._begin(BASE, DETECT_LAYOUT)
             base.log("/world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
             send_input(base, video=self.config.video.expanduser().resolve(), clip=self.config.clip_name, run_id=self.config.run_id, start_time=self.config.start_time)
             metadata: RunMetadata = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
             self._end(DENOISE)
             rig: CameraRig = read_camera_rig(self.output_dir)
-            views: rr.RecordingStream = self._begin(VIEWS, result_blueprint(self.config.layout.num_views))
+            views: rr.RecordingStream = self._begin(VIEWS, VIEWS_LAYOUT)
             send_views(views, metadata=metadata, rig=rig, clip=self.config.clip_name)
             # Upstream's own breakdown of the views half, beside the stage clock (both go out with the next timing update).
             self.seconds.update({f"views_{name}": value for name, value in metadata.generation.elapsed_seconds.items()})
@@ -228,22 +231,23 @@ class RunStreamer:
                 # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
                 self._close_after(VIEWS, lambda recording: log_cameras(rig, self.output_dir, recording))
                 self._next_stage("person")
-                self._begin(TRAIN, training_blueprint())
-                person: TrainedPerson = train_person(self.output_dir, self.person, self._layer[TRAIN], report=self.message, cancel=self.stop)
+                train: rr.RecordingStream = self._begin(TRAIN, TRAINING_LAYOUT)
+                person: TrainedPerson = train_person(self.output_dir, self.person, train, report=self.message, cancel=self.stop)
                 self._end(TRAIN)
                 self.person_summary = person.summary
                 self.seconds.update({f"person_{name}": value for name, value in person.summary.seconds.items()})
                 last = ASOG
-                asog: rr.RecordingStream = self._begin(ASOG, person_blueprint(rig))
+                asog: rr.RecordingStream = self._begin(ASOG, PERSON_LAYOUT, rig=rig)
                 log_person(person, asog)
                 send_person(asog, person.summary)
             else:
                 log_cameras(rig, self.output_dir, views)
             self._wait_for_logging()
             self._next_stage("done")
-            send_timing(self._layer[last], self.seconds)  # the run's final timing goes into its last layer, once
+            send_timing(self.layers.stream(last), self.seconds)  # the run's final timing goes into its last layer, once
             layouts: list[tuple[str, rrb.Blueprint]] = stage_layouts(self.config.layout.num_views, rig if self.person is not None else None)
             final_name, final = layouts[-1]
+            self.final_layout = final
             self.layers.control.send_blueprint(final, make_active=True, make_default=True)
             self._end(last)
             if self.layers.target.catalog_url is not None and self.config.layout.num_views == CATALOG_VIEWS:

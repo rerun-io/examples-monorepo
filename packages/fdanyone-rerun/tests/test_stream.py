@@ -22,6 +22,7 @@ def _streamer(tmp_path: Path, video: Path | None = None, segment: str | None = N
     from simplecv.run_record import start_run
 
     from fdanyone_rerun.layers import BASE, LayerTarget, RunLayers
+    from fdanyone_rerun.rerun_log import DETECT_LAYOUT
 
     (tmp_path / "clip.mp4").write_bytes(b"not a video: the stubbed runs only hash it")
     config = RunConfig(video=video or tmp_path / "clip.mp4", layout=ViewLayout(views_per_layer=12), run_id="0a1b2c", scratch_dir=tmp_path)
@@ -29,7 +30,7 @@ def _streamer(tmp_path: Path, video: Path | None = None, segment: str | None = N
     layers = RunLayers(segment or config.segment, target, lambda _stream: [], start_run(config, source=Path(__file__)))
     streamer = RunStreamer(config, layers, previews=False)
     if started:
-        streamer._begin(BASE, motion_blueprint())
+        streamer._begin(BASE, DETECT_LAYOUT)
     return streamer
 
 

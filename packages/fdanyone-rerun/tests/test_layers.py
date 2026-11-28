@@ -41,6 +41,8 @@ def test_each_layer_is_its_own_file_with_its_run_record(tmp_path: Path) -> None:
         layers.open("base")
     layers.close("base")
     layers.close("views")
+    with pytest.raises(ValueError, match="written"):
+        layers.open("views")  # a layer file is written once
 
     assert [store.recording_id for store in RrdReader(layers.path("base")).recordings()] == [SEGMENT]
     assert {"/world/source/pinhole/video", "/__properties/run_base", "/__properties"} <= _entities(layers.path("base"))
@@ -60,8 +62,9 @@ def test_a_segment_is_written_once_and_an_abort_leaves_open_layers_unregistered(
     layers.abort()
     with pytest.raises(FileExistsError):
         _layers(tmp_path)  # the same segment again: its files are never written twice
-    merged: Path = merge_layers(layers, tmp_path / "merged.rrd")
+    merged: Path = merge_layers(layers, tmp_path / "merged.rrd", rrb.Blueprint(rrb.TextDocumentView(origin="/a")))
     assert {"/a", "/b"} <= _entities(merged)
+    assert RrdReader(merged).blueprints(), "the download carries the run's final layout"
 
 
 @pytest.mark.integration  # a catalog server (in process)
