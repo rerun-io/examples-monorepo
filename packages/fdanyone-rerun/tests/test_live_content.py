@@ -65,7 +65,7 @@ def _conditioning(root: Path) -> Path:
 def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path) -> None:
     from fdanyone_rerun.catalog import SOURCE_PINHOLE, camera_entity, pinhole_entity
     from fdanyone_rerun.outputs import read_conditioning
-    from fdanyone_rerun.rerun_log import MODEL_INPUT, SOURCE_MASK, log_conditioning
+    from fdanyone_rerun.rerun_log import MODEL_INPUT, SOURCE_MASK, log_conditioning, skeleton_entity
 
     root: Path = _conditioning(tmp_path / "conditioning")
     assert len(read_conditioning(root)[0].rcp_cameras) == 1
@@ -76,7 +76,8 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
 
     entities: set[str] = _entities(tmp_path / "skeletons.rrd")
     for view in (0, 1):
-        assert {camera_entity(view), pinhole_entity(view), f"{pinhole_entity(view)}/skeleton"} <= entities
+        assert {camera_entity(view), pinhole_entity(view), f"{skeleton_entity(view)}/video"} <= entities
+        assert f"{pinhole_entity(view)}/skeleton" not in entities, "the skeleton canvas is not the view's image"
     assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video", f"{MODEL_INPUT}/video"} <= entities
     assert not any(entity.endswith("/video") and "/world/rig_" in entity for entity in entities), "the views' videos come later"
     from simplecv.testing import read_video_stream_from_rrd

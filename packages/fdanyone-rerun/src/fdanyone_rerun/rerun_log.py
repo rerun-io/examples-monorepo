@@ -178,6 +178,16 @@ SOURCE_MASK: str = "/conditioning/source_mask"
 """BiRefNet's source mask (a quarter of the clip's size), the video at ``.../video``."""
 MODEL_INPUT: str = "/conditioning/model_input"
 """The crop of the source the model copies the look from (704x1280), the video at ``.../video``."""
+SKELETONS: str = "/conditioning/skeletons"
+"""Each view's skeleton conditioning video, at ``<NN>/video``: upstream draws it on its own canvas (1080x1920), not in
+the view's 704x1280 image, so it is not under the view's pinhole."""
+
+
+def skeleton_entity(view: int) -> str:
+    """Entity of one view's skeleton conditioning video (the video at ``.../video``)."""
+    return f"{SKELETONS}/{view:02d}"
+
+
 HIDDEN_IN_3D: list[str] = [f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"]
 """2D overlays of the source image: a 3D view would draw them (and their labels) at the source camera."""
 COCO_LINKS: list[tuple[int, int]] = [(first, second) for first, second in COCO_133_LINKS if first < 17 and second < 17]
@@ -227,7 +237,7 @@ def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     rig, metadata = read_conditioning(root)
     log_rig(rig.cameras, recording)
     for camera in rig.cameras:
-        log_video(root / camera.skeleton_video, Path(f"{pinhole_entity(camera.camera_id)}/skeleton"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+        log_video(root / camera.skeleton_video, Path(f"{skeleton_entity(camera.camera_id)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
     log_video(root / SOURCE_MASK_VIDEO, Path(f"{SOURCE_MASK}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
@@ -287,17 +297,11 @@ def motion_blueprint() -> rrb.Blueprint:
     )
 
 
-def _hidden_in_3d(num_views: int) -> list[str]:
-    """What a result 3D view leaves out: the source's 2D overlays and each view's skeleton video (its generated video
-    takes the image plane)."""
-    return [*HIDDEN_IN_3D, *(f"- {pinhole_entity(view)}/skeleton" for view in range(num_views))]
-
-
-def body_blueprint(num_views: int) -> rrb.Blueprint:
+def body_blueprint() -> rrb.Blueprint:
     """Phase 2 (conditioning): the recovered body in 3D and over the source clip, while skeletons render."""
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *_hidden_in_3d(num_views)], name="Canonical world"),
+            rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *HIDDEN_IN_3D], name="Canonical world"),
             rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/**", f"{PERSON}/**", f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"], name="Source"),
             rrb.TextLogView(origin=PROGRESS, name="Progress"),
             column_shares=[2.0, 1.0, 1.0],
@@ -318,7 +322,7 @@ def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
                     contents=["+ $origin/**", *HIDDEN_IN_3D, f"- {SOURCE_PINHOLE}/video", *(f"- {pinhole_entity(view)}/video" for view in range(num_views))],
                     name="Camera ring",
                 ),
-                _grid(num_views, pinhole_entity, "skeleton"),
+                _grid(num_views, skeleton_entity),
                 row_shares=[3.0, 2.0],
             ),
             rrb.Vertical(
@@ -357,7 +361,7 @@ def diffusion_blueprint(num_views: int, num_references: int = 0) -> rrb.Blueprin
 def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None) -> rrb.Blueprint:
     """The rig and body in 3D (or ``world_view``) beside the source camera, above a grid of the generated views, playing on a loop."""
     top: rrb.Horizontal = rrb.Horizontal(
-        world_view if world_view is not None else rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *_hidden_in_3d(num_views)], name="Canonical world"),
+        world_view if world_view is not None else rrb.Spatial3DView(origin="/world", contents=["+ $origin/**", *HIDDEN_IN_3D], name="Canonical world"),
         rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/**", f"{PERSON}/**", f"- {DETECTIONS}/**", f"- {SOURCE_PINHOLE}/crop"], name="Source"),
         column_shares=[3.0, 1.0],
     )
@@ -393,7 +397,7 @@ def person_blueprint(rig: CameraRig) -> rrb.Blueprint:
     eye: Float64[ndarray, " 3"] = target + PERSON_EYE_DISTANCE * distance * between / max(float(np.linalg.norm(between)), 1e-6)
     person: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
-        contents=["+ $origin/**", *HIDDEN_IN_3D, f"- {PERSON}/**", f"- {SOURCE_PINHOLE}/video", *(f"- {pinhole_entity(camera.camera_id)}/{child}" for camera in rig.cameras for child in ("video", "skeleton"))],
+        contents=["+ $origin/**", *HIDDEN_IN_3D, f"- {PERSON}/**", f"- {SOURCE_PINHOLE}/video", *(f"- {pinhole_entity(camera.camera_id)}/video" for camera in rig.cameras)],
         name="4D person",
         eye_controls=rrb.EyeControls3D(position=eye.tolist(), look_target=target.tolist(), eye_up=[0.0, 1.0, 0.0]),
     )
@@ -422,7 +426,7 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
         case "1 Detect":
             return motion_blueprint()
         case "2 Body":
-            return body_blueprint(num_views)
+            return body_blueprint()
         case "3 Skeletons":
             return skeleton_blueprint(num_views)
         case "4 Denoising":
