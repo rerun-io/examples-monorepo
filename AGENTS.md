@@ -309,9 +309,11 @@ every extension and every Rerun patch. Where each kind of change goes: "Kinds of
 `packages/canonical-viewer/README.md`. `ci/tests/test_one_rerun_viewer.py` enforces the rule.
 
 Gradio apps embed the same viewer through ai-demos' conda `gradio-rerun-canonical` (see **Testing Rerun builds**). An
-environment installed while it took gradio-rerun from PyPI or from `recipes/gradio-rerun-src` loses the package's files
-on the first upgrade: pixi removes the old copy by its file list after installing the new one, and a second install
-does not repair it. Reinstall such an environment once: `pixi clean -e <env>`, then `pixi install --locked -e <env>`.
+environment installed while it took gradio-rerun from PyPI (every env that composes `common`, before 2026-11-28) loses
+the package's files on the first upgrade: pixi installs the conda package, then removes the PyPI copy by its file list,
+and a second install does not repair it (`import gradio_rerun` then finds an empty namespace). Reinstall such an
+environment once: `pixi clean -e <env>`, then `pixi install --locked -e <env>`. The fdanyone envs, which built
+`recipes/gradio-rerun-src` as a conda package, upgrade in place.
 
 ### Rerun 0.44 names: old -> new
 
