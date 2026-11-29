@@ -39,6 +39,9 @@ def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
     on timing; ``re_viewer::headless=warn`` silences that one line and keeps every other INFO line.
     """
     isolated: dict[str, str] = {f"XDG_{kind}_HOME": str(state_dir / kind.lower()) for kind in ("CONFIG", "DATA", "CACHE", "STATE")}
+    if sys.platform == "darwin":
+        # eframe ignores XDG on macOS: its storage (Rerun's persisted blueprints) is $HOME/Library/Application Support.
+        isolated["HOME"] = str(state_dir / "home")
     with patch.dict(os.environ, {"RUST_LOG": "info,re_viewer::headless=warn", **isolated}):
         viewer: ViewerClient = ViewerClient.spawn(headless=True, port=free_port(), executable_path=str(binary), hide_welcome_screen=True)
     version: str | None = viewer.get_state().viewer_version
