@@ -1,0 +1,40 @@
+--- a/crates/ui_tools/re_renderer/src/device_caps.rs
++++ b/crates/ui_tools/re_renderer/src/device_caps.rs
+@@ -538,13 +538,36 @@
+         // also we'd need to lint against this workaround being applies to all usages of `mat4x3`
+         // At least [the bug in question above](https://bugs.webkit.org/show_bug.cgi?id=320443) has been fixed in the 626 WebKit line (starting with 626.1.1).
+         // However, Safari 27.2 (which is recent as of writing) is on 625.2.8.11.9, a different release branch.
+-        wgpu::Backends::GL
++        //
++        // Canonical viewer: only desktop Safari stays on WebGL, as in Rerun 0.42 (which tested `window.safari`, an object
++        // only desktop Safari has). iPadOS and iOS WebKit get WebGPU when they offer it: the gsplat extension's compute
++        // kernels need it, and 0.42 drew them there. Browsers without WebGPU still fall back to WebGL.
++        if is_desktop_safari() {
++            wgpu::Backends::GL
++        } else {
++            wgpu::Backends::GL | wgpu::Backends::BROWSER_WEBGPU
++        }
+     } else {
+         // Unknown browser, WebGL is a safer bet.
+         wgpu::Backends::GL
+     }
+ }
+ 
++/// Whether this is desktop Safari: the page has the `window.safari` object, which iPadOS and iOS Safari lack.
++fn is_desktop_safari() -> bool {
++    #[cfg(target_arch = "wasm32")]
++    {
++        browser::window().is_ok_and(|window| {
++            web_sys::js_sys::Reflect::has(&window, &web_sys::wasm_bindgen::JsValue::from_str("safari"))
++                .unwrap_or(false)
++        })
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        false
++    }
++}
++
+ /// Generous parsing of a graphics backend string.
+ pub fn parse_graphics_backend(backend: &str) -> Option<wgpu::Backend> {
+     match backend.to_lowercase().as_str() {
