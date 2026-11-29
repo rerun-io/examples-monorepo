@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import logging
-import os
-import subprocess
-import sys
 import tempfile
 import time
-from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
@@ -26,21 +23,15 @@ from fdanyone.assets import (
     resolve_turbo_lora,
 )
 from fdanyone.config import BASE24, INFERENCE, RANK64_DELTA4
-from fdanyone.device import CUDA_ALLOCATOR_CONF, WAIT_FOR_REQUEST, select_cuda_devices
+from fdanyone.device import select_cuda_devices
 from fdanyone.download import create_classic_gvhmr_links
-from fdanyone.errors import ConfigurationError, RunCancelled
-from fdanyone.io import remove_tree, resolve_output_path, write_json
-from fdanyone.motion.gvhmr import validate_gvhmr
+from fdanyone.errors import ConfigurationError, raise_if_stopped
+from fdanyone.io import remove_tree, resolve_output_path
+from fdanyone.motion.gvhmr import preload_gvhmr, run_gvhmr, validate_gvhmr
 from fdanyone.motion.result import MotionResult
 from fdanyone.output_directory import OutputDirectory
 from fdanyone.run_request import save_run_request
-from fdanyone.video import (
-    decode_canonical_clip,
-    validate_clip_options,
-    validate_required_video_codecs,
-    verify_lossless_video,
-    write_gvhmr_video,
-)
+from fdanyone.video import decode_canonical_clip, validate_clip_options, validate_required_video_codecs
 from fdanyone.views import ViewPlan, resolve_view_plan
 
 LOGGER = logging.getLogger("fdanyone")
@@ -75,203 +66,17 @@ def _discard_scratch(path: Path) -> None:
         )
 
 
-def _worker_environment() -> dict[str, str]:
-    """Give the short-lived GVHMR workers this checkout and stable CUDA flags."""
+def _free_cuda() -> None:
+    """Return a finished stage's cached blocks (its models are gone): the next stage's models get the memory back, as
+    they did when each stage was a process of its own."""
 
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "TORCH_CUDNN_V8_API_DISABLED": "1",
-            "CUDNN_FRONTEND_DISABLE": "1",
-            "CUDNN_LOGINFO_DBG": "0",
-            "CUDNN_LOGDEST_DBG": "stderr",
-            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
-            "NVIDIA_TF32_OVERRIDE": "0",
-        }
-    )
-    environment.pop("PYTHONHOME", None)
-    # The 4 GiB split policy is specific to the long-lived DiT process. These
-    # short-lived preprocessing workers use unrelated allocation shapes.
-    environment.pop(CUDA_ALLOCATOR_CONF, None)
-    environment["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
-    return environment
-
-
-def _inline_workers() -> bool:
-    """Run the motion and skeleton workers in this process (``FDANYONE_INLINE_WORKERS=1``).
-
-    For hosts where a grandchild process cannot use the GPU (a Hugging Face
-    ZeroGPU worker). The subprocess default keeps each worker's CUDA flags and
-    frees its memory with the process. Inline, GVHMR's motion recovery changes
-    the process working directory (gvhmr_imports) while it runs, and Stop waits
-    for an inline worker to finish.
-    """
-
-    return os.environ.get("FDANYONE_INLINE_WORKERS") == "1"
-
-
-def _start_worker(module: str, worker_python: str, *preload: str) -> subprocess.Popen | None:
-    """Start a worker ahead of its request so its interpreter and imports overlap this process's work (None inline).
-
-    ``preload`` is passed to the worker's import step. The worker blocks on stdin until ``_run_worker`` sends the
-    request; ``_discard_worker`` ends one that was never used.
-    """
-
-    if _inline_workers():
-        return None
-    return subprocess.Popen(
-        [worker_python, "-m", module, WAIT_FOR_REQUEST, *preload],
-        env=_worker_environment(),
-        stdin=subprocess.PIPE,
-        text=True,
-    )
-
-
-def _discard_worker(child: subprocess.Popen | None) -> None:
-    """End a started worker that never received a request (closing stdin makes it exit); reap it either way."""
-
-    if child is None or child.poll() is not None:
-        return
-    try:
-        if child.stdin is not None and not child.stdin.closed:
-            child.stdin.close()
-        child.wait(timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        child.kill()
-        child.wait()
-
-
-def _run_worker(
-    module: str,
-    request_path: Path,
-    worker_python: str,
-    cancel: Event | None,
-    started: subprocess.Popen | None = None,
-    while_running: Callable[[], None] | None = None,
-) -> None:
-    """Run one worker entry point, as a subprocess or (inline) in this process.
-
-    ``while_running`` is called once the worker has its request (inline: before it runs), in this thread.
-
-    The subprocess is this call's own (``started``, from ``_start_worker``, or a new one): when ``cancel`` is set (or
-    this thread raises), it gets SIGTERM, then SIGKILL after 10 s, and it is reaped before the error propagates
-    (RunCancelled on cancel). It stays in this process group, so a Ctrl-C in the terminal reaches it too. An inline
-    worker cannot be interrupted; it runs to its end.
-    """
-
-    if not _inline_workers():
-        stop = Event() if cancel is None else cancel
-        if started is None:
-            command = [worker_python, "-m", module, str(request_path)]
-            child = subprocess.Popen(command, env=_worker_environment())
-        else:
-            command, child = list(started.args), started
-        try:
-            if started is not None and child.stdin is not None:
-                try:
-                    child.stdin.write(f"{request_path}\n")
-                    child.stdin.close()
-                except BrokenPipeError:
-                    pass  # the worker already exited: its return code below is the error
-            if while_running is not None:
-                while_running()
-            while child.poll() is None:
-                if stop.wait(0.25):
-                    raise RunCancelled(f"stopped during {module}")
-        except BaseException:
-            child.terminate()
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-            raise
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, command)
-        return
     import gc
-    import importlib
 
     import torch
 
-    if while_running is not None:
-        while_running()
-    importlib.import_module(module).main(str(request_path))
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-
-
-def _run_motion(
-    *,
-    working_video: Path,
-    output_dir: Path,
-    gvhmr_root: Path,
-    device: str,
-    worker_python: str,
-    clip_metadata: Path,
-    cancel: Event | None,
-    started: subprocess.Popen | None = None,
-):
-    output_dir.mkdir(parents=True, exist_ok=True)
-    request_path = output_dir / ".motion-worker-request.json"
-    result_dir = output_dir / "result"
-    write_json(
-        request_path,
-        {
-            "gvhmr_root": str(gvhmr_root),
-            "working_video": str(working_video),
-            "clip_metadata": str(clip_metadata),
-            "output_dir": str(output_dir / "runtime"),
-            "result_dir": str(result_dir),
-            "device": device,
-        },
-    )
-    try:
-        _run_worker("fdanyone.motion.worker", request_path, worker_python, cancel, started)
-    finally:
-        request_path.unlink(missing_ok=True)
-    return MotionResult.load(result_dir)
-
-
-def _build_conditioning(
-    *,
-    working_video: Path,
-    clip_metadata: Path,
-    motion_result_dir: Path,
-    view_plan: ViewPlan,
-    output_dir: Path,
-    regressor: Path,
-    foreground_model: Path,
-    gvhmr_root: Path,
-    device: str,
-    worker_python: str,
-    cancel: Event | None,
-    started: subprocess.Popen | None = None,
-    while_running: Callable[[], None] | None = None,
-):
-    from fdanyone.skeleton.pipeline import Conditioning
-
-    request_path = output_dir.parent / ".skeleton-worker-request.json"
-    write_json(
-        request_path,
-        {
-            "working_video": str(working_video),
-            "clip_metadata": str(clip_metadata),
-            "motion_result_dir": str(motion_result_dir),
-            "regressor_path": str(regressor),
-            "foreground_model_path": str(foreground_model),
-            "gvhmr_root": str(gvhmr_root),
-            "output_dir": str(output_dir),
-            "device": device,
-            "view_plan": view_plan.to_dict(),
-        },
-    )
-    try:
-        _run_worker("fdanyone.skeleton.worker", request_path, worker_python, cancel, started, while_running)
-    finally:
-        request_path.unlink(missing_ok=True)
-    return Conditioning.load(output_dir)
 
 
 def run_pipeline(
@@ -296,7 +101,8 @@ def run_pipeline(
     enable_turbo: bool,
     cancel: Event | None = None,
 ) -> dict:
-    """Execute inference for one clip, retaining reusable motion; setting ``cancel`` stops a running worker subprocess."""
+    """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
+    next stage boundary (``RunCancelled``)."""
 
     request_options = locals().copy()
     request_options.pop("cancel")
@@ -342,7 +148,6 @@ def run_pipeline(
     create_classic_gvhmr_links(model_dir, gvhmr_root)
     turbo_lora = resolve_turbo_lora(model_dir) if enable_turbo else None
     gvhmr_root, gvhmr_revision = validate_gvhmr(gvhmr_root)
-    worker_python = os.path.abspath(sys.executable)
 
     if checkpoint is None:
         checkpoint = resolve_checkpoint(model_dir=model_dir)
@@ -350,46 +155,35 @@ def run_pipeline(
     regressor = resolve_regressor(mhr70_regressor_path, model_dir=model_dir)
     foreground_model = resolve_foreground_model(model_dir)
     PROGRESS.info("Preparing the 121-frame clip", extra={"fraction": 0.10})
-    motion_worker = None
-    skeleton_worker = None
     prefetch = None
     scratch = None
+    # GVHMR's imports (torch, Hydra, Lightning, ultralytics; ~4 s) load beside the clip decode.
+    gvhmr_imports = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gvhmr-imports")
     try:
-        # Both workers start now: their interpreters and imports (~4 s each) overlap the clip preparation and GVHMR.
-        # They start inside the try so a failed second start still ends the first (it would wait on stdin forever).
-        if not output.motion_dir.exists():
-            motion_worker = _start_worker("fdanyone.motion.worker", worker_python, str(gvhmr_root))
-        skeleton_worker = _start_worker("fdanyone.skeleton.worker", worker_python)
+        imported = gvhmr_imports.submit(preload_gvhmr, gvhmr_root) if not output.motion_dir.exists() else None
+        # Decoded once, on NVDEC; every stage reads these GPU frames.
         clip = decode_canonical_clip(
             video_path,
             num_frames=INFERENCE.num_frames,
             start_time=start_time,
             fps=canonical_fps,
+            device=device,
         )
         destination.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=f".{clip_name}.scratch-", dir=destination.parent))
-        clip_metadata = scratch / "canonical_clip.json"
-        clip.write_metadata(clip_metadata)
-        working_video = write_gvhmr_video(clip, scratch / "canonical_clip.mp4")
 
         with output.stage() as work:
             # The canonical clip (frame k at k / fps from start_time) rides on the record: observers log it on the run clock.
-            PROGRESS.info("Recovering human motion with GVHMR", extra={"fraction": 0.15, "canonical_clip": str(working_video)})
+            PROGRESS.info("Recovering human motion with GVHMR", extra={"fraction": 0.15, "canonical_clip": clip})
             if output.motion_dir.exists():
                 LOGGER.info("Reusing GVHMR motion from %s", output.motion_dir)
                 motion = MotionResult.load(output.motion_dir)
             else:
                 save_run_request(destination, request_options)
-                motion = _run_motion(
-                    working_video=working_video,
-                    output_dir=scratch / "gvhmr",
-                    gvhmr_root=gvhmr_root,
-                    device=device,
-                    worker_python=worker_python,
-                    clip_metadata=clip_metadata,
-                    cancel=cancel,
-                    started=motion_worker,
-                )
+                imported.result()
+                raise_if_stopped(cancel)
+                motion = run_gvhmr(clip=clip, output_dir=scratch / "gvhmr", gvhmr_root=gvhmr_root, device=device, cancel=cancel)
+                _free_cuda()
             if motion.gvhmr_revision != gvhmr_revision:
                 raise ConfigurationError(
                     f"GVHMR motion has revision {motion.gvhmr_revision}, expected {gvhmr_revision}. "
@@ -418,9 +212,10 @@ def run_pipeline(
             # contract has been materialized, keeping CLI/help and CPU tests light.
             from fdanyone.model.inference import generate_views
             from fdanyone.output_writer import write_output
+            from fdanyone.skeleton.pipeline import build_skeleton_conditioning
 
             if len(devices) == 1:
-                # Conditioning runs in a worker process; load the DiT and VAE here meanwhile.
+                # The DiT and VAE load on the CPU (a thread) while the conditioning is built.
                 from fdanyone.model.loader import GenerationPrefetch
 
                 prefetch = GenerationPrefetch(
@@ -430,37 +225,27 @@ def run_pipeline(
                     attention_backend=attention_backend,
                     vae_path=base_assets.vae,
                 )
-            conditioning = _build_conditioning(
-                working_video=working_video,
-                clip_metadata=clip_metadata,
-                motion_result_dir=output.motion_dir,
-                view_plan=view_plan,
-                output_dir=scratch / "conditioning",
-                regressor=regressor,
-                foreground_model=foreground_model,
+            PROGRESS.info("Building foreground masks and skeletons", extra={"fraction": 0.30})
+            raise_if_stopped(cancel)
+            conditioning = build_skeleton_conditioning(
+                motion=motion,
+                clip=clip,
+                regressor_path=regressor,
+                foreground_model_path=foreground_model,
                 gvhmr_root=gvhmr_root,
+                output_dir=scratch / "conditioning",
                 device=device,
-                worker_python=worker_python,
+                view_plan=view_plan,
                 cancel=cancel,
-                started=skeleton_worker,
-                # The stage's observers (the body rebuild and its Rerun log, ~2 s) run while the worker works.
-                while_running=lambda: PROGRESS.info("Building foreground masks and skeletons", extra={"fraction": 0.30}),
             )
-            if conditioning.num_frames != len(clip.frames) or (
-                conditioning.fps_num,
-                conditioning.fps_den,
-            ) != (
-                clip.fps_num,
-                clip.fps_den,
-            ):
-                raise ConfigurationError("Skeleton conditioning does not match the canonical clip timeline.")
-            # Re-decode the worker-produced source before it becomes a model tensor.
-            verify_lossless_video(clip, conditioning.source_video)
-            # Generation reads the verified working video. Only lightweight
-            # provenance is needed from the original full-resolution clip now.
+            _free_cuda()
+            # Generation reads the conditioning's GPU source view; only provenance is needed from the clip now. Its
+            # frames (~3 GB at 4K) go before the DiT loads: observers hold no reference past their stage.
             clip_info = clip.info
             del clip
+            _free_cuda()
             # The conditioning (camera ring, skeleton videos, source crop and mask) rides on the record: observers log it.
+            raise_if_stopped(cancel)
             PROGRESS.info("Generating target-view videos", extra={"fraction": 0.45, "conditioning": str(conditioning.root)})
             generated = generate_views(
                 conditioning=conditioning,
@@ -485,8 +270,7 @@ def run_pipeline(
                 pipeline_started=pipeline_started,
             )
     finally:
-        _discard_worker(motion_worker)
-        _discard_worker(skeleton_worker)
+        gvhmr_imports.shutdown(wait=True, cancel_futures=True)
         if prefetch is not None:
             prefetch.close()
         if scratch is not None:

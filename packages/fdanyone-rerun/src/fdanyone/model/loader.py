@@ -245,8 +245,8 @@ def _load_vae(path: Path, dtype):
 class GenerationPrefetch:
     """The DiT and the Wan VAE loading on background threads (CPU and disk work) while conditioning runs.
 
-    One run owns it: the pipeline starts it before skeleton conditioning, which runs in a worker process and leaves
-    this process and the GPU idle; generation takes each model once; ``close`` (in the run's ``finally``) cancels a
+    One run owns it: the pipeline starts it before skeleton conditioning, whose GPU work leaves the host's disk and
+    CPU free for the loads; generation takes each model once; ``close`` (in the run's ``finally``) cancels a
     load that has not started, waits for one in flight and drops whatever was not taken, so a failed or stopped run
     keeps no model alive.
     """

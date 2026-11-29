@@ -1,4 +1,4 @@
-"""Source and skeleton clips go through one chunked crop: the pose batch's device tensor equals the source's host one (CPU)."""
+"""Source and skeleton clips go through one chunked crop: the source view (bf16, as the VAE reads it) equals the pose batch's crop (CPU)."""
 
 from fractions import Fraction
 from pathlib import Path
@@ -28,12 +28,13 @@ def test_chunked_skeleton_prep_equals_the_source_path_and_one_whole_clip_batch(t
     monkeypatch.setenv("FDANYONE_CPU_MEDIA_PREP", "1")
     monkeypatch.setattr(pipeline, "MEDIA_PREP_CHUNK_FRAMES", 4)
     video: Path = _video(tmp_path / "clip.mp4", 10)
-    source = pipeline._video_tensor(video, 10, crop=CROP)
     frames = pipeline._decode_video_frames(video, 10)
+    source = pipeline._source_video(torch.stack(frames).permute(0, 3, 1, 2), CROP)
     skeleton = pipeline.Conditioning.prepare_skeleton(None, frames, SkeletonVideo(path=video, crop=CROP))  # pyrefly: ignore[bad-argument-type]
     whole = pipeline._crop_and_normalize(torch.stack(frames).permute(0, 3, 1, 2), CROP).permute(1, 0, 2, 3)
-    assert source.shape == (1, 3, 10, 24, 32)
-    assert torch.equal(source[0], skeleton)
+    assert source.shape == (1, 3, 10, 24, 32) and source.dtype == torch.bfloat16
+    assert source.is_contiguous(memory_format=torch.channels_last_3d)  # the layout the released VAE encode ran on
+    assert torch.equal(source[0], skeleton.to(torch.bfloat16))  # the VAE casts the float32 crop to bf16 itself
     assert torch.equal(skeleton, whole)
 
 

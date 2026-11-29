@@ -42,7 +42,7 @@ def test_detections_land_on_the_source_per_frame(tmp_path: Path) -> None:
 
 
 def _conditioning(root: Path) -> Path:
-    """A small skeleton-worker output: two target cameras, one RCP camera, their skeleton videos, the crop and the mask."""
+    """A small skeleton-stage output: two target cameras, one RCP camera, their skeleton videos, the crop and the mask."""
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
     from fdanyone.video import write_video
 
@@ -90,10 +90,10 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
 
 
 def test_the_viewer_masks_have_even_sides() -> None:
-    """A 1920x1084 clip's quarter is 480x271: odd, which 4:2:0 H.264 cannot encode (the skeleton worker would fail)."""
+    """A 1920x1084 clip's quarter is 480x271: odd, which 4:2:0 H.264 cannot encode (the skeleton stage would fail)."""
     from fdanyone.skeleton.pipeline import viewer_masks
 
-    assert viewer_masks(np.zeros((2, 1084, 1920), dtype=np.uint8)).shape == (2, 270, 480)
+    assert viewer_masks(torch.zeros((2, 1084, 1920), dtype=torch.uint8)).shape == (2, 270, 480)
 
 
 def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:

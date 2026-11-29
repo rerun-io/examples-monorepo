@@ -104,7 +104,7 @@ class Config:
 
 class _RunSlot:
     """One run on the GPU at a time. The slot is taken before a run's worker starts and released by that worker only
-    when its run has returned: the worker subprocess reaped, the prefetch closed and the observers detached. A Stop
+    when its run has returned: the prefetch closed, the stage's models freed and the observers detached. A Stop
     ends the request at once, so the slot, not Gradio's queue, keeps the next run out until then."""
 
     def __init__(self) -> None:

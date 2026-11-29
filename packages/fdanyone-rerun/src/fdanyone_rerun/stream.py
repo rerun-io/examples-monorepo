@@ -5,7 +5,7 @@ Each stage logs into its own catalog layer (``fdanyone_rerun.layers``) and switc
 1. Motion (layer ``base``): the input clip, the run's input properties and the progress log ("1 Detect"); once GVHMR's
    motion is saved, its person box, ViTPose crop and keypoints over the source (``detect``).
 2. Conditioning (``body``): the body in 3D and over the source ("2 Body").
-3. Skeletons (``skeletons``): once the skeleton worker is done, the planned ring, each view's skeleton video, the source
+3. Skeletons (``skeletons``): once the skeleton stage is done, the planned ring, each view's skeleton video, the source
    crop and BiRefNet's source mask ("3 Skeletons", until the first denoising step).
 4. Denoising (``denoise``): per-view previews on ``diffusion_step`` from upstream's step hook, the RCP reference
    proposals' too ("4 Denoising").
@@ -40,6 +40,7 @@ from fdanyone.assets import TAEW2_2
 from fdanyone.errors import raise_if_stopped
 from fdanyone.model.vae import load_tiny_decoder
 from fdanyone.motion.result import MotionResult
+from fdanyone.video import CanonicalClip
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
 from fdanyone_rerun.core import RunConfig, run_views
@@ -80,7 +81,7 @@ from fdanyone_rerun.rerun_log import (
 )
 
 MOTION_STAGE: str = "Recovering human motion with GVHMR"
-"""Upstream's progress label when the motion worker starts."""
+"""Upstream's progress label when GVHMR starts."""
 CONDITIONING_STAGE: str = "Building foreground masks and skeletons"
 """Upstream's progress label once GVHMR's motion is saved in the run directory."""
 GENERATION_STAGE: str = "Generating target-view videos"
@@ -125,7 +126,7 @@ class RunStreamer:
         self.person_summary: PersonSummary | None = None
         """The 4D person's training, once it has run."""
         self.stop: threading.Event = threading.Event()
-        """Set from another thread to cancel: a worker subprocess is stopped at once, the rest at the next stage or step."""
+        """Set from another thread to cancel: the run stops at its next stage boundary, batch or step."""
         self.output_dir: Path = Path()
         """Upstream's run directory, in a temp directory that lives as long as :meth:`run`."""
         self.seconds: dict[str, float] = {}
@@ -203,14 +204,14 @@ class RunStreamer:
 
         self._logging.append(self._logger.submit(run))
 
-    def on_stage(self, label: str, fraction: float, canonical_clip: Path | None, conditioning: Path | None = None) -> None:
+    def on_stage(self, label: str, fraction: float, canonical_clip: CanonicalClip | None, conditioning: Path | None = None) -> None:
         """Upstream's stage callback: log the canonical clip and the conditioning once each exists, and switch layer and
         layout at phase boundaries."""
         raise_if_stopped(self.stop)
         if label in STAGE_TIMINGS:
             self._next_stage(STAGE_TIMINGS[label])
         self.message(f"{fraction:4.0%} {label}")
-        # Upstream starts its next worker when this returns: the clip and the body log beside GVHMR and the skeletons.
+        # GVHMR starts when this returns: the clip logs beside it (NVENC, on the logging thread), the body beside the skeletons.
         if canonical_clip is not None:
             self._logging.append(self._logger.submit(log_canonical_clip, canonical_clip, self.layers.stream(BASE)))
         if label == CONDITIONING_STAGE:
@@ -220,7 +221,7 @@ class RunStreamer:
             self._begin(BODY, BODY_LAYOUT, progress=False)
             self._close_after(BODY, self._log_body)
         elif label == GENERATION_STAGE:
-            self._wait_for_logging()  # the canonical clip lives until the run ends, and the denoiser gets the CPU
+            self._wait_for_logging()  # the canonical clip's GPU frames are released before the DiT, and the denoiser gets the CPU
             self._end(BASE)
             if conditioning is not None:
                 # Upstream deletes its scratch when the run ends: hard links keep what the logging reads, beside the denoiser.

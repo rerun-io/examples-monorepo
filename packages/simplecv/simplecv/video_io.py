@@ -21,7 +21,7 @@ from cv2 import (
     CAP_PROP_POS_FRAMES,
 )
 from einops import rearrange
-from jaxtyping import UInt8
+from jaxtyping import Float64, UInt8
 
 from simplecv.image_types import BGRList, ImageBGR
 from simplecv.nvdec_444 import Nvdec444Decoder, converts_color_space
@@ -686,6 +686,27 @@ class TorchCodecVideoReader:
         video: UInt8[torch.Tensor, "b 3 h w"] = self._decode(lambda: self._decoder.get_frames_in_range(start, clamped_stop).data)
         video = self._maybe_resize(video)
         return video
+
+    def get_frames_in_range_with_pts(self, start: int, stop: int) -> tuple[UInt8[torch.Tensor, "b 3 h w"], Float64[np.ndarray, " b"]]:
+        """:meth:`get_frames_in_range` and each frame's presentation time in the source, in seconds.
+
+        A time-based sampler (nearest frame to a clock) needs the stream's own times, not ``index / fps``: variable
+        frame rate phone video drifts from it.
+
+        Raises:
+            ValueError: If the frame range is invalid, or the stream decodes on the 4:4:4 decoder (PyNvVideoCodec), which
+                reports no presentation times (open the reader on the CPU for such a stream).
+        """
+        if start < 0 or stop < start:
+            raise ValueError(f"invalid frame range [{start}, {stop})")
+        if isinstance(self._decoder, Nvdec444Decoder):
+            raise ValueError(f"{self._source}: the NVDEC 4:4:4 decoder reports no presentation times")
+        clamped_stop: int = min(stop, self._frame_cnt)
+        if start >= clamped_stop:
+            return self.get_frames_in_range(start, clamped_stop), np.zeros(0, dtype=np.float64)
+        decoder = self._decoder
+        batch = self._decode(lambda: decoder.get_frames_in_range(start, clamped_stop))
+        return self._maybe_resize(batch.data), batch.pts_seconds.numpy().astype(np.float64)
 
     def iter_chunks(
         self,

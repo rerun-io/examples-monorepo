@@ -92,7 +92,7 @@ def test_step_hook_sees_the_clean_estimate_and_views() -> None:
 def test_observers_detach_after_an_error() -> None:
     from fdanyone.model.denoise import STEP_HOOKS
 
-    stages: list[tuple[str, float, Path | None]] = []
+    stages: list[tuple[str, float, object]] = []
     progress: logging.Logger = logging.getLogger("fdanyone.progress")
     with pytest.raises(RuntimeError), observers(lambda label, fraction, clip, conditioning: stages.append((label, fraction, clip)), lambda *_: None):
         progress.info("Recovering human motion with GVHMR", extra={"fraction": 0.15})

@@ -611,3 +611,18 @@ class TestTorchCodecMultiVideoReaderChunks:
         )
 
         assert {kwargs["seek_mode"] for kwargs in decoder_kwargs} == {"approximate"}
+
+
+def test_frames_with_pts_report_the_stream_times(tmp_path: Path) -> None:
+    """Frame k of a 25 fps file is presented at k / 25 s, and the frames equal get_frames_in_range's."""
+    from torchcodec.encoders import VideoEncoder
+
+    frames: UInt8[torch.Tensor, "n 3 h w"] = (torch.arange(12, dtype=torch.uint8) * 20).view(12, 1, 1, 1).expand(12, 3, 32, 48).contiguous()
+    video: Path = tmp_path / "ramp.mp4"
+    VideoEncoder(frames, frame_rate=25).to_file(str(video), codec="libx264", pixel_format="yuv420p", crf=0)
+    reader = TorchCodecVideoReader(video, device="cpu", seek_mode="exact")
+    decoded, times = reader.get_frames_in_range_with_pts(3, 9)
+    assert np.allclose(times, np.arange(3, 9) / 25.0)
+    assert torch.equal(decoded, reader.get_frames_in_range(3, 9))
+    empty, no_times = reader.get_frames_in_range_with_pts(12, 20)
+    assert empty.shape[0] == 0 and no_times.shape == (0,)

@@ -13,7 +13,6 @@ Videos are ``rr.VideoStream`` samples (simplecv ``log_video``).
 """
 
 import colorsys
-import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -22,16 +21,18 @@ from pathlib import Path
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
+import torch
 from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
 from open4dgs.prior import depth_turbo
 from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
-from simplecv.rerun_log_utils import log_video
+from simplecv.rerun_log_utils import log_video, log_video_frames
 from torch import Tensor
 
 from fdanyone.motion.result import MotionResult
+from fdanyone.video import CanonicalClip
 from fdanyone_rerun.assets import gvhmr_root
 from fdanyone_rerun.catalog import (
     BODY_KEYPOINTS,
@@ -237,7 +238,7 @@ def _half_size_frames(video: Path) -> Iterator[ndarray]:
 
 
 def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
-    """The skeleton worker's output (``root``): the planned ring, each view's skeleton video (a half-size preview), the
+    """The skeleton stage's output (``root``): the planned ring, each view's skeleton video (a half-size preview), the
     source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
 
@@ -546,40 +547,31 @@ def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
 
 
 def _log_clip_frames(
-    frames: Iterator[ndarray] | tuple[ndarray, ...], fps: Fraction, recording: rr.RecordingStream, entity: str = f"{SOURCE_PINHOLE}/video"
+    frames: Iterator[ndarray] | tuple[ndarray, ...] | Tensor, fps: Fraction, recording: rr.RecordingStream, entity: str = f"{SOURCE_PINHOLE}/video"
 ) -> None:
     """Frames of the canonical clip at ``entity`` (by default the source camera's), frame k at k / fps: the clock of the
     body and the generated views.
 
-    Encoded once as 4:2:0 H.264 without B-frames, which every Rerun viewer decodes (the browser's too) and which the
-    recording takes packet for packet: upstream's own
-    clip is RGB-lossless High 4:4:4, which Rerun would pass through unchanged (~750 MB for a 4K clip).
+    ``frames``: RGB uint8 ``[frames, 3, h, w]`` (GPU frames are encoded on NVENC and never leave the GPU) or host
+    ``[h, w, 3]`` arrays. Encoded once as 4:2:0 H.264 without B-frames, which every Rerun viewer decodes (the browser's
+    too) and which the recording takes packet for packet.
     """
-    from fdanyone.video import write_video
-
-    with tempfile.TemporaryDirectory() as scratch:
-        # No transcode at logging; one encoder thread, so it never takes the cores a host-bound stage (training) needs.
-        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False, threads=1)
-        log_video(clip, Path(entity), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+    video: Tensor = frames if isinstance(frames, Tensor) else torch.from_numpy(np.stack(list(frames))).permute(0, 3, 1, 2)
+    log_video_frames(video, Path(entity), float(fps), VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 
-def log_canonical_clip(clip: Path, recording: rr.RecordingStream) -> None:
-    """Log upstream's canonical clip mp4 (its 121 frames from ``start_time``, as the pipeline's stage record hands it over)."""
-    import av
-
-    from fdanyone.video import iter_rgb_video
-
-    with av.open(str(clip)) as container:
-        fps: Fraction = Fraction(str(container.streams.video[0].average_rate))
-    _log_clip_frames(iter_rgb_video(clip), fps, recording)
+def log_canonical_clip(clip: CanonicalClip, recording: rr.RecordingStream) -> None:
+    """Log upstream's canonical clip (its 121 frames from ``start_time``, as the pipeline's stage record hands them over:
+    the decoded frames, on the GPU)."""
+    _log_clip_frames(clip.pixels, clip.fps, recording)
 
 
 def log_input_clip(video: Path, record: InputRecord, recording: rr.RecordingStream) -> None:
-    """Cut a finished run's canonical clip from its input video again (upstream's own sampling) and log it."""
+    """Cut a finished run's canonical clip from its input video again (upstream's own sampling, on NVDEC) and log it."""
     from fdanyone.video import decode_canonical_clip
 
     canonical = decode_canonical_clip(video, num_frames=record.num_frames, start_time=record.start_time_seconds, fps=record.frame_rate)
-    _log_clip_frames(canonical.rgb_frames, canonical.fps, recording)
+    _log_clip_frames(canonical.pixels, canonical.fps, recording)
 
 
 def log_cameras(rig: CameraRig, output_dir: Path, recording: rr.RecordingStream) -> None:

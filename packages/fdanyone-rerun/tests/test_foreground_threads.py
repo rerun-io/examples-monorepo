@@ -1,4 +1,5 @@
-"""Threaded BiRefNet pre/post-processing gives the masks of the released serial loop (CPU, a stand-in model)."""
+"""BiRefNet's pre/post-processing on the clip's (GPU) frames gives the masks of the released PIL loop within the
+resizes' one-level rounding (CPU, a stand-in model): torch's antialiased bilinear resize is PIL's filter, rounded differently."""
 
 from pathlib import Path
 
@@ -36,12 +37,21 @@ def _released(frames: tuple[np.ndarray, ...], batch_size: int) -> np.ndarray:
     return np.stack(output)
 
 
-def test_threaded_masks_match_the_serial_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_device_masks_match_the_released_pil_loop(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import transformers
 
     monkeypatch.setattr(transformers.AutoModelForImageSegmentation, "from_pretrained", lambda *_a, **_k: _Model())
     monkeypatch.setattr(foreground, "FOREGROUND", type("F", (), {"image_size": (64, 48), "batch_size": 4})())
     generator = np.random.default_rng(0)
-    frames = tuple(generator.integers(0, 256, (150, 90, 3), dtype=np.uint8) for _ in range(11))
-    masks = foreground.predict_foreground_masks(frames, tmp_path, "cpu", batch_size=4)
-    np.testing.assert_array_equal(masks, _released(frames, 4))
+    # Smooth frames, as video is: pure noise would let the stand-in model (a linear map of the pixels) turn the two
+    # resizers' +-1 rounding into several levels.
+    coarse = torch.from_numpy(generator.integers(0, 256, (11, 3, 15, 9), dtype=np.uint8)).float()
+    smooth = torch.nn.functional.interpolate(coarse, size=(150, 90), mode="bilinear", align_corners=False).round().to(torch.uint8)
+    frames = tuple(np.ascontiguousarray(frame.permute(1, 2, 0).numpy()) for frame in smooth)
+    pixels = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
+    masks = foreground.predict_foreground_masks(pixels, tmp_path, batch_size=4)
+    assert masks.shape == (11, 150, 90) and masks.dtype == torch.uint8 and masks.device == pixels.device
+    difference = np.abs(masks.numpy().astype(np.int16) - _released(frames, 4).astype(np.int16))
+    # The resizes agree within one level (two passes, rounded between, as Pillow); the stand-in's gain (3 / 0.229 + 1 / 0.224
+    # per unit, ~4.4 output levels per input level at the sigmoid's steepest) turns that into a few output levels.
+    assert difference.max() <= 6 and difference.mean() < 0.3, (difference.max(), difference.mean())

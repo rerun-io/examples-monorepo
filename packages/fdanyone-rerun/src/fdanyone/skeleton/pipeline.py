@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from multiprocessing import get_context
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -20,7 +21,7 @@ from jaxtyping import Float32
 
 from fdanyone.assets import BIREFNET_REPO_ID, BIREFNET_REVISION, DOWNLOAD_COMMAND
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
-from fdanyone.errors import AssetError, FourDAnyoneError
+from fdanyone.errors import AssetError, FourDAnyoneError, raise_if_stopped
 from fdanyone.foreground import predict_foreground_masks
 from fdanyone.geometry.cameras import (
     CAMERA_FRAME,
@@ -39,7 +40,7 @@ from fdanyone.motion.result import MotionResult
 from fdanyone.skeleton.keypoints import KEYPOINT_NAMES
 from fdanyone.skeleton.renderer import estimate_body_height, projected_body_scales, render_goliath40
 from fdanyone.vendor.pytorch3d_compat import install_if_needed as install_pytorch3d_compat
-from fdanyone.video import CanonicalClip, read_rgb_video, write_lossless_video, write_video
+from fdanyone.video import CanonicalClip, read_rgb_video, write_video
 from fdanyone.views import ViewPlan
 
 if TYPE_CHECKING:
@@ -54,10 +55,12 @@ class SkeletonVideo:
     crop: Crop
 
 
-@dataclass(frozen=True)
+@dataclass
 class Conditioning:
+    """What the skeleton stage hands to generation: the camera rig and skeleton videos under ``root`` and the source
+    crop, already on the GPU."""
+
     root: Path
-    source_video: Path
     source_crop: Crop
     target_skeletons: tuple[SkeletonVideo, ...]
     rcp_skeletons: tuple[SkeletonVideo, ...]
@@ -65,9 +68,17 @@ class Conditioning:
     fps_num: int
     fps_den: int
     num_frames: int
+    source_video: Tensor | None
+    """The model's source view: bf16 ``[1, 3, frames, height, width]`` in [-1, 1] (channels-last 3D, the layout the
+    released VAE encode ran on), on the clip's device; None once :meth:`take_source_video` has handed it over."""
 
-    def load_source_tensor(self):
-        return _video_tensor(self.source_video, self.num_frames, crop=self.source_crop)
+    def take_source_video(self) -> Tensor:
+        """The source view, released from the conditioning (it is ~0.7 GB of GPU memory that only the VAE encode reads)."""
+
+        if self.source_video is None:
+            raise FourDAnyoneError("The source view was already handed to the VAE.")
+        video, self.source_video = self.source_video, None
+        return video
 
     def decode_skeleton_frames(self, skeleton: SkeletonVideo) -> list[Tensor]:
         """The skeleton video's uint8 ``[height, width, 3]`` frames on the CPU (thread-safe: no CUDA)."""
@@ -84,57 +95,6 @@ class Conditioning:
         import torch
 
         return torch.cat(list(_prepared_chunks(frames, skeleton.crop))).permute(1, 0, 2, 3)
-
-    @classmethod
-    def load(cls, directory: str | Path) -> Conditioning:
-        root = Path(directory).expanduser().resolve()
-        camera_payload = json.loads((root / "cameras.json").read_text())
-        metadata = json.loads((root / "metadata.json").read_text())
-        try:
-            view_plan = ViewPlan.from_dict(metadata["view_plan"])
-        except (KeyError, TypeError) as exc:
-            raise FourDAnyoneError("Conditioning artifacts have no valid view plan.") from exc
-        records = camera_payload["cameras"]
-        if [int(record["camera_id"]) for record in records] != list(range(view_plan.num_target_views)):
-            raise FourDAnyoneError("Target conditioning cameras are not in canonical order.")
-        for record, view in zip(records, view_plan.target_views, strict=True):
-            if (
-                int(record.get("layer_index", -1)) != view.layer_index
-                or int(record.get("pitch_degrees", 1000)) != view.pitch
-                or abs(float(record.get("yaw_degrees", 1000.0)) - view.yaw) > 1e-8
-            ):
-                raise FourDAnyoneError("Target conditioning cameras do not match the resolved view layout.")
-        if camera_payload.get("front_camera_ids") != list(view_plan.front_camera_ids):
-            raise FourDAnyoneError("Target conditioning has the wrong frontal-camera IDs.")
-        rcp_records = camera_payload.get("rcp_cameras", [])
-        if [int(record["camera_id"]) for record in rcp_records] != list(view_plan.rcp_camera_ids):
-            raise FourDAnyoneError("RCP conditioning cameras do not match the resolved view plan.")
-
-        def skeletons(camera_records: list[dict]) -> tuple[SkeletonVideo, ...]:
-            return tuple(
-                SkeletonVideo(root / record["skeleton_video"], Crop(**record["crop"])) for record in camera_records
-            )
-
-        target_skeletons = skeletons(records)
-        rcp_skeletons = skeletons(rcp_records)
-        required = (
-            root / metadata["source_video"],
-            *(item.path for item in (*target_skeletons, *rcp_skeletons)),
-        )
-        missing = [str(path) for path in required if not path.is_file()]
-        if missing:
-            raise FourDAnyoneError(f"Conditioning artifacts are incomplete: {missing}.")
-        return cls(
-            root=root,
-            source_video=root / metadata["source_video"],
-            source_crop=Crop(**metadata["source_crop"]),
-            target_skeletons=target_skeletons,
-            rcp_skeletons=rcp_skeletons,
-            view_plan=view_plan,
-            fps_num=int(metadata["fps_num"]),
-            fps_den=int(metadata["fps_den"]),
-            num_frames=int(metadata["num_frames"]),
-        )
 
 
 @dataclass(frozen=True)
@@ -213,18 +173,20 @@ def _prepared_chunks(frames: list[Tensor], crop: Crop | None) -> Iterator[Tensor
         yield _crop_and_normalize(batch, crop)
 
 
-def _video_tensor(path: Path, num_frames: int, *, crop: Crop | None = None):
-    """Decode a whole clip and crop/resize it in GPU batches instead of one CPU bicubic per frame.
-
-    Returns ``[1, 3, frames, height, width]`` float32 in [-1, 1] on the CPU; each GPU batch is copied out as it is
-    made, so the device holds one batch at a time.
-    """
+def _source_video(pixels: Tensor, crop: Crop) -> Tensor:
+    """The source crop of the GPU clip as the VAE's input: bf16 ``[1, 3, frames, height, width]`` in [-1, 1],
+    channels-last 3D; cropped and resized ``MEDIA_PREP_CHUNK_FRAMES`` at a time, on the clip's device."""
 
     import torch
 
-    frames = _decode_video_frames(path, num_frames)
-    output = [chunk.cpu() for chunk in _prepared_chunks(frames, crop)]
-    return torch.cat(output).permute(1, 0, 2, 3).unsqueeze(0).contiguous()
+    frames = pixels.shape[0]
+    video = torch.empty(
+        (1, 3, frames, crop.output_height, crop.output_width), dtype=torch.bfloat16, device=pixels.device, memory_format=torch.channels_last_3d
+    )
+    for start in range(0, frames, MEDIA_PREP_CHUNK_FRAMES):
+        chunk = _crop_and_normalize(pixels[start : start + MEDIA_PREP_CHUNK_FRAMES], crop)
+        video[0, :, start : start + chunk.shape[0]] = chunk.permute(1, 0, 2, 3)
+    return video
 
 
 def _safe_regressor_metadata(support_shape: tuple[int, ...]) -> dict[str, int | str]:
@@ -460,7 +422,7 @@ SOURCE_MASK_VIDEO: str = "source_mask.mp4"
 """BiRefNet's source masks at a quarter of the clip's size, for viewing only."""
 
 
-def viewer_masks(masks: np.ndarray) -> np.ndarray:
+def viewer_masks(masks: Tensor) -> Tensor:
     """The masks at a quarter of their size, trimmed to even sides (4:2:0 H.264 needs them)."""
     quarter = masks[:, ::4, ::4]
     return quarter[:, : quarter.shape[1] // 2 * 2, : quarter.shape[2] // 2 * 2]
@@ -476,16 +438,19 @@ def build_skeleton_conditioning(
     output_dir: str | Path,
     device: str,
     view_plan: ViewPlan,
+    cancel: Event | None = None,
 ) -> Conditioning:
-    """Build source, RCP, and target conditioning on one camera grid."""
+    """Build source, RCP, and target conditioning on one camera grid; a set ``cancel`` stops between its steps."""
 
     gvhmr_root, _ = validate_gvhmr(gvhmr_root)
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
 
     LOGGER.info("Estimating source foreground masks with BiRefNet")
-    masks = predict_foreground_masks(clip.rgb_frames, foreground_model_path, device)
+    masks = predict_foreground_masks(clip.pixels, foreground_model_path)
+    raise_if_stopped(cancel)
     geometry = _body_geometry(motion, Path(regressor_path), gvhmr_root, device)
+    raise_if_stopped(cancel)
     input_framing = analyze_input_framing(
         geometry.keypoints_incam,
         KEYPOINT_NAMES,
@@ -607,9 +572,9 @@ def build_skeleton_conditioning(
             pool.submit(_write_skeleton_video, skeleton_job(camera, skeleton_root / f"{camera.camera_id:02d}.mp4"))
             for camera in raw_target_cameras
         ]
-        source_video = write_lossless_video(clip, root / "source.mkv")
+        source_video = _source_video(clip.pixels, source_crop)
         # The masks at quarter size for the run's Rerun view (the pool's encodes cover it); generation does not read it.
-        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks)), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast", b_frames=False)
+        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks).cpu().numpy()), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast", b_frames=False)
         target_paths = tuple(future.result() for future in target_futures)
     cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
@@ -681,7 +646,6 @@ def build_skeleton_conditioning(
             "num_frames": motion.num_frames,
             "fps_num": clip.fps_num,
             "fps_den": clip.fps_den,
-            "source_video": source_video.name,
             "source_crop": asdict(source_crop),
             "source_crop_policy": {
                 "subject": "fmask",

@@ -149,7 +149,7 @@ def read_run_metadata(output_dir: Path) -> RunMetadata:
 @serde
 @dataclass(frozen=True, slots=True)
 class ConditioningCamera:
-    """One camera of the skeleton worker's ``cameras.json`` (a target view or an RCP reference)."""
+    """One camera of the skeleton stage's ``cameras.json`` (a target view or an RCP reference)."""
 
     camera_id: int
     layer_index: int
@@ -181,7 +181,7 @@ class ConditioningCamera:
 @serde
 @dataclass(frozen=True, slots=True)
 class ConditioningRig:
-    """The skeleton worker's ``cameras.json``: the planned ring, known before generation starts."""
+    """The skeleton stage's ``cameras.json``: the planned ring, known before generation starts."""
 
     cameras: list[ConditioningCamera]
     rcp_cameras: list[ConditioningCamera]
@@ -203,7 +203,7 @@ class SourceCrop:
 @serde
 @dataclass(frozen=True, slots=True)
 class ConditioningMetadata:
-    """The skeleton worker's ``metadata.json``: the fields we read."""
+    """The skeleton stage's ``metadata.json``: the fields we read."""
 
     fps_num: int
     fps_den: int
@@ -216,7 +216,7 @@ class ConditioningMetadata:
 
 
 def read_conditioning(root: Path) -> tuple[ConditioningRig, ConditioningMetadata]:
-    """Read the skeleton worker's ``cameras.json`` and ``metadata.json`` in ``root``."""
+    """Read the skeleton stage's ``cameras.json`` and ``metadata.json`` in ``root``."""
     rig_path: Path = root / "cameras.json"
     metadata_path: Path = root / "metadata.json"
     try:

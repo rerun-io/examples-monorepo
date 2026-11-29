@@ -1,81 +1,67 @@
-"""Pinned BiRefNet inference over the canonical source clip."""
+"""Pinned BiRefNet inference over the canonical source clip, on the clip's own (GPU) frames."""
 
 from __future__ import annotations
 
 import gc
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-import numpy as np
-from PIL import Image
+from typing import TYPE_CHECKING
 
 from fdanyone.config import FOREGROUND
 
-FOREGROUND_CPU_THREADS: int = 8
-"""Threads for BiRefNet's per-frame PIL pre- and post-processing."""
+if TYPE_CHECKING:
+    from torch import Tensor
+
+IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
 
 def predict_foreground_masks(
-    frames: tuple[np.ndarray, ...],
+    frames: Tensor,
     model_path: str | Path,
-    device: str,
     *,
     batch_size: int = FOREGROUND.batch_size,
-) -> np.ndarray:
-    """Return full-raster 8-bit foreground masks for the canonical clip."""
+) -> Tensor:
+    """Full-raster 8-bit foreground masks ``[frames, height, width]`` of RGB uint8 ``[frames, 3, height, width]``
+    ``frames``, computed and returned on the frames' device.
+
+    Upstream's PIL steps on the GPU (``simplecv.ops.gpu_image.pil_resize``): an antialiased bilinear resize to the model size (torchvision's Resize on a PIL
+    image), ImageNet normalisation, fp16 BiRefNet, the sigmoid truncated to 8 bits (``to_pil_image``), then a bicubic
+    resize back to the clip's raster (Pillow's default).
+    """
 
     import torch
-    from torchvision import transforms
-    from torchvision.transforms.functional import to_pil_image
+    from simplecv.ops.gpu_image import pil_resize
     from transformers import AutoModelForImageSegmentation
 
-    if not frames:
-        raise ValueError("Foreground inference requires at least one frame.")
+    if frames.ndim != 4 or frames.shape[0] == 0 or frames.shape[1] != 3 or frames.dtype != torch.uint8:
+        raise ValueError(f"Foreground frames must be RGB uint8 [frames, 3, height, width], got {tuple(frames.shape)} {frames.dtype}.")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive.")
-    shape = frames[0].shape
-    if any(frame.dtype != np.uint8 or frame.shape != shape for frame in frames):
-        raise ValueError("Foreground frames must share one RGB uint8 raster.")
-
+    device = frames.device
+    height, width = frames.shape[-2:]
     model = AutoModelForImageSegmentation.from_pretrained(
         str(Path(model_path).expanduser().resolve()),
         local_files_only=True,
         trust_remote_code=True,
     )
     model = model.eval().half().to(device)
-    transform = transforms.Compose(
-        [
-            transforms.Resize(FOREGROUND.image_size),
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ]
-    )
-
-    def prepare(frame: np.ndarray):
-        return transform(Image.fromarray(frame, mode="RGB"))
-
-    def finish(prediction) -> np.ndarray:
-        mask = to_pil_image(prediction).resize((shape[1], shape[0])).convert("L")
-        return np.asarray(mask, dtype=np.uint8).copy()
-
-    # PIL resizes without the GIL: the 4K -> 1024 px inputs and the 1024 px -> 4K masks (~80 ms a frame each) run on
-    # threads, ahead of and behind the GPU batches, with the same per-frame operations.
-    output: list[np.ndarray] = []
-    with ThreadPoolExecutor(max_workers=FOREGROUND_CPU_THREADS, thread_name_prefix="foreground") as pool:
-        prepared = pool.map(prepare, frames)
-        finished = []
-        try:
-            for start in range(0, len(frames), batch_size):
-                batch = [next(prepared) for _ in range(min(batch_size, len(frames) - start))]
-                inputs = torch.stack(batch).to(device=device, dtype=torch.float16)
-                with torch.inference_mode():
-                    predictions = model(inputs)[-1].sigmoid().cpu()
-                finished.extend(pool.submit(finish, prediction) for prediction in predictions)
-                del inputs, predictions
-            output = [future.result() for future in finished]
-        finally:
-            del model
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-    return np.stack(output)
+    mean = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(IMAGENET_STD, device=device).view(1, 3, 1, 1)
+    masks = torch.empty((frames.shape[0], height, width), dtype=torch.uint8, device=device)
+    try:
+        with torch.inference_mode():
+            for start in range(0, frames.shape[0], batch_size):
+                batch = frames[start : start + batch_size].float()
+                inputs = ((pil_resize(batch, FOREGROUND.image_size, "bilinear") / 255.0 - mean) / std).half()
+                predictions = model(inputs)[-1].sigmoid()  # in the model's fp16, as upstream
+                quantised = predictions.mul(255.0).to(torch.uint8).float()  # to_pil_image truncates
+                # Pillow's resize defaults to bicubic; torch's antialiased bicubic is Pillow's kernel (a = -0.5).
+                full = pil_resize(quantised, (height, width), "bicubic")
+                masks[start : start + batch_size] = full[:, 0].to(torch.uint8)
+                del batch, inputs, predictions, quantised, full
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return masks

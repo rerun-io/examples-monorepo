@@ -18,18 +18,19 @@ from typing import Literal, TypeAlias
 import torch
 
 from fdanyone.errors import ConfigurationError
-from fdanyone.video import validate_clip_options
+from fdanyone.video import CanonicalClip, validate_clip_options
 from fdanyone.views import resolve_view_plan
 from fdanyone_rerun.assets import EXAMPLE_VIDEO, gvhmr_root, model_dir
 from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
 AttentionChoice: TypeAlias = Literal["auto", "sageattention", "sdpa", "flash_attn_3"]
-StageCallback: TypeAlias = Callable[[str, float, Path | None, Path | None], None]
+StageCallback: TypeAlias = Callable[[str, float, CanonicalClip | None, Path | None], None]
 """``on_stage(label, fraction, canonical_clip, conditioning)``: an upstream stage starts; ``fraction`` is its 0-1 position
-in the run; ``canonical_clip`` is the run's 121-frame clip (an mp4, frame k at k / fps) and ``conditioning`` the skeleton
-worker's output directory (camera ring, skeleton videos, source crop and mask) on the stage that publishes each, else
-None. Both live in upstream's scratch directory: read them before the run ends (it deletes them)."""
+in the run; ``canonical_clip`` is the run's 121-frame clip (its decoded frames on the GPU, frame k at k / fps) and
+``conditioning`` the skeleton stage's output directory (camera ring, skeleton videos, source crop and mask) on the stage
+that publishes each, else None. The directory lives in upstream's scratch directory (read it before the run ends: it is
+deleted); the clip's frames are freed before generation, so an observer must not keep them past the conditioning."""
 StepCallback: TypeAlias = Callable[[int, tuple[int, ...] | None, torch.Tensor], None]
 """``on_step(step_index, view_indices, clean_estimate)``: one group finished a denoising step (STEP_HOOKS)."""
 
@@ -119,9 +120,9 @@ class _ProgressHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         fraction: float = float(getattr(record, "fraction", 0.0))
-        clip: str | None = getattr(record, "canonical_clip", None)
+        clip: CanonicalClip | None = getattr(record, "canonical_clip", None)
         conditioning: str | None = getattr(record, "conditioning", None)
-        self.on_stage(record.getMessage(), fraction, None if clip is None else Path(clip), None if conditioning is None else Path(conditioning))
+        self.on_stage(record.getMessage(), fraction, clip, None if conditioning is None else Path(conditioning))
 
 
 @contextmanager
