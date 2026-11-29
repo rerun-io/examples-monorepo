@@ -27,10 +27,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from gsplat.utils import depth_to_normal
 from jaxtyping import Bool, Float16, Float32, Int64, UInt8
+from numpy import ndarray
 from torch import Tensor
 
 from open4dgs.strided import STRIDE_OFFSETS, strided_intrinsics, strided_pixels
@@ -107,6 +109,15 @@ class ClipPriors:
     """Metric MoGe-2 z-depth, metres; 0 where MoGe-2 is invalid."""
     normals: tuple[UInt8[Tensor, "frames h w 3"], ...]
     """Camera-frame (RDF) normals as ``127.5 + 127.5 n``; (0, 0, 0) where invalid."""
+
+
+def depth_turbo(depth: Float32[ndarray, "*shape"], lo: float, hi: float) -> UInt8[ndarray, "*shape 3"]:
+    """Depth in ``[lo, hi]`` as a turbo colour map, RGB; no depth (0) stays black."""
+    import cv2
+
+    scaled: ndarray = np.clip((depth - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+    rgb: ndarray = cv2.applyColorMap((scaled * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
+    return np.where((depth > 0)[..., None], rgb, 0).astype(np.uint8)
 
 
 def encode_normals(normals: Float32[Tensor, "... 3"], valid: Bool[Tensor, "..."]) -> UInt8[Tensor, "... 3"]:

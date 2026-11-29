@@ -15,18 +15,21 @@ Videos are ``rr.VideoStream`` samples (simplecv ``log_video``).
 import colorsys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float32, Float64, UInt8, UInt32
+from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
+from open4dgs.prior import depth_turbo
+from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
 from simplecv.rerun_log_utils import log_video
+from torch import Tensor
 
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import gvhmr_root
@@ -260,10 +263,18 @@ PERSON_EYE_DISTANCE: float = 0.9
 """The 4D person view's eye: this many times the cameras' distance from the person's middle."""
 TRAIN_TIMELINE: str = "train_step"
 """Optimizer steps of the person's training."""
-TRAIN_PREVIEW: str = "/train/preview"
+TRAIN_PREVIEW_FRONT: str = "/train/preview/front"
 """The front view rendered from the model as it trains."""
-TRAIN_LOSS: str = "/train/loss_rgb"
-"""TRiGS' RGB loss."""
+TRAIN_PREVIEW_SIDE: str = "/train/preview/side"
+"""A view a quarter of the ring from the front, rendered as it trains."""
+TRAIN_SCALARS: str = "/train/scalars"
+"""Every scalar the trainer records (``loss/rgb``, the prior and regularizer terms, ...), at ``<name>``."""
+TRAIN_SPLATS: str = "/train/splats"
+"""A snapshot of the Gaussians at the clip's middle frame every few thousand steps (``GaussianSplats3D``)."""
+MATTES: str = "/mattes"
+"""Each view's BiRefNet matte at ``<NN>/video``; outside the rig, so no 3D view draws it in the view's frustum."""
+PRIOR: str = "/prior"
+"""MoGe-2 maps per view at half size: ``<NN>/depth/video`` (turbo colour map) and ``<NN>/normals/video``."""
 PREVIEWS: str = "/previews"
 """``previews/<NN>``: each view's x_0 estimate per denoising step, on ``diffusion_step``."""
 DIFFUSION_TIMELINE: str = "diffusion_step"
@@ -374,14 +385,39 @@ def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None
 
 
 def training_blueprint() -> rrb.Blueprint:
-    """Phase 5 (the 4D person trains): the front view rendered every few hundred steps, the loss and the progress log."""
+    """Phase 8 (the 4D person trains): a front and a side render every few hundred steps, the Gaussians in 3D, every
+    loss term and the progress log."""
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial2DView(origin=TRAIN_PREVIEW, name="Front view, as it trains"),
-            rrb.Vertical(rrb.TimeSeriesView(origin=TRAIN_LOSS, name="RGB loss"), rrb.TextLogView(origin=PROGRESS, name="Progress")),
+            rrb.Vertical(
+                rrb.Horizontal(
+                    rrb.Spatial2DView(origin=TRAIN_PREVIEW_FRONT, name="Front view, as it trains"),
+                    rrb.Spatial2DView(origin=TRAIN_PREVIEW_SIDE, name="Side view, as it trains"),
+                ),
+                rrb.Spatial3DView(origin=TRAIN_SPLATS, name="Gaussians (middle frame)"),
+            ),
+            rrb.Vertical(rrb.TimeSeriesView(origin=TRAIN_SCALARS, name="Losses"), rrb.TextLogView(origin=PROGRESS, name="Progress")),
             column_shares=[2.0, 1.0],
         ),
         _time_panel(TRAIN_TIMELINE, playing=False),
+        collapse_panels=True,
+    )
+
+
+def mattes_blueprint(num_views: int) -> rrb.Blueprint:
+    """Phase 6 (the person's mattes): each generated view above its BiRefNet matte."""
+    return rrb.Blueprint(
+        rrb.Vertical(_grid(num_views, pinhole_entity, "video"), _grid(num_views, lambda view: f"{MATTES}/{view:02d}")),
+        _time_panel(VIDEO_TIME, playing=False),
+        collapse_panels=True,
+    )
+
+
+def prior_blueprint(num_views: int) -> rrb.Blueprint:
+    """Phase 7 (the MoGe-2 prior): each view's depth above its normals."""
+    return rrb.Blueprint(
+        rrb.Vertical(_grid(num_views, lambda view: f"{PRIOR}/{view:02d}/depth"), _grid(num_views, lambda view: f"{PRIOR}/{view:02d}/normals")),
+        _time_panel(VIDEO_TIME, playing=False),
         collapse_panels=True,
     )
 
@@ -411,6 +447,8 @@ BODY_LAYOUT: str = "2 Body"
 SKELETONS_LAYOUT: str = "3 Skeletons"
 DENOISING_LAYOUT: str = "4 Denoising"
 VIEWS_LAYOUT: str = "5 Views"
+MATTES_LAYOUT: str = "6 Mattes"
+PRIOR_LAYOUT: str = "7 MoGe-2 prior"
 TRAINING_LAYOUT: str = "8 Training"
 PERSON_LAYOUT: str = "9 4D person"
 """The stage layouts' names on the catalog: numbered in stage order, so the viewer's dropdown lists them in order."""
@@ -433,6 +471,10 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
             return diffusion_blueprint(num_views, references)
         case "5 Views":
             return result_blueprint(num_views)
+        case "6 Mattes":
+            return mattes_blueprint(num_views)
+        case "7 MoGe-2 prior":
+            return prior_blueprint(num_views)
         case "8 Training":
             return training_blueprint()
         case "9 4D person" if rig is not None:
@@ -445,8 +487,62 @@ def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int 
     looks from between its first two cameras). The last one is the run's final layout."""
     names: tuple[str, ...] = (DETECT_LAYOUT, BODY_LAYOUT, SKELETONS_LAYOUT, DENOISING_LAYOUT, VIEWS_LAYOUT)
     if person_rig is not None:
-        names += (TRAINING_LAYOUT, PERSON_LAYOUT)
+        names += (MATTES_LAYOUT, PRIOR_LAYOUT, TRAINING_LAYOUT, PERSON_LAYOUT)
     return [(name, stage_layout(name, num_views, person_rig, references)) for name in names]
+
+
+def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:
+    """One view's BiRefNet mattes."""
+    _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{MATTES}/{view:02d}/video")
+
+
+def log_prior_view(
+    view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"], fps: Fraction, recording: rr.RecordingStream
+) -> None:
+    """One view's MoGe-2 depth (turbo, over the view's own 1-99 % range) and normals, at half size."""
+    height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
+    metres: Float32[ndarray, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float().numpy()  # sliced before widening
+    valid: Float32[ndarray, " n"] = metres[metres > 0]
+    lo, hi = (float(v) for v in np.percentile(valid, [1, 99])) if valid.size else (0.0, 1.0)
+    _log_clip_frames((depth_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+    half: UInt8[ndarray, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width].numpy()
+    _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
+
+
+@dataclass(frozen=True, slots=True)
+class TrainStep:
+    """What a training step hands over to show, already on the CPU: the training thread only renders and copies."""
+
+    step: int
+    scalars: dict[str, tuple[int, float]]
+    """Each trainer scalar's latest ``(step, value)``; empty between reports."""
+    renders: dict[str, UInt8[ndarray, "h w 3"]]
+    """Renders by entity (front, side); empty between previews."""
+    snapshot: FrameSplats | None
+    """The most opaque Gaussians at the clip's middle frame; None between snapshots."""
+    histories: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
+    """Whole ``(step, value)`` series the trainer only hands over at the end (the prior loss's terms)."""
+
+
+def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
+    """One training step's scalars, JPEG renders and snapshot, on ``train_step``."""
+    for name, (at, value) in step.scalars.items():
+        recording.set_time(TRAIN_TIMELINE, sequence=at)
+        recording.log(f"{TRAIN_SCALARS}/{name}", rr.Scalars(value))
+    for name, series in step.histories.items():
+        recording.send_columns(
+            f"{TRAIN_SCALARS}/{name}",
+            indexes=[rr.TimeColumn(TRAIN_TIMELINE, sequence=[at for at, _ in series])],
+            columns=rr.Scalars.columns(scalars=[value for _, value in series]),
+        )
+    recording.set_time(TRAIN_TIMELINE, sequence=step.step)
+    for entity, rgb in step.renders.items():
+        recording.log(entity, rr.Image(rgb).compress(jpeg_quality=85))
+    if step.snapshot is not None:
+        splats: FrameSplats = step.snapshot
+        recording.log(TRAIN_SPLATS, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)  # outside /world: its own up axis
+        recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers, scales=splats.scales, quaternions=splats.quaternions, colors=splats.colors))
+    recording.reset_time()
 
 
 def _log_clip_frames(
@@ -462,7 +558,8 @@ def _log_clip_frames(
     from fdanyone.video import write_video
 
     with tempfile.TemporaryDirectory() as scratch:
-        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False)  # no transcode at logging
+        # No transcode at logging; one encoder thread, so it never takes the cores a host-bound stage (training) needs.
+        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False, threads=1)
         log_video(clip, Path(entity), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 

@@ -12,7 +12,7 @@ import dataclasses
 import hashlib
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, TypeAlias
 
@@ -22,7 +22,7 @@ import pyarrow as pa
 import rerun as rr
 import torch
 from datafusion import col
-from jaxtyping import Float32, Int64
+from jaxtyping import Float16, Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_layers import atomic_recording, ensure_dataset, register_layer
@@ -51,9 +51,15 @@ TORCH_PREDICTOR: str = "MoGeV2TorchPredictor fp16 autocast"
 
 
 def compute_clip_priors(
-    clip: MultiViewClip, camera_names: Sequence[str], predictor: object, batch_size: int = 8, device: torch.device | None = None
+    clip: MultiViewClip,
+    camera_names: Sequence[str],
+    predictor: object,
+    batch_size: int = 8,
+    device: torch.device | None = None,
+    on_view: Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None] | None = None,
 ) -> ClipPriors:
-    """MoGe-2 maps for ``camera_names`` at every clip frame, from the clip's own (undistorted, resized) frames."""
+    """MoGe-2 maps for ``camera_names`` at every clip frame, from the clip's own (undistorted, resized) frames;
+    ``on_view(position, depth, normals)`` gets each view's maps as soon as they exist."""
     dev: torch.device = device if device is not None else torch.device("cuda")
     depths: list[Tensor] = []
     normals: list[Tensor] = []
@@ -72,6 +78,8 @@ def compute_clip_priors(
             n_parts.append(encode_normals(out.normals_bhw3, valid).cpu())
         depths.append(torch.cat(d_parts))
         normals.append(torch.cat(n_parts))
+        if on_view is not None:
+            on_view(len(depths) - 1, depths[-1], normals[-1])
     return ClipPriors(camera_names=tuple(camera_names), frame_indices=clip.frame_indices.clone(), depth=tuple(depths), normals=tuple(normals))
 
 

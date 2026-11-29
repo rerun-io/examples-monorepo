@@ -26,14 +26,14 @@ def _short(steps: int) -> "PersonConfig":
 def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Path) -> None:
     from rerun.chunk import RrdReader
 
-    from fdanyone_rerun.person4d import log_person, train_person
-    from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW
+    from fdanyone_rerun.person4d import inline_observer, log_person, train_person
+    from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW_FRONT, TRAIN_PREVIEW_SIDE, TRAIN_SCALARS, TRAIN_SPLATS
 
     before: set[Path] = set(example_run.rglob("*"))
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.save(tmp_path / "person.rrd")
     lines: list[str] = []
-    person = train_person(example_run, _short(300), recording, report=lines.append)
+    person = train_person(example_run, _short(300), "example", report=lines.append, observer=inline_observer(recording))
     log_person(person, recording)
     summary = person.summary
     recording.flush()
@@ -43,12 +43,15 @@ def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Pa
     columns: set[str] = set()
     for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks():
         batch = chunk.to_record_batch()
-        rows[str(chunk.entity_path)] = rows.get(str(chunk.entity_path), 0) + batch.num_rows
+        if not chunk.is_static:  # timed rows only: the snapshot's view coordinates are static
+            rows[str(chunk.entity_path)] = rows.get(str(chunk.entity_path), 0) + batch.num_rows
         if str(chunk.entity_path) == SPLATS:
             columns |= set(batch.schema.names)
     assert any("AnimatedSogSplats3D:asog" in name for name in columns)
     assert any("GaussianSplats3D:centers" in name for name in columns)  # the stock viewer's one-pose preview
-    assert rows[TRAIN_PREVIEW] == 3  # steps 100, 200, 300
+    assert rows[TRAIN_PREVIEW_FRONT] == rows[TRAIN_PREVIEW_SIDE] == 3  # steps 100, 200, 300
+    assert rows[TRAIN_SPLATS] == 1, "one snapshot: the last step (300 < snapshot_every)"
+    assert f"{TRAIN_SCALARS}/loss/rgb" in rows, "every scalar of the trainer, the RGB loss among them"
     assert summary.steps == 300 and summary.asog_rows > 0 and summary.asog_bytes > 0
     assert any(line.startswith("train step 300 / 300") for line in lines)
     assert set(example_run.rglob("*")) == before  # no .asog, checkpoint or mask files next to the run
@@ -67,4 +70,4 @@ def test_stop_ends_the_training(example_run: Path, tmp_path: Path) -> None:
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.memory_recording()
     with pytest.raises(RunCancelled):
-        train_person(example_run, _short(5_000), recording, report=report, cancel=cancel)
+        train_person(example_run, _short(5_000), "example", report=report, cancel=cancel)

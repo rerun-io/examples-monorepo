@@ -72,13 +72,16 @@ def dc_rgba(sh0: Float32[Tensor, "n 3"], opacity: Float32[Tensor, " n"]) -> UInt
     return (rgba * 255.0 + 0.5).to(torch.uint8)
 
 
-def splats_at(model: TrainedClip, t: float, with_sh: bool = False) -> FrameSplats:
-    """Evaluate the motion model at time ``t`` (seconds) and keep the rows with opacity above 1/255."""
+def splats_at(model: TrainedClip, t: float, with_sh: bool = False, max_rows: int | None = None) -> FrameSplats:
+    """Evaluate the motion model at time ``t`` (seconds) and keep the rows with opacity above 1/255; with ``max_rows``,
+    only that many of the most opaque, chosen on the model's device before anything is copied."""
     params = model.params
     with torch.no_grad():
         means_t, quats_t, gamma = model.deform(t)
         opacity: Tensor = torch.sigmoid(params["opacities"].reshape(-1)) * gamma.reshape(-1)
         keep: Tensor = opacity > MIN_OPACITY
+        if max_rows is not None and int(keep.sum()) > max_rows:
+            keep = torch.zeros_like(keep).scatter(0, torch.topk(opacity, max_rows).indices, True)
         quats: Tensor = torch.nn.functional.normalize(quats_t[keep], dim=-1)
         sh_rest: ndarray | None = params["shN"][keep].to(torch.float16).cpu().numpy() if with_sh else None
         return FrameSplats(
