@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from fdanyone.errors import FourDAnyoneError
-from fdanyone_rerun.core import RunConfig, ViewLayout, observers
+from fdanyone_rerun.core import RunConfig, StageRecord, ViewLayout, observers
 
 
 @pytest.mark.parametrize(
@@ -94,9 +94,9 @@ def test_observers_detach_after_an_error() -> None:
 
     stages: list[tuple[str, float, object]] = []
     progress: logging.Logger = logging.getLogger("fdanyone.progress")
-    with pytest.raises(RuntimeError), observers(lambda label, fraction, clip, conditioning: stages.append((label, fraction, clip)), lambda *_: None):
+    with pytest.raises(RuntimeError), observers(lambda label, fraction, record: stages.append((label, fraction, record)), lambda *_: None):
         progress.info("Recovering human motion with GVHMR", extra={"fraction": 0.15})
         raise RuntimeError("stop")
     progress.info("after", extra={"fraction": 1.0})
-    assert stages == [("Recovering human motion with GVHMR", 0.15, None)]
+    assert stages == [("Recovering human motion with GVHMR", 0.15, StageRecord())]
     assert STEP_HOOKS == []

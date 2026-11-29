@@ -120,6 +120,22 @@ def depth_turbo(depth: Float32[ndarray, "*shape"], lo: float, hi: float) -> UInt
     return np.where((depth > 0)[..., None], rgb, 0).astype(np.uint8)
 
 
+_TURBO_LUT: UInt8[ndarray, "256 3"] | None = None
+
+
+def depth_turbo_tensor(depth: Float32[Tensor, "*shape"], lo: float, hi: float) -> UInt8[Tensor, "*shape 3"]:
+    """:func:`depth_turbo` on ``depth``'s device (the same colours: OpenCV's turbo table, looked up on the GPU)."""
+    global _TURBO_LUT
+    if _TURBO_LUT is None:
+        import cv2
+
+        _TURBO_LUT = np.ascontiguousarray(cv2.applyColorMap(np.arange(256, dtype=np.uint8)[:, None], cv2.COLORMAP_TURBO)[:, 0, ::-1])
+    lut: Tensor = torch.from_numpy(_TURBO_LUT).to(depth.device)
+    scaled: Tensor = ((depth - lo) / max(hi - lo, 1e-6)).clamp(0.0, 1.0)
+    rgb: Tensor = lut[(scaled * 255).to(torch.uint8).long()]
+    return torch.where((depth > 0)[..., None], rgb, torch.zeros_like(rgb))
+
+
 def encode_normals(normals: Float32[Tensor, "... 3"], valid: Bool[Tensor, "..."]) -> UInt8[Tensor, "... 3"]:
     """Unit normals to ``127.5 + 127.5 n`` uint8 (rounded, clamped to 1..255 so a valid pixel is never black); black where invalid."""
     coded: Tensor = (127.5 + 127.5 * normals).round().clamp(1, 255).to(torch.uint8)

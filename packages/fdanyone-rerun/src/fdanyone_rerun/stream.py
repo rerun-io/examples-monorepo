@@ -31,7 +31,6 @@ import rerun as rr
 import rerun.blueprint as rrb
 import torch
 from jaxtyping import Float16, UInt8
-from numpy import ndarray
 from open4dgs.trigs_adapter import require_fused_ssim
 from taehv import TAEHV
 from torch import Tensor
@@ -40,10 +39,9 @@ from fdanyone.assets import TAEW2_2
 from fdanyone.errors import raise_if_stopped
 from fdanyone.model.vae import load_tiny_decoder
 from fdanyone.motion.result import MotionResult
-from fdanyone.video import CanonicalClip
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
-from fdanyone_rerun.core import RunConfig, run_views
+from fdanyone_rerun.core import RunConfig, StageRecord, run_views
 from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, MATTES, PRIOR, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_conditioning
 from fdanyone_rerun.person4d import PersonConfig, PersonObserver, PersonSummary, TrainedPerson, log_person, train_person
@@ -142,6 +140,8 @@ class RunStreamer:
         self._failed: set[str] = set()
         """Layers whose logging failed on the logging thread: they are never registered."""
         self._matte_jobs: list[Future[None]] = []
+        self._views: tuple[Tensor, ...] | None = None
+        """The generated views' uint8 GPU frames (camera order), from the publish stage; the person trains on them."""
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._current: rr.RecordingStream | None = None
@@ -204,16 +204,18 @@ class RunStreamer:
 
         self._logging.append(self._logger.submit(run))
 
-    def on_stage(self, label: str, fraction: float, canonical_clip: CanonicalClip | None, conditioning: Path | None = None) -> None:
-        """Upstream's stage callback: log the canonical clip and the conditioning once each exists, and switch layer and
-        layout at phase boundaries."""
+    def on_stage(self, label: str, fraction: float, record: StageRecord) -> None:
+        """Upstream's stage callback: log the canonical clip and the conditioning once each exists, keep the views' GPU
+        frames for the 4D person, and switch layer and layout at phase boundaries."""
         raise_if_stopped(self.stop)
         if label in STAGE_TIMINGS:
             self._next_stage(STAGE_TIMINGS[label])
         self.message(f"{fraction:4.0%} {label}")
         # GVHMR starts when this returns: the clip logs beside it (NVENC, on the logging thread), the body beside the skeletons.
-        if canonical_clip is not None:
-            self._logging.append(self._logger.submit(log_canonical_clip, canonical_clip, self.layers.stream(BASE)))
+        if record.canonical_clip is not None:
+            self._logging.append(self._logger.submit(log_canonical_clip, record.canonical_clip, self.layers.stream(BASE)))
+        if record.views is not None:
+            self._views = record.views
         if label == CONDITIONING_STAGE:
             # Detection and body log on the logging thread and close there: the progress lines stay on the base layer.
             self._begin(DETECT, None, progress=False)
@@ -223,10 +225,10 @@ class RunStreamer:
         elif label == GENERATION_STAGE:
             self._wait_for_logging()  # the canonical clip's GPU frames are released before the DiT, and the denoiser gets the CPU
             self._end(BASE)
-            if conditioning is not None:
+            if record.conditioning is not None:
                 # Upstream deletes its scratch when the run ends: hard links keep what the logging reads, beside the denoiser.
                 copy: Path = shutil.copytree(
-                    conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*", "source.mkv"), copy_function=_link_or_copy
+                    record.conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*", "source.mkv"), copy_function=_link_or_copy
                 )
                 self._references = len(read_conditioning(copy)[0].rcp_cameras)
                 self._skeletons = copy
@@ -278,8 +280,8 @@ class RunStreamer:
             return False
         return True
 
-    def _on_matte(self, view: int, mattes: UInt8[ndarray, "frames h w"]) -> None:
-        # At most two views' mattes (~110 MB each) wait for the logging thread: the training thread waits otherwise.
+    def _on_matte(self, view: int, mattes: UInt8[Tensor, "frames h w"]) -> None:
+        # At most two views' mattes (~110 MB of GPU memory each) wait for the logging thread: the training thread waits otherwise.
         while len(self._matte_jobs) >= MATTES_IN_FLIGHT:
             self._matte_jobs.pop(0).result()
         self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps))
@@ -370,7 +372,11 @@ class RunStreamer:
                     on_prior_view=self._on_prior_view,
                     on_train_step=self._on_train_step,
                 )
-                person: TrainedPerson = train_person(self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer)
+                frames, self._views = self._views, None
+                person: TrainedPerson = train_person(
+                    self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer, views=frames
+                )
+                del frames
                 self._current = None
                 self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
                 self.person_summary = person.summary
@@ -380,6 +386,7 @@ class RunStreamer:
                 log_person(person, asog)
                 send_person(asog, person.summary)
             else:
+                self._views = None  # no person: the views' GPU frames go now
                 log_views(rig, self.output_dir, views)
             self._wait_for_logging()
             self._next_stage("done")

@@ -57,10 +57,13 @@ def compute_clip_priors(
     batch_size: int = 8,
     device: torch.device | None = None,
     on_view: Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None] | None = None,
+    output_device: torch.device | None = None,
 ) -> ClipPriors:
-    """MoGe-2 maps for ``camera_names`` at every clip frame, from the clip's own (undistorted, resized) frames;
+    """MoGe-2 maps for ``camera_names`` at every clip frame, from the clip's own (undistorted, resized) frames, on
+    ``output_device`` (None: the CPU; the trainer's GPU keeps them resident for the prior loss);
     ``on_view(position, depth, normals)`` gets each view's maps as soon as they exist."""
     dev: torch.device = device if device is not None else torch.device("cuda")
+    out: torch.device = output_device if output_device is not None else torch.device("cpu")
     depths: list[Tensor] = []
     normals: list[Tensor] = []
     for name in camera_names:
@@ -72,10 +75,10 @@ def compute_clip_priors(
         n_parts: list[Tensor] = []
         for start in range(0, clip.frames[cam].shape[0], batch_size):
             batch: Tensor = clip.frames[cam][start : start + batch_size].to(dev)
-            out = predictor.predict_geometry(batch, fov_x=fov_x)  # type: ignore[attr-defined]
-            valid: Tensor = (out.mask_bhw > 0.5) & (out.depth_bhw > 0)
-            d_parts.append(torch.where(valid, out.depth_bhw, 0.0).half().cpu())
-            n_parts.append(encode_normals(out.normals_bhw3, valid).cpu())
+            prediction = predictor.predict_geometry(batch, fov_x=fov_x)  # type: ignore[attr-defined]
+            valid: Tensor = (prediction.mask_bhw > 0.5) & (prediction.depth_bhw > 0)
+            d_parts.append(torch.where(valid, prediction.depth_bhw, 0.0).half().to(out))
+            n_parts.append(encode_normals(prediction.normals_bhw3, valid).to(out))
         depths.append(torch.cat(d_parts))
         normals.append(torch.cat(n_parts))
         if on_view is not None:

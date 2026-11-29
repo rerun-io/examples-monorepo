@@ -25,12 +25,22 @@ from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
 AttentionChoice: TypeAlias = Literal["auto", "sageattention", "sdpa", "flash_attn_3"]
-StageCallback: TypeAlias = Callable[[str, float, CanonicalClip | None, Path | None], None]
-"""``on_stage(label, fraction, canonical_clip, conditioning)``: an upstream stage starts; ``fraction`` is its 0-1 position
-in the run; ``canonical_clip`` is the run's 121-frame clip (its decoded frames on the GPU, frame k at k / fps) and
-``conditioning`` the skeleton stage's output directory (camera ring, skeleton videos, source crop and mask) on the stage
-that publishes each, else None. The directory lives in upstream's scratch directory (read it before the run ends: it is
-deleted); the clip's frames are freed before generation, so an observer must not keep them past the conditioning."""
+@dataclass(frozen=True, slots=True)
+class StageRecord:
+    """What an upstream stage hands its observers (each None except on the stage that publishes it)."""
+
+    canonical_clip: CanonicalClip | None = None
+    """The run's 121-frame clip, its decoded frames on the GPU (frame k at k / fps): on the motion stage. Its frames are
+    freed before generation, so an observer must not keep them past the conditioning."""
+    conditioning: Path | None = None
+    """The skeleton stage's output directory (camera ring, skeleton videos, source crop and mask), in upstream's scratch
+    directory (read it before the run ends: it is deleted): on the generation stage."""
+    views: tuple[torch.Tensor, ...] | None = None
+    """Each generated view's uint8 ``[frames, H, W, 3]`` frames on the GPU, in camera order: on the publish stage."""
+
+
+StageCallback: TypeAlias = Callable[[str, float, StageRecord], None]
+"""``on_stage(label, fraction, record)``: an upstream stage starts; ``fraction`` is its 0-1 position in the run."""
 StepCallback: TypeAlias = Callable[[int, tuple[int, ...] | None, torch.Tensor], None]
 """``on_step(step_index, view_indices, clean_estimate)``: one group finished a denoising step (STEP_HOOKS)."""
 
@@ -120,9 +130,13 @@ class _ProgressHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         fraction: float = float(getattr(record, "fraction", 0.0))
-        clip: CanonicalClip | None = getattr(record, "canonical_clip", None)
         conditioning: str | None = getattr(record, "conditioning", None)
-        self.on_stage(record.getMessage(), fraction, clip, None if conditioning is None else Path(conditioning))
+        stage = StageRecord(
+            canonical_clip=getattr(record, "canonical_clip", None),
+            conditioning=None if conditioning is None else Path(conditioning),
+            views=getattr(record, "views", None),
+        )
+        self.on_stage(record.getMessage(), fraction, stage)
 
 
 @contextmanager

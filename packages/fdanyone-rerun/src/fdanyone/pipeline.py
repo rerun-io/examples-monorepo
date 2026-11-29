@@ -259,7 +259,8 @@ def run_pipeline(
                 seed=seed,
                 prefetch=prefetch,
             )
-            PROGRESS.info("Saving and validating generated videos", extra={"fraction": 0.92})
+            # The views' GPU frames ride on the record: the 4D person trains on them (the MP4s are their NVENC copy).
+            PROGRESS.info("Saving and validating generated videos", extra={"fraction": 0.92, "views": generated.target_frames})
             summary = write_output(
                 clip=clip_info,
                 conditioning=conditioning,

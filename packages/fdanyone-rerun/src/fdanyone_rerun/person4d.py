@@ -41,7 +41,6 @@ from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
 from fdanyone.errors import raise_if_stopped
-from fdanyone.video import read_rgb_video
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import camera_entity
 from fdanyone_rerun.core import free_gpu
@@ -133,10 +132,11 @@ class PersonObserver:
 
     on_stage: Callable[[str], None]
     """A stage starts: ``read_and_masks``, ``init``, ``prior``, ``train``, ``encode``."""
-    on_matte: Callable[[int, UInt8[ndarray, "frames h w"]], None]
-    """One view's BiRefNet mattes at the stored size, as soon as they exist (view id, mattes)."""
+    on_matte: Callable[[int, UInt8[Tensor, "frames h w"]], None]
+    """One view's BiRefNet mattes at the stored size, on the GPU, as soon as they exist (view id, mattes)."""
     on_prior_view: Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None]
-    """One view's MoGe-2 maps (view id, depth, normals), as soon as they exist: each view logs while the next is predicted."""
+    """One view's MoGe-2 maps on the GPU (view id, depth, normals), as soon as they exist: each view logs while the next
+    is predicted."""
     on_train_step: Callable[[TrainStep], None]
     """A step with something to show (scalars, renders, a snapshot), copied to the CPU; it must return quickly."""
 
@@ -157,26 +157,35 @@ def read_run_clip(
     max_side: int | None,
     device: torch.device,
     cancel: threading.Event | None = None,
-    on_matte: Callable[[int, UInt8[ndarray, "frames h w"]], None] | None = None,
+    on_matte: Callable[[int, UInt8[Tensor, "frames h w"]], None] | None = None,
+    views: tuple[UInt8[Tensor, "frames h w 3"], ...] | None = None,
 ) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...]]:
-    """Every generated view of the run as a training clip, and each view's soft person matte on the clip's grid.
+    """Every generated view of the run as a training clip on ``device``, and each view's soft person matte on the clip's
+    grid, on ``device`` too.
 
-    Mattes are computed at the stored 704x1280 and resized like the frames (``resample_images``), so their pixels agree.
-    A set ``cancel`` stops before the next view.
+    ``views``: the views' frames as the pipeline made them (uint8, on the GPU, camera order): the person trains on them
+    uncompressed. None (a finished run directory) decodes the run's MP4s on NVDEC. Mattes are computed at the stored
+    704x1280 and resized like the frames (``resample_images``), so their pixels agree. A set ``cancel`` stops before the
+    next view.
     """
+    from simplecv.video_io import TorchCodecVideoReader
+
     rig: CameraRig = read_camera_rig(output_dir)
     metadata: RunMetadata = read_run_metadata(output_dir)
     models: Path = model_dir()
     num_frames: int = metadata.input.num_frames
+    if views is not None and len(views) != len(rig.cameras):
+        raise ValueError(f"{output_dir}: {len(views)} view frame sets for {len(rig.cameras)} cameras")
 
     def decode(video: str) -> UInt8[Tensor, "frames h w 3"]:
-        return torch.from_numpy(np.stack(read_rgb_video(output_dir / video, expected_frames=num_frames)))
+        with TorchCodecVideoReader(output_dir / video, device=str(device), seek_mode="exact") as reader:
+            if len(reader) != num_frames:
+                raise ValueError(f"{output_dir / video} has {len(reader)} frames, expected {num_frames}")
+            return reader.get_frames_in_range(0, num_frames).permute(0, 2, 3, 1).contiguous()
 
-    # PyAV decodes without the GIL: every view decodes on its own thread, and the body is rebuilt on another, while the
-    # matte model loads and the earlier views' mattes run, instead of one after another on the critical path.
-    pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=len(rig.cameras) + 1)
+    # The body is rebuilt on a thread while the matte model loads and the views' mattes run.
+    pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1)
     pending_body: Future[BodyTrack] = pool.submit(load_body, output_dir, models)
-    decoded: list[Future[UInt8[Tensor, "frames h w 3"]]] = [pool.submit(decode, camera.video) for camera in rig.cameras]
     frames: list[UInt8[Tensor, "frames h w 3"]] = []
     masks: list[Float32[Tensor, "frames h w"]] = []
     K: list[np.ndarray] = []
@@ -188,11 +197,13 @@ def read_run_clip(
         if len(body.vertices) != num_frames:
             raise ValueError(f"{output_dir}: the body has {len(body.vertices)} frames, the clip {num_frames}")
         vertices: Float32[np.ndarray, "frames verts 3"] = body.vertices.astype(np.float32)
-        for camera in rig.cameras:
+        for index, camera in enumerate(rig.cameras):
             raise_if_stopped(cancel)
             stored_wh: tuple[int, int] = (camera.image_width, camera.image_height)
             target_wh: tuple[int, int] = fit_max_side(*stored_wh, max_side)
-            stored: UInt8[Tensor, "frames h w 3"] = decoded.pop(0).result()  # popped: a resized view frees its full-size frames
+            stored: UInt8[Tensor, "frames h w 3"] = decode(camera.video) if views is None else views[index].to(device)
+            if tuple(stored.shape) != (num_frames, camera.image_height, camera.image_width, 3):
+                raise ValueError(f"{output_dir}: view {camera.camera_id} frames are {tuple(stored.shape)}, expected {num_frames}x{camera.image_height}x{camera.image_width}x3")
             mattes: UInt8[Tensor, "frames h w"] = camera_matte(
                 matte_model,
                 stored,
@@ -203,16 +214,15 @@ def read_run_clip(
                 MESH_PAD_FRACTION,
                 MESH_PAD_PX,
                 device,
+                output_device=device,
             )
             if on_matte is not None:
-                on_matte(camera.camera_id, mattes.cpu().numpy())
-            masks.append(resample_masks(mattes, None, target_wh, device, torch.device("cpu"), torch.float32))
+                on_matte(camera.camera_id, mattes)
+            masks.append(resample_masks(mattes, None, target_wh, device, device, torch.float32))
             if target_wh != stored_wh:
                 stored = torch.cat(
                     [
-                        resample_frames(stored[start : start + RESAMPLE_CHUNK].to(device).permute(0, 3, 1, 2), None, target_wh)
-                        .permute(0, 2, 3, 1)
-                        .cpu()
+                        resample_frames(stored[start : start + RESAMPLE_CHUNK].permute(0, 3, 1, 2), None, target_wh).permute(0, 2, 3, 1)
                         for start in range(0, num_frames, RESAMPLE_CHUNK)
                     ]
                 ).contiguous()
@@ -266,7 +276,7 @@ def _prior_loss(
     engine: bool = trt.has_engine((height, width))
     predictor: MoGeV2TrtPredictor | MoGeV2TorchPredictor = trt if engine else MoGeV2TorchPredictor(encoder="vitl", heads="geometry")
     report(f"MoGe-2 depth + normal prior on every view ({'TensorRT' if engine else 'torch'})")
-    priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, predictor, on_view=on_view)
+    priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, predictor, on_view=on_view, output_device=torch.device("cuda"))
     del predictor, trt
     free_gpu()
     positions: tuple[int, ...] = tuple(range(len(clip.camera_names)))
@@ -281,9 +291,11 @@ def train_person(
     report: Report = print,
     cancel: threading.Event | None = None,
     observer: PersonObserver | None = None,
+    views: tuple[UInt8[Tensor, "frames h w 3"], ...] | None = None,
 ) -> TrainedPerson:
     """Train the person of the run at ``output_dir`` (segment ``segment``) and return it encoded (:func:`log_person`
-    logs it); ``observer`` gets what each stage and training step has to show.
+    logs it); ``observer`` gets what each stage and training step has to show. ``views``: the generated views' GPU
+    frames (the pipeline's, uncompressed); None decodes the run directory's MP4s (:func:`read_run_clip`).
 
     ``report`` gets the progress lines; a set ``cancel`` stops the run before the next view, stage or step (``RunCancelled``).
     """
@@ -303,7 +315,7 @@ def train_person(
     allocated, reserved = free_gpu()
     report(f"training the 4D person: {allocated:.2f} GB allocated, {reserved:.2f} GB reserved before it starts")
     with stage("read_and_masks"):
-        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte)
+        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte, views)
     report(
         f"{len(clip.camera_names)} views x {len(clip.frame_indices)} frames at {clip.sizes[0][0]}x{clip.sizes[0][1]}, mattes in {seconds['read_and_masks']:.0f} s"
     )

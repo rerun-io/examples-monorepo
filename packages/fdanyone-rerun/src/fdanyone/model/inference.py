@@ -62,6 +62,8 @@ class GeneratedViews:
     """Paths and measurements produced by one resolved view plan."""
 
     target_videos: tuple[Path, ...]
+    target_frames: tuple[Tensor, ...]
+    """Each view's uint8 ``[frames, H, W, 3]`` frames as the decoder made them, on the GPU (the MP4s are their NVENC copy)."""
     view_plan: ViewPlan
     denoising_profile: DenoisingProfile
     seed: int
@@ -499,13 +501,14 @@ def generate_views(
         with metrics.stage("target_decode_and_publish"):
             target_root = root / "target"
             target_root.mkdir()
-            target_videos = vae.publish_targets(
+            published = vae.publish_targets(
                 target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den), assets.tiny_decoder
             )
         _merge_view_stage_peak(metrics, "target_decode_and_publish", vae)
 
         result = GeneratedViews(
-            target_videos=target_videos,
+            target_videos=tuple(path for path, _ in published),
+            target_frames=tuple(frames for _, frames in published),
             view_plan=plan.view_plan,
             denoising_profile=denoising_profile,
             seed=seed,

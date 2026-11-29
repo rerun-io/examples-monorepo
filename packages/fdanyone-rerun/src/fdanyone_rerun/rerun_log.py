@@ -24,7 +24,7 @@ import rerun.blueprint as rrb
 import torch
 from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
-from open4dgs.prior import depth_turbo
+from open4dgs.prior import depth_turbo_tensor
 from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
@@ -492,22 +492,35 @@ def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int 
     return [(name, stage_layout(name, num_views, person_rig, references)) for name in names]
 
 
-def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:
-    """One view's BiRefNet mattes."""
-    _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{MATTES}/{view:02d}/video")
+def log_matte(view: int, mattes: UInt8[Tensor, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:
+    """One view's BiRefNet mattes (encoded where they are: NVENC for GPU mattes)."""
+    _log_clip_frames(mattes[:, None].expand(-1, 3, -1, -1), fps, recording, f"{MATTES}/{view:02d}/video")
+
+
+def _percentiles(values: Float32[Tensor, " n"], quantiles: tuple[float, float]) -> tuple[float, float]:
+    """``np.percentile``'s linear interpolation, on ``values``' device (``torch.quantile`` stops at 2^24 values)."""
+    ordered: Tensor = values.sort().values
+    out: list[float] = []
+    for q in quantiles:
+        position: float = q / 100.0 * (ordered.numel() - 1)
+        low: int = int(position)
+        high: int = min(low + 1, ordered.numel() - 1)
+        out.append(float(ordered[low] + (ordered[high] - ordered[low]) * (position - low)))
+    return out[0], out[1]
 
 
 def log_prior_view(
     view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"], fps: Fraction, recording: rr.RecordingStream
 ) -> None:
-    """One view's MoGe-2 depth (turbo, over the view's own 1-99 % range) and normals, at half size."""
+    """One view's MoGe-2 depth (turbo, over the view's own 1-99 % range) and normals, at half size, coloured and encoded
+    on the maps' device (the GPU)."""
     height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
-    metres: Float32[ndarray, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float().numpy()  # sliced before widening
-    valid: Float32[ndarray, " n"] = metres[metres > 0]
-    lo, hi = (float(v) for v in np.percentile(valid, [1, 99])) if valid.size else (0.0, 1.0)
-    _log_clip_frames((depth_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
-    half: UInt8[ndarray, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width].numpy()
-    _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
+    metres: Float32[Tensor, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float()  # sliced before widening
+    valid: Float32[Tensor, " n"] = metres[metres > 0]
+    lo, hi = _percentiles(valid, (1.0, 99.0)) if valid.numel() else (0.0, 1.0)
+    _log_clip_frames(depth_turbo_tensor(metres, lo, hi).permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+    half: UInt8[Tensor, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width]
+    _log_clip_frames(half.permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
 
 
 @dataclass(frozen=True, slots=True)
