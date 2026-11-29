@@ -27,7 +27,7 @@ def test_chunked_source_and_skeleton_prep_equal_one_whole_clip_crop(monkeypatch:
     assert source.shape == (1, 3, 10, 24, 32) and source.dtype == torch.bfloat16
     assert source.is_contiguous(memory_format=torch.channels_last_3d)  # the layout the released VAE encode ran on
     assert torch.equal(source[0], whole.to(torch.bfloat16))  # the VAE casts the float32 crop to bf16 itself
-    skeleton = SkeletonVideo(path=Path("00.mp4"), crop=CROP, primitives=((),) * 10, height=64, width=96)
+    skeleton = SkeletonVideo(path=Path("00.mp4"), crop=CROP, primitives=tuple(np.zeros((0, 10)) for _ in range(10)), height=64, width=96)
     monkeypatch.setattr(SkeletonVideo, "render", lambda _self, _device: frames)
     out = torch.empty((3, 10, 24, 32), dtype=torch.bfloat16)
     pipeline.Conditioning.prepare_skeleton(None, skeleton, "cpu", out)  # pyrefly: ignore[bad-argument-type]

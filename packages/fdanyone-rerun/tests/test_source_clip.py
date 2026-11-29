@@ -31,8 +31,8 @@ def _index(frame: UInt8[ndarray, "96 96 3"]) -> int:
 
 
 def test_the_canonical_clip_starts_at_start_time_on_the_run_clock(tmp_path: Path, rrd_video_frames: Callable[[Path, str, str], list[ndarray]]) -> None:
-    frames = torch.from_numpy(np.stack([_numbered(index) for index in range(300)])).permute(0, 3, 1, 2).contiguous()
-    video: Path = encode_h264(frames, 30.0, tmp_path / "input.mp4", quality=0)
+    numbered = torch.from_numpy(np.stack([_numbered(index) for index in range(300)])).permute(0, 3, 1, 2).contiguous()
+    video: Path = encode_h264(numbered, 30.0, tmp_path / "input.mp4", quality=0)
     clip = InputRecord(filename="input.mp4", fps="30/1", start_time_seconds=3.0, num_frames=121, width=96, height=96)
     recording = rr.RecordingStream("fdanyone-rerun-source-clip")
     recording.save(tmp_path / "source.rrd")

@@ -8,11 +8,28 @@ import numpy as np
 import pytest
 import torch
 from rerun.chunk import RrdReader
-from skeleton_oracle_inputs import CASES, frame_inputs
 
 from fdanyone.skeleton.renderer import goliath40_primitives, rasterize_primitives, render_goliath40, render_size
 
 ORACLE: Path = Path(__file__).parent / "fixtures" / "skeleton_oracle.rrd"
+"""Main's (d09a1d356) ``render_goliath40`` output for :func:`frame_inputs` at each of ``CASES``, as PNG ``EncodedImage`` s."""
+CASES: dict[str, tuple[int, int]] = {"fractional": (960, 540), "half": (1024, 576)}
+"""Output sizes: drawn at 2048x1152, then area-downscaled by 2.13 (OpenCV's fractional path) and by exactly 2 (its 2x path)."""
+
+
+def frame_inputs() -> list[tuple[np.ndarray, np.ndarray, float]]:
+    """Three frames of keypoints on a 2160x3840 canvas: one with points behind the camera, one with coincident link
+    ends (a degenerate link draws a disc), one with a body scale small enough to hit the minimum line width."""
+    generator: np.random.Generator = np.random.default_rng(0)
+    frames: list[tuple[np.ndarray, np.ndarray, float]] = []
+    for scale in (1500.0, 900.0, 120.0):
+        xy: np.ndarray = np.stack([generator.uniform(300, 1900, 70), generator.uniform(400, 3500, 70)], 1)
+        depth: np.ndarray = generator.uniform(1.5, 4.0, 70)
+        frames.append((xy, depth, scale))
+    frames[0][1][[3, 17, 40]] = -1.0
+    frames[1][0][11] = frames[1][0][13]  # left knee on the left ankle: their link collapses to a disc
+    return frames
+
 SIZES: dict[str, int] = {"canvas_height": 3840, "canvas_width": 2160}
 
 
@@ -23,7 +40,9 @@ def _oracle() -> dict[str, np.ndarray]:
         batch = chunk.to_record_batch()
         if "EncodedImage:blob" in batch.schema.names:
             blob: bytes = bytes(batch.column("EncodedImage:blob").to_pylist()[0][0])
-            frames[str(chunk.entity_path)] = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
+            bgr = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_COLOR)
+            assert bgr is not None, f"{chunk.entity_path}: not a PNG"
+            frames[str(chunk.entity_path)] = bgr[..., ::-1]
     return frames
 
 
