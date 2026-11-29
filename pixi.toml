@@ -3484,7 +3484,7 @@ description = "Plan, run or show the capture_to_splat flow on a registered base 
 [feature.pipelines.tasks.pipelines-person-to-4d]
 cmd = "python tools/apps/person_to_4d.py"
 cwd = "packages/pipelines"
-description = "Plan, run or show the person_to_4d flow on a person video: 4DAnyone views -> Open4DGS mattes -> the trained 4D person as ASOG ({plan,run,show} --video --clip --catalog-url)"
+description = "Plan, run or show the person_to_4d flow on a person video: fdanyone-run --train, every stage a layer on one segment, the 4D person as ASOG last ({plan,run,show} --video --clip --catalog-url --dataset)"
 
 # agent-traces — one Claude or Codex session per recording, without torch.
 [feature.agent-traces]

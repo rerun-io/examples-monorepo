@@ -30,4 +30,4 @@ class Step:
     """The segment the layer goes on."""
     tasks: tuple[Task, ...]
     """Usually one. More when a stage's output is not yet a catalog layer: what an earlier task writes is scratch of the
-    step (person_to_4d: the 4DAnyone run directory, the trained checkpoint), and only the last task's layer is handed on."""
+    step, and only the last task's layer is handed on."""

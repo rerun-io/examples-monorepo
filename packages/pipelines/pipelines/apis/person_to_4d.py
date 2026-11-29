@@ -13,7 +13,7 @@ from pathlib import Path
 import tyro
 
 from pipelines.apis.actions import WORKSPACE_MANIFEST, Action, act
-from pipelines.person_to_4d import flow_steps, views_segment
+from pipelines.person_to_4d import DATASET, flow_steps, views_segment
 from pipelines.runner import Launch
 
 
@@ -32,11 +32,13 @@ class Config:
     run_id: str = field(default_factory=lambda: secrets.token_hex(3))
     """Six hex digits that make the segment unique (a new one per run; pass a run's id to ``show`` it)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
-    """The catalog every step registers on; the server must read the layer files at their paths."""
+    """The catalog every layer registers on; the server must read the layer files at their paths."""
+    dataset: str = DATASET
+    """The catalog dataset of the run's segment (created when missing)."""
     output_root: Path = Path("data/pipelines/person_to_4d")
-    """Where the tasks write: scratch run directories, layer files, training runs."""
-    train_steps: int = 25_000
-    """TRiGS steps (the app's 25,000; fewer for a short proof)."""
+    """Where the layer files go (``<output_root>/layers``) and, by default, the task logs."""
+    train_steps: int | None = None
+    """TRiGS steps (the schedule spans them); None trains the app's 4D person. Fewer for a short proof."""
     logs: Path | None = None
     """Directory of the task logs; ``<output_root>/logs/<segment>/<UTC start>`` by default."""
     gpu_lock: Path | None = Path("/tmp/gpu-5090.lock")
@@ -57,8 +59,8 @@ def main(config: Config) -> None:
     logs: Path = config.logs or config.output_root.resolve() / "logs" / segment / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     act(
         config.action,
-        flow_steps(video=config.video, clip=config.clip, seed=config.seed, run_id=config.run_id, catalog_url=config.catalog_url, output_root=config.output_root,
-                   train_steps=config.train_steps),
+        flow_steps(video=config.video, clip=config.clip, seed=config.seed, run_id=config.run_id, catalog_url=config.catalog_url, dataset=config.dataset,
+                   output_root=config.output_root, train_steps=config.train_steps),
         Launch(manifest=WORKSPACE_MANIFEST, pixi=config.pixi, gpu_lock=config.gpu_lock, memory_max=config.memory_max),
         catalog_url=config.catalog_url,
         logs=logs,
