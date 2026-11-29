@@ -460,7 +460,8 @@ def run_pipeline(
             # provenance is needed from the original full-resolution clip now.
             clip_info = clip.info
             del clip
-            PROGRESS.info("Generating target-view videos", extra={"fraction": 0.45})
+            # The conditioning (camera ring, skeleton videos, source crop and mask) rides on the record: observers log it.
+            PROGRESS.info("Generating target-view videos", extra={"fraction": 0.45, "conditioning": str(conditioning.root)})
             generated = generate_views(
                 conditioning=conditioning,
                 checkpoint_path=checkpoint,

@@ -358,6 +358,8 @@ def run_gvhmr(
         if int(data["length"]) != len(clip.frames):
             raise RuntimeError(f"GVHMR decoded {int(data['length'])} frames, expected {len(clip.frames)}.")
         observed_keypoints_2d = data["kp2d"].detach().cpu()
+        person_crops_xys = data["bbx_xys"].detach().cpu().float()
+        person_boxes_xyxy = torch.load(cfg.paths.bbx, weights_only=True)["bbx_xyxy"].float()  # kept for the run's Rerun view
         model: DemoPL = hydra.utils.instantiate(cfg.model, _recursive_=False)
         model.load_pretrained_model(cfg.ckpt_path)
         model = model.eval().to(device)
@@ -380,6 +382,8 @@ def run_gvhmr(
         smpl_params_incam={name: prediction["smpl_params_incam"][name] for name in SMPL_PARAMETER_NAMES},
         K_fullimg=prediction["K_fullimg"],
         observed_keypoints_2d=observed_keypoints_2d,
+        person_boxes_xyxy=person_boxes_xyxy,
+        person_crops_xys=person_crops_xys,
     )
     result.validate(expected_frames=len(clip.frames))
     return result

@@ -94,7 +94,7 @@ def test_observers_detach_after_an_error() -> None:
 
     stages: list[tuple[str, float, Path | None]] = []
     progress: logging.Logger = logging.getLogger("fdanyone.progress")
-    with pytest.raises(RuntimeError), observers(lambda label, fraction, clip: stages.append((label, fraction, clip)), lambda *_: None):
+    with pytest.raises(RuntimeError), observers(lambda label, fraction, clip, conditioning: stages.append((label, fraction, clip)), lambda *_: None):
         progress.info("Recovering human motion with GVHMR", extra={"fraction": 0.15})
         raise RuntimeError("stop")
     progress.info("after", extra={"fraction": 1.0})

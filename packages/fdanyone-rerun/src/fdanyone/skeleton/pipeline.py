@@ -456,6 +456,16 @@ def _skeleton_video_pool(num_views: int) -> ProcessPoolExecutor:
     return ProcessPoolExecutor(max_workers=max(1, min(num_views, 8, os.cpu_count() or 1)), mp_context=get_context("spawn"))
 
 
+SOURCE_MASK_VIDEO: str = "source_mask.mp4"
+"""BiRefNet's source masks at a quarter of the clip's size, for viewing only."""
+
+
+def viewer_masks(masks: np.ndarray) -> np.ndarray:
+    """The masks at a quarter of their size, trimmed to even sides (4:2:0 H.264 needs them)."""
+    quarter = masks[:, ::4, ::4]
+    return quarter[:, : quarter.shape[1] // 2 * 2, : quarter.shape[2] // 2 * 2]
+
+
 def build_skeleton_conditioning(
     *,
     motion: MotionResult,
@@ -598,6 +608,8 @@ def build_skeleton_conditioning(
             for camera in raw_target_cameras
         ]
         source_video = write_lossless_video(clip, root / "source.mkv")
+        # The masks at quarter size for the run's Rerun view (the pool's encodes cover it); generation does not read it.
+        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks)), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast", b_frames=False)
         target_paths = tuple(future.result() for future in target_futures)
     cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
