@@ -176,8 +176,6 @@ DETECTIONS: str = f"{SOURCE_PINHOLE}/detections"
 """GVHMR's person detection over the source: ``person_box`` (YOLOv8x track), ``vitpose_crop`` and ``vitpose_keypoints``."""
 SOURCE_MASK: str = "/conditioning/source_mask"
 """BiRefNet's source mask (a quarter of the clip's size), the video at ``.../video``."""
-SKELETON_PREVIEW: tuple[int, int] = (540, 960)
-"""Width and height of the logged skeleton videos (half of upstream's 1080x1920 canvas)."""
 SKELETONS: str = "/conditioning/skeletons"
 """Each view's skeleton conditioning video, at ``<NN>/video``: upstream draws it on its own canvas (1080x1920), not in
 the view's 704x1280 image, so it is not under the view's pinhole."""
@@ -226,21 +224,26 @@ def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
     )
 
 
-def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
-    """The skeleton worker's output (``root``): the planned ring, each view's skeleton video (a 540x960 preview), the
-    source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
-    import cv2
+def _half_size_frames(video: Path) -> Iterator[ndarray]:
+    """A video's frames at half its size (even sides), RGB: scaled by the decoder before the colour conversion."""
+    import av
 
+    with av.open(str(video)) as container:
+        for frame in container.decode(container.streams.video[0]):
+            yield frame.to_ndarray(format="rgb24", width=frame.width // 4 * 2, height=frame.height // 4 * 2)
+
+
+def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
+    """The skeleton worker's output (``root``): the planned ring, each view's skeleton video (a half-size preview), the
+    source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
-    from fdanyone.video import iter_rgb_video
 
     rig, metadata = read_conditioning(root)
     log_rig(rig.cameras, recording)
     for camera in rig.cameras:
         # Upstream's skeleton videos have B-frames (a VideoStream would need a transcode at 1080x1920): a small preview
         # without them costs a fraction of that, beside the pipeline.
-        preview: Iterator[ndarray] = (cv2.resize(frame, SKELETON_PREVIEW, interpolation=cv2.INTER_AREA) for frame in iter_rgb_video(root / camera.skeleton_video))
-        _log_clip_frames(preview, metadata.fps, recording, f"{skeleton_entity(camera.camera_id)}/video")
+        _log_clip_frames(_half_size_frames(root / camera.skeleton_video), metadata.fps, recording, f"{skeleton_entity(camera.camera_id)}/video")
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
     # Written without B-frames: its packets go into the recording as they are.

@@ -65,7 +65,7 @@ def _conditioning(root: Path) -> Path:
 def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path) -> None:
     from fdanyone_rerun.catalog import SOURCE_PINHOLE, camera_entity, pinhole_entity
     from fdanyone_rerun.outputs import read_conditioning
-    from fdanyone_rerun.rerun_log import SKELETON_PREVIEW, SOURCE_MASK, log_conditioning, skeleton_entity
+    from fdanyone_rerun.rerun_log import SOURCE_MASK, log_conditioning, skeleton_entity
 
     root: Path = _conditioning(tmp_path / "conditioning")
     assert len(read_conditioning(root)[0].rcp_cameras) == 1
@@ -86,7 +86,7 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
     decoder = __import__("av").CodecContext.create("h264", "r")
     packets = [packet for sample in samples.to_pylist() for packet in decoder.parse(b"".join(bytes(blob) for blob in sample))]
     first = next(frame for packet in [*packets, None] for frame in decoder.decode(packet))
-    assert (first.width, first.height) == SKELETON_PREVIEW, "the skeleton preview is half of upstream's canvas"
+    assert (first.width, first.height) == (16, 32), "the skeleton preview is half of its canvas, aspect kept"
 
 
 def test_the_viewer_masks_have_even_sides() -> None:
@@ -97,12 +97,18 @@ def test_the_viewer_masks_have_even_sides() -> None:
 
 
 def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
-    """The mask and the logged clips are written without B-frames, so a VideoStream takes their packets as they are."""
+    """The mask and the logged clips are written without B-frames, so a VideoStream takes their packets as they are.
+    A preset that uses B-frames shows the flag at work (ultrafast has none either way)."""
     import av
 
     from fdanyone.video import write_video
 
-    frames = tuple(np.full((64, 32, 3), 40 * k, dtype=np.uint8) for k in range(FRAMES))
-    path: Path = write_video(frames, tmp_path / "clip.mp4", Fraction(25), preset="ultrafast", b_frames=False)
-    with av.open(str(path)) as container:
-        assert container.streams.video[0].codec_context.has_b_frames == 0
+    rng = np.random.default_rng(0)
+    frames = tuple(np.roll(rng.integers(0, 255, (64, 64, 3), dtype=np.uint8), shift=k, axis=1) for k in range(30))
+
+    def has_b_frames(b_frames: bool) -> int:
+        path: Path = write_video(frames, tmp_path / f"clip-{b_frames}.mp4", Fraction(25), preset="medium", b_frames=b_frames)
+        with av.open(str(path)) as container:
+            return container.streams.video[0].codec_context.has_b_frames
+
+    assert has_b_frames(True) > 0 and has_b_frames(False) == 0
