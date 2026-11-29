@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 
 @dataclass(frozen=True)
@@ -48,21 +52,30 @@ def center_crop(image_height: int, image_width: int, output_height: int, output_
     )
 
 
-def mask_bounds(masks: np.ndarray, threshold: float) -> tuple[int, int, int, int] | None:
-    """Return union bounds as left/top inclusive and right/bottom exclusive."""
+def mask_bounds(masks: np.ndarray | Tensor, threshold: float) -> tuple[int, int, int, int] | None:
+    """Return union bounds as left/top inclusive and right/bottom exclusive.
 
-    values = np.asarray(masks)
-    if values.ndim == 4 and values.shape[1] == 1:
-        values = values[:, 0]
-    if values.ndim not in (2, 3):
-        raise ValueError(f"Expected masks [H,W] or [F,H,W], got {values.shape}.")
+    ``masks``: ``[H,W]``, ``[F,H,W]`` or ``[F,1,H,W]``, 8-bit or float, as a numpy array or a torch tensor; a tensor
+    (the GPU masks) is reduced on its device and only the bounds come back.
+    """
+
+    import torch
+
+    if masks.ndim == 4 and masks.shape[1] == 1:
+        masks = masks[:, 0]
+    if masks.ndim not in (2, 3):
+        raise ValueError(f"Expected masks [H,W] or [F,H,W], got {tuple(masks.shape)}.")
     if not 0 <= threshold <= 1:
         raise ValueError("threshold must be in [0, 1].")
-    cutoff = threshold * 255.0 if np.issubdtype(values.dtype, np.integer) else threshold
-    union = values.max(axis=0) if values.ndim == 3 else values
-    foreground = np.asarray(union > cutoff)
-    rows = np.flatnonzero(foreground.any(axis=1))
-    columns = np.flatnonzero(foreground.any(axis=0))
+    if isinstance(masks, torch.Tensor):
+        cutoff = threshold if masks.is_floating_point() else threshold * 255.0
+        foreground_t = (masks.amax(dim=0) if masks.ndim == 3 else masks) > cutoff
+        rows, columns = (torch.nonzero(foreground_t.any(dim=axis)).flatten().cpu().numpy() for axis in (1, 0))
+    else:
+        values = np.asarray(masks)
+        cutoff = threshold * 255.0 if np.issubdtype(values.dtype, np.integer) else threshold
+        foreground = np.asarray((values.max(axis=0) if values.ndim == 3 else values) > cutoff)
+        rows, columns = np.flatnonzero(foreground.any(axis=1)), np.flatnonzero(foreground.any(axis=0))
     if rows.size == 0 or columns.size == 0:
         return None
     return int(columns[0]), int(rows[0]), int(columns[-1] + 1), int(rows[-1] + 1)

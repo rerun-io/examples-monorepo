@@ -214,12 +214,12 @@ class VaeExecutor:
         return model.decode_view(batched)
 
     def encode(self, videos: Tensor) -> Tensor:
-        """Encode CPU-resident views and gather latents by input index."""
+        """Encode views (``[V,C,F,H,W]`` on the CPU or a worker's GPU) and gather latents by input index."""
 
         import torch
 
-        if videos.ndim != 5 or videos.device.type != "cpu":
-            raise FourDAnyoneError(f"VAE input must be CPU [V,C,F,H,W], got {tuple(videos.shape)} on {videos.device}.")
+        if videos.ndim != 5:
+            raise FourDAnyoneError(f"VAE input must be [V,C,F,H,W], got {tuple(videos.shape)}.")
         outputs: list[Tensor | None] = [None] * videos.shape[0]
 
         def operation(worker_index: int, device: str, indices: tuple[int, ...], stopped: Event) -> None:

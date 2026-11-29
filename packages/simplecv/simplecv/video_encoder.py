@@ -9,19 +9,26 @@ Two classes:
 * :class:`MP4Writer` — wraps a PyAV MP4 container for file output.
 
 Both auto-select NVENC hardware encoding when available, falling back to CPU.
+
+:func:`encode_h264` writes GPU-resident ``[frames, 3, h, w]`` tensors through torchcodec's NVENC encoder (no host copy
+of the frames), for GPU-native pipelines.
 """
 
 from __future__ import annotations
 
+import logging
 import time
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import av
 import numpy as np
 from jaxtyping import UInt8
 from numpy import ndarray
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 # ──────────────────────── Codec selection ─────────────────────────────────── #
 
@@ -508,3 +515,36 @@ class MP4Writer:
             self._container.close()
             self._container = None
             self._stream = None
+
+
+H264_QUALITY: int = 18
+"""Constant quality of :func:`encode_h264` (NVENC ``cq``, libx264 ``crf``): visually lossless for viewing."""
+
+
+def encode_h264(frames: Any, fps: float, path: Path, *, quality: int = H264_QUALITY, cpu_threads: int = 1) -> Path:
+    """RGB uint8 ``[frames, 3, h, w]`` frames as an H.264 4:2:0 MP4 without B-frames (a Rerun ``VideoStream`` takes its
+    packets as they are), through torchcodec's FFmpeg: NVENC when the frames are on the GPU (they never leave it), libx264
+    with ``cpu_threads`` threads when they are on the host. Odd sides lose their last row or column (4:2:0 needs even ones).
+
+    Raises:
+        ValueError: If ``frames`` is not uint8 ``[frames, 3, h, w]`` with at least one frame.
+    """
+    import torch
+    from torchcodec.encoders import VideoEncoder
+
+    if not isinstance(frames, torch.Tensor) or frames.ndim != 4 or frames.shape[0] == 0 or frames.shape[1] != 3 or frames.dtype != torch.uint8:
+        raise ValueError(f"expected uint8 [frames, 3, h, w] frames, got {getattr(frames, 'shape', None)} {getattr(frames, 'dtype', None)}")
+    height, width = frames.shape[2] // 2 * 2, frames.shape[3] // 2 * 2
+    even: Any = frames[:, :, :height, :width].contiguous()
+    if even.is_cuda:
+        try:
+            # NVENC takes nv12 only (torchcodec converts on the GPU); rc 1 = VBR with a constant-quality target, no B-frames.
+            VideoEncoder(even, frame_rate=float(fps)).to_file(str(path), codec="h264_nvenc", extra_options={"bf": 0, "rc": 1, "cq": quality, "b": 0})
+            return path
+        except RuntimeError as error:  # no libnvidia-encode (ZeroGPU), or a size NVENC rejects (sides under 145 x 49)
+            logger.warning("NVENC cannot encode %s frames, the CPU encodes them (slower): %s", tuple(even.shape), error)
+            even = even.cpu()
+    VideoEncoder(even, frame_rate=float(fps)).to_file(
+        str(path), codec="libx264", pixel_format="yuv420p", crf=quality, preset="ultrafast", extra_options={"bf": 0, "threads": cpu_threads}
+    )
+    return path

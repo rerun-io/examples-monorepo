@@ -20,7 +20,7 @@ class VideoContractError(FourDAnyoneError):
 
 
 class RunCancelled(FourDAnyoneError):
-    """The run's cancel event was set; raised where the run notices it (a worker subprocess is reaped first)."""
+    """The run's cancel event was set; raised at the next stage boundary or step where the run checks it."""
 
 
 def raise_if_stopped(cancel: threading.Event | None) -> None:

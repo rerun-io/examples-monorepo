@@ -4,12 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
 from fdanyone.config import FRAMING, FramingConfig
 from fdanyone.geometry.cameras import Camera
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 FULL_BODY_BOTTOM = 0.82
 CLOSE_UP_BOTTOM = 0.35
@@ -200,22 +204,36 @@ def _inside(xy: np.ndarray, depths: np.ndarray, width: int, height: int) -> np.n
     return (depths > 1e-6) & (xy[..., 0] >= 0) & (xy[..., 0] < width) & (xy[..., 1] >= 0) & (xy[..., 1] < height)
 
 
-def _mask_support(xy: np.ndarray, inside: np.ndarray, masks: np.ndarray) -> np.ndarray:
-    masks = np.asarray(masks)
+def _mask_support(xy: np.ndarray, inside: np.ndarray, masks: np.ndarray | Tensor) -> np.ndarray:
+    """Whether each projected point lands on the person: a mask value >= 64 within the point's square neighbourhood
+    (cv2.dilate's box). A torch tensor (the GPU masks) is sampled on its device: only the bits come back."""
+    import torch
+
     if masks.ndim != 3 or masks.shape[0] != xy.shape[0]:
-        raise ValueError(f"Expected masks [frames,height,width], got {masks.shape}.")
+        raise ValueError(f"Expected masks [frames,height,width], got {tuple(masks.shape)}.")
     height, width = masks.shape[1:]
     patch_radius = max(3, int(round(min(width, height) * 0.005)))
+    pixels = np.rint(xy).astype(np.int64)
+    pixels[..., 0] = np.clip(pixels[..., 0], 0, width - 1)
+    pixels[..., 1] = np.clip(pixels[..., 1], 0, height - 1)
+    if isinstance(masks, torch.Tensor):
+        # The neighbourhood's pixels, gathered for each point, instead of a full-raster dilation; clamping a window at
+        # the border keeps its maximum (the clamped pixel is inside the window).
+        offsets = torch.arange(-patch_radius, patch_radius + 1, device=masks.device)
+        index = torch.from_numpy(pixels).to(masks.device)
+        rows = (index[..., 1, None, None] + offsets[:, None]).clamp_(0, height - 1)
+        columns = (index[..., 0, None, None] + offsets[None, :]).clamp_(0, width - 1)
+        frames = torch.arange(masks.shape[0], device=masks.device)[:, None, None, None]
+        support = (masks[frames, rows, columns] >= 64).flatten(2).any(dim=2)
+        return support.cpu().numpy() & inside
+    masks = np.asarray(masks)
     kernel = np.ones((2 * patch_radius + 1,) * 2, dtype=np.uint8)
     support = np.zeros_like(inside)
     for frame_index, mask in enumerate(masks):
         dilated = cv2.dilate((mask >= 64).astype(np.uint8), kernel)
         candidates = np.flatnonzero(inside[frame_index])
         if candidates.size:
-            pixels = np.rint(xy[frame_index, candidates]).astype(np.int64)
-            pixels[:, 0] = np.clip(pixels[:, 0], 0, width - 1)
-            pixels[:, 1] = np.clip(pixels[:, 1], 0, height - 1)
-            support[frame_index, candidates] = dilated[pixels[:, 1], pixels[:, 0]] > 0
+            support[frame_index, candidates] = dilated[pixels[frame_index, candidates, 1], pixels[frame_index, candidates, 0]] > 0
     return support
 
 
@@ -283,11 +301,10 @@ def analyze_input_framing(
     names: Sequence[str],
     intrinsics: np.ndarray,
     vitpose: np.ndarray,
-    masks: np.ndarray,
+    masks: np.ndarray | Tensor,
 ) -> InputFraming:
-    masks = np.asarray(masks)
     if masks.ndim != 3:
-        raise ValueError(f"Expected masks [frames,height,width], got {masks.shape}.")
+        raise ValueError(f"Expected masks [frames,height,width], got {tuple(masks.shape)}.")
     frame_count, height, width = masks.shape
     if np.asarray(incam_keypoints).shape[0] != frame_count or np.asarray(vitpose).shape[0] != frame_count:
         raise ValueError("Input-framing arrays do not share one frame count.")

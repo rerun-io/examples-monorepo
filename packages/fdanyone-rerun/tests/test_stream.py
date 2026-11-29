@@ -176,23 +176,30 @@ def test_a_camera_logging_error_fails_the_run(tmp_path: Path, monkeypatch: pytes
 
 def test_the_source_clip_logs_beside_gvhmr_and_is_in_before_denoising(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import threading
+    from fractions import Fraction
 
+    import torch
+
+    from fdanyone.video import CanonicalClip
     from fdanyone_rerun import stream
 
     release = threading.Event()
-    logged: list[Path] = []
+    logged: list[CanonicalClip] = []
 
-    def log_canonical_clip(clip: Path, recording: rr.RecordingStream) -> None:
+    def log_canonical_clip(clip: CanonicalClip, recording: rr.RecordingStream) -> None:
         assert release.wait(timeout=10)
         logged.append(clip)
 
     monkeypatch.setattr(stream, "log_canonical_clip", log_canonical_clip)
     streamer = _streamer(tmp_path, started=True)
-    clip: Path = tmp_path / "canonical_clip.mp4"
+    clip = CanonicalClip(
+        source_path=tmp_path / "input.mp4", source_size_bytes=1, source_mtime_ns=1, fps=Fraction(25), input_rate=Fraction(25),
+        start_time=Fraction(0), frames=(), pixels=torch.zeros((1, 3, 4, 4), dtype=torch.uint8),
+    )
     streamer.on_stage("Recovering human motion with GVHMR", 0.15, clip)  # returns while the clip is still being logged
     assert logged == []
     release.set()
-    streamer.on_stage(GENERATION_STAGE, 0.45, None)  # waits for it: upstream deletes the clip when the run ends
+    streamer.on_stage(GENERATION_STAGE, 0.45, None)  # waits for it: the clip's GPU frames are freed before the DiT
     assert logged == [clip]
 
 

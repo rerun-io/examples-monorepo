@@ -22,6 +22,7 @@ from simplecv.rerun_custom_types import (
 from simplecv.rerun_custom_types import (
     confidence_scores_to_rgb as confidence_scores_to_rgb,
 )
+from simplecv.video_encoder import H264_QUALITY, encode_h264
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -326,6 +327,29 @@ def log_video(
 
     frame_timestamps_ns: Int[ndarray, "num_frames"] = np.sort(np.concatenate(times)) if times else np.empty(0, dtype=np.int64)
     return frame_timestamps_ns
+
+
+def log_video_frames(
+    frames: Any,
+    video_log_path: Path,
+    fps: float,
+    timeline: str = "video_time",
+    *,
+    recording: rr.RecordingStream | None = None,
+    frame_index: str | None = None,
+    quality: int = H264_QUALITY,
+) -> Int[ndarray, "num_frames"]:
+    """Log RGB uint8 ``[frames, 3, h, w]`` frames (GPU or host) as a ``VideoStream``, frame k at k / ``fps``: encoded by
+    :func:`encode_h264` (NVENC for GPU frames) into a temporary MP4, then :func:`log_video` (no re-encode).
+
+    Returns:
+        Frame timestamps in nanoseconds.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as scratch:
+        video: Path = encode_h264(frames, fps, Path(scratch) / "frames.mp4", quality=quality)
+        return log_video(video, video_log_path, timeline, recording=recording, frame_index=frame_index)
 
 
 def _with_sequence_index(batch: RecordBatch, entity_path: str, name: str, values: Int64[ndarray, "rows"]) -> rrc.Chunk:

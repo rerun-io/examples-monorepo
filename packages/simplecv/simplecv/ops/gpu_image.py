@@ -1,7 +1,8 @@
 """GPU image operations on uint8 frame batches."""
 
 import torch
-from jaxtyping import UInt8
+import torch.nn.functional as F
+from jaxtyping import Float32, UInt8
 
 
 def area_downscale_uint8(frames: UInt8[torch.Tensor, "b 3 h w"], size_hw: tuple[int, int]) -> UInt8[torch.Tensor, "b 3 hh ww"]:
@@ -22,4 +23,16 @@ def area_downscale_uint8(frames: UInt8[torch.Tensor, "b 3 h w"], size_hw: tuple[
     return pooled.round_().clamp_(0, 255).to(torch.uint8)
 
 
-__all__ = ("area_downscale_uint8",)
+def pil_resize(images: Float32[torch.Tensor, "b c h w"], size_hw: tuple[int, int], mode: str) -> Float32[torch.Tensor, "b c hh ww"]:
+    """Pillow's ``Image.resize`` of 8-bit images (``mode`` ``bilinear`` or ``bicubic``) on float 0-255 values, on their
+    device: two separable antialiased passes, width first, each rounded and clipped to 8 bits as Pillow stores them.
+
+    Torch's antialiased kernels are Pillow's (bicubic a = -0.5); one 2D pass instead keeps the overshoot Pillow clips
+    between its passes (bicubic up to 17 levels apart). Matches Pillow within one level per pass (float, not Pillow's
+    22-bit fixed point; ``posekit.ops.pil_resize`` reproduces that for bilinear RGB).
+    """
+    wide = F.interpolate(images, size=(images.shape[2], size_hw[1]), mode=mode, antialias=True, align_corners=False).round_().clamp_(0, 255)
+    return F.interpolate(wide, size=size_hw, mode=mode, antialias=True, align_corners=False).round_().clamp_(0, 255)
+
+
+__all__ = ("area_downscale_uint8", "pil_resize")
