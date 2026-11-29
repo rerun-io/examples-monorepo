@@ -4,11 +4,13 @@ The STEP_HOOKS seam of fdanyone.model.denoise hands over each group's clean-late
 VAE would take seconds per view, the TAEW2.2 tiny decoder takes milliseconds for one latent frame.
 """
 
-import numpy as np
+import rerun as rr
 import torch
 from jaxtyping import Float, UInt8
-from numpy import ndarray
+from simplecv.rerun_log_utils import jpeg_images
 from taehv import TAEHV
+
+from fdanyone_rerun.rerun_log import DIFFUSION_TIMELINE
 
 
 def preview_latent_index(num_latent_frames: int) -> int:
@@ -16,13 +18,31 @@ def preview_latent_index(num_latent_frames: int) -> int:
     return num_latent_frames // 2
 
 
-@torch.inference_mode()
-def decode_previews(decoder: TAEHV, clean_estimate: Float[torch.Tensor, "views 48 t h w"]) -> list[UInt8[ndarray, "height width 3"]]:
-    """Decode the middle latent frame of each view to an RGB image."""
+def preview_latents(clean_estimate: Float[torch.Tensor, "views 48 t h w"]) -> Float[torch.Tensor, "views 48 1 h w"]:
+    """The latent frame each preview shows, copied out of the step's estimate (on its device and stream; the estimate
+    itself is the denoiser's and can go)."""
     index: int = preview_latent_index(clean_estimate.shape[2])
-    frame: Float[torch.Tensor, "views 1 48 h w"] = clean_estimate[:, :, index : index + 1].transpose(1, 2)
+    return clean_estimate[:, :, index : index + 1].clone()
+
+
+@torch.inference_mode()
+def decode_previews(decoder: TAEHV, latents: Float[torch.Tensor, "views 48 1 h w"]) -> UInt8[torch.Tensor, "views 3 height width"]:
+    """Decode each view's preview latent frame (``preview_latents``) to RGB, on the latents' device."""
     decoded: Float[torch.Tensor, "views frames 3 height width"] = decoder.decode_video(
-        frame.to(dtype=torch.float16), parallel=False, show_progress_bar=False
+        latents.transpose(1, 2).to(dtype=torch.float16), parallel=False, show_progress_bar=False
     )
-    rgb: UInt8[torch.Tensor, "views height width 3"] = (decoded[:, 0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).permute(0, 2, 3, 1)
-    return list(np.ascontiguousarray(rgb.cpu().numpy()))
+    return (decoded[:, 0].clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+
+
+def log_previews(step_index: int, entities: list[str], latents: Float[torch.Tensor, "views 48 1 h w"], recording: rr.RecordingStream) -> None:
+    """One denoising step's previews (on the logging thread): TAEW2.2 on the latents' GPU, JPEG there, then the log."""
+    from fdanyone.assets import TAEW2_2
+    from fdanyone.model.vae import load_tiny_decoder
+    from fdanyone_rerun.assets import model_dir
+
+    # Upstream's cached TAEW2.2, shared with its target decode (loaded after run_views set the allocator policy).
+    decoder: TAEHV = load_tiny_decoder(model_dir() / TAEW2_2, str(latents.device))
+    recording.set_time(DIFFUSION_TIMELINE, sequence=step_index)
+    for entity, image in zip(entities, jpeg_images(decode_previews(decoder, latents)), strict=True):
+        recording.log(entity, image)
+    recording.reset_time()

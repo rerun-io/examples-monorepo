@@ -52,6 +52,9 @@ class _MemcpyRecord(ctypes.Structure):
         ("bytes", ctypes.c_uint64),
         ("start", ctypes.c_uint64),
         ("end", ctypes.c_uint64),
+        ("device_id", ctypes.c_uint32),
+        ("context_id", ctypes.c_uint32),
+        ("stream_id", ctypes.c_uint32),
     ]
 
 
@@ -71,6 +74,8 @@ class CopyRecord:
     """CUPTI timestamp (``cuptiGetTimestamp`` clock)."""
     label: str
     """The last :meth:`CopyCounter.mark` before the copy started ("" before the first)."""
+    stream_id: int
+    """CUPTI's id of the CUDA stream that ran the copy: a side stream's copies (logging) are off the pipeline's."""
 
 
 def _load_cupti() -> ctypes.CDLL:
@@ -87,7 +92,7 @@ class CopyCounter:
     records: list[CopyRecord] = field(default_factory=list)
     """Every copy, in completion-buffer order, once the block has exited."""
     _marks: list[tuple[int, str]] = field(default_factory=list)
-    _raw: list[tuple[int, int, int, int]] = field(default_factory=list)
+    _raw: list[tuple[int, int, int, int, int]] = field(default_factory=list)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _buffers: dict[int, ctypes.Array[ctypes.c_char]] = field(default_factory=dict)
     _callbacks: tuple[object, ...] = ()
@@ -121,13 +126,13 @@ class CopyCounter:
 
         def completed(_context, _stream, buffer, _size, valid) -> None:  # noqa: ANN001
             record = ctypes.c_void_p(None)
-            rows: list[tuple[int, int, int, int]] = []
+            rows: list[tuple[int, int, int, int, int]] = []
             status: int = _SUCCESS
             while valid and (status := cupti.cuptiActivityGetNextRecord(buffer, valid, ctypes.byref(record))) == _SUCCESS:
                 memcpy: _MemcpyRecord = ctypes.cast(record, ctypes.POINTER(_MemcpyRecord)).contents
                 if memcpy.kind == _ACTIVITY_KIND_MEMCPY:
                     pinned: int = int(_MEMORY_PINNED in (memcpy.src_kind, memcpy.dst_kind))
-                    rows.append((memcpy.copy_kind, memcpy.bytes, pinned, memcpy.start))
+                    rows.append((memcpy.copy_kind, memcpy.bytes, pinned, memcpy.start, memcpy.stream_id))
             dropped = ctypes.c_size_t(0)
             dropped_status: int = cupti.cuptiActivityGetNumDroppedRecords(_context, _stream, ctypes.byref(dropped))
             with self._lock:
@@ -174,11 +179,11 @@ class CopyCounter:
             raw = sorted(self._raw, key=lambda row: row[3])
         index: int = 0
         label: str = ""
-        for copy_kind, nbytes, pinned, start in raw:
+        for copy_kind, nbytes, pinned, start, stream_id in raw:
             while index < len(marks) and marks[index][0] <= start:
                 label = marks[index][1]
                 index += 1
-            self.records.append(CopyRecord(_COPY_KINDS.get(copy_kind, "other"), int(nbytes), bool(pinned), int(start), label))
+            self.records.append(CopyRecord(_COPY_KINDS.get(copy_kind, "other"), int(nbytes), bool(pinned), int(start), label, int(stream_id)))
 
     def count(self, kind: CopyKind, *, min_bytes: int = 0, label: str | None = None) -> int:
         """Copies of ``kind`` of at least ``min_bytes``, in stage ``label`` (None: any)."""

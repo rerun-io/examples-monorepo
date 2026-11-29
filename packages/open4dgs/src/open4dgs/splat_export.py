@@ -12,6 +12,7 @@ Also what every export of a run shares (``apis.export``, ``apis.eval_asog``): th
 recording with the run's cameras and meshes (``run_recording``) and the checkpoint's parameter tensors.
 """
 
+import dataclasses
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,25 +73,72 @@ def dc_rgba(sh0: Float32[Tensor, "n 3"], opacity: Float32[Tensor, " n"]) -> UInt
     return (rgba * 255.0 + 0.5).to(torch.uint8)
 
 
-def splats_at(model: TrainedClip, t: float, with_sh: bool = False, max_rows: int | None = None) -> FrameSplats:
-    """Evaluate the motion model at time ``t`` (seconds) and keep the rows with opacity above 1/255; with ``max_rows``,
-    only that many of the most opaque, chosen on the model's device before anything is copied."""
+@dataclass(frozen=True, slots=True)
+class DeviceSplats:
+    """The ``max_rows`` most opaque splats at one time, still on the model's device (copied out of the live model)."""
+
+    centers: Float32[Tensor, "n 3"]
+    scales: Float32[Tensor, "n 3"]
+    quaternions: Float32[Tensor, "n 4"]
+    """xyzw, unit length."""
+    colors: UInt8[Tensor, "n 4"]
+    opacity: Float32[Tensor, " n"]
+
+    @property
+    def tensors(self) -> tuple[Tensor, ...]:
+        return (self.centers, self.scales, self.quaternions, self.colors, self.opacity)
+
+    def to_host(self) -> FrameSplats:
+        """:func:`splats_at`'s rows (opacity above 1/255), on the host: the one copy, wherever the caller makes it."""
+        keep: np.ndarray = self.opacity.cpu().numpy() > MIN_OPACITY
+        return FrameSplats(
+            centers=self.centers.cpu().numpy()[keep],
+            scales=self.scales.cpu().numpy()[keep],
+            quaternions=self.quaternions.cpu().numpy()[keep],
+            colors=self.colors.cpu().numpy()[keep],
+            sh_rest=None,
+        )
+
+
+def _evaluate(model: TrainedClip, t: float) -> tuple[Tensor, Tensor, Tensor]:
+    """The motion model at time ``t`` (seconds): deformed means, quaternions (wxyz) and per-row opacity."""
+    means_t, quats_t, gamma = model.deform(t)
+    return means_t, quats_t, torch.sigmoid(model.params["opacities"].reshape(-1)) * gamma.reshape(-1)
+
+
+def _rows(model: TrainedClip, means_t: Tensor, quats_t: Tensor, opacity: Tensor, rows: Tensor) -> DeviceSplats:
+    """``rows`` of the evaluated model in export form (linear scales, unit xyzw quaternions, RGBA8), on its device."""
     params = model.params
+    return DeviceSplats(
+        centers=means_t[rows].float(),
+        scales=torch.exp(params["scales"][rows]).float(),
+        quaternions=wxyz_to_xyzw(torch.nn.functional.normalize(quats_t[rows], dim=-1)).float(),
+        colors=dc_rgba(params["sh0"].reshape(-1, 3)[rows], opacity[rows]),
+        opacity=opacity[rows].clone(),
+    )
+
+
+def splats_at(model: TrainedClip, t: float, with_sh: bool = False, max_rows: int | None = None) -> FrameSplats:
+    """Evaluate the motion model at time ``t`` (seconds) and keep the rows with opacity above 1/255, in model order;
+    with ``max_rows``, only that many of the most opaque, chosen on the model's device before anything is copied."""
     with torch.no_grad():
-        means_t, quats_t, gamma = model.deform(t)
-        opacity: Tensor = torch.sigmoid(params["opacities"].reshape(-1)) * gamma.reshape(-1)
+        means_t, quats_t, opacity = _evaluate(model, t)
         keep: Tensor = opacity > MIN_OPACITY
         if max_rows is not None and int(keep.sum()) > max_rows:
             keep = torch.zeros_like(keep).scatter(0, torch.topk(opacity, max_rows).indices, True)
-        quats: Tensor = torch.nn.functional.normalize(quats_t[keep], dim=-1)
-        sh_rest: ndarray | None = params["shN"][keep].to(torch.float16).cpu().numpy() if with_sh else None
-        return FrameSplats(
-            centers=means_t[keep].float().cpu().numpy(),
-            scales=torch.exp(params["scales"][keep]).float().cpu().numpy(),
-            quaternions=wxyz_to_xyzw(quats).float().cpu().numpy(),
-            colors=dc_rgba(params["sh0"].reshape(-1, 3)[keep], opacity[keep]).cpu().numpy(),
-            sh_rest=sh_rest,
-        )
+        rows: Tensor = torch.nonzero(keep).flatten()
+        splats: FrameSplats = _rows(model, means_t, quats_t, opacity, rows).to_host()
+        sh_rest: ndarray | None = model.params["shN"][rows].to(torch.float16).cpu().numpy() if with_sh else None
+        return dataclasses.replace(splats, sh_rest=sh_rest)
+
+
+def device_splats_at(model: TrainedClip, t: float, max_rows: int) -> DeviceSplats:
+    """:func:`splats_at` with ``max_rows`` without a host sync: the ``max_rows`` most opaque rows (top-k, a fixed size),
+    copied on the model's device; :meth:`DeviceSplats.to_host` drops the rows at or below 1/255 opacity. A trainer calls
+    it between steps and hands the copy to another thread."""
+    with torch.no_grad():
+        means_t, quats_t, opacity = _evaluate(model, t)
+        return _rows(model, means_t, quats_t, opacity, torch.topk(opacity, min(max_rows, opacity.shape[0])).indices)
 
 
 def log_splat_frames(
