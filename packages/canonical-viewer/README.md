@@ -121,6 +121,13 @@ rattler-build build --recipe recipes/brush-src/recipe.yaml --recipe packages/can
 The package version is the Rerun tag (`ci/tests/test_rerun_pins.py` checks it), so the SDK's version check still
 applies; raise `build.number` for every extension or patch change at the same tag.
 
+The published packages come from ai-demos: its `rerun-canonical` and `gradio-rerun-canonical` recipes build this
+repository's source at a pinned commit, with these recipes' steps (`recipe/`, `recipes/gradio-rerun-src`), and its CI
+uploads them to prefix.dev/ai-demos (osx-arm64 through its Mac mini staging). A release is an ai-demos pull request that
+moves that commit (ai-demos README, "Canonical viewer"); after the upload, a pull request here moves the
+`gradio-rerun-canonical` pins in `[feature.common]` and `[feature.fdanyone-rerun]`. The ai-demos web build uses thin
+LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonical-viewer-web-build` here (110 MB).
+
 ## Tests
 
 - Rust unit tests (`canonical-viewer-rust-check`): the device-needs merge (features and limits only), unique extension
