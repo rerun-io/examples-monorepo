@@ -151,3 +151,5 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
     assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 40
     prior_rows = sum(chunk.num_rows for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == f"{TRAIN_SCALARS}/prior/depth" and not chunk.is_static)
     assert prior_rows == 3, "a late history lands whole"
+    static = [chunk for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == TRAIN_SPLATS and chunk.is_static]
+    assert any("ViewCoordinates:xyz" in chunk.to_record_batch().schema.names for chunk in static), "the snapshot stands upright (Y up, as /world)"

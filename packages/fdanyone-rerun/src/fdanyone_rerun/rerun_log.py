@@ -540,6 +540,7 @@ def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
         recording.log(entity, rr.Image(rgb).compress(jpeg_quality=85))
     if step.snapshot is not None:
         splats: FrameSplats = step.snapshot
+        recording.log(TRAIN_SPLATS, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)  # outside /world: its own up axis
         recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers, scales=splats.scales, quaternions=splats.quaternions, colors=splats.colors))
     recording.reset_time()
 
