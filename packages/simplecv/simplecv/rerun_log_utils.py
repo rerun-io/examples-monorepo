@@ -352,6 +352,14 @@ def log_video_frames(
         return log_video(video, video_log_path, timeline, recording=recording, frame_index=frame_index)
 
 
+def jpeg_images(images: Any, quality: int = 85) -> list[rr.EncodedImage]:
+    """RGB uint8 ``[3, h, w]`` images (a batch tensor or a list) as JPEG ``EncodedImage`` s, encoded where they are
+    (nvJPEG for GPU images, through torchvision): only the encoded bytes come back to the host."""
+    from torchvision.io import encode_jpeg
+
+    return [rr.EncodedImage(contents=data.cpu().numpy().tobytes(), media_type="image/jpeg") for data in encode_jpeg(list(images), quality=quality)]
+
+
 def _with_sequence_index(batch: RecordBatch, entity_path: str, name: str, values: Int64[ndarray, "rows"]) -> rrc.Chunk:
     """A temporal chunk (as its record batch) with one more sequence timeline ``name``, its data columns untouched."""
     index_meta: dict[bytes, bytes] = {b"rerun:kind": b"index", b"rerun:is_sorted": b"true", b"rerun:index_name": name.encode()}

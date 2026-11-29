@@ -20,24 +20,35 @@ from torch import Tensor
 
 @dataclass(frozen=True, slots=True)
 class DeviceHandoff:
-    """Tensors (any device) and, for CUDA ones, the event their producer recorded after writing them."""
+    """Tensors on one device and, for CUDA ones, the event their producer recorded after writing them."""
 
     tensors: tuple[Tensor, ...]
     event: torch.cuda.Event | None
+    device: torch.device | None
+    """The CUDA device of the tensors (None: none is on a GPU)."""
 
     @classmethod
     def of(cls, *tensors: Tensor) -> "DeviceHandoff":
-        """Hand over ``tensors`` as the calling thread's current stream will have written them."""
-        event: torch.cuda.Event | None = None
-        if any(tensor.is_cuda for tensor in tensors):
-            event = torch.cuda.Event()
-            event.record()
-        return cls(tensors, event)
+        """Hand over ``tensors`` as their device's current stream (on the calling thread) will have written them.
+
+        Raises:
+            ValueError: If the CUDA tensors are on more than one device.
+        """
+        devices: set[torch.device] = {tensor.device for tensor in tensors if tensor.is_cuda}
+        if len(devices) > 1:
+            raise ValueError(f"a hand-off is on one device, got {sorted(map(str, devices))}")
+        if not devices:
+            return cls(tensors, None, None)
+        (device,) = devices
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(device))
+        return cls(tensors, event, device)
 
     def take(self) -> tuple[Tensor, ...]:
-        """The tensors, safe to read on the calling thread's current stream (which first waits for the producer)."""
+        """The tensors, safe to read on the calling thread's current stream of their device (which first waits for the
+        producer); their memory stays allocated until that stream's work on them is done."""
         if self.event is not None:
-            stream: torch.cuda.Stream = torch.cuda.current_stream()
+            stream: torch.cuda.Stream = torch.cuda.current_stream(self.device)
             stream.wait_event(self.event)
             for tensor in self.tensors:
                 if tensor.is_cuda:
@@ -46,10 +57,13 @@ class DeviceHandoff:
 
 
 def side_stream() -> None:
-    """Make a new CUDA stream current on the calling thread (a thread pool's ``initializer``), so its GPU work queues
-    beside the pipeline's default stream instead of behind it; no-op without CUDA."""
+    """Make a new CUDA stream current on the calling thread for every visible GPU (a thread pool's ``initializer``),
+    so its GPU work queues beside the pipeline's streams instead of behind them; no-op without CUDA."""
     if torch.cuda.is_available():
-        torch.cuda.set_stream(torch.cuda.Stream())
+        current: int = torch.cuda.current_device()
+        for index in range(torch.cuda.device_count()):
+            torch.cuda.set_stream(torch.cuda.Stream(device=index))
+        torch.cuda.set_device(current)
 
 
 __all__ = ("DeviceHandoff", "side_stream")

@@ -28,7 +28,7 @@ from open4dgs.splat_export import DeviceSplats, FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.depth_display import percentiles, turbo_depth
 from simplecv.ops.umeyama import umeyama_alignment
-from simplecv.rerun_log_utils import log_video, log_video_frames
+from simplecv.rerun_log_utils import jpeg_images, log_video, log_video_frames
 from torch import Tensor
 
 from fdanyone.motion.result import MotionResult
@@ -530,13 +530,6 @@ class TrainStep:
     def tensors(self) -> tuple[Tensor, ...]:
         """The GPU tensors the step hands over (for the logging thread's stream to wait on)."""
         return (*self.renders.values(), *(() if self.snapshot is None else self.snapshot.tensors))
-
-
-def jpeg_images(images: UInt8[Tensor, "n 3 h w"] | list[UInt8[Tensor, "3 h w"]], quality: int = 85) -> list[rr.EncodedImage]:
-    """Images as JPEG ``EncodedImage`` s, encoded where they are (nvJPEG for GPU images): only the bytes come back."""
-    from torchvision.io import encode_jpeg
-
-    return [rr.EncodedImage(contents=data.cpu().numpy().tobytes(), media_type="image/jpeg") for data in encode_jpeg(list(images), quality=quality)]
 
 
 def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:

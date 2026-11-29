@@ -7,9 +7,10 @@ VAE would take seconds per view, the TAEW2.2 tiny decoder takes milliseconds for
 import rerun as rr
 import torch
 from jaxtyping import Float, UInt8
+from simplecv.rerun_log_utils import jpeg_images
 from taehv import TAEHV
 
-from fdanyone_rerun.rerun_log import DIFFUSION_TIMELINE, jpeg_images
+from fdanyone_rerun.rerun_log import DIFFUSION_TIMELINE
 
 
 def preview_latent_index(num_latent_frames: int) -> int:

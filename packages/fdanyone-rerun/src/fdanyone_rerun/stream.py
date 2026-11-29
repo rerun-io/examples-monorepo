@@ -17,6 +17,7 @@ Every stage's layout is made active when the stage starts; only the last one als
 6-view run with a catalog registers the layouts by name on its dataset at the end, "9 4D person" as the default.
 """
 
+import dataclasses
 import os
 import shutil
 import tempfile
@@ -92,8 +93,16 @@ MATTES_IN_FLIGHT: int = 6
 """Views whose mattes (GPU memory, ~110 MB each) may wait for the logging thread at once."""
 PREVIEWS_IN_FLIGHT: int = 4
 """Denoising steps whose previews may wait for the logging thread; beyond that a step's previews are dropped."""
+TRAIN_STEPS_IN_FLIGHT: int = 4
+"""Training steps whose renders or snapshot (GPU memory) may wait for the logging thread; beyond that they are dropped."""
 LOGGER_NICENESS: int = 10
 """How much lower than the pipeline the logging thread runs (Linux nice increment)."""
+
+
+def _admit(jobs: list[Future[None]], limit: int) -> bool:
+    """Whether one more job fits beside ``jobs``' unfinished ones (finished ones are dropped from the list)."""
+    jobs[:] = [job for job in jobs if not job.done()]
+    return len(jobs) < limit
 
 
 def _logging_thread() -> None:
@@ -152,8 +161,11 @@ class RunStreamer:
         """Logs what needs seconds of decode and encode (source clip, body, generated videos) beside the pipeline, on
         its own CUDA stream: GPU frames arrive as :class:`DeviceHandoff`, never through a host sync on the pipeline."""
         self._preview_jobs: list[Future[None]] = []
+        self._train_jobs: list[Future[None]] = []
         self.dropped_previews: int = 0
         """Denoising steps whose previews were dropped because the logging thread was behind (a step never waits)."""
+        self.dropped_train_visuals: int = 0
+        """Training steps whose renders and snapshot were dropped for the same reason (their scalars were logged)."""
         self._logging: list[Future[None]] = []
 
     def message(self, text: str, step: int = 0) -> None:
@@ -246,17 +258,16 @@ class RunStreamer:
         if not self._denoising_shown:
             self._denoising_shown = True
             self._show(DENOISING_LAYOUT)
+        shown: str = "reference proposals" if view_indices is None else f"views {', '.join(f'{view:02d}' for view in view_indices)}"
+        self.message(f"denoising step {step_index + 1}: {shown}", step=step_index)
         # The hook only slices the preview frame (a copy on the DiT's stream): TAEW2.2, the JPEG and the log run on the
         # logging thread's stream, so a step never waits for them; a backlog drops a step's previews instead.
+        if not _admit(self._preview_jobs, PREVIEWS_IN_FLIGHT):
+            self.dropped_previews += 1
+            return
         latents: Tensor = preview_latents(clean_estimate)
         count: int = latents.shape[0]
         entities: list[str] = [reference_preview_entity(index) for index in range(count)] if view_indices is None else [preview_entity(view) for view in view_indices]
-        shown: str = "reference proposals" if view_indices is None else f"views {', '.join(f'{view:02d}' for view in view_indices)}"
-        self.message(f"denoising step {step_index + 1}: {shown}", step=step_index)
-        self._preview_jobs = [job for job in self._preview_jobs if not job.done()]
-        if len(self._preview_jobs) >= PREVIEWS_IN_FLIGHT:
-            self.dropped_previews += 1
-            return
         self._preview_jobs.append(self._submit(DENOISE, log_previews, step_index, entities, latents, gpu=(latents,)))
 
     def _person_stage(self, name: str) -> None:
@@ -292,7 +303,14 @@ class RunStreamer:
         self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals))
 
     def _on_train_step(self, step: TrainStep) -> None:
-        self._submit(TRAIN, log_train_step, step, gpu=step.tensors)
+        # Scalars always go; renders and snapshots (GPU memory until logged) are dropped while the backlog is full, so
+        # the training never waits and the queued GPU payloads stay bounded.
+        if step.tensors and not _admit(self._train_jobs, TRAIN_STEPS_IN_FLIGHT):
+            self.dropped_train_visuals += 1
+            step = dataclasses.replace(step, renders={}, snapshot=None)
+        job: Future[None] = self._submit(TRAIN, log_train_step, step, gpu=step.tensors)
+        if step.tensors:
+            self._train_jobs.append(job)
 
     def _submit(self, layer: str, work: Callable[..., None], *args: object, gpu: tuple[Tensor, ...] = ()) -> Future[None]:
         """``work(*args, <layer's stream>)`` on the logging thread; a failure marks the layer, which then never registers.
