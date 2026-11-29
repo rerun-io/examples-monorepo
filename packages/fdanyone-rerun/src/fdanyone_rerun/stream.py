@@ -32,12 +32,10 @@ import rerun.blueprint as rrb
 import torch
 from jaxtyping import Float16, UInt8
 from open4dgs.trigs_adapter import require_fused_ssim
-from taehv import TAEHV
+from simplecv.gpu_handoff import DeviceHandoff, side_stream
 from torch import Tensor
 
-from fdanyone.assets import TAEW2_2
 from fdanyone.errors import raise_if_stopped
-from fdanyone.model.vae import load_tiny_decoder
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
@@ -45,7 +43,7 @@ from fdanyone_rerun.core import RunConfig, StageRecord, ViewsRun, run_views
 from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, MATTES, PRIOR, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_conditioning
 from fdanyone_rerun.person4d import PersonConfig, PersonObserver, PersonSummary, TrainedPerson, log_person, train_person
-from fdanyone_rerun.previews import decode_previews
+from fdanyone_rerun.previews import log_previews, preview_latents
 from fdanyone_rerun.properties import send_input, send_person, send_timing, send_views
 from fdanyone_rerun.rerun_log import (
     BODY_LAYOUT,
@@ -90,15 +88,19 @@ STAGE_TIMINGS: dict[str, str] = {MOTION_STAGE: "motion", CONDITIONING_STAGE: "co
 """The ``timing`` property's key for the stage each upstream label starts; other labels do not start a stage."""
 
 
-MATTES_IN_FLIGHT: int = 2
-"""Views whose mattes may wait for the logging thread at once."""
+MATTES_IN_FLIGHT: int = 6
+"""Views whose mattes (GPU memory, ~110 MB each) may wait for the logging thread at once."""
+PREVIEWS_IN_FLIGHT: int = 4
+"""Denoising steps whose previews may wait for the logging thread; beyond that a step's previews are dropped."""
 LOGGER_NICENESS: int = 10
 """How much lower than the pipeline the logging thread runs (Linux nice increment)."""
 
 
-def _lower_priority() -> None:
-    """Lower the calling thread's CPU priority (on Linux a thread is a task with its own nice value)."""
+def _logging_thread() -> None:
+    """The logging thread: a lower CPU priority (on Linux a thread is a task with its own nice value) and its own CUDA
+    stream, so its encodes queue beside the pipeline's kernels instead of behind them."""
     os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), os.getpriority(os.PRIO_PROCESS, 0) + LOGGER_NICENESS)
+    side_stream()
 
 
 def _link_or_copy(source: str, target: str) -> None:
@@ -146,8 +148,12 @@ class RunStreamer:
         """The layer of the stage under way: progress lines go there."""
         # Below the pipeline's priority: its video transcodes (and their FFmpeg children, which inherit it) must not slow
         # upstream's own encodes and the denoiser's CPU side.
-        self._logger: ThreadPoolExecutor = ThreadPoolExecutor(1, thread_name_prefix="fdanyone-log", initializer=_lower_priority)
-        """Logs what needs seconds of decode and encode (source clip, body, generated videos) beside the pipeline."""
+        self._logger: ThreadPoolExecutor = ThreadPoolExecutor(1, thread_name_prefix="fdanyone-log", initializer=_logging_thread)
+        """Logs what needs seconds of decode and encode (source clip, body, generated videos) beside the pipeline, on
+        its own CUDA stream: GPU frames arrive as :class:`DeviceHandoff`, never through a host sync on the pipeline."""
+        self._preview_jobs: list[Future[None]] = []
+        self.dropped_previews: int = 0
+        """Denoising steps whose previews were dropped because the logging thread was behind (a step never waits)."""
         self._logging: list[Future[None]] = []
 
     def message(self, text: str, step: int = 0) -> None:
@@ -211,7 +217,7 @@ class RunStreamer:
         self.message(f"{fraction:4.0%} {label}")
         # GVHMR starts when this returns: the clip logs beside it (NVENC, on the logging thread), the body beside the skeletons.
         if record.canonical_clip is not None:
-            self._logging.append(self._logger.submit(log_canonical_clip, record.canonical_clip, self.layers.stream(BASE)))
+            self._submit(BASE, log_canonical_clip, record.canonical_clip, gpu=(record.canonical_clip.pixels,))
         if label == CONDITIONING_STAGE:
             # Detection and body log on the logging thread and close there: the progress lines stay on the base layer.
             self._begin(DETECT, None, progress=False)
@@ -240,19 +246,18 @@ class RunStreamer:
         if not self._denoising_shown:
             self._denoising_shown = True
             self._show(DENOISING_LAYOUT)
-        # Upstream's cached TAEW2.2, shared with its target decode; loaded here, after run_views set the allocator policy.
-        decoder: TAEHV = load_tiny_decoder(model_dir() / TAEW2_2, str(clean_estimate.device))
-        images = decode_previews(decoder, clean_estimate)
-        entities: list[str] = (
-            [reference_preview_entity(index) for index in range(len(images))] if view_indices is None else [preview_entity(view) for view in view_indices]
-        )
+        # The hook only slices the preview frame (a copy on the DiT's stream): TAEW2.2, the JPEG and the log run on the
+        # logging thread's stream, so a step never waits for them; a backlog drops a step's previews instead.
+        latents: Tensor = preview_latents(clean_estimate)
+        count: int = latents.shape[0]
+        entities: list[str] = [reference_preview_entity(index) for index in range(count)] if view_indices is None else [preview_entity(view) for view in view_indices]
         shown: str = "reference proposals" if view_indices is None else f"views {', '.join(f'{view:02d}' for view in view_indices)}"
         self.message(f"denoising step {step_index + 1}: {shown}", step=step_index)
-        recording: rr.RecordingStream = self.layers.stream(DENOISE)
-        recording.set_time(DIFFUSION_TIMELINE, sequence=step_index)
-        for entity, image in zip(entities, images, strict=True):
-            recording.log(entity, rr.Image(image).compress(jpeg_quality=85))
-        recording.reset_time()
+        self._preview_jobs = [job for job in self._preview_jobs if not job.done()]
+        if len(self._preview_jobs) >= PREVIEWS_IN_FLIGHT:
+            self.dropped_previews += 1
+            return
+        self._preview_jobs.append(self._submit(DENOISE, log_previews, step_index, entities, latents, gpu=(latents,)))
 
     def _person_stage(self, name: str) -> None:
         """A stage of the person's training starts: its layer opens (the one before closes once its logging is done) and
@@ -277,24 +282,30 @@ class RunStreamer:
         return True
 
     def _on_matte(self, view: int, mattes: UInt8[Tensor, "frames h w"]) -> None:
-        # At most two views' mattes (~110 MB of GPU memory each) wait for the logging thread: the training thread waits otherwise.
+        # At most MATTES_IN_FLIGHT views' mattes wait for the logging thread (GPU memory); beyond that the training waits.
         while len(self._matte_jobs) >= MATTES_IN_FLIGHT:
             self._matte_jobs.pop(0).result()
-        self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps))
+        self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps, gpu=(mattes,)))
 
     def _on_prior_view(self, view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"]) -> None:
         # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound).
-        self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps)
+        self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps, gpu=(depth, normals))
 
     def _on_train_step(self, step: TrainStep) -> None:
-        self._submit(TRAIN, log_train_step, step)
+        self._submit(TRAIN, log_train_step, step, gpu=step.tensors)
 
-    def _submit(self, layer: str, work: Callable[..., None], *args: object) -> Future[None]:
-        """``work(*args, <layer's stream>)`` on the logging thread; a failure marks the layer, which then never registers."""
+    def _submit(self, layer: str, work: Callable[..., None], *args: object, gpu: tuple[Tensor, ...] = ()) -> Future[None]:
+        """``work(*args, <layer's stream>)`` on the logging thread; a failure marks the layer, which then never registers.
+
+        ``gpu``: the GPU tensors among (or inside) ``args``; the logging thread's stream waits for the kernels that wrote
+        them, and their memory stays allocated until its work on them is done (the pipeline never waits).
+        """
         recording: rr.RecordingStream = self.layers.stream(layer)
+        handoff: DeviceHandoff = DeviceHandoff.of(*gpu)
 
         def run() -> None:
             try:
+                handoff.take()
                 work(*args, recording)
             except BaseException:
                 self._failed.add(layer)

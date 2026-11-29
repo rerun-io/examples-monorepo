@@ -115,7 +115,7 @@ def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
 
 
 def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -> None:
-    from open4dgs.splat_export import FrameSplats
+    from open4dgs.splat_export import DeviceSplats
 
     from fdanyone_rerun.rerun_log import (
         MATTES,
@@ -134,11 +134,11 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
     log_matte(0, torch.zeros((FRAMES, 64, 32), dtype=torch.uint8), Fraction(25), recording)
     log_prior_view(0, torch.rand(FRAMES, 64, 32).half() + 1.0, torch.full((FRAMES, 64, 32, 3), 128, dtype=torch.uint8), Fraction(25), recording)
     rows = 40
-    splats = FrameSplats(
-        centers=np.zeros((rows, 3), np.float32), scales=np.ones((rows, 3), np.float32), quaternions=np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (rows, 1)),
-        colors=np.full((rows, 4), 200, np.uint8), sh_rest=None,
+    splats = DeviceSplats(
+        centers=torch.zeros((rows, 3)), scales=torch.ones((rows, 3)), quaternions=torch.tensor([0.0, 0, 0, 1]).repeat(rows, 1),
+        colors=torch.full((rows, 4), 200, dtype=torch.uint8), opacity=torch.linspace(0.0, 1.0, rows),
     )  # fmt: skip
-    step = TrainStep(step=1000, scalars={"loss/rgb": (1000, 0.02)}, renders={TRAIN_PREVIEW_FRONT: np.zeros((64, 32, 3), np.uint8)}, snapshot=splats)
+    step = TrainStep(step=1000, scalars={"loss/rgb": (1000, 0.02)}, renders={TRAIN_PREVIEW_FRONT: torch.zeros((64, 32, 3), dtype=torch.uint8)}, snapshot=splats)
     log_train_step(step, recording)
     late = TrainStep(step=1000, scalars={}, renders={}, snapshot=None, histories={"prior/depth": [(100, 0.5), (200, 0.4), (300, 0.3)]})
     log_train_step(late, recording)  # the prior loss's terms, which the trainer hands over only at the end
@@ -148,7 +148,7 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
     assert not any(entity.startswith("/world") for entity in entities), "a matte under a pinhole would draw in every 3D view's frustum"
     assert {f"{MATTES}/00/video", f"{PRIOR}/00/depth/video", f"{PRIOR}/00/normals/video", TRAIN_SPLATS, TRAIN_PREVIEW_FRONT, f"{TRAIN_SCALARS}/loss/rgb"} <= entities
     snapshot = next(chunk for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == TRAIN_SPLATS and not chunk.is_static)
-    assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 40
+    assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 39  # the row at zero opacity is dropped (DeviceSplats.to_host)
     prior_rows = sum(chunk.num_rows for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == f"{TRAIN_SCALARS}/prior/depth" and not chunk.is_static)
     assert prior_rows == 3, "a late history lands whole"
     static = [chunk for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == TRAIN_SPLATS and chunk.is_static]

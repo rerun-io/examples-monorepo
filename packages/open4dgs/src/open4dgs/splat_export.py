@@ -93,6 +93,51 @@ def splats_at(model: TrainedClip, t: float, with_sh: bool = False, max_rows: int
         )
 
 
+@dataclass(frozen=True, slots=True)
+class DeviceSplats:
+    """The ``max_rows`` most opaque splats at one time, still on the model's device (copied out of the live model)."""
+
+    centers: Float32[Tensor, "n 3"]
+    scales: Float32[Tensor, "n 3"]
+    quaternions: Float32[Tensor, "n 4"]
+    """xyzw, unit length."""
+    colors: UInt8[Tensor, "n 4"]
+    opacity: Float32[Tensor, " n"]
+
+    @property
+    def tensors(self) -> tuple[Tensor, ...]:
+        return (self.centers, self.scales, self.quaternions, self.colors, self.opacity)
+
+    def to_host(self) -> FrameSplats:
+        """:func:`splats_at`'s rows (opacity above 1/255), on the host: the one copy, wherever the caller makes it."""
+        keep: np.ndarray = self.opacity.cpu().numpy() > MIN_OPACITY
+        return FrameSplats(
+            centers=self.centers.cpu().numpy()[keep],
+            scales=self.scales.cpu().numpy()[keep],
+            quaternions=self.quaternions.cpu().numpy()[keep],
+            colors=self.colors.cpu().numpy()[keep],
+            sh_rest=None,
+        )
+
+
+def device_splats_at(model: TrainedClip, t: float, max_rows: int) -> DeviceSplats:
+    """:func:`splats_at` with ``max_rows`` without a host sync: the ``max_rows`` most opaque rows (top-k, a fixed size),
+    copied on the model's device; :meth:`DeviceSplats.to_host` drops the rows at or below 1/255 opacity. A trainer calls
+    it between steps and hands the copy to another thread."""
+    params = model.params
+    with torch.no_grad():
+        means_t, quats_t, gamma = model.deform(t)
+        opacity: Tensor = torch.sigmoid(params["opacities"].reshape(-1)) * gamma.reshape(-1)
+        rows: Tensor = torch.topk(opacity, min(max_rows, opacity.shape[0])).indices
+        return DeviceSplats(
+            centers=means_t[rows].float(),
+            scales=torch.exp(params["scales"][rows]).float(),
+            quaternions=wxyz_to_xyzw(torch.nn.functional.normalize(quats_t[rows], dim=-1)).float(),
+            colors=dc_rgba(params["sh0"].reshape(-1, 3)[rows], opacity[rows]),
+            opacity=opacity[rows].clone(),
+        )
+
+
 def log_splat_frames(
     recording: rr.RecordingStream, frames: Iterator[tuple[int, FrameSplats]], entity: str = SPLAT_ENTITY, batch_frames: int = 8
 ) -> list[int]:

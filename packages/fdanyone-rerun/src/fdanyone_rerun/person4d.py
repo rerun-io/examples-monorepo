@@ -28,7 +28,6 @@ import torch
 from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
 from jaxtyping import Float16, Float32, UInt8
-from numpy import ndarray
 from open4dgs.asog import AsogSettings, encode_asog
 from open4dgs.birefnet_trt import load_matte_model
 from open4dgs.body_init import body_surface_init
@@ -36,7 +35,7 @@ from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit
 from open4dgs.init_cloud import InitCloud
 from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MatteNet, camera_matte, resample_masks
 from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig
-from open4dgs.splat_export import ASOG_CUT_FORMAT, FrameSplats, splats_at
+from open4dgs.splat_export import ASOG_CUT_FORMAT, DeviceSplats, device_splats_at
 from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
@@ -138,7 +137,8 @@ class PersonObserver:
     """One view's MoGe-2 maps on the GPU (view id, depth, normals), as soon as they exist: each view logs while the next
     is predicted."""
     on_train_step: Callable[[TrainStep], None]
-    """A step with something to show (scalars, renders, a snapshot), copied to the CPU; it must return quickly."""
+    """A step with something to show (scalars, renders, a snapshot), still on the GPU; it must return quickly (hand the
+    tensors to another thread: the logging thread encodes and copies them)."""
 
 
 def inline_observer(recording: rr.RecordingStream) -> PersonObserver:
@@ -355,15 +355,15 @@ def train_person(
             report(f"train step {done:,} / {steps:,}: {rate:.0f} it/s, ETA {(steps - done) / max(rate, 1e-9):.0f} s")
             scalars = {name: series[-1] for name, series in live.scalars.items() if series}
             shown.update(scalars)
-        renders: dict[str, UInt8[ndarray, "h w 3"]] = {}
+        renders: dict[str, UInt8[Tensor, "h w 3"]] = {}
         if config.preview_every > 0 and (done % config.preview_every == 0 or last):
             for entity, camera in ((TRAIN_PREVIEW_FRONT, 0), (TRAIN_PREVIEW_SIDE, side)):
                 rgb, _ = live.render(live.cameras, camera, middle)
-                renders[entity] = (rgb * 255).round().byte().cpu().numpy()
-        snapshot: FrameSplats | None = None
+                renders[entity] = (rgb * 255).round().byte()  # on the GPU: the logging thread encodes and copies
+        snapshot: DeviceSplats | None = None
         if config.snapshot_every > 0 and (done % config.snapshot_every == 0 or last):
             started: float = time.perf_counter()
-            snapshot = splats_at(live, middle / clip.fps, max_rows=config.snapshot_rows)  # capped on the GPU, then copied
+            snapshot = device_splats_at(live, middle / clip.fps, config.snapshot_rows)  # a GPU copy, no host sync
             snapshot_seconds += time.perf_counter() - started
         if (scalars or renders or snapshot is not None) and observer is not None:
             observer.on_train_step(TrainStep(step=done, scalars=scalars, renders=renders, snapshot=snapshot))

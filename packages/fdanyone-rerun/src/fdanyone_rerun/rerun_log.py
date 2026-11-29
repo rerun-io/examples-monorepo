@@ -24,7 +24,7 @@ import rerun.blueprint as rrb
 import torch
 from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
-from open4dgs.splat_export import FrameSplats
+from open4dgs.splat_export import DeviceSplats, FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.depth_display import percentiles, turbo_depth
 from simplecv.ops.umeyama import umeyama_alignment
@@ -513,17 +513,30 @@ def log_prior_view(
 
 @dataclass(frozen=True, slots=True)
 class TrainStep:
-    """What a training step hands over to show, already on the CPU: the training thread only renders and copies."""
+    """What a training step hands over to show, still on the GPU: the training thread only renders and copies on the
+    device; the logging thread encodes and copies to the host."""
 
     step: int
     scalars: dict[str, tuple[int, float]]
     """Each trainer scalar's latest ``(step, value)``; empty between reports."""
-    renders: dict[str, UInt8[ndarray, "h w 3"]]
+    renders: dict[str, UInt8[Tensor, "h w 3"]]
     """Renders by entity (front, side); empty between previews."""
-    snapshot: FrameSplats | None
+    snapshot: DeviceSplats | None
     """The most opaque Gaussians at the clip's middle frame; None between snapshots."""
     histories: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
     """Whole ``(step, value)`` series the trainer only hands over at the end (the prior loss's terms)."""
+
+    @property
+    def tensors(self) -> tuple[Tensor, ...]:
+        """The GPU tensors the step hands over (for the logging thread's stream to wait on)."""
+        return (*self.renders.values(), *(() if self.snapshot is None else self.snapshot.tensors))
+
+
+def jpeg_images(images: UInt8[Tensor, "n 3 h w"] | list[UInt8[Tensor, "3 h w"]], quality: int = 85) -> list[rr.EncodedImage]:
+    """Images as JPEG ``EncodedImage`` s, encoded where they are (nvJPEG for GPU images): only the bytes come back."""
+    from torchvision.io import encode_jpeg
+
+    return [rr.EncodedImage(contents=data.cpu().numpy().tobytes(), media_type="image/jpeg") for data in encode_jpeg(list(images), quality=quality)]
 
 
 def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
@@ -538,10 +551,11 @@ def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
             columns=rr.Scalars.columns(scalars=[value for _, value in series]),
         )
     recording.set_time(TRAIN_TIMELINE, sequence=step.step)
-    for entity, rgb in step.renders.items():
-        recording.log(entity, rr.Image(rgb).compress(jpeg_quality=85))
+    if step.renders:
+        for entity, image in zip(step.renders, jpeg_images([rgb.permute(2, 0, 1) for rgb in step.renders.values()]), strict=True):
+            recording.log(entity, image)
     if step.snapshot is not None:
-        splats: FrameSplats = step.snapshot
+        splats: FrameSplats = step.snapshot.to_host()
         recording.log(TRAIN_SPLATS, rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)  # outside /world: its own up axis
         recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers, scales=splats.scales, quaternions=splats.quaternions, colors=splats.colors))
     recording.reset_time()
