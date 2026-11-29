@@ -130,6 +130,7 @@ applies; raise `build.number` for every extension or patch change at the same ta
 - `tests/test_rerun_canonical.py` (integration): `--version` is the SDK's release; `mcp`, `rrd` and `--help` exist.
 - `tests/test_catalog.py` (integration): a loopback `rerun server` serves the gsplat SOG fixture as a dataset; `rerun-canonical`
   decodes both SOG layers from the catalog segment and draws more than twice the stock viewer's splat pixels.
+  `canonical_viewer.pixels.spawn_viewer` gives every viewer its own XDG state, so a saved blueprint or source never leaks in.
 - `tests/test_shader_paths.py` (integration): the patched `include_file!` finds an embedded shader with and without a
   crate root remapped to `/proc/self/cwd`.
 - `tests/test_stock_parity.py` (golden): a 2D + 3D recording with no extension data renders pixel-identical in
