@@ -31,6 +31,8 @@ exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*", "*/node_modu
 sort_by_size = true
 min_confidence = 60
 ignore_names = [
+    # public API read by fdanyone-rerun (the 4D person's sync-free training snapshots)
+    "device_splats_at", "tensors",
     "random_start_point", "lengths1", "lengths2", "norm", "return_nn",
     # read through getattr / by the trainer / by pytest and tyro
     "crop_raw_psnr", "crop_raw_ssim", "crop_raw_lpips", "crop_masked_psnr", "crop_masked_ssim", "crop_masked_lpips",
