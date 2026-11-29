@@ -228,15 +228,6 @@ def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
     )
 
 
-def _half_size_frames(video: Path) -> Iterator[ndarray]:
-    """A video's frames at half its size (even sides), RGB: scaled by the decoder before the colour conversion."""
-    import av
-
-    with av.open(str(video)) as container:
-        for frame in container.decode(container.streams.video[0]):
-            yield frame.to_ndarray(format="rgb24", width=frame.width // 4 * 2, height=frame.height // 4 * 2)
-
-
 def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     """The skeleton stage's output (``root``): the planned ring, each view's skeleton video (a half-size preview), the
     source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
@@ -245,9 +236,14 @@ def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     rig, metadata = read_conditioning(root)
     log_rig(rig.cameras, recording)
     for camera in rig.cameras:
-        # Upstream's skeleton videos have B-frames (a VideoStream would need a transcode at 1080x1920): a small preview
-        # without them costs a fraction of that, beside the pipeline.
-        _log_clip_frames(_half_size_frames(root / camera.skeleton_video), metadata.fps, recording, f"{skeleton_entity(camera.camera_id)}/video")
+        # The skeleton stage writes each view's half-size preview (NVENC, no B-frames): its packets go in as they are.
+        log_video(
+            (root / camera.skeleton_video).with_suffix(".preview.mp4"),
+            Path(f"{skeleton_entity(camera.camera_id)}/video"),
+            timeline=VIDEO_TIME,
+            recording=recording,
+            frame_index=FRAME_INDEX,
+        )
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
     # Written without B-frames: its packets go into the recording as they are.

@@ -10,7 +10,6 @@ from __future__ import annotations
 import gc
 import logging
 import math
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path

@@ -1,8 +1,7 @@
-"""PTS-aware canonical clip decoding (NVDEC, once per run) and the remaining CPU video encoding."""
+"""PTS-aware canonical clip decoding: NVDEC, once per run, the frames kept on the GPU."""
 
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 from collections.abc import Iterator
@@ -11,8 +10,6 @@ from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import av
-import numpy as np
 
 from fdanyone.config import INFERENCE
 from fdanyone.errors import VideoContractError
@@ -27,20 +24,6 @@ AUTO_DOWNSAMPLE_FPS = tuple(
     Fraction(numerator, denominator) for numerator, denominator in INFERENCE.auto_downsample_fps
 )
 INTEGER_RATIO_TOLERANCE = 1e-3
-
-
-def validate_required_video_codecs() -> None:
-    missing = []
-    for codec in ("libx264",):
-        try:
-            av.codec.Codec(codec, "w")
-        except (ValueError, av.FFmpegError):
-            missing.append(codec)
-    if missing:
-        raise VideoContractError(
-            f"The installed FFmpeg/PyAV build lacks required video encoders: {missing}. "
-            "Install a PyAV build with libx264 support."
-        )
 
 
 def choose_canonical_fps(input_rate: Fraction) -> Fraction:
@@ -290,69 +273,3 @@ def decode_canonical_clip(
         ),
         pixels=pixels,
     )
-
-
-def write_video(
-    frames: Iterator[np.ndarray] | tuple[np.ndarray, ...],
-    path: str | Path,
-    fps: Fraction,
-    *,
-    crf: int = 18,
-    preset: str = "medium",
-    b_frames: bool = True,
-    threads: int = 0,
-) -> Path:
-    """Encode RGB frames as a broadly playable H.264 MP4; without ``b_frames`` a Rerun ``VideoStream`` takes its packets
-    as they are (no transcode). ``threads`` caps the encoder's threads (0: as many as it likes)."""
-
-    output_path = Path(path).expanduser().resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    iterator = iter(frames)
-    try:
-        first = next(iterator)
-    except StopIteration as exc:
-        raise VideoContractError("Cannot encode an empty video.") from exc
-    height, width = first.shape[:2]
-    with av.open(str(output_path), mode="w") as container:
-        stream = container.add_stream("libx264", rate=fps)
-        stream.width = width
-        stream.height = height
-        stream.pix_fmt = "yuv420p"
-        stream.options = {"crf": str(crf), "preset": preset, **({"threads": str(threads)} if threads > 0 else {})}
-        if not b_frames:
-            stream.codec_context.max_b_frames = 0
-        for index, rgb in enumerate(itertools.chain((first,), iterator)):
-            if rgb.shape != first.shape:
-                raise VideoContractError(f"Frame {index} has shape {rgb.shape}, expected {first.shape}.")
-            frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb), format="rgb24")
-            frame.pts = index
-            frame.time_base = Fraction(1, 1) / fps
-            for packet in stream.encode(frame):
-                container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-    return output_path
-
-
-def iter_rgb_video(path: str | Path) -> Iterator[np.ndarray]:
-    """Stream RGB frames without interpreting or resampling timestamps."""
-
-    video_path = Path(path).expanduser().resolve()
-    with av.open(str(video_path), mode="r") as container:
-        if not container.streams.video:
-            raise VideoContractError(f"Video has no stream: {video_path}")
-        stream = container.streams.video[0]
-        stream.thread_type = "AUTO"
-        for frame in container.decode(stream):
-            yield np.ascontiguousarray(frame.to_ndarray(format="rgb24"))
-
-
-def read_rgb_video(path: str | Path, *, expected_frames: int | None = None) -> tuple[np.ndarray, ...]:
-    """Decode an RGB video without interpreting or resampling its timestamps."""
-
-    frames = tuple(iter_rgb_video(path))
-    if expected_frames is not None and len(frames) != expected_frames:
-        raise VideoContractError(
-            f"{Path(path).expanduser().resolve()} has {len(frames)} frames, expected {expected_frames}."
-        )
-    return frames
