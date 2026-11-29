@@ -89,7 +89,7 @@ def test_depth_video_draws_the_png_codes_alone_and_beside_splats(canonical_viewe
     for as_video in (False, True):
         recording_path: Path = tmp_path / f"depth-{'video' if as_video else 'png'}.rrd"
         views: dict[str, rrb.View] = write_scene(recording_path, as_video)
-        with spawn_viewer(canonical_viewer) as viewer:
+        with spawn_viewer(canonical_viewer, tmp_path / f"{'video' if as_video else 'png'}-state") as viewer:
             viewer.open(str(recording_path))
             for frame in SHOWN_FRAMES:
                 viewer.set_time(TIMELINE, duration=np.timedelta64(frame * FRAME_NS, "ns"), play_state="paused")

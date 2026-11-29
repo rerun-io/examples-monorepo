@@ -136,6 +136,10 @@ LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonica
   patch names the release or crate version it applies to.
 - `tests/test_build_web.py`: the npm module factory and its `deinit`.
 - `tests/test_rerun_canonical.py` (integration): `--version` is the SDK's release; `mcp`, `rrd` and `--help` exist.
+- `tests/test_catalog.py` (integration): a loopback `rerun server` serves the gsplat SOG fixture as a dataset; `rerun-canonical`
+  decodes both SOG layers from the catalog segment and draws more than twice the stock viewer's splat pixels.
+  `canonical_viewer.pixels.spawn_viewer` gives every viewer its own state (XDG directories; on macOS also `HOME`, where
+  eframe keeps it), so a saved blueprint or source never leaks in.
 - `tests/test_shader_paths.py` (integration): the patched `include_file!` finds an embedded shader with and without a
   crate root remapped to `/proc/self/cwd`.
 - `tests/test_stock_parity.py` (golden): a 2D + 3D recording with no extension data renders pixel-identical in
