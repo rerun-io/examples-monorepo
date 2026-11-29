@@ -1,4 +1,5 @@
-"""The publication boundary's uint8 frames equal the released host-side conversion (CPU tensor; the CUDA case is integration)."""
+"""The publication boundary's uint8 frames, kept on the decoder's device, equal the released host-side conversion (CPU
+tensor; the CUDA case is integration)."""
 
 import numpy as np
 import pytest
@@ -23,6 +24,5 @@ def test_rgb_frames_match_the_released_conversion(device: str) -> None:
     video[0, 0, 0, :4] = torch.tensor([-1.0, 1.0, 1.0 / 127.5 - 1.0, 0.0])
     frames = _rgb_frames(video)
     expected = _released(video)
-    assert len(frames) == 5
-    assert all(a.shape == (16, 8, 3) and a.dtype == np.uint8 for a in frames)
-    assert all(np.array_equal(a, b) for a, b in zip(frames, expected, strict=True))
+    assert frames.shape == (5, 16, 8, 3) and frames.dtype == torch.uint8 and frames.device == video.device
+    assert all(np.array_equal(a, b) for a, b in zip(frames.cpu().numpy(), expected, strict=True))

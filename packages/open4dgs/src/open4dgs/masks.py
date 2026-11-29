@@ -140,10 +140,13 @@ def predict_mattes(
     boxes: Float32[ndarray, "n 4"],
     device: torch.device,
     batch_size: int = 8,
+    output_device: torch.device | None = None,
 ) -> UInt8[Tensor, "n h w"]:
-    """BiRefNet mattes (255 = person) of each frame inside its box; zero outside it, the whole frame for a NaN box; on the CPU.
+    """BiRefNet mattes (255 = person) of each frame inside its box; zero outside it, the whole frame for a NaN box; on
+    ``output_device`` (None: the CPU).
 
-    The frames go to ``device`` in one copy and the mattes stay there until one copy back, so no batch waits on the host.
+    The frames go to ``device`` in one copy (none when they are there already) and the mattes stay there until one copy
+    back (none when ``output_device`` is ``device``), so no batch waits on the host.
     """
     height, width = frames.shape[1], frames.shape[2]
     mean: Tensor = torch.tensor(IMAGENET_MEAN, device=device).view(1, 3, 1, 1)
@@ -171,7 +174,7 @@ def predict_mattes(
             x0, y0, x1, y1 = crops[i]
             matte: Tensor = F.interpolate(probs[slot : slot + 1], size=(y1 - y0, x1 - x0), mode="bilinear", align_corners=False)[0, 0]
             out[i, y0:y1, x0:x1] = (matte * 255.0).round().clamp(0, 255).to(torch.uint8)
-    return out.cpu()
+    return out.to(output_device if output_device is not None else torch.device("cpu"))
 
 
 def camera_matte(
@@ -185,13 +188,14 @@ def camera_matte(
     pad_px: float,
     device: torch.device,
     batch_size: int = 8,
+    output_device: torch.device | None = None,
 ) -> UInt8[Tensor, "n h w"]:
-    """The person matte of one camera's frames: BiRefNet inside the padded box of ``box_points`` (world, per frame: mesh
+    """The person matte of one camera's frames (on ``output_device``, None: the CPU): BiRefNet inside the padded box of ``box_points`` (world, per frame: mesh
     vertices or joint proxies) projected into the camera; a frame without a box takes the union of its nearest boxes.
 
     The one matte pipeline: ``clip_mattes`` (``open4dgs-masks``, SelfCap) and the fdanyone app call it."""
     boxes: Float32[ndarray, "n 4"] = fill_missing_boxes(person_boxes(box_points, world_T_cam, K, image_wh, pad_fraction, pad_px))
-    return predict_mattes(model, frames, boxes, device, batch_size)
+    return predict_mattes(model, frames, boxes, device, batch_size, output_device)
 
 
 def clip_mattes(

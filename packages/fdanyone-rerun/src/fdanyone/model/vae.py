@@ -13,11 +13,10 @@ from pathlib import Path
 from threading import BoundedSemaphore, Event
 from typing import TYPE_CHECKING, TypeVar
 
-import numpy as np
+from simplecv.video_encoder import encode_h264
 
 from fdanyone.config import INFERENCE
 from fdanyone.errors import FourDAnyoneError
-from fdanyone.video import write_video
 
 if TYPE_CHECKING:
     from taehv import TAEHV
@@ -36,22 +35,21 @@ def _bf16_autocast():
     return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
 
 
-def _rgb_frames(video: Tensor) -> tuple[np.ndarray, ...]:
-    """Freeze the released CUDA scaling boundary before CPU publication.
+def _rgb_frames(video: Tensor) -> Tensor:
+    """The released scaling boundary, kept on the video's device: uint8 ``[frames, H, W, 3]``.
 
-    The float-to-uint8 cast truncates toward zero on the device exactly as numpy's ``astype`` did on the host, so one
-    uint8 [frames, H, W, 3] copy replaces a float32 copy four times its size and a per-frame host conversion.
+    The float-to-uint8 cast truncates toward zero on the device exactly as numpy's ``astype`` did on the host after the
+    released float32 copy; the frames stay where the decoder made them (the GPU), for publication and the 4D person.
     """
 
     import torch
 
     scaled = video.detach().float().add_(1.0).mul_(127.5).clamp_(0.0, 255.0)
-    frames = scaled.to(torch.uint8).permute(1, 2, 3, 0).contiguous().to(device="cpu").numpy()
-    return tuple(frames[frame_index] for frame_index in range(frames.shape[0]))
+    return scaled.to(torch.uint8).permute(1, 2, 3, 0).contiguous()
 
 
 PUBLISH_SLOTS: int = 6
-"""Decoded views held for or in x264 at once (six: one denoising group)."""
+"""Decoded views queued for or in the encoder at once (six: one denoising group)."""
 
 _TINY_DECODERS: dict[tuple[str, str], TAEHV] = {}
 
@@ -240,7 +238,7 @@ class VaeExecutor:
     def _decode_and_publish(
         self,
         latents: Tensor,
-        sink: Callable[[int, tuple[np.ndarray, ...]], Output],
+        sink: Callable[[int, Tensor], Output],
         tiny_decoder: Path | None = None,
     ) -> tuple[Output, ...]:
         import torch
@@ -251,8 +249,7 @@ class VaeExecutor:
             )
         num_views = int(latents.shape[0])
         worker_count = self._worker_count(num_views, len(self.devices))
-        # Decoding a view takes ~1 s and its x264 encode ~6 s: up to PUBLISH_SLOTS views are encoded at once (one view's
-        # frames are ~330 MB of host memory), and a worker decodes its next view while earlier ones are in x264.
+        # A worker decodes its next view while earlier ones are in the encoder; up to PUBLISH_SLOTS views wait for it.
         encode_slots = max(worker_count + 1, PUBLISH_SLOTS)
         slots = BoundedSemaphore(encode_slots)
         sink_futures: list[Future[Output] | None] = [None] * num_views
@@ -294,11 +291,7 @@ class VaeExecutor:
                             device_video = decoded[0].detach()
                             rgb_frames = _rgb_frames(device_video)
                             del decoded, device_video
-                            future = codec_pool.submit(
-                                sink,
-                                index,
-                                rgb_frames,
-                            )
+                            future = codec_pool.submit(sink, index, rgb_frames)
                             del rgb_frames
                             future.add_done_callback(release_slot)
                             sink_futures[index] = future
@@ -317,19 +310,17 @@ class VaeExecutor:
 
     def publish_targets(
         self, latents: Tensor, output_dir: Path, fps: Fraction, tiny_decoder: Path | None = None
-    ) -> tuple[Path, ...]:
+    ) -> tuple[tuple[Path, Tensor], ...]:
+        """Decode every view and write its MP4 (NVENC, from the GPU frames, on the codec threads); returns each view's
+        path and its uint8 ``[frames, H, W, 3]`` frames, still on the GPU (the 4D person trains on them uncompressed)."""
+
         video_root = output_dir / "videos"
         video_root.mkdir(parents=True, exist_ok=False)
 
-        def publish(camera_id: int, rgb_frames: tuple[np.ndarray, ...]) -> Path:
+        def publish(camera_id: int, rgb_frames: Tensor) -> tuple[Path, Tensor]:
             LOGGER.info("Publishing target camera %02d", camera_id)
-            return write_video(
-                iter(rgb_frames),
-                video_root / f"{camera_id:02d}.mp4",
-                fps,
-                crf=INFERENCE.target_h264_crf,
-                preset=INFERENCE.h264_preset,
-            )
+            path = encode_h264(rgb_frames.permute(0, 3, 1, 2), float(fps), video_root / f"{camera_id:02d}.mp4", quality=INFERENCE.target_nvenc_cq)
+            return path, rgb_frames
 
         return self._decode_and_publish(latents, publish, tiny_decoder=tiny_decoder)
 

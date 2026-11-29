@@ -131,7 +131,7 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
 
     recording = rr.RecordingStream("fdanyone-person-test", recording_id="person")
     recording.save(tmp_path / "person.rrd")
-    log_matte(0, np.zeros((FRAMES, 64, 32), dtype=np.uint8), Fraction(25), recording)
+    log_matte(0, torch.zeros((FRAMES, 64, 32), dtype=torch.uint8), Fraction(25), recording)
     log_prior_view(0, torch.rand(FRAMES, 64, 32).half() + 1.0, torch.full((FRAMES, 64, 32, 3), 128, dtype=torch.uint8), Fraction(25), recording)
     rows = 40
     splats = FrameSplats(

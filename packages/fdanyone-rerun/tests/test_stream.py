@@ -3,13 +3,12 @@
 from collections.abc import Callable
 from pathlib import Path
 
-import numpy as np
 import pytest
 import rerun as rr
 import torch
 
 from fdanyone.errors import RunCancelled
-from fdanyone_rerun.core import RunConfig, ViewLayout
+from fdanyone_rerun.core import RunConfig, StageRecord, ViewLayout, ViewsRun
 from fdanyone_rerun.outputs import CameraRecord, CameraRig
 from fdanyone_rerun.person4d import PersonSummary, TrainedPerson
 from fdanyone_rerun.previews import preview_latent_index
@@ -78,7 +77,7 @@ def test_layouts_build_for_every_rig(num_views: int) -> None:
 
 def test_generation_stage_closes_the_base_layer_and_opens_denoise(tmp_path: Path) -> None:
     streamer = _streamer(tmp_path, started=True)
-    streamer.on_stage(GENERATION_STAGE, 0.45, None)
+    streamer.on_stage(GENERATION_STAGE, 0.45, StageRecord())
     streamer.on_step(0, None, torch.zeros(6, 48, 31, 2, 2))  # RCP proposals: nothing to preview
     streamer.on_step(0, (0, 1), torch.zeros(2, 48, 31, 2, 2))  # previews off: nothing decoded
     streamer.layers.close("denoise")
@@ -91,7 +90,7 @@ def test_stop_cancels_at_the_next_callback(tmp_path: Path) -> None:
     streamer = _streamer(tmp_path)
     streamer.stop.set()
     with pytest.raises(RunCancelled):
-        streamer.on_stage("Generating target-view videos", 0.45, None)
+        streamer.on_stage("Generating target-view videos", 0.45, StageRecord())
     with pytest.raises(RunCancelled):
         streamer.on_step(1, (0,), torch.zeros(1, 48, 31, 2, 2))
 
@@ -125,12 +124,12 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
     )
     run_dirs: list[Path] = []
 
-    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], **_: object) -> RunMetadata:
-        on_stage("Recovering human motion with GVHMR", 0.15, None)
-        on_stage(GENERATION_STAGE, 0.45, None)
+    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], **_: object) -> ViewsRun:
+        on_stage("Recovering human motion with GVHMR", 0.15, StageRecord())
+        on_stage(GENERATION_STAGE, 0.45, StageRecord())
         output_dir.mkdir()  # upstream publishes its run directory there
         run_dirs.append(output_dir)
-        return metadata
+        return ViewsRun(metadata=metadata, views=[])
 
     monkeypatch.setattr(stream, "run_views", run_views)
     monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(12))
@@ -196,10 +195,10 @@ def test_the_source_clip_logs_beside_gvhmr_and_is_in_before_denoising(tmp_path: 
         source_path=tmp_path / "input.mp4", source_size_bytes=1, source_mtime_ns=1, fps=Fraction(25), input_rate=Fraction(25),
         start_time=Fraction(0), frames=(), pixels=torch.zeros((1, 3, 4, 4), dtype=torch.uint8),
     )
-    streamer.on_stage("Recovering human motion with GVHMR", 0.15, clip)  # returns while the clip is still being logged
+    streamer.on_stage("Recovering human motion with GVHMR", 0.15, StageRecord(canonical_clip=clip))  # returns while the clip is still being logged
     assert logged == []
     release.set()
-    streamer.on_stage(GENERATION_STAGE, 0.45, None)  # waits for it: the clip's GPU frames are freed before the DiT
+    streamer.on_stage(GENERATION_STAGE, 0.45, StageRecord())  # waits for it: the clip's GPU frames are freed before the DiT
     assert logged == [clip]
 
 
@@ -236,7 +235,7 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
         """The person's stages as train_person reports them, with one view's mattes and its prior."""
         observer.on_stage("read_and_masks")  # type: ignore[attr-defined]
-        observer.on_matte(0, np.zeros((5, 64, 32), dtype=np.uint8))  # type: ignore[attr-defined]
+        observer.on_matte(0, torch.zeros((5, 64, 32), dtype=torch.uint8))  # type: ignore[attr-defined]
         observer.on_stage("init")  # type: ignore[attr-defined]
         observer.on_stage("prior")  # type: ignore[attr-defined]
         observer.on_prior_view(0, torch.ones(5, 64, 32).half(), torch.zeros(5, 64, 32, 3, dtype=torch.uint8))  # type: ignore[attr-defined]
@@ -268,7 +267,7 @@ def test_a_layer_whose_logging_fails_is_never_registered(tmp_path: Path, monkeyp
 
     def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
         observer.on_stage("read_and_masks")  # type: ignore[attr-defined]
-        observer.on_matte(0, np.zeros((5, 64, 32), dtype=np.uint8))  # type: ignore[attr-defined]
+        observer.on_matte(0, torch.zeros((5, 64, 32), dtype=torch.uint8))  # type: ignore[attr-defined]
         observer.on_stage("init")  # type: ignore[attr-defined]
         observer.on_stage("train")  # type: ignore[attr-defined]
         return _summary()

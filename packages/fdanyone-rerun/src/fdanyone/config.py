@@ -26,8 +26,9 @@ class InferenceConfig:
     )
     temporal_sampling_policy: str = "nearest_source_pts_on_zero_based_cfr_clock"
     skeleton_h264_crf: int = 17
-    target_h264_crf: int = 18
-    h264_preset: str = "medium"
+    target_nvenc_cq: int = 18
+    """NVENC constant quality of the published target videos (encoded from the GPU frames; the 4D person trains on the
+    frames themselves, so this sets what a viewer and the golden metric see)."""
     skeleton_h264_preset: str = "veryfast"
     dit_fp8_w8a8: bool = os.environ.get("FDANYONE_DIT_FP8", "1") != "0"
     """Row-wise FP8 W8A8 (``torch._scaled_mm``) on the interior DiT projections (blocks 3-26), as the 5090 port's

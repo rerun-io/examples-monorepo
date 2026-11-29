@@ -105,7 +105,8 @@ class MultiViewClip:
     camera_names: tuple[str, ...]
     """Camera names under ``/world``, e.g. ``rig_01/cam_00``, in rig order."""
     frames: tuple[UInt8[Tensor, "frames h w 3"], ...]
-    """Per camera, RGB frames undistorted and resized, on the CPU."""
+    """Per camera, RGB frames undistorted and resized: on the CPU from the catalog readers, on the GPU when a GPU pipeline
+    hands its frames over (the trainer keeps either resident)."""
     valid: tuple[Bool[Tensor, "h w"], ...]
     """Per camera, pixels whose undistorted ray lands inside the source image; outside pixels are black in ``frames``."""
     K: Float32[Tensor, "cams 3 3"]

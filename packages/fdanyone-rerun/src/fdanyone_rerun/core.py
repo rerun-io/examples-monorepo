@@ -25,12 +25,20 @@ from fdanyone_rerun.catalog import clip_name, segment_id
 from fdanyone_rerun.outputs import RunMetadata, read_run_metadata
 
 AttentionChoice: TypeAlias = Literal["auto", "sageattention", "sdpa", "flash_attn_3"]
-StageCallback: TypeAlias = Callable[[str, float, CanonicalClip | None, Path | None], None]
-"""``on_stage(label, fraction, canonical_clip, conditioning)``: an upstream stage starts; ``fraction`` is its 0-1 position
-in the run; ``canonical_clip`` is the run's 121-frame clip (its decoded frames on the GPU, frame k at k / fps) and
-``conditioning`` the skeleton stage's output directory (camera ring, skeleton videos, source crop and mask) on the stage
-that publishes each, else None. The directory lives in upstream's scratch directory (read it before the run ends: it is
-deleted); the clip's frames are freed before generation, so an observer must not keep them past the conditioning."""
+@dataclass(frozen=True, slots=True)
+class StageRecord:
+    """What an upstream stage hands its observers (each None except on the stage that publishes it)."""
+
+    canonical_clip: CanonicalClip | None = None
+    """The run's 121-frame clip, its decoded frames on the GPU (frame k at k / fps): on the motion stage. Its frames are
+    freed before generation, so an observer must not keep them past the conditioning."""
+    conditioning: Path | None = None
+    """The skeleton stage's output directory (camera ring, skeleton videos, source crop and mask), in upstream's scratch
+    directory (read it before the run ends: it is deleted): on the generation stage."""
+
+
+StageCallback: TypeAlias = Callable[[str, float, StageRecord], None]
+"""``on_stage(label, fraction, record)``: an upstream stage starts; ``fraction`` is its 0-1 position in the run."""
 StepCallback: TypeAlias = Callable[[int, tuple[int, ...] | None, torch.Tensor], None]
 """``on_step(step_index, view_indices, clean_estimate)``: one group finished a denoising step (STEP_HOOKS)."""
 
@@ -120,9 +128,12 @@ class _ProgressHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         fraction: float = float(getattr(record, "fraction", 0.0))
-        clip: CanonicalClip | None = getattr(record, "canonical_clip", None)
         conditioning: str | None = getattr(record, "conditioning", None)
-        self.on_stage(record.getMessage(), fraction, clip, None if conditioning is None else Path(conditioning))
+        stage = StageRecord(
+            canonical_clip=getattr(record, "canonical_clip", None),
+            conditioning=None if conditioning is None else Path(conditioning),
+        )
+        self.on_stage(record.getMessage(), fraction, stage)
 
 
 @contextmanager
@@ -149,6 +160,16 @@ def observers(on_stage: StageCallback | None, on_step: StepCallback | None) -> I
             STEP_HOOKS.remove(on_step)
 
 
+@dataclass(slots=True)
+class ViewsRun:
+    """A finished views run."""
+
+    metadata: RunMetadata
+    views: list[torch.Tensor]
+    """The generated views' uint8 ``[frames, H, W, 3]`` GPU frames in camera order (the 4D person trains on them; take
+    them out of the list, so the frames go once used)."""
+
+
 def run_views(
     config: RunConfig,
     output_dir: Path,
@@ -156,9 +177,9 @@ def run_views(
     on_stage: StageCallback | None = None,
     on_step: StepCallback | None = None,
     cancel: threading.Event | None = None,
-) -> RunMetadata:
+) -> ViewsRun:
     """Run upstream 4DAnyone on ``config`` into ``output_dir`` (upstream's run directory, which must not exist yet) and
-    return the run's metadata."""
+    return the run's metadata and its views' GPU frames."""
     from fdanyone.device import configure_inference_cuda_allocator, has_low_memory_gpu
 
     # As upstream's inference.py: the allocator policy must be set before the first CUDA allocation.
@@ -169,7 +190,7 @@ def run_views(
 
     models: Path = model_dir()
     with observers(on_stage, on_step):
-        run_pipeline(
+        result = run_pipeline(
             video_path=str(config.video.expanduser().resolve()),
             output_dir=str(output_dir),
             model_dir=str(models),
@@ -190,4 +211,4 @@ def run_views(
             enable_turbo=True,
             cancel=cancel,
         )
-    return read_run_metadata(output_dir)
+    return ViewsRun(metadata=read_run_metadata(output_dir), views=result.views)

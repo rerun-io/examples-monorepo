@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from dataclasses import dataclass
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import TYPE_CHECKING
 
 from fdanyone.assets import (
     CHECKPOINT,
@@ -33,6 +35,9 @@ from fdanyone.output_directory import OutputDirectory
 from fdanyone.run_request import save_run_request
 from fdanyone.video import decode_canonical_clip, validate_clip_options, validate_required_video_codecs
 from fdanyone.views import ViewPlan, resolve_view_plan
+
+if TYPE_CHECKING:
+    from torch import Tensor
 
 LOGGER = logging.getLogger("fdanyone")
 PROGRESS = logging.getLogger("fdanyone.progress")
@@ -79,6 +84,16 @@ def _free_cuda() -> None:
         torch.cuda.empty_cache()
 
 
+@dataclass
+class PipelineResult:
+    """A finished run: its summary, and the generated views' frames, still on the GPU."""
+
+    summary: dict
+    views: list[Tensor]
+    """Each view's uint8 ``[frames, H, W, 3]`` frames as the decoder made them (the published MP4s are NVENC copies),
+    in camera order. A consumer takes them out of the list (``pop``) so no reference outlives its use."""
+
+
 def run_pipeline(
     *,
     video_path: str,
@@ -100,7 +115,7 @@ def run_pipeline(
     enable_tcr: bool,
     enable_turbo: bool,
     cancel: Event | None = None,
-) -> dict:
+) -> PipelineResult:
     """Execute inference for one clip, retaining reusable motion, in this process; a set ``cancel`` stops the run at the
     next stage boundary (``RunCancelled``)."""
 
@@ -277,4 +292,4 @@ def run_pipeline(
             _discard_scratch(scratch)
     summary["output_dir"] = str(destination)
     PROGRESS.info("Inference complete", extra={"fraction": 1.0})
-    return summary
+    return PipelineResult(summary=summary, views=list(generated.target_frames))

@@ -530,8 +530,13 @@ def resident_device(
     if device.type != "cuda":
         return None
     train: list[int] = [c for c, name in enumerate(clip.camera_names) if name not in holdout_names]
+    index: int = device.index if device.index is not None else torch.cuda.current_device()
+
+    def resident(tensor: Tensor) -> bool:  # "cuda" and "cuda:0" are one device; Tensor.device always names the index
+        return tensor.device.type == "cuda" and tensor.device.index == index
+
     need: int = sum(
-        (0 if clip.frames[c].device == device else clip.frames[c].nbytes) + (0 if masks[c].device == device else masks[c].numel() * 4)
+        (0 if resident(clip.frames[c]) else clip.frames[c].nbytes) + (0 if resident(masks[c]) and masks[c].dtype == torch.float32 else masks[c].numel() * 4)
         for c in train
     )
     free, _ = torch.cuda.mem_get_info(device)
