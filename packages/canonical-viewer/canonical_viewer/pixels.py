@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import socket
 import sys
-import tempfile
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -28,18 +27,18 @@ def free_port() -> int:
         return int(listener.getsockname()[1])
 
 
-def spawn_viewer(binary: Path, state_dir: Path | None = None) -> ViewerClient:
+def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
     """Start an owned headless viewer on a free port; the client is a context manager that stops it.
 
     The viewer keeps its config, data, cache and state (persisted blueprints, recent catalog sources) under
-    ``state_dir`` (default: a new temporary directory), never the user's: a saved blueprint would change what it draws.
+    ``state_dir`` (the caller owns it, e.g. under pytest's ``tmp_path``), never the user's: a saved blueprint would change
+    what it draws.
 
     The viewer must report the SDK's Rerun release, or its pixels prove nothing about this release. Its startup line
     "Headless viewer running at ..." is also a toast for about 4 s, over the top-right view, so a capture would depend
     on timing; ``re_viewer::headless=warn`` silences that one line and keeps every other INFO line.
     """
-    home: Path = state_dir if state_dir is not None else Path(tempfile.mkdtemp(prefix="canonical-viewer-state-"))
-    isolated: dict[str, str] = {f"XDG_{kind}_HOME": str(home / kind.lower()) for kind in ("CONFIG", "DATA", "CACHE", "STATE")}
+    isolated: dict[str, str] = {f"XDG_{kind}_HOME": str(state_dir / kind.lower()) for kind in ("CONFIG", "DATA", "CACHE", "STATE")}
     with patch.dict(os.environ, {"RUST_LOG": "info,re_viewer::headless=warn", **isolated}):
         viewer: ViewerClient = ViewerClient.spawn(headless=True, port=free_port(), executable_path=str(binary), hide_welcome_screen=True)
     version: str | None = viewer.get_state().viewer_version

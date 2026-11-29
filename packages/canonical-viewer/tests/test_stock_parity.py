@@ -51,7 +51,7 @@ def test_canonical_draws_what_stock_draws(canonical_viewer: Path, tmp_path: Path
     views: list[rrb.View] = write_scene(recording_path)
     pixels: dict[str, list[UInt8[np.ndarray, "h w 3"]]] = {}
     for name, binary in (("canonical", canonical_viewer), ("stock", STOCK_VIEWER)):
-        with spawn_viewer(binary) as viewer:
+        with spawn_viewer(binary, tmp_path / f"{name}-state") as viewer:
             viewer.open(str(recording_path))
             pixels[name] = [capture(viewer, view, tmp_path / f"{name}-{view.name}.png") for view in views]
     for view, canonical, stock in zip(views, pixels["canonical"], pixels["stock"], strict=True):
