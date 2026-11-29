@@ -158,13 +158,14 @@ def read_run_clip(
     device: torch.device,
     cancel: threading.Event | None = None,
     on_matte: Callable[[int, UInt8[Tensor, "frames h w"]], None] | None = None,
-    views: tuple[UInt8[Tensor, "frames h w 3"], ...] | None = None,
+    views: list[UInt8[Tensor, "frames h w 3"]] | None = None,
 ) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...]]:
     """Every generated view of the run as a training clip on ``device``, and each view's soft person matte on the clip's
     grid, on ``device`` too.
 
     ``views``: the views' frames as the pipeline made them (uint8, on the GPU, camera order): the person trains on them
-    uncompressed. None (a finished run directory) decodes the run's MP4s on NVDEC. Mattes are computed at the stored
+    uncompressed. The list is consumed (each view is popped once read), so a resized view frees its full-size frames.
+    None (a finished run directory) decodes the run's MP4s on NVDEC. Mattes are computed at the stored
     704x1280 and resized like the frames (``resample_images``), so their pixels agree. A set ``cancel`` stops before the
     next view.
     """
@@ -197,11 +198,11 @@ def read_run_clip(
         if len(body.vertices) != num_frames:
             raise ValueError(f"{output_dir}: the body has {len(body.vertices)} frames, the clip {num_frames}")
         vertices: Float32[np.ndarray, "frames verts 3"] = body.vertices.astype(np.float32)
-        for index, camera in enumerate(rig.cameras):
+        for camera in rig.cameras:
             raise_if_stopped(cancel)
             stored_wh: tuple[int, int] = (camera.image_width, camera.image_height)
             target_wh: tuple[int, int] = fit_max_side(*stored_wh, max_side)
-            stored: UInt8[Tensor, "frames h w 3"] = decode(camera.video) if views is None else views[index].to(device)
+            stored: UInt8[Tensor, "frames h w 3"] = decode(camera.video) if views is None else views.pop(0).to(device)
             if tuple(stored.shape) != (num_frames, camera.image_height, camera.image_width, 3):
                 raise ValueError(f"{output_dir}: view {camera.camera_id} frames are {tuple(stored.shape)}, expected {num_frames}x{camera.image_height}x{camera.image_width}x3")
             mattes: UInt8[Tensor, "frames h w"] = camera_matte(
@@ -291,11 +292,11 @@ def train_person(
     report: Report = print,
     cancel: threading.Event | None = None,
     observer: PersonObserver | None = None,
-    views: tuple[UInt8[Tensor, "frames h w 3"], ...] | None = None,
+    views: list[UInt8[Tensor, "frames h w 3"]] | None = None,
 ) -> TrainedPerson:
     """Train the person of the run at ``output_dir`` (segment ``segment``) and return it encoded (:func:`log_person`
     logs it); ``observer`` gets what each stage and training step has to show. ``views``: the generated views' GPU
-    frames (the pipeline's, uncompressed); None decodes the run directory's MP4s (:func:`read_run_clip`).
+    frames (the pipeline's, uncompressed; the list is consumed); None decodes the run directory's MP4s (:func:`read_run_clip`).
 
     ``report`` gets the progress lines; a set ``cancel`` stops the run before the next view, stage or step (``RunCancelled``).
     """

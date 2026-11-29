@@ -372,11 +372,11 @@ class RunStreamer:
                     on_prior_view=self._on_prior_view,
                     on_train_step=self._on_train_step,
                 )
-                frames, self._views = self._views, None
+                frames: list[Tensor] | None = None if self._views is None else list(self._views)
+                self._views = None  # train_person pops each view as it reads it: no reference outlives its use
                 person: TrainedPerson = train_person(
                     self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer, views=frames
                 )
-                del frames
                 self._current = None
                 self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
                 self.person_summary = person.summary
@@ -400,6 +400,7 @@ class RunStreamer:
                 register_blueprints(self.layers, layouts, final_name)
                 self.message(f"on the catalog: {self.layers.segment_url()}")
         finally:
+            self._views = None  # a failed or stopped run keeps no GPU views
             self._logger.shutdown(wait=True, cancel_futures=True)  # a failed or stopped run leaves no logging behind
             self.layers.abort()  # layers still open (a failed or stopped run) stay unregistered
             try:

@@ -58,12 +58,20 @@ class ParallelismReport(TypedDict):
 
 
 @dataclass(frozen=True)
-class GeneratedViews:
-    """Paths and measurements produced by one resolved view plan."""
+class GeneratedView:
+    """One target view: its frames as the decoder made them and their published MP4 (an NVENC copy)."""
 
-    target_videos: tuple[Path, ...]
-    target_frames: tuple[Tensor, ...]
-    """Each view's uint8 ``[frames, H, W, 3]`` frames as the decoder made them, on the GPU (the MP4s are their NVENC copy)."""
+    video: Path
+    frames: Tensor
+    """uint8 ``[frames, H, W, 3]`` on the GPU."""
+
+
+@dataclass(frozen=True)
+class GeneratedViews:
+    """Views and measurements produced by one resolved view plan."""
+
+    targets: tuple[GeneratedView, ...]
+    """In camera order."""
     view_plan: ViewPlan
     denoising_profile: DenoisingProfile
     seed: int
@@ -74,6 +82,14 @@ class GeneratedViews:
     peak_vram_allocated_bytes: int
     peak_vram_reserved_bytes: int
     parallelism: ParallelismReport | None = None
+
+    @property
+    def target_videos(self) -> tuple[Path, ...]:
+        return tuple(view.video for view in self.targets)
+
+    @property
+    def target_frames(self) -> tuple[Tensor, ...]:
+        return tuple(view.frames for view in self.targets)
 
 
 @dataclass(frozen=True)
@@ -507,8 +523,7 @@ def generate_views(
         _merge_view_stage_peak(metrics, "target_decode_and_publish", vae)
 
         result = GeneratedViews(
-            target_videos=tuple(path for path, _ in published),
-            target_frames=tuple(frames for _, frames in published),
+            targets=tuple(GeneratedView(video=path, frames=frames) for path, frames in published),
             view_plan=plan.view_plan,
             denoising_profile=denoising_profile,
             seed=seed,

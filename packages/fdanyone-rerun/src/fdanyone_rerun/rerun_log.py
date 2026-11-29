@@ -498,14 +498,16 @@ def log_matte(view: int, mattes: UInt8[Tensor, "frames h w"], fps: Fraction, rec
 
 
 def _percentiles(values: Float32[Tensor, " n"], quantiles: tuple[float, float]) -> tuple[float, float]:
-    """``np.percentile``'s linear interpolation, on ``values``' device (``torch.quantile`` stops at 2^24 values)."""
-    ordered: Tensor = values.sort().values
+    """``np.percentile``'s linear interpolation, on ``values``' device: the two ranks around each position by
+    selection (``kthvalue``), not a sort (``torch.quantile`` stops at 2^24 values)."""
+    count: int = values.numel()
     out: list[float] = []
     for q in quantiles:
-        position: float = q / 100.0 * (ordered.numel() - 1)
+        position: float = q / 100.0 * (count - 1)
         low: int = int(position)
-        high: int = min(low + 1, ordered.numel() - 1)
-        out.append(float(ordered[low] + (ordered[high] - ordered[low]) * (position - low)))
+        ranks: Tensor = torch.stack([values.kthvalue(low + 1).values, values.kthvalue(min(low + 2, count)).values])
+        lower, upper = (float(value) for value in ranks.cpu())
+        out.append(lower + (upper - lower) * (position - low))
     return out[0], out[1]
 
 
