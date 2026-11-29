@@ -27,12 +27,12 @@ def _params(n: int, *, static: bool) -> dict[str, torch.Tensor]:
     }
 
 
-def _eval(params: dict[str, torch.Tensor], t: float, with_sh: bool = False):
+def _eval(params: dict[str, torch.Tensor], t: float, with_sh: bool = False, max_rows: int | None = None):
     from open4dgs.splat_export import splats_at
     from open4dgs.trigs_adapter import CheckpointMeta, TrainConfig, TrainedClip
 
     meta = CheckpointMeta.without_cameras(TrainConfig(), sh_degree=3, fps=25.0, num_frames=25, keyframe_step=3)
-    return splats_at(TrainedClip.from_params(params, meta, torch.device("cpu")), t, with_sh=with_sh)
+    return splats_at(TrainedClip.from_params(params, meta, torch.device("cpu")), t, with_sh=with_sh, max_rows=max_rows)
 
 
 def test_wxyz_to_xyzw() -> None:
@@ -106,3 +106,10 @@ def test_log_splat_frames_partitions_per_frame(tmp_path) -> None:
     chunks = RrdReader(tmp_path / "s.rrd").stream().filter(content="/world/person/splats").to_chunks()
     frames = sorted(f for c in chunks for f in c.to_record_batch().column("frame_index").to_pylist())
     assert frames == [10, 11] and counts[0] == counts[1] > 0
+
+
+def test_max_rows_keeps_the_most_opaque_rows_in_model_order() -> None:
+    params = _params(8, static=True)  # opacity rises with the row index
+    capped = _eval(params, 1.0, max_rows=3)
+    np.testing.assert_allclose(capped.centers, params["means"].numpy()[5:])
+    assert len(_eval(params, 1.0, max_rows=100).centers) == len(_eval(params, 1.0).centers)  # a cap above the count changes nothing
