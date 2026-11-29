@@ -58,10 +58,10 @@ python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pand
 pandas = ">=2"
 gradio = "==6.32.0"                                        # pin-bump: hold
 # gradio-rerun 0.44.0 with the canonical web viewer embedded (every viewer extension; packages/canonical-viewer): ai-demos
-# repackages the wheel of the rerun-canonical release built from recipes/gradio-rerun-src. conda-pypi-map-ai-demos.json
+# builds it from this repository's recipes/gradio-rerun-src at a pinned commit. conda-pypi-map-ai-demos.json
 # maps it to the PyPI name gradio-rerun, so nothing installs PyPI's copy. Version and build are pinned; the build string
 # names the monorepo commit. ci/tests/test_one_rerun_viewer.py checks every env takes it, with one pin.
-gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_23b25e2_2", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
+gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_c1c81d0_4", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
 
 [feature.common.target.linux-aarch64.dependencies]
 xorg-libx11 = "*"
@@ -4188,7 +4188,7 @@ platforms = ["linux-64", "linux-aarch64"]
 python = "3.12.*"
 # The app's viewer, so the 4D person plays in the app: gradio and gradio-rerun-canonical restate [feature.common]'s pins,
 # which these envs do not compose.
-gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_23b25e2_2", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
+gradio-rerun-canonical = { version = "==0.44.0", build = "canonical_c1c81d0_4", channel = "https://prefix.dev/ai-demos" }  # pin-bump: hold
 gradio = "==6.32.0"  # pin-bump: hold
 gvhmr-src = { path = "recipes/gvhmr-src" }
 # Prebuilt, so a new worktree does not compile SageAttention's CUDA kernels again; d1a57a5 is the first commit with

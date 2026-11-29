@@ -409,8 +409,8 @@ simplecv hold `python-dateutil <3` beside the pin: the conda rerun-sdk (ipykerne
 jupyter_client) would pull 4.x, and PyPI `s3fs` → `aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
 mapping gives the conda `rerun-sdk` its PyPI name, so uv treats it as installed and adds no second copy (check a re-lock
 for zero PyPI `rerun-sdk` entries); the same holds for `gradio`. gradio-rerun is the canonical viewer's build, not
-PyPI's: ai-demos' conda `gradio-rerun-canonical`, which repackages the wheel of `recipes/gradio-rerun-src` (the canonical
-web viewer embedded) from a `rerun-canonical-<tag>-<sha7>` release, at the same version as `rerun-sdk`.
+PyPI's: ai-demos' conda `gradio-rerun-canonical`, which ai-demos builds from `recipes/gradio-rerun-src` (the canonical
+web viewer embedded) at a pinned commit of this repository, at the same version as `rerun-sdk`.
 `conda-pypi-map-ai-demos.json` maps it to the PyPI name `gradio-rerun`, so a PyPI requirement on gradio-rerun resolves
 to it. `[feature.common]` and `[feature.fdanyone-rerun]` pin its version and build; `ci/tests/test_one_rerun_viewer.py`
 fails on a PyPI gradio-rerun, a `gradio-rerun-src` env dependency, or two different pins.
@@ -421,9 +421,10 @@ To bump, in one change:
    `recipes/gradio-rerun-src/recipe.yaml`;
 2. `recipes/gradio-rerun-src` (gradio-rerun with the canonical web viewer) to the gradio-rerun-viewer
    release commit of that version and the matching `@rerun-io/web-viewer` npm tarball, regenerating its
-   one patch (`package.json` + `pnpm-lock.yaml`); then build its wheel, publish it with the
-   rerun-canonical release, raise ai-demos' `gradio-rerun-canonical` recipe to that release, and pin its new version and
-   build in `[feature.common]` and `[feature.fdanyone-rerun]` — never separately;
+   one patch (`package.json` + `pnpm-lock.yaml`); after it merges, an ai-demos pull request moves its
+   `rerun-canonical` and `gradio-rerun-canonical` recipes to that commit (ai-demos README, "Canonical viewer"), and once
+   they are published a pull request here pins the new `gradio-rerun-canonical` version and build in `[feature.common]`
+   and `[feature.fdanyone-rerun]` — never separately;
 3. the Rust `rerun`/`re_*` crates to match exactly (matching that release's egui family):
    `packages/robocap-live`, `packages/slam-rs`, the gsplat custom viewer
    (`packages/gsplat-rust-renderer/crates/*/Cargo.toml`), the depth-video viewer
