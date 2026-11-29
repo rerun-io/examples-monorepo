@@ -41,7 +41,7 @@ from fdanyone.model.vae import load_tiny_decoder
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
-from fdanyone_rerun.core import RunConfig, StageRecord, run_views
+from fdanyone_rerun.core import RunConfig, StageRecord, ViewsRun, run_views
 from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, MATTES, PRIOR, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_conditioning
 from fdanyone_rerun.person4d import PersonConfig, PersonObserver, PersonSummary, TrainedPerson, log_person, train_person
@@ -140,8 +140,6 @@ class RunStreamer:
         self._failed: set[str] = set()
         """Layers whose logging failed on the logging thread: they are never registered."""
         self._matte_jobs: list[Future[None]] = []
-        self._views: tuple[Tensor, ...] | None = None
-        """The generated views' uint8 GPU frames (camera order), from the publish stage; the person trains on them."""
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._current: rr.RecordingStream | None = None
@@ -205,8 +203,8 @@ class RunStreamer:
         self._logging.append(self._logger.submit(run))
 
     def on_stage(self, label: str, fraction: float, record: StageRecord) -> None:
-        """Upstream's stage callback: log the canonical clip and the conditioning once each exists, keep the views' GPU
-        frames for the 4D person, and switch layer and layout at phase boundaries."""
+        """Upstream's stage callback: log the canonical clip and the conditioning once each exists, and switch layer and
+        layout at phase boundaries."""
         raise_if_stopped(self.stop)
         if label in STAGE_TIMINGS:
             self._next_stage(STAGE_TIMINGS[label])
@@ -214,8 +212,6 @@ class RunStreamer:
         # GVHMR starts when this returns: the clip logs beside it (NVENC, on the logging thread), the body beside the skeletons.
         if record.canonical_clip is not None:
             self._logging.append(self._logger.submit(log_canonical_clip, record.canonical_clip, self.layers.stream(BASE)))
-        if record.views is not None:
-            self._views = record.views
         if label == CONDITIONING_STAGE:
             # Detection and body log on the logging thread and close there: the progress lines stay on the base layer.
             self._begin(DETECT, None, progress=False)
@@ -344,7 +340,8 @@ class RunStreamer:
             base: rr.RecordingStream = self._begin(BASE, DETECT_LAYOUT)
             base.log("/world", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
             send_input(base, video=self.config.video.expanduser().resolve(), clip=self.config.clip_name, run_id=self.config.run_id, start_time=self.config.start_time)
-            metadata: RunMetadata = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
+            result: ViewsRun = run_views(self.config, self.output_dir, on_stage=self.on_stage, on_step=self.on_step, cancel=self.stop)
+            metadata: RunMetadata = result.metadata
             self._end(DENOISE)
             rig: CameraRig = read_camera_rig(self.output_dir)
             # The ring is in the skeletons layer since the conditioning: the views layer adds the videos only.
@@ -372,10 +369,9 @@ class RunStreamer:
                     on_prior_view=self._on_prior_view,
                     on_train_step=self._on_train_step,
                 )
-                frames: list[Tensor] | None = None if self._views is None else list(self._views)
-                self._views = None  # train_person pops each view as it reads it: no reference outlives its use
+                # train_person pops each view as it reads it: no reference outlives its use.
                 person: TrainedPerson = train_person(
-                    self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer, views=frames
+                    self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer, views=result.views
                 )
                 self._current = None
                 self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
@@ -386,7 +382,7 @@ class RunStreamer:
                 log_person(person, asog)
                 send_person(asog, person.summary)
             else:
-                self._views = None  # no person: the views' GPU frames go now
+                result.views.clear()  # no person: the views' GPU frames go now
                 log_views(rig, self.output_dir, views)
             self._wait_for_logging()
             self._next_stage("done")
@@ -400,7 +396,6 @@ class RunStreamer:
                 register_blueprints(self.layers, layouts, final_name)
                 self.message(f"on the catalog: {self.layers.segment_url()}")
         finally:
-            self._views = None  # a failed or stopped run keeps no GPU views
             self._logger.shutdown(wait=True, cancel_futures=True)  # a failed or stopped run leaves no logging behind
             self.layers.abort()  # layers still open (a failed or stopped run) stay unregistered
             try:

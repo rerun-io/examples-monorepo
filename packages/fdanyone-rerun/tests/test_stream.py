@@ -8,7 +8,7 @@ import rerun as rr
 import torch
 
 from fdanyone.errors import RunCancelled
-from fdanyone_rerun.core import RunConfig, StageRecord, ViewLayout
+from fdanyone_rerun.core import RunConfig, StageRecord, ViewLayout, ViewsRun
 from fdanyone_rerun.outputs import CameraRecord, CameraRig
 from fdanyone_rerun.person4d import PersonSummary, TrainedPerson
 from fdanyone_rerun.previews import preview_latent_index
@@ -124,12 +124,12 @@ def _fake_run(monkeypatch: pytest.MonkeyPatch, log_cameras: Callable[..., None],
     )
     run_dirs: list[Path] = []
 
-    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], **_: object) -> RunMetadata:
+    def run_views(config: RunConfig, output_dir: Path, *, on_stage: Callable[..., None], **_: object) -> ViewsRun:
         on_stage("Recovering human motion with GVHMR", 0.15, StageRecord())
         on_stage(GENERATION_STAGE, 0.45, StageRecord())
         output_dir.mkdir()  # upstream publishes its run directory there
         run_dirs.append(output_dir)
-        return metadata
+        return ViewsRun(metadata=metadata, views=[])
 
     monkeypatch.setattr(stream, "run_views", run_views)
     monkeypatch.setattr(stream, "read_camera_rig", lambda output_dir: _rig(12))

@@ -24,9 +24,9 @@ import rerun.blueprint as rrb
 import torch
 from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
-from open4dgs.prior import depth_turbo_tensor
 from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
+from simplecv.ops.depth_display import percentiles, turbo_depth
 from simplecv.ops.umeyama import umeyama_alignment
 from simplecv.rerun_log_utils import log_video, log_video_frames
 from torch import Tensor
@@ -497,20 +497,6 @@ def log_matte(view: int, mattes: UInt8[Tensor, "frames h w"], fps: Fraction, rec
     _log_clip_frames(mattes[:, None].expand(-1, 3, -1, -1), fps, recording, f"{MATTES}/{view:02d}/video")
 
 
-def _percentiles(values: Float32[Tensor, " n"], quantiles: tuple[float, float]) -> tuple[float, float]:
-    """``np.percentile``'s linear interpolation, on ``values``' device: the two ranks around each position by
-    selection (``kthvalue``), not a sort (``torch.quantile`` stops at 2^24 values)."""
-    count: int = values.numel()
-    out: list[float] = []
-    for q in quantiles:
-        position: float = q / 100.0 * (count - 1)
-        low: int = int(position)
-        ranks: Tensor = torch.stack([values.kthvalue(low + 1).values, values.kthvalue(min(low + 2, count)).values])
-        lower, upper = (float(value) for value in ranks.cpu())
-        out.append(lower + (upper - lower) * (position - low))
-    return out[0], out[1]
-
-
 def log_prior_view(
     view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"], fps: Fraction, recording: rr.RecordingStream
 ) -> None:
@@ -519,8 +505,8 @@ def log_prior_view(
     height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
     metres: Float32[Tensor, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float()  # sliced before widening
     valid: Float32[Tensor, " n"] = metres[metres > 0]
-    lo, hi = _percentiles(valid, (1.0, 99.0)) if valid.numel() else (0.0, 1.0)
-    _log_clip_frames(depth_turbo_tensor(metres, lo, hi).permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+    lo, hi = percentiles(valid, (1.0, 99.0)) if valid.numel() else (0.0, 1.0)
+    _log_clip_frames(turbo_depth(metres, lo, hi).permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
     half: UInt8[Tensor, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width]
     _log_clip_frames(half.permute(0, 3, 1, 2), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
 
