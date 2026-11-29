@@ -43,7 +43,8 @@ def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Pa
     columns: set[str] = set()
     for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks():
         batch = chunk.to_record_batch()
-        rows[str(chunk.entity_path)] = rows.get(str(chunk.entity_path), 0) + batch.num_rows
+        if not chunk.is_static:  # timed rows only: the snapshot's view coordinates are static
+            rows[str(chunk.entity_path)] = rows.get(str(chunk.entity_path), 0) + batch.num_rows
         if str(chunk.entity_path) == SPLATS:
             columns |= set(batch.schema.names)
     assert any("AnimatedSogSplats3D:asog" in name for name in columns)
