@@ -12,10 +12,13 @@ consumer's kernels still read it. Neither side blocks the host.
     (frames,) = handoff.take()                    # consumer: its stream now waits for the producer's kernels
 """
 
+import logging
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+
+logger: logging.Logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,12 +61,18 @@ class DeviceHandoff:
 
 def side_stream() -> None:
     """Make a new CUDA stream current on the calling thread for every visible GPU (a thread pool's ``initializer``),
-    so its GPU work queues beside the pipeline's streams instead of behind them; no-op without CUDA."""
-    if torch.cuda.is_available():
+    so its GPU work queues beside the pipeline's streams instead of behind them; no-op without CUDA. When a stream
+    cannot be made (the GPU is out of memory for a new context), the thread keeps the default stream and says so:
+    a logging thread must not fail its pool for that."""
+    if not torch.cuda.is_available():
+        return
+    try:
         current: int = torch.cuda.current_device()
         for index in range(torch.cuda.device_count()):
             torch.cuda.set_stream(torch.cuda.Stream(device=index))
         torch.cuda.set_device(current)
+    except RuntimeError as error:
+        logger.warning("no side CUDA stream for this thread, it uses the default stream: %s", error)
 
 
 __all__ = ("DeviceHandoff", "side_stream")
