@@ -5,6 +5,7 @@ that only the gsplat extension decodes, and their decoded splats (`/expected`), 
 viewer must decode both SOG layers from the catalog and draw more than twice the stock viewer's splat pixels.
 """
 
+import contextlib
 import os
 import shutil
 import signal
@@ -42,22 +43,34 @@ def segment_url(catalog: str, server: subprocess.Popen[bytes], log: Path) -> str
     return dataset.segment_url(segment)
 
 
-def stop_process_group(process: subprocess.Popen[bytes]) -> bool:
+def stop_process_group(process: subprocess.Popen[bytes], timeout_s: float = 10.0) -> bool:
     """Stop `process` and everything it started (it leads its own process group); True when something outlived SIGTERM.
 
-    Terminating only the wrapper would orphan the real server: every run used to leave one behind.
+    Terminating only the wrapper would orphan the real server: every run used to leave one behind. A group that is
+    already gone (a server that exited at startup) counts as stopped, so the startup error stays the one reported.
     """
-    os.killpg(process.pid, signal.SIGTERM)
-    process.wait(timeout=10)
-    deadline: float = time.monotonic() + 10.0
-    while time.monotonic() < deadline:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+    deadline: float = time.monotonic() + timeout_s
+    if wait_for_group_exit(process, deadline):
+        return False
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+    wait_for_group_exit(process, time.monotonic() + 5.0)
+    return True
+
+
+def wait_for_group_exit(process: subprocess.Popen[bytes], deadline: float) -> bool:
+    """Whether `process`'s group is empty before `deadline`."""
+    while True:
+        process.poll()  # reap the wrapper once it exits, so it does not keep the group alive as a zombie
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
+            return True
+        if time.monotonic() >= deadline:
             return False
         time.sleep(0.1)
-    os.killpg(process.pid, signal.SIGKILL)
-    return True
 
 
 def test_canonical_viewer_draws_splats_from_a_catalog_segment(canonical_viewer: Path, tmp_path: Path) -> None:
