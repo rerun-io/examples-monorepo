@@ -31,7 +31,7 @@ source:
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.
-  number: 4
+  number: 5
   script:
     - mkdir -p gsplat-rust-renderer/target
     - ln -sfn "$BUILD_PREFIX/share/brush-src" gsplat-rust-renderer/target/brush-src
@@ -44,8 +44,24 @@ build:
     # A rustc wrapper from a ~/.cargo/config.toml above the build directory (kache) remaps crate roots in file!();
     # the release build stays hermetic without it.
     - export RUSTC_WRAPPER=""
-    - export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    # pkg-config sees libudev alone: x11-dl's build script stores the libdir of every X11 library it finds in the
+    # binary, and the install-time prefix replacement then shifts the library names packed after it, so winit cannot
+    # load xlib. The unwrapped pkg-config.bin, because conda's pkg-config wrapper always adds $PREFIX/lib/pkgconfig.
+    - if: linux
+      then:
+        - mkdir -p "$SRC_DIR/pkgconfig"
+        - ln -sfn "$PREFIX/lib/pkgconfig/libudev.pc" "$SRC_DIR/pkgconfig/libudev.pc"
+        - unset PKG_CONFIG_PATH
+        - export PKG_CONFIG="$BUILD_PREFIX/bin/pkg-config.bin" PKG_CONFIG_LIBDIR="$SRC_DIR/pkgconfig"
     - cargo build --release --locked --manifest-path rust/Cargo.toml --target-dir target --bin rerun-canonical
+    - |
+      scan=0
+      grep -aqF -e "$PREFIX" -e host_env_placehold target/release/rerun-canonical || scan=$?
+      case $scan in
+        0) echo "rerun-canonical carries the build prefix" >&2; exit 1 ;;
+        1) ;;
+        *) echo "prefix scan of target/release/rerun-canonical failed (grep exit $scan)" >&2; exit 1 ;;
+      esac
     - install -d "$PREFIX/bin"
     - install -m 755 target/release/rerun-canonical "$PREFIX/bin/rerun-canonical"
   dynamic_linking:
