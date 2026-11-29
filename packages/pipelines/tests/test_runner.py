@@ -126,7 +126,7 @@ def test_the_layer_files_restore_a_restarted_catalog(tmp_path: Path, catalog: Ca
 
 
 def test_each_step_is_checked_on_the_dataset_and_segment_it_publishes_to(tmp_path: Path, catalog: Catalog) -> None:
-    """A flow can hand off across datasets (person_to_4d: the views' dataset, then the training runs'); the runner reads
+    """A flow can hand off across datasets; the runner reads
     each step's run record where that step registered its layer."""
     from rerun.catalog import CatalogClient
     from simplecv.catalog_layers import ensure_dataset
@@ -149,7 +149,7 @@ def test_each_step_is_checked_on_the_dataset_and_segment_it_publishes_to(tmp_pat
 
 
 def test_a_step_runs_its_tasks_in_order_and_only_the_last_publishes(tmp_path: Path, catalog: Catalog, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A folded step (person_to_4d: generate, then register) runs each task as its own process, one log each; a failing
+    """A folded step (generate, then register) runs each task as its own process, one log each; a failing
     first task stops the step before the publishing one runs."""
     from rerun.catalog import CatalogClient
 
