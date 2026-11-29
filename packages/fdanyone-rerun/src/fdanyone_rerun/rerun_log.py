@@ -176,8 +176,8 @@ DETECTIONS: str = f"{SOURCE_PINHOLE}/detections"
 """GVHMR's person detection over the source: ``person_box`` (YOLOv8x track), ``vitpose_crop`` and ``vitpose_keypoints``."""
 SOURCE_MASK: str = "/conditioning/source_mask"
 """BiRefNet's source mask (a quarter of the clip's size), the video at ``.../video``."""
-MODEL_INPUT: str = "/conditioning/model_input"
-"""The crop of the source the model copies the look from (704x1280), the video at ``.../video``."""
+SKELETON_PREVIEW: tuple[int, int] = (540, 960)
+"""Width and height of the logged skeleton videos (half of upstream's 1080x1920 canvas)."""
 SKELETONS: str = "/conditioning/skeletons"
 """Each view's skeleton conditioning video, at ``<NN>/video``: upstream draws it on its own canvas (1080x1920), not in
 the view's 704x1280 image, so it is not under the view's pinhole."""
@@ -227,8 +227,8 @@ def log_detections(motion: MotionResult, recording: rr.RecordingStream) -> None:
 
 
 def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
-    """The skeleton worker's output (``root``): the planned ring, each view's skeleton video, the source crop (a box
-    over the source and the cropped clip the model sees) and BiRefNet's source mask."""
+    """The skeleton worker's output (``root``): the planned ring, each view's skeleton video (a 540x960 preview), the
+    source crop the model copies the look from (a box over the source) and BiRefNet's source mask."""
     import cv2
 
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
@@ -237,17 +237,14 @@ def log_conditioning(root: Path, recording: rr.RecordingStream) -> None:
     rig, metadata = read_conditioning(root)
     log_rig(rig.cameras, recording)
     for camera in rig.cameras:
-        log_video(root / camera.skeleton_video, Path(f"{skeleton_entity(camera.camera_id)}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
+        # Upstream's skeleton videos have B-frames (a VideoStream would need a transcode at 1080x1920): a small preview
+        # without them costs a fraction of that, beside the pipeline.
+        preview: Iterator[ndarray] = (cv2.resize(frame, SKELETON_PREVIEW, interpolation=cv2.INTER_AREA) for frame in iter_rgb_video(root / camera.skeleton_video))
+        _log_clip_frames(preview, metadata.fps, recording, f"{skeleton_entity(camera.camera_id)}/video")
     crop = metadata.source_crop
     recording.log(f"{SOURCE_PINHOLE}/crop", rr.Boxes2D(array=[[crop.left, crop.top, crop.width, crop.height]], array_format=rr.Box2DFormat.XYWH, colors=[(255, 120, 200)], radii=8.0, labels=["model crop"]), static=True)
+    # Written without B-frames: its packets go into the recording as they are.
     log_video(root / SOURCE_MASK_VIDEO, Path(f"{SOURCE_MASK}/video"), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
-    # What the model copies the look from: the crop of the canonical clip, at the model's size.
-    size: tuple[int, int] = (crop.output_width, crop.output_height)
-    model_input: Iterator[ndarray] = (
-        cv2.resize(frame[crop.top : crop.top + crop.height, crop.left : crop.left + crop.width], size, interpolation=cv2.INTER_AREA)
-        for frame in iter_rgb_video(root / metadata.source_video)
-    )
-    _log_clip_frames(model_input, metadata.fps, recording, f"{MODEL_INPUT}/video")
 
 
 PROGRESS: str = "/log"
@@ -326,7 +323,7 @@ def skeleton_blueprint(num_views: int) -> rrb.Blueprint:
                 row_shares=[3.0, 2.0],
             ),
             rrb.Vertical(
-                rrb.Spatial2DView(origin=MODEL_INPUT, name="Model input (source crop)"),
+                rrb.Spatial2DView(origin=SOURCE_PINHOLE, contents=["$origin/video", "$origin/crop"], name="Source and the model's crop"),
                 rrb.Spatial2DView(origin=SOURCE_MASK, name="BiRefNet mask"),
             ),
             column_shares=[3.0, 1.0],
@@ -455,13 +452,14 @@ def _log_clip_frames(
     """Frames of the canonical clip at ``entity`` (by default the source camera's), frame k at k / fps: the clock of the
     body and the generated views.
 
-    Encoded once as 4:2:0 H.264 without B-frames, which every Rerun viewer decodes (the browser's too): upstream's own
+    Encoded once as 4:2:0 H.264 without B-frames, which every Rerun viewer decodes (the browser's too) and which the
+    recording takes packet for packet: upstream's own
     clip is RGB-lossless High 4:4:4, which Rerun would pass through unchanged (~750 MB for a 4K clip).
     """
     from fdanyone.video import write_video
 
     with tempfile.TemporaryDirectory() as scratch:
-        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast")
+        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False)  # no transcode at logging
         log_video(clip, Path(entity), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 

@@ -198,10 +198,6 @@ class SourceCrop:
     top: int
     width: int
     height: int
-    output_width: int
-    """The crop's size once scaled for the model (704)."""
-    output_height: int
-    """... (1280)."""
 
 
 @serde
@@ -212,8 +208,6 @@ class ConditioningMetadata:
     fps_num: int
     fps_den: int
     source_crop: SourceCrop
-    source_video: str
-    """The whole canonical clip (lossless), relative to the conditioning directory; the model sees ``source_crop`` of it."""
 
     @property
     def fps(self) -> Fraction:

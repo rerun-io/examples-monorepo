@@ -206,7 +206,7 @@ class RunStreamer:
             if conditioning is not None:
                 # Upstream deletes its scratch when the run ends: hard links keep what the logging reads, beside the denoiser.
                 copy: Path = shutil.copytree(
-                    conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*"), copy_function=_link_or_copy
+                    conditioning, self.output_dir.parent / "conditioning", ignore=shutil.ignore_patterns("*.npy", "rcp_*", "source.mkv"), copy_function=_link_or_copy
                 )
                 self._references = len(read_conditioning(copy)[0].rcp_cameras)
                 self._skeletons = copy

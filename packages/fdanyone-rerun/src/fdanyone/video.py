@@ -493,8 +493,10 @@ def write_video(
     *,
     crf: int = 18,
     preset: str = "medium",
+    b_frames: bool = True,
 ) -> Path:
-    """Encode RGB frames as a broadly playable H.264 MP4."""
+    """Encode RGB frames as a broadly playable H.264 MP4; without ``b_frames`` a Rerun ``VideoStream`` takes its packets
+    as they are (no transcode)."""
 
     output_path = Path(path).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -510,6 +512,8 @@ def write_video(
         stream.height = height
         stream.pix_fmt = "yuv420p"
         stream.options = {"crf": str(crf), "preset": preset}
+        if not b_frames:
+            stream.codec_context.max_b_frames = 0
         for index, rgb in enumerate(itertools.chain((first,), iterator)):
             if rgb.shape != first.shape:
                 raise VideoContractError(f"Frame {index} has shape {rgb.shape}, expected {first.shape}.")

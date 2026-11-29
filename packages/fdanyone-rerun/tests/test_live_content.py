@@ -56,7 +56,7 @@ def _conditioning(root: Path) -> Path:
 
     rig = {"cameras": [camera(0, "goliath40"), camera(1, "goliath40")], "rcp_cameras": [camera(4, "rcp_goliath40")], "front_camera_ids": [0]}
     (root / "cameras.json").write_text(json.dumps(rig))
-    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64, "output_width": 16, "output_height": 32}, "source_video": "source.mkv"}))
+    (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64}}))
     write_video(frames, root / "source.mkv", Fraction(25), preset="ultrafast")
     write_video(frames, root / SOURCE_MASK_VIDEO, Fraction(25), preset="ultrafast")
     return root
@@ -65,7 +65,7 @@ def _conditioning(root: Path) -> Path:
 def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path) -> None:
     from fdanyone_rerun.catalog import SOURCE_PINHOLE, camera_entity, pinhole_entity
     from fdanyone_rerun.outputs import read_conditioning
-    from fdanyone_rerun.rerun_log import MODEL_INPUT, SOURCE_MASK, log_conditioning, skeleton_entity
+    from fdanyone_rerun.rerun_log import SKELETON_PREVIEW, SOURCE_MASK, log_conditioning, skeleton_entity
 
     root: Path = _conditioning(tmp_path / "conditioning")
     assert len(read_conditioning(root)[0].rcp_cameras) == 1
@@ -78,15 +78,15 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
     for view in (0, 1):
         assert {camera_entity(view), pinhole_entity(view), f"{skeleton_entity(view)}/video"} <= entities
         assert f"{pinhole_entity(view)}/skeleton" not in entities, "the skeleton canvas is not the view's image"
-    assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video", f"{MODEL_INPUT}/video"} <= entities
+    assert {f"{SOURCE_PINHOLE}/crop", f"{SOURCE_MASK}/video"} <= entities
     assert not any(entity.endswith("/video") and "/world/rig_" in entity for entity in entities), "the views' videos come later"
     from simplecv.testing import read_video_stream_from_rrd
 
-    _, _, samples = read_video_stream_from_rrd(str(tmp_path / "skeletons.rrd"), f"{MODEL_INPUT}/video", "video_time")
+    _, _, samples = read_video_stream_from_rrd(str(tmp_path / "skeletons.rrd"), f"{skeleton_entity(0)}/video", "video_time")
     decoder = __import__("av").CodecContext.create("h264", "r")
     packets = [packet for sample in samples.to_pylist() for packet in decoder.parse(b"".join(bytes(blob) for blob in sample))]
     first = next(frame for packet in [*packets, None] for frame in decoder.decode(packet))
-    assert (first.width, first.height) == (16, 32), "the model input is the crop at the model's size, not the whole clip"
+    assert (first.width, first.height) == SKELETON_PREVIEW, "the skeleton preview is half of upstream's canvas"
 
 
 def test_the_viewer_masks_have_even_sides() -> None:
@@ -94,3 +94,15 @@ def test_the_viewer_masks_have_even_sides() -> None:
     from fdanyone.skeleton.pipeline import viewer_masks
 
     assert viewer_masks(np.zeros((2, 1084, 1920), dtype=np.uint8)).shape == (2, 270, 480)
+
+
+def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
+    """The mask and the logged clips are written without B-frames, so a VideoStream takes their packets as they are."""
+    import av
+
+    from fdanyone.video import write_video
+
+    frames = tuple(np.full((64, 32, 3), 40 * k, dtype=np.uint8) for k in range(FRAMES))
+    path: Path = write_video(frames, tmp_path / "clip.mp4", Fraction(25), preset="ultrafast", b_frames=False)
+    with av.open(str(path)) as container:
+        assert container.streams.video[0].codec_context.has_b_frames == 0

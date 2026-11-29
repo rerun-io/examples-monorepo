@@ -609,7 +609,7 @@ def build_skeleton_conditioning(
         ]
         source_video = write_lossless_video(clip, root / "source.mkv")
         # The masks at quarter size for the run's Rerun view (the pool's encodes cover it); generation does not read it.
-        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks)), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast")
+        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks)), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast", b_frames=False)
         target_paths = tuple(future.result() for future in target_futures)
     cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
