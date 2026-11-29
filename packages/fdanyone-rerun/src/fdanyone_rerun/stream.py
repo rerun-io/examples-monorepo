@@ -24,11 +24,15 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from fractions import Fraction
 from pathlib import Path
 
 import rerun as rr
 import rerun.blueprint as rrb
 import torch
+from jaxtyping import UInt8
+from numpy import ndarray
+from open4dgs.prior import ClipPriors
 from open4dgs.trigs_adapter import require_fused_ssim
 from taehv import TAEHV
 
@@ -39,9 +43,9 @@ from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import model_dir
 from fdanyone_rerun.catalog import FRAME_INDEX, VIDEO_TIME
 from fdanyone_rerun.core import RunConfig, run_views
-from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
+from fdanyone_rerun.layers import ASOG, BASE, BODY, DENOISE, DETECT, MATTES, PRIOR, SKELETONS, TRAIN, VIEWS, RunLayers, register_blueprints
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_conditioning
-from fdanyone_rerun.person4d import PersonConfig, PersonSummary, TrainedPerson, log_person, train_person
+from fdanyone_rerun.person4d import PersonConfig, PersonObserver, PersonSummary, TrainedPerson, log_person, train_person
 from fdanyone_rerun.previews import decode_previews
 from fdanyone_rerun.properties import send_input, send_person, send_timing, send_views
 from fdanyone_rerun.rerun_log import (
@@ -50,7 +54,9 @@ from fdanyone_rerun.rerun_log import (
     DENOISING_LAYOUT,
     DETECT_LAYOUT,
     DIFFUSION_TIMELINE,
+    MATTES_LAYOUT,
     PERSON_LAYOUT,
+    PRIOR_LAYOUT,
     PROGRESS,
     SKELETONS_LAYOUT,
     TRAIN_TIMELINE,
@@ -62,6 +68,8 @@ from fdanyone_rerun.rerun_log import (
     log_canonical_clip,
     log_conditioning,
     log_detections,
+    log_matte,
+    log_priors,
     log_view_videos,
     preview_entity,
     reference_preview_entity,
@@ -124,6 +132,8 @@ class RunStreamer:
         self._references: int = 0
         """RCP reference proposals of the run (from its camera plan); their previews sit above the targets'."""
         self._denoising_shown: bool = False
+        self._fps: Fraction = Fraction(25)
+        """The clip's frame rate, once known (the person's matte and prior videos use it)."""
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._current: rr.RecordingStream | None = None
@@ -236,6 +246,36 @@ class RunStreamer:
             recording.log(entity, rr.Image(image).compress(jpeg_quality=85))
         recording.reset_time()
 
+    def _person_stage(self, name: str) -> None:
+        """A stage of the person's training starts: its layer opens (the one before closes once its logging is done) and
+        its layout shows."""
+        if name == "read_and_masks":
+            self._begin(MATTES, MATTES_LAYOUT, progress=False)
+        elif name == "init":
+            self._close_after(MATTES, lambda _recording: None)  # after the queued matte videos
+        elif name == "prior":
+            self._begin(PRIOR, PRIOR_LAYOUT, progress=False)
+        elif name == "train":
+            if self._prior_open:
+                self._close_after(PRIOR, lambda _recording: None)
+            self._show(TRAINING_LAYOUT)
+
+    @property
+    def _prior_open(self) -> bool:
+        try:
+            self.layers.stream(PRIOR)
+        except KeyError:
+            return False
+        return True
+
+    def _on_matte(self, view: int, mattes: UInt8[ndarray, "frames h w"]) -> None:
+        recording: rr.RecordingStream = self.layers.stream(MATTES)
+        self._logging.append(self._logger.submit(log_matte, view, mattes, self._fps, recording))
+
+    def _on_priors(self, priors: ClipPriors) -> None:
+        recording: rr.RecordingStream = self.layers.stream(PRIOR)
+        self._logging.append(self._logger.submit(log_priors, priors, self._fps, recording))
+
     def _log_body(self, recording: rr.RecordingStream) -> None:
         """The body and the source camera at the canonical clip rate, from GVHMR's saved motion."""
         fps: float = float(MotionResult.load(self.output_dir / "gvhmr").fps)
@@ -292,8 +332,10 @@ class RunStreamer:
                 # The views' B-frame mp4s are re-encoded for the recording (NVENC, seconds): that runs beside the person's mattes.
                 self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
                 self._next_stage("person")
-                train: rr.RecordingStream = self._begin(TRAIN, TRAINING_LAYOUT)
-                person: TrainedPerson = train_person(self.output_dir, self.person, train, report=self.message, cancel=self.stop)
+                self._fps = metadata.input.frame_rate
+                train: rr.RecordingStream = self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
+                observer = PersonObserver(on_stage=self._person_stage, on_matte=self._on_matte, on_priors=self._on_priors)
+                person: TrainedPerson = train_person(self.output_dir, self.person, train, report=self.message, cancel=self.stop, observer=observer)
                 self._end(TRAIN)
                 self.person_summary = person.summary
                 self.seconds.update({f"person_{name}": value for name, value in person.summary.seconds.items()})

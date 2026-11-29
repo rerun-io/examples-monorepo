@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 import pytest
 import rerun as rr
 import torch
@@ -225,7 +226,19 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     its run record, and the final timing sits in the last layer only."""
     from fdanyone_rerun.person4d import PersonConfig
 
-    run_dirs: list[Path] = _fake_run(monkeypatch, lambda *args: None, lambda *args, **kwargs: _summary())
+    def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
+        """The person's stages as train_person reports them, with one view's mattes and the priors."""
+        from open4dgs.prior import ClipPriors
+
+        observer.on_stage("read_and_masks")  # type: ignore[attr-defined]
+        observer.on_matte(0, np.zeros((5, 64, 32), dtype=np.uint8))  # type: ignore[attr-defined]
+        observer.on_stage("init")  # type: ignore[attr-defined]
+        observer.on_stage("prior")  # type: ignore[attr-defined]
+        observer.on_priors(ClipPriors(("rig_00/cam_00",), torch.arange(5), (torch.ones(5, 64, 32).half(),), (torch.zeros(5, 64, 32, 3, dtype=torch.uint8),)))  # type: ignore[attr-defined]
+        observer.on_stage("train")  # type: ignore[attr-defined]
+        return _summary()
+
+    run_dirs: list[Path] = _fake_run(monkeypatch, lambda *args: None, train_person)
     monkeypatch.setenv("HOME", str(tmp_path))
     streamer = _streamer(tmp_path, Path("~/clip.mp4"))  # the run reads the path upstream reads: ~ expanded
     streamer.person = PersonConfig()
@@ -233,7 +246,7 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
 
     assert run_dirs and not run_dirs[0].exists() and not run_dirs[0].parent.exists()
     layers = _layer_chunks(tmp_path)
-    assert set(layers) == {"base", "denoise", "views", "train", "asog"}
+    assert set(layers) == {"base", "denoise", "views", "mattes", "prior", "train", "asog"}
     groups = {layer: {str(chunk.entity_path).removeprefix("/__properties/") for chunk in chunks if str(chunk.entity_path).startswith("/__properties/")}
               for layer, chunks in layers.items()}  # fmt: skip
     assert {"input", "run_base"} <= groups["base"] and {"capture", "episode", "generation", "run_views"} <= groups["views"]

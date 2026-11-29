@@ -28,6 +28,7 @@ import torch
 from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
 from jaxtyping import Float32, UInt8
+from numpy import ndarray
 from open4dgs.asog import AsogSettings, encode_asog
 from open4dgs.birefnet_trt import load_matte_model
 from open4dgs.body_init import body_surface_init
@@ -35,7 +36,7 @@ from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit
 from open4dgs.init_cloud import InitCloud
 from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MatteNet, camera_matte, resample_masks
 from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig
-from open4dgs.splat_export import ASOG_CUT_FORMAT
+from open4dgs.splat_export import ASOG_CUT_FORMAT, splats_at
 from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
@@ -47,11 +48,13 @@ from fdanyone_rerun.core import free_gpu
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_run_metadata
 from fdanyone_rerun.rerun_log import (
     SPLATS,
-    TRAIN_LOSS,
-    TRAIN_PREVIEW,
+    TRAIN_PREVIEW_FRONT,
+    TRAIN_PREVIEW_SIDE,
+    TRAIN_SCALARS,
     TRAIN_TIMELINE,
     BodyTrack,
     load_body,
+    log_snapshot,
 )
 
 Report = Callable[[str], None]
@@ -80,7 +83,11 @@ class PersonConfig:
     keyframe_step: int = 3
     """Frames between init keyframes."""
     preview_every: int = 500
-    """Steps between preview renders (0: none)."""
+    """Steps between preview renders of a front and a side view (0: none)."""
+    snapshot_every: int = 1_000
+    """Steps between snapshots of the Gaussians in 3D at the clip's middle frame (0: none)."""
+    snapshot_rows: int = 100_000
+    """Most-opaque Gaussians a snapshot keeps (a whole model is ~330k rows, ~14 MB)."""
     report_every: int = 100
     """Steps between progress lines and loss points; the trainer records its scalars as often (``train.log_every``)."""
 
@@ -121,8 +128,24 @@ class TrainedPerson:
     """The clip's frame rate (the ``.asog``'s)."""
 
 
+@dataclass(frozen=True, slots=True)
+class PersonObserver:
+    """What the training shows while it runs (the live run's layers); each hook runs on the training thread."""
+
+    on_stage: Callable[[str], None]
+    """A stage starts: ``read_and_masks``, ``init``, ``prior``, ``train``, ``encode``."""
+    on_matte: Callable[[int, UInt8[ndarray, "frames h w"]], None]
+    """One view's BiRefNet mattes at the stored size, as soon as they exist (view id, mattes)."""
+    on_priors: Callable[[ClipPriors], None]
+    """The MoGe-2 maps of every view, once computed."""
+
+
 def read_run_clip(
-    output_dir: Path, max_side: int | None, device: torch.device, cancel: threading.Event | None = None
+    output_dir: Path,
+    max_side: int | None,
+    device: torch.device,
+    cancel: threading.Event | None = None,
+    on_matte: Callable[[int, UInt8[ndarray, "frames h w"]], None] | None = None,
 ) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...]]:
     """Every generated view of the run as a training clip, and each view's soft person matte on the clip's grid.
 
@@ -169,6 +192,8 @@ def read_run_clip(
                 MESH_PAD_PX,
                 device,
             )
+            if on_matte is not None:
+                on_matte(camera.camera_id, mattes.cpu().numpy())
             masks.append(resample_masks(mattes, None, target_wh, device, torch.device("cpu"), torch.float32))
             if target_wh != stored_wh:
                 stored = torch.cat(
@@ -208,7 +233,9 @@ def read_run_clip(
     return clip, tuple(masks)
 
 
-def _prior_loss(clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonConfig, report: Report) -> MonoPriorLoss:
+def _prior_loss(
+    clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonConfig, report: Report, on_priors: Callable[[ClipPriors], None] | None = None
+) -> MonoPriorLoss:
     """MoGe-2 maps of every view (all of them train) and the prior loss on them; the predictor is freed before training.
 
     MoGe-2 runs through TensorRT when monopriors' engine cache already holds one for these frames on this machine (built
@@ -224,6 +251,8 @@ def _prior_loss(clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonCo
     predictor: MoGeV2TrtPredictor | MoGeV2TorchPredictor = trt if engine else MoGeV2TorchPredictor(encoder="vitl", heads="geometry")
     report(f"MoGe-2 depth + normal prior on every view ({'TensorRT' if engine else 'torch'})")
     priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, predictor)
+    if on_priors is not None:
+        on_priors(priors)
     del predictor, trt
     free_gpu()
     positions: tuple[int, ...] = tuple(range(len(clip.camera_names)))
@@ -231,7 +260,13 @@ def _prior_loss(clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonCo
 
 
 def train_person(
-    output_dir: Path, config: PersonConfig, recording: rr.RecordingStream, *, report: Report = print, cancel: threading.Event | None = None
+    output_dir: Path,
+    config: PersonConfig,
+    recording: rr.RecordingStream,
+    *,
+    report: Report = print,
+    cancel: threading.Event | None = None,
+    observer: PersonObserver | None = None,
 ) -> TrainedPerson:
     """Train the person of the run at ``output_dir``, logging its training into ``recording``; returns it encoded
     (:func:`log_person` logs it). The recording's id names the run (its segment).
@@ -245,6 +280,8 @@ def train_person(
     def stage(name: str) -> Iterator[None]:
         """One stage of the run: a Stop is honoured before it starts; its wall time goes to ``seconds[name]``."""
         raise_if_stopped(cancel)
+        if observer is not None:
+            observer.on_stage(name)
         started: float = time.perf_counter()
         yield
         seconds[name] = time.perf_counter() - started
@@ -252,7 +289,7 @@ def train_person(
     allocated, reserved = free_gpu()
     report(f"training the 4D person: {allocated:.2f} GB allocated, {reserved:.2f} GB reserved before it starts")
     with stage("read_and_masks"):
-        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel)
+        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte)
     report(
         f"{len(clip.camera_names)} views x {len(clip.frame_indices)} frames at {clip.sizes[0][0]}x{clip.sizes[0][1]}, mattes in {seconds['read_and_masks']:.0f} s"
     )
@@ -268,31 +305,38 @@ def train_person(
     prior: MonoPriorLoss | None = None
     if config.prior:
         with stage("prior"):
-            prior = _prior_loss(clip, masks, config, report)
+            prior = _prior_loss(clip, masks, config, report, None if observer is None else observer.on_priors)
 
     steps: int = config.train.steps
     middle: int = len(clip.frame_indices) // 2
+    side: int = len(clip.camera_names) // 4  # a quarter of the ring from the front
+    snapshot_seconds: float = 0.0
     last_time: float = time.perf_counter()
     last_step: int = 0
 
     def on_step(done: int, live: TrainedClip) -> None:
-        nonlocal last_time, last_step
+        nonlocal last_time, last_step, snapshot_seconds
         raise_if_stopped(cancel)
         if done % config.report_every == 0 or done == steps:
             now: float = time.perf_counter()
             rate: float = (done - last_step) / max(now - last_time, 1e-9)
             last_time, last_step = now, done
             report(f"train step {done:,} / {steps:,}: {rate:.0f} it/s, ETA {(steps - done) / max(rate, 1e-9):.0f} s")
-            losses = live.scalars.get("loss/rgb")
-            if losses:
-                recording.set_time(TRAIN_TIMELINE, sequence=losses[-1][0])
-                recording.log(TRAIN_LOSS, rr.Scalars(losses[-1][1]))
-                recording.reset_time()
-        if config.preview_every > 0 and (done % config.preview_every == 0 or done == steps):
-            rgb, _ = live.render(live.cameras, 0, middle)  # the front view
-            recording.set_time(TRAIN_TIMELINE, sequence=done)
-            recording.log(TRAIN_PREVIEW, rr.Image((rgb * 255).round().byte().cpu().numpy()).compress(jpeg_quality=85))
+            for name, series in live.scalars.items():  # every loss term the trainer records, at its own step
+                if series:
+                    recording.set_time(TRAIN_TIMELINE, sequence=series[-1][0])
+                    recording.log(f"{TRAIN_SCALARS}/{name}", rr.Scalars(series[-1][1]))
             recording.reset_time()
+        if config.preview_every > 0 and (done % config.preview_every == 0 or done == steps):
+            recording.set_time(TRAIN_TIMELINE, sequence=done)
+            for entity, camera in ((TRAIN_PREVIEW_FRONT, 0), (TRAIN_PREVIEW_SIDE, side)):
+                rgb, _ = live.render(live.cameras, camera, middle)
+                recording.log(entity, rr.Image((rgb * 255).round().byte().cpu().numpy()).compress(jpeg_quality=85))
+            recording.reset_time()
+        if config.snapshot_every > 0 and (done % config.snapshot_every == 0 or done == steps):
+            started: float = time.perf_counter()
+            log_snapshot(splats_at(live, middle / clip.fps), config.snapshot_rows, done, recording)
+            snapshot_seconds += time.perf_counter() - started
 
     with stage("train"):
         train: TrainConfig = dataclasses.replace(config.train, log_every=config.report_every)  # a loss point per report
@@ -304,6 +348,7 @@ def train_person(
     fps, num_frames = clip.fps, len(clip.frame_indices)
     del trained, prior, masks, clip, init
     free_gpu()
+    seconds["train_snapshots"] = snapshot_seconds  # inside "train": what the 3D snapshots cost it
 
     with stage("encode"):
         asog, stats = encode_asog(params, fps, num_frames, config.asog)

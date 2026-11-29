@@ -24,6 +24,8 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Float32, Float64, UInt8, UInt32
 from numpy import ndarray
+from open4dgs.prior import ClipPriors
+from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
 from simplecv.rerun_log_utils import log_video
@@ -260,10 +262,18 @@ PERSON_EYE_DISTANCE: float = 0.9
 """The 4D person view's eye: this many times the cameras' distance from the person's middle."""
 TRAIN_TIMELINE: str = "train_step"
 """Optimizer steps of the person's training."""
-TRAIN_PREVIEW: str = "/train/preview"
+TRAIN_PREVIEW_FRONT: str = "/train/preview/front"
 """The front view rendered from the model as it trains."""
-TRAIN_LOSS: str = "/train/loss_rgb"
-"""TRiGS' RGB loss."""
+TRAIN_PREVIEW_SIDE: str = "/train/preview/side"
+"""A view a quarter of the ring from the front, rendered as it trains."""
+TRAIN_SCALARS: str = "/train/scalars"
+"""Every scalar the trainer records (``loss/rgb``, the prior and regularizer terms, ...), at ``<name>``."""
+TRAIN_SPLATS: str = "/train/splats"
+"""A snapshot of the Gaussians at the clip's middle frame every few thousand steps (``GaussianSplats3D``)."""
+MATTES: str = "matte"
+"""Each view's BiRefNet matte, a child of its pinhole (the same 704x1280 image), the video at ``.../video``."""
+PRIOR: str = "/prior"
+"""MoGe-2 maps per view at half size: ``<NN>/depth/video`` (turbo colour map) and ``<NN>/normals/video``."""
 PREVIEWS: str = "/previews"
 """``previews/<NN>``: each view's x_0 estimate per denoising step, on ``diffusion_step``."""
 DIFFUSION_TIMELINE: str = "diffusion_step"
@@ -374,14 +384,39 @@ def result_blueprint(num_views: int, world_view: rrb.Spatial3DView | None = None
 
 
 def training_blueprint() -> rrb.Blueprint:
-    """Phase 5 (the 4D person trains): the front view rendered every few hundred steps, the loss and the progress log."""
+    """Phase 8 (the 4D person trains): a front and a side render every few hundred steps, the Gaussians in 3D, every
+    loss term and the progress log."""
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial2DView(origin=TRAIN_PREVIEW, name="Front view, as it trains"),
-            rrb.Vertical(rrb.TimeSeriesView(origin=TRAIN_LOSS, name="RGB loss"), rrb.TextLogView(origin=PROGRESS, name="Progress")),
+            rrb.Vertical(
+                rrb.Horizontal(
+                    rrb.Spatial2DView(origin=TRAIN_PREVIEW_FRONT, name="Front view, as it trains"),
+                    rrb.Spatial2DView(origin=TRAIN_PREVIEW_SIDE, name="Side view, as it trains"),
+                ),
+                rrb.Spatial3DView(origin=TRAIN_SPLATS, name="Gaussians (middle frame)"),
+            ),
+            rrb.Vertical(rrb.TimeSeriesView(origin=TRAIN_SCALARS, name="Losses"), rrb.TextLogView(origin=PROGRESS, name="Progress")),
             column_shares=[2.0, 1.0],
         ),
         _time_panel(TRAIN_TIMELINE, playing=False),
+        collapse_panels=True,
+    )
+
+
+def mattes_blueprint(num_views: int) -> rrb.Blueprint:
+    """Phase 6 (the person's mattes): each generated view above its BiRefNet matte."""
+    return rrb.Blueprint(
+        rrb.Vertical(_grid(num_views, pinhole_entity, "video"), _grid(num_views, lambda view: f"{pinhole_entity(view)}/{MATTES}")),
+        _time_panel(VIDEO_TIME, playing=False),
+        collapse_panels=True,
+    )
+
+
+def prior_blueprint(num_views: int) -> rrb.Blueprint:
+    """Phase 7 (the MoGe-2 prior): each view's depth above its normals."""
+    return rrb.Blueprint(
+        rrb.Vertical(_grid(num_views, lambda view: f"{PRIOR}/{view:02d}/depth"), _grid(num_views, lambda view: f"{PRIOR}/{view:02d}/normals")),
+        _time_panel(VIDEO_TIME, playing=False),
         collapse_panels=True,
     )
 
@@ -411,6 +446,8 @@ BODY_LAYOUT: str = "2 Body"
 SKELETONS_LAYOUT: str = "3 Skeletons"
 DENOISING_LAYOUT: str = "4 Denoising"
 VIEWS_LAYOUT: str = "5 Views"
+MATTES_LAYOUT: str = "6 Mattes"
+PRIOR_LAYOUT: str = "7 MoGe-2 prior"
 TRAINING_LAYOUT: str = "8 Training"
 PERSON_LAYOUT: str = "9 4D person"
 """The stage layouts' names on the catalog: numbered in stage order, so the viewer's dropdown lists them in order."""
@@ -433,6 +470,10 @@ def stage_layout(name: str, num_views: int, rig: CameraRig | None = None, refere
             return diffusion_blueprint(num_views, references)
         case "5 Views":
             return result_blueprint(num_views)
+        case "6 Mattes":
+            return mattes_blueprint(num_views)
+        case "7 MoGe-2 prior":
+            return prior_blueprint(num_views)
         case "8 Training":
             return training_blueprint()
         case "9 4D person" if rig is not None:
@@ -445,8 +486,43 @@ def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int 
     looks from between its first two cameras). The last one is the run's final layout."""
     names: tuple[str, ...] = (DETECT_LAYOUT, BODY_LAYOUT, SKELETONS_LAYOUT, DENOISING_LAYOUT, VIEWS_LAYOUT)
     if person_rig is not None:
-        names += (TRAINING_LAYOUT, PERSON_LAYOUT)
+        names += (MATTES_LAYOUT, PRIOR_LAYOUT, TRAINING_LAYOUT, PERSON_LAYOUT)
     return [(name, stage_layout(name, num_views, person_rig, references)) for name in names]
+
+
+def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:
+    """One view's BiRefNet mattes, under its pinhole (the view's own image)."""
+    _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{pinhole_entity(view)}/{MATTES}/video")
+
+
+def _turbo(metres: Float32[ndarray, "h w"], lo: float, hi: float) -> UInt8[ndarray, "h w 3"]:
+    """Depth in ``[lo, hi]`` metres as a turbo colour map, RGB; invalid (0) stays black."""
+    import cv2
+
+    scaled: UInt8[ndarray, "h w"] = (255.0 * (metres - lo) / max(hi - lo, 1e-6)).clip(0, 255).astype(np.uint8)
+    rgb: UInt8[ndarray, "h w 3"] = np.ascontiguousarray(cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)[:, :, ::-1])
+    rgb[metres <= 0] = 0
+    return rgb
+
+
+def log_priors(priors: ClipPriors, fps: Fraction, recording: rr.RecordingStream) -> None:
+    """Every view's MoGe-2 depth (turbo, each view over its own 1-99 % range) and normals, at half size."""
+    for view, (depth, normals) in enumerate(zip(priors.depth, priors.normals, strict=True)):
+        metres: Float32[ndarray, "frames h w"] = depth.float().numpy()[:, ::2, ::2]
+        metres = metres[:, : metres.shape[1] // 2 * 2, : metres.shape[2] // 2 * 2]  # 4:2:0 H.264 needs even sides
+        valid: Float32[ndarray, " n"] = metres[metres > 0]
+        lo, hi = (float(np.percentile(valid, 1)), float(np.percentile(valid, 99))) if valid.size else (0.0, 1.0)
+        _log_clip_frames((_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+        half: UInt8[ndarray, "frames h w 3"] = normals.numpy()[:, ::2, ::2][:, : metres.shape[1], : metres.shape[2]]
+        _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
+
+
+def log_snapshot(splats: FrameSplats, rows: int, step: int, recording: rr.RecordingStream) -> None:
+    """The ``rows`` most opaque Gaussians of one frame at ``step`` (a whole model would cost ~14 MB per snapshot)."""
+    keep: ndarray = np.argsort(splats.colors[:, 3])[::-1][:rows]
+    recording.set_time(TRAIN_TIMELINE, sequence=step)
+    recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers[keep], scales=splats.scales[keep], quaternions=splats.quaternions[keep], colors=splats.colors[keep]))
+    recording.reset_time()
 
 
 def _log_clip_frames(
