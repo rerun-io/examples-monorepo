@@ -1,5 +1,4 @@
-"""The canonical clip decode (torchcodec; NVDEC on a GPU) and the frame-threaded CPU decode return the frames of a single-threaded
-PyAV decode (synthetic video)."""
+"""The canonical clip decode (torchcodec; NVDEC on a GPU) returns the frames of a single-threaded PyAV decode (synthetic video)."""
 
 from fractions import Fraction
 from pathlib import Path
@@ -7,11 +6,13 @@ from pathlib import Path
 import av
 import numpy as np
 import pytest
+import torch
 from jaxtyping import UInt8
 from numpy import ndarray
+from simplecv.video_encoder import encode_h264
 
 from fdanyone.errors import VideoContractError
-from fdanyone.video import decode_canonical_clip, iter_rgb_video, write_video
+from fdanyone.video import decode_canonical_clip
 
 
 def _reference_frames(path: Path) -> list[UInt8[ndarray, "h w 3"]]:
@@ -23,16 +24,8 @@ def _reference_frames(path: Path) -> list[UInt8[ndarray, "h w 3"]]:
 
 def _noise_video(path: Path, count: int) -> Path:
     generator: np.random.Generator = np.random.default_rng(0)
-    frames: list[UInt8[ndarray, "64 96 3"]] = [generator.integers(0, 256, (64, 96, 3), dtype=np.uint8) for _ in range(count)]
-    return write_video(tuple(frames), path, Fraction(30), crf=18, preset="medium")
-
-
-def test_iter_rgb_video_matches_a_single_threaded_decode(tmp_path: Path) -> None:
-    video: Path = _noise_video(tmp_path / "noise.mp4", 40)
-    reference = _reference_frames(video)
-    decoded = list(iter_rgb_video(video))
-    assert len(decoded) == len(reference) == 40
-    assert all(np.array_equal(a, b) for a, b in zip(decoded, reference, strict=True))
+    frames = torch.from_numpy(generator.integers(0, 256, (count, 3, 64, 96), dtype=np.uint8))
+    return encode_h264(frames, 30.0, path)
 
 
 def test_canonical_clip_frames_match_a_single_threaded_decode(tmp_path: Path) -> None:

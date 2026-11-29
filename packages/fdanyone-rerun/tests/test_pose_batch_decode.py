@@ -1,7 +1,5 @@
-"""Skeleton videos of one pose batch decode side by side but land in camera order (CPU, fake decoder and encoder)."""
+"""The skeletons of one pose batch land in camera order, the null slot keeps its fill (CPU, fake drawing and encoder)."""
 
-import random
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -15,15 +13,19 @@ from fdanyone.model import conditioning as pose_conditioning
 @dataclass(frozen=True)
 class _Skeleton:
     path: Path
+    primitives: tuple = ((),) * 4
+    crop: object = None
+
+
+@dataclass(frozen=True)
+class _Crop:
+    output_height: int = 2
+    output_width: int = 2
 
 
 class _Conditioning:
-    def decode_skeleton_frames(self, skeleton: _Skeleton) -> list[torch.Tensor]:
-        time.sleep(random.uniform(0.0, 0.05))  # finish out of order
-        return [torch.full((2, 2, 3), int(skeleton.path.stem), dtype=torch.uint8) for _ in range(4)]
-
-    def prepare_skeleton(self, frames: list[torch.Tensor], _skeleton: _Skeleton) -> torch.Tensor:
-        return torch.stack(frames).permute(3, 0, 1, 2).float()
+    def prepare_skeleton(self, skeleton: _Skeleton, _device: str, out: torch.Tensor) -> None:
+        out.fill_(float(skeleton.path.stem))
 
 
 class _Encoder:
@@ -40,7 +42,7 @@ class _Builder:
 
 def test_batch_rows_follow_camera_order(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pose_conditioning, "_encode_pose_batch", lambda _encoder, batch: batch.clone())
-    skeletons = tuple(_Skeleton(Path(f"{index}.mp4")) for index in range(5))
+    skeletons = tuple(_Skeleton(Path(f"{index}.mp4"), crop=_Crop()) for index in range(5))
     builder = _Builder()
     # The fakes stand in for the job's collaborators by duck typing; the job only calls the methods they define.
     job = pose_conditioning._PoseEncodingJob(

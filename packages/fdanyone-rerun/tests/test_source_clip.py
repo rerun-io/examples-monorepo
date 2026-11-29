@@ -1,17 +1,17 @@
 """The source video sits on the run clock: frame 0 at video_time 0 and frame_index 0 is the input frame at start_time (CPU, synthetic video)."""
 
 from collections.abc import Callable
-from fractions import Fraction
 from pathlib import Path
 
 import av
 import numpy as np
 import rerun as rr
+import torch
 from jaxtyping import UInt8
 from numpy import ndarray
 from simplecv.testing import read_video_stream_from_rrd
+from simplecv.video_encoder import encode_h264
 
-from fdanyone.video import write_video
 from fdanyone_rerun.catalog import FRAME_INDEX, SOURCE_PINHOLE, VIDEO_TIME
 from fdanyone_rerun.outputs import InputRecord
 from fdanyone_rerun.rerun_log import log_input_clip
@@ -31,7 +31,8 @@ def _index(frame: UInt8[ndarray, "96 96 3"]) -> int:
 
 
 def test_the_canonical_clip_starts_at_start_time_on_the_run_clock(tmp_path: Path, rrd_video_frames: Callable[[Path, str, str], list[ndarray]]) -> None:
-    video: Path = write_video(tuple(_numbered(index) for index in range(300)), tmp_path / "input.mp4", Fraction(30), crf=0, preset="ultrafast")
+    frames = torch.from_numpy(np.stack([_numbered(index) for index in range(300)])).permute(0, 3, 1, 2).contiguous()
+    video: Path = encode_h264(frames, 30.0, tmp_path / "input.mp4", quality=0)
     clip = InputRecord(filename="input.mp4", fps="30/1", start_time_seconds=3.0, num_frames=121, width=96, height=96)
     recording = rr.RecordingStream("fdanyone-rerun-source-clip")
     recording.save(tmp_path / "source.rrd")

@@ -33,8 +33,8 @@ from fdanyone.motion.gvhmr import preload_gvhmr, run_gvhmr, validate_gvhmr
 from fdanyone.motion.result import MotionResult
 from fdanyone.output_directory import OutputDirectory
 from fdanyone.run_request import save_run_request
-from fdanyone.video import decode_canonical_clip, validate_clip_options, validate_required_video_codecs
-from fdanyone.views import ViewPlan, resolve_view_plan
+from fdanyone.video import decode_canonical_clip, validate_clip_options
+from fdanyone.views import resolve_view_plan
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -147,7 +147,6 @@ def run_pipeline(
     output = OutputDirectory(destination)
     # Check before downloads and decoding, then again when locking the output.
     output.validate_available()
-    validate_required_video_codecs()
     devices = select_cuda_devices(gpu_ids)
     device = devices[0]
 

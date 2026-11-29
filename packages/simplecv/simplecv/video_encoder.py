@@ -536,6 +536,7 @@ def encode_h264(frames: Any, fps: float, path: Path, *, quality: int = H264_QUAL
         raise ValueError(f"expected uint8 [frames, 3, h, w] frames, got {getattr(frames, 'shape', None)} {getattr(frames, 'dtype', None)}")
     height, width = frames.shape[2] // 2 * 2, frames.shape[3] // 2 * 2
     even: Any = frames[:, :, :height, :width].contiguous()
+    path.parent.mkdir(parents=True, exist_ok=True)
     if even.is_cuda:
         try:
             # NVENC takes nv12 only (torchcodec converts on the GPU); rc 1 = VBR with a constant-quality target, no B-frames.

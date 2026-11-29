@@ -2,22 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import sys
-from collections.abc import Iterator
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from fractions import Fraction
-from multiprocessing import get_context
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
 import numpy as np
-from jaxtyping import Float32
+from simplecv.ops.gpu_image import opencv_area_downscale_uint8
+from simplecv.video_encoder import encode_h264
 
 from fdanyone.assets import BIREFNET_REPO_ID, BIREFNET_REVISION, DOWNLOAD_COMMAND
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
@@ -38,9 +33,9 @@ from fdanyone.io import write_json
 from fdanyone.motion.gvhmr import validate_gvhmr
 from fdanyone.motion.result import MotionResult
 from fdanyone.skeleton.keypoints import KEYPOINT_NAMES
-from fdanyone.skeleton.renderer import estimate_body_height, projected_body_scales, render_goliath40
+from fdanyone.skeleton.renderer import estimate_body_height, goliath40_primitives, projected_body_scales
 from fdanyone.vendor.pytorch3d_compat import install_if_needed as install_pytorch3d_compat
-from fdanyone.video import CanonicalClip, read_rgb_video, write_video
+from fdanyone.video import CanonicalClip
 from fdanyone.views import ViewPlan
 
 if TYPE_CHECKING:
@@ -51,8 +46,24 @@ LOGGER = logging.getLogger("fdanyone")
 
 @dataclass(frozen=True)
 class SkeletonVideo:
+    """One view's skeleton: its published MP4 (an NVENC copy, for the output and the viewer) and what draws its frames
+    on the GPU again for the pose encoder (drawing is cheaper than keeping ~0.75 GB of frames per view)."""
+
     path: Path
     crop: Crop
+    primitives: tuple[np.ndarray, ...]
+    """Each frame's ``goliath40_primitives``."""
+    height: int
+    width: int
+
+    def render(self, device: str) -> Tensor:
+        """The skeleton frames, RGB uint8 ``[frames, height, width, 3]`` on ``device``."""
+
+        import torch
+
+        from fdanyone.skeleton.gpu_render import render_skeleton_video
+
+        return render_skeleton_video(list(self.primitives), self.height, self.width, torch.device(device))
 
 
 @dataclass
@@ -80,21 +91,17 @@ class Conditioning:
         video, self.source_video = self.source_video, None
         return video
 
-    def decode_skeleton_frames(self, skeleton: SkeletonVideo) -> list[Tensor]:
-        """The skeleton video's uint8 ``[height, width, 3]`` frames on the CPU (thread-safe: no CUDA)."""
+    def prepare_skeleton(self, skeleton: SkeletonVideo, device: str, out: Tensor) -> None:
+        """Draw the skeleton on ``device`` and write it into ``out`` (``[3, frames, height, width]``, the pose batch's
+        BF16 slice) in [-1, 1]: cropped and resized ``MEDIA_PREP_CHUNK_FRAMES`` at a time, as the source view."""
 
-        return _decode_video_frames(skeleton.path, self.num_frames)
+        from fdanyone.skeleton.gpu_render import chroma_420
 
-    def prepare_skeleton(self, frames: list[Tensor], skeleton: SkeletonVideo) -> Tensor:
-        """Decoded skeleton frames as ``[3, frames, height, width]`` float32 in [-1, 1] on the media-prep device.
-
-        ``_video_tensor``'s crop and normalisation without its host copy: the pose batch is on the GPU, and the float32
-        round trip through host memory costs several times the decode.
-        """
-
-        import torch
-
-        return torch.cat(list(_prepared_chunks(frames, skeleton.crop))).permute(1, 0, 2, 3)
+        # The pose encoder was trained on codec-compressed skeleton videos: their 4:2:0 chroma loss, applied explicitly.
+        frames = chroma_420(skeleton.render(device)).permute(0, 3, 1, 2)
+        for start in range(0, frames.shape[0], MEDIA_PREP_CHUNK_FRAMES):
+            chunk = _crop_and_normalize(frames[start : start + MEDIA_PREP_CHUNK_FRAMES], skeleton.crop)
+            out[:, start : start + chunk.shape[0]] = chunk.permute(1, 0, 2, 3)
 
 
 @dataclass(frozen=True)
@@ -111,18 +118,6 @@ class _BodyGeometry:
 
 MEDIA_PREP_CHUNK_FRAMES: int = 32
 """Frames cropped, converted and resized per GPU batch (bounds the float32 peak)."""
-
-
-def _media_prep_device() -> str:
-    """Crop and resize on the GPU when one is visible; ``FDANYONE_CPU_MEDIA_PREP=1`` keeps it on the CPU."""
-
-    import os
-
-    import torch
-
-    if os.environ.get("FDANYONE_CPU_MEDIA_PREP") == "1" or not torch.cuda.is_available():
-        return "cpu"
-    return "cuda"
 
 
 def _crop_and_normalize(tensor, crop: Crop | None):
@@ -154,23 +149,6 @@ def _crop_and_normalize(tensor, crop: Crop | None):
             )
         tensor = tensor.clamp_(0.0, 1.0)
     return tensor.mul_(2.0).sub_(1.0)
-
-
-def _decode_video_frames(path: Path, num_frames: int) -> list[Tensor]:
-    import torch
-
-    return [torch.from_numpy(frame) for frame in read_rgb_video(path, expected_frames=num_frames)]
-
-
-def _prepared_chunks(frames: list[Tensor], crop: Crop | None) -> Iterator[Tensor]:
-    """Cropped, normalised ``[chunk, 3, height, width]`` float32 batches of ``frames`` on the media-prep device."""
-
-    import torch
-
-    device = _media_prep_device()
-    for start in range(0, len(frames), MEDIA_PREP_CHUNK_FRAMES):
-        batch = torch.stack(frames[start : start + MEDIA_PREP_CHUNK_FRAMES]).to(device).permute(0, 3, 1, 2)
-        yield _crop_and_normalize(batch, crop)
 
 
 def _source_video(pixels: Tensor, crop: Crop) -> Tensor:
@@ -366,56 +344,10 @@ def _resized_camera(camera: Camera, image_height: int, image_width: int) -> Came
     )
 
 
-@dataclass(frozen=True)
-class _SkeletonVideoJob:
-    """One view's projected keypoints, drawn and encoded into its skeleton video by ``_write_skeleton_video``."""
+def _preview_path(path: Path) -> Path:
+    """The skeleton video's half-size copy the run's Rerun view logs as it is."""
 
-    keypoints_2d: Float32[np.ndarray, "frames 70 2"]
-    """Pixel positions on the source canvas."""
-    keypoint_depths: Float32[np.ndarray, "frames 70"]
-    """Camera depths."""
-    body_scales: Float32[np.ndarray, " frames"]
-    """Projected body size in pixels."""
-    canvas_height: int
-    canvas_width: int
-    output_height: int
-    output_width: int
-    fps: Fraction
-    path: Path
-
-
-def _write_skeleton_video(job: _SkeletonVideoJob) -> Path:
-    """Draw every frame of one view and encode it (a module-level function: it runs in a pool process)."""
-
-    scores = np.ones(len(KEYPOINT_NAMES), dtype=np.float32)
-    frames = (
-        render_goliath40(
-            job.keypoints_2d[frame_index],
-            job.keypoint_depths[frame_index],
-            scores,
-            canvas_height=job.canvas_height,
-            canvas_width=job.canvas_width,
-            output_height=job.output_height,
-            output_width=job.output_width,
-            body_scale_px=float(job.body_scales[frame_index]),
-        )
-        for frame_index in range(job.keypoints_2d.shape[0])
-    )
-    return write_video(
-        frames,
-        job.path,
-        job.fps,
-        crf=INFERENCE.skeleton_h264_crf,
-        # Intermediate conditioning videos: CRF fixes the quality, a fast preset only trades file size. Medium
-        # spent ~1,000 CPU-s on the six views of a run.
-        preset=INFERENCE.skeleton_h264_preset,
-    )
-
-
-def _skeleton_video_pool(num_views: int) -> ProcessPoolExecutor:
-    """Spawned (not forked) processes: the caller has CUDA initialized; the drawing needs only numpy, cv2 and PyAV."""
-
-    return ProcessPoolExecutor(max_workers=max(1, min(num_views, 8, os.cpu_count() or 1)), mp_context=get_context("spawn"))
+    return path.with_suffix(".preview.mp4")
 
 
 SOURCE_MASK_VIDEO: str = "source_mask.mp4"
@@ -540,13 +472,15 @@ def build_skeleton_conditioning(
     body_height = estimate_body_height(geometry.keypoints_world, KEYPOINT_NAMES)
     np.save(root / "keypoints_3d.npy", geometry.keypoints_world)
 
-    def skeleton_job(camera: Camera, path: Path) -> _SkeletonVideoJob:
+    scores = np.ones(len(KEYPOINT_NAMES), dtype=np.float32)
+
+    def skeleton_video(camera: Camera, path: Path) -> SkeletonVideo:
+        """Draw one view's skeleton on the GPU and write its MP4 and its half-size preview (NVENC, from the frames)."""
         projected, depths = [], []
         for frame_points in geometry.keypoints_world:
             xy, depth, _ = project_points(frame_points, camera)
             projected.append(xy)
             depths.append(depth)
-        keypoints_2d = np.stack(projected)
         keypoint_depths = np.stack(depths)
         body_scales = projected_body_scales(
             keypoint_depths,
@@ -554,37 +488,34 @@ def build_skeleton_conditioning(
             body_height,
             float(np.sqrt(raw_intrinsic[0, 0] * raw_intrinsic[1, 1])),
         )
-        return _SkeletonVideoJob(
-            keypoints_2d=keypoints_2d,
-            keypoint_depths=keypoint_depths,
-            body_scales=body_scales,
-            canvas_height=clip.height,
-            canvas_width=clip.width,
-            output_height=skeleton_height,
-            output_width=skeleton_width,
-            fps=clip.fps,
-            path=path,
-        )
+        primitives = tuple(
+            goliath40_primitives(
+                xy, depth, scores, canvas_height=clip.height, canvas_width=clip.width, output_height=skeleton_height,
+                output_width=skeleton_width, body_scale_px=float(scale),
+            )
+            for xy, depth, scale in zip(projected, keypoint_depths, body_scales, strict=True)
+        )  # fmt: skip
+        skeleton = SkeletonVideo(path, target_crop, primitives, skeleton_height, skeleton_width)
+        frames = skeleton.render(device)
+        encode_h264(frames.permute(0, 3, 1, 2), float(clip.fps), path, quality=INFERENCE.skeleton_nvenc_cq)
+        preview = opencv_area_downscale_uint8(frames, (skeleton_height // 4 * 2, skeleton_width // 4 * 2))  # chunked
+        encode_h264(preview.permute(0, 3, 1, 2), float(clip.fps), _preview_path(path))
+        return skeleton
 
-    # One process per view: drawing is pure-Python-bound (threads gain ~1.6x on six views), x264 is per video.
-    with _skeleton_video_pool(len(raw_target_cameras)) as pool:
-        target_futures = [
-            pool.submit(_write_skeleton_video, skeleton_job(camera, skeleton_root / f"{camera.camera_id:02d}.mp4"))
-            for camera in raw_target_cameras
-        ]
-        source_video = _source_video(clip.pixels, source_crop)
-        # The masks at quarter size for the run's Rerun view (the pool's encodes cover it); generation does not read it.
-        write_video((np.repeat(mask[:, :, None], 3, axis=2) for mask in viewer_masks(masks).cpu().numpy()), root / SOURCE_MASK_VIDEO, clip.fps, crf=23, preset="ultrafast", b_frames=False)
-        target_paths = tuple(future.result() for future in target_futures)
+    target_skeletons = tuple(skeleton_video(camera, skeleton_root / f"{camera.camera_id:02d}.mp4") for camera in raw_target_cameras)
+    target_paths = tuple(skeleton.path for skeleton in target_skeletons)
+    source_video = _source_video(clip.pixels, source_crop)
+    # The masks at quarter size for the run's Rerun view; generation does not read it.
+    encode_h264(viewer_masks(masks)[:, None].expand(-1, 3, -1, -1), float(clip.fps), root / SOURCE_MASK_VIDEO, quality=23)
     cropped_target_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_target_cameras)
 
     if not view_plan.enable_rcp:
         raw_rcp_cameras: tuple[Camera, ...] = ()
-        rcp_paths: tuple[Path, ...] = ()
+        rcp_skeletons: tuple[SkeletonVideo, ...] = ()
         cropped_rcp_cameras: tuple[Camera, ...] = ()
     elif view_plan.is_canonical_target_ring:
         raw_rcp_cameras = tuple(raw_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
-        rcp_paths = tuple(target_paths[camera_id] for camera_id in view_plan.rcp_camera_ids)
+        rcp_skeletons = tuple(target_skeletons[camera_id] for camera_id in view_plan.rcp_camera_ids)
         cropped_rcp_cameras = tuple(cropped_target_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
     else:
         canonical_cameras = camera_ring(
@@ -600,13 +531,7 @@ def build_skeleton_conditioning(
         raw_rcp_cameras = tuple(canonical_cameras[camera_id] for camera_id in view_plan.rcp_camera_ids)
         rcp_root = root / "rcp_goliath40"
         rcp_root.mkdir()
-        with _skeleton_video_pool(len(raw_rcp_cameras)) as pool:
-            rcp_paths = tuple(
-                pool.map(
-                    _write_skeleton_video,
-                    [skeleton_job(camera, rcp_root / f"{camera.camera_id:02d}.mp4") for camera in raw_rcp_cameras],
-                )
-            )
+        rcp_skeletons = tuple(skeleton_video(camera, rcp_root / f"{camera.camera_id:02d}.mp4") for camera in raw_rcp_cameras)
         cropped_rcp_cameras = tuple(_cropped_camera(camera, target_crop) for camera in raw_rcp_cameras)
 
     def camera_records(
@@ -636,7 +561,7 @@ def build_skeleton_conditioning(
         "ring_center": center.tolist(),
         "framing": framing_payload,
         "cameras": camera_records(raw_target_cameras, cropped_target_cameras, target_paths),
-        "rcp_cameras": camera_records(raw_rcp_cameras, cropped_rcp_cameras, rcp_paths),
+        "rcp_cameras": camera_records(raw_rcp_cameras, cropped_rcp_cameras, tuple(skeleton.path for skeleton in rcp_skeletons)),
     }
     write_json(root / "cameras.json", camera_payload)
     write_json(
@@ -663,7 +588,7 @@ def build_skeleton_conditioning(
             "regressor_metadata": geometry.regressor_metadata,
             "keypoint_names": KEYPOINT_NAMES,
             "visible_keypoint_set": "goliath40",
-            "skeleton_codec_boundary": f"libx264_crf{INFERENCE.skeleton_h264_crf}",
+            "skeleton_codec_boundary": "none: drawn on the GPU into the pose encoder's input",
             "skeleton_canvas": {"height": skeleton_height, "width": skeleton_width},
             "skeleton_draw_scale": {
                 "mode": "kp3d",
@@ -676,8 +601,8 @@ def build_skeleton_conditioning(
         root=root,
         source_video=source_video,
         source_crop=source_crop,
-        target_skeletons=tuple(SkeletonVideo(path, target_crop) for path in target_paths),
-        rcp_skeletons=tuple(SkeletonVideo(path, target_crop) for path in rcp_paths),
+        target_skeletons=target_skeletons,
+        rcp_skeletons=rcp_skeletons,
         view_plan=view_plan,
         fps_num=clip.fps_num,
         fps_den=clip.fps_den,

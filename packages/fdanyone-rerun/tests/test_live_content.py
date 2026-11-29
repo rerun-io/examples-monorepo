@@ -43,22 +43,26 @@ def test_detections_land_on_the_source_per_frame(tmp_path: Path) -> None:
 
 def _conditioning(root: Path) -> Path:
     """A small skeleton-stage output: two target cameras, one RCP camera, their skeleton videos, the crop and the mask."""
+    from simplecv.video_encoder import encode_h264
+
     from fdanyone.skeleton.pipeline import SOURCE_MASK_VIDEO
-    from fdanyone.video import write_video
 
     frames = tuple(np.full((64, 32, 3), 40 * k, dtype=np.uint8) for k in range(FRAMES))
     pose = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, -2.5], [0.0, 0.0, 0.0, 1.0]]
 
+    full = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
+    half = full[:, :, ::2, ::2].contiguous()
+
     def camera(camera_id: int, folder: str) -> dict:
-        write_video(frames, root / folder / f"{camera_id:02d}.mp4", Fraction(25), preset="ultrafast")
+        encode_h264(full, 25.0, root / folder / f"{camera_id:02d}.mp4")
+        encode_h264(half, 25.0, root / folder / f"{camera_id:02d}.preview.mp4")  # the skeleton stage's half-size preview
         return {"camera_id": camera_id, "layer_index": 0, "pitch_degrees": 15.0, "yaw_degrees": 60.0 * camera_id, "K": [[50.0, 0, 16], [0, 50.0, 32], [0, 0, 1]],
                 "camera_to_world": pose, "image_width": 32, "image_height": 64, "skeleton_video": f"{folder}/{camera_id:02d}.mp4", "position": [0, 0, 0]}  # fmt: skip
 
     rig = {"cameras": [camera(0, "goliath40"), camera(1, "goliath40")], "rcp_cameras": [camera(4, "rcp_goliath40")], "front_camera_ids": [0]}
     (root / "cameras.json").write_text(json.dumps(rig))
     (root / "metadata.json").write_text(json.dumps({"fps_num": 25, "fps_den": 1, "source_crop": {"left": 2, "top": 0, "width": 28, "height": 64}}))
-    write_video(frames, root / "source.mkv", Fraction(25), preset="ultrafast")
-    write_video(frames, root / SOURCE_MASK_VIDEO, Fraction(25), preset="ultrafast")
+    encode_h264(full, 25.0, root / SOURCE_MASK_VIDEO)
     return root
 
 
@@ -86,7 +90,7 @@ def test_the_conditioning_gives_the_ring_skeletons_crop_and_mask(tmp_path: Path)
     decoder = __import__("av").CodecContext.create("h264", "r")
     packets = [packet for sample in samples.to_pylist() for packet in decoder.parse(b"".join(bytes(blob) for blob in sample))]
     first = next(frame for packet in [*packets, None] for frame in decoder.decode(packet))
-    assert (first.width, first.height) == (16, 32), "the skeleton preview is half of its canvas, aspect kept"
+    assert (first.width, first.height) == (16, 32), "the skeleton stage's half-size preview, logged as it is"
 
 
 def test_the_viewer_masks_have_even_sides() -> None:
@@ -94,24 +98,6 @@ def test_the_viewer_masks_have_even_sides() -> None:
     from fdanyone.skeleton.pipeline import viewer_masks
 
     assert viewer_masks(torch.zeros((2, 1084, 1920), dtype=torch.uint8)).shape == (2, 270, 480)
-
-
-def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
-    """The mask and the logged clips are written without B-frames, so a VideoStream takes their packets as they are.
-    A preset that uses B-frames shows the flag at work (ultrafast has none either way)."""
-    import av
-
-    from fdanyone.video import write_video
-
-    rng = np.random.default_rng(0)
-    frames = tuple(np.roll(rng.integers(0, 255, (64, 64, 3), dtype=np.uint8), shift=k, axis=1) for k in range(30))
-
-    def has_b_frames(b_frames: bool) -> int:
-        path: Path = write_video(frames, tmp_path / f"clip-{b_frames}.mp4", Fraction(25), preset="medium", b_frames=b_frames)
-        with av.open(str(path)) as container:
-            return container.streams.video[0].codec_context.has_b_frames
-
-    assert has_b_frames(True) > 0 and has_b_frames(False) == 0
 
 
 def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -> None:
