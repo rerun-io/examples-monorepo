@@ -271,8 +271,8 @@ TRAIN_SCALARS: str = "/train/scalars"
 """Every scalar the trainer records (``loss/rgb``, the prior and regularizer terms, ...), at ``<name>``."""
 TRAIN_SPLATS: str = "/train/splats"
 """A snapshot of the Gaussians at the clip's middle frame every few thousand steps (``GaussianSplats3D``)."""
-MATTES: str = "matte"
-"""Each view's BiRefNet matte, a child of its pinhole (the same 704x1280 image), the video at ``.../video``."""
+MATTES: str = "/mattes"
+"""Each view's BiRefNet matte at ``<NN>/video``; outside the rig, so no 3D view draws it in the view's frustum."""
 PRIOR: str = "/prior"
 """MoGe-2 maps per view at half size: ``<NN>/depth/video`` (turbo colour map) and ``<NN>/normals/video``."""
 PREVIEWS: str = "/previews"
@@ -407,7 +407,7 @@ def training_blueprint() -> rrb.Blueprint:
 def mattes_blueprint(num_views: int) -> rrb.Blueprint:
     """Phase 6 (the person's mattes): each generated view above its BiRefNet matte."""
     return rrb.Blueprint(
-        rrb.Vertical(_grid(num_views, pinhole_entity, "video"), _grid(num_views, lambda view: f"{pinhole_entity(view)}/{MATTES}")),
+        rrb.Vertical(_grid(num_views, pinhole_entity, "video"), _grid(num_views, lambda view: f"{MATTES}/{view:02d}")),
         _time_panel(VIDEO_TIME, playing=False),
         collapse_panels=True,
     )
@@ -492,8 +492,8 @@ def stage_layouts(num_views: int, person_rig: CameraRig | None, references: int 
 
 
 def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, recording: rr.RecordingStream) -> None:
-    """One view's BiRefNet mattes, under its pinhole (the view's own image)."""
-    _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{pinhole_entity(view)}/{MATTES}/video")
+    """One view's BiRefNet mattes."""
+    _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{MATTES}/{view:02d}/video")
 
 
 def log_prior_view(

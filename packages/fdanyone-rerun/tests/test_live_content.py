@@ -117,7 +117,6 @@ def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
 def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -> None:
     from open4dgs.splat_export import FrameSplats
 
-    from fdanyone_rerun.catalog import pinhole_entity
     from fdanyone_rerun.rerun_log import (
         MATTES,
         PRIOR,
@@ -146,7 +145,8 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
     recording.disconnect()
 
     entities: set[str] = _entities(tmp_path / "person.rrd")
-    assert {f"{pinhole_entity(0)}/{MATTES}/video", f"{PRIOR}/00/depth/video", f"{PRIOR}/00/normals/video", TRAIN_SPLATS, TRAIN_PREVIEW_FRONT, f"{TRAIN_SCALARS}/loss/rgb"} <= entities
+    assert not any(entity.startswith("/world") for entity in entities), "a matte under a pinhole would draw in every 3D view's frustum"
+    assert {f"{MATTES}/00/video", f"{PRIOR}/00/depth/video", f"{PRIOR}/00/normals/video", TRAIN_SPLATS, TRAIN_PREVIEW_FRONT, f"{TRAIN_SCALARS}/loss/rgb"} <= entities
     snapshot = next(chunk for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == TRAIN_SPLATS and not chunk.is_static)
     assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 40
     prior_rows = sum(chunk.num_rows for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == f"{TRAIN_SCALARS}/prior/depth" and not chunk.is_static)
