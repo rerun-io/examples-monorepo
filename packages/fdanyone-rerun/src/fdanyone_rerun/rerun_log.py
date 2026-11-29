@@ -555,7 +555,8 @@ def _log_clip_frames(
     from fdanyone.video import write_video
 
     with tempfile.TemporaryDirectory() as scratch:
-        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False)  # no transcode at logging
+        # No transcode at logging; one encoder thread, so it never takes the cores a host-bound stage (training) needs.
+        clip: Path = write_video(frames, Path(scratch) / "clip.mp4", fps, crf=18, preset="ultrafast", b_frames=False, threads=1)
         log_video(clip, Path(entity), timeline=VIDEO_TIME, recording=recording, frame_index=FRAME_INDEX)
 
 

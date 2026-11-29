@@ -494,9 +494,10 @@ def write_video(
     crf: int = 18,
     preset: str = "medium",
     b_frames: bool = True,
+    threads: int = 0,
 ) -> Path:
     """Encode RGB frames as a broadly playable H.264 MP4; without ``b_frames`` a Rerun ``VideoStream`` takes its packets
-    as they are (no transcode)."""
+    as they are (no transcode). ``threads`` caps the encoder's threads (0: as many as it likes)."""
 
     output_path = Path(path).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -511,7 +512,7 @@ def write_video(
         stream.width = width
         stream.height = height
         stream.pix_fmt = "yuv420p"
-        stream.options = {"crf": str(crf), "preset": preset}
+        stream.options = {"crf": str(crf), "preset": preset, **({"threads": str(threads)} if threads > 0 else {})}
         if not b_frames:
             stream.codec_context.max_b_frames = 0
         for index, rgb in enumerate(itertools.chain((first,), iterator)):
