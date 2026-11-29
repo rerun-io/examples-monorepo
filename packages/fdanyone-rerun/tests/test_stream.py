@@ -253,3 +253,35 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     assert {"person", "timing", "run_asog"} <= groups["asog"] and not any("timing" in found for layer, found in groups.items() if layer != "asog")
     timing: set[str] = {name.split(":")[-1] for chunk in layers["asog"] if str(chunk.entity_path) == "/__properties/timing" for name in chunk.to_record_batch().schema.names}
     assert {"motion_s", "views_target_denoise_s", "views_total_s", "person_s", "person_train_s"} <= timing, timing
+
+
+def test_a_layer_whose_logging_fails_is_never_registered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The matte encode fails on the logging thread: the run fails, and the mattes layer gets no run record (it would
+    otherwise register as complete)."""
+    from fdanyone_rerun import stream
+    from fdanyone_rerun.person4d import PersonConfig
+
+    def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
+        observer.on_stage("read_and_masks")  # type: ignore[attr-defined]
+        observer.on_matte(0, np.zeros((5, 64, 32), dtype=np.uint8))  # type: ignore[attr-defined]
+        observer.on_stage("init")  # type: ignore[attr-defined]
+        observer.on_stage("train")  # type: ignore[attr-defined]
+        return _summary()
+
+    def broken(*args: object) -> None:
+        raise RuntimeError("matte encode failed")
+
+    _fake_run(monkeypatch, lambda *args: None, train_person)
+    monkeypatch.setattr(stream, "log_matte", broken)
+    streamer = _streamer(tmp_path)
+    streamer.person = PersonConfig()
+    with pytest.raises(RuntimeError, match="matte encode failed"):
+        streamer.run()
+    from rerun.chunk import RrdReader
+
+    (mattes,) = (tmp_path / "layers").glob("*/mattes.rrd")
+    try:
+        entities: set[str] = {str(chunk.entity_path) for chunk in RrdReader(mattes).stream().to_chunks()}
+    except ValueError:  # nothing reached the file before the layer was abandoned
+        entities = set()
+    assert "/__properties/run_mattes" not in entities

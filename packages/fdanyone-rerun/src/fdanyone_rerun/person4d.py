@@ -36,7 +36,7 @@ from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit
 from open4dgs.init_cloud import InitCloud
 from open4dgs.masks import MESH_PAD_FRACTION, MESH_PAD_PX, MatteNet, camera_matte, resample_masks
 from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig
-from open4dgs.splat_export import ASOG_CUT_FORMAT, splats_at
+from open4dgs.splat_export import ASOG_CUT_FORMAT, FrameSplats, splats_at
 from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
@@ -50,11 +50,10 @@ from fdanyone_rerun.rerun_log import (
     SPLATS,
     TRAIN_PREVIEW_FRONT,
     TRAIN_PREVIEW_SIDE,
-    TRAIN_SCALARS,
-    TRAIN_TIMELINE,
     BodyTrack,
+    TrainStep,
     load_body,
-    log_snapshot,
+    log_train_step,
 )
 
 Report = Callable[[str], None]
@@ -138,6 +137,19 @@ class PersonObserver:
     """One view's BiRefNet mattes at the stored size, as soon as they exist (view id, mattes)."""
     on_priors: Callable[[ClipPriors], None]
     """The MoGe-2 maps of every view, once computed."""
+    on_train_step: Callable[[TrainStep], None]
+    """A step with something to show (scalars, renders, a snapshot), copied to the CPU; it must return quickly."""
+
+
+def inline_observer(recording: rr.RecordingStream) -> PersonObserver:
+    """An observer that logs each training step into ``recording`` on the training thread, and nothing else (a run
+    with no logging thread of its own)."""
+    return PersonObserver(
+        on_stage=lambda _name: None,
+        on_matte=lambda _view, _mattes: None,
+        on_priors=lambda _priors: None,
+        on_train_step=lambda step: log_train_step(step, recording),
+    )
 
 
 def read_run_clip(
@@ -262,14 +274,14 @@ def _prior_loss(
 def train_person(
     output_dir: Path,
     config: PersonConfig,
-    recording: rr.RecordingStream,
+    segment: str,
     *,
     report: Report = print,
     cancel: threading.Event | None = None,
     observer: PersonObserver | None = None,
 ) -> TrainedPerson:
-    """Train the person of the run at ``output_dir``, logging its training into ``recording``; returns it encoded
-    (:func:`log_person` logs it). The recording's id names the run (its segment).
+    """Train the person of the run at ``output_dir`` (segment ``segment``) and return it encoded (:func:`log_person`
+    logs it); ``observer`` gets what each stage and training step has to show.
 
     ``report`` gets the progress lines; a set ``cancel`` stops the run before the next view, stage or step (``RunCancelled``).
     """
@@ -298,7 +310,7 @@ def train_person(
             clip,
             clip.camera_names,
             dataset="fdanyone",
-            segment_id=recording.get_recording_id(),
+            segment_id=segment,
             samples_per_person=config.samples_per_person,
             keyframe_step=config.keyframe_step,
         )
@@ -311,36 +323,42 @@ def train_person(
     middle: int = len(clip.frame_indices) // 2
     side: int = len(clip.camera_names) // 4  # a quarter of the ring from the front
     snapshot_seconds: float = 0.0
+    shown: set[str] = set()
+    """Scalars sent while training; the rest (the prior loss's terms) arrive with the trained clip."""
     last_time: float = time.perf_counter()
     last_step: int = 0
 
     def on_step(done: int, live: TrainedClip) -> None:
         nonlocal last_time, last_step, snapshot_seconds
         raise_if_stopped(cancel)
-        if done % config.report_every == 0 or done == steps:
+        last: bool = done == steps
+        scalars: dict[str, tuple[int, float]] = {}
+        if done % config.report_every == 0 or last:
             now: float = time.perf_counter()
             rate: float = (done - last_step) / max(now - last_time, 1e-9)
             last_time, last_step = now, done
             report(f"train step {done:,} / {steps:,}: {rate:.0f} it/s, ETA {(steps - done) / max(rate, 1e-9):.0f} s")
-            for name, series in live.scalars.items():  # every loss term the trainer records, at its own step
-                if series:
-                    recording.set_time(TRAIN_TIMELINE, sequence=series[-1][0])
-                    recording.log(f"{TRAIN_SCALARS}/{name}", rr.Scalars(series[-1][1]))
-            recording.reset_time()
-        if config.preview_every > 0 and (done % config.preview_every == 0 or done == steps):
-            recording.set_time(TRAIN_TIMELINE, sequence=done)
+            scalars = {name: series[-1] for name, series in live.scalars.items() if series}
+            shown.update(scalars)
+        renders: dict[str, UInt8[ndarray, "h w 3"]] = {}
+        if config.preview_every > 0 and (done % config.preview_every == 0 or last):
             for entity, camera in ((TRAIN_PREVIEW_FRONT, 0), (TRAIN_PREVIEW_SIDE, side)):
                 rgb, _ = live.render(live.cameras, camera, middle)
-                recording.log(entity, rr.Image((rgb * 255).round().byte().cpu().numpy()).compress(jpeg_quality=85))
-            recording.reset_time()
-        if config.snapshot_every > 0 and (done % config.snapshot_every == 0 or done == steps):
+                renders[entity] = (rgb * 255).round().byte().cpu().numpy()
+        snapshot: FrameSplats | None = None
+        if config.snapshot_every > 0 and (done % config.snapshot_every == 0 or last):
             started: float = time.perf_counter()
-            log_snapshot(splats_at(live, middle / clip.fps), config.snapshot_rows, done, recording)
+            snapshot = splats_at(live, middle / clip.fps, max_rows=config.snapshot_rows)  # capped on the GPU, then copied
             snapshot_seconds += time.perf_counter() - started
+        if (scalars or renders or snapshot is not None) and observer is not None:
+            observer.on_train_step(TrainStep(step=done, scalars=scalars, renders=renders, snapshot=snapshot))
 
     with stage("train"):
         train: TrainConfig = dataclasses.replace(config.train, log_every=config.report_every)  # a loss point per report
         trained: TrainedClip = train_clip(clip, masks, init, train, (), device=device, prior=prior, on_step=on_step)
+    late: dict[str, list[tuple[int, float]]] = {name: list(series) for name, series in trained.scalars.items() if name not in shown and series}
+    if late and observer is not None:
+        observer.on_train_step(TrainStep(step=steps, scalars={}, renders={}, snapshot=None, histories=late))
     rows: int = int(trained.params["means"].shape[0])
     params: dict[str, Tensor] = {name: value.detach().cpu() for name, value in trained.params.items()}
     it_per_s: float = steps / trained.train_seconds

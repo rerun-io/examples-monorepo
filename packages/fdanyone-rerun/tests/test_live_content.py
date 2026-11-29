@@ -114,12 +114,22 @@ def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
     assert has_b_frames(True) > 0 and has_b_frames(False) == 0
 
 
-def test_the_person_half_logs_mattes_priors_and_snapshots(tmp_path: Path) -> None:
+def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -> None:
     from open4dgs.prior import ClipPriors
     from open4dgs.splat_export import FrameSplats
 
     from fdanyone_rerun.catalog import pinhole_entity
-    from fdanyone_rerun.rerun_log import MATTES, PRIOR, TRAIN_SPLATS, log_matte, log_priors, log_snapshot
+    from fdanyone_rerun.rerun_log import (
+        MATTES,
+        PRIOR,
+        TRAIN_PREVIEW_FRONT,
+        TRAIN_SCALARS,
+        TRAIN_SPLATS,
+        TrainStep,
+        log_matte,
+        log_priors,
+        log_train_step,
+    )
 
     recording = rr.RecordingStream("fdanyone-person-test", recording_id="person")
     recording.save(tmp_path / "person.rrd")
@@ -134,10 +144,15 @@ def test_the_person_half_logs_mattes_priors_and_snapshots(tmp_path: Path) -> Non
         centers=np.zeros((rows, 3), np.float32), scales=np.ones((rows, 3), np.float32), quaternions=np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (rows, 1)),
         colors=np.full((rows, 4), 200, np.uint8), sh_rest=None,
     )  # fmt: skip
-    log_snapshot(splats, 10, 1000, recording)
+    step = TrainStep(step=1000, scalars={"loss/rgb": (1000, 0.02)}, renders={TRAIN_PREVIEW_FRONT: np.zeros((64, 32, 3), np.uint8)}, snapshot=splats)
+    log_train_step(step, recording)
+    late = TrainStep(step=1000, scalars={}, renders={}, snapshot=None, histories={"prior/depth": [(100, 0.5), (200, 0.4), (300, 0.3)]})
+    log_train_step(late, recording)  # the prior loss's terms, which the trainer hands over only at the end
     recording.disconnect()
 
     entities: set[str] = _entities(tmp_path / "person.rrd")
-    assert {f"{pinhole_entity(0)}/{MATTES}/video", f"{PRIOR}/00/depth/video", f"{PRIOR}/00/normals/video", TRAIN_SPLATS} <= entities
+    assert {f"{pinhole_entity(0)}/{MATTES}/video", f"{PRIOR}/00/depth/video", f"{PRIOR}/00/normals/video", TRAIN_SPLATS, TRAIN_PREVIEW_FRONT, f"{TRAIN_SCALARS}/loss/rgb"} <= entities
     snapshot = next(chunk for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == TRAIN_SPLATS and not chunk.is_static)
-    assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 10, "a snapshot keeps the most opaque rows only"
+    assert len(snapshot.to_record_batch().column("GaussianSplats3D:centers").to_pylist()[0]) == 40
+    prior_rows = sum(chunk.num_rows for chunk in RrdReader(tmp_path / "person.rrd").stream().to_chunks() if str(chunk.entity_path) == f"{TRAIN_SCALARS}/prior/depth" and not chunk.is_static)
+    assert prior_rows == 3, "a late history lands whole"

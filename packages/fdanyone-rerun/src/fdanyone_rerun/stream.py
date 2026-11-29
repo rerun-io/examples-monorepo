@@ -62,6 +62,7 @@ from fdanyone_rerun.rerun_log import (
     TRAIN_TIMELINE,
     TRAINING_LAYOUT,
     VIEWS_LAYOUT,
+    TrainStep,
     load_body,
     log_body,
     log_cameras,
@@ -70,6 +71,7 @@ from fdanyone_rerun.rerun_log import (
     log_detections,
     log_matte,
     log_priors,
+    log_train_step,
     log_view_videos,
     preview_entity,
     reference_preview_entity,
@@ -89,6 +91,8 @@ STAGE_TIMINGS: dict[str, str] = {MOTION_STAGE: "motion", CONDITIONING_STAGE: "co
 """The ``timing`` property's key for the stage each upstream label starts; other labels do not start a stage."""
 
 
+MATTES_IN_FLIGHT: int = 2
+"""Views whose mattes may wait for the logging thread at once."""
 LOGGER_NICENESS: int = 10
 """How much lower than the pipeline the logging thread runs (Linux nice increment)."""
 
@@ -134,6 +138,9 @@ class RunStreamer:
         self._denoising_shown: bool = False
         self._fps: Fraction = Fraction(25)
         """The clip's frame rate, once known (the person's matte and prior videos use it)."""
+        self._failed: set[str] = set()
+        """Layers whose logging failed on the logging thread: they are never registered."""
+        self._matte_jobs: list[Future[None]] = []
         self._skeletons: Path | None = None
         """The run's copy of the conditioning, once logged (the skeletons layer carries the camera ring)."""
         self._current: rr.RecordingStream | None = None
@@ -189,6 +196,8 @@ class RunStreamer:
         recording: rr.RecordingStream = self.layers.stream(layer)
 
         def run() -> None:
+            if layer in self._failed:  # its logging failed: it stays unregistered (abort disconnects it)
+                return
             work(recording)
             self.layers.close(layer)
 
@@ -269,12 +278,31 @@ class RunStreamer:
         return True
 
     def _on_matte(self, view: int, mattes: UInt8[ndarray, "frames h w"]) -> None:
-        recording: rr.RecordingStream = self.layers.stream(MATTES)
-        self._logging.append(self._logger.submit(log_matte, view, mattes, self._fps, recording))
+        # At most two views' mattes (~110 MB each) wait for the logging thread: the training thread waits otherwise.
+        while len(self._matte_jobs) >= MATTES_IN_FLIGHT:
+            self._matte_jobs.pop(0).result()
+        self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps))
 
     def _on_priors(self, priors: ClipPriors) -> None:
-        recording: rr.RecordingStream = self.layers.stream(PRIOR)
-        self._logging.append(self._logger.submit(log_priors, priors, self._fps, recording))
+        self._submit(PRIOR, log_priors, priors, self._fps)
+
+    def _on_train_step(self, step: TrainStep) -> None:
+        self._submit(TRAIN, log_train_step, step)
+
+    def _submit(self, layer: str, work: Callable[..., None], *args: object) -> Future[None]:
+        """``work(*args, <layer's stream>)`` on the logging thread; a failure marks the layer, which then never registers."""
+        recording: rr.RecordingStream = self.layers.stream(layer)
+
+        def run() -> None:
+            try:
+                work(*args, recording)
+            except BaseException:
+                self._failed.add(layer)
+                raise
+
+        job: Future[None] = self._logger.submit(run)
+        self._logging.append(job)
+        return job
 
     def _log_body(self, recording: rr.RecordingStream) -> None:
         """The body and the source camera at the canonical clip rate, from GVHMR's saved motion."""
@@ -333,10 +361,16 @@ class RunStreamer:
                 self._close_after(VIEWS, lambda recording: log_views(rig, self.output_dir, recording))
                 self._next_stage("person")
                 self._fps = metadata.input.frame_rate
-                train: rr.RecordingStream = self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
-                observer = PersonObserver(on_stage=self._person_stage, on_matte=self._on_matte, on_priors=self._on_priors)
-                person: TrainedPerson = train_person(self.output_dir, self.person, train, report=self.message, cancel=self.stop, observer=observer)
-                self._end(TRAIN)
+                self._begin(TRAIN, None)  # each person stage shows its own layout (_person_stage)
+                observer = PersonObserver(
+                    on_stage=self._person_stage,
+                    on_matte=self._on_matte,
+                    on_priors=self._on_priors,
+                    on_train_step=self._on_train_step,
+                )
+                person: TrainedPerson = train_person(self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer)
+                self._current = None
+                self._close_after(TRAIN, lambda _recording: None)  # after the queued training steps
                 self.person_summary = person.summary
                 self.seconds.update({f"person_{name}": value for name, value in person.summary.seconds.items()})
                 last = ASOG

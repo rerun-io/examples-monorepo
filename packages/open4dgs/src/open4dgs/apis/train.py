@@ -26,7 +26,7 @@ from open4dgs.compensation import BrightnessSplit, HoldoutFit, camera_brightness
 from open4dgs.evaluate import BASELINES, HEADLINE, CameraRenders, Metrics, evaluate_cameras, mean_metrics, render_orbit
 from open4dgs.geometry_eval import CameraGeometry, evaluate_geometry, mean_geometry
 from open4dgs.init_cloud import InitCloud, log_init_cloud
-from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig, decode_normals
+from open4dgs.prior import ClipPriors, MonoPriorLoss, PriorConfig, decode_normals, depth_turbo
 from open4dgs.properties import any_values
 from open4dgs.run_inputs import BodyInit, CatalogWindow, ClipSource, InitSource, LayerInit, PriorSource, RrdInit, SelfCapWindow, split_cameras
 from open4dgs.run_log import (
@@ -202,15 +202,6 @@ def _save_pngs(png_dir: Path, run_name: str, clip: MultiViewClip, pairs: list[Ca
         Image.fromarray(orbit[f].numpy()).save(png_dir / f"{run_name}-orbit-{f:03d}.png")
 
 
-def _depth_png(depth: np.ndarray, lo: float, hi: float) -> np.ndarray:
-    """Turbo-coloured depth in [lo, hi] (black = no depth)."""
-    import cv2
-
-    scaled: np.ndarray = np.clip((depth - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-    rgb: np.ndarray = cv2.applyColorMap((scaled * 255).astype(np.uint8), cv2.COLORMAP_TURBO)[..., ::-1]
-    return np.where((depth > 0)[..., None], rgb, 0).astype(np.uint8)
-
-
 def _normal_png(normals: np.ndarray) -> np.ndarray:
     return np.where((np.abs(normals).sum(-1) > 0)[..., None], (127.5 + 127.5 * normals).round().clip(0, 255), 0).astype(np.uint8)
 
@@ -226,16 +217,16 @@ def _geometry_images(clip: MultiViewClip, cam: CameraGeometry, slot: int, priors
     ref: np.ndarray = mesh[mesh > 0] if (mesh > 0).any() else cam.depth[slot].numpy().reshape(-1)
     lo, hi = float(np.percentile(ref, 1)) - 0.3, float(np.percentile(ref, 99)) + 0.3
     out: dict[str, np.ndarray] = {
-        "render_depth": _depth_png(cam.depth[slot].numpy(), lo, hi),
+        "render_depth": depth_turbo(cam.depth[slot].numpy(), lo, hi),
         "render_normals": _normal_png(camera_normals(cam.depth[slot], K).numpy()),
-        "mesh_depth": _depth_png(mesh, lo, hi),
+        "mesh_depth": depth_turbo(mesh, lo, hi),
     }
     if priors is not None and cam.camera in priors.camera_names:
         p: int = priors.camera_names.index(cam.camera)
         moge: np.ndarray = priors.depth[p][f].float().numpy()
         valid = moge[moge > 0]
         out["moge2_depth"] = (
-            _depth_png(moge, float(np.percentile(valid, 1)), float(np.percentile(valid, 99))) if valid.size else np.zeros_like(out["mesh_depth"])
+            depth_turbo(moge, float(np.percentile(valid, 1)), float(np.percentile(valid, 99))) if valid.size else np.zeros_like(out["mesh_depth"])
         )
         out["moge2_normals"] = _normal_png(decode_normals(priors.normals[p][f])[0].numpy())
     return out

@@ -15,7 +15,7 @@ Videos are ``rr.VideoStream`` samples (simplecv ``log_video``).
 import colorsys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
@@ -24,7 +24,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Float32, Float64, UInt8, UInt32
 from numpy import ndarray
-from open4dgs.prior import ClipPriors
+from open4dgs.prior import ClipPriors, depth_turbo
 from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
@@ -495,33 +495,50 @@ def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, re
     _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{pinhole_entity(view)}/{MATTES}/video")
 
 
-def _turbo(metres: Float32[ndarray, "h w"], lo: float, hi: float) -> UInt8[ndarray, "h w 3"]:
-    """Depth in ``[lo, hi]`` metres as a turbo colour map, RGB; invalid (0) stays black."""
-    import cv2
-
-    scaled: UInt8[ndarray, "h w"] = (255.0 * (metres - lo) / max(hi - lo, 1e-6)).clip(0, 255).astype(np.uint8)
-    rgb: UInt8[ndarray, "h w 3"] = np.ascontiguousarray(cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)[:, :, ::-1])
-    rgb[metres <= 0] = 0
-    return rgb
-
-
 def log_priors(priors: ClipPriors, fps: Fraction, recording: rr.RecordingStream) -> None:
     """Every view's MoGe-2 depth (turbo, each view over its own 1-99 % range) and normals, at half size."""
     for view, (depth, normals) in enumerate(zip(priors.depth, priors.normals, strict=True)):
-        metres: Float32[ndarray, "frames h w"] = depth.float().numpy()[:, ::2, ::2]
-        metres = metres[:, : metres.shape[1] // 2 * 2, : metres.shape[2] // 2 * 2]  # 4:2:0 H.264 needs even sides
+        height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
+        metres: Float32[ndarray, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float().numpy()  # sliced before widening
         valid: Float32[ndarray, " n"] = metres[metres > 0]
-        lo, hi = (float(np.percentile(valid, 1)), float(np.percentile(valid, 99))) if valid.size else (0.0, 1.0)
-        _log_clip_frames((_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
-        half: UInt8[ndarray, "frames h w 3"] = normals.numpy()[:, ::2, ::2][:, : metres.shape[1], : metres.shape[2]]
+        lo, hi = (float(v) for v in np.percentile(valid, [1, 99])) if valid.size else (0.0, 1.0)
+        _log_clip_frames((depth_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+        half: UInt8[ndarray, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width].numpy()
         _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
 
 
-def log_snapshot(splats: FrameSplats, rows: int, step: int, recording: rr.RecordingStream) -> None:
-    """The ``rows`` most opaque Gaussians of one frame at ``step`` (a whole model would cost ~14 MB per snapshot)."""
-    keep: ndarray = np.argsort(splats.colors[:, 3])[::-1][:rows]
-    recording.set_time(TRAIN_TIMELINE, sequence=step)
-    recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers[keep], scales=splats.scales[keep], quaternions=splats.quaternions[keep], colors=splats.colors[keep]))
+@dataclass(frozen=True, slots=True)
+class TrainStep:
+    """What a training step hands over to show, already on the CPU: the training thread only renders and copies."""
+
+    step: int
+    scalars: dict[str, tuple[int, float]]
+    """Each trainer scalar's latest ``(step, value)``; empty between reports."""
+    renders: dict[str, UInt8[ndarray, "h w 3"]]
+    """Renders by entity (front, side); empty between previews."""
+    snapshot: FrameSplats | None
+    """The most opaque Gaussians at the clip's middle frame; None between snapshots."""
+    histories: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
+    """Whole ``(step, value)`` series the trainer only hands over at the end (the prior loss's terms)."""
+
+
+def log_train_step(step: TrainStep, recording: rr.RecordingStream) -> None:
+    """One training step's scalars, JPEG renders and snapshot, on ``train_step``."""
+    for name, (at, value) in step.scalars.items():
+        recording.set_time(TRAIN_TIMELINE, sequence=at)
+        recording.log(f"{TRAIN_SCALARS}/{name}", rr.Scalars(value))
+    for name, series in step.histories.items():
+        recording.send_columns(
+            f"{TRAIN_SCALARS}/{name}",
+            indexes=[rr.TimeColumn(TRAIN_TIMELINE, sequence=[at for at, _ in series])],
+            columns=rr.Scalars.columns(scalars=[value for _, value in series]),
+        )
+    recording.set_time(TRAIN_TIMELINE, sequence=step.step)
+    for entity, rgb in step.renders.items():
+        recording.log(entity, rr.Image(rgb).compress(jpeg_quality=85))
+    if step.snapshot is not None:
+        splats: FrameSplats = step.snapshot
+        recording.log(TRAIN_SPLATS, rr.GaussianSplats3D(splats.centers, scales=splats.scales, quaternions=splats.quaternions, colors=splats.colors))
     recording.reset_time()
 
 

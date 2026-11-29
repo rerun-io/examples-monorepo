@@ -26,14 +26,14 @@ def _short(steps: int) -> "PersonConfig":
 def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Path) -> None:
     from rerun.chunk import RrdReader
 
-    from fdanyone_rerun.person4d import log_person, train_person
+    from fdanyone_rerun.person4d import inline_observer, log_person, train_person
     from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW_FRONT, TRAIN_PREVIEW_SIDE, TRAIN_SCALARS, TRAIN_SPLATS
 
     before: set[Path] = set(example_run.rglob("*"))
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.save(tmp_path / "person.rrd")
     lines: list[str] = []
-    person = train_person(example_run, _short(300), recording, report=lines.append)
+    person = train_person(example_run, _short(300), "example", report=lines.append, observer=inline_observer(recording))
     log_person(person, recording)
     summary = person.summary
     recording.flush()
@@ -69,4 +69,4 @@ def test_stop_ends_the_training(example_run: Path, tmp_path: Path) -> None:
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.memory_recording()
     with pytest.raises(RunCancelled):
-        train_person(example_run, _short(5_000), recording, report=report, cancel=cancel)
+        train_person(example_run, _short(5_000), "example", report=report, cancel=cancel)
