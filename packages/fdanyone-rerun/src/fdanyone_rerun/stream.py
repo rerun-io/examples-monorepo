@@ -30,11 +30,11 @@ from pathlib import Path
 import rerun as rr
 import rerun.blueprint as rrb
 import torch
-from jaxtyping import UInt8
+from jaxtyping import Float16, UInt8
 from numpy import ndarray
-from open4dgs.prior import ClipPriors
 from open4dgs.trigs_adapter import require_fused_ssim
 from taehv import TAEHV
+from torch import Tensor
 
 from fdanyone.assets import TAEW2_2
 from fdanyone.errors import raise_if_stopped
@@ -70,7 +70,7 @@ from fdanyone_rerun.rerun_log import (
     log_conditioning,
     log_detections,
     log_matte,
-    log_priors,
+    log_prior_view,
     log_train_step,
     log_view_videos,
     preview_entity,
@@ -283,8 +283,9 @@ class RunStreamer:
             self._matte_jobs.pop(0).result()
         self._matte_jobs.append(self._submit(MATTES, log_matte, view, mattes, self._fps))
 
-    def _on_priors(self, priors: ClipPriors) -> None:
-        self._submit(PRIOR, log_priors, priors, self._fps)
+    def _on_prior_view(self, view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"]) -> None:
+        # Each view encodes while MoGe-2 predicts the next (GPU-bound), not at the start of training (host-bound).
+        self._submit(PRIOR, log_prior_view, view, depth, normals, self._fps)
 
     def _on_train_step(self, step: TrainStep) -> None:
         self._submit(TRAIN, log_train_step, step)
@@ -365,7 +366,7 @@ class RunStreamer:
                 observer = PersonObserver(
                     on_stage=self._person_stage,
                     on_matte=self._on_matte,
-                    on_priors=self._on_priors,
+                    on_prior_view=self._on_prior_view,
                     on_train_step=self._on_train_step,
                 )
                 person: TrainedPerson = train_person(self.output_dir, self.person, segment, report=self.message, cancel=self.stop, observer=observer)

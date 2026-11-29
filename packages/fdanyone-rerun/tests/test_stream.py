@@ -227,14 +227,12 @@ def test_each_stage_leaves_its_layer_with_its_properties_and_no_run_directory(tm
     from fdanyone_rerun.person4d import PersonConfig
 
     def train_person(*args: object, observer: object, **kwargs: object) -> TrainedPerson:
-        """The person's stages as train_person reports them, with one view's mattes and the priors."""
-        from open4dgs.prior import ClipPriors
-
+        """The person's stages as train_person reports them, with one view's mattes and its prior."""
         observer.on_stage("read_and_masks")  # type: ignore[attr-defined]
         observer.on_matte(0, np.zeros((5, 64, 32), dtype=np.uint8))  # type: ignore[attr-defined]
         observer.on_stage("init")  # type: ignore[attr-defined]
         observer.on_stage("prior")  # type: ignore[attr-defined]
-        observer.on_priors(ClipPriors(("rig_00/cam_00",), torch.arange(5), (torch.ones(5, 64, 32).half(),), (torch.zeros(5, 64, 32, 3, dtype=torch.uint8),)))  # type: ignore[attr-defined]
+        observer.on_prior_view(0, torch.ones(5, 64, 32).half(), torch.zeros(5, 64, 32, 3, dtype=torch.uint8))  # type: ignore[attr-defined]
         observer.on_stage("train")  # type: ignore[attr-defined]
         return _summary()
 

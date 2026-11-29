@@ -506,3 +506,37 @@ def test_hook_batch_equals_per_camera_calls(offset: tuple[int, int] | None) -> N
         assert [s for s, _ in batch.rows[name]] == [s for s, _ in rows], name
         assert [v for _, v in batch.rows[name]] == pytest.approx([v for _, v in rows], rel=1e-5), name
     assert batch.batch(step=5, frame_idx=1, cams=[2, 1], draws=[1, 1], depth=batched, alphas=alphas, offset=offset) is None
+
+
+def test_clip_priors_hand_over_each_view_as_it_is_done() -> None:
+    import types
+
+    from open4dgs.catalog_clip import MultiViewClip
+    from open4dgs.prior_layer import compute_clip_priors
+
+    class Constant:
+        """MoGe-2 stand-in: depth 2 m, normals facing the camera, everything valid; it counts the views it has seen."""
+
+        calls: int = 0
+
+        def predict_geometry(self, batch: torch.Tensor, fov_x: float) -> types.SimpleNamespace:
+            del fov_x
+            self.calls += 1
+            n, h, w = batch.shape[:3]
+            normals = torch.zeros(n, h, w, 3)
+            normals[..., 2] = -1.0
+            return types.SimpleNamespace(depth_bhw=torch.full((n, h, w), 2.0), mask_bhw=torch.ones(n, h, w), normals_bhw3=normals)
+
+    names = ("rig_00/cam_00", "rig_01/cam_00")
+    clip = MultiViewClip(
+        camera_names=names, frames=tuple(torch.zeros(3, H, W, 3, dtype=torch.uint8) for _ in names),
+        valid=tuple(torch.ones(H, W, dtype=torch.bool) for _ in names), K=_K()[None].repeat(2, 1, 1), world_T_cam=torch.eye(4)[None].repeat(2, 1, 1),
+        fps=25.0, frame_indices=torch.arange(3), people=None, stored_sizes=((W, H), (W, H)), lenses=(None, None), roi=None,
+    )  # fmt: skip
+    predictor = Constant()
+    seen: list[tuple[int, int, float]] = []
+    priors = compute_clip_priors(
+        clip, names, predictor, batch_size=2, device=torch.device("cpu"), on_view=lambda view, depth, _normals: seen.append((view, predictor.calls, float(depth.max())))
+    )  # fmt: skip
+    assert seen == [(0, 2, 2.0), (1, 4, 2.0)], "each view is handed over before the next one is predicted"
+    assert len(priors.depth) == 2

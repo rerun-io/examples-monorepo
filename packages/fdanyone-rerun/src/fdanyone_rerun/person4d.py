@@ -27,7 +27,7 @@ import rerun as rr
 import torch
 from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
-from jaxtyping import Float32, UInt8
+from jaxtyping import Float16, Float32, UInt8
 from numpy import ndarray
 from open4dgs.asog import AsogSettings, encode_asog
 from open4dgs.birefnet_trt import load_matte_model
@@ -135,8 +135,8 @@ class PersonObserver:
     """A stage starts: ``read_and_masks``, ``init``, ``prior``, ``train``, ``encode``."""
     on_matte: Callable[[int, UInt8[ndarray, "frames h w"]], None]
     """One view's BiRefNet mattes at the stored size, as soon as they exist (view id, mattes)."""
-    on_priors: Callable[[ClipPriors], None]
-    """The MoGe-2 maps of every view, once computed."""
+    on_prior_view: Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None]
+    """One view's MoGe-2 maps (view id, depth, normals), as soon as they exist: each view logs while the next is predicted."""
     on_train_step: Callable[[TrainStep], None]
     """A step with something to show (scalars, renders, a snapshot), copied to the CPU; it must return quickly."""
 
@@ -147,7 +147,7 @@ def inline_observer(recording: rr.RecordingStream) -> PersonObserver:
     return PersonObserver(
         on_stage=lambda _name: None,
         on_matte=lambda _view, _mattes: None,
-        on_priors=lambda _priors: None,
+        on_prior_view=lambda _view, _depth, _normals: None,
         on_train_step=lambda step: log_train_step(step, recording),
     )
 
@@ -246,7 +246,11 @@ def read_run_clip(
 
 
 def _prior_loss(
-    clip: MultiViewClip, masks: tuple[Tensor, ...], config: PersonConfig, report: Report, on_priors: Callable[[ClipPriors], None] | None = None
+    clip: MultiViewClip,
+    masks: tuple[Tensor, ...],
+    config: PersonConfig,
+    report: Report,
+    on_view: Callable[[int, Float16[Tensor, "frames h w"], UInt8[Tensor, "frames h w 3"]], None] | None = None,
 ) -> MonoPriorLoss:
     """MoGe-2 maps of every view (all of them train) and the prior loss on them; the predictor is freed before training.
 
@@ -262,9 +266,7 @@ def _prior_loss(
     engine: bool = trt.has_engine((height, width))
     predictor: MoGeV2TrtPredictor | MoGeV2TorchPredictor = trt if engine else MoGeV2TorchPredictor(encoder="vitl", heads="geometry")
     report(f"MoGe-2 depth + normal prior on every view ({'TensorRT' if engine else 'torch'})")
-    priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, predictor)
-    if on_priors is not None:
-        on_priors(priors)
+    priors: ClipPriors = compute_clip_priors(clip, clip.camera_names, predictor, on_view=on_view)
     del predictor, trt
     free_gpu()
     positions: tuple[int, ...] = tuple(range(len(clip.camera_names)))
@@ -317,7 +319,7 @@ def train_person(
     prior: MonoPriorLoss | None = None
     if config.prior:
         with stage("prior"):
-            prior = _prior_loss(clip, masks, config, report, None if observer is None else observer.on_priors)
+            prior = _prior_loss(clip, masks, config, report, None if observer is None else observer.on_prior_view)
 
     steps: int = config.train.steps
     middle: int = len(clip.frame_indices) // 2

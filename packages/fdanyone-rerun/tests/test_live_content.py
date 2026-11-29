@@ -115,7 +115,6 @@ def test_a_video_without_b_frames_needs_no_transcode(tmp_path: Path) -> None:
 
 
 def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -> None:
-    from open4dgs.prior import ClipPriors
     from open4dgs.splat_export import FrameSplats
 
     from fdanyone_rerun.catalog import pinhole_entity
@@ -127,18 +126,14 @@ def test_the_person_half_logs_mattes_priors_and_training_steps(tmp_path: Path) -
         TRAIN_SPLATS,
         TrainStep,
         log_matte,
-        log_priors,
+        log_prior_view,
         log_train_step,
     )
 
     recording = rr.RecordingStream("fdanyone-person-test", recording_id="person")
     recording.save(tmp_path / "person.rrd")
     log_matte(0, np.zeros((FRAMES, 64, 32), dtype=np.uint8), Fraction(25), recording)
-    priors = ClipPriors(
-        camera_names=("rig_00/cam_00",), frame_indices=torch.arange(FRAMES), depth=(torch.rand(FRAMES, 64, 32).half() + 1.0,),
-        normals=(torch.full((FRAMES, 64, 32, 3), 128, dtype=torch.uint8),),
-    )  # fmt: skip
-    log_priors(priors, Fraction(25), recording)
+    log_prior_view(0, torch.rand(FRAMES, 64, 32).half() + 1.0, torch.full((FRAMES, 64, 32, 3), 128, dtype=torch.uint8), Fraction(25), recording)
     rows = 40
     splats = FrameSplats(
         centers=np.zeros((rows, 3), np.float32), scales=np.ones((rows, 3), np.float32), quaternions=np.tile(np.array([0, 0, 0, 1], dtype=np.float32), (rows, 1)),

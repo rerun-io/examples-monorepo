@@ -22,13 +22,14 @@ from pathlib import Path
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float32, Float64, UInt8, UInt32
+from jaxtyping import Float16, Float32, Float64, UInt8, UInt32
 from numpy import ndarray
-from open4dgs.prior import ClipPriors, depth_turbo
+from open4dgs.prior import depth_turbo
 from open4dgs.splat_export import FrameSplats
 from simplecv.data.skeleton.coco_133 import COCO_133_LINKS
 from simplecv.ops.umeyama import umeyama_alignment
 from simplecv.rerun_log_utils import log_video
+from torch import Tensor
 
 from fdanyone.motion.result import MotionResult
 from fdanyone_rerun.assets import gvhmr_root
@@ -495,16 +496,17 @@ def log_matte(view: int, mattes: UInt8[ndarray, "frames h w"], fps: Fraction, re
     _log_clip_frames((np.repeat(matte[:, :, None], 3, axis=2) for matte in mattes), fps, recording, f"{pinhole_entity(view)}/{MATTES}/video")
 
 
-def log_priors(priors: ClipPriors, fps: Fraction, recording: rr.RecordingStream) -> None:
-    """Every view's MoGe-2 depth (turbo, each view over its own 1-99 % range) and normals, at half size."""
-    for view, (depth, normals) in enumerate(zip(priors.depth, priors.normals, strict=True)):
-        height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
-        metres: Float32[ndarray, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float().numpy()  # sliced before widening
-        valid: Float32[ndarray, " n"] = metres[metres > 0]
-        lo, hi = (float(v) for v in np.percentile(valid, [1, 99])) if valid.size else (0.0, 1.0)
-        _log_clip_frames((depth_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
-        half: UInt8[ndarray, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width].numpy()
-        _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
+def log_prior_view(
+    view: int, depth: Float16[Tensor, "frames h w"], normals: UInt8[Tensor, "frames h w 3"], fps: Fraction, recording: rr.RecordingStream
+) -> None:
+    """One view's MoGe-2 depth (turbo, over the view's own 1-99 % range) and normals, at half size."""
+    height, width = depth.shape[1] // 4 * 2, depth.shape[2] // 4 * 2  # half size, even sides (4:2:0 H.264)
+    metres: Float32[ndarray, "frames h w"] = depth[:, ::2, ::2][:, :height, :width].float().numpy()  # sliced before widening
+    valid: Float32[ndarray, " n"] = metres[metres > 0]
+    lo, hi = (float(v) for v in np.percentile(valid, [1, 99])) if valid.size else (0.0, 1.0)
+    _log_clip_frames((depth_turbo(frame, lo, hi) for frame in metres), fps, recording, f"{PRIOR}/{view:02d}/depth/video")
+    half: UInt8[ndarray, "frames h w 3"] = normals[:, ::2, ::2][:, :height, :width].numpy()
+    _log_clip_frames((np.ascontiguousarray(frame) for frame in half), fps, recording, f"{PRIOR}/{view:02d}/normals/video")
 
 
 @dataclass(frozen=True, slots=True)
