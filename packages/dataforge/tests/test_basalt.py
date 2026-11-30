@@ -39,7 +39,7 @@ from dataforge.basalt import (
     camera_parameters,
     follow_frame,
     load_calibration,
-    load_imu_noise,
+    parse_imu_noise,
     rotate_camera_cw,
     upright_quarter_turns,
 )
@@ -543,7 +543,7 @@ MSD_CALIBRATION_SHA256: dict[str, str] = {
 
 @pytest.mark.parametrize("device", ["index", "g2", "odyssey"])
 def test_the_imu_noise_model_is_the_one_slam_rs_imported_for_every_headset(device: str) -> None:
-    noise: ImuCalibration = load_imu_noise(calibration_fixture(device), label=f"MSD {device}: basalt extras/calibration.json")
+    noise: ImuCalibration = parse_imu_noise(calibration_fixture(device).read_bytes(), origin=device, label=f"MSD {device}: basalt extras/calibration.json")
     assert (noise.gyro_noise_density, noise.accel_noise_density, noise.gyro_bias_random_walk, noise.accel_bias_random_walk, noise.rate_hz) == MSD_IMU_NOISE
     assert noise.source is not None and noise.source.startswith(f"MSD {device}: basalt extras/calibration.json; ") and f"sha256={MSD_CALIBRATION_SHA256[device]}" in noise.source
 
@@ -554,7 +554,7 @@ def test_a_noise_that_differs_per_axis_is_refused_not_averaged(tmp_path: Path) -
     path: Path = tmp_path / "calibration.json"
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError, match=r"gyro_noise_std.*per axis"):
-        load_imu_noise(path, label="MSD index")
+        parse_imu_noise(path.read_bytes(), origin=str(path), label="MSD index")
 
 
 def test_a_calibration_without_the_imu_block_names_the_file(tmp_path: Path) -> None:
@@ -563,4 +563,4 @@ def test_a_calibration_without_the_imu_block_names_the_file(tmp_path: Path) -> N
     path: Path = tmp_path / "calibration.json"
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError, match=str(path)):
-        load_imu_noise(path, label="MSD index")
+        parse_imu_noise(path.read_bytes(), origin=str(path), label="MSD index")

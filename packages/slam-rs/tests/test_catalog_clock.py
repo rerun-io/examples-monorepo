@@ -149,7 +149,7 @@ def test_unscored_feed_does_not_open_ground_truth_storage(clock_recording: Path)
 
 @pytest.mark.parametrize("shift_columns", ["untyped"])
 def test_feed_refuses_an_unmigrated_layer_and_names_the_segment_and_the_fix(clock_recording: Path) -> None:
-    with pytest.raises(ValueError, match=r"clock: /world/rig_00/imu_00 states .*applied_time_shift_ns.*rewrite this segment's sensor_metadata"), open_segment(
+    with pytest.raises(ValueError, match=r"clock: /world/rig_00/imu_00 has no simplecv.ImuTimeShift record.*applied_time_shift_ns.*rewrite this segment's sensor_metadata"), open_segment(
         LocalSegment(clock_recording)
     ):
         pytest.fail("an unmigrated layer was read")

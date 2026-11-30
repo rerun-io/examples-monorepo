@@ -399,10 +399,13 @@ typed records in this section. Layers written before these archetypes state the
 same values as untyped `AnyValues` columns (`applied_time_shift_ns`,
 `time_shift_source`, `time_shift_spread_ns`, `camera_imu_time_offset_ns`,
 `time_offset_reference`, `time_offset_source`, and `gravity_ms2` on the IMU). A
-segment that carries such a column and not the typed record is refused with an
-error that names the column: rewrite its `sensor_metadata` layer, or reconvert
-it. Where a rewritten layer sits over a base that keeps the old columns, the
-typed record is read and the old columns are ignored.
+segment that carries such a column and not the typed record's key field
+(`applied_ns`, `offset_ns`, `magnitude_ms2`) is refused with an error that names
+the column: rewrite its `sensor_metadata` layer, or reconvert it. Where a
+rewritten layer sits over a base that keeps the old columns, the typed record is
+read and the old columns are ignored. Readers also refuse a malformed typed
+column: one valid value of the field's Arrow type (float64, int64 nanoseconds
+with component type `simplecv.components.Nanoseconds`, or text), never coerced.
 
 **Calibrated offset**: `simplecv.imu_calibration.CameraImuTimeOffset` on each camera entity.
 
@@ -433,9 +436,10 @@ rig with two IMUs must not state it twice.
 | `source` | `/world:simplecv.Gravity:source` | Where the value comes from. |
 
 Absent means unknown; slam-rs then uses 9.81 m/s². A synthetic dataset states the
-value its IMU was generated with (TartanAir: 9.8). Pass `imu_entity` to
-`Gravity.from_catalog(table, "/world", imu_entity=...)` so that an untyped
-`gravity_ms2` on the IMU (an unmigrated layer) is refused instead of read as unknown.
+value its IMU was generated with (TartanAir: 9.8). `Gravity.from_catalog(table, "/world")`
+refuses a table that holds an untyped `gravity_ms2` on any entity (an unmigrated
+layer) and no typed magnitude, instead of reading it as unknown; query the IMU
+entity together with `/world`.
 
 Calibration and timing provenance belong to the recording. A static-only
 `sensor_metadata` layer can add them to an existing catalog segment without

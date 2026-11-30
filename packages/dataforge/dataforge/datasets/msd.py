@@ -68,7 +68,7 @@ from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import group_archives, open_member_reader, remove_tree, resolve_seven_zip
-from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, load_calibration, load_imu_noise
+from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, load_calibration, parse_calibration, parse_imu_noise
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.msd_layers import (
     GT_SIDECAR_NAME,
@@ -357,25 +357,25 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
         return self.config.root / self.calibration_path
 
+    def calibration_file(self) -> Path:
+        """The device's ``calibration.json`` under ``root``, fetched first if ``download`` was skipped."""
+        local_path: Path = self.config.root / self.calibration_path
+        return local_path if local_path.is_file() else self.fetch_calibration()
+
     def calibration(self) -> tuple[CalibratedCamera, ...]:
-        """Load and validate the device calibration, fetching it if ``download`` was skipped.
+        """Load and validate the device calibration's cameras.
 
         The camera count is checked against the device table here rather than at
         each use: a file that lists a different number of cameras is the wrong
         file or a corpus change, and either way the per-camera loop below would
         otherwise walk off the end of one list or quietly ignore a camera.
         """
-        local_path: Path = self.config.root / self.calibration_path
-        if not local_path.is_file():
-            local_path = self.fetch_calibration()
-        return load_calibration(local_path, expected_cameras=self.device.num_cameras)
+        return load_calibration(self.calibration_file(), expected_cameras=self.device.num_cameras)
 
-    def imu_noise(self) -> ImuCalibration:
-        """The headset IMU's noise model from the same ``calibration.json``, fetching it if ``download`` was skipped."""
-        local_path: Path = self.config.root / self.calibration_path
-        if not local_path.is_file():
-            local_path = self.fetch_calibration()
-        return load_imu_noise(local_path, label=f"MSD {self.config.device}: basalt {self.calibration_path}")
+    def imu_noise(self, data: bytes | None = None) -> ImuCalibration:
+        """The headset IMU's noise model from the same ``calibration.json`` (``data``: bytes the caller already read)."""
+        path: Path = self.calibration_file()
+        return parse_imu_noise(path.read_bytes() if data is None else data, origin=str(path), label=f"MSD {self.config.device}: basalt {self.calibration_path}")
 
     def download(self) -> None:
         """Fetch the calibration, prove the machine can encode, and print the plan.
@@ -569,8 +569,12 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         if len(locations.archives) > 1:
             resolve_seven_zip()
         self.enforce_raw_budget(source, locations.archives)
-        cameras: tuple[CalibratedCamera, ...] = self.calibration()
-        noise: ImuCalibration = self.imu_noise()  # an invalid IMU block fails here, not after an hour of fetch and encode
+        # One read of the calibration for the cameras and the IMU; an invalid block fails here, not after an hour of fetch and encode.
+        calibration_bytes: bytes = self.calibration_file().read_bytes()
+        cameras: tuple[CalibratedCamera, ...] = parse_calibration(
+            calibration_bytes.decode(), origin=str(self.calibration_file()), expected_cameras=self.device.num_cameras
+        )
+        noise: ImuCalibration = self.imu_noise(calibration_bytes)
         self.warn_on_follow_frame(cameras)
 
         on_disk: int = sum(1 for archive in locations.archives if archive.is_file())

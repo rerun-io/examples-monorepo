@@ -550,11 +550,16 @@ fn refuse_untyped(statics: &Statics, typed: &str, untyped: &str) -> Result<()> {
     );
     Ok(())
 }
-/// The world's gravity magnitude, `simplecv.Gravity` on `/world`; `None` when the recording states none.
+/// The world's gravity magnitude, `simplecv.Gravity` on `/world` (finite and positive); `None` when the recording states none.
 fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
     let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
     refuse_untyped(statics, &key, &format!("{IMU}:gravity_ms2"))?;
-    optional_number(statics, &key)
+    let magnitude = optional_number(statics, &key)?;
+    ensure!(
+        magnitude.is_none_or(|g| g > 0.0),
+        "{key}: gravity must be finite and positive, got {magnitude:?}"
+    );
+    Ok(magnitude)
 }
 /// The shift conversion already added to the IMU stamps, `simplecv.ImuTimeShift:applied_ns`.
 fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
@@ -686,6 +691,13 @@ mod tests {
         )]);
         let untyped = BTreeMap::from([(format!("{IMU}:gravity_ms2"), number(9.79))]);
         assert_eq!(gravity_ms2(&typed).unwrap(), Some(9.8));
+        for invalid in [0.0, -9.8] {
+            let stated = BTreeMap::from([(
+                format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
+                number(invalid),
+            )]);
+            assert!(gravity_ms2(&stated).is_err(), "accepted gravity {invalid}");
+        }
         assert!(
             gravity_ms2(&untyped)
                 .unwrap_err()

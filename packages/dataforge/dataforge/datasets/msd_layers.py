@@ -518,7 +518,7 @@ def write_sensor_metadata_layer(identity: SequenceIdentity, staged: Path, noise:
     Args:
         identity: The sequence's identity; its recording id is the base layer's.
         staged: Where to write the rrd (``writing.atomic_write`` publishes it).
-        noise: The device's noise model, from ``dataforge.basalt.load_imu_noise``.
+        noise: The device's noise model, from ``dataforge.basalt.parse_imu_noise``.
     """
     with writing.recording_to(staged, recording_id=identity.recording_id, send_properties=False) as recording:
         recording.log(schema.imu_path(RIG, IMU), noise, UNSHIFTED_IMU, static=True)

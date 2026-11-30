@@ -1001,7 +1001,7 @@ def _build_feed(
         applied_shift_ns: int | None = ImuTimeShift.from_catalog(rig_statics, IMU_ENTITY).applied_ns
         if applied_shift_ns is None:
             raise ValueError(f"{IMU_ENTITY} states no applied time shift (simplecv.ImuTimeShift:applied_ns); say 0 when none was applied")
-        gravity_ms2: float | None = Gravity.from_catalog(rig_statics, WORLD_ENTITY, imu_entity=IMU_ENTITY).magnitude_ms2
+        gravity_ms2: float | None = Gravity.from_catalog(rig_statics, WORLD_ENTITY).magnitude_ms2
         imu: ImuCalib = imu_calib(calibration, np.eye(4, dtype=np.float64), applied_shift_ns, gravity_ms2)
     except ValueError as error:
         raise ValueError(f"{segment_id}: {error}") from error

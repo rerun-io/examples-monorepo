@@ -96,3 +96,24 @@ def test_registration_restores_saved_sensor_metadata_after_a_catalog_restart(tmp
         entry: DatasetEntry = client.get_dataset("robocap")
         table = entry.filter_contents(["/world/rig_00/imu_00"]).reader(index=None).to_arrow_table()
         assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
+
+
+def test_rerunning_the_backfill_rewrites_its_own_untyped_layer_as_typed_records(tmp_path: Path) -> None:
+    """The migration path for legacy sessions: the previous release wrote the legacy shift as an untyped column."""
+    device: str = "f408193e6447b3b0"
+    segment: str = f"robocap__{device}__s00000015"
+    write_factory(tmp_path, device)
+    write_base(tmp_path / "base.rrd", segment, None)
+    old_layer: Path = tmp_path / "old" / f"{segment}.rrd"
+    old_layer.parent.mkdir()
+    with rr.RecordingStream("dataforge", recording_id=segment) as recording:
+        recording.save(old_layer)
+        recording.log("/world/rig_00/imu_00", rr.AnyValues(applied_time_shift_ns=-14_902_432, time_shift_source="legacy"), static=True)
+    with rr.server.Server(datasets={"robocap": [tmp_path / "base.rrd"]}) as server:
+        client: CatalogClient = server.client()
+        dataset: DatasetEntry = client.get_dataset("robocap")
+        dataset.register([old_layer.as_uri()], layer_name="sensor_metadata").wait()
+        main(Config(catalog_url=server.url(), root=tmp_path, output_dir=tmp_path / "calibration", segments=(segment,)))
+        table = dataset.filter_contents(["/world/rig_00/imu_00"]).reader(index=None).to_arrow_table()
+        assert ImuTimeShift.from_catalog(table, "/world/rig_00/imu_00").applied_ns == -14_902_432
+        assert "/world/rig_00/imu_00:applied_time_shift_ns" not in table.column_names, "the typed layer replaced the untyped one"

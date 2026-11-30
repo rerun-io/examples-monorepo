@@ -14,14 +14,23 @@ record is also there (a rewritten layer over a base that keeps the old columns),
 
 from dataclasses import dataclass, fields
 from math import isfinite
-from typing import ClassVar, Self
+from typing import ClassVar, Self, get_type_hints
 
 import pyarrow as pa
 import rerun as rr
 from serde import from_dict, serde
 
 StaticValue = float | int | str
-"""What one field holds: a float (Rerun ``Scalar``), an int (int64 column; Rerun has no integer scalar) or text."""
+"""What one field holds: a float (Rerun ``Scalar``), an int (int64 nanoseconds) or text."""
+NANOSECONDS: str = "simplecv.components.Nanoseconds"
+"""Component type of the int64 nanosecond fields; Rerun has no integer scalar component."""
+ARROW_TYPES: dict[type, tuple[pa.DataType, ...]] = {float: (pa.float64(),), int: (pa.int64(),), str: (pa.string(), pa.large_string())}
+"""Value types a field of each Python type may be stored as; anything else is malformed, never coerced."""
+
+
+def field_type(annotation: object) -> type:
+    """The Python type of an optional field annotation (``float | None`` -> ``float``)."""
+    return next(arg for arg in getattr(annotation, "__args__", (annotation,)) if arg is not type(None))
 
 
 class StaticArchetype(rr.AsComponents):
@@ -30,8 +39,10 @@ class StaticArchetype(rr.AsComponents):
     __slots__ = ()
     ARCHETYPE: ClassVar[str]
     """Archetype name; every column is ``<entity>:<ARCHETYPE>:<field>``."""
+    PRIMARY: ClassVar[str | None] = None
+    """The field whose presence means the typed record is there; a record without it is checked for untyped columns."""
     UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ()
-    """The untyped ``AnyValues`` names unmigrated layers carry instead; never read, only detected to fail loudly."""
+    """The untyped ``AnyValues`` names unmigrated layers carry on the entity instead; never read, only detected."""
 
     def as_component_batches(self) -> list[rr.DescribedComponentBatch]:
         batches: list[rr.DescribedComponentBatch] = []
@@ -48,46 +59,53 @@ class StaticArchetype(rr.AsComponents):
                 batches.append(rr.components.ScalarBatch([value]).described(rr.ComponentDescriptor(
                     component, archetype=self.ARCHETYPE, component_type="rerun.components.Scalar",
                 )))
-            else:  # nanoseconds stay exact as int64; Rerun has no integer scalar component
-                batch: rr.AnyBatchValue = rr.AnyBatchValue(rr.ComponentDescriptor(component, archetype=self.ARCHETYPE), pa.array([value], pa.int64()))
+            else:  # nanoseconds stay exact as int64
+                descriptor: rr.ComponentDescriptor = rr.ComponentDescriptor(component, archetype=self.ARCHETYPE, component_type=NANOSECONDS)
+                batch: rr.AnyBatchValue = rr.AnyBatchValue(descriptor, pa.array([value], pa.int64()))
                 batches.append(rr.DescribedComponentBatch(batch, batch.descriptor))
         return batches
 
     @classmethod
+    def untyped_columns(cls, table: pa.Table, entity: str) -> list[str]:
+        """The untyped columns of an unmigrated layer that ``table`` holds a value in, for the record on ``entity``."""
+        candidates: list[str] = [f"{entity}:{column}" for column in cls.UNTYPED_COLUMNS]
+        return [column for column in candidates if column in table.column_names and table[column].drop_null().length() > 0]
+
+    @classmethod
     def from_catalog(cls, table: pa.Table, entity: str) -> Self:
-        """Read one entity's record from a static catalog query, preserving absent fields.
+        """Read the typed record on ``entity`` from a static catalog query; absent fields stay unknown.
 
         Args:
             table: One segment's ``filter_contents(...).reader(index=None)`` result.
             entity: Full path of the entity the record is logged on.
-        """
-        return cls._read(table, entity, tuple(f"{entity}:{column}" for column in cls.UNTYPED_COLUMNS))
-
-    @classmethod
-    def _read(cls, table: pa.Table, entity: str, untyped: tuple[str, ...]) -> Self:
-        """The typed record on ``entity``; absent fields stay unknown.
 
         Raises:
-            ValueError: The segment states none of the typed fields but carries one of the ``untyped`` columns of an
-                unmigrated layer; a reader must not mistake that for "unknown".
+            ValueError: A field's column is malformed (not one valid value of the field's type), or the record's
+                ``PRIMARY`` field is absent while the segment carries an untyped column of an unmigrated layer.
         """
+        hints: dict[str, object] = get_type_hints(cls)
         values: dict[str, StaticValue] = {}
         for item in fields(cls):  # pyrefly: ignore[bad-argument-type]
             column: str = f"{entity}:{cls.ARCHETYPE}:{item.name}"
-            # A query over several segments has the column as soon as one of them states it; the others read null.
-            cells: list[list[StaticValue]] = table[column].drop_null().to_pylist() if column in table.column_names else []
-            if not cells:
+            if column not in table.column_names:
                 continue
-            if len(cells) != 1 or len(cells[0]) != 1:
-                raise ValueError(f"{column}: expected one static value")
-            values[item.name] = cells[0][0]
-        if not values:
-            stated: list[str] = [column for column in untyped if column in table.column_names and table[column].drop_null().length() > 0]
-            if stated:
-                raise ValueError(
-                    f"{entity} states {', '.join(stated)} as untyped columns from before {cls.ARCHETYPE}; "
-                    "rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record"
-                )
+            # A query over several segments has the column as soon as one of them states it; the others read null.
+            cells: pa.ChunkedArray = table[column].drop_null()
+            if len(cells) == 0:
+                continue
+            stored: pa.DataType = table.schema.field(column).type
+            expected: tuple[pa.DataType, ...] = ARROW_TYPES[field_type(hints[item.name])]
+            if not (pa.types.is_list(stored) or pa.types.is_large_list(stored)) or stored.value_type not in expected:
+                raise ValueError(f"{column}: stored as {stored}, expected a list of {' or '.join(map(str, expected))}")
+            cell: list[StaticValue | None] = cells.to_pylist()[0]
+            if len(cells) != 1 or len(cell) != 1 or cell[0] is None:
+                raise ValueError(f"{column}: expected one valid static value, got {cells.to_pylist()}")
+            values[item.name] = cell[0]
+        if (cls.PRIMARY is None or cls.PRIMARY not in values) and (stated := cls.untyped_columns(table, entity)):
+            raise ValueError(
+                f"{entity} has no {cls.ARCHETYPE} record but states {', '.join(stated)} as untyped columns from before it; "
+                "rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record"
+            )
         return from_dict(cls, values)
 
 
@@ -134,6 +152,7 @@ class ImuTimeShift(StaticArchetype):
     """
 
     ARCHETYPE: ClassVar[str] = "simplecv.ImuTimeShift"
+    PRIMARY: ClassVar[str | None] = "applied_ns"
     UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ("applied_time_shift_ns", "time_shift_source", "time_shift_spread_ns")
 
     applied_ns: int | None = None
@@ -158,6 +177,7 @@ class CameraImuTimeOffset(StaticArchetype):
     """
 
     ARCHETYPE: ClassVar[str] = "simplecv.CameraImuTimeOffset"
+    PRIMARY: ClassVar[str | None] = "offset_ns"
     UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ("camera_imu_time_offset_ns", "time_offset_reference", "time_offset_source")
 
     offset_ns: int | None = None
@@ -178,6 +198,7 @@ class Gravity(StaticArchetype):
     """
 
     ARCHETYPE: ClassVar[str] = "simplecv.Gravity"
+    PRIMARY: ClassVar[str | None] = "magnitude_ms2"
 
     magnitude_ms2: float | None = None
     """Gravity magnitude, m/s²."""
@@ -189,12 +210,6 @@ class Gravity(StaticArchetype):
             raise ValueError("magnitude_ms2 must be finite and positive")
 
     @classmethod
-    def from_catalog(cls, table: pa.Table, entity: str, *, imu_entity: str | None = None) -> Self:
-        """Read the world's gravity.
-
-        Args:
-            table: One segment's static query, holding ``entity`` (and ``imu_entity``).
-            entity: The world entity, ``/world``.
-            imu_entity: The IMU where unmigrated layers put an untyped ``gravity_ms2``; given, such a column is an error.
-        """
-        return cls._read(table, entity, () if imu_entity is None else (f"{imu_entity}:gravity_ms2",))
+    def untyped_columns(cls, table: pa.Table, entity: str) -> list[str]:
+        """Unmigrated layers put an untyped ``gravity_ms2`` on an IMU, not on the world: look on every entity."""
+        return [column for column in table.column_names if column.endswith(":gravity_ms2") and table[column].drop_null().length() > 0]
