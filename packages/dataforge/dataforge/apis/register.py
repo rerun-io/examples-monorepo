@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 import rerun.blueprint as rrb
+import tyro
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import register_named_blueprint
 
@@ -36,8 +37,8 @@ class Config:
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None
     """Override the catalog name without changing file identities."""
-    sequences: tuple[str, ...] | None = None
-    """Register only these recording IDs."""
+    sequences: tyro.conf.UseAppendAction[tuple[str, ...]] = ()
+    """Register only these recording IDs; repeat the flag for each (``--sequences a --sequences b``). Empty registers every one."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment, instead of skipping it.
 
@@ -59,7 +60,7 @@ def main(config: Config) -> None:
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
     paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
-    if config.sequences is not None:
+    if config.sequences:
         missing: set[str] = set(config.sequences) - {path.stem for path in paths_by_layer[paths.BASE_LAYER]}
         if missing:
             raise ValueError(f"Unknown recording IDs: {sorted(missing)}")

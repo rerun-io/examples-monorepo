@@ -20,8 +20,9 @@ tmux new -d -s dataforge-catalog 'pixi run -e dataforge --frozen dataforge-serve
 pixi run -e dataforge --frozen dataforge-download <dataset>
 
 # 3. One rrd per sequence per layer; existing rrds are skipped
-#    --sequence belongs to the verb, so it goes BEFORE the dataset subcommand
-pixi run -e dataforge --frozen dataforge-convert <dataset>               # --sequence <key> | --force
+#    --sequences belongs to the verb, so it goes BEFORE the dataset subcommand;
+#    repeat it for each sequence: --sequences <key> --sequences <key>
+pixi run -e dataforge --frozen dataforge-convert <dataset>               # --sequences <key> | --force
 
 # 4. Register the rrds and the dataset's two blueprints
 pixi run -e dataforge --frozen dataforge-register <dataset>              # --catalog-url <url>
@@ -107,14 +108,15 @@ cameras answer zero turns and are byte-for-byte unchanged, while all four of the
 G2's rolled cameras (90°, 90°, 270°, 270°) stop showing the room sideways.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/msd-rrd     # rrds go to the NAS
+export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge/msd   # rrds go to the NAS SSD tier; raw scratch stays on local NVMe (--root)
 pixi run -e dataforge --frozen dataforge-download msd --device index
-pixi run -e dataforge --frozen dataforge-convert --sequence MIO09_short_1_updown msd --device index
+pixi run -e dataforge --frozen dataforge-convert --sequences MIO09_short_1_updown --sequences MIO10_short_2_panorama msd --device index
+pixi run -e dataforge --frozen dataforge-convert --sequences MIO_others msd --device index   # an entry that names a part takes every sequence under it
 pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
 # Regenerate just the gt layer across the corpus: no archive is fetched
-rm /mnt/nas/datasets/msd-rrd/gt/msd-index__*.rrd
+rm "$DATAFORGE_OUTPUT_ROOT"/gt/msd-index__*.rrd
 pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
 ```
@@ -168,8 +170,8 @@ layout, so the upstream evaluation tools run on it unchanged:
 export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/dataforge-lamaria-rrd    # rrds go to the NAS
 export DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg          # the ffmpeg with av1_nvenc
 pixi run -e dataforge --frozen dataforge-download lamaria                 # --sequences A B C
-# --sequence belongs to the verb, so it goes before the dataset subcommand
-pixi run -e dataforge --frozen dataforge-convert --sequence R_01_easy lamaria
+# --sequences belongs to the verb, so it goes before the dataset subcommand
+pixi run -e dataforge --frozen dataforge-convert --sequences R_01_easy lamaria
 pixi run -e dataforge --frozen dataforge-convert lamaria                  # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register lamaria                 # --catalog-url <url> goes first
 ```
@@ -423,7 +425,7 @@ ground truth described below.
 export DATAFORGE_RAW_ROOT=<dir>                                # holds VSLAM-LAB-Benchmark/
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
 pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark euroc
-pixi run -e dataforge --frozen dataforge-convert --sequence MH_01_easy vslam-lab --benchmark euroc
+pixi run -e dataforge --frozen dataforge-convert --sequences MH_01_easy vslam-lab --benchmark euroc
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-vslam-lab-euroc vslam-lab --benchmark euroc
 ```
 
@@ -778,6 +780,6 @@ port. Apply these rules:
   Read either JSONL file with `dataforge.timing.load_records(path, ConvertRecord)`
   or `load_records(path, RegisterRecord)`.
 - Register review subsets with `--catalog-name <dataset>-sample --sequences
-  <recording_id ...>`. File identities stay unchanged.
+  <recording_id> --sequences <recording_id> ...`. File identities stay unchanged.
 - Compare layer data with `python tools/dev/compare_layers.py <a.rrd> <b.rrd>`
   in the dataforge environment. Float tolerance defaults to 1e-6.

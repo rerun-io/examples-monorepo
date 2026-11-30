@@ -1,4 +1,4 @@
-"""``dataforge-convert``: write the layer rrds of one or every sequence."""
+"""``dataforge-convert``: write the layer rrds of the selected sequences (every one by default)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pathlib import Path
 from socket import gethostname
 from threading import Lock, local
 
+import tyro
 from simplecv.run_record import RunStart, start_run
 
 from dataforge import paths
@@ -30,8 +31,10 @@ class Config:
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset to convert; the raw-tree location lives on the dataset config."""
-    sequence: str | None = None
-    """Convert only this sequence (its ``sequence_key``, ``recording_id``, or any part)."""
+    sequences: tyro.conf.UseAppendAction[tuple[str, ...]] = ()
+    """Convert only these sequences; repeat the flag for each (``--sequences a --sequences b``). Empty converts every one.
+    An entry is a ``sequence_key``, ``recording_id`` or one part and may match several sequences; one matching nothing is an error.
+    The run keeps discovery order and converts each match once."""
     force: bool = False
     """Rewrite recordings that already exist instead of skipping them."""
     jobs: int = 1
@@ -45,18 +48,27 @@ class Config:
             raise ValueError("jobs and max_sequences must be positive")
 
 
-def select(discovered: list[tuple[SequenceIdentity, object]], sequence: str | None) -> list[tuple[SequenceIdentity, object]]:
-    """Filter discovered ``(identity, source)`` pairs by key, recording id, or a single part."""
-    if sequence is None:
+def names(entry: str, identity: SequenceIdentity) -> bool:
+    """Whether a selection entry names this sequence: its ``sequence_key``, ``recording_id``, or any one part."""
+    return entry in (identity.sequence_key, identity.recording_id) or entry in identity.parts
+
+
+def select(discovered: list[tuple[SequenceIdentity, object]], sequences: tuple[str, ...]) -> list[tuple[SequenceIdentity, object]]:
+    """Keep the discovered ``(identity, source)`` pairs that an entry names by key, recording id, or a single part.
+
+    The result keeps discovery order (sequences that share a raw archive stay together for prefetch) and holds each
+    sequence once, however many entries match it. No entries keep every discovered pair.
+    """
+    if not sequences:
         return discovered
-    matches: list[tuple[SequenceIdentity, object]] = [
+    unmatched: list[str] = [entry for entry in sequences if not any(names(entry, identity) for identity, _ in discovered)]
+    if unmatched:
+        raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(discovered)} discovered sequences")
+    return [
         (identity, source)
         for identity, source in discovered
-        if sequence in (identity.sequence_key, identity.recording_id) or sequence in identity.parts
+        if any(names(entry, identity) for entry in sequences)
     ]
-    if not matches:
-        raise ValueError(f"No sequence matches {sequence!r} among {len(discovered)} discovered sequences")
-    return matches
 
 
 def converter_version() -> str:
@@ -144,7 +156,7 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
-    selected: list[tuple[SequenceIdentity, object]] = select(dataset.discover(), config.sequence)[: config.max_sequences]
+    selected: list[tuple[SequenceIdentity, object]] = select(dataset.discover(), config.sequences)[: config.max_sequences]
     print(f"converting {len(selected)} sequence(s), {config.jobs} at once")
     failed: list[str] = []
     source_version: str = converter_version()

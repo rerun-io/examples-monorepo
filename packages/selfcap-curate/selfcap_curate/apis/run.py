@@ -363,7 +363,7 @@ def ingest(run: Run) -> list[str]:
     env: dict[str, str] = {"DATAFORGE_RAW_ROOT": str(config.raw_root), "DATAFORGE_OUTPUT_ROOT": str(root)}
     if config.segment_ids:
         step: SegmentStep = SegmentStep(
-            "ingest", lambda only: task("dataforge", "dataforge-convert", "--sequence", *only, REGISTRY_NAME), lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment), env=env,
+            "ingest", lambda only: task("dataforge", "dataforge-convert", *(arg for segment in only for arg in ("--sequences", segment)), REGISTRY_NAME), lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment), env=env,
         )
         return run_segments(run, step, list(config.segment_ids))
     log_path: Path = run.logs / "ingest.log"

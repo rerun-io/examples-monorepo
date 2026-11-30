@@ -62,7 +62,7 @@ class FakePipeline:
         self.calls.append((env, command))
         task: str = command[command.index("--frozen") + 1]
         arguments: list[str] = command[command.index("--frozen") + 2 :]
-        for flag in ("--segment-ids", "--segment", "--sequence"):
+        for flag in ("--segment-ids", "--segment", "--sequences"):
             segment: str = arguments[arguments.index(flag) + 1] if flag in arguments else ""
             if segment:
                 break
@@ -387,8 +387,8 @@ def test_a_raw_root_run_with_segment_ids_ingests_only_those_one_at_a_time(config
     root: Path = tmp_path / "run"
     env: dict[str, str] = {"DATAFORGE_RAW_ROOT": str(tmp_path / "input/raw"), "DATAFORGE_OUTPUT_ROOT": f"{root}/rrd"}
     assert pipeline.calls[:2] == [
-        (env, pixi("dataforge", "dataforge-convert", "--sequence", SEGMENT_A, "selfcap")),
-        (env, pixi("dataforge", "dataforge-convert", "--sequence", SEGMENT_B, "selfcap")),
+        (env, pixi("dataforge", "dataforge-convert", "--sequences", SEGMENT_A, "selfcap")),
+        (env, pixi("dataforge", "dataforge-convert", "--sequences", SEGMENT_B, "selfcap")),
     ]
     messages: list[str] = progress_messages(root)
     assert f"ingest ok   {SEGMENT_A} (0 s)" in messages
