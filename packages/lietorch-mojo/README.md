@@ -36,7 +36,8 @@ pixi run -e lietorch-mojo-dev --frozen lietorch-mojo-build
 
 The `lietorch-mojo` pixi feature carries the Mojo 1.2.0 and `max-core` 26.7.0
 pins (GPU host APIs and `layout` live in max-core). dpvo and mast3r-slam compose
-it, and their build and test tasks run `lietorch-mojo-build` first.
+it, and their build and test tasks run the hidden `_lietorch-mojo-build` first
+(`lietorch-mojo-build` above is its name in this package's envs).
 
 The build compiles the GPU kernels ahead of time (ptxas runs during the build;
 the `.so` embeds sm_120a cubins and no PTX, so there is no runtime JIT). The
@@ -68,7 +69,7 @@ pixi run -e lietorch-mojo-dev --frozen tests-integration  # CUDA lane
 pixi run -e lietorch-mojo-dev --frozen gate               # lint, typecheck, deadcode, both lanes
 ```
 
-Each test lane builds the extension first (`lietorch-mojo-build`), so a missing
+Each test lane builds the extension first (`_lietorch-mojo-build`), so a missing
 or stale `.so` cannot skip or pass silently.
 
 The parity tests (`test_backend_parity.py`, `test_api_parity.py`) compare
