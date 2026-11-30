@@ -2708,6 +2708,13 @@ cmd = "python tools/import_imu_calibration.py"
 cwd = "packages/slam-rs"
 description = "Import a known Basalt IMU model as catalog metadata without rewriting recordings"
 
+# Once per dataset, not per segment: the layouts read the slam_rs layer that slam-rs-catalog-layer registers.
+# e.g. `pixi run slam-rs-catalog-blueprints --catalog <url> --dataset <name> --output-dir <dir> --tracked-cameras <positions> --recorded-cameras <positions>`
+[feature.slam-rs.tasks.slam-rs-catalog-blueprints]
+cmd = "python tools/apps/catalog_blueprints.py"
+cwd = "packages/slam-rs"
+description = "Publish a dataset's named SLAM layouts (Overview and the stage layouts) and make Overview the default"
+
 [feature.slam-rs-cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
