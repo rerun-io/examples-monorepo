@@ -25,6 +25,17 @@ apps, pages and agents all open this one build.
     <b>Works</b> where stock fails.</td>
   </tr>
   <tr>
+    <td><img src="media/sog-lod.gif" alt="PlayCanvas Skatepark pulling back to a wide view, LOD off and LOD on side by side, same picture"></td>
+    <td><img src="media/hexels.gif" alt="Hexels Garden scene turning in rerun-canonical"></td>
+  </tr>
+  <tr>
+    <td><b>SOG LOD</b>: each part of the scene drawn at the coarsest level that still looks the same (PlayCanvas Skatepark, 8.2M splats).<br>
+    <b>5.3x to 8.6x faster</b> on wide views of a 5.0M-splat capture, 1.2x to 1.7x close up; this Skatepark set: 3.6x wide.
+    Cost: the file is 2.81x a plain SOG, GPU memory 2x; small scenes gain little.</td>
+    <td><b>Hexels</b>: planar hexagons with a colour field each (Honeycomb-Surfels paper checkpoint, Mip-NeRF 360 Garden, 139k hexels).<br>
+    Stock draws only their centre points.</td>
+  </tr>
+  <tr>
     <td colspan="2"><img src="media/depth-video.gif" alt="ARKitScenes capture: mesh and depth cloud in 3D, RGB video, colormapped depth video"></td>
   </tr>
   <tr>
@@ -40,9 +51,9 @@ apps, pages and agents all open this one build.
 |---|---|---|---|
 | `GaussianSplats3D` | Rerun's splat renderer | gsplat compute renderer; the view frames the splats | viewer frame, RTX 5090: Lego 1.88 ms against 13.6 ms (**7.3x**), Garden 7.12 ms against 291 ms (**41x**); web: 2.7 ms against 28.9 ms (Lego) and 326 ms (2.9M splats) |
 | SOG (`SogSplats3D`) | only the preview (every k-th splat, at most 16,384 rows) | every splat, decoded in the viewer | file **11x** smaller than a PLY of the same splats (skull: 5.4 MB against 61.2 MB) |
-| SOG LOD (`SogLodSplats3D`) | only the preview | each part of the scene at the coarsest level that looks the same | wide view **5.3x to 8.6x** faster than plain SOG (Casa Loma, 5.0M splats, five machines); close views 1.2x to 1.7x. Cost: the file is 2.81x a plain SOG, GPU memory doubles |
+| SOG LOD (`SogLodSplats3D`) | only the preview | each part of the scene at the coarsest level that looks the same | wide view **5.3x to 8.6x** faster than plain SOG (a 5.0M-splat capture, five machines); close views 1.2x to 1.7x; public Skatepark set: 3.6x wide (37.2 -> 10.2 ms, RTX 3060). Cost: the file is 2.81x a plain SOG, GPU memory doubles; small scenes (Garden) gain almost nothing |
 | Animated SOG (`AnimatedSogSplats3D`, `.asog`) | one still preview (the mid-clip pose) | plays the clip on any timeline | 4.84 s clip in **12.3 MB**: about 800x smaller than a PLY per frame (121 x 81.3 MB) |
-| `Hexels3D` | the fallback points | planar hexagons | (not measured) |
+| `Hexels3D` | the fallback points | planar hexagons | stock draws only the centre points (speed not measured) |
 | `DepthVideoStream` (10-bit lossless AV1 depth) | not drawn | exact 10-bit codes: colormapped in `Spatial2DView`, depth cloud under a `Pinhole` in `Spatial3DView`; native and web | 11.7 kB per frame against 28.0 kB as PNG (**2.4x**) and 98.3 kB raw (**8.4x**); decode 0.6 to 1.2 ms per frame native, 5.3 ms on an iPad (640x480) |
 | AV1 `VideoStream` on Linux arm64 | "Failed to decode" ([#7755](https://github.com/rerun-io/rerun/issues/7755)) | decodes (`re_rav1d`) | **works** against fails (speed not measured) |
 | iPad and iPhone (WebKit) | WebGL | WebGPU when WebKit offers it, so splats use the compute renderer; desktop Safari stays on WebGL | clean splats instead of a warning and speckles (iPad mini 8; not timed) |
@@ -59,6 +70,12 @@ maximum error against the source millimetres. The decoded codes are exact.
   1080p, RTX 5090; stock = Rerun's native renderer) and "Web viewer" (headless Chromium, RTX 5090, stock 0.42.0 web viewer).
 - **SOG LOD**: PR #796 (`gsplat probe`, ms per fresh splat frame at 1920x1080, LOD level set against the plain SOG
   recording, both in the canonical viewer). RTX 5090 14.54 -> 2.29 ms, RTX 3060 5.30x, GB10 6.93x, M4 7.46x, M5 Pro 8.63x.
+- **SOG LOD, Skatepark**: the gsplat LOD work's `lod-bench` (2026-11-25, RTX 3060, 1920x1080, offline renderer, levels
+  1 and coarser, threshold 1 px), overview camera: 4.09M rows in 37.2 ms with LOD off, 0.72M rows in 10.2 ms with LOD on.
+  The same work found that LOD saves nothing on Garden (it draws 97 % of the rows). The GIF shows the set's PlayCanvas
+  levels with `GSPLAT_LOD_MODE=off` (left) and the default (right) on the same camera path.
+- **Hexels**: the public Honeycomb-Surfels checkpoints (Kaushik, Paul, Yuille; Hugging Face `jhu-ccvl/Hexels`),
+  `hexels_v3-sh3_fixed-sfm` on Mip-NeRF 360 Garden, exported with `packages/hexels` (`hexels_bench.apis.export`).
 - **SOG size**: computed for this README. `skull.sog` is 5,431,881 B for 246,821 splats with SH degree 3. The same
   splats as a 3DGS PLY take 62 float32 per splat: 61,211,608 B.
 - **ASOG size**: computed for this README from the 4DAnyone `asog.rrd` of Pexels clip 2785536: 12,295,749 B for
@@ -261,8 +278,9 @@ LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonica
 <summary>How the GIFs were made</summary>
 
 Captured from `rerun-canonical` 0.44.0 and stock `rerun` 0.44.0 with the `rerun-viewer-validation` skill's
-`rrd_to_video.py`: RTX 5090 (Vulkan) for the splats and depth video; a DGX Spark (GB10, linux-aarch64, stock =
+`rrd_to_video.py`: RTX 5090 (Vulkan) for the splats, LOD, hexels and depth video; a DGX Spark (GB10, linux-aarch64, stock =
 conda-forge `rerun-sdk` 0.44.0) for AV1. Splat scenes turn under a fixed eye. Sources: nerfbaselines' pretrained
-NeRF-synthetic Lego, PlayCanvas engine `examples/assets/splats/skull.sog`, the 4DAnyone ASOG of Pexels clip 2785536,
-and ARKitScenes capture 47115416.
+NeRF-synthetic Lego, PlayCanvas engine `examples/assets/splats/skull.sog`, the PlayCanvas Skatepark streamed SOG
+(`code.playcanvas.com/examples_data/example_skatepark_03`), the Hexels Garden checkpoint, the 4DAnyone ASOG of Pexels
+clip 2785536, and ARKitScenes capture 47115416.
 </details>
