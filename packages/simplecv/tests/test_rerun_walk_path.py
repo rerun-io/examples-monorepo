@@ -1,4 +1,4 @@
-"""The walk path every run writer shares: the gradient, the trail's one-row-per-pose rule, the whole path, the endpoints."""
+"""The walk path every run writer shares: the gradient, the trail's one-row-per-frame rule, the whole path, the endpoints."""
 
 from pathlib import Path
 
@@ -13,6 +13,7 @@ import rerun.chunk as rrc  # noqa: E402
 
 from simplecv.rerun_walk_path import (  # noqa: E402
     ENDPOINTS,
+    PATH_MAX_POINTS,
     TIMELINE,
     TRAIL,
     TRAJECTORY,
@@ -39,9 +40,20 @@ def _rows(store: rrc.ChunkStore, column: str) -> pa.Table:
     return table.select([TIMELINE, column]).drop_null()
 
 
-def _walk(count: int) -> tuple[Int64[ndarray, " n"], Float64[ndarray, "n 3"]]:
+def _walk(count: int, period_ns: int = 50_000_000) -> tuple[Int64[ndarray, " n"], Float64[ndarray, "n 3"]]:
+    """``count`` poses ``period_ns`` apart (20 Hz by default: slower than any camera, so one trail row per pose)."""
     step: Float64[ndarray, " n"] = np.arange(count, dtype=np.float64)
-    return np.arange(count, dtype=np.int64) * 1_000_000, np.column_stack([step, np.sin(step), np.zeros(count)])
+    return np.arange(count, dtype=np.int64) * period_ns, np.column_stack([step, np.sin(step), np.zeros(count)])
+
+
+def _trail(tmp_path: Path, times_ns: Int64[ndarray, " n"], positions: Float64[ndarray, "n 3"], frame_times_ns: Int64[ndarray, " f"] | None) -> pa.Table:
+    """The trail ``send_trail`` writes in one flat colour: one row per stamp, its strip in column 1."""
+    target: Path = tmp_path / "trail.rrd"
+    with rr.RecordingStream("simplecv-test", recording_id="trail") as recording:
+        recording.save(target)
+        send_trail(f"{RUN}/{TRAIL}", times_ns, positions, (10, 20, 30), frame_times_ns=frame_times_ns, recording=recording)
+    store = rrc.ChunkStore.from_chunks(list(rrc.RrdReader(target).stream().collect().stream()))
+    return _rows(store, f"{RUN}/{TRAIL}:LineStrips3D:strips")
 
 
 def test_the_walk_gradient_runs_green_through_yellow_to_red() -> None:
@@ -101,3 +113,73 @@ def test_a_path_of_one_pose_writes_nothing(tmp_path: Path) -> None:
     times_ns, positions = _walk(1)
     store: rrc.ChunkStore = _store(tmp_path, times_ns, positions, None)
     assert not any(column.startswith(RUN) for column in store.reader(index=None).to_arrow_table().column_names)
+
+
+def test_a_fast_trail_has_one_row_per_camera_frame_holding_every_pose_since_the_previous_frame(tmp_path: Path) -> None:
+    """A 1 kHz track under 25 fps video: a row per frame, stamped at the frame's last pose, its strip every pose since the
+    previous row's last pose; the poses after the last frame close one more row, and the first pose stands alone."""
+    times_ns, positions = _walk(1000, period_ns=1_000_000)
+    frame_times_ns: Int64[ndarray, " f"] = np.arange(25, dtype=np.int64) * 40_000_000
+    trail: pa.Table = _trail(tmp_path, times_ns, positions, frame_times_ns)
+    assert trail.column(0).cast(pa.int64()).to_pylist() == [ms * 1_000_000 for ms in [*range(0, 961, 40), 999]]
+    drawn: list[Float64[ndarray, "p 3"]] = [np.asarray(row) for (row,) in trail.column(1).to_pylist()]
+    np.testing.assert_allclose(drawn[0], positions[[0, 0]])
+    np.testing.assert_allclose(drawn[1], positions[0:41], err_msg="poses 1..40 ms, joined to pose 0")
+    np.testing.assert_allclose(drawn[25], positions[960:1000], err_msg="poses 961..999 ms after the last frame, joined to 960 ms")
+
+
+@pytest.mark.parametrize(
+    "frame_ms",
+    [
+        pytest.param([500], id="one frame mid-track"),
+        pytest.param([-100, 2_000], id="frames outside the track"),
+        pytest.param([0, 1, 2, 3, 300, 301, 999], id="dense, then a long gap"),
+        pytest.param(list(range(0, 1000, 7)), id="frames off the pose grid"),
+    ],
+)
+def test_the_trail_rows_together_draw_every_pose_once_in_order(tmp_path: Path, frame_ms: list[int]) -> None:
+    """Joined end to end (each row after the first drops the point it shares with the row before), the rows are the track."""
+    times_ns, positions = _walk(1000, period_ns=1_000_000)
+    trail: pa.Table = _trail(tmp_path, times_ns, positions, np.asarray(frame_ms, dtype=np.int64) * 1_000_000)
+    drawn: list[Float64[ndarray, "p 3"]] = [np.asarray(row) for (row,) in trail.column(1).to_pylist()]
+    np.testing.assert_allclose(np.concatenate([drawn[0][1:], *(strip[1:] for strip in drawn[1:])]), positions)
+
+
+def test_without_frame_times_a_fast_trail_falls_back_to_thirty_rows_a_second(tmp_path: Path) -> None:
+    """No camera to follow: a 1 kHz track over one second gets a row at the last pose of each 1/30 s from its first pose."""
+    times_ns, positions = _walk(1000, period_ns=1_000_000)
+    trail: pa.Table = _trail(tmp_path, times_ns, positions, None)
+    expected_ms: list[int] = [0, 33, 66, 99, 133, 166, 199, 233, 266, 299, 333, 366, 399, 433, 466, 499]
+    expected_ms += [533, 566, 599, 633, 666, 699, 733, 766, 799, 833, 866, 899, 933, 966, 999]
+    assert trail.column(0).cast(pa.int64()).to_pylist() == [ms * 1_000_000 for ms in expected_ms]
+
+
+@pytest.mark.parametrize(
+    "frame_times_ns",
+    [pytest.param(None, id="fallback"), pytest.param(np.arange(300, dtype=np.int64) * 33_366_700 + 16_000_000, id="29.97 fps video, half a frame off")],
+)
+def test_a_trail_no_faster_than_the_camera_keeps_one_row_per_pose(tmp_path: Path, frame_times_ns: Int64[ndarray, " f"] | None) -> None:
+    """A 30 Hz track with a jittery clock (+-3 ms) is already at the camera's rate: grouping it would only merge the odd
+    pair of poses that jitter puts in one frame, so its rows stay the per-pose steps they always were."""
+    times_ns, positions = _walk(300, period_ns=33_333_333)
+    times_ns = times_ns + np.random.default_rng(0).integers(-3_000_000, 3_000_000, size=300)
+    trail: pa.Table = _trail(tmp_path, times_ns, positions, frame_times_ns)
+    assert trail.column(0).cast(pa.int64()).to_pylist() == times_ns.tolist()
+    drawn: list[Float64[ndarray, "p 3"]] = [np.asarray(row) for (row,) in trail.column(1).to_pylist()]
+    np.testing.assert_allclose(drawn[0], positions[[0, 0]])
+    for k in range(1, 300):
+        np.testing.assert_allclose(drawn[k], positions[k - 1 : k + 1])
+
+
+def test_a_long_whole_path_is_capped_to_a_point_budget_that_keeps_its_ends(tmp_path: Path) -> None:
+    """A 1 kHz track of 50 s: the whole path keeps at most ``PATH_MAX_POINTS`` of its poses, in order, the first and the last
+    among them, joined as segments; the trail beside it still draws every pose."""
+    count: int = 2 * PATH_MAX_POINTS + 7
+    times_ns, positions = _walk(count, period_ns=1_000_000)
+    store: rrc.ChunkStore = _store(tmp_path, times_ns, positions, (1, 2, 3))
+    whole: Float64[ndarray, "s 2 3"] = np.asarray(_rows(store, f"{RUN}/{TRAJECTORY}:LineStrips3D:strips").column(1).to_pylist()[0])
+    kept: Float64[ndarray, "k 3"] = np.concatenate([whole[:1, 0], whole[:, 1]])
+    assert len(kept) <= PATH_MAX_POINTS
+    np.testing.assert_allclose(whole[1:, 0], whole[:-1, 1], err_msg="the segments join end to end")
+    np.testing.assert_allclose(kept[[0, -1]], positions[[0, -1]])
+    assert np.all(np.diff(kept[:, 0]) > 0), "kept poses stay in walk order (x grows one per pose)"

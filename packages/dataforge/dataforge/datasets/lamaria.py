@@ -79,6 +79,7 @@ from dataforge.logging_toolkit import (
     log_imu,
     log_rig_node,
     log_video_stream,
+    read_frame_times,
     require_av1_nvenc,
     resolve_ffmpeg,
     time_column,
@@ -1033,7 +1034,7 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
             # The right-handed axes WORLD_UP names; every LaMAria world is Z-up.
             rr.log("/", WORLD_UP_VIEW_COORDINATES[WORLD_UP], static=True, recording=recording)
             if trajectory.times_ns.size:
-                log_gt_path(recording, RIG, trajectory)
+                log_gt_path(recording, RIG, trajectory, frame_times_ns=read_frame_times(base_rrd, RIG, len(lamaria_source.CAMERA_STREAM_IDS)))
             if points:
                 log_control_points(recording, points)
             if control_points is not None:

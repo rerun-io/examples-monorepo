@@ -309,7 +309,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             pending,
             {
                 paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, frames, imu, gyro_ned, accel_ned),
-                paths.GT_LAYER: lambda recording: self.write_gt(recording, gt),
+                paths.GT_LAYER: lambda recording: self.write_gt(recording, gt, frames_ns),
             },
         )
         return targets[paths.BASE_LAYER]
@@ -394,10 +394,10 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             hf_revision=HF_REVISION,
         )
 
-    def write_gt(self, recording: rr.RecordingStream, gt: GtTrajectory) -> None:
+    def write_gt(self, recording: rr.RecordingStream, gt: GtTrajectory, frames_ns: Int64[ndarray, "k"]) -> None:
         """world_T_rig at every kept frame (exact, from ``pose_lcam_front.txt``), the path and its trail, the Z-up world."""
         rr.log("/", WORLD_UP_VIEW_COORDINATES["+z"], static=True, recording=recording)
-        log_gt_path(recording, RIG, gt)
+        log_gt_path(recording, RIG, gt, frame_times_ns=frames_ns)
         recording.send_property(
             "gt",
             rr.AnyValues(

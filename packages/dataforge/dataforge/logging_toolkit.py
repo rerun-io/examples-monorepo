@@ -30,7 +30,7 @@ from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.data.skeleton.coco133_layers import COCO133_ROI_COLORS, COCO133_ROI_LABELS, Coco133RoiLayer
 from simplecv.data.skeleton.coco_133 import COCO_133_ID2NAME, COCO_133_LINKS
 from simplecv.rerun_log_utils import log_pinhole
-from simplecv.rerun_walk_path import send_trail
+from simplecv.rerun_walk_path import path_indices, send_trail
 from simplecv.rig import CameraKind, PeerSensorKind
 
 from dataforge import schema
@@ -708,25 +708,23 @@ def log_trail_segments(
     *,
     times_ns: Int64[ndarray, "n_poses"],
     translations_xyz: Float64[ndarray, "n_poses 3"],
+    frame_times_ns: Int64[ndarray, "n_frames"] | None = None,
     color: tuple[int, int, int] = TRAIL_COLOR,
     radius_ui_points: float = TRAIL_RADIUS_UI_POINTS,
 ) -> None:
-    """Send a motion trail columnar: one two-point ``LineStrips3D`` per pose, the step that reached it
+    """Send a motion trail columnar: one ``LineStrips3D`` row per camera frame, the poses since the previous frame
     (``simplecv.rerun_walk_path.send_trail``, the trail every run writer shares: slam-rs, colsfm, dataforge).
 
-    A trail is what a blueprint shows through a cursor-relative window, so it has
-    to be **per pose** rather than one growing strip — but a per-pose
-    ``Points3D`` draws it as dots, and at a 1 kHz sample rate a dot wide enough
-    to see is wider than the gap between samples, so the trail reads as a string
-    of scattered balls. One segment per pose, from the previous position to this
-    one, draws the same rows as a stroke the eye follows.
+    A trail is what a blueprint shows through a cursor-relative window, so it is logged at the times it reached its
+    poses rather than as one growing strip — but a per-pose ``Points3D`` draws it as dots, and at a 1 kHz sample rate a dot
+    wide enough to see is wider than the gap between samples, so the trail reads as a string of scattered balls. Strips
+    draw the same poses as a stroke the eye follows, and a row per frame rather than per pose keeps the window's row
+    count at the video's: a 1 kHz trail of a row per pose put 9,200 rows in the 10 s window and cost 34 ms a frame.
 
     Two decisions the caller does not get to vary per row:
 
-    * **The first pose gets a zero-length segment**, so the trail has exactly as
-      many rows as the pose track it trails. One fewer would put the window a
-      sample out of step with the rig, which is worse than a strip the viewer
-      draws as nothing.
+    * **The first pose starts with a zero-length step**, so a track no faster than the camera keeps exactly as many
+      rows as the pose track it trails.
     * **The tint and the width are static.** One trail is one quantity, not a
       per-row class. The width is in ui points because it is a stroke on screen:
       a metric radius would have to be re-picked for every device whose motion
@@ -737,11 +735,22 @@ def log_trail_segments(
         entity_path: Entity to draw the trail on, usually ``schema.trail_path(source)``.
         times_ns: Pose times on the ``video_time`` clock, in nanoseconds.
         translations_xyz: Positions in metres, in the same order as ``times_ns``.
+        frame_times_ns: Frame times of the camera the follow view shows (``fastest_frame_times``) on the same clock;
+            ``None`` falls back to 30 rows a second.
         color: Trail tint, RGB.
         radius_ui_points: Stroke width in ui points; Rerun carries it as a
             negative radius, which is what keeps it screen-space.
     """
-    send_trail(entity_path, times_ns, translations_xyz, color, timeline=schema.TIMELINE, radius_ui=radius_ui_points, recording=recording)
+    send_trail(
+        entity_path,
+        times_ns,
+        translations_xyz,
+        color,
+        frame_times_ns=frame_times_ns,
+        timeline=schema.TIMELINE,
+        radius_ui=radius_ui_points,
+        recording=recording,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -768,20 +777,55 @@ class GtTrajectory:
         return float((self.times_ns[-1] - self.times_ns[0]) / 1e9) if self.times_ns.size else 0.0
 
 
-def log_gt_path(recording: rr.RecordingStream, rig: int, trajectory: GtTrajectory, *, radius_m: float | None = None) -> None:
+def fastest_frame_times(frame_times: Sequence[Int64[ndarray, " f"]]) -> Int64[ndarray, " f"]:
+    """The frame times of the fastest camera, by median frame interval, which a gt trail is grouped by (``log_gt_path``).
+
+    Args:
+        frame_times: Each camera's frame times, ascending, at least two each.
+
+    Returns:
+        The element of ``frame_times`` with the shortest median interval; the first of a tie.
+    """
+    return min(frame_times, key=lambda times: float(np.median(np.diff(times))))
+
+
+def read_frame_times(base_rrd: Path, rig: int, num_cameras: int) -> Int64[ndarray, " f"]:
+    """The fastest camera's frame times (``fastest_frame_times``), read back out of a base layer's ``VideoStream`` stamps.
+
+    Args:
+        base_rrd: A base-layer rrd whose cameras ``0 .. num_cameras - 1`` of ``rig`` carry a ``VideoStream``.
+        rig: The rig the cameras belong to.
+        num_cameras: How many cameras the rig carries.
+
+    Returns:
+        Stamps on ``video_time``, int64 ns, ascending.
+    """
+    store: rrc.LazyStore = rrc.RrdReader(base_rrd).store()
+    return fastest_frame_times([read_video_stream(store, schema.video_path(rig, cam)).times for cam in range(num_cameras)])
+
+
+def log_gt_path(
+    recording: rr.RecordingStream,
+    rig: int,
+    trajectory: GtTrajectory,
+    *,
+    frame_times_ns: Int64[ndarray, "n_frames"] | None,
+    radius_m: float | None = None,
+) -> None:
     """Send a gt layer's trajectory: ``world_T_rig`` on the rig node, the whole path, and its trail.
 
-    Two views of one trajectory: the static strip is the whole path, shown whole in
-    the overview and dimmed to context in the follow view, and the per-pose segments
-    are what the blueprint's cursor-relative time range turns into a recent-motion
-    trail on top of it. The pose track leaves ``from_parent`` unset: the stored value
-    is world_T_rig, the child-to-parent step every child frustum rides. The root
+    Two views of one trajectory: the static strip is the whole path (at most ``PATH_MAX_POINTS`` of its poses), shown
+    whole in the overview and dimmed to context in the follow view, and the per-frame trail is what the blueprint's
+    cursor-relative time range turns into recent motion on top of it. The pose track keeps every pose. It leaves
+    ``from_parent`` unset: the stored value is world_T_rig, the child-to-parent step every child frustum rides. The root
     ``ViewCoordinates`` stays with the caller, which knows its world's up axis.
 
     Args:
         recording: Destination recording stream.
         rig: Rig whose node the poses animate.
         trajectory: The poses, on the ``video_time`` clock.
+        frame_times_ns: Frame times of the rig's fastest camera on the same clock, which group the trail a row per
+            frame; ``None`` for a gt with no camera beside it (30 rows a second).
         radius_m: A metric stroke for the whole path; ``None`` draws ``TRAJECTORY_RADIUS_UI_POINTS`` on screen.
     """
     times_ns: Int64[ndarray, "n_poses"] = trajectory.times_ns
@@ -790,12 +834,16 @@ def log_gt_path(recording: rr.RecordingStream, rig: int, trajectory: GtTrajector
     rr.log(
         schema.trajectory_path(schema.GT_RUN_SOURCE),
         rr.LineStrips3D(
-            [translations_xyz], colors=TRAJECTORY_COLOR, radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m
+            [translations_xyz[path_indices(len(translations_xyz))]],
+            colors=TRAJECTORY_COLOR,
+            radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m,
         ),
         static=True,
         recording=recording,
     )
-    log_trail_segments(recording, schema.trail_path(schema.GT_RUN_SOURCE), times_ns=times_ns, translations_xyz=translations_xyz)
+    log_trail_segments(
+        recording, schema.trail_path(schema.GT_RUN_SOURCE), times_ns=times_ns, translations_xyz=translations_xyz, frame_times_ns=frame_times_ns
+    )
 
 
 def log_imu(

@@ -130,23 +130,26 @@ class TumViDataset(DataforgeDataset[TumViConfig, Path]):
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         cameras: tuple[CalibratedCamera, ...] = read_camchain(source / "dso/camchain.yaml")
         noise: ImuNoise = read_imu_noise(source / "dso/imu_config.yaml")
-        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, cameras),
-            paths.SENSOR_METADATA_LAYER: lambda recording: write_sensor_metadata(recording, noise),
-        }
-        if paths.GT_LAYER in pending:
-            poses: GtTrajectory = read_mocap(source / "mav0/mocap0/data.csv")
-            writers[paths.GT_LAYER] = lambda recording: write_gt(recording, poses)
-        self.write_layers(identity, targets, pending, writers)
-        return targets[paths.BASE_LAYER]
-
-    def write_base(self, recording: rr.RecordingStream, identity: SequenceIdentity, source: Path, cameras: tuple[CalibratedCamera, ...]) -> None:
-        """The sensor layer: both cameras' videos over their stereo pairs, the IMU, the capture properties."""
-        require_av1_nvenc(resolve_ffmpeg())
         mav0: Path = source / "mav0"
         stereo: StereoFrames = pair_stereo(
             read_camera_index((mav0 / "cam0/data.csv").read_bytes()), read_camera_index((mav0 / "cam1/data.csv").read_bytes())
         )
+        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+            paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, cameras, stereo),
+            paths.SENSOR_METADATA_LAYER: lambda recording: write_sensor_metadata(recording, noise),
+        }
+        if paths.GT_LAYER in pending:
+            poses: GtTrajectory = read_mocap(mav0 / "mocap0/data.csv")
+            writers[paths.GT_LAYER] = lambda recording: write_gt(recording, poses, stereo.times_ns)
+        self.write_layers(identity, targets, pending, writers)
+        return targets[paths.BASE_LAYER]
+
+    def write_base(
+        self, recording: rr.RecordingStream, identity: SequenceIdentity, source: Path, cameras: tuple[CalibratedCamera, ...], stereo: StereoFrames
+    ) -> None:
+        """The sensor layer: both cameras' videos over their stereo pairs, the IMU, the capture properties."""
+        require_av1_nvenc(resolve_ffmpeg())
+        mav0: Path = source / "mav0"
         log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=len(cameras), name="tum-vi", kind="ego")
         frame_indices: Int64[ndarray, "n_pairs"] = np.arange(stereo.times_ns.size, dtype=np.int64)
         with work_dir(f"{identity.recording_id}-") as work:
@@ -238,11 +241,12 @@ def read_mocap(path: Path) -> GtTrajectory:
     return gt_trajectory(read_numeric_csv(path.read_bytes(), num_values=GT_VALUE_COLUMNS))
 
 
-def write_gt(recording: rr.RecordingStream, poses: GtTrajectory) -> None:
-    """The ground-truth layer: world_T_imu0 on the rig node, the path, the world axes, and where mocap covers the run."""
+def write_gt(recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_pairs"]) -> None:
+    """The ground-truth layer: world_T_imu0 on the rig node, the path (its trail a row per stereo pair), the world axes,
+    and where mocap covers the run."""
     spans: tuple[MocapSpan, ...] = mocap_spans(poses.times_ns)
     rr.log("/", WORLD_UP_VIEW_COORDINATES[WORLD_UP], static=True, recording=recording)
-    log_gt_path(recording, RIG, poses)
+    log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
     recording.send_property(
         "gt",
         rr.AnyValues(
