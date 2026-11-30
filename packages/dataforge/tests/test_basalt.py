@@ -543,9 +543,9 @@ MSD_CALIBRATION_SHA256: dict[str, str] = {
 
 @pytest.mark.parametrize("device", ["index", "g2", "odyssey"])
 def test_the_imu_noise_model_is_the_one_slam_rs_imported_for_every_headset(device: str) -> None:
-    noise: ImuCalibration = load_imu_noise(calibration_fixture(device), label=f"MSD {device}")
+    noise: ImuCalibration = load_imu_noise(calibration_fixture(device), label=f"MSD {device}: basalt extras/calibration.json")
     assert (noise.gyro_noise_density, noise.accel_noise_density, noise.gyro_bias_random_walk, noise.accel_bias_random_walk, noise.rate_hz) == MSD_IMU_NOISE
-    assert noise.source is not None and noise.source.startswith(f"MSD {device}") and f"sha256={MSD_CALIBRATION_SHA256[device]}" in noise.source
+    assert noise.source is not None and noise.source.startswith(f"MSD {device}: basalt extras/calibration.json; ") and f"sha256={MSD_CALIBRATION_SHA256[device]}" in noise.source
 
 
 def test_a_noise_that_differs_per_axis_is_refused_not_averaged(tmp_path: Path) -> None:

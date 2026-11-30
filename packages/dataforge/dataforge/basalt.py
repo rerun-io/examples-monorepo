@@ -396,7 +396,7 @@ def load_imu_noise(path: Path, *, label: str) -> ImuCalibration:
 
     Args:
         path: The device's ``calibration.json``.
-        label: Who the file belongs to (``MSD g2``); it opens ``source``, followed by the file's sha256.
+        label: What the file is (``MSD g2: basalt extras/calibration.json``); ``source`` is this and the file's sha256.
 
     Raises:
         ValueError: The file lacks the IMU block, or a density differs between axes.
@@ -420,7 +420,7 @@ def load_imu_noise(path: Path, *, label: str) -> ImuCalibration:
         gyro_bias_random_walk=value.gyro_bias_std[0],
         accel_bias_random_walk=value.accel_bias_std[0],
         rate_hz=value.imu_update_rate,
-        source=f"{label} basalt {path.name}; sha256={hashlib.sha256(data).hexdigest()}",
+        source=f"{label}; sha256={hashlib.sha256(data).hexdigest()}",
     )
 
 

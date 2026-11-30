@@ -375,7 +375,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         local_path: Path = self.config.root / self.calibration_path
         if not local_path.is_file():
             local_path = self.fetch_calibration()
-        return load_imu_noise(local_path, label=f"MSD {self.config.device} {self.calibration_path} at {self.config.revision}")
+        return load_imu_noise(local_path, label=f"MSD {self.config.device}: basalt {self.calibration_path} at revision {self.config.revision}")
 
     def download(self) -> None:
         """Fetch the calibration, prove the machine can encode, and print the plan.
