@@ -331,3 +331,19 @@ def test_extra_episodes_add_to_the_sample_and_sequences_take_only_these(tmp_path
     # Shards split the selection, so naming an episode another shard converts is no error.
     shards = [heads(GenrobotConfig(root=tmp_path, sequences=(uuid("b2"),), shard_index=index, num_shards=2)) for index in range(2)]
     assert shards == [["b2"], []]
+
+
+def test_a_bare_extra_episodes_flag_is_refused_before_the_manifest_is_read(tmp_path: Path) -> None:
+    # Parsed to (), it would skip the sampling branch and leave all ~16k episodes eligible for one run.
+    import tyro
+
+    from dataforge.apis import convert
+    from dataforge.datasets.genrobot import GenrobotConfig
+
+    omitted = tyro.cli(convert.Config, args=["genrobot", "--root", str(tmp_path)])
+    assert isinstance(omitted.dataset, GenrobotConfig)
+    assert omitted.dataset.extra_episodes is None
+    with pytest.raises((ValueError, SystemExit)):
+        tyro.cli(convert.Config, args=["genrobot", "--root", str(tmp_path), "--extra-episodes"], console_outputs=False)
+    with pytest.raises(ValueError, match="--extra-episodes names no episode"):
+        GenrobotConfig(root=tmp_path, extra_episodes=())
