@@ -1,22 +1,117 @@
 # canonical-viewer
 
-One Rerun viewer that holds every change we make to the viewer. Native, headless and web are built from one list
-of extensions, one set of Rerun patches and one Rerun release. Pages, Gradio apps, tools, agents and people all open
-this build. Design: `/mnt/nas/ssd-8tb/scratch/canonical-viewer/DESIGN.md`.
+`rerun-canonical` is stock Rerun 0.44 with our viewer extensions and patches built in. Native, headless, web, Gradio
+apps, pages and agents all open this one build.
 
-`rerun-canonical` is the stock `rerun` command line (viewer, `--headless`, `mcp`, `rrd`, SDK spawn) with every
-extension in each viewer it opens. It leaves out analytics, the OSS server (`rerun server`; the catalog server stays on
-stock `rerun`) and `--serve-web`.
+<table>
+  <tr>
+    <td width="50%"><img src="media/gaussian-splats.gif" alt="Pretrained Lego Gaussian splats turning in rerun-canonical"></td>
+    <td width="50%"><img src="media/sog.gif" alt="PlayCanvas skull SOG: blurry preview in stock Rerun, full decode in rerun-canonical"></td>
+  </tr>
+  <tr>
+    <td><b>Gaussian splats</b> (NeRF-synthetic Lego): the gsplat compute renderer, <b>7.3x faster</b> than stock.</td>
+    <td><b>SOG</b> (PlayCanvas skull): all 247k splats, where stock draws a 15k-splat preview; the file is <b>about 11x smaller</b> than a PLY.</td>
+  </tr>
+  <tr>
+    <td><img src="media/asog.gif" alt="Animated SOG person: still preview in stock Rerun, playing clip in rerun-canonical"></td>
+    <td><img src="media/av1-arm64.gif" alt="AV1 on linux-aarch64: decode error in stock Rerun, RGB and depth video in rerun-canonical"></td>
+  </tr>
+  <tr>
+    <td><b>Animated SOG</b> (Pexels clip 2785536): the clip plays, where stock shows one pose; 121 frames in a <b>12.3 MB</b> payload.</td>
+    <td><b>AV1 on Linux arm64</b> (DGX Spark, ARKitScenes 47115416): canonical decodes AV1, where stock fails
+    (<a href="https://github.com/rerun-io/rerun/issues/7755">rerun#7755</a>).</td>
+  </tr>
+  <tr>
+    <td><img src="media/sog-lod.gif" alt="PlayCanvas Skatepark pulling back to a wide view, LOD off and LOD on side by side, same picture"></td>
+    <td><img src="media/hexels.gif" alt="Hexels Garden scene turning in rerun-canonical"></td>
+  </tr>
+  <tr>
+    <td><b>SOG LOD</b> (PlayCanvas Skatepark): coarser levels where splats project below 1 px; <b>3.6x faster</b> at this wide view.</td>
+    <td><b>Hexels</b> (Mip-NeRF 360 Garden): planar hexagons with a colour field each; stock draws only their centres.</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="media/depth-video.gif" alt="ARKitScenes capture: mesh and depth cloud in 3D, RGB video, colormapped depth video"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><b>Depth video</b> (ARKitScenes 47115416): exact 10-bit depth in 2D and as a 3D cloud, where stock draws none;
+    <b>2.4x smaller</b> than the source PNGs.</td>
+  </tr>
+</table>
+
+## What it adds over stock Rerun 0.44
+
+Beyond the GIFs:
+
+- **Previews.** For SOG, SOG LOD and animated SOG, stock draws only the `GaussianSplats3D` preview stored beside the
+  payload (every k-th splat, at most 16,384 rows; animated SOG: the mid-clip pose). Animated SOG plays on any timeline.
+- **SOG LOD rule.** Per region, the coarsest level whose 90th-percentile splat projects to at most 1 px
+  (`GSPLAT_LOD_PX`). At 1 px some sets soften slightly (Skatepark: 0.5 px is safe and gives 1.9x). On a 5.0M-splat scan,
+  wide views are 5.3x to 8.6x faster on five machines and close views 1.2x to 1.7x; small scenes such as Garden gain
+  almost nothing. Cost on that scan: the file is 2.81x a plain SOG, and the GPU scene buffers take 2.34 GB against 1.18 GB.
+- **Depth step.** Codes are linear with a step per capture (maximum depth / 1023): 9.48 mm in the GIF's recording, so
+  up to 4.74 mm from the source millimetres. The decoded codes are exact. Sizes and decode times:
+  [depth-video-viewer, Measurements](../depth-video-viewer/README.md#measurements).
+- **iPad and iPhone.** WebGPU when WebKit offers it, so splats use the compute renderer; stock 0.44 sends every WebKit
+  browser to WebGL. Desktop Safari stays on WebGL.
+- **Live proxy.** A stalled reader (a background tab, a sleeping iPad) no longer blocks the logger and every other
+  viewer; after 1 s it skips its oldest messages ([limits](#rerun-patches)).
+
+<details>
+<summary>Where the numbers come from</summary>
+
+- **7.3x (splats)**: [gsplat-rust-renderer, Measurements](../gsplat-rust-renderer/README.md#measurements): viewer frame
+  with a moving eye at `f9c949cc`, 1080p, RTX 5090, against stock's native renderer: Lego 1.88 ms against 13.6 ms
+  (7.3x), Garden (5.2M splats) 7.12 ms against 291 ms (41x). The web pairs, headless Chromium on the same GPU, are
+  against the **stock 0.42.0** web viewer: 2.7 ms against 28.9 ms (325k-splat Lego) and 2.7 ms against 326 ms (2.9M
+  splats) ([Web viewer](../gsplat-rust-renderer/README.md#web-viewer)).
+- **11x (SOG)**: an estimate. `skull.sog` is 5,431,881 B for 246,821 splats with SH degree 3; the same splats as a
+  binary 3DGS PLY need 62 float32 per splat, a 61,211,608 B vertex payload.
+- **12.3 MB (animated SOG)**: the embedded `.asog` payload, 12,295,749 B (its `.rrd` is 12,934,456 B), for 328,000
+  Gaussians (SH degree 3) over 4.84 s at 25 fps. As an estimate, 121 full binary PLY snapshots of 328,000 rows would be
+  9.84 GB, about 800x more.
+- **3.6x (SOG LOD)**: the LOD work's `lod-bench` on the Skatepark set (2026-11-25, RTX 3060, 1920x1080, offline
+  renderer, levels 1 and coarser, 1 px), overview camera: 4.09M rows in 37.2 ms with LOD off, 0.72M rows in 10.2 ms
+  with LOD on. The same work measured that LOD draws 97 % of the rows on Garden. 5.3x to 8.6x and the costs:
+  [#796](https://github.com/rerun-io/examples-monorepo/pull/796) (`gsplat probe`, ms per fresh splat frame at
+  1920x1080, the level set against the plain SOG recording; RTX 5090 14.54 to 2.29 ms; RTX 3060 5.30x, GB10 6.93x,
+  M4 7.46x, M5 Pro 8.63x).
+- **2.4x (depth)**: Arrow chunk bytes of the same 1,499 frames, 17.5 MB as AV1 against 42.0 MB as the source PNGs
+  ([Measurements](../depth-video-viewer/README.md#measurements) also gives raw u16 and on-disk sizes).
+- **iPad**: [#876](https://github.com/rerun-io/examples-monorepo/pull/876), before and after the patch on an iPad
+  mini 8 (iPadOS 27.2.1).
+</details>
 
 ## Use
 
+`rerun-canonical` is the stock `rerun` command line with the extensions. Its entry points:
+
 ```bash
-# From the repo root.
-pixi run -e canonical-viewer --frozen canonical-viewer-build                 # prepares the patched Rerun checkout, then cargo
+rerun-canonical recording.rrd                     # native viewer
+rerun-canonical --headless recording.rrd          # headless (screenshots, MCP, viewer-probe)
+rerun-canonical mcp                               # MCP server for agents
+rerun-canonical rrd stats recording.rrd           # the stock rrd tools
+```
+
+It leaves out analytics, the OSS server (`rerun server`: the catalog server stays on stock `rerun`) and `--serve-web`.
+
+- **Install**: the fleet installs the conda package `rerun-canonical` beside stock `rerun`.
+- **Python**: `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`.
+- **Gradio**: apps embed the canonical web viewer through ai-demos' conda `gradio-rerun-canonical`.
+- **Pages**: `/rerun-viewer/embed.js` opens the canonical web viewer on every page without an installed `data-version`.
+- **Stills and videos**: the `rerun-viewer-validation` skill's scripts default to `--rerun-bin rerun`; pass
+  `--rerun-bin rerun-canonical`.
+
+From the repository root:
+
+```bash
+pixi run -e canonical-viewer --frozen canonical-viewer-build                 # patched Rerun checkout, then cargo
 pixi run -e canonical-viewer --frozen rerun-canonical -- recording.rrd       # any `rerun` arguments follow
-# The web viewer, in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock web viewer of the release):
+# Web viewer in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock 0.44.0 web viewer):
 pixi run -e canonical-viewer-web --frozen canonical-viewer-web-build <stock-0.44.0-dir> <out-dir>
 ```
+
+<details>
+<summary><code>viewer-probe</code>: frame timing</summary>
 
 `viewer-probe` (`rust/crates/viewer-probe`, built by `canonical-viewer-build`) times complete headless frames of the
 same viewer and reports the gsplat extension's counters. It needs a recording with one 3D view, and writes its camera
@@ -26,19 +121,29 @@ path and a PNG beside the JSON report:
 packages/canonical-viewer/target/release/viewer-probe recording.rrd --out frames.json --window-size 1920x1080
 ```
 
-`--storage-binding-limit N` exercises the capacity fallback, and `--require-motion` rejects held views. The timing
+`--storage-binding-limit N` exercises the capacity fallback, and `--require-motion` rejects held views. Timing
 protocol: `packages/gsplat-rust-renderer/docs/architecture.md`.
+</details>
 
-`rust/crates/web` is the web entry point: it installs the same hooks before JavaScript constructs the stock `WebHandle`,
-so pages keep the stock `@rerun-io/web-viewer` API. gsplat's page flags still work: `force_no_subgroups=1`,
-`profile=1`. The web build is 17.8 MB brotli (stock 0.44.0: 10.6 MB); depth video adds 0.3 MB of it.
+<details>
+<summary>Web build</summary>
+
+`rust/crates/web` is the web entry point. It installs the same hooks before JavaScript constructs the stock
+`WebHandle`, so pages keep the stock `@rerun-io/web-viewer` API. gsplat's page flags still work:
+`force_no_subgroups=1`, `profile=1`. The compute renderer needs WebGPU subgroups (Chrome or Edge 134+); without them
+gsplat falls back to Rerun's splat renderer. Depth video uses the same decoder as native (`re_rav1d`, no asm, one
+thread, on the viewer's thread) and gives the same exact codes.
+
+Size: 17.77 MB brotli, of which depth video is 0.30 MB ([#847](https://github.com/rerun-io/examples-monorepo/pull/847)),
+against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/rerun-io/examples-monorepo/pull/835)).
+</details>
 
 ## Extensions
 
-| Extension | Crate | Adds | Goldens |
+| Extension | Crate | Device needs, replaced fallbacks | Goldens |
 |---|---|---|---|
-| `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | compute Gaussian-splat renderer; `Spatial3DView` visualizers for `GaussianSplats3D` (compute), `Hexels3D`, SOG, SOG LOD and animated SOG; device needs: `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
-| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | `DepthVideoStream` (depth as AV1 10-bit monochrome lossless video, exact 10-bit codes) in `Spatial2DView` (colormapped image) and `Spatial3DView` (depth cloud under a `Pinhole`); no device needs; on the web the same decoder (`re_rav1d`, no asm, one thread, on the viewer's thread) gives the same exact codes | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
+| `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
+| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
 
 ## Kinds of viewer change
 
@@ -48,7 +153,12 @@ so pages keep the stock `@rerun-io/web-viewer` API. gsplat's page flags still wo
 | Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch over about 100 lines is logic and becomes an upstream proposal instead |
 | Default | here (native + web) | one place per surface |
 
+Design: `/mnt/nas/ssd-8tb/scratch/canonical-viewer/DESIGN.md`.
+
 ## How it works
+
+<details>
+<summary>Hooks, device needs and the patched checkout</summary>
 
 `patches/re_viewer-0.44.0-extension-hooks.patch` adds two hooks to `re_viewer`, at the two places every viewer
 (native, headless, web) passes through: the device request in `wgpu_options()` (it receives the adapter and Rerun's
@@ -66,13 +176,17 @@ register logs an error, and the other extensions still load.
 
 `tools/prepare_rerun.py` checks out the Rerun tag into `target/patch/rerun-<tag>/` and applies the patches, and prepares
 each patched crates.io crate (`PATCHED_CRATES`: wgpu with the WebGPU subgroups patch, web backend only) into
-`target/patch/<crate>-<version>/`. The Cargo workspace (`rust/`) redirects every Rerun crate
-there. The checkout sits outside `rust/` because, inside it, cargo passes re_renderer's sources as relative paths and
-re_renderer's embedded shader lookup breaks.
+`target/patch/<crate>-<version>/`. The Cargo workspace (`rust/`) redirects every Rerun crate there. The checkout sits
+outside `rust/` because, inside it, cargo passes re_renderer's sources as relative paths and re_renderer's embedded
+shader lookup breaks.
+</details>
 
 ## Rerun patches
 
-Applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to the Rerun tag's checkout:
+Five patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to the Rerun tag's checkout.
+
+<details>
+<summary>Patch list, with when to drop each</summary>
 
 | Patch | What | Drop when |
 |---|---|---|
@@ -100,15 +214,18 @@ The stalled-proxy-reader patch has two limits:
 2. **While a reader is stalled, the byte budget is not enforced.** Only the channel's 1024 message slots bound it
    (`--server-memory-limit` is not), so very large messages can hold extra memory until the reader recovers or
    closes.
+</details>
 
 ## Distribution
 
-| Surface | How |
-|---|---|
-| Native, any machine | the conda package `rerun-canonical` (`recipe/recipe.yaml`), installed by the fleet beside stock `rerun`; stock `rerun` stays the catalog server and the SDK's own CLI |
-| Python spawn | `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`; the SDK warns when the viewer's release differs from its own |
-| Stills, videos, posters | the `rerun-viewer-validation` skill's scripts default to `rerun-canonical` when it is on PATH |
-| Web pages | `canonical-viewer-web-build`, then agent-fleet `rerun_viewer_install <tag>-canonical-<sha7> --from-dir <out> --canonical`: embed.js opens it on every page without an installed `data-version` |
+One conda package, `rerun-canonical`, for linux-64, linux-aarch64 and osx-arm64, published from ai-demos. Pages get the
+web build through agent-fleet's shared viewer.
+
+<details>
+<summary>Build, publish and release</summary>
+
+The recipe is `recipe/recipe.yaml`; stock `rerun` stays the catalog server and the SDK's own CLI. The SDK warns when the
+viewer's release differs from its own.
 
 Build the package from the repo root on each platform (linux-64, linux-aarch64, osx-arm64). brush-src builds first:
 the gsplat Cargo workspace names Brush crates, and rattler-build gives later recipes the earlier outputs.
@@ -128,7 +245,14 @@ moves that commit (ai-demos README, "Canonical viewer"); after the upload, a pul
 `gradio-rerun-canonical` pins in `[feature.common]` and `[feature.fdanyone-rerun]`. The ai-demos web build uses thin
 LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonical-viewer-web-build` here (110 MB).
 
+For pages, run `canonical-viewer-web-build`, then agent-fleet
+`rerun_viewer_install <tag>-canonical-<sha7> --from-dir <out> --canonical`.
+</details>
+
 ## Tests
+
+<details>
+<summary>What each test checks</summary>
 
 - Rust unit tests (`canonical-viewer-rust-check`): the device-needs merge (features and limits only), unique extension
   names, one owner per replaced fallback.
@@ -144,3 +268,28 @@ LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonica
   crate root remapped to `/proc/self/cwd`.
 - `tests/test_stock_parity.py` (golden): a 2D + 3D recording with no extension data renders pixel-identical in
   `rerun-canonical` and this environment's stock `rerun`.
+</details>
+
+<details>
+<summary>How the GIFs were made</summary>
+
+Captured with the `rerun-viewer-validation` skill's `rrd_to_video.py`, from `rerun-canonical` 0.44.0 and stock
+`rerun` 0.44.0 (`--rerun-bin rerun-canonical` or `--rerun-bin rerun`). The splats, LOD, hexels and depth video come
+from an RTX 5090 (Vulkan). AV1 comes from a DGX Spark (GB10, linux-aarch64), where stock is conda-forge `rerun-sdk`
+0.44.0. Splat scenes turn under a fixed eye. The LOD GIF runs one binary twice on the same camera path:
+`GSPLAT_LOD_MODE=off` (left) and the default (right).
+
+```bash
+python rrd_to_video.py --rrd scene.rrd --rbl scene.rbl --rerun-bin rerun-canonical --timeline frame --fps 15 \
+  --size 960x720 --keep-frames --out scene.mp4      # then ffmpeg: crop, palettegen/paletteuse to GIF
+```
+
+Public inputs:
+- Lego: [NerfBaselines pretrained Gaussian splatting](https://nerfbaselines.github.io/m-gaussian-splatting) (NeRF-synthetic).
+- Skull: [PlayCanvas engine `skull.sog`](https://github.com/playcanvas/engine/blob/main/examples/assets/splats/skull.sog).
+- Skatepark: [PlayCanvas streamed SOG](https://code.playcanvas.com/examples_data/example_skatepark_03/lod-meta.json).
+- Hexels: [Honeycomb-Surfels checkpoints](https://huggingface.co/jhu-ccvl/Hexels) ([paper](https://arxiv.org/abs/2610.37668)),
+  `hexels_v3-sh3_fixed-sfm` on Mip-NeRF 360 Garden (139k hexels), exported with `packages/hexels`.
+- Animated SOG: the 4DAnyone person of [Pexels clip 2785536](https://www.pexels.com/video/woman-doing-a-jump-rope-exercise-2785536/).
+- Both room GIFs (AV1, depth video): [ARKitScenes](https://github.com/apple/ARKitScenes) capture 47115416.
+</details>
