@@ -1,6 +1,6 @@
 """How each catalog dataset's recordings are read: the rig profile slam.toml states, and the tools that honour it.
 
-EuRoC's ``video_time`` is the benchmark's own nanosecond clock, MSD's is relative to
+EuRoC's ``video_time`` is the dataset's own nanosecond clock, MSD's is relative to
 ``property:capture:start_time_ns``. A tool that read EuRoC as MSD would export every
 pose 1.4e18 ns late, and RootSLAM's scorer would associate nothing.
 """
@@ -17,12 +17,12 @@ from slam_rs.catalog_feed import MSD_RIG, CatalogSegment, RigProfile, dataset_ri
 from slam_rs.config import SlamConfig
 from slam_rs.reference import Benchmarks
 
-EUROC_SEGMENT: str = "vslam-lab-euroc__MH_01_easy"
+EUROC_SEGMENT: str = "euroc__MH_01_easy"
 """RootSLAM's EMH01, the EuRoC sequence of the smoke set."""
 EUROC_FIRST_CAM0_NS: int = 1403636579763555584
 """The first row of MH_01_easy's ``mav0/cam0/data.csv``."""
-EUROC_RIG: RigProfile = RigProfile(video_time_is_absolute=True, frameset_tolerance_ns=1_000_000)
-"""EuRoC as slam.toml states it: the benchmark clock on ``video_time``, framesets matched within 1 ms."""
+EUROC_RIG: RigProfile = RigProfile(video_time_is_absolute=True)
+"""EuRoC as slam.toml states it: the dataset clock on ``video_time``; the conversion keeps only shared stamps, so no tolerance."""
 TUMVI_SEGMENT: str = "tum-vi__room1"
 """RootSLAM's TR1."""
 TUMVI_FIRST_PAIR_NS: int = 1520530308199447626
@@ -49,7 +49,7 @@ def _capture_profile(monkeypatch: pytest.MonkeyPatch, module: object) -> list[Ri
 def test_msd_datasets_read_as_msd_and_euroc_reads_the_device_clock(settings: SlamConfig) -> None:
     for name in ("msd-index", "msd-g2", "msd-odyssey"):
         assert dataset_rig(settings.dataset(name)) == MSD_RIG
-    assert dataset_rig(settings.dataset("vslam-lab-euroc")) == EUROC_RIG
+    assert dataset_rig(settings.dataset("euroc")) == EUROC_RIG
     assert dataset_rig(settings.dataset("tum-vi")) == TUMVI_RIG
 
 
@@ -97,13 +97,13 @@ def test_dump_clip_opens_a_euroc_segment_on_the_device_clock(monkeypatch: pytest
 @pytest.mark.integration
 @pytest.mark.usefixtures("live_catalog")
 def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> None:
-    """MH_01_easy as registered: two radtan cameras with no valid radius, Basalt's EuRoC IMU model, no clock shift, ground truth."""
+    """MH_01_easy as registered: two radtan cameras with no valid radius, imu0/sensor.yaml's noise model, no clock shift, ground truth."""
     from rerun.catalog import CatalogClient
 
-    if "vslam-lab-euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
-        pytest.skip(f"vslam-lab-euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
+    if "euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
+        pytest.skip(f"euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
     with open_segment(
-        CatalogSegment(settings.catalog_url, "vslam-lab-euroc", EUROC_SEGMENT), profile=dataset_rig(settings.dataset("vslam-lab-euroc"))
+        CatalogSegment(settings.catalog_url, "euroc", EUROC_SEGMENT), profile=dataset_rig(settings.dataset("euroc"))
     ) as feed:
         assert feed.export_offset_ns == 0
         assert feed.imu.cam_time_offset_ns == 0
@@ -112,9 +112,9 @@ def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> 
         assert [(camera.model, camera.width, camera.height, camera.distortion_valid_radius) for camera in feed.cameras] == [
             ("radtan8", 752, 480, None)
         ] * 2
-        # The model RootSLAM and Basalt run EuRoC with (euroc_ds_calib.json), not VSLAM-LAB's OKVIS sigmas.
+        # The dataset's own model (imu0/sensor.yaml), not Basalt's tuned sigmas (docs/reproduce.md, EuRoC, has the A/B).
         assert (feed.imu.accel_noise_std, feed.imu.gyro_noise_std, feed.imu.accel_bias_std, feed.imu.gyro_bias_std) == (
-            0.016, 0.000282, 0.001, 0.0001
+            2.0e-3, 1.6968e-04, 3.0e-3, 1.9393e-05
         )
         assert feed.has_ground_truth
         truth = feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1]))
@@ -124,22 +124,20 @@ def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> 
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("live_catalog")
-@pytest.mark.parametrize(("sequence", "framesets"), [("MH_04_difficult", 2031), ("V2_03_difficult", 1626)])
-def test_only_frames_both_euroc_cameras_took_together_are_fed(settings: SlamConfig, sequence: str, framesets: int) -> None:
-    """Each camera's frames keep their own stamps, but the conversion holds equal frame counts, not equal stamps.
+@pytest.mark.parametrize(("sequence", "framesets"), [("MH_04_difficult", 2032), ("V2_03_difficult", 1921)])
+def test_every_frame_both_euroc_cameras_took_together_is_fed(settings: SlamConfig, sequence: str, framesets: int) -> None:
+    """The raw ASL has 2032 (MH_04) and 1921 (V2_03) stamps in both cameras; the conversion keeps exactly those.
 
-    The raw ASL has 2032 (MH_04) and 1921 (V2_03) stamps in both cameras. VSLAM-LAB keeps
-    as many cam1 frames as cam0 has, so the converted cam1 lists 1 and 296 frames cam0 never took
-    (up to 20.6 s away): matching within 1 ms feeds 2031 and 1626 stereo framesets, and every pair it feeds
-    holds two frames with the same stamp. V2_03's lost 295 pairs are a known data issue of the conversion.
+    MH_04's cam0 has one frame cam1 lacks and V2_03's cam1 415 frames cam0 lacks; they are dropped, so every frameset
+    is two frames with the same stamp. (VSLAM-LAB's conversion paired the cameras by row and fed 2031 and 1626.)
     """
     from rerun.catalog import CatalogClient
 
-    if "vslam-lab-euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
-        pytest.skip(f"vslam-lab-euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
+    if "euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
+        pytest.skip(f"euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
     with open_segment(
-        CatalogSegment(settings.catalog_url, "vslam-lab-euroc", f"vslam-lab-euroc__{sequence}"),
-        profile=dataset_rig(settings.dataset("vslam-lab-euroc")),
+        CatalogSegment(settings.catalog_url, "euroc", f"euroc__{sequence}"),
+        profile=dataset_rig(settings.dataset("euroc")),
         include_ground_truth=False,
     ) as feed:
         assert len(feed.frame_t_ns) == framesets
