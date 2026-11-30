@@ -1,4 +1,4 @@
-"""euroc: EuRoC MAV's raw ASL tree → base, gt and sensor_metadata layers, through the shared ASL path (``datasets.asl``).
+"""euroc: EuRoC MAV's raw ASL tree → base, gt and sensor_metadata layers, through the shared ASL path (``dataforge.asl``).
 
 The unit tests write tiny sequence trees (EuRoC's own sensor.yaml files and csv headers, synthetic 8-bit frames) and
 read the layers back the way a consumer does. Encoding needs NVENC, so a whole conversion is an integration test; the
@@ -20,9 +20,9 @@ from jaxtyping import Float64, UInt8
 from numpy import ndarray
 
 from dataforge import paths, schema
+from dataforge.asl import AslDataset, StereoFrames, pair_stereo
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, follow_frame
 from dataforge.datasets import dataset_defaults
-from dataforge.datasets.asl import AslDataset, StereoFrames, pair_stereo
 from dataforge.datasets.euroc_mav import FOLLOW, EurocConfig, read_imu_sensor, read_sensor_cameras
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity

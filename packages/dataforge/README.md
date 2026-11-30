@@ -563,7 +563,7 @@ arm the panorama centre is the IMU origin.
 
 EuRoC MAV and TUM-VI ship each sequence as the same `mav0/` tree (ETH ASL's
 format: `cam<N>/data.csv` + PNGs, `imu0/data.csv`, a pose csv), so one
-converter, `datasets/asl.py`, writes both. Each dataset is an `AslLayout` on its
+converter, `dataforge/asl.py`, writes both. Each dataset is an `AslLayout` on its
 config: where its calibration is and how it reads, which csv is the ground
 truth, its noise model, its world's up axis and the follow view. A third
 dataset in this format is one more layout. Both keep only the frames the two

@@ -1,4 +1,4 @@
-"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark) from its raw tree, through ``datasets.asl``.
+"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark) from its raw tree, through ``dataforge.asl``.
 
 One directory per sequence (``MH_01_easy`` ... ``V2_03_difficult``) becomes ``euroc__<name>``. What EuRoC states beyond
 the shared tree: each camera's ``cam<N>/sensor.yaml`` (pinhole, radial-tangential, ``T_BS`` = body_T_cam), the IMU's
@@ -22,8 +22,8 @@ from simplecv.imu_calibration import ImuCalibration
 from yaml import YAMLError
 
 from dataforge import paths
+from dataforge.asl import NUM_CAMERAS, AslConfig, AslLayout
 from dataforge.basalt import CalibratedCamera, FollowFrame, Radtan8Intrinsics, rig_pose
-from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
