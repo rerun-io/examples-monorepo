@@ -215,3 +215,23 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
             integrated = integrated * Rotation.from_rotvec(0.5 * (rates[j] + rates[j + 1]) * 0.01)
         relative: Rotation = world_R_rig[first].inv() * world_R_rig[last]
         assert np.degrees((integrated.inv() * relative).magnitude()) < 0.5
+
+
+def test_imu_metadata_states_a_zero_shift_on_the_imu_and_the_synthesis_gravity_once_on_the_world(tmp_path: Path) -> None:
+    import rerun as rr
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import schema
+    from dataforge.datasets import tartanair
+
+    path: Path = tmp_path / "imu.rrd"
+    with rr.RecordingStream("tartanair-test", recording_id="t") as recording:
+        recording.save(path)
+        tartanair.log_imu_metadata(recording)
+    store: rrc.ChunkStore = read_back(path)
+    imu_node: dict[str, object] = static_values(store, schema.imu_path(0, 0))
+    assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert imu_node["rate_hz"] == 100.0  # simplecv.ImuCalibration, the synthetic 100 Hz
+    assert "gravity_ms2" not in imu_node, "gravity is the world's, stated once on /world"
+    assert static_values(store, "/world")["magnitude_ms2"] == 9.8  # simplecv.Gravity: the value the synthetic IMU used

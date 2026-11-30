@@ -10,7 +10,7 @@ import rerun as rr
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 
 from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer
-from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
+from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 
 from slam_rs.catalog_feed import CatalogSegment, ImuStream, LocalSegment, open_segment
 from slam_rs.trajectory import Trajectory
@@ -36,7 +36,10 @@ def clock_recording(tmp_path: Path, offset_ns: int, shift_columns: str) -> Path:
         rec.send_property("capture", rr.AnyValues(start_time_ns=0))
         rec.log("/world/rig_00", rr.AnyValues(reference="imu_00", num_cameras=1), static=True)
         # Layers written before simplecv.ImuTimeShift state the shift as an untyped AnyValues column; both must read.
-        shift: rr.AsComponents = ImuTimeShift(applied_ns=-offset_ns) if shift_columns == "typed" else rr.AnyValues(applied_time_shift_ns=-offset_ns)
+        typed: bool = shift_columns == "typed"
+        shift: rr.AsComponents = ImuTimeShift(applied_ns=-offset_ns) if typed else rr.AnyValues(applied_time_shift_ns=-offset_ns, gravity_ms2=9.8)
+        if typed:
+            rec.log("/world", Gravity(magnitude_ms2=9.8), static=True)
         rec.log("/world/rig_00/imu_00", ImuCalibration(gyro_noise_density=0.0007, accel_noise_density=0.006, gyro_bias_random_walk=0.00003, accel_bias_random_walk=0.0002, rate_hz=200.0, source="synthetic"), shift, static=True)
         rec.log("/world/rig_00/imu_00", rr.Transform3D(translation=[0, 0, 0], mat3x3=np.eye(3)), static=True)
         rec.log(
@@ -71,6 +74,7 @@ def test_camera_and_imu_share_one_clock_and_window(clock_recording: Path, offset
         expected_ns: int = 1_000_000_000 if offset_ns == 0 else 1_014_902_432
         assert feed.imu.gyro_noise_std == 0.0007
         assert feed.imu.frequency_hz == 200.0
+        assert feed.imu.gravity_ms2 == 9.8, "simplecv.Gravity on /world, or the IMU's untyped gravity_ms2 in older layers"
         assert feed.frame_t_ns[0] == expected_ns
         samples: ImuStream = feed.imu_between(expected_ns - 1_000_000, expected_ns + 1_000_000)
         np.testing.assert_array_equal(samples.t_ns, [expected_ns])

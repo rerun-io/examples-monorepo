@@ -401,11 +401,16 @@ the archetype state the same values as untyped `AnyValues` columns
 is absent. Writers emit only the typed form. The fallback goes once every
 registered layer that carries the old columns has been regenerated.
 
-**Calibrated offset**: static `AnyValues` fields on each camera entity.
+**Calibrated offset**: `simplecv.imu_calibration.CameraImuTimeOffset` on each camera entity.
 
-| Fields | Meaning |
-|---|---|
-| `camera_imu_time_offset_ns`, `time_offset_reference`, `time_offset_source` | Factory estimate: `t_imu = t_camera + offset`; reference is the full IMU entity path, source identifies the calibration entry. |
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `offset_ns` | `/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns` (int64) | Factory estimate: `t_imu = t_camera + offset_ns`, in ns. |
+| `reference` | `...:simplecv.CameraImuTimeOffset:reference` | Full path of the IMU entity the offset is to. |
+| `source` | `...:simplecv.CameraImuTimeOffset:source` | The calibration entry it comes from. |
+
+Older layers carry these as untyped `camera_imu_time_offset_ns`,
+`time_offset_reference` and `time_offset_source`; `from_catalog` falls back to them.
 
 The applied correction describes a relative sensor alignment adjustment, not a
 shared timeline-origin change such as subtracting capture start from all sensors.
@@ -414,6 +419,22 @@ applied no relative correction; absence means unknown, and a VIO consumer that
 needs the shift refuses the recording. These fields describe existing timestamps
 and must not trigger a second relative correction. Kalibr's floating-point
 seconds are rounded to integer nanoseconds at ingestion.
+
+### Gravity
+
+`simplecv.imu_calibration.Gravity`, logged once on `/world` with `static=True`:
+gravity belongs to the world the recording was made in, not to one sensor, and a
+rig with two IMUs must not state it twice.
+
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `magnitude_ms2` | `/world:simplecv.Gravity:magnitude_ms2` | Gravity magnitude, m/s². |
+| `source` | `/world:simplecv.Gravity:source` | Where the value comes from. |
+
+Absent means unknown; slam-rs then uses 9.81 m/s². A synthetic dataset states the
+value its IMU was generated with (TartanAir: 9.8). Older layers carry it as the
+untyped `gravity_ms2` on the IMU entity;
+`Gravity.from_catalog(table, "/world", imu_entity=...)` falls back to it.
 
 Calibration and timing provenance belong to the recording. A static-only
 `sensor_metadata` layer can add them to an existing catalog segment without

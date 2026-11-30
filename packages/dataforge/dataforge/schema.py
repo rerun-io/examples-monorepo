@@ -60,6 +60,10 @@ def _index(value: int, kind: str) -> str:
     return f"{value:02d}"
 
 
+WORLD: str = "/world"
+"""The world root: rigs, ground truth and world-wide statics such as ``simplecv.Gravity`` live under or on it."""
+
+
 def rig_path(rig: int) -> str:
     """``/world/rig_NN`` — a static exo rig or the moving ego rig."""
     return f"/world/rig_{_index(rig, 'rig')}"

@@ -20,6 +20,7 @@ use slam_rs::catalog_timing::{Frameset, MSD_G2, ROBOCAP, match_framesets, pair_i
 
 use crate::{Clip, ImuRow, ReplayInput};
 
+const WORLD: &str = "/world";
 const RIG: &str = "/world/rig_00";
 const IMU: &str = "/world/rig_00/imu_00";
 type Client = rerun_cloud_service_client::RerunCloudServiceClient<tonic::transport::Channel>;
@@ -537,6 +538,14 @@ fn string(statics: &Statics, key: &str) -> Result<String> {
     ensure!(values.len() == 1, "{key}: expected one string");
     Ok(values.value(0).into())
 }
+/// The world's gravity magnitude: `simplecv.Gravity` on `/world`, or the untyped `gravity_ms2` that layers written
+/// before that archetype put on the IMU (drop once those are regenerated); `None` when neither is stated.
+fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
+    match optional_number(statics, &format!("{WORLD}:simplecv.Gravity:magnitude_ms2"))? {
+        Some(magnitude) => Ok(Some(magnitude)),
+        None => optional_number(statics, &format!("{IMU}:gravity_ms2")),
+    }
+}
 /// The shift conversion already added to the IMU stamps: `simplecv.ImuTimeShift:applied_ns`, or the untyped
 /// `applied_time_shift_ns` that layers written before that archetype carry (drop once those are regenerated).
 fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
@@ -617,7 +626,7 @@ fn calibration(
         gyro_bias_random_walk: scalar("gyro_bias_random_walk")?,
         accel_bias_random_walk: scalar("accel_bias_random_walk")?,
         applied_time_shift_ns: shift,
-        gravity_ms2: optional_number(statics, &format!("{IMU}:gravity_ms2"))?,
+        gravity_ms2: gravity_ms2(statics)?,
     })?;
     Ok(Calibration::from_catalog_parts(&parts, &imu)?)
 }
@@ -643,6 +652,19 @@ mod tests {
     fn the_untyped_shift_of_older_layers_is_read() {
         let statics = statics_with("applied_time_shift_ns", -14_902_432);
         assert_eq!(applied_imu_shift_ns(&statics).unwrap(), -14_902_432);
+    }
+
+    #[test]
+    fn gravity_is_read_from_the_world_then_from_the_imu_of_older_layers() {
+        let number = |value: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
+        let typed = BTreeMap::from([(
+            format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
+            number(9.8),
+        )]);
+        let untyped = BTreeMap::from([(format!("{IMU}:gravity_ms2"), number(9.79))]);
+        assert_eq!(gravity_ms2(&typed).unwrap(), Some(9.8));
+        assert_eq!(gravity_ms2(&untyped).unwrap(), Some(9.79));
+        assert_eq!(gravity_ms2(&Statics::new()).unwrap(), None);
     }
 
     #[test]

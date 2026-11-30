@@ -60,7 +60,7 @@ from numpy import ndarray
 from serde import SerdeError, serde
 from serde.yaml import from_yaml
 from simplecv.camera_parameters import Fisheye62Parameters
-from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
+from simplecv.imu_calibration import CameraImuTimeOffset, ImuCalibration, ImuTimeShift
 from yaml import YAMLError
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -617,10 +617,10 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
             camera: _FactoryCamera | None = factory.cameras.get(name)
             if camera is None or camera.entry.timeshift_cam_imu is None:
                 continue
-            recording.log(entity, rr.AnyValues(
-                camera_imu_time_offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
-                time_offset_reference=imu_entity,
-                time_offset_source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
+            recording.log(entity, CameraImuTimeOffset(
+                offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
+                reference=imu_entity,
+                source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
             ), static=True)
 
     def _log_mesh(self, recording: rr.RecordingStream) -> None:

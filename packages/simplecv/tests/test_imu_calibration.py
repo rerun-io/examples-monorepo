@@ -11,7 +11,7 @@ pytest.importorskip("rerun.catalog", reason="rerun.catalog is required by this t
 
 from rerun.catalog import CatalogClient, DatasetEntry  # noqa: E402
 
-from simplecv.imu_calibration import ImuCalibration, ImuTimeShift  # noqa: E402
+from simplecv.imu_calibration import CameraImuTimeOffset, Gravity, ImuCalibration, ImuTimeShift  # noqa: E402
 
 
 @pytest.mark.integration
@@ -79,3 +79,47 @@ def test_a_column_that_is_null_for_this_segment_is_an_unknown_shift() -> None:
     column: str = "/rig/imu_00:simplecv.ImuTimeShift:applied_ns"
     table: pa.Table = pa.table({column: pa.array([None], pa.list_(pa.int64()))})
     assert ImuTimeShift.from_catalog(table, "/rig/imu_00") == ImuTimeShift()
+
+
+@pytest.mark.integration
+def test_gravity_is_stated_once_on_the_world_and_read_back(tmp_path: Path) -> None:
+    gravity: Gravity = Gravity(magnitude_ms2=9.8, source="synthetic")
+    table: pa.Table = catalog_table(tmp_path, lambda recording: recording.log("/world", gravity, static=True), ["/world", "/world/rig_00/imu_00"])
+    assert Gravity.from_catalog(table, "/world", imu_entity="/world/rig_00/imu_00") == gravity
+    assert "/world:simplecv.Gravity:magnitude_ms2" in table.column_names
+
+
+@pytest.mark.integration
+def test_gravity_reads_the_untyped_imu_column_older_layers_carry(tmp_path: Path) -> None:
+    def log(recording: rr.RecordingStream) -> None:
+        recording.log("/world/rig_00/imu_00", rr.AnyValues(gravity_ms2=9.8), static=True)
+
+    table: pa.Table = catalog_table(tmp_path, log, ["/world", "/world/rig_00/imu_00"])
+    assert Gravity.from_catalog(table, "/world", imu_entity="/world/rig_00/imu_00") == Gravity(magnitude_ms2=9.8)
+    assert Gravity.from_catalog(table, "/world") == Gravity()
+
+
+@pytest.mark.parametrize("magnitude", [0.0, -9.8, float("nan")])
+def test_gravity_must_be_finite_and_positive(magnitude: float) -> None:
+    with pytest.raises(ValueError, match="magnitude_ms2"):
+        Gravity(magnitude_ms2=magnitude)
+
+
+@pytest.mark.integration
+def test_camera_imu_time_offset_survives_the_catalog_and_reads_older_layers(tmp_path: Path) -> None:
+    offset: CameraImuTimeOffset = CameraImuTimeOffset(offset_ns=1_591_904, reference="/world/rig_00/imu_00", source="camchain.yaml#cam2")
+
+    def log(recording: rr.RecordingStream) -> None:
+        recording.log("/world/rig_00/cam_02", offset, static=True)
+        recording.log(
+            "/world/rig_00/cam_03",
+            rr.AnyValues(camera_imu_time_offset_ns=1_000, time_offset_reference="/world/rig_00/imu_00", time_offset_source="legacy"),
+            static=True,
+        )
+
+    table: pa.Table = catalog_table(tmp_path, log, ["/world/rig_00/cam_02", "/world/rig_00/cam_03"])
+    assert CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_02") == offset
+    assert "/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns" in table.column_names
+    assert CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_03") == CameraImuTimeOffset(
+        offset_ns=1_000, reference="/world/rig_00/imu_00", source="legacy"
+    )

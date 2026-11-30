@@ -48,7 +48,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
-from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
+from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import blueprints, paths, schema, writing
@@ -250,6 +250,24 @@ class TartanAirConfig(FrameLimitedConfig):
         return f"{self.command}-{self.camera_set}"
 
 
+def log_imu_metadata(recording: rr.RecordingStream) -> None:
+    """The synthetic IMU's placeholder noise model, its zero time shift, and the gravity it was generated with."""
+    recording.log(
+        schema.imu_path(RIG, 0),
+        ImuCalibration(
+            gyro_noise_density=1.0e-4,
+            accel_noise_density=1.0e-3,
+            gyro_bias_random_walk=1.0e-5,
+            accel_bias_random_walk=1.0e-4,
+            rate_hz=1e9 / IMU_PERIOD_NS,
+            source="synthetic placeholder: TartanAir's IMU is noise-free (spline of the GT poses); small values keep an estimator from over-trusting it",
+        ),
+        ImuTimeShift(applied_ns=0, source="none applied: frames and IMU are on one synthetic clock"),
+        static=True,
+    )
+    recording.log(schema.WORLD, Gravity(magnitude_ms2=GRAVITY_MS2, source="TartanAir synthesised its IMU with this g"), static=True)
+
+
 class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
     """Range-extracts TartanAir V2 trajectories and converts them into base and gt layers for one camera set."""
 
@@ -359,21 +377,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         gyro: Float64[ndarray, "m 3"] = imu_in_rig(gyro_ned[imu])
         accel: Float64[ndarray, "m 3"] = imu_in_rig(accel_ned[imu])
         log_imu(recording, RIG, 0, gyro=ImuChannel(imu_ns, gyro), accel=ImuChannel(imu_ns, accel), name="imu")
-        imu_node: str = schema.imu_path(RIG, 0)
-        recording.log(
-            imu_node,
-            ImuCalibration(
-                gyro_noise_density=1.0e-4,
-                accel_noise_density=1.0e-3,
-                gyro_bias_random_walk=1.0e-5,
-                accel_bias_random_walk=1.0e-4,
-                rate_hz=1e9 / IMU_PERIOD_NS,
-                source="synthetic placeholder: TartanAir's IMU is noise-free (spline of the GT poses); small values keep an estimator from over-trusting it",
-            ),
-            static=True,
-        )
-        recording.log(imu_node, ImuTimeShift(applied_ns=0, source="none applied: frames and IMU are on one synthetic clock"), static=True)
-        recording.log(imu_node, rr.AnyValues(gravity_ms2=GRAVITY_MS2), static=True)
+        log_imu_metadata(recording)
         self.timer.capture_s = float(frames_ns[-1] - frames_ns[0]) / 1e9
         environment, difficulty, number = source.directory.parts[-3:]
         writing.send_capture_properties(
