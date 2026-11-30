@@ -61,10 +61,11 @@ def main(config: Config) -> None:
     output_root: Path = paths.output_root()
     paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
     if config.sequences:
-        missing: set[str] = set(config.sequences) - {path.stem for path in paths_by_layer[paths.BASE_LAYER]}
+        wanted: set[str] = set(config.sequences)
+        missing: set[str] = wanted - {path.stem for path in paths_by_layer[paths.BASE_LAYER]}
         if missing:
             raise ValueError(f"Unknown recording IDs: {sorted(missing)}")
-        paths_by_layer = {layer: [path for path in files if path.stem in config.sequences] for layer, files in paths_by_layer.items()}
+        paths_by_layer = {layer: [path for path in files if path.stem in wanted] for layer, files in paths_by_layer.items()}
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 

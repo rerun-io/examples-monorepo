@@ -7,7 +7,7 @@ import rerun as rr
 import tyro
 
 from dataforge import paths
-from dataforge.apis import convert, register
+from dataforge.apis import convert
 from dataforge.datasets.msd import MsdConfig
 from dataforge.datasets.robocap import RobocapConfig, RobocapDataset
 from dataforge.datasets.show3d import Show3dConfig
@@ -63,12 +63,6 @@ def test_cli_never_reads_the_dataset_subcommand_as_a_sequence() -> None:
     assert isinstance(config.dataset, MsdConfig)
     with pytest.raises(SystemExit):  # one value per flag: a second bare value is not taken for the dataset
         tyro.cli(convert.Config, args=["--sequences", "MIO01", "MIO02", "msd"])
-
-
-def test_register_spells_the_flag_the_same_way() -> None:
-    config = tyro.cli(register.Config, args=["--sequences", "msd__index__MIO01", "--sequences", "msd__g2__MIO01", "msd"])
-    assert config.sequences == ("msd__index__MIO01", "msd__g2__MIO01")
-    assert isinstance(config.dataset, MsdConfig)
 
 
 def test_cli_no_longer_takes_the_single_sequence_flag() -> None:

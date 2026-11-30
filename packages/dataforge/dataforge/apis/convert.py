@@ -48,11 +48,6 @@ class Config:
             raise ValueError("jobs and max_sequences must be positive")
 
 
-def names(entry: str, identity: SequenceIdentity) -> bool:
-    """Whether a selection entry names this sequence: its ``sequence_key``, ``recording_id``, or any one part."""
-    return entry in (identity.sequence_key, identity.recording_id) or entry in identity.parts
-
-
 def select(discovered: list[tuple[SequenceIdentity, object]], sequences: tuple[str, ...]) -> list[tuple[SequenceIdentity, object]]:
     """Keep the discovered ``(identity, source)`` pairs that an entry names by key, recording id, or a single part.
 
@@ -61,14 +56,18 @@ def select(discovered: list[tuple[SequenceIdentity, object]], sequences: tuple[s
     """
     if not sequences:
         return discovered
-    unmatched: list[str] = [entry for entry in sequences if not any(names(entry, identity) for identity, _ in discovered)]
+    wanted: set[str] = set(sequences)
+    matched: set[str] = set()
+    selected: list[tuple[SequenceIdentity, object]] = []
+    for identity, source in discovered:
+        hits: set[str] = wanted & {identity.sequence_key, identity.recording_id, *identity.parts}
+        if hits:
+            selected.append((identity, source))
+            matched |= hits
+    unmatched: list[str] = [entry for entry in sequences if entry not in matched]
     if unmatched:
         raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(discovered)} discovered sequences")
-    return [
-        (identity, source)
-        for identity, source in discovered
-        if any(names(entry, identity) for entry in sequences)
-    ]
+    return selected
 
 
 def converter_version() -> str:

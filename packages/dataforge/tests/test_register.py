@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pytest
+import tyro
 
 pytest.importorskip("rerun.catalog", reason="catalog dependencies are optional outside the dataforge catalog environment")
 
@@ -299,3 +300,9 @@ def test_sample_name_subset_and_timing(tmp_path: Path, catalog: FakeEntry) -> No
     assert record.segment_count == 1
     assert set(record.layer_s) == {"base"}
     assert record.total_s >= record.blueprint_s >= 0.0
+
+
+def test_register_spells_the_flag_the_same_way() -> None:
+    config = tyro.cli(Config, args=["--sequences", "msd__index__MIO01", "--sequences", "msd__g2__MIO01", "msd"])
+    assert config.sequences == ("msd__index__MIO01", "msd__g2__MIO01")
+    assert isinstance(config.dataset, MsdConfig)
