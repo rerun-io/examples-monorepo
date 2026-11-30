@@ -268,6 +268,23 @@ def test_gt_is_the_state_estimate_as_world_t_imu_on_the_dataset_clock(tmp_path: 
     assert "state_groundtruth_estimate0" in str(gt["source"])
 
 
+def test_the_gt_trail_is_a_row_per_stereo_pair_not_per_camera_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The follow view's trail steps with the stereo pairs the base layer holds; cam1's unpaired frame gets no row."""
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    source: Path = euroc_sequence(tmp_path / "raw")
+    rows: list[str] = [f"{STAMPS[0] - 10_000_000 + 5_000_000 * step},{0.01 * step},0,1,1,0,0,0" + ",0" * 9 for step in range(30)]
+    (source / "mav0/state_groundtruth_estimate0/data.csv").write_text(GT_HEADER + "\n".join(rows) + "\n")
+    built: AslDataset = dataset(tmp_path / "raw")
+    identity, _ = built.discover()[0]
+    rebuild_derived_layers(built, identity, source)
+    store: rrc.ChunkStore = read_back(paths.rrd_path(tmp_path / "out", layer=paths.GT_LAYER, identity=identity))
+    trail: pa.Table = column_rows(store, f"{schema.trail_path(schema.GT_RUN_SOURCE)}:LineStrips3D:strips")
+    times: list[int] = trail.column(schema.TIMELINE).cast(pa.int64()).to_pylist()
+    # A row closes at the last gt pose (5 ms apart) at or before each frame time.
+    assert all(any(0 <= stamp - time < 5_000_000 for time in times) for stamp in STAMPS)
+    assert not any(0 <= CAM1_ONLY - time < 5_000_000 for time in times)
+
+
 def test_sensor_metadata_is_the_imu_sensor_yaml_and_a_zero_time_shift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = euroc_sequence(tmp_path / "raw")

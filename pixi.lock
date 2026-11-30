@@ -82012,8 +82012,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wadler-lindig-0.1.7-pyhe01879c_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/wayland-protocols-1.49-hd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
+      - conda_source: depth-png[8ce59f12] @ packages/depth-png
       - conda_source: dinov3-src[1d180bc5] @ recipes/dinov3-src
       - conda_source: egohand-src[9c1b3c59] @ recipes/egohand-src
+      - conda_source: insta360-io[57f8f7d4] @ packages/insta360-io
       - conda_source: sapiens2-src[7bafd5c4] @ recipes/sapiens2-src
       - pypi: ./packages/dataforge
       - pypi: ./packages/posekit
@@ -82525,8 +82527,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/urllib3-2.8.0-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/wadler-lindig-0.1.7-pyhe01879c_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
+      - conda_source: depth-png[051fe1f3] @ packages/depth-png
       - conda_source: dinov3-src[11331a63] @ recipes/dinov3-src
       - conda_source: egohand-src[cf3f0e88] @ recipes/egohand-src
+      - conda_source: insta360-io[97f48de9] @ packages/insta360-io
       - conda_source: sapiens2-src[268518be] @ recipes/sapiens2-src
       - pypi: ./packages/dataforge
       - pypi: ./packages/posekit
@@ -83062,8 +83066,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/wadler-lindig-0.1.7-pyhe01879c_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/wayland-protocols-1.49-hd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
+      - conda_source: depth-png[8ce59f12] @ packages/depth-png
       - conda_source: dinov3-src[1d180bc5] @ recipes/dinov3-src
       - conda_source: egohand-src[9c1b3c59] @ recipes/egohand-src
+      - conda_source: insta360-io[57f8f7d4] @ packages/insta360-io
       - conda_source: sapiens2-src[7bafd5c4] @ recipes/sapiens2-src
       - pypi: ./packages/dataforge
       - pypi: ./packages/posekit
@@ -83586,8 +83592,10 @@ environments:
       - conda: https://prefix.dev/conda-forge/noarch/vulture-2.16-pyhd8ed1ab_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/wadler-lindig-0.1.7-pyhe01879c_0.conda
       - conda: https://prefix.dev/conda-forge/noarch/widgetsnbextension-4.0.16-pyhd8ed1ab_0.conda
+      - conda_source: depth-png[051fe1f3] @ packages/depth-png
       - conda_source: dinov3-src[11331a63] @ recipes/dinov3-src
       - conda_source: egohand-src[cf3f0e88] @ recipes/egohand-src
+      - conda_source: insta360-io[97f48de9] @ packages/insta360-io
       - conda_source: sapiens2-src[268518be] @ recipes/sapiens2-src
       - pypi: ./packages/dataforge
       - pypi: ./packages/posekit

@@ -144,29 +144,33 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         """Write whichever layers are missing, each from this sequence's own files.
 
-        The calibration, the noise model and (when gt is pending) the ground truth are read and checked before the
-        first layer is written, so a refused sequence leaves every published layer as it was, even under ``--force``.
+        The calibration, the noise model, the stereo pairs and (when gt is pending) the ground truth are read and checked
+        before the first layer is written, so a refused sequence leaves every published layer as it was, even under
+        ``--force``. The pairs come from the camera indexes alone, so gt rebuilds without the frames.
         """
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         cameras: tuple[CalibratedCamera, ...] = self.layout.read_cameras(source)
         imu: ImuCalibration = self.layout.read_imu_calibration(source)
-        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, cameras),
-            paths.SENSOR_METADATA_LAYER: lambda recording: write_sensor_metadata(recording, imu),
-        }
-        if paths.GT_LAYER in pending:
-            poses: GtTrajectory = gt_trajectory(read_numeric_csv((source / self.layout.gt_csv).read_bytes(), num_values=GT_VALUE_COLUMNS))
-            writers[paths.GT_LAYER] = lambda recording: self.write_gt(recording, poses)
-        self.write_layers(identity, targets, pending, writers)
-        return targets[paths.BASE_LAYER]
-
-    def write_base(self, recording: rr.RecordingStream, identity: SequenceIdentity, source: Path, cameras: tuple[CalibratedCamera, ...]) -> None:
-        """The sensor layer: both cameras' videos over their stereo pairs, the IMU, the capture properties."""
-        require_av1_nvenc(resolve_ffmpeg())
         mav0: Path = source / "mav0"
         stereo: StereoFrames = pair_stereo(
             read_camera_index((mav0 / "cam0/data.csv").read_bytes()), read_camera_index((mav0 / "cam1/data.csv").read_bytes())
         )
+        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+            paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, cameras, stereo),
+            paths.SENSOR_METADATA_LAYER: lambda recording: write_sensor_metadata(recording, imu),
+        }
+        if paths.GT_LAYER in pending:
+            poses: GtTrajectory = gt_trajectory(read_numeric_csv((source / self.layout.gt_csv).read_bytes(), num_values=GT_VALUE_COLUMNS))
+            writers[paths.GT_LAYER] = lambda recording: self.write_gt(recording, poses, stereo.times_ns)
+        self.write_layers(identity, targets, pending, writers)
+        return targets[paths.BASE_LAYER]
+
+    def write_base(
+        self, recording: rr.RecordingStream, identity: SequenceIdentity, source: Path, cameras: tuple[CalibratedCamera, ...], stereo: StereoFrames
+    ) -> None:
+        """The sensor layer: both cameras' videos over their stereo pairs, the IMU, the capture properties."""
+        require_av1_nvenc(resolve_ffmpeg())
+        mav0: Path = source / "mav0"
         log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=len(cameras), name=self.layout.label, kind="ego")
         frame_indices: Int64[ndarray, "n_pairs"] = np.arange(stereo.times_ns.size, dtype=np.int64)
         with work_dir(f"{identity.recording_id}-") as work:
@@ -219,11 +223,12 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
             unpaired_cam1=stereo.unpaired[1],
         )
 
-    def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory) -> None:
-        """The ground-truth layer: world_T_imu0 on the rig node, the path, the world axes, and the spans it covers."""
+    def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_pairs"]) -> None:
+        """The ground-truth layer: world_T_imu0 on the rig node, the path (its trail a row per stereo pair), the world axes,
+        and the spans it covers."""
         spans: tuple[GtSpan, ...] = gt_spans(poses.times_ns)
         rr.log("/", WORLD_UP_VIEW_COORDINATES[self.layout.world_up], static=True, recording=recording)
-        log_gt_path(recording, RIG, poses)
+        log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
         recording.send_property(
             "gt",
             rr.AnyValues(

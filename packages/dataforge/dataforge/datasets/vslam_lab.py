@@ -59,6 +59,7 @@ from dataforge.euroc import nominal_fps
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     GtTrajectory,
+    fastest_frame_times,
     frame_index_column,
     log_camera_node,
     log_gt_path,
@@ -386,7 +387,9 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         }
         if paths.GT_LAYER in pending:
             poses: GtTrajectory = self.read_gt(source)
-            writers[paths.GT_LAYER] = lambda recording: self.write_gt(recording, poses)
+            streams: dict[StreamName, FrameIndex] = read_frame_index(source / "rgb.csv")
+            frame_times_ns: Int64[ndarray, "n_frames"] = fastest_frame_times([streams[camera.cam_name].times_ns for camera in calibration.cameras])
+            writers[paths.GT_LAYER] = lambda recording: self.write_gt(recording, poses, frame_times_ns)
         if any(imu.sigma_g_c is not None for imu in calibration.imus):
             writers[paths.SENSOR_METADATA_LAYER] = lambda recording: write_sensor_metadata(recording, calibration)
         self.write_layers(identity, targets, pending, writers)
@@ -481,10 +484,11 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
             raise ValueError(f"{path} holds no pose")
         return poses
 
-    def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory) -> None:
-        """The ground-truth layer: world_T_rig on the rig node, the whole path and its trail, the world axes."""
+    def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_frames"]) -> None:
+        """The ground-truth layer: world_T_rig on the rig node, the whole path and its trail (a row per frame of the fastest
+        camera), the world axes."""
         rr.log("/", WORLD_UP_VIEW_COORDINATES[self.benchmark.world_up], static=True, recording=recording)
-        log_gt_path(recording, RIG, poses)
+        log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
         recording.send_property(
             "gt",
             rr.AnyValues(

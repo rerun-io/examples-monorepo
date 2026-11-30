@@ -53,6 +53,7 @@ from dataforge.logging_toolkit import (
     log_magnetometer,
     log_rig_node,
     log_video_stream,
+    read_frame_times,
 )
 from dataforge.video_encoding import FrameSource, encode_concurrently, encode_frames_to_mp4
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES, MeasuredUp, WorldUpAxis, measured_world_up
@@ -485,7 +486,7 @@ def write_gt_layer(
         # must agree, and a disagreement is a warning, not a silent
         # per-sequence reorientation.
         rr.log("/", WORLD_UP_VIEW_COORDINATES[profile.world_up], static=True, recording=recording)
-        log_gt_path(recording, RIG, gt, radius_m=GT_TRAJECTORY_RADIUS_M)
+        log_gt_path(recording, RIG, gt, frame_times_ns=read_frame_times(base_rrd, RIG, profile.num_cameras), radius_m=GT_TRAJECTORY_RADIUS_M)
         recording.send_property(
             "gt",
             rr.AnyValues(
