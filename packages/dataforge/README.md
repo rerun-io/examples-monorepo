@@ -591,7 +591,7 @@ place.
   the IMU node, with `applied_time_shift_ns` 0 (slam-rs's
   `docs/reproduce.md`, EuRoC, compares it with Basalt's tuned sigmas).
 
-Stereo pairs on the raw tree: nine sequences have the same stamps in both
+Stereo pairs on the raw tree: eight sequences have the same stamps in both
 cameras; MH_04_difficult drops 1 cam0 frame (2032 pairs), V1_02_medium 1 cam1
 frame (1710), V2_03_difficult 1 cam0 and 415 cam1 frames (1921; cam0 runs at
 10 Hz in stretches from 21.4 s on). Not converted: `leica0` and `vicon0` (the

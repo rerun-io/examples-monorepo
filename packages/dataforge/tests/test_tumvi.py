@@ -17,10 +17,9 @@ import pyarrow as pa
 import pytest
 import rerun.chunk as rrc
 from av.video.codeccontext import VideoCodecContext
-from conftest import column_rows, raw_asset, read_back, recording_properties  # pyrefly: ignore[missing-import]
+from conftest import column_rows, raw_asset, read_back, recording_properties, rig_T_cam  # pyrefly: ignore[missing-import]
 from jaxtyping import Float64, UInt8, UInt16
 from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from dataforge import paths, schema
 from dataforge.basalt import CalibratedCamera, Kb4Intrinsics
@@ -104,15 +103,6 @@ REAL_SEQUENCE: str = "room1"
 """The real sequence the 16 -> 8 bit check reads one frame of."""
 REAL_FRAME: int = 100
 """That frame's stereo-pair number."""
-
-
-def rig_T_cam(camera: CalibratedCamera) -> Float64[ndarray, "4 4"]:
-    """A camera's rig pose as a 4x4, built from the stored xyzw quaternion and translation."""
-    pose = camera.rig_pose
-    matrix: Float64[ndarray, "4 4"] = np.eye(4)
-    matrix[:3, :3] = Rotation.from_quat([pose.qx, pose.qy, pose.qz, pose.qw]).as_matrix()
-    matrix[:3, 3] = [pose.px, pose.py, pose.pz]
-    return matrix
 
 
 def decode_gray8(samples: list[bytes]) -> list[UInt8[ndarray, "h w"]]:

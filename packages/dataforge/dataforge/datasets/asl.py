@@ -1,28 +1,12 @@
-"""The ASL (EuRoC) dataset format: one stereo pair, one IMU and a pose csv, converted into base, gt and sensor_metadata.
+"""The ASL (EuRoC) dataset format: one ``AslDataset`` converts every dataset that ships ETH ASL's ``mav0/`` tree.
 
-EuRoC MAV and TUM-VI ship each sequence as the same ``mav0/`` tree, written by ETH's ASL tools::
-
-    mav0/cam0/data.csv, mav0/cam0/data/<ns>.png    the left camera's index and frames
-    mav0/cam1/...                                  the right camera, hardware-synchronized with cam0 (same stamps)
-    mav0/imu0/data.csv                             200 Hz gyro (rad/s) + accel (m/s^2)
-    mav0/<gt>/data.csv                             world_T_imu0, quaternion w first
-
-``dataforge.euroc`` decodes the csvs. What differs between the datasets is an ``AslLayout``: where the calibration is
-and how it reads (TUM-VI's Kalibr ``dso/camchain.yaml``; EuRoC's ``cam<N>/sensor.yaml``), which csv is the ground truth,
-the IMU noise model, the world's up axis and the follow view. One ``AslDataset`` converts every layout. Under the
-recording id ``<dataset>__<sequence>`` (README#the-layer-rule) a sequence becomes:
-
-* **base**: the stereo pair as one AV1 video per camera, ``rig_T_cam`` in the IMU frame; the 200 Hz IMU; the capture
-  properties. Only frames both cameras took at the same stamp are kept: a frame only one camera has is dropped and
-  counted in the properties (``unpaired_cam0``/``unpaired_cam1``), never matched to a neighbour.
-* **gt**: the layout's pose csv, world_T_imu0, every sample, on ``rig_00``, plus its path and the root
-  ``ViewCoordinates``; the layer's properties list the spans between gaps over 1 s.
-* **sensor_metadata**: the layout's IMU noise model as simplecv's ``ImuCalibration`` on the IMU node, with
-  ``applied_time_shift_ns`` 0: the camera and IMU stamps are on one clock, and nothing is shifted here.
-
-Every stream keeps the dataset's own nanosecond stamps, unshifted, on ``video_time``. The derived layers read the
-sequence's own small files in place, so they rebuild without the frames; no sidecar copy is kept: the converter never
-deletes the raw tree.
+A sequence holds ``mav0/cam0`` and ``cam1`` (``data.csv`` + PNGs, hardware-synchronized), ``imu0/data.csv`` and a pose
+csv (world_T_imu0, quaternion w first), decoded by ``dataforge.euroc``. An ``AslLayout`` on each config says the rest:
+where the calibration is and how it reads, which csv is the ground truth, the IMU noise model, the world's up axis and the
+follow view. A sequence becomes ``<dataset>__<sequence>`` with three layers: ``base`` (the stereo pairs as one AV1 video
+per camera, the IMU, the capture properties), ``gt`` (the pose csv on ``rig_00``, its path, its trail a row per pair, its
+spans) and ``sensor_metadata`` (the noise model, no time shift). Every stream keeps the dataset's own nanosecond stamps;
+the derived layers read the sequence's small files in place. README, "ASL-format datasets", has the details.
 """
 
 from __future__ import annotations

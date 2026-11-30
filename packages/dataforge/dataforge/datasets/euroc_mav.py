@@ -1,29 +1,10 @@
-"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark): an ASL-format dataset (``datasets.asl``) from its raw tree.
+"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark) from its raw tree, through ``datasets.asl``.
 
-Each local sequence directory (``MH_01_easy`` ... ``V2_03_difficult``, the ASL zip extracted) becomes ``euroc__<name>``,
-with the layers ``datasets.asl`` describes. A sequence holds::
-
-    mav0/cam0/data.csv, mav0/cam0/data/<ns>.png    752x480 8-bit grayscale, 20 Hz (VI-Sensor, MT9M034)
-    mav0/cam1/...                                  the right camera, hardware-synchronized with cam0
-    mav0/cam<N>/sensor.yaml                        pinhole + radial-tangential intrinsics, T_BS (body_T_cam)
-    mav0/imu0/data.csv, mav0/imu0/sensor.yaml      200 Hz ADIS16448, its noise model; T_BS identity: the body is the IMU
-    mav0/state_groundtruth_estimate0/data.csv      world_T_imu0 at 200 Hz: ASL's batch fit of the Vicon or Leica poses
-                                                   and the IMU, time offset estimated
-
-What EuRoC adds to the shared path:
-
-* the cameras come from each ``cam<N>/sensor.yaml``: radtan4 (k1 k2 p1 p2) as basalt's ``pinhole-radtan8`` with a zero
-  rational tail and no validity radius (``rpmax`` 0, the bound off, as Basalt's EuRoC calibration states it).
-  ``T_BS`` is the camera's pose in the body frame, and the body is the IMU, so it is the rig pose as it stands;
-* the ground truth is ``state_groundtruth_estimate0`` (world_T_imu0, the body pose; not VSLAM-LAB's cam0 positions).
-  It starts 0.9-2.4 s after the first frame and ends about 1 s before the last, one span on every sequence;
-* the noise model is ``imu0/sensor.yaml``'s own (EuRoC's datasheet values), not Basalt's tuned sigmas; the slam-rs
-  docs (``docs/reproduce.md``, EuRoC) say how the two compare;
-* not converted: ``leica0`` (the Machine Hall's laser-tracker prism positions), ``vicon0`` (the Vicon Room's raw marker
-  body poses) and ``pointcloud0`` (the Vicon Room's laser scan). The first two are inputs of the ground truth, not
-  another one; the scan is a static map a later layer can add.
-
-The raw tree is fetched by hand (ETH's research collection), one ``<sequence>.zip`` extracted per sequence directory.
+One directory per sequence (``MH_01_easy`` ... ``V2_03_difficult``) becomes ``euroc__<name>``. What EuRoC states beyond
+the shared tree: each camera's ``cam<N>/sensor.yaml`` (pinhole, radial-tangential, ``T_BS`` = body_T_cam), the IMU's
+``imu0/sensor.yaml`` (noise model; ``T_BS`` identity, so the body frame is the rig frame) and the ground truth
+``state_groundtruth_estimate0`` (world_T_imu0, 200 Hz). README, "EuRoC MAV (euroc)", has the measured facts and what is
+not converted.
 """
 
 from __future__ import annotations

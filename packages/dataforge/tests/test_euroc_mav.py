@@ -2,12 +2,11 @@
 
 The unit tests write tiny sequence trees (EuRoC's own sensor.yaml files and csv headers, synthetic 8-bit frames) and
 read the layers back the way a consumer does. Encoding needs NVENC, so a whole conversion is an integration test; the
-real-tree checks read the raw ASL sequences under ``DATAFORGE_EUROC_ROOT`` and skip naming them when absent.
+real-tree checks read the raw ASL sequences under ``$DATAFORGE_RAW_ROOT/euroc`` and skip naming them when absent.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,10 +15,9 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import rerun.chunk as rrc
-from conftest import column_rows, raw_asset, read_back, recording_properties  # pyrefly: ignore[missing-import]
+from conftest import column_rows, raw_asset, read_back, recording_properties, rig_T_cam  # pyrefly: ignore[missing-import]
 from jaxtyping import Float64, UInt8
 from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from dataforge import paths, schema
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, follow_frame
@@ -89,8 +87,8 @@ accelerometer_noise_density: 2.0000e-3  # [ m / s^2 / sqrt(Hz) ]   ( accel "whit
 accelerometer_random_walk: 3.0000e-3    # [ m / s^3 / sqrt(Hz) ].  ( accel bias diffusion )
 """
 """EuRoC's mav0/imu0/sensor.yaml: the body frame is the IMU's (identity T_BS)."""
-EUROC_ROOT: Path = Path(os.environ.get("DATAFORGE_EUROC_ROOT", "/mnt/nas/ssd-8tb/datasets/euroc"))
-"""The raw ASL sequences, ``<seq>/mav0/``."""
+EUROC_ROOT: Path = EurocConfig().root
+"""The raw ASL sequences, ``<seq>/mav0/``: the converter's default root, ``$DATAFORGE_RAW_ROOT/euroc``."""
 STAMPS: tuple[int, ...] = (1413394881555760384, 1413394881605760512, 1413394881655760384)
 """Three stereo stamps on the dataset's own (Unix epoch) clock, 50 ms apart."""
 CAM1_ONLY: int = 1413394881580760576
@@ -130,15 +128,6 @@ def write_sensors(mav0: Path) -> Path:
         (mav0 / name).mkdir(parents=True, exist_ok=True)
         (mav0 / name / "sensor.yaml").write_text(text)
     return mav0
-
-
-def rig_T_cam(camera: CalibratedCamera) -> Float64[ndarray, "4 4"]:
-    """A camera's rig pose as a 4x4, built from the stored xyzw quaternion and translation."""
-    pose = camera.rig_pose
-    matrix: Float64[ndarray, "4 4"] = np.eye(4)
-    matrix[:3, :3] = Rotation.from_quat([pose.qx, pose.qy, pose.qz, pose.qw]).as_matrix()
-    matrix[:3, 3] = [pose.px, pose.py, pose.pz]
-    return matrix
 
 
 def test_each_camera_is_radtan_posed_in_the_imu_frame_by_its_own_t_bs(tmp_path: Path) -> None:
