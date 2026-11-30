@@ -460,7 +460,8 @@ class VioLogger:
         read once per keyframe join at the cadence. Realtime the back-end thread may not have stepped it yet: the read
         returns the newest posted delta, and the map is read again at the cadence until it holds that keyframe.
         """
-        if len(snapshot.kf_ids) == 0 or int(snapshot.kf_ids[-1]) == self.map_keyframe:
+        kf_ids: Int64[ndarray, " k"] = snapshot.kf_ids
+        if len(kf_ids) == 0 or int(kf_ids[-1]) == self.map_keyframe:
             return False
         return self.map_keyframes_t_ns is None or snapshot.t_ns - self.map_keyframes_t_ns >= self.map_keyframes_every_ns
 

@@ -145,8 +145,9 @@ class StageDiagnostics:
         if snapshot.took_keyframe:
             reason: str = "support vote" if snapshot.keyframe_vote else "requested or initialization"
             self.columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"Keyframe · {reason} · {connected}/{total} connected")
-        if len(snapshot.marginalized):
-            self.columns.add(f"{STATS}/window/events", rr.TextLog.columns, t_ns, text=f"Marginalized {len(snapshot.marginalized)} window frames")
+        marginalized: int = len(snapshot.marginalized)
+        if marginalized:
+            self.columns.add(f"{STATS}/window/events", rr.TextLog.columns, t_ns, text=f"Marginalized {marginalized} window frames")
         for eviction in stage.evictions:
             self.columns.add(
                 f"{STATS}/window/events", rr.TextLog.columns, t_ns,
