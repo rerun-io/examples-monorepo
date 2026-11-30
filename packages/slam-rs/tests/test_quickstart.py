@@ -32,7 +32,19 @@ def test_the_download_tasks_pull_from_the_public_dataset() -> None:
         tasks: dict[str, dict[str, str]] = tomllib.load(handle)["feature"]["slam-rs"]["tasks"]
     for name in ("slam-rs-download-sample", "slam-rs-download-all"):
         assert "pablovela5620/msd-rrd" in tasks[name]["cmd"]
-    assert "--include" not in tasks["slam-rs-download-all"]["cmd"]
+    download, _refresh = tasks["slam-rs-download-all"]["cmd"].split(" && ")
+    assert "--include" not in download
+
+
+def test_the_download_tasks_refresh_sensor_metadata_on_every_run_and_keep_the_cache_offline() -> None:
+    """A cache from before the typed IMU records picks up rewritten sensor_metadata layers; offline it stays usable."""
+    with (REPO / "pixi.toml").open("rb") as handle:
+        tasks: dict[str, dict[str, str]] = tomllib.load(handle)["feature"]["slam-rs"]["tasks"]
+    for name in ("slam-rs-download-sample", "slam-rs-download-all"):
+        download, refresh = tasks[name]["cmd"].split(" && ")
+        includes: list[str] = refresh.split("--include ")[1:]
+        assert includes and all(include.startswith('"sensor_metadata/') for include in includes)
+        assert "|| echo" in refresh, "a failed refresh warns instead of failing the task"
 
 
 DEMO_CLIP: str = "msd-g2__MGO_others__MGO07_mapping_easy"
@@ -45,7 +57,9 @@ def test_the_sample_holds_the_smoke_clips_and_the_demo_clip(benchmarks: Benchmar
     smoke: list[str] = [segment.segment_id for segment in benchmarks.in_tier("smoke")]
     assert smoke and all(segment_id.rsplit("__", 1)[-1] in sample for segment_id in smoke)
     assert DEMO_CLIP.rsplit("__", 1)[-1] in sample
-    assert sample.count("--include") == len(smoke) + 1
+    download, refresh = sample.split(" && ")
+    assert download.count("--include") == len(smoke) + 1
+    assert refresh.count("--include") == len(smoke) + 1, "the refresh covers the same clips"
 
 
 def test_a_download_is_skipped_only_when_every_layer_of_its_recordings_is_there() -> None:

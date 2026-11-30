@@ -14,7 +14,7 @@ record is also there (a rewritten layer over a base that keeps the old columns),
 
 from dataclasses import dataclass, fields
 from math import isfinite
-from typing import ClassVar, Self, get_type_hints
+from typing import ClassVar, Self, get_args, get_type_hints
 
 import pyarrow as pa
 import rerun as rr
@@ -30,7 +30,8 @@ ARROW_TYPES: dict[type, tuple[pa.DataType, ...]] = {float: (pa.float64(),), int:
 
 def field_type(annotation: object) -> type:
     """The Python type of an optional field annotation (``float | None`` -> ``float``)."""
-    return next(arg for arg in getattr(annotation, "__args__", (annotation,)) if arg is not type(None))
+    candidates: list[type] = [arg for arg in get_args(annotation) or (annotation,) if isinstance(arg, type) and arg is not type(None)]
+    return candidates[0]
 
 
 class StaticArchetype(rr.AsComponents):
