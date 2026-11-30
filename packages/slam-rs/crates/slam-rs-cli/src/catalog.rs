@@ -537,6 +537,24 @@ fn string(statics: &Statics, key: &str) -> Result<String> {
     ensure!(values.len() == 1, "{key}: expected one string");
     Ok(values.value(0).into())
 }
+/// The shift conversion already added to the IMU stamps: `simplecv.ImuTimeShift:applied_ns`, or the untyped
+/// `applied_time_shift_ns` that layers written before that archetype carry (drop once those are regenerated).
+fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
+    let key = [
+        format!("{IMU}:simplecv.ImuTimeShift:applied_ns"),
+        format!("{IMU}:applied_time_shift_ns"),
+    ]
+    .into_iter()
+    .find(|key| statics.contains_key(key))
+    .context("IMU states no applied time shift (simplecv.ImuTimeShift:applied_ns); 0 when none was applied")?;
+    let shift = cast(&flat(statics, &key)?, &DataType::Int64)?;
+    let shift = shift
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .context("IMU time shift")?;
+    ensure!(shift.len() == 1, "{key}: expected one IMU time shift");
+    Ok(shift.value(0))
+}
 fn calibration(
     statics: &Statics,
     cameras: &[String],
@@ -588,15 +606,7 @@ fn calibration(
             i64::from(downscale),
         )?);
     }
-    let shift = cast(
-        &flat(statics, &format!("{IMU}:applied_time_shift_ns"))?,
-        &DataType::Int64,
-    )?;
-    let shift = shift
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .context("IMU time shift")?;
-    ensure!(shift.len() == 1, "expected one IMU time shift");
+    let shift = applied_imu_shift_ns(statics)?;
     let scalar = |name: &str| {
         numbers::<1>(statics, &format!("{IMU}:simplecv.ImuCalibration:{name}")).map(|v| Some(v[0]))
     };
@@ -606,8 +616,38 @@ fn calibration(
         accel_noise_density: scalar("accel_noise_density")?,
         gyro_bias_random_walk: scalar("gyro_bias_random_walk")?,
         accel_bias_random_walk: scalar("accel_bias_random_walk")?,
-        applied_time_shift_ns: shift.value(0),
+        applied_time_shift_ns: shift,
         gravity_ms2: optional_number(statics, &format!("{IMU}:gravity_ms2"))?,
     })?;
     Ok(Calibration::from_catalog_parts(&parts, &imu)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn statics_with(column: &str, value: i64) -> Statics {
+        let shift: ArrayRef = Arc::new(Int64Array::from(vec![value]));
+        BTreeMap::from([(format!("{IMU}:{column}"), shift)])
+    }
+
+    #[test]
+    fn the_typed_shift_is_read() {
+        let statics = statics_with("simplecv.ImuTimeShift:applied_ns", -1_221_003);
+        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), -1_221_003);
+    }
+
+    #[test]
+    fn the_untyped_shift_of_older_layers_is_read() {
+        let statics = statics_with("applied_time_shift_ns", -14_902_432);
+        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), -14_902_432);
+    }
+
+    #[test]
+    fn an_imu_without_a_shift_is_refused() {
+        let error = applied_imu_shift_ns(&Statics::new()).unwrap_err();
+        assert!(error.to_string().contains("no applied time shift"));
+    }
 }

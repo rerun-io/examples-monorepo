@@ -31,4 +31,4 @@ def test_imports_original_basalt_noise_as_static_catalog_metadata(tmp_path: Path
         assert imu.accel_noise_density == 0.016
         assert imu.gyro_bias_random_walk == 0.0001
         assert imu.accel_bias_random_walk == 0.001
-        assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[0]]
+        assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[0]]

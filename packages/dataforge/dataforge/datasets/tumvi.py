@@ -12,7 +12,7 @@ Each local ``dataset-<name>_512_16`` directory (``tumvi_source`` describes the l
   the motion-capture room there is none, so the corridor, magistrale and slides runs have ground truth at their start
   and end only; the layer's properties list the spans between gaps over 1 s (in-room occlusions split them too).
 * **sensor_metadata**: imu_config.yaml's noise model as simplecv's ``ImuCalibration`` on the IMU node, with
-  ``applied_time_shift_ns`` 0: TUM-VI's camera and IMU stamps are already on one clock, and nothing is shifted here.
+  ``ImuTimeShift.applied_ns`` 0: TUM-VI's camera and IMU stamps are already on one clock, and nothing is shifted here.
 
 Every stream keeps the dataset's own nanosecond stamps, unshifted, on ``video_time``. The derived layers read the
 sequence's own small files in place (mocap0/data.csv, dso/imu_config.yaml), so they rebuild without the frames; no
@@ -31,7 +31,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Int64
 from numpy import ndarray
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.basalt import CalibratedCamera, FollowFrame, camera_parameters
@@ -275,6 +275,6 @@ def write_sensor_metadata(recording: rr.RecordingStream, noise: ImuNoise) -> Non
             rate_hz=noise.update_rate,
             source="TUM-VI dso/imu_config.yaml (Kalibr; white noise x2 and bias random walk x10 over the Allan values, as the file states)",
         ),
-        rr.AnyValues(applied_time_shift_ns=0, time_shift_source="TUM-VI camera and IMU stamps share one clock; no shift applied at conversion"),
+        ImuTimeShift(applied_ns=0, source="none applied: TUM-VI camera and IMU stamps share one clock"),
         static=True,
     )

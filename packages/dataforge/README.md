@@ -76,14 +76,22 @@ as a static `LineStrips3D` at `/world/runs/gt/trajectory`, a per-pose two-point
 `LineStrips3D` at `/world/runs/gt/trail` that the default blueprint shows through
 a −10 s cursor-relative window, and the root `ViewCoordinates`.
 
-Both layers follow [the layer rule](#the-layer-rule). Only `base` needs the
+`sensor_metadata` holds the headset IMU's noise model, read from the device's
+`extras/calibration.json` (basalt: per-axis densities that must be equal, else the
+convert fails), as `ImuCalibration` on `/world/rig_00/imu_00`, and
+`ImuTimeShift(applied_ns=0)`: every MSD stream shares one device clock, so nothing
+is shifted. slam-rs's catalog feed needs both.
+
+All three layers follow [the layer rule](#the-layer-rule). Only `base` needs the
 archive, so the one member `gt` still needs afterwards — `gt/data.csv`, a few MB
 at 1 kHz — is published verbatim to `sidecars/<recording_id>/gt.csv`, and `gt` is
 built from that plus the accelerometer and clock origin read back out of the base
 rrd. A whole-corpus gt rebuild is therefore `rm gt/*.rrd`, a `dataforge-convert`
 and a `dataforge-register --replace`: seconds per sequence, no network, no
-encode. A full conversion stages both rrds and the sidecar and publishes them
-back to back, so a corpus never holds a base rrd whose gt pass died halfway.
+encode. `sensor_metadata` needs only the calibration, so `rm sensor_metadata/*.rrd`
+and a convert rebuild it the same way. A full conversion stages the three rrds and
+the sidecar and publishes them back to back, so a corpus never holds a base rrd
+whose gt pass died halfway.
 
 One headset is one catalog dataset, because a catalog dataset holds one default
 blueprint and the three headsets have different camera counts:
@@ -113,7 +121,7 @@ pixi run -e dataforge --frozen dataforge-convert --sequence MIO09_short_1_updown
 pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
-# Regenerate just the gt layer across the corpus: no archive is fetched
+# Regenerate just the gt layer across the corpus: no archive is fetched (sensor_metadata: same, its own folder)
 rm /mnt/nas/datasets/msd-rrd/gt/msd-index__*.rrd
 pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
@@ -571,7 +579,7 @@ readers in `tumvi_source.py`. One sequence is three layers under
   their start and end only; `property:gt:span_*` lists the spans between
   gaps over 1 s (in-room occlusions split them too: room2 has 6);
 - `sensor_metadata`: `dso/imu_config.yaml` as `ImuCalibration` on the IMU node,
-  with `applied_time_shift_ns` 0.
+  with `ImuTimeShift.applied_ns` 0.
 
 Every stream keeps the dataset's own nanosecond stamps, unshifted. Like
 vslam-lab, it keeps no sidecars: the derived layers read the sequence's small

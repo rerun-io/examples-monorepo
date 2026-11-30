@@ -79,7 +79,7 @@ What reaches slam-rs:
   comparison;
 - IMU noise: `dso/imu_config.yaml` (Kalibr's inflated values: accel 0.0028,
   gyro 0.00016, accel walk 0.00086, gyro walk 0.000022), on the
-  `sensor_metadata` layer with `applied_time_shift_ns` 0. RootSLAM ran Basalt's
+  `sensor_metadata` layer with `ImuTimeShift.applied_ns` 0. RootSLAM ran Basalt's
   values from `tumvi_512_ds_calib.json` (0.016, 0.000282, 0.001, 0.0001).
   This differs from EuRoC, whose layer carries the model RootSLAM ran. The
   reason is an A/B on all 20 sequences (GPU lane, `fast`, lambda 1e-7, Basalt's

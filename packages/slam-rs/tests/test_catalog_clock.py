@@ -10,7 +10,7 @@ import rerun as rr
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 
 from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from slam_rs.catalog_feed import CatalogSegment, ImuStream, LocalSegment, open_segment
 from slam_rs.trajectory import Trajectory
@@ -23,14 +23,21 @@ def offset_ns() -> int:
 
 
 @pytest.fixture
-def clock_recording(tmp_path: Path, offset_ns: int) -> Path:
+def shift_columns() -> str:
+    return "typed"
+
+
+@pytest.fixture
+def clock_recording(tmp_path: Path, offset_ns: int, shift_columns: str) -> Path:
     """One camera and nearby IMU samples; encoded pixels are unused by timing tests."""
     path: Path = tmp_path / "clock.rrd"
     with rr.RecordingStream("clock-test", recording_id="clock") as rec:
         rec.save(path)
         rec.send_property("capture", rr.AnyValues(start_time_ns=0))
         rec.log("/world/rig_00", rr.AnyValues(reference="imu_00", num_cameras=1), static=True)
-        rec.log("/world/rig_00/imu_00", ImuCalibration(gyro_noise_density=0.0007, accel_noise_density=0.006, gyro_bias_random_walk=0.00003, accel_bias_random_walk=0.0002, rate_hz=200.0, source="synthetic"), rr.AnyValues(applied_time_shift_ns=-offset_ns), static=True)
+        # Layers written before simplecv.ImuTimeShift state the shift as an untyped AnyValues column; both must read.
+        shift: rr.AsComponents = ImuTimeShift(applied_ns=-offset_ns) if shift_columns == "typed" else rr.AnyValues(applied_time_shift_ns=-offset_ns)
+        rec.log("/world/rig_00/imu_00", ImuCalibration(gyro_noise_density=0.0007, accel_noise_density=0.006, gyro_bias_random_walk=0.00003, accel_bias_random_walk=0.0002, rate_hz=200.0, source="synthetic"), shift, static=True)
         rec.log("/world/rig_00/imu_00", rr.Transform3D(translation=[0, 0, 0], mat3x3=np.eye(3)), static=True)
         rec.log(
             "/world/rig_00/cam_00",
@@ -56,6 +63,7 @@ def clock_recording(tmp_path: Path, offset_ns: int) -> Path:
     return path
 
 
+@pytest.mark.parametrize("shift_columns", ["typed", "untyped"])
 @pytest.mark.parametrize("offset_ns", [0, 14_902_432])
 def test_camera_and_imu_share_one_clock_and_window(clock_recording: Path, offset_ns: int) -> None:
     """Select the sample at the frame's estimator time, excluding both neighbours."""
@@ -134,6 +142,16 @@ def test_unscored_feed_does_not_open_ground_truth_storage(clock_recording: Path)
             assert not feed.has_ground_truth
             assert len(feed.ground_truth_between(0, 100)) == 0
             assert len(feed.frame_t_ns) == 2
+
+
+def test_feed_refuses_an_imu_that_states_no_applied_shift(tmp_path: Path) -> None:
+    path: Path = tmp_path / "unshifted.rrd"
+    with rr.RecordingStream("unshifted", recording_id="noshift") as recording:
+        recording.save(path)
+        recording.log("/world/rig_00", rr.AnyValues(reference="imu_00", num_cameras=1), static=True)
+        recording.log("/world/rig_00/imu_00", ImuCalibration(gyro_noise_density=0.0007, accel_noise_density=0.006, gyro_bias_random_walk=0.00003, accel_bias_random_walk=0.0002, rate_hz=200.0), static=True)
+    with pytest.raises(ValueError, match="noshift.*no applied time shift"), open_segment(LocalSegment(path)):
+        pytest.fail("an IMU without a stated shift was accepted")
 
 
 def test_feed_refuses_missing_calibration_before_decoding(tmp_path: Path) -> None:

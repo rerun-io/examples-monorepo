@@ -370,6 +370,10 @@ fields rather than substitute another device's calibration.
 | `rate_hz` | Nominal sensor sample rate; not measured stream cadence |
 | `source` | Calibration source and any assumption or placeholder status |
 
+Values are scalars: one value per quantity for all three axes. A source that
+states them per axis (basalt) is accepted only when the three are equal; unequal
+values are an error, never averaged.
+
 The catalog column is, for example,
 `/world/rig_00/imu_00:simplecv.ImuCalibration:gyro_noise_density`.
 `ImuCalibration.from_catalog(table, imu_entity)` reads a static query into the
@@ -379,19 +383,37 @@ those remain the existing `Transform3D`.
 
 ### Calibration timing versus applied correction
 
-These are separate static `AnyValues` fields:
+The calibrated offset is a property of the source; the applied correction is a
+property of the conversion. They are logged apart, both `static=True`.
 
-| Entity | Fields | Meaning |
+**Applied correction**: `simplecv.imu_calibration.ImuTimeShift` on the IMU entity.
+
+| Field | Catalog column | Meaning / units |
 |---|---|---|
-| Camera | `camera_imu_time_offset_ns`, `time_offset_reference`, `time_offset_source` | Factory estimate: `t_imu = t_camera + offset`; reference is the full IMU entity path, source identifies the calibration entry. |
-| IMU | `applied_time_shift_ns`, `time_shift_source` | Signed relative alignment shift already added to the source IMU timestamps during ingestion, in ns; applies to gyro/accel children. |
+| `applied_ns` | `/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns` (int64) | Signed relative alignment shift already added to the source IMU stamps during ingestion, in ns: `t_logged = t_raw + applied_ns`; applies to the gyro/accel children. |
+| `source` | `...:simplecv.ImuTimeShift:source` | Where the shift comes from, or "none applied". |
+| `spread_ns` | `...:simplecv.ImuTimeShift:spread_ns` (int64) | Spread of the per-camera offsets the shift was averaged from, in ns (RoboCap); absent when not averaged. |
+
+`ImuTimeShift.from_catalog(table, imu_entity)` reads it. Layers written before
+the archetype state the same values as untyped `AnyValues` columns
+(`applied_time_shift_ns`, `time_shift_source`, `time_shift_spread_ns`);
+`from_catalog` and the slam-rs readers fall back to those when the typed column
+is absent. Writers emit only the typed form. The fallback goes once every
+registered layer that carries the old columns has been regenerated.
+
+**Calibrated offset**: static `AnyValues` fields on each camera entity.
+
+| Fields | Meaning |
+|---|---|
+| `camera_imu_time_offset_ns`, `time_offset_reference`, `time_offset_source` | Factory estimate: `t_imu = t_camera + offset`; reference is the full IMU entity path, source identifies the calibration entry. |
 
 The applied correction describes a relative sensor alignment adjustment, not a
 shared timeline-origin change such as subtracting capture start from all sensors.
 For legacy RoboCap it is **-14,902,432 ns**. Log an explicit `0` where ingestion
-applied no relative correction; absence means unknown. These fields describe
-existing timestamps and must not trigger a second relative correction. Kalibr's
-floating-point seconds are rounded to integer nanoseconds at ingestion.
+applied no relative correction; absence means unknown, and a VIO consumer that
+needs the shift refuses the recording. These fields describe existing timestamps
+and must not trigger a second relative correction. Kalibr's floating-point
+seconds are rounded to integer nanoseconds at ingestion.
 
 Calibration and timing provenance belong to the recording. A static-only
 `sensor_metadata` layer can add them to an existing catalog segment without

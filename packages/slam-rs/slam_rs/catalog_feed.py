@@ -33,7 +33,7 @@ Five decisions matter here because each one can change the numbers:
 * **Clocks.** DataForge stores frames, IMU and ground truth on the same
   ``video_time`` clock. All three reach the estimator's inertial clock by adding
   ``cam_time_offset_ns``, derived from the catalog's signed
-  ``applied_time_shift_ns``. Query bounds make the inverse conversion. Factory
+  ``simplecv.ImuTimeShift.applied_ns``. Query bounds make the inverse conversion. Factory
   per-camera offsets are not applied again.
   MSD's offset is zero, so every MSD number is unchanged by this.
 * **Geometry.** ``Pinhole:image_from_camera`` is column-major, ``Pinhole:resolution``
@@ -65,7 +65,7 @@ from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import CatalogVideoReader, SharedChunks, StreamIndex, StreamPackets, read_video_index, time_window
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from slam_rs import _core
 from slam_rs.catalog_calibration import (
@@ -994,7 +994,9 @@ def _build_feed(
     check_imu_is_rig_frame(rig_statics, segment_id)
     # Validate calibration before fetching or decoding the large camera payloads.
     calibration: ImuCalibration = ImuCalibration.from_catalog(rig_statics, IMU_ENTITY)
-    applied_shift_ns: int = _static_int(rig_statics, f"{IMU_ENTITY}:applied_time_shift_ns")
+    applied_shift_ns: int | None = ImuTimeShift.from_catalog(rig_statics, IMU_ENTITY).applied_ns
+    if applied_shift_ns is None:
+        raise ValueError(f"{segment_id}: {IMU_ENTITY} states no applied time shift (simplecv.ImuTimeShift:applied_ns); say 0 when none was applied")
     gravity_column: str = f"{IMU_ENTITY}:gravity_ms2"
     gravity_ms2: float | None = float(_static_values(rig_statics, gravity_column)[0]) if gravity_column in rig_statics.column_names else None
     try:

@@ -252,9 +252,9 @@ def test_factory_metadata_states_the_cap_the_applied_mean_shift_and_the_per_came
     assert imu.gyro_noise_density == 0.0007
     assert imu.rate_hz == 200.0
     assert imu.source == f"0factory-calibration-{DEVICE}/imus_intrinsic/imu_mid_0.yaml"
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-1_221_003]]
-    assert table["/world/rig_00/imu_00:time_shift_spread_ns"].to_pylist() == [[725_775]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-1_221_003]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:spread_ns"].to_pylist() == [[725_775]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
     assert table["/world/rig_00/cam_02:camera_imu_time_offset_ns"].to_pylist() == [[1_591_904]]
     assert table["/world/rig_00/cam_02:time_offset_reference"].to_pylist() == [["/world/rig_00/imu_00"]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
@@ -268,6 +268,6 @@ def test_backfill_metadata_states_the_legacy_shift_old_recordings_carry(tmp_path
     write_factory(tmp_path, DEVICE)
     dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=tmp_path))
     table: pa.Table = read_metadata(dataset, tmp_path / "metadata.rrd", CAMERA_TO_IMU_OFFSET_NS, LEGACY_TIME_SHIFT_SOURCE)
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-14_902_432]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]

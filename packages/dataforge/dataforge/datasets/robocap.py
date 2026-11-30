@@ -30,7 +30,7 @@ therefore ``t_imu_ns - offset``, where ``offset`` is the cap's own factory camer
 drift (session 28, 2026-11-26). A serial missing from ``CAPS``, a missing calibration folder or a SLAM camera without a
 time shift stops the conversion. One shift serves all four cameras because slam-rs matches them into framesets within
 1 ms and gives a frameset one time; Cap A's per-camera factory shifts spread 6.7 ms, so the recording states the spread
-(``time_shift_spread_ns``) and each camera's own shift. Nothing is resampled: raw
+(``ImuTimeShift.spread_ns``) and each camera's own shift. Nothing is resampled: raw
 samples land at their native rate. ``video_time`` is deliberately a *duration*
 timeline — retagging it as ``timestamp`` would render the boot clock as
 1970-01-01T00:00:25. Segments recorded within one boot share the axis, which
@@ -60,7 +60,7 @@ from numpy import ndarray
 from serde import SerdeError, serde
 from serde.yaml import from_yaml
 from simplecv.camera_parameters import Fisheye62Parameters
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from yaml import YAMLError
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -88,11 +88,11 @@ CAMERA_TO_IMU_OFFSET_NS: int = 14_902_432
 before 2026-11-27 carries, whatever its cap; only the calibration backfill states it. Conversions use the cap's own
 factory shift (``FactoryCalibration.mean_time_shift_ns``)."""
 LEGACY_TIME_SHIFT_SOURCE: str = "DataForge legacy RoboCap ingestion; Basalt kCameraToImuOffsetNs; Cap A four-camera factory median, applied to every cap"
-"""``time_shift_source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
 TIME_SHIFT_CAMERAS: tuple[str, ...] = ("left_front", "right_front", "left", "right")
 """The cameras whose factory ``timeshift_cam_imu`` the IMU shift averages: the ones slam-rs's RoboCap rig feeds."""
 FACTORY_TIME_SHIFT_SOURCE: str = f"DataForge RoboCap ingestion; mean factory Kalibr timeshift_cam_imu of {', '.join(TIME_SHIFT_CAMERAS)}"
-"""``time_shift_source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
 IMAGE_PLANE_DISTANCE: float = 0.025
 """Frustum length in metres."""
 RIG: int = 0
@@ -611,9 +611,7 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 source=str(noise_path.relative_to(self.config.root)),
             ), static=True)
         recording.log(
-            imu_entity,
-            rr.AnyValues(applied_time_shift_ns=-applied_shift_ns, time_shift_source=time_shift_source, time_shift_spread_ns=factory.time_shift_spread_ns),
-            static=True,
+            imu_entity, ImuTimeShift(applied_ns=-applied_shift_ns, source=time_shift_source, spread_ns=factory.time_shift_spread_ns), static=True
         )
         for name, entity in camera_entities.items():
             camera: _FactoryCamera | None = factory.cameras.get(name)

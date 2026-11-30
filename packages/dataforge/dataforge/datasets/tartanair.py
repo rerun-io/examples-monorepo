@@ -48,7 +48,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import blueprints, paths, schema, writing
@@ -372,11 +372,8 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             ),
             static=True,
         )
-        recording.log(
-            imu_node,
-            rr.AnyValues(applied_time_shift_ns=0, time_shift_source="none: frames and IMU are on one synthetic clock", gravity_ms2=GRAVITY_MS2),
-            static=True,
-        )
+        recording.log(imu_node, ImuTimeShift(applied_ns=0, source="none applied: frames and IMU are on one synthetic clock"), static=True)
+        recording.log(imu_node, rr.AnyValues(gravity_ms2=GRAVITY_MS2), static=True)
         self.timer.capture_s = float(frames_ns[-1] - frames_ns[0]) / 1e9
         environment, difficulty, number = source.directory.parts[-3:]
         writing.send_capture_properties(

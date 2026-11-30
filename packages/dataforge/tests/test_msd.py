@@ -399,6 +399,7 @@ def test_a_missing_gt_layer_is_rebuilt_from_the_sidecar_without_fetching(
 def imu_metadata(rrd: Path) -> tuple[ImuCalibration, ImuTimeShift]:
     """The noise model and the applied shift a sensor_metadata rrd states for the headset IMU, read as a catalog reads them."""
     table: pa.Table = read_back(rrd).reader(index=None, contents=schema.imu_path(0, 0)).to_arrow_table()
+    assert f"{schema.imu_path(0, 0)}:simplecv.ImuTimeShift:applied_ns" in table.column_names, "typed, not the legacy AnyValues"
     return ImuCalibration.from_catalog(table, schema.imu_path(0, 0)), ImuTimeShift.from_catalog(table, schema.imu_path(0, 0))
 
 

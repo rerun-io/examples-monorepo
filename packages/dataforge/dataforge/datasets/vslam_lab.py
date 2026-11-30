@@ -35,7 +35,7 @@ from jaxtyping import Float64, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import ZipMemberReader
@@ -588,7 +588,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
 
 
 def write_sensor_metadata(recording: rr.RecordingStream, calibration: Calibration) -> None:
-    """The IMU noise model calibration.yaml hands VIO baselines, as ``ImuCalibration`` on each IMU node.
+    """The IMU noise model calibration.yaml hands VIO baselines, as ``ImuCalibration`` on each IMU node, and its zero time shift.
 
     VSLAM-LAB writes OKVIS-style values, deliberately looser than a datasheet (EuRoC's sigma_g_c is 2e-3 where
     the sensor sheet says 1.7e-4); ``source`` says so, so a consumer does not mistake them for measured densities.
@@ -604,5 +604,6 @@ def write_sensor_metadata(recording: rr.RecordingStream, calibration: Calibratio
                 rate_hz=imu.fps,
                 source=f"VSLAM-LAB calibration.yaml imus[{index}] (OKVIS-style sigma_*_c, not datasheet densities)",
             ),
+            ImuTimeShift(applied_ns=0, source="none applied: the benchmark's camera and IMU stamps are kept as written"),
             static=True,
         )

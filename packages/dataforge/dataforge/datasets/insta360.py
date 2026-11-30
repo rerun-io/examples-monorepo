@@ -80,7 +80,7 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import MeiParameters
 from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.ops.gpu_image import area_downscale_uint8
 from torch import Tensor
 
@@ -449,7 +449,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
                 ),
                 static=True,
             )
-            recording.log(imu_node, rr.AnyValues(applied_time_shift_ns=0, time_shift_source="none: frames carry the profile's time model"), static=True)
+            recording.log(imu_node, ImuTimeShift(applied_ns=0, source="none applied: frames carry the profile's time model"), static=True)
         for cam in range(2):
             name: str = f"lens{cam}"
             recording.log(schema.cam_path(RIG, cam), rr.AnyValues(name=name, kind="rgb"), static=True)

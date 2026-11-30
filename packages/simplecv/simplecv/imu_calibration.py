@@ -132,9 +132,9 @@ class ImuTimeShift(rr.AsComponents):
         values: dict[str, int | str] = {}
         for item in fields(cls):
             for column in (f"{entity}:simplecv.ImuTimeShift:{item.name}", f"{entity}:{LEGACY_TIME_SHIFT_COLUMNS[item.name]}"):
-                if column not in table.column_names:
+                cells: list[list[int] | list[str]] = table[column].drop_null().to_pylist() if column in table.column_names else []
+                if not cells:  # absent, or null in this segment's rows of a query over several segments
                     continue
-                cells: list[list[int] | list[str]] = table[column].drop_null().to_pylist()
                 if len(cells) != 1 or len(cells[0]) != 1:
                     raise ValueError(f"{column}: expected one static value")
                 values[item.name] = cells[0][0]

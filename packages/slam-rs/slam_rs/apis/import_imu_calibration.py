@@ -8,7 +8,7 @@ from dataforge import schema
 from dataforge.paths import SENSOR_METADATA_LAYER
 from dataforge.writing import select_segments, write_segment_layer
 from rerun.catalog import CatalogClient, DatasetEntry
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from slam_rs import _core
 from slam_rs.config import config_text_sha256
@@ -16,10 +16,12 @@ from slam_rs.config import config_text_sha256
 
 @dataclass
 class Config:
-    """Explicit calibration backfill for datasets whose importer lacks IMU metadata.
+    """Explicit calibration backfill for datasets whose converter writes no IMU metadata, or to state another model.
 
-    Select only recordings made with this sensor model. This does not establish
-    calibration accuracy or apply a new timestamp correction to any sample.
+    A converter that knows its sensor writes ``sensor_metadata`` itself (dataforge's MSD, TUM-VI, VSLAM-LAB, RoboCap);
+    use this for the rest, or where a run needs a different model than the converter's (the EuRoC catalog carries
+    Basalt's ``euroc_ds_calib.json`` instead of VSLAM-LAB's OKVIS values). Select only recordings made with this
+    sensor model. This does not establish calibration accuracy or apply a new timestamp correction to any sample.
     """
 
     catalog: str
@@ -55,9 +57,9 @@ def main(config: Config) -> None:
     dataset: DatasetEntry = client.get_dataset(config.dataset)
 
     def log(_segment: str, recording: rr.RecordingStream) -> None:
-        recording.log(schema.imu_path(0, 0), metadata, rr.AnyValues(
-            applied_time_shift_ns=config.applied_time_shift_ns,
-            time_shift_source="Existing ingestion correction, explicitly supplied during calibration import",
+        recording.log(schema.imu_path(0, 0), metadata, ImuTimeShift(
+            applied_ns=config.applied_time_shift_ns,
+            source="Existing ingestion correction, explicitly supplied during calibration import",
         ), static=True)
 
     outputs: list[str] = write_segment_layer(

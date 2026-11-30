@@ -72,3 +72,10 @@ def test_time_shift_reads_the_untyped_columns_older_layers_carry(tmp_path: Path)
 def test_time_shift_rejects_a_negative_spread() -> None:
     with pytest.raises(ValueError, match="spread_ns"):
         ImuTimeShift(applied_ns=0, spread_ns=-1)
+
+
+def test_a_column_that_is_null_for_this_segment_is_an_unknown_shift() -> None:
+    # A query over several segments has the column as soon as one of them states a shift; the others read null.
+    column: str = "/rig/imu_00:simplecv.ImuTimeShift:applied_ns"
+    table: pa.Table = pa.table({column: pa.array([None], pa.list_(pa.int64()))})
+    assert ImuTimeShift.from_catalog(table, "/rig/imu_00") == ImuTimeShift()
