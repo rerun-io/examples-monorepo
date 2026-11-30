@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import rerun as rr
 import rerun.blueprint as rrb
 from rerun.blueprint.api import VisualizerLike
+from rerun.blueprint.encodings import TextLogColumn
 from rerun.encodings import EntityPathLike
 from simplecv.rerun_blueprints import NORMALIZED_EYE
 
@@ -170,7 +171,12 @@ def catalog_blueprints(
                         )], name="Candidate funnel · counts"),
                         rrb.TimeSeriesView(origin=f"{STATS}/loop", contents=[f"{STATS}/loop/drift_m"], name="Translation (m)"),
                         rrb.TimeSeriesView(origin=f"{STATS}/loop", contents=[f"{STATS}/loop/drift_deg"], name="Rotation (deg)"),
-                        rrb.TextLogView(origin=f"{STATS}/loop/candidate", name="Candidate and decision"),
+                        rrb.TextLogView(
+                            origin=f"{STATS}/loop/candidate", name="Candidate and decision",
+                            columns=rrb.TextLogColumns(text_log_columns=[
+                                TextLogColumn("EntityPath", visible=False), TextLogColumn("LogLevel", visible=False), TextLogColumn("Body"),
+                            ]),
+                        ),
                     ),
                     name="Evidence", row_shares=[4, 1],
                 ),
