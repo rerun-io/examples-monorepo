@@ -28,11 +28,14 @@ from dataforge import schema
 from dataforge.logging_toolkit import (
     VIDEO_KEYFRAME_COMPONENT,
     VIDEO_SAMPLE_COMPONENT,
+    GtTrajectory,
     ImuChannel,
     VideoChunkKind,
     capture_column,
     classify_video_chunk,
+    fastest_frame_times,
     log_camera_source,
+    log_gt_path,
     log_imu,
     log_magnetometer,
     log_trail_segments,
@@ -316,9 +319,9 @@ def walk_positions(count: int) -> Float64[ndarray, "n_poses 3"]:
 
 
 def logged_trail(tmp_path: Path, count: int) -> tuple[Path, Float64[ndarray, "n_poses 3"], Int64[ndarray, "n_poses"]]:
-    """Write one trail into its own rrd and hand back the file and what went in."""
+    """Write one 20 Hz trail (slower than any camera, so a row per pose) into its own rrd and hand back the file and what went in."""
     positions_xyz: Float64[ndarray, "n_poses 3"] = walk_positions(count)
-    times_ns: Int64[ndarray, "n_poses"] = np.arange(count, dtype=np.int64) * 1_000_000
+    times_ns: Int64[ndarray, "n_poses"] = np.arange(count, dtype=np.int64) * 50_000_000
     target: Path = tmp_path / "trail.rrd"
     with rr.RecordingStream("dataforge", recording_id="trail") as recording:
         recording.save(target)
@@ -334,13 +337,14 @@ def logged_trail(tmp_path: Path, count: int) -> tuple[Path, Float64[ndarray, "n_
 
 
 def trail_strips(rrd: Path) -> list[list[list[float]]]:
-    """Every trail row's strips, index-sorted; one row per pose."""
+    """Every trail row's strips, index-sorted."""
     rows: pa.Table = column_rows(read_back(rrd), f"{TRAIL_ENTITY}:LineStrips3D:strips")
     return rows.column(1).to_pylist()
 
 
 def test_a_trail_is_one_segment_per_pose_from_the_previous_position(tmp_path: Path) -> None:
-    """The trail is drawn as strokes, not dots: each pose contributes the step that reached it.
+    """The trail is drawn as strokes, not dots: each pose contributes the step that reached it (a track no faster than
+    the camera; a faster one is grouped a row per frame, ``test_a_gt_trail_is_a_row_per_camera_frame...``).
 
     A metric-radius ``Points3D`` trail reads as a string of scattered balls,
     because a 2 cm sphere at a 1 kHz sample rate is wider than the gap between
@@ -408,6 +412,34 @@ def test_a_trail_of_one_pose_is_a_single_degenerate_segment(tmp_path: Path) -> N
     assert len(strips) == 1
     np.testing.assert_allclose(np.asarray(strips[0][0], dtype=np.float64), positions_xyz[[0, 0]], atol=1e-6)
 
+
+
+def test_a_gt_trail_and_whole_path_follow_the_camera_frames(tmp_path: Path) -> None:
+    """A 1 kHz gt under a 25 fps camera: ``log_gt_path`` hands the frame times to the trail, a row per frame, and the static
+    whole path keeps the first pose and each frame's last."""
+    count: int = 40_001
+    times_ns: Int64[ndarray, "n_poses"] = np.arange(count, dtype=np.int64) * 1_000_000
+    positions_xyz: Float64[ndarray, "n_poses 3"] = walk_positions(count)
+    trajectory: GtTrajectory = GtTrajectory(times_ns, positions_xyz, np.tile([0.0, 0.0, 0.0, 1.0], (count, 1)))
+    frame_times_ns: Int64[ndarray, "n_frames"] = np.arange(0, count, 40, dtype=np.int64) * 1_000_000
+    target: Path = tmp_path / "gt.rrd"
+    with rr.RecordingStream("dataforge", recording_id="gt") as recording:
+        recording.save(target)
+        log_gt_path(recording, 0, trajectory, frame_times_ns=frame_times_ns)
+    store: rrc.ChunkStore = read_back(target)
+    trail: pa.Table = store.reader(index=schema.TIMELINE, contents=TRAIL_ENTITY).to_arrow_table().sort_by(schema.TIMELINE)
+    assert trail.column(schema.TIMELINE).cast(pa.int64()).to_pylist() == frame_times_ns.tolist(), "a row at each frame, the last frame on the last pose"
+    trajectory_path: str = schema.trajectory_path(schema.GT_RUN_SOURCE)
+    whole: list[list[float]] = store.reader(index=None, contents=trajectory_path).to_arrow_table().to_pylist()[0][f"{trajectory_path}:LineStrips3D:strips"][0]
+    np.testing.assert_allclose(whole, positions_xyz[::40], atol=1e-6, err_msg="pose 0, then the pose at each 40 ms frame")
+
+
+def test_the_trail_follows_the_fastest_camera() -> None:
+    """Cameras at different rates: the frame times with the shortest median interval win, whatever their order or length."""
+    slow: Int64[ndarray, "n_frames"] = np.arange(0, 2_000, 50, dtype=np.int64) * 1_000_000
+    fast: Int64[ndarray, "n_frames"] = np.arange(0, 1_000, 20, dtype=np.int64) * 1_000_000
+    assert fastest_frame_times([slow, fast]) is fast
+    assert fastest_frame_times([fast, slow]) is fast
 
 # ── log_imu ───────────────────────────────────────────────────────────────
 

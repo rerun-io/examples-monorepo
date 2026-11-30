@@ -374,18 +374,17 @@ def test_the_rig_quaternion_is_the_file_quaternion_reordered_to_xyzw(converted_i
 
 
 @pytest.mark.integration
-def test_the_gt_layer_carries_a_full_path_and_a_per_pose_trail_of_segments(converted_index: tuple[FakeHub, Path, Path]) -> None:
-    """The overview strip is static and whole; the trail is one 2-point segment per pose.
+def test_the_gt_layer_carries_a_full_path_and_a_trail_of_a_row_per_camera_frame(converted_index: tuple[FakeHub, Path, Path]) -> None:
+    """The overview strip is static, a pose per camera frame; the 1 kHz trail is a row per camera frame of the base layer.
 
-    A metric-radius ``Points3D`` trail read as a string of scattered balls, because
-    at ~1 kHz a dot wide enough to see is wider than the gap between samples. The
-    rows are the same rows; each one is now the step that reached that pose.
+    A metric-radius ``Points3D`` trail read as a string of scattered balls, because at ~1 kHz a dot wide enough to see
+    is wider than the gap between samples; and a two-point strip per pose put ~9,200 rows in the follow view's 10 s
+    window. Each row is now the strip of every pose since the previous frame, stamped at the frame's last pose.
 
-    The segments are checked against the *trajectory's own* points, so the two
-    views of one path are asserted to be the same path rather than each being
-    compared to a recomputed expectation.
+    The strips are checked against the *trajectory's own* points, so the two views of one path are asserted to be the
+    same path rather than each being compared to a recomputed expectation.
     """
-    _, _, gt_target = converted_index
+    _, base_target, gt_target = converted_index
 
     store: rrc.ChunkStore = read_back(gt_target)
     trajectory: str = schema.trajectory_path("gt")
@@ -393,17 +392,23 @@ def test_the_gt_layer_carries_a_full_path_and_a_per_pose_trail_of_segments(conve
         store.reader(index=None, contents=trajectory).to_arrow_table().to_pylist()[0][f"{trajectory}:LineStrips3D:strips"]
     )
     assert len(strips) == 1, "the whole trajectory is one strip"
-    path_xyz: Float64[ndarray, "n_poses 3"] = np.asarray(strips[0], dtype=np.float64)
-    assert path_xyz.shape == (GT_NUM_POSES, 3)
+    path_xyz: Float64[ndarray, "k 3"] = np.asarray(strips[0], dtype=np.float64)
+    rig: pa.Table = column_rows(store, f"{schema.rig_path(0)}:Transform3D:translation")
+    poses_xyz: Float64[ndarray, "n_poses 3"] = np.asarray([row[0] for row in rig.column(1).to_pylist()], dtype=np.float64)
+    assert poses_xyz.shape == (GT_NUM_POSES, 3), "the pose track keeps every pose"
 
     trail: str = schema.trail_path("gt")
     segments: pa.Table = column_rows(store, f"{trail}:LineStrips3D:strips")
-    assert segments.num_rows == GT_NUM_POSES, "one segment per pose, so the trail indexes exactly like the rig"
-    rows: list[list[list[list[float]]]] = segments.column(1).to_pylist()
-    for pose in range(GT_NUM_POSES):
-        assert len(rows[pose]) == 1, "one strip per row"
-        segment: Float64[ndarray, "2 3"] = np.asarray(rows[pose][0], dtype=np.float64)
-        np.testing.assert_allclose(segment, path_xyz[[max(pose - 1, 0), pose]], atol=1e-6)
+    pose_ns: list[int] = rig.column(0).cast(pa.int64()).to_pylist()
+    video: str = schema.video_path(0, 0)
+    frame_ns: list[int] = column_rows(read_back(base_target), f"{video}:VideoStream:sample").column(0).cast(pa.int64()).to_pylist()
+    last_pose_by_frame: set[int] = {max(t for t in pose_ns if t <= frame) for frame in frame_ns if pose_ns[0] <= frame <= pose_ns[-1]}
+    assert segments.column(0).cast(pa.int64()).to_pylist() == sorted(last_pose_by_frame | {pose_ns[-1]}), "a row at each frame's last pose"
+    assert segments.num_rows < GT_NUM_POSES
+    rows: list[Float64[ndarray, "p 3"]] = [np.asarray(row[0], dtype=np.float64) for row in segments.column(1).to_pylist()]
+    assert all(len(row) == 1 for row in segments.column(1).to_pylist()), "one strip per row"
+    np.testing.assert_allclose(np.concatenate([rows[0][1:], *(row[1:] for row in rows[1:])]), poses_xyz, atol=1e-6, err_msg="every pose once")
+    np.testing.assert_allclose(path_xyz, np.stack([rows[0][0], *(row[-1] for row in rows)]), atol=1e-6, err_msg="the whole path: pose 0, each row's end")
 
     static: dict[str, list[object]] = store.reader(index=None, contents=trail).to_arrow_table().to_pylist()[0]
     assert static[f"{trail}:LineStrips3D:radii"] == [-TRAIL_RADIUS_UI_POINTS], "the stroke is screen-space, not metric"

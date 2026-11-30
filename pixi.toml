@@ -1400,6 +1400,10 @@ sapiens2-src = { path = "recipes/sapiens2-src" }
 python = "3.12.*"
 # dataforge.datasets imports its HTTP transport at module load.
 requests = "*"
+# dataforge.datasets also imports these two at module load (gen_humanego_depth, insta360); without them
+# every selfcap-curate module that reaches dataforge.datasets fails to import.
+depth-png = { path = "packages/depth-png" }
+insta360-io = { path = "packages/insta360-io" }
 tyro = ">=0.9.1,<0.10"
 # The EgoHand loader reads pinned HF safetensors.
 huggingface_hub = "*"
