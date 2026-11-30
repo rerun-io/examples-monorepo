@@ -54,6 +54,12 @@ def test_every_entry_that_matches_nothing_is_named_in_one_error() -> None:
         select("index", "MIO99", "quest")
 
 
+def test_an_empty_selection_is_an_error_not_an_empty_run() -> None:
+    # ``msd --sequences`` with no value parses to (); converting nothing and exiting cleanly would hide the mistake.
+    with pytest.raises(ValueError, match="names no sequence"):
+        MsdConfig(sequences=()).setup().select(DISCOVERED)
+
+
 def test_cli_takes_the_selection_after_the_dataset_as_one_list() -> None:
     config = tyro.cli(convert.Config, args=["msd", "--device", "g2", "--sequences", "MIO01", "index/MIO02"])
     assert isinstance(config.dataset, MsdConfig)

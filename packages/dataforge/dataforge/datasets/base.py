@@ -110,10 +110,12 @@ def select_sequences(  # noqa: UP047 — beartype requires legacy generics
     together for prefetch) and holds each sequence once, however many entries match it. None keeps every pair.
 
     Raises:
-        ValueError: One or more entries match nothing; the error names every one of them.
+        ValueError: The selection is empty, or one or more entries match nothing; the error names every one of them.
     """
     if sequences is None:
         return discovered
+    if not sequences:
+        raise ValueError("--sequences names no sequence: drop it to select every one")
     wanted: set[str] = set(sequences)
     matched: set[str] = set()
     selected: list[tuple[SequenceIdentity, SourceT]] = []
