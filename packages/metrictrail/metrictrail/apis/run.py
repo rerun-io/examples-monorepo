@@ -9,8 +9,8 @@ Inputs: a video (``--benchmark video``), a frame directory named after the seque
 (its ``rgb_0/`` frames are linked under ``<output>/frames/<case>`` so the outputs and DPVO's seed carry upstream's eval
 case name, and its ``groundtruth.csv`` is the GT).
 
-    pixi run -e metrictrail python tools/run.py --input /mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb/desk --benchmark tum \
-        --gt-sequence /mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark/RGBDTUM/rgbd_dataset_freiburg1_desk \
+    pixi run -e metrictrail python tools/run.py --input <frames dir>/TUM/rgb/desk --benchmark tum \
+        --gt-sequence <VSLAM-LAB benchmark dir>/RGBDTUM/rgbd_dataset_freiburg1_desk \
         --output /tmp/mt/desk --seed 1234 --rr-config.save /tmp/mt/desk.rrd --rr-config.headless
 """
 

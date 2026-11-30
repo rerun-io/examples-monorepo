@@ -3,7 +3,7 @@
 ``--family`` picks the catalog dataset: ``mamma-eval`` (the Singles, Extra and Dance sets, MoSh++ ground truth from
 Vicon markers), ``mamma-markerless-dance``, ``mamma-markerless-multiple-people`` and ``mamma-markerless-iphones`` (the
 MAMMA model's own predictions). Layers: base (cameras, AV1 video), body_pose, body_mesh, projections, and for eval masks
-and markers. The release is read in place (``/mnt/nas/datasets/mamma`` on the dl-server) and never modified; download only
+and markers. The release is read in place (``$DATAFORGE_RAW_ROOT/mamma`` by default) and never modified; download only
 verifies it and proves a fetch on one or two sequences. See ``docs/mamma.md``.
 """
 

@@ -86,8 +86,8 @@ One end-to-end run on TUM fr1_xyz (798 frames, about 1 min 40 s on the RTX 5090)
 
 ```bash
 XFORMERS_DISABLED=1 pixi run -e metrictrail --frozen metrictrail-run \
-    --input /mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb/xyz --benchmark tum \
-    --gt-sequence /mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark/RGBDTUM/rgbd_dataset_freiburg1_xyz \
+    --input <frames dir>/TUM/rgb/xyz --benchmark tum \
+    --gt-sequence <VSLAM-LAB benchmark dir>/RGBDTUM/rgbd_dataset_freiburg1_xyz \
     --output /tmp/mt-xyz --seed 1234 --rr-config.headless --rr-config.save /tmp/mt-xyz/xyz.rrd
 ```
 

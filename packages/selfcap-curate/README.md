@@ -16,28 +16,29 @@ CATALOG=rerun+http://127.0.0.1:51300
 ```
 
 A catalog on another machine also works (for example `rerun+http://dgx-spark:51235`) if it reads
-the run directory at the same path, such as the NAS SSD share `/mnt/nas/ssd-8tb`.
+the run directory at the same path, such as a shared network mount.
+Put the raw data and the run directory on fast storage with room.
 
 **2a. Smoke run: 3 segments (about 5 minutes).**
 
 ```bash
-RAW=/mnt/nas/ssd-8tb/selfcap/raw/easy26-smoke
+RAW=<raw dir>/easy26-smoke
 pixi exec --spec huggingface_hub hf download pablovela5620/selfcap-easy26-raw --repo-type dataset \
   --revision 12de5d4fa29aa443298e8f6ac560ad5a72c9815a --local-dir $RAW/selfcap \
   --include 'cut/2025-11-25/426c5f35-*/**' --include 'cut/2025-12-23/4444205e-*/**' --include 'cut/2025-12-23/d3dc7bbf-*/**'
 pixi run -e selfcap-curate --frozen selfcap-run --raw-root $RAW \
-  --run-root /mnt/nas/ssd-8tb/selfcap/runs/easy26-smoke-$(date +%Y%m%d-%H%M) \
+  --run-root <run dir>/easy26-smoke-$(date +%Y%m%d-%H%M) \
   --catalog-url $CATALOG --dataset selfcap-easy26-smoke-$(date +%Y%m%d-%H%M)
 ```
 
 **2b. Full easy set: 26 segments (5.5 GB download, about 30 minutes).**
 
 ```bash
-RAW=/mnt/nas/ssd-8tb/selfcap/raw/easy26
+RAW=<raw dir>/easy26
 pixi exec --spec huggingface_hub hf download pablovela5620/selfcap-easy26-raw --repo-type dataset \
   --revision 12de5d4fa29aa443298e8f6ac560ad5a72c9815a --local-dir $RAW/selfcap
 pixi run -e selfcap-curate --frozen selfcap-run --raw-root $RAW \
-  --run-root /mnt/nas/ssd-8tb/selfcap/runs/easy26-$(date +%Y%m%d-%H%M) \
+  --run-root <run dir>/easy26-$(date +%Y%m%d-%H%M) \
   --catalog-url $CATALOG --dataset selfcap-easy26-$(date +%Y%m%d-%H%M)
 ```
 

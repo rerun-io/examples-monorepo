@@ -153,7 +153,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 | Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch over about 100 lines is logic and becomes an upstream proposal instead |
 | Default | here (native + web) | one place per surface |
 
-Design: `/mnt/nas/ssd-8tb/scratch/canonical-viewer/DESIGN.md`.
+Design notes: `DESIGN.md`, kept outside the repository.
 
 ## How it works
 

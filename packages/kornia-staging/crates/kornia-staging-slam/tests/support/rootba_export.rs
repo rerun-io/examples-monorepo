@@ -3,10 +3,9 @@
 //! device lane's band and speed lanes (`kornia-staging-gpu/tests/gba_lanes.rs`)
 //! and a consumer's driver golden, each through `#[path]`.
 //! Assets: `<runs>/<SEQ>/map/{map,pose_graph}.json` and
-//! `output.<SEQ>.{balpgf,balpgd}.log` (default runs root
-//! `/mnt/nas/ssd-8tb/scratch/rootslam/runs`, override `GBA_EXPORT_RUNS`), and
-//! the RootSLAM Basalt calibrations (default `~/0Dev/forks/rootslam/data`,
-//! override `GBA_EXPORT_CALIB`). A missing asset panics and names it.
+//! `output.<SEQ>.{balpgf,balpgd}.log` (default runs root in `runs_root`,
+//! override `GBA_EXPORT_RUNS`), and the RootSLAM Basalt calibrations (default
+//! in `calib_path`, override `GBA_EXPORT_CALIB`). A missing asset panics and names it.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 use std::{
     collections::HashMap,

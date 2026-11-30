@@ -26,8 +26,8 @@
 
 ```bash
 source ~/.secrets.env
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gsi-six-view
-R=/mnt/nas/ssd-8tb/downloads/gsi/egocentric-six-view-10h
+export DATAFORGE_OUTPUT_ROOT=<rrd dir>   # layer rrds (default data/dataforge/rrd): fast storage with room
+R=<raw dir>/gsi-six-view   # raw downloads: fast storage with room
 pixi run -e dataforge --frozen dataforge-download --list-remote gsi-six-view --root $R   # every episode, from the manifest
 pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R --sequences <episode_id> ...
 pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R                  # the whole edition

@@ -168,11 +168,11 @@ subset against 10 % of the release.
 ## Run
 
 ```bash
-pixi run -e dataforge --frozen dataforge-download gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gen-humanego
+pixi run -e dataforge --frozen dataforge-download gen-humanego --root <raw dir>/gen-humanego   # raw data: fast storage with room
+export DATAFORGE_OUTPUT_ROOT=<rrd dir>   # layer rrds (default data/dataforge/rrd): fast storage with room
 export HF_XET_CHUNK_CACHE_SIZE_BYTES=0     # no hf_xet chunk cache under ~/.cache/huggingface
 for i in 0 1 2 3 4 5 6 7; do              # one transient user unit per shard, each with MemoryMax=24G
-  pixi run -e dataforge --frozen dataforge-convert gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw \
+  pixi run -e dataforge --frozen dataforge-convert gen-humanego --root <raw dir>/gen-humanego \
     --budget-tb 1.0 --shard-index $i --num-shards 8
 done
 pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://dgx-spark:51235 --catalog-name dataforge-gen-humanego-subset gen-humanego

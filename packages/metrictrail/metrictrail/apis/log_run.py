@@ -5,8 +5,8 @@ from the run's input, GT from a VSLAM-LAB sequence. The live intermediates (DINO
 only while the pipeline runs (``metrictrail run``); their tiles say so.
 
     pixi run -e metrictrail python tools/log_run.py --run-dir <vipe_out> --name desk \
-        --input /mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb/desk --benchmark tum \
-        --gt-sequence /mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark/RGBDTUM/rgbd_dataset_freiburg1_desk \
+        --input <frames dir>/TUM/rgb/desk --benchmark tum \
+        --gt-sequence <VSLAM-LAB benchmark dir>/RGBDTUM/rgbd_dataset_freiburg1_desk \
         --label upstream --rr-config.save desk.rrd --rr-config.headless
 """
 

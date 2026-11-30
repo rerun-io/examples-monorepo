@@ -15,7 +15,7 @@
 //     -lopencv_features2d -ltbb -o basalt_brief_dump
 //   ./basalt_brief_dump packages/kornia-staging/fixtures/frames/frame_00{0,1,2}_cam{0,1}.pgm > basalt_brief.txt
 //   pixi run -e slam-rs-dev python packages/kornia-staging/fixtures/basalt_brief/basalt_brief_to_rrd.py \
-//     --dump basalt_brief.txt --out /mnt/nas/ssd-8tb/scratch/slam-rs-rootslam/fixtures/b1/basalt_brief.rrd
+//     --dump basalt_brief.txt --out <fixtures dir>/b1/basalt_brief.rrd
 //
 // Inputs (all reproduced by the Rust test): each PGM widened to u16 with `v << 8`, then one synthetic u16 image
 // (xorshift32 seeded 12345, `state >> 16`, then an integer 3x3 box mean). Keypoints on an 11-pixel grid with
