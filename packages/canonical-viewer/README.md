@@ -23,11 +23,11 @@ apps, pages and agents all open this one build.
   </tr>
   <tr>
     <td><img src="media/sog-lod.gif" alt="PlayCanvas Skatepark pulling back to a wide view, LOD off and LOD on side by side, same picture"></td>
-    <td><img src="media/hexels.gif" alt="Hexels Garden scene turning in rerun-canonical"></td>
+    <td><img src="media/hexels.gif" alt="Hexels Garden: zoom onto the table, every hexel shrinks to 60 % so the hexagon tiles show, the scene turns a little, then they grow back"></td>
   </tr>
   <tr>
     <td><b>SOG LOD</b> (PlayCanvas Skatepark): coarser levels where splats project below 1 px; <b>3.6x faster</b> at this wide view.</td>
-    <td><b>Hexels</b> (Mip-NeRF 360 Garden): planar hexagons with a colour field each; stock draws only their centres.</td>
+    <td><b>Hexels</b> (Mip-NeRF 360 Garden): flat hexagons, each with its own colour gradient, tile the surface (shrunk to 60 % here); stock draws only their centres.</td>
   </tr>
   <tr>
     <td colspan="2"><img src="media/depth-video.gif" alt="ARKitScenes capture: mesh and depth cloud in 3D, RGB video, colormapped depth video"></td>
@@ -277,7 +277,9 @@ Captured with the `rerun-viewer-validation` skill's `rrd_to_video.py`, from `rer
 `rerun` 0.44.0 (`--rerun-bin rerun-canonical` or `--rerun-bin rerun`). The splats, LOD, hexels and depth video come
 from an RTX 5090 (Vulkan). AV1 comes from a DGX Spark (GB10, linux-aarch64), where stock is conda-forge `rerun-sdk`
 0.44.0. Splat scenes turn under a fixed eye. The LOD GIF runs one binary twice on the same camera path:
-`GSPLAT_LOD_MODE=off` (left) and the default (right).
+`GSPLAT_LOD_MODE=off` (left) and the default (right). The hexels GIF changes only the logged data, not the renderer:
+the eye moves onto the table, then later frames log the entity's `Hexels3D:scales` again, down to 60 % (with sharper edges),
+so gaps open between the tiles; it is captured at `--fps 6`, and `mpdecimate` merges the still frames.
 
 ```bash
 python rrd_to_video.py --rrd scene.rrd --rbl scene.rbl --rerun-bin rerun-canonical --timeline frame --fps 15 \
