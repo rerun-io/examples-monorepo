@@ -103,9 +103,11 @@ the whole edition takes about 2.4 h.
   `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame).
 - `hand_mesh`: GSI's skinned MANO vertices in the world frame, on the frames GSI marks usable.
 - `projections`: `coco133_uv_projected` of every view, through its pinhole, NaN off the image.
-- The base is compacted with the object-store profile plus `fix_keyframe`. GSI logs `is_keyframe=false` on every
-  non-key sample, which Rerun 0.42 rejects (the flag is a sparse marker), and the optimizer then leaves the video
-  un-batched; `fix_keyframe` derives the flags from the H.265 samples.
+- The base streams GSI's chunks in one pass, in GSI's own layout (already GOP-sized, 66-132 samples a chunk): nothing is
+  materialized or re-chunked, so each video byte is read once and written once. GSI logs `is_keyframe=false` on every
+  non-key sample, which Rerun rejects (the flag is a sparse marker); the retime map nulls those cells, so only the
+  keyframes carry the flag (on the 100 smoke-100 episodes, the same flags `fix_keyframe` derived from the H.265 samples).
+  The retime is a chunk map rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline.
 - Default blueprint: the hands, frustums with their videos, the path (thin, dim) and the last 10 s of trail
   (`blueprints.trail_window_range`) in a view that rides the rig, beside the six
   views in eye, front and side pairs; each view shows its video, its `coco133_uv_projected` and both meshes. Table
