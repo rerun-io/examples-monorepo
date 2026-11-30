@@ -33,17 +33,34 @@ What reaches slam-rs:
   ran the double-sphere calibration `euroc_ds_calib.json`; slam-rs parses a DS
   calibration but does not project it yet, so the camera models and
   extrinsics differ between the two runs;
-- IMU noise: Basalt's sigmas from `crates/slam-rs/tests/fixtures/euroc_ds_calib.json`
+- IMU noise: Basalt's sigmas from `euroc_ds_calib.json`
   (`accel_noise_std` 0.016, `gyro_noise_std` 0.000282, `accel_bias_std` 0.001,
-  `gyro_bias_std` 0.0001, 200 Hz), the model RootSLAM ran, in place of the
-  layer the converter writes from `imu0/sensor.yaml` (accel 0.002, gyro
-  0.00016968, accel walk 0.003, gyro walk 0.000019393). The reason is an A/B
-  on all 11 sequences (GPU lane, `fast`, SE(3) ATE in cm, sensor.yaml →
-  Basalt): MH 11.95 → 7.75 (group mean), V1 V1_02 diverges (the estimate
-  spans 11 km; a second draw gave the same trajectory) → 5.63, V2 14.88 →
-  10.47; Basalt's model is better on 10 of 11 (MH_03 6.27 → 7.12 is the
-  exception). This is the opposite of TUM-VI's result below, so each dataset
-  keeps the model its A/B chose. The applied time shift is 0;
+  `gyro_bias_std` 0.0001, 200 Hz), the model RootSLAM ran, which dataforge's
+  converter writes as the `sensor_metadata` layer in place of `imu0/sensor.yaml`'s
+  (accel 0.002, gyro 0.00016968, accel walk 0.003, gyro walk 0.000019393). The
+  reason is an A/B on all 11 sequences (GPU lane, `fast`, SE(3) ATE in cm,
+  sensor.yaml → Basalt):
+
+  | sequence | sensor.yaml | Basalt |
+  | --- | --- | --- |
+  | MH_01_easy | 8.51 | 3.46 |
+  | MH_02_easy | 5.29 | 4.06 |
+  | MH_03_medium | 6.27 | 7.12 |
+  | MH_04_difficult | 14.59 | 9.05 |
+  | MH_05_difficult | 25.07 | 15.05 |
+  | V1_01_easy | 5.35 | 4.69 |
+  | V1_02_medium | 341644.66 (diverged) | 5.27 |
+  | V1_03_difficult | 8.83 | 6.93 |
+  | V2_01_easy | 3.60 | 3.38 |
+  | V2_02_medium | 6.83 | 5.09 |
+  | V2_03_difficult | 34.22 | 22.93 |
+
+  Basalt's model is better on 10 of 11; with sensor.yaml's V1_02 diverges (the
+  estimate spans 11 km; a second draw gave the identical trajectory). This is the
+  opposite of TUM-VI's result below, so each dataset keeps the model its A/B
+  chose. dataforge's `docs/euroc.md` has the untested hypothesis (no static
+  biases are carried, and sensor.yaml's tight gyro bias walk cannot absorb
+  Basalt's 0.077 rad/s z bias) and the follow-up. The applied time shift is 0;
 - not carried: the ds calibration's static biases `calib_accel_bias` (y 0.12
   m/s²) and `calib_gyro_bias` (z 0.077 rad/s), which Basalt subtracts from
   every sample. The catalog path starts from zero static bias and feeds the
@@ -53,17 +70,13 @@ Ground truth is `mav0/state_groundtruth_estimate0/data.csv` (world_T_imu0,
 200 Hz); it starts 0.9-2.4 s after the first frame and ends about 1 s before
 the last.
 
-Convert, register, and swap in Basalt's IMU model (from the repository root;
-the output root must be an absolute path the catalog server can read):
+Convert and register (from the repository root; the output root must be an
+absolute path the catalog server can read):
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<absolute rrd root>
 pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc --root <dir holding MH_01_easy/ ...>
-pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog> euroc --root <same dir>
-pixi run -e slam-rs slam-rs-import-imu-calibration --dataset euroc --catalog <catalog> --applied-time-shift-ns 0 --no-register \
-  --calibration crates/slam-rs/tests/fixtures/euroc_ds_calib.json --output-dir $DATAFORGE_OUTPUT_ROOT/sensor_metadata-basalt
-pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <catalog> --catalog-name euroc --layer sensor_metadata \
-  --files $DATAFORGE_OUTPUT_ROOT/sensor_metadata-basalt/*.rrd
+pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog> euroc --root <same dir>   # base + gt + sensor_metadata
 ```
 
 The eleven segments are the `euroc` tier of `benchmarks.toml`, with no baseline

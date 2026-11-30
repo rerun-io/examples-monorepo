@@ -5,11 +5,12 @@ from __future__ import annotations
 import tyro
 
 from dataforge.datasets.aria_gen2_pilot import AriaGen2PilotConfig
+from dataforge.datasets.asl_euroc import EurocConfig
+from dataforge.datasets.asl_tumvi import TumViConfig
 from dataforge.datasets.assembly101 import Assembly101Config
 from dataforge.datasets.base import DataforgeDatasetConfig
 from dataforge.datasets.egoexo4d import Egoexo4dConfig
 from dataforge.datasets.epfl import EpflConfig
-from dataforge.datasets.euroc_mav import EurocConfig
 from dataforge.datasets.gen_humanego import GenHumanEgoConfig
 from dataforge.datasets.genrobot import GenrobotConfig
 from dataforge.datasets.gsi_six_view import GsiSixViewConfig
@@ -24,7 +25,6 @@ from dataforge.datasets.robocap import RobocapConfig
 from dataforge.datasets.selfcap import SelfcapConfig
 from dataforge.datasets.show3d import Show3dConfig
 from dataforge.datasets.tartanair import TartanAirConfig
-from dataforge.datasets.tumvi import TumViConfig
 from dataforge.datasets.umetrack import UmetrackConfig
 from dataforge.datasets.vslam_lab import VslamLabConfig
 from dataforge.datasets.wildcap import WildcapConfig

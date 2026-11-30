@@ -9,7 +9,7 @@ Every ``dataset-<name>_512_16`` directory of the TUM Visual-Inertial benchmark h
     dso/camchain.yaml                              Kalibr: equidistant (KB4) intrinsics and T_cam_imu per camera
     dso/imu_config.yaml                            Kalibr IMU noise model (the inflated values, as the file states)
 
-The csvs are EuRoC-style, so ``dataforge.euroc`` decodes them and ``dataforge.asl`` pairs and converts them. The two
+The csvs are EuRoC-style, so ``dataforge.euroc`` decodes them and ``dataforge.datasets.asl`` pairs and converts them. The two
 yaml files are records read whole, so each is a pyserde record; unknown keys are allowed (their schema is not ours to
 police). Kalibr states ``T_cam_imu``; the rig frame is the IMU frame, so a camera's rig pose is its inverse (basalt's
 ``T_imu_cam``).

@@ -563,7 +563,7 @@ arm the panorama centre is the IMU origin.
 
 EuRoC MAV and TUM-VI ship each sequence as the same `mav0/` tree (ETH ASL's
 format: `cam<N>/data.csv` + PNGs, `imu0/data.csv`, a pose csv), so one
-converter, `dataforge/asl.py`, writes both. Each dataset is an `AslLayout` on its
+converter, `datasets/asl.py`, writes both. Each dataset is an `AslLayout` on its
 config: where its calibration is and how it reads, which csv is the ground
 truth, its noise model, its world's up axis and the follow view. A third
 dataset in this format is one more layout. Both keep only the frames the two
@@ -575,7 +575,7 @@ place.
 
 #### EuRoC MAV (euroc)
 
-`datasets/euroc_mav.py` converts the raw ASL tree, one directory per sequence
+`datasets/asl_euroc.py` converts the raw ASL tree, one directory per sequence
 (`MH_01_easy` ... `V2_03_difficult`, each sequence zip extracted under
 `--root`). One sequence is three layers under `euroc__<name>`:
 
@@ -587,9 +587,11 @@ place.
 - `gt`: `state_groundtruth_estimate0`, world_T_imu0 at 200 Hz, every sample
   (ASL's fit of the Vicon or Leica poses and the IMU). It starts 0.9-2.4 s
   after the first frame and ends about 1 s before the last; one span;
-- `sensor_metadata`: `imu0/sensor.yaml`'s noise model as `ImuCalibration` on
-  the IMU node, with `applied_time_shift_ns` 0 (slam-rs's
-  `docs/reproduce.md`, EuRoC, compares it with Basalt's tuned sigmas).
+- `sensor_metadata`: Basalt's EuRoC IMU noise model (`euroc_ds_calib.json`) as
+  `ImuCalibration` on the IMU node, with `applied_time_shift_ns` 0, not the
+  values in `imu0/sensor.yaml`: an 11-sequence slam-rs A/B chose it
+  ([docs/euroc.md](docs/euroc.md) has both value sets, the A/B and the
+  follow-up).
 
 Stereo pairs on the raw tree: eight sequences have the same stamps in both
 cameras; MH_04_difficult drops 1 cam0 frame (2032 pairs), V1_02_medium 1 cam1
@@ -606,9 +608,9 @@ pixi run -e dataforge --frozen dataforge-register euroc --root <same dir>
 
 #### TUM-VI (tum-vi)
 
-`datasets/tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
+`datasets/asl_tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
 release (`dataset-<name>_512_16/`, extracted by hand under `--root`), with the
-readers in `tumvi_source.py`. One sequence is three layers under
+readers in `asl_tumvi_source.py`. One sequence is three layers under
 `tum-vi__<name>` (`room1`, `magistrale4`, ...):
 
 - `base`: cam0 and cam1 as AV1 videos at their KB4 pinholes (Kalibr's

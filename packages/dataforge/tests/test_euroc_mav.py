@@ -1,4 +1,4 @@
-"""euroc: EuRoC MAV's raw ASL tree → base, gt and sensor_metadata layers, through the shared ASL path (``dataforge.asl``).
+"""euroc: EuRoC MAV's raw ASL tree → base, gt and sensor_metadata layers, through the shared ASL path (``dataforge.datasets.asl``).
 
 The unit tests write tiny sequence trees (EuRoC's own sensor.yaml files and csv headers, synthetic 8-bit frames) and
 read the layers back the way a consumer does. Encoding needs NVENC, so a whole conversion is an integration test; the
@@ -20,10 +20,10 @@ from jaxtyping import Float64, UInt8
 from numpy import ndarray
 
 from dataforge import paths, schema
-from dataforge.asl import AslDataset, StereoFrames, pair_stereo
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, follow_frame
 from dataforge.datasets import dataset_defaults
-from dataforge.datasets.euroc_mav import FOLLOW, EurocConfig, read_imu_sensor, read_sensor_cameras
+from dataforge.datasets.asl import AslDataset, StereoFrames, pair_stereo
+from dataforge.datasets.asl_euroc import FOLLOW, EurocConfig, read_imu_sensor, read_sensor_cameras
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
 
@@ -162,16 +162,11 @@ def test_a_camera_with_another_distortion_model_is_refused_naming_the_file(tmp_p
         read_sensor_cameras(mav0)
 
 
-def test_the_imu_noise_model_is_the_files_own_values(tmp_path: Path) -> None:
+def test_the_imu_sensor_yaml_reads_as_the_file_states_it(tmp_path: Path) -> None:
+    """Kept readable for the A/B follow-up (docs/euroc.md), though the layer carries Basalt's model."""
     imu = read_imu_sensor(write_sensors(tmp_path / "mav0") / "imu0/sensor.yaml")
-    assert (imu.gyro_noise_density, imu.gyro_bias_random_walk, imu.accel_noise_density, imu.accel_bias_random_walk, imu.rate_hz) == (
-        1.6968e-04,
-        1.9393e-05,
-        2.0e-3,
-        3.0e-3,
-        200.0,
-    )
-    assert imu.source is not None and "imu0/sensor.yaml" in imu.source
+    noise: tuple[float, ...] = (imu.gyroscope_noise_density, imu.gyroscope_random_walk, imu.accelerometer_noise_density, imu.accelerometer_random_walk)
+    assert (*noise, imu.rate_hz) == (1.6968e-04, 1.9393e-05, 2.0e-3, 3.0e-3, 200.0)
 
 
 def test_an_imu_that_is_not_the_body_frame_is_refused(tmp_path: Path) -> None:
@@ -274,7 +269,8 @@ def test_the_gt_trail_is_a_row_per_stereo_pair_not_per_camera_frame(tmp_path: Pa
     assert not any(0 <= CAM1_ONLY - time < 5_000_000 for time in times)
 
 
-def test_sensor_metadata_is_the_imu_sensor_yaml_and_a_zero_time_shift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sensor_metadata_is_basalts_euroc_model_not_the_sensor_yaml_and_a_zero_time_shift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Basalt's euroc_ds_calib.json sigmas, the model RootSLAM ran; its source says so and why (docs/euroc.md)."""
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = euroc_sequence(tmp_path / "raw")
     built: AslDataset = dataset(tmp_path / "raw")
@@ -286,12 +282,15 @@ def test_sensor_metadata_is_the_imu_sensor_yaml_and_a_zero_time_shift(tmp_path: 
 
     imu: ImuCalibration = ImuCalibration.from_catalog(table, schema.imu_path(0, 0))
     assert (imu.gyro_noise_density, imu.accel_noise_density, imu.gyro_bias_random_walk, imu.accel_bias_random_walk, imu.rate_hz) == (
-        1.6968e-04,
-        2.0e-3,
-        1.9393e-05,
-        3.0e-3,
+        0.000282,
+        0.016,
+        0.0001,
+        0.001,
         200.0,
     )
+    assert imu.source is not None
+    for named in ("euroc_ds_calib.json", "sha256=ad8c5a18c48c55dacf61d18ebbc18cd7d4f3acccd5840bd5a5cd8646adb6271c", "imu0/sensor.yaml", "docs/euroc.md"):
+        assert named in imu.source
     assert table.column(f"{schema.imu_path(0, 0)}:applied_time_shift_ns").to_pylist()[0] == [0]
 
 

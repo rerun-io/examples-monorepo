@@ -1,8 +1,8 @@
-"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark) from its raw tree, through ``dataforge.asl``.
+"""EuRoC MAV (ETH ASL's micro aerial vehicle benchmark) from its raw tree, through ``dataforge.datasets.asl``.
 
 One directory per sequence (``MH_01_easy`` ... ``V2_03_difficult``) becomes ``euroc__<name>``. What EuRoC states beyond
 the shared tree: each camera's ``cam<N>/sensor.yaml`` (pinhole, radial-tangential, ``T_BS`` = body_T_cam), the IMU's
-``imu0/sensor.yaml`` (noise model; ``T_BS`` identity, so the body frame is the rig frame) and the ground truth
+``imu0/sensor.yaml`` (``T_BS`` identity, so the body frame is the rig frame; the layer carries ``BASALT_IMU``) and the ground truth
 ``state_groundtruth_estimate0`` (world_T_imu0, 200 Hz). README, "EuRoC MAV (euroc)", has the measured facts and what is
 not converted.
 """
@@ -22,8 +22,8 @@ from simplecv.imu_calibration import ImuCalibration
 from yaml import YAMLError
 
 from dataforge import paths
-from dataforge.asl import NUM_CAMERAS, AslConfig, AslLayout
 from dataforge.basalt import CalibratedCamera, FollowFrame, Radtan8Intrinsics, rig_pose
+from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
@@ -117,8 +117,11 @@ def read_sensor_cameras(mav0: Path) -> tuple[CalibratedCamera, ...]:
     return tuple(cameras)
 
 
-def read_imu_sensor(path: Path) -> ImuCalibration:
-    """``imu0/sensor.yaml``'s noise model, as the sensor_metadata layer carries it.
+def read_imu_sensor(path: Path) -> ImuSensor:
+    """``imu0/sensor.yaml``, checked: the IMU must be the body frame.
+
+    Its noise values are not what the sensor_metadata layer carries (``BASALT_IMU``, docs/euroc.md says why); they stay
+    readable here for the A/B that would revisit that.
 
     Raises:
         ValueError: The file is not an EuRoC IMU, or its ``T_BS`` is not identity (the rig frame is the IMU frame and
@@ -130,14 +133,29 @@ def read_imu_sensor(path: Path) -> ImuCalibration:
         raise ValueError(f"{path}: not an EuRoC IMU: {error}") from error
     if not np.allclose(sensor.body_T_imu, np.eye(4)):
         raise ValueError(f"{path}: the IMU is not the body frame (T_BS is not identity), so the cameras' T_BS are not rig poses")
-    return ImuCalibration(
-        gyro_noise_density=sensor.gyroscope_noise_density,
-        accel_noise_density=sensor.accelerometer_noise_density,
-        gyro_bias_random_walk=sensor.gyroscope_random_walk,
-        accel_bias_random_walk=sensor.accelerometer_random_walk,
-        rate_hz=sensor.rate_hz,
-        source="EuRoC mav0/imu0/sensor.yaml (ADIS16448 noise model as the dataset ships it)",
-    )
+    return sensor
+
+
+BASALT_IMU: ImuCalibration = ImuCalibration(
+    gyro_noise_density=0.000282,
+    accel_noise_density=0.016,
+    gyro_bias_random_walk=0.0001,
+    accel_bias_random_walk=0.001,
+    rate_hz=200.0,
+    source=(
+        "Basalt's EuRoC calibration euroc_ds_calib.json (sha256=ad8c5a18c48c55dacf61d18ebbc18cd7d4f3acccd5840bd5a5cd8646adb6271c; "
+        "the estimator settings RootSLAM ran EuRoC with); EuRoC's own imu0/sensor.yaml values deliberately not used: "
+        "packages/dataforge/docs/euroc.md"
+    ),
+)
+"""The noise model every EuRoC sensor_metadata layer carries: Basalt's tuned sigmas (isotropic; its static biases are not
+carried), chosen over imu0/sensor.yaml's by an 11-sequence slam-rs A/B. docs/euroc.md has both value sets and the A/B."""
+
+
+def imu_calibration(sequence: Path) -> ImuCalibration:
+    """``BASALT_IMU``, once ``imu0/sensor.yaml`` confirms the IMU is the body frame the cameras are posed in."""
+    read_imu_sensor(sequence / "mav0/imu0/sensor.yaml")
+    return BASALT_IMU
 
 
 EUROC: AslLayout = AslLayout(
@@ -154,7 +172,7 @@ EUROC: AslLayout = AslLayout(
         GT_CSV,
     ),
     read_cameras=lambda sequence: read_sensor_cameras(sequence / "mav0"),
-    read_imu_calibration=lambda sequence: read_imu_sensor(sequence / "mav0/imu0/sensor.yaml"),
+    read_imu_calibration=imu_calibration,
     gt_csv=GT_CSV,
     gt_source="state_groundtruth_estimate0 (Vicon / Leica MS50 fused with the IMU, world_T_imu0)",
     # Measured on all 11: the accelerometer read through the gt rotation averages +z at 0.998-1.0 of its norm.

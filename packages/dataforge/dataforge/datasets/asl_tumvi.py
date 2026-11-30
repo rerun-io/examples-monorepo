@@ -1,7 +1,7 @@
-"""TUM-VI (the TUM Visual-Inertial benchmark, 512x512 16-bit release): an ASL-format dataset (``dataforge.asl``).
+"""TUM-VI (the TUM Visual-Inertial benchmark, 512x512 16-bit release): an ASL-format dataset (``dataforge.datasets.asl``).
 
-Each local ``dataset-<name>_512_16`` directory (``tumvi_source`` describes the layout) becomes ``tum-vi__<name>``, with
-the layers ``dataforge.asl`` describes. What TUM-VI adds to the shared path:
+Each local ``dataset-<name>_512_16`` directory (``asl_tumvi_source`` describes the layout) becomes ``tum-vi__<name>``, with
+the layers ``dataforge.datasets.asl`` describes. What TUM-VI adds to the shared path:
 
 * the cameras are Kalibr's ``dso/camchain.yaml``: KB4 (equidistant) pinholes, ``rig_T_cam`` = ``T_cam_imu`` inverted.
   The 16-bit PNGs go to the encoder as they are. They carry ~12 significant bits (values in steps of 16); the 8-bit
@@ -21,9 +21,9 @@ from typing import ClassVar
 from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import paths
-from dataforge.asl import AslConfig, AslLayout
 from dataforge.basalt import FollowFrame
-from dataforge.datasets.tumvi_source import ImuNoise, read_camchain, read_imu_noise
+from dataforge.datasets.asl import AslConfig, AslLayout
+from dataforge.datasets.asl_tumvi_source import ImuNoise, read_camchain, read_imu_noise
 
 
 def sequence_name(directory: Path) -> str:

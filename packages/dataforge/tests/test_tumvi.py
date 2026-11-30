@@ -22,11 +22,11 @@ from jaxtyping import Float64, UInt8, UInt16
 from numpy import ndarray
 
 from dataforge import paths, schema
-from dataforge.asl import AslDataset, GtSpan, StereoFrames, gt_spans, pair_stereo
 from dataforge.basalt import CalibratedCamera, Kb4Intrinsics
 from dataforge.datasets import dataset_defaults
-from dataforge.datasets.tumvi import TumViConfig
-from dataforge.datasets.tumvi_source import read_camchain, read_imu_noise
+from dataforge.datasets.asl import AslDataset, GtSpan, StereoFrames, gt_spans, pair_stereo
+from dataforge.datasets.asl_tumvi import TumViConfig
+from dataforge.datasets.asl_tumvi_source import read_camchain, read_imu_noise
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
 
