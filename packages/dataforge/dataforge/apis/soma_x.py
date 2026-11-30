@@ -160,29 +160,13 @@ def write_segment(
         )
 
 
-def segment_record(dataset: DataforgeDataset, identity: SequenceIdentity, target: Path, timer: SequenceTimer, error: str | None) -> ConvertRecord:
-    """One segment's line in ``timing/soma_x.jsonl``."""
-    return ConvertRecord(
-        dataset=dataset.config.name,
-        recording_id=identity.recording_id,
-        converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{soma_x.SOMA_X_REVISION[:12]}",
-        started_at=timer.started_at,
-        stage_s=timer.stage_s,
-        total_s=timer.total_s,
-        capture_s=None,
-        layer_bytes={paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {},
-        host=gethostname(),
-        skipped=False,
-        error=error,
-    )
-
-
 def failure_text(future: Future) -> str | None:
-    """A future's failure as ``Type: message``, once it is done; a beartype violation is raised, not recorded."""
+    """A future's failure as ``Type: message``, once it is done. A beartype violation, or a ``BaseException`` that is not an
+    ``Exception`` (``KeyboardInterrupt``, ``SystemExit``), is raised, not recorded."""
     failure: BaseException | None = future.exception()
     if failure is None:
         return None
-    if BeartypeException and isinstance(failure, BeartypeException):
+    if not isinstance(failure, Exception) or (BeartypeException and isinstance(failure, BeartypeException)):
         raise failure
     return f"{type(failure).__name__}: {failure}"
 
@@ -210,9 +194,24 @@ def main(config: Config) -> None:
     timers: dict[int, SequenceTimer] = {}  # each starts when its read is queued, one segment ahead
     failed: list[str] = []
 
-    def finish(index: int, error: str | None) -> None:
+    def finish(index: int, error: str | None, total_s: float) -> None:
+        """Append the segment's timing record; ``total_s`` is frozen when its last stage ended, not when this runs."""
         identity, _, target = todo[index]
-        append_record(config.output_root / "timing/soma_x.jsonl", segment_record(dataset, identity, target, timers.pop(index), error))
+        timer: SequenceTimer = timers.pop(index)
+        record: ConvertRecord = ConvertRecord(
+            dataset=dataset.config.name,
+            recording_id=identity.recording_id,
+            converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{soma_x.SOMA_X_REVISION[:12]}",
+            started_at=timer.started_at,
+            stage_s=timer.stage_s,
+            total_s=total_s,
+            capture_s=None,
+            layer_bytes={paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {},
+            host=gethostname(),
+            skipped=False,
+            error=error,
+        )
+        append_record(config.output_root / "timing/soma_x.jsonl", record)
         if error is not None:
             print(f"FAILED {identity.recording_id}: {error}")
             failed.append(identity.recording_id)
@@ -223,10 +222,19 @@ def main(config: Config) -> None:
             timers[index] = SequenceTimer()
             return reader.submit(read_segment, dataset, todo[index][1], timers[index])
 
+        def write_timed(index: int, hands: list[soma_x.SourceHand], fitted: tuple[dict[str, soma_x.HandFit], dict[str, soma_x.HandSkeleton]]) -> float:
+            identity, _, target = todo[index]
+            write_segment(dataset, identity, target, hands, fitted, timers[index])
+            return timers[index].total_s
+
+        def finish_write(index: int, future: Future[float]) -> None:
+            error: str | None = failure_text(future)  # waits for the write
+            finish(index, error, future.result() if error is None else timers[index].total_s)
+
         reads: dict[int, Future[list[soma_x.SourceHand]]] = {0: queue_read(0)} if todo else {}
-        writes: list[tuple[int, Future[None]]] = []
-        for index, (identity, _, target) in enumerate(todo):
-            if index + 1 < len(todo):  # read one segment ahead: memory stays bounded at any corpus size
+        writing: tuple[int, Future[float]] | None = None  # one write in flight: it overlaps the next fit, and memory stays bounded
+        for index in range(len(todo)):
+            if index + 1 < len(todo):  # read one segment ahead
                 reads[index + 1] = queue_read(index + 1)
             read: Future[list[soma_x.SourceHand]] = reads.pop(index)
             error: str | None = failure_text(read)  # waits for the read
@@ -238,13 +246,12 @@ def main(config: Config) -> None:
                 except Exception as failure:
                     error = f"{type(failure).__name__}: {failure}"
                 else:
-                    writes.append((index, writer.submit(write_segment, dataset, identity, target, read.result(), fitted, timers[index])))
+                    if writing is not None:
+                        finish_write(*writing)  # the previous write ran during this fit
+                    writing = (index, writer.submit(write_timed, index, read.result(), fitted))
             if error is not None:
-                finish(index, error)
-            while writes and writes[0][1].done():
-                done, future = writes.pop(0)
-                finish(done, failure_text(future))
-        for done, future in writes:
-            finish(done, failure_text(future))  # failure_text waits for the write
+                finish(index, error, timers[index].total_s)
+        if writing is not None:
+            finish_write(*writing)
     if failed:
         raise SystemExit(f"{len(failed)} of {len(identities)} segment(s) failed: {', '.join(failed)}")

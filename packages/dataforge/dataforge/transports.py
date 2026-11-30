@@ -590,10 +590,7 @@ def stream_to(
             written: int = dest.stat().st_size
             if total is not None and written != total:
                 raise ValueError(f"{dest} holds {written} of {total} bytes after fetching {shown}; resuming from there")
-            if hasher is None:
-                return None
-            feed(hasher, dest, hashed, written)
-            return hasher.hexdigest()
+            return None if hasher is None else hasher.hexdigest()  # the resumed prefix and every written block are in it
         except StaleLocalFile:
             raise
         except (requests.RequestException, ValueError) as failure:

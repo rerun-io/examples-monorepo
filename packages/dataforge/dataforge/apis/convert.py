@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
 from socket import gethostname
-from threading import Lock, local
+from threading import local
 
 from simplecv.run_record import RunStart, start_run
 
@@ -172,21 +173,13 @@ def main(config: Config) -> None:
     source_version: str = converter_version()
     root: Path = paths.output_root()
     if config.jobs > 1 or config.processes > 1:
-        records = Lock()
         workers = local()  # convert_one keeps its timer on the dataset: one dataset per worker thread
 
-        def record_one(pair: tuple[SequenceIdentity, object], record: ConvertRecord) -> None:
-            with records:
-                append_record(root / "timing/convert.jsonl", record)
-                if record.error is not None:
-                    print(f"FAILED {pair[0].sequence_key}: {record.error}")
-                    failed.append(pair[0].sequence_key)
-
-        def convert_pair(pair: tuple[SequenceIdentity, object]) -> None:
+        def convert_in_thread(identity: SequenceIdentity, source: object, force: bool, version: str) -> ConvertRecord:
             if not hasattr(workers, "dataset"):
                 workers.dataset = dataset_config.setup()
                 workers.dataset.run = run_start
-            record_one(pair, convert_one(workers.dataset, pair[0], pair[1], force=config.force, version=source_version))
+            return convert_one(workers.dataset, identity, source, force=force, version=version)
 
         if config.processes > 1:
             # One BLAS/OpenMP thread per worker, unless the caller chose: each worker otherwise starts a pool the size of the
@@ -194,20 +187,22 @@ def main(config: Config) -> None:
             # imports numpy while it unpickles its task, so the variables must be in the environment it starts with.
             for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
                 os.environ.setdefault(variable, "1")
-        pool: Executor = (
-            ProcessPoolExecutor(config.processes, mp_context=get_context("spawn"), initializer=start_worker, initargs=(dataset_config, run_start))
-            if config.processes > 1
-            else ThreadPoolExecutor(max_workers=config.jobs)
-        )
+            pool: Executor = ProcessPoolExecutor(
+                config.processes, mp_context=get_context("spawn"), initializer=start_worker, initargs=(dataset_config, run_start)
+            )
+            task: Callable[[SequenceIdentity, object, bool, str], ConvertRecord] = convert_in_worker
+        else:
+            pool, task = ThreadPoolExecutor(max_workers=config.jobs), convert_in_thread
         with pool:
-            if config.processes > 1:
-                futures: dict[Future[ConvertRecord], tuple[SequenceIdentity, object]] = {
-                    pool.submit(convert_in_worker, identity, source, config.force, source_version): (identity, source) for identity, source in selected
-                }
-                for future, pair in futures.items():
-                    record_one(pair, future.result())
-            else:
-                list(pool.map(convert_pair, selected))
+            futures: dict[Future[ConvertRecord], SequenceIdentity] = {
+                pool.submit(task, identity, source, config.force, source_version): identity for identity, source in selected
+            }
+            for future in as_completed(futures):
+                record: ConvertRecord = future.result()
+                append_record(root / "timing/convert.jsonl", record)
+                if record.error is not None:
+                    print(f"FAILED {futures[future].sequence_key}: {record.error}")
+                    failed.append(futures[future].sequence_key)
         if failed:
             raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")
         return
