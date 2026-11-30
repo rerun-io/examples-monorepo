@@ -2225,10 +2225,10 @@ PYREFLY_TARGET = "hexels_bench tools tests"
 
 # hexels_mojo's Mojo kernels, shared by every env that imports hexels_mojo: hexels, and open4dgs / fdanyone-rerun
 # (Open4DGS's trainer uses its fused SSIM). Hidden; hexels-mojo-build is the documented manual name.
-[feature.hexels-mojo]
+[feature.hexels-mojo-kernels]
 platforms = ["linux-64", "linux-aarch64"]
 
-[feature.hexels-mojo.tasks._hexels-mojo-build]
+[feature.hexels-mojo-kernels.tasks._hexels-mojo-build]
 cmd = "mojo build --emit shared-lib -I ../lietorch-mojo/lietorch_mojo/mojo -I hexels_mojo/mojo -o hexels_mojo/_hexels_mojo.so hexels_mojo/mojo/_hexels_mojo.mojo"
 depends-on = ["_lietorch-mojo-build"]
 cwd = "packages/hexels-mojo"
@@ -2238,10 +2238,10 @@ outputs = ["packages/hexels-mojo/hexels_mojo/_hexels_mojo.so"]
 
 # The integration lane of the packages that train with hexels_mojo's fused SSIM (open4dgs, and fdanyone-rerun's 4D
 # person): build the kernels first. Dev envs only; their golden lanes take dev's own task.
-[feature.hexels-mojo-tests]
+[feature.hexels-mojo-kernels-tests]
 platforms = ["linux-64", "linux-aarch64"]
 
-[feature.hexels-mojo-tests.tasks.tests-integration]
+[feature.hexels-mojo-kernels-tests.tasks.tests-integration]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
 depends-on = ["_hexels-mojo-build"]
 description = "Build the Mojo SSIM kernels, then run the package integration tests"
@@ -4841,8 +4841,8 @@ depth-video-viewer-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "depth-video-viewer", no-default-feature = true }
-hexels = { features = ["cuda", "lietorch-mojo", "hexels-mojo", "hexels", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
-hexels-dev = { features = ["cuda", "lietorch-mojo", "hexels-mojo", "hexels", "dev", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
+hexels = { features = ["cuda", "lietorch-mojo", "hexels-mojo-kernels", "hexels", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
+hexels-dev = { features = ["cuda", "lietorch-mojo", "hexels-mojo-kernels", "hexels", "dev", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
 metrictrail = { features = [
     "common",
     "cuda",
@@ -4869,7 +4869,7 @@ fdanyone-rerun = { features = [
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
-    "hexels-mojo",
+    "hexels-mojo-kernels",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
@@ -4882,8 +4882,8 @@ fdanyone-rerun-dev = { features = [
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
-    "hexels-mojo",
-    "hexels-mojo-tests",
+    "hexels-mojo-kernels",
+    "hexels-mojo-kernels-tests",
     "torchcodec",
     "dev",
     "ffmpeg",
@@ -5064,7 +5064,7 @@ open4dgs = { features = [
     "open4dgs",
     "open4dgs-pkg",
     "lietorch-mojo",
-    "hexels-mojo",
+    "hexels-mojo-kernels",
     "open4dgs-init",
     "torchcodec",
     "ffmpeg",
@@ -5076,8 +5076,8 @@ open4dgs-dev = { features = [
     "open4dgs",
     "open4dgs-pkg",
     "lietorch-mojo",
-    "hexels-mojo",
-    "hexels-mojo-tests",
+    "hexels-mojo-kernels",
+    "hexels-mojo-kernels-tests",
     "open4dgs-init",
     "dev",
     "torchcodec",
