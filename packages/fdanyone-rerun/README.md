@@ -21,9 +21,10 @@ pixi run -e fdanyone-rerun fdanyone-app                       # the Gradio app (
 rerun-canonical '<segment URL the run prints at the end>'     # reopen a finished run
 ```
 
-The first run downloads ~21 GB of weights into `$FDANYONE_MODEL_DIR` (default `data/models`; set it in the shell to
-share one copy between checkouts, as our hosts do with `/mnt/nas/ssd-8tb/fdanyone-rerun/models`) and builds the Mojo
-SSIM kernels and the BiRefNet TensorRT engine for this machine; later runs skip all three. The runs register on
+The first run downloads ~21 GB of weights and builds the Mojo SSIM kernels and the BiRefNet TensorRT engine for this
+machine; later runs skip all three. The weights are the manifest in `src/fdanyone/assets.py` (immutable revisions, sizes,
+SHA-256), fetched by `fdanyone_rerun.download` into `$FDANYONE_MODEL_DIR/<revision-digest>` (default `data/models`; set it
+in the shell to share one copy between checkouts, as our hosts do with `/mnt/nas/ssd-8tb/fdanyone-rerun/models`). The runs register on
 `$FDANYONE_CATALOG_URL` (default `rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input
 video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
 
@@ -67,7 +68,8 @@ RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" u
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
 (built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
 built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the
-mattes then take 16 ms per frame instead of 42 ms.
+mattes then take 16 ms per frame instead of 42 ms. If the engine cannot be built or loaded, the mattes run in torch and
+the run says why; `--person.matte-backend torch` skips TensorRT.
 
 ## Tests
 

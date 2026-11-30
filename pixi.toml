@@ -4225,16 +4225,12 @@ FDANYONE_MODEL_DIR = "${FDANYONE_MODEL_DIR:-$PIXI_PROJECT_ROOT/packages/fdanyone
 # The catalog fdanyone-run registers each stage's layer on (its server must read packages/fdanyone-rerun/data/layers).
 FDANYONE_CATALOG_URL = "${FDANYONE_CATALOG_URL:-rerun+http://127.0.0.1:51235}"
 
-# The weights at the revision upstream 6dcf626 pins (AntResearch/4DAnyone 4c80e87): the 4DAnyone DiT, Wan2.2 VAE,
-# Turbo-LoRA, prompt context, SMPL-X -> Goliath70 regressor and GVHMR/HMR2/ViTPose/YOLO. SMPL-X comes from the mirror
-# mamma already uses; BiRefNet at upstream's pin; the TAEW2.2 decoder from taehv's repo (sha256-checked). Then the
-# example clips (pexels, from upstream's HF repo at the same revision). The marker file, not pixi's `outputs`, says the
-# weights are complete: `outputs` match only paths inside the workspace, and our hosts share one model dir on the NAS.
-# Its name carries both revisions, so a bump downloads again.
+# Every weight and example clip, from the manifest in packages/fdanyone-rerun/src/fdanyone/assets.py (immutable
+# revisions, sizes, SHA-256): a warm run only checks that each file is in place.
 [feature.fdanyone-rerun.tasks._fdanyone-download]
-cmd = "(test -f $FDANYONE_MODEL_DIR/.downloaded-4c80e87-e2bf8e4 || (hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa --include '4danyone/*' --include 'gvhmr/*' --local-dir $FDANYONE_MODEL_DIR && hf download ZhengPeng7/BiRefNet BiRefNet_config.py birefnet.py config.json model.safetensors --revision e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4 --local-dir $FDANYONE_MODEL_DIR/birefnet && hf download pablovela5620/mamma-streaming-data body_models/smplx/SMPLX_NEUTRAL.npz --repo-type dataset --local-dir $FDANYONE_MODEL_DIR && python -c \"from fdanyone.download import ensure_tiny_decoder; ensure_tiny_decoder('$FDANYONE_MODEL_DIR')\" && touch $FDANYONE_MODEL_DIR/.downloaded-4c80e87-e2bf8e4)) && (test -f data/source/pexels/2785536-uhd_2160_3840_25fps.mp4 && test -f data/source/pexels/5885633-hd_1080_1920_25fps.mp4 || hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa data/source/pexels/2785536-uhd_2160_3840_25fps.mp4 data/source/pexels/5885633-hd_1080_1920_25fps.mp4 --local-dir .)"
+cmd = "python -m fdanyone_rerun.download"
 cwd = "packages/fdanyone-rerun"
-description = "Download the 4DAnyone, GVHMR, BiRefNet and SMPL-X weights (~21 GB) into $FDANYONE_MODEL_DIR and the example clips, once"
+description = "Fetch the 4DAnyone, GVHMR, BiRefNet, SMPL-X and TAEW2.2 weights (~21 GB) into $FDANYONE_MODEL_DIR and the example clips, where missing"
 
 [feature.fdanyone-rerun.tasks.fdanyone-run]
 cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
