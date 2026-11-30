@@ -29,6 +29,7 @@ from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
 from jaxtyping import Float16, Float32, UInt8
 from open4dgs.asog import AsogSettings, encode_asog
+from open4dgs.birefnet_snapshot import resolve_snapshot
 from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.body_init import body_surface_init
 from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit_max_side, resample_frames, scale_intrinsics
@@ -40,7 +41,7 @@ from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
 from fdanyone.errors import raise_if_stopped
-from fdanyone_rerun.assets import model_dir
+from fdanyone_rerun.assets import model_dir, model_store
 from fdanyone_rerun.catalog import camera_entity
 from fdanyone_rerun.core import free_gpu
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_run_metadata
@@ -184,7 +185,7 @@ def read_run_clip(
     sizes: list[tuple[int, int]] = []
     matte_model: MatteNet | None = None
     try:
-        matte_model = load_matte_model(models / "birefnet", device, backend=matte_backend)
+        matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend)
         body: BodyTrack = pending_body.result()
         if len(body.vertices) != num_frames:
             raise ValueError(f"{output_dir}: the body has {len(body.vertices)} frames, the clip {num_frames}")

@@ -31,11 +31,16 @@ MODELS_KEY: str = f"{HF_REVISION[:7]}-{hashlib.sha256(_PINS.encode()).hexdigest(
 other pins gets another directory, so two checkouts sharing ``$FDANYONE_MODEL_DIR`` never mix their weights."""
 
 
-def model_dir() -> Path:
-    """The weights directory: ``<$FDANYONE_MODEL_DIR or the package's data/models>/<MODELS_KEY>``."""
+def model_store() -> Path:
+    """The weights store: ``$FDANYONE_MODEL_DIR``, else the package's ``data/models``. It holds :func:`model_dir` and
+    BiRefNet's snapshot (``open4dgs.birefnet_snapshot.snapshot_dir``)."""
     configured: str | None = os.environ.get("FDANYONE_MODEL_DIR")
-    store: Path = Path(configured).expanduser().resolve() if configured else PACKAGE_ROOT / "data" / "models"
-    return store / MODELS_KEY
+    return Path(configured).expanduser().resolve() if configured else PACKAGE_ROOT / "data" / "models"
+
+
+def model_dir() -> Path:
+    """The weights directory of this manifest: ``<model_store()>/<MODELS_KEY>``."""
+    return model_store() / MODELS_KEY
 
 
 def gvhmr_root(models: Path, tree: Path | None = None) -> Path:

@@ -1,27 +1,107 @@
-"""``python -m fdanyone_rerun.download``: every file 4DAnyone needs, from the one manifest in ``fdanyone.assets``.
+"""``python -m fdanyone_rerun.download``: every file 4DAnyone needs, from the pins in ``fdanyone.assets`` and
+``open4dgs.birefnet_snapshot``.
 
-Each file is pinned to an immutable source with its size and SHA-256 (``MODEL_FILES``, ``EXAMPLE_CLIPS``). A file is in
-place when it exists with that size. A missing one, or one of another size, is fetched into a temporary directory beside
-it, checked against its SHA-256 and published by rename, one process at a time per file: ``trtkit.artifacts.build_once``
-locks with ``flock``, which holds across hosts on our NAS (NFSv3 forwards it to the server's lock manager). The weights
-live under :func:`fdanyone_rerun.assets.model_dir`, whose name carries a digest of the manifest, so checkouts on other
-pins never read or replace each other's files.
+Each file is pinned to an immutable source with its size and SHA-256. One test, :func:`ready`, says a file is in place:
+a regular file of that size and that SHA-256. Files up to :data:`ALWAYS_HASH_BYTES` (code, configs, clips) are hashed
+on every check. A larger weight is hashed once, and a stamp beside it (``<name>.verified.json``) records the file's
+inode, modification time and size; it is hashed again whenever one of them changes. A file that is not ready is fetched
+into a temporary directory beside it, checked against its size and SHA-256, and published with ``os.replace``, which
+swaps it in whole: a damaged file is replaced, never deleted first. One process at a time per file:
+``trtkit.artifacts.build_once`` asks :func:`ready` before and under its ``flock``, which holds across hosts on our NAS
+(NFSv3 forwards it to the server's lock manager).
+
+The store's weights directories were seeded by hard links from an older flat layout that older checkouts may still
+write. Those writers publish by rename, which gives the flat path a new inode and leaves ours alone; a write in place
+would change the modification time and so fail the stamp.
 """
 
+import os
 import shutil
 import tempfile
 import urllib.request
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+
+from open4dgs.birefnet_snapshot import BIREFNET_FILES, BIREFNET_REPO_ID, BIREFNET_REVISION, snapshot_dir
+from serde import SerdeError, serde
+from serde.json import from_json, to_json
 
 from fdanyone.assets import EXAMPLE_CLIPS, MODEL_FILES, HubFile, UrlFile
 from fdanyone.io import sha256_file
-from fdanyone_rerun.assets import PACKAGE_ROOT, model_dir
+from fdanyone_rerun.assets import PACKAGE_ROOT, model_dir, model_store
+
+ALWAYS_HASH_BYTES: int = 64 * 1024 * 1024
+"""Files up to this size are hashed on every check: BiRefNet's code and configs, the clips, the small weights."""
+BIREFNET_HUB_FILES: tuple[HubFile, ...] = tuple(
+    HubFile(file.name, file.size, file.sha256, BIREFNET_REPO_ID, BIREFNET_REVISION, file.name) for file in BIREFNET_FILES
+)
+"""open4dgs's BiRefNet snapshot as fetchable files, relative to :func:`open4dgs.birefnet_snapshot.snapshot_dir`."""
+
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class VerifiedIdentity:
+    """A weight file as it was when its SHA-256 last matched: ``<name>.verified.json`` beside it."""
+
+    inode: int
+    """``st_ino``."""
+    mtime_ns: int
+    """``st_mtime_ns``."""
+    size: int
+    """Bytes."""
+    sha256: str
+    """The digest that matched (the manifest's)."""
+
+
+def _stamp(path: Path) -> Path:
+    return path.with_name(f"{path.name}.verified.json")
+
+
+def _identity(path: Path, sha256: str) -> VerifiedIdentity:
+    status: os.stat_result = path.stat()
+    return VerifiedIdentity(status.st_ino, status.st_mtime_ns, status.st_size, sha256)
+
+
+def _record(path: Path, sha256: str) -> None:
+    """Write the stamp of ``path``, whose contents have just matched ``sha256`` (temp file, then rename)."""
+    stamp: Path = _stamp(path)
+    staged: Path = stamp.with_name(f".{stamp.name}.{os.getpid()}")
+    staged.write_text(to_json(_identity(path, sha256)))
+    staged.replace(stamp)
+
+
+def _recorded(path: Path) -> VerifiedIdentity | None:
+    try:
+        return from_json(VerifiedIdentity, _stamp(path).read_text())
+    except FileNotFoundError:
+        return None
+    except (SerdeError, ValueError):  # a damaged stamp: hash the file again
+        return None
+
+
+def _matches(file: HubFile | UrlFile, path: Path) -> bool:
+    """``path`` has ``file``'s size and SHA-256 (hashes whatever the size)."""
+    return path.stat().st_size == file.size and sha256_file(path) == file.sha256
+
+
+def ready(file: HubFile | UrlFile, path: Path) -> bool:
+    """Whether ``path`` is ``file``: a regular file of its size and SHA-256 (a large one: per its stamp, see the module)."""
+    if not path.is_file() or path.stat().st_size != file.size:
+        return False
+    if file.size <= ALWAYS_HASH_BYTES:
+        return sha256_file(path) == file.sha256
+    if _recorded(path) == _identity(path, file.sha256):
+        return True
+    if sha256_file(path) != file.sha256:
+        return False
+    _record(path, file.sha256)
+    return True
 
 
 def missing(files: Sequence[HubFile | UrlFile], root: Path) -> list[HubFile | UrlFile]:
-    """The files of ``files`` that ``root`` does not hold at their size."""
-    return [file for file in files if not ((root / file.path).is_file() and (root / file.path).stat().st_size == file.size)]
+    """The files of ``files`` that are not :func:`ready` under ``root``."""
+    return [file for file in files if not ready(file, root / file.path)]
 
 
 def _download(file: HubFile | UrlFile, staging: Path) -> Path:
@@ -35,52 +115,63 @@ def _download(file: HubFile | UrlFile, staging: Path) -> Path:
     return Path(hf_hub_download(file.repo_id, file.remote_path, revision=file.revision, repo_type=file.repo_type, local_dir=staging))
 
 
-def fetch(file: HubFile | UrlFile, root: Path) -> Path:
-    """Put ``file`` at ``root / file.path``: download, check the SHA-256, publish by rename, once across processes.
+def fetch(file: HubFile | UrlFile, root: Path) -> bool:
+    """Make ``root / file.path`` :func:`ready`: download, check size and SHA-256, publish with ``os.replace``, once across
+    processes.
+
+    Returns:
+        Whether this call published the file (False: it was ready, or another process published it first).
 
     Raises:
-        RuntimeError: When the download does not have the manifest's SHA-256 (nothing is published).
+        RuntimeError: When the download is not the manifest's file (nothing is published).
     """
     from trtkit.artifacts import build_once  # trtkit imports torch (0.6 s): only a fetch pays for it
 
     target: Path = root / file.path
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file() and target.stat().st_size != file.size:
-        target.unlink()  # not the manifest's file; published files are complete, so this is damage, not a writer
+    published: list[bool] = []
 
     def build() -> None:
         staging: Path = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=target.parent))
         try:
             downloaded: Path = _download(file, staging)
-            digest: str = sha256_file(downloaded)
-            if digest != file.sha256:
-                raise RuntimeError(f"{file.path}: SHA-256 {digest}, the manifest pins {file.sha256}; nothing was published")
-            downloaded.replace(target)
+            if not _matches(file, downloaded):
+                raise RuntimeError(f"{file.path}: the download is not the manifest's {file.size} bytes / SHA-256 {file.sha256}; nothing was published")
+            downloaded.replace(target)  # one rename: readers see the old file or the new one, never no file
+            if file.size > ALWAYS_HASH_BYTES:
+                _record(target, file.sha256)
+            published.append(True)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
-    return build_once(target, build)
+    build_once(target, build, ready=lambda path: ready(file, path))
+    return bool(published)
 
 
-def ensure_assets(models: Path, package: Path) -> int:
-    """Fetch every manifest file that is not in place: the weights under ``models``, the example clips under ``package``.
+def manifests() -> tuple[tuple[Path, Sequence[HubFile | UrlFile]], ...]:
+    """Each root and the files that go under it: the weights, BiRefNet's snapshot, the example clips."""
+    return ((model_dir(), MODEL_FILES), (snapshot_dir(model_store()), BIREFNET_HUB_FILES), (PACKAGE_ROOT, EXAMPLE_CLIPS))
+
+
+def ensure_assets(roots: Sequence[tuple[Path, Sequence[HubFile | UrlFile]]]) -> int:
+    """Fetch every file that is not :func:`ready` under its root.
 
     Returns:
-        How many files were fetched.
+        How many files this call published.
     """
-    fetched: int = 0
-    for root, files in ((models, MODEL_FILES), (package, EXAMPLE_CLIPS)):
+    published: int = 0
+    for root, files in roots:
         for file in missing(files, root):
             print(f"[fdanyone-rerun] fetching {file.path} ({file.size / 1e9:.2f} GB) into {root}")
-            fetch(file, root)
-            fetched += 1
-    return fetched
+            published += int(fetch(file, root))
+    return published
 
 
 def main() -> None:
-    models: Path = model_dir()
-    fetched: int = ensure_assets(models, PACKAGE_ROOT)
-    print(f"[fdanyone-rerun] {len(MODEL_FILES) + len(EXAMPLE_CLIPS)} files in place ({fetched} fetched); weights in {models}")
+    roots: tuple[tuple[Path, Sequence[HubFile | UrlFile]], ...] = manifests()
+    published: int = ensure_assets(roots)
+    total: int = sum(len(files) for _, files in roots)
+    print(f"[fdanyone-rerun] {total} files in place ({published} fetched); weights in {model_dir()}")
 
 
 if __name__ == "__main__":

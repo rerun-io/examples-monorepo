@@ -14,7 +14,9 @@ import numpy as np
 from simplecv.ops.gpu_image import opencv_area_downscale_uint8
 from simplecv.video_encoder import encode_h264
 
-from fdanyone.assets import BIREFNET_REPO_ID, BIREFNET_REVISION, DOWNLOAD_COMMAND
+from open4dgs.birefnet_snapshot import BIREFNET_REPO_ID, BIREFNET_REVISION
+
+from fdanyone.assets import DOWNLOAD_COMMAND
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
 from fdanyone.errors import AssetError, FourDAnyoneError, raise_if_stopped
 from fdanyone.foreground import predict_foreground_masks

@@ -16,16 +16,6 @@ from fdanyone.io import sha256_file
 HF_REPO_ID = "AntResearch/4DAnyone"
 HF_REVISION = "4c80e87b805a5f8461cf339cdbe2fb4249e585aa"
 
-BIREFNET_REPO_ID = "ZhengPeng7/BiRefNet"
-BIREFNET_REVISION = "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4"
-BIREFNET_DIR = "birefnet"
-BIREFNET_FILES = (
-    "BiRefNet_config.py",
-    "birefnet.py",
-    "config.json",
-    "model.safetensors",
-)
-
 CHECKPOINT = "4danyone/model.safetensors"
 MHR70_REGRESSOR = "4danyone/smplx_to_goliath70.pt"
 WAN_VAE = "4danyone/Wan2.2_VAE.pth"
@@ -101,14 +91,11 @@ MODEL_FILES: tuple[HubFile | UrlFile, ...] = (
     _hub(HF_REPO_ID, HF_REVISION, HMR2_CHECKPOINT, 2_709_494_041, "2dcf79638109781d1ae5f5c44fee5f55bc83291c210653feead9b7f04fa6f20e"),
     _hub(HF_REPO_ID, HF_REVISION, VITPOSE_CHECKPOINT, 2_549_075_546, "50e33f4077ef2a6bcfd7110c58742b24c5859b7798fb0eedd6d2215e0a8980bc"),
     _hub(HF_REPO_ID, HF_REVISION, YOLO_CHECKPOINT, 136_867_539, "c4d5a3f000d771762f03fc8b57ebd0aae324aeaefdd6e68492a9c4470f2d1e8b"),
-    _hub(BIREFNET_REPO_ID, BIREFNET_REVISION, "BiRefNet_config.py", 298, "e7b8c2a74f6cea6a59553d517f71d47f2c1d90e670a13416af17c25fe2f3dc52", f"{BIREFNET_DIR}/BiRefNet_config.py"),
-    _hub(BIREFNET_REPO_ID, BIREFNET_REVISION, "birefnet.py", 91_896, "208771ae626f653d64128fbf2d6ac9f8e645c5cc5e286258a73ec3322bbfe5ef", f"{BIREFNET_DIR}/birefnet.py"),
-    _hub(BIREFNET_REPO_ID, BIREFNET_REVISION, "config.json", 405, "c97ea21569daf66b205491a4635147dd3bc42c7c168b89d7d75b53f67ef548ae", f"{BIREFNET_DIR}/config.json"),
-    _hub(BIREFNET_REPO_ID, BIREFNET_REVISION, "model.safetensors", 444_473_596, "9ab37426bf4de0567af6b5d21b16151357149139362e6e8992021b8ce356a154", f"{BIREFNET_DIR}/model.safetensors"),
     _hub(SMPLX_REPO_ID, SMPLX_REVISION, SMPLX_MODEL, 108_752_058, "376021446ddc86e99acacd795182bbef903e61d33b76b9d8b359c2b0865bd992", repo_type="dataset"),
     UrlFile(TAEW2_2, 22_884_021, TAEW2_2_SHA256, TAEW2_2_URL),
 )
-"""Every weight a run reads (``resolve_*`` find them), each pinned to its source, size and SHA-256."""
+"""Every weight a run reads (``resolve_*`` find them), each pinned to its source, size and SHA-256; BiRefNet's snapshot is
+``open4dgs.birefnet_snapshot.BIREFNET_FILES``."""
 
 EXAMPLE_CLIPS: tuple[HubFile, ...] = (
     _hub(HF_REPO_ID, HF_REVISION, "data/source/pexels/2785536-uhd_2160_3840_25fps.mp4", 16_393_845, "c1f9462b062b407f8ce8c8ba93923eba0cb4bf46ebf96e6927c4268a5b2a0699"),
@@ -174,10 +161,14 @@ def resolve_regressor(path: str | Path | None = None, model_dir: str | Path = "m
 
 
 def resolve_foreground_model(model_dir: str | Path = "models") -> Path:
-    root = Path(model_dir).expanduser() / BIREFNET_DIR
-    for relative in BIREFNET_FILES:
-        _require_file(root / relative, "BiRefNet file")
-    return root.resolve()
+    """BiRefNet's snapshot: ``open4dgs.birefnet_snapshot`` owns its pin and its place in the weights store, which is the
+    parent of ``model_dir`` (``fdanyone_rerun.assets.model_dir`` is ``<store>/<MODELS_KEY>``)."""
+    from open4dgs.birefnet_snapshot import resolve_snapshot
+
+    try:
+        return resolve_snapshot(Path(model_dir).expanduser().resolve().parent)
+    except FileNotFoundError as error:
+        raise AssetError(f"{error}. Run `{DOWNLOAD_COMMAND}` to install it.") from error
 
 
 def resolve_base_assets(model_dir: str | Path = "models") -> BaseAssets:
