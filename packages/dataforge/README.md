@@ -108,7 +108,8 @@ cameras answer zero turns and are byte-for-byte unchanged, while all four of the
 G2's rolled cameras (90°, 90°, 270°, 270°) stop showing the room sideways.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge/msd   # rrds go to the NAS SSD tier; raw scratch stays on local NVMe (--root)
+export DATAFORGE_RAW_ROOT=/mnt/nas/ssd-8tb/downloads                  # raw archives: --root defaults to $DATAFORGE_RAW_ROOT/msd
+export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge/msd   # layer rrds, on the NAS SSD tier
 pixi run -e dataforge --frozen dataforge-download msd --device index
 pixi run -e dataforge --frozen dataforge-convert --sequences MIO09_short_1_updown --sequences MIO10_short_2_panorama msd --device index
 pixi run -e dataforge --frozen dataforge-convert --sequences MIO_others msd --device index   # an entry that names a part takes every sequence under it
@@ -121,8 +122,9 @@ pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
 ```
 
-`--root` is scratch, not storage: point it at local NVMe (it defaults to
-`packages/dataforge/data/raw/msd`). `--raw-budget-gb` (default 50) caps what
+`--root` holds the raw downloads: `/mnt/nas/ssd-8tb/downloads/msd` (it defaults
+to `$DATAFORGE_RAW_ROOT/msd`, else `packages/dataforge/data/raw/msd`). Keep it off
+local disk, which only holds temp files a run deletes. `--raw-budget-gb` (default 50) caps what
 that directory may hold — this sequence's archives **plus** everything already
 in it, minus HuggingFace's own `.cache/` bookkeeping — so a batch run that fails
 halfway cannot fill the disk. Two things ride on top of the cap and are not
@@ -167,7 +169,8 @@ layout, so the upstream evaluation tools run on it unchanged:
 ```
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/dataforge-lamaria-rrd    # rrds go to the NAS
+export DATAFORGE_RAW_ROOT=/mnt/nas/ssd-8tb/downloads                      # raw VRS: --root defaults to $DATAFORGE_RAW_ROOT/lamaria
+export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge/lamaria  # layer rrds, on the NAS SSD tier
 export DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg          # the ffmpeg with av1_nvenc
 pixi run -e dataforge --frozen dataforge-download lamaria                 # --sequences A B C
 # --sequences belongs to the verb, so it goes before the dataset subcommand
@@ -183,7 +186,7 @@ low-light capture, and every ground-truth shape — and every sequence the
 manifest holds at `convert`, so a narrower `download --sequences` needs no flag
 at all afterwards. A name the archive does not list is a hard error at
 `download`; a sequence whose ground-truth files are not on disk is announced and
-skipped at `convert`. `--root` is scratch, not storage: point it at local NVMe.
+skipped at `convert`. `--root` holds the raw downloads: `/mnt/nas/ssd-8tb/downloads/lamaria`.
 
 One sequence is one recording, `lamaria__<seq>`. The rig frame is **imu-right**,
 which is what the published calibration uses as its body frame, so the rig node

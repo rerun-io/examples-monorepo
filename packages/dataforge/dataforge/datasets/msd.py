@@ -18,8 +18,8 @@ this converter would break silently rather than loudly:
 * **Raw is never kept.** The corpus is ~350 GB of PNG sequences, so ``discover``
   enumerates the *remote* tree and ``convert`` fetches exactly one sequence,
   streams its PNGs through the AV1 encoder, and deletes the archive again.
-  ``enforce_raw_budget`` caps the scratch directory so a batch run cannot fill
-  the NVMe with leftovers from failed sequences.
+  ``enforce_raw_budget`` caps the raw directory so a batch run cannot fill
+  the disk with leftovers from failed sequences.
 * **One clock, no resampling.** Every csv timestamp is nanoseconds on one
   monotonic device clock (values around 1e13, not a Unix epoch). ``video_time``
   is that clock minus ``start_time_ns``, the earliest sample of any stream
@@ -198,8 +198,8 @@ class MsdConfig(DataforgeDatasetConfig):
     device: MsdDeviceChoice = "index"
     """Headset to work on; also the catalog dataset (``msd-<device>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "msd")
-    """Scratch directory for archives, extractions and temp mp4s. Point it at
-    local NVMe: every byte written here is deleted again after the sequence."""
+    """Raw directory for archives, extractions and temp mp4s, on the NAS SSD tier (``/mnt/nas/ssd-8tb/downloads/msd``);
+    every byte written here is deleted again after the sequence unless ``keep_raw``."""
     keep_raw: bool = False
     """Keep the fetched archive and the encoded mp4s instead of deleting them."""
     raw_budget_gb: float = 50.0
