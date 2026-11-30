@@ -323,3 +323,30 @@ def test_a_caption_track_that_differs_from_the_dense_units_is_refused(bucket: Pu
     pq.write_table(table, bucket.root / "RoboCap-10k/manifest.parquet")
     with pytest.raises(ValueError, match="/captions differs"):
         converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+
+
+def test_a_mano_cell_of_the_wrong_width_is_refused_and_an_empty_one_is_a_missing_hand(tmp_path: Path) -> None:
+    from dataforge.datasets.gsi_robocap_hands import fixed
+
+    table: pa.Table = pa.table({schema.FRAME_INDEX: [0, 1, 2], "betas": [[0.5] * 10, [], None]})
+    rows: Float64[ndarray, "t w"] = fixed(table, "betas", 10, tmp_path / "pose.rrd")
+    assert rows[0].tolist() == [0.5] * 10 and np.isnan(rows[1:]).all(), "a null or empty row is a missing hand"
+    damaged: pa.Table = pa.table({schema.FRAME_INDEX: [0, 7], "betas": [[0.5] * 10, [0.5] * 9]})
+    with pytest.raises(ValueError, match="betas holds 9 values on frame 7, not 10"):
+        fixed(damaged, "betas", 10, tmp_path / "pose.rrd")
+
+
+def test_a_manifest_row_that_does_not_name_an_rrd_is_refused_naming_the_episode(tmp_path: Path) -> None:
+    from dataforge.datasets.gsi_robocap_source import MANIFEST_COLUMNS, manifest_rows
+
+    good: dict[str, object] = {
+        "episode_id": "ep_a", "rrd_key": "RoboCap-10k/episodes/ep_a.rrd", "rrd_bytes": 3, "rrd_sha256": "0" * 64,
+        "duration_s": 1.0, "task": "t", "hf_shard": "shard-0000", "hf_episode_index": 0,
+    }  # fmt: skip
+    manifest: Path = tmp_path / "manifest.parquet"
+    for name, bad in (("ep_null", {"rrd_bytes": None}), ("ep_hash", {"rrd_sha256": "not-a-digest"})):
+        rows: list[dict[str, object]] = [good, {**good, "episode_id": name, **bad}]
+        pq.write_table(pa.table({column: [row[column] for row in rows] for column in MANIFEST_COLUMNS}), manifest)
+        assert [row.episode_id for row in manifest_rows(manifest, ["ep_a"])] == ["ep_a"], "only the selected rows are decoded"
+        with pytest.raises(ValueError, match=f"the row of {name} does not decode"):
+            manifest_rows(manifest, None)

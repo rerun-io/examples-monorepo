@@ -57,12 +57,18 @@ def pose_mano(
     return vertices + offset, joints + offset
 
 
-def fixed(table: pa.Table, column: str, width: int) -> Float64[ndarray, "t w"]:
-    """A list column (a component batch of one instance, or a flat list) as rows of float64, NaN where a row is empty."""
+def fixed(table: pa.Table, column: str, width: int, source: Path) -> Float64[ndarray, "t w"]:
+    """A list column (a component batch of one instance, or a flat list) as rows of float64, NaN where a row is null or empty.
+
+    Raises:
+        ValueError: A row holds values, but not ``width`` of them: a changed or damaged column, not a missing hand.
+    """
     rows: list[Float64[ndarray, "w"]] = []
-    for cell in table.column(column).to_pylist():
+    for frame, cell in zip(table.column(schema.FRAME_INDEX).to_pylist(), table.column(column).to_pylist(), strict=True):
         values: Float64[ndarray, "n"] = np.asarray(cell if cell is not None else [], dtype=np.float64).reshape(-1)
-        rows.append(values if values.size == width else np.full(width, np.nan))
+        if values.size not in (0, width):
+            raise ValueError(f"{source}: {column} holds {values.size} values on frame {frame}, not {width}")
+        rows.append(values if values.size else np.full(width, np.nan))
     return np.stack(rows) if rows else np.zeros((0, width))
 
 
@@ -76,7 +82,7 @@ def read_hands(pose_rrd: Path) -> list[soma_x.SourceHand]:
     keypoints_table: pa.Table = (
         store.reader(index=schema.FRAME_INDEX, contents=schema.coco133_xyz_path()).to_arrow_table().sort_by(schema.FRAME_INDEX)
     )
-    coco: Float64[ndarray, "t 133 3"] = fixed(keypoints_table, f"{schema.coco133_xyz_path()}:Points3D:positions", 133 * 3).reshape(-1, 133, 3)
+    coco: Float64[ndarray, "t 133 3"] = fixed(keypoints_table, f"{schema.coco133_xyz_path()}:Points3D:positions", 133 * 3, pose_rrd).reshape(-1, 133, 3)
     result: list[soma_x.SourceHand] = []
     for hand_side in hands.HAND_SIDES:
         side: hands.Side = hand_side.name
@@ -89,12 +95,12 @@ def read_hands(pose_rrd: Path) -> list[soma_x.SourceHand]:
             raise ValueError(f"{pose_rrd}: the {side} hand's MANO, wrist and keypoint rows differ")
         path: str = schema.hand_mano_path(side)
         record: dict[str, Float64[ndarray, "t w"]] = {
-            name: fixed(mano, f"{path}:{name}", width) for name, width in (("betas", 10), ("global_orient", 9), ("hand_pose", 135), ("transl", 3))
+            name: fixed(mano, f"{path}:{name}", width, pose_rrd) for name, width in (("betas", 10), ("global_orient", 9), ("hand_pose", 135), ("transl", 3))
         }
         usable: Bool[ndarray, "t"] = np.array([bool(flag) for flag in mano.column(f"{path}:is_usable").combine_chunks().flatten().to_pylist()])
         wrist_path: str = schema.hand_wrist_path(side)
-        world_R_wrist: Float64[ndarray, "t 3 3"] = fixed(wrist_table, f"{wrist_path}:Transform3D:mat3x3", 9).reshape(-1, 3, 3).transpose(0, 2, 1)
-        world_wrist: Float64[ndarray, "t 3"] = fixed(wrist_table, f"{wrist_path}:Transform3D:translation", 3)
+        world_R_wrist: Float64[ndarray, "t 3 3"] = fixed(wrist_table, f"{wrist_path}:Transform3D:mat3x3", 9, pose_rrd).reshape(-1, 3, 3).transpose(0, 2, 1)
+        world_wrist: Float64[ndarray, "t 3"] = fixed(wrist_table, f"{wrist_path}:Transform3D:translation", 3, pose_rrd)
         present: Bool[ndarray, "t"] = usable & np.isfinite(np.concatenate([*record.values(), world_R_wrist.reshape(-1, 9), world_wrist], axis=1)).all(
             axis=1
         )

@@ -1,4 +1,4 @@
-"""GSI RoboCap-10k on a downloaded episode: it converts, and GSI's MANO, posed from the pose layer, lands on GSI's own joints."""
+"""GSI RoboCap-10k on a downloaded episode (golden: compares with GSI's own joints): it converts, and GSI's MANO, posed from the pose layer, lands on those joints."""
 
 import os
 from pathlib import Path
@@ -13,7 +13,7 @@ SMALLEST: str = "ep_733a70f77294db6733d79ae3"
 """The smallest of the ten picked episodes (34.7 MB, 368 frames)."""
 
 
-@pytest.mark.integration
+@pytest.mark.golden
 def test_a_downloaded_episode_converts_and_its_mano_lands_on_gsis_keypoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw: Path = Path(os.environ.get("GSI_ROBOCAP_RAW_ROOT", "/nonexistent"))
     if not (raw / "manifest.parquet").is_file() or not (raw / f"episodes/{SMALLEST}.rrd").is_file():

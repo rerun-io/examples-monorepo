@@ -16,15 +16,16 @@ import pyarrow.parquet as pq
 import rerun.chunk as rrc
 from jaxtyping import Bool, Int64
 from numpy import ndarray
-from serde import SerdeError, serde
+from serde import SerdeError, from_dict, serde
 from serde.json import from_json
 
 from dataforge.gsi.source import SIDES, VIEWS, Episode, static_value
 
 
+@serde
 @dataclass(frozen=True, slots=True)
 class ManifestRow:
-    """One episode of the public manifest (``manifest.parquet``, 1,378,462 rows)."""
+    """One episode of the public manifest (``manifest.parquet``, 1,378,462 rows), the columns dataforge reads."""
 
     episode_id: str
     """GSI's episode id, the rrd's recording id."""
@@ -43,16 +44,31 @@ class ManifestRow:
     hf_episode_index: int
     """The episode's index inside that shard."""
 
+    def __post_init__(self) -> None:
+        """A row names a nonempty rrd by a sha256 hex digest."""
+        if self.rrd_bytes <= 0 or len(self.rrd_sha256) != 64 or not all(char in "0123456789abcdef" for char in self.rrd_sha256):
+            raise ValueError(f"{self.episode_id}: rrd_bytes {self.rrd_bytes} and rrd_sha256 {self.rrd_sha256!r} do not name an rrd")
+
 
 MANIFEST_COLUMNS: tuple[str, ...] = ("episode_id", "rrd_key", "rrd_bytes", "rrd_sha256", "duration_s", "task", "hf_shard", "hf_episode_index")
 
 
 def manifest_rows(manifest: Path, episodes: list[str] | None) -> list[ManifestRow]:
-    """The manifest rows of ``episodes`` (every row when None), in manifest order."""
+    """The manifest rows of ``episodes`` (every row when None), in manifest order.
+
+    Raises:
+        ValueError: A selected row has a null or mistyped field, or does not name an rrd.
+    """
     table: pa.Table = pq.read_table(manifest, columns=list(MANIFEST_COLUMNS))
     if episodes is not None:
         table = table.filter(pc.field("episode_id").isin(episodes))
-    return [ManifestRow(**{name: row[name] for name in MANIFEST_COLUMNS}) for row in table.to_pylist()]
+    rows: list[ManifestRow] = []
+    for row in table.to_pylist():
+        try:
+            rows.append(from_dict(ManifestRow, row))
+        except (SerdeError, ValueError) as error:  # ValueError: __post_init__
+            raise ValueError(f"{manifest}: the row of {row['episode_id']} does not decode as a ManifestRow: {error}") from error
+    return rows
 
 
 @serde
