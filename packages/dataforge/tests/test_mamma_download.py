@@ -7,7 +7,8 @@ import pytest
 
 from dataforge.datasets import mamma_download
 from dataforge.datasets.mamma_download import fetch_sequence, verify_release
-from dataforge.datasets.mamma_source import discover_sequences
+from dataforge.datasets.mamma_source import Family, MammaSequence, discover_sequences
+from dataforge.datasets.mamma_syn_source import SynFamily
 
 
 def release(root: Path) -> Path:
@@ -116,8 +117,8 @@ def spy_fetches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         fetched.append("models")
         return 0
 
-    def sequence(root: Path, sequence: object, into: Path) -> list[str]:
-        fetched.append(f"mpi {sequence.parts}")  # type: ignore[attr-defined]
+    def sequence(root: Path, sequence: MammaSequence, into: Path) -> list[str]:
+        fetched.append(f"mpi {sequence.parts}")
         return []
 
     def proof(root: Path, directory: Path, shards: list[str], into: Path) -> list[str]:
@@ -133,12 +134,12 @@ def spy_fetches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.mark.parametrize("family", ["markerless-dance", "syn", "syn-bedlam"])
-def test_a_selection_without_fetch_into_is_refused_before_any_fetch(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_selection_without_fetch_into_is_refused_before_any_fetch(family: Family | SynFamily, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataforge.datasets.mamma import MammaConfig
 
     fetched: list[str] = spy_fetches(monkeypatch)
     with pytest.raises(ValueError, match="--fetch-into"):
-        MammaConfig(family=family, root=tmp_path, model_root=tmp_path / "models", sequences=("invented/key",)).setup().download()  # type: ignore[arg-type]
+        MammaConfig(family=family, root=tmp_path, model_root=tmp_path / "models", sequences=("invented/key",)).setup().download()
     assert fetched == []
 
 
@@ -156,7 +157,7 @@ def test_an_mpi_fetch_proof_with_an_unknown_key_fetches_nothing(tmp_path: Path, 
 
 
 @pytest.mark.parametrize("family", ["syn", "syn-bedlam"])
-def test_a_hub_fetch_proof_with_an_unknown_key_fetches_nothing(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_hub_fetch_proof_with_an_unknown_key_fetches_nothing(family: SynFamily, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataforge.datasets import mamma_syn
     from dataforge.datasets.mamma import MammaConfig
     from dataforge.datasets.mamma_syn_source import BedlamClip, SynSequence
@@ -167,7 +168,7 @@ def test_a_hub_fetch_proof_with_an_unknown_key_fetches_nothing(family: str, tmp_
     monkeypatch.setattr(mamma_syn, "discover_renders", lambda root: ([SynSequence("Singles", "batch", tmp_path / "seq_a")], []))
     monkeypatch.setattr(mamma_syn, "discover_bedlam", lambda root, index_root, batches: ([BedlamClip(tmp_path / "batch", "seq_a", [])], []))
     config = MammaConfig(
-        family=family, root=tmp_path / "release", model_root=tmp_path / "models", sequences=("batch/seq_a", "batch/typo"), fetch_into=tmp_path / "proof"  # type: ignore[arg-type]
+        family=family, root=tmp_path / "release", model_root=tmp_path / "models", sequences=("batch/seq_a", "batch/typo"), fetch_into=tmp_path / "proof"
     )
     with pytest.raises(ValueError, match="batch/typo"):
         config.setup().download()

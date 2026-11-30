@@ -140,6 +140,59 @@ def select_sequences(  # noqa: UP047 — beartype requires legacy generics
     return selected
 
 
+def stem_readings(tail: str) -> list[tuple[str, ...]]:
+    """Every way to read a recording id after its ``<dataset>__`` prefix as identity parts (non-empty, no ``__``).
+
+    One reading, unless a part ends or starts with an underscore beside a ``__`` joint: ``day___episode`` reads as
+    ``("day_", "episode")`` or ``("day", "_episode")``.
+    """
+    readings: list[tuple[str, ...]] = [(tail,)] if tail and "__" not in tail else []
+    for index in range(1, len(tail) - 1):
+        if tail.startswith("__", index) and "__" not in tail[:index]:
+            readings += [(tail[:index], *rest) for rest in stem_readings(tail[index + 2 :])]
+    return readings
+
+
+def select_recordings(files: list[Path], dataset: str, sequences: tuple[str, ...] | None) -> list[Path]:
+    """The layer files (stem = recording id) of ``dataset`` that ``sequences`` names, for the verbs that read files.
+
+    The generic rule, read from file names without decoding them: an entry is the stem itself, a key whose recording id
+    is the stem, or a part of every reading of the stem (``stem_readings``). A part that only some readings hold is
+    ambiguous, and the error asks for the full recording id instead of guessing. None keeps every file.
+
+    Raises:
+        ValueError: An entry is ambiguous for some file, or one or more entries match no file.
+    """
+    if sequences is None:
+        return files
+    encoded: dict[str, str] = {}
+    for entry in sequences:
+        try:
+            encoded[entry] = SequenceIdentity(dataset, (entry,)).recording_id
+        except ValueError:  # not a key (a recording id holds "__"); it can still be the stem itself
+            continue
+    matched: set[str] = set()
+    ambiguous: list[str] = []
+    selected: list[Path] = []
+    for path in files:
+        readings: list[tuple[str, ...]] = stem_readings(path.stem.removeprefix(f"{dataset}__"))
+        hits: set[str] = set()
+        for entry in sequences:
+            if path.stem in (entry, encoded.get(entry)) or (readings and all(entry in parts for parts in readings)):
+                hits.add(entry)
+            elif any(entry in parts for parts in readings):
+                ambiguous.append(f"{entry!r} in {path.stem}")
+        if hits:
+            selected.append(path)
+            matched |= hits
+    if ambiguous:
+        raise ValueError(f"A part may belong to either side of a '__' joint ({', '.join(ambiguous)}): name the full recording id")
+    unmatched: list[str] = [entry for entry in sequences if entry not in matched]
+    if unmatched:
+        raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(files)} recordings")
+    return selected
+
+
 class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """A dataset dataforge can download, enumerate, and convert to layer rrds."""
 

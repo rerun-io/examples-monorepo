@@ -22,8 +22,7 @@ from simplecv.catalog_layers import register_named_blueprint
 
 from dataforge import paths, schema, writing
 from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_sequences
-from dataforge.identity import SequenceIdentity
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
 
 
@@ -33,7 +32,7 @@ class Config:
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset whose rrds get registered; its registry key is the catalog dataset name. ``<dataset> --sequences a b`` registers only
-    the files those entries name by the generic rule (``select_sequences``: key, recording id or one part), whatever rule the
+    the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
     dataset's own ``discover`` applies."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
@@ -61,8 +60,7 @@ def main(config: Config) -> None:
     output_root: Path = paths.output_root()
     paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
     if dataset_config.sequences is not None:
-        files: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity.from_recording_id(path.stem), path) for path in paths_by_layer[paths.BASE_LAYER]]
-        wanted: set[str] = {path.stem for _, path in select_sequences(files, dataset_config.sequences)}
+        wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
         paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")

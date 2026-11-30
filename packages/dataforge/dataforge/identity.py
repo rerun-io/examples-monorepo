@@ -50,9 +50,3 @@ class SequenceIdentity:
     def recording_id(self) -> str:
         """Stable Rerun recording/segment ID; includes dataset to avoid cross-dataset collisions."""
         return "__".join((self.dataset, *self.parts))
-
-    @classmethod
-    def from_recording_id(cls, recording_id: str) -> SequenceIdentity:
-        """The identity whose ``recording_id`` (and so whose rrd file stem) this is."""
-        dataset, *parts = recording_id.split("__")
-        return cls(dataset, tuple(parts))

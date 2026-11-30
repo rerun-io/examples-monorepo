@@ -98,9 +98,11 @@ def test_a_repeated_entry_is_selected_once_even_by_a_dataset_with_its_own_rule(t
     assert [identity.sequence_key for identity in config.setup().sequences()] == [key]
 
 
-def test_sequences_lists_what_convert_selects() -> None:
+def test_sequences_lists_what_convert_selects(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.datasets.msd import MsdDataset
+
+    monkeypatch.setattr(MsdDataset, "discover", lambda self: DISCOVERED)
     dataset = MsdConfig(sequences=("g2/MIO01",)).setup()
-    dataset.discover = lambda: DISCOVERED  # type: ignore[method-assign]
     assert [identity.sequence_key for identity in dataset.sequences()] == ["g2/MIO01"]
     assert [identity.sequence_key for identity, _ in dataset.selected()] == ["g2/MIO01"]
 

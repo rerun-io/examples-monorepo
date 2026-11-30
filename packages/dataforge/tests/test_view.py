@@ -105,3 +105,14 @@ def test_the_selection_must_name_exactly_one_recording(opened: list[Path], seque
     with pytest.raises(ValueError, match=error):
         view_selection(*sequences)
     assert opened == []
+
+
+def test_the_selection_reads_parts_that_end_in_underscores(opened: list[Path], tmp_path: Path) -> None:
+    base: Path = tmp_path / paths.BASE_LAYER
+    base.mkdir(parents=True)
+    for stem in ("msd-index__day___episode", "msd-index__take____clip"):
+        (base / f"{stem}.rrd").touch()
+    view_selection("take_/_clip")
+    assert opened == [base / "msd-index__take____clip.rrd"]
+    with pytest.raises(ValueError, match=r"'episode'.*full recording id"):
+        view_selection("episode")  # ("day_", "episode") or ("day", "_episode")
