@@ -573,7 +573,7 @@ def require_fused_ssim() -> None:
     run expensive stages before training (the 4DAnyone views) check this first.
     """
     if trigs_losses._get_ssim_backend() != "fused":
-        raise RuntimeError("hexels_mojo.fused_ssim does not import (Mojo kernels not built?): run `pixi run open4dgs-ssim-mojo-build` in this env")
+        raise RuntimeError("hexels_mojo.fused_ssim does not import (Mojo kernels not built?): run `pixi run _hexels-mojo-build` in this env")
 
 
 def train_clip(

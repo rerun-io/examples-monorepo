@@ -79,7 +79,7 @@ Sim(3) ATE and a scale change within 0.02. All 613 TUM poses and all 642 poses i
 ## Run
 
 lietorch comes from `packages/lietorch-mojo`: both envs compose the `lietorch-mojo` feature, and `metrictrail-run`
-depends on `lietorch-mojo-build`, which compiles its Mojo extension for the local GPU on the first run. Use the prod
+depends on `_lietorch-mojo-build`, which compiles its Mojo extension for the local GPU on the first run. Use the prod
 env `metrictrail` for runs, not `metrictrail-dev`. Paths must be absolute: the tasks run in `packages/metrictrail`.
 
 One end-to-end run on TUM fr1_xyz (798 frames, about 1 min 40 s on the RTX 5090) to a `.rrd`:

@@ -327,17 +327,17 @@ PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
 # The test lanes build the extension first: a missing or stale .so must not skip or pass silently.
 [feature.lietorch-mojo-pkg.tasks.tests]
 cmd = "cd $PACKAGE_DIR && pytest -q"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 description = "Build lietorch-mojo, then run the package unit tests"
 
 [feature.lietorch-mojo-pkg.tasks.tests-integration]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 description = "Build lietorch-mojo, then run the package integration tests"
 
 [feature.lietorch-mojo-pkg.tasks.tests-golden]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 description = "Build lietorch-mojo, then run the package golden reference tests"
 
 [feature.simplecv.tasks.simplecv-view-exoego-data]
@@ -1764,7 +1764,7 @@ description = "Build the Mojo kernels, then run the author pre-merge checks for 
 
 # ── Mojo kernel build ──────────────────────────────────────────────────
 [feature.mast3r-slam.tasks._mast3r-slam-build-mojo-kernels]
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 cmd = "mojo build --emit shared-lib -I ../lietorch-mojo/lietorch_mojo/mojo -I mast3r_slam/mojo_backend/mojo -o mast3r_slam/mojo_backend/_mast3r_mojo.so mast3r_slam/mojo_backend/mojo/_mast3r_mojo.mojo"
 cwd = "packages/mast3r-slam"
 description = "Build the Mojo kernels of mast3r_slam.mojo_backend (GPU kernels for the local GPU, CPU pose solve)"
@@ -2223,17 +2223,36 @@ flip-evaluator = "==1.7"
 PACKAGE_DIR = "packages/hexels"
 PYREFLY_TARGET = "hexels_bench tools tests"
 
-[feature.hexels.tasks.hexels-mojo-build]
+# hexels_mojo's Mojo kernels, shared by every env that imports hexels_mojo: hexels, and open4dgs / fdanyone-rerun
+# (Open4DGS's trainer uses its fused SSIM). Hidden; hexels-mojo-build is the documented manual name.
+[feature.hexels-mojo]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.hexels-mojo.tasks._hexels-mojo-build]
 cmd = "mojo build --emit shared-lib -I ../lietorch-mojo/lietorch_mojo/mojo -I hexels_mojo/mojo -o hexels_mojo/_hexels_mojo.so hexels_mojo/mojo/_hexels_mojo.mojo"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 cwd = "packages/hexels-mojo"
 description = "Build hexels_mojo's Mojo kernels (fused-ssim, simple-knn, the 2D prune scorer) for the local GPU"
 inputs = ["packages/hexels-mojo/hexels_mojo/mojo/*.mojo", "packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/hexels-mojo/hexels_mojo/_hexels_mojo.so"]
 
+# The integration lane of the packages that train with hexels_mojo's fused SSIM (open4dgs, and fdanyone-rerun's 4D
+# person): build the kernels first. Dev envs only; their golden lanes take dev's own task.
+[feature.hexels-mojo-tests]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.hexels-mojo-tests.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["_hexels-mojo-build"]
+description = "Build the Mojo SSIM kernels, then run the package integration tests"
+
+[feature.hexels.tasks.hexels-mojo-build]
+depends-on = ["_hexels-mojo-build"]
+description = "Build hexels_mojo's Mojo kernels (fused-ssim, simple-knn, the 2D prune scorer) for the local GPU"
+
 [feature.hexels.tasks.hexels-mojo-tests]
 cmd = "pytest -q -m 'integration or not integration'"
-depends-on = ["hexels-mojo-build"]
+depends-on = ["_hexels-mojo-build"]
 cwd = "packages/hexels-mojo"
 description = "Build and test hexels_mojo against the frozen CUDA references (CUDA tests need a GPU)"
 
@@ -2353,12 +2372,17 @@ platforms = ["linux-64", "linux-aarch64"]
 PACKAGE_DIR = "packages/lietorch-mojo"
 PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
 
-[feature.lietorch-mojo.tasks.lietorch-mojo-build]
+[feature.lietorch-mojo.tasks._lietorch-mojo-build]
 cmd = "mojo build --emit shared-lib -I lietorch_mojo/mojo -o lietorch_mojo/_lietorch_mojo_backends.so lietorch_mojo/mojo/_lietorch_mojo_backends.mojo"
 cwd = "packages/lietorch-mojo"
 description = "Build the lietorch-mojo extension (CPU + GPU kernels for the local GPU)"
 inputs = ["packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/lietorch-mojo/lietorch_mojo/_lietorch_mojo_backends.so"]
+
+# The documented manual build (packages/lietorch-mojo/README.md); consumers depend on the hidden _lietorch-mojo-build.
+[feature.lietorch-mojo-pkg.tasks.lietorch-mojo-build]
+depends-on = ["_lietorch-mojo-build"]
+description = "Build the lietorch-mojo extension (CPU + GPU kernels for the local GPU)"
 
 # Upstream lietorch stays out of the lock: a throwaway `pixi exec` env (needs a CUDA GPU) freezes its
 # outputs into the parity tests' reference .rrd. Re-run only when the reference inputs or ops change.
@@ -2390,7 +2414,7 @@ PYREFLY_TARGET = "sam2/mojo_cc.py tests"
 
 [feature.sam2-streaming.tasks.sam2-mojo-build]
 cmd = "mojo build --emit shared-lib -I ../lietorch-mojo/lietorch_mojo/mojo -I sam2/mojo -o sam2/_sam2_mojo.so sam2/mojo/_sam2_mojo.mojo"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 cwd = "packages/sam2-streaming"
 description = "Build SAM 2's connected-components kernel in Mojo (GPU kernels for the local GPU)"
 inputs = ["packages/sam2-streaming/sam2/mojo/*.mojo", "packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
@@ -2444,17 +2468,17 @@ PACKAGE_DIR = "packages/dpvo"
 # Its tests import lietorch_mojo and the Mojo kernels (dpvo.mojo_backend), so the test lanes build both first.
 [feature.dpvo.tasks.tests]
 cmd = "cd $PACKAGE_DIR && pytest -q"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build"]
 description = "Build lietorch-mojo and the Mojo kernels, then run the package unit tests"
 
 [feature.dpvo.tasks.tests-integration]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build"]
 description = "Build lietorch-mojo and the Mojo kernels, then run the package integration tests"
 
 [feature.dpvo.tasks.tests-golden]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build"]
 description = "Build lietorch-mojo and the Mojo kernels, then run the package golden reference tests"
 
 # DPVO's correlation / BA kernels in Mojo (dpvo.mojo_backend): CPU and CUDA from one source, on
@@ -2502,7 +2526,7 @@ description = "Download EuRoC MH_01-MH_05 sequences (~2GB each)"
 [feature.dpvo.tasks.dpvo-eval-euroc]
 cmd = "python tools/eval_euroc.py --modes vo slam --stride 2 --trials 1"
 depends-on = [
-    "lietorch-mojo-build",
+    "_lietorch-mojo-build",
     "dpvo-mojo-build",
     "_download-dpvo-model",
     "_dpvo-download-euroc",
@@ -2514,7 +2538,7 @@ description = "Evaluate DPV-SLAM on EuRoC MH sequences (VO + SLAM)"
 [feature.dpvo.tasks.dpvo-demo]
 cmd = "python tools/demo.py --imagedir data/movies/IMG_0493.mp4"
 depends-on = [
-    "lietorch-mojo-build",
+    "_lietorch-mojo-build",
     "dpvo-mojo-build",
     "_download-dpvo-model",
     "_download-dpvo-data",
@@ -2526,7 +2550,7 @@ description = "Run DPVO demo on example video"
 [feature.dpvo.tasks.dpvo-app]
 cmd = "python tools/gradio_app.py"
 depends-on = [
-    "lietorch-mojo-build",
+    "_lietorch-mojo-build",
     "dpvo-mojo-build",
     "_download-dpvo-model",
     "_download-dpvo-data",
@@ -3924,7 +3948,7 @@ description = "Run the Rust author checks for staged Kornia code"
 # depends on their Mojo builds (`dpvo-mojo-build`, `vipe-mojo-build`).
 # Reuse: DINOv3 from recipes/dinov3-src, MoGe-2 from packages/monoprior (monopriors), lietorch from lietorch-mojo:
 # ViPE's lietorch re-exports `lietorch_mojo` (recipes/vipe-src patch 0001); the environments compose the
-# `lietorch-mojo` feature (like dpvo), and every task that imports lietorch depends on `lietorch-mojo-build`.
+# `lietorch-mojo` feature (like dpvo), and every task that imports lietorch depends on `_lietorch-mojo-build`.
 [feature.metrictrail]
 # linux-aarch64: the DGX Spark (GB10).
 platforms = ["linux-64", "linux-aarch64"]
@@ -3987,13 +4011,13 @@ outputs = ["packages/vipe-mojo/vipe_mojo/_vipe_mojo.so"]
 
 [feature.metrictrail.tasks.vipe-mojo-tests]
 cmd = "sh -c 'pytest -q -m \"integration or not integration\" \"$@\"' _"
-depends-on = ["lietorch-mojo-build", "vipe-mojo-build"]
+depends-on = ["_lietorch-mojo-build", "vipe-mojo-build"]
 cwd = "packages/vipe-mojo"
 description = "Build and test vipe_mojo against the frozen vipe_ext references (CPU always, CUDA when present)"
 
 [feature.metrictrail.tasks.metrictrail-run]
 cmd = "python tools/run.py"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data"]
 cwd = "packages/metrictrail"
 description = "Run MetricTrail (ViPE pipeline=metrictrail) on a video, frame directory or VSLAM-LAB sequence and log it to Rerun (needs the GPU); pass --output, and --input (default: the demo clip IMG_0497.mp4) --benchmark --rr-config.save"
 
@@ -4001,7 +4025,7 @@ description = "Run MetricTrail (ViPE pipeline=metrictrail) on a video, frame dir
 # extra arguments pass through (e.g. --rr-config.save).
 [feature.metrictrail.tasks.metrictrail-example]
 cmd = "python tools/run.py --input data/movies/IMG_0497.mp4 --benchmark video --output data/example/balustrade"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data"]
 cwd = "packages/metrictrail"
 description = "Run MetricTrail on the default example clip (downloads the weights and the clips on first use) and show it in Rerun (needs the GPU)"
 
@@ -4038,7 +4062,7 @@ description = "Download the DINO-DPVO and DINOv3 ViT-S/16 weights of MetricTrail
 
 [feature.metrictrail.tasks.metrictrail-app]
 cmd = "python tools/gradio_app.py"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data", "_download-metrictrail-iphone-data"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights", "_download-metrictrail-data", "_download-metrictrail-iphone-data"]
 cwd = "packages/metrictrail"
 description = "Launch the MetricTrail Gradio app: upload a video, watch the run stream into an embedded Rerun viewer (needs the GPU)"
 
@@ -4046,7 +4070,7 @@ description = "Launch the MetricTrail Gradio app: upload a video, watch the run 
 # feature's task.
 [feature.metrictrail.tasks.tests]
 cmd = "pytest -q"
-depends-on = ["lietorch-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 cwd = "packages/metrictrail"
 description = "Build the lietorch-mojo extension, then run the package unit tests"
 
@@ -4054,7 +4078,7 @@ description = "Build the lietorch-mojo extension, then run the package unit test
 # shadows the dev feature's task.
 [feature.metrictrail.tasks.tests-integration]
 cmd = "sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
-depends-on = ["lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights"]
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build", "_download-metrictrail-weights"]
 cwd = "packages/metrictrail"
 description = "Build the lietorch-mojo extension and the DPVO and ViPE kernels, then run the package integration tests"
 
@@ -4234,27 +4258,15 @@ description = "Fetch the 4DAnyone, GVHMR, BiRefNet, SMPL-X and TAEW2.2 weights (
 
 [feature.fdanyone-rerun.tasks.fdanyone-run]
 cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
-depends-on = ["_fdanyone-download", "open4dgs-ssim-mojo-build"]
+depends-on = ["_fdanyone-download", "_hexels-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Generate novel views of the person in a video (default: the example clip) and train its 4D person (--no-train: views only); each stage streams into Rerun and registers its layer on $FDANYONE_CATALOG_URL (needs the GPU); see --help"
 
 [feature.fdanyone-rerun.tasks.fdanyone-app]
 cmd = "python tools/gradio_app.py"
-depends-on = ["_fdanyone-download", "open4dgs-ssim-mojo-build"]
+depends-on = ["_fdanyone-download", "_hexels-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream into an embedded Rerun viewer (needs the GPU)"
-
-# The integration and golden lanes train the 4D person, which needs the Mojo SSIM kernels: build them first (as
-# open4dgs and mast3r-slam do).
-[feature.fdanyone-rerun.tasks.tests-integration]
-cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
-depends-on = ["open4dgs-ssim-mojo-build"]
-description = "Build the Mojo SSIM kernels, then run the package integration tests"
-
-[feature.fdanyone-rerun.tasks.tests-golden]
-cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
-depends-on = ["open4dgs-ssim-mojo-build"]
-description = "Build the Mojo SSIM kernels, then run the package golden reference tests"
 
 # ─── Open4DGS upstream init (RoMa v2 + MEMFOF -> keyframes init cloud) ──────
 # recipes/open4dgs-core-src ships only prep/init of open4dgs-core @ 52750b9; its backends are recipes/romav2-src
@@ -4343,21 +4355,13 @@ open4dgs = { path = "packages/open4dgs", editable = true }
 monopriors = { path = "packages/monoprior", editable = true }
 trtkit = { path = "packages/trtkit", editable = true }
 # The trainer's fused SSIM: hexels_mojo.fused_ssim (Mojo port of fused-ssim; recipe patch 0007 points TRiGS's loss at it).
-# Its kernels are built for the local GPU by the open4dgs-ssim-mojo-build task (without the build TRiGS falls back to torchmetrics).
+# Its kernels are built for the local GPU by the _hexels-mojo-build task (without the build TRiGS falls back to torchmetrics).
 hexels-mojo = { path = "packages/hexels-mojo", editable = true }
 # The gsplat viewer's Python Rerun contracts (sog3d, asog_decode): pure Python, dependencies = []; its Rust
 # crates build only through the gsplat tasks.
 gsplat-rust-renderer = { path = "packages/gsplat-rust-renderer", editable = true }
 # trigs.io.ply / PLY export (PyPI only).
 gsply = ">=0.2.12"
-
-[feature.open4dgs.tasks.open4dgs-ssim-mojo-build]
-cmd = "mojo build --emit shared-lib -I ../lietorch-mojo/lietorch_mojo/mojo -I hexels_mojo/mojo -o hexels_mojo/_hexels_mojo.so hexels_mojo/mojo/_hexels_mojo.mojo"
-depends-on = ["lietorch-mojo-build"]
-cwd = "packages/hexels-mojo"
-description = "Build hexels_mojo's Mojo kernels (fused SSIM) for the local GPU in the open4dgs envs"
-inputs = ["packages/hexels-mojo/hexels_mojo/mojo/*.mojo", "packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
-outputs = ["packages/hexels-mojo/hexels_mojo/_hexels_mojo.so"]
 
 [feature.open4dgs.pypi-options.dependency-overrides]
 # Resolve monopriors' sam3>=0.1.0 requirement to the repository implementation.
@@ -4376,20 +4380,9 @@ cmd = "python tools/apps/masks.py"
 cwd = "packages/open4dgs"
 description = "Foreground mattes (BiRefNet on the SMPL-X person crop) for a segment's frame window, registered as catalog layer people_matte"
 
-# The integration and golden lanes import the Mojo SSIM kernels: build them first (as mast3r-slam / sam2-streaming do).
-[feature.open4dgs-pkg.tasks.tests-integration]
-cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
-depends-on = ["open4dgs-ssim-mojo-build"]
-description = "Build the Mojo SSIM kernels, then run the package integration tests"
-
-[feature.open4dgs-pkg.tasks.tests-golden]
-cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
-depends-on = ["open4dgs-ssim-mojo-build"]
-description = "Build the Mojo SSIM kernels, then run the package golden reference tests"
-
 [feature.open4dgs-pkg.tasks.open4dgs-train]
 cmd = "python tools/apps/train.py"
-depends-on = ["open4dgs-ssim-mojo-build"]
+depends-on = ["_hexels-mojo-build"]
 cwd = "packages/open4dgs"
 description = "Train a person from a catalog clip with TRiGS (body-surface init, masked loss), score held-out cameras, write <runs-root>/<run-name>/run.rrd and register it on open4dgs-runs (run in the prod env, under flock -x /tmp/gpu-5090.lock)"
 
@@ -4848,8 +4841,8 @@ depth-video-viewer-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "depth-video-viewer", no-default-feature = true }
-hexels = { features = ["cuda", "lietorch-mojo", "hexels", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
-hexels-dev = { features = ["cuda", "lietorch-mojo", "hexels", "dev", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
+hexels = { features = ["cuda", "lietorch-mojo", "hexels-mojo", "hexels", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
+hexels-dev = { features = ["cuda", "lietorch-mojo", "hexels-mojo", "hexels", "dev", "ffmpeg"], solve-group = "hexels", no-default-feature = true }
 metrictrail = { features = [
     "common",
     "cuda",
@@ -4876,6 +4869,7 @@ fdanyone-rerun = { features = [
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
+    "hexels-mojo",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
@@ -4888,6 +4882,8 @@ fdanyone-rerun-dev = { features = [
     # The 4D person (Open4DGS / TRiGS on the generated views, saved as Animated SOG in the run's recording).
     "open4dgs",
     "lietorch-mojo",
+    "hexels-mojo",
+    "hexels-mojo-tests",
     "torchcodec",
     "dev",
     "ffmpeg",
@@ -5068,6 +5064,7 @@ open4dgs = { features = [
     "open4dgs",
     "open4dgs-pkg",
     "lietorch-mojo",
+    "hexels-mojo",
     "open4dgs-init",
     "torchcodec",
     "ffmpeg",
@@ -5079,6 +5076,8 @@ open4dgs-dev = { features = [
     "open4dgs",
     "open4dgs-pkg",
     "lietorch-mojo",
+    "hexels-mojo",
+    "hexels-mojo-tests",
     "open4dgs-init",
     "dev",
     "torchcodec",
