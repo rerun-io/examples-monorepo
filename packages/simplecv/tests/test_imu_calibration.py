@@ -1,5 +1,6 @@
 """Optional sensor calibration survives a real RRD/catalog boundary."""
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pyarrow as pa
@@ -10,7 +11,7 @@ pytest.importorskip("rerun.catalog", reason="rerun.catalog is required by this t
 
 from rerun.catalog import CatalogClient, DatasetEntry  # noqa: E402
 
-from simplecv.imu_calibration import ImuCalibration  # noqa: E402
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift  # noqa: E402
 
 
 @pytest.mark.integration
@@ -34,3 +35,40 @@ def test_catalog_preserves_known_zero_and_absent_calibration(tmp_path: Path) -> 
 def test_invalid_noise_is_rejected(noise: float) -> None:
     with pytest.raises(ValueError, match="gyro_noise_density"):
         ImuCalibration(gyro_noise_density=noise)
+
+
+def catalog_table(tmp_path: Path, log: Callable[[rr.RecordingStream], None], entities: list[str]) -> pa.Table:
+    """Log one recording through ``log`` and read its statics back from a local catalog."""
+    path: Path = tmp_path / "imu.rrd"
+    with rr.RecordingStream("calibration", recording_id="test") as recording:
+        recording.save(path)
+        log(recording)
+    with rr.server.Server(datasets={"test": [path]}) as server:
+        client: CatalogClient = server.client()
+        dataset: DatasetEntry = client.get_dataset("test")
+        return dataset.filter_contents(entities).reader(index=None).to_arrow_table()
+
+
+@pytest.mark.integration
+def test_time_shift_survives_the_catalog_as_typed_columns(tmp_path: Path) -> None:
+    shift: ImuTimeShift = ImuTimeShift(applied_ns=-14_902_432, source="factory mean of four cameras", spread_ns=725_775)
+    table: pa.Table = catalog_table(tmp_path, lambda recording: recording.log("/rig/imu_00", shift, static=True), ["/rig/imu_00"])
+    assert ImuTimeShift.from_catalog(table, "/rig/imu_00") == shift
+    assert "/rig/imu_00:simplecv.ImuTimeShift:applied_ns" in table.column_names
+    assert pa.types.is_int64(table.schema.field("/rig/imu_00:simplecv.ImuTimeShift:applied_ns").type.value_type)
+
+
+@pytest.mark.integration
+def test_time_shift_reads_the_untyped_columns_older_layers_carry(tmp_path: Path) -> None:
+    def log(recording: rr.RecordingStream) -> None:
+        recording.log("/rig/imu_00", rr.AnyValues(applied_time_shift_ns=-14_902_432, time_shift_source="legacy", time_shift_spread_ns=0), static=True)
+        recording.log("/rig/imu_01", rr.AnyValues(kind="imu"), static=True)
+
+    table: pa.Table = catalog_table(tmp_path, log, ["/rig/imu_00", "/rig/imu_01"])
+    assert ImuTimeShift.from_catalog(table, "/rig/imu_00") == ImuTimeShift(applied_ns=-14_902_432, source="legacy", spread_ns=0)
+    assert ImuTimeShift.from_catalog(table, "/rig/imu_01") == ImuTimeShift()
+
+
+def test_time_shift_rejects_a_negative_spread() -> None:
+    with pytest.raises(ValueError, match="spread_ns"):
+        ImuTimeShift(applied_ns=0, spread_ns=-1)

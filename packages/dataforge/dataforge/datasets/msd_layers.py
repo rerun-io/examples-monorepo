@@ -27,6 +27,7 @@ import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from jaxtyping import Float64, Int64
 from numpy import ndarray
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import schema, writing
 from dataforge.archives import MemberReader
@@ -500,3 +501,24 @@ def write_gt_layer(
             ),
         )
     return GtSummary(num_poses=int(gt.times_ns.size), measured=measured)
+
+
+UNSHIFTED_IMU: ImuTimeShift = ImuTimeShift(
+    applied_ns=0, source="none applied: MSD camera, IMU and gt stamps share one device clock; every stream moves by the same start_time_ns"
+)
+"""What dataforge did to the IMU stamps relative to the cameras: nothing."""
+
+
+def write_sensor_metadata_layer(identity: SequenceIdentity, staged: Path, noise: ImuCalibration) -> None:
+    """Write the sensor_metadata layer: the headset IMU's noise model and its (zero) applied time shift.
+
+    It stacks onto the base layer under the same recording id, like gt, and needs only the device's
+    ``calibration.json``, so it is rebuilt without the archive.
+
+    Args:
+        identity: The sequence's identity; its recording id is the base layer's.
+        staged: Where to write the rrd (``writing.atomic_write`` publishes it).
+        noise: The device's noise model, from ``dataforge.basalt.load_imu_noise``.
+    """
+    with writing.recording_to(staged, recording_id=identity.recording_id, send_properties=False) as recording:
+        recording.log(schema.imu_path(RIG, IMU), noise, UNSHIFTED_IMU, static=True)

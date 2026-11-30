@@ -33,6 +33,8 @@ the pixels, so the calibration it logs always describes the image it wrote.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -52,6 +54,7 @@ from simplecv.camera_parameters import (
     KannalaBrandtDistortion,
     PinholeParameters,
 )
+from simplecv.imu_calibration import ImuCalibration
 
 CameraModel: TypeAlias = Literal["kb4", "pinhole-radtan8"]
 """``camera_type`` values basalt writes in ``calibration.json``; MSD uses no others."""
@@ -357,6 +360,68 @@ def load_calibration(path: Path, *, expected_cameras: int | None = None) -> tupl
             raise ValueError(f"{path} gives cam{index} the camera_type {camera.camera_type!r}; only 'kb4' and 'pinhole-radtan8' are known")
         cameras.append(CalibratedCamera(index=index, rig_pose=pose, resolution=(resolution[0], resolution[1]), model=model))
     return tuple(cameras)
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class _RawImuValue:
+    """basalt's IMU noise block: continuous-time densities per axis and the rate they are stated for."""
+
+    imu_update_rate: float
+    """Nominal IMU rate, Hz."""
+    gyro_noise_std: list[float]
+    """Gyroscope white-noise density per axis, rad/s/sqrt(Hz)."""
+    accel_noise_std: list[float]
+    """Accelerometer white-noise density per axis, m/s²/sqrt(Hz)."""
+    gyro_bias_std: list[float]
+    """Gyroscope bias random walk per axis, rad/s²/sqrt(Hz)."""
+    accel_bias_std: list[float]
+    """Accelerometer bias random walk per axis, m/s³/sqrt(Hz)."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class _RawImuCalibration:
+    """The IMU part of a ``calibration.json``; the camera lists and basalt's other keys are read elsewhere or not at all."""
+
+    value0: _RawImuValue
+    """cereal's single-root wrapper."""
+
+
+def load_imu_noise(path: Path, *, label: str) -> ImuCalibration:
+    """Read a ``calibration.json``'s IMU noise model as the isotropic ``ImuCalibration`` the catalog carries.
+
+    basalt states every density per axis. ``ImuCalibration`` holds one value per quantity, so three equal values
+    become that value and unequal ones are an error: averaging would discard what the file says.
+
+    Args:
+        path: The device's ``calibration.json``.
+        label: Who the file belongs to (``MSD g2``); it opens ``source``, followed by the file's sha256.
+
+    Raises:
+        ValueError: The file lacks the IMU block, or a density differs between axes.
+    """
+    data: bytes = path.read_bytes()
+    text: str = data.decode()
+    try:
+        value: _RawImuValue = serde.json.from_json(_RawImuCalibration, text).value0
+    except (serde.SerdeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{path}: no readable basalt IMU noise block ({error})") from error
+    per_axis: dict[str, list[float]] = {
+        "gyro_noise_std": value.gyro_noise_std, "accel_noise_std": value.accel_noise_std,
+        "gyro_bias_std": value.gyro_bias_std, "accel_bias_std": value.accel_bias_std,
+    }
+    for key, values in per_axis.items():
+        if len(values) != 3 or len(set(values)) != 1:
+            raise ValueError(f"{path}: {key} {values} is not one value per axis repeated three times; ImuCalibration is isotropic")
+    return ImuCalibration(
+        gyro_noise_density=value.gyro_noise_std[0],
+        accel_noise_density=value.accel_noise_std[0],
+        gyro_bias_random_walk=value.gyro_bias_std[0],
+        accel_bias_random_walk=value.accel_bias_std[0],
+        rate_hz=value.imu_update_rate,
+        source=f"{label} basalt {path.name}; sha256={hashlib.sha256(data).hexdigest()}",
+    )
 
 
 def camera_parameters(camera: CalibratedCamera, *, name: str) -> PinholeParameters | Fisheye62Parameters:

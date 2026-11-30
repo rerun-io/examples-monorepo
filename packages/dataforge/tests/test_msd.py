@@ -25,6 +25,7 @@ from hub_fake import HubStore
 from jaxtyping import Float64
 from msd_hub import REVISION_SHA, SEQUENCE, FakeHub, build_hub
 from numpy import ndarray
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports
 from dataforge.basalt import FollowFrame, follow_frame, load_calibration
@@ -275,12 +276,12 @@ def test_a_machine_that_cannot_encode_av1_fails_before_it_fetches_anything(tmp_p
 
 
 @pytest.mark.integration
-def test_a_sequence_with_both_layers_already_written_is_skipped_without_fetching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_sequence_with_every_layer_already_written_is_skipped_without_fetching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub: FakeHub = build_hub(tmp_path, monkeypatch)
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
     target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-    for layer in (paths.BASE_LAYER, paths.GT_LAYER):
+    for layer in (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER):
         written: Path = paths.rrd_path(paths.output_root(), layer=layer, identity=identity)
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_bytes(b"already done")
@@ -393,6 +394,58 @@ def test_a_missing_gt_layer_is_rebuilt_from_the_sidecar_without_fetching(
     assert gt_rows(gt_target) == before, "a rebuilt gt layer is the same layer"
     assert base_target.read_bytes() == base_bytes, "rebuilding gt must not touch the base rrd"
     assert "no fetch" in capsys.readouterr().out
+
+
+def imu_metadata(rrd: Path) -> tuple[ImuCalibration, ImuTimeShift]:
+    """The noise model and the applied shift a sensor_metadata rrd states for the headset IMU, read as a catalog reads them."""
+    table: pa.Table = read_back(rrd).reader(index=None, contents=schema.imu_path(0, 0)).to_arrow_table()
+    return ImuCalibration.from_catalog(table, schema.imu_path(0, 0)), ImuTimeShift.from_catalog(table, schema.imu_path(0, 0))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("device", ["index", "g2"])
+def test_convert_states_the_headset_imu_noise_and_an_unshifted_clock_as_sensor_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: MsdDeviceChoice, nvenc_ffmpeg: Path
+) -> None:
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, device=device)
+    dataset: MsdDataset = MsdDataset(hub.config)
+    identity, source = dataset.discover()[0]
+    dataset.convert(identity, source, force=False)
+
+    noise, shift = imu_metadata(paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity))
+    # The values slam-rs-import-imu-calibration registered for every MSD headset, from this same file.
+    assert (noise.gyro_noise_density, noise.accel_noise_density, noise.gyro_bias_random_walk, noise.accel_bias_random_walk, noise.rate_hz) == (
+        0.000282, 0.016, 0.0001, 0.001, 1000.0,
+    )
+    assert noise.source is not None and "extras/calibration.json" in noise.source
+    assert shift.applied_ns == 0, "every MSD stream shares one device clock; the IMU is not shifted against the cameras"
+    assert shift.source is not None and shift.spread_ns is None
+
+
+@pytest.mark.integration
+def test_missing_gt_and_sensor_metadata_are_rebuilt_without_fetching_an_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
+) -> None:
+    """``rm gt/*.rrd sensor_metadata/*.rrd`` and a convert: the sidecar and the few-kilobyte calibration suffice."""
+    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    dataset: MsdDataset = MsdDataset(hub.config)
+    identity, source = dataset.discover()[0]
+    base_target: Path = dataset.convert(identity, source, force=False)
+    gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+    metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
+    before: tuple[ImuCalibration, ImuTimeShift] = imu_metadata(metadata_target)
+    base_bytes: bytes = base_target.read_bytes()
+    fetches: int = len(hub.fetched)
+
+    gt_target.unlink()
+    metadata_target.unlink()
+    (hub.root / dataset.calibration_path).unlink()  # a fresh machine: the calibration is fetched, the archive is not
+    assert dataset.convert(identity, source, force=False) == base_target
+
+    assert hub.fetched[fetches:] == [(dataset.calibration_path,)]
+    assert gt_target.is_file()
+    assert imu_metadata(metadata_target) == before
+    assert base_target.read_bytes() == base_bytes
 
 
 @pytest.mark.integration

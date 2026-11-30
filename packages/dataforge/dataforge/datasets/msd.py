@@ -64,10 +64,11 @@ import rerun.blueprint as rrb
 from huggingface_hub import HfApi, RepoFile
 from jaxtyping import Float64
 from numpy import ndarray
+from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import group_archives, open_member_reader, remove_tree, resolve_seven_zip
-from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, load_calibration
+from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, load_calibration, load_imu_noise
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.msd_layers import (
     GT_SIDECAR_NAME,
@@ -82,6 +83,7 @@ from dataforge.datasets.msd_layers import (
     read_sequence,
     write_base_layer,
     write_gt_layer,
+    write_sensor_metadata_layer,
 )
 from dataforge.identity import SequenceIdentity
 from dataforge.video_encoding import require_av1_nvenc, resolve_ffmpeg
@@ -293,6 +295,8 @@ class SequencePaths:
     """Final base-layer rrd path."""
     gt_target: Path
     """Final gt-layer rrd path, a sibling of the same recording id."""
+    metadata_target: Path
+    """Final sensor_metadata-layer rrd path: the IMU noise model and time shift, from the calibration alone."""
     sidecar: Path
     """Final ``gt.csv`` sidecar path: the one archive member the gt layer still needs
     once the archive itself is gone."""
@@ -366,6 +370,13 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             local_path = self.fetch_calibration()
         return load_calibration(local_path, expected_cameras=self.device.num_cameras)
 
+    def imu_noise(self) -> ImuCalibration:
+        """The headset IMU's noise model from the same ``calibration.json``, fetching it if ``download`` was skipped."""
+        local_path: Path = self.config.root / self.calibration_path
+        if not local_path.is_file():
+            local_path = self.fetch_calibration()
+        return load_imu_noise(local_path, label=f"MSD {self.config.device} {self.calibration_path} at {self.config.revision}")
+
     def download(self) -> None:
         """Fetch the calibration, prove the machine can encode, and print the plan.
 
@@ -395,6 +406,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             work_dir=self.config.root / "work" / source.sequence,
             target=paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity),
             gt_target=paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity),
+            metadata_target=paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity),
             sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
         )
 
@@ -495,22 +507,25 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         )
 
     def convert(self, identity: SequenceIdentity, source: MsdSource, *, force: bool) -> Path:
-        """Write whichever of the two layers is missing, fetching only if base needs it.
+        """Write whichever of the three layers is missing, fetching the archive only if base needs it.
 
         Per README#the-layer-rule the **base** layer is the only step that needs
         the archive: it is a faithful conversion of the raw sequence, and once it
         is published the multi-gigabyte source is deleted. What the **gt** layer
         needs then is a ~1 kHz csv, so that one member is kept verbatim as a
         sidecar and gt is rebuilt from it plus the base rrd — no network, no
-        encode, seconds instead of an hour. Three cases follow:
+        encode, seconds instead of an hour. The **sensor_metadata** layer (the IMU
+        noise model and its zero time shift) needs only the device's few-kilobyte
+        ``calibration.json``. Three cases follow:
 
-        * both rrds exist → nothing to do.
-        * base exists, gt does not, the sidecar does → rebuild gt alone.
-        * anything else → fetch, encode, and stage all three.
+        * all three rrds exist → nothing to do.
+        * base exists, and gt exists or its sidecar does → rebuild whichever of gt
+          and sensor_metadata is missing, with no archive.
+        * anything else → fetch, encode, and stage all four files.
 
-        A full conversion stages base, gt and the sidecar in temp files and
-        publishes them back to back, so a corpus never holds a base rrd whose gt
-        pass died halfway; nothing is ever unlinked first, because a catalog
+        A full conversion stages base, gt, the sidecar and sensor_metadata in temp
+        files and publishes them back to back, so a corpus never holds a base rrd
+        whose gt pass died halfway; nothing is ever unlinked first, because a catalog
         server may hold the current file open. ``--force`` bypasses the skip
         checks and nothing else.
 
@@ -525,19 +540,25 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         locations: SequencePaths = self.sequence_paths(identity, source)
         base_done: bool = writing.should_skip(locations.target, force=force)
         gt_done: bool = writing.should_skip(locations.gt_target, force=force)
-        if base_done and gt_done:
-            print(f"skip {identity.sequence_key} → {locations.target} + {locations.gt_target}")
+        metadata_done: bool = writing.should_skip(locations.metadata_target, force=force)
+        if base_done and gt_done and metadata_done:
+            print(f"skip {identity.sequence_key} → {locations.target} + {locations.gt_target} + {locations.metadata_target}")
             return locations.target
-        if base_done and locations.sidecar.is_file():
-            with writing.atomic_write(locations.gt_target) as staged_gt:
-                rebuilt: GtSummary = write_gt_layer(
-                    identity, staged_gt, base_rrd=locations.target, sidecar=locations.sidecar, profile=self.device
+        if base_done and (gt_done or locations.sidecar.is_file()):
+            if not gt_done:
+                with writing.atomic_write(locations.gt_target) as staged_gt:
+                    rebuilt: GtSummary = write_gt_layer(
+                        identity, staged_gt, base_rrd=locations.target, sidecar=locations.sidecar, profile=self.device
+                    )
+                self.warn_on_world_up(source, rebuilt.measured)
+                print(
+                    f"rebuilt gt {identity.sequence_key} → {locations.gt_target} "
+                    f"({rebuilt.num_poses} gt poses from {locations.sidecar} and {locations.target}, no fetch)"
                 )
-            self.warn_on_world_up(source, rebuilt.measured)
-            print(
-                f"rebuilt gt {identity.sequence_key} → {locations.gt_target} "
-                f"({rebuilt.num_poses} gt poses from {locations.sidecar} and {locations.target}, no fetch)"
-            )
+            if not metadata_done:
+                with writing.atomic_write(locations.metadata_target) as staged_metadata:
+                    write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise())
+                print(f"rebuilt sensor_metadata {identity.sequence_key} → {locations.metadata_target} (from the calibration, no archive)")
             return locations.target
         if base_done:
             print(f"  {locations.target} exists but {locations.sidecar} does not, so gt cannot be rebuilt from it; fetching the archive again")
@@ -564,6 +585,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             # reads the *staged* base rrd and the *staged* sidecar, so it runs the
             # same code as a rebuild does against the published pair.
             with (
+                writing.atomic_write(locations.metadata_target) as staged_metadata,
                 writing.atomic_write(locations.sidecar) as staged_sidecar,
                 writing.atomic_write(locations.gt_target) as staged_gt,
                 writing.atomic_write(locations.target) as staged_base,
@@ -590,6 +612,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                 written: GtSummary = write_gt_layer(
                     identity, staged_gt, base_rrd=staged_base, sidecar=staged_sidecar, profile=self.device
                 )
+                write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise())
         except BaseException:
             remove_tree(locations.work_dir)
             retained: int = sum(archive.stat().st_size for archive in locations.archives if archive.is_file())
@@ -604,7 +627,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             for archive in locations.archives:
                 archive.unlink(missing_ok=True)
         print(
-            f"done {identity.sequence_key} → {locations.target} + {locations.gt_target} + {locations.sidecar} "
+            f"done {identity.sequence_key} → {locations.target} + {locations.gt_target} + {locations.metadata_target} + {locations.sidecar} "
             f"({self.device.num_cameras} cameras, {streams.num_frames} frames, {written.num_poses} gt poses, "
             f"world up {written.measured.axis} at {written.measured.fraction:.2f} g)"
         )
