@@ -365,8 +365,8 @@ class LamariaConfig(DataforgeDatasetConfig):
     _target: type = field(default_factory=lambda: LamariaDataset)
     """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "lamaria")
-    """Raw tree in the official layout, on the NAS SSD tier (``/mnt/nas/ssd-8tb/downloads/lamaria``); every VRS
-    written here is deleted again once its rrd exists."""
+    """Raw tree in the official layout, on fast storage with room; every VRS written here is deleted again once its
+    rrd exists."""
     sequences: tuple[str, ...] | None = None
     """Sequences to select. Unset means ``DEFAULT_SEQUENCES`` at ``download`` and
     every downloaded sequence at ``convert``; a name the archive does not list is

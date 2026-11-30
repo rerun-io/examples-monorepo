@@ -198,8 +198,8 @@ class MsdConfig(DataforgeDatasetConfig):
     device: MsdDeviceChoice = "index"
     """Headset to work on; also the catalog dataset (``msd-<device>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "msd")
-    """Raw directory for archives, extractions and temp mp4s, on the NAS SSD tier (``/mnt/nas/ssd-8tb/downloads/msd``);
-    every byte written here is deleted again after the sequence unless ``keep_raw``."""
+    """Per-sequence scratch for archives, extractions and temp mp4s, on fast storage with room for one sequence's
+    archives; every byte written here is deleted again after the sequence unless ``keep_raw``."""
     keep_raw: bool = False
     """Keep the fetched archive and the encoded mp4s instead of deleting them."""
     raw_budget_gb: float = 50.0
