@@ -162,3 +162,50 @@ def test_a_batch_above_the_engine_batch_runs_in_chunks() -> None:
     (logits,) = model(images)
     assert batches == [8, 1]
     assert torch.equal(logits[:, 0, 0, 0], torch.arange(9, dtype=torch.float16))
+
+
+def test_tensorrt_bindings_that_do_not_import_fall_back_to_torch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """The wrapper is discoverable but its compiled binding fails to load: torch mattes, and the reason is printed."""
+    import sys
+
+    from open4dgs import birefnet_trt
+
+    sentinel = torch.nn.Identity()
+    _cuda_host(monkeypatch, sentinel)
+    monkeypatch.setitem(sys.modules, "tensorrt", None)  # `import tensorrt` raises ImportError
+    birefnet_trt.register_plugins.cache_clear()
+    try:
+        assert birefnet_trt.load_matte_model(tmp_path, torch.device("cuda:0"), tmp_path / "cache") is sentinel
+    finally:
+        birefnet_trt.register_plugins.cache_clear()
+    assert "TensorRT bindings do not import" in capsys.readouterr().out
+
+
+def test_a_failed_setup_is_released_before_torch_loads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What the failed TensorRT setup held (its buffers, via the traceback's frames) is gone when the torch model loads."""
+    import weakref
+
+    from open4dgs import birefnet_trt
+
+    class EngineBuffers:
+        """Stands for the device memory a half-built engine holds."""
+
+    held: list[weakref.ref[EngineBuffers]] = []
+    released_at_fallback: list[bool] = []
+
+    def failing_build(model_dir: Path, cache_dir: Path) -> Path:
+        buffers = EngineBuffers()
+        held.append(weakref.ref(buffers))
+        raise RuntimeError("out of memory while building")
+
+    sentinel = torch.nn.Identity()
+
+    def torch_model(model_dir: Path, device: torch.device) -> torch.nn.Module:
+        released_at_fallback.append(held[0]() is None)
+        return sentinel
+
+    _cuda_host(monkeypatch, sentinel)
+    monkeypatch.setattr(birefnet_trt, "load_birefnet", torch_model)
+    monkeypatch.setattr(birefnet_trt, "build_engine", failing_build)
+    assert birefnet_trt.load_matte_model(tmp_path, torch.device("cuda:0"), tmp_path / "cache") is sentinel
+    assert released_at_fallback == [True]
