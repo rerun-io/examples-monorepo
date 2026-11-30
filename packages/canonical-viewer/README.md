@@ -9,38 +9,68 @@ apps, pages and agents all open this one build.
     <td width="50%"><img src="media/sog.gif" alt="PlayCanvas skull SOG: blurry preview in stock Rerun, full decode in rerun-canonical"></td>
   </tr>
   <tr>
-    <td><b>Gaussian splats</b>: the gsplat compute renderer (pretrained NeRF-synthetic Lego, 325k splats).</td>
-    <td><b>SOG</b>: stock draws a 15k-splat preview; canonical decodes all 247k splats (PlayCanvas <code>skull.sog</code>).</td>
+    <td><b>Gaussian splats</b>: the gsplat compute renderer (pretrained NeRF-synthetic Lego, 325k splats).<br>
+    <b>7.3x faster</b> than stock on Lego, <b>41x</b> on Garden (5.2M splats): viewer frame time, RTX 5090.</td>
+    <td><b>SOG</b>: stock draws a 15k-splat preview; canonical decodes all 247k splats (PlayCanvas <code>skull.sog</code>).<br>
+    <b>11x smaller</b> than the same splats as a PLY (5.4 MB against 61 MB).</td>
   </tr>
   <tr>
     <td><img src="media/asog.gif" alt="Animated SOG person: still preview in stock Rerun, playing clip in rerun-canonical"></td>
     <td><img src="media/av1-arm64.gif" alt="AV1 on linux-aarch64: decode error in stock Rerun, RGB and depth video in rerun-canonical"></td>
   </tr>
   <tr>
-    <td><b>Animated SOG</b>: stock shows one still pose; canonical plays the clip (4DAnyone person from Pexels clip 2785536).</td>
-    <td><b>AV1 on Linux arm64</b> (DGX Spark): stock cannot decode AV1 (rerun-io/rerun#7755); canonical decodes it.</td>
+    <td><b>Animated SOG</b>: stock shows one still pose; canonical plays the clip (4DAnyone person from Pexels clip 2785536).<br>
+    <b>12.3 MB</b> for 328k Gaussians over 121 frames: one PLY frame alone is 81 MB.</td>
+    <td><b>AV1 on Linux arm64</b> (DGX Spark): stock cannot decode AV1 (rerun-io/rerun#7755); canonical decodes it.<br>
+    <b>Works</b> where stock fails.</td>
   </tr>
   <tr>
     <td colspan="2"><img src="media/depth-video.gif" alt="ARKitScenes capture: mesh and depth cloud in 3D, RGB video, colormapped depth video"></td>
   </tr>
   <tr>
     <td colspan="2"><b>Depth video</b>: depth as 10-bit lossless AV1 (<code>DepthVideoStream</code>), exact codes, drawn in 2D and as a
-    3D depth cloud. Stock draws no depth (ARKitScenes 47115416).</td>
+    3D depth cloud. Stock draws no depth (ARKitScenes 47115416).<br>
+    <b>2.4x smaller</b> than per-frame PNG depth, <b>8.4x</b> smaller than raw 16-bit; decodes in about 1 ms per frame native, 5.3 ms on an iPad.</td>
   </tr>
 </table>
 
 ## What it adds over stock Rerun 0.44
 
-| Capability | Stock 0.44 | `rerun-canonical` |
-|---|---|---|
-| `GaussianSplats3D` | Rerun's splat renderer | gsplat compute renderer; the view frames the splats. Web, RTX 5090: 2.7 ms per frame against 28.9 ms in stock 0.42 (325k-splat Lego) and 326 ms (2.9M splats) |
-| SOG, SOG LOD (`SogSplats3D`, `SogLodSplats3D`) | only the preview (every k-th splat, at most 16,384 rows) | every splat, decoded in the viewer |
-| Animated SOG (`AnimatedSogSplats3D`, `.asog`) | one still preview (the mid-clip pose) | plays the clip on any timeline |
-| `Hexels3D` | the fallback points | planar hexagons |
-| `DepthVideoStream` (10-bit lossless AV1 depth) | not drawn | exact 10-bit codes: colormapped in `Spatial2DView`, depth cloud under a `Pinhole` in `Spatial3DView`; native and web |
-| AV1 `VideoStream` on Linux arm64 | "Failed to decode" ([#7755](https://github.com/rerun-io/rerun/issues/7755)) | decodes (`re_rav1d`) |
-| iPad and iPhone (WebKit) | WebGL | WebGPU when WebKit offers it, so splats use the compute renderer; desktop Safari stays on WebGL |
-| A stalled live reader (background tab, sleeping iPad) | blocks the logger and every other viewer | skips its oldest messages after 1 s |
+| Capability | Stock 0.44 | `rerun-canonical` | Gain |
+|---|---|---|---|
+| `GaussianSplats3D` | Rerun's splat renderer | gsplat compute renderer; the view frames the splats | viewer frame, RTX 5090: Lego 1.88 ms against 13.6 ms (**7.3x**), Garden 7.12 ms against 291 ms (**41x**); web: 2.7 ms against 28.9 ms (Lego) and 326 ms (2.9M splats) |
+| SOG (`SogSplats3D`) | only the preview (every k-th splat, at most 16,384 rows) | every splat, decoded in the viewer | file **11x** smaller than a PLY of the same splats (skull: 5.4 MB against 61.2 MB) |
+| SOG LOD (`SogLodSplats3D`) | only the preview | each part of the scene at the coarsest level that looks the same | wide view **5.3x to 8.6x** faster than plain SOG (Casa Loma, 5.0M splats, five machines); close views 1.2x to 1.7x. Cost: the file is 2.81x a plain SOG, GPU memory doubles |
+| Animated SOG (`AnimatedSogSplats3D`, `.asog`) | one still preview (the mid-clip pose) | plays the clip on any timeline | 4.84 s clip in **12.3 MB**: about 800x smaller than a PLY per frame (121 x 81.3 MB) |
+| `Hexels3D` | the fallback points | planar hexagons | (not measured) |
+| `DepthVideoStream` (10-bit lossless AV1 depth) | not drawn | exact 10-bit codes: colormapped in `Spatial2DView`, depth cloud under a `Pinhole` in `Spatial3DView`; native and web | 11.7 kB per frame against 28.0 kB as PNG (**2.4x**) and 98.3 kB raw (**8.4x**); decode 0.6 to 1.2 ms per frame native, 5.3 ms on an iPad (640x480) |
+| AV1 `VideoStream` on Linux arm64 | "Failed to decode" ([#7755](https://github.com/rerun-io/rerun/issues/7755)) | decodes (`re_rav1d`) | **works** against fails (speed not measured) |
+| iPad and iPhone (WebKit) | WebGL | WebGPU when WebKit offers it, so splats use the compute renderer; desktop Safari stays on WebGL | clean splats instead of a warning and speckles (iPad mini 8; not timed) |
+| A stalled live reader (background tab, sleeping iPad) | blocks the logger and every other viewer | skips its oldest messages after 1 s | the logger and other viewers keep running |
+
+**Costs.** The web build is 17.8 MB brotli against 10.6 MB for stock 0.44.0 (+7.2 MB; depth video is 0.3 MB of it). A
+depth-video step is set per capture (unit = max depth / 1023): ARKitScenes 47115416 has 9.48 mm steps, a 4.74 mm
+maximum error against the source millimetres. The decoded codes are exact.
+
+<details>
+<summary>Where the numbers come from</summary>
+
+- **Splat speed**: `packages/gsplat-rust-renderer/README.md`, "Measurements" (viewer with a moving eye at `f9c949cc`,
+  1080p, RTX 5090; stock = Rerun's native renderer) and "Web viewer" (headless Chromium, RTX 5090, stock 0.42.0 web viewer).
+- **SOG LOD**: PR #796 (`gsplat probe`, ms per fresh splat frame at 1920x1080, LOD level set against the plain SOG
+  recording, both in the canonical viewer). RTX 5090 14.54 -> 2.29 ms, RTX 3060 5.30x, GB10 6.93x, M4 7.46x, M5 Pro 8.63x.
+- **SOG size**: computed for this README. `skull.sog` is 5,431,881 B for 246,821 splats with SH degree 3. The same
+  splats as a 3DGS PLY take 62 float32 per splat: 61,211,608 B.
+- **ASOG size**: computed for this README from the 4DAnyone `asog.rrd` of Pexels clip 2785536: 12,295,749 B for
+  328,000 Gaussians (SH degree 3), 4.84 s at 25 fps. One 3DGS PLY of 328,000 Gaussians is 81,344,000 B.
+- **Depth video**: ARKitScenes 47115416 demo (2026-11-27, `canonical-viewer-demo/sizes-compare.json` on the NAS
+  scratch): 1,499 frames of 256x192, the same frames as AV1 lossless (libaom, GOP 10), the source PNGs and raw u16.
+  Native decode: the 10-capture ARKitScenes depth sample report (arkit_depth, `re_rav1d` with asm). Web decode:
+  canonical-viewer PR 5b (re_rav1d in wasm, one thread, a 640x480 lossless depth clip: iPad 5.3, iPhone 6.6, Chromium
+  7.6 ms per frame, all exact). Over the four ARKitScenes v2 depth layers, the sample extrapolates 1,954 GB -> about 1,055 GB.
+- **Web build size**: canonical-viewer PR 5b.
+- **iPad**: the WebKit patch PR (iPad mini 8, iPadOS 27.2.1, the 4DAnyone catalog segment, before and after the patch).
+</details>
 
 `rerun-canonical` leaves out analytics, the OSS server (`rerun server`: the catalog server stays on stock `rerun`) and
 `--serve-web`. A recording with no extension data renders pixel-identical in both viewers (`tests/test_stock_parity.py`).
