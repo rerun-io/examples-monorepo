@@ -2,11 +2,11 @@
 
 Run this inside the ORIGINAL mamma repo's pixi environment (python 3.11,
 torch 2.10, pytorch-lightning installed) — NOT in the monorepo env — so the
-Lightning pickle can always be unpickled:
+Lightning pickle can always be unpickled. Set MAMMA_REPO to that repo's checkout:
 
-    /home/pablo/0Dev/repos/mamma/.claude/worktrees/optimize-10x/.pixi/envs/default/bin/python \
+    "$MAMMA_REPO/.pixi/envs/default/bin/python" \
         tools/convert_ckpt.py \
-        --ckpt /home/pablo/.codex/worktrees/c737/mamma/data/weights/ma_2d/mamma_mask_full_cvpr.ckpt
+        --ckpt "$MAMMA_REPO/data/weights/ma_2d/mamma_mask_full_cvpr.ckpt"
 
 Outputs, next to the input ckpt:
   - mamma_mask_full_cvpr.safetensors  (flat state_dict, fp32, contiguous)

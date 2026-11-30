@@ -4,9 +4,10 @@ Nothing runs a model here: the trajectory, intrinsics, depth and run record are 
 from the run's input, GT from a VSLAM-LAB sequence. The live intermediates (DINOv3 PCA, DPVO patches, BA window) exist
 only while the pipeline runs (``metrictrail run``); their tiles say so.
 
+    FRAMES="$HOME/datasets/metrictrail/TUM/rgb" VSLAM_LAB="$HOME/datasets/VSLAM-LAB-Benchmark"
     pixi run -e metrictrail python tools/log_run.py --run-dir <vipe_out> --name desk \
-        --input /mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb/desk --benchmark tum \
-        --gt-sequence /mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark/RGBDTUM/rgbd_dataset_freiburg1_desk \
+        --input "$FRAMES/desk" --benchmark tum \
+        --gt-sequence "$VSLAM_LAB/RGBDTUM/rgbd_dataset_freiburg1_desk" \
         --label upstream --rr-config.save desk.rrd --rr-config.headless
 """
 

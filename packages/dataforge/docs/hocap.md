@@ -58,8 +58,8 @@ skips subjects without their image zip, so sequences whose subject archive is
 deleted after conversion drop out quietly. An explicit `--sequences` selection
 whose subject zip is absent raises an error naming that zip.
 
-Write conversions to local disk, e.g.
-`DATAFORGE_OUTPUT_ROOT=/home/pablo/exoego-data/hocap/rrd`. Temporary AV1 files live
+Write conversions to fast local storage with room: set
+`DATAFORGE_OUTPUT_ROOT` (default `data/dataforge/rrd`). Temporary AV1 files live
 under that output root and are removed even on failure. A target beneath the
 resolved raw root is rejected. Never extract or bulk-write on the NAS; only the
 orchestrator copies finished files there, once, and makes them readable before
@@ -237,7 +237,7 @@ converters are bound by the NVENC encode. simplecv encodes the nine streams one 
 runs three encodes at once, and its transcode overlaps with base writing.
 
 **hocap-sample** (8 sequences), same host and env, one process (`1+027b71b5fa67`). Here the zips
-were read **over NFS from the NAS** (`--root /mnt/nas/datasets/hocap`) and the files were written
+were read **over NFS from the NAS** and the files were written
 to local disk. Wall time for all 8 was 91 s, including start-up and the first central-directory reads.
 
 | sequence | capture | fetch | transcode | hand_pose | hand_mesh | object_mesh | total | s / capture-min | bytes |

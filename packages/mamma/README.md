@@ -35,7 +35,7 @@ Face mirror (6.63 TB, much faster than the MPI server).
 ```bash
 # register at https://mamma.is.tue.mpg.de/ first, then:
 export MAMMA_USERNAME=... MAMMA_PASSWORD=...
-pixi run -e mamma --frozen mamma-download-dataset --output-root /mnt/nas/datasets/mamma
+pixi run -e mamma --frozen mamma-download-dataset --output-root "$HOME/datasets/mamma"   # fast storage with room
 ```
 
 Scope with `--no-eval`, `--no-dance`, `--no-multi-people`, `--no-iphone`,
@@ -75,7 +75,7 @@ transiently collapses masks to the head during fast motion).
 
 The env resolves on `linux-aarch64` (CUDA 13, sm_121). Measured on the 4-camera
 `crossing_arms` clip from the AV1 1080p mirror
-(`/mnt/nas/datasets/mamma-av1-1080/...`, 363 frames, 12.1 s), Rerun logging to a
+(363 frames, 12.1 s), Rerun logging to a
 gRPC sink included, steady state after tick 60:
 
 | mode | flags | wall | steady |

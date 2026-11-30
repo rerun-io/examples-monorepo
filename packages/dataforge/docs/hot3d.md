@@ -277,7 +277,7 @@ retains IMU samples before and after the image span; previews cut only the end.
 
 Parity sequences are Aria `P0001_4bf4e21a` and Quest `P0002_5a9cfa51`.
 Golden tests read the simplecv reference RRDs under
-`/mnt/nas/datasets/exoego-forge-catalog-rig/hot3d-<device>/`. Reference times
+`$DATAFORGE_HOT3D_REFERENCE_ROOT/hot3d-<device>/`. Reference times
 are shifted by the first primary VRS capture stamp (Quest
 `46201933333333` ns); Aria matching allows the documented 1 ns difference.
 Raw hand rows determine expected joint presence before coordinate comparison.
