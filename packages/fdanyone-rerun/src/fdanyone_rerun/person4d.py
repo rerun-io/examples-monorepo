@@ -8,7 +8,7 @@ in a crop around the projected body (``open4dgs.masks``; the weights 4DAnyone al
 ``frame_origin`` 0, so the custom viewer plays it on the run's ``video_time`` and ``frame_index`` timelines. The recording is the
 one output: no ``.asog``, checkpoint or mask files.
 
-:func:`train_person` is the one path of ``fdanyone-run --train``, ``fdanyone-log-run --train`` and the app: it logs
+:func:`train_person` is the one path of ``fdanyone-run`` and the app: it logs
 the training (step, it/s and ETA, the RGB loss and, every ``preview_every`` steps, a render of the front view on
 ``train_step``) and returns the person encoded; :func:`log_person` logs it. Layouts are the caller's.
 """
@@ -51,7 +51,6 @@ from fdanyone_rerun.rerun_log import (
     BodyTrack,
     TrainStep,
     load_body,
-    log_train_step,
 )
 
 Report = Callable[[str], None]
@@ -139,17 +138,6 @@ class PersonObserver:
     on_train_step: Callable[[TrainStep], None]
     """A step with something to show (scalars, renders, a snapshot), still on the GPU; it must return quickly (hand the
     tensors to another thread: the logging thread encodes and copies them)."""
-
-
-def inline_observer(recording: rr.RecordingStream) -> PersonObserver:
-    """An observer that logs each training step into ``recording`` on the training thread, and nothing else (a run
-    with no logging thread of its own)."""
-    return PersonObserver(
-        on_stage=lambda _name: None,
-        on_matte=lambda _view, _mattes: None,
-        on_prior_view=lambda _view, _depth, _normals: None,
-        on_train_step=lambda step: log_train_step(step, recording),
-    )
 
 
 def read_run_clip(

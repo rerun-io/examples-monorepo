@@ -13,16 +13,19 @@ six at a time. This package runs it and shows the run in Rerun.
 ## Quick start
 
 ```bash
-pixi run -e fdanyone-rerun fdanyone-example          # six views of the example clip (the Space's policy), in Rerun
-pixi run -e fdanyone-rerun fdanyone-orbit24          # the README's 24-view full orbit (dense coverage for 4DGS)
-pixi run -e fdanyone-rerun fdanyone-run --run.video my.mp4  # each stage streams into Rerun and lands on the catalog
-pixi run -e fdanyone-rerun fdanyone-run --train ...             # then train the 4D person on the views (below)
-pixi run -e fdanyone-rerun fdanyone-log-run --output-dir <upstream run dir> --video <input>   # an upstream inference.py output
+pixi run -e fdanyone-rerun fdanyone-run                       # the example clip: six views, then its 4D person, in Rerun
+pixi run -e fdanyone-rerun fdanyone-run --run.video my.mp4    # your video; each stage streams into Rerun and lands on the catalog
+pixi run -e fdanyone-rerun fdanyone-run --no-train            # the views only
+pixi run -e fdanyone-rerun fdanyone-run --run.layout.views-per-layer 24   # upstream's 24-view full orbit (dense coverage for 4DGS)
+pixi run -e fdanyone-rerun fdanyone-app                       # the Gradio app (below)
+rerun-canonical '<segment URL the run prints at the end>'     # reopen a finished run
 ```
 
-The first task downloads ~21 GB of weights (`fdanyone-download`) into `$FDANYONE_MODEL_DIR` (default `data/models`;
-set it in the shell to share one copy between checkouts). The run tasks register on `$FDANYONE_CATALOG_URL` (default
-`rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
+The first run downloads ~21 GB of weights into `$FDANYONE_MODEL_DIR` (default `data/models`; set it in the shell to
+share one copy between checkouts, as our hosts do with `/mnt/nas/ssd-8tb/fdanyone-rerun/models`) and builds the Mojo
+SSIM kernels and the BiRefNet TensorRT engine for this machine; later runs skip all three. The runs register on
+`$FDANYONE_CATALOG_URL` (default `rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input
+video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
 
 `--run.layout` sets the rig: `views-per-layer`, `layer-pitches` (degrees, -15..45), `start-yaw`, `yaw-span`. The total
 view count must be a multiple of six (upstream denoises groups of six; more than six views first generate six reference
@@ -45,15 +48,15 @@ layers.
 | `body` | `/world/pred/fdanyone/people/person_00/{body/mesh,mhr70_xyz,mhr70_skeleton}`, `/world/source` (pose per frame) + `/pinhole` | conditioning |
 | `denoise` | `/previews/<NN>`: each view's x_0 estimate per step, on `diffusion_step` | denoising |
 | `views` | `/world/rig_NN/cam_00` (`cam_T_world`, yaw, pitch), `/pinhole`, `/pinhole/video` (H.264 as generated); properties `capture:*`, `episode:*`, `generation:*` | views done |
-| `train` | `/train/preview`, `/train/loss_rgb` on `train_step` | `--train` |
-| `asog` | `/world/person/splats`: Animated SOG + a one-pose stock preview; properties `person:*`, `timing:*` | `--train` |
+| `train` | `/train/preview`, `/train/loss_rgb` on `train_step` | not with `--no-train` |
+| `asog` | `/world/person/splats`: Animated SOG + a one-pose stock preview; properties `person:*`, `timing:*` | not with `--no-train` |
 
 Clip data sits on `frame_index` and `video_time`; `/log` holds the progress lines of each layer's stage. Every layer
 carries its run record (`run_<layer>`, `simplecv.run_record`).
 
 ## The 4D person
 
-`--train` (and the app's second step) trains a 4D Gaussian model of the person on the generated views
+After the views, `fdanyone-run` (and the app's second step) trains a 4D Gaussian model of the person on the generated views
 (`fdanyone_rerun.person4d`, Open4DGS / TRiGS from `packages/open4dgs`): every view at 704x1280 with the GVHMR SMPL-X body
 as the person, BiRefNet mattes in a crop around the projected body, a body-surface init, optionally the MoGe-2 prior,
 then TRiGS. The model is encoded as Animated SOG and logged as the run's `asog` layer; there is no other output file.
@@ -62,9 +65,9 @@ app embeds that viewer: its gradio-rerun comes from `recipes/gradio-rerun-src` (
 wheel). CLI defaults: 20,000 steps of the 25,000-step schedule (`--person.train.schedule-steps`), prior on (`--person.no-prior`); the app starts at 5,000 steps with the prior on (about 3 to 3.5 min on an
 RTX 5090; held-out normal error 30° -> 16°). "Depth + normal prior (MoGe-2)" under Advanced settings turns it off for a faster run.
 MoGe-2 runs through TensorRT when monopriors' engine cache already holds an engine for the frames' size on this machine
-(built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet follows the same rule with its own engine
-(`open4dgs.birefnet_trt`): build it once per machine with `pixi run -e fdanyone-rerun fdanyone-birefnet-engine` (ONNX
-export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the mattes then take 16 ms per frame instead of 42 ms.
+(built by an earlier `MoGeV2TrtPredictor` run), else through torch. BiRefNet's engine (`open4dgs.birefnet_trt`) is
+built on the first run, once per machine (ONNX export ~40-50 s on the CPU, engine build 81 s on an RTX 5090); the
+mattes then take 16 ms per frame instead of 42 ms.
 
 ## Tests
 

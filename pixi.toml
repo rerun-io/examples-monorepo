@@ -3481,11 +3481,6 @@ cmd = "python tools/apps/capture_to_splat.py"
 cwd = "packages/pipelines"
 description = "Plan, run or show the capture_to_splat flow on a registered base segment ({plan,run,show} --profile --segment --catalog-url)"
 
-[feature.pipelines.tasks.pipelines-person-to-4d]
-cmd = "python tools/apps/person_to_4d.py"
-cwd = "packages/pipelines"
-description = "Plan, run or show the person_to_4d flow on a person video: fdanyone-run --train, every stage a layer on one segment, the 4D person as ASOG last ({plan,run,show} --video --clip --catalog-url --dataset)"
-
 # agent-traces — one Claude or Codex session per recording, without torch.
 [feature.agent-traces]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
@@ -4194,7 +4189,7 @@ gvhmr-src = { path = "recipes/gvhmr-src" }
 # Prebuilt, so a new worktree does not compile SageAttention's CUDA kernels again; d1a57a5 is the first commit with
 # sm_121 (the Spark). The build glob keeps the solve on the CUDA 13 / torch 2.12 build if ai-demos adds others.
 sageattention = { version = "==2.2.0.d1a57a5", build = "py312_torch212_cuda130_*", channel = "https://prefix.dev/ai-demos" }
-# TAEW2.2's decoder for the per-step denoising previews (the weights: _download-fdanyone-models).
+# TAEW2.2's decoder for the per-step denoising previews (the weights: _fdanyone-download).
 taehv-src = { path = "recipes/taehv-src" }
 tyro = ">=0.9.1,<0.10"
 # What upstream fdanyone and GVHMR's static-camera path import (upstream requirements.txt + GVHMR's hmr4d).
@@ -4232,59 +4227,26 @@ FDANYONE_CATALOG_URL = "${FDANYONE_CATALOG_URL:-rerun+http://127.0.0.1:51235}"
 
 # The weights at the revision upstream 6dcf626 pins (AntResearch/4DAnyone 4c80e87): the 4DAnyone DiT, Wan2.2 VAE,
 # Turbo-LoRA, prompt context, SMPL-X -> Goliath70 regressor and GVHMR/HMR2/ViTPose/YOLO. SMPL-X comes from the mirror
-# mamma already uses; BiRefNet at upstream's pin; the TAEW2.2 decoder from taehv's repo (sha256-checked).
-[feature.fdanyone-rerun.tasks._download-fdanyone-models]
-cmd = "hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa --include '4danyone/*' --include 'gvhmr/*' --local-dir $FDANYONE_MODEL_DIR && hf download ZhengPeng7/BiRefNet BiRefNet_config.py birefnet.py config.json model.safetensors --revision e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4 --local-dir $FDANYONE_MODEL_DIR/birefnet && hf download pablovela5620/mamma-streaming-data body_models/smplx/SMPLX_NEUTRAL.npz --repo-type dataset --local-dir $FDANYONE_MODEL_DIR && python -c \"from fdanyone.download import ensure_tiny_decoder; ensure_tiny_decoder('$FDANYONE_MODEL_DIR')\""
+# mamma already uses; BiRefNet at upstream's pin; the TAEW2.2 decoder from taehv's repo (sha256-checked). Then the
+# example clips (pexels, from upstream's HF repo at the same revision). The marker file, not pixi's `outputs`, says the
+# weights are complete: `outputs` match only paths inside the workspace, and our hosts share one model dir on the NAS.
+# Its name carries both revisions, so a bump downloads again.
+[feature.fdanyone-rerun.tasks._fdanyone-download]
+cmd = "(test -f $FDANYONE_MODEL_DIR/.downloaded-4c80e87-e2bf8e4 || (hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa --include '4danyone/*' --include 'gvhmr/*' --local-dir $FDANYONE_MODEL_DIR && hf download ZhengPeng7/BiRefNet BiRefNet_config.py birefnet.py config.json model.safetensors --revision e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4 --local-dir $FDANYONE_MODEL_DIR/birefnet && hf download pablovela5620/mamma-streaming-data body_models/smplx/SMPLX_NEUTRAL.npz --repo-type dataset --local-dir $FDANYONE_MODEL_DIR && python -c \"from fdanyone.download import ensure_tiny_decoder; ensure_tiny_decoder('$FDANYONE_MODEL_DIR')\" && touch $FDANYONE_MODEL_DIR/.downloaded-4c80e87-e2bf8e4)) && (test -f data/source/pexels/2785536-uhd_2160_3840_25fps.mp4 && test -f data/source/pexels/5885633-hd_1080_1920_25fps.mp4 || hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa data/source/pexels/2785536-uhd_2160_3840_25fps.mp4 data/source/pexels/5885633-hd_1080_1920_25fps.mp4 --local-dir .)"
 cwd = "packages/fdanyone-rerun"
-description = "Download the 4DAnyone, GVHMR, BiRefNet and SMPL-X weights (~21 GB) into $FDANYONE_MODEL_DIR"
-
-# The example clips the README layouts and the Space use (pexels, from upstream's HF repo at the same revision).
-[feature.fdanyone-rerun.tasks._download-fdanyone-examples]
-cmd = "hf download AntResearch/4DAnyone --revision 4c80e87b805a5f8461cf339cdbe2fb4249e585aa data/source/pexels/2785536-uhd_2160_3840_25fps.mp4 data/source/pexels/5885633-hd_1080_1920_25fps.mp4 --local-dir ."
-cwd = "packages/fdanyone-rerun"
-outputs = ["packages/fdanyone-rerun/data/source/pexels/2785536-uhd_2160_3840_25fps.mp4"]
-description = "Download the example clips (pexels 2785536, the README and Space clip, and 5885633)"
-
-[feature.fdanyone-rerun.tasks.fdanyone-download]
-depends-on = ["_download-fdanyone-models", "_download-fdanyone-examples"]
-description = "Download every weight and example clip 4DAnyone needs"
+description = "Download the 4DAnyone, GVHMR, BiRefNet and SMPL-X weights (~21 GB) into $FDANYONE_MODEL_DIR and the example clips, once"
 
 [feature.fdanyone-rerun.tasks.fdanyone-run]
 cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
-depends-on = ["fdanyone-download"]
+depends-on = ["_fdanyone-download", "open4dgs-ssim-mojo-build"]
 cwd = "packages/fdanyone-rerun"
-description = "Generate novel views of the person in a video: each stage streams into Rerun and registers its layer on $FDANYONE_CATALOG_URL (needs the GPU); see --help"
-
-[feature.fdanyone-rerun.tasks.fdanyone-birefnet-engine]
-cmd = "python tools/birefnet_engine.py"
-depends-on = ["fdanyone-download"]
-cwd = "packages/fdanyone-rerun"
-description = "Build this machine's BiRefNet TensorRT engine once (the person mattes use it from the next run on; without it they run in torch)"
-
-# The Space's fixed policy on its example clip: six views on one ring 15 degrees above the subject, 4DAnyone-Turbo.
-[feature.fdanyone-rerun.tasks.fdanyone-example]
-cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL"
-depends-on = ["fdanyone-download"]
-cwd = "packages/fdanyone-rerun"
-description = "Generate six views around the person in the example clip (the Space's policy) and show them in Rerun (needs the GPU)"
-
-# Upstream README's 24-view full orbit (dense coverage for 4DGS), the layout upstream benchmarks per GPU.
-[feature.fdanyone-rerun.tasks.fdanyone-orbit24]
-cmd = "python tools/run.py --catalog-url $FDANYONE_CATALOG_URL --run.layout.views-per-layer 24"
-depends-on = ["fdanyone-download"]
-cwd = "packages/fdanyone-rerun"
-description = "Generate the 24-view full orbit of the example clip and show it in Rerun (needs the GPU)"
+description = "Generate novel views of the person in a video (default: the example clip) and train its 4D person (--no-train: views only); each stage streams into Rerun and registers its layer on $FDANYONE_CATALOG_URL (needs the GPU); see --help"
 
 [feature.fdanyone-rerun.tasks.fdanyone-app]
 cmd = "python tools/gradio_app.py"
-depends-on = ["fdanyone-download", "open4dgs-ssim-mojo-build"]
+depends-on = ["_fdanyone-download", "open4dgs-ssim-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream into an embedded Rerun viewer (needs the GPU)"
-
-[feature.fdanyone-rerun.tasks.fdanyone-log-run]
-cmd = "python tools/log_run.py"
-cwd = "packages/fdanyone-rerun"
-description = "Log a finished 4DAnyone output directory (ours or upstream's) to Rerun with the default layout (no GPU); --train also trains its 4D person"
 
 # ─── Open4DGS upstream init (RoMa v2 + MEMFOF -> keyframes init cloud) ──────
 # recipes/open4dgs-core-src ships only prep/init of open4dgs-core @ 52750b9; its backends are recipes/romav2-src

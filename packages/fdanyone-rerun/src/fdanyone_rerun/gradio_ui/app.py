@@ -1,6 +1,6 @@
 """The 4DAnyone app: pick a clip, press Run, watch the phases stream into the embedded Rerun viewer.
 
-The run is :class:`fdanyone_rerun.stream.RunStreamer`, the same core as ``fdanyone-run --train``; this module only adds
+The run is :class:`fdanyone_rerun.stream.RunStreamer`, the same core as ``fdanyone-run``; this module only adds
 the widgets, a worker thread and the byte pump into the viewer. The widgets start at a short training run
 (:data:`APP_STEPS`); everything else, the MoGe-2 prior included, is the CLI's default.
 
@@ -124,7 +124,7 @@ SLOT: _RunSlot = _RunSlot()
 
 
 def example_videos() -> list[Path]:
-    """The example clips ``fdanyone-download`` fetches, the README's first."""
+    """The example clips ``_fdanyone-download`` fetches, the README's first."""
     return sorted(EXAMPLE_VIDEO.parent.glob("*.mp4"), key=lambda path: path != EXAMPLE_VIDEO)
 
 

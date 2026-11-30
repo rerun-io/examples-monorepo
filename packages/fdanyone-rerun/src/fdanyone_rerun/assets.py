@@ -1,6 +1,6 @@
 """Where the weights live and the GVHMR run root that upstream 4DAnyone expects.
 
-The weights come from the ``_download-fdanyone-models`` pixi task into ``$FDANYONE_MODEL_DIR`` (the package's
+The weights come from the ``_fdanyone-download`` pixi task into ``$FDANYONE_MODEL_DIR`` (the package's
 ``data/models`` by default). Upstream runs GVHMR as a working tree: it imports ``hmr4d`` from the root and reads
 ``inputs/checkpoints/...`` relative to it. ``recipes/gvhmr-src`` installs that tree read-only under
 ``$PREFIX/share/gvhmr-src``, so :func:`gvhmr_root` copies it (10 MB) into a writable root next to the weights; upstream's
@@ -16,7 +16,7 @@ from pathlib import Path
 PACKAGE_ROOT: Path = Path(__file__).resolve().parents[2]
 """``packages/fdanyone-rerun``."""
 EXAMPLE_VIDEO: Path = PACKAGE_ROOT / "data" / "source" / "pexels" / "2785536-uhd_2160_3840_25fps.mp4"
-"""The README and Space example clip (``_download-fdanyone-examples``)."""
+"""The README and Space example clip (``_fdanyone-download``)."""
 GVHMR_TREE_ENTRIES: tuple[str, ...] = ("hmr4d", "tools", "LICENSE", "REVISION")
 """What the gvhmr-src tree holds, in copy order: REVISION last, so it marks a complete copy."""
 

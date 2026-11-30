@@ -1,6 +1,6 @@
 """The GVHMR compatibility links and the pinned TAEW2.2 fetch.
 
-In the monorepo the weights come from the pixi download tasks (``fdanyone-download``); upstream's on-demand
+In the monorepo the weights come from the pixi download task (``_fdanyone-download``); upstream's on-demand
 Hugging Face, example-clip and interactive SMPL-X downloads are not copied.
 """
 

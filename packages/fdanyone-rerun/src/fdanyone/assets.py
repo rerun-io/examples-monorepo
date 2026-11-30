@@ -1,7 +1,7 @@
 """Locate the model files used by 4DAnyone.
 
 Every published file is anchored by one immutable Hugging Face revision. In the
-monorepo the pixi download tasks (``fdanyone-download``) fetch them; the resolvers
+monorepo the pixi download task (``_fdanyone-download``) fetches them; the resolvers
 here only locate them.
 """
 
@@ -41,7 +41,7 @@ HMR2_CHECKPOINT = "gvhmr/epoch=10-step=25000.ckpt"
 VITPOSE_CHECKPOINT = "gvhmr/vitpose-h-multi-coco.pth"
 YOLO_CHECKPOINT = "gvhmr/yolov8x.pt"
 
-DOWNLOAD_COMMAND = "pixi run -e fdanyone-rerun fdanyone-download"
+DOWNLOAD_COMMAND = "pixi run -e fdanyone-rerun _fdanyone-download"
 """The monorepo task that fetches every weight (upstream's scripts/download_*.py are not copied)."""
 
 TAEW2_2 = "taehv/taew2_2.pth"

@@ -26,7 +26,7 @@ def example_run(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
     if not EXAMPLE_VIDEO.is_file() or not (model_dir() / "4danyone" / "model.safetensors").is_file():
-        pytest.skip("needs the weights and the example clip: pixi run -e fdanyone-rerun-dev fdanyone-download")
+        pytest.skip("needs the weights and the example clip: pixi run -e fdanyone-rerun-dev _fdanyone-download")
     from fdanyone_rerun.core import RunConfig, run_views
 
     output_dir: Path = tmp_path_factory.mktemp("fdanyone") / "example"

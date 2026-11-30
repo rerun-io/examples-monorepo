@@ -2,8 +2,9 @@
 
 The engine takes the exact input of the torch model in ``masks.predict_mattes`` (ImageNet-normalised fp16 crops at
 ``MODEL_SIZE``), batches of up to ``MAX_BATCH`` (a shorter batch is zero-padded: the engine is static), and returns the
-last decoder logits, so the two are interchangeable there. ``load_matte_model`` takes the engine when this machine's cache already holds it and the torch model otherwise:
-a run never waits for an engine build (``build_engine`` / the ``fdanyone-birefnet-engine`` task builds it).
+last decoder logits, so the two are interchangeable there. ``load_matte_model`` builds the engine on first use, once
+per machine (ONNX export ~50 s on the CPU, engine build ~80 s on an RTX 5090), as the monorepo's other trtkit models
+do: the mattes then take 16 ms per frame instead of the torch model's 42 ms.
 
 The snapshot's deformable convolutions (``torchvision.ops.deform_conv2d``, with a modulation mask) export as ONNX
 ``DeformConv`` (opset 19+), which the TensorRT ONNX parser maps onto its ``ModulatedDeformConv2d`` plugin.
@@ -11,6 +12,7 @@ The engine is static in the batch on purpose: an engine built from a dynamic-bat
 mattes at batch 8 but wrong ones (|p| differences up to 1.0 over ~70 % of pixels) at every other batch size.
 """
 
+import importlib.util
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -123,15 +125,6 @@ def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
     return build_once(path, build)
 
 
-def cached_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path | None:
-    """The engine of this snapshot when this machine has already built it; checks the caches only. None without trtkit."""
-    try:
-        from trtkit.trt_builder import cached_engine as find_engine
-    except ImportError:
-        return None
-    return find_engine(onnx_path(model_dir, cache_dir), engine_config(), cache_dir=cache_dir / "trt")
-
-
 def register_plugins() -> None:
     """Load TensorRT's plugin library: the parser maps ``DeformConv`` onto its ``ModulatedDeformConv2d`` plugin, and an
     engine holding that plugin deserialises only once the library is registered."""
@@ -167,9 +160,12 @@ class BiRefNetTrt:
 
 
 def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DEFAULT_CACHE_DIR) -> MatteNet:
-    """The cached TensorRT engine when this machine has one for the snapshot, else the torch model on ``device``.
+    """This snapshot's TensorRT engine on the current CUDA device, built on first use; the torch model on ``device``
+    otherwise.
 
-    The engine runs on the current CUDA device only (trtkit binds it there), so another ``device`` takes torch."""
+    The engine runs on the current CUDA device only (trtkit binds it there), so another ``device`` takes torch, and so
+    does an environment without TensorRT (the ``cuda`` feature brings it)."""
     current: bool = device.type == "cuda" and device.index in (None, torch.cuda.current_device())
-    engine: Path | None = cached_engine(model_dir, cache_dir) if current else None
-    return load_birefnet(model_dir, device) if engine is None else BiRefNetTrt(engine)
+    if not current or importlib.util.find_spec("tensorrt") is None:
+        return load_birefnet(model_dir, device)
+    return BiRefNetTrt(build_engine(model_dir, cache_dir))

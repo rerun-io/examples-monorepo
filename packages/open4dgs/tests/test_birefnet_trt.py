@@ -76,12 +76,11 @@ def test_onnx_path_follows_the_snapshot(tmp_path: Path) -> None:
     assert onnx_path(a, tmp_path).parent == tmp_path
 
 
-def test_without_an_engine_the_torch_model_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No cached engine (or a CPU device): ``load_matte_model`` returns the torch model, never builds."""
+def test_a_cpu_device_runs_the_torch_model_and_builds_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from open4dgs import birefnet_trt
 
     snapshot = _snapshot(tmp_path / "s", b"\x00" * 10)
     sentinel = torch.nn.Identity()
     monkeypatch.setattr(birefnet_trt, "load_birefnet", lambda model_dir, device: sentinel)
-    assert birefnet_trt.cached_engine(snapshot, tmp_path / "cache") is None
     assert birefnet_trt.load_matte_model(snapshot, torch.device("cpu"), tmp_path / "cache") is sentinel
+    assert not (tmp_path / "cache").exists()
