@@ -2362,7 +2362,7 @@ outputs = ["packages/lietorch-mojo/lietorch_mojo/_lietorch_mojo_backends.so"]
 
 # Upstream lietorch stays out of the lock: a throwaway `pixi exec` env (needs a CUDA GPU) freezes its
 # outputs into the parity tests' reference .rrd. Re-run only when the reference inputs or ops change.
-[feature.lietorch-mojo.tasks.lietorch-mojo-freeze-references]
+[feature.lietorch-mojo-pkg.tasks.lietorch-mojo-freeze-references]
 cmd = "pixi exec -c https://prefix.dev/ai-demos -c https://prefix.dev/conda-forge -s 'python 3.11.*' -s \"lietorch[version='==1.0',build_number='>=2']\" -s 'pytorch-gpu 2.12.*' -s 'cuda-version 13.0.*' -s 'rerun-sdk ==0.44.0' -s numpy python -I tools/freeze_lietorch_references.py"
 cwd = "packages/lietorch-mojo"
 description = "Freeze upstream lietorch's outputs into tests/fixtures/lietorch_references.rrd (pixi exec env; lietorch is not in the lock)"
@@ -4248,6 +4248,18 @@ depends-on = ["_fdanyone-download", "open4dgs-ssim-mojo-build"]
 cwd = "packages/fdanyone-rerun"
 description = "Launch the 4DAnyone Gradio app: pick a clip, watch the run stream into an embedded Rerun viewer (needs the GPU)"
 
+# The integration and golden lanes train the 4D person, which needs the Mojo SSIM kernels: build them first (as
+# open4dgs and mast3r-slam do).
+[feature.fdanyone-rerun.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["open4dgs-ssim-mojo-build"]
+description = "Build the Mojo SSIM kernels, then run the package integration tests"
+
+[feature.fdanyone-rerun.tasks.tests-golden]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
+depends-on = ["open4dgs-ssim-mojo-build"]
+description = "Build the Mojo SSIM kernels, then run the package golden reference tests"
+
 # ─── Open4DGS upstream init (RoMa v2 + MEMFOF -> keyframes init cloud) ──────
 # recipes/open4dgs-core-src ships only prep/init of open4dgs-core @ 52750b9; its backends are recipes/romav2-src
 # (DINOv3 from recipes/dinov3-src) and recipes/memfof-src. Pure PyTorch: nothing compiles.
@@ -4355,42 +4367,47 @@ outputs = ["packages/hexels-mojo/hexels_mojo/_hexels_mojo.so"]
 # Resolve monopriors' sam3>=0.1.0 requirement to the repository implementation.
 sam3 = { path = "packages/sam3", editable = true }
 
-[feature.open4dgs.activation.env]
+# Package-only settings and tasks live in their own feature (as lietorch-mojo-pkg's do): fdanyone-rerun composes
+# [feature.open4dgs] for the trainer and keeps its own PACKAGE_DIR and task list.
+[feature.open4dgs-pkg]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.open4dgs-pkg.activation.env]
 PACKAGE_DIR = "packages/open4dgs"
 
-[feature.open4dgs.tasks.open4dgs-masks]
+[feature.open4dgs-pkg.tasks.open4dgs-masks]
 cmd = "python tools/apps/masks.py"
 cwd = "packages/open4dgs"
 description = "Foreground mattes (BiRefNet on the SMPL-X person crop) for a segment's frame window, registered as catalog layer people_matte"
 
 # The integration and golden lanes import the Mojo SSIM kernels: build them first (as mast3r-slam / sam2-streaming do).
-[feature.open4dgs.tasks.tests-integration]
+[feature.open4dgs-pkg.tasks.tests-integration]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
 depends-on = ["open4dgs-ssim-mojo-build"]
 description = "Build the Mojo SSIM kernels, then run the package integration tests"
 
-[feature.open4dgs.tasks.tests-golden]
+[feature.open4dgs-pkg.tasks.tests-golden]
 cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
 depends-on = ["open4dgs-ssim-mojo-build"]
 description = "Build the Mojo SSIM kernels, then run the package golden reference tests"
 
-[feature.open4dgs.tasks.open4dgs-train]
+[feature.open4dgs-pkg.tasks.open4dgs-train]
 cmd = "python tools/apps/train.py"
 depends-on = ["open4dgs-ssim-mojo-build"]
 cwd = "packages/open4dgs"
 description = "Train a person from a catalog clip with TRiGS (body-surface init, masked loss), score held-out cameras, write <runs-root>/<run-name>/run.rrd and register it on open4dgs-runs (run in the prod env, under flock -x /tmp/gpu-5090.lock)"
 
-[feature.open4dgs.tasks.open4dgs-prior]
+[feature.open4dgs-pkg.tasks.open4dgs-prior]
 cmd = "python tools/apps/prior.py"
 cwd = "packages/open4dgs"
 description = "MoGe-2 depth + normals on a clip's training frames (undistorted, max_side), registered as catalog layer moge2_prior"
 
-[feature.open4dgs.tasks.open4dgs-export]
+[feature.open4dgs-pkg.tasks.open4dgs-export]
 cmd = "python tools/apps/export.py"
 cwd = "packages/open4dgs"
 description = "A trained run (--run <run dir>) as a recording with the run's cameras and meshes, registered on open4dgs-runs: --format asog (default; the checkpoint encoded to Animated SOG with --settings, or --asog <file>, once as AnimatedSogSplats3D + a one-pose stock preview, <run>/asog.rrd, layer asog; --asog-file also writes the .asog) or per-frame (GaussianSplats3D per frame, <run>/splats.rrd, layer splats; plays in stock viewers)"
 
-[feature.open4dgs.tasks.open4dgs-eval-asog]
+[feature.open4dgs-pkg.tasks.open4dgs-eval-asog]
 cmd = "python tools/apps/eval_asog.py"
 cwd = "packages/open4dgs"
 description = "What Animated SOG costs a trained run (--run <run dir>, --settings): the held-out cameras rendered from the checkpoint as trained and from the decoded ASOG (and at the .asog cut 0.05), scored and compared; needs the GPU and the catalog; writes nothing but --png-dir"
@@ -5053,6 +5070,7 @@ open4dgs = { features = [
     "rerun-prerelease",
     "cuda",
     "open4dgs",
+    "open4dgs-pkg",
     "lietorch-mojo",
     "open4dgs-init",
     "torchcodec",
@@ -5063,6 +5081,7 @@ open4dgs-dev = { features = [
     "rerun-prerelease",
     "cuda",
     "open4dgs",
+    "open4dgs-pkg",
     "lietorch-mojo",
     "open4dgs-init",
     "dev",
