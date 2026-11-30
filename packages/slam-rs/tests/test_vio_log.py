@@ -222,9 +222,12 @@ def test_stage_layer_carries_real_estimator_signals_and_track_tails(
     )
     assert "/stats/slam/events" in recorded.rows
     assert "/stats/slam/imu/span/dt_ms" in recorded.rows
+    assert "/stats/slam/imu/prediction_error_cm" in recorded.rows
+    assert "/stats/slam/imu/prediction_error_deg" in recorded.rows
     assert "/stats/slam/vio/gyro_bias_rad_s" in recorded.rows
     assert "/world/runs/slam_rs_vio/imu_prediction/rig" in recorded.rows
     assert "/world/rig_00/cam_00/pinhole/slam_tracks" in recorded.rows
+    assert "/world/rig_00/cam_00/pinhole/slam_window_landmarks" in recorded.rows
 
 
 @pytest.fixture

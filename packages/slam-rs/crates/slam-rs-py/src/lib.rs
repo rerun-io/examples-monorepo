@@ -137,7 +137,8 @@ pub struct Vio {
     inner: slam_rs::Vio<f32>,
 }
 
-type LoopReviewRow = (i64, Option<i64>, usize, [usize; 5], Vec<(usize, [f32; 2])>);
+type ReviewPixels = Vec<(usize, [f32; 2])>;
+type LoopReviewRow = (i64, Option<i64>, usize, [usize; 5], ReviewPixels, ReviewPixels);
 type PgoReviewRow = (i64, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[usize; 2]>, Vec<bool>, u64);
 type ImuSpanRow = (i64, [f32; 3], [f32; 3], [f32; 3], [f32; 9], [f32; 3], [f32; 4]);
 
@@ -477,7 +478,10 @@ impl Vio {
                     stages.initial_matches, stages.island_matches, stages.inliers,
                     stages.reprojection_matches, stages.reprojection_inliers,
                 ];
-                (review.current, review.candidate, review.retrieved, counts, review.inliers.clone())
+                (
+                    review.current, review.candidate, review.retrieved, counts,
+                    review.inliers.clone(), review.candidate_inliers.clone(),
+                )
             }).collect()
         }).unwrap_or_default()
     }

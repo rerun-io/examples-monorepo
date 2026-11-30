@@ -184,6 +184,7 @@ pub struct LoopReview {
     pub stages: LoopStages,
     pub candidate: Option<FrameId>,
     pub inliers: Vec<(CamId, [f32; 2])>,
+    pub candidate_inliers: Vec<(CamId, [f32; 2])>,
 }
 
 /// What applying a verified loop did.
@@ -650,6 +651,18 @@ impl MapBackend {
                     .iter()
                     .take(128)
                     .map(|m| (m.cam, m.pixel.into()))
+                    .collect();
+                review.candidate_inliers = hit
+                    .matches
+                    .iter()
+                    .take(128)
+                    .filter_map(|m| {
+                        let landmark = self.map.landmark(m.landmark)?;
+                        let (image, pixel) = landmark.obs.range(
+                            TimeCamId::new(hit.candidate, 0)..=TimeCamId::new(hit.candidate, usize::MAX),
+                        ).next()?;
+                        Some((image.cam_id, (*pixel).into()))
+                    })
                     .collect();
             }
             reviews.push(review);

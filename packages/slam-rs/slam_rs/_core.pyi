@@ -870,8 +870,8 @@ class Vio:
     def enable_map_reviews(self) -> None:
         """Retain compact loop and PGO diagnostics for the layer writer."""
 
-    def loop_reviews(self) -> list[tuple[int, int | None, int, list[int], list[tuple[int, list[float]]]]]:
-        """Loop query and candidate stamps, counts, and verified query-side pixels."""
+    def loop_reviews(self) -> list[tuple[int, int | None, int, list[int], list[tuple[int, list[float]]], list[tuple[int, list[float]]]]]:
+        """Loop stamps, counts, verified query pixels and candidate observations."""
 
     def pgo_reviews(self) -> list[tuple[int, list[list[float]], list[list[float]], list[list[int]], list[bool], int]]:
         """Per-solve before/after positions, edges, fixed-node mask and time."""

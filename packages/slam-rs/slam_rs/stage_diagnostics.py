@@ -5,11 +5,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import rerun as rr
-from jaxtyping import Float32, Int64
+from jaxtyping import Float32, Float64, Int64, UInt8
 from numpy import ndarray
 
 from slam_rs import _core
-from slam_rs.catalog_blueprints import EVENTS, MAP, STATS, VIO
+from slam_rs.catalog_blueprints import AXIS_COLORS, EVENTS, MAP, STATS, VIO
 from slam_rs.catalog_feed import Frameset, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import camera_entity, track_colors
@@ -60,6 +60,9 @@ class StageDiagnostics:
     cam_offset_ns: int
     tails: dict[int, dict[int, deque[Float32[ndarray, " 2"]]]] = field(default_factory=dict)
     next_tail_ns: int | None = None
+    color_keyframes: int = 0
+    color_bytes: int = 0
+    color_copy_ms: float = 0.0
 
     def input_imu(self, frameset: Frameset) -> None:
         """Show the samples the feed added and the lead available at the input."""
@@ -73,17 +76,19 @@ class StageDiagnostics:
     def frontend(
         self, frame: _core.FlowFrame, index: int, camera: int, ids: Int64[ndarray, " n"],
         points: Float32[ndarray, "n 2"], camera0_new_ids: Int64[ndarray, " n0"], t_ns: int,
-    ) -> None:
+    ) -> UInt8[ndarray, "n 3"]:
         """Show accepted detections and matches and sample same-camera histories."""
         new_count: int = frame.num_new(index)
         new_ids: Int64[ndarray, " m"] = ids[len(ids) - new_count :]
         matched = np.isin(new_ids, camera0_new_ids) if index else np.zeros(new_count, dtype=np.bool_)
-        detected: Float32[ndarray, "d 2"] = points[len(ids) - new_count :][~matched]
+        counts = (new_count - int(matched.sum()), len(ids) - new_count, int(matched.sum()))
+        state_colors: UInt8[ndarray, "n 3"] = np.full((len(ids), 3), [100, 181, 255], dtype=np.uint8)
+        state_colors[len(ids) - new_count :] = np.where(matched[:, None], [119, 240, 137], [255, 218, 107])
         plane: str = camera_entity(camera)
-        self.columns.static_once(f"{plane}/slam_new", lambda: rr.Points2D.from_fields(radii=4.0, colors=[255, 245, 135]))
-        self.columns.add_batch(f"{plane}/slam_new", rr.Points2D.columns, t_ns, positions=detected)
-        for metric, value in (("detected", len(detected)), ("retained", len(ids) - new_count), ("stereo_accepted", int(matched.sum()))):
-            self.columns.add(f"{STATS}/frontend/cam_{camera:02d}/{metric}", rr.Scalars.columns, t_ns, scalars=value)
+        for metric, value, color in zip(("detected", "retained", "stereo_accepted"), counts, ((255, 218, 107), (100, 181, 255), (119, 240, 137)), strict=True):
+            series: str = f"{STATS}/frontend/cam_{camera:02d}/{metric}"
+            self.columns.static_once(series, lambda metric=metric, color=color: rr.SeriesLines(names=metric, colors=color))
+            self.columns.add(series, rr.Scalars.columns, t_ns, scalars=value)
 
         old: dict[int, deque[Float32[ndarray, " 2"]]] = self.tails.get(camera, {})
         active: dict[int, deque[Float32[ndarray, " 2"]]] = {}
@@ -103,8 +108,9 @@ class StageDiagnostics:
                 self.next_tail_ns = t_ns + TAIL_PERIOD_NS if self.next_tail_ns is None else (
                     self.next_tail_ns + ((t_ns - self.next_tail_ns) // TAIL_PERIOD_NS + 1) * TAIL_PERIOD_NS
                 )
+        return state_colors
 
-    def estimator(self, snapshot: _core.VioSnapshot, t_ns: int) -> None:
+    def estimator(self, snapshot: _core.VioSnapshot, t_ns: int, solved: Float64[ndarray, " 7"]) -> None:
         """Emit the numerical terms the solve actually used."""
         connected, total = snapshot.cam0_support
         if total:
@@ -125,7 +131,7 @@ class StageDiagnostics:
         if (vel_bias := snapshot.vel_bias) is not None:
             for name, value in zip(("velocity_ms", "gyro_bias_rad_s", "accel_bias_ms2"), vel_bias, strict=True):
                 path: str = f"{STATS}/vio/{name}"
-                self.columns.static_once(path, lambda: rr.SeriesLines(names=["X", "Y", "Z"]))
+                self.columns.static_once(path, lambda: rr.SeriesLines(names=["X", "Y", "Z"], colors=AXIS_COLORS))
                 self.columns.add_batch(path, rr.Scalars.columns, t_ns, scalars=value)
         if (costs := snapshot.lm_cost_components) is not None:
             for name, value in zip(("visual_cost", "imu_cost", "prior_cost"), costs, strict=True):
@@ -138,19 +144,49 @@ class StageDiagnostics:
                 self.columns.add(f"{STATS}/imu/span/{name}", rr.Scalars.columns, t_ns, scalars=float(sigma))
             for name, value in (("delta_rot_deg", np.rad2deg(rotation)), ("delta_p_m", position), ("delta_v_ms", velocity)):
                 path = f"{STATS}/imu/span/{name}"
-                self.columns.static_once(path, lambda: rr.SeriesLines(names=["X", "Y", "Z"]))
+                self.columns.static_once(path, lambda: rr.SeriesLines(names=["X", "Y", "Z"], colors=AXIS_COLORS))
                 self.columns.add_batch(path, rr.Scalars.columns, t_ns, scalars=value)
             self.columns.add(
                 f"{VIO}/imu_prediction/rig", rr.Transform3D.columns, t_ns,
                 translation=predicted_translation, quaternion=predicted_quaternion,
             )
+            distance_cm: float = float(np.linalg.norm(solved[:3] - predicted_translation)) * 100
+            dot: float = float(np.clip(abs(np.dot(solved[3:], predicted_quaternion)), 0, 1))
+            self.columns.add(f"{STATS}/imu/prediction_error_cm", rr.Scalars.columns, t_ns, scalars=distance_cm)
+            self.columns.add(f"{STATS}/imu/prediction_error_deg", rr.Scalars.columns, t_ns, scalars=float(np.rad2deg(2 * np.arccos(dot))))
 
     def backend(self, snapshot: _core.MapSnapshot, cam_offset_ns: int) -> None:
         """Record loop and PGO event times even when the map is sampled coarsely."""
+        previous_query: int | None = None
+        episode_candidate: int | None = None
+        times: Int64[ndarray, " k"] = snapshot.keyframe_t_ns
+        poses: Float64[ndarray, "k 7"] = snapshot.keyframe_poses
         for (current, candidate), fused, (metres, degrees) in zip(snapshot.loop_edges, snapshot.loop_fused, snapshot.loop_drift, strict=True):
             t_ns: int = int(current) - cam_offset_ns
-            outcome: str = "Loop closed" if fused else "Loop verified; no correction applied"
-            self.columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"{outcome} · candidate {(int(candidate) - cam_offset_ns) * 1e-9:.3f} s")
+            # Keep one event for consecutive revisits to the same stretch of the earlier pass.
+            nearby: bool = (
+                previous_query is not None and int(current) - previous_query < 2_000_000_000
+                and episode_candidate is not None and abs(int(candidate) - episode_candidate) < 5_000_000_000
+            )
+            self.columns.add(f"{STATS}/loop/routine_revisit", rr.Scalars.columns, t_ns, scalars=float(nearby))
+            if not nearby:
+                outcome: str = "New loop closed" if fused else "New loop verified; no correction applied"
+                self.columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"{outcome} · candidate {(int(candidate) - cam_offset_ns) * 1e-9:.3f} s")
+                episode_candidate = int(candidate)
+            previous_query = int(current)
+            inds: Int64[ndarray, " 2"] = np.searchsorted(times, [current, candidate])
+            pair: Float64[ndarray, "2 7"] = poses[inds]
+            points: Float64[ndarray, "2 3"] = pair[:, :3]
+            scene: str = f"{MAP}/loop_review/scene"
+            for name, pose in zip(("query", "candidate"), pair, strict=True):
+                path: str = f"{scene}/{name}"
+                self.columns.static_once(path, lambda: rr.TransformAxes3D(0.12))
+                self.columns.add(path, rr.Transform3D.columns, t_ns, translation=pose[:3], quaternion=pose[3:])
+            self.columns.static_once(f"{scene}/pair", lambda: rr.Points3D.from_fields(radii=rr.Radius.ui_points(7), labels=["Query", "Candidate"],
+                                                                                        colors=[[101, 171, 255], [255, 187, 89]]))
+            self.columns.add_batch(f"{scene}/pair", rr.Points3D.columns, t_ns, positions=points)
+            self.columns.static_once(f"{scene}/edge", lambda: rr.LineStrips3D.from_fields(colors=[242, 108, 226], radii=rr.Radius.ui_points(2)))
+            self.columns.add_batch(f"{scene}/edge", rr.LineStrips3D.columns, t_ns, strips=[points])
             for metric, value in (("drift_m", metres), ("drift_deg", degrees)):
                 self.columns.add(f"{STATS}/loop/{metric}", rr.Scalars.columns, t_ns, scalars=float(value))
         for current, _, moved, dropped, iterations in snapshot.pgo_runs:
@@ -166,7 +202,7 @@ class StageDiagnostics:
         loop_metrics: tuple[str, ...] = (
             "initial_matches", "island_matches", "pnp_inliers", "reprojection_matches", "reprojection_inliers",
         )
-        for current, candidate, retrieved, counts, inliers in vio.loop_reviews():
+        for current, candidate, retrieved, counts, inliers, candidate_inliers in vio.loop_reviews():
             t_ns: int = current - offset
             self.columns.add(f"{STATS}/loop/retrieved", rr.Scalars.columns, t_ns, scalars=retrieved)
             for metric, count in zip(loop_metrics, counts, strict=True):
@@ -176,7 +212,7 @@ class StageDiagnostics:
             if first_verified:
                 self.columns.add(EVENTS, rr.TextLog.columns, t_ns, text="First verified loop · inspect the evidence")
                 first_verified = False
-            for label, stamp in (("query", current), ("candidate", candidate)):
+            for label, stamp, observations in (("query", current, inliers), ("candidate", candidate, candidate_inliers)):
                 frame_index: int = int(np.searchsorted(feed.frame_t_ns, stamp))
                 if frame_index == len(feed.frame_t_ns) or int(feed.frame_t_ns[frame_index]) != stamp:
                     continue
@@ -187,13 +223,14 @@ class StageDiagnostics:
                     source: str = f"{camera_entity(camera)}/video"
                     self.columns.static_once(f"{plane}/video", lambda source=source: rr.VideoFrameReference.from_fields(video_reference=source))
                     self.columns.add(f"{plane}/video", rr.VideoFrameReference.columns, t_ns, timestamp=source_stamp)
-                    if label == "query":
-                        points: Float32[ndarray, "n 2"] = np.asarray(
-                            [pixel for camera_index, pixel in inliers if camera_index == index], dtype=np.float32,
-                        ).reshape(-1, 2)
-                        points *= np.float32(feed.profile.downscale)
-                        self.columns.static_once(f"{plane}/inliers", lambda: rr.Points2D.from_fields(colors=[115, 240, 122], radii=5.0))
-                        self.columns.add_batch(f"{plane}/inliers", rr.Points2D.columns, t_ns, positions=points)
+                    points: Float32[ndarray, "n 2"] = np.asarray(
+                        [pixel for camera_index, pixel in observations if camera_index == index], dtype=np.float32,
+                    ).reshape(-1, 2)
+                    points *= np.float32(feed.profile.downscale)
+                    self.columns.static_once(
+                        f"{plane}/inliers", lambda: rr.Points2D.from_fields(colors=[125, 255, 103], radii=rr.Radius.ui_points(4), draw_order=20),
+                    )
+                    self.columns.add_batch(f"{plane}/inliers", rr.Points2D.columns, t_ns, positions=points)
         if first_verified:
             self.columns.add(EVENTS, rr.TextLog.columns, int(feed.frame_t_ns[0]) - offset, text="No loop verified in this run")
 

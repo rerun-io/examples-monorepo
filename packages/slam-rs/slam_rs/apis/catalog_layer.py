@@ -112,7 +112,8 @@ def main(config: Config) -> None:
             print(f"Dropped frameset {drop.t_ns}: {drop.reason}", flush=True)
         blueprint_files: list[tuple[str, Path]] = []
         if config.stage_blueprints:
-            for index, (name, blueprint) in enumerate(catalog_blueprints(feed.camera_positions, tuple(range(feed.rig_cameras)))):
+            walk = run.estimate.position_m if run.final is None else run.final.position_m
+            for index, (name, blueprint) in enumerate(catalog_blueprints(feed.camera_positions, tuple(range(feed.rig_cameras)), walk)):
                 path: Path = output.parent / f"stage-{index}.rbl"
                 save_named_blueprint(blueprint, dataset_name, path)
                 path.chmod(0o644)

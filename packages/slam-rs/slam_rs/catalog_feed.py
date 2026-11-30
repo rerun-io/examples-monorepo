@@ -120,6 +120,10 @@ lenses, 0.6 MB on MSD), and their masks are the cursor's own; the decoder's curr
 DEFAULT_WINDOW_S: float = 60.0
 """Time window a long segment is cut into: a 7.6 s two-camera segment is 8.5 MB, so a 2,000 s one is not one query."""
 
+ColorCopy: TypeAlias = Callable[[], UInt8[ndarray, "ch cw 3"]]
+"""A decoded frame's small RGB copy, materialized on demand."""
+
+
 @dataclass(slots=True, frozen=True)
 class Frameset:
     """One synchronised multi-camera capture, decoded to grayscale."""
@@ -143,6 +147,8 @@ class Frameset:
     colors: list[UInt8[ndarray, "ch cw 3"]] | None = None
     """Per camera, the frame in RGB at :func:`color_copy_size` (:attr:`SegmentFeed.color_downscale`), for colouring what
     is drawn (the estimator never sees it); None when the feed decodes gray only."""
+    color_copies: tuple[ColorCopy, ...] = ()
+    """On-demand RGB copies when the consumer selects which frames to color."""
 
     def image_digests(self) -> tuple[str, ...]:
         """Digest each camera's contiguous gray8 buffer in image order.
@@ -382,10 +388,6 @@ def read_camera_statics(statics: pa.Table, entity: str) -> CameraStatics:
     )
 
 
-ColorCopy: TypeAlias = Callable[[], UInt8[ndarray, "ch cw 3"]]
-"""A decoded frame's small RGB copy, made when called: a feed converts only the frames of the framesets it yields."""
-
-
 def blanked(images: list[UInt8[ndarray, "h w"]], cameras: tuple[int, ...]) -> list[UInt8[ndarray, "h w"]]:
     """The frameset's images with those of ``cameras`` (feed positions) black (:attr:`SegmentFeed.blank_cameras`); the
     others are the same arrays."""
@@ -539,6 +541,8 @@ class SegmentFeed:
     color_downscale: int | None = None
     """Also hand each frameset its frames in RGB, this many times smaller (:attr:`Frameset.colors`), from the same decode;
     None decodes gray only. Logging only: the gray frames and what the estimator does are the same either way."""
+    keyframe_colors: bool = False
+    """Defer the RGB copies so the estimator can request them when it accepts a keyframe."""
     blank_cameras: tuple[int, ...] = ()
     """Cameras (by feed position) fed black images instead of their frames: a mono-inertial proxy on a stereo rig.
 
@@ -726,10 +730,14 @@ class SegmentFeed:
                     continue
                 # Only a yielded frameset pays for its RGB copies.
                 colors: list[UInt8[ndarray, "ch cw 3"]] | None = None
+                deferred_colors: tuple[ColorCopy, ...] = ()
                 if self.color_downscale is not None:
                     copies: list[ColorCopy] = [copy for copy in decoded_colors if copy is not None]
                     assert len(copies) == len(images), "every camera's decoder pairs its frames with an RGB copy"
-                    colors = [copy() for copy in copies]
+                    if self.keyframe_colors:
+                        deferred_colors = tuple(copies)
+                    else:
+                        colors = [copy() for copy in copies]
                 lead_index: int = int(np.searchsorted(window_imu.t_ns, t_ns, side="right"))
                 lead_ns: int = int(window_imu.t_ns[min(lead_index, len(window_imu) - 1)]) if len(window_imu) else t_ns
                 frame_imu: ImuStream = window_imu.between(emitted_imu_t_ns, max(lead_ns, t_ns))
@@ -746,6 +754,7 @@ class SegmentFeed:
                     ground_truth=_nearest_pose(window_gt, t_ns),
                     masks=masks,
                     colors=colors,
+                    color_copies=deferred_colors,
                 )
 
     def _open_decoder(self, payload: bytes, camera: CameraCalib) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:

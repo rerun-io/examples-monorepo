@@ -296,7 +296,7 @@ class VioLogger:
         self.framesets += 1
         self.poses.append(result.t_ns, pose[0:3], pose[[6, 3, 4, 5]])
         t: int = self.video_t_ns(result.t_ns)
-        self._log_keypoints(frame, t, colors)
+        self._log_keypoints(frame, t, colors, snapshot.landmark_ids if self.diagnostics is not None else None)
         self._log_window(snapshot, t)
         if self.diagnostics is None or self.last_local_cloud_ns is None or t - self.last_local_cloud_ns >= 100_000_000:
             limit: int | None = 1500 if self.diagnostics is not None else None
@@ -310,7 +310,7 @@ class VioLogger:
             self.map_keyframe = int(map_keyframes[-1]) if len(map_keyframes) else None
         self._log_scalars(snapshot, elapsed_ms, t)
         if self.diagnostics is not None:
-            self.diagnostics.estimator(snapshot, t)
+            self.diagnostics.estimator(snapshot, t, pose)
         if self.framesets % ATE_EVERY == 0 and len(self.ground_truth):
             # The only two readers of the whole estimate, and the reason it is
             # not built every frameset: three arrays over lists that grow with
@@ -336,7 +336,10 @@ class VioLogger:
         """Everything reported so far, on the estimator's clock."""
         return self.poses.trajectory()
 
-    def _log_keypoints(self, frame: _core.FlowFrame, t: int, colors: list[UInt8[ndarray, "ch cw 3"]] | None) -> None:
+    def _log_keypoints(
+        self, frame: _core.FlowFrame, t: int, colors: list[UInt8[ndarray, "ch cw 3"]] | None,
+        window_ids: Int64[ndarray, " n_landmarks"] | None = None,
+    ) -> None:
         """Each camera's tracked keypoints on its base camera, in that camera's pixels; with ``colors``, a new track's
         landmark also takes the image's colour under its keypoint (:class:`LandmarkColors`)."""
         camera0_new_ids: Int64[ndarray, " n0"] = np.empty(0, dtype=np.int64)
@@ -346,13 +349,23 @@ class VioLogger:
             if colors is not None:
                 self.landmark_colors.remember(ids, tracked, colors[index], self.tracked_resolution[index])
             entity: str = f"{camera_entity(position)}/keypoints"
-            self.columns.static_once(entity, lambda radius=KEYPOINT_RADIUS_PX * scale: rr.Points2D.from_fields(radii=radius))
             positions: Float32[ndarray, "n_tracks 2"] = tracked if scale == 1.0 else tracked * np.float32(scale)
-            self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=track_colors(ids))
             if self.diagnostics is not None:
                 if index == 0:
                     camera0_new_ids = ids[len(ids) - frame.num_new(0) :]
-                self.diagnostics.frontend(frame, index, position, ids, positions, camera0_new_ids, t)
+                states = self.diagnostics.frontend(frame, index, position, ids, positions, camera0_new_ids, t)
+                self.columns.static_once(entity, lambda: rr.Points2D.from_fields(radii=rr.Radius.ui_points(2.6), draw_order=10))
+                self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=states)
+                if index == 0 and window_ids is not None:
+                    overlay: str = f"{camera_entity(position)}/slam_window_landmarks"
+                    matched = np.isin(ids, window_ids)
+                    self.columns.static_once(
+                        overlay, lambda: rr.Points2D.from_fields(radii=rr.Radius.ui_points(2.75), colors=[105, 222, 245], draw_order=10),
+                    )
+                    self.columns.add_batch(overlay, rr.Points2D.columns, t, positions=positions[matched])
+            else:
+                self.columns.static_once(entity, lambda radius=KEYPOINT_RADIUS_PX * scale: rr.Points2D.from_fields(radii=radius))
+                self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=track_colors(ids))
 
     def _draw_slot(
         self, family: SlotFamily, k: int, t_ns: int, pose: Float64[ndarray, " 7"], color: tuple[int, int, int, int], t: int, *, pictures: bool
@@ -469,7 +482,9 @@ class VioLogger:
         self._log_map_keyframes(map_snapshot.map_keyframes, t_ns, loops=True)
         # The end of the run: one entity holds the whole map from here on, where a layout's overrides find it.
         self.columns.add(MAP_POINT_BLOCKS_ENTITY, rr.Clear.columns, t, is_recursive=True)
-        self.columns.static_once(MAP_POINTS_ENTITY, lambda: rr.Points3D.from_fields(radii=MAP_POINT_RADIUS_M))
+        self.columns.static_once(
+            MAP_POINTS_ENTITY, lambda: rr.Points3D.from_fields(radii=rr.Radius.ui_points(1.35) if self.diagnostics is not None else MAP_POINT_RADIUS_M),
+        )
         self.columns.add_batch(MAP_POINTS_ENTITY, rr.Points3D.columns, t, positions=map_snapshot.points_world,
                                colors=self.landmark_colors.lookup(map_snapshot.point_ids, MAP_POINT_COLOR))
         self.map_points_t_ns = t_ns
@@ -733,7 +748,15 @@ class VioStage:
         assert snapshot is not None, f"frameset {held.t_ns} tracked without a window snapshot"
         assert frame.t_ns == result.t_ns
         map_delta: _core.MapDelta | None = self.logger.read_map(self.lockstep.vio, snapshot)
-        self.logger.log(result, snapshot, frame, self.lockstep.elapsed_ms[-1], map_delta, held.colors)
+        colors: list[UInt8[ndarray, "ch cw 3"]] | None = held.colors
+        diagnostics: StageDiagnostics | None = self.logger.diagnostics
+        if diagnostics is not None and snapshot.took_keyframe and held.color_copies:
+            copy_at: float = time.monotonic()
+            colors = [copy() for copy in held.color_copies]
+            diagnostics.color_keyframes += 1
+            diagnostics.color_bytes += sum(color.nbytes for color in colors)
+            diagnostics.color_copy_ms += 1e3 * (time.monotonic() - copy_at)
+        self.logger.log(result, snapshot, frame, self.lockstep.elapsed_ms[-1], map_delta, colors)
         self.keypoints.append(sum(frame.num_tracks(camera) for camera in range(frame.camera_count)))
         self.times.add("log", 1e3 * (time.monotonic() - started))
 

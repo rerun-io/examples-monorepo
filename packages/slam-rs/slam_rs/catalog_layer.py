@@ -21,7 +21,7 @@ from numpy import ndarray
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 
 from slam_rs import _core
-from slam_rs.catalog_blueprints import STATS
+from slam_rs.catalog_blueprints import CORRECTED_COLOR, MAP, STATS
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.config import config_text_sha256
@@ -101,10 +101,16 @@ def track_layer(
     if detail == "full":
         columns: ColumnLog = ColumnLog(recording=rec, writer=writer)
         if stage_blueprints:
+            feed = dataclasses.replace(feed, color_downscale=8, keyframe_colors=True)
             diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
             vio.enable_map_reviews()
             log_input_index(rec, feed, stop_ns, max_framesets)
             log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
+            for entity, label, color in (
+                ("/world/runs/slam_rs_vio/rig", "Solved", (101, 227, 149)),
+                ("/world/runs/slam_rs_vio/imu_prediction/rig", "IMU", (255, 187, 89)),
+            ):
+                rec.log(f"{entity}/imu_label", rr.Points3D([[0, 0, 0]], labels=label, colors=color, radii=rr.Radius.ui_points(3)), static=True)
         else:
             feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE)
         logger: VioLogger = VioLogger(
@@ -126,6 +132,23 @@ def track_layer(
         diagnostics.reviews(vio, feed)
         for drop in run.dropped:
             diagnostics.columns.add(f"{STATS}/input/events", rr.TextLog.columns, drop.t_ns - feed.video_time_offset_ns, text=str(drop.reason))
+        result: _core.MapResult | None = run.map_result
+        if result is not None and len(result.keyframe_t_ns) and len(run.estimate):
+            estimator_times: Int64[ndarray, " n"] = run.estimate.t_ns - feed.export_offset_ns
+            corrected: Float64[ndarray, "n 7"] = _core.reanchor(
+                estimator_times, run.estimate.xyzw(), result.keyframe_t_ns, result.keyframe_poses_before_gba,
+            )
+            rec.log(f"{MAP}/pgo/trajectory", rr.LineStrips3D([corrected[:, :3]], colors=CORRECTED_COLOR), static=True)
+            final: Trajectory = run.estimate if run.final is None else run.final
+            rec.log(f"{STATS}/path_separation", rr.AnyValues(
+                max_vertical_pgo_from_vio_m=float(np.max(np.abs(corrected[:, 2] - run.estimate.position_m[:, 2]))),
+                max_vertical_gba_from_pgo_m=float(np.max(np.abs(final.position_m[:, 2] - corrected[:, 2]))),
+            ), static=True)
+        rec.log(f"{STATS}/color_sampling", rr.AnyValues(
+            keyframes=diagnostics.color_keyframes, rgb_bytes=diagnostics.color_bytes, copy_ms=diagnostics.color_copy_ms,
+        ), static=True)
+        print(f"Keyframe RGB: {diagnostics.color_keyframes} keyframes, {diagnostics.color_bytes / 1e6:.2f} MB, "
+              f"{diagnostics.color_copy_ms:.1f} ms copy time", flush=True)
     log_layer(rec, run, clock_offset_ns=feed.video_time_offset_ns, profile=profile, backend=str(_core.gpu_backend) if vio.gpu else "cpu",
               decoder=feed.decode_device, detail=detail, animate_base_rig=animate_base_rig,
               lenses=tuple(zip(feed.cameras, dataset_videos(feed.camera_positions), strict=True)),
