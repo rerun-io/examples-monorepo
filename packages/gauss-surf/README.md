@@ -48,7 +48,7 @@ logged and the batch continues, so a run can be stopped and resumed at will.
 
 ```bash
 CATALOG=rerun+http://<host>:51235
-NAS=/mnt/nas/datasets/arkitscenes/arkitscenes.2026.07.22   # layer-major corpus root
+CORPUS="$HOME/datasets/arkitscenes/arkitscenes.2026.07.22"   # layer-major corpus root: fast storage with room
 
 # 1. Queue: one segment id per line (e.g. every landscape gt-clean segment)
 pixi run -e prompt-da-stream python -c "
@@ -59,11 +59,11 @@ print('\n'.join(sorted(str(r['rerun_segment_id']) for r in t.to_pylist()
 
 # 2. Frame selection (~6 s/segment) — must finish before PromptDA reads its chosen frames
 pixi run -e gauss-surf gauss-surf-frame-selection --video-ids-file queue.txt \
-  --catalog-url $CATALOG --output-dir $NAS/frame_selection
+  --catalog-url $CATALOG --output-dir "$CORPUS/frame_selection"
 
 # 3. PromptDA at the chosen frames (~35-50 s/segment; fine to run concurrently, it trails stage 2)
 pixi run -e prompt-da-stream prompt-da-arkitscenes-chosen --video-ids-file queue.txt \
-  --catalog-url $CATALOG --output-dir $NAS/promptda
+  --catalog-url $CATALOG --output-dir "$CORPUS/promptda"
 
 # 4. Sub-datasets are snapshots: rebuild gt-clean so it sees the new layers
 pixi run -e arkitscenes-download arkitscenes-download-gt-subdataset --catalog-url $CATALOG
@@ -72,7 +72,7 @@ pixi run -e arkitscenes-download arkitscenes-download-gt-subdataset --catalog-ur
 Run long batches in a tmux session started over `ssh <host>` (a tmux server
 started from an agent shell dies with that shell). The catalog is in-memory: if
 the server restarts, re-register from the layer tree
-(`register_catalog.py --rrd-dir $NAS`, then `dataset.register(<layer>/*.rrd)` for
+(`register_catalog.py --rrd-dir $CORPUS`, then `dataset.register(<layer>/*.rrd)` for
 the derived layers) — the RRDs on disk are the durable product. Segments with
 fewer than `--min-chosen` sharp windows (default 200) are rejected by design and
 get no PromptDA layer.

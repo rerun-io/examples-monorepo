@@ -4,7 +4,7 @@
 
 - MammaSyn is MAMMA's synthetic training data (https://mamma.is.tue.mpg.de), the gated Hugging Face dataset
   `Intelligent-Systems/MammaSyn`: 6.62 TB of WebDataset shards, 8,610 files, downloaded 2026-07-27..28 to
-  `/mnt/nas/datasets/mamma/MammaSyn` at commit `01ecdc88` and read in place. The MPI capture collections are in
+  the raw root (`mamma/MammaSyn`) at commit `01ecdc88` and read in place. The MPI capture collections are in
   [mamma.md](mamma.md).
 - **The raw copy is deleted** (2026-10-26, Pablo's call): the rrds hold everything the converter reads, and the Hub gives the
   release back byte for byte at the pinned commit (the file list and LFS hashes of all 8,610 files are in
@@ -54,12 +54,14 @@ The release must be on disk again before any of these commands (the raw copy is 
 the terms on the Hub first):
 
 ```bash
+# --root defaults to data/raw/mamma in the package; DATAFORGE_RAW_ROOT overrides the raw root.
+RAW_ROOT="$HOME/datasets"   # fast storage with room: about 6.6 TB
 hf download Intelligent-Systems/MammaSyn --repo-type dataset --revision 01ecdc887819a91e992b58fdb2c1684335543558 \
-    --local-dir /mnt/nas/datasets/mamma/MammaSyn
-pixi run -e dataforge dataforge-download mamma --family syn --root /mnt/nas/datasets/mamma               # models + verify in place
-pixi run -e dataforge dataforge-download mamma --family syn --root /mnt/nas/datasets/mamma \
+    --local-dir "$RAW_ROOT/mamma/MammaSyn"
+pixi run -e dataforge dataforge-download mamma --family syn --root "$RAW_ROOT/mamma"               # models + verify in place
+pixi run -e dataforge dataforge-download mamma --family syn --root "$RAW_ROOT/mamma" \
     --sequences interhand_2-6_NC_200_00/be_NB-NZj2zRkeQ_seq_000002 --fetch-into /local/scratch                 # Hub fetch proof
-pixi run -e dataforge dataforge-convert mamma --family syn-bedlam --root /mnt/nas/datasets/mamma \
+pixi run -e dataforge dataforge-convert mamma --family syn-bedlam --root "$RAW_ROOT/mamma" \
     --sequences 20221024_10_100_batch01handhair_zoom_suburb_d/seq_000000
 ```
 

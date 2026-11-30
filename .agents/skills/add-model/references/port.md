@@ -112,7 +112,7 @@ Follow `monopriors/apis/stereo_catalog.py` / `promptda_polycam`: read cameras + 
 `log_rig_static`, relay video with `send_columns`, `EncodedDepthImage` (16-bit mm, `depth_range`) for depth,
 `Open3DFuser` + `log_open3d_mesh` for incremental TSDF, `RerunTyroConfig` for the sink. Stream to the viewer;
 do not register a layer unless asked. Catalog registrations are in-memory: after a server restart the dataset is
-gone (`LookupError: No dataset found with name 'robocap'`) — re-register (`/mnt/nas/datasets/robocap/rrd/reregister.py`)
+gone (`LookupError: No dataset found with name 'robocap'`) — re-register (the `reregister.py` script in the robocap rrd directory)
 before blaming the tool.
 
 Catalog-tool rules added by the X-Lens/LAMP runs: fisheye rigs get rectified pinhole twins for depth (SKILL.md "Rerun geometry

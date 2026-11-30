@@ -35,7 +35,7 @@
 
 ```bash
 pixi run -e dataforge --frozen dataforge-download genrobot      # writes data/raw/genrobot/manifest.json
-export DATAFORGE_OUTPUT_ROOT=/home/pablo/exoego-data/genrobot-pilot/rrd   # local disk, never the NAS
+# rrds go to data/dataforge/rrd in the package, on local disk, never the NAS; DATAFORGE_OUTPUT_ROOT overrides it.
 pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2 --sequences <uuid> ...
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
 ```
