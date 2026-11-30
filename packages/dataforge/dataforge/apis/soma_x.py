@@ -8,6 +8,7 @@ with the fit errors as layer properties. Stage times go to ``<output_root>/timin
 
 import sys
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from socket import gethostname
@@ -114,20 +115,18 @@ def layer_properties(fits: dict[str, soma_x.HandFit], skeletons: dict[str, soma_
     return rr.AnyValues(**fields)  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
-def write_segment(
-    dataset: DataforgeDataset,
-    fitters: dict[tuple[str, bool], HandFitter],
-    identity: SequenceIdentity,
-    pose: Path,
-    target: Path,
-    timer: SequenceTimer,
-    *,
-    device: str,
-) -> None:
-    """Read, fit and write one segment's ``hand_mesh`` layer, timed as ``read``, ``setup``, ``fit:<side>`` and ``write:hand_mesh``."""
+def read_segment(dataset: DataforgeDataset, pose: Path, timer: SequenceTimer) -> list[soma_x.SourceHand]:
+    """The source's MANO hands of one segment, posed in the world; timed as ``read``."""
     with timer.stage("read"):
-        hands: list[soma_x.SourceHand] = SOURCES[dataset.config.name](pose)
+        return SOURCES[dataset.config.name](pose)
+
+
+def fit_segment(
+    fitters: dict[tuple[str, bool], HandFitter], hands: list[soma_x.SourceHand], timer: SequenceTimer, *, device: str
+) -> tuple[dict[str, soma_x.HandFit], dict[str, soma_x.HandSkeleton]]:
+    """Fit both hands of one segment, building a side's fitter on first use; timed as ``setup`` and ``fit:<side>``."""
     fits: dict[str, soma_x.HandFit] = {}
+    skeletons: dict[str, soma_x.HandSkeleton] = {}
     for hand in hands:
         key: tuple[str, bool] = (hand.side, hand.fix_left_shapedirs and hand.side == "left")
         if key not in fitters:
@@ -135,9 +134,20 @@ def write_segment(
                 fitters[key] = HandFitter(hand.side, mano_model=mano_model(hand.side), fix_left_shapedirs=key[1], device=device)
         with timer.stage(f"fit:{hand.side}"):
             fits[hand.side] = fit_hand(fitters[key], hand)
-    skeletons: dict[str, soma_x.HandSkeleton] = {
-        hand.side: fitters[(hand.side, hand.fix_left_shapedirs and hand.side == "left")].skeleton for hand in hands
-    }
+        skeletons[hand.side] = fitters[key].skeleton
+    return fits, skeletons
+
+
+def write_segment(
+    dataset: DataforgeDataset,
+    identity: SequenceIdentity,
+    target: Path,
+    hands: list[soma_x.SourceHand],
+    fitted: tuple[dict[str, soma_x.HandFit], dict[str, soma_x.HandSkeleton]],
+    timer: SequenceTimer,
+) -> None:
+    """Write one segment's ``hand_mesh`` layer and print its fit summary; timed as ``write:hand_mesh``."""
+    fits, skeletons = fitted
     with timer.stage(f"write:{paths.HAND_MESH_LAYER}"), dataset.layer_recording(identity, paths.HAND_MESH_LAYER, target) as recording:
         for hand in hands:
             soma_x.log_hand_fit(recording, hand.side, fit=fits[hand.side], skeleton=skeletons[hand.side], source=hand.source)
@@ -150,8 +160,39 @@ def write_segment(
         )
 
 
+def segment_record(dataset: DataforgeDataset, identity: SequenceIdentity, target: Path, timer: SequenceTimer, error: str | None) -> ConvertRecord:
+    """One segment's line in ``timing/soma_x.jsonl``."""
+    return ConvertRecord(
+        dataset=dataset.config.name,
+        recording_id=identity.recording_id,
+        converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{soma_x.SOMA_X_REVISION[:12]}",
+        started_at=timer.started_at,
+        stage_s=timer.stage_s,
+        total_s=timer.total_s,
+        capture_s=None,
+        layer_bytes={paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {},
+        host=gethostname(),
+        skipped=False,
+        error=error,
+    )
+
+
+def failure_text(future: Future) -> str | None:
+    """A future's failure as ``Type: message``, once it is done; a beartype violation is raised, not recorded."""
+    failure: BaseException | None = future.exception()
+    if failure is None:
+        return None
+    if BeartypeException and isinstance(failure, BeartypeException):
+        raise failure
+    return f"{type(failure).__name__}: {failure}"
+
+
 def main(config: Config) -> None:
-    """Fit every selected converted segment that has no ``hand_mesh`` layer yet (all of them with ``force``)."""
+    """Fit every selected converted segment that has no ``hand_mesh`` layer yet (all of them with ``force``).
+
+    The GPU fit runs on this thread while one thread reads the next segment and another writes the previous one: reading
+    (MANO posed on the CPU) and writing took 34 % of a serial run with the GPU idle meanwhile (smoke-100 profile).
+    """
     if config.dataset not in SOURCES:
         raise ValueError(f"dataforge-soma-x has no MANO reader for {config.dataset!r}; known: {sorted(SOURCES)}")
     dataset: DataforgeDataset = dataset_defaults[config.dataset].setup()
@@ -159,38 +200,51 @@ def main(config: Config) -> None:
     identities: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity(config.dataset, tuple(pose.stem.split("__")[1:])), pose) for pose in poses]
     if config.sequences is not None:
         identities = [(identity, pose) for identity, pose in identities if identity.parts[-1] in set(config.sequences)]
-    print(f"dataforge-soma-x: {len(identities)} segment(s) of {config.dataset} under {config.output_root}")
+    todo: list[tuple[SequenceIdentity, Path, Path]] = [
+        (identity, pose, target)
+        for identity, pose in identities
+        if not (target := paths.rrd_path(config.output_root, layer=paths.HAND_MESH_LAYER, identity=identity)).is_file() or config.force
+    ]
+    print(f"dataforge-soma-x: {len(todo)} of {len(identities)} segment(s) of {config.dataset} under {config.output_root}")
     fitters: dict[tuple[str, bool], HandFitter] = {}
+    timers: dict[int, SequenceTimer] = {}  # each starts when its read is queued, one segment ahead
     failed: list[str] = []
-    for identity, pose in identities:
-        target: Path = paths.rrd_path(config.output_root, layer=paths.HAND_MESH_LAYER, identity=identity)
-        if target.is_file() and not config.force:
-            continue
-        timer: SequenceTimer = SequenceTimer()
-        error: str | None = None
-        try:
-            write_segment(dataset, fitters, identity, pose, target, timer, device=config.device)
-        except BeartypeException:
-            raise
-        except Exception as failure:
-            error = f"{type(failure).__name__}: {failure}"
-            failed.append(identity.recording_id)
+
+    def finish(index: int, error: str | None) -> None:
+        identity, _, target = todo[index]
+        append_record(config.output_root / "timing/soma_x.jsonl", segment_record(dataset, identity, target, timers.pop(index), error))
+        if error is not None:
             print(f"FAILED {identity.recording_id}: {error}")
-        append_record(
-            config.output_root / "timing/soma_x.jsonl",
-            ConvertRecord(
-                dataset=config.dataset,
-                recording_id=identity.recording_id,
-                converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{soma_x.SOMA_X_REVISION[:12]}",
-                started_at=timer.started_at,
-                stage_s=timer.stage_s,
-                total_s=timer.total_s,
-                capture_s=None,
-                layer_bytes={paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {},
-                host=gethostname(),
-                skipped=False,
-                error=error,
-            ),
-        )
+            failed.append(identity.recording_id)
+
+    with ThreadPoolExecutor(1, thread_name_prefix="soma-x-read") as reader, ThreadPoolExecutor(1, thread_name_prefix="soma-x-write") as writer:
+
+        def queue_read(index: int) -> Future[list[soma_x.SourceHand]]:
+            timers[index] = SequenceTimer()
+            return reader.submit(read_segment, dataset, todo[index][1], timers[index])
+
+        reads: dict[int, Future[list[soma_x.SourceHand]]] = {0: queue_read(0)} if todo else {}
+        writes: list[tuple[int, Future[None]]] = []
+        for index, (identity, _, target) in enumerate(todo):
+            if index + 1 < len(todo):  # read one segment ahead: memory stays bounded at any corpus size
+                reads[index + 1] = queue_read(index + 1)
+            read: Future[list[soma_x.SourceHand]] = reads.pop(index)
+            error: str | None = failure_text(read)  # waits for the read
+            if error is None:
+                try:
+                    fitted = fit_segment(fitters, read.result(), timers[index], device=config.device)
+                except BeartypeException:
+                    raise
+                except Exception as failure:
+                    error = f"{type(failure).__name__}: {failure}"
+                else:
+                    writes.append((index, writer.submit(write_segment, dataset, identity, target, read.result(), fitted, timers[index])))
+            if error is not None:
+                finish(index, error)
+            while writes and writes[0][1].done():
+                done, future = writes.pop(0)
+                finish(done, failure_text(future))
+        for done, future in writes:
+            finish(done, failure_text(future))  # failure_text waits for the write
     if failed:
         raise SystemExit(f"{len(failed)} of {len(identities)} segment(s) failed: {', '.join(failed)}")

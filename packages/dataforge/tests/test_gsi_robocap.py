@@ -350,3 +350,26 @@ def test_a_manifest_row_that_does_not_name_an_rrd_is_refused_naming_the_episode(
         assert [row.episode_id for row in manifest_rows(manifest, ["ep_a"])] == ["ep_a"], "only the selected rows are decoded"
         with pytest.raises(ValueError, match=f"the row of {name} does not decode"):
             manifest_rows(manifest, None)
+
+
+def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per_episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--processes`` converts in spawned workers (the GIL caps threaded jobs); the parent keeps the timing file."""
+    from dataforge.apis import convert
+    from dataforge.timing import ConvertRecord, load_records
+
+    raw: Path = tmp_path / "raw"
+    (raw / "episodes").mkdir(parents=True)
+    data: bytes = episode_rrd()
+    (raw / f"episodes/{EPISODE}.rrd").write_bytes(data)
+    rows: dict[str, list[object]] = {
+        "episode_id": [EPISODE], "rrd_key": [f"RoboCap-10k/episodes/{EPISODE}.rrd"], "rrd_bytes": [len(data)],
+        "rrd_sha256": [hashlib.sha256(data).hexdigest()], "duration_s": [0.1], "task": ["Picks up a cup."], "hf_shard": ["shard-0000"], "hf_episode_index": [7],
+    }  # fmt: skip
+    pq.write_table(pa.table(rows), raw / "manifest.parquet")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
+    dataset: GsiRobocapDataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
+    targets: dict[str, Path] = dataset.targets(dataset.identity(EPISODE))
+    assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
+    [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
+    assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0

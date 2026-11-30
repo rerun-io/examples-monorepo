@@ -10,6 +10,8 @@ from numpy import ndarray
 pytest.importorskip("soma", reason="SOMA-X is installed in the dataforge-soma-x environments only")
 torch = pytest.importorskip("torch")
 
+from test_gsi_robocap import EPISODE, PublicBucket, bucket, converted  # noqa: E402, F401  # pyrefly: ignore[missing-import]  # bucket: a fixture
+
 from dataforge import soma_x  # noqa: E402
 
 
@@ -82,3 +84,37 @@ def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
     assert fit.trusted.tolist() == present.tolist()
     assert np.isnan(fit.fit_error_mm[~present]).all() and np.isfinite(fit.fit_error_mm[present]).all()
     assert len(fit.vertices) == present.sum()
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("gpu_and_assets")
+def test_a_fit_does_not_depend_on_the_batch_it_ran_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Frames fit independently, so a bigger batch (fewer host round trips) gives the same hands."""
+    from dataforge import soma_x_fit
+    from dataforge.soma_x_fit import HandFitter, mano_model
+
+    betas, vertices, joints = mano_hands("right", 40)
+    fitter = HandFitter("right", mano_model=mano_model("right"), fix_left_shapedirs=True)
+    monkeypatch.setattr(soma_x_fit, "FIT_BATCH", 16)
+    small = fitter.fit(betas, vertices, joints[:, 0])
+    monkeypatch.setattr(soma_x_fit, "FIT_BATCH", 64)
+    whole = fitter.fit(betas, vertices, joints[:, 0])
+    assert np.abs(small.vertices - whole.vertices).max() < 1e-5, "metres"
+    assert np.abs(small.fit_error_mm - whole.fit_error_mm).max() < 1e-3
+
+
+@pytest.mark.integration
+@pytest.mark.usefixtures("gpu_and_assets")
+def test_the_step_reads_ahead_and_writes_behind_and_keeps_one_timing_record_per_segment(
+    bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """Reads and writes overlap the GPU fit on their own threads; every segment still gets its layer and one timing record."""
+    from dataforge.apis import soma_x as step
+    from dataforge.timing import ConvertRecord, load_records
+
+    out: Path = tmp_path / "out"
+    converted(bucket, tmp_path / "raw", out, monkeypatch)
+    step.main(step.Config(dataset="gsi-robocap", output_root=out))
+    assert (out / f"hand_mesh/gsi-robocap__{EPISODE}.rrd").is_file()
+    [record] = load_records(out / "timing/soma_x.jsonl", ConvertRecord)
+    assert record.error is None and {"read", "fit:left", "fit:right"} <= set(record.stage_s)

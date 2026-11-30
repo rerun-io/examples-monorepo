@@ -79,7 +79,8 @@ class Retimer:
             return [chunk]
         if "frame" not in batch.schema.names:
             return []
-        batch = batch.filter(batch.column("frame").is_valid())
+        if batch.column("frame").null_count:  # filter copies every column, video samples included: only when a row has to go
+            batch = batch.filter(batch.column("frame").is_valid())
         if batch.num_rows == 0:
             return []
         index: int = batch.schema.get_field_index("frame")
