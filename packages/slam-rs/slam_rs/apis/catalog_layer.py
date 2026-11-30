@@ -79,7 +79,7 @@ def main(config: Config) -> None:
     dataset: DatasetEntry = CatalogClient(catalog_url).get_dataset(dataset_name)
     if config.publish:
         dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
-        print(f"Registered {output}")
+    print(f"{'Registered' if config.publish else 'Wrote'} {output}")
     print(dataset.segment_url(config.segment))
 
 
