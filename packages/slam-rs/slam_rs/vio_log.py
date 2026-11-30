@@ -21,7 +21,7 @@ from simplecv.ops.umeyama import SimilarityTransform
 from simplecv.rerun_walk_path import TRAIL
 
 from slam_rs import _core
-from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib
+from slam_rs.catalog_feed import TIMELINE, CameraCalib
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import KEYPOINT_RADIUS_PX, camera_entity, track_colors
 from slam_rs.landmark_colors import LandmarkColors
@@ -143,7 +143,7 @@ def display_intrinsics(camera: CameraCalib) -> Float64[ndarray, "3 3"]:
 
 def dataset_videos(camera_positions: Sequence[int]) -> tuple[str, ...]:
     """The dataset's own ``VideoStream`` of each fed camera, by its position in the rig: what :attr:`VioLogger.video_entities` wants."""
-    return tuple(f"{RIG_ENTITY}/cam_{position:02d}/pinhole/video" for position in camera_positions)
+    return tuple(f"{camera_entity(position)}/video" for position in camera_positions)
 
 
 def log_rig(

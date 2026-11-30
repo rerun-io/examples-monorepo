@@ -1,8 +1,9 @@
 """Recording paths and shared styling for the stage diagnostics."""
 
-from slam_rs.map_loops import RUN_ENTITY as MAP
-
+MAP = "/world/runs/slam_rs"
+"""The final run and the back end's map, beside the dataset's own ``/world/runs/gt`` (the catalog layer's ``slam_rs``)."""
 VIO = "/world/runs/slam_rs_vio"
+"""The raw causal VIO run (the catalog layer's ``slam_rs_vio``)."""
 MAP_FRAME = f"{MAP}/framing"
 STATS = "/stats/slam"
 EVENTS = f"{STATS}/events"

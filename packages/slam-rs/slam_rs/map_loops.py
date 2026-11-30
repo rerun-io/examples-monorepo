@@ -12,9 +12,8 @@ from numpy import ndarray
 
 from slam_rs import _core
 from slam_rs.columns import ColumnLog
+from slam_rs.stage_schema import MAP as RUN_ENTITY
 
-RUN_ENTITY: str = "/world/runs/slam_rs"
-"""The final run and the back end's map, beside the dataset's own ``/world/runs/gt`` (the catalog layer's ``slam_rs``)."""
 LOOPS_ENTITY: str = f"{RUN_ENTITY}/loops"
 """Where the loop edges go, beside the map's keyframes and points."""
 FUSED_LOOP_COLOR: tuple[int, int, int, int] = (255, 70, 200, 255)

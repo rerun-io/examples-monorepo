@@ -28,15 +28,15 @@ from slam_rs.config import config_text_sha256
 from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
 from slam_rs.stage_diagnostics import StageDiagnostics, log_input_index
-from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M
+from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M, VIO
 from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, SegmentRun, drive
 from slam_rs.trajectory import Trajectory, shift_clock
 from slam_rs.vio_log import COLOR_DOWNSCALE, IMAGE_PLANE_M, VioLogger, dataset_videos, log_rig
 
-POSE_SOURCE: str = "slam_rs"
+POSE_SOURCE: str = schema.SLAM_RS_SOURCE
 """Catalog layer name, and DataForge run name of the final (optimised, non-causal) trajectory."""
-VIO_SOURCE: str = "slam_rs_vio"
+VIO_SOURCE: str = schema.SLAM_RS_VIO_SOURCE
 """DataForge run name of the raw causal VIO trajectory, in the same layer."""
 RIG_AXIS_LENGTH_M: float = 0.1
 """Axes drawn at each run's rig, metres."""
@@ -108,7 +108,7 @@ def track_layer(
             diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
             vio.enable_stage_diagnostics()
             log_input_index(rec, feed, stop_ns, max_framesets)
-            log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
+            log_rig(feed.cameras, f"{VIO}/imu_prediction/rig", recording=rec)
         else:
             feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE, timings=timings)
         logger: VioLogger = VioLogger(

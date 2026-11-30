@@ -9,8 +9,8 @@ from rerun.blueprint.encodings import TextLogColumn
 from rerun.encodings import EntityPathLike
 from simplecv.rerun_blueprints import NORMALIZED_EYE
 
+from slam_rs.frontend_log import camera_entity
 from slam_rs.rig import IMU_ENTITY as IMU
-from slam_rs.rig import RIG_ENTITY as RIG
 from slam_rs.rig import TIMELINE as VIDEO_TIME
 from slam_rs.stage_schema import AXIS_COLORS, CAUSAL_COLOR, CORRECTED_COLOR, EVENTS, FINAL_COLOR, MAP, MAP_FRAME, STATS, VIO
 
@@ -26,7 +26,7 @@ def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool =
     """Build one image-plane view per recorded camera index."""
     views: list[rrb.Spatial2DView] = []
     for index, position in enumerate(positions):
-        plane: str = f"{RIG}/cam_{position:02d}/pinhole"
+        plane: str = camera_entity(position)
         base: str = f"{plane}/video"
         synced: str = f"{plane}/slam_sync_video"
         contents: list[str] = [synced, f"{plane}/keypoints"] if tracks else [base]
@@ -73,7 +73,7 @@ def catalog_blueprints(
     rig_images: list[str] = [f"{pinhole}/video" for pinhole in rig[1:]]
     textured_rig: list[str] = [*rig, *rig_images]
     predicted: list[str] = [entity.replace(f"{VIO}/rig", f"{VIO}/imu_prediction/rig") for entity in rig]
-    local_plane: str = f"{RIG}/cam_{tracked[0]:02d}/pinhole"
+    local_plane: str = camera_entity(tracked[0])
     follow: str = f"{VIO}/follow"
     imu_rig_styles: dict[EntityPathLike, list[VisualizerLike]] = {
         entity: [rr.Pinhole.from_fields(image_plane_distance=0.030, color=color)]
