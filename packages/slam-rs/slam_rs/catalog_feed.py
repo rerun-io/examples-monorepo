@@ -503,7 +503,9 @@ class SegmentFeed:
     segment_id: str
     """Segment this feed reads."""
     cameras: tuple[CameraCalib, ...]
-    """Camera calibrations, in rig order; a frameset's images follow the same order."""
+    """Camera calibrations at the tracking resolution, in frameset order."""
+    video_cameras: tuple[CameraCalib, ...]
+    """The same lenses at the encoded stream resolution for textured frustums."""
     imu: ImuCalib
     """IMU calibration, noise model included."""
     capture_start_time_ns: int
@@ -1045,6 +1047,9 @@ def _build_feed(
     index: _VideoIndex = _read_video_index(streams, segment_id, camera_positions, profile.frameset_tolerance_ns)
     fed_statics: list[CameraStatics] = [read_camera_statics(camera_statics, rig_entities[position]) for position in camera_positions]
     cameras: tuple[CameraCalib, ...] = tuple(camera_calib(number, statics, profile.downscale) for number, statics in enumerate(fed_statics))
+    video_cameras: tuple[CameraCalib, ...] = (
+        cameras if profile.downscale == 1 else tuple(camera_calib(number, statics) for number, statics in enumerate(fed_statics))
+    )
     masks: FrameMasks | None = None
     if mask_entity is not None:
         masks = FrameMasks(
@@ -1063,6 +1068,7 @@ def _build_feed(
     return SegmentFeed(
         segment_id=segment_id,
         cameras=cameras,
+        video_cameras=video_cameras,
         imu=replace(imu, imu_T_body=imu_T_body),
         capture_start_time_ns=capture_start_time_ns,
         export_offset_ns=0 if profile.video_time_is_absolute else capture_start_time_ns,

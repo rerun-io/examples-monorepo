@@ -118,6 +118,7 @@ def track_layer(
             cam_time_offset_ns=cam_offset_ns,
             # Historical window frustums in the named layouts stay wireframe to limit viewer decoding.
             video_entities=() if stage_diagnostics else dataset_videos(feed.camera_positions),
+            video_cameras=() if stage_diagnostics else feed.video_cameras,
             camera_positions=feed.camera_positions,
             base_downscale=feed.profile.downscale,
             columns=columns,
@@ -142,7 +143,7 @@ def track_layer(
         diagnostics.input_drops(run.dropped, feed)
         if not diagnostics.first_verified:
             for role in ("query", "candidate"):
-                log_rig(feed.cameras[:1], f"{MAP}/loop_review/scene/{role}", recording=rec, image_plane_distance=TEXTURED_FRUSTUM_DEPTH_M)
+                log_rig(feed.video_cameras[:1], f"{MAP}/loop_review/scene/{role}", recording=rec, image_plane_distance=TEXTURED_FRUSTUM_DEPTH_M)
         result: _core.MapResult | None = run.map_result
         if result is not None and len(result.keyframe_t_ns) and len(run.estimate):
             corrected: Float64[ndarray, "n 7"] = _core.reanchor(
@@ -164,7 +165,7 @@ def track_layer(
               f"{diagnostics.color_copy_ms:.1f} ms copy time", flush=True)
     log_layer(rec, run, clock_offset_ns=feed.video_time_offset_ns, profile=profile, backend=str(_core.gpu_backend) if vio.gpu else "cpu",
               decoder=feed.decode_device, detail=detail, animate_base_rig=animate_base_rig,
-              lenses=tuple(zip(feed.cameras, dataset_videos(feed.camera_positions), strict=True)),
+              lenses=tuple(zip(feed.video_cameras, dataset_videos(feed.camera_positions), strict=True)),
               lens_frame_times_ns=member_times,
               lens_depth_m=TEXTURED_FRUSTUM_DEPTH_M if stage_diagnostics else IMAGE_PLANE_M,
               walk_span_ns=(int(feed.frame_t_ns[0]) - cam_offset_ns, int(feed.frame_t_ns[-1]) - cam_offset_ns), strict=strict,
@@ -238,7 +239,7 @@ def log_layer(
         decoder: Video decoder, recorded.
         detail: What the layer holds (:data:`LayerDetail`), recorded.
         animate_base_rig: Also move ``/world/rig_00`` with the final run.
-        lenses: Each fed camera with its base ``VideoStream``, in feed order: the raw run's rig carries a frustum a camera
+        lenses: Each camera at encoded resolution with its base ``VideoStream``, in feed order: the raw run's rig carries a frustum a camera
             showing that lens's frame of the pose (``VideoFrameReference``). Empty: the rig carries no frusta.
         walk_span_ns: ``video_time`` the walk gradient runs from green to red over (the feed's first and last frameset);
             None: the first and last pose.

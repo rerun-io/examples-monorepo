@@ -205,6 +205,8 @@ class VioLogger:
     video_entities: tuple[str, ...] = ()
     """The dataset's ``VideoStream`` of each camera, in :attr:`cameras` order. With them a window keyframe's frusta
     reference the frames of its own time (``VideoFrameReference``: nothing is encoded again); empty, they stay empty."""
+    video_cameras: tuple[CameraCalib, ...] = ()
+    """Native video calibrations when the window references a full-resolution stream."""
     camera_positions: tuple[int, ...] = ()
     """The rig position of each fed camera, in :attr:`cameras` order (:attr:`SegmentFeed.camera_positions`): the keypoints
     go on that base camera. Empty: each camera's own index, which is its position on a rig fed whole."""
@@ -256,7 +258,7 @@ class VioLogger:
 
     def __post_init__(self) -> None:
         """Precompute each camera's frustum and keypoint scale, and check the camera positions."""
-        self.display_intrinsics = tuple(display_intrinsics(camera) for camera in self.cameras)
+        self.display_intrinsics = tuple(display_intrinsics(camera) for camera in (self.video_cameras or self.cameras))
         self.keypoint_scale = tuple(self.base_downscale * camera.width / width for camera, (width, _) in zip(self.cameras, self.tracked_resolution, strict=True))
         positions: tuple[int, ...] = self.camera_positions or tuple(camera.index for camera in self.cameras)
         if len(positions) != len(self.cameras):
@@ -394,7 +396,7 @@ class VioLogger:
         self.columns.add(slot, rr.Transform3D.columns, t, translation=pose[0:3].copy(), quaternion=pose[3:7].copy())
         if self.slot_frusta.get((family, k)) != color:
             self.slot_frusta[family, k] = color
-            for position, camera in enumerate(self.cameras):
+            for position, camera in enumerate(self.video_cameras or self.cameras):
                 self.columns.add(f"{slot}/cam_{camera.index:02d}/pinhole", rr.Pinhole.columns, t, image_from_camera=self.display_intrinsics[position],
                                  resolution=np.array([camera.width, camera.height], dtype=np.float32), camera_xyz=rr.ViewCoordinates.RDF,
                                  image_plane_distance=FRUSTUM_DEPTH_M, color=color)

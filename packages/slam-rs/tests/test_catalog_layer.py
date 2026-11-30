@@ -65,6 +65,43 @@ def test_posed_lenses_reference_each_members_timestamp(tmp_path: Path, read_rows
         assert [int(row.values["VideoFrameReference:timestamp"][0]) for row in rows[lens]] == member_times[:, index].tolist()
 
 
+def test_catalog_track_layer_uses_full_video_intrinsics_for_the_posed_rig(
+    tmp_path: Path, run: SegmentRun, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from slam_rs import _core
+    from slam_rs.catalog_feed import CameraCalib, SegmentFeed
+
+    # The lens's half-turn is already in the catalog's extrinsic.
+    imu_T_cam = np.diag([-1.0, -1.0, 1.0, 1.0])
+    native = CameraCalib(0, 1920, 1080, 630.0, 627.0, 958.0, 541.0, "kb4", np.zeros(4), None, None, imu_T_cam)
+    tracking = CameraCalib(0, 640, 360, 210.0, 209.0, 319.0, 180.0, "kb4", np.zeros(4), None, None, imu_T_cam)
+    feed = MagicMock(spec=SegmentFeed)
+    feed.cameras, feed.video_cameras, feed.camera_positions = (tracking,), (native,), (4,)
+    feed.imu.cam_time_offset_ns = feed.export_offset_ns = feed.video_time_offset_ns = 0
+    feed.frame_t_ns = run.estimate.t_ns
+    feed.decode_device, feed.masks = "cpu", None
+    feed.member_timestamps.return_value = run.estimate.t_ns.reshape(-1, 1)
+    monkeypatch.setattr(catalog_layer, "drive", lambda *_args, **_kwargs: run)
+    output = tmp_path / "native-pinhole.rrd"
+    with atomic_recording(output, application_id="dataforge", recording_id="session") as rec:
+        catalog_layer.track_layer(
+            rec, feed, MagicMock(spec=_core.Vio, gpu=False), config_text="{}", calibration=MagicMock(spec=_core.Calibration),
+            run_gba=False, detail="poses", profile="fast", animate_base_rig=False, strict=True,
+        )
+    path = "/world/runs/slam_rs_vio/rig/cam_00"
+    statics: dict[str, dict[str, object]] = {}
+    for chunk in rrc.RrdReader(output).stream().filter(content=f"{path}/**"):
+        if chunk.is_static:
+            statics.setdefault(chunk.entity_path, {}).update(chunk.to_record_batch().to_pylist()[0])
+    pinhole = statics[f"{path}/pinhole"]
+    assert pinhole["Pinhole:resolution"] == [[1920.0, 1080.0]]
+    np.testing.assert_allclose(pinhole["Pinhole:image_from_camera"], [[630.0, 0.0, 0.0, 0.0, 627.0, 0.0, 958.0, 541.0, 1.0]])
+    assert pinhole["Pinhole:camera_xyz"] == [[3, 2, 5]]
+    assert pinhole["Pinhole:image_plane_distance"] == pytest.approx([0.1])
+    assert statics[path]["Transform3D:mat3x3"] == [[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]]
+    assert statics[f"{path}/pinhole/video"]["VideoFrameReference:video_reference"] == ["/world/rig_00/cam_04/pinhole/video"]
+
+
 def test_the_final_run_is_the_re_anchored_trajectory_and_the_raw_run_the_vio(tmp_path: Path, read_rows: RowsReader, run: SegmentRun) -> None:
     """``slam_rs`` holds :attr:`SegmentRun.final`, ``slam_rs_vio`` the raw estimate; a base rig without ``gt`` follows the final run."""
     final: Trajectory = replace(run.estimate, position_m=run.estimate.position_m + np.array([0.0, 0.0, 0.5]))
