@@ -26,13 +26,13 @@
 
 ```bash
 source ~/.secrets.env
-export DATAFORGE_OUTPUT_ROOT=<rrd dir>   # layer rrds (default data/dataforge/rrd): fast storage with room
-R=<raw dir>/gsi-six-view   # raw downloads: fast storage with room
-pixi run -e dataforge --frozen dataforge-download --list-remote gsi-six-view --root $R   # every episode, from the manifest
-pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R --sequences <episode_id> ...
-pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R                  # the whole edition
-pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root $R                   # --keep-download leaves the files for another reader
-pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-six-view --root $R
+# rrds go to data/dataforge/rrd in the package; DATAFORGE_OUTPUT_ROOT overrides it.
+R="$HOME/datasets/gsi-six-view"   # raw downloads: fast storage with room (174 GB at peak)
+pixi run -e dataforge --frozen dataforge-download --list-remote gsi-six-view --root "$R"   # every episode, from the manifest
+pixi run -e dataforge --frozen dataforge-download gsi-six-view --root "$R" --sequences <episode_id> ...
+pixi run -e dataforge --frozen dataforge-download gsi-six-view --root "$R"                  # the whole edition
+pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root "$R"                   # --keep-download leaves the files for another reader
+pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-six-view --root "$R"
 ```
 
 GSI's API takes three calls, read from GSI's CLI (`gsi` 0.2.2), which dataforge does not install: partner sign-in for
@@ -47,8 +47,8 @@ A failing link is fetched once more from a freshly signed page. R2 links answer 
 dataset streams them itself instead of using `transports.http_fetch`. Measured from pablo-dl-server: 19.8 MB/s, so
 the whole edition takes about 2.4 h.
 
-`convert` deletes an episode's two files once all of its layers are published, unless `--keep-download`; `manifest.json` stays. Point
-`--root` at the NAS SSD tier: the download peaks at the whole edition's 174 GB.
+`convert` deletes an episode's two files once all of its layers are published, unless `--keep-download`; `manifest.json` stays. Put
+`--root` on fast storage with room: the download peaks at the whole edition's 174 GB.
 
 ## Raw inventory
 

@@ -40,7 +40,7 @@ Triton vs torch GWC volume: identical metrics.
   (`PIXI_CACHE_DIR=/tmp/...`); GPU runs verified outside the sandbox.
 - Running pytest from the repo root collects other packages whose envs are absent — run from `packages/monoprior`.
 - The catalog server (`:51235`) keeps registrations in memory: after a restart, `LookupError: No dataset found
-  with name 'robocap'` → `python <robocap rrd dir>/reregister.py` first.
+  with name 'robocap'` → run the `reregister.py` script in the robocap rrd directory first.
 - A background catalog run launched from the agent session died with the session and left a truncated `.rrd`
   (video relay covers the whole clip, so the timeline *looks* complete); run long jobs in tmux with `python -u`.
 

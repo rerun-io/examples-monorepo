@@ -48,7 +48,7 @@ logged and the batch continues, so a run can be stopped and resumed at will.
 
 ```bash
 CATALOG=rerun+http://<host>:51235
-CORPUS=<dataset root>/arkitscenes.2026.07.22   # layer-major corpus root: fast storage with room
+CORPUS="$HOME/datasets/arkitscenes/arkitscenes.2026.07.22"   # layer-major corpus root: fast storage with room
 
 # 1. Queue: one segment id per line (e.g. every landscape gt-clean segment)
 pixi run -e prompt-da-stream python -c "
@@ -59,11 +59,11 @@ print('\n'.join(sorted(str(r['rerun_segment_id']) for r in t.to_pylist()
 
 # 2. Frame selection (~6 s/segment) — must finish before PromptDA reads its chosen frames
 pixi run -e gauss-surf gauss-surf-frame-selection --video-ids-file queue.txt \
-  --catalog-url $CATALOG --output-dir $CORPUS/frame_selection
+  --catalog-url $CATALOG --output-dir "$CORPUS/frame_selection"
 
 # 3. PromptDA at the chosen frames (~35-50 s/segment; fine to run concurrently, it trails stage 2)
 pixi run -e prompt-da-stream prompt-da-arkitscenes-chosen --video-ids-file queue.txt \
-  --catalog-url $CATALOG --output-dir $CORPUS/promptda
+  --catalog-url $CATALOG --output-dir "$CORPUS/promptda"
 
 # 4. Sub-datasets are snapshots: rebuild gt-clean so it sees the new layers
 pixi run -e arkitscenes-download arkitscenes-download-gt-subdataset --catalog-url $CATALOG

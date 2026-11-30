@@ -35,7 +35,7 @@ Face mirror (6.63 TB, much faster than the MPI server).
 ```bash
 # register at https://mamma.is.tue.mpg.de/ first, then:
 export MAMMA_USERNAME=... MAMMA_PASSWORD=...
-pixi run -e mamma --frozen mamma-download-dataset --output-root <raw dir>/mamma   # fast storage with room
+pixi run -e mamma --frozen mamma-download-dataset --output-root "$HOME/datasets/mamma"   # fast storage with room
 ```
 
 Scope with `--no-eval`, `--no-dance`, `--no-multi-people`, `--no-iphone`,

@@ -17,9 +17,9 @@ aligned entity tree, and design rationale.
 pixi install -e slam-evals
 ```
 
-`VSLAM_LAB_BENCHMARK` is pinned in the env to
-`/home/pablo/0Dev/work/VSLAM-LAB-Benchmark` (override with `--benchmark-root`
-on `tools/ingest.py` if it lives elsewhere).
+`VSLAM_LAB_BENCHMARK` is pinned in the env (`pixi.toml`) to a machine-local
+VSLAM-LAB-Benchmark checkout. The ingest reads `<benchmark root>/<dataset>/<sequence>/`.
+If your checkout lives elsewhere, run `tools/ingest.py` with `--benchmark-root`.
 
 ## End-to-end workflow
 

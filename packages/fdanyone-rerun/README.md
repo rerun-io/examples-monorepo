@@ -126,9 +126,9 @@ versus 0.897 for the default).
 ## Goldens
 
 - `tests-golden` compares a fresh example run (six views, seed 42) with the banked reference recording
-  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-fp8.rrd`. The default (FP8) build's copy was banked
-  as `example-fp8.rrd` (RTX 5090, 2026-11-15).
+  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-fp8.rrd`. The default (FP8) build's copy is banked
+  as `fdanyone-rerun/golden/example-fp8.rrd` in the shared storage area, outside this repository (RTX 5090, 2026-11-15).
 - The band is per-view SSIM at frames 0/30/60/90/120, calibrated from a same-code repeat of the default build
   (see `tests/test_golden.py`). FP8 (dynamic activation scales) and SageAttention do not give bit-identical runs.
-- The earlier BF16 + full-VAE reference stays banked as `example.rrd`: against it the
+- The earlier BF16 + full-VAE reference stays banked beside it as `fdanyone-rerun/golden/example.rrd`: against it the
   default scores 0.897 mean SSIM.

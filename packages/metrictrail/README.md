@@ -85,9 +85,11 @@ env `metrictrail` for runs, not `metrictrail-dev`. Paths must be absolute: the t
 One end-to-end run on TUM fr1_xyz (798 frames, about 1 min 40 s on the RTX 5090) to a `.rrd`:
 
 ```bash
+FRAMES="$HOME/datasets/metrictrail/TUM/rgb"        # TUM frame directories, one per sequence
+VSLAM_LAB="$HOME/datasets/VSLAM-LAB-Benchmark"     # VSLAM-LAB benchmark root
 XFORMERS_DISABLED=1 pixi run -e metrictrail --frozen metrictrail-run \
-    --input <frames dir>/TUM/rgb/xyz --benchmark tum \
-    --gt-sequence <VSLAM-LAB benchmark dir>/RGBDTUM/rgbd_dataset_freiburg1_xyz \
+    --input "$FRAMES/xyz" --benchmark tum \
+    --gt-sequence "$VSLAM_LAB/RGBDTUM/rgbd_dataset_freiburg1_xyz" \
     --output /tmp/mt-xyz --seed 1234 --rr-config.headless --rr-config.save /tmp/mt-xyz/xyz.rrd
 ```
 

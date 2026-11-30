@@ -61,7 +61,7 @@ fetched and skipped, bytes, MB/s, seconds, and `no annotations` when the gated r
 
 `--root` and `--annotations-root` override the two locations (`annotations_root` must end in
 `annotations/`; left unset it follows `--root`, as `<root>/official/annotations`). Conversion refuses destinations
-below either input root or `paths.NAS_ROOT`. `--frame-limit N` writes under `preview-firstN`, keeping
+below either input root or a protected raw NAS share (`paths.NAS_RAW_ROOTS`). `--frame-limit N` writes under `preview-firstN`, keeping
 previews separate from full recordings.
 
 Discovery lists, in sorted order, only the sequences whose raw files are all present: 12 videos

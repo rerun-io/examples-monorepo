@@ -58,8 +58,8 @@ skips subjects without their image zip, so sequences whose subject archive is
 deleted after conversion drop out quietly. An explicit `--sequences` selection
 whose subject zip is absent raises an error naming that zip.
 
-Write conversions to fast local storage with room, e.g.
-`DATAFORGE_OUTPUT_ROOT=<rrd dir>` (default `data/dataforge/rrd`). Temporary AV1 files live
+Write conversions to fast local storage with room: set
+`DATAFORGE_OUTPUT_ROOT` (default `data/dataforge/rrd`). Temporary AV1 files live
 under that output root and are removed even on failure. A target beneath the
 resolved raw root is rejected. Never extract or bulk-write on the NAS; only the
 orchestrator copies finished files there, once, and makes them readable before
