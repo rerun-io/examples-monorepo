@@ -20,6 +20,7 @@ from numpy import ndarray
 from dataforge import paths, soma_x
 from dataforge.datasets import dataset_defaults
 from dataforge.datasets.base import DataforgeDataset
+from dataforge.datasets.gsi_robocap_hands import read_hands as gsi_robocap_hands
 from dataforge.identity import SequenceIdentity
 from dataforge.soma_x_fit import Fitted, HandFitter, mano_model
 from dataforge.timing import ConvertRecord, SequenceTimer, append_record
@@ -28,8 +29,8 @@ from dataforge.writing import CONVERT_SCHEMA_VERSION
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
-SOURCES: dict[str, Callable[[Path], list[soma_x.SourceHand]]] = {}
-"""Each dataset's reader of its pose layer: both hands, MANO posed in the world. A dataset adds its reader here."""
+SOURCES: dict[str, Callable[[Path], list[soma_x.SourceHand]]] = {"gsi-robocap": gsi_robocap_hands}
+"""Each dataset's reader of its pose layer: both hands, MANO posed in the world."""
 
 
 @dataclass

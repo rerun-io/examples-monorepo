@@ -23,7 +23,7 @@ from scipy.spatial.transform import Rotation
 from dataforge import blueprints, schema, transports, writing
 from dataforge.datasets.gsi_six_view import GsiSixViewConfig, GsiSixViewDataset
 from dataforge.datasets.gsi_six_view_remote import fetch_signed
-from dataforge.datasets.gsi_six_view_source import FLU_R_RDF, VIEWS
+from dataforge.gsi.source import FLU_R_RDF, VIEWS
 
 EDITION: str = "01a0f166-7994-7b43-a622-a325541c4356"
 """The 10 h edition's id, as GSI's API names it."""

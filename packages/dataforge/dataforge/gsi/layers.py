@@ -12,14 +12,14 @@ import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
-from jaxtyping import Bool, Float32, Float64
+from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from rerun.encodings import EntityPathLike
+from simplecv.rerun_walk_path import path_indices
 from simplecv.sensors.camera.base_camera import pixels_in_image
 
 from dataforge import blueprints, hands, meshes, paths, schema, writing
-from dataforge.datasets.gsi_six_view_remote import Manifest, ManifestEpisode
-from dataforge.datasets.gsi_six_view_source import (
+from dataforge.gsi.source import (
     CALIBRATION_IN_ENTITIES,
     FLU_R_RDF,
     OPTIMIZE,
@@ -34,6 +34,8 @@ from dataforge.datasets.gsi_six_view_source import (
 )
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
+    TRAJECTORY_COLOR,
+    TRAJECTORY_RADIUS_UI_POINTS,
     annotation_context,
     log_camera_source,
     log_dense_pose_track,
@@ -105,6 +107,8 @@ def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
 
 def write_hand_mesh_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     """The ``hand_mesh`` layer: GSI's skinned MANO meshes, moved to the world frame, on the frames GSI marks usable."""
+    if episode.rig_vertices is None or episode.faces is None:
+        raise ValueError("the hand_mesh layer needs GSI's shipped vertices")
     posed: Bool[ndarray, "f"] = episode.posed
     for side_index, side in enumerate(SIDES):
         path: str = schema.hand_mesh_path(side)
@@ -152,12 +156,21 @@ def write_base_layer(
     slam_rrd: Path,
     track: Episode,
     *,
-    manifest: Manifest,
-    episode: ManifestEpisode,
-    edition: str,
+    rig_name: str,
+    capture: dict[str, str | int | float],
 ) -> None:
     """The ``base`` layer: the rig and its six cameras with GSI's pinholes and H.265 samples (``base_stream``), the dense rig
-    pose, the SLAM path and trail, GSI's episode properties and start time, its calibration extras and the capture properties."""
+    pose, the SLAM path and trail, GSI's episode properties and start time, its calibration extras and the capture properties.
+
+    Args:
+        recording: The base layer's recording.
+        identity: The segment.
+        hands_rrd: The shipped rrd with the cameras, calibration and episode properties.
+        slam_rrd: The shipped rrd with the SLAM path (RoboCap-10k: the same file).
+        track: The episode read column-wise (``read_episode``).
+        rig_name: The rig node's name.
+        capture: The release's own ``property:capture:*`` fields, beside the ones every GSI release states.
+    """
     shipped: rrc.ChunkStore = rrc.RrdReader(hands_rrd).stream().filter(content=["/meta/calibration", "/__properties/episode"]).collect()
     start_ns: int = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
     frames: int = int(static_value(shipped, "/__properties/episode", "n_frames")[0])
@@ -170,7 +183,7 @@ def write_base_layer(
     }
     rr.log("/", rr.ViewCoordinates.FLU, static=True, recording=recording)
     rr.log("/", annotation_context(), static=True, recording=recording)
-    log_rig_node(recording, RIG, reference=schema.cam_path(RIG, 0).rsplit("/", 1)[1], num_cameras=len(VIEWS), name="gsi-six-view", kind="ego")
+    log_rig_node(recording, RIG, reference=schema.cam_path(RIG, 0).rsplit("/", 1)[1], num_cameras=len(VIEWS), name=rig_name, kind="ego")
     resolutions: list[str] = []
     for cam, view in enumerate(VIEWS):
         rr.log(schema.cam_path(RIG, cam), rr.AnyValues(name=view, kind="rgb", camera_model="pinhole"), static=True, recording=recording)
@@ -182,9 +195,21 @@ def write_base_layer(
     rdf_turn: Float64[ndarray, "4 4"] = np.eye(4)
     rdf_turn[:3, :3] = FLU_R_RDF
     log_dense_pose_track(recording, schema.rig_path(RIG), times_ns=track.times_ns, frame_indices=track.frames, transforms=track.world_T_rig @ rdf_turn)
-    # The rig origin is the same in both frames, so the trail reads GSI's translations; a dropout frame has no segment.
+    # The rig origin is the same in both frames, so the path and trail read GSI's translations; a dropout frame has no point.
+    # Both follow the camera-frame rule (``path_indices``, ``log_trail_segments``): GSI's SLAM pose is per video frame, so the
+    # whole path keeps every pose and the trail has one row per pose.
     posed: Bool[ndarray, "f"] = track.posed
-    log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=track.times_ns[posed], translations_xyz=track.world_T_rig[posed, :3, 3])
+    pose_times: Int64[ndarray, "p"] = track.times_ns[posed]
+    translations: Float64[ndarray, "p 3"] = track.world_T_rig[posed, :3, 3]
+    rr.log(
+        schema.trajectory_path(RUN_SOURCE),
+        rr.LineStrips3D(
+            [translations[path_indices(pose_times, track.times_ns)]], colors=TRAJECTORY_COLOR, radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS)
+        ),
+        static=True,
+        recording=recording,
+    )
+    log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=pose_times, translations_xyz=translations, frame_times_ns=track.times_ns)
     recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties/episode"))
     recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
     recording.send_property("gsi_calibration", rr.AnyValues(**extras))
@@ -193,14 +218,8 @@ def write_base_layer(
         identity,
         num_cameras=len(VIEWS),
         num_frames=frames,
-        category=episode.category,
         camera_names=",".join(VIEWS),
         slam_missing_frames=int((~track.posed).sum()),
         source_resolution=resolutions,
-        gsi_edition=edition,
-        gsi_source_release=manifest.source_release,
-        gsi_rrd_contract=manifest.rrd_contract,
-        gsi_privacy_status=manifest.privacy_status,
-        hands_rrd_sha256=episode.hands_rrd.sha256,
-        slam_rrd_sha256=episode.slam_rrd.sha256,
+        **capture,
     )

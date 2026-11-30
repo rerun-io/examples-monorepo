@@ -1,0 +1,325 @@
+"""GSI RoboCap-10k: download and convert against a synthetic episode, and the blueprint against what the hand_mesh layer logs."""
+
+import hashlib
+import json
+import threading
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import rerun as rr
+import rerun.blueprint as rrb
+import rerun.chunk as rrc
+from conftest import read_back, recording_properties, static_values
+from jaxtyping import Float64
+from numpy import ndarray
+from scipy.spatial.transform import Rotation
+from test_soma_x import FRAMES, hand_mesh_layer  # pyrefly: ignore[missing-import]
+
+from dataforge import schema, soma_x, transports, writing
+from dataforge.datasets.gsi_robocap import GsiRobocapConfig, GsiRobocapDataset
+from dataforge.gsi.source import VIEWS
+
+
+def test_every_3d_hand_entity_of_the_world_view_is_drawn_in_every_camera_pane(tmp_path: Path) -> None:
+    drawn: set[str] = set()
+    for chunk in rrc.RrdReader(hand_mesh_layer(tmp_path / "hand_mesh.rrd")).stream().to_chunks():
+        names: list[str] = chunk.to_record_batch().schema.names
+        if str(chunk.entity_path).startswith("/world/gt/hands/") and any(name.split(":")[-2:-1] in (["Mesh3D"], ["Points3D"]) for name in names):
+            drawn.add(str(chunk.entity_path))
+    assert drawn == {schema.hand_mesh_path(side) for side in ("left", "right")} | {soma_x.joints_path(side) for side in ("left", "right")}
+
+    dataset = GsiRobocapConfig(root=tmp_path).setup()
+    assert isinstance(dataset, GsiRobocapDataset)
+    world, _captions, *panes = writing.blueprint_views(dataset.default_blueprint())
+    assert isinstance(world, rrb.Spatial3DView) and "+ /world/**" in list(world.contents)  # type: ignore[arg-type]
+    assert len(panes) == len(VIEWS)
+    for pane in panes:
+        assert isinstance(pane, rrb.Spatial2DView)
+        assert drawn <= set(pane.contents), f"{pane.name} misses {sorted(drawn - set(pane.contents))}"  # type: ignore[arg-type]
+        assert str(pane.name).endswith("SOMA-X hands (XLO)")
+
+
+# ── Download and convert, against a synthetic one-file episode served over local HTTP ──
+
+EPISODE: str = "ep_test0001"
+T0_NS: int = 5_000_000_000
+"""``capture_time`` of the first frame (GSI's device clock)."""
+FRAME_NS: int = 33_333_333
+UNITS: tuple[tuple[int, int, str, str, str], ...] = (
+    (0, 2, "task_1", "Picks up a cup.", "Reaches for the cup."),
+    (2, FRAMES, "task_1", "Picks up a cup.", "Lifts it."),
+)
+"""``(start_frame, end_frame, task_id, high_level_task, low_level_task)`` of each caption unit."""
+
+
+def world_T_rig(frame: int) -> Float64[ndarray, "4 4"]:
+    """A SLAM pose of GSI's rig frame that moves and turns."""
+    pose: Float64[ndarray, "4 4"] = np.eye(4)
+    pose[:3, :3] = Rotation.from_euler("z", 10.0 * frame, degrees=True).as_matrix()
+    pose[:3, 3] = [0.1 * frame, 0.02 * frame, 1.5]
+    return pose
+
+
+def unit_record(start: int, end: int, task: str, high: str, low: str) -> dict[str, object]:
+    """One caption unit as GSI writes it (both in ``/captions`` and in the dense-caption JSON)."""
+    return {
+        "start_frame": start, "end_frame": end, "start_ns": T0_NS + start * FRAME_NS, "end_ns": T0_NS + end * FRAME_NS,
+        "task_id": task, "low_level_task": low, "high_level_task": high,
+    }  # fmt: skip
+
+
+def episode_rrd(*, caption_drift: bool = False) -> bytes:
+    """A RoboCap-10k episode with the shipped layout (one file); ``caption_drift`` makes ``/captions`` disagree with the dense units."""
+    recording = rr.RecordingStream("gsi-oss-six-view", recording_id=EPISODE, send_properties=False)
+    stream = rr.binary_stream(recording)
+    recording.log("/", rr.ViewCoordinates.FLU, static=True)
+    recording.send_property(
+        "episode",
+        rr.AnyValues(episode_id=EPISODE, caption="A person picks up a cup.", n_frames=FRAMES, duration_s=0.1, start_ns=T0_NS, source_frame_start=100),
+    )
+    units: list[dict[str, object]] = [unit_record(*unit) for unit in UNITS]
+    dense: dict[str, object] = {
+        "schema": "oss-10k.dense_captions.v1", "episode_id": EPISODE, "n_frames": FRAMES, "episode_start_ns": T0_NS, "caption_mode": "full",
+        "caption": "A person picks up a cup.", "scene": "A kitchen.", "tasks": [{"task_id": "task_1", "high_level_task": "Picks up a cup."}], "units": units,
+    }  # fmt: skip
+    recording.send_property("dense_captions", rr.AnyValues(json=[json.dumps(dense)], scene="A kitchen.", schema="oss-10k.dense_captions.v1"))
+    side_k: dict[str, Float64[ndarray, "3 3"]] = {
+        view: np.array([[500.0 + cam, 0.0, 960.0], [0.0, 501.0, 540.0], [0.0, 0.0, 1.0]]) for cam, view in enumerate(VIEWS)
+    }
+    recording.log(
+        "/meta/calibration",
+        rr.AnyValues(
+            views=list(VIEWS), K=np.stack([side_k[view] for view in VIEWS]).reshape(-1), resolution=[1920, 1080] * len(VIEWS),
+            left_side_T_cam_imu=np.eye(4).reshape(-1), right_side_T_cam_imu=np.eye(4).reshape(-1),
+            left_side_timeshift_cam_imu=[0.01], right_side_timeshift_cam_imu=[0.02],
+        ),
+        static=True,
+    )  # fmt: skip
+    six_view: dict[str, object] = {
+        "side_cameras": {
+            view: {
+                "intrinsics": [side_k[view][0, 0], side_k[view][1, 1], 960.0, 540.0],
+                "T_cam_imu": np.eye(4).tolist(),
+                "resolution": [1920, 1080],
+                "timeshift_cam_imu": shift,
+            }
+            for view, shift in (("left_side", 0.01), ("right_side", 0.02))
+        },
+        "geometry": "undistorted_pinhole",
+    }
+    recording.log("/episode/calibration_six_view", rr.AnyValues(json=[json.dumps(six_view)]), static=True)
+    provenance: dict[str, object] = {
+        "manifest_record": {"release": "oss-10k/v1"},
+        "files": {"hand/left_eye.mp4": {"sha256": "ab" * 32, "size_bytes": 10}},
+        "converter": {"script": "sdk_to_rrd.py", "script_sha256": "cd" * 32},
+    }
+    recording.log("/episode/provenance", rr.AnyValues(json=[json.dumps(provenance)]), static=True)
+    coverage: dict[str, object] = {
+        "cover_frac": 1.0,
+        "frames_with_pose": FRAMES,
+        "frames_without_pose": 0,
+        "n_gaps": 0,
+        "gap_max_s": 0.0,
+        "matched_frac": 1.0,
+    }
+    recording.log(
+        "/slam/clip_manifest",
+        rr.AnyValues(json=[json.dumps({"schema": "oss-10k.slam_clip.v1", "policy": "no snapping", "coverage": coverage})]),
+        static=True,
+    )
+    recording.log("/slam/meta", rr.AnyValues(json=['{"method": "fake"}']), static=True)
+    recording.log("/slam/path", rr.LineStrips3D([[[9.0, 9.0, 9.0], [9.0, 9.0, 9.1]]]), static=True)  # GSI's own path: not copied
+    recording.log(
+        "/meta/yield_index",
+        rr.AnyValues(
+            frame_idx=np.arange(FRAMES), t_ns=T0_NS + np.arange(FRAMES) * FRAME_NS, source_frame=100 + np.arange(FRAMES),
+            left_usable=[True] * FRAMES, right_usable=[True] * FRAMES, gop=[33],
+        ),
+        static=True,
+    )  # fmt: skip
+    for cam, view in enumerate(VIEWS):
+        recording.log(
+            f"/camera/{view}",
+            rr.Transform3D(mat3x3=Rotation.from_euler("z", 5.0 * cam, degrees=True).as_matrix(), translation=[0.01 * cam, 0.0, 0.0]),
+            static=True,
+        )
+        recording.log(
+            f"/camera/{view}/image",
+            rr.Pinhole(image_from_camera=side_k[view], resolution=[1920, 1080], camera_xyz=rr.ViewCoordinates.FLU, image_plane_distance=0.02),
+            static=True,
+        )
+        recording.log(f"/camera/{view}/image", rr.VideoStream(codec=rr.VideoCodec.H265), static=True)
+    for side in ("left", "right"):
+        recording.log(f"/hand/{side}/keypoints3d", rr.Points3D.from_fields(class_ids=1, keypoint_ids=range(21), radii=0.006), static=True)
+    for frame in range(FRAMES):
+        recording.set_time("capture_time", duration=np.timedelta64(T0_NS + frame * FRAME_NS, "ns"))
+        recording.set_time("frame", sequence=frame)
+        recording.set_time("source_frame", sequence=100 + frame)
+        for view in VIEWS:
+            recording.log(f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame])))
+        pose: Float64[ndarray, "4 4"] = world_T_rig(frame)
+        for entity in ("/slam/rig", "/camera", "/hand"):
+            recording.log(entity, rr.Transform3D(translation=pose[:3, 3], quaternion=Rotation.from_matrix(pose[:3, :3]).as_quat()))
+        for side_index, side in enumerate(("left", "right")):
+            wrist: Float64[ndarray, "3"] = np.array([0.5, 0.1 - 0.2 * side_index, -0.2 + 0.01 * frame])
+            recording.log(f"/hand/{side}/keypoints3d", rr.Points3D.from_fields(positions=(wrist + 0.004 * np.arange(21)[:, None]).astype(np.float32)))
+            recording.log(
+                f"/hand/{side}/mano",
+                rr.AnyValues(
+                    hand_pose=np.tile(np.eye(3).reshape(-1), 15), betas=np.zeros(10), global_orient=np.eye(3).reshape(-1), transl=wrist,
+                    is_detected=[True], is_interpolated=[False], is_usable=[True],
+                ),
+            )  # fmt: skip
+    for unit in units:
+        recording.set_time("capture_time", duration=np.timedelta64(int(unit["start_ns"]), "ns"))  # type: ignore[call-overload]
+        recording.set_time("frame", sequence=int(unit["start_frame"]))  # type: ignore[call-overload]
+        fields: dict[str, object] = {name: [value] for name, value in unit.items()}
+        if caption_drift:
+            fields["low_level_task"] = ["something else"]
+        recording.log("/captions", rr.AnyValues(**fields), rr.TextLog(str(unit["low_level_task"])))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+    recording.flush()
+    data: bytes | None = stream.read()
+    assert data is not None
+    return data
+
+
+@dataclass
+class PublicBucket:
+    """RoboCap-10k's public bucket on loopback: ``RoboCap-10k/manifest.parquet`` and one rrd per episode, GET and HEAD."""
+
+    root: Path
+    url: str = ""
+    served: list[str] = field(default_factory=list)
+
+
+@pytest.fixture
+def bucket(tmp_path: Path) -> Iterator[PublicBucket]:
+    root: Path = tmp_path / "bucket"
+    (root / "RoboCap-10k/episodes").mkdir(parents=True)
+    data: bytes = episode_rrd()
+    (root / f"RoboCap-10k/episodes/{EPISODE}.rrd").write_bytes(data)
+    rows: dict[str, list[object]] = {
+        "episode_id": [EPISODE, "ep_other"], "rrd_key": [f"RoboCap-10k/episodes/{EPISODE}.rrd", "RoboCap-10k/episodes/ep_other.rrd"],
+        "rrd_bytes": [len(data), 1], "rrd_sha256": [hashlib.sha256(data).hexdigest(), "0" * 64], "duration_s": [0.1, 1.0],
+        "task": ["Picks up a cup.", "Other."], "hf_shard": ["shard-0000", "shard-0001"], "hf_episode_index": [7, 8],
+    }  # fmt: skip
+    pq.write_table(pa.table(rows), root / "RoboCap-10k/manifest.parquet")
+    served: PublicBucket = PublicBucket(root)
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, directory=str(root), **kwargs)  # type: ignore[arg-type]
+
+        def do_GET(self) -> None:
+            served.served.append(self.path.lstrip("/"))
+            super().do_GET()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server: ThreadingHTTPServer = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    served.url = f"http://127.0.0.1:{server.server_address[1]}"
+    yield served
+    server.shutdown()
+
+
+def converted(bucket: PublicBucket, raw: Path, out: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """Download and convert the test episode; its layer targets."""
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(out))
+    dataset = GsiRobocapConfig(root=raw, url=bucket.url, sequences=(EPISODE,)).setup()
+    dataset.download()
+    [(identity, source)] = dataset.discover()
+    dataset.convert(identity, source, force=False)
+    return dataset.targets(identity)
+
+
+def test_download_fetches_the_manifest_and_only_the_named_episode_verified_and_world_readable(bucket: PublicBucket, tmp_path: Path) -> None:
+    GsiRobocapConfig(root=tmp_path / "raw", url=bucket.url, sequences=(EPISODE,)).setup().download()
+    GsiRobocapConfig(root=tmp_path / "raw", url=bucket.url, sequences=(EPISODE,)).setup().download()
+
+    assert bucket.served == ["RoboCap-10k/manifest.parquet", f"RoboCap-10k/episodes/{EPISODE}.rrd"], "a verified file is not fetched again"
+    episode: Path = tmp_path / f"raw/episodes/{EPISODE}.rrd"
+    assert episode.read_bytes() == (bucket.root / f"RoboCap-10k/episodes/{EPISODE}.rrd").read_bytes()
+    assert {episode.stat().st_mode & 0o777, (tmp_path / "raw/manifest.parquet").stat().st_mode & 0o777} == {0o644}
+
+
+def test_download_needs_named_episodes_and_refuses_unknown_ones(bucket: PublicBucket, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="--sequences"):
+        GsiRobocapConfig(root=tmp_path, url=bucket.url).setup().download()
+    with pytest.raises(ValueError, match="ep_missing"):
+        GsiRobocapConfig(root=tmp_path, url=bucket.url, sequences=("ep_missing",)).setup().download()
+
+
+def test_bytes_that_differ_from_the_manifest_never_take_the_name(bucket: PublicBucket, tmp_path: Path) -> None:
+    (bucket.root / f"RoboCap-10k/episodes/{EPISODE}.rrd").write_bytes(episode_rrd(caption_drift=True))  # other bytes than the manifest's sha256
+    with pytest.raises(transports.IntegrityError):
+        GsiRobocapConfig(root=tmp_path, url=bucket.url, sequences=(EPISODE,)).setup().download()
+    assert not (tmp_path / f"episodes/{EPISODE}.rrd").exists()
+
+
+def test_convert_writes_the_cpu_layers_leaves_hand_mesh_to_the_gpu_step_and_keeps_the_raw_episode(
+    bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+
+    written: set[str] = {layer for layer, target in targets.items() if target.is_file()}
+    assert written == {"base", "pose", "projections", "actions"}
+    assert targets["hand_mesh"].parent.name == "hand_mesh" and not targets["hand_mesh"].exists()
+    assert (tmp_path / f"raw/episodes/{EPISODE}.rrd").is_file(), "the raw episode stays as shipped"
+
+
+def test_the_whole_path_and_the_trail_follow_the_pose_track_a_point_per_camera_frame(
+    bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base: rrc.ChunkStore = read_back(converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)["base"])
+
+    strip: object = static_values(base, schema.trajectory_path("slam"))["strips"]  # the first (only) strip
+    assert np.allclose(np.asarray(strip), [world_T_rig(frame)[:3, 3] for frame in range(FRAMES)], atol=1e-6), "GSI's own /slam/path is not copied"
+    trail = base.reader(index=schema.TIMELINE, contents=schema.trail_path("slam")).to_arrow_table()
+    assert trail.filter(trail.column(schema.TIMELINE).is_valid()).num_rows == FRAMES, "GSI's SLAM is per frame: a trail row per pose"
+
+
+def test_captions_become_two_state_lanes_and_the_extras_typed_properties(
+    bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    actions: rrc.ChunkStore = read_back(targets["actions"])
+    lanes: dict[str, list[object]] = {}
+    for level in ("high_level", "low_level"):
+        table = actions.reader(index=schema.FRAME_INDEX, contents=schema.actions_path(level)).to_arrow_table().sort_by(schema.FRAME_INDEX)
+        lanes[level] = list(
+            zip(
+                table.column(schema.FRAME_INDEX).to_pylist(), table.column(f"{schema.actions_path(level)}:StateChange:state").to_pylist(), strict=True
+            )
+        )
+    assert lanes["high_level"] == [(0, ["Picks up a cup."]), (FRAMES, [""])], "one lane per task across its units"
+    assert lanes["low_level"] == [(0, ["Reaches for the cup."]), (2, ["Lifts it."]), (FRAMES, [""])]
+    assert recording_properties(actions, "actions")["unit_task_ids"] == ["task_1", "task_1"]
+
+    base: rrc.ChunkStore = read_back(targets["base"])
+    dense: dict[str, object] = recording_properties(base, "dense_captions")
+    assert (dense["scene"], dense["n_units"], dense["task_ids"]) == ("A kitchen.", 2, ["task_1"])
+    assert "json" not in dense, "the blob is dropped once its units equal /captions"
+    provenance: dict[str, object] = recording_properties(base, "gsi_provenance")
+    assert (provenance["release"], provenance["hf_shard"], provenance["source_files"]) == ("oss-10k/v1", "shard-0000", ["hand/left_eye.mp4"])
+    assert recording_properties(base, "gsi_slam")["frames_without_pose"] == 0
+    assert recording_properties(base, "capture")["gop"] == 33
+    assert recording_properties(read_back(targets["pose"]), "gsi_mano")["transl_encoding"].startswith("metres: the wrist joint")  # type: ignore[union-attr]
+
+
+def test_a_caption_track_that_differs_from_the_dense_units_is_refused(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data: bytes = episode_rrd(caption_drift=True)
+    (bucket.root / f"RoboCap-10k/episodes/{EPISODE}.rrd").write_bytes(data)
+    table: pa.Table = pq.read_table(bucket.root / "RoboCap-10k/manifest.parquet")
+    table = table.set_column(table.schema.get_field_index("rrd_bytes"), "rrd_bytes", pa.array([len(data), 1]))
+    table = table.set_column(table.schema.get_field_index("rrd_sha256"), "rrd_sha256", pa.array([hashlib.sha256(data).hexdigest(), "0" * 64]))
+    pq.write_table(table, bucket.root / "RoboCap-10k/manifest.parquet")
+    with pytest.raises(ValueError, match="/captions differs"):
+        converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
