@@ -48,19 +48,16 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias, get_args
+from typing import get_args
 
 import numpy as np
 from jaxtyping import Float64, Int64, UInt8
 from numpy import ndarray
 
-from slam_rs import _core
+from slam_rs import Lane, Profile, _core
 from slam_rs.catalog_feed import CameraCalib, Frameset, ImuCalib, ImuStream
 from slam_rs.config import config_text_sha256, profiled_config_text
 from slam_rs.tracking import Lockstep, raw_vio
-
-Lane: TypeAlias = Literal["cpu", "gpu"]
-"""Which frontend backend a round runs: the ported CPU one, or the CubeCL one."""
 
 CLOCK_TICKS: float = float(os.sysconf("SC_CLK_TCK"))
 """Kernel clock ticks per second, for reading process CPU time out of /proc."""
@@ -158,7 +155,7 @@ class Config:
     """The ``.npz`` of decoded framesets to replay; a sibling ``.calib.pkl`` carries the calibration."""
     config: Path
     """VIO configuration JSON selected for the run."""
-    profile: Literal["reference", "fast"] = "fast"
+    profile: Profile = "fast"
     """Config overlay applied before tracking."""
     lanes: tuple[Lane, ...] = ("cpu", "gpu")
     """Backends to interleave, in the order each round runs them."""

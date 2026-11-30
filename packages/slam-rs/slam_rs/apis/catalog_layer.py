@@ -7,7 +7,6 @@ from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 from time import perf_counter
-from typing import Literal
 
 from dataforge.writing import atomic_recording
 from rerun.catalog import CatalogClient, DatasetEntry
@@ -17,7 +16,7 @@ from simplecv.catalog_video_reader import DecodeDevice, DecodeRequest, select_de
 from simplecv.run_record import RunStart, start_run, write_run_record
 from simplecv.stage_times import StageTimes
 
-from slam_rs import BackendRequest, _core
+from slam_rs import BackendRequest, Profile, _core
 from slam_rs.catalog_feed import (
     ROBOCAP_RIG,
     CatalogSegment,
@@ -43,7 +42,7 @@ class Config:
     """This dataset's results directory, visible at the same path to this host and the catalog server."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml."""
-    profile: Literal["fast", "reference"] = "fast"
+    profile: Profile = "fast"
     """Estimator configuration profile."""
     backend: BackendRequest = "auto"
     """Frontend: auto runs the GPU when this host can, otherwise the CPU with one warning; gpu fails instead; cpu forces it."""

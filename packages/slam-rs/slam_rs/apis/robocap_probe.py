@@ -3,7 +3,6 @@
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 
 import rerun as rr
 from jaxtyping import Float64
@@ -11,7 +10,7 @@ from numpy import ndarray
 from simplecv.catalog_video_reader import DecodeRequest, select_decode_device
 from simplecv.rerun_log_utils import RerunTyroConfig
 
-from slam_rs import BackendRequest, _core
+from slam_rs import BackendRequest, Profile, _core
 from slam_rs.catalog_feed import (
     ROBOCAP_RIG,
     CatalogSegment,
@@ -29,7 +28,7 @@ from slam_rs.vio_log import vio_blueprint
 class Config:
     """Replay RoboCap from the catalog and report regression agreement."""
 
-    profile: Literal["reference", "fast"] = "fast"
+    profile: Profile = "fast"
     """Config overlay applied before tracking."""
 
     rr_config: RerunTyroConfig = field(default_factory=RerunTyroConfig)

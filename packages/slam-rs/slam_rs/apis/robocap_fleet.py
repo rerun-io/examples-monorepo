@@ -4,13 +4,12 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import orjson
 from serde import coerce, serde
 from serde.json import to_json
 
-from slam_rs import BackendRequest
+from slam_rs import BackendRequest, Profile
 from slam_rs.config import SlamConfig, load_slam_config
 from slam_rs.machine import Machine, this_machine, this_peak_rss_mb, this_temperature_c
 from slam_rs.reference import Benchmarks, RobocapSession, load_benchmarks
@@ -102,7 +101,7 @@ class RobocapRow:
 class RobocapReport:
     """Flat RoboCap JSON with explicit runtime budgets and nullable scores."""
 
-    profile: Literal["reference", "fast"]
+    profile: Profile
     """Configuration overlay."""
     machine: Machine
     """Measured machine."""
@@ -142,7 +141,7 @@ class RobocapReport:
     """Measured config sha256."""
 
     @classmethod
-    def from_row(cls, row: RobocapRow, profile: Literal["reference", "fast"]) -> "RobocapReport":
+    def from_row(cls, row: RobocapRow, profile: Profile) -> "RobocapReport":
         """Copy measured and derived values once at the document boundary."""
         return cls(
             profile=profile,
@@ -171,7 +170,7 @@ class RobocapReport:
 class Config:
     """Replay one RoboCap session on this machine, with nothing logged."""
 
-    profile: Literal["reference", "fast"] = "fast"
+    profile: Profile = "fast"
     """Config overlay applied before tracking."""
 
     catalog: str | None = None

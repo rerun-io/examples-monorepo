@@ -21,7 +21,7 @@ from simplecv.rerun_blueprints import trajectory_frame
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 from simplecv.stage_times import StageTimes
 
-from slam_rs import _core
+from slam_rs import Profile, _core
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.config import config_text_sha256
@@ -65,7 +65,7 @@ def track_layer(
     calibration: _core.Calibration,
     run_gba: bool,
     detail: LayerDetail,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     animate_base_rig: bool,
     strict: bool,
     max_framesets: int | None = None,
@@ -181,7 +181,7 @@ def write_layer(
     run: SegmentRun,
     *,
     clock_offset_ns: int,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     backend: str,
     decoder: str = "cpu",
     animate_base_rig: bool = False,
@@ -199,7 +199,7 @@ def log_layer(
     run: SegmentRun,
     *,
     clock_offset_ns: int,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     backend: str,
     decoder: str = "cpu",
     detail: LayerDetail = "poses",

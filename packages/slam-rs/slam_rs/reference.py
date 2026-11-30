@@ -10,7 +10,7 @@ from typing import Literal, TypeAlias
 from serde import SerdeError, coerce, field, serde
 from serde.toml import from_toml
 
-from slam_rs import _core
+from slam_rs import Profile, _core
 from slam_rs.config import SlamConfig
 from slam_rs.trajectory import MIN_ASSOCIATED_POSES
 
@@ -54,7 +54,7 @@ modules is a manifest id nobody can rename.
 class Baseline:
     """A measured reference for one profile and lane."""
 
-    profile: Literal["fast", "reference"]
+    profile: Profile
     """Configuration overlay."""
     lane: Literal["gpu", "cpu"]
     """Execution lane."""
@@ -90,7 +90,7 @@ class ReferenceSegment:
     baseline: tuple[Baseline, ...] = field(default=(), skip_if_default=True)
     """Measurements by profile and execution lane; a segment nobody has measured yet has none."""
 
-    def baseline_for(self, lane: Literal["cpu", "gpu"], profile: Literal["reference", "fast"], host: str) -> Baseline | None:
+    def baseline_for(self, lane: Literal["cpu", "gpu"], profile: Profile, host: str) -> Baseline | None:
         """Prefer this host's row; otherwise use the first row for the lane/profile."""
         reference: Baseline | None = None
         for row in self.baseline:
@@ -196,7 +196,7 @@ def pose_floor_text(*, tracked: int, framesets: int) -> str:
 
 
 def resolved_flow_config(
-    settings: SlamConfig, segment: ReferenceSegment, profile: Literal["reference", "fast"] = "reference"
+    settings: SlamConfig, segment: ReferenceSegment, profile: Profile = "reference"
 ) -> tuple[_core.VioConfig, str]:
     """Read the dataset configuration and apply the requested profile."""
     text: str = settings.vio_config_text(segment.dataset_name, profile=profile)
@@ -265,7 +265,7 @@ class Measurement:
     """Measuring host."""
     lane: Literal["cpu", "gpu"]
     """Execution lane."""
-    profile: Literal["reference", "fast"]
+    profile: Profile
     """Configuration overlay."""
 
 
