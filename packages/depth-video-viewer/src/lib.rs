@@ -77,7 +77,10 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect();
             assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
-            assert!(ids.len() > 10, "built-in spatial visualizers remain");
+            assert!(
+                ids.contains(&"DepthImage".into()),
+                "the stock depth visualizer remains"
+            );
         }
     }
 }

@@ -6,6 +6,7 @@ a fixed GOP (`-g` = `-keyint_min`), so a seek decodes at most `gop` samples; `gr
 limited-range scaling touches the codes.
 """
 
+import struct
 import subprocess
 
 import numpy as np
@@ -17,8 +18,10 @@ MAX_CODE = 1023
 MAX_GOP = 1000
 """The viewer's limit on samples a seek decodes (`decoder.rs` `MAX_GOP`)."""
 
-_IVF_HEADER = 32
-_IVF_FRAME_HEADER = 12
+_IVF_HEADER = struct.Struct("<4sHH4sHHIII4x")
+"""DKIF, version, header size, fourcc, width, height, frame rate, time scale, frame count."""
+_IVF_FRAME_HEADER = struct.Struct("<IQ")
+"""Frame size, timestamp."""
 
 
 def to_codes(depth_mm: UInt16[ndarray, "n h w"]) -> tuple[UInt16[ndarray, "n h w"], float]:
@@ -60,25 +63,30 @@ def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
 
 
 def split_ivf(ivf: bytes) -> list[bytes]:
-    """The frames of an IVF container, in order."""
-    if ivf[:4] != b"DKIF":
-        raise ValueError("not an IVF stream")
-    pos = int.from_bytes(ivf[6:8], "little")
+    """The frames of an AV1 IVF container, in order."""
+    if len(ivf) < _IVF_HEADER.size:
+        raise ValueError("not an IVF stream: shorter than its header")
+    magic, _, header_size, fourcc, *_ = _IVF_HEADER.unpack_from(ivf)
+    if magic != b"DKIF" or fourcc != b"AV01":
+        raise ValueError(f"not an AV1 IVF stream: {magic!r} {fourcc!r}")
+    pos = header_size
     samples = []
     while pos < len(ivf):
-        size = int.from_bytes(ivf[pos : pos + 4], "little")
-        samples.append(ivf[pos + _IVF_FRAME_HEADER : pos + _IVF_FRAME_HEADER + size])
-        pos += _IVF_FRAME_HEADER + size
+        if pos + _IVF_FRAME_HEADER.size > len(ivf):
+            raise ValueError(f"truncated IVF frame header at byte {pos}")
+        size, _ = _IVF_FRAME_HEADER.unpack_from(ivf, pos)
+        pos += _IVF_FRAME_HEADER.size
+        if pos + size > len(ivf):
+            raise ValueError(f"truncated IVF frame at byte {pos}: {size} bytes declared, {len(ivf) - pos} left")
+        samples.append(ivf[pos : pos + size])
+        pos += size
     return samples
 
 
 def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
     """Wrap AV1 temporal units in an IVF container (the inverse of `split_ivf`)."""
-    header = b"".join([b"DKIF", (0).to_bytes(2, "little"), _IVF_HEADER.to_bytes(2, "little"), b"AV01", width.to_bytes(2, "little"),
-                       height.to_bytes(2, "little"), (30).to_bytes(4, "little"), (1).to_bytes(4, "little"), len(samples).to_bytes(4, "little"),
-                       bytes(4)])  # fmt: skip
-    frames = [len(s).to_bytes(4, "little") + i.to_bytes(8, "little") + s for i, s in enumerate(samples)]
-    return header + b"".join(frames)
+    header = _IVF_HEADER.pack(b"DKIF", 0, _IVF_HEADER.size, b"AV01", width, height, 30, 1, len(samples))
+    return header + b"".join(_IVF_FRAME_HEADER.pack(len(s), i) + s for i, s in enumerate(samples))
 
 
 def decode_av1(samples: list[bytes], height: int, width: int) -> UInt16[ndarray, "n h w"]:

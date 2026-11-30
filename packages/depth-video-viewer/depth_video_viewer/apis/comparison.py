@@ -78,9 +78,12 @@ def read_depth_pngs(chunks: list[rrc.Chunk], entity: str, timeline: str) -> tupl
         batch = chunk.to_record_batch()
         if blob_column not in batch.schema.names:
             continue
+        column = batch.column(blob_column)
+        if not (column.value_lengths().to_numpy(zero_copy_only=False) == 1).all():
+            raise ValueError(f"{entity}: every row must hold one blob (a clear or a multi-blob row would misalign the frames)")
         times += batch.column(timeline).cast("int64").to_pylist()
         # list<blob> with one blob per row; slice the bytes by their offsets instead of making a Python int per byte.
-        rows = batch.column(blob_column).flatten()
+        rows = column.flatten()
         data = rows.values.to_numpy(zero_copy_only=True)
         offsets = rows.offsets.to_numpy()
         blobs += [data[start:end].tobytes() for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
@@ -112,8 +115,12 @@ def png_u16(codes: UInt16[ndarray, "h w"]) -> bytes:
 def main(config: Config) -> None:
     chunks = list(rrc.RrdReader(config.source).store().stream())
     times, pngs = read_depth_pngs(chunks, config.depth_entity, config.timeline)
-    if config.frames is not None:
-        times, pngs = times[: config.frames], pngs[: config.frames]
+    if config.frames is not None and config.frames < 1:
+        raise ValueError(f"frames must be positive, got {config.frames}")
+    if config.frames is not None and config.frames < len(times):
+        # Through the last kept time, ties included: the copied source layer ends at the same time.
+        kept = int(np.searchsorted(times, times[config.frames - 1], side="right"))
+        times, pngs = times[:kept], pngs[:kept]
     if not pngs:
         raise ValueError(f"no EncodedDepthImage blobs at {config.depth_entity} in {config.source}")
     depth_mm = np.stack([np.asarray(Image.open(io.BytesIO(p)), np.uint16) for p in pngs])

@@ -34,7 +34,6 @@ pub enum DecodeError {
 }
 
 /// One decoded depth frame: the coded luma values as packed little-endian `u16` rows (an `L16` image).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LumaFrame {
     pub width: u32,
     pub height: u32,
@@ -138,6 +137,11 @@ pub fn luma_frame(picture: &dav1d::Picture) -> Result<LumaFrame, DecodeError> {
     })
 }
 
+/// Whether an AV1 sample starts a GOP (holds a keyframe); a sample that does not parse is not one.
+pub fn is_keyframe(sample: &[u8]) -> bool {
+    re_video::is_start_of_gop(sample, re_video::VideoCodec::AV1).unwrap_or(false)
+}
+
 /// One encoded sample of a stream. A stream is a slice of these in decode order: sorted by time, then row id.
 pub struct Sample<K, D> {
     pub key: K,
@@ -174,6 +178,11 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         self.last.as_ref().map(|(_, frame)| frame.as_ref())
     }
 
+    /// Forget the last decoded sample, so the next `frame` decodes from a keyframe: its history may have changed.
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
+
     /// The frame that `samples[target]` shows.
     pub fn frame<D: AsRef<[u8]> + Clone + Send + Sync + 'static>(
         &mut self,
@@ -191,10 +200,7 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         // or the sample after the one decoded last (continue from the decoder's state).
         let mut start = target;
         let restart = loop {
-            let is_keyframe =
-                re_video::is_start_of_gop(samples[start].data.as_ref(), re_video::VideoCodec::AV1)
-                    .unwrap_or(false);
-            if is_keyframe {
+            if is_keyframe(samples[start].data.as_ref()) {
                 break true;
             }
             if start == 0 || target - start + 1 >= MAX_GOP {

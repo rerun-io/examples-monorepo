@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -19,6 +21,22 @@ def test_lossless_round_trip_keeps_every_10_bit_code() -> None:
 def test_ivf_split_inverts_join() -> None:
     samples = [b"\x12\x00", b"abc", b""]
     assert split_ivf(join_ivf(samples, 8, 8)) == samples
+
+
+def test_ivf_split_reads_the_committed_libaom_fixture() -> None:
+    ivf = (Path(__file__).parents[1] / "src/testdata/ramp_32x16_24f_gop10.ivf").read_bytes()
+    samples = split_ivf(ivf)
+    assert len(samples) == 24
+    assert np.array_equal(decode_av1(samples, 16, 32), ramp(24, 16, 32))
+
+
+@pytest.mark.parametrize("cut", [10, 33, -1])
+def test_truncated_or_foreign_ivf_is_rejected(cut: int) -> None:
+    ivf = join_ivf([b"abc", b"defg"], 8, 8)
+    with pytest.raises(ValueError, match="IVF"):
+        split_ivf(ivf[:cut])
+    with pytest.raises(ValueError, match="AV1 IVF"):
+        split_ivf(ivf.replace(b"AV01", b"VP90"))
 
 
 def test_codes_above_10_bits_are_rejected() -> None:

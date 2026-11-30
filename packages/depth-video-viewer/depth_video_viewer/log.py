@@ -8,7 +8,6 @@ recording works in both viewers. Out-of-tree scaffolding: a generated SDK archet
 
 from dataclasses import dataclass
 
-import numpy as np
 import rerun as rr
 from jaxtyping import Int64
 from numpy import ndarray
@@ -63,8 +62,10 @@ def log_depth_video(
     """
     if len(samples) != len(times_ns):
         raise ValueError(f"{len(samples)} samples for {len(times_ns)} timestamps")
-    if (np.diff(times_ns) < 0).any():
+    if (times_ns[1:] < times_ns[:-1]).any():
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
+    if any(len(s) == 0 for s in samples):
+        raise ValueError("a zero-byte sample: the viewer cannot decode it (an empty batch, not an empty sample, clears)")
     if not props.meter > 0:
         raise ValueError(f"meter must be positive, got {props.meter}")
     rr.log(entity, static_components(props), static=True, recording=recording)

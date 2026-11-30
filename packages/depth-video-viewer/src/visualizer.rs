@@ -10,7 +10,9 @@
 //! `process_entity_view_as_depth_cloud`).
 
 use crate::archetype::{self, Field};
-use crate::decoder::{DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, latest_at};
+use crate::decoder::{
+    DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, is_keyframe, latest_at,
+};
 use re_renderer::renderer::{
     ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleDrawData,
     RectangleOptions, TextureFilterMag, TextureFilterMin, TexturedRect,
@@ -377,12 +379,7 @@ fn read_index(
             key: row.key,
             data: match row.data {
                 None => RowKind::Clear,
-                Some(blob)
-                    if re_video::is_start_of_gop(&blob, re_video::VideoCodec::AV1)
-                        .unwrap_or(false) =>
-                {
-                    RowKind::Keyframe
-                }
+                Some(blob) if is_keyframe(&blob) => RowKind::Keyframe,
                 Some(_) => RowKind::Frame,
             },
         })
@@ -506,9 +503,11 @@ impl re_viewer_context::Cache for DecoderCache {
                 && chunk.components().contains_component(component)
             {
                 let entity = chunk.entity_path().hash();
+                // The decode history may have changed under the last decoded frame: restart at a keyframe.
                 for ((stream_entity, _), stream) in &mut self.streams {
                     if *stream_entity == entity {
                         stream.index = None;
+                        stream.decoder.forget();
                     }
                 }
             }
@@ -630,6 +629,19 @@ mod tests {
             Err(DecodeError::EmptySample)
         ));
         assert_frame(&db, &mut cache, 1, 1);
+    }
+
+    /// New sample rows may change the decode history of a frame already drawn: the next draw restarts at a keyframe.
+    #[test]
+    fn new_sample_rows_restart_the_decode() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..5, |f| f as i64)));
+        assert_frame(&db, &mut cache, 4, 4);
+        add(&mut db, &mut cache, &chunk(&frame_rows(5..8, |f| f as i64)));
+        assert!(cache.streams.values().all(|s| s.decoder.last().is_none()));
+        assert_frame(&db, &mut cache, 4, 4);
+        assert_frame(&db, &mut cache, 7, 7);
     }
 
     /// Both chunks are in the manifest, only the first GOP is loaded: its frames draw, a later time waits for its
