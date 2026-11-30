@@ -10,8 +10,9 @@ from time import perf_counter
 from typing import Literal
 
 from dataforge.writing import atomic_recording
-from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
+from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.error_utils import catch_and_log_exceptions
+from simplecv.catalog_layers import register_layer
 from simplecv.catalog_video_reader import DecodeDevice, DecodeRequest, select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 from simplecv.stage_times import StageTimes
@@ -78,7 +79,7 @@ def main(config: Config) -> None:
     dataset_name: str = config.segment.split("__", 1)[0]
     dataset: DatasetEntry = CatalogClient(catalog_url).get_dataset(dataset_name)
     if config.publish:
-        dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
+        register_layer(dataset, [output], POSE_SOURCE)
     print(f"{'Registered' if config.publish else 'Wrote'} {output}")
     print(dataset.segment_url(config.segment))
 

@@ -20,6 +20,7 @@ from datafusion import col, lit
 from jaxtyping import Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
+from simplecv.catalog_video_reader import time_window
 from simplecv.rrd_query_utils import first_valid_value
 
 from slam_rs.rig import TIMELINE
@@ -118,9 +119,7 @@ class FrameMasks:
             .filter_contents([entity])
             .reader(index=TIMELINE)
             .select(TIMELINE, buffer_column, format_column)
-            .filter(  # a plain comparison on the index column is applied by the server; a cast is not
-                (col(TIMELINE) >= lit(pa.scalar(start_ns, pa.duration("ns")))) & (col(TIMELINE) <= lit(pa.scalar(last_ns, pa.duration("ns"))))
-            )
+            .filter(time_window(TIMELINE, pa.duration("ns"), start_ns, last_ns))
             .to_arrow_table()
         )
         if table[format_column].null_count:  # Table.filter copies every mask byte
