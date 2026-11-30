@@ -28,15 +28,19 @@ class DepthVideoProperties:
 
     codes: LinearCodes | LogCodes
     """How codes map to depth: `meter` for linear codes; `use_log` with `depth_min`, `depth_max`, `shift` for log codes."""
+    encoder: Libaom | Nvenc
+    """The encoder that wrote the samples: recorded as `encoder` (text) and `exact` (whether the decoded codes are the
+    codes that were encoded), so a reader knows when the depth is lossy."""
     colormap: rr.components.Colormap | None = None
     """The viewer uses Rerun's depth colormap without it."""
     depth_range: tuple[float, float] | None = None
     """Visible range in decoded units: codes for linear codes (default [0, 2^bit_depth - 1]), metres for log codes
     (default [depth_min, depth_max])."""
     point_fill_ratio: float | None = None
-    encoder: Libaom | Nvenc | None = None
-    """The encoder that wrote the samples: recorded as `encoder` (text) and `exact` (whether the decoded codes are the
-    codes that were encoded), so a reader knows when the depth is lossy."""
+
+    def __post_init__(self) -> None:
+        if not self.encoder.exact and self.codes.guard == 0:
+            raise ValueError(f"{self.encoder.describe()} turns holes (code 0) into small codes: give the codes a guard (NVENC_GUARD)")
 
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
@@ -54,9 +58,8 @@ def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponent
             ]
     if props.codes.guard:
         batches.append(_described(rr.components.ScalarBatch([float(props.codes.guard)]), "guard"))
-    if props.encoder is not None:
-        batches.append(_described(rr.components.TextBatch([props.encoder.describe()]), "encoder"))
-        batches.append(_described(rr.components.BoolBatch([props.encoder.exact]), "exact"))
+    batches.append(_described(rr.components.TextBatch([props.encoder.describe()]), "encoder"))
+    batches.append(_described(rr.components.BoolBatch([props.encoder.exact]), "exact"))
     if props.colormap is not None:
         batches.append(_described(rr.components.ColormapBatch([props.colormap]), "colormap"))
     if props.depth_range is not None:

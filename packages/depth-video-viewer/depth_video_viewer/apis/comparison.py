@@ -17,7 +17,7 @@ bytes per frame and the largest error.
 
 import io
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -29,7 +29,7 @@ from jaxtyping import Float32, Float64, Int64, UInt16
 from numpy import ndarray
 from PIL import Image
 
-from depth_video_viewer.encode import Libaom, LinearCodes, LogCodes, Nvenc, decode_av1, encode_av1, to_codes, to_log_codes
+from depth_video_viewer.encode import NVENC_GUARD, Libaom, LinearCodes, LogCodes, Nvenc, decode_av1, encode_av1, to_codes, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 RAW = "depth_raw_mm"
@@ -55,8 +55,8 @@ class Config:
     """Log codes (`LogCodes`, the default) or linear codes with a unit per clip (`to_codes`)."""
     log: LogCodes = field(default_factory=LogCodes)
     """The log parameters, for `codes` "log"."""
-    encoder: Literal["nvenc", "libaom"] = "nvenc"
-    """`av1_nvenc` (lossy, the default) or libaom (lossless)."""
+    encoder: Literal["libaom", "nvenc"] = "libaom"
+    """libaom (lossless, the default) or `av1_nvenc` (lossy; log codes then get at least the `NVENC_GUARD` guard)."""
     qp: int = 1
     """The NVENC constant QP."""
     range_mm: float = 2000.0
@@ -138,7 +138,8 @@ def main(config: Config) -> None:
     depth_mm = np.stack([np.asarray(Image.open(io.BytesIO(p)), np.uint16) for p in pngs])
     code_map: LinearCodes | LogCodes
     if config.codes == "log":
-        codes, code_map = to_log_codes(depth_mm / 1000.0, config.log), config.log
+        log = replace(config.log, guard=max(config.log.guard, NVENC_GUARD)) if config.encoder == "nvenc" else config.log
+        codes, code_map = to_log_codes(depth_mm / 1000.0, log), log
     else:
         codes, unit_mm = to_codes(depth_mm)
         code_map = LinearCodes(1000.0 / unit_mm)
@@ -163,9 +164,8 @@ def main(config: Config) -> None:
         decoded_m: Float64[ndarray, "n h w"] = code_map.to_metres(decoded)
         decoded_mm: Float32[ndarray, "n h w"] = (decoded_m * 1000.0).astype(np.float32)
         mapping = f"log {code_map.depth_min:g}-{code_map.depth_max:g} m, shift {code_map.shift:g} m"
-        range_m = (0.0, config.range_mm / 1000.0)
-        props = DepthVideoProperties(code_map, rr.components.Colormap.Turbo, range_m, config.point_fill_ratio, encoder)
-        rr.log(f"{pinhole}/{DECODED_M}", rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=range_m, colormap="turbo",
+        display_range = (0.0, config.range_mm / 1000.0)
+        rr.log(f"{pinhole}/{DECODED_M}", rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=display_range, colormap="turbo",
                                                                    point_fill_ratio=config.point_fill_ratio), static=True, recording=rec)  # fmt: skip
         buffers = [d.astype(np.float32).tobytes() for d in decoded_m]
         rr.send_columns(f"{pinhole}/{DECODED_M}", indexes=index, columns=rr.DepthImage.columns(buffer=buffers), recording=rec)
@@ -175,9 +175,8 @@ def main(config: Config) -> None:
         shown_codes: UInt16[ndarray, "n h w"] = np.where(decoded > code_map.guard, decoded, 0).astype(np.uint16)
         decoded_mm = shown_codes.astype(np.float32) * np.float32(1000.0 / meter)
         mapping = f"linear, unit {1000.0 / meter:.4f} mm"
-        code_range = (0.0, config.range_mm * meter / 1000.0)
-        props = DepthVideoProperties(code_map, rr.components.Colormap.Turbo, code_range, config.point_fill_ratio, encoder)
-        rr.log(f"{pinhole}/{CODES_PNG}", rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",
+        display_range = (0.0, config.range_mm * meter / 1000.0)
+        rr.log(f"{pinhole}/{CODES_PNG}", rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=display_range, colormap="turbo",
                                                                           point_fill_ratio=config.point_fill_ratio), static=True, recording=rec)  # fmt: skip
         rr.send_columns(
             f"{pinhole}/{CODES_PNG}", indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(c) for c in shown_codes]), recording=rec
@@ -195,6 +194,7 @@ def main(config: Config) -> None:
             f"max err {error_max.max():.2f} mm",
         ),
     ]
+    props = DepthVideoProperties(code_map, encoder, rr.components.Colormap.Turbo, display_range, config.point_fill_ratio)
     log_depth_video(f"{pinhole}/{VIDEO}", samples, times, props, timeline=config.timeline, recording=rec)
     u16 = rr.components.ImageFormat(width=w, height=h, channel_datatype="U16")
     rr.log(f"{pinhole}/{RAW}", rr.DepthImage.from_fields(format=u16, meter=1000.0, depth_range=(0.0, config.range_mm), colormap="turbo",

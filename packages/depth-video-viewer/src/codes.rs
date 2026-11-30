@@ -56,10 +56,18 @@ impl CodeMap {
             depth_max,
             shift,
         };
-        Ok(Self::Log {
-            log,
-            guard: guard_codes(guard)?,
-        })
+        let guard = guard_codes(guard)?;
+        // A huge shift makes the shifted range collapse in floating point: every depth code must still decode to a
+        // finite depth above the one before.
+        let table = Self::metres_per_code(log, guard);
+        let depths = &table[usize::from(guard) + 1..];
+        if !depths.iter().all(|d| d.is_finite()) || !depths.windows(2).all(|w| w[0] < w[1]) {
+            return Err(format!(
+                "log codes with depth_min {depth_min}, depth_max {depth_max}, shift {shift} do not decode to \
+                 increasing depths"
+            ));
+        }
+        Ok(Self::Log { log, guard })
     }
 
     pub fn linear(meter: f32, guard: f64) -> Result<Self, String> {
@@ -276,6 +284,8 @@ mod tests {
             (0.1, 10.0, -0.2, 0.0),
             (0.1, 10.0, 0.0, 2.5),
             (0.1, 10.0, 0.0, 1022.0),
+            (0.1, 20.0, 1e20, 0.0),
+            (0.1, 20.0, 1e15, 0.0),
         ] {
             assert!(CodeMap::log(min, max, shift, guard).is_err());
         }

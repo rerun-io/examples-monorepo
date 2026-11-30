@@ -533,20 +533,20 @@ impl DecoderCache {
         let row_id = samples[target].key.1;
         let frame = stream.decoder.frame(&samples, target)?;
         let key = code_map.key();
-        let converted = match &stream.converted {
-            Some((cached_row, cached_key, converted))
-                if *cached_row == row_id && *cached_key == key =>
-            {
-                Some(converted.clone())
-            }
-            _ => {
-                let converted = code_map.convert(&frame).map_err(DecodeError::CodeMap)?;
-                stream.converted = converted
-                    .as_ref()
-                    .map(|converted| (row_id, key, converted.clone()));
-                converted
-            }
-        };
+        if stream
+            .converted
+            .as_ref()
+            .is_none_or(|(cached_row, cached_key, _)| (*cached_row, *cached_key) != (row_id, key))
+        {
+            stream.converted = code_map
+                .convert(&frame)
+                .map_err(DecodeError::CodeMap)?
+                .map(|converted| (row_id, key, converted));
+        }
+        let converted = stream
+            .converted
+            .as_ref()
+            .map(|(_, _, converted)| converted.clone());
         Ok(Shown::Frame(row_id, frame, converted))
     }
 }

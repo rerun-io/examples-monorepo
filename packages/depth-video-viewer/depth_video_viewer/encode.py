@@ -1,10 +1,9 @@
-"""Depth -> 10-bit codes <-> AV1 10-bit, one temporal unit per frame: NVENC (lossy, the default) or libaom (lossless).
+"""Depth -> 10-bit codes <-> AV1 10-bit, one temporal unit per frame: libaom (lossless, the default) or NVENC (lossy).
 
 Code 0 means no depth. Codes 1-1023 are logarithmic in depth (`LogCodes`, `to_log_codes`; the default for new
-encodes) or linear with one unit per recording (`LinearCodes`, `to_codes`; older recordings). Encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
-preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes;
-a fixed GOP (`-g` = `-keyint_min`), so a seek decodes at most `gop` samples; `gray10le` in full range, so no
-limited-range scaling touches the codes.
+encodes) or linear with one unit per recording (`LinearCodes`, `to_codes`; older recordings). A lossy encoder needs a
+guard band (`LogCodes.guard`, `NVENC_GUARD`) so holes stay holes. Both encoders use a fixed GOP (`-g` = `-keyint_min`),
+so a seek decodes at most `gop` samples, and full range, so no limited-range scaling touches the codes.
 """
 
 import math
@@ -62,9 +61,9 @@ class LogCodes:
     """Depth in metres at code 1023."""
     shift: float = 0.0
     """Added to depth (metres) before the log; a larger shift makes the codes closer to linear."""
-    guard: int = 32
+    guard: int = 0
     """Codes 1 to `guard` also mean no depth, so a lossy encoder that turns a hole (code 0) into a small code does not
-    draw a point at the camera."""
+    draw a point at the camera. 0 for a lossless encoder, which returns every code exactly; `NVENC_GUARD` for NVENC."""
 
     def __post_init__(self) -> None:
         values = (self.depth_min, self.depth_max, self.shift)
@@ -72,6 +71,11 @@ class LogCodes:
             raise ValueError(f"log codes need finite 0 < depth_min < depth_max and depth_min + shift > 0, got {values}")
         if not 0 <= self.guard < MAX_CODE - 1:
             raise ValueError(f"guard must be in [0, {MAX_CODE - 2}], got {self.guard}")
+        # A huge shift makes the shifted range collapse in floating point: every depth code must still decode to a
+        # finite depth above the one before.
+        depths: Float64[ndarray, "k"] = self.metres_per_code()[self.guard + 1 :]
+        if not (np.isfinite(depths).all() and (np.diff(depths) > 0).all()):
+            raise ValueError(f"log codes with {values} (depth_min, depth_max, shift) do not decode to increasing depths")
 
     def metres_per_code(self) -> Float64[ndarray, "1024"]:
         """Depth in metres of every code; codes 0 to `guard` (no depth) are 0. Uses libm `log`/`exp`, as the viewer's
@@ -138,6 +142,11 @@ class Libaom:
         return "gray10le", codes.astype("<u2").tobytes()
 
 
+NVENC_GUARD = 32
+"""The guard for `Nvenc` at QP 1-4: on real depth (ARKitScenes, HO-Cap, LeRobot outdoor and table-top data) NVENC turned a
+hole into at most code 18 (linear codes) or 12 (log codes), and a synthetic noise band into code 22."""
+
+
 @dataclass(frozen=True, slots=True)
 class Nvenc:
     """NVIDIA's AV1 hardware encoder (`av1_nvenc`) at a constant QP, AV1 Main 10-bit 4:2:0: lossy.
@@ -166,6 +175,8 @@ class Nvenc:
 
     def frames(self, codes: UInt16[ndarray, "n h w"]) -> tuple[str, bytes]:
         n, h, w = codes.shape
+        if h % 2 or w % 2:
+            raise ValueError(f"NVENC takes 4:2:0 frames: width and height must be even, got {w}x{h}")
         planes: UInt16[ndarray, "n h3 w"] = np.empty((n, h + h // 2, w), "<u2")
         planes[:, :h] = codes << 6
         planes[:, h:] = 512 << 6
@@ -173,12 +184,12 @@ class Nvenc:
 
 
 def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10, encoder: Libaom | Nvenc | None = None) -> list[bytes]:
-    """Encode 10-bit codes as AV1, one sample (temporal unit) per frame; `encoder` defaults to `Nvenc()`.
+    """Encode 10-bit codes as AV1, one sample (temporal unit) per frame; `encoder` defaults to `Libaom()` (lossless).
 
     Every `gop`-th frame is a keyframe, so a viewer decodes at most `gop` samples for a seek. Full range throughout, so
     no limited-range scaling touches the codes.
     """
-    encoder = Nvenc() if encoder is None else encoder
+    encoder = Libaom() if encoder is None else encoder
     if int(codes.max(initial=0)) > MAX_CODE:
         raise ValueError(f"codes must fit 10 bits (max {MAX_CODE}), got {int(codes.max())}")
     if not 1 <= gop <= MAX_GOP:

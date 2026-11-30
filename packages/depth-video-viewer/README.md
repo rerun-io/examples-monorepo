@@ -1,7 +1,7 @@
 # depth-video-viewer
 
 A canonical-viewer extension that shows depth stored as AV1 10-bit video (`DepthVideoStream`) in the built-in 2D and
-3D spatial views. New encodes default to log codes written by NVENC (lossy, fast); libaom lossless and linear codes
+3D spatial views. New encodes default to log codes written losslessly by libaom; NVENC (lossy, fast) and linear codes
 stay available, and older linear recordings still load. In 2D the depth is a colormapped image; under a `Pinhole` in 3D it is a depth cloud,
 exactly as for `DepthImage`/`EncodedDepthImage`.
 
@@ -36,18 +36,21 @@ Log from Python with the stock rerun-sdk (`depth_video_viewer/log.py`, `encode.p
 from depth_video_viewer.encode import LogCodes, Nvenc, encode_av1, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
-log = LogCodes()  # 0.1-20 m, shift 0, guard 32
+log = LogCodes()  # 0.1-20 m, shift 0
 codes = to_log_codes(depth_mm / 1000.0, log)  # (n, h, w) metres -> 10-bit log codes; 0 = no depth
-encoder = Nvenc(qp=1)  # or Libaom() for lossless
+encoder = Libaom()  # lossless, exact codes
 samples = encode_av1(codes, gop=10, encoder=encoder)  # one AV1 temporal unit per frame
 log_depth_video("world/cam/pinhole/depth_video", samples, times_ns, DepthVideoProperties(log, encoder=encoder))
 ```
 
-Linear codes, as before: `codes, unit_mm = to_codes(depth_mm)` and `DepthVideoProperties(LinearCodes(1000.0 / unit_mm))`.
+NVENC (lossy) needs the guard band: `log = LogCodes(guard=NVENC_GUARD)` and `encoder = Nvenc(qp=1)`;
+`DepthVideoProperties` rejects a lossy encoder without a guard.
+
+Linear codes, as before: `codes, unit_mm = to_codes(depth_mm)` and `DepthVideoProperties(LinearCodes(1000.0 / unit_mm), encoder)`.
 
 `tools/make_comparison_rrd.py` builds a test recording from a published millimetre depth layer: raw uint16 mm
 (`DepthImage`), the PNG layer as published and the `DepthVideoStream` (`--codes log|linear`, `--encoder nvenc|libaom`,
-`--qp`), with a per-pixel error map |video - raw| in mm and per-frame max/p99 error plots (the PNG error is zero by
+`--qp`; NVENC log codes get the `NVENC_GUARD` guard), with a per-pixel error map |video - raw| in mm and per-frame max/p99 error plots (the PNG error is zero by
 construction). Its default blueprint shows raw / PNG / video in 2D and as 3D clouds from one eye, then the error map
 and the plot; view names carry bytes per frame and the largest error. It also logs the control the viewer must draw
 pixel-identical to the video: for log codes the decoded depth in metres (`depth_decoded_m`, `F32`), for linear codes
@@ -59,7 +62,8 @@ the decoded codes as 16-bit PNG (`depth_codes_png`).
 (`VideoSample`, one temporal unit per frame), the code mapping, `colormap` (default: Rerun's depth colormap),
 `depth_range` (`ValueRange` in decoded units: codes for linear codes, default `[0, 2^bit_depth - 1]`; metres for log
 codes, default `[depth_min, depth_max]`), `point_fill_ratio` (`FillRatio`), and what wrote the samples: `encoder`
-(`Text`) and `exact` (`Bool`, false for NVENC). The descriptors are those of the in-tree prototype,
+(`Text`, the encoder and its settings, e.g. `av1_nvenc constqp 1 preset p4 (p010le, lossy)`) and `exact` (`Bool`,
+true for libaom, false for NVENC), so a reader knows when the depth is lossy. The descriptors are those of the in-tree prototype,
 `rerun.archetypes.DepthVideoStream` / `DepthVideoStream:<field>`, so one recording works in both viewers (log codes
 and the guard only in this one).
 
@@ -72,8 +76,12 @@ The code mapping:
   Differences from LeRobot on purpose: 10 bits, not 12; code 0 means no depth (LeRobot's code 0 is `depth_min`).
 - **Linear codes** (recordings from before log codes): `meter` (`DepthMeter`, codes per metre, default 1000); without
   `use_log` a recording is read as linear.
-- **Guard** (`guard`, `Scalar`, a whole number, default 0 when absent): codes 1 to `guard` also mean no depth. A lossy
-  encoder turns a hole (code 0) into a small code; without the guard that is a point at `depth_min`, at the camera.
+- **Guard** (`guard`, `Scalar`, a whole number, default 0 when absent): codes 1 to `guard` also mean no depth. Only
+  lossy streams carry one. A lossy encoder turns a hole (code 0) into a small code; without the guard that is a point
+  at `depth_min`, at the camera (139k such points in 300 HO-Cap frames at NVENC QP 1). A lossless stream returns
+  code 0 exactly, so a guard would only cost depth codes: 32 guard codes make every log step 3 % coarser. NVENC
+  streams use `NVENC_GUARD` = 32: the largest code a hole became on real depth was 18 (linear codes, outdoor) and
+  12 (log codes, QP 1-4), and 22 on a synthetic noise band.
 
 Log codes decode on the CPU: a table of the 1024 depths computed in float64 (libm `ln`/`exp`, as the Python reference
 `LogCodes.metres_per_code`) and rounded once to `f32`, so every decoded depth is the `f32` nearest the float64 reference
@@ -81,19 +89,20 @@ Log codes decode on the CPU: a table of the 1024 depths computed in float64 (lib
 there would need a patch to both the rectangle and the depth-cloud shader, WGSL's `exp` is not exact, and the CPU table
 costs one lookup per pixel per decoded frame. The texture is `F32`, twice the bytes of the `U16` codes.
 
-### Defaults: 0.1-20 m, shift 0, guard 32, NVENC QP 1
+### Defaults: libaom lossless, log codes 0.1-20 m, shift 0
 
 MEASUREMENTS_DEFAULTS
 
 ### Encoding (`encode.py`)
 
-- **NVENC** (`Nvenc`, the default): `av1_nvenc`, constant QP 1, AV1 Main 10-bit 4:2:0; the codes ride in Y of P010
+- **libaom** (`Libaom`, the default): `lossless=1`, AV1 Main 10-bit monochrome, so every code comes back exact; a fast
+  `realtime` preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size
+  changes.
+- **NVENC** (`Nvenc`, an explicit lossy option, recorded as `exact` false): `av1_nvenc`, constant QP 1, AV1 Main 10-bit 4:2:0; the codes ride in Y of P010
   (`code << 6`), chroma is neutral (512), and the viewer reads Y only. NVENC has no lossless AV1 mode: the driver rejects
   `-tune lossless` ("Lossless encoding not supported") and QP 0 ("Lossless Coding mode not supported"), so codes change
   by a few steps, most at edges (Measurements). It rejects frames below about 160x96 (128x128 fails on an RTX 5090).
   `-bf 0`, no lookahead, no scene cuts and forced IDR keep one picture per sample and a keyframe exactly every GOP.
-- **libaom** (`Libaom`): `lossless=1`, AV1 Main 10-bit monochrome, so every code comes back exact; a fast `realtime`
-  preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes.
 - Both: a fixed GOP (`-g` and `-keyint_min`, default 10), so a seek decodes at most that many samples; full range,
   so no limited-range scaling touches the codes.
 

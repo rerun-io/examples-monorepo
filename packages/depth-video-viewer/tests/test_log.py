@@ -10,30 +10,27 @@ from depth_video_viewer.log import ARCHETYPE, DepthVideoProperties, log_depth_vi
 
 
 def test_static_components_use_the_viewer_descriptors() -> None:
-    props = DepthVideoProperties(LinearCodes(meter=500.0), colormap=rr.components.Colormap.Turbo, depth_range=(0.0, 1000.0), point_fill_ratio=0.5)
-    descriptors = [b.component_descriptor() for b in static_components(props)]
-    assert [d.component for d in descriptors] == [
-        "DepthVideoStream:codec",
-        "DepthVideoStream:meter",
-        "DepthVideoStream:colormap",
-        "DepthVideoStream:depth_range",
-        "DepthVideoStream:point_fill_ratio",
-    ]
-    assert {d.archetype for d in descriptors} == {ARCHETYPE}
-    assert descriptors[0].component_type == "rerun.components.VideoCodec"
-    defaults = static_components(DepthVideoProperties(LinearCodes(meter=1000.0)))
-    assert [b.component_descriptor().component for b in defaults] == ["DepthVideoStream:codec", "DepthVideoStream:meter"]
+    props = DepthVideoProperties(
+        LinearCodes(meter=500.0), Libaom(), colormap=rr.components.Colormap.Turbo, depth_range=(0.0, 1000.0), point_fill_ratio=0.5
+    )
+    descriptors = {b.component_descriptor().component: b.component_descriptor() for b in static_components(props)}
+    fields = ("codec", "meter", "encoder", "exact", "colormap", "depth_range", "point_fill_ratio")
+    assert set(descriptors) == {f"DepthVideoStream:{f}" for f in fields}
+    assert {d.archetype for d in descriptors.values()} == {ARCHETYPE}
+    assert descriptors["DepthVideoStream:codec"].component_type == "rerun.components.VideoCodec"
+    defaults = static_components(DepthVideoProperties(LinearCodes(meter=1000.0), Libaom()))
+    assert {b.component_descriptor().component for b in defaults} == {f"DepthVideoStream:{f}" for f in ("codec", "meter", "encoder", "exact")}
 
 
 def test_sample_count_must_match_timestamps() -> None:
     rec = rr.RecordingStream("depth_video_viewer_test")
     with pytest.raises(ValueError, match="2 samples for 1 timestamps"):
-        log_depth_video("depth", [b"a", b"b"], np.array([0], np.int64), DepthVideoProperties(LinearCodes(meter=1000.0)), recording=rec)
+        log_depth_video("depth", [b"a", b"b"], np.array([0], np.int64), DepthVideoProperties(LinearCodes(meter=1000.0), Libaom()), recording=rec)
 
 
 def test_decreasing_timestamps_are_rejected() -> None:
     rec = rr.RecordingStream("depth_video_viewer_test")
-    props = DepthVideoProperties(LinearCodes(meter=1000.0))
+    props = DepthVideoProperties(LinearCodes(meter=1000.0), Libaom())
     with pytest.raises(ValueError, match="timestamps decrease"):
         log_depth_video("depth", [b"a", b"b", b"c"], np.array([0, 2, 1], np.int64), props, recording=rec)
     log_depth_video("depth", [b"a", b"b"], np.array([1, 1], np.int64), props, recording=rec)  # equal times keep their order
@@ -42,7 +39,7 @@ def test_decreasing_timestamps_are_rejected() -> None:
 def test_zero_byte_samples_are_rejected() -> None:
     rec = rr.RecordingStream("depth_video_viewer_test")
     with pytest.raises(ValueError, match="zero-byte sample"):
-        log_depth_video("depth", [b"a", b""], np.array([0, 1], np.int64), DepthVideoProperties(LinearCodes(meter=1000.0)), recording=rec)
+        log_depth_video("depth", [b"a", b""], np.array([0, 1], np.int64), DepthVideoProperties(LinearCodes(meter=1000.0), Libaom()), recording=rec)
 
 
 def test_timestamps_survive_an_rrd_round_trip(tmp_path: Path) -> None:
@@ -51,7 +48,7 @@ def test_timestamps_survive_an_rrd_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "times.rrd"
     rec = rr.RecordingStream("depth_video_viewer_test")
     rec.save(path)
-    log_depth_video("depth", [b"a", b"b"], times, DepthVideoProperties(LinearCodes(meter=1000.0)), recording=rec)
+    log_depth_video("depth", [b"a", b"b"], times, DepthVideoProperties(LinearCodes(meter=1000.0), Libaom()), recording=rec)
     rec.disconnect()  # closes the file, footer included
     written = [
         t
@@ -63,9 +60,10 @@ def test_timestamps_survive_an_rrd_round_trip(tmp_path: Path) -> None:
 
 
 def test_log_codes_are_written_with_lerobots_parameter_names_in_metres() -> None:
-    props = DepthVideoProperties(LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5, guard=0), depth_range=(0.2, 5.0))
+    props = DepthVideoProperties(LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5), Libaom(), depth_range=(0.2, 5.0))
     written = {b.component_descriptor().component: b for b in static_components(props)}
-    assert set(written) == {f"DepthVideoStream:{f}" for f in ("codec", "use_log", "depth_min", "depth_max", "shift", "depth_range")}
+    fields = ("codec", "use_log", "depth_min", "depth_max", "shift", "encoder", "exact", "depth_range")
+    assert set(written) == {f"DepthVideoStream:{f}" for f in fields}
     assert written["DepthVideoStream:use_log"].as_arrow_array().to_pylist() == [True]
     values = {f: written[f"DepthVideoStream:{f}"].as_arrow_array().to_pylist() for f in ("depth_min", "depth_max", "shift")}
     assert values == {"depth_min": [0.01], "depth_max": [10.0], "shift": [3.5]}  # float64: no rounding on the wire
@@ -84,6 +82,12 @@ def test_the_guard_and_the_encoder_are_recorded() -> None:
     }
     assert lossless["DepthVideoStream:exact"] == [True]
     assert "DepthVideoStream:guard" not in lossless
+
+
+def test_a_lossy_encoder_needs_a_guard() -> None:
+    with pytest.raises(ValueError, match="guard"):
+        DepthVideoProperties(LogCodes(), encoder=Nvenc())
+    DepthVideoProperties(LogCodes(), encoder=Libaom())  # lossless: holes stay code 0
 
 
 @pytest.mark.parametrize("meter", [0.0, -1.0, float("nan"), float("inf")])

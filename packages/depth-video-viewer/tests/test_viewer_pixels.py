@@ -2,8 +2,9 @@
 
 For each code mapping, two recordings hold one depth sequence under one pinhole, with the same range, colormap and
 layout: one as AV1 video (this package's extension), one as a stock depth image. Linear codes compare with 16-bit PNGs
-of the same codes (`EncodedDepthImage`, same meter); log codes compare with the float64 reference decode in metres as
-`F32` `DepthImage` (meter 1), so a wrong log decode in the viewer cannot pass. Each view of the video recording must
+of the same codes (`EncodedDepthImage`, same meter); log codes compare with a float64 decode in metres written out in
+this test (not encode.py's table) as `F32` `DepthImage` (meter 1), so a wrong log decode in the viewer cannot pass.
+The references hold the codes the stream decodes to (ffmpeg's libdav1d), so the lossy NVENC case checks the viewer too. Each view of the video recording must
 equal the same view of the reference recording pixel for pixel, in 2D and as a 3D cloud, at a frame in each GOP. One
 3D view adds gsplat splats, so both extensions draw together in one view.
 """
@@ -22,7 +23,7 @@ from canonical_viewer.pixels import capture, spawn_viewer
 from jaxtyping import Float32, Float64, Int64, UInt8, UInt16
 
 from depth_video_viewer.apis.comparison import png_u16
-from depth_video_viewer.encode import Libaom, LinearCodes, LogCodes, Nvenc, decode_av1, encode_av1, to_codes, to_log_codes
+from depth_video_viewer.encode import NVENC_GUARD, Libaom, LinearCodes, LogCodes, Nvenc, decode_av1, encode_av1, to_codes, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 pytestmark = pytest.mark.golden
@@ -48,16 +49,28 @@ class Case:
     encoder: Libaom | Nvenc
     width: int
     height: int
+    log: LogCodes = LogCodes()
+    """For log codes; the default 0.1-20 m gives about 3-8 mm steps across the sequence's 0.5-1.5 m."""
 
 
 CASES = {
     "linear-libaom": Case("linear", Libaom(), 64, 48),
     "log-libaom": Case("log", Libaom(), 64, 48),
-    # NVENC rejects frames below about 160x96 (128x128 fails on an RTX 5090).
-    "log-nvenc": Case("log", Nvenc(), 160, 120),
+    # LeRobot's parameters: a nonzero shift.
+    "log-shift-libaom": Case("log", Libaom(), 64, 48, LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5)),
+    # NVENC rejects frames below about 160x96 (128x128 fails on an RTX 5090); its holes need the guard.
+    "log-nvenc": Case("log", Nvenc(), 160, 120, LogCodes(guard=NVENC_GUARD)),
 }
-LOG = LogCodes()
-"""The default log codes (0.1-20 m, guard 32): about 3-8 mm steps across the sequence's 0.5-1.5 m."""
+
+
+def reference_metres(codes: UInt16[np.ndarray, "n h w"], log: LogCodes) -> Float64[np.ndarray, "n h w"]:
+    """The log decode as the archetype states it, written out here so the reference does not share encode.py's table:
+    codes 0 to guard are no depth (0), code c is exp(a + (c - guard - 1) (b - a) / (1022 - guard)) - shift metres."""
+    a: float = float(np.log(log.depth_min + log.shift))
+    b: float = float(np.log(log.depth_max + log.shift))
+    steps: Float64[np.ndarray, "n h w"] = codes.astype(np.float64) - log.guard - 1
+    metres: Float64[np.ndarray, "n h w"] = np.exp(a + steps * (b - a) / (1022 - log.guard)) - log.shift
+    return np.where(codes > log.guard, metres, 0.0)
 
 
 def nvenc_available() -> bool:
@@ -93,7 +106,7 @@ def encode_case(case: Case) -> Encoded:
     if case.codes == "linear":
         codes, unit_mm = to_codes(depth_mm)
         return Encoded(LinearCodes(1000.0 / unit_mm), (0.0, 1000.0 * RANGE_M / unit_mm), encode_av1(codes, gop=GOP, encoder=case.encoder))
-    return Encoded(LOG, (0.0, RANGE_M), encode_av1(to_log_codes(depth_mm / 1000.0, LOG), gop=GOP, encoder=case.encoder))
+    return Encoded(case.log, (0.0, RANGE_M), encode_av1(to_log_codes(depth_mm / 1000.0, case.log), gop=GOP, encoder=case.encoder))
 
 
 def write_scene(path: Path, case: Case, encoded: Encoded, as_video: bool) -> dict[str, rrb.View]:
@@ -121,7 +134,7 @@ def write_scene(path: Path, case: Case, encoded: Encoded, as_video: bool) -> dic
     recording.log(PINHOLE, pinhole, rr.TransformAxes3D(0.1), static=True)
     index = [rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))]
     if as_video:
-        props = DepthVideoProperties(code_map, rr.components.Colormap.Turbo, display_range, point_fill_ratio=1.0, encoder=case.encoder)
+        props = DepthVideoProperties(code_map, case.encoder, rr.components.Colormap.Turbo, display_range, point_fill_ratio=1.0)
         log_depth_video(DEPTH, samples, times_ns, props, timeline=TIMELINE, recording=recording)
     else:
         decoded: UInt16[np.ndarray, "n h w"] = decode_av1(samples, height, width)
@@ -130,7 +143,7 @@ def write_scene(path: Path, case: Case, encoded: Encoded, as_video: bool) -> dic
                                                                   point_fill_ratio=1.0), static=True)  # fmt: skip
             recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in decoded]))
         else:
-            depth_m: Float64[np.ndarray, "n h w"] = code_map.to_metres(decoded)
+            depth_m: Float64[np.ndarray, "n h w"] = reference_metres(decoded, code_map)
             f32 = rr.components.ImageFormat(width=width, height=height, channel_datatype="F32")
             recording.log(DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=display_range, colormap="turbo", point_fill_ratio=1.0),
                           static=True)  # fmt: skip
