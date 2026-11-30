@@ -8,7 +8,7 @@ in a crop around the projected body (``open4dgs.masks``; the weights 4DAnyone al
 ``frame_origin`` 0, so the custom viewer plays it on the run's ``video_time`` and ``frame_index`` timelines. The recording is the
 one output: no ``.asog``, checkpoint or mask files.
 
-:func:`train_person` is the one path of ``fdanyone-run --train``, ``fdanyone-log-run --train`` and the app: it logs
+:func:`train_person` is the one path of ``fdanyone-run`` and the app: it logs
 the training (step, it/s and ETA, the RGB loss and, every ``preview_every`` steps, a render of the front view on
 ``train_step``) and returns the person encoded; :func:`log_person` logs it. Layouts are the caller's.
 """
@@ -29,7 +29,8 @@ from gsplat_rust_renderer.asog_decode import parse_asog
 from gsplat_rust_renderer.sog3d import PREVIEW_ROWS, log_asog
 from jaxtyping import Float16, Float32, UInt8
 from open4dgs.asog import AsogSettings, encode_asog
-from open4dgs.birefnet_trt import load_matte_model
+from open4dgs.birefnet_snapshot import resolve_snapshot
+from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.body_init import body_surface_init
 from open4dgs.catalog_clip import RESAMPLE_CHUNK, ClipPeople, MultiViewClip, fit_max_side, resample_frames, scale_intrinsics
 from open4dgs.init_cloud import InitCloud
@@ -40,7 +41,7 @@ from open4dgs.trigs_adapter import TrainConfig, TrainedClip, train_clip
 from torch import Tensor
 
 from fdanyone.errors import raise_if_stopped
-from fdanyone_rerun.assets import model_dir
+from fdanyone_rerun.assets import model_dir, model_store
 from fdanyone_rerun.catalog import camera_entity
 from fdanyone_rerun.core import free_gpu
 from fdanyone_rerun.outputs import CameraRig, RunMetadata, read_camera_rig, read_run_metadata
@@ -51,7 +52,6 @@ from fdanyone_rerun.rerun_log import (
     BodyTrack,
     TrainStep,
     load_body,
-    log_train_step,
 )
 
 Report = Callable[[str], None]
@@ -87,6 +87,8 @@ class PersonConfig:
     """Most-opaque Gaussians a snapshot keeps (a whole model is ~330k rows, ~14 MB)."""
     report_every: int = 100
     """Steps between progress lines and loss points; the trainer records its scalars as often (``train.log_every``)."""
+    matte_backend: MatteBackend = "auto"
+    """BiRefNet mattes: ``auto`` = this machine's TensorRT engine, built on first use (torch where it fails); ``torch``."""
 
     def __post_init__(self) -> None:
         if self.report_every < 1:
@@ -141,17 +143,6 @@ class PersonObserver:
     tensors to another thread: the logging thread encodes and copies them)."""
 
 
-def inline_observer(recording: rr.RecordingStream) -> PersonObserver:
-    """An observer that logs each training step into ``recording`` on the training thread, and nothing else (a run
-    with no logging thread of its own)."""
-    return PersonObserver(
-        on_stage=lambda _name: None,
-        on_matte=lambda _view, _mattes: None,
-        on_prior_view=lambda _view, _depth, _normals: None,
-        on_train_step=lambda step: log_train_step(step, recording),
-    )
-
-
 def read_run_clip(
     output_dir: Path,
     max_side: int | None,
@@ -159,6 +150,7 @@ def read_run_clip(
     cancel: threading.Event | None = None,
     on_matte: Callable[[int, UInt8[Tensor, "frames h w"]], None] | None = None,
     views: list[UInt8[Tensor, "frames h w 3"]] | None = None,
+    matte_backend: MatteBackend = "auto",
 ) -> tuple[MultiViewClip, tuple[Float32[Tensor, "frames h w"], ...]]:
     """Every generated view of the run as a training clip on ``device``, and each view's soft person matte on the clip's
     grid, on ``device`` too.
@@ -193,7 +185,7 @@ def read_run_clip(
     sizes: list[tuple[int, int]] = []
     matte_model: MatteNet | None = None
     try:
-        matte_model = load_matte_model(models / "birefnet", device)
+        matte_model = load_matte_model(resolve_snapshot(model_store()), device, backend=matte_backend)
         body: BodyTrack = pending_body.result()
         if len(body.vertices) != num_frames:
             raise ValueError(f"{output_dir}: the body has {len(body.vertices)} frames, the clip {num_frames}")
@@ -316,7 +308,7 @@ def train_person(
     allocated, reserved = free_gpu()
     report(f"training the 4D person: {allocated:.2f} GB allocated, {reserved:.2f} GB reserved before it starts")
     with stage("read_and_masks"):
-        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte, views)
+        clip, masks = read_run_clip(output_dir, config.max_side, device, cancel, None if observer is None else observer.on_matte, views, config.matte_backend)
     report(
         f"{len(clip.camera_names)} views x {len(clip.frame_indices)} frames at {clip.sizes[0][0]}x{clip.sizes[0][1]}, mattes in {seconds['read_and_masks']:.0f} s"
     )

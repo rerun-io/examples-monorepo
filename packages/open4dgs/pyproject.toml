@@ -33,6 +33,8 @@ min_confidence = 60
 ignore_names = [
     # public API read by fdanyone-rerun (the 4D person's sync-free training snapshots)
     "device_splats_at", "tensors",
+    # public API read by fdanyone-rerun's downloader (open4dgs.birefnet_snapshot: the pin it fetches and checks)
+    "BIREFNET_REPO_ID", "sha256",
     "random_start_point", "lengths1", "lengths2", "norm", "return_nn",
     # read through getattr / by the trainer / by pytest and tyro
     "crop_raw_psnr", "crop_raw_ssim", "crop_raw_lpips", "crop_masked_psnr", "crop_masked_ssim", "crop_masked_lpips",
@@ -54,9 +56,6 @@ ignore_names = [
     "_optimizer_step", "_core_regularisers",
     # tests: run by name in a clean child interpreter (the compiled-graph parity checks)
     "check_compiled_render_inputs_on_cuda", "check_compiled_core_regularisers_on_cuda",
-    # open4dgs.birefnet_trt: the torchvision::deform_conv2d argument list (positional, kept whole) and the engine
-    # builder that fdanyone-rerun's fdanyone-birefnet-engine task calls
-    "build_engine",
     # open4dgs.birefnet_trt: imported for a dotted annotation string, which beartype resolves by importing the module
     "trtkit",
     # open4dgs.trigs_trainer: an assignment to torch._inductor.config (a framework setting, not dead)

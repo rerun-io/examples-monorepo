@@ -5,7 +5,6 @@ maps it onto a clip's undistorted grid. Layers of a segment on a read-only catal
 dataset on the local catalog with the same segment id.
 """
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -19,7 +18,8 @@ from simplecv.catalog_rig_layout import catalog_components, parse_rig_layout
 from simplecv.run_record import RunStart, start_run
 from torch import Tensor
 
-from open4dgs.birefnet_trt import load_matte_model
+from open4dgs.birefnet_snapshot import default_store, resolve_snapshot
+from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.catalog_clip import LOCAL_CATALOG, MultiViewClip, companion_location, read_catalog_clip
 from open4dgs.masks import (
     MATTE_LAYER,
@@ -51,10 +51,13 @@ class Config:
     register: bool = True
     output_dir: Path = Path("/mnt/nas/ssd-8tb/open4dgs/masks")
     """The layer recording goes to ``<output_dir>/<register_dataset>/<segment_id>.people_matte.rrd``."""
-    model_dir: Path = Path(os.environ.get("FDANYONE_MODEL_DIR", "/mnt/nas/ssd-8tb/fdanyone-rerun/models")) / "birefnet"
+    model_dir: Path | None = None
+    """The BiRefNet snapshot directory; None: the pinned snapshot in ``$FDANYONE_MODEL_DIR`` (``open4dgs.birefnet_snapshot``)."""
     camera_group: int = 4
     """Cameras decoded at a time (stored MAMMA frames are 9 MB each)."""
     batch_size: int = 8
+    matte_backend: MatteBackend = "auto"
+    """``auto``: this machine's BiRefNet TensorRT engine, built on first use (torch where it fails); ``torch``."""
     pad_fraction: float = MESH_PAD_FRACTION
     """Crop padding around the projected SMPL-X box, as a fraction of its size (hair, loose clothes) ..."""
     pad_px: float = MESH_PAD_PX
@@ -69,7 +72,7 @@ def main(config: Config) -> None:
         camera.name for camera in parse_rig_layout(catalog_components(entry.filter_segments(config.segment_id).schema())).cameras
     ]
     device = torch.device("cuda")
-    model: MatteNet = load_matte_model(config.model_dir, device)
+    model: MatteNet = load_matte_model(resolve_snapshot(default_store(), config.model_dir), device, backend=config.matte_backend)
     mattes: list[UInt8[Tensor, "t h w"]] = []
     frame_indices: ndarray | None = None
     started: float = perf_counter()

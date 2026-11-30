@@ -12,7 +12,7 @@ pytest.importorskip("trigs", reason="TRiGS comes from recipes/open4dgs-trigs-src
 pytestmark = pytest.mark.integration
 
 if TYPE_CHECKING:
-    from fdanyone_rerun.person4d import PersonConfig
+    from fdanyone_rerun.person4d import PersonConfig, PersonObserver
 
 
 def _short(steps: int) -> "PersonConfig":
@@ -23,17 +23,30 @@ def _short(steps: int) -> "PersonConfig":
     return dataclasses.replace(PersonConfig().with_steps(steps), prior=False, preview_every=100, report_every=100)
 
 
+def _inline_observer(recording: rr.RecordingStream) -> "PersonObserver":
+    """Each training step logged into ``recording`` on the training thread, and nothing else (no logging thread)."""
+    from fdanyone_rerun.person4d import PersonObserver
+    from fdanyone_rerun.rerun_log import log_train_step
+
+    return PersonObserver(
+        on_stage=lambda _name: None,
+        on_matte=lambda _view, _mattes: None,
+        on_prior_view=lambda _view, _depth, _normals: None,
+        on_train_step=lambda step: log_train_step(step, recording),
+    )
+
+
 def test_the_person_goes_into_the_recording_only(example_run: Path, tmp_path: Path) -> None:
     from rerun.chunk import RrdReader
 
-    from fdanyone_rerun.person4d import inline_observer, log_person, train_person
+    from fdanyone_rerun.person4d import log_person, train_person
     from fdanyone_rerun.rerun_log import SPLATS, TRAIN_PREVIEW_FRONT, TRAIN_PREVIEW_SIDE, TRAIN_SCALARS, TRAIN_SPLATS
 
     before: set[Path] = set(example_run.rglob("*"))
     recording = rr.RecordingStream("fdanyone-rerun-test")
     recording.save(tmp_path / "person.rrd")
     lines: list[str] = []
-    person = train_person(example_run, _short(300), "example", report=lines.append, observer=inline_observer(recording))
+    person = train_person(example_run, _short(300), "example", report=lines.append, observer=_inline_observer(recording))
     log_person(person, recording)
     summary = person.summary
     recording.flush()

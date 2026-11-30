@@ -1,9 +1,11 @@
 """BiRefNet mattes through TensorRT: the fp16 snapshot exported once to ONNX and built into a cached, machine-local engine.
 
 The engine takes the exact input of the torch model in ``masks.predict_mattes`` (ImageNet-normalised fp16 crops at
-``MODEL_SIZE``), batches of up to ``MAX_BATCH`` (a shorter batch is zero-padded: the engine is static), and returns the
-last decoder logits, so the two are interchangeable there. ``load_matte_model`` takes the engine when this machine's cache already holds it and the torch model otherwise:
-a run never waits for an engine build (``build_engine`` / the ``fdanyone-birefnet-engine`` task builds it).
+``MODEL_SIZE``), in chunks of ``MAX_BATCH`` (a shorter one is zero-padded: the engine is static), and returns the last
+decoder logits, so the two are interchangeable there. ``load_matte_model`` builds the engine on first use, once per
+machine (ONNX export ~50 s on the CPU, engine build ~80 s on an RTX 5090), as the monorepo's other trtkit models do: the
+mattes then take 16 ms per frame instead of the torch model's 42 ms. When the engine cannot be built or loaded, the
+mattes run in torch.
 
 The snapshot's deformable convolutions (``torchvision.ops.deform_conv2d``, with a modulation mask) export as ONNX
 ``DeformConv`` (opset 19+), which the TensorRT ONNX parser maps onto its ``ModulatedDeformConv2d`` plugin.
@@ -11,9 +13,11 @@ The engine is static in the batch on purpose: an engine built from a dynamic-bat
 mattes at batch 8 but wrong ones (|p| differences up to 1.0 over ~70 % of pixels) at every other batch size.
 """
 
+import functools
 import os
+import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import torch
 from jaxtyping import Float16
@@ -24,6 +28,10 @@ from open4dgs.masks import MODEL_SIZE, MatteNet, load_birefnet
 if TYPE_CHECKING:
     import trtkit
 
+BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
+MatteBackend: TypeAlias = Literal["auto", "torch"]
+"""``auto``: the TensorRT engine on the current CUDA device, built on first use, and the torch model wherever the engine
+cannot be built or loaded; ``torch``: the torch model only."""
 MAX_BATCH: int = 8
 """The engine's batch (``predict_mattes``' default batch)."""
 ONNX_OPSET: int = 20
@@ -123,19 +131,14 @@ def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
     return build_once(path, build)
 
 
-def cached_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path | None:
-    """The engine of this snapshot when this machine has already built it; checks the caches only. None without trtkit."""
-    try:
-        from trtkit.trt_builder import cached_engine as find_engine
-    except ImportError:
-        return None
-    return find_engine(onnx_path(model_dir, cache_dir), engine_config(), cache_dir=cache_dir / "trt")
-
-
+@functools.cache
 def register_plugins() -> None:
-    """Load TensorRT's plugin library: the parser maps ``DeformConv`` onto its ``ModulatedDeformConv2d`` plugin, and an
-    engine holding that plugin deserialises only once the library is registered."""
-    import tensorrt
+    """Load TensorRT's plugin library, once per process: the parser maps ``DeformConv`` onto its ``ModulatedDeformConv2d``
+    plugin, and an engine holding that plugin deserialises only once the library is registered."""
+    try:
+        import tensorrt
+    except ImportError as error:  # the wrapper is installed (tensorrt_available) but its compiled binding does not load
+        raise RuntimeError(f"the TensorRT bindings do not import: {error}") from error
 
     trt: Any = tensorrt  # the compiled bindings have incomplete stubs (as in trtkit.trt_builder)
     if not trt.init_libnvinfer_plugins(trt.Logger(trt.Logger.WARNING), ""):
@@ -151,10 +154,8 @@ def build_engine(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
 
 
 class BiRefNetTrt:
-    """The engine behind the torch model's call: ``net(x)[-1]`` are the logits of the fp16 crops ``x``.
-
-    The logits are a view into the runtime's output buffer, valid until the next call (``predict_mattes`` reads each
-    batch's before it sends the next)."""
+    """The engine behind the torch model's call: ``net(x)[-1]`` are the logits of the fp16 crops ``x``, a batch of any
+    size (``trtkit.run_chunked`` feeds the static engine ``MAX_BATCH`` crops at a time)."""
 
     def __init__(self, engine: Path) -> None:
         from trtkit import TensorRtRuntime
@@ -163,13 +164,29 @@ class BiRefNetTrt:
         self.runtime = TensorRtRuntime(engine)
 
     def __call__(self, image: Float16[Tensor, "b 3 s s"]) -> list[Tensor]:
-        return [self.runtime({"image": image.contiguous()})["logits"]]
+        from trtkit import run_chunked
+
+        return [run_chunked(self.runtime, {"image": image.contiguous()})["logits"]]
 
 
-def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DEFAULT_CACHE_DIR) -> MatteNet:
-    """The cached TensorRT engine when this machine has one for the snapshot, else the torch model on ``device``.
+def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DEFAULT_CACHE_DIR, backend: MatteBackend = "auto") -> MatteNet:
+    """This snapshot's TensorRT engine on the current CUDA device, built on first use; the torch model on ``device``
+    with ``backend="torch"``, on another device (trtkit binds an engine to the current one), without TensorRT, or when
+    the engine cannot be built or loaded (the reason is printed)."""
+    from trtkit import tensorrt_available
 
-    The engine runs on the current CUDA device only (trtkit binds it there), so another ``device`` takes torch."""
-    current: bool = device.type == "cuda" and device.index in (None, torch.cuda.current_device())
-    engine: Path | None = cached_engine(model_dir, cache_dir) if current else None
-    return load_birefnet(model_dir, device) if engine is None else BiRefNetTrt(engine)
+    if backend == "torch" or device.type != "cuda" or not tensorrt_available() or device.index not in (None, torch.cuda.current_device()):
+        return load_birefnet(model_dir, device)
+    try:
+        return BiRefNetTrt(build_engine(model_dir, cache_dir))
+    except BeartypeException:
+        raise
+    except (RuntimeError, ValueError, OSError) as error:
+        print(
+            f"[open4dgs] the BiRefNet TensorRT engine failed ({type(error).__name__}: {error}); the mattes run in torch. "
+            f"A damaged engine under {cache_dir / 'trt'} can be deleted to rebuild it; --person.matte-backend torch / "
+            "--matte-backend torch skips TensorRT."
+        )
+    # Outside the handler: the exception's traceback, and the engine buffers its frames hold, are gone before torch
+    # allocates on the same GPU.
+    return load_birefnet(model_dir, device)

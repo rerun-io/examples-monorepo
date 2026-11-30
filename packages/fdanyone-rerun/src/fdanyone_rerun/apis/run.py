@@ -37,10 +37,11 @@ class Config:
     """What to generate."""
     previews: bool = True
     """Decode each denoising step's x_0 estimate with TAEW2.2 and log it (``previews/<NN>``)."""
-    train: bool = False
-    """Then train the 4D person on the views and log it as Animated SOG (``/world/person/splats``)."""
+    train: bool = True
+    """Then train the 4D person on the views and log it as Animated SOG (``/world/person/splats``); ``--no-train`` stops
+    after the views."""
     person: PersonConfig = field(default_factory=PersonConfig)
-    """The person's training, with ``--train``."""
+    """The person's training (unused with ``--no-train``)."""
 
 
 def main(config: Config) -> RunMetadata:

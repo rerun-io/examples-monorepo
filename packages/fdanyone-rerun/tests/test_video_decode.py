@@ -63,7 +63,7 @@ def test_the_example_clip_decodes_once_on_nvdec_and_stays_on_the_gpu() -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     if not EXAMPLE_VIDEO.is_file():
-        pytest.skip(f"needs the example clip {EXAMPLE_VIDEO}: pixi run -e fdanyone-rerun-dev fdanyone-download")
+        pytest.skip(f"needs the example clip {EXAMPLE_VIDEO}: pixi run -e fdanyone-rerun-dev _fdanyone-download")
     with CopyCounter() as copies:
         clip = decode_canonical_clip(EXAMPLE_VIDEO, num_frames=121)
         torch.cuda.synchronize()
