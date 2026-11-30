@@ -43,31 +43,12 @@ BODY_MESH_BATCH_ROWS: int = 32
 """Body mesh rows per chunk (``log_mesh_rows``): an SMPL row is 82 KB, an SMPL-X row 126 KB, so ~4 MB plus the triangle list."""
 
 
-class SparseComponentColumn(rr.ComponentColumn):
-    """One component batch on one row of a column, null on every other row.
+class MaskedComponentColumn(rr.ComponentColumn):
+    """A component column with a null on every row that ``present`` marks absent, so latest-at skips that row.
 
     ``rr.ComponentColumn`` builds its list array without a validity mask, so a zero-length row is an empty
     list, which latest-at returns as a value. A null row is skipped instead.
     """
-
-    def __init__(self, column: rr.ComponentColumn, *, row: int, num_rows: int) -> None:
-        count: int = len(column.component_batch.as_arrow_array())
-        super().__init__(column.descriptor, column.component_batch, lengths=[count if index == row else 0 for index in range(num_rows)])
-        self.row: int = row
-        self.num_rows: int = num_rows
-
-    def as_arrow_array(self) -> pa.Array:
-        """The laid-out column with every row but ``row`` null."""
-        dense: pa.ListArray = super().as_arrow_array()
-        return pa.ListArray.from_arrays(dense.offsets, dense.values, mask=pa.array([index != self.row for index in range(self.num_rows)]))
-
-    def partition(self, lengths: object) -> rr.ComponentColumn:
-        """Refuse: the inherited version rebuilds a dense column and turns the null rows into empty lists."""
-        raise TypeError("SparseComponentColumn is laid out once; repartitioning would drop its null rows")
-
-
-class MaskedComponentColumn(rr.ComponentColumn):
-    """A component column with a null on every row that ``present`` marks absent, so latest-at skips that row."""
 
     def __init__(self, column: rr.ComponentColumn, *, lengths: list[int], present: list[bool]) -> None:
         super().__init__(column.descriptor, column.component_batch, lengths=lengths)
@@ -80,7 +61,15 @@ class MaskedComponentColumn(rr.ComponentColumn):
 
     def partition(self, lengths: object) -> rr.ComponentColumn:
         """Refuse: the inherited version rebuilds a dense column and turns the null rows into empty lists."""
-        raise TypeError("MaskedComponentColumn is laid out once; repartitioning would drop its null rows")
+        raise TypeError(f"{type(self).__name__} is laid out once; repartitioning would drop its null rows")
+
+
+class SparseComponentColumn(MaskedComponentColumn):
+    """One component batch on one row of a column, null on every other row."""
+
+    def __init__(self, column: rr.ComponentColumn, *, row: int, num_rows: int) -> None:
+        count: int = len(column.component_batch.as_arrow_array())
+        super().__init__(column, lengths=[count if index == row else 0 for index in range(num_rows)], present=[index == row for index in range(num_rows)])
 
 
 def log_mesh_topology(recording: rr.RecordingStream, path: str, *, topology: UInt32[ndarray, "f 3"], albedo_factor: Rgba32Like) -> None:

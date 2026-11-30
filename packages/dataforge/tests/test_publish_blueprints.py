@@ -107,13 +107,13 @@ def test_the_table_is_the_preview_card_when_any_segment_has_a_preview_layer(serv
 def test_the_preview_table_is_built_from_the_table_fields() -> None:
     class Renamed(SelfcapDataset):
         def table_fields(self) -> TableFields:
-            return TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), hidden=("c",), sort_by="b")
+            return TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), sort_by="b")
 
     table = Renamed(SelfcapConfig()).preview_table_blueprint(["a", "b", "rerun_segment_id"])
     assert table.card_layout is not None and table.table_layout is not None
     assert [(column.source, column.name, column.visible) for column in table.card_layout.fields[1:]] == [
         ("a", "A", None), ("b", None, False), ("rerun_segment_id", None, False),
-    ], "c is hidden only once the table has it"
+    ], "every undeclared column the table has is hidden"
     assert [(column.source, column.name, column.visible) for column in table.table_layout.columns[1:]] == [
         ("b", "B", None), ("a", None, False), ("rerun_segment_id", None, False),
     ]

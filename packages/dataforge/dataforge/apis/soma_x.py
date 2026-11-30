@@ -114,7 +114,14 @@ def layer_properties(fits: dict[str, soma_x.HandFit], skeletons: dict[str, soma_
 
 
 def write_segment(
-    dataset: DataforgeDataset, fitters: dict[tuple[str, bool], HandFitter], identity: SequenceIdentity, pose: Path, target: Path, timer: SequenceTimer
+    dataset: DataforgeDataset,
+    fitters: dict[tuple[str, bool], HandFitter],
+    identity: SequenceIdentity,
+    pose: Path,
+    target: Path,
+    timer: SequenceTimer,
+    *,
+    device: str,
 ) -> None:
     """Read, fit and write one segment's ``hand_mesh`` layer, timed as ``read``, ``setup``, ``fit:<side>`` and ``write:hand_mesh``."""
     with timer.stage("read"):
@@ -124,7 +131,7 @@ def write_segment(
         key: tuple[str, bool] = (hand.side, hand.fix_left_shapedirs and hand.side == "left")
         if key not in fitters:
             with timer.stage("setup"):
-                fitters[key] = HandFitter(hand.side, mano_model=mano_model(hand.side), fix_left_shapedirs=key[1])
+                fitters[key] = HandFitter(hand.side, mano_model=mano_model(hand.side), fix_left_shapedirs=key[1], device=device)
         with timer.stage(f"fit:{hand.side}"):
             fits[hand.side] = fit_hand(fitters[key], hand)
     skeletons: dict[str, soma_x.HandSkeleton] = {
@@ -161,7 +168,7 @@ def main(config: Config) -> None:
         timer: SequenceTimer = SequenceTimer()
         error: str | None = None
         try:
-            write_segment(dataset, fitters, identity, pose, target, timer)
+            write_segment(dataset, fitters, identity, pose, target, timer, device=config.device)
         except BeartypeException:
             raise
         except Exception as failure:

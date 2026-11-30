@@ -121,10 +121,11 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
     register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
     table_path: Path = paths.blueprint_path(output_root, catalog_name, segment_table=True, stamp=stamp).resolve()
     columns: list[str] = entry.segment_table().schema().names
-    published: writing.PublishedColumns = writing.published_columns(dataset.table_fields(), columns)
+    published: writing.PublishedColumns
     if isinstance(table_layout, rrb.table.TableBlueprint):  # a dataset's own table, complete with its timeline and columns
         with writing.atomic_write(table_path) as temp_path:
             table_layout.save(catalog_name, str(temp_path))
+        published = writing.published_columns(dataset.table_fields(), columns)
     else:
         published = writing.save_table_blueprint(table_layout, table_path, timeline=schema.TIMELINE, fields=dataset.table_fields(), columns=columns)
     register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)

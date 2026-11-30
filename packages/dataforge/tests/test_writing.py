@@ -236,19 +236,19 @@ def test_save_table_blueprint_shows_the_declared_fields_and_hides_every_other_co
 def test_published_columns_applies_the_fields_to_the_columns_at_publish_time() -> None:
     from dataforge.writing import SEGMENT_LINK_COLUMN, PublishedColumns, TableField, TableFields, published_columns
 
-    fields = TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), hidden=("later", "a"), sort_by="b")
+    fields = TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), sort_by="b")
     assert published_columns(fields, ["a", "b", SEGMENT_LINK_COLUMN, "rerun_segment_id"]) == PublishedColumns(
         table_shown=(TableField("b", "B"),), cards_shown=(TableField("a", "A"),),
         table_hidden=("a", "rerun_segment_id"), cards_hidden=("b", "rerun_segment_id"), sort_by="b",
-    ), "a hidden column the table does not have yet is not named: the viewer refuses to project a missing column"  # fmt: skip
+    ), "only the columns the table has are named: the viewer refuses to project a missing column"  # fmt: skip
     assert published_columns(fields, ["a", "b", "later"]).table_hidden == ("a", "later")
     assert published_columns(fields, ["a"]).sort_by is None, "the table has no such column yet"
     assert published_columns(TableFields(), ["a"]) == PublishedColumns((), (), (), (), None), "a layout with no fields keeps the viewer default"
     assert published_columns(fields, ["b"]).cards_shown == (), "a declared field the table lacks is not named either"
 
 
-def test_save_table_blueprint_sorts_the_rows_and_hides_a_declared_column_only_once_the_table_has_it(tmp_path: Path) -> None:
-    """``sort_by`` and ``hidden`` apply to columns the table has; a later layer's column waits for the next publish."""
+def test_save_table_blueprint_sorts_the_rows_and_hides_an_undeclared_column_only_once_the_table_has_it(tmp_path: Path) -> None:
+    """``sort_by`` and the hidden columns are the columns the table has; a later layer's column waits for the next publish."""
     import rerun as rr
     import rerun.blueprint as rrb
 
@@ -258,7 +258,7 @@ def test_save_table_blueprint_sorts_the_rows_and_hides_a_declared_column_only_on
 
     def saved(name: str, columns: list[str]) -> dict[tuple[str, str], object]:
         target: Path = tmp_path / name
-        fields = TableFields(cards=(session,), table=(session,), hidden=("property:capture:collector",), sort_by=session.column)
+        fields = TableFields(cards=(session,), table=(session,), sort_by=session.column)
         save_table_blueprint(rrb.Blueprint(rrb.Spatial3DView(origin="/world")), target, timeline="video_time", fields=fields, columns=columns)
         reader: rrc.RrdReader = rrc.RrdReader(target)
         return {

@@ -1,5 +1,7 @@
 """SOMA-X hands fitted to posed MANO hands on the GPU, and the hand_mesh rows the soma_x step writes from them."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from jaxtyping import Float32
@@ -9,6 +11,25 @@ pytest.importorskip("soma", reason="SOMA-X is installed in the dataforge-soma-x 
 torch = pytest.importorskip("torch")
 
 from dataforge import soma_x  # noqa: E402
+
+
+@pytest.fixture
+def gpu_and_assets() -> None:
+    """Skip without a CUDA GPU, simplecv's MANO pickles or the pinned SOMA-X snapshot in the Hugging Face cache: never download in a test."""
+    import simplecv
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from dataforge.soma_x_fit import SOMA_X_FILES
+
+    data: Path = Path(simplecv.__file__).resolve().parent / "data"
+    missing: list[str] = [f"simplecv data/MANO_{side}.pkl" for side in ("LEFT", "RIGHT") if not (data / f"MANO_{side}.pkl").is_file()]
+    try:
+        snapshot_download(soma_x.SOMA_X_REPO_ID, revision=soma_x.SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True)
+    except LocalEntryNotFoundError:
+        missing.append(f"{soma_x.SOMA_X_REPO_ID}@{soma_x.SOMA_X_REVISION[:12]} in the Hugging Face cache")
+    if missing:
+        pytest.skip(f"needs local assets (the dataforge-soma-x task fetches them on its first fit): {', '.join(missing)}")
 
 
 def mano_hands(side: str, frames: int) -> tuple[Float32[ndarray, "10"], Float32[ndarray, "n 778 3"], Float32[ndarray, "n 21 3"]]:
@@ -27,9 +48,8 @@ def mano_hands(side: str, frames: int) -> tuple[Float32[ndarray, "10"], Float32[
 
 @pytest.mark.integration
 @pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.usefixtures("gpu_and_assets")
 def test_a_fit_lands_within_the_trust_bar_and_its_joints_on_manos(side: str) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("needs a CUDA GPU")
     from dataforge.soma_x_fit import HandFitter, mano_model
 
     betas, vertices, joints = mano_hands(side, 64)
@@ -44,9 +64,8 @@ def test_a_fit_lands_within_the_trust_bar_and_its_joints_on_manos(side: str) -> 
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("gpu_and_assets")
 def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("needs a CUDA GPU")
     from dataforge.apis.soma_x import fit_hand
     from dataforge.soma_x_fit import HandFitter, mano_model
 

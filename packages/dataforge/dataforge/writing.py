@@ -57,8 +57,6 @@ class TableFields:
     """Card body fields, below the title and the preview."""
     table: tuple[TableField, ...] = ()
     """Table columns after the recording link."""
-    hidden: tuple[str, ...] = ()
-    """Columns a layout with fields hides; named only once the segment table has them (``published_columns``)."""
     sort_by: str | None = None
     """Column that orders the rows, ascending; ignored when the table does not have it. None keeps the data order."""
 
@@ -83,8 +81,7 @@ class PublishedColumns:
 def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedColumns:
     """Resolve what each segment-table layout shows, hides and sorts by, among the columns the table has.
 
-    A layout with fields hides every column it does not declare, the system columns and ``fields.hidden`` too,
-    except the recording link. A layout with no fields hides nothing. A declared field, hidden column or sort column
+    A layout with fields hides every column it does not declare, the system columns too, except the recording link. A layout with no fields hides nothing. A declared field, hidden column or sort column
     the table does not have is left out; the next publish after a layer adds it names it.
 
     Args:
@@ -94,9 +91,7 @@ def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedC
 
     def hidden(shown: tuple[TableField, ...]) -> tuple[str, ...]:
         declared: set[str] = {field.column for field in shown}
-        # ``fields.hidden`` only where the table has the column: a blueprint naming a missing column does not load.
-        listed: tuple[str, ...] = (*columns, *(column for column in fields.hidden if column in columns))
-        return tuple(column for column in dict.fromkeys(listed) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
+        return tuple(column for column in dict.fromkeys(columns) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
 
     present: set[str] = set(columns)
     return PublishedColumns(
