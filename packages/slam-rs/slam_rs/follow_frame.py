@@ -5,8 +5,8 @@ frame is the rig's position with a rotation about the world's up axis only, so a
 level. Its heading is the direction of travel on the ground plane, low-passed, and held while the rig stands still:
 a lens on a stick points anywhere, the walk does not.
 
-It is per run, under ``/world/runs/<run>`` (:func:`follow_entity`): the replay writes the raw VIO run's as it goes and
-the final run's once it is known (:mod:`slam_rs.vio_log`); the catalog layer writes both (:mod:`slam_rs.catalog_layer`).
+It is per run, under ``/world/runs/<run>`` (:func:`follow_entity`): :func:`slam_rs.catalog_layer.log_layer` writes both runs'
+from the finished trajectories, for the catalog layer and the replay alike.
 """
 
 from dataclasses import dataclass

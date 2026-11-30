@@ -17,7 +17,7 @@ import rerun as rr
 from simplecv.catalog_video_reader import DecodeRequest, select_decode_device
 from simplecv.rerun_log_utils import RerunTyroConfig
 
-from slam_rs import BackendRequest, GbaRequest, _core
+from slam_rs import BackendRequest, GbaRequest, Profile, _core
 from slam_rs.catalog_feed import (
     DEFAULT_WINDOW_S,
     ROBOCAP_RIG,
@@ -67,7 +67,7 @@ class Config:
     """Replay every n-th frameset. Every frame is still decoded: decimated AV1 decode is unreliable."""
     window_s: float = DEFAULT_WINDOW_S
     """Longest time window fetched from the catalog in one round trip."""
-    profile: Literal["reference", "fast"] = "fast"
+    profile: Profile = "fast"
     """Config overlay applied before tracking."""
     backend: BackendRequest = "auto"
     """Where the frontend's pyramid, patch build and KLT tracker run.
@@ -216,7 +216,7 @@ def main(config: Config) -> None:
     estimate: Trajectory = run.estimate
     # The final run: the GBA on the map after loops and PGO, then the raw VIO re-anchored on its keyframes (the raw
     # VIO itself with the back end off). A failed GBA falls back to the map after loops and PGO.
-    final: Trajectory = estimate if run.final is None else run.final
+    final: Trajectory = run.final_or_estimate
     if run.gba_failure is not None:
         print(f"global BA: failed: {run.gba_failure}")
     print(f"{len(estimate)} tracked poses")

@@ -64,6 +64,7 @@ from datafusion import DataFrame
 from jaxtyping import Bool, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
+from simplecv.catalog_calibration import DISTORTION_COEFFICIENTS_COMPONENT, DISTORTION_MODEL_COMPONENT
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import CatalogVideoReader, SharedChunks, StreamIndex, StreamPackets, read_video_index, time_window
 from simplecv.imu_calibration import ImuCalibration
@@ -90,9 +91,6 @@ from slam_rs.catalog_calibration import (
 )
 from slam_rs.catalog_calibration import (
     imu_calib as imu_calib,
-)
-from slam_rs.catalog_calibration import (
-    scale_principal_point as scale_principal_point,
 )
 from slam_rs.catalog_timing import (
     ImuStream as ImuStream,
@@ -378,8 +376,8 @@ def read_camera_statics(statics: pa.Table, entity: str) -> CameraStatics:
     """
     optional_radius: str = f"{entity}:distortion_valid_radius"
     return CameraStatics(
-        distortion_model=_static_string(statics, f"{entity}/pinhole:simplecv.components.DistortionModel"),
-        distortion_coefficients=_static_values(statics, f"{entity}/pinhole:simplecv.components.DistortionCoefficients"),
+        distortion_model=_static_string(statics, f"{entity}/pinhole:{DISTORTION_MODEL_COMPONENT}"),
+        distortion_coefficients=_static_values(statics, f"{entity}/pinhole:{DISTORTION_COEFFICIENTS_COMPONENT}"),
         image_from_camera=_static_values(statics, f"{entity}/pinhole:Pinhole:image_from_camera"),
         resolution_wh=_static_values(statics, f"{entity}/pinhole:Pinhole:resolution"),
         transform_mat3x3=_static_values(statics, f"{entity}:Transform3D:mat3x3"),

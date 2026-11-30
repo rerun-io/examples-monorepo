@@ -4,13 +4,12 @@ import hashlib
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import orjson
 from serde import coerce, serde
 from serde.json import to_json
 
-from slam_rs import BackendRequest, Lane, _core
+from slam_rs import BackendRequest, Lane, Profile, _core
 from slam_rs.catalog_feed import CatalogSegment, resolve_catalog_segments
 from slam_rs.config import SlamConfig, load_slam_config
 from slam_rs.machine import Machine, this_machine, this_peak_rss_mb
@@ -76,7 +75,7 @@ def measure(
     settings: SlamConfig,
     segment: ReferenceSegment,
     lane: Lane = "cpu",
-    profile: Literal["reference", "fast"] = "fast",
+    profile: Profile = "fast",
     catalog: str | None = None,
     source: CatalogSegment | None = None,
 ) -> ClipResult:
@@ -163,7 +162,7 @@ class GateReport:
     """Measuring host."""
     lane: Lane
     """Execution lane."""
-    profile: Literal["reference", "fast"]
+    profile: Profile
     """Configuration overlay."""
     core_sha256: str
     """Extension digest."""
@@ -177,7 +176,7 @@ class GateReport:
 class Config:
     """Score selected catalog segments."""
 
-    profile: Literal["reference", "fast"] = "fast"
+    profile: Profile = "fast"
     """Configuration overlay."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml."""

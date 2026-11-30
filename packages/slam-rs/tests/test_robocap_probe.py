@@ -24,7 +24,6 @@ from slam_rs.catalog_feed import (
     CatalogSegment,
     camera_calib,
     open_segment,
-    scale_principal_point,
 )
 from slam_rs.config import SlamConfig
 from slam_rs.reference import Benchmarks, RobocapSession
@@ -145,9 +144,12 @@ def test_downscaling_the_recording_reproduces_basalts_own_calibration(settings: 
 
 def test_the_principal_point_scales_by_the_pixel_centre() -> None:
     """`(c + 0.5) / d - 0.5`, not `c / d`: the converter's convention, and half a pixel apart."""
-    assert scale_principal_point(999.4402, 2) == pytest.approx(499.4701)
-    assert scale_principal_point(999.4402, 3) == pytest.approx(332.8134, abs=1e-4)
-    assert scale_principal_point(999.4402, 1) == 999.4402
+    full = camera_calib(0, robocap_statics(), 1)
+    for downscale in (2, 3):
+        scaled = camera_calib(0, robocap_statics(), downscale)
+        assert scaled.cx == pytest.approx((full.cx + 0.5) / downscale - 0.5, abs=1e-9)
+        assert scaled.cy == pytest.approx((full.cy + 0.5) / downscale - 0.5, abs=1e-9)
+        assert scaled.cx != pytest.approx(full.cx / downscale, abs=1e-3)
 
 
 def test_a_downscale_below_one_is_refused() -> None:

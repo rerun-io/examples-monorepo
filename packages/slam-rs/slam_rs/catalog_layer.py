@@ -21,22 +21,22 @@ from simplecv.rerun_blueprints import trajectory_frame
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 from simplecv.stage_times import StageTimes
 
-from slam_rs import _core
+from slam_rs import Profile, _core
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.config import config_text_sha256
 from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
 from slam_rs.stage_diagnostics import StageDiagnostics, log_input_index
-from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M
+from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M, VIO
 from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, SegmentRun, drive
 from slam_rs.trajectory import Trajectory, shift_clock
 from slam_rs.vio_log import COLOR_DOWNSCALE, IMAGE_PLANE_M, VioLogger, dataset_videos, log_rig
 
-POSE_SOURCE: str = "slam_rs"
+POSE_SOURCE: str = schema.SLAM_RS_SOURCE
 """Catalog layer name, and DataForge run name of the final (optimised, non-causal) trajectory."""
-VIO_SOURCE: str = "slam_rs_vio"
+VIO_SOURCE: str = schema.SLAM_RS_VIO_SOURCE
 """DataForge run name of the raw causal VIO trajectory, in the same layer."""
 RIG_AXIS_LENGTH_M: float = 0.1
 """Axes drawn at each run's rig, metres."""
@@ -65,7 +65,7 @@ def track_layer(
     calibration: _core.Calibration,
     run_gba: bool,
     detail: LayerDetail,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     animate_base_rig: bool,
     strict: bool,
     max_framesets: int | None = None,
@@ -108,7 +108,7 @@ def track_layer(
             diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
             vio.enable_stage_diagnostics()
             log_input_index(rec, feed, stop_ns, max_framesets)
-            log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
+            log_rig(feed.cameras, f"{VIO}/imu_prediction/rig", recording=rec)
         else:
             feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE, timings=timings)
         logger: VioLogger = VioLogger(
@@ -150,12 +150,12 @@ def track_layer(
                 estimator_times, run.estimate.xyzw(), result.keyframe_t_ns, result.keyframe_poses_before_gba,
             )
             rec.log(f"{MAP}/pgo/trajectory", rr.LineStrips3D([corrected[:, :3]], colors=CORRECTED_COLOR), static=True)
-            final: Trajectory = run.estimate if run.final is None else run.final
+            final: Trajectory = run.final_or_estimate
             rec.log(f"{STATS}/path_separation", rr.AnyValues(
                 max_vertical_pgo_from_vio_m=float(np.max(np.abs(corrected[:, 2] - run.estimate.position_m[:, 2]))),
                 max_vertical_gba_from_pgo_m=float(np.max(np.abs(final.position_m[:, 2] - corrected[:, 2]))),
             ), static=True)
-        walk: Float64[ndarray, "n 3"] = (run.estimate if run.final is None else run.final).position_m
+        walk: Float64[ndarray, "n 3"] = run.final_or_estimate.position_m
         if len(walk):
             rec.log(MAP_FRAME, trajectory_frame(walk, aspect=1.3).transform(), static=True)
         rec.log(f"{STATS}/color_sampling", rr.AnyValues(
@@ -171,7 +171,7 @@ def track_layer(
               walk_span_ns=(int(feed.frame_t_ns[0]) - cam_offset_ns, int(feed.frame_t_ns[-1]) - cam_offset_ns), strict=strict,
               mask_entities=() if feed.masks is None else feed.masks.entities)
     if stage is not None:
-        stage.finish(shift_clock(run.estimate if run.final is None else run.final, -feed.export_offset_ns), run.map_result)
+        stage.finish(shift_clock(run.final_or_estimate, -feed.export_offset_ns), run.map_result)
     return LayerRun(run=run, stage=stage)
 
 
@@ -181,7 +181,7 @@ def write_layer(
     run: SegmentRun,
     *,
     clock_offset_ns: int,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     backend: str,
     decoder: str = "cpu",
     animate_base_rig: bool = False,
@@ -199,7 +199,7 @@ def log_layer(
     run: SegmentRun,
     *,
     clock_offset_ns: int,
-    profile: Literal["fast", "reference"],
+    profile: Profile,
     backend: str,
     decoder: str = "cpu",
     detail: LayerDetail = "poses",
@@ -250,7 +250,7 @@ def log_layer(
         raise ValueError(problem)
     if problem is not None:
         print(f"warning: {problem}")
-    final: Trajectory = run.estimate if run.final is None else run.final
+    final: Trajectory = run.final_or_estimate
     if not np.array_equal(final.t_ns, run.estimate.t_ns):
         raise ValueError("the final trajectory must have the raw VIO's timestamps")
     if len(run.estimate) == 0:

@@ -1,7 +1,7 @@
 """The global BA's Rerun layer (PR d2): what :meth:`slam_rs._core.Vio.finish_map` returns, drawn beside the raw VIO.
 
-The raw VIO stays where it is (``/world/runs/slam_rs/{rig,trajectory,path}``); the GBA-corrected keyframes go to their own
-entities under the same run, so its alignment transform places both in the dataset's world. The LM attempts go to
+The raw VIO is its own run (``/world/runs/slam_rs_vio``); the GBA-corrected keyframes go to their own entities under the
+final run (``/world/runs/slam_rs``), so that run's alignment transform places them in the dataset's world. The LM attempts go to
 ``/stats/gba`` on their own ``gba_attempt`` timeline, so the deep page can plot the convergence without a rerun.
 """
 

@@ -1,6 +1,6 @@
 //! Visual-inertial odometry core consuming grayscale images and IMU samples.
 //! Python catalog, evaluation and logging live in `slam_rs`; bindings live in
-//! `slam-rs-py`. The CLI currently provides only `version`.
+//! `slam-rs-py`; `slam-rs-cli` replays catalog segments and local clips without Python.
 //! [`Vio`] buffers IMU samples and processes frames synchronously, returning final
 //! values with deterministic replay (D17). GPU frontend support is feature-gated;
 //! [`select_backend`] is the one place a tool chooses between the two frontends,

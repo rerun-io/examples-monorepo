@@ -10,14 +10,14 @@ import warnings
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 from jaxtyping import Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
-from slam_rs import BackendRequest, _core
+from slam_rs import BackendRequest, Profile, _core
 from slam_rs.catalog_calibration import ImuCalib
 from slam_rs.catalog_feed import DEFAULT_WINDOW_S, ROBOCAP_RIG, CameraCalib, CatalogSegment, Frameset, SegmentFeed, dataset_rig, open_segment
 from slam_rs.config import SlamConfig, config_text_sha256
@@ -237,6 +237,10 @@ class SegmentRun:
     gba_keyframes: Trajectory | None = None
     """The map keyframes after the global BA (:func:`slam_rs.gba_log.gba_keyframes`), on the exported device clock; None when the GBA did not run."""
 
+    @property
+    def final_or_estimate(self) -> Trajectory:
+        """The final trajectory, or the raw VIO with the back end off."""
+        return self.estimate if self.final is None else self.final
 
     def uncovered(self) -> int:
         """Framesets that never got the inertial samples that cover them: a run a tool refuses to export."""
@@ -405,7 +409,7 @@ def run_segment(
     window_s: float | None = None,
     max_framesets: int | None = None,
     backend: BackendRequest = "auto",
-    profile: Literal["reference", "fast"] = "fast",
+    profile: Profile = "fast",
     catalog: str | None = None,
     source: CatalogSegment | None = None,
 ) -> SegmentRun:
@@ -429,7 +433,7 @@ def run_segment(
 
 
 def robocap_estimator_files(
-    settings: SlamConfig, profile: Literal["reference", "fast"] = "reference"
+    settings: SlamConfig, profile: Profile = "reference"
 ) -> tuple[_core.Calibration, _core.VioConfig, str]:
     """Read the RoboCap calibration and profiled configuration named by the settings.
 
@@ -496,7 +500,7 @@ def run_robocap(
     session: RobocapSession,
     seconds: float = 0.0,
     window_s: float = DEFAULT_WINDOW_S,
-    profile: Literal["reference", "fast"] = "fast",
+    profile: Profile = "fast",
     catalog: str | None = None,
     backend: BackendRequest = "auto",
 ) -> SegmentRun:

@@ -7,16 +7,16 @@ from functools import partial
 from pathlib import Path
 from tempfile import mkdtemp
 from time import perf_counter
-from typing import Literal
 
 from dataforge.writing import atomic_recording
-from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
+from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.error_utils import catch_and_log_exceptions
+from simplecv.catalog_layers import register_layer
 from simplecv.catalog_video_reader import DecodeDevice, DecodeRequest, select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 from simplecv.stage_times import StageTimes
 
-from slam_rs import BackendRequest, _core
+from slam_rs import BackendRequest, Profile, _core
 from slam_rs.catalog_feed import (
     ROBOCAP_RIG,
     CatalogSegment,
@@ -42,7 +42,7 @@ class Config:
     """This dataset's results directory, visible at the same path to this host and the catalog server."""
     catalog: str | None = None
     """Catalog URL; defaults to slam.toml."""
-    profile: Literal["fast", "reference"] = "fast"
+    profile: Profile = "fast"
     """Estimator configuration profile."""
     backend: BackendRequest = "auto"
     """Frontend: auto runs the GPU when this host can, otherwise the CPU with one warning; gpu fails instead; cpu forces it."""
@@ -78,7 +78,7 @@ def main(config: Config) -> None:
     dataset_name: str = config.segment.split("__", 1)[0]
     dataset: DatasetEntry = CatalogClient(catalog_url).get_dataset(dataset_name)
     if config.publish:
-        dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
+        register_layer(dataset, [output], POSE_SOURCE)
     print(f"{'Registered' if config.publish else 'Wrote'} {output}")
     print(dataset.segment_url(config.segment))
 

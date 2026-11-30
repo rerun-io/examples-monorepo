@@ -13,6 +13,7 @@ from slam_rs import _core
 from slam_rs.catalog_feed import SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import camera_entity, track_colors
+from slam_rs.rig import TIMELINE
 from slam_rs.stage_schema import AXIS_COLORS, EVENTS, MAP, STATS, VIO
 from slam_rs.tracking import DroppedFrameset
 
@@ -30,7 +31,7 @@ def log_input_index(recording: rr.RecordingStream, feed: SegmentFeed, stop_ns: i
         selected = selected[:max_framesets]
     times: Int64[ndarray, " n"] = feed.frame_t_ns[selected] - feed.imu.cam_time_offset_ns
     index: list[rr.TimeColumn] = [
-        rr.TimeColumn("video_time", duration=times.astype("timedelta64[ns]")),
+        rr.TimeColumn(TIMELINE, duration=times.astype("timedelta64[ns]")),
         rr.TimeColumn("slam_frame_index", sequence=selected),
     ]
     member_times: Int64[ndarray, "n c"] = feed.member_timestamps(feed.frame_t_ns[selected])
@@ -47,7 +48,7 @@ def log_input_index(recording: rr.RecordingStream, feed: SegmentFeed, stop_ns: i
     recording.send_columns(
         f"{STATS}/input/frameset_interval_ms",
         indexes=[
-            rr.TimeColumn("video_time", duration=times[1:].astype("timedelta64[ns]")),
+            rr.TimeColumn(TIMELINE, duration=times[1:].astype("timedelta64[ns]")),
             rr.TimeColumn("slam_frame_index", sequence=selected[1:]),
         ],
         columns=rr.Scalars.columns(scalars=np.diff(times) * 1e-6),
@@ -144,8 +145,9 @@ class StageDiagnostics:
         if snapshot.took_keyframe:
             reason: str = "support vote" if snapshot.keyframe_vote else "requested or initialization"
             self.columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"Keyframe · {reason} · {connected}/{total} connected")
-        if len(snapshot.marginalized):
-            self.columns.add(f"{STATS}/window/events", rr.TextLog.columns, t_ns, text=f"Marginalized {len(snapshot.marginalized)} window frames")
+        marginalized: int = len(snapshot.marginalized)
+        if marginalized:
+            self.columns.add(f"{STATS}/window/events", rr.TextLog.columns, t_ns, text=f"Marginalized {marginalized} window frames")
         for eviction in stage.evictions:
             self.columns.add(
                 f"{STATS}/window/events", rr.TextLog.columns, t_ns,
