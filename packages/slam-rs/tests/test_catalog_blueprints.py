@@ -34,7 +34,8 @@ def test_named_blueprints_leave_activation_to_the_catalog(tmp_path: Path) -> Non
     assert "robocap" in dump
     assert "/world/rig_00/cam_04/pinhole/keypoints" in dump
     assert "/world/rig_00/cam_04/pinhole/video" in dump
-    assert "slam_sync_video" not in dump
+    assert "/world/rig_00/cam_04/pinhole/slam_sync_video" in dump
+    assert "VideoFrameReference:draw_order" in dump
     assert "/world/runs/slam_rs/framing" not in dump
     assert "/world/rig_00/cam_02/pinhole/keypoints" not in dump
 

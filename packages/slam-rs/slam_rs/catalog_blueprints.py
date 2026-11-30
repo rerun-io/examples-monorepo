@@ -22,18 +22,24 @@ FOLLOW_EYE = rrb.EyeControls3D(
 )
 
 
-def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool = False, synced: bool = False) -> rrb.Grid:
+def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool = False, base_fallback: bool = False) -> rrb.Grid:
     """Build one image-plane view per recorded camera index."""
     views: list[rrb.Spatial2DView] = []
     for index, position in enumerate(positions):
         plane: str = f"{RIG}/cam_{position:02d}/pinhole"
-        contents: list[str] = [f"{plane}/slam_sync_video" if synced else f"{plane}/video"]
-        if tracks:
-            contents.append(f"{plane}/keypoints")
+        base: str = f"{plane}/video"
+        synced: str = f"{plane}/slam_sync_video"
+        contents: list[str] = [synced, f"{plane}/keypoints"] if tracks else [base]
+        overrides: dict[EntityPathLike, VisualizerLike] = {}
+        if base_fallback:
+            # Prefer the estimator's exact lens stamp. Older layers only have the base stream.
+            contents.append(base)
+            overrides[base] = rr.VideoStream.from_fields(draw_order=-21)
+            overrides[synced] = rr.VideoFrameReference.from_fields(draw_order=-20)
         if tails:
             contents.append(f"{plane}/slam_tracks")
         state: str = " · blue tracked, amber new, green matched" if tracks and tails and index == 0 else ""
-        views.append(rrb.Spatial2DView(origin=plane, contents=contents, name=f"Camera {position:02d}{state}"))
+        views.append(rrb.Spatial2DView(origin=plane, contents=contents, name=f"Camera {position:02d}{state}", overrides=overrides))
     return rrb.Grid(*views, grid_columns=min(2, max(1, len(views))))
 
 
@@ -105,11 +111,11 @@ def catalog_blueprints(
     ]
     layouts: tuple[tuple[str, rrb.Container], ...] = (
         (OVERVIEW, rrb.Vertical(
-            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True), camera_grid(tracked, tracks=True), column_shares=[2, 1]),
+            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True), camera_grid(tracked, tracks=True, base_fallback=True), column_shares=[2, 1]),
             event_view(), row_shares=[4, 1],
         )),
         ("Front end", rrb.Vertical(
-            camera_grid(tracked, tracks=True, tails=True, synced=True),
+            camera_grid(tracked, tracks=True, tails=True),
             rrb.Horizontal(
                 rrb.Tabs(*(rrb.TimeSeriesView(origin=f"{STATS}/frontend/cam_{i:02d}", name=f"Camera {i:02d} · feature counts") for i in tracked)),
                 rrb.TimeSeriesView(origin="/stats/vio/stage_ms", contents=[f"/stats/vio/stage_ms/frontend_{stage}" for stage in ("pyramid", "detect", "track", "stereo", "imu")], name="Frontend timing (ms)"),
