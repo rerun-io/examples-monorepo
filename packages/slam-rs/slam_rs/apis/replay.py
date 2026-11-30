@@ -216,7 +216,7 @@ def main(config: Config) -> None:
     estimate: Trajectory = run.estimate
     # The final run: the GBA on the map after loops and PGO, then the raw VIO re-anchored on its keyframes (the raw
     # VIO itself with the back end off). A failed GBA falls back to the map after loops and PGO.
-    final: Trajectory = estimate if run.final is None else run.final
+    final: Trajectory = run.final_or_estimate
     if run.gba_failure is not None:
         print(f"global BA: failed: {run.gba_failure}")
     print(f"{len(estimate)} tracked poses")

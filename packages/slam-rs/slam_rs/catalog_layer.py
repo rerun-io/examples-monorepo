@@ -150,12 +150,12 @@ def track_layer(
                 estimator_times, run.estimate.xyzw(), result.keyframe_t_ns, result.keyframe_poses_before_gba,
             )
             rec.log(f"{MAP}/pgo/trajectory", rr.LineStrips3D([corrected[:, :3]], colors=CORRECTED_COLOR), static=True)
-            final: Trajectory = run.estimate if run.final is None else run.final
+            final: Trajectory = run.final_or_estimate
             rec.log(f"{STATS}/path_separation", rr.AnyValues(
                 max_vertical_pgo_from_vio_m=float(np.max(np.abs(corrected[:, 2] - run.estimate.position_m[:, 2]))),
                 max_vertical_gba_from_pgo_m=float(np.max(np.abs(final.position_m[:, 2] - corrected[:, 2]))),
             ), static=True)
-        walk: Float64[ndarray, "n 3"] = (run.estimate if run.final is None else run.final).position_m
+        walk: Float64[ndarray, "n 3"] = run.final_or_estimate.position_m
         if len(walk):
             rec.log(MAP_FRAME, trajectory_frame(walk, aspect=1.3).transform(), static=True)
         rec.log(f"{STATS}/color_sampling", rr.AnyValues(
@@ -171,7 +171,7 @@ def track_layer(
               walk_span_ns=(int(feed.frame_t_ns[0]) - cam_offset_ns, int(feed.frame_t_ns[-1]) - cam_offset_ns), strict=strict,
               mask_entities=() if feed.masks is None else feed.masks.entities)
     if stage is not None:
-        stage.finish(shift_clock(run.estimate if run.final is None else run.final, -feed.export_offset_ns), run.map_result)
+        stage.finish(shift_clock(run.final_or_estimate, -feed.export_offset_ns), run.map_result)
     return LayerRun(run=run, stage=stage)
 
 
@@ -250,7 +250,7 @@ def log_layer(
         raise ValueError(problem)
     if problem is not None:
         print(f"warning: {problem}")
-    final: Trajectory = run.estimate if run.final is None else run.final
+    final: Trajectory = run.final_or_estimate
     if not np.array_equal(final.t_ns, run.estimate.t_ns):
         raise ValueError("the final trajectory must have the raw VIO's timestamps")
     if len(run.estimate) == 0:

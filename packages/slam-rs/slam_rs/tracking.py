@@ -237,6 +237,10 @@ class SegmentRun:
     gba_keyframes: Trajectory | None = None
     """The map keyframes after the global BA (:func:`slam_rs.gba_log.gba_keyframes`), on the exported device clock; None when the GBA did not run."""
 
+    @property
+    def final_or_estimate(self) -> Trajectory:
+        """The final trajectory, or the raw VIO with the back end off."""
+        return self.estimate if self.final is None else self.final
 
     def uncovered(self) -> int:
         """Framesets that never got the inertial samples that cover them: a run a tool refuses to export."""
