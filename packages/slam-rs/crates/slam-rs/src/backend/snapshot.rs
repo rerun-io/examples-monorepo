@@ -4,7 +4,7 @@
 
 use super::pgo::PgoRun;
 use super::{
-    CullCounts, KeyframeMap, LoopCounts, LoopOutcome, MapBackend, MapStats, PoseGraphEdge,
+    CullCounts, KeyframeMap, LoopCounts, MapBackend, MapStats, PoseGraphEdge,
 };
 use crate::lie::Se3;
 use crate::types::{FrameId, LandmarkId};
@@ -100,11 +100,9 @@ pub struct SnapshotLoop {
     pub current: FrameId,
     /// The keyframe it closes with.
     pub candidate: FrameId,
-    /// Its landmarks were fused, at once or after a pose-graph optimization
-    /// (`false`: left unapplied, the optimization off or refused).
+    /// Its landmarks were fused, at once or after a pose-graph optimization.
     pub fused: bool,
-    /// Translation of `T_map^-1 T_pnp` when it was verified, metres
-    /// ([`LoopEvent::drift_m`](super::loop_closing::LoopEvent::drift_m)).
+    /// Translation of `T_map^-1 T_pnp` when it was verified, metres.
     pub drift_m: f64,
     /// Its rotation angle, degrees.
     pub drift_deg: f64,
@@ -236,26 +234,8 @@ impl MapBackend {
             .collect()
     }
 
-    /// Verified loops whose two keyframes are still in the map, oldest first.
+    /// Applied loop edges whose two keyframes are still in the map.
     fn snapshot_loops(&self) -> Vec<SnapshotLoop> {
-        let keyframes = self.map.keyframes();
-        self.loops
-            .iter()
-            .flat_map(|loops| loops.events())
-            .filter(|event| {
-                keyframes.contains_key(&event.detection.current)
-                    && keyframes.contains_key(&event.detection.candidate)
-            })
-            .map(|event| SnapshotLoop {
-                current: event.detection.current,
-                candidate: event.detection.candidate,
-                fused: matches!(
-                    event.outcome,
-                    LoopOutcome::Fused { .. } | LoopOutcome::Optimized { .. }
-                ),
-                drift_m: event.drift_m,
-                drift_deg: event.drift_deg,
-            })
-            .collect()
+        self.loops.iter().flat_map(|loops| loops.live_edges()).collect()
     }
 }

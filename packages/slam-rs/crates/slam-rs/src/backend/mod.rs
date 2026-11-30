@@ -32,7 +32,7 @@ use crate::types::{FrameId, LandmarkId};
 pub use anchor::{AnchorError, reanchor, reanchor_arrays};
 pub use covisibility::{CovisibilityGraph, PoseGraphEdge, PoseGraphEdgeKind};
 pub use gba::{GbaDriverError, GbaRig, GbaRun, MapResult};
-pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopEvent, LoopOutcome};
+pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopOutcome};
 pub use map::{KeyframeMap, MapKeyframe, MapLandmark, MapStats};
 pub use pgo::{PgoRun, PgoState};
 pub use runner::{BackendCounters, BackendRunner, BackendView, BackendWork};
