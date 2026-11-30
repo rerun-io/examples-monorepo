@@ -792,6 +792,9 @@ def fastest_frame_times(frame_times: Sequence[Int64[ndarray, " f"]]) -> Int64[nd
 def read_frame_times(base_rrd: Path, rig: int, num_cameras: int) -> Int64[ndarray, " f"]:
     """The fastest camera's frame times (``fastest_frame_times``), read back out of a base layer's ``VideoStream`` stamps.
 
+    Only the stamp column of each sample chunk is read (``classify_video_chunk``); the packets stay in their chunks,
+    unlike ``read_video_stream``, which builds a view per packet.
+
     Args:
         base_rrd: A base-layer rrd whose cameras ``0 .. num_cameras - 1`` of ``rig`` carry a ``VideoStream``.
         rig: The rig the cameras belong to.
@@ -800,8 +803,12 @@ def read_frame_times(base_rrd: Path, rig: int, num_cameras: int) -> Int64[ndarra
     Returns:
         Stamps on ``video_time``, int64 ns, ascending.
     """
-    store: rrc.LazyStore = rrc.RrdReader(base_rrd).store()
-    return fastest_frame_times([read_video_stream(store, schema.video_path(rig, cam)).times for cam in range(num_cameras)])
+    stamps: dict[str, list[Int64[ndarray, " c"]]] = {schema.video_path(rig, cam): [] for cam in range(num_cameras)}
+    for chunk in rrc.RrdReader(base_rrd).store().stream().filter(is_static=False, content=list(stamps)).to_chunks():
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        if chunk.entity_path in stamps and classify_video_chunk(batch) == "sample":
+            stamps[chunk.entity_path].append(batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy())
+    return fastest_frame_times([np.sort(np.concatenate(chunks)) for chunks in stamps.values()])
 
 
 def log_gt_path(

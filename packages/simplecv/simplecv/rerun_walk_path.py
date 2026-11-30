@@ -51,6 +51,9 @@ RING_POINTS: Final[int] = 49
 PATH_MAX_POINTS: Final[int] = 20_000
 """Most poses a whole path keeps. A path's cost is its point count: 733,691 points (an MSD session's 1 kHz gt) took 3.4 ms of
 every viewer frame over two 3D views, 23,885 about 0.1 ms; 20,000 keeps a 13-minute session at 25 points a second."""
+TRAIL_RATE_TOLERANCE: Final[float] = 0.05
+"""How much faster than the camera a track may run and still keep one row per pose: clock drift and jitter between two
+streams at the same nominal rate, not a faster sensor."""
 TRAIL_FALLBACK_PERIOD_NS: Final[int] = 33_333_333
 """Spacing of a trail's rows when the caller has no camera frame times: 30 rows a second from the first pose."""
 
@@ -80,8 +83,9 @@ def trail_row_ends(t_ns: Int64[ndarray, " n"], frame_times_ns: Int64[ndarray, " 
     """The last pose of each trail row: one row per camera frame, holding the poses after the previous frame up to this one.
 
     A pose at a frame's own time belongs to that frame; the poses after the last frame close one more row; a frame with no
-    pose gets no row. A track with fewer than two poses per frame (median intervals) keeps one row per pose: it is
-    already at the camera's rate, and grouping it would only merge the odd pair of poses its clock jitter puts in one frame.
+    pose gets no row. A track no faster than the camera (median intervals, within ``TRAIL_RATE_TOLERANCE``) keeps one row
+    per pose: it is already at the camera's rate, and grouping it would only merge the odd pair of poses its clock jitter
+    puts in one frame. A single frame has no rate to compare against and only splits the track at it.
 
     Args:
         t_ns: Pose times, ascending.
@@ -92,9 +96,11 @@ def trail_row_ends(t_ns: Int64[ndarray, " n"], frame_times_ns: Int64[ndarray, " 
         Indices into ``t_ns``, ascending; the last is always the last pose.
     """
     every_pose: Int64[ndarray, " n"] = np.arange(len(t_ns), dtype=np.int64)
+    if len(t_ns) < 2:
+        return every_pose
     if frame_times_ns is None:
         frame_times_ns = np.arange(t_ns[0], t_ns[-1] + TRAIL_FALLBACK_PERIOD_NS, TRAIL_FALLBACK_PERIOD_NS, dtype=np.int64)
-    if len(t_ns) < 2 or len(frame_times_ns) < 2 or 2 * np.median(np.diff(t_ns)) > np.median(np.diff(frame_times_ns)):
+    if len(frame_times_ns) >= 2 and (1.0 + TRAIL_RATE_TOLERANCE) * np.median(np.diff(t_ns)) >= np.median(np.diff(frame_times_ns)):
         return every_pose
     frame_of_pose: Int64[ndarray, " n"] = np.searchsorted(frame_times_ns, t_ns, side="left").astype(np.int64)
     return np.flatnonzero(np.append(frame_of_pose[1:] != frame_of_pose[:-1], True)).astype(np.int64)
@@ -115,12 +121,13 @@ def send_trail(
     runs from the previous row's last pose through every pose of the row (the first row starts with a zero-length step
     at the first pose), in the colour of its last pose, or in one colour for every row (static, with the ui-point radius)."""
     flat: bool = isinstance(colors, tuple)
-    ends: Int64[ndarray, " r"] = trail_row_ends(t_ns, frame_times_ns)
-    starts: Int64[ndarray, " r"] = np.append(0, ends[:-1])
-    strips: list[Float64[ndarray, "p 3"]] = [positions[start : end + 1] for start, end in zip(starts, ends, strict=True)]
-    strips[0] = np.concatenate([positions[:1], strips[0]])
-    columns = rr.LineStrips3D.columns(strips=strips, colors=None if flat else colors[ends]).partition([1] * len(strips))
-    rr.send_columns(entity, indexes=_at(timeline, t_ns[ends]), columns=columns, recording=recording)
+    if len(t_ns):
+        ends: Int64[ndarray, " r"] = trail_row_ends(t_ns, frame_times_ns)
+        starts: Int64[ndarray, " r"] = np.append(0, ends[:-1])
+        strips: list[Float64[ndarray, "p 3"]] = [positions[start : end + 1] for start, end in zip(starts, ends, strict=True)]
+        strips[0] = np.concatenate([positions[:1], strips[0]])
+        columns = rr.LineStrips3D.columns(strips=strips, colors=None if flat else colors[ends]).partition([1] * len(strips))
+        rr.send_columns(entity, indexes=_at(timeline, t_ns[ends]), columns=columns, recording=recording)
     rr.log(entity, rr.LineStrips3D.from_fields(colors=colors if flat else None, radii=rr.Radius.ui_points(radius_ui)), static=True, recording=recording)
 
 

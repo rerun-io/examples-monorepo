@@ -14,12 +14,14 @@ import rerun.chunk as rrc  # noqa: E402
 from simplecv.rerun_walk_path import (  # noqa: E402
     ENDPOINTS,
     PATH_MAX_POINTS,
+    PATH_RADIUS_UI,
     TIMELINE,
     TRAIL,
     TRAJECTORY,
     segments,
     send_trail,
     send_walk_path,
+    trail_row_ends,
     walk_colors,
 )
 
@@ -143,6 +145,32 @@ def test_the_trail_rows_together_draw_every_pose_once_in_order(tmp_path: Path, f
     trail: pa.Table = _trail(tmp_path, times_ns, positions, np.asarray(frame_ms, dtype=np.int64) * 1_000_000)
     drawn: list[Float64[ndarray, "p 3"]] = [np.asarray(row) for (row,) in trail.column(1).to_pylist()]
     np.testing.assert_allclose(np.concatenate([drawn[0][1:], *(strip[1:] for strip in drawn[1:])]), positions)
+
+
+def test_one_frame_splits_the_trail_at_it() -> None:
+    """A single frame has no rate to compare against, but still groups: the poses up to it, then the poses after it."""
+    times_ns, _ = _walk(1000, period_ns=1_000_000)
+    assert trail_row_ends(times_ns, np.array([500_000_000], dtype=np.int64)).tolist() == [500, 999]
+
+
+@pytest.mark.parametrize("frame_times_ns", [pytest.param(None, id="fallback"), pytest.param(np.arange(30, dtype=np.int64) * 33_333_333, id="30 fps video")])
+def test_a_trail_a_little_faster_than_the_camera_is_grouped_a_row_per_frame(frame_times_ns: Int64[ndarray, " f"] | None) -> None:
+    """40 poses a second under 30 frames a second: a row per frame (31 over the 975 ms: the first pose stands alone on
+    the first frame), not a row per pose."""
+    times_ns, _ = _walk(40, period_ns=25_000_000)
+    assert len(trail_row_ends(times_ns, frame_times_ns)) == 31
+
+
+def test_an_empty_trail_writes_its_style_and_no_rows(tmp_path: Path) -> None:
+    """A track whose every pose was dropped (GSI's dropout filter) still logs, as it did before the per-frame rows."""
+    times_ns, positions = _walk(0)
+    target: Path = tmp_path / "empty.rrd"
+    with rr.RecordingStream("simplecv-test", recording_id="empty") as recording:
+        recording.save(target)
+        send_trail(f"{RUN}/{TRAIL}", times_ns, positions, (10, 20, 30), recording=recording)
+    static: pa.Table = rrc.ChunkStore.from_chunks(list(rrc.RrdReader(target).stream().collect().stream())).reader(index=None).to_arrow_table()
+    assert static.column(f"{RUN}/{TRAIL}:LineStrips3D:radii").to_pylist() == [[-PATH_RADIUS_UI]]
+    assert f"{RUN}/{TRAIL}:LineStrips3D:strips" not in static.column_names
 
 
 def test_without_frame_times_a_fast_trail_falls_back_to_thirty_rows_a_second(tmp_path: Path) -> None:
