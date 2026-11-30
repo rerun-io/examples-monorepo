@@ -1,4 +1,4 @@
-"""Bounded single-producer queue for optional SLAM telemetry."""
+"""Bounded single-producer queue for required rows and optional diagnostics."""
 
 from collections.abc import Callable
 from queue import Full, Queue
@@ -19,9 +19,13 @@ class StageWorker[Packet]:
         self.thread: Thread = Thread(target=self._write, args=(consume,), name="slam-rrd")
         self.thread.start()
 
-    def has_room(self) -> bool:
-        """One producer reserves work before reading a snapshot; only the consumer can shrink the queue."""
-        if self.failure is None and not self.queue.full():
+    @property
+    def optional_room(self) -> bool:
+        """Keep the second half of the queue available for required framesets."""
+        return self.queue.qsize() < max(1, self.queue.maxsize // 2)
+
+    def has_optional_room(self) -> bool:
+        if self.optional_room:
             return True
         self.dropped += 1
         return False
@@ -31,11 +35,13 @@ class StageWorker[Packet]:
         """Whether another producer packet would have to be discarded."""
         return self.queue.full()
 
-    def submit(self, packet: Packet) -> bool:
+    def submit(self, packet: Packet, *, required: bool = False) -> bool:
         """Enqueue without waiting."""
         try:
             self.queue.put_nowait(packet)
         except Full:
+            if required:
+                raise RuntimeError("required full-detail telemetry overflow; refusing to export an incomplete layer") from None
             self.dropped += 1
             return False
         return True

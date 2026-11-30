@@ -14,7 +14,7 @@ from numpy import ndarray
 from slam_rs import _core
 from slam_rs.columns import ColumnLog
 from slam_rs.config import SLAM_CONFIG_PATH
-from slam_rs.vio_log import BOOTSTRAP_ENTITY, BootstrapLog
+from slam_rs.telemetry import BOOTSTRAP_ENTITY, BootstrapLog
 
 MSD_CONFIG_KEYS: frozenset[str] = frozenset(
     f"config.{key}"

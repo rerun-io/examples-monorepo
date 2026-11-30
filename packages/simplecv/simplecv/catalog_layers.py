@@ -33,6 +33,8 @@ import rerun.chunk as rrc
 from datafusion import col, lit
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegisteredBlueprint
 
+from simplecv.stage_times import StageTimes
+
 LENS_MASK_LAYER: str = "lens_mask"
 """A 360 recording's lens masks: written by posekit's lens mask step, read by SLAM and the face masks."""
 DATASET_RETRY_DELAY_S: float = 1.0
@@ -70,6 +72,16 @@ def atomic_write(target: Path, *, exclusive: bool = False) -> Iterator[Path]:
         temp_path.unlink(missing_ok=True)
 
 
+def _validate_recording_footer(path: Path, recording_id: str) -> None:
+    """Open the SDK's lazy index, which requires a valid RRD footer and manifest."""
+    try:
+        reader: rrc.RrdReader = rrc.RrdReader(path)
+        entry: rrc.StoreEntry = next(entry for entry in reader.recordings() if entry.recording_id == recording_id)
+        reader.store(store=entry).schema()
+    except (StopIteration, OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError(f"could not validate RRD footer for {path}") from error
+
+
 @contextmanager
 def atomic_recording(
     target: Path,
@@ -80,6 +92,8 @@ def atomic_recording(
     send_properties: bool = True,
     optimize: bool = False,
     optimize_max_bytes: int | None = None,
+    validate_footer: bool = False,
+    timings: StageTimes | None = None,
 ) -> Iterator[rr.RecordingStream]:
     """Yield a recording saved to a temp file that replaces ``target`` on success.
 
@@ -97,12 +111,19 @@ def atomic_recording(
         optimize: Compact column batches for object-store publication. Only use on layers whose full payload fits
             in memory; mesh layers keep their lazy-loading boundaries.
         optimize_max_bytes: Leave larger unpublished recordings in their original chunked format.
+        validate_footer: Require a readable footer and manifest for this recording before publishing.
+        timings: Optionally record wall time for closing the sink and compacting the unpublished file.
     """
-    # The recording stream is the inner context on purpose: it flushes and closes before atomic_write reaches its os.replace.
     with atomic_write(target) as temp_path:
         with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
             recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
             yield recording
+            close_at: float = time.perf_counter()
+        if validate_footer:
+            _validate_recording_footer(temp_path, recording_id)
+        if timings is not None:
+            timings.add("sink close", (time.perf_counter() - close_at) * 1e3)
+        compact_at: float = time.perf_counter()
         if optimize and (optimize_max_bytes is None or temp_path.stat().st_size <= optimize_max_bytes):
             # Work on the unpublished artifact; a failed optimization must leave the old target intact.
             with atomic_write(temp_path) as optimized:
@@ -113,6 +134,10 @@ def atomic_recording(
                     with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
                         rewrite.save(optimized, default_blueprint=default_blueprint, write_footer=True)
                         rewrite.send_chunks(store)
+                if validate_footer:
+                    _validate_recording_footer(optimized, recording_id)
+            if timings is not None:
+                timings.add("compaction", (time.perf_counter() - compact_at) * 1e3)
 
 
 def ensure_dataset(client: CatalogClient, name: str) -> DatasetEntry:

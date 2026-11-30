@@ -1,5 +1,6 @@
 """The slam-rs result layer writes its runs under /world/runs on camera time, and animates the base rig only without a gt layer."""
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -190,6 +191,8 @@ def test_the_shipped_tool_moves_the_base_rig_only_without_ground_truth(
         export_offset_ns=0, video_time_offset_ns=0, imu=SimpleNamespace(cam_time_offset_ns=0), cameras=(), frame_t_ns=run.estimate.t_ns, camera_positions=(0, 1),
     )
     monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", lambda _sources: (resolved,))
+    monkeypatch.setattr(catalog_layer_api, "CatalogClient", lambda _url: SimpleNamespace(get_dataset=lambda _name: dataset))
+    monkeypatch.setattr(catalog_layer_api, "export_recording", lambda path, write: write(path, lambda: None))
     monkeypatch.setattr(catalog_layer_api, "select_decode_device", lambda _request: "cpu")
     opened: dict[str, object] = {}
 
@@ -289,3 +292,34 @@ def test_drop_reasons_keep_their_serialized_strings() -> None:
         encoded = to_json(Record(reason))
         assert encoded == '{"reason":"' + text + '"}'
         assert from_json(Record, encoded).reason is reason
+
+
+def _write_with_disk_limit(path: Path, finalizing: Callable[[], None]) -> None:
+    import resource
+    import signal
+
+    import rerun as rr
+
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+    with atomic_recording(
+        path, application_id="test", recording_id="test", optimize=True, optimize_max_bytes=1, validate_footer=True,
+    ) as rec:
+        try:
+            rec.log("/noise", rr.Image(np.random.default_rng(2).integers(0, 256, (300, 300, 3), dtype=np.uint8)))
+        finally:
+            finalizing()
+
+
+def test_native_sink_failure_cannot_hang_or_replace_the_layer(tmp_path: Path) -> None:
+    import signal
+
+    from slam_rs.recording_export import export_recording
+
+    if not hasattr(signal, "SIGXFSZ"):
+        pytest.skip("requires a configurable file-size limit")
+    target = tmp_path / "layer.rrd"
+    target.write_bytes(b"previous layer")
+    with pytest.raises((TimeoutError, RuntimeError), match="RRD (sink did not finish|export worker failed)"):
+        export_recording(target, _write_with_disk_limit, finalize_timeout_s=0.5)
+    assert [(child.name, child.read_bytes()) for child in tmp_path.iterdir()] == [("layer.rrd", b"previous layer")]

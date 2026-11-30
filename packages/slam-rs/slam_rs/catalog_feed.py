@@ -52,6 +52,7 @@ from functools import partial
 from io import BytesIO
 from os import PathLike
 from pathlib import Path
+from time import perf_counter
 from typing import Literal, TypeAlias
 from urllib.parse import ParseResult, unquote, urlparse
 
@@ -66,6 +67,7 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import CatalogVideoReader, SharedChunks, StreamIndex, StreamPackets, read_video_index, time_window
 from simplecv.imu_calibration import ImuCalibration
+from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
 from slam_rs.catalog_calibration import (
@@ -405,7 +407,8 @@ def color_copy_size(width: int, height: int, color_downscale: int) -> tuple[int,
 
 
 def decode_gray(
-    mp4_bytes: bytes, downscale: int = 1, threads: int = 1, color_downscale: int | None = None
+    mp4_bytes: bytes, downscale: int = 1, threads: int = 1, color_downscale: int | None = None,
+    timings: StageTimes | None = None,
 ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
     """Decode an in-memory MP4 to C-contiguous ``gray8`` frames, one decoder thread unless ``threads`` asks for more.
 
@@ -464,6 +467,14 @@ def decode_gray(
             if color_downscale is not None:
                 color_w, color_h = color_copy_size(gray.width, gray.height, color_downscale)
                 color = partial(frame.to_ndarray, width=color_w, height=color_h, format="rgb24", interpolation="AREA")
+                if timings is not None:
+                    def timed_color(copy: ColorCopy = color, stats: StageTimes = timings) -> UInt8[ndarray, "ch cw 3"]:
+                        started: float = perf_counter()
+                        rgb: UInt8[ndarray, "ch cw 3"] = copy()
+                        stats.add("RGB resize", 1e3 * (perf_counter() - started))
+                        return rgb
+
+                    color = timed_color
             yield padded[:, : gray.width].copy(), color
 
 
@@ -541,6 +552,8 @@ class SegmentFeed:
     color_downscale: int | None = None
     """Also hand each frameset its frames in RGB, this many times smaller (:attr:`Frameset.colors`), from the same decode;
     None decodes gray only. Logging only: the gray frames and what the estimator does are the same either way."""
+    timings: StageTimes | None = None
+    """Optional export measurements shared with the decode worker."""
     keyframe_colors: bool = False
     """Defer the RGB copies so the estimator can request them when it accepts a keyframe."""
     blank_cameras: tuple[int, ...] = ()
@@ -762,8 +775,8 @@ class SegmentFeed:
         if self.decode_device == "cuda":
             from slam_rs.cuda_decode import decode_gray_cuda
 
-            return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
-        return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
+            return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale, self.timings)
+        return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale, self.timings)
 
     def member_timestamps(self, frameset_t_ns: Int64[ndarray, " n"]) -> Int64[ndarray, "n c"]:
         """Exact source video stamps, in feed order, for framesets on the estimator clock."""

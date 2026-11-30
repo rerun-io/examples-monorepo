@@ -28,9 +28,10 @@ from numpy import ndarray
 from slam_rs import _core, tracking
 from slam_rs.catalog_feed import Frameset, ImuStream
 from slam_rs.config import SlamConfig
+from slam_rs.telemetry import VioStage
 from slam_rs.tracking import MAX_HELD_FRAMESETS, Lockstep, robocap_estimator_files, track
 from slam_rs.trajectory import empty_trajectory
-from slam_rs.vio_log import VioLogger, VioStage
+from slam_rs.vio_log import VioLogger
 
 
 def frameset(step: int, texture: TextureFactory, sample_t_ns: Int64[ndarray, " n_samples"]) -> Frameset:

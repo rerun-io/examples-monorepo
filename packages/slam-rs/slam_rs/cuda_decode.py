@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
+from simplecv.stage_times import StageTimes
 from simplecv.video_io import TorchCodecVideoReader
 from torch import Tensor
 
@@ -24,7 +25,8 @@ def decode_batch_frames(resize_hw: tuple[int, int]) -> int:
 
 
 def decode_gray_cuda(
-    payload: bytes, resize_hw: tuple[int, int], downscale: int = 1, color_downscale: int | None = None
+    payload: bytes, resize_hw: tuple[int, int], downscale: int = 1, color_downscale: int | None = None,
+    timings: StageTimes | None = None,
 ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
     """Decode sequential batches, resize and convert RGB to gray on CUDA, then copy the small images to Rust's CPU input.
 
@@ -43,6 +45,9 @@ def decode_gray_cuda(
         weights: Float32[Tensor, "1 3 1 1"] = rearrange(torch.tensor([0.299, 0.587, 0.114], device="cuda"), "c -> 1 c 1 1")
         color_wh: tuple[int, int] | None = None if color_downscale is None else color_copy_size(resize_hw[1], resize_hw[0], color_downscale)
         batch: int = decode_batch_frames(resize_hw)
+        resize_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = (
+            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) if timings is not None else None
+        )
         for start in range(0, len(reader), batch):
             rgb: UInt8[Tensor, "b 3 h w"] = reader.get_frames_in_range(start, min(start + batch, len(reader)))
             rgb_float: Float32[Tensor, "b 3 h w"] = rgb.float()
@@ -53,12 +58,20 @@ def decode_gray_cuda(
                 for frame in gray:
                     yield frame.cpu().numpy(), None
                 continue
+            if resize_events is not None:
+                resize_events[0].record()
             small: UInt8[Tensor, "b ch cw 3"] = rearrange(
                 F.interpolate(rgb_float, size=(color_wh[1], color_wh[0]), mode="area").round().clamp(0, 255).to(dtype=torch.uint8),
                 "b c h w -> b h w c",
             ).contiguous()
-            for frame, color in zip(gray, small, strict=True):
-                yield frame.cpu().numpy(), partial(_host_copy, color)
+            if resize_events is not None:
+                resize_events[1].record()
+            for index, (frame, color) in enumerate(zip(gray, small, strict=True)):
+                image: UInt8[ndarray, "h w"] = frame.cpu().numpy()
+                if timings is not None and resize_events is not None and index == 0:
+                    # The already-required synchronous gray copy waits for both events on this stream.
+                    timings.add("RGB resize", resize_events[0].elapsed_time(resize_events[1]))
+                yield image, partial(_host_copy, color)
     finally:
         reader.close()
 

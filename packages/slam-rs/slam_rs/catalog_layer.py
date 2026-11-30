@@ -19,6 +19,7 @@ from jaxtyping import Float64, Int64, UInt8
 from numpy import ndarray
 from simplecv.rerun_blueprints import trajectory_frame
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
+from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
@@ -28,9 +29,10 @@ from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
 from slam_rs.stage_diagnostics import StageDiagnostics, log_input_index
 from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M
+from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, SegmentRun, drive
 from slam_rs.trajectory import Trajectory, shift_clock
-from slam_rs.vio_log import COLOR_DOWNSCALE, IMAGE_PLANE_M, VioLogger, VioStage, dataset_videos, log_rig
+from slam_rs.vio_log import COLOR_DOWNSCALE, IMAGE_PLANE_M, VioLogger, dataset_videos, log_rig
 
 POSE_SOURCE: str = "slam_rs"
 """Catalog layer name, and DataForge run name of the final (optimised, non-causal) trajectory."""
@@ -70,6 +72,7 @@ def track_layer(
     stop_ns: int | None = None,
     stage_diagnostics: bool = False,
     defer_telemetry: bool = False,
+    timings: StageTimes | None = None,
 ) -> LayerRun:
     """Track the segment once and write its whole result layer into ``rec``: the one driver of every tool that writes one.
 
@@ -101,13 +104,13 @@ def track_layer(
     if detail == "full":
         columns: ColumnLog = ColumnLog(recording=rec)
         if stage_diagnostics:
-            feed = dataclasses.replace(feed, color_downscale=8, keyframe_colors=True)
+            feed = dataclasses.replace(feed, color_downscale=8, keyframe_colors=True, timings=timings)
             diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
             vio.enable_stage_diagnostics()
             log_input_index(rec, feed, stop_ns, max_framesets)
             log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
         else:
-            feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE)
+            feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE, timings=timings)
         logger: VioLogger = VioLogger(
             cameras=feed.cameras,
             ground_truth=feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1])),
@@ -121,13 +124,18 @@ def track_layer(
             diagnostics=diagnostics,
         )
         stage = VioStage(lockstep=lockstep, logger=logger, deferred=defer_telemetry or stage_diagnostics,
-                         review_feed=feed if stage_diagnostics else None)
+                         review_feed=feed if stage_diagnostics else None, timings=timings)
     try:
         run: SegmentRun = drive(feed, lockstep, stop_ns, max_framesets, config_sha256=config_text_sha256(config_text), calibration=calibration,
                                 run_gba=run_gba, observer=stage)
     finally:
         if stage is not None:
             stage.close()
+    if timings is not None:
+        if stage is not None:
+            timings.add("producer capture", sum(stage.times.values.get("log", ())))
+        if run.map_result is not None and (gba := run.map_result.gba) is not None:
+            timings.add("final BA", 1e3 * (gba.build_s + gba.solve_s + gba.apply_s))
     estimator_times: Int64[ndarray, " n"] = run.estimate.t_ns - feed.export_offset_ns
     member_times: Int64[ndarray, "n c"] = feed.member_timestamps(estimator_times)
     if diagnostics is not None:

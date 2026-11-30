@@ -2,7 +2,7 @@
 
 The logging contract is checked against a recording, not against a mock: the test
 drives the whole pipeline over the synthetic rig the way the tools do
-(:func:`slam_rs.tracking.track` through a :class:`slam_rs.vio_log.VioStage`,
+(:func:`slam_rs.tracking.track` through a :class:`slam_rs.telemetry.VioStage`,
 then :func:`slam_rs.catalog_layer.log_layer`), saves the layer and reads the
 chunks back with :class:`rerun.chunk.RrdReader`: the same rows a viewer would
 receive. An entity path or a ``video_time`` value that never reached the file
@@ -55,6 +55,7 @@ from slam_rs.columns import ColumnLog
 from slam_rs.follow_frame import follow_entity
 from slam_rs.landmark_colors import pack_rgba
 from slam_rs.stage_diagnostics import StageDiagnostics
+from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, SegmentRun, track
 from slam_rs.trajectory import AteResult, Trajectory, ate, empty_trajectory
 from slam_rs.vio_log import (
@@ -74,7 +75,6 @@ from slam_rs.vio_log import (
     VIO_RUN_ENTITY,
     VIO_STATS_ENTITY,
     VioLogger,
-    VioStage,
     dataset_videos,
     display_intrinsics,
     image_from_camera,

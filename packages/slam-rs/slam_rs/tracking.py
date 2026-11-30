@@ -186,7 +186,7 @@ class Lockstep:
 
 @runtime_checkable
 class RunObserver(Protocol):
-    """What :func:`drive` tells a layer writer while the run goes on (:class:`slam_rs.vio_log.VioStage`)."""
+    """What :func:`drive` tells a layer writer while the run goes on (:class:`slam_rs.telemetry.VioStage`)."""
 
     def consumed(self, frameset: Frameset) -> None:
         """Called after each frameset's push, whether or not it yielded a pose (an inertial bootstrap attempt may have run)."""

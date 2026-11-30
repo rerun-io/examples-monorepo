@@ -190,7 +190,6 @@ class StageDiagnostics:
             self._loop(review, feed)
         for review in batch.pgo:
             self._pgo(review)
-        self.columns.flush()
 
     def finish_reviews(self, feed: SegmentFeed) -> None:
         """Write totals independently of the graph samples the queue could keep."""

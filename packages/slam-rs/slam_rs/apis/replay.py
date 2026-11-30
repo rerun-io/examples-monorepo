@@ -31,9 +31,10 @@ from slam_rs.catalog_feed import (
 from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
 from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text
 from slam_rs.reference import SMOKE_SEGMENTS, Benchmarks, ReferenceSegment, load_benchmarks, resolved_flow_config
+from slam_rs.telemetry import BootstrapLog, VioStage
 from slam_rs.tracking import SegmentRun
 from slam_rs.trajectory import Trajectory, ate, coverage
-from slam_rs.vio_log import BootstrapLog, VioStage, vio_blueprint
+from slam_rs.vio_log import vio_blueprint
 
 SMOKE_SEGMENT: str = SMOKE_SEGMENTS[1]
 """Default segment: the 7.6 s rotation-dominated panorama from the smoke tier."""

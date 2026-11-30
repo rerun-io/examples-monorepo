@@ -90,3 +90,28 @@ def test_a_flush_forgets_what_it_sent(tmp_path: Path, read_rows: RowsReader) -> 
         log.flush()
         log.flush()
     assert [(row.t_ns, row.values["Scalars:scalars"]) for row in read_rows(output)["/stats/a"]] == [(1_000, [1.0]), (2_000, [2.0])]
+
+
+def test_required_rows_cannot_be_silently_dropped(tmp_path: Path) -> None:
+    """A full-detail export with a stalled writer preserves its previous file."""
+    output: Path = tmp_path / "required.rrd"
+    output.write_bytes(b"previous layer")
+    started, release = Event(), Event()
+
+    def write(_packet: int) -> None:
+        started.set()
+        assert release.wait(timeout=5)
+
+    with pytest.raises(RuntimeError, match="required full-detail telemetry overflow"), atomic_recording(
+        output, application_id="test", recording_id="test"
+    ):
+        worker: StageWorker[int] = StageWorker(write, capacity=1)
+        try:
+            assert worker.submit(1, required=True)
+            assert started.wait(timeout=5)
+            assert worker.submit(2, required=True)
+            worker.submit(3, required=True)
+        finally:
+            release.set()
+            worker.close()
+    assert output.read_bytes() == b"previous layer"
