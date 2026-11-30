@@ -14,8 +14,6 @@ import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 
-from trtkit.artifacts import build_once
-
 from fdanyone.assets import EXAMPLE_CLIPS, MODEL_FILES, HubFile, UrlFile
 from fdanyone.io import sha256_file
 from fdanyone_rerun.assets import PACKAGE_ROOT, model_dir
@@ -43,6 +41,8 @@ def fetch(file: HubFile | UrlFile, root: Path) -> Path:
     Raises:
         RuntimeError: When the download does not have the manifest's SHA-256 (nothing is published).
     """
+    from trtkit.artifacts import build_once  # trtkit imports torch (0.6 s): only a fetch pays for it
+
     target: Path = root / file.path
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file() and target.stat().st_size != file.size:
