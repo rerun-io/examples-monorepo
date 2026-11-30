@@ -48,15 +48,6 @@ class CameraStatics:
     """The camera node's ``rolling_shutter_readout_s``, when the camera states one."""
 
 
-def scale_principal_point(value: float, downscale: int) -> float:
-    """Scale a principal-point coordinate by pixel centers.
-
-    A pixel at c has center c + 0.5. At downscale d its index becomes
-    (c + 0.5) / d - 0.5. This keeps calibration aligned with area-resampled pixels.
-    """
-    return (value + 0.5) / downscale - 0.5
-
-
 def camera_calib(index: int, statics: CameraStatics, downscale: int = 1) -> CameraCalib:
     """Apply the catalog-to-estimator mapping rules to one camera's statics.
 

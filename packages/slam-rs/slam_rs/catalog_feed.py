@@ -92,9 +92,6 @@ from slam_rs.catalog_calibration import (
 from slam_rs.catalog_calibration import (
     imu_calib as imu_calib,
 )
-from slam_rs.catalog_calibration import (
-    scale_principal_point as scale_principal_point,
-)
 from slam_rs.catalog_timing import (
     ImuStream as ImuStream,
 )
