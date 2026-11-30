@@ -5,23 +5,24 @@ from pathlib import Path
 
 import rerun as rr
 from dataforge import schema
+from dataforge.basalt import load_imu_noise
 from dataforge.paths import SENSOR_METADATA_LAYER
 from dataforge.writing import select_segments, write_segment_layer
 from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from slam_rs import _core
-from slam_rs.config import config_text_sha256
 
 
 @dataclass
 class Config:
-    """Explicit calibration backfill for datasets whose converter writes no IMU metadata, or to state another model.
+    """Explicit calibration backfill for segments that have no ``sensor_metadata`` layer.
 
     A converter that knows its sensor writes ``sensor_metadata`` itself (dataforge's MSD, TUM-VI, VSLAM-LAB, RoboCap);
-    use this for the rest, or where a run needs a different model than the converter's (the EuRoC catalog carries
-    Basalt's ``euroc_ds_calib.json`` instead of VSLAM-LAB's OKVIS values). Select only recordings made with this
-    sensor model. This does not establish calibration accuracy or apply a new timestamp correction to any sample.
+    use this for the rest. The layer it writes holds only this IMU's noise model and shift, and it takes the
+    segment's whole ``sensor_metadata`` slot: never run it over a segment whose layer carries more (RoboCap's
+    per-camera offsets and shift spread would be lost). Select only recordings made with this sensor model. This does
+    not establish calibration accuracy or apply a new timestamp correction to any sample.
     """
 
     catalog: str
@@ -42,16 +43,9 @@ class Config:
 
 def main(config: Config) -> None:
     """Write static calibration only; original geometry and sensor streams stay intact."""
-    text: str = config.calibration.read_text()
-    calibration: _core.Calibration = _core.Calibration.from_json(text)
-    for values in (calibration.gyro_noise_std, calibration.accel_noise_std, calibration.gyro_bias_std, calibration.accel_bias_std):
-        if len(values) != 3 or any(value != values[0] for value in values):
-            raise ValueError("ImuCalibration currently requires isotropic noise; cannot discard per-axis differences")
-    metadata: ImuCalibration = ImuCalibration(
-        gyro_noise_density=calibration.gyro_noise_std[0], accel_noise_density=calibration.accel_noise_std[0],
-        gyro_bias_random_walk=calibration.gyro_bias_std[0], accel_bias_random_walk=calibration.accel_bias_std[0],
-        rate_hz=calibration.imu_update_rate,
-        source=f"Basalt calibration {config.calibration.name}; sha256={config_text_sha256(text)}; measurement provenance not established",
+    _core.Calibration.from_json(config.calibration.read_text())  # the whole document must load as a slam-rs calibration
+    metadata: ImuCalibration = load_imu_noise(
+        config.calibration, label=f"Basalt calibration {config.calibration.name} (measurement provenance not established)"
     )
     client: CatalogClient = CatalogClient(config.catalog)
     dataset: DatasetEntry = client.get_dataset(config.dataset)

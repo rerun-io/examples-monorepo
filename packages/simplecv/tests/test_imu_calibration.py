@@ -123,3 +123,15 @@ def test_camera_imu_time_offset_survives_the_catalog_and_reads_older_layers(tmp_
     assert CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_03") == CameraImuTimeOffset(
         offset_ns=1_000, reference="/world/rig_00/imu_00", source="legacy"
     )
+
+
+def test_a_record_is_read_from_one_generation_never_mixed() -> None:
+    # A static layer with the typed shift can sit over a base that still carries the untyped one.
+    entity: str = "/rig/imu_00"
+    table: pa.Table = pa.table({
+        f"{entity}:simplecv.ImuTimeShift:applied_ns": pa.array([[0]], pa.list_(pa.int64())),
+        f"{entity}:applied_time_shift_ns": pa.array([[-1_000]], pa.list_(pa.int64())),
+        f"{entity}:time_shift_source": pa.array([["legacy"]], pa.list_(pa.string())),
+        f"{entity}:time_shift_spread_ns": pa.array([[5]], pa.list_(pa.int64())),
+    })
+    assert ImuTimeShift.from_catalog(table, entity) == ImuTimeShift(applied_ns=0)

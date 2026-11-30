@@ -10,6 +10,7 @@ only the transport faked. What each layer *wrote* is read back next door in
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -450,6 +451,24 @@ def test_missing_gt_and_sensor_metadata_are_rebuilt_without_fetching_an_archive(
 
 
 @pytest.mark.integration
+def test_an_imu_noise_that_differs_per_axis_stops_the_convert_before_any_archive_is_fetched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
+) -> None:
+    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    dataset: MsdDataset = MsdDataset(hub.config)
+    identity, source = dataset.discover()[0]
+    calibration: Path = dataset.fetch_calibration()
+    document: dict = json.loads(calibration.read_text())
+    document["value0"]["gyro_noise_std"] = [0.000282, 0.000282, 0.0003]
+    calibration.write_text(json.dumps(document))
+    fetches: int = len(hub.fetched)
+
+    with pytest.raises(ValueError, match="gyro_noise_std"):
+        dataset.convert(identity, source, force=False)
+    assert len(hub.fetched) == fetches, "the calibration is checked before the multi-gigabyte archive is fetched"
+
+
+@pytest.mark.integration
 def test_a_missing_gt_layer_with_no_sidecar_falls_back_to_the_archive_and_says_why(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -746,6 +765,7 @@ def test_convert_reuses_prefetched_archives(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(msd, "require_av1_nvenc", lambda _: None)
     monkeypatch.setattr(msd, "resolve_ffmpeg", lambda: Path("ffmpeg"))
     monkeypatch.setattr(MsdDataset, "calibration", lambda self: ())
+    monkeypatch.setattr(MsdDataset, "imu_noise", lambda self: ImuCalibration())
     monkeypatch.setattr(MsdDataset, "warn_on_follow_frame", lambda *_args: None)
     monkeypatch.setattr(msd, "open_member_reader", lambda *_args: nullcontext(None))
     monkeypatch.setattr(msd, "read_sequence", read)

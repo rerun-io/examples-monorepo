@@ -375,7 +375,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         local_path: Path = self.config.root / self.calibration_path
         if not local_path.is_file():
             local_path = self.fetch_calibration()
-        return load_imu_noise(local_path, label=f"MSD {self.config.device}: basalt {self.calibration_path} at revision {self.config.revision}")
+        return load_imu_noise(local_path, label=f"MSD {self.config.device}: basalt {self.calibration_path}")
 
     def download(self) -> None:
         """Fetch the calibration, prove the machine can encode, and print the plan.
@@ -570,6 +570,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             resolve_seven_zip()
         self.enforce_raw_budget(source, locations.archives)
         cameras: tuple[CalibratedCamera, ...] = self.calibration()
+        noise: ImuCalibration = self.imu_noise()  # an invalid IMU block fails here, not after an hour of fetch and encode
         self.warn_on_follow_frame(cameras)
 
         on_disk: int = sum(1 for archive in locations.archives if archive.is_file())
@@ -612,7 +613,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                 written: GtSummary = write_gt_layer(
                     identity, staged_gt, base_rrd=staged_base, sidecar=staged_sidecar, profile=self.device
                 )
-                write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise())
+                write_sensor_metadata_layer(identity, staged_metadata, noise)
         except BaseException:
             remove_tree(locations.work_dir)
             retained: int = sum(archive.stat().st_size for archive in locations.archives if archive.is_file())

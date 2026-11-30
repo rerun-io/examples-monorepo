@@ -7,7 +7,8 @@
 
 All are logged ``static=True``. A field left ``None`` is unknown and is not logged; zero is a known zero. Each
 column is ``<entity>:simplecv.<Archetype>:<field>``. Layers written before the last three existed state the same
-values as untyped ``rr.AnyValues`` columns; ``from_catalog`` reads those when the typed column is absent. Remove
+values as untyped ``rr.AnyValues`` columns; ``from_catalog`` reads those when the segment states none of the typed
+record's fields, and never mixes the two generations in one record. Remove
 that fallback once every registered layer that carries them has been regenerated.
 """
 
@@ -60,18 +61,20 @@ class StaticArchetype(rr.AsComponents):
             table: One segment's ``filter_contents(...).reader(index=None)`` result.
             entity: Full path of the entity the record is logged on.
         """
-        columns: dict[str, tuple[str, ...]] = {}
-        for item in fields(cls):  # pyrefly: ignore[bad-argument-type]
-            legacy: str | None = cls.LEGACY_COLUMNS.get(item.name)
-            columns[item.name] = (f"{entity}:{cls.ARCHETYPE}:{item.name}",) + (() if legacy is None else (f"{entity}:{legacy}",))
-        return cls._read(table, columns)
+        typed: dict[str, str] = {item.name: f"{entity}:{cls.ARCHETYPE}:{item.name}" for item in fields(cls)}  # pyrefly: ignore[bad-argument-type]
+        legacy: dict[str, str] = {name: f"{entity}:{column}" for name, column in cls.LEGACY_COLUMNS.items()}
+        return cls._read(table, typed, legacy)
 
     @classmethod
-    def _read(cls, table: pa.Table, columns: dict[str, tuple[str, ...]]) -> Self:
-        """Each field from the first of its columns that holds a value in ``table``; none holding one means absent."""
-        values: dict[str, StaticValue] = {}
-        for name, candidates in columns.items():
-            for column in candidates:
+    def _read(cls, table: pa.Table, typed: dict[str, str], legacy: dict[str, str]) -> Self:
+        """The typed record when this segment states any of its fields, else the legacy one; never a mix of the two.
+
+        A static layer with the typed record can sit over a base that still carries the untyped columns: taking each
+        field from whichever generation has it would pair one generation's value with the other's provenance.
+        """
+        for columns in (typed, legacy):
+            values: dict[str, StaticValue] = {}
+            for name, column in columns.items():
                 # A query over several segments has the column as soon as one of them states it; the others read null.
                 cells: list[list[StaticValue]] = table[column].drop_null().to_pylist() if column in table.column_names else []
                 if not cells:
@@ -79,8 +82,9 @@ class StaticArchetype(rr.AsComponents):
                 if len(cells) != 1 or len(cells[0]) != 1:
                     raise ValueError(f"{column}: expected one static value")
                 values[name] = cells[0][0]
-                break
-        return from_dict(cls, values)
+            if values:
+                return from_dict(cls, values)
+        return cls()
 
 
 @serde
@@ -189,5 +193,5 @@ class Gravity(StaticArchetype):
             entity: The world entity, ``/world``.
             imu_entity: The IMU whose ``gravity_ms2`` column layers written before this archetype carry.
         """
-        fallback: tuple[str, ...] = () if imu_entity is None else (f"{imu_entity}:gravity_ms2",)
-        return cls._read(table, {"magnitude_ms2": (f"{entity}:{cls.ARCHETYPE}:magnitude_ms2", *fallback), "source": (f"{entity}:{cls.ARCHETYPE}:source",)})
+        typed: dict[str, str] = {"magnitude_ms2": f"{entity}:{cls.ARCHETYPE}:magnitude_ms2", "source": f"{entity}:{cls.ARCHETYPE}:source"}
+        return cls._read(table, typed, {} if imu_entity is None else {"magnitude_ms2": f"{imu_entity}:gravity_ms2"})

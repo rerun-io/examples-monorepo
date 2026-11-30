@@ -32,3 +32,17 @@ def test_imports_original_basalt_noise_as_static_catalog_metadata(tmp_path: Path
         assert imu.gyro_bias_random_walk == 0.0001
         assert imu.accel_bias_random_walk == 0.001
         assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[0]]
+
+
+@pytest.mark.parametrize("fixture", sorted(path.name for path in (Path(__file__).parents[1] / "crates/slam-rs/tests/fixtures").glob("*calib*.json")))
+def test_the_backfill_and_the_converters_read_a_basalt_noise_block_the_same_way(fixture: str) -> None:
+    from dataforge.basalt import load_imu_noise
+
+    from slam_rs import _core
+
+    path: Path = Path(__file__).parents[1] / "crates/slam-rs/tests/fixtures" / fixture
+    rust: _core.Calibration = _core.Calibration.from_json(path.read_text())
+    noise: ImuCalibration = load_imu_noise(path, label="fixture")
+    assert (noise.gyro_noise_density, noise.accel_noise_density, noise.gyro_bias_random_walk, noise.accel_bias_random_walk, noise.rate_hz) == (
+        rust.gyro_noise_std[0], rust.accel_noise_std[0], rust.gyro_bias_std[0], rust.accel_bias_std[0], rust.imu_update_rate,
+    )

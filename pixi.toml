@@ -2730,7 +2730,7 @@ description = "Run catalog VIO on the GPU (wgpu frontend, NVDEC decode) and repl
 [feature.slam-rs.tasks.slam-rs-import-imu-calibration]
 cmd = "python tools/import_imu_calibration.py"
 cwd = "packages/slam-rs"
-description = "Backfill: import a Basalt IMU model as a sensor_metadata layer for datasets whose converter writes none"
+description = "Backfill: a Basalt IMU model as the sensor_metadata layer of segments that have none"
 
 [feature.slam-rs-cpu]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]

@@ -556,12 +556,16 @@ fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
     .into_iter()
     .find(|key| statics.contains_key(key))
     .context("IMU states no applied time shift (simplecv.ImuTimeShift:applied_ns); 0 when none was applied")?;
-    let shift = cast(&flat(statics, &key)?, &DataType::Int64)?;
+    // Both generations write int64 nanoseconds; a cast would round a float or turn a bad value into null.
+    let shift = flat(statics, &key)?;
     let shift = shift
         .as_any()
         .downcast_ref::<Int64Array>()
-        .context("IMU time shift")?;
-    ensure!(shift.len() == 1, "{key}: expected one IMU time shift");
+        .with_context(|| format!("{key}: expected int64 nanoseconds"))?;
+    ensure!(
+        shift.len() == 1 && shift.is_valid(0),
+        "{key}: expected one IMU time shift"
+    );
     Ok(shift.value(0))
 }
 fn calibration(
@@ -665,6 +669,17 @@ mod tests {
         assert_eq!(gravity_ms2(&typed).unwrap(), Some(9.8));
         assert_eq!(gravity_ms2(&untyped).unwrap(), Some(9.79));
         assert_eq!(gravity_ms2(&Statics::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_shift_that_is_not_one_valid_int64_is_refused() {
+        let float: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+        let null: ArrayRef = Arc::new(Int64Array::from(vec![None::<i64>]));
+        for value in [float, null] {
+            let statics =
+                BTreeMap::from([(format!("{IMU}:simplecv.ImuTimeShift:applied_ns"), value)]);
+            assert!(applied_imu_shift_ns(&statics).is_err());
+        }
     }
 
     #[test]
