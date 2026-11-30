@@ -19,7 +19,7 @@ from simplecv.catalog_rig_layout import catalog_components, parse_rig_layout
 from simplecv.run_record import RunStart, start_run
 from torch import Tensor
 
-from open4dgs.birefnet_trt import load_matte_model
+from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.catalog_clip import LOCAL_CATALOG, MultiViewClip, companion_location, read_catalog_clip
 from open4dgs.masks import (
     MATTE_LAYER,
@@ -55,6 +55,8 @@ class Config:
     camera_group: int = 4
     """Cameras decoded at a time (stored MAMMA frames are 9 MB each)."""
     batch_size: int = 8
+    matte_backend: MatteBackend = "auto"
+    """``auto``: this machine's BiRefNet TensorRT engine, built on first use (torch where it fails); ``torch``."""
     pad_fraction: float = MESH_PAD_FRACTION
     """Crop padding around the projected SMPL-X box, as a fraction of its size (hair, loose clothes) ..."""
     pad_px: float = MESH_PAD_PX
@@ -69,7 +71,7 @@ def main(config: Config) -> None:
         camera.name for camera in parse_rig_layout(catalog_components(entry.filter_segments(config.segment_id).schema())).cameras
     ]
     device = torch.device("cuda")
-    model: MatteNet = load_matte_model(config.model_dir, device)
+    model: MatteNet = load_matte_model(config.model_dir, device, backend=config.matte_backend)
     mattes: list[UInt8[Tensor, "t h w"]] = []
     frame_indices: ndarray | None = None
     started: float = perf_counter()
