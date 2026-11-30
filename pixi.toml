@@ -3448,13 +3448,13 @@ description = "Join an Insta360 segment's lens_mask layer into its cube faces an
 [feature.dataforge.tasks.dataforge-convert]
 cmd = "python tools/apps/convert.py"
 cwd = "packages/dataforge"
-description = "Convert discovered sequences into their layer rrds (--sequences, --force)"
+description = "Convert discovered sequences into their layer rrds (<dataset> --sequences <key> ..., --force)"
 
 [feature.dataforge.tasks.dataforge-register]
 cmd = "python tools/apps/register.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Register every layer's rrds into a local Rerun catalog"
+description = "Register every layer's rrds into a local Rerun catalog (<dataset> --sequences <key> ... for a subset)"
 
 [feature.dataforge.tasks.dataforge-swap-layer]
 cmd = "python tools/apps/swap_layer.py"
@@ -3477,7 +3477,7 @@ description = "Backfill factory calibration and applied timing metadata on legac
 cmd = "python tools/apps/view.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Open one converted recording — every layer of it — in the viewer (--rr-config.headless in a bare shell)"
+description = "Open one converted recording — every layer of it — in the viewer (<dataset> --sequences <key> picks it; --rr-config.headless in a bare shell)"
 
 [feature.dataforge.tasks.robocap-live-display]
 cmd = "python tools/apps/robocap_live_display.py"

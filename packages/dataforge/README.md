@@ -16,19 +16,21 @@ From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `ms
 #    live in its memory only: if it restarts, repeat step 4 for each dataset.
 tmux new -d -s dataforge-catalog 'pixi run -e dataforge --frozen dataforge-serve'   # rerun server on :51235
 
-# 2. Fetch the raw corpus, or verify a local one (--root <dir> if it is not at the default)
+# 2. Fetch the raw corpus, or verify a local one (--root <dir> if it is not at the default).
+#    Only a dataset that fetches per sequence takes --sequences here; the others refuse it
 pixi run -e dataforge --frozen dataforge-download <dataset>
 
 # 3. One rrd per sequence per layer; existing rrds are skipped
-#    --sequences belongs to the verb, so it goes BEFORE the dataset subcommand;
-#    repeat it for each sequence: --sequences <key> --sequences <key>
-pixi run -e dataforge --frozen dataforge-convert <dataset>               # --sequences <key> | --force
+#    --sequences belongs to the dataset, so it goes AFTER the dataset subcommand, as one list:
+#    <dataset> --sequences <key> <key>. An entry names a sequence key, a recording id or one
+#    part; a dataset that downloads per sequence takes the keys its doc names instead
+pixi run -e dataforge --frozen dataforge-convert <dataset>               # <dataset> --sequences <key> ... | --force
 
 # 4. Register the rrds and the dataset's two blueprints
 pixi run -e dataforge --frozen dataforge-register <dataset>              # --catalog-url <url>
 
 # 5. Open one recording straight from disk
-pixi run -e dataforge --frozen dataforge-view <dataset> --rr-config.headless   # --sequence <key>
+pixi run -e dataforge --frozen dataforge-view --rr-config.headless <dataset>   # <dataset> --sequences <key>: exactly one recording
 ```
 
 Open the catalog with `rerun rerun+http://127.0.0.1:51235`, or a web viewer
@@ -110,8 +112,8 @@ G2's rolled cameras (90°, 90°, 270°, 270°) stop showing the room sideways.
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd dir>      # layer rrds (default data/dataforge/rrd): fast storage with room
 pixi run -e dataforge --frozen dataforge-download msd --device index
-pixi run -e dataforge --frozen dataforge-convert --sequences MIO09_short_1_updown --sequences MIO10_short_2_panorama msd --device index
-pixi run -e dataforge --frozen dataforge-convert --sequences MIO_others msd --device index   # an entry that names a part takes every sequence under it
+pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO09_short_1_updown MIO10_short_2_panorama
+pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO_others   # an entry that names a part takes every sequence under it
 pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
@@ -172,8 +174,7 @@ layout, so the upstream evaluation tools run on it unchanged:
 export DATAFORGE_OUTPUT_ROOT=<rrd dir>                               # layer rrds (default data/dataforge/rrd): fast storage with room
 export DATAFORGE_FFMPEG=<ffmpeg with av1_nvenc>                       # see "Environment variables" below
 pixi run -e dataforge --frozen dataforge-download lamaria                 # --sequences A B C
-# --sequences belongs to the verb, so it goes before the dataset subcommand
-pixi run -e dataforge --frozen dataforge-convert --sequences R_01_easy lamaria
+pixi run -e dataforge --frozen dataforge-convert lamaria --sequences R_01_easy
 pixi run -e dataforge --frozen dataforge-convert lamaria                  # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register lamaria                 # --catalog-url <url> goes first
 ```
@@ -275,7 +276,7 @@ pixi run -e dataforge --frozen dataforge-download show3d
 pixi run -e dataforge --frozen dataforge-convert show3d --sequences SPI102/keyboard_toss-away_83ef LYA722/birdhousetoy_shaking_8eca --keep-raw
 pixi run -e dataforge --frozen dataforge-convert show3d --split train
 pixi run -e dataforge --frozen dataforge-register show3d
-pixi run -e dataforge --frozen dataforge-view --sequence SPI102/keyboard_toss-away_83ef show3d --rr-config.headless
+pixi run -e dataforge --frozen dataforge-view --rr-config.headless show3d --sequences SPI102/keyboard_toss-away_83ef
 ```
 
 Object scenes come first, followed by remaining train and test scenes. Seven
@@ -326,7 +327,7 @@ cleared), so the base layer is about the size of the MCAP.
 ```bash
 export DATAFORGE_OUTPUT_ROOT=/home/pablo/exoego-data/genrobot-pilot/rrd   # local disk; copy to the NAS afterwards
 pixi run -e dataforge --frozen dataforge-download genrobot
-pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --sequences <uuid> adds episodes
+pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --extra-episodes <uuid> adds episodes
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
 ```
 
@@ -428,7 +429,7 @@ ground truth described below.
 export DATAFORGE_RAW_ROOT=<dir>                                # holds VSLAM-LAB-Benchmark/
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
 pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark euroc
-pixi run -e dataforge --frozen dataforge-convert --sequences MH_01_easy vslam-lab --benchmark euroc
+pixi run -e dataforge --frozen dataforge-convert vslam-lab --benchmark euroc --sequences MH_01_easy
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-vslam-lab-euroc vslam-lab --benchmark euroc
 ```
 
@@ -597,7 +598,7 @@ pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 | `DATAFORGE_FFMPEG` | the env's ffmpeg | an ffmpeg with hardware encoding, used both to re-encode B-frame sources (most phone HEVC) and to encode image sequences. Without `av1_nvenc` the encoder refuses to start rather than falling back to a software encode that looks like a hang. Check yours with `ffmpeg -hide_banner -encoders \| grep av1_nvenc` |
 | `DATAFORGE_NVENC_SLOTS` | `6` | Positive integer limiting machine-wide concurrent dataforge NVENC sessions. Use the same value across simultaneous jobs. |
 
-Paths in `--root`/`--sequence` and the defaults above are relative to
+Paths in `--root` and the defaults above are relative to
 `packages/dataforge/` (the tasks run there).
 
 ## What exists
@@ -782,7 +783,8 @@ port. Apply these rules:
   Report the base `video_time` span in seconds through `self.timer.capture_s`.
   Read either JSONL file with `dataforge.timing.load_records(path, ConvertRecord)`
   or `load_records(path, RegisterRecord)`.
-- Register review subsets with `--catalog-name <dataset>-sample --sequences
-  <recording_id> --sequences <recording_id> ...`. File identities stay unchanged.
+- Register review subsets with `--catalog-name <dataset>-sample <dataset> --sequences
+  <recording_id> <recording_id> ...` (an entry may also be a sequence key or one part).
+  File identities stay unchanged.
 - Compare layer data with `python tools/dev/compare_layers.py <a.rrd> <b.rrd>`
   in the dataforge environment. Float tolerance defaults to 1e-6.

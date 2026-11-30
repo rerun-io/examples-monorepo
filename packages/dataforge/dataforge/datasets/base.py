@@ -82,7 +82,7 @@ class RemoteSequence:
     """One sequence as the source lists it, before anything is downloaded (``dataforge-download --list-remote``).
 
     Lets a caller with a small disk fetch, convert and prune in batches: download and convert with
-    ``--sequences`` set to a batch of keys, then delete that batch's ``files``.
+    ``<dataset> --sequences <key> ...`` naming a batch of keys, then delete that batch's ``files``.
     """
 
     key: str
