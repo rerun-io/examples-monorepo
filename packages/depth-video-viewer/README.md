@@ -82,8 +82,25 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
   archetype's descriptors.
 - **Stock viewer**: recordings render only in this binary; the stock viewer ignores the entity.
 - **Shared video machinery**: no reuse of the viewer's video cache, decode-ahead thread, or video error UI.
-- **Web**: native only. The web viewer decodes through WebCodecs, which gives 8-bit RGBA; a wasm build would need
-  rav1d compiled to wasm. The in-tree branch has the same web gap.
+- **Web**: the stock web viewer decodes through WebCodecs, which gives 8-bit RGBA. The canonical web build runs the
+  same `re_rav1d` decoder in wasm instead and gets the same exact codes (`packages/canonical-viewer`). The in-tree
+  branch has no web path.
+
+## TODO: 12-bit and log codes (LeRobot depth)
+
+LeRobot (v0.6.0+) stores depth as lossless 12-bit gray video (`gray12le`, HEVC by default, AV1 optional) with log
+codes: `log(d + 3.5 m)` over 0.01-10 m, parameters in `meta/info.json`. Reading it needs:
+
+- [ ] Prove `re_rav1d` decodes 12-bit gray AV1 (profile 2) with exact codes, native and wasm.
+- [ ] Add a code mode to the archetype: linear (`meter`, today) or log (`min`, `max`, `shift`), decoded in the shader.
+- [ ] A LeRobot reader: `videos/observation.images.*_depth` + `info.json` to `DepthVideoStream`. HEVC is transcoded
+      at ingest to AV1 12-bit lossless with the same codes (no exact HEVC decode on the web).
+- [ ] Measure 10-bit linear, 12-bit linear and 12-bit log on the same frames (size, error in mm, decode time; native
+      and iPad), then choose the default for our own encodes. `encode.py` already uses libaom, which writes 12-bit.
+
+Test data: [`CarolinePascal/depth_dataset_video_20260628_201813`](https://huggingface.co/datasets/CarolinePascal/depth_dataset_video_20260628_201813)
+(LeRobot's default format, 640x480, 3,191 frames) and [`lerobot/outdoor-depth`](https://huggingface.co/datasets/lerobot/outdoor-depth)
+(raw mm PNG, the source of LeRobot's depth benchmark), plus ARKitScenes 47115416 for our 10-bit baseline.
 
 ## Checks
 
