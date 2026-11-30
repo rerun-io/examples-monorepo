@@ -103,8 +103,6 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "aria_gen2_pilot")
     """Release root: ``MANIFEST_FILE`` and one directory per sequence (the source may live on the NAS)."""
-    sequences: tuple[str, ...] | None = None
-    """Subset of the 12 release names; None downloads every one and discovers all complete local sources."""
     url_file: Path | None = None
     """``AriaGen2PilotDataset_download_urls*.json`` from projectaria.com: ``download`` fetches with it; discovery and
     convert never need it."""
@@ -112,6 +110,11 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
 
 class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
     """One recording identity across sensors, measured hands and derived pixels."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER)
 

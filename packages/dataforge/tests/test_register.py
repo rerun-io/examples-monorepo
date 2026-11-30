@@ -10,7 +10,6 @@ from unittest.mock import MagicMock
 
 import pyarrow as pa
 import pytest
-import tyro
 
 pytest.importorskip("rerun.catalog", reason="catalog dependencies are optional outside the dataforge catalog environment")
 
@@ -292,7 +291,7 @@ def test_sample_name_subset_and_timing(tmp_path: Path, catalog: FakeEntry) -> No
     from dataforge.timing import RegisterRecord, load_records
 
     make_rrds(tmp_path, "base", ["robocap__a.rrd", "robocap__b.rrd"])
-    register.main(Config(dataset=RobocapConfig(), catalog_name="robocap-sample", sequences=("robocap__b",)))
+    register.main(Config(dataset=RobocapConfig(sequences=("robocap__b",)), catalog_name="robocap-sample"))
     assert catalog.opened_as[1] == "robocap-sample"
     assert [Path(uri).stem for uri in catalog.registered["base"]] == ["robocap__b"]
     record = load_records(tmp_path / "timing/register.jsonl", RegisterRecord)[0]
@@ -302,7 +301,17 @@ def test_sample_name_subset_and_timing(tmp_path: Path, catalog: FakeEntry) -> No
     assert record.total_s >= record.blueprint_s >= 0.0
 
 
-def test_register_spells_the_flag_the_same_way() -> None:
-    config = tyro.cli(Config, args=["--sequences", "msd__index__MIO01", "--sequences", "msd__g2__MIO01", "msd"])
-    assert config.sequences == ("msd__index__MIO01", "msd__g2__MIO01")
-    assert isinstance(config.dataset, MsdConfig)
+def test_register_selects_files_by_key_recording_id_or_part(tmp_path: Path, catalog: FakeEntry) -> None:
+    names: list[str] = ["msd-g2__MGO_others__MGO09.rrd", "msd-g2__MGO_others__MGO10.rrd", "msd-g2__MGO_short__MGO11.rrd", "msd-g2__MGO_short__MGO12.rrd"]
+    make_rrds(tmp_path, paths.BASE_LAYER, names)
+    make_rrds(tmp_path, paths.GT_LAYER, names)
+    register.main(Config(dataset=MsdConfig(device="g2", sequences=("MGO10", "msd-g2__MGO_short__MGO12", "MGO_short/MGO12"))))
+    for layer in (paths.BASE_LAYER, paths.GT_LAYER):
+        assert [Path(uri).stem for uri in catalog.registered[layer]] == ["msd-g2__MGO_others__MGO10", "msd-g2__MGO_short__MGO12"]
+
+
+def test_register_names_every_entry_that_matches_no_file(tmp_path: Path, catalog: FakeEntry) -> None:
+    make_rrds(tmp_path, paths.BASE_LAYER, ["robocap__a.rrd", "robocap__b.rrd"])
+    with pytest.raises(ValueError, match=r"'c', 'robocap__d'.*among 2"):
+        register.main(Config(dataset=RobocapConfig(sequences=("a", "c", "robocap__d"))))
+    assert not catalog.registered

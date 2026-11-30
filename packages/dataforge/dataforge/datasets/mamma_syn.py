@@ -525,6 +525,11 @@ def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], 
 class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     """Convert one MammaSyn sequence at a time from the shards in place."""
 
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` fetches the selection only with ``--fetch-into``; it verifies the whole release in place either way."""
+
     layers = SYN_LAYERS
 
     @cached_property
@@ -777,6 +782,11 @@ def bedlam_visibility(read: CameraRead[BedlamView], labels: BedlamLabels, posed:
 
 class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     """Convert one BEDLAM clip at a time from the shards in place, in its camera frame."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` fetches the selection only with ``--fetch-into``; it verifies the whole release in place either way."""
 
     layers = SYN_LAYERS
 

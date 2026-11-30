@@ -141,6 +141,11 @@ def select_sequences(config: MammaConfig, pairs: list[tuple[SequenceIdentity, So
 class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
     """Convert one sequence at a time from the release in place."""
 
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` fetches the selection only with ``--fetch-into``; it verifies the whole release in place either way."""
+
     @property
     def family(self) -> Family:
         """The MPI family (``MammaConfig.setup`` gives the MammaSyn families their own dataset)."""

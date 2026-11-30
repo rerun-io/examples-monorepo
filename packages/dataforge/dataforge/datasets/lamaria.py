@@ -674,6 +674,11 @@ def build_table_blueprint() -> rrb.Blueprint:
 class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
     """Converts LaMAria sequences into exoego:v2 base-layer recordings."""
 
+    selects_in_discover = True
+    """``discover()`` keeps the manifest's sequences whose name is selected; one without its ground truth on disk drops out."""
+    download_selects = True
+    """``download()`` resolves the selection, ``DEFAULT_SEQUENCES`` when unset."""
+
     def __init__(self, config: LamariaConfig) -> None:
         super().__init__(config)
         self.fetched_vrs: set[Path] = set()

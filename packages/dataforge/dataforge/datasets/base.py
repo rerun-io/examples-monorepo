@@ -48,6 +48,11 @@ class DataforgeDatasetConfig:
     _target: type
     """Dataset class instantiated by ``setup()``."""
 
+    sequences: tuple[str, ...] | None = None
+    """Only these sequences (``<dataset> --sequences a b``); None selects every one. An entry names a sequence by its key,
+    its recording id or any one part and may match several; an entry that matches nothing is an error. A dataset that
+    selects while it discovers or downloads (``DataforgeDataset.selects_in_discover``) takes the keys its docs name instead."""
+
     @property
     def name(self) -> str:
         """Catalog dataset name and the ``dataset`` part of every ``SequenceIdentity``.
@@ -94,6 +99,33 @@ ConfigT = TypeVar("ConfigT", bound=DataforgeDatasetConfig)
 
 SourceT = TypeVar("SourceT")
 """Raw-tree handle ``discover()`` hands to ``convert()`` (an episode dir, a parsed segment record, …)."""
+
+
+def select_sequences(  # noqa: UP047 — beartype requires legacy generics
+    discovered: list[tuple[SequenceIdentity, SourceT]], sequences: tuple[str, ...] | None
+) -> list[tuple[SequenceIdentity, SourceT]]:
+    """The generic selection rule: keep the pairs whose ``sequence_key``, ``recording_id`` or one part an entry names.
+
+    An entry may match several sequences. The result keeps discovery order (sequences that share a raw archive stay
+    together for prefetch) and holds each sequence once, however many entries match it. None keeps every pair.
+
+    Raises:
+        ValueError: One or more entries match nothing; the error names every one of them.
+    """
+    if sequences is None:
+        return discovered
+    wanted: set[str] = set(sequences)
+    matched: set[str] = set()
+    selected: list[tuple[SequenceIdentity, SourceT]] = []
+    for identity, source in discovered:
+        hits: set[str] = wanted & {identity.sequence_key, identity.recording_id, *identity.parts}
+        if hits:
+            selected.append((identity, source))
+            matched |= hits
+    unmatched: list[str] = [entry for entry in dict.fromkeys(sequences) if entry not in matched]
+    if unmatched:
+        raise ValueError(f"No sequence matches {', '.join(map(repr, unmatched))} among {len(discovered)} discovered sequences")
+    return selected
 
 
 class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
@@ -207,6 +239,19 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     def sequences(self) -> list[SequenceIdentity]:
         """Identities of every convertible sequence found on disk."""
         return [identity for identity, _ in self.discover()]
+
+    selects_in_discover: ClassVar[bool] = False
+    """True when ``discover()`` already narrows to ``config.sequences`` by the dataset's own rule (archive prefixes, exact
+    release names, ...); ``select`` then keeps every pair instead of filtering again by the generic rule."""
+
+    download_selects: ClassVar[bool] = False
+    """True when ``download()`` honours ``config.sequences``; ``dataforge-download`` refuses a selection otherwise."""
+
+    def select(self, discovered: list[tuple[SequenceIdentity, SourceT]]) -> list[tuple[SequenceIdentity, SourceT]]:
+        """The discovered pairs ``config.sequences`` selects, by ``select_sequences`` unless ``selects_in_discover``."""
+        if self.selects_in_discover:
+            return discovered
+        return select_sequences(discovered, self.config.sequences)
 
     def prefetch(self, identity: SequenceIdentity, source: SourceT, *, force: bool) -> None:
         """Optionally fetch raw inputs on a background thread.

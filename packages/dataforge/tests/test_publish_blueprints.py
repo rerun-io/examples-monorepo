@@ -199,6 +199,13 @@ def test_the_dataset_is_a_subcommand_like_dataforge_register() -> None:
         tyro.cli(publish_blueprints.Config, args=args[:-1], console_outputs=False)
 
 
+def test_the_main_refuses_a_selection_before_it_touches_the_catalog(tmp_path: Path) -> None:
+    # The layouts describe the whole catalog dataset, so a selection would be silently ignored; port 1 has no catalog.
+    config = publish_blueprints.Config(SelfcapConfig(sequences=("ep001",)), "rerun+http://127.0.0.1:1", "selfcap-test", tmp_path)
+    with pytest.raises(ValueError, match="publishes the layouts of the whole dataset"):
+        publish_blueprints.main(config)
+
+
 def test_the_main_registers_the_device_assets_too(tmp_path: Path, server: Server) -> None:
     target: Path = tmp_path / "base" / f"{FOUR}.rrd"
     target.parent.mkdir(parents=True)

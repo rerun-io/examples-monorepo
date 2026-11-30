@@ -53,6 +53,11 @@ class Archive:
 class HocapDataset(DataforgeDataset[HocapConfig, str]):
     """Five layers sharing one source frame clock and recording identity."""
 
+    selects_in_discover = True
+    """``discover()`` takes ``subject_<n>/<sequence>`` keys or whole ``subject_<n>`` archives (``sequence_keys``)."""
+    download_selects = True
+    """``download()`` fetches only the subject archives the selection needs."""
+
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER)
 
     def __init__(self, config: HocapConfig) -> None:

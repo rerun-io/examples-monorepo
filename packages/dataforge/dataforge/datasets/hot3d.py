@@ -50,8 +50,6 @@ class Hot3dConfig(FrameLimitedConfig):
     """The device's signed URL file from projectaria.com (Hot3DAria_download_urls*.json or Hot3DQuest_...); download needs it."""
     assets_url_file: Path | None = None
     """Hot3DAssets_download_urls*.json, for the object GLBs; download needs it until assets/ is complete."""
-    sequences: tuple[str, ...] | None = None
-    """Sequence names to download or convert, or every one (download: the URL file's; convert: the complete local ones)."""
 
 
 @dataclass
@@ -76,6 +74,11 @@ class Hot3dQuest3Config(Hot3dConfig):
 
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
     """Native clocks and one recording identity across all available layers."""
+
+    selects_in_discover = True
+    """``discover()`` keeps the complete local sequences whose name is selected; one not on disk drops out."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences from the URL file."""
 
     layers: tuple[str, ...] = (
         paths.BASE_LAYER,
