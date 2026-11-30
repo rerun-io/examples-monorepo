@@ -22,12 +22,12 @@ FOLLOW_EYE = rrb.EyeControls3D(
 )
 
 
-def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool = False) -> rrb.Grid:
+def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool = False, synced: bool = False) -> rrb.Grid:
     """Build one image-plane view per recorded camera index."""
     views: list[rrb.Spatial2DView] = []
     for index, position in enumerate(positions):
         plane: str = f"{RIG}/cam_{position:02d}/pinhole"
-        contents: list[str] = [f"{plane}/slam_sync_video" if tracks else f"{plane}/video"]
+        contents: list[str] = [f"{plane}/slam_sync_video" if synced else f"{plane}/video"]
         if tracks:
             contents.append(f"{plane}/keypoints")
         if tails:
@@ -105,11 +105,11 @@ def catalog_blueprints(
     ]
     layouts: tuple[tuple[str, rrb.Container], ...] = (
         (OVERVIEW, rrb.Vertical(
-            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True, focus=MAP_FRAME, eye=MAP_EYE), camera_grid(tracked, tracks=True), column_shares=[2, 1]),
+            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True), camera_grid(tracked, tracks=True), column_shares=[2, 1]),
             event_view(), row_shares=[4, 1],
         )),
         ("Front end", rrb.Vertical(
-            camera_grid(tracked, tracks=True, tails=True),
+            camera_grid(tracked, tracks=True, tails=True, synced=True),
             rrb.Horizontal(
                 rrb.Tabs(*(rrb.TimeSeriesView(origin=f"{STATS}/frontend/cam_{i:02d}", name=f"Camera {i:02d} · feature counts") for i in tracked)),
                 rrb.TimeSeriesView(origin="/stats/vio/stage_ms", contents=[f"/stats/vio/stage_ms/frontend_{stage}" for stage in ("pyramid", "detect", "track", "stereo", "imu")], name="Frontend timing (ms)"),
