@@ -65,7 +65,7 @@ use kornia_staging_sensors::imu::ImuNoise;
 
 pub use error::{EstimatorError, WindowRole};
 pub use initial::InitialState;
-pub use report::{FlowObservations, FrameOutcome, FrameStats, StageTimings};
+pub use report::{FlowObservations, FrameOutcome, FrameStats, ImuSpan, StageTimings};
 
 use deferred::DeferredKeyframe;
 pub use deferred::DeferredKeyframeStats;
@@ -180,6 +180,7 @@ pub struct SqrtKeypointVio<S: Scalar> {
     initialized: bool,
     /// `opt_started`, which flips once `frame_states.size() > 4`.
     opt_started: bool,
+    pub(crate) stage_diagnostics: bool,
     /// `config`.
     config: VioConfig,
     /// The four damping configuration fields.
@@ -396,6 +397,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             t_w_i_init: Se3::identity(),
             initialized: false,
             opt_started: false,
+            stage_diagnostics: false,
             damping: LmDamping {
                 lambda: S::from_literal(config.vio_lm_lambda_initial),
                 min_lambda: S::from_literal(config.vio_lm_lambda_min),
@@ -715,6 +717,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         // predict the new state from the previous one and the
         // preintegration, then file it under the frameset's timestamp.
+        let mut imu_span = None;
         if let Some(pim) = meas {
             let previous: PoseVelBiasState<S> =
                 match self.ba.frame_states.get(&self.last_state_t_ns) {
@@ -726,6 +729,17 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     }
                 };
             let predicted: NavState<S> = pim.predict_state(&previous.pose_vel_state(), &self.g);
+            if self.stage_diagnostics {
+                let delta = pim.delta_state();
+                imu_span = Some(ImuSpan {
+                    dt_ns: pim.dt_ns(),
+                    delta_rotation: delta.t_w_i.rotation.log(),
+                    delta_position: delta.t_w_i.translation,
+                    delta_velocity: delta.vel_w_i,
+                    variance: std::array::from_fn(|i| pim.cov()[(i, i)]),
+                    predicted_pose: predicted.t_w_i,
+                });
+            }
             let next_state: PoseVelBiasState<S> = PoseVelBiasState::new(
                 frame.t_ns,
                 predicted.t_w_i,
@@ -909,6 +923,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         // read off the window the two stages above left behind.
         Ok(FrameStats {
             t_ns: frame.t_ns,
+            imu_span,
             visually_supported: self.ba.lmdb.num_landmarks() >= MIN_LANDMARK_SUPPORT
                 && connected.iter().sum::<usize>() >= MIN_LANDMARK_SUPPORT
                 && self.opt_started

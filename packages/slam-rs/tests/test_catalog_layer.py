@@ -1,5 +1,6 @@
 """The slam-rs result layer writes its runs under /world/runs on camera time, and animates the base rig only without a gt layer."""
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -11,7 +12,7 @@ import pyarrow as pa
 import pytest
 import rerun.chunk as rrc
 from dataforge import schema
-from fixture_types import Rows, RowsReader
+from fixture_types import CameraFactory, Rows, RowsReader
 from rerun.catalog import DatasetEntry
 from simplecv.catalog_layers import atomic_recording
 from simplecv.rerun_walk_path import TRAIL, TRAJECTORY
@@ -49,6 +50,56 @@ def test_layer_writes_both_runs_on_camera_time(tmp_path: Path, read_rows: RowsRe
     np.testing.assert_allclose(rows[f"{run_root}/rig"][-1].values["Transform3D:translation"], [[1, 2, 3]])
     np.testing.assert_allclose(rows[f"{run_root}/rig"][-1].values["Transform3D:quaternion"], [[0, 0, 0, 1]])
     assert [row.t_ns for row in rows[f"{run_root}/trail"]] == [1_000_000_000, 2_000_000_000], "a trail row per pose"
+
+
+def test_posed_lenses_reference_each_members_timestamp(tmp_path: Path, read_rows: RowsReader, camera: CameraFactory, run: SegmentRun) -> None:
+    path: Path = tmp_path / "lens-members.rrd"
+    member_times = np.array([[999_000_000, 1_001_000_000], [1_999_000_000, 2_001_000_000]], dtype=np.int64)
+    lenses = ((camera(0, 0.0), "/world/rig_00/cam_00/pinhole/video"), (camera(1, 0.1), "/world/rig_00/cam_04/pinhole/video"))
+    with atomic_recording(path, application_id="dataforge", recording_id="session", send_properties=False) as rec:
+        catalog_layer.log_layer(rec, run, clock_offset_ns=7_014_902_432, profile="fast", backend="cpu", lenses=lenses, lens_frame_times_ns=member_times)
+    rows: Rows = read_rows(path)
+    for index in range(len(lenses)):
+        lens: str = f"/world/runs/slam_rs_vio/rig/cam_{index:02d}/pinhole/video"
+        assert [row.t_ns for row in rows[lens]] == [1_000_000_000, 2_000_000_000]
+        assert [int(row.values["VideoFrameReference:timestamp"][0]) for row in rows[lens]] == member_times[:, index].tolist()
+
+
+def test_catalog_track_layer_uses_full_video_intrinsics_for_the_posed_rig(
+    tmp_path: Path, run: SegmentRun, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from slam_rs import _core
+    from slam_rs.catalog_feed import CameraCalib, SegmentFeed
+
+    # The lens's half-turn is already in the catalog's extrinsic.
+    imu_T_cam = np.diag([-1.0, -1.0, 1.0, 1.0])
+    native = CameraCalib(0, 1920, 1080, 630.0, 627.0, 958.0, 541.0, "kb4", np.zeros(4), None, None, imu_T_cam)
+    tracking = CameraCalib(0, 640, 360, 210.0, 209.0, 319.0, 180.0, "kb4", np.zeros(4), None, None, imu_T_cam)
+    feed = MagicMock(spec=SegmentFeed)
+    feed.cameras, feed.video_cameras, feed.camera_positions = (tracking,), (native,), (4,)
+    feed.imu.cam_time_offset_ns = feed.export_offset_ns = feed.video_time_offset_ns = 0
+    feed.frame_t_ns = run.estimate.t_ns
+    feed.decode_device, feed.masks = "cpu", None
+    feed.member_timestamps.return_value = run.estimate.t_ns.reshape(-1, 1)
+    monkeypatch.setattr(catalog_layer, "drive", lambda *_args, **_kwargs: run)
+    output = tmp_path / "native-pinhole.rrd"
+    with atomic_recording(output, application_id="dataforge", recording_id="session") as rec:
+        catalog_layer.track_layer(
+            rec, feed, MagicMock(spec=_core.Vio, gpu=False), config_text="{}", calibration=MagicMock(spec=_core.Calibration),
+            run_gba=False, detail="poses", profile="fast", animate_base_rig=False, strict=True,
+        )
+    path = "/world/runs/slam_rs_vio/rig/cam_00"
+    statics: dict[str, dict[str, object]] = {}
+    for chunk in rrc.RrdReader(output).stream().filter(content=f"{path}/**"):
+        if chunk.is_static:
+            statics.setdefault(chunk.entity_path, {}).update(chunk.to_record_batch().to_pylist()[0])
+    pinhole = statics[f"{path}/pinhole"]
+    assert pinhole["Pinhole:resolution"] == [[1920.0, 1080.0]]
+    np.testing.assert_allclose(pinhole["Pinhole:image_from_camera"], [[630.0, 0.0, 0.0, 0.0, 627.0, 0.0, 958.0, 541.0, 1.0]])
+    assert pinhole["Pinhole:camera_xyz"] == [[3, 2, 5]]
+    assert pinhole["Pinhole:image_plane_distance"] == pytest.approx([0.1])
+    assert statics[path]["Transform3D:mat3x3"] == [[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]]
+    assert statics[f"{path}/pinhole/video"]["VideoFrameReference:video_reference"] == ["/world/rig_00/cam_04/pinhole/video"]
 
 
 def test_the_final_run_is_the_re_anchored_trajectory_and_the_raw_run_the_vio(tmp_path: Path, read_rows: RowsReader, run: SegmentRun) -> None:
@@ -177,6 +228,8 @@ def test_the_shipped_tool_moves_the_base_rig_only_without_ground_truth(
         export_offset_ns=0, video_time_offset_ns=0, imu=SimpleNamespace(cam_time_offset_ns=0), cameras=(), frame_t_ns=run.estimate.t_ns, camera_positions=(0, 1),
     )
     monkeypatch.setattr(catalog_layer_api, "resolve_catalog_segments", lambda _sources: (resolved,))
+    monkeypatch.setattr(catalog_layer_api, "CatalogClient", lambda _url: SimpleNamespace(get_dataset=lambda _name: dataset))
+    monkeypatch.setattr(catalog_layer_api, "export_recording", lambda path, write: write(path, lambda: None))
     monkeypatch.setattr(catalog_layer_api, "select_decode_device", lambda _request: "cpu")
     opened: dict[str, object] = {}
 
@@ -276,3 +329,34 @@ def test_drop_reasons_keep_their_serialized_strings() -> None:
         encoded = to_json(Record(reason))
         assert encoded == '{"reason":"' + text + '"}'
         assert from_json(Record, encoded).reason is reason
+
+
+def _write_with_disk_limit(path: Path, finalizing: Callable[[], None]) -> None:
+    import resource
+    import signal
+
+    import rerun as rr
+
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+    with atomic_recording(
+        path, application_id="test", recording_id="test", optimize=True, optimize_max_bytes=1, validate_footer=True,
+    ) as rec:
+        try:
+            rec.log("/noise", rr.Image(np.random.default_rng(2).integers(0, 256, (300, 300, 3), dtype=np.uint8)))
+        finally:
+            finalizing()
+
+
+def test_native_sink_failure_cannot_hang_or_replace_the_layer(tmp_path: Path) -> None:
+    import signal
+
+    from slam_rs.recording_export import export_recording
+
+    if not hasattr(signal, "SIGXFSZ"):
+        pytest.skip("requires a configurable file-size limit")
+    target = tmp_path / "layer.rrd"
+    target.write_bytes(b"previous layer")
+    with pytest.raises((TimeoutError, RuntimeError), match="RRD (sink did not finish|export worker failed)"):
+        export_recording(target, _write_with_disk_limit, finalize_timeout_s=0.5)
+    assert [(child.name, child.read_bytes()) for child in tmp_path.iterdir()] == [("layer.rrd", b"previous layer")]

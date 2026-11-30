@@ -308,6 +308,16 @@ impl<S: Scalar> Vio<S> {
             .map(|backend| backend.read(|map_backend, _| read(map_backend)))
     }
 
+    #[cfg(feature = "backend")]
+    pub fn enable_stage_diagnostics(&mut self) -> crate::backend::review::StageReviews {
+        self.estimator.stage_diagnostics = true;
+        let reviews = crate::backend::review::StageReviews::default();
+        if let Some(runner) = &mut self.map_runner {
+            runner.update(|backend| backend.enable_reviews(reviews.clone()));
+        }
+        reviews
+    }
+
     /// A copy of the map and the back end's counters at the moment it was
     /// taken; `None` when `backend.enabled` is off. Never waits for the back
     /// end ([`crate::backend::BackendRunner::view`]).

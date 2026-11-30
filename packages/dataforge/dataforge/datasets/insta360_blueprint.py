@@ -44,6 +44,7 @@ from jaxtyping import Float64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.encodings import EntityPathLike
+from simplecv.rerun_blueprints import trajectory_frame
 from simplecv.rerun_growing_points import GROWING_BLOCK_S
 
 from dataforge import blueprints, schema
@@ -108,12 +109,6 @@ OVERVIEW_SPIN_RAD_S: float = 2.0 * np.pi / 75.0
 """How fast an overview turns about the walk's centre: one turn in 75 s (0.0838 rad/s). The follow views stay still."""
 IMU_WINDOW_S: float = 5.0
 """Half width of the IMU strip's time axis: a window that rides the cursor reads as a waveform, a whole clip as noise."""
-FOV_Y_RAD: float = float(np.radians(55.0))
-"""Vertical field of view of the viewer's 3D eye."""
-EYE_ELEVATION_DEG: float = 48.0
-"""How far above the ground plane an overview eye looks from."""
-WALK_PAD_M: float = 2.0
-"""Room an overview leaves around the walk for what stands beside it (walls a few metres off)."""
 OVERVIEW_ASPECTS: tuple[float, float, float] = (2.7, 2.0, 1.4)
 """Width over height of the overview pane in the SLAM, colsfm and Comparison tabs, on a 16:10 window."""
 
@@ -137,25 +132,7 @@ def walk_eye(walk: Float64[ndarray, "n 3"], *, aspect: float) -> rrb.EyeControls
         walk: Rig positions of the walk in the world (z up), metres.
         aspect: Width over height of the pane the eye is for.
     """
-    centre: Float64[ndarray, " 3"] = 0.5 * (walk.min(axis=0) + walk.max(axis=0))
-    ground: Float64[ndarray, "n 2"] = walk[:, :2] - centre[:2]
-    axes: Float64[ndarray, "2 2"] = np.linalg.svd(ground, full_matrices=False)[2]
-    half_long: float = float(np.abs(ground @ axes[0]).max()) + WALK_PAD_M
-    half_short: float = float(np.abs(ground @ axes[1]).max()) + WALK_PAD_M
-    elevation: float = float(np.radians(EYE_ELEVATION_DEG))
-    tan_half_fov: float = float(np.tan(FOV_Y_RAD / 2))
-    # Far enough for the long axis to fit the width and for the foreshortened short axis to fit the height; the near
-    # edge of the walk lies half_short * cos(elevation) closer than its middle.
-    near_edge: float = half_short * float(np.cos(elevation))
-    distance: float = max(half_long / (aspect * tan_half_fov), half_short * float(np.sin(elevation)) / tan_half_fov) + near_edge
-    back: Float64[ndarray, " 3"] = np.array([*(-axes[1] * np.cos(elevation)), np.sin(elevation)])
-    return rrb.EyeControls3D(
-        kind=rrb.Eye3DKind.Orbital,
-        position=(centre + distance * back).tolist(),
-        look_target=centre.tolist(),
-        eye_up=(0.0, 0.0, 1.0),
-        spin_speed=OVERVIEW_SPIN_RAD_S,
-    )
+    return trajectory_frame(walk, aspect=aspect).eye(spin_speed=OVERVIEW_SPIN_RAD_S)
 
 
 def segment_walk(entry: DatasetEntry) -> Float64[ndarray, "n 3"] | None:

@@ -194,3 +194,21 @@ def test_an_optimized_recording_keeps_its_layout(tmp_path: Path) -> None:
     reader = rrc.RrdReader(target)
     assert reader.blueprints(), "the optimized file lost its blueprint"
     assert "/doc" in {str(chunk.entity_path) for chunk in reader.stream().to_chunks()}
+
+
+def test_over_cap_write_validates_the_footer_before_replacing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from simplecv.catalog_layers import atomic_recording
+
+    output = tmp_path / "layer.rrd"
+    output.write_bytes(b"previous layer")
+    original_save = rr.RecordingStream.save
+
+    def save_without_footer(self: rr.RecordingStream, path: Path, **_kwargs: object) -> None:
+        original_save(self, path, write_footer=False)
+
+    monkeypatch.setattr(rr.RecordingStream, "save", save_without_footer)
+    with pytest.raises(RuntimeError, match="footer"), atomic_recording(
+        output, application_id="test", recording_id="test", optimize=True, optimize_max_bytes=1, validate_footer=True,
+    ) as rec:
+        rec.log("/count", rr.Scalars(42), static=True)
+    assert output.read_bytes() == b"previous layer"

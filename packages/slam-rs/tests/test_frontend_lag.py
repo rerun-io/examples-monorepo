@@ -12,9 +12,10 @@ from numpy import ndarray
 
 from slam_rs import _core
 from slam_rs.catalog_feed import CameraCalib, Frameset, ImuStream
+from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, track
 from slam_rs.trajectory import empty_trajectory
-from slam_rs.vio_log import VioLogger, VioStage, vio_blueprint
+from slam_rs.vio_log import VioLogger, vio_blueprint
 
 
 def still_frameset(index: int, images: list[UInt8[ndarray, "h w"]]) -> Frameset:

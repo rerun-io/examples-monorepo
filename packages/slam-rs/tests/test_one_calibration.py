@@ -96,6 +96,7 @@ def test_replay_gate_and_catalog_layer_build_the_same_estimator(feed: FakeFeed, 
     )
     handle: DatasetEntry = DatasetEntry.__new__(DatasetEntry)
     monkeypatch.setattr(catalog_layer, "resolve_catalog_segments", lambda segments: (replace(segments[0], dataset=handle),))
+    monkeypatch.setattr(catalog_layer, "export_recording", lambda path, write: write(path, lambda: None))
     layered: Built = built_by(
         lambda: catalog_layer.main(catalog_layer.Config(segment=segment.segment_id, output_dir=tmp_path, backend="cpu", decode_device="cpu"))
     )

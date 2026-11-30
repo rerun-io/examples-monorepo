@@ -639,16 +639,24 @@ fn fusion_folds_into_a_current_landmark_and_adds_an_observation_otherwise() {
     );
 }
 
+fn reviewed_loop(backend: &mut MapBackend) -> crate::backend::review::LoopReview {
+    let reviews = crate::backend::review::StageReviews::default();
+    backend.enable_reviews(reviews.clone());
+    assert_eq!(backend.query(C).len(), 1);
+    let batch = reviews.take(16).unwrap();
+    assert_eq!(batch.loops.len(), 1);
+    batch.loops.into_iter().next().unwrap()
+}
+
 #[test]
 fn a_revisit_is_verified_fused_and_linked_to_its_island() {
     for cameras in [1, 2] {
         let mut s = scene(cameras, 0.05, true, LoopClosingConfig::default(), 100);
         let before = s.backend.stats();
-        let events = s.backend.query(C);
-        assert_eq!(events.len(), 1, "{cameras} cameras");
+        let detection = s.backend.clone().detect_loop(C).unwrap();
+        let review = reviewed_loop(&mut s.backend);
+        let event = review.verified.unwrap();
         let loops = s.backend.loop_closing().unwrap();
-        let event = loops.events()[0].clone();
-        let detection = &event.detection;
         assert_eq!(
             (detection.current, detection.candidate),
             (C, A),
@@ -744,6 +752,23 @@ fn the_reprojection_pass_reads_the_image_and_leaves_the_keyframe_as_it_was() {
 }
 
 #[test]
+fn culling_a_loop_endpoint_keeps_the_count_and_event_time_review() {
+    let mut s = scene(1, 0.05, true, LoopClosingConfig::default(), 100);
+    let reviews = crate::backend::review::StageReviews::default();
+    s.backend.enable_reviews(reviews.clone());
+    assert_eq!(s.backend.query(C).len(), 1);
+    assert_eq!(s.backend.snapshot().loops.len(), 1);
+    s.backend.active.remove(&C);
+    assert!(s.backend.cull_keyframe(C).is_some());
+    let snapshot = s.backend.snapshot();
+    assert!(snapshot.loops.is_empty());
+    assert_eq!(snapshot.loop_counts.fused, 1);
+    let batch = reviews.take(16).unwrap();
+    assert_eq!(batch.loops[0].current, C);
+    assert!(batch.loops[0].verified.is_some());
+}
+
+#[test]
 fn with_the_pose_graph_off_a_large_drift_changes_no_map_entry() {
     let off = LoopClosingConfig {
         pgo: false,
@@ -751,8 +776,8 @@ fn with_the_pose_graph_off_a_large_drift_changes_no_map_entry() {
     };
     let mut s = scene(1, 0.3, true, off, 100);
     let before = (s.backend.map().clone(), s.backend.graph().clone());
-    s.backend.query(C);
-    let event = &s.backend.loop_closing().unwrap().events()[0];
+    let event = reviewed_loop(&mut s.backend).verified.unwrap();
+    assert!(s.backend.snapshot().loops.is_empty());
     assert_eq!(event.outcome, LoopOutcome::NeedsPgo);
     assert!((event.drift_m - 0.3).abs() < 1e-6);
     assert_eq!((s.backend.map().clone(), s.backend.graph().clone()), before);
@@ -768,10 +793,11 @@ fn a_graph_the_solver_refuses_releases_the_loop_unapplied_and_records_it_once() 
     };
     let mut s = scene(1, 0.3, true, refused, 100);
     let before = (s.backend.map().clone(), s.backend.graph().clone());
-    s.backend.query(C);
+    let event = reviewed_loop(&mut s.backend).verified.unwrap();
     let loops = s.backend.loop_closing().unwrap();
-    assert_eq!(loops.events().len(), 1);
-    assert_eq!(loops.events()[0].outcome, LoopOutcome::NeedsPgo);
+    assert_eq!(loops.counts().verified, 1);
+    assert_eq!(event.outcome, LoopOutcome::NeedsPgo);
+    assert!(s.backend.snapshot().loops.is_empty());
     assert_eq!(loops.pgo().failures, 1);
     assert!(loops.pgo().runs.is_empty());
     assert_eq!((loops.counts().needs_pgo, loops.counts().optimized), (1, 0));
@@ -892,22 +918,15 @@ fn a_large_drift_runs_the_pose_graph_on_the_old_map_then_fuses() {
         matches!(
             events[..],
             [MapEvent::LoopVerified {
+                outcome: LoopOutcome::Optimized { landmarks_fused: 10, observations_added },
                 pgo_ns: Some(_),
                 ..
-            }]
+            }] if observations_added == POINTS - 10
         ),
         "timed for the runner's counters: {events:?}"
     );
     let loops = s.backend.loop_closing().unwrap();
-    let event = &loops.events()[0];
-    assert_eq!(
-        event.outcome,
-        LoopOutcome::Optimized {
-            landmarks_fused: 10,
-            observations_added: POINTS - 10
-        }
-    );
-    assert!((event.drift_m - 0.3).abs() < 1e-6);
+    assert!((s.backend.snapshot().loops[0].drift_m - 0.3).abs() < 1e-6);
     assert_eq!((loops.counts().needs_pgo, loops.counts().optimized), (1, 1));
     let map = s.backend.map();
     for id in [C, D] {
@@ -971,13 +990,9 @@ fn a_small_drift_runs_no_pose_graph() {
     let events = s.backend.query(C);
     assert!(matches!(
         events[..],
-        [MapEvent::LoopVerified { pgo_ns: None, .. }]
+        [MapEvent::LoopVerified { outcome: LoopOutcome::Fused { .. }, pgo_ns: None, .. }]
     ));
     let loops = s.backend.loop_closing().unwrap();
-    assert!(matches!(
-        loops.events()[0].outcome,
-        LoopOutcome::Fused { .. }
-    ));
     assert!(loops.pgo().runs.is_empty());
     let snapshot = s.backend.snapshot();
     assert_eq!(snapshot.pgo_epoch, 0);
@@ -991,7 +1006,7 @@ fn two_runs_of_a_large_drift_loop_give_the_same_pose_graph_and_map() {
         s.backend.query(C);
         let loops = s.backend.loop_closing().unwrap();
         (
-            loops.events().to_vec(),
+            s.backend.snapshot().loops,
             loops.pgo().clone(),
             s.backend.map().clone(),
         )
@@ -1011,23 +1026,17 @@ fn the_parity_knobs_close_the_same_revisit() {
         ..LoopClosingConfig::default()
     };
     let mut s = scene(2, 0.05, false, parity, 100);
-    assert_eq!(s.backend.query(C).len(), 1);
-    assert_eq!(
-        s.backend.loop_closing().unwrap().events()[0]
-            .detection
-            .stages
-            .reprojection_inliers,
-        2 * POINTS
-    );
+    let review = reviewed_loop(&mut s.backend);
+    assert_eq!(review.candidate.unwrap().stages.reprojection_inliers, 2 * POINTS);
 }
 
 #[test]
-fn two_runs_give_the_same_loop_events_and_map() {
+fn two_runs_give_the_same_live_loops_and_map() {
     let run = || {
         let mut s = scene(2, 0.05, true, LoopClosingConfig::default(), 100);
         s.backend.query(C);
         (
-            s.backend.loop_closing().unwrap().events().to_vec(),
+            s.backend.snapshot().loops,
             s.backend.map().clone(),
         )
     };
@@ -1035,7 +1044,7 @@ fn two_runs_give_the_same_loop_events_and_map() {
 }
 
 #[test]
-fn the_thread_count_never_changes_the_loop_events_or_map() {
+fn the_thread_count_never_changes_the_live_loops_or_map() {
     let run = |threads: Option<usize>| {
         let loops = LoopClosingConfig {
             threads: threads.and_then(std::num::NonZeroUsize::new),
@@ -1044,7 +1053,7 @@ fn the_thread_count_never_changes_the_loop_events_or_map() {
         let mut s = scene(2, 0.05, true, loops, 100);
         s.backend.query(C);
         (
-            s.backend.loop_closing().unwrap().events().to_vec(),
+            s.backend.snapshot().loops,
             s.backend.map().clone(),
         )
     };
@@ -1088,7 +1097,14 @@ fn the_ratio_gate_reads_the_final_pnp_only() {
         loops: no_pass.clone(),
         ..setup.clone()
     });
-    assert!(without.backend.detect_loop(C).is_none());
+    let reviews = StageReviews::default();
+    without.backend.enable_reviews(reviews.clone());
+    assert!(without.backend.query(C).is_empty());
+    let batch = reviews.take(16).unwrap();
+    let trial = batch.loops[0].candidate.as_ref().unwrap();
+    assert_eq!(trial.frame, A);
+    assert_eq!(trial.gate, VerificationGate::Pnp);
+    assert_eq!(trial.stages.inliers, SEEN - 22);
     let parity = LoopClosingConfig {
         pnp_inliers_ratio: 0.0,
         ..no_pass
@@ -1102,6 +1118,39 @@ fn the_ratio_gate_reads_the_final_pnp_only() {
         .detect_loop(C)
         .is_some()
     );
+}
+
+#[test]
+fn an_initial_match_rejection_keeps_the_reached_count() {
+    let loops = LoopClosingConfig { min_initial_matches: SEEN + 1, ..LoopClosingConfig::default() };
+    let mut s = scene(1, 0.05, false, loops, 100);
+    let reviews = StageReviews::default();
+    s.backend.enable_reviews(reviews.clone());
+    assert!(s.backend.query(C).is_empty());
+    let batch = reviews.take(16).unwrap();
+    let trial = batch.loops[0].candidate.as_ref().unwrap();
+    assert_eq!(trial.frame, A);
+    assert_eq!(trial.gate, VerificationGate::InitialMatches);
+    assert_eq!(trial.stages.initial_matches, SEEN);
+}
+
+#[test]
+fn a_verified_event_keeps_its_endpoint_poses_after_the_map_moves() {
+    let mut s = scene(1, 0.05, false, LoopClosingConfig::default(), 100);
+    let query = s.backend.map().keyframe(C).unwrap().pose;
+    let candidate = s.backend.map().keyframe(A).unwrap().pose;
+    let reviews = StageReviews::default();
+    s.backend.enable_reviews(reviews.clone());
+    assert!(!s.backend.query(C).is_empty());
+    let mut moved = query;
+    moved.translation.x += 10.0;
+    s.backend.map.upsert_keyframe(C, moved, None);
+    let batch = reviews.take(16).unwrap();
+    let verified = batch.loops[0].verified.as_ref().unwrap();
+    assert_eq!(verified.images.query_pose, query);
+    assert_eq!(verified.images.candidate_pose, candidate);
+    assert!(!verified.images.query_pixels.is_empty());
+    assert!(reviews.take(16).unwrap().loops.is_empty());
 }
 
 #[test]
@@ -1152,7 +1201,11 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
         let loops = backend.loops.as_ref().unwrap();
         let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images);
         let initial = loops.initial_matches(&query, A).unwrap();
-        backend.validate(&mut query, A, initial).unwrap()
+        let stages = LoopStages {
+            initial_matches: initial,
+            ..LoopStages::default()
+        };
+        backend.validate(&mut query, A, stages.initial_matches).0.unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();

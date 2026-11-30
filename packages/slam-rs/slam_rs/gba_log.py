@@ -13,6 +13,7 @@ from numpy import ndarray
 from slam_rs import _core
 from slam_rs.columns import ColumnLog
 from slam_rs.map_loops import RUN_ENTITY
+from slam_rs.stage_schema import EVENTS
 from slam_rs.trajectory import Trajectory
 
 GBA_KEYFRAMES_ENTITY: str = f"{RUN_ENTITY}/gba/keyframes"
@@ -47,7 +48,7 @@ def gba_keyframes(result: _core.MapResult) -> Trajectory | None:
     return Trajectory.from_xyzw(result.keyframe_t_ns, result.keyframe_poses)
 
 
-def log_map_result(result: _core.MapResult, columns: ColumnLog, t_ns: int) -> None:
+def log_map_result(result: _core.MapResult, columns: ColumnLog, t_ns: int, *, events: bool = False) -> None:
     """Draw the GBA-corrected keyframes at ``video_time`` ``t_ns``, and the GBA's attempts on :data:`GBA_TIMELINE`.
 
     Nothing is drawn when the GBA did not run: the map's keyframes are already drawn by the VIO layer.
@@ -58,6 +59,11 @@ def log_map_result(result: _core.MapResult, columns: ColumnLog, t_ns: int) -> No
         t_ns: ``video_time`` of the row, usually the last pose's.
     """
     gba: _core.GbaRun | None = result.gba
+    if events:
+        if gba is not None:
+            columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"BA done · {gba.termination}")
+        elif result.gba_failure is not None:
+            columns.add(EVENTS, rr.TextLog.columns, t_ns, text=f"BA failed · {result.gba_failure}")
     if gba is None or result.keyframe_t_ns.shape[0] == 0:
         return
     recording: rr.RecordingStream | None = columns.recording

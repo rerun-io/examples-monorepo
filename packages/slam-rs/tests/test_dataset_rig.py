@@ -81,6 +81,7 @@ def test_the_catalog_layer_opens_a_segment_with_its_datasets_rig(
         return tuple(CatalogSegment(s.url, s.dataset_name, s.segment_id, dataset=object.__new__(DatasetEntry)) for s in sources)
 
     monkeypatch.setattr(catalog_layer, "resolve_catalog_segments", resolved)
+    monkeypatch.setattr(catalog_layer, "export_recording", lambda path, write: write(path, lambda: None))
     seen: list[RigProfile] = _capture_profile(monkeypatch, catalog_layer)
     with pytest.raises(_Opened):
         catalog_layer.main(catalog_layer.Config(segment=segment, output_dir=tmp_path, decode_device="cpu"))

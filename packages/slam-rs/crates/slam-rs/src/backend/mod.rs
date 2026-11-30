@@ -18,6 +18,7 @@ pub mod loop_closing;
 pub mod map;
 pub mod pgo;
 pub mod runner;
+pub mod review;
 pub mod snapshot;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,7 @@ use crate::types::{FrameId, LandmarkId};
 pub use anchor::{AnchorError, reanchor, reanchor_arrays};
 pub use covisibility::{CovisibilityGraph, PoseGraphEdge, PoseGraphEdgeKind};
 pub use gba::{GbaDriverError, GbaRig, GbaRun, MapResult};
-pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopEvent, LoopOutcome};
+pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopOutcome};
 pub use map::{KeyframeMap, MapKeyframe, MapLandmark, MapStats};
 pub use pgo::{PgoRun, PgoState};
 pub use runner::{BackendCounters, BackendRunner, BackendView, BackendWork};
@@ -233,6 +234,12 @@ impl MapBackend {
     /// The map.
     pub fn map(&self) -> &KeyframeMap {
         &self.map
+    }
+
+    pub fn enable_reviews(&mut self, reviews: review::StageReviews) {
+        if let Some(loops) = &mut self.loops {
+            loops.reviews = Some(reviews);
+        }
     }
 
     /// The covisibility graph.

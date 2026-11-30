@@ -578,6 +578,152 @@ class MapSnapshot:
 
     def __repr__(self) -> str: ...
 
+class ReviewPixel:
+    @property
+    def camera(self) -> int: ...
+    @property
+    def xy(self) -> list[float]: ...
+
+class CandidateReview:
+    @property
+    def frame(self) -> int: ...
+    @property
+    def gate(self) -> str: ...
+    @property
+    def initial_matches(self) -> int: ...
+    @property
+    def island_matches(self) -> int: ...
+    @property
+    def pnp_inliers(self) -> int: ...
+    @property
+    def reprojection_matches(self) -> int: ...
+    @property
+    def reprojection_inliers(self) -> int: ...
+
+class VerifiedLoop:
+    @property
+    def query_pose(self) -> list[float]: ...
+    @property
+    def candidate_pose(self) -> list[float]: ...
+    @property
+    def query_pixels(self) -> list[ReviewPixel]: ...
+    @property
+    def candidate_pixels(self) -> list[ReviewPixel]: ...
+    @property
+    def drift_m(self) -> float: ...
+    @property
+    def drift_deg(self) -> float: ...
+    @property
+    def outcome(self) -> str: ...
+
+class LoopReview:
+    @property
+    def current(self) -> int: ...
+    @property
+    def retrieved(self) -> int: ...
+    @property
+    def candidate(self) -> CandidateReview | None: ...
+    @property
+    def verified(self) -> VerifiedLoop | None: ...
+
+class PgoReview:
+    @property
+    def current(self) -> int: ...
+    @property
+    def candidate(self) -> int: ...
+    @property
+    def moved(self) -> int: ...
+    @property
+    def dropped_edges(self) -> int: ...
+    @property
+    def iterations(self) -> int: ...
+    @property
+    def before(self) -> list[list[float]]: ...
+    @property
+    def after(self) -> list[list[float]]: ...
+    @property
+    def edges(self) -> list[list[int]]: ...
+    @property
+    def fixed(self) -> list[bool]: ...
+    @property
+    def total_nodes(self) -> int: ...
+    @property
+    def total_edges(self) -> int: ...
+    @property
+    def solve_ns(self) -> int: ...
+
+class ReviewBatch:
+    @property
+    def has_events(self) -> bool: ...
+    @property
+    def loops(self) -> list[LoopReview]: ...
+    @property
+    def pgo(self) -> list[PgoReview]: ...
+    @property
+    def pgo_solves(self) -> int: ...
+    @property
+    def dropped(self) -> int: ...
+
+class ImuReview:
+    @property
+    def dt_ns(self) -> int: ...
+    @property
+    def delta_rotation(self) -> list[float]: ...
+    @property
+    def delta_position(self) -> list[float]: ...
+    @property
+    def delta_velocity(self) -> list[float]: ...
+    @property
+    def variance(self) -> list[float]: ...
+    @property
+    def predicted_translation(self) -> list[float]: ...
+    @property
+    def predicted_quaternion(self) -> list[float]: ...
+
+class WindowEviction:
+    @property
+    def frame(self) -> int: ...
+    @property
+    def reason(self) -> str: ...
+
+class NavigationReview:
+    @property
+    def velocity(self) -> list[float]: ...
+    @property
+    def gyro_bias(self) -> list[float]: ...
+    @property
+    def accel_bias(self) -> list[float]: ...
+
+class LmCosts:
+    @property
+    def visual(self) -> float: ...
+    @property
+    def imu(self) -> float: ...
+    @property
+    def prior(self) -> float: ...
+
+class EstimatorReview:
+    @property
+    def lm_accepted_reduction(self) -> float: ...
+    @property
+    def lm_costs(self) -> LmCosts | None: ...
+    @property
+    def navigation(self) -> NavigationReview | None: ...
+    @property
+    def imu(self) -> ImuReview | None: ...
+    @property
+    def connected(self) -> int: ...
+    @property
+    def total(self) -> int: ...
+    @property
+    def evictions(self) -> list[WindowEviction]: ...
+    @property
+    def state_count(self) -> int: ...
+    @property
+    def pose_only_count(self) -> int: ...
+    @property
+    def frames_since_keyframe(self) -> int: ...
+
 class VioSnapshot:
     """The estimator's window, its landmarks and the last measured frame's statistics.
 
@@ -587,6 +733,18 @@ class VioSnapshot:
     :attr:`marginalized` is what the last marginalization removed. Everything is
     a copy, so a snapshot stays valid across the next :meth:`Vio.track`.
     """
+
+    @property
+    def stage(self) -> EstimatorReview | None:
+        """Extra estimator signals, populated when stage diagnostics are enabled."""
+
+    @property
+    def took_keyframe(self) -> bool:
+        """Whether the estimator admitted this frame as a keyframe."""
+
+    @property
+    def keyframe_vote(self) -> bool:
+        """Whether the camera-zero support and spacing gates voted for a keyframe."""
 
     @property
     def t_ns(self) -> int:
@@ -636,11 +794,11 @@ class VioSnapshot:
 
     @property
     def lm_error_before(self) -> float:
-        """Total cost before the first step; ``0.0`` when no step ran."""
+        """Objective before the first step, with the marginalization prior's constant omitted."""
 
     @property
     def lm_error_after(self) -> float:
-        """Total cost after the last step; ``0.0`` when no step ran."""
+        """Trial objective after the last step, with the marginalization prior's constant omitted."""
 
     @property
     def num_observations(self) -> int:
@@ -835,6 +993,12 @@ class Vio:
         the call asks for a new one from ``since``; :meth:`flush` makes it current.
         """
 
+    def enable_stage_diagnostics(self) -> None:
+        """Capture optional estimator, loop and PGO evidence at its source."""
+
+    def take_stage_reviews(self) -> ReviewBatch | None:
+        """Move up to 16 pending events out of the queue without waiting for the backend."""
+
     def map_snapshot(self) -> MapSnapshot | None:
         """A copy of the persistent keyframe map and the back end's counters at one moment; None when ``backend.enabled`` is off (the default).
 
@@ -850,6 +1014,10 @@ class VioConfig:
 
     def __init__(self) -> None:
         """Default VIO configuration."""
+
+    @property
+    def keyframe_vote_threshold(self) -> float:
+        """Camera-zero support threshold for a keyframe vote."""
 
     @staticmethod
     def from_json(text: str) -> VioConfig:

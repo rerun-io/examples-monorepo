@@ -18,9 +18,10 @@ from slam_rs import _core
 from slam_rs.catalog_feed import CameraCalib, Frameset, ImuStream
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import camera_entity
+from slam_rs.telemetry import VioStage
 from slam_rs.tracking import Lockstep, track
 from slam_rs.trajectory import empty_trajectory
-from slam_rs.vio_log import VIO_RUN_ENTITY, VIO_STATS_ENTITY, VioLogger, VioStage
+from slam_rs.vio_log import VIO_RUN_ENTITY, VIO_STATS_ENTITY, VioLogger
 
 
 def test_every_layer_row_sits_on_its_base_video_frame(

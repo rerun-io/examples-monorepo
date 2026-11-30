@@ -32,6 +32,7 @@ use kornia_staging_slam::pgo::{
     EdgeSigmas, PgoConfig, PgoError, PgoReport, PoseGraphEdge as SolverEdge, optimize_pose_graph,
 };
 
+use super::review::{MAX_GRAPH_EDGES, MAX_GRAPH_NODES, PgoReview};
 use super::MapBackend;
 use super::covisibility::CovisibilityGraph;
 use super::loop_closing::LoopDetection;
@@ -160,6 +161,7 @@ pub struct PgoRun {
 pub struct PgoState {
     /// Applied PGOs, oldest first.
     pub runs: Vec<PgoRun>,
+    solves: u64,
     /// Loops at or above the drift gate whose PGO the solver refused.
     pub failures: u64,
     /// The pose each moved keyframe had before its first correction (the
@@ -170,7 +172,7 @@ pub struct PgoState {
 impl PgoState {
     /// Applied PGOs so far; a reader re-anchors when it changes.
     pub fn epoch(&self) -> u64 {
-        self.runs.len() as u64
+        self.solves
     }
 }
 
@@ -194,7 +196,9 @@ impl MapBackend {
             ),
             loops.config(),
         );
+        let started = std::time::Instant::now();
         let solved = graph.solve();
+        let solve_ns = crate::duration_ns(started);
         let Some(loops) = self.loops.as_mut() else {
             return false;
         };
@@ -211,13 +215,32 @@ impl MapBackend {
             }
         };
         let moved: Vec<FrameId> = apply(&mut self.map, &graph, &poses, &mut loops.pgo.raw);
-        loops.pgo.runs.push(PgoRun {
+        let run = PgoRun {
             current: detection.current,
             candidate: detection.candidate,
             moved: moved.len(),
             dropped_edges: report.dropped_edges,
             iterations: report.iterations,
-        });
+        };
+        if let Some(reviews) = &loops.reviews {
+            let nodes = graph.copy.len().min(MAX_GRAPH_NODES);
+            reviews.push_pgo(PgoReview {
+                run,
+                before: graph.copy[..nodes].iter().map(|pose| pose.translation.into()).collect(),
+                after: poses[..nodes].iter().map(|pose| pose.translation.into()).collect(),
+                edges: graph.edges.iter().filter(|edge| edge.from < nodes && edge.to < nodes)
+                    .take(MAX_GRAPH_EDGES).map(|edge| [edge.from, edge.to]).collect(),
+                fixed: graph.fixed[..nodes].to_vec(),
+                nodes: graph.copy.len(),
+                graph_edges: graph.edges.len(),
+                solve_ns,
+            });
+            if loops.pgo.runs.len() == MAX_GRAPH_NODES {
+                loops.pgo.runs.remove(0);
+            }
+        }
+        loops.pgo.runs.push(run);
+        loops.pgo.solves += 1;
         true
     }
 }

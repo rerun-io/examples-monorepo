@@ -9,6 +9,7 @@ mod bootstrap;
 mod catalog;
 mod gba;
 mod map;
+mod review;
 
 use kornia_image::Image;
 use kornia_staging_imgproc::features::CellGrid;
@@ -135,6 +136,7 @@ impl VioResult {
 #[pyclass(module = "slam_rs._core")]
 pub struct Vio {
     inner: slam_rs::Vio<f32>,
+    reviews: Option<slam_rs::backend::review::StageReviews>,
 }
 
 #[pymethods]
@@ -163,6 +165,7 @@ impl Vio {
         let gba: GbaRequest = ba_backend.parse().map_err(PyValueError::new_err)?;
         let backends: Backends = slam_rs::select_backend(request, gba).map_err(value_error)?;
         Ok(Self {
+            reviews: None,
             inner: slam_rs::Vio::with_backends(
                 config.inner.clone(),
                 calibration.inner.clone(),
@@ -457,8 +460,19 @@ impl Vio {
             &self.inner.estimator().snapshot(),
             stats,
             self.inner.frontend_timings(),
+            self.reviews.is_some(),
         )
         .map(Some)
+    }
+
+    fn enable_stage_diagnostics(&mut self) {
+        if self.reviews.is_none() {
+            self.reviews = Some(self.inner.enable_stage_diagnostics());
+        }
+    }
+
+    fn take_stage_reviews(&self) -> Option<review::ReviewBatch> {
+        self.reviews.as_ref()?.take(16).map(Into::into)
     }
 
     /// What changed in the map since revision ``since`` (``0``: everything):
@@ -531,6 +545,9 @@ pub struct VioSnapshot {
     lm_lambda: f64,
     lm_error_before: f64,
     lm_error_after: f64,
+    stage: Option<review::EstimatorReview>,
+    took_keyframe: bool,
+    keyframe_vote: bool,
     num_observations: usize,
     frame_update: &'static str,
     timings: slam_rs::estimator::StageTimings,
@@ -549,6 +566,7 @@ impl VioSnapshot {
         window: &slam_rs::estimator::WindowSnapshot<f32>,
         stats: &slam_rs::estimator::FrameStats<f32>,
         frontend_timings: slam_rs::FrontendTimings,
+        stage_diagnostics: bool,
     ) -> PyResult<Self> {
         let frames: usize = window.states.len() + window.poses.len();
         let mut window_t_ns: Vec<i64> = Vec::with_capacity(frames);
@@ -610,6 +628,9 @@ impl VioSnapshot {
                 .lm
                 .last()
                 .map_or(0.0, |step| f64::from(step.error_after)),
+            stage: stage_diagnostics.then(|| review::EstimatorReview::capture(window, stats)),
+            took_keyframe: stats.took_keyframe,
+            keyframe_vote: stats.keyframe_vote,
             num_observations: stats.num_observations,
             frame_update: stats.frame_update.as_str(),
             timings: stats.timings,
@@ -624,6 +645,21 @@ impl VioSnapshot {
     #[getter]
     fn t_ns(&self) -> i64 {
         self.t_ns
+    }
+
+    #[getter]
+    fn stage(&self) -> Option<review::EstimatorReview> {
+        self.stage.clone()
+    }
+
+    #[getter]
+    fn took_keyframe(&self) -> bool {
+        self.took_keyframe
+    }
+
+    #[getter]
+    fn keyframe_vote(&self) -> bool {
+        self.keyframe_vote
     }
 
     /// Timestamps of the window's frames: `int64[n]`.
@@ -699,13 +735,13 @@ impl VioSnapshot {
         self.lm_lambda
     }
 
-    /// Total cost before the first step; zero when no step ran.
+    /// Objective before the first step, with the marginalization prior's constant omitted.
     #[getter]
     fn lm_error_before(&self) -> f64 {
         self.lm_error_before
     }
 
-    /// Total cost after the last step; zero when no step ran.
+    /// Trial objective after the last step, with the marginalization prior's constant omitted.
     #[getter]
     fn lm_error_after(&self) -> f64 {
         self.lm_error_after
@@ -968,6 +1004,10 @@ pub struct VioConfig {
 
 #[pymethods]
 impl VioConfig {
+    #[getter]
+    fn keyframe_vote_threshold(&self) -> f32 {
+        self.inner.vio_new_kf_keypoints_thresh
+    }
     /// Default VIO configuration.
     #[new]
     fn new() -> Self {
@@ -1698,6 +1738,17 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OpticalFlow>()?;
     module.add_class::<FlowFrame>()?;
     module.add_class::<VioSnapshot>()?;
+    module.add_class::<review::ReviewPixel>()?;
+    module.add_class::<review::CandidateReview>()?;
+    module.add_class::<review::VerifiedLoop>()?;
+    module.add_class::<review::LoopReview>()?;
+    module.add_class::<review::PgoReview>()?;
+    module.add_class::<review::ReviewBatch>()?;
+    module.add_class::<review::ImuReview>()?;
+    module.add_class::<review::WindowEviction>()?;
+    module.add_class::<review::NavigationReview>()?;
+    module.add_class::<review::LmCosts>()?;
+    module.add_class::<review::EstimatorReview>()?;
     module.add_class::<map::MapSnapshot>()?;
     module.add_class::<map::MapDelta>()?;
     module.add_class::<map::MapKeyframes>()?;

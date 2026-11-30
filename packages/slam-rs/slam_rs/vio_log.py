@@ -8,7 +8,6 @@ alignment to it; until the final run exists, ``slam_rs`` repeats the raw run's, 
 """
 
 import itertools
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
@@ -20,21 +19,18 @@ from jaxtyping import Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from simplecv.ops.umeyama import SimilarityTransform
 from simplecv.rerun_walk_path import TRAIL
-from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
-from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, Frameset
+from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import KEYPOINT_RADIUS_PX, camera_entity, track_colors
-from slam_rs.gba_log import log_map_result
 from slam_rs.landmark_colors import LandmarkColors
 from slam_rs.map_loops import PGO_CORRECTION_COLOR, PGO_CORRECTIONS_ENTITY, RUN_ENTITY, correction_segments, log_loops, log_pose_graph
 from slam_rs.map_point_blocks import MapPointBlocks
-from slam_rs.tracking import DropReason, Lockstep
+from slam_rs.stage_diagnostics import StageDiagnostics
+from slam_rs.stage_schema import VIO as VIO_RUN_ENTITY
 from slam_rs.trajectory import MIN_ASSOCIATED_POSES, AteResult, PoseLog, Trajectory, ate
 
-VIO_RUN_ENTITY: str = "/world/runs/slam_rs_vio"
-"""The raw causal VIO: its window and landmarks here; its rig, frusta and path from :func:`slam_rs.catalog_layer.log_layer`."""
 GT_ENTITY: str = "/world/runs/gt"
 """The dataset's own ground-truth run, which its ``gt`` layer draws (:func:`vio_blueprint` gives its trail a time range)."""
 MAP_KEYFRAMES_ENTITY: str = f"{RUN_ENTITY}/keyframes"
@@ -150,7 +146,10 @@ def dataset_videos(camera_positions: Sequence[int]) -> tuple[str, ...]:
     return tuple(f"{RIG_ENTITY}/cam_{position:02d}/pinhole/video" for position in camera_positions)
 
 
-def log_rig(cameras: tuple[CameraCalib, ...], entity_prefix: str, *, recording: rr.RecordingStream | None = None) -> None:
+def log_rig(
+    cameras: tuple[CameraCalib, ...], entity_prefix: str, *,
+    recording: rr.RecordingStream | None = None, image_plane_distance: float = IMAGE_PLANE_M,
+) -> None:
     """Log the run's own static copy of the rig's camera geometry, so the run's rig pose draws as frusta.
 
     A copy, not the dataset's ``/world/rig_00``: without it the estimate and the ground truth would move the same frusta.
@@ -176,7 +175,7 @@ def log_rig(cameras: tuple[CameraCalib, ...], entity_prefix: str, *, recording: 
                 image_from_camera=display_intrinsics(camera),
                 resolution=[camera.width, camera.height],
                 camera_xyz=rr.ViewCoordinates.RDF,
-                image_plane_distance=IMAGE_PLANE_M,
+                image_plane_distance=image_plane_distance,
             ),
             static=True,
             recording=recording,
@@ -206,6 +205,8 @@ class VioLogger:
     video_entities: tuple[str, ...] = ()
     """The dataset's ``VideoStream`` of each camera, in :attr:`cameras` order. With them a window keyframe's frusta
     reference the frames of its own time (``VideoFrameReference``: nothing is encoded again); empty, they stay empty."""
+    video_cameras: tuple[CameraCalib, ...] = ()
+    """Native video calibrations when the window references a full-resolution stream."""
     camera_positions: tuple[int, ...] = ()
     """The rig position of each fed camera, in :attr:`cameras` order (:attr:`SegmentFeed.camera_positions`): the keypoints
     go on that base camera. Empty: each camera's own index, which is its position on a rig fed whole."""
@@ -214,6 +215,7 @@ class VioLogger:
     the base camera's own pixels."""
     columns: ColumnLog = field(default_factory=ColumnLog)
     """The rows not sent yet, and the recording they go to."""
+    diagnostics: StageDiagnostics | None = None
     corrections_shown: bool = False
     """Whether pose-graph corrections are drawn from the last map read on (:meth:`_log_corrections`)."""
     poses: PoseLog = field(default_factory=PoseLog)
@@ -244,6 +246,7 @@ class VioLogger:
     """Estimator time of the last map-keyframes draw; None before the first."""
     map_points_t_ns: int | None = None
     """Estimator time of the last map-points draw; None before the first."""
+    last_local_cloud_ns: int | None = None
     map_keyframes_every_ns: int = MAP_KEYFRAMES_EVERY_NS
     """Least video time between two map-keyframes draws (:data:`MAP_KEYFRAMES_EVERY_NS`)."""
     map_points_every_ns: int = MAP_POINTS_EVERY_NS
@@ -255,7 +258,7 @@ class VioLogger:
 
     def __post_init__(self) -> None:
         """Precompute each camera's frustum and keypoint scale, and check the camera positions."""
-        self.display_intrinsics = tuple(display_intrinsics(camera) for camera in self.cameras)
+        self.display_intrinsics = tuple(display_intrinsics(camera) for camera in (self.video_cameras or self.cameras))
         self.keypoint_scale = tuple(self.base_downscale * camera.width / width for camera, (width, _) in zip(self.cameras, self.tracked_resolution, strict=True))
         positions: tuple[int, ...] = self.camera_positions or tuple(camera.index for camera in self.cameras)
         if len(positions) != len(self.cameras):
@@ -293,16 +296,22 @@ class VioLogger:
         self.framesets += 1
         self.poses.append(result.t_ns, pose[0:3], pose[[6, 3, 4, 5]])
         t: int = self.video_t_ns(result.t_ns)
-        self._log_keypoints(frame, t, colors)
+        landmark_ids = snapshot.landmark_ids
+        self._log_keypoints(frame, t, colors, landmark_ids if self.diagnostics is not None else None)
         self._log_window(snapshot, t)
-        self.columns.static_once(f"{VIO_RUN_ENTITY}/landmarks", lambda: rr.Points3D.from_fields(radii=LANDMARK_RADIUS_M))
-        self.columns.add_batch(f"{VIO_RUN_ENTITY}/landmarks", rr.Points3D.columns, t, positions=snapshot.landmark_positions,
-                               colors=self.landmark_colors.lookup(snapshot.landmark_ids, LANDMARK_COLOR))
+        if self.diagnostics is None or self.last_local_cloud_ns is None or t - self.last_local_cloud_ns >= 100_000_000:
+            limit: int | None = 1500 if self.diagnostics is not None else None
+            self.columns.static_once(f"{VIO_RUN_ENTITY}/landmarks", lambda: rr.Points3D.from_fields(radii=LANDMARK_RADIUS_M))
+            self.columns.add_batch(f"{VIO_RUN_ENTITY}/landmarks", rr.Points3D.columns, t, positions=snapshot.landmark_positions[:limit],
+                                   colors=self.landmark_colors.lookup(landmark_ids[:limit], LANDMARK_COLOR))
+            self.last_local_cloud_ns = t
         if map_delta is not None:
             self._log_map_delta(map_delta, snapshot.t_ns)
             map_keyframes: Int64[ndarray, " k"] = map_delta.map_keyframes.t_ns
             self.map_keyframe = int(map_keyframes[-1]) if len(map_keyframes) else None
-        self._log_scalars(snapshot, elapsed_ms, t)
+        self._log_scalars(snapshot, elapsed_ms, t, len(landmark_ids))
+        if self.diagnostics is not None:
+            self.diagnostics.estimator(snapshot, t, pose)
         if self.framesets % ATE_EVERY == 0 and len(self.ground_truth):
             # The only two readers of the whole estimate, and the reason it is
             # not built every frameset: three arrays over lists that grow with
@@ -328,18 +337,36 @@ class VioLogger:
         """Everything reported so far, on the estimator's clock."""
         return self.poses.trajectory()
 
-    def _log_keypoints(self, frame: _core.FlowFrame, t: int, colors: list[UInt8[ndarray, "ch cw 3"]] | None) -> None:
+    def _log_keypoints(
+        self, frame: _core.FlowFrame, t: int, colors: list[UInt8[ndarray, "ch cw 3"]] | None,
+        window_ids: Int64[ndarray, " n_landmarks"] | None = None,
+    ) -> None:
         """Each camera's tracked keypoints on its base camera, in that camera's pixels; with ``colors``, a new track's
         landmark also takes the image's colour under its keypoint (:class:`LandmarkColors`)."""
+        camera0_new_ids: Int64[ndarray, " n0"] = np.empty(0, dtype=np.int64)
         for index, (position, scale) in enumerate(zip(self.camera_positions, self.keypoint_scale, strict=True)):
             ids: Int64[ndarray, " n_tracks"] = frame.ids(index)
             tracked: Float32[ndarray, "n_tracks 2"] = frame.positions(index)
             if colors is not None:
                 self.landmark_colors.remember(ids, tracked, colors[index], self.tracked_resolution[index])
             entity: str = f"{camera_entity(position)}/keypoints"
-            self.columns.static_once(entity, lambda radius=KEYPOINT_RADIUS_PX * scale: rr.Points2D.from_fields(radii=radius))
-            self.columns.add_batch(entity, rr.Points2D.columns, t, positions=tracked if scale == 1.0 else tracked * np.float32(scale),
-                                   colors=track_colors(ids))
+            positions: Float32[ndarray, "n_tracks 2"] = tracked if scale == 1.0 else tracked * np.float32(scale)
+            if self.diagnostics is not None:
+                if index == 0:
+                    camera0_new_ids = ids[len(ids) - frame.num_new(0) :]
+                states = self.diagnostics.frontend(frame, index, position, ids, positions, camera0_new_ids, t)
+                self.columns.static_once(entity, lambda: rr.Points2D.from_fields(radii=rr.Radius.ui_points(2.6), draw_order=10))
+                self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=states)
+                if index == 0 and window_ids is not None:
+                    overlay: str = f"{camera_entity(position)}/slam_window_landmarks"
+                    matched = np.isin(ids, window_ids)
+                    self.columns.static_once(
+                        overlay, lambda: rr.Points2D.from_fields(radii=rr.Radius.ui_points(2.75), colors=[105, 222, 245], draw_order=10),
+                    )
+                    self.columns.add_batch(overlay, rr.Points2D.columns, t, positions=positions[matched])
+            else:
+                self.columns.static_once(entity, lambda radius=KEYPOINT_RADIUS_PX * scale: rr.Points2D.from_fields(radii=radius))
+                self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=track_colors(ids))
 
     def _draw_slot(
         self, family: SlotFamily, k: int, t_ns: int, pose: Float64[ndarray, " 7"], color: tuple[int, int, int, int], t: int, *, pictures: bool
@@ -369,7 +396,7 @@ class VioLogger:
         self.columns.add(slot, rr.Transform3D.columns, t, translation=pose[0:3].copy(), quaternion=pose[3:7].copy())
         if self.slot_frusta.get((family, k)) != color:
             self.slot_frusta[family, k] = color
-            for position, camera in enumerate(self.cameras):
+            for position, camera in enumerate(self.video_cameras or self.cameras):
                 self.columns.add(f"{slot}/cam_{camera.index:02d}/pinhole", rr.Pinhole.columns, t, image_from_camera=self.display_intrinsics[position],
                                  resolution=np.array([camera.width, camera.height], dtype=np.float32), camera_xyz=rr.ViewCoordinates.RDF,
                                  image_plane_distance=FRUSTUM_DEPTH_M, color=color)
@@ -456,7 +483,9 @@ class VioLogger:
         self._log_map_keyframes(map_snapshot.map_keyframes, t_ns, loops=True)
         # The end of the run: one entity holds the whole map from here on, where a layout's overrides find it.
         self.columns.add(MAP_POINT_BLOCKS_ENTITY, rr.Clear.columns, t, is_recursive=True)
-        self.columns.static_once(MAP_POINTS_ENTITY, lambda: rr.Points3D.from_fields(radii=MAP_POINT_RADIUS_M))
+        self.columns.static_once(
+            MAP_POINTS_ENTITY, lambda: rr.Points3D.from_fields(radii=rr.Radius.ui_points(1.35) if self.diagnostics is not None else MAP_POINT_RADIUS_M),
+        )
         self.columns.add_batch(MAP_POINTS_ENTITY, rr.Points3D.columns, t, positions=map_snapshot.points_world,
                                colors=self.landmark_colors.lookup(map_snapshot.point_ids, MAP_POINT_COLOR))
         self.map_points_t_ns = t_ns
@@ -533,7 +562,7 @@ class VioLogger:
                 self.columns.add(path, rr.Clear.columns, t, is_recursive=False)
         self.map_points_t_ns = t_ns
 
-    def _log_scalars(self, snapshot: _core.VioSnapshot, elapsed_ms: float, t: int) -> None:
+    def _log_scalars(self, snapshot: _core.VioSnapshot, elapsed_ms: float, t: int, num_landmarks: int) -> None:
         """Log the counters the time-series views plot.
 
         The estimator's velocity and its two biases used to be logged here, under
@@ -544,7 +573,7 @@ class VioLogger:
         belong to is on the trajectory either way.
         """
         counters: dict[str, float] = {
-            "num_landmarks": float(len(snapshot.landmark_ids)),
+            "num_landmarks": float(num_landmarks),
             "num_observations": float(snapshot.num_observations),
             "num_keyframes": float(len(snapshot.kf_ids)),
             "lm_iterations": float(snapshot.lm_iterations),
@@ -581,184 +610,6 @@ class VioLogger:
             return None
         self.columns.add(f"{VIO_STATS_ENTITY}/ate_cm/gt", rr.Scalars.columns, t, scalars=100.0 * result.rmse_m)
         return result
-
-
-BOOTSTRAP_ENTITY: str = f"{RUN_ENTITY}/bootstrap"
-"""Where the inertial bootstrap's attempts go, one row per attempt at the frameset that ran it."""
-
-
-@dataclass(slots=True)
-class BootstrapLog:
-    """The inertial bootstrap in the result recording: each attempt when it happens, the status as a recording property.
-
-    The attempts are logged as the run makes them, so a bootstrap that never accepts and stops the run is still in
-    the recording. Nothing is logged on the stereo start.
-    """
-
-    cam_time_offset_ns: int
-    """The feed's :attr:`ImuCalib.cam_time_offset_ns`: the attempts' stamps are on the estimator's clock."""
-    columns: ColumnLog
-    """Where the attempts' rows are held (the run's :attr:`VioLogger.columns`), and the recording the status goes to."""
-    logged: int = 0
-    """Attempts already in the recording."""
-    accepted: bool = False
-    """Whether the recording already holds the accepted status."""
-
-    def log_new(self, vio: _core.Vio) -> None:
-        """Log the attempts made since the last call, at their own frameset time, and the status when it changed.
-
-        Args:
-            vio: The pipeline that runs the bootstrap.
-        """
-        report: _core.BootstrapReport | None = vio.bootstrap_report()
-        if report is None:
-            return
-        attempts: list[_core.BootstrapAttempt] = report.attempts
-        for attempt in attempts[self.logged :]:
-            t: int = attempt.last_t_ns - self.cam_time_offset_ns
-            self.columns.add(BOOTSTRAP_ENTITY, rr.AnyValues.columns, t, verdict=attempt.verdict, accepted=attempt.accepted, first_t_ns=attempt.first_t_ns,
-                             frames=attempt.frames, tracks=attempt.tracks, tracks_used=attempt.tracks_used)
-            quality: dict[str, float | None] = {
-                "window_s": (attempt.last_t_ns - attempt.first_t_ns) * 1e-9,
-                "excitation_mps2": attempt.excitation_mps2,
-                "residual_rms_rad": attempt.residual_rms_rad,
-                "condition": attempt.condition,
-                "gravity_norm_unconstrained": attempt.gravity_norm_unconstrained,
-                "scale_sigma": attempt.scale_sigma,
-            }
-            for name, value in quality.items():
-                if value is not None:
-                    self.columns.add(f"{BOOTSTRAP_ENTITY}/{name}", rr.Scalars.columns, t, scalars=value)
-        accepted: bool = report.start_t_ns is not None
-        if len(attempts) == self.logged and accepted == self.accepted:
-            return
-        self.logged = len(attempts)
-        self.accepted = accepted
-        # A recording property holds the latest value: on a run that stops this is the status where it stopped.
-        rr.send_property(
-            "bootstrap",
-            rr.AnyValues(
-                status="accepted" if accepted else "bootstrapping",
-                attempts=len(attempts),
-                start_t_ns=report.start_t_ns,
-                accepted_at_t_ns=report.accepted_at_t_ns,
-                replayed=report.replayed,
-            ),
-            recording=self.columns.recording,
-        )
-
-    @staticmethod
-    def summary(vio: _core.Vio, first_t_ns: int) -> str | None:
-        """One line on the bootstrap for the console, or None on the stereo start.
-
-        Args:
-            vio: The pipeline that ran.
-            first_t_ns: The segment's first frameset time, the origin of the printed seconds.
-        """
-        report: _core.BootstrapReport | None = vio.bootstrap_report()
-        if report is None:
-            return None
-        verdicts: list[str] = [attempt.verdict for attempt in report.attempts]
-        if report.start_t_ns is None or report.accepted_at_t_ns is None:
-            return f"inertial bootstrap: {len(verdicts)} attempts {verdicts}; no window accepted"
-        return (
-            f"inertial bootstrap: {len(verdicts)} attempts {verdicts}; started at {(report.start_t_ns - first_t_ns) * 1e-9:.2f} s, "
-            f"first pose at {(report.accepted_at_t_ns - first_t_ns) * 1e-9:.2f} s, {report.replayed} framesets replayed"
-        )
-
-
-@dataclass(slots=True)
-class VioStage:
-    """The estimator over one segment and the layer it draws: what :func:`slam_rs.tracking.drive` tells as the run goes
-    (a :class:`slam_rs.tracking.RunObserver`), and :meth:`finish` once the final trajectory exists."""
-
-    lockstep: Lockstep
-    """The estimator and the D17 hold, which the V2 gate drives the same way."""
-    logger: VioLogger
-    """Where the window, the landmarks, the map and the counters go."""
-    times: StageTimes = field(default_factory=StageTimes)
-    """Per-frameset wall time of each stage: ``track`` (the whole call), the ``frontend`` (pyramid, detection, tracking, stereo) and its ``imu`` prediction, the ``estimator`` (the
-    rest of the call: bootstrap, estimator and glue) and the ``log`` work after it."""
-    keypoints: list[int] = field(default_factory=list)
-    """Keypoints the frontend holds at each pose, summed over cameras."""
-    calls_seen: int = 0
-    """``track`` calls already in :attr:`times`."""
-    bootstrap: "BootstrapLog" = field(init=False)
-    """The inertial bootstrap's attempts, logged as they happen."""
-
-    def __post_init__(self) -> None:
-        """Start the bootstrap's log on the logger's recording."""
-        self.bootstrap = BootstrapLog(self.logger.cam_time_offset_ns, self.logger.columns)
-
-    def consumed(self, frameset: Frameset) -> None:
-        """After a frameset's push: the new ``track`` calls' stage times and the bootstrap's attempts.
-
-        Args:
-            frameset: The frameset just pushed.
-        """
-        vio: _core.Vio = self.lockstep.vio
-        calls: list[float] = self.lockstep.consumed_ms[self.calls_seen :]
-        self.calls_seen = len(self.lockstep.consumed_ms)
-        if calls:
-            # The breakdown belongs to the last call; a frameset released from the IMU hold adds a second one.
-            frontend: dict[str, float] = vio.frontend_timings_ms
-            flow: float = frontend["pyramid"] + frontend["detect"] + frontend["track"] + frontend["stereo"]
-            self.times.add("track", sum(calls))
-            self.times.add("frontend", flow)
-            self.times.add("imu", frontend["imu"])
-            self.times.add("estimator", calls[-1] - flow - frontend["imu"])
-        self.bootstrap.log_new(vio)
-
-    def tracked(self, held: Frameset, result: _core.VioResult) -> None:
-        """Log a result with the keypoints and timestamp of its own input frame."""
-        started: float = time.monotonic()
-        snapshot: _core.VioSnapshot | None = self.lockstep.vio.snapshot()
-        frame: _core.FlowFrame = self.lockstep.flow_frame()
-        assert snapshot is not None, f"frameset {held.t_ns} tracked without a window snapshot"
-        assert frame.t_ns == result.t_ns
-        map_delta: _core.MapDelta | None = self.logger.read_map(self.lockstep.vio, snapshot)
-        self.logger.log(result, snapshot, frame, self.lockstep.elapsed_ms[-1], map_delta, held.colors)
-        self.keypoints.append(sum(frame.num_tracks(camera) for camera in range(frame.camera_count)))
-        self.times.add("log", 1e3 * (time.monotonic() - started))
-
-    def flushed(self) -> None:
-        """After the estimator's flush: the final map (the flush made it current) at the last pose, and every row held."""
-        final: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
-        last_t_ns: int | None = self.logger.poses.last_t_ns()
-        if final is not None and last_t_ns is not None:
-            self.logger.log_final_map(final, last_t_ns)
-        self.bootstrap.log_new(self.lockstep.vio)
-        self.logger.flush()
-
-    def finish(self, final: Trajectory, map_result: _core.MapResult | None) -> None:
-        """Once the final trajectory exists: its alignment to the ground truth and the global BA's keyframes, at its last
-        pose; then every row held goes out.
-
-        Args:
-            final: The final trajectory on the estimator's clock (the raw VIO with the back end off).
-            map_result: What :meth:`slam_rs._core.Vio.finish_map` returned; None with the back end off.
-        """
-        if len(final):
-            self.logger.log_final_alignment(final)
-            if map_result is not None:
-                log_map_result(map_result, self.logger.columns, self.logger.video_t_ns(int(final.t_ns[-1])))
-        self.logger.flush()
-
-    def summary(self) -> str:
-        """One line on what the stage did, for the end of a run; the run that tracked nothing still names its IMU-uncovered framesets."""
-        unresolved: str = ""
-        uncovered: list[int] = [drop.t_ns for drop in self.lockstep.dropped if drop.reason == DropReason.IMU_ENDED]
-        if uncovered:
-            unresolved = f", {len(uncovered)} FRAMESETS NEVER COVERED BY THE IMU at {uncovered}"
-        elapsed_ms: list[float] = self.lockstep.elapsed_ms
-        if not elapsed_ms:
-            return f"vio: {self.lockstep.imu_samples} IMU samples pushed, nothing tracked{unresolved}"
-        return (
-            f"vio: {self.lockstep.imu_samples} IMU samples pushed, {len(elapsed_ms)} tracked, "
-            f"{self.lockstep.retries} retries, {np.mean(elapsed_ms):.1f} ms per frameset "
-            f"(median {np.median(elapsed_ms):.1f}, max {np.max(elapsed_ms):.1f})"
-            f"{unresolved}"
-        )
 
 
 def vio_blueprint(camera_positions: Sequence[int]) -> rrb.Blueprint:

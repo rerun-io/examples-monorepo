@@ -5,7 +5,7 @@ use kornia_staging_algebra::Scalar;
 use super::SqrtKeypointVio;
 use super::{FrameUpdateOutcome, LmIteration, LmTermination, MarginalizationStats};
 use crate::types::{FrameId, KeypointId};
-use nalgebra::Vector2;
+use nalgebra::{Vector2, Vector3};
 use std::collections::BTreeMap;
 
 /// The estimator's flow input: a frameset timestamp and one keypoint-to-pixel map
@@ -74,6 +74,7 @@ pub struct StageTimings {
 pub struct FrameStats<S: Scalar> {
     /// Frameset timestamp.
     pub t_ns: i64,
+    pub imu_span: Option<ImuSpan<S>>,
     /// `connected[cam]`, observations of landmarks the window already hosts.
     pub connected: Vec<usize>,
     /// `unconnected_obs[cam].size()`, keypoints the window has never seen.
@@ -117,4 +118,14 @@ pub struct FrameStats<S: Scalar> {
     /// marginalization pending (D84): its pose is the frame update's, and
     /// [`SqrtKeypointVio::finish_deferred_keyframe`] reports the rest.
     pub keyframe_deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImuSpan<S: Scalar> {
+    pub dt_ns: i64,
+    pub delta_rotation: Vector3<S>,
+    pub delta_position: Vector3<S>,
+    pub delta_velocity: Vector3<S>,
+    pub variance: [S; 9],
+    pub predicted_pose: crate::lie::Se3<S>,
 }

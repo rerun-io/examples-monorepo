@@ -52,6 +52,7 @@ from functools import partial
 from io import BytesIO
 from os import PathLike
 from pathlib import Path
+from time import perf_counter
 from typing import Literal, TypeAlias
 from urllib.parse import ParseResult, unquote, urlparse
 
@@ -66,6 +67,7 @@ from rerun.catalog import CatalogClient, DatasetEntry
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import CatalogVideoReader, SharedChunks, StreamIndex, StreamPackets, read_video_index, time_window
 from simplecv.imu_calibration import ImuCalibration
+from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
 from slam_rs.catalog_calibration import (
@@ -120,6 +122,10 @@ lenses, 0.6 MB on MSD), and their masks are the cursor's own; the decoder's curr
 DEFAULT_WINDOW_S: float = 60.0
 """Time window a long segment is cut into: a 7.6 s two-camera segment is 8.5 MB, so a 2,000 s one is not one query."""
 
+ColorCopy: TypeAlias = Callable[[], UInt8[ndarray, "ch cw 3"]]
+"""A decoded frame's small RGB copy, materialized on demand."""
+
+
 @dataclass(slots=True, frozen=True)
 class Frameset:
     """One synchronised multi-camera capture, decoded to grayscale."""
@@ -143,6 +149,8 @@ class Frameset:
     colors: list[UInt8[ndarray, "ch cw 3"]] | None = None
     """Per camera, the frame in RGB at :func:`color_copy_size` (:attr:`SegmentFeed.color_downscale`), for colouring what
     is drawn (the estimator never sees it); None when the feed decodes gray only."""
+    color_copies: tuple[ColorCopy, ...] = ()
+    """On-demand RGB copies when the consumer selects which frames to color."""
 
     def image_digests(self) -> tuple[str, ...]:
         """Digest each camera's contiguous gray8 buffer in image order.
@@ -382,10 +390,6 @@ def read_camera_statics(statics: pa.Table, entity: str) -> CameraStatics:
     )
 
 
-ColorCopy: TypeAlias = Callable[[], UInt8[ndarray, "ch cw 3"]]
-"""A decoded frame's small RGB copy, made when called: a feed converts only the frames of the framesets it yields."""
-
-
 def blanked(images: list[UInt8[ndarray, "h w"]], cameras: tuple[int, ...]) -> list[UInt8[ndarray, "h w"]]:
     """The frameset's images with those of ``cameras`` (feed positions) black (:attr:`SegmentFeed.blank_cameras`); the
     others are the same arrays."""
@@ -403,7 +407,8 @@ def color_copy_size(width: int, height: int, color_downscale: int) -> tuple[int,
 
 
 def decode_gray(
-    mp4_bytes: bytes, downscale: int = 1, threads: int = 1, color_downscale: int | None = None
+    mp4_bytes: bytes, downscale: int = 1, threads: int = 1, color_downscale: int | None = None,
+    timings: StageTimes | None = None,
 ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
     """Decode an in-memory MP4 to C-contiguous ``gray8`` frames, one decoder thread unless ``threads`` asks for more.
 
@@ -462,6 +467,14 @@ def decode_gray(
             if color_downscale is not None:
                 color_w, color_h = color_copy_size(gray.width, gray.height, color_downscale)
                 color = partial(frame.to_ndarray, width=color_w, height=color_h, format="rgb24", interpolation="AREA")
+                if timings is not None:
+                    def timed_color(copy: ColorCopy = color, stats: StageTimes = timings) -> UInt8[ndarray, "ch cw 3"]:
+                        started: float = perf_counter()
+                        rgb: UInt8[ndarray, "ch cw 3"] = copy()
+                        stats.add("RGB resize", 1e3 * (perf_counter() - started))
+                        return rgb
+
+                    color = timed_color
             yield padded[:, : gray.width].copy(), color
 
 
@@ -490,7 +503,9 @@ class SegmentFeed:
     segment_id: str
     """Segment this feed reads."""
     cameras: tuple[CameraCalib, ...]
-    """Camera calibrations, in rig order; a frameset's images follow the same order."""
+    """Camera calibrations at the tracking resolution, in frameset order."""
+    video_cameras: tuple[CameraCalib, ...]
+    """The same lenses at the encoded stream resolution for textured frustums."""
     imu: ImuCalib
     """IMU calibration, noise model included."""
     capture_start_time_ns: int
@@ -539,6 +554,10 @@ class SegmentFeed:
     color_downscale: int | None = None
     """Also hand each frameset its frames in RGB, this many times smaller (:attr:`Frameset.colors`), from the same decode;
     None decodes gray only. Logging only: the gray frames and what the estimator does are the same either way."""
+    timings: StageTimes | None = None
+    """Optional export measurements shared with the decode worker."""
+    keyframe_colors: bool = False
+    """Defer the RGB copies so the estimator can request them when it accepts a keyframe."""
     blank_cameras: tuple[int, ...] = ()
     """Cameras (by feed position) fed black images instead of their frames: a mono-inertial proxy on a stereo rig.
 
@@ -726,10 +745,14 @@ class SegmentFeed:
                     continue
                 # Only a yielded frameset pays for its RGB copies.
                 colors: list[UInt8[ndarray, "ch cw 3"]] | None = None
+                deferred_colors: tuple[ColorCopy, ...] = ()
                 if self.color_downscale is not None:
                     copies: list[ColorCopy] = [copy for copy in decoded_colors if copy is not None]
                     assert len(copies) == len(images), "every camera's decoder pairs its frames with an RGB copy"
-                    colors = [copy() for copy in copies]
+                    if self.keyframe_colors and self.decode_device == "cuda":
+                        deferred_colors = tuple(copies)
+                    else:
+                        colors = [copy() for copy in copies]
                 lead_index: int = int(np.searchsorted(window_imu.t_ns, t_ns, side="right"))
                 lead_ns: int = int(window_imu.t_ns[min(lead_index, len(window_imu) - 1)]) if len(window_imu) else t_ns
                 frame_imu: ImuStream = window_imu.between(emitted_imu_t_ns, max(lead_ns, t_ns))
@@ -746,6 +769,7 @@ class SegmentFeed:
                     ground_truth=_nearest_pose(window_gt, t_ns),
                     masks=masks,
                     colors=colors,
+                    color_copies=deferred_colors,
                 )
 
     def _open_decoder(self, payload: bytes, camera: CameraCalib) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
@@ -753,8 +777,15 @@ class SegmentFeed:
         if self.decode_device == "cuda":
             from slam_rs.cuda_decode import decode_gray_cuda
 
-            return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
-        return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
+            return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale, self.timings)
+        return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale, self.timings)
+
+    def member_timestamps(self, frameset_t_ns: Int64[ndarray, " n"]) -> Int64[ndarray, "n c"]:
+        """Exact source video stamps, in feed order, for framesets on the estimator clock."""
+        rows: Int64[ndarray, " n"] = np.searchsorted(self.frame_t_ns, frameset_t_ns)
+        if np.any(rows == len(self.frame_t_ns)) or not np.array_equal(self.frame_t_ns[rows], frameset_t_ns):
+            raise ValueError(f"{self.segment_id}: no catalog frameset for the requested estimator time")
+        return np.column_stack([stream.t_ns[self.index.frame_index[rows, i]] for i, stream in enumerate(self.video.streams)])
 
     def _camera_frames(
         self, chunks: Iterator[StreamPackets], codec: CatalogCodecName, camera: CameraCalib, first_frame: int
@@ -1016,6 +1047,9 @@ def _build_feed(
     index: _VideoIndex = _read_video_index(streams, segment_id, camera_positions, profile.frameset_tolerance_ns)
     fed_statics: list[CameraStatics] = [read_camera_statics(camera_statics, rig_entities[position]) for position in camera_positions]
     cameras: tuple[CameraCalib, ...] = tuple(camera_calib(number, statics, profile.downscale) for number, statics in enumerate(fed_statics))
+    video_cameras: tuple[CameraCalib, ...] = (
+        cameras if profile.downscale == 1 else tuple(camera_calib(number, statics) for number, statics in enumerate(fed_statics))
+    )
     masks: FrameMasks | None = None
     if mask_entity is not None:
         masks = FrameMasks(
@@ -1034,6 +1068,7 @@ def _build_feed(
     return SegmentFeed(
         segment_id=segment_id,
         cameras=cameras,
+        video_cameras=video_cameras,
         imu=replace(imu, imu_T_body=imu_T_body),
         capture_start_time_ns=capture_start_time_ns,
         export_offset_ns=0 if profile.video_time_is_absolute else capture_start_time_ns,
