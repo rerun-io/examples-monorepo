@@ -19,7 +19,7 @@ CUDA). hexel-kernel's 3D rasterizer forward (preprocess, tile keys, front-to-bac
 prefiltering) and its cached backward (per-pixel back-to-front gradients, then the transform's gradient back to means,
 scales and quaternions) are `hexels_mojo.raster3d`; patch 0006 overlays them on `gsplat.cuda_hexels3d._C`, so a 3D
 training step runs no hexel-kernel CUDA. Still CUDA: prefiltering, the contribution / overdraw / surface / owner
-variants and their backward, the uncached backward, and the affine 2D kernels. The plan for the rest: `/mnt/nas/ssd-8tb/scratch/overnight-2026-11-08/ports/HEXEL_KERNEL_PLAN.md`.
+variants and their backward, the uncached backward, and the affine 2D kernels. The plan for the rest is `overnight-2026-11-08/ports/HEXEL_KERNEL_PLAN.md` in the shared scratch area, outside this repository.
 
 ```bash
 pixi run -e hexels-dev hexels-mojo-build   # Mojo shared library for the local GPU (cubins, no PTX JIT)

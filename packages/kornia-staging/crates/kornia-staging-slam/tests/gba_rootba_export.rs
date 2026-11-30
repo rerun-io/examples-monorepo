@@ -1,9 +1,9 @@
 //! Global BA on RootSLAM's exported GBA problems (rootba `bal` input), read at
 //! test time. Assets: `<runs>/<SEQ>/map/{map,pose_graph}.json` and the
 //! `output.<SEQ>.{balpgf,balpgd}.log` of the reproduction (rootba `bal` in f32 and
-//! f64; default runs root `/mnt/nas/ssd-8tb/scratch/rootslam/runs`, override
-//! `GBA_EXPORT_RUNS`), and the RootSLAM Basalt calibrations (default
-//! `~/0Dev/forks/rootslam/data`, override `GBA_EXPORT_CALIB`). The golden and
+//! f64; override the runs root with `GBA_EXPORT_RUNS`), and the RootSLAM Basalt
+//! calibrations (override with `GBA_EXPORT_CALIB`; the defaults are in
+//! `support/rootba_export.rs`). The golden and
 //! bench lanes are `#[ignore]`; run explicitly, a missing asset fails the test
 //! and names the asset. `pixi run -e kornia-staging --frozen kornia-staging-gba-golden`
 //! runs the goldens (`cargo test --release -p kornia-staging-slam --test

@@ -206,7 +206,8 @@ The comparison is a plain Python CLI; no dedicated Pixi task is added:
 
 ```bash
 cd packages/dataforge
-DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg \
+FFMPEG_AV1="$(command -v ffmpeg)"   # an ffmpeg with av1_nvenc: see DATAFORGE_FFMPEG in ../README.md
+DATAFORGE_FFMPEG="$FFMPEG_AV1" \
   pixi run -e dataforge --frozen python tools/apps/show3d_measure.py
 ```
 
