@@ -3,9 +3,11 @@
 from dataclasses import dataclass
 from fcntl import LOCK_EX, flock
 from hashlib import sha256
+from logging import getLogger
 from pathlib import Path
 from tempfile import mkdtemp
 
+import rerun.chunk as rrc
 from rerun.catalog import CatalogClient, DatasetEntry, RegisteredBlueprint
 from simplecv.rerun_blueprints import save_named_blueprint
 
@@ -14,6 +16,7 @@ from slam_rs.catalog_blueprints import OVERVIEW, catalog_blueprints
 LAYOUT_MARKER = " · SLAM "
 LEGACY_MARKER = " [SLAM layout set "
 LOCK_DIR = Path("/mnt/nas/ssd-8tb/scratch/.locks/slam-blueprints")
+logger = getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,20 +40,32 @@ def publish_layouts(
     key: str = sha256(f"{catalog.rstrip('/')}/{dataset.id}".encode()).hexdigest()
     with (lock_dir / f"{key}.lock").open("a") as lock:
         flock(lock, LOCK_EX)
-        previous: list[RegisteredBlueprint] = [
-            blueprint for blueprint in dataset.blueprints()
-            if blueprint.kind == "recording" and blueprint.name is not None
-            and blueprint.name.split(LAYOUT_MARKER, 1)[0].split(LEGACY_MARKER, 1)[0] in files
+        ids: dict[str, str] = {}
+        for name, path in files.items():
+            (store,) = rrc.RrdReader(path).blueprints()
+            ids[name] = store.recording_id
+        keep: set[str] = set(ids.values())
+        registered: dict[str, RegisteredBlueprint] = {bp.id: bp for bp in dataset.blueprints() if bp.kind == "recording"}
+        retired: list[str] = [
+            bp.id for bp in registered.values()
+            if bp.id not in keep and bp.name is not None
+            and bp.name.split(LAYOUT_MARKER, 1)[0].split(LEGACY_MARKER, 1)[0] in files
         ]
         new: dict[str, RegisteredBlueprint] = {}
+        added: list[str] = []
         try:
             for name, path in files.items():
-                # Rerun 0.44 requires distinct catalog names. Use the final name at registration.
-                new[name] = dataset.register_blueprint(path.as_uri(), f"{name}{LAYOUT_MARKER}{generation}", set_default=False)
+                # Store IDs survive renames, including a rename whose response was lost.
+                if ids[name] in registered:
+                    new[name] = registered[ids[name]]
+                else:
+                    bp: RegisteredBlueprint = dataset.register_blueprint(path.as_uri(), f"{name}{LAYOUT_MARKER}{generation}", set_default=False)
+                    new[name] = bp
+                    added.append(bp.id)
         except Exception:
             archive: DatasetEntry | None = dataset.blueprint_dataset()
-            if archive is not None and new:
-                archive.unregister(segments_to_drop=[bp.id for bp in new.values()], layers_to_drop=[]).wait()
+            if archive is not None and added:
+                archive.unregister(segments_to_drop=added, layers_to_drop=[]).wait()
             raise
 
         # A failed response may have switched the default. Leave both complete sets in that case.
@@ -58,12 +73,24 @@ def publish_layouts(
         active: RegisteredBlueprint | None = dataset.default_blueprint()
         if active is None or active.id != new[OVERVIEW].id:
             raise RuntimeError("the new Overview is not active; both sets remain registered")
-        retired: list[str] = [bp.id for bp in previous if bp.id != active.id]
         if retired:
             archive = dataset.blueprint_dataset()
             if archive is None:
                 raise LookupError("the catalog did not expose its blueprint dataset")
             archive.unregister(segments_to_drop=retired, layers_to_drop=[]).wait()
+
+        pending: list[str] = [name for name, bp in new.items() if bp.name != name]
+        for index, name in enumerate(pending):
+            try:
+                new[name].rename(name)
+            except Exception:
+                logger.error(
+                    "%s generation %s remains active under Overview ID %s. Plain names confirmed: %s. "
+                    "Rename to %r was not confirmed. Remaining names: %s. Re-run the publisher to finish.",
+                    dataset.name, generation, active.id, [item for item in new if item not in pending[index:]],
+                    name, pending[index + 1:],
+                )
+                raise
 
 
 def main(config: Config) -> None:
