@@ -256,7 +256,8 @@ then registers both layers under one dataset:
 
 ```bash
 # --catalog-url belongs to the verb, so it precedes the dataset subcommand
-RERUN_INSECURE_SKIP_HOST_CHECK=1 DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/dataforge-lamaria-rrd \
+OUT="$HOME/datasets/dataforge-rrd"   # the convert's DATAFORGE_OUTPUT_ROOT: fast storage with room
+RERUN_INSECURE_SKIP_HOST_CHECK=1 DATAFORGE_OUTPUT_ROOT="$OUT" \
   pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://127.0.0.1:9988 lamaria
 ```
 
@@ -270,8 +271,8 @@ the source MP4s unless `--keep-raw`. Each layer skips its own existing file unle
 `--force` is set. Retained sidecars rebuild annotations without reading video.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/show3d-rrd
-export DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg
+export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/dataforge-rrd"   # fast storage with room
+export DATAFORGE_FFMPEG="$(command -v ffmpeg)"                 # it must offer av1_nvenc; see "Environment variables"
 pixi run -e dataforge --frozen dataforge-download show3d
 pixi run -e dataforge --frozen dataforge-convert show3d --sequences SPI102/keyboard_toss-away_83ef LYA722/birdhousetoy_shaking_8eca --keep-raw
 pixi run -e dataforge --frozen dataforge-convert show3d --split train
@@ -325,7 +326,7 @@ sidecar and five layers, and deletes the MCAP. The camera H.264 is passed throug
 cleared), so the base layer is about the size of the MCAP.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/home/pablo/exoego-data/genrobot-pilot/rrd   # local disk; copy to the NAS afterwards
+# rrds go to data/dataforge/rrd in the package, on local disk (DATAFORGE_OUTPUT_ROOT overrides it); copy them to shared storage afterwards
 pixi run -e dataforge --frozen dataforge-download genrobot
 pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --extra-episodes <uuid> adds episodes
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
@@ -349,11 +350,12 @@ The hands release of the same DAS-Ego corpus (`genrobot2025/Gen-HumanEgo`, pinne
 (`DasEgoDataset` in `dataforge/das_ego/`: readers, lenses, clock, calibration, MANO check) and adds a `depth` layer.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gen-humanego   # the SSD tier takes pipeline output
-pixi run -e dataforge --frozen dataforge-download gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw
-pixi run -e dataforge --frozen dataforge-convert gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw \
+RAW="$HOME/datasets/gen-humanego/raw"                           # raw MCAPs: fast storage with room
+export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/gen-humanego/rrd"   # pipeline output, same rule
+pixi run -e dataforge --frozen dataforge-download gen-humanego --root "$RAW"
+pixi run -e dataforge --frozen dataforge-convert gen-humanego --root "$RAW" \
   --budget-tb 1.0 --shard-index 0 --num-shards 8   # one process per shard
-pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://dgx-spark:51235 --catalog-name dataforge-gen-humanego-subset gen-humanego
+pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-gen-humanego-subset gen-humanego   # --catalog-url for a remote catalog
 ```
 
 | Layer | Contents |
@@ -391,9 +393,9 @@ the download is deleted afterwards.
 
 ```bash
 source ~/.secrets.env
-R=/mnt/nas/ssd-8tb/downloads/gsi/egocentric-six-view-10h
-pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R --sequences <episode_id>
-DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gsi-six-view pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root $R
+R="$HOME/datasets/gsi/egocentric-six-view-10h"   # fast storage with room (174 GB peak)
+pixi run -e dataforge --frozen dataforge-download gsi-six-view --root "$R"   # --sequences <episode_id> for a subset
+DATAFORGE_OUTPUT_ROOT="$HOME/datasets/dataforge-rrd" pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root "$R"
 ```
 
 The API, the layers, the frames and the clocks are in [docs/gsi-six-view.md](docs/gsi-six-view.md).
@@ -682,7 +684,7 @@ host pass `--no-local-catalog`. `--gate-timeout-s` defaults to 600
 seconds per batch and raises `TimeoutError` if the gate stays busy; the wait
 prints progress every 30 seconds. Each batch prints its layer and exact segment
 IDs before unregistering, so an interrupted swap leaves a recovery record. With
-`--nfs-mount /mnt/nas/datasets`, it also requires average NFS READ execute
+`--nfs-mount <mount point>`, it also requires average NFS READ execute
 time below 100 ms over 20 seconds. The swap drops only the named segment IDs
 and layer, then registers with `SKIP`. It reads no segment table and does not
 republish blueprints. Files must already be published at their final paths.
