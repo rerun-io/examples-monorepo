@@ -185,8 +185,7 @@ def build_blueprint(panes: tuple[CameraPane, ...], ego_rig: int, *, posed_phones
             ),
             row_shares=[3.0, 2.0, 0.8, 0.8],
         ),
-        # An explicit TimePanel is not collapsed by collapse_panels, so it states its own state.
-        rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+        blueprints.time_panel(),
         collapse_panels=True,
     )
 

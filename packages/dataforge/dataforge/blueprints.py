@@ -52,6 +52,16 @@ ViewOverride: TypeAlias = VisualizerLike | Iterable[VisualizerLike]
 """One entity's override in a view: a time range, a visibility, archetype fields, or a list of them (rerun's own type)."""
 
 
+def time_panel() -> rrb.TimePanel:
+    """The time panel of every dataforge blueprint: on ``video_time``, collapsed to the timeline bar (no streams tree).
+
+    Every ``rrb.Blueprint`` in dataforge passes this, so the rule holds for a dataset that does not exist yet
+    (``test_blueprints`` checks it). An explicit TimePanel is not collapsed by ``collapse_panels``, so it states its own
+    state; a blueprint without one gets the viewer's expanded default.
+    """
+    return rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed")
+
+
 def camera_view(
     name: str, rig: int, cam: int, *, contents: list[str] | None = None, overrides: Mapping[EntityPathLike, ViewOverride] | None = None
 ) -> rrb.Spatial2DView:
@@ -172,7 +182,7 @@ def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView) ->
     Returns:
         The blueprint registered with ``DatasetEntry.register_table_blueprint``.
     """
-    return rrb.Blueprint(rrb.Horizontal(scene, pane), collapse_panels=True)
+    return rrb.Blueprint(rrb.Horizontal(scene, pane), time_panel(), collapse_panels=True)
 
 
 def rig_blueprint(
@@ -288,7 +298,7 @@ def rig_blueprint(
             *([rrb.Horizontal(*plots)] if plots else []),
             row_shares=list(PLOT_ROW_SHARES) if plots else None,
         ),
-        rrb.TimePanel(timeline=schema.TIMELINE),
+        time_panel(),
         collapse_panels=True,
     )
 
@@ -337,8 +347,7 @@ def exoego_blueprint(
             )
         )
         root = rrb.Vertical(top, strip, row_shares=list(EXOEGO_SHARES))
-    # An explicit TimePanel is not collapsed by collapse_panels, so it states its own state.
-    return rrb.Blueprint(root, rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"), collapse_panels=True)
+    return rrb.Blueprint(root, time_panel(), collapse_panels=True)
 
 
 def table_blueprint(
@@ -392,5 +401,5 @@ def table_blueprint(
             front_pane,
             column_shares=list(RIG_COLUMN_SHARES),
         ),
-        rrb.TimePanel(timeline=schema.TIMELINE),
+        time_panel(),
     )

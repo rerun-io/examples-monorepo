@@ -430,7 +430,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
                 ),
                 column_shares=[1, 1],
             ),
-            rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+            blueprints.time_panel(),
             collapse_panels=True,
         )
 
