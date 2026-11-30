@@ -8,12 +8,12 @@ from hub_fake import HubStore
 
 from dataforge import transports
 from dataforge.transports import (
+    FetchJob,
     FetchReport,
     FileIntegrity,
     HfFileInfo,
     IntegrityError,
     StaleLocalFile,
-    FetchJob,
     content_digest,
     extract_zip_members,
     fetch_verified,
