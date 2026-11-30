@@ -97,3 +97,78 @@ def test_failed_post_cleans_staging_and_keeps_target(tmp_path: Path, monkeypatch
     assert list(target.parent.iterdir()) == ([target] if existing else [])
     if existing:
         assert target.read_bytes() == b"previous complete file"
+
+
+# ── a selection at download: every family, spied, never a real fetch ─────────
+
+
+def spy_fetches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace every fetch the three MAMMA downloads can reach with a recorder; return what was fetched."""
+    from dataforge.datasets import mamma, mamma_syn
+
+    fetched: list[str] = []
+
+    class TransportSpy:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"transports.{name} reached")
+
+    def models(model_root: Path) -> int:
+        fetched.append("models")
+        return 0
+
+    def sequence(root: Path, sequence: object, into: Path) -> list[str]:
+        fetched.append(f"mpi {sequence.parts}")  # type: ignore[attr-defined]
+        return []
+
+    def proof(root: Path, directory: Path, shards: list[str], into: Path) -> list[str]:
+        fetched.append(f"hub {directory.name}")
+        return []
+
+    monkeypatch.setattr(mamma, "fetch_models", models)
+    monkeypatch.setattr(mamma, "fetch_sequence", sequence)
+    monkeypatch.setattr(mamma_syn, "fetch_models", models)
+    monkeypatch.setattr(mamma_syn, "fetch_proof", proof)
+    monkeypatch.setattr(mamma_syn, "transports", TransportSpy())
+    return fetched
+
+
+@pytest.mark.parametrize("family", ["markerless-dance", "syn", "syn-bedlam"])
+def test_a_selection_without_fetch_into_is_refused_before_any_fetch(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.datasets.mamma import MammaConfig
+
+    fetched: list[str] = spy_fetches(monkeypatch)
+    with pytest.raises(ValueError, match="--fetch-into"):
+        MammaConfig(family=family, root=tmp_path, model_root=tmp_path / "models", sequences=("invented/key",)).setup().download()  # type: ignore[arg-type]
+    assert fetched == []
+
+
+def test_an_mpi_fetch_proof_with_an_unknown_key_fetches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.datasets.mamma import MammaConfig
+
+    monkeypatch.setitem(mamma_download.EXPECTED_SEQUENCES, "mamma_markerless_dance", 2)
+    fetched: list[str] = spy_fetches(monkeypatch)
+    root: Path = release(tmp_path / "release")
+    known: str = "/".join(discover_sequences(root, "markerless-dance")[0][0].parts)
+    config = MammaConfig(family="markerless-dance", root=root, model_root=tmp_path / "models", sequences=(known, "typo/key"), fetch_into=tmp_path / "proof")
+    with pytest.raises(ValueError, match="typo/key"):
+        config.setup().download()
+    assert [entry for entry in fetched if entry.startswith("mpi")] == []
+
+
+@pytest.mark.parametrize("family", ["syn", "syn-bedlam"])
+def test_a_hub_fetch_proof_with_an_unknown_key_fetches_nothing(family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.datasets import mamma_syn
+    from dataforge.datasets.mamma import MammaConfig
+    from dataforge.datasets.mamma_syn_source import BedlamClip, SynSequence
+
+    fetched: list[str] = spy_fetches(monkeypatch)
+    monkeypatch.setattr(mamma_syn, "transports", type("Listing", (), {"hf_list_files": staticmethod(lambda repo, revision: [])}))
+    monkeypatch.setattr(mamma_syn, "verify_syn", lambda root, family, listing: (0, []))
+    monkeypatch.setattr(mamma_syn, "discover_renders", lambda root: ([SynSequence("Singles", "batch", tmp_path / "seq_a")], []))
+    monkeypatch.setattr(mamma_syn, "discover_bedlam", lambda root, index_root, batches: ([BedlamClip(tmp_path / "batch", "seq_a", [])], []))
+    config = MammaConfig(
+        family=family, root=tmp_path / "release", model_root=tmp_path / "models", sequences=("batch/seq_a", "batch/typo"), fetch_into=tmp_path / "proof"  # type: ignore[arg-type]
+    )
+    with pytest.raises(ValueError, match="batch/typo"):
+        config.setup().download()
+    assert [entry for entry in fetched if entry.startswith("hub")] == []

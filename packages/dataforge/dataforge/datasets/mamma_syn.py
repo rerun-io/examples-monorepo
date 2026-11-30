@@ -26,7 +26,7 @@ from numpy import ndarray
 from dataforge import blueprints, hands, paths, schema, transports, writing
 from dataforge.clocks import frame_times
 from dataforge.datasets.base import DataforgeDataset
-from dataforge.datasets.mamma import MammaConfig, layout, scene_view, select_sequences
+from dataforge.datasets.mamma import MammaConfig, layout, refuse_selection_without_fetch_into, scene_view, select_sequences
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_layers import (
     MASK_DOWNSCALE,
@@ -503,7 +503,10 @@ def write_contacts(recording: rr.RecordingStream, people: list[PersonFit], posed
 
 def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], list[tuple[Path, list[str]]]]) -> None:
     """Fetch the SMPL-X models and verify the family's shards in place against the pinned Hub listing; with ``fetch_into``,
-    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them."""
+    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them.
+
+    ``selected`` reads the dataset's discovery, which fails on a key it cannot find, before the first proof fetch."""
+    refuse_selection_without_fetch_into(config)
     fetched: int = fetch_models(config.model_root)
     listing: list[HfFileInfo] = transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION)
     files, problems = verify_syn(config.root, family, listing)
@@ -528,7 +531,7 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     selects_in_discover = True
     """``discover()`` takes exact sequence keys (``select_sequences``)."""
     download_selects = True
-    """``download()`` fetches the selection only with ``--fetch-into``; it verifies the whole release in place either way."""
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     layers = SYN_LAYERS
 
@@ -786,7 +789,7 @@ class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     selects_in_discover = True
     """``discover()`` takes exact sequence keys (``select_sequences``)."""
     download_selects = True
-    """``download()`` fetches the selection only with ``--fetch-into``; it verifies the whole release in place either way."""
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     layers = SYN_LAYERS
 
