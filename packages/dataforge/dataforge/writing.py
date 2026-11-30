@@ -58,15 +58,20 @@ class TableFields:
     table: tuple[TableField, ...] = ()
     """Table columns after the recording link."""
     hidden: tuple[str, ...] = ()
-    """Columns a layout with fields hides even when the segment table does not list them at publish time."""
+    """Columns a layout with fields hides; named only once the segment table has them (``published_columns``)."""
     sort_by: str | None = None
     """Column that orders the rows, ascending; ignored when the table does not have it. None keeps the data order."""
 
 
 @dataclass(frozen=True, slots=True)
 class PublishedColumns:
-    """``TableFields`` applied to the columns a segment table has at publish time."""
+    """``TableFields`` applied to the columns a segment table has at publish time: a blueprint names no other column, since
+    the viewer refuses to load a table whose blueprint projects a missing one ("Unable to project columns")."""
 
+    table_shown: tuple[TableField, ...]
+    """Fields the table layout shows, those the table has."""
+    cards_shown: tuple[TableField, ...]
+    """Fields the card layout shows, those the table has."""
     table_hidden: tuple[str, ...]
     """Columns the table layout hides."""
     cards_hidden: tuple[str, ...]
@@ -76,10 +81,11 @@ class PublishedColumns:
 
 
 def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedColumns:
-    """Resolve what each segment-table layout hides and sorts by.
+    """Resolve what each segment-table layout shows, hides and sorts by, among the columns the table has.
 
     A layout with fields hides every column it does not declare, the system columns and ``fields.hidden`` too,
-    except the recording link. A layout with no fields hides nothing.
+    except the recording link. A layout with no fields hides nothing. A declared field, hidden column or sort column
+    the table does not have is left out; the next publish after a layer adds it names it.
 
     Args:
         fields: Columns each layout shows by default.
@@ -88,9 +94,31 @@ def published_columns(fields: TableFields, columns: Sequence[str]) -> PublishedC
 
     def hidden(shown: tuple[TableField, ...]) -> tuple[str, ...]:
         declared: set[str] = {field.column for field in shown}
-        return tuple(column for column in dict.fromkeys((*columns, *fields.hidden)) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
+        # ``fields.hidden`` only where the table has the column: a blueprint naming a missing column does not load.
+        listed: tuple[str, ...] = (*columns, *(column for column in fields.hidden if column in columns))
+        return tuple(column for column in dict.fromkeys(listed) if shown and column not in declared and column != SEGMENT_LINK_COLUMN)
 
-    return PublishedColumns(hidden(fields.table), hidden(fields.cards), fields.sort_by if fields.sort_by in columns else None)
+    present: set[str] = set(columns)
+    return PublishedColumns(
+        table_shown=tuple(field for field in fields.table if field.column in present),
+        cards_shown=tuple(field for field in fields.cards if field.column in present),
+        table_hidden=hidden(fields.table),
+        cards_hidden=hidden(fields.cards),
+        sort_by=fields.sort_by if fields.sort_by in present else None,
+    )
+
+
+def unknown_table_columns(published: PublishedColumns, columns: Sequence[str]) -> list[str]:
+    """Columns a published table blueprint names that the segment table does not have, in naming order.
+
+    The viewer refuses a table whose blueprint projects a missing column ("Unable to project columns"), which is what a
+    layer dropped after the last publish leaves behind (its ``property:run_<layer>:*`` columns go with it).
+    """
+    shown: tuple[TableField, ...] = (*published.table_shown, *published.cards_shown)
+    sort: tuple[str, ...] = () if published.sort_by is None else (published.sort_by,)
+    named: dict[str, None] = dict.fromkeys((*(field.column for field in shown), *published.table_hidden, *published.cards_hidden, *sort))
+    present: set[str] = set(columns)
+    return [column for column in named if column not in present and column != SEGMENT_LINK_COLUMN]
 
 
 def episode_table_fields(*names: str) -> TableFields:
@@ -116,7 +144,7 @@ def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
 
 def save_table_blueprint(
     blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str]
-) -> None:
+) -> PublishedColumns:
     """Write a Rerun 0.41 segment-table blueprint: the views plus the ``/table`` entities.
 
     The card and table layouts each name the preview column; ``TableColumnPreview`` marks it as
@@ -132,6 +160,9 @@ def save_table_blueprint(
         timeline: Timeline the previews play on.
         fields: Columns each layout shows by default; see ``TableFields``.
         columns: Every column of the segment table at publish time; see ``published_columns``.
+
+    Returns:
+        The columns the blueprint names, for a check against the table after publication (``unknown_table_columns``).
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     with atomic_write(target) as temp_path, RecordingStream._from_native(
@@ -144,8 +175,8 @@ def save_table_blueprint(
         view_paths: list[str] = [view.blueprint_path() for view in blueprint_views(blueprint)]
         published: PublishedColumns = published_columns(fields, columns)
         layouts: tuple[tuple[str, tuple[TableField, ...], tuple[str, ...]], ...] = (
-            ("/table/layouts/table/columns", fields.table, published.table_hidden),
-            ("/table/layouts/cards/fields", fields.cards, published.cards_hidden),
+            ("/table/layouts/table/columns", published.table_shown, published.table_hidden),
+            ("/table/layouts/cards/fields", published.cards_shown, published.cards_hidden),
         )
         for prefix, shown, hidden in layouts:
             stream.log(f"{prefix}/{link}", rrb.experimental.TableColumnPreview(views=view_paths))
@@ -156,13 +187,14 @@ def save_table_blueprint(
         stream.log("/table", rrb.experimental.PreviewsConfig(timeline=timeline))
         if published.sort_by is not None:
             stream.log("/table", rrb.experimental.TableBlueprint(sort_by=rrb.table.SortBy(published.sort_by, direction="Ascending")))
-        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in fields.table)]))
+        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)]))
         stream.log(
             "/table/layouts/cards",
             rrb.experimental.CardLayout(
-                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in fields.cards)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
+                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
             ),
         )
+    return published
 
 APPLICATION_ID: str = "dataforge"
 """Rerun application id of every recording this package writes; one package, one app."""

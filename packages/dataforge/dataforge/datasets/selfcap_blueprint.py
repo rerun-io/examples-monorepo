@@ -271,9 +271,9 @@ def preview_table_blueprint(columns: list[str], fields: writing.TableFields) -> 
         ]
 
     return rrb.table.TableBlueprint(
-        table_layout=rrb.table.TableLayout(columns=layout_columns(fields.table, published.table_hidden)),
+        table_layout=rrb.table.TableLayout(columns=layout_columns(published.table_shown, published.table_hidden)),
         card_layout=rrb.table.CardLayout(
-            title="property:RecordingInfo:name", link=writing.SEGMENT_LINK_COLUMN, fields=layout_columns(fields.cards, published.cards_hidden)
+            title="property:RecordingInfo:name", link=writing.SEGMENT_LINK_COLUMN, fields=layout_columns(published.cards_shown, published.cards_hidden)
         ),
         default_layout="cards",
         previews_config=rrb.table.PreviewsConfig(timeline=PREVIEW_TIMELINE, start_point=0.0, play_state="Playing"),

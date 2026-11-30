@@ -120,13 +120,18 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         segment_layout.save(catalog_name, str(temp_path))
     register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
     table_path: Path = paths.blueprint_path(output_root, catalog_name, segment_table=True, stamp=stamp).resolve()
+    columns: list[str] = entry.segment_table().schema().names
+    published: writing.PublishedColumns = writing.published_columns(dataset.table_fields(), columns)
     if isinstance(table_layout, rrb.table.TableBlueprint):  # a dataset's own table, complete with its timeline and columns
         with writing.atomic_write(table_path) as temp_path:
             table_layout.save(catalog_name, str(temp_path))
     else:
-        columns: list[str] = entry.segment_table().schema().names
-        writing.save_table_blueprint(table_layout, table_path, timeline=schema.TIMELINE, fields=dataset.table_fields(), columns=columns)
+        published = writing.save_table_blueprint(table_layout, table_path, timeline=schema.TIMELINE, fields=dataset.table_fields(), columns=columns)
     register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
+    # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.
+    unknown: list[str] = writing.unknown_table_columns(published, entry.segment_table().schema().names)
+    if unknown:
+        raise ValueError(f"the '{catalog_name}' table blueprint names columns its segment table lacks, so the viewer cannot load it: {unknown}")
     if blueprint_entries is not None and retiring:
         blueprint_entries.unregister(segments_to_drop=list(retiring), layers_to_drop=[]).wait()
         # Only this dataset's own .rbl files in its blueprint directory (both resolved) are deleted: an entry can point anywhere.

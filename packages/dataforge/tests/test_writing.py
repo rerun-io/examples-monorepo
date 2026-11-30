@@ -238,14 +238,17 @@ def test_published_columns_applies_the_fields_to_the_columns_at_publish_time() -
 
     fields = TableFields(cards=(TableField("a", "A"),), table=(TableField("b", "B"),), hidden=("later", "a"), sort_by="b")
     assert published_columns(fields, ["a", "b", SEGMENT_LINK_COLUMN, "rerun_segment_id"]) == PublishedColumns(
-        table_hidden=("a", "rerun_segment_id", "later"), cards_hidden=("b", "rerun_segment_id", "later"), sort_by="b"
-    )
+        table_shown=(TableField("b", "B"),), cards_shown=(TableField("a", "A"),),
+        table_hidden=("a", "rerun_segment_id"), cards_hidden=("b", "rerun_segment_id"), sort_by="b",
+    ), "a hidden column the table does not have yet is not named: the viewer refuses to project a missing column"  # fmt: skip
+    assert published_columns(fields, ["a", "b", "later"]).table_hidden == ("a", "later")
     assert published_columns(fields, ["a"]).sort_by is None, "the table has no such column yet"
-    assert published_columns(TableFields(), ["a"]) == PublishedColumns((), (), None), "a layout with no fields keeps the viewer default"
+    assert published_columns(TableFields(), ["a"]) == PublishedColumns((), (), (), (), None), "a layout with no fields keeps the viewer default"
+    assert published_columns(fields, ["b"]).cards_shown == (), "a declared field the table lacks is not named either"
 
 
-def test_save_table_blueprint_sorts_the_rows_and_hides_columns_the_table_does_not_list_yet(tmp_path: Path) -> None:
-    """``sort_by`` applies to a column the table has; ``hidden`` covers a column a later layer may add."""
+def test_save_table_blueprint_sorts_the_rows_and_hides_a_declared_column_only_once_the_table_has_it(tmp_path: Path) -> None:
+    """``sort_by`` and ``hidden`` apply to columns the table has; a later layer's column waits for the next publish."""
     import rerun as rr
     import rerun.blueprint as rrb
 
@@ -265,11 +268,12 @@ def test_save_table_blueprint_sorts_the_rows_and_hides_columns_the_table_does_no
             if name.startswith(("TableColumn:", "TableBlueprint:"))
         }
 
-    logged = saved("with.rbl", ["rerun_segment_id", session.column])
+    logged = saved("with.rbl", ["rerun_segment_id", session.column, "property:capture:collector"])
     assert logged[("/table", "sort_by")] == [{"column": session.column, "direction": 1}]
     collector: str = rr.escape_entity_path_part("property:capture:collector")
     for layout in ("cards/fields", "table/columns"):
         assert logged[(f"/table/layouts/{layout}/{collector}", "visible")] == [False]
+    assert not any(collector in path for path, _ in saved("before.rbl", ["rerun_segment_id", session.column])), "not named before the table has it"
     assert ("/table", "sort_by") not in saved("without.rbl", ["rerun_segment_id"]), "a raw capture has no session column yet"
 
 
@@ -283,3 +287,12 @@ def test_optimized_recording_compacts_columns_and_preserves_rows(tmp_path: Path)
     batch = chunks[0].to_record_batch()
     assert batch.column("frame").to_pylist() == list(range(40))
     assert batch.column("Scalars:scalars").to_pylist() == [[float(i)] for i in range(40)]
+
+
+def test_unknown_table_columns_names_what_a_published_blueprint_would_project_but_the_table_lacks() -> None:
+    from dataforge.writing import SEGMENT_LINK_COLUMN, PublishedColumns, TableField, unknown_table_columns
+
+    shown = (TableField("property:a:x", "x"), TableField("property:gone:y", "y"))
+    stale = PublishedColumns(table_shown=shown, cards_shown=shown[:1], table_hidden=("property:run_soma_x:command",), cards_hidden=(), sort_by=None)
+    assert unknown_table_columns(stale, ["property:a:x", SEGMENT_LINK_COLUMN]) == ["property:gone:y", "property:run_soma_x:command"]
+    assert unknown_table_columns(stale, ["property:a:x", "property:gone:y", "property:run_soma_x:command"]) == []

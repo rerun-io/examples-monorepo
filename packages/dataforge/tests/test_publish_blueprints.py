@@ -96,15 +96,12 @@ def test_the_table_is_the_preview_card_when_any_segment_has_a_preview_layer(serv
         assert isinstance(body.contents, list) and isinstance(videos.contents, list)
         assert "+ /preview/body/**" in body.contents and "- /world/rig_05/cam_02/pinhole/**" in body.contents and "+ /world/rig_05/cam_02/pinhole" in body.contents
         assert set(videos.contents) == {"+ /preview/exo_cam/pinhole/**", "+ /preview/body/skeleton/**", "+ /preview/body/soma_xlo/**"}
-        assert [(column.source, column.name) for column in columns[1:4]] == [
-            ("property:calib:session", "Capture / session"),
-            ("property:calib:exo_cameras", "Phones"),
-            ("property:soma_quality:status", "SOMA quality"),
-        ]
-        assert all(column.visible is False for column in columns[4:])
-        hidden: set[str] = {column.source for column in columns[4:]}
-        assert "property:capture:collector" in hidden, "hidden although this catalog has no such column"
-        assert {"rerun_segment_id", "property:preview:present"} <= hidden, "every column of the table at publish time"
+        named: set[str] = {column.source for column in columns[1:]}
+        assert not named & {"property:calib:session", "property:calib:exo_cameras", "property:soma_quality:status", "property:capture:collector"}, (
+            "this catalog has none of these columns yet: a blueprint naming one would not load"
+        )
+        assert all(column.visible is False for column in columns[1:])
+        assert {"rerun_segment_id", "property:preview:present"} <= named, "every column of the table at publish time"
 
 
 def test_the_preview_table_is_built_from_the_table_fields() -> None:
@@ -115,10 +112,10 @@ def test_the_preview_table_is_built_from_the_table_fields() -> None:
     table = Renamed(SelfcapConfig()).preview_table_blueprint(["a", "b", "rerun_segment_id"])
     assert table.card_layout is not None and table.table_layout is not None
     assert [(column.source, column.name, column.visible) for column in table.card_layout.fields[1:]] == [
-        ("a", "A", None), ("b", None, False), ("rerun_segment_id", None, False), ("c", None, False),
-    ]
+        ("a", "A", None), ("b", None, False), ("rerun_segment_id", None, False),
+    ], "c is hidden only once the table has it"
     assert [(column.source, column.name, column.visible) for column in table.table_layout.columns[1:]] == [
-        ("b", "B", None), ("a", None, False), ("rerun_segment_id", None, False), ("c", None, False),
+        ("b", "B", None), ("a", None, False), ("rerun_segment_id", None, False),
     ]
     assert table.sort_by == rrb.table.SortBy("b", direction="Ascending")
     assert Renamed(SelfcapConfig()).preview_table_blueprint(["a"]).sort_by is None, "the table has no such column yet"

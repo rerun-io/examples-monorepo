@@ -1,0 +1,65 @@
+"""SOMA-X hands fitted to posed MANO hands on the GPU, and the hand_mesh rows the soma_x step writes from them."""
+
+import numpy as np
+import pytest
+from jaxtyping import Float32
+from numpy import ndarray
+
+pytest.importorskip("soma", reason="SOMA-X is installed in the dataforge-soma-x environments only")
+torch = pytest.importorskip("torch")
+
+from dataforge import soma_x  # noqa: E402
+
+
+def mano_hands(side: str, frames: int) -> tuple[Float32[ndarray, "10"], Float32[ndarray, "n 778 3"], Float32[ndarray, "n 21 3"]]:
+    """Plausible MANO hands (simplecv's MANO, the left with its shape fix): small finger bends about a slowly turning wrist."""
+    from scipy.spatial.transform import Rotation
+    from simplecv.ops.mano.mano_np import MANOLayerNP
+
+    rng: np.random.Generator = np.random.default_rng(3)
+    betas: Float32[ndarray, "10"] = rng.normal(scale=0.5, size=10).astype(np.float32)
+    orient: Float32[ndarray, "n 3"] = Rotation.from_euler("xyz", np.stack([np.linspace(0, 0.5, frames)] * 3, axis=1)).as_rotvec().astype(np.float32)
+    fingers: Float32[ndarray, "n 45"] = rng.normal(scale=0.25, size=(frames, 45)).astype(np.float32)
+    layer = MANOLayerNP(side=side, betas=betas, use_pca=False, fix_left_shapedirs=True)  # type: ignore[arg-type]
+    vertices, joints = layer(np.concatenate([orient, fingers], axis=1), np.tile(np.array([0.4, 0.1, 0.2], dtype=np.float32), (frames, 1)))
+    return betas, vertices, joints
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_fit_lands_within_the_trust_bar_and_its_joints_on_manos(side: str) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from dataforge.soma_x_fit import HandFitter, mano_model
+
+    betas, vertices, joints = mano_hands(side, 64)
+    fitter = HandFitter(side, mano_model=mano_model(side), fix_left_shapedirs=True)
+    fitted = fitter.fit(betas, vertices, joints[:, 0])
+
+    assert np.median(fitted.fit_error_mm) < 2.5 and fitted.fit_error_mm.max() < soma_x.MAX_MEDIAN_ERROR_MM
+    assert fitted.vertices.shape == (64, 134, 3), "the logged mesh is XLO"
+    _, removed, _ = soma_x.joint_errors(fitted.joints, fitted.joint_rotations, fitter.skeleton.parents, fitter.mano_joints, joints)
+    per_frame: Float32[ndarray, "n"] = removed.mean(axis=1)
+    assert np.median(per_frame) < 1.5 and per_frame.max() < soma_x.JOINT_FLAG_MM, "with the rigs' offset removed, SOMA-X's joints follow MANO's"
+
+
+@pytest.mark.integration
+def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from dataforge.apis.soma_x import fit_hand
+    from dataforge.soma_x_fit import HandFitter, mano_model
+
+    betas, vertices, joints = mano_hands("right", 8)
+    present = np.ones(10, dtype=bool)
+    present[[3, 7]] = False
+    hand = soma_x.SourceHand(
+        side="right", times_ns=np.arange(10, dtype=np.int64), frame_indices=np.arange(10, dtype=np.int64), present=present, betas=betas,
+        vertices=vertices, joints=joints, keypoints=joints, fix_left_shapedirs=True,
+        source=soma_x.HandSource(model="MANO", encoding={}, temporal={"betas": np.zeros((10, 10), dtype=np.float32)}),
+    )  # fmt: skip
+    fit = fit_hand(HandFitter("right", mano_model=mano_model("right"), fix_left_shapedirs=False), hand)
+
+    assert fit.trusted.tolist() == present.tolist()
+    assert np.isnan(fit.fit_error_mm[~present]).all() and np.isfinite(fit.fit_error_mm[present]).all()
+    assert len(fit.vertices) == present.sum()
