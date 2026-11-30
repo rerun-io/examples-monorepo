@@ -151,7 +151,10 @@ def dataset_videos(camera_positions: Sequence[int]) -> tuple[str, ...]:
     return tuple(f"{RIG_ENTITY}/cam_{position:02d}/pinhole/video" for position in camera_positions)
 
 
-def log_rig(cameras: tuple[CameraCalib, ...], entity_prefix: str, *, recording: rr.RecordingStream | None = None) -> None:
+def log_rig(
+    cameras: tuple[CameraCalib, ...], entity_prefix: str, *,
+    recording: rr.RecordingStream | None = None, image_plane_distance: float = IMAGE_PLANE_M,
+) -> None:
     """Log the run's own static copy of the rig's camera geometry, so the run's rig pose draws as frusta.
 
     A copy, not the dataset's ``/world/rig_00``: without it the estimate and the ground truth would move the same frusta.
@@ -177,7 +180,7 @@ def log_rig(cameras: tuple[CameraCalib, ...], entity_prefix: str, *, recording: 
                 image_from_camera=display_intrinsics(camera),
                 resolution=[camera.width, camera.height],
                 camera_xyz=rr.ViewCoordinates.RDF,
-                image_plane_distance=IMAGE_PLANE_M,
+                image_plane_distance=image_plane_distance,
             ),
             static=True,
             recording=recording,

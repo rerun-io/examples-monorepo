@@ -668,11 +668,15 @@ class VioSnapshot:
 
     @property
     def lm_error_before(self) -> float:
-        """Total cost before the first step; ``0.0`` when no step ran."""
+        """Objective before the first step, with the marginalization prior's constant omitted."""
 
     @property
     def lm_error_after(self) -> float:
-        """Total cost after the last step; ``0.0`` when no step ran."""
+        """Trial objective after the last step, with the marginalization prior's constant omitted."""
+
+    @property
+    def lm_accepted_reduction(self) -> float:
+        """Sum of the objective reductions from accepted steps in this frame."""
 
     @property
     def num_observations(self) -> int:

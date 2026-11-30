@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 import rerun.chunk as rrc
 from dataforge import schema
-from fixture_types import Rows, RowsReader
+from fixture_types import CameraFactory, Rows, RowsReader
 from rerun.catalog import DatasetEntry
 from simplecv.catalog_layers import atomic_recording
 from simplecv.rerun_walk_path import TRAIL, TRAJECTORY
@@ -49,6 +49,19 @@ def test_layer_writes_both_runs_on_camera_time(tmp_path: Path, read_rows: RowsRe
     np.testing.assert_allclose(rows[f"{run_root}/rig"][-1].values["Transform3D:translation"], [[1, 2, 3]])
     np.testing.assert_allclose(rows[f"{run_root}/rig"][-1].values["Transform3D:quaternion"], [[0, 0, 0, 1]])
     assert [row.t_ns for row in rows[f"{run_root}/trail"]] == [1_000_000_000, 2_000_000_000], "a trail row per pose"
+
+
+def test_posed_lenses_reference_each_members_timestamp(tmp_path: Path, read_rows: RowsReader, camera: CameraFactory, run: SegmentRun) -> None:
+    path: Path = tmp_path / "lens-members.rrd"
+    member_times = np.array([[999_000_000, 1_001_000_000], [1_999_000_000, 2_001_000_000]], dtype=np.int64)
+    lenses = ((camera(0, 0.0), "/world/rig_00/cam_00/pinhole/video"), (camera(1, 0.1), "/world/rig_00/cam_04/pinhole/video"))
+    with atomic_recording(path, application_id="dataforge", recording_id="session", send_properties=False) as rec:
+        catalog_layer.log_layer(rec, run, clock_offset_ns=7_014_902_432, profile="fast", backend="cpu", lenses=lenses, lens_frame_times_ns=member_times)
+    rows: Rows = read_rows(path)
+    for index in range(len(lenses)):
+        lens: str = f"/world/runs/slam_rs_vio/rig/cam_{index:02d}/pinhole/video"
+        assert [row.t_ns for row in rows[lens]] == [1_000_000_000, 2_000_000_000]
+        assert [int(row.values["VideoFrameReference:timestamp"][0]) for row in rows[lens]] == member_times[:, index].tolist()
 
 
 def test_the_final_run_is_the_re_anchored_trajectory_and_the_raw_run_the_vio(tmp_path: Path, read_rows: RowsReader, run: SegmentRun) -> None:

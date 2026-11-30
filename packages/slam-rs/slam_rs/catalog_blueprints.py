@@ -26,6 +26,7 @@ CORRECTED_COLOR = (255, 187, 89)
 FINAL_COLOR = (101, 227, 149)
 AXIS_COLORS = ((246, 99, 99), (106, 221, 126), (101, 171, 255))
 PATH_COLORS = "Blue: causal VIO · Amber: loop/PGO · Green: final after BA"
+TEXTURED_FRUSTUM_DEPTH_M = 0.10
 
 
 def save_named_blueprint(blueprint: rrb.Blueprint, dataset_name: str, path: Path) -> None:
@@ -100,6 +101,7 @@ def catalog_blueprints(
 ) -> tuple[tuple[str, rrb.Blueprint], ...]:
     """Return the seven approved layouts for this dataset's camera profile."""
     rig: list[str] = [f"{VIO}/rig", *(f"{VIO}/rig/cam_{i:02d}/pinhole" for i in range(len(tracked)))]
+    textured_rig: list[str] = [*rig, *(f"{pinhole}/video" for pinhole in rig[1:])]
     predicted: list[str] = [entity.replace(f"{VIO}/rig", f"{VIO}/imu_prediction/rig") for entity in rig]
     local_plane: str = f"{RIG}/cam_{tracked[0]:02d}/pinhole"
     follow: str = f"{VIO}/follow"
@@ -108,7 +110,7 @@ def catalog_blueprints(
         overview_eye.spin_speed = None
     cloud: str = f"{MAP}/map/points/**"
     map_contents: list[str] = [
-        *rig, f"{VIO}/trail", f"{MAP}/trail",
+        *textured_rig, f"{VIO}/trail", f"{MAP}/trail",
         f"{MAP}/pgo/trajectory", f"{MAP}/keyframes", cloud,
     ]
     final_contents: list[str] = [
@@ -142,7 +144,7 @@ def catalog_blueprints(
         )),
         ("IMU preintegration", rrb.Vertical(
             rrb.Horizontal(
-                world_view("Amber IMU prediction · Green solved rig", [*rig, *predicted, f"{VIO}/rig/imu_label", f"{VIO}/imu_prediction/rig/imu_label"],
+                world_view("Amber IMU prediction · Green solved rig", [*rig, *predicted],
                            focus=follow, rig_scale=0.030,
                            eye=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=(-0.36, -0.22, 0.20), look_target=(0, 0, 0), eye_up=(0, 0, 1))),
                 rrb.Tabs(
@@ -160,14 +162,14 @@ def catalog_blueprints(
         ("Local estimator", rrb.Vertical(
             rrb.Horizontal(
                 world_view("Blue keyframes · yellow long-term · red marginalized", [
-                    *rig, f"{VIO}/window/**", f"{VIO}/marginalized/**", f"{VIO}/landmarks",
+                    *textured_rig, f"{VIO}/window/**", f"{VIO}/marginalized/**", f"{VIO}/landmarks",
                 ], focus=follow, local_landmarks=True),
                 rrb.Spatial2DView(origin=local_plane, contents=[f"{local_plane}/slam_sync_video", f"{local_plane}/slam_window_landmarks"],
                                   name=f"Camera {tracked[0]:02d} · local landmarks"), column_shares=[2, 1],
             ),
             rrb.Tabs(
                 rrb.Horizontal(
-                    rrb.TimeSeriesView(origin="/stats/vio", contents=["/stats/vio/lm_error_before", "/stats/vio/lm_error_after"], name="LM objective"),
+                    rrb.TimeSeriesView(origin=f"{STATS}/vio", contents=[f"{STATS}/vio/lm_accepted_reduction"], name="LM objective reduction (accepted steps)"),
                     rrb.TimeSeriesView(origin=f"{STATS}/vio", contents=[f"{STATS}/vio/visual_cost", f"{STATS}/vio/imu_cost"], name="Factor costs"),
                     name="Residuals",
                 ),
@@ -200,7 +202,10 @@ def catalog_blueprints(
                 ),
                 rrb.Vertical(
                     world_view("Graph and node motion over the map", [*correction, f"{MAP}/pose_graph"], eye=overview_eye),
-                    rrb.TimeSeriesView(origin=f"{STATS}/pgo", name="Solve summary"), name="Correction", row_shares=[3, 1],
+                    rrb.Horizontal(
+                        rrb.TextDocumentView(origin=f"{STATS}/pgo/status", name="PGO status"),
+                        rrb.TimeSeriesView(origin=f"{STATS}/pgo", name="Solve summary"),
+                    ), name="Correction", row_shares=[3, 1],
                 ),
             ), event_view(), row_shares=[4, 1],
         )),

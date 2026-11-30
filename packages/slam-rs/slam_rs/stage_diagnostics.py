@@ -1,6 +1,7 @@
 """Columnar diagnostics for the named catalog layouts."""
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -13,6 +14,7 @@ from slam_rs.catalog_blueprints import AXIS_COLORS, EVENTS, MAP, STATS, VIO
 from slam_rs.catalog_feed import Frameset, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import camera_entity, track_colors
+from slam_rs.tracking import DroppedFrameset
 
 TAIL_PERIOD_NS = 100_000_000
 TAIL_LENGTH = 6
@@ -63,6 +65,22 @@ class StageDiagnostics:
     color_keyframes: int = 0
     color_bytes: int = 0
     color_copy_ms: float = 0.0
+    loop_scene_frames: set[int] = field(default_factory=set)
+
+    def input_drops(self, dropped: Sequence[DroppedFrameset], feed: SegmentFeed) -> None:
+        """Show the bounds and size of each contiguous run of rejected input frames."""
+        stamps: Int64[ndarray, " n"] = np.asarray([drop.t_ns - feed.export_offset_ns for drop in dropped], dtype=np.int64)
+        frames: Int64[ndarray, " n"] = np.searchsorted(feed.frame_t_ns, stamps)
+        start: int = 0
+        for end in range(1, len(dropped) + 1):
+            if end < len(dropped) and dropped[end].reason == dropped[start].reason and frames[end] - frames[end - 1] == feed.frame_stride:
+                continue
+            t_ns: int = int(stamps[start]) - self.cam_offset_ns
+            span_s: float = float(stamps[end - 1] - stamps[start]) * 1e-9
+            count: int = end - start
+            noun: str = "frameset" if count == 1 else "framesets"
+            self.columns.add(f"{STATS}/input/events", rr.TextLog.columns, t_ns, text=f"{dropped[start].reason} · {count} {noun} · {span_s:.3f} s span")
+            start = end
 
     def input_imu(self, frameset: Frameset) -> None:
         """Show the samples the feed added and the lead available at the input."""
@@ -136,6 +154,8 @@ class StageDiagnostics:
         if (costs := snapshot.lm_cost_components) is not None:
             for name, value in zip(("visual_cost", "imu_cost", "prior_cost"), costs, strict=True):
                 self.columns.add(f"{STATS}/vio/{name}", rr.Scalars.columns, t_ns, scalars=value)
+        if snapshot.lm_iterations:
+            self.columns.add(f"{STATS}/vio/lm_accepted_reduction", rr.Scalars.columns, t_ns, scalars=snapshot.lm_accepted_reduction)
         if (span := snapshot.imu_span) is not None:
             dt_ns, rotation, position, velocity, variance, predicted_translation, predicted_quaternion = span
             sigma_pos, sigma_rot, sigma_vel = np.sqrt(np.maximum(0, np.asarray(variance).reshape(3, 3).mean(axis=1)))
@@ -163,6 +183,7 @@ class StageDiagnostics:
         poses: Float64[ndarray, "k 7"] = snapshot.keyframe_poses
         for (current, candidate), fused, (metres, degrees) in zip(snapshot.loop_edges, snapshot.loop_fused, snapshot.loop_drift, strict=True):
             t_ns: int = int(current) - cam_offset_ns
+            self.loop_scene_frames.add(int(current))
             # Keep one event for consecutive revisits to the same stretch of the earlier pass.
             nearby: bool = (
                 previous_query is not None and int(current) - previous_query < 2_000_000_000
@@ -223,6 +244,10 @@ class StageDiagnostics:
                     source: str = f"{camera_entity(camera)}/video"
                     self.columns.static_once(f"{plane}/video", lambda source=source: rr.VideoFrameReference.from_fields(video_reference=source))
                     self.columns.add(f"{plane}/video", rr.VideoFrameReference.columns, t_ns, timestamp=source_stamp)
+                    if index == 0 and current in self.loop_scene_frames:
+                        posed: str = f"{MAP}/loop_review/scene/{label}/cam_00/pinhole/video"
+                        self.columns.static_once(posed, lambda source=source: rr.VideoFrameReference.from_fields(video_reference=source))
+                        self.columns.add(posed, rr.VideoFrameReference.columns, t_ns, timestamp=source_stamp)
                     points: Float32[ndarray, "n 2"] = np.asarray(
                         [pixel for camera_index, pixel in observations if camera_index == index], dtype=np.float32,
                     ).reshape(-1, 2)
@@ -234,7 +259,13 @@ class StageDiagnostics:
         if first_verified:
             self.columns.add(EVENTS, rr.TextLog.columns, int(feed.frame_t_ns[0]) - offset, text="No loop verified in this run")
 
-        for current, before, after, edges, fixed, solve_ns in vio.pgo_reviews():
+        pgo_reviews = vio.pgo_reviews()
+        status: str = (
+            f"Applied pose-graph solves in this recording: {len(pgo_reviews)}. Click a PGO done timestamp to inspect node motion."
+            if pgo_reviews else "No pose-graph solve ran in this recording. Low-drift loops can fuse directly without a solve."
+        )
+        self.columns.static_once(f"{STATS}/pgo/status", lambda: rr.TextDocument(status))
+        for current, before, after, edges, fixed, solve_ns in pgo_reviews:
             t_ns = current - offset
             before_xyz = np.asarray(before, dtype=np.float32)
             after_xyz = np.asarray(after, dtype=np.float32)

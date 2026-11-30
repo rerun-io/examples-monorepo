@@ -225,6 +225,8 @@ def test_stage_layer_carries_real_estimator_signals_and_track_tails(
     assert "/stats/slam/imu/prediction_error_cm" in recorded.rows
     assert "/stats/slam/imu/prediction_error_deg" in recorded.rows
     assert "/stats/slam/vio/gyro_bias_rad_s" in recorded.rows
+    reductions = recorded.rows["/stats/slam/vio/lm_accepted_reduction"]
+    assert all(row.values["Scalars:scalars"][0] >= 0.0 for row in reductions)
     assert "/world/runs/slam_rs_vio/imu_prediction/rig" in recorded.rows
     assert "/world/rig_00/cam_00/pinhole/slam_tracks" in recorded.rows
     assert "/world/rig_00/cam_00/pinhole/slam_window_landmarks" in recorded.rows

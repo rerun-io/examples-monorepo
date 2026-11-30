@@ -565,6 +565,7 @@ pub struct VioSnapshot {
     lm_lambda: f64,
     lm_error_before: f64,
     lm_error_after: f64,
+    lm_accepted_reduction: f64,
     lm_cost_components: Option<(f32, f32, f32)>,
     vel_bias: Option<slam_rs::estimator::VelBias<f32>>,
     imu_span: Option<slam_rs::estimator::ImuSpan<f32>>,
@@ -652,6 +653,12 @@ impl VioSnapshot {
                 .lm
                 .last()
                 .map_or(0.0, |step| f64::from(step.error_after)),
+            lm_accepted_reduction: stats
+                .lm
+                .iter()
+                .filter(|step| step.accepted)
+                .map(|step| f64::from(step.f_diff))
+                .sum(),
             lm_cost_components: stats.lm.iter().rev().find(|step| step.accepted).map(|step| {
                 (step.vision_error, step.imu_error, step.marg_prior_error)
             }),
@@ -804,16 +811,22 @@ impl VioSnapshot {
         self.lm_lambda
     }
 
-    /// Total cost before the first step; zero when no step ran.
+    /// Objective before the first step, with the marginalization prior's constant omitted.
     #[getter]
     fn lm_error_before(&self) -> f64 {
         self.lm_error_before
     }
 
-    /// Total cost after the last step; zero when no step ran.
+    /// Trial objective after the last step, with the marginalization prior's constant omitted.
     #[getter]
     fn lm_error_after(&self) -> f64 {
         self.lm_error_after
+    }
+
+    /// Sum of the objective reductions from accepted steps in this frame.
+    #[getter]
+    fn lm_accepted_reduction(&self) -> f64 {
+        self.lm_accepted_reduction
     }
 
     /// Landmark observations the window holds after the last frame.
