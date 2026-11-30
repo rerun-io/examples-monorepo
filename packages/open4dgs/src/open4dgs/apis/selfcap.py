@@ -21,7 +21,7 @@ import numpy as np
 import torch
 from simplecv.catalog_layers import atomic_recording
 
-from open4dgs.birefnet_trt import load_matte_model
+from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.catalog_clip import LOCAL_CATALOG, SPARK_CATALOG
 from open4dgs.init_cloud import log_init_cloud
 from open4dgs.masks import (
@@ -59,6 +59,8 @@ class Config:
     register: bool = True
     output_root: Path = Path("/mnt/nas/ssd-8tb/open4dgs")
     model_dir: Path = Path(os.environ.get("FDANYONE_MODEL_DIR", "/mnt/nas/ssd-8tb/fdanyone-rerun/models")) / "birefnet"
+    matte_backend: MatteBackend = "auto"
+    """``masks``: ``auto`` = this machine's BiRefNet TensorRT engine, built on first use (torch where it fails); ``torch``."""
     pad_fraction: float = 0.25
     pad_px: float = 48.0
     holdout_cameras: tuple[str, ...] = ("rig_01/cam_00",)
@@ -80,7 +82,7 @@ def _masks(config: Config) -> None:
     timed: TimedClip = read_timed_clip(config.catalog_url, config.dataset, config.segment_id, config.time_start_s, config.num_frames)
     clip = timed.clip
     device = torch.device("cuda")
-    model = load_matte_model(config.model_dir, device)
+    model = load_matte_model(config.model_dir, device, backend=config.matte_backend)
     started: float = time.perf_counter()
     joints = timed.joints
     assert joints is not None

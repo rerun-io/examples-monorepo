@@ -1,30 +1,41 @@
 """Where the weights live and the GVHMR run root that upstream 4DAnyone expects.
 
-The weights come from the ``_fdanyone-download`` pixi task into ``$FDANYONE_MODEL_DIR`` (the package's
-``data/models`` by default). Upstream runs GVHMR as a working tree: it imports ``hmr4d`` from the root and reads
+The weights come from the ``_fdanyone-download`` pixi task (``fdanyone_rerun.download``, from the manifest in
+``fdanyone.assets``) into :func:`model_dir`: a directory named after the manifest's revisions inside
+``$FDANYONE_MODEL_DIR`` (the package's ``data/models`` by default). Upstream runs GVHMR as a working tree: it imports ``hmr4d`` from the root and reads
 ``inputs/checkpoints/...`` relative to it. ``recipes/gvhmr-src`` installs that tree read-only under
 ``$PREFIX/share/gvhmr-src``, so :func:`gvhmr_root` copies it (10 MB) into a writable root next to the weights; upstream's
 ``create_classic_gvhmr_links`` then links the checkpoints into its ``inputs/``. A copy, not links: GVHMR finds ``inputs/`` from
 ``Path(hmr4d.__file__).resolve()``, which would follow a link back into the read-only tree.
 """
 
+import hashlib
 import os
 import shutil
 import sys
 from pathlib import Path
 
+from fdanyone.assets import EXAMPLE_CLIPS, HF_REVISION, MODEL_FILES
+
 PACKAGE_ROOT: Path = Path(__file__).resolve().parents[2]
 """``packages/fdanyone-rerun``."""
-EXAMPLE_VIDEO: Path = PACKAGE_ROOT / "data" / "source" / "pexels" / "2785536-uhd_2160_3840_25fps.mp4"
+EXAMPLE_VIDEO: Path = PACKAGE_ROOT / EXAMPLE_CLIPS[0].path
 """The README and Space example clip (``_fdanyone-download``)."""
 GVHMR_TREE_ENTRIES: tuple[str, ...] = ("hmr4d", "tools", "LICENSE", "REVISION")
 """What the gvhmr-src tree holds, in copy order: REVISION last, so it marks a complete copy."""
 
 
+_PINS: str = "".join(f"{file.path} {file.sha256}\n" for file in MODEL_FILES)
+MODELS_KEY: str = f"{HF_REVISION[:7]}-{hashlib.sha256(_PINS.encode()).hexdigest()[:8]}"
+"""The name of this manifest's weights directory: upstream's revision and a digest of every pinned file. A checkout on
+other pins gets another directory, so two checkouts sharing ``$FDANYONE_MODEL_DIR`` never mix their weights."""
+
+
 def model_dir() -> Path:
-    """The weights directory: ``$FDANYONE_MODEL_DIR``, else the package's ``data/models``."""
+    """The weights directory: ``<$FDANYONE_MODEL_DIR or the package's data/models>/<MODELS_KEY>``."""
     configured: str | None = os.environ.get("FDANYONE_MODEL_DIR")
-    return Path(configured).expanduser().resolve() if configured else PACKAGE_ROOT / "data" / "models"
+    store: Path = Path(configured).expanduser().resolve() if configured else PACKAGE_ROOT / "data" / "models"
+    return store / MODELS_KEY
 
 
 def gvhmr_root(models: Path, tree: Path | None = None) -> Path:

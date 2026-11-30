@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -88,12 +89,20 @@ class TrtBuildConfig:
     batch fields above no longer constrain the graph. Part of the engine cache key."""
 
 
+def gpu_model_key() -> str:
+    """The current CUDA device's model as a file-name token: ``NVIDIA GeForce RTX 5090`` -> ``rtx5090``."""
+    name: str = torch.cuda.get_device_name().lower().replace("nvidia", "").replace("geforce", "")
+    return re.sub(r"[^a-z0-9]+", "", name)
+
+
 def cached_engine_path(onnx_path: Path, config: TrtBuildConfig, *, cache_dir: Path = DEFAULT_TRT_CACHE_DIR, onnx_sha256: str | None = None) -> Path:
     """Return the machine-local cache path for an engine built from this ONNX file.
 
     The name encodes everything that invalidates an engine: ONNX content hash,
     batch, a disabled-TF32 marker, workspace, optimization level, TensorRT
-    version, and GPU compute capability. Compute dtype is not a knob: every
+    version, GPU compute capability and, for a device-specific plan, the GPU
+    model (two models of one compute capability get their own plans: TensorRT
+    tunes tactics per device and warns when a plan moves to another model). Compute dtype is not a knob: every
     build is strongly typed, so precision lives in the ONNX graph (and thus in
     the content hash).
 
@@ -120,7 +129,7 @@ def cached_engine_path(onnx_path: Path, config: TrtBuildConfig, *, cache_dir: Pa
         if config.extra_output_patterns
         else ""
     )
-    hardware_key: str = "_hcsamecc" if config.hardware_compatibility == "same_compute_capability" else ""
+    hardware_key: str = "_hcsamecc" if config.hardware_compatibility == "same_compute_capability" else f"_{gpu_model_key()}"
     activation_key: str = "_rar" if config.runtime_activation_resize else ""
     profiles_key: str = (
         f"_s{hashlib.sha256(repr([asdict(profile) for profile in config.shape_profiles]).encode()).hexdigest()[:8]}"

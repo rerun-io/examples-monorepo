@@ -121,6 +121,23 @@ def test_allow_tf32_cache_key(tmp_path: Path) -> None:
     assert "notf32" not in default_path.name
 
 
+def test_a_device_specific_plan_is_keyed_by_gpu_model(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Two GPU models of one compute capability get two plans; a portable plan does not depend on the model."""
+    monkeypatch.setitem(sys.modules, "tensorrt", SimpleNamespace(__version__="11.2.1.2"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    onnx_path: Path = tmp_path / "model.onnx"
+    onnx_path.write_bytes(b"onnx")
+    paths: dict[str, Path] = {}
+    portable: dict[str, Path] = {}
+    for device in ("NVIDIA GeForce RTX 5090", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"):
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=device: device)
+        paths[device] = cached_engine_path(onnx_path, TrtBuildConfig(), cache_dir=tmp_path)
+        portable[device] = cached_engine_path(onnx_path, TrtBuildConfig(hardware_compatibility="same_compute_capability"), cache_dir=tmp_path)
+    assert "_rtx5090_" in paths["NVIDIA GeForce RTX 5090"].name
+    assert len(set(paths.values())) == 2
+    assert len(set(portable.values())) == 1
+
+
 def test_same_compute_capability_build_is_cache_keyed_and_recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A portable plan applies TensorRT's same-CC mode and records that build axis."""
 
@@ -327,6 +344,7 @@ def test_shape_profiles_pin_dynamic_inputs_and_key_the_engine(monkeypatch: pytes
     fake_trt = SimpleNamespace(__version__="11.2.1.2")
     monkeypatch.setitem(sys.modules, "tensorrt", fake_trt)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "test-gpu")
     onnx_path: Path = tmp_path / "model.onnx"
     onnx_path.write_bytes(b"onnx")
     plain: Path = cached_engine_path(onnx_path, TrtBuildConfig(), cache_dir=tmp_path)
