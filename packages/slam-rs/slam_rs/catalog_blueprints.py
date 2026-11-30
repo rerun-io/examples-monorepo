@@ -1,49 +1,24 @@
 """Stage layouts for a catalog segment with the SLAM results layer."""
 
 from collections.abc import Sequence
-from pathlib import Path
 
 import rerun as rr
 import rerun.blueprint as rrb
-import rerun_bindings
-from dataforge.datasets.insta360_blueprint import walk_eye
-from jaxtyping import Float64
-from numpy import ndarray
 from rerun.blueprint.api import VisualizerLike
 from rerun.encodings import EntityPathLike
-from rerun.recording_stream import RecordingStream
+from simplecv.rerun_blueprints import NORMALIZED_EYE
+
+from slam_rs.rig import IMU_ENTITY as IMU
+from slam_rs.rig import RIG_ENTITY as RIG
+from slam_rs.rig import TIMELINE as VIDEO_TIME
+from slam_rs.stage_schema import AXIS_COLORS, CAUSAL_COLOR, CORRECTED_COLOR, EVENTS, FINAL_COLOR, MAP, MAP_FRAME, STATS, VIO
 
 OVERVIEW = "Overview"
-VIDEO_TIME = "video_time"
-RIG = "/world/rig_00"
-IMU = f"{RIG}/imu_00"
-VIO = "/world/runs/slam_rs_vio"
-MAP = "/world/runs/slam_rs"
-STATS = "/stats/slam"
-EVENTS = f"{STATS}/events"
-CAUSAL_COLOR = (101, 171, 255)
-CORRECTED_COLOR = (255, 187, 89)
-FINAL_COLOR = (101, 227, 149)
-AXIS_COLORS = ((246, 99, 99), (106, 221, 126), (101, 171, 255))
 PATH_COLORS = "Blue: causal VIO · Amber: loop/PGO · Green: final after BA"
-TEXTURED_FRUSTUM_DEPTH_M = 0.10
-
-
-def save_named_blueprint(blueprint: rrb.Blueprint, dataset_name: str, path: Path) -> None:
-    """Write a blueprint store without a playback or default activation command."""
-    # Blueprint.save emits an activation command that competes with the dataset default.
-    stream: RecordingStream = RecordingStream._from_native(
-        rerun_bindings.new_blueprint(
-            application_id=dataset_name, make_default=False, make_thread_default=False, default_enabled=True
-        )
-    )
-    stream.save(path)
-    try:
-        stream.set_time("blueprint", sequence=0)
-        blueprint._log_to_stream(stream)
-        stream.flush()
-    finally:
-        stream.disconnect()
+MAP_EYE = rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=NORMALIZED_EYE, look_target=(0, 0, 0), eye_up=(0, 0, 1))
+FOLLOW_EYE = rrb.EyeControls3D(
+    kind=rrb.Eye3DKind.Orbital, position=(-2.5, -1.5, 1.35), look_target=(0.7, 0.0, -0.10), eye_up=(0.0, 0.0, 1.0),
+)
 
 
 def camera_grid(positions: Sequence[int], *, tracks: bool = False, tails: bool = False) -> rrb.Grid:
@@ -68,36 +43,23 @@ def event_view() -> rrb.TextLogView:
 
 def world_view(
     name: str, contents: Sequence[str], *, trails: bool = False, focus: str = "/world",
-    eye: rrb.EyeControls3D | None = None, rig_scale: float | None = None, local_landmarks: bool = False,
+    eye: rrb.EyeControls3D | None = None, overrides: dict[EntityPathLike, list[VisualizerLike]] | None = None,
 ) -> rrb.Spatial3DView:
     """Draw a selected set of spatial entities with the same metric origin."""
-    if focus.endswith("/follow") and eye is None:
-        eye = rrb.EyeControls3D(
-            kind=rrb.Eye3DKind.Orbital, position=(-2.5, -1.5, 1.35), look_target=(0.7, 0.0, -0.10), eye_up=(0.0, 0.0, 1.0),
-        )
     history: rrb.VisibleTimeRanges = rrb.VisibleTimeRanges(
         rrb.VisibleTimeRange(VIDEO_TIME, start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.cursor_relative())
     )
-    overrides: dict[EntityPathLike, list[VisualizerLike]] = {}
+    styles: dict[EntityPathLike, list[VisualizerLike]] = dict(overrides or {})
     if trails:
         for run, colour in ((VIO, CAUSAL_COLOR), (MAP, FINAL_COLOR)):
-            overrides[f"{run}/trail"] = [history, rr.LineStrips3D.from_fields(colors=colour, radii=rr.Radius.ui_points(2))]
-            overrides[f"{run}/trajectory"] = [rr.LineStrips3D.from_fields(colors=colour, radii=rr.Radius.ui_points(2))]
-        overrides[f"{MAP}/pgo/trajectory"] = [rr.LineStrips3D.from_fields(colors=CORRECTED_COLOR, radii=rr.Radius.ui_points(1.5))]
-    if rig_scale is not None:
-        for entity in contents:
-            if entity.endswith("/pinhole"):
-                colour = CORRECTED_COLOR if "/imu_prediction/" in entity else FINAL_COLOR
-                overrides[entity] = [rr.Pinhole.from_fields(image_plane_distance=rig_scale, color=colour)]
-        for entity in (f"{VIO}/rig", f"{VIO}/imu_prediction/rig"):
-            overrides[entity] = [rr.TransformAxes3D(rig_scale)]
-    if local_landmarks:
-        overrides[f"{VIO}/landmarks"] = [rr.Points3D.from_fields(radii=rr.Radius.ui_points(1.55))]
-    return rrb.Spatial3DView(origin=focus, name=name, contents=list(contents), overrides=overrides, eye_controls=eye, line_grid=False)
+            styles[f"{run}/trail"] = [history, rr.LineStrips3D.from_fields(colors=colour, radii=rr.Radius.ui_points(2))]
+            styles[f"{run}/trajectory"] = [rr.LineStrips3D.from_fields(colors=colour, radii=rr.Radius.ui_points(2))]
+        styles[f"{MAP}/pgo/trajectory"] = [rr.LineStrips3D.from_fields(colors=CORRECTED_COLOR, radii=rr.Radius.ui_points(1.5))]
+    return rrb.Spatial3DView(origin=focus, name=name, contents=list(contents), overrides=styles, eye_controls=eye, line_grid=False)
 
 
 def catalog_blueprints(
-    tracked: Sequence[int], recorded: Sequence[int], walk: Float64[ndarray, "n 3"] | None = None,
+    tracked: Sequence[int], recorded: Sequence[int],
 ) -> tuple[tuple[str, rrb.Blueprint], ...]:
     """Return the seven approved layouts for this dataset's camera profile."""
     rig: list[str] = [f"{VIO}/rig", *(f"{VIO}/rig/cam_{i:02d}/pinhole" for i in range(len(tracked)))]
@@ -105,9 +67,13 @@ def catalog_blueprints(
     predicted: list[str] = [entity.replace(f"{VIO}/rig", f"{VIO}/imu_prediction/rig") for entity in rig]
     local_plane: str = f"{RIG}/cam_{tracked[0]:02d}/pinhole"
     follow: str = f"{VIO}/follow"
-    overview_eye: rrb.EyeControls3D | None = None if walk is None or len(walk) < 2 else walk_eye(walk, aspect=1.3)
-    if overview_eye is not None:
-        overview_eye.spin_speed = None
+    imu_rig_styles: dict[EntityPathLike, list[VisualizerLike]] = {
+        entity: [rr.Pinhole.from_fields(image_plane_distance=0.030, color=color)]
+        for lenses, color in ((rig[1:], FINAL_COLOR), (predicted[1:], CORRECTED_COLOR))
+        for entity in lenses
+    }
+    for entity in (rig[0], predicted[0]):
+        imu_rig_styles[entity] = [rr.TransformAxes3D(0.030)]
     cloud: str = f"{MAP}/map/points/**"
     map_contents: list[str] = [
         *textured_rig, f"{VIO}/trail", f"{MAP}/trail",
@@ -132,7 +98,7 @@ def catalog_blueprints(
     correction: list[str] = [cloud, f"{MAP}/loop_review/scene/**", f"{MAP}/pgo/event/**", f"{MAP}/loops"]
     layouts: tuple[tuple[str, rrb.Container], ...] = (
         (OVERVIEW, rrb.Vertical(
-            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True, eye=overview_eye), camera_grid(tracked, tracks=True), column_shares=[2, 1]),
+            rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True, focus=MAP_FRAME, eye=MAP_EYE), camera_grid(tracked, tracks=True), column_shares=[2, 1]),
             event_view(), row_shares=[4, 1],
         )),
         ("Front end", rrb.Vertical(
@@ -145,7 +111,7 @@ def catalog_blueprints(
         ("IMU preintegration", rrb.Vertical(
             rrb.Horizontal(
                 world_view("Amber IMU prediction · Green solved rig", [*rig, *predicted],
-                           focus=follow, rig_scale=0.030,
+                           focus=follow, overrides=imu_rig_styles,
                            eye=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=(-0.36, -0.22, 0.20), look_target=(0, 0, 0), eye_up=(0, 0, 1))),
                 rrb.Tabs(
                     *(rrb.TimeSeriesView(origin=f"{STATS}/imu/span", contents=[f"{STATS}/imu/span/{series}"], name=name)
@@ -163,7 +129,8 @@ def catalog_blueprints(
             rrb.Horizontal(
                 world_view("Blue keyframes · yellow long-term · red marginalized", [
                     *textured_rig, f"{VIO}/window/**", f"{VIO}/marginalized/**", f"{VIO}/landmarks",
-                ], focus=follow, local_landmarks=True),
+                ], focus=follow, eye=FOLLOW_EYE,
+                   overrides={f"{VIO}/landmarks": [rr.Points3D.from_fields(radii=rr.Radius.ui_points(1.55))]}),
                 rrb.Spatial2DView(origin=local_plane, contents=[f"{local_plane}/slam_sync_video", f"{local_plane}/slam_window_landmarks"],
                                   name=f"Camera {tracked[0]:02d} · local landmarks"), column_shares=[2, 1],
             ),
@@ -190,18 +157,19 @@ def catalog_blueprints(
         ("Loop closure", rrb.Vertical(
             rrb.Tabs(
                 rrb.Vertical(
-                    rrb.Horizontal(loop_images, world_view("Map, verified loop and correction arrows", correction, eye=overview_eye), column_shares=[3, 2]),
+                    rrb.Horizontal(loop_images, world_view("Map, verified loop and correction arrows", correction, focus=MAP_FRAME, eye=MAP_EYE), column_shares=[3, 2]),
                     rrb.Horizontal(
                         rrb.TimeSeriesView(origin=f"{STATS}/loop", contents=[f"{STATS}/loop/{name}" for name in (
                             "retrieved", "initial_matches", "island_matches", "pnp_inliers", "reprojection_matches", "reprojection_inliers",
                         )], name="Candidate funnel · counts"),
                         rrb.TimeSeriesView(origin=f"{STATS}/loop", contents=[f"{STATS}/loop/drift_m"], name="Translation (m)"),
                         rrb.TimeSeriesView(origin=f"{STATS}/loop", contents=[f"{STATS}/loop/drift_deg"], name="Rotation (deg)"),
+                        rrb.TextLogView(origin=f"{STATS}/loop/candidate", name="Candidate and decision"),
                     ),
                     name="Evidence", row_shares=[4, 1],
                 ),
                 rrb.Vertical(
-                    world_view("Graph and node motion over the map", [*correction, f"{MAP}/pose_graph"], eye=overview_eye),
+                    world_view("Graph and node motion over the map", [*correction, f"{MAP}/pose_graph"], focus=MAP_FRAME, eye=MAP_EYE),
                     rrb.Horizontal(
                         rrb.TextDocumentView(origin=f"{STATS}/pgo/status", name="PGO status"),
                         rrb.TimeSeriesView(origin=f"{STATS}/pgo", name="Solve summary"),
@@ -210,7 +178,7 @@ def catalog_blueprints(
             ), event_view(), row_shares=[4, 1],
         )),
         ("Final map & global BA", rrb.Tabs(
-            world_view(PATH_COLORS, final_contents, trails=True, eye=overview_eye),
+            world_view(PATH_COLORS, final_contents, trails=True, focus=MAP_FRAME, eye=MAP_EYE),
             rrb.Vertical(
                 rrb.TimeSeriesView(origin="/stats/gba", contents=["/stats/gba/cost"], name="Cost · gba_attempt"),
                 rrb.TimeSeriesView(origin="/stats/gba", contents=["/stats/gba/accepted", "/stats/gba/cg_iterations"], name="BA attempts"),

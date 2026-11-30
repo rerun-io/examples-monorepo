@@ -32,6 +32,7 @@ use kornia_staging_slam::pgo::{
     EdgeSigmas, PgoConfig, PgoError, PgoReport, PoseGraphEdge as SolverEdge, optimize_pose_graph,
 };
 
+use super::review::{MAX_GRAPH_EDGES, MAX_GRAPH_NODES, PgoReview};
 use super::MapBackend;
 use super::covisibility::CovisibilityGraph;
 use super::loop_closing::LoopDetection;
@@ -155,33 +156,23 @@ pub struct PgoRun {
     pub iterations: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PgoReview {
-    pub current: FrameId,
-    pub before: Vec<[f64; 3]>,
-    pub after: Vec<[f64; 3]>,
-    pub edges: Vec<[usize; 2]>,
-    pub fixed: Vec<bool>,
-    pub solve_ns: u64,
-}
-
 /// What the PGO has done: the runs, the corrections, the epoch.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PgoState {
     /// Applied PGOs, oldest first.
     pub runs: Vec<PgoRun>,
+    solves: u64,
     /// Loops at or above the drift gate whose PGO the solver refused.
     pub failures: u64,
     /// The pose each moved keyframe had before its first correction (the
     /// window's final pose); culled keyframes leave.
     pub raw: BTreeMap<FrameId, Se3<f64>>,
-    pub(super) reviews: Option<Vec<PgoReview>>,
 }
 
 impl PgoState {
     /// Applied PGOs so far; a reader re-anchors when it changes.
     pub fn epoch(&self) -> u64 {
-        self.runs.len() as u64
+        self.solves
     }
 }
 
@@ -224,23 +215,32 @@ impl MapBackend {
             }
         };
         let moved: Vec<FrameId> = apply(&mut self.map, &graph, &poses, &mut loops.pgo.raw);
-        if let Some(reviews) = &mut loops.pgo.reviews {
-            reviews.push(PgoReview {
-                current: detection.current,
-                before: graph.copy.iter().map(|pose| pose.translation.into()).collect(),
-                after: poses.iter().map(|pose| pose.translation.into()).collect(),
-                edges: graph.edges.iter().map(|edge| [edge.from, edge.to]).collect(),
-                fixed: graph.fixed,
-                solve_ns,
-            });
-        }
-        loops.pgo.runs.push(PgoRun {
+        let run = PgoRun {
             current: detection.current,
             candidate: detection.candidate,
             moved: moved.len(),
             dropped_edges: report.dropped_edges,
             iterations: report.iterations,
-        });
+        };
+        if let Some(reviews) = &loops.reviews {
+            let nodes = graph.copy.len().min(MAX_GRAPH_NODES);
+            reviews.push_pgo(PgoReview {
+                run: run.clone(),
+                before: graph.copy[..nodes].iter().map(|pose| pose.translation.into()).collect(),
+                after: poses[..nodes].iter().map(|pose| pose.translation.into()).collect(),
+                edges: graph.edges.iter().filter(|edge| edge.from < nodes && edge.to < nodes)
+                    .take(MAX_GRAPH_EDGES).map(|edge| [edge.from, edge.to]).collect(),
+                fixed: graph.fixed[..nodes].to_vec(),
+                nodes: graph.copy.len(),
+                graph_edges: graph.edges.len(),
+                solve_ns,
+            });
+            if loops.pgo.runs.len() == MAX_GRAPH_NODES {
+                loops.pgo.runs.remove(0);
+            }
+        }
+        loops.pgo.runs.push(run);
+        loops.pgo.solves += 1;
         true
     }
 }

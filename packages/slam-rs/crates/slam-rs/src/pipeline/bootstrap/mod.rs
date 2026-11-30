@@ -658,6 +658,7 @@ impl<S: Scalar> Vio<S> {
         };
         let mut fresh =
             estimator::SqrtKeypointVio::with_initial_state(calibration, config, initial)?;
+        fresh.stage_diagnostics = self.estimator.stage_diagnostics;
         // The back end takes the replayed window's stamps in frame order, like any other run's
         // (RootSLAM DESIGN FU1); the window's keyframes carry no images, so loop closing skips them.
         #[cfg(feature = "backend")]

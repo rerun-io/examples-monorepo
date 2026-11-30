@@ -734,7 +734,7 @@ class SegmentFeed:
                 if self.color_downscale is not None:
                     copies: list[ColorCopy] = [copy for copy in decoded_colors if copy is not None]
                     assert len(copies) == len(images), "every camera's decoder pairs its frames with an RGB copy"
-                    if self.keyframe_colors:
+                    if self.keyframe_colors and self.decode_device == "cuda":
                         deferred_colors = tuple(copies)
                     else:
                         colors = [copy() for copy in copies]
@@ -764,6 +764,13 @@ class SegmentFeed:
 
             return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
         return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
+
+    def member_timestamps(self, frameset_t_ns: Int64[ndarray, " n"]) -> Int64[ndarray, "n c"]:
+        """Exact source video stamps, in feed order, for framesets on the estimator clock."""
+        rows: Int64[ndarray, " n"] = np.searchsorted(self.frame_t_ns, frameset_t_ns)
+        if np.any(rows == len(self.frame_t_ns)) or not np.array_equal(self.frame_t_ns[rows], frameset_t_ns):
+            raise ValueError(f"{self.segment_id}: no catalog frameset for the requested estimator time")
+        return np.column_stack([stream.t_ns[self.index.frame_index[rows, i]] for i, stream in enumerate(self.video.streams)])
 
     def _camera_frames(
         self, chunks: Iterator[StreamPackets], codec: CatalogCodecName, camera: CameraCalib, first_frame: int

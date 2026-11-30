@@ -44,6 +44,7 @@ use kornia_staging_imgproc::features::{
 use nalgebra::{Vector2, Vector3, Vector4};
 use rayon::prelude::*;
 
+use super::review::{LoopImages, LoopReview, StageReviews, VerificationGate, VerifiedLoop};
 use super::pgo::PgoState;
 use super::{MapBackend, MapEvent};
 use crate::calib::BasaltCamera;
@@ -177,16 +178,6 @@ pub struct LoopStages {
     pub reprojection_inliers: usize,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct LoopReview {
-    pub current: FrameId,
-    pub retrieved: usize,
-    pub stages: LoopStages,
-    pub candidate: Option<FrameId>,
-    pub inliers: Vec<(CamId, [f32; 2])>,
-    pub candidate_inliers: Vec<(CamId, [f32; 2])>,
-}
-
 /// What applying a verified loop did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopOutcome {
@@ -263,7 +254,7 @@ pub struct LoopClosing {
     descriptors: BTreeMap<FrameId, KeyframeDescriptors>,
     images: BTreeMap<FrameId, KeyframeImages>,
     events: Vec<LoopEvent>,
-    pub(super) reviews: Option<Vec<LoopReview>>,
+    pub(super) reviews: Option<StageReviews>,
     counts: LoopCounts,
     /// What the pose-graph optimization has done (PR c2).
     pub(super) pgo: PgoState,
@@ -392,15 +383,14 @@ impl LoopClosing {
     }
 
     /// `validateCandidate`'s covisibility check and keyframe matching: the
-    /// initial match count, if the candidate passes both.
+    /// initial match count after the shared-track check, including below-threshold counts.
     fn initial_matches(&self, query: &LoopQuery<'_>, candidate: FrameId) -> Option<usize> {
         let ours = self.descriptors.get(&query.current)?;
         let theirs = self.descriptors.get(&candidate)?;
         if share_a_track(&query.current_ids, theirs) {
             return None;
         }
-        let initial = consolidate(match_cameras(ours, theirs, self.matching())).len();
-        (initial >= self.config.min_initial_matches).then_some(initial)
+        Some(consolidate(match_cameras(ours, theirs, self.matching())).len())
     }
 
     fn matching(&self) -> MatchConfig {
@@ -613,64 +603,44 @@ impl MapBackend {
     /// keyframe's images are dropped here, with
     /// those of any older keyframe whose query never ran.
     pub(super) fn close_loops(&mut self, keyframe: FrameId) -> Vec<MapEvent> {
-        let Some(detection) = self.detect_loop(keyframe) else {
+        let (detection, mut review) = self.find_loop(keyframe);
+        let Some(detection) = detection else {
+            self.post_review(review);
             return Vec::new();
         };
+        let images = review.as_ref().and_then(|_| LoopImages::capture(&self.map, &detection));
         let started = std::time::Instant::now();
-        let Some(&LoopEvent {
-            ref detection,
-            outcome,
-            ..
-        }) = self.apply_loop(detection)
-        else {
+        let Some(&LoopEvent { ref detection, outcome, drift_m, drift_deg }) = self.apply_loop(detection) else {
+            self.post_review(review);
             return Vec::new();
         };
-        let pgo_ns =
-            matches!(outcome, LoopOutcome::Optimized { .. }).then(|| crate::duration_ns(started));
-        vec![MapEvent::LoopVerified {
-            current: detection.current,
-            candidate: detection.candidate,
-            outcome,
-            pgo_ns,
-        }]
-    }
-
-    /// Index `keyframe` and look for a loop at it.
-    fn detect_loop(&mut self, keyframe: FrameId) -> Option<LoopDetection> {
-        let mut review = LoopReview {
-            current: keyframe,
-            ..LoopReview::default()
-        };
-        let detection = self.detect_with_review(keyframe, &mut review);
-        if let Some(reviews) = self.loops.as_mut().and_then(|loops| loops.reviews.as_mut()) {
-            if let Some(hit) = &detection {
-                review.candidate = Some(hit.candidate);
-                review.stages = hit.stages;
-                review.inliers = hit
-                    .matches
-                    .iter()
-                    .take(128)
-                    .map(|m| (m.cam, m.pixel.into()))
-                    .collect();
-                review.candidate_inliers = hit
-                    .matches
-                    .iter()
-                    .take(128)
-                    .filter_map(|m| {
-                        let landmark = self.map.landmark(m.landmark)?;
-                        let (image, pixel) = landmark.obs.range(
-                            TimeCamId::new(hit.candidate, 0)..=TimeCamId::new(hit.candidate, usize::MAX),
-                        ).next()?;
-                        Some((image.cam_id, (*pixel).into()))
-                    })
-                    .collect();
-            }
-            reviews.push(review);
+        let (current, candidate) = (detection.current, detection.candidate);
+        if let Some(review) = &mut review {
+            review.verified = images.map(|images| VerifiedLoop { images, drift_m, drift_deg, outcome });
         }
-        detection
+        let pgo_ns = matches!(outcome, LoopOutcome::Optimized { .. }).then(|| crate::duration_ns(started));
+        self.post_review(review);
+        vec![MapEvent::LoopVerified { current, candidate, outcome, pgo_ns }]
     }
 
-    fn detect_with_review(&mut self, keyframe: FrameId, review: &mut LoopReview) -> Option<LoopDetection> {
+    fn post_review(&self, review: Option<LoopReview>) {
+        if let Some(review) = review
+            && let Some(queue) = self.loops.as_ref().and_then(|loops| loops.reviews.as_ref())
+        {
+            queue.push_loop(review);
+        }
+    }
+
+    #[cfg(test)]
+    fn detect_loop(&mut self, keyframe: FrameId) -> Option<LoopDetection> {
+        self.find_loop(keyframe).0
+    }
+
+    /// Index the query and, when recording diagnostics, retain the selected candidate's gates.
+    fn find_loop(&mut self, keyframe: FrameId) -> (Option<LoopDetection>, Option<LoopReview>) {
+        let mut review = self.loops.as_ref().is_some_and(|loops| loops.reviews.is_some())
+            .then(|| LoopReview { current: keyframe, ..LoopReview::default() });
+        let detection = (|| {
         let loops = self.loops.as_mut()?;
         let images: Option<KeyframeImages> = loops.images.remove(&keyframe);
         loops.images.retain(|&id, _| id > keyframe);
@@ -681,7 +651,9 @@ impl MapBackend {
         let keypoints = self.map.keyframe(keyframe)?.keypoints.clone();
         let bags = loops.index(keyframe, &keypoints, &images);
         let candidates: Vec<FrameId> = retrieve(&loops.bow, &bags, keyframe, &loops.config);
-        review.retrieved = candidates.len();
+        if let Some(review) = &mut review {
+            review.retrieved = candidates.len();
+        }
         if candidates.is_empty() {
             return None;
         }
@@ -701,25 +673,24 @@ impl MapBackend {
                 .map(|&candidate| loops.initial_matches(&query, candidate))
                 .collect()
         });
+        let minimum = loops.config.min_initial_matches;
         for (candidate, initial) in candidates.into_iter().zip(initial_matches) {
             self.loops.as_mut()?.counts.candidates += 1;
-            if let Some(initial) = initial {
-                let mut stages = LoopStages {
-                    initial_matches: initial,
-                    ..LoopStages::default()
-                };
-                let detection = self.validate(&mut query, candidate, &mut stages);
-                if (stages.inliers, stages.island_matches, stages.initial_matches)
-                    > (review.stages.inliers, review.stages.island_matches, review.stages.initial_matches)
-                {
-                    review.stages = stages;
-                }
-                if detection.is_some() {
-                    return detection;
-                }
+            let (detection, stages, gate) = match initial {
+                Some(count) if count >= minimum => self.validate(&mut query, candidate, count),
+                Some(count) => (None, LoopStages { initial_matches: count, ..LoopStages::default() }, VerificationGate::InitialMatches),
+                None => (None, LoopStages::default(), VerificationGate::SharedTrackOrMissingDescriptors),
+            };
+            if let Some(review) = &mut review {
+                review.consider(candidate, stages, gate);
+            }
+            if detection.is_some() {
+                return detection;
             }
         }
         None
+        })();
+        (detection, review)
     }
 
     /// `validateCandidate` after the covisibility check and keyframe matching,
@@ -729,8 +700,11 @@ impl MapBackend {
         &mut self,
         query: &mut LoopQuery<'_>,
         candidate: FrameId,
-        stages: &mut LoopStages,
-    ) -> Option<LoopDetection> {
+        initial: usize,
+    ) -> (Option<LoopDetection>, LoopStages, VerificationGate) {
+        let mut stages = LoopStages { initial_matches: initial, ..LoopStages::default() };
+        let mut gate = VerificationGate::IslandMatches;
+        let detection = (|| {
         let current = query.current;
         let loops = self.loops.as_ref()?;
         let config: LoopClosingConfig = loops.config.clone();
@@ -792,44 +766,52 @@ impl MapBackend {
         } else {
             ratio
         };
-        let (mut pose, mut matches) = self.solve_pnp(
+        gate = VerificationGate::Pnp;
+        let (mut pose, mut matches, fed) = self.solve_pnp(
             &matches,
             seed(current, candidate, 0),
-            config.pnp_min_inliers,
             first_ratio,
         )?;
         stages.inliers = matches.len();
+        if !passes_pnp_gate(stages.inliers, fed, config.pnp_min_inliers, first_ratio) {
+            return None;
+        }
         if config.reproject_landmarks {
+            gate = VerificationGate::ReprojectionPnp;
             matches.extend(self.reproject(candidate, &matches, &pose, query.images));
             stages.reprojection_matches = matches.len();
-            (pose, matches) = self.solve_pnp(
+            let fed;
+            (pose, matches, fed) = self.solve_pnp(
                 &matches,
                 seed(current, candidate, 1),
-                config.reprojected_pnp_min_inliers,
                 ratio,
             )?;
             stages.reprojection_inliers = matches.len();
+            if !passes_pnp_gate(stages.reprojection_inliers, fed, config.reprojected_pnp_min_inliers, ratio) {
+                return None;
+            }
         }
+        gate = VerificationGate::Verified;
         Some(LoopDetection {
             current,
             candidate,
             island,
             corrected_pose: pose,
             matches,
-            stages: *stages,
+            stages,
         })
+        })();
+        (detection, stages, gate)
     }
 
     /// GP3P RANSAC of the rig body pose from the matches; the pose and the
-    /// inlier matches when they pass [`passes_pnp_gate`] over the matches fed
-    /// to RANSAC (those with a landmark and a bearing, B2), else `None`.
+    /// inlier matches and number fed to RANSAC (those with a landmark and a bearing, B2).
     fn solve_pnp(
         &mut self,
         matches: &[LoopMatch],
         seed: u64,
-        min_inliers: usize,
         ratio: f64,
-    ) -> Option<(Se3<f64>, Vec<LoopMatch>)> {
+    ) -> Option<(Se3<f64>, Vec<LoopMatch>, usize)> {
         let loops = self.loops.as_ref()?;
         let config: &LoopClosingConfig = &loops.config;
         let mut used: Vec<LoopMatch> = Vec::with_capacity(matches.len());
@@ -885,7 +867,7 @@ impl MapBackend {
             .filter(|(_, is_in)| **is_in)
             .map(|(m, _)| m)
             .collect();
-        passes_pnp_gate(inliers.len(), fed, min_inliers, ratio).then_some((result.pose, inliers))
+        Some((result.pose, inliers, fed))
     }
 
     /// The reprojection pass (`reprojectLandmarks` + `searchInWindow`): every

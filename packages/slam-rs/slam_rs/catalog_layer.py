@@ -7,7 +7,6 @@ merge with the ground truth in every catalog query. The layer is still named
 
 import dataclasses
 from collections.abc import Sequence
-from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeAlias
@@ -18,19 +17,20 @@ from dataforge import schema
 from dataforge.writing import atomic_recording
 from jaxtyping import Float64, Int64, UInt8
 from numpy import ndarray
+from simplecv.rerun_blueprints import trajectory_frame
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 
 from slam_rs import _core
-from slam_rs.catalog_blueprints import CORRECTED_COLOR, MAP, STATS, TEXTURED_FRUSTUM_DEPTH_M
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.config import config_text_sha256
 from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
 from slam_rs.stage_diagnostics import StageDiagnostics, log_input_index
+from slam_rs.stage_schema import CORRECTED_COLOR, MAP, MAP_FRAME, STATS, TEXTURED_FRUSTUM_DEPTH_M
 from slam_rs.tracking import Lockstep, SegmentRun, drive
 from slam_rs.trajectory import Trajectory, shift_clock
-from slam_rs.vio_log import COLOR_DOWNSCALE, VioLogger, VioStage, dataset_videos, log_rig
+from slam_rs.vio_log import COLOR_DOWNSCALE, IMAGE_PLANE_M, VioLogger, VioStage, dataset_videos, log_rig
 
 POSE_SOURCE: str = "slam_rs"
 """Catalog layer name, and DataForge run name of the final (optimised, non-causal) trajectory."""
@@ -68,8 +68,8 @@ def track_layer(
     strict: bool,
     max_framesets: int | None = None,
     stop_ns: int | None = None,
-    stage_blueprints: bool = False,
-    writer: Executor | None = None,
+    stage_diagnostics: bool = False,
+    defer_telemetry: bool = False,
 ) -> LayerRun:
     """Track the segment once and write its whole result layer into ``rec``: the one driver of every tool that writes one.
 
@@ -99,11 +99,11 @@ def track_layer(
     diagnostics: StageDiagnostics | None = None
     cam_offset_ns: int = feed.imu.cam_time_offset_ns
     if detail == "full":
-        columns: ColumnLog = ColumnLog(recording=rec, writer=writer)
-        if stage_blueprints:
+        columns: ColumnLog = ColumnLog(recording=rec)
+        if stage_diagnostics:
             feed = dataclasses.replace(feed, color_downscale=8, keyframe_colors=True)
             diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
-            vio.enable_map_reviews()
+            vio.enable_stage_diagnostics()
             log_input_index(rec, feed, stop_ns, max_framesets)
             log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
         else:
@@ -113,30 +113,28 @@ def track_layer(
             ground_truth=feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1])),
             tracked_resolution=tuple(vio.tracked_resolution),
             cam_time_offset_ns=cam_offset_ns,
-            # The base's own lens videos: the window's frusta reference their frames, nothing is encoded again.
-            video_entities=() if stage_blueprints else dataset_videos(feed.camera_positions),
+            # Historical window frustums in the named layouts stay wireframe to limit viewer decoding.
+            video_entities=() if stage_diagnostics else dataset_videos(feed.camera_positions),
             camera_positions=feed.camera_positions,
             base_downscale=feed.profile.downscale,
             columns=columns,
             diagnostics=diagnostics,
         )
-        stage = VioStage(lockstep=lockstep, logger=logger)
-    run: SegmentRun = drive(feed, lockstep, stop_ns, max_framesets, config_sha256=config_text_sha256(config_text), calibration=calibration,
-                            run_gba=run_gba, observer=stage)
-    member_times: Int64[ndarray, "n c"] | None = None
+        stage = VioStage(lockstep=lockstep, logger=logger, deferred=defer_telemetry or stage_diagnostics,
+                         review_feed=feed if stage_diagnostics else None)
+    try:
+        run: SegmentRun = drive(feed, lockstep, stop_ns, max_framesets, config_sha256=config_text_sha256(config_text), calibration=calibration,
+                                run_gba=run_gba, observer=stage)
+    finally:
+        if stage is not None:
+            stage.close()
+    estimator_times: Int64[ndarray, " n"] = run.estimate.t_ns - feed.export_offset_ns
+    member_times: Int64[ndarray, "n c"] = feed.member_timestamps(estimator_times)
     if diagnostics is not None:
-        diagnostics.reviews(vio, feed)
         diagnostics.input_drops(run.dropped, feed)
-        if diagnostics.loop_scene_frames:
+        if not diagnostics.first_verified:
             for role in ("query", "candidate"):
                 log_rig(feed.cameras[:1], f"{MAP}/loop_review/scene/{role}", recording=rec, image_plane_distance=TEXTURED_FRUSTUM_DEPTH_M)
-        estimator_times: Int64[ndarray, " n"] = run.estimate.t_ns - feed.export_offset_ns
-        solved_frames: Int64[ndarray, " n"] = np.searchsorted(feed.frame_t_ns, estimator_times)
-        if np.any(solved_frames == len(feed.frame_t_ns)) or not np.array_equal(feed.frame_t_ns[solved_frames], estimator_times):
-            raise ValueError("a solved rig pose has no catalog frameset")
-        member_times = np.column_stack([
-            stream.t_ns[feed.index.frame_index[solved_frames, index]] for index, stream in enumerate(feed.video.streams)
-        ])
         result: _core.MapResult | None = run.map_result
         if result is not None and len(result.keyframe_t_ns) and len(run.estimate):
             corrected: Float64[ndarray, "n 7"] = _core.reanchor(
@@ -148,6 +146,9 @@ def track_layer(
                 max_vertical_pgo_from_vio_m=float(np.max(np.abs(corrected[:, 2] - run.estimate.position_m[:, 2]))),
                 max_vertical_gba_from_pgo_m=float(np.max(np.abs(final.position_m[:, 2] - corrected[:, 2]))),
             ), static=True)
+        walk: Float64[ndarray, "n 3"] = (run.estimate if run.final is None else run.final).position_m
+        if len(walk):
+            rec.log(MAP_FRAME, trajectory_frame(walk, aspect=1.3).transform(), static=True)
         rec.log(f"{STATS}/color_sampling", rr.AnyValues(
             keyframes=diagnostics.color_keyframes, rgb_bytes=diagnostics.color_bytes, copy_ms=diagnostics.color_copy_ms,
         ), static=True)
@@ -157,6 +158,7 @@ def track_layer(
               decoder=feed.decode_device, detail=detail, animate_base_rig=animate_base_rig,
               lenses=tuple(zip(feed.cameras, dataset_videos(feed.camera_positions), strict=True)),
               lens_frame_times_ns=member_times,
+              lens_depth_m=TEXTURED_FRUSTUM_DEPTH_M if stage_diagnostics else IMAGE_PLANE_M,
               walk_span_ns=(int(feed.frame_t_ns[0]) - cam_offset_ns, int(feed.frame_t_ns[-1]) - cam_offset_ns), strict=strict,
               mask_entities=() if feed.masks is None else feed.masks.entities)
     if stage is not None:
@@ -195,6 +197,7 @@ def log_layer(
     animate_base_rig: bool = False,
     lenses: Sequence[tuple[CameraCalib, str]] = (),
     lens_frame_times_ns: Int64[ndarray, "n c"] | None = None,
+    lens_depth_m: float = IMAGE_PLANE_M,
     walk_span_ns: tuple[int, int] | None = None,
     strict: bool = True,
     mask_entities: Sequence[str] = (),
@@ -260,7 +263,7 @@ def log_layer(
         # dataset's, whose base layer states its own axes.
         rec.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
     _log_run(rec, POSE_SOURCE, times, positions, rotations, gradient)
-    _log_run(rec, VIO_SOURCE, times, raw_positions, raw_rotations, gradient, lenses, lens_frame_times_ns)
+    _log_run(rec, VIO_SOURCE, times, raw_positions, raw_rotations, gradient, lenses, lens_frame_times_ns, lens_depth_m)
     if run.gba_keyframes is not None and len(run.gba_keyframes):
         keyframe_times: Int64[ndarray, " k"] = shift_clock(run.gba_keyframes, -clock_offset_ns).t_ns
         rec.send_columns(GBA_RIG_ENTITY, indexes=[rr.TimeColumn(TIMELINE, duration=keyframe_times.astype("timedelta64[ns]"))],
@@ -289,6 +292,7 @@ def _log_run(
     colors: UInt8[ndarray, "n 3"],
     lenses: Sequence[tuple[CameraCalib, str]] = (),
     lens_frame_times_ns: Int64[ndarray, "n c"] | None = None,
+    lens_depth_m: float = IMAGE_PLANE_M,
 ) -> None:
     """One run under ``/world/runs/<source>`` (:mod:`simplecv.rerun_walk_path`'s names): the per-frame rig, its follow frame,
     the whole path (static here: every dataset's catalog layout draws it at any cursor), the trail up to the cursor and
@@ -309,10 +313,7 @@ def _log_run(
     rec.send_columns(rig, indexes=index, columns=rr.Transform3D.columns(translation=positions, quaternion=rotations))
     rec.send_columns(follow_entity(run), indexes=index, columns=rr.Transform3D.columns(translation=positions, quaternion=yaw_quaternion_xyzw(follow_yaw(times, positions))))
     rec.log(rig, rr.TransformAxes3D(RIG_AXIS_LENGTH_M), static=True)
-    if lens_frame_times_ns is None:
-        log_rig(tuple(camera for camera, _ in lenses), rig, recording=rec)
-    else:
-        log_rig(tuple(camera for camera, _ in lenses), rig, recording=rec, image_plane_distance=TEXTURED_FRUSTUM_DEPTH_M)
+    log_rig(tuple(camera for camera, _ in lenses), rig, recording=rec, image_plane_distance=lens_depth_m)
     for i, (camera, video) in enumerate(lenses):
         lens: str = f"{rig}/cam_{camera.index:02d}/pinhole/video"
         rec.log(lens, rr.VideoFrameReference.from_fields(video_reference=video), static=True)

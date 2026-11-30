@@ -23,7 +23,7 @@ from simplecv.rerun_walk_path import TRAIL
 from simplecv.stage_times import StageTimes
 
 from slam_rs import _core
-from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, Frameset
+from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, ColorCopy, Frameset, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.frontend_log import KEYPOINT_RADIUS_PX, camera_entity, track_colors
 from slam_rs.gba_log import log_map_result
@@ -31,11 +31,12 @@ from slam_rs.landmark_colors import LandmarkColors
 from slam_rs.map_loops import PGO_CORRECTION_COLOR, PGO_CORRECTIONS_ENTITY, RUN_ENTITY, correction_segments, log_loops, log_pose_graph
 from slam_rs.map_point_blocks import MapPointBlocks
 from slam_rs.stage_diagnostics import StageDiagnostics
+from slam_rs.stage_schema import EVENTS, STATS
+from slam_rs.stage_schema import VIO as VIO_RUN_ENTITY
+from slam_rs.stage_worker import StageWorker
 from slam_rs.tracking import DropReason, Lockstep
 from slam_rs.trajectory import MIN_ASSOCIATED_POSES, AteResult, PoseLog, Trajectory, ate
 
-VIO_RUN_ENTITY: str = "/world/runs/slam_rs_vio"
-"""The raw causal VIO: its window and landmarks here; its rig, frusta and path from :func:`slam_rs.catalog_layer.log_layer`."""
 GT_ENTITY: str = "/world/runs/gt"
 """The dataset's own ground-truth run, which its ``gt`` layer draws (:func:`vio_blueprint` gives its trail a time range)."""
 MAP_KEYFRAMES_ENTITY: str = f"{RUN_ENTITY}/keyframes"
@@ -299,19 +300,20 @@ class VioLogger:
         self.framesets += 1
         self.poses.append(result.t_ns, pose[0:3], pose[[6, 3, 4, 5]])
         t: int = self.video_t_ns(result.t_ns)
-        self._log_keypoints(frame, t, colors, snapshot.landmark_ids if self.diagnostics is not None else None)
+        landmark_ids = snapshot.landmark_ids
+        self._log_keypoints(frame, t, colors, landmark_ids if self.diagnostics is not None else None)
         self._log_window(snapshot, t)
         if self.diagnostics is None or self.last_local_cloud_ns is None or t - self.last_local_cloud_ns >= 100_000_000:
             limit: int | None = 1500 if self.diagnostics is not None else None
             self.columns.static_once(f"{VIO_RUN_ENTITY}/landmarks", lambda: rr.Points3D.from_fields(radii=LANDMARK_RADIUS_M))
             self.columns.add_batch(f"{VIO_RUN_ENTITY}/landmarks", rr.Points3D.columns, t, positions=snapshot.landmark_positions[:limit],
-                                   colors=self.landmark_colors.lookup(snapshot.landmark_ids[:limit], LANDMARK_COLOR))
+                                   colors=self.landmark_colors.lookup(landmark_ids[:limit], LANDMARK_COLOR))
             self.last_local_cloud_ns = t
         if map_delta is not None:
             self._log_map_delta(map_delta, snapshot.t_ns)
             map_keyframes: Int64[ndarray, " k"] = map_delta.map_keyframes.t_ns
             self.map_keyframe = int(map_keyframes[-1]) if len(map_keyframes) else None
-        self._log_scalars(snapshot, elapsed_ms, t)
+        self._log_scalars(snapshot, elapsed_ms, t, len(landmark_ids))
         if self.diagnostics is not None:
             self.diagnostics.estimator(snapshot, t, pose)
         if self.framesets % ATE_EVERY == 0 and len(self.ground_truth):
@@ -471,7 +473,7 @@ class VioLogger:
         otherwise or with the back end off. Never waits for the back end."""
         return vio.map_delta(self.map_point_blocks.revision) if self.map_is_due(snapshot) else None
 
-    def log_final_map(self, map_snapshot: _core.MapSnapshot, t_ns: int, *, include_graph: bool = True) -> None:
+    def log_final_map(self, map_snapshot: _core.MapSnapshot, t_ns: int) -> None:
         """Draw the map once more after the run's flush, keyframes and points, so the recording ends on the final map.
 
         Args:
@@ -491,8 +493,7 @@ class VioLogger:
         self.columns.add_batch(MAP_POINTS_ENTITY, rr.Points3D.columns, t, positions=map_snapshot.points_world,
                                colors=self.landmark_colors.lookup(map_snapshot.point_ids, MAP_POINT_COLOR))
         self.map_points_t_ns = t_ns
-        if include_graph:
-            log_pose_graph(map_snapshot, self.columns, t)
+        log_pose_graph(map_snapshot, self.columns, t)
         self.flush()
 
     def log_final_alignment(self, final: Trajectory) -> None:
@@ -565,7 +566,7 @@ class VioLogger:
                 self.columns.add(path, rr.Clear.columns, t, is_recursive=False)
         self.map_points_t_ns = t_ns
 
-    def _log_scalars(self, snapshot: _core.VioSnapshot, elapsed_ms: float, t: int) -> None:
+    def _log_scalars(self, snapshot: _core.VioSnapshot, elapsed_ms: float, t: int, num_landmarks: int) -> None:
         """Log the counters the time-series views plot.
 
         The estimator's velocity and its two biases used to be logged here, under
@@ -576,7 +577,7 @@ class VioLogger:
         belong to is on the trajectory either way.
         """
         counters: dict[str, float] = {
-            "num_landmarks": float(len(snapshot.landmark_ids)),
+            "num_landmarks": float(num_landmarks),
             "num_observations": float(snapshot.num_observations),
             "num_keyframes": float(len(snapshot.kf_ids)),
             "lm_iterations": float(snapshot.lm_iterations),
@@ -699,6 +700,26 @@ class BootstrapLog:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class TrackedTelemetry:
+    """Owned frontend and estimator results captured before tracking the next input."""
+
+    result: _core.VioResult
+    snapshot: _core.VioSnapshot
+    frame: _core.FlowFrame
+    elapsed_ms: float
+    map_delta: _core.MapDelta | None
+    colors: list[UInt8[ndarray, "ch cw 3"]] | None
+    color_copies: tuple[ColorCopy, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InputTelemetry:
+    t_ns: int
+    samples: int
+    last_sample_ns: int | None
+
+
 @dataclass(slots=True)
 class VioStage:
     """The estimator over one segment and the layer it draws: what :func:`slam_rs.tracking.drive` tells as the run goes
@@ -717,10 +738,20 @@ class VioStage:
     """``track`` calls already in :attr:`times`."""
     bootstrap: "BootstrapLog" = field(init=False)
     """The inertial bootstrap's attempts, logged as they happen."""
+    deferred: bool = False
+    review_feed: SegmentFeed | None = None
+    worker: StageWorker[TrackedTelemetry | InputTelemetry | _core.ReviewBatch] | None = field(init=False, default=None)
+    first_overflow_ns: int | None = None
+    map_revision: int = 0
+    last_map_read_ns: int | None = None
+    last_tracked_ns: int | None = None
+    worker_packets: int = 0
 
     def __post_init__(self) -> None:
         """Start the bootstrap's log on the logger's recording."""
         self.bootstrap = BootstrapLog(self.logger.cam_time_offset_ns, self.logger.columns)
+        if self.deferred:
+            self.worker = StageWorker(self._write_packet, capacity=64)
 
     def consumed(self, frameset: Frameset) -> None:
         """After a frameset's push: the new ``track`` calls' stage times and the bootstrap's attempts.
@@ -739,41 +770,106 @@ class VioStage:
             self.times.add("frontend", flow)
             self.times.add("imu", frontend["imu"])
             self.times.add("estimator", calls[-1] - flow - frontend["imu"])
-        self.bootstrap.log_new(vio)
-        if self.logger.diagnostics is not None:
-            self.logger.diagnostics.input_imu(frameset)
+        if self.worker is None:
+            self.bootstrap.log_new(vio)
+        if self.logger.diagnostics is not None and self._accept(frameset.t_ns):
+            count: int = len(frameset.imu)
+            packet = InputTelemetry(frameset.t_ns, count, int(frameset.imu.t_ns[-1]) if count else None)
+            self._submit(packet)
+        if self.review_feed is not None and self.calls_seen % 8 == 0 and self.worker is not None and not self.worker.full:
+            batch: _core.ReviewBatch | None = vio.take_stage_reviews()
+            if batch is not None and batch.has_events:
+                self._submit(batch)
 
     def tracked(self, held: Frameset, result: _core.VioResult) -> None:
         """Log a result with the keypoints and timestamp of its own input frame."""
+        self.last_tracked_ns = held.t_ns
+        if not self._accept(held.t_ns):
+            return
         started: float = time.monotonic()
         snapshot: _core.VioSnapshot | None = self.lockstep.vio.snapshot()
         frame: _core.FlowFrame = self.lockstep.flow_frame()
         assert snapshot is not None, f"frameset {held.t_ns} tracked without a window snapshot"
         assert frame.t_ns == result.t_ns
-        map_delta: _core.MapDelta | None = self.logger.read_map(self.lockstep.vio, snapshot)
-        colors: list[UInt8[ndarray, "ch cw 3"]] | None = held.colors
-        diagnostics: StageDiagnostics | None = self.logger.diagnostics
-        if diagnostics is not None and snapshot.took_keyframe and held.color_copies:
-            copy_at: float = time.monotonic()
-            colors = [copy() for copy in held.color_copies]
-            diagnostics.color_keyframes += 1
-            diagnostics.color_bytes += sum(color.nbytes for color in colors)
-            diagnostics.color_copy_ms += 1e3 * (time.monotonic() - copy_at)
-        self.logger.log(result, snapshot, frame, self.lockstep.elapsed_ms[-1], map_delta, colors)
-        self.keypoints.append(sum(frame.num_tracks(camera) for camera in range(frame.camera_count)))
+        if self.worker is None:
+            map_delta = self.logger.read_map(self.lockstep.vio, snapshot)
+        elif self.last_map_read_ns is None or snapshot.t_ns - self.last_map_read_ns >= self.logger.map_keyframes_every_ns:
+            map_delta = self.lockstep.vio.map_delta(self.map_revision)
+            self.last_map_read_ns = snapshot.t_ns
+            if map_delta is not None:
+                self.map_revision = map_delta.revision
+        else:
+            map_delta = None
+        keyframe_colors: bool = self.logger.diagnostics is None or snapshot.took_keyframe
+        self._submit(TrackedTelemetry(result, snapshot, frame, self.lockstep.elapsed_ms[-1], map_delta,
+                                      held.colors if keyframe_colors else None, held.color_copies if keyframe_colors else ()))
         self.times.add("log", 1e3 * (time.monotonic() - started))
+
+    def _accept(self, t_ns: int) -> bool:
+        if self.worker is None or self.worker.has_room():
+            return True
+        if self.first_overflow_ns is None:
+            self.first_overflow_ns = t_ns
+        return False
+
+    def _submit(self, packet: TrackedTelemetry | InputTelemetry | _core.ReviewBatch) -> None:
+        if self.worker is None:
+            self._write_packet(packet)
+        else:
+            queued: bool = self.worker.submit(packet)
+            assert queued, "one producer reserved a telemetry slot before capture"
+
+    def _write_packet(self, packet: TrackedTelemetry | InputTelemetry | _core.ReviewBatch) -> None:
+        diagnostics: StageDiagnostics | None = self.logger.diagnostics
+        if isinstance(packet, InputTelemetry):
+            assert diagnostics is not None
+            diagnostics.input_imu(packet.t_ns, packet.samples, packet.last_sample_ns)
+        elif isinstance(packet, _core.ReviewBatch):
+            assert diagnostics is not None and self.review_feed is not None
+            diagnostics.review_batch(packet, self.review_feed)
+        else:
+            colors = packet.colors
+            if diagnostics is not None and packet.color_copies:
+                copy_at: float = time.monotonic()
+                colors = [copy() for copy in packet.color_copies]
+                diagnostics.color_copy_ms += 1e3 * (time.monotonic() - copy_at)
+            if diagnostics is not None and colors is not None:
+                diagnostics.color_keyframes += 1
+                diagnostics.color_bytes += sum(color.nbytes for color in colors)
+            self.logger.log(packet.result, packet.snapshot, packet.frame, packet.elapsed_ms, packet.map_delta, colors)
+            self.keypoints.append(sum(packet.frame.num_tracks(camera) for camera in range(packet.frame.camera_count)))
+        self.worker_packets += 1
+        if self.worker_packets % 64 == 0:
+            self.logger.flush()
+
+    def close(self) -> None:
+        """Join only after tracking ends, including when tracking raises."""
+        if self.worker is not None:
+            worker = self.worker
+            self.worker = None
+            worker.close()
+            columns: ColumnLog = self.logger.columns
+            columns.static_once(f"{STATS}/telemetry", lambda: rr.AnyValues(dropped_packets=worker.dropped))
+            if self.first_overflow_ns is not None:
+                columns.add(EVENTS, rr.TextLog.columns, self.logger.video_t_ns(self.first_overflow_ns),
+                            text=f"Telemetry queue full · dropped {worker.dropped} packets")
+            print(f"Telemetry queue: dropped {worker.dropped} packets", flush=True)
 
     def flushed(self) -> None:
         """After the estimator's flush: the final map (the flush made it current) at the last pose, and every row held."""
-        final: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
-        last_t_ns: int | None = self.logger.poses.last_t_ns()
-        if final is not None and last_t_ns is not None:
-            diagnostics: StageDiagnostics | None = self.logger.diagnostics
-            if diagnostics is None:
+        self.close()
+        diagnostics: StageDiagnostics | None = self.logger.diagnostics
+        if diagnostics is not None and self.review_feed is not None:
+            while (batch := self.lockstep.vio.take_stage_reviews()) is not None:
+                diagnostics.review_batch(batch, self.review_feed)
+                if not batch.has_events:
+                    break
+            diagnostics.finish_reviews(self.review_feed)
+        last_t_ns: int | None = self.last_tracked_ns
+        if self.logger.diagnostics is None and last_t_ns is not None:
+            final: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
+            if final is not None:
                 self.logger.log_final_map(final, last_t_ns)
-            else:
-                diagnostics.backend(final, self.logger.cam_time_offset_ns)
-                log_pose_graph(final, self.logger.columns, self.logger.video_t_ns(last_t_ns))
         self.bootstrap.log_new(self.lockstep.vio)
         self.logger.flush()
 
@@ -793,11 +889,10 @@ class VioStage:
                 if self.logger.diagnostics is not None:
                     snapshot: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
                     if snapshot is not None:
-                        self.logger.log_final_map(snapshot, last_t_ns, include_graph=False)
-                    self.logger.diagnostics.gba(map_result, t_ns)
-                self.logger.columns.drain()
-                log_map_result(map_result, self.logger.columns, t_ns)
-        self.logger.columns.drain()
+                        self.logger.log_final_map(snapshot, last_t_ns)
+                self.logger.columns.flush()
+                log_map_result(map_result, self.logger.columns, t_ns, events=self.logger.diagnostics is not None)
+        self.logger.columns.flush()
 
     def summary(self) -> str:
         """One line on what the stage did, for the end of a run; the run that tracked nothing still names its IMU-uncovered framesets."""

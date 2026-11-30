@@ -1,8 +1,6 @@
 """Run one catalog segment and replace its single slam_rs results layer."""
 
 import dataclasses
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import mkdtemp
@@ -11,12 +9,11 @@ from typing import Literal
 
 from dataforge.writing import atomic_recording
 from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer
-from simplecv.catalog_layers import register_named_blueprint
+from rerun.error_utils import catch_and_log_exceptions
 from simplecv.catalog_video_reader import DecodeDevice, DecodeRequest, select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 
 from slam_rs import BackendRequest, _core
-from slam_rs.catalog_blueprints import OVERVIEW, catalog_blueprints, save_named_blueprint
 from slam_rs.catalog_feed import (
     ROBOCAP_RIG,
     CatalogSegment,
@@ -51,7 +48,9 @@ class Config:
     """``full``: the layer also holds what the run saw frameset by frameset (keypoints, window, landmarks, map, counters),
     from the same single run; ``poses``: both runs' paths alone."""
     stage_blueprints: bool = False
-    """Publish seven named stage layouts alongside a full-detail result."""
+    """Record stage diagnostics for the dataset's named SLAM layouts."""
+    publish: bool = True
+    """Register the finished layer on the catalog. Disable for local benchmarks."""
     mask_entity: str | None = None
     """Segmentation masks, read from a layer of the segment: the name of each camera's mask entity under its ``pinhole``
     (e.g. ``people_mask`` reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a
@@ -97,33 +96,25 @@ def main(config: Config) -> None:
               f"{len(feed.frame_t_ns)} framesets, cameras={feed.camera_positions}", flush=True)
         # Every row goes into the temporary file; a refused run leaves the registered layer as it was.
         with (
-            atomic_recording(output, recording_id=config.segment, send_properties=False, optimize=config.stage_blueprints) as rec,
-            (ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-rrd") if config.stage_blueprints else nullcontext()) as writer,
+            catch_and_log_exceptions(strict=True),
+            atomic_recording(output, recording_id=config.segment, send_properties=False, optimize=True, optimize_max_bytes=128 * 1024**2) as rec,
         ):
             layer: LayerRun = track_layer(rec, feed, vio, config_text=config_text, calibration=calibration, run_gba=True,
                                           detail=config.detail, profile=config.profile,
                                           animate_base_rig=not segment.has_ground_truth, strict=True,
-                                          stage_blueprints=config.stage_blueprints, writer=writer)
+                                          stage_diagnostics=config.stage_blueprints, defer_telemetry=True)
             write_run_record(rec, run_start.finish(POSE_SOURCE, config.segment))
         run: SegmentRun = layer.run
         if run.gba_failure is not None:
             print(f"global BA: failed: {run.gba_failure}; the final run is re-anchored on the map after loops and PGO", flush=True)
         for drop in run.dropped:
             print(f"Dropped frameset {drop.t_ns}: {drop.reason}", flush=True)
-        blueprint_files: list[tuple[str, Path]] = []
-        if config.stage_blueprints:
-            walk = run.estimate.position_m if run.final is None else run.final.position_m
-            for index, (name, blueprint) in enumerate(catalog_blueprints(feed.camera_positions, tuple(range(feed.rig_cameras)), walk)):
-                path: Path = output.parent / f"stage-{index}.rbl"
-                save_named_blueprint(blueprint, dataset_name, path)
-                path.chmod(0o644)
-                blueprint_files.append((name, path))
     output.chmod(0o644)
-    dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
-    for name, path in blueprint_files:
-        register_named_blueprint(dataset, path.as_uri(), name, set_default=False)
-    if blueprint_files:
-        dataset.set_default_blueprint(dataset.get_blueprint_by_name(OVERVIEW))
-    print(f"Registered {len(run.estimate)} poses / {run.framesets} framesets, {len(run.dropped)} explained drops; "
+    export_s: float = perf_counter() - started
+    if config.publish:
+        dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
+    verb: str = "Registered" if config.publish else "Wrote"
+    print(f"{verb} {len(run.estimate)} poses / {run.framesets} framesets, {len(run.dropped)} explained drops; "
           f"{run.wall_s:.1f} s, {run.framesets / run.wall_s:.1f} framesets/s; {output}")
+    print(f"End-to-end export: {export_s:.2f} s, {run.framesets / export_s:.1f} framesets/s")
     print(dataset.segment_url(config.segment))

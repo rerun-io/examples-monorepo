@@ -173,6 +173,8 @@ def drive(
         The recording's rows, the framesets that tracked, and the logger.
     """
     frame_t_ns: Int64[ndarray, " n_frames"] = np.arange(0, FRAMESETS * FRAME_PERIOD_NS, FRAME_PERIOD_NS, dtype=np.int64)
+    if stage_diagnostics:
+        vio.enable_stage_diagnostics()
     framesets: list[Frameset] = []
     for step, t_ns in enumerate(frame_t_ns.tolist()):
         samples: Int64[ndarray, " n_samples"] = np.arange(t_ns, t_ns + FRAME_PERIOD_NS, IMU_PERIOD_NS, dtype=np.int64)

@@ -9,6 +9,7 @@ mod bootstrap;
 mod catalog;
 mod gba;
 mod map;
+mod review;
 
 use kornia_image::Image;
 use kornia_staging_imgproc::features::CellGrid;
@@ -135,12 +136,8 @@ impl VioResult {
 #[pyclass(module = "slam_rs._core")]
 pub struct Vio {
     inner: slam_rs::Vio<f32>,
+    reviews: Option<slam_rs::backend::review::StageReviews>,
 }
-
-type ReviewPixels = Vec<(usize, [f32; 2])>;
-type LoopReviewRow = (i64, Option<i64>, usize, [usize; 5], ReviewPixels, ReviewPixels);
-type PgoReviewRow = (i64, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[usize; 2]>, Vec<bool>, u64);
-type ImuSpanRow = (i64, [f32; 3], [f32; 3], [f32; 3], [f32; 9], [f32; 3], [f32; 4]);
 
 #[pymethods]
 impl Vio {
@@ -168,6 +165,7 @@ impl Vio {
         let gba: GbaRequest = ba_backend.parse().map_err(PyValueError::new_err)?;
         let backends: Backends = slam_rs::select_backend(request, gba).map_err(value_error)?;
         Ok(Self {
+            reviews: None,
             inner: slam_rs::Vio::with_backends(
                 config.inner.clone(),
                 calibration.inner.clone(),
@@ -462,37 +460,19 @@ impl Vio {
             &self.inner.estimator().snapshot(),
             stats,
             self.inner.frontend_timings(),
+            self.reviews.is_some(),
         )
         .map(Some)
     }
 
-    fn enable_map_reviews(&mut self) {
-        self.inner.enable_map_reviews();
+    fn enable_stage_diagnostics(&mut self) {
+        if self.reviews.is_none() {
+            self.reviews = Some(self.inner.enable_stage_diagnostics());
+        }
     }
 
-    fn loop_reviews(&self) -> Vec<LoopReviewRow> {
-        self.inner.read_map(|backend| {
-            backend.reviews().0.iter().map(|review| {
-                let stages = review.stages;
-                let counts = [
-                    stages.initial_matches, stages.island_matches, stages.inliers,
-                    stages.reprojection_matches, stages.reprojection_inliers,
-                ];
-                (
-                    review.current, review.candidate, review.retrieved, counts,
-                    review.inliers.clone(), review.candidate_inliers.clone(),
-                )
-            }).collect()
-        }).unwrap_or_default()
-    }
-
-    fn pgo_reviews(&self) -> Vec<PgoReviewRow> {
-        self.inner.read_map(|backend| {
-            backend.reviews().1.iter().map(|review| (
-                review.current, review.before.clone(), review.after.clone(),
-                review.edges.clone(), review.fixed.clone(), review.solve_ns,
-            )).collect()
-        }).unwrap_or_default()
+    fn take_stage_reviews(&self) -> Option<review::ReviewBatch> {
+        self.reviews.as_ref()?.take(16).map(Into::into)
     }
 
     /// What changed in the map since revision ``since`` (``0``: everything):
@@ -565,15 +545,9 @@ pub struct VioSnapshot {
     lm_lambda: f64,
     lm_error_before: f64,
     lm_error_after: f64,
-    lm_accepted_reduction: f64,
-    lm_cost_components: Option<(f32, f32, f32)>,
-    vel_bias: Option<slam_rs::estimator::VelBias<f32>>,
-    imu_span: Option<slam_rs::estimator::ImuSpan<f32>>,
-    cam0_support: (usize, usize),
+    stage: Option<review::EstimatorReview>,
     took_keyframe: bool,
     keyframe_vote: bool,
-    evictions: Vec<(i64, &'static str)>,
-    window_counts: (usize, usize, i32),
     num_observations: usize,
     frame_update: &'static str,
     timings: slam_rs::estimator::StageTimings,
@@ -592,6 +566,7 @@ impl VioSnapshot {
         window: &slam_rs::estimator::WindowSnapshot<f32>,
         stats: &slam_rs::estimator::FrameStats<f32>,
         frontend_timings: slam_rs::FrontendTimings,
+        stage_diagnostics: bool,
     ) -> PyResult<Self> {
         let frames: usize = window.states.len() + window.poses.len();
         let mut window_t_ns: Vec<i64> = Vec::with_capacity(frames);
@@ -653,32 +628,9 @@ impl VioSnapshot {
                 .lm
                 .last()
                 .map_or(0.0, |step| f64::from(step.error_after)),
-            lm_accepted_reduction: stats
-                .lm
-                .iter()
-                .filter(|step| step.accepted)
-                .map(|step| f64::from(step.f_diff))
-                .sum(),
-            lm_cost_components: stats.lm.iter().rev().find(|step| step.accepted).map(|step| {
-                (step.vision_error, step.imu_error, step.marg_prior_error)
-            }),
-            vel_bias: window.states.last().and_then(|state| state.vel_bias),
-            imu_span: stats.imu_span,
-            cam0_support: (stats.connected[0], stats.connected[0] + stats.unconnected[0]),
+            stage: stage_diagnostics.then(|| review::EstimatorReview::capture(window, stats)),
             took_keyframe: stats.took_keyframe,
             keyframe_vote: stats.keyframe_vote,
-            evictions: stats.marginalization.as_ref().map_or_else(Vec::new, |value| {
-                use slam_rs::estimator::EvictionReason;
-                value.evictions.iter().map(|eviction| (
-                    eviction.frame_id,
-                    match eviction.reason {
-                        EvictionReason::FeatureRatio => "low feature support",
-                        EvictionReason::DistanceScore => "distance score",
-                        EvictionReason::ForwardVector => "viewing direction",
-                    },
-                )).collect()
-            }),
-            window_counts: (window.states.len(), window.poses.len(), stats.frames_after_kf),
             num_observations: stats.num_observations,
             frame_update: stats.frame_update.as_str(),
             timings: stats.timings,
@@ -696,26 +648,8 @@ impl VioSnapshot {
     }
 
     #[getter]
-    fn lm_cost_components(&self) -> Option<(f32, f32, f32)> {
-        self.lm_cost_components
-    }
-
-    #[getter]
-    fn vel_bias(&self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
-        self.vel_bias.map(|value| (value.vel_w_i.into(), value.bias_gyro.into(), value.bias_accel.into()))
-    }
-
-    #[getter]
-    fn imu_span(&self) -> Option<ImuSpanRow> {
-        self.imu_span.map(|span| (
-            span.dt_ns, span.delta_rotation.into(), span.delta_position.into(), span.delta_velocity.into(),
-            span.variance, span.predicted_pose.translation.into(), span.predicted_pose.rotation.quaternion_xyzw(),
-        ))
-    }
-
-    #[getter]
-    fn cam0_support(&self) -> (usize, usize) {
-        self.cam0_support
+    fn stage(&self) -> Option<review::EstimatorReview> {
+        self.stage.clone()
     }
 
     #[getter]
@@ -726,16 +660,6 @@ impl VioSnapshot {
     #[getter]
     fn keyframe_vote(&self) -> bool {
         self.keyframe_vote
-    }
-
-    #[getter]
-    fn evictions(&self) -> Vec<(i64, &'static str)> {
-        self.evictions.clone()
-    }
-
-    #[getter]
-    fn window_counts(&self) -> (usize, usize, i32) {
-        self.window_counts
     }
 
     /// Timestamps of the window's frames: `int64[n]`.
@@ -821,12 +745,6 @@ impl VioSnapshot {
     #[getter]
     fn lm_error_after(&self) -> f64 {
         self.lm_error_after
-    }
-
-    /// Sum of the objective reductions from accepted steps in this frame.
-    #[getter]
-    fn lm_accepted_reduction(&self) -> f64 {
-        self.lm_accepted_reduction
     }
 
     /// Landmark observations the window holds after the last frame.
@@ -1820,6 +1738,17 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<OpticalFlow>()?;
     module.add_class::<FlowFrame>()?;
     module.add_class::<VioSnapshot>()?;
+    module.add_class::<review::ReviewPixel>()?;
+    module.add_class::<review::CandidateReview>()?;
+    module.add_class::<review::VerifiedLoop>()?;
+    module.add_class::<review::LoopReview>()?;
+    module.add_class::<review::PgoReview>()?;
+    module.add_class::<review::ReviewBatch>()?;
+    module.add_class::<review::ImuReview>()?;
+    module.add_class::<review::WindowEviction>()?;
+    module.add_class::<review::NavigationReview>()?;
+    module.add_class::<review::LmCosts>()?;
+    module.add_class::<review::EstimatorReview>()?;
     module.add_class::<map::MapSnapshot>()?;
     module.add_class::<map::MapDelta>()?;
     module.add_class::<map::MapKeyframes>()?;

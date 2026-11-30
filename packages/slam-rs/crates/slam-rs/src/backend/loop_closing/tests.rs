@@ -1088,7 +1088,14 @@ fn the_ratio_gate_reads_the_final_pnp_only() {
         loops: no_pass.clone(),
         ..setup.clone()
     });
-    assert!(without.backend.detect_loop(C).is_none());
+    let reviews = StageReviews::default();
+    without.backend.enable_reviews(reviews.clone());
+    assert!(without.backend.query(C).is_empty());
+    let batch = reviews.take(16).unwrap();
+    let trial = batch.loops[0].candidate.as_ref().unwrap();
+    assert_eq!(trial.frame, A);
+    assert_eq!(trial.gate, VerificationGate::Pnp);
+    assert_eq!(trial.stages.inliers, SEEN - 22);
     let parity = LoopClosingConfig {
         pnp_inliers_ratio: 0.0,
         ..no_pass
@@ -1102,6 +1109,39 @@ fn the_ratio_gate_reads_the_final_pnp_only() {
         .detect_loop(C)
         .is_some()
     );
+}
+
+#[test]
+fn an_initial_match_rejection_keeps_the_reached_count() {
+    let loops = LoopClosingConfig { min_initial_matches: SEEN + 1, ..LoopClosingConfig::default() };
+    let mut s = scene(1, 0.05, false, loops, 100);
+    let reviews = StageReviews::default();
+    s.backend.enable_reviews(reviews.clone());
+    assert!(s.backend.query(C).is_empty());
+    let batch = reviews.take(16).unwrap();
+    let trial = batch.loops[0].candidate.as_ref().unwrap();
+    assert_eq!(trial.frame, A);
+    assert_eq!(trial.gate, VerificationGate::InitialMatches);
+    assert_eq!(trial.stages.initial_matches, SEEN);
+}
+
+#[test]
+fn a_verified_event_keeps_its_endpoint_poses_after_the_map_moves() {
+    let mut s = scene(1, 0.05, false, LoopClosingConfig::default(), 100);
+    let query = s.backend.map().keyframe(C).unwrap().pose;
+    let candidate = s.backend.map().keyframe(A).unwrap().pose;
+    let reviews = StageReviews::default();
+    s.backend.enable_reviews(reviews.clone());
+    assert!(!s.backend.query(C).is_empty());
+    let mut moved = query;
+    moved.translation.x += 10.0;
+    s.backend.map.upsert_keyframe(C, moved, None);
+    let batch = reviews.take(16).unwrap();
+    let verified = batch.loops[0].verified.as_ref().unwrap();
+    assert_eq!(verified.images.query_pose, query);
+    assert_eq!(verified.images.candidate_pose, candidate);
+    assert!(!verified.images.query_pixels.is_empty());
+    assert!(reviews.take(16).unwrap().loops.is_empty());
 }
 
 #[test]
@@ -1152,11 +1192,11 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
         let loops = backend.loops.as_ref().unwrap();
         let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images);
         let initial = loops.initial_matches(&query, A).unwrap();
-        let mut stages = LoopStages {
+        let stages = LoopStages {
             initial_matches: initial,
             ..LoopStages::default()
         };
-        backend.validate(&mut query, A, &mut stages).unwrap()
+        backend.validate(&mut query, A, stages.initial_matches).0.unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();
