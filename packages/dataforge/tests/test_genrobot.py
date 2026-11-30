@@ -299,3 +299,35 @@ def test_projection_image_bounds_match_existing_policy() -> None:
     pixels = np.array([[0.0, 0.0], [SOURCE_WIDTH - 1.0, SOURCE_HEIGHT - 1.0], [SOURCE_WIDTH, 0.0], [0.0, SOURCE_HEIGHT],
                        [-1.0, 0.0], [np.nan, 0.0], [0.0, np.inf], [-np.inf, 0.0]], dtype=np.float64)
     np.testing.assert_array_equal(pixels_in_image(pixels, SOURCE_WIDTH, SOURCE_HEIGHT), [True, True, False, False, False, False, False, False])
+
+
+def write_manifest(root: Path, uuid_heads: list[str]) -> None:
+    """A pinned listing whose episodes sit in the top-level domain named by each uuid head's first letter."""
+    from serde.json import to_json
+
+    from dataforge.das_ego.dataset import MANIFEST_NAME, HubEpisode, Manifest
+    from dataforge.das_ego.source import REVISION
+
+    episodes = [HubEpisode(f"data/{head[0]}/task/{head}/{head.ljust(32, '0')}.mcap", 1, "0" * 64) for head in uuid_heads]
+    root.mkdir(parents=True, exist_ok=True)
+    (root / MANIFEST_NAME).write_text(to_json(Manifest(revision=REVISION, episodes=episodes)))
+
+
+def test_extra_episodes_add_to_the_sample_and_sequences_take_only_these(tmp_path: Path) -> None:
+    from dataforge.datasets.genrobot import GenrobotConfig
+
+    write_manifest(tmp_path, ["a1", "a2", "b1", "b2"])
+
+    def heads(config: GenrobotConfig) -> list[str]:
+        dataset = config.setup()
+        return [identity.sequence_key[:2] for identity, _ in dataset.select(dataset.discover())]
+
+    def uuid(head: str) -> str:
+        return head.ljust(32, "0")
+
+    assert heads(GenrobotConfig(root=tmp_path, per_domain=1)) == ["a1", "b1"]
+    assert heads(GenrobotConfig(root=tmp_path, per_domain=1, extra_episodes=(uuid("a2"),))) == ["a1", "a2", "b1"]
+    assert heads(GenrobotConfig(root=tmp_path, sequences=(uuid("b2"), uuid("a1")))) == ["a1", "b2"]
+    # Shards split the selection, so naming an episode another shard converts is no error.
+    shards = [heads(GenrobotConfig(root=tmp_path, sequences=(uuid("b2"),), shard_index=index, num_shards=2)) for index in range(2)]
+    assert shards == [["b2"], []]
