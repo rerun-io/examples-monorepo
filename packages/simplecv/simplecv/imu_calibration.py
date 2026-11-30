@@ -6,10 +6,10 @@
 - :class:`Gravity`: the gravity magnitude of the recording's world, once on ``/world``.
 
 All are logged ``static=True``. A field left ``None`` is unknown and is not logged; zero is a known zero. Each
-column is ``<entity>:simplecv.<Archetype>:<field>``. Layers written before the last three existed state the same
-values as untyped ``rr.AnyValues`` columns; ``from_catalog`` reads those when the segment states none of the typed
-record's fields, and never mixes the two generations in one record. Remove
-that fallback once every registered layer that carries them has been regenerated.
+column is ``<entity>:simplecv.<Archetype>:<field>``. Readers accept only these typed records. Layers written before
+the last three existed state the same values as untyped ``rr.AnyValues`` columns; ``from_catalog`` refuses such a
+segment with an error that names the columns and the fix (rewrite its ``sensor_metadata`` layer), unless the typed
+record is also there (a rewritten layer over a base that keeps the old columns), in which case the typed one is read.
 """
 
 from dataclasses import dataclass, fields
@@ -30,8 +30,8 @@ class StaticArchetype(rr.AsComponents):
     __slots__ = ()
     ARCHETYPE: ClassVar[str]
     """Archetype name; every column is ``<entity>:<ARCHETYPE>:<field>``."""
-    LEGACY_COLUMNS: ClassVar[dict[str, str]] = {}
-    """Field -> the untyped ``AnyValues`` name older layers carry it under, read when the typed column is absent."""
+    UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ()
+    """The untyped ``AnyValues`` names unmigrated layers carry instead; never read, only detected to fail loudly."""
 
     def as_component_batches(self) -> list[rr.DescribedComponentBatch]:
         batches: list[rr.DescribedComponentBatch] = []
@@ -61,30 +61,34 @@ class StaticArchetype(rr.AsComponents):
             table: One segment's ``filter_contents(...).reader(index=None)`` result.
             entity: Full path of the entity the record is logged on.
         """
-        typed: dict[str, str] = {item.name: f"{entity}:{cls.ARCHETYPE}:{item.name}" for item in fields(cls)}  # pyrefly: ignore[bad-argument-type]
-        legacy: dict[str, str] = {name: f"{entity}:{column}" for name, column in cls.LEGACY_COLUMNS.items()}
-        return cls._read(table, typed, legacy)
+        return cls._read(table, entity, tuple(f"{entity}:{column}" for column in cls.UNTYPED_COLUMNS))
 
     @classmethod
-    def _read(cls, table: pa.Table, typed: dict[str, str], legacy: dict[str, str]) -> Self:
-        """The typed record when this segment states any of its fields, else the legacy one; never a mix of the two.
+    def _read(cls, table: pa.Table, entity: str, untyped: tuple[str, ...]) -> Self:
+        """The typed record on ``entity``; absent fields stay unknown.
 
-        A static layer with the typed record can sit over a base that still carries the untyped columns: taking each
-        field from whichever generation has it would pair one generation's value with the other's provenance.
+        Raises:
+            ValueError: The segment states none of the typed fields but carries one of the ``untyped`` columns of an
+                unmigrated layer; a reader must not mistake that for "unknown".
         """
-        for columns in (typed, legacy):
-            values: dict[str, StaticValue] = {}
-            for name, column in columns.items():
-                # A query over several segments has the column as soon as one of them states it; the others read null.
-                cells: list[list[StaticValue]] = table[column].drop_null().to_pylist() if column in table.column_names else []
-                if not cells:
-                    continue
-                if len(cells) != 1 or len(cells[0]) != 1:
-                    raise ValueError(f"{column}: expected one static value")
-                values[name] = cells[0][0]
-            if values:
-                return from_dict(cls, values)
-        return cls()
+        values: dict[str, StaticValue] = {}
+        for item in fields(cls):  # pyrefly: ignore[bad-argument-type]
+            column: str = f"{entity}:{cls.ARCHETYPE}:{item.name}"
+            # A query over several segments has the column as soon as one of them states it; the others read null.
+            cells: list[list[StaticValue]] = table[column].drop_null().to_pylist() if column in table.column_names else []
+            if not cells:
+                continue
+            if len(cells) != 1 or len(cells[0]) != 1:
+                raise ValueError(f"{column}: expected one static value")
+            values[item.name] = cells[0][0]
+        if not values:
+            stated: list[str] = [column for column in untyped if column in table.column_names and table[column].drop_null().length() > 0]
+            if stated:
+                raise ValueError(
+                    f"{entity} states {', '.join(stated)} as untyped columns from before {cls.ARCHETYPE}; "
+                    "rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record"
+                )
+        return from_dict(cls, values)
 
 
 @serde
@@ -130,7 +134,7 @@ class ImuTimeShift(StaticArchetype):
     """
 
     ARCHETYPE: ClassVar[str] = "simplecv.ImuTimeShift"
-    LEGACY_COLUMNS: ClassVar[dict[str, str]] = {"applied_ns": "applied_time_shift_ns", "source": "time_shift_source", "spread_ns": "time_shift_spread_ns"}
+    UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ("applied_time_shift_ns", "time_shift_source", "time_shift_spread_ns")
 
     applied_ns: int | None = None
     """Signed shift added to every IMU stamp at conversion, nanoseconds."""
@@ -154,7 +158,7 @@ class CameraImuTimeOffset(StaticArchetype):
     """
 
     ARCHETYPE: ClassVar[str] = "simplecv.CameraImuTimeOffset"
-    LEGACY_COLUMNS: ClassVar[dict[str, str]] = {"offset_ns": "camera_imu_time_offset_ns", "reference": "time_offset_reference", "source": "time_offset_source"}
+    UNTYPED_COLUMNS: ClassVar[tuple[str, ...]] = ("camera_imu_time_offset_ns", "time_offset_reference", "time_offset_source")
 
     offset_ns: int | None = None
     """Calibrated offset, nanoseconds (Kalibr's seconds rounded)."""
@@ -186,12 +190,11 @@ class Gravity(StaticArchetype):
 
     @classmethod
     def from_catalog(cls, table: pa.Table, entity: str, *, imu_entity: str | None = None) -> Self:
-        """Read the world's gravity; with ``imu_entity``, fall back to the untyped ``gravity_ms2`` older layers put there.
+        """Read the world's gravity.
 
         Args:
             table: One segment's static query, holding ``entity`` (and ``imu_entity``).
             entity: The world entity, ``/world``.
-            imu_entity: The IMU whose ``gravity_ms2`` column layers written before this archetype carry.
+            imu_entity: The IMU where unmigrated layers put an untyped ``gravity_ms2``; given, such a column is an error.
         """
-        typed: dict[str, str] = {"magnitude_ms2": f"{entity}:{cls.ARCHETYPE}:magnitude_ms2", "source": f"{entity}:{cls.ARCHETYPE}:source"}
-        return cls._read(table, typed, {} if imu_entity is None else {"magnitude_ms2": f"{imu_entity}:gravity_ms2"})
+        return cls._read(table, entity, () if imu_entity is None else (f"{imu_entity}:gravity_ms2",))

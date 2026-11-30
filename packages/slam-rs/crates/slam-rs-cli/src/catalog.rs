@@ -225,7 +225,8 @@ async fn load_statics(
         ensure!(matches.len() == 1, "expected one camera named {name}");
         cameras.push(matches.remove(0));
     }
-    let calibration = calibration(&statics, &cameras, profile)?;
+    let calibration = calibration(&statics, &cameras, profile)
+        .with_context(|| format!("{dataset}/{segment}: catalog calibration"))?;
     let video_paths: Vec<String> = cameras
         .iter()
         .map(|p| format!("{p}/pinhole/video"))
@@ -538,25 +539,32 @@ fn string(statics: &Statics, key: &str) -> Result<String> {
     ensure!(values.len() == 1, "{key}: expected one string");
     Ok(values.value(0).into())
 }
-/// The world's gravity magnitude: `simplecv.Gravity` on `/world`, or the untyped `gravity_ms2` that layers written
-/// before that archetype put on the IMU (drop once those are regenerated); `None` when neither is stated.
-fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
-    match optional_number(statics, &format!("{WORLD}:simplecv.Gravity:magnitude_ms2"))? {
-        Some(magnitude) => Ok(Some(magnitude)),
-        None => optional_number(statics, &format!("{IMU}:gravity_ms2")),
-    }
+/// Fails on an untyped column an unmigrated layer carries in place of a typed record; readers never read it.
+fn refuse_untyped(statics: &Statics, typed: &str, untyped: &str) -> Result<()> {
+    ensure!(
+        statics.contains_key(typed) || !statics.contains_key(untyped),
+        "{untyped} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
+        typed
+            .rsplit_once(':')
+            .map_or(typed, |(archetype, _)| archetype)
+    );
+    Ok(())
 }
-/// The shift conversion already added to the IMU stamps: `simplecv.ImuTimeShift:applied_ns`, or the untyped
-/// `applied_time_shift_ns` that layers written before that archetype carry (drop once those are regenerated).
+/// The world's gravity magnitude, `simplecv.Gravity` on `/world`; `None` when the recording states none.
+fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
+    let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
+    refuse_untyped(statics, &key, &format!("{IMU}:gravity_ms2"))?;
+    optional_number(statics, &key)
+}
+/// The shift conversion already added to the IMU stamps, `simplecv.ImuTimeShift:applied_ns`.
 fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
-    let key = [
-        format!("{IMU}:simplecv.ImuTimeShift:applied_ns"),
-        format!("{IMU}:applied_time_shift_ns"),
-    ]
-    .into_iter()
-    .find(|key| statics.contains_key(key))
-    .context("IMU states no applied time shift (simplecv.ImuTimeShift:applied_ns); 0 when none was applied")?;
-    // Both generations write int64 nanoseconds; a cast would round a float or turn a bad value into null.
+    let key = format!("{IMU}:simplecv.ImuTimeShift:applied_ns");
+    refuse_untyped(statics, &key, &format!("{IMU}:applied_time_shift_ns"))?;
+    ensure!(
+        statics.contains_key(&key),
+        "IMU states no applied time shift ({key}); 0 when none was applied"
+    );
+    // int64 nanoseconds; a cast would round a float or turn a bad value into null.
     let shift = flat(statics, &key)?;
     let shift = shift
         .as_any()
@@ -653,13 +661,24 @@ mod tests {
     }
 
     #[test]
-    fn the_untyped_shift_of_older_layers_is_read() {
+    fn the_untyped_shift_of_an_unmigrated_layer_is_refused_with_the_fix() {
         let statics = statics_with("applied_time_shift_ns", -14_902_432);
-        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), -14_902_432);
+        let error = applied_imu_shift_ns(&statics).unwrap_err().to_string();
+        assert!(
+            error.contains("applied_time_shift_ns") && error.contains("rewrite"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn gravity_is_read_from_the_world_then_from_the_imu_of_older_layers() {
+    fn a_typed_shift_wins_over_the_untyped_column_a_base_keeps() {
+        let mut statics = statics_with("simplecv.ImuTimeShift:applied_ns", 0);
+        statics.extend(statics_with("applied_time_shift_ns", -14_902_432));
+        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), 0);
+    }
+
+    #[test]
+    fn gravity_is_read_from_the_world_and_an_untyped_imu_column_is_refused() {
         let number = |value: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
         let typed = BTreeMap::from([(
             format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
@@ -667,7 +686,12 @@ mod tests {
         )]);
         let untyped = BTreeMap::from([(format!("{IMU}:gravity_ms2"), number(9.79))]);
         assert_eq!(gravity_ms2(&typed).unwrap(), Some(9.8));
-        assert_eq!(gravity_ms2(&untyped).unwrap(), Some(9.79));
+        assert!(
+            gravity_ms2(&untyped)
+                .unwrap_err()
+                .to_string()
+                .contains("rewrite")
+        );
         assert_eq!(gravity_ms2(&Statics::new()).unwrap(), None);
     }
 

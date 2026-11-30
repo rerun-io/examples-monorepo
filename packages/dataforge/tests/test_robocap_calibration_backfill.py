@@ -59,11 +59,14 @@ def write_base(path: Path, segment: str, shift: rr.AsComponents | None) -> None:
 
 
 @pytest.mark.parametrize(
-    "factory_shift",
-    [ImuTimeShift(applied_ns=-1_221_003, source="factory"), rr.AnyValues(applied_time_shift_ns=-1_221_003)],
-    ids=["typed", "untyped-before-ImuTimeShift"],
+    ("factory_shift", "refusal"),
+    [
+        (ImuTimeShift(applied_ns=-1_221_003, source="factory"), "states an applied IMU shift of -1221003 ns, not the legacy -14902432"),
+        (rr.AnyValues(applied_time_shift_ns=-1_221_003), "s00000028: .*applied_time_shift_ns as untyped columns .*rewrite this segment's sensor_metadata"),
+    ],
+    ids=["typed", "unmigrated-untyped"],
 )
-def test_backfill_leaves_recordings_converted_with_their_factory_shift_alone(tmp_path: Path, factory_shift: rr.AsComponents) -> None:
+def test_backfill_leaves_recordings_converted_with_their_factory_shift_alone(tmp_path: Path, factory_shift: rr.AsComponents, refusal: str) -> None:
     device: str = "fe6fede545c972fa"
     write_factory(tmp_path, device)
     legacy: str = f"robocap__{device}__s00000022"
@@ -73,7 +76,7 @@ def test_backfill_leaves_recordings_converted_with_their_factory_shift_alone(tmp
     with rr.server.Server(datasets={"robocap": [tmp_path / "legacy.rrd", tmp_path / "factory.rrd"]}) as server:
         main(Config(catalog_url=server.url(), root=tmp_path, output_dir=tmp_path / "calibration"))
         assert sorted(path.name for path in (tmp_path / "calibration").iterdir()) == [f"{legacy}.rrd"]
-        with pytest.raises(ValueError, match=f"{factory}: states an applied IMU shift of -1221003 ns, not the legacy -14902432"):
+        with pytest.raises(ValueError, match=refusal):
             main(Config(catalog_url=server.url(), root=tmp_path, output_dir=tmp_path / "calibration", segments=(factory,)))
 
 

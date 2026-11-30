@@ -81,7 +81,6 @@ class ImuCalib:
     cam_time_offset_ns: int
     """Common shift added to cameras, IMU and GT to restore the estimator time origin; not a relative correction."""
     gravity_ms2: float | None
-    """Gravity magnitude, m/s², from ``simplecv.Gravity`` on ``/world`` (older layers: the IMU node's ``gravity_ms2``); None when the
-    recording states none (9.81 applies)."""
+    """Gravity magnitude, m/s², from ``simplecv.Gravity`` on ``/world``; None when the recording states none (9.81 applies)."""
     imu_T_body: Float64[ndarray, "4 4"]
     """Body pose in the IMU frame; the identity whenever the rig reference is the IMU."""

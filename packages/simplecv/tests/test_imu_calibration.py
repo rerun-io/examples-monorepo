@@ -59,13 +59,14 @@ def test_time_shift_survives_the_catalog_as_typed_columns(tmp_path: Path) -> Non
 
 
 @pytest.mark.integration
-def test_time_shift_reads_the_untyped_columns_older_layers_carry(tmp_path: Path) -> None:
+def test_time_shift_refuses_the_untyped_columns_of_an_unmigrated_layer(tmp_path: Path) -> None:
     def log(recording: rr.RecordingStream) -> None:
         recording.log("/rig/imu_00", rr.AnyValues(applied_time_shift_ns=-14_902_432, time_shift_source="legacy", time_shift_spread_ns=0), static=True)
         recording.log("/rig/imu_01", rr.AnyValues(kind="imu"), static=True)
 
     table: pa.Table = catalog_table(tmp_path, log, ["/rig/imu_00", "/rig/imu_01"])
-    assert ImuTimeShift.from_catalog(table, "/rig/imu_00") == ImuTimeShift(applied_ns=-14_902_432, source="legacy", spread_ns=0)
+    with pytest.raises(ValueError, match=r"/rig/imu_00.*applied_time_shift_ns.*rewrite.*sensor_metadata"):
+        ImuTimeShift.from_catalog(table, "/rig/imu_00")
     assert ImuTimeShift.from_catalog(table, "/rig/imu_01") == ImuTimeShift()
 
 
@@ -90,13 +91,13 @@ def test_gravity_is_stated_once_on_the_world_and_read_back(tmp_path: Path) -> No
 
 
 @pytest.mark.integration
-def test_gravity_reads_the_untyped_imu_column_older_layers_carry(tmp_path: Path) -> None:
+def test_gravity_refuses_the_untyped_imu_column_of_an_unmigrated_layer(tmp_path: Path) -> None:
     def log(recording: rr.RecordingStream) -> None:
         recording.log("/world/rig_00/imu_00", rr.AnyValues(gravity_ms2=9.8), static=True)
 
     table: pa.Table = catalog_table(tmp_path, log, ["/world", "/world/rig_00/imu_00"])
-    assert Gravity.from_catalog(table, "/world", imu_entity="/world/rig_00/imu_00") == Gravity(magnitude_ms2=9.8)
-    assert Gravity.from_catalog(table, "/world") == Gravity()
+    with pytest.raises(ValueError, match=r"/world/rig_00/imu_00.*gravity_ms2.*rewrite.*sensor_metadata"):
+        Gravity.from_catalog(table, "/world", imu_entity="/world/rig_00/imu_00")
 
 
 @pytest.mark.parametrize("magnitude", [0.0, -9.8, float("nan")])
@@ -106,7 +107,7 @@ def test_gravity_must_be_finite_and_positive(magnitude: float) -> None:
 
 
 @pytest.mark.integration
-def test_camera_imu_time_offset_survives_the_catalog_and_reads_older_layers(tmp_path: Path) -> None:
+def test_camera_imu_time_offset_survives_the_catalog_and_refuses_unmigrated_layers(tmp_path: Path) -> None:
     offset: CameraImuTimeOffset = CameraImuTimeOffset(offset_ns=1_591_904, reference="/world/rig_00/imu_00", source="camchain.yaml#cam2")
 
     def log(recording: rr.RecordingStream) -> None:
@@ -120,13 +121,12 @@ def test_camera_imu_time_offset_survives_the_catalog_and_reads_older_layers(tmp_
     table: pa.Table = catalog_table(tmp_path, log, ["/world/rig_00/cam_02", "/world/rig_00/cam_03"])
     assert CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_02") == offset
     assert "/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns" in table.column_names
-    assert CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_03") == CameraImuTimeOffset(
-        offset_ns=1_000, reference="/world/rig_00/imu_00", source="legacy"
-    )
+    with pytest.raises(ValueError, match=r"/world/rig_00/cam_03.*camera_imu_time_offset_ns.*rewrite"):
+        CameraImuTimeOffset.from_catalog(table, "/world/rig_00/cam_03")
 
 
-def test_a_record_is_read_from_one_generation_never_mixed() -> None:
-    # A static layer with the typed shift can sit over a base that still carries the untyped one.
+def test_a_typed_record_wins_over_the_untyped_columns_a_base_still_carries() -> None:
+    # A rewritten sensor_metadata layer sits over a base that keeps the untyped columns; the typed record is read alone.
     entity: str = "/rig/imu_00"
     table: pa.Table = pa.table({
         f"{entity}:simplecv.ImuTimeShift:applied_ns": pa.array([[0]], pa.list_(pa.int64())),

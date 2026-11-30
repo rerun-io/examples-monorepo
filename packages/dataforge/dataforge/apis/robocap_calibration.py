@@ -50,7 +50,10 @@ def main(config: Config) -> None:
         # A recording that already states a shift other than the legacy one was converted with its cap's factory shift;
         # legacy metadata would contradict its IMU samples.
         try:
-            stated: int | None = ImuTimeShift.from_catalog(statics.filter(pc.field("rerun_segment_id") == segment), schema.imu_path(0, 0)).applied_ns
+            try:
+                stated: int | None = ImuTimeShift.from_catalog(statics.filter(pc.field("rerun_segment_id") == segment), schema.imu_path(0, 0)).applied_ns
+            except ValueError as error:
+                raise ValueError(f"{segment}: {error}") from error
             if stated not in (None, -CAMERA_TO_IMU_OFFSET_NS):
                 raise ValueError(f"{segment}: states an applied IMU shift of {stated} ns, not the legacy {-CAMERA_TO_IMU_OFFSET_NS}")
             factories[segment] = dataset.factory_calibration(parts[1])

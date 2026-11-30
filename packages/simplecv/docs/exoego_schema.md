@@ -394,12 +394,15 @@ property of the conversion. They are logged apart, both `static=True`.
 | `source` | `...:simplecv.ImuTimeShift:source` | Where the shift comes from, or "none applied". |
 | `spread_ns` | `...:simplecv.ImuTimeShift:spread_ns` (int64) | Spread of the per-camera offsets the shift was averaged from, in ns (RoboCap); absent when not averaged. |
 
-`ImuTimeShift.from_catalog(table, imu_entity)` reads it. Layers written before
-the archetype state the same values as untyped `AnyValues` columns
-(`applied_time_shift_ns`, `time_shift_source`, `time_shift_spread_ns`);
-`from_catalog` and the slam-rs readers fall back to those when the typed column
-is absent. Writers emit only the typed form. The fallback goes once every
-registered layer that carries the old columns has been regenerated.
+`ImuTimeShift.from_catalog(table, imu_entity)` reads it. Readers accept only the
+typed records in this section. Layers written before these archetypes state the
+same values as untyped `AnyValues` columns (`applied_time_shift_ns`,
+`time_shift_source`, `time_shift_spread_ns`, `camera_imu_time_offset_ns`,
+`time_offset_reference`, `time_offset_source`, and `gravity_ms2` on the IMU). A
+segment that carries such a column and not the typed record is refused with an
+error that names the column: rewrite its `sensor_metadata` layer, or reconvert
+it. Where a rewritten layer sits over a base that keeps the old columns, the
+typed record is read and the old columns are ignored.
 
 **Calibrated offset**: `simplecv.imu_calibration.CameraImuTimeOffset` on each camera entity.
 
@@ -409,8 +412,6 @@ registered layer that carries the old columns has been regenerated.
 | `reference` | `...:simplecv.CameraImuTimeOffset:reference` | Full path of the IMU entity the offset is to. |
 | `source` | `...:simplecv.CameraImuTimeOffset:source` | The calibration entry it comes from. |
 
-Older layers carry these as untyped `camera_imu_time_offset_ns`,
-`time_offset_reference` and `time_offset_source`; `from_catalog` falls back to them.
 
 The applied correction describes a relative sensor alignment adjustment, not a
 shared timeline-origin change such as subtracting capture start from all sensors.
@@ -432,9 +433,9 @@ rig with two IMUs must not state it twice.
 | `source` | `/world:simplecv.Gravity:source` | Where the value comes from. |
 
 Absent means unknown; slam-rs then uses 9.81 m/s². A synthetic dataset states the
-value its IMU was generated with (TartanAir: 9.8). Older layers carry it as the
-untyped `gravity_ms2` on the IMU entity;
-`Gravity.from_catalog(table, "/world", imu_entity=...)` falls back to it.
+value its IMU was generated with (TartanAir: 9.8). Pass `imu_entity` to
+`Gravity.from_catalog(table, "/world", imu_entity=...)` so that an untyped
+`gravity_ms2` on the IMU (an unmigrated layer) is refused instead of read as unknown.
 
 Calibration and timing provenance belong to the recording. A static-only
 `sensor_metadata` layer can add them to an existing catalog segment without

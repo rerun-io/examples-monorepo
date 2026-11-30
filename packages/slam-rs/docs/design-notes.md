@@ -111,7 +111,7 @@ RoboCap `video_time` is already an absolute boot-relative camera clock.
 DataForge subtracts the camera-to-IMU offset when logging IMU samples.
 The feed adds the offset to **all three streams: cameras, IMU and ground truth**,
 subtracting it from query bounds first; shifting cameras alone misaligns them.
-The common shift is the negative of the static IMU `simplecv.ImuTimeShift:applied_ns` (older layers: `applied_time_shift_ns`).
+The common shift is the negative of the static IMU `simplecv.ImuTimeShift:applied_ns`; a layer that still states the untyped `applied_time_shift_ns` is refused until its `sensor_metadata` is rewritten.
 Do not apply factory per-camera offsets again. A catalog pose layer subtracts
 both the export epoch and camera offset to return to base `video_time`.
 
@@ -241,7 +241,7 @@ pixi run -e slam-rs-dev --frozen slam-rs-wgpu-doc
 - **D22** — Evict keyframes by tracked-feature ratio, then the DSO-derived distance score whose self-distance favors removing a candidate near the newest keyframe.
 - **D24** — Feed the same IMU samples to separate frontend and estimator preintegrators; frontend prediction seeds KLT.
 - **D28** — Freeze MSD decoding to single-threaded dav1d `gray8` and honor padded image row strides.
-- **D29** — Apply the camera-to-IMU clock correction once to all streams; read the common shift from catalog `simplecv.ImuTimeShift:applied_ns` (older layers: `applied_time_shift_ns`).
+- **D29** — Apply the camera-to-IMU clock correction once to all streams; read the common shift from catalog `simplecv.ImuTimeShift:applied_ns`.
 - **D30** — Keep each camera’s own resolution, including rigs with different stored orientations.
 - **D31** — Deterministic reductions and the thread budget have an explicit Rust mapping
 - **D32** — Panic policy: the core never panics on data; non-finite handling follows each numerical contract
