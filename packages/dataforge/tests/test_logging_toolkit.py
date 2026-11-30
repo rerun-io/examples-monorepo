@@ -23,7 +23,6 @@ from beartype.roar import BeartypeException
 from conftest import column_rows, read_back
 from jaxtyping import Float64, Int64
 from numpy import ndarray
-from simplecv.rerun_walk_path import PATH_MAX_POINTS
 
 from dataforge import schema
 from dataforge.logging_toolkit import (
@@ -415,12 +414,13 @@ def test_a_trail_of_one_pose_is_a_single_degenerate_segment(tmp_path: Path) -> N
 
 
 
-def test_a_gt_trail_is_a_row_per_camera_frame_and_its_whole_path_is_capped(tmp_path: Path) -> None:
+def test_a_gt_trail_and_whole_path_follow_the_camera_frames(tmp_path: Path) -> None:
     """A 1 kHz gt under a 25 fps camera: ``log_gt_path`` hands the frame times to the trail, a row per frame, and the static
-    whole path keeps at most ``PATH_MAX_POINTS`` poses."""
-    count: int = 2 * PATH_MAX_POINTS + 1
+    whole path keeps the first pose and each frame's last."""
+    count: int = 40_001
     times_ns: Int64[ndarray, "n_poses"] = np.arange(count, dtype=np.int64) * 1_000_000
-    trajectory: GtTrajectory = GtTrajectory(times_ns, walk_positions(count), np.tile([0.0, 0.0, 0.0, 1.0], (count, 1)))
+    positions_xyz: Float64[ndarray, "n_poses 3"] = walk_positions(count)
+    trajectory: GtTrajectory = GtTrajectory(times_ns, positions_xyz, np.tile([0.0, 0.0, 0.0, 1.0], (count, 1)))
     frame_times_ns: Int64[ndarray, "n_frames"] = np.arange(0, count, 40, dtype=np.int64) * 1_000_000
     target: Path = tmp_path / "gt.rrd"
     with rr.RecordingStream("dataforge", recording_id="gt") as recording:
@@ -431,7 +431,7 @@ def test_a_gt_trail_is_a_row_per_camera_frame_and_its_whole_path_is_capped(tmp_p
     assert trail.column(schema.TIMELINE).cast(pa.int64()).to_pylist() == frame_times_ns.tolist(), "a row at each frame, the last frame on the last pose"
     trajectory_path: str = schema.trajectory_path(schema.GT_RUN_SOURCE)
     whole: list[list[float]] = store.reader(index=None, contents=trajectory_path).to_arrow_table().to_pylist()[0][f"{trajectory_path}:LineStrips3D:strips"][0]
-    assert len(whole) <= PATH_MAX_POINTS
+    np.testing.assert_allclose(whole, positions_xyz[::40], atol=1e-6, err_msg="pose 0, then the pose at each 40 ms frame")
 
 
 def test_the_trail_follows_the_fastest_camera() -> None:

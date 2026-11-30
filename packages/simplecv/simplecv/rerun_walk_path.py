@@ -6,7 +6,8 @@
   two-point row per pose, as before. Rows, not points, are what a window costs: a 1 kHz trail of one row per pose put
   9,200 rows in a 10 s window and took 34 ms of every viewer frame (``trail_row_ends``; dataforge's ``schema.trail_path``).
 - ``<run>/trajectory``: the whole path as one row at a given stamp, usually the last pose, so no whole path stands over a
-  cursor halfway through a clip, through at most ``PATH_MAX_POINTS`` of its poses (dataforge's ``schema.trajectory_path``).
+  cursor halfway through a clip, through the trail's poses: one per camera frame (``path_indices``; dataforge's
+  ``schema.trajectory_path``).
 - ``<run>/endpoints/start`` (a dot and a ring, static) and ``<run>/endpoints/end`` (a dot, from the given stamp on).
 
 The walk gradient (``walk_colors``) runs green at the first pose through yellow to red at the last. Every stroke width is
@@ -48,9 +49,6 @@ START_RING_RADIUS_UI: Final[float] = 2.5
 """Stroke of the ring, ui points."""
 RING_POINTS: Final[int] = 49
 """Points on the ring (the first repeated last)."""
-PATH_MAX_POINTS: Final[int] = 20_000
-"""Most poses a whole path keeps. A path's cost is its point count: 733,691 points (an MSD session's 1 kHz gt) took 3.4 ms of
-every viewer frame over two 3D views, 23,885 about 0.1 ms; 20,000 keeps a 13-minute session at 25 points a second."""
 TRAIL_RATE_TOLERANCE: Final[float] = 0.05
 """How much faster than the camera a track may run and still keep one row per pose: clock drift and jitter between two
 streams at the same nominal rate, not a faster sensor."""
@@ -70,9 +68,16 @@ def segments(positions: Float64[ndarray, "n 3"]) -> Float64[ndarray, "s 2 3"]:
     return np.stack([positions[:-1], positions[1:]], axis=1)
 
 
-def path_indices(count: int) -> Int64[ndarray, " k"]:
-    """At most ``PATH_MAX_POINTS`` of ``count`` poses, evenly spaced, the first and the last among them."""
-    return np.unique(np.linspace(0, count - 1, min(count, PATH_MAX_POINTS)).round().astype(np.int64))
+def path_indices(t_ns: Int64[ndarray, " n"], frame_times_ns: Int64[ndarray, " f"] | None) -> Int64[ndarray, " k"]:
+    """The poses a whole path keeps: the first, then each trail row's last (``trail_row_ends``), so one per camera frame.
+
+    The trail's rule, so the two views of one track agree point for point: a track no faster than the camera keeps
+    every pose, however long, and a faster one keeps a pose per frame. A path's cost is its point count (733,691 points
+    of an MSD session's 1 kHz gt took 3.4 ms of every viewer frame over two 3D views; a point per frame, about 0.1 ms),
+    and a frame is as much detail as the video shows; a fixed point budget would instead thin a long walk and cut its
+    corners.
+    """
+    return np.unique(np.append(0, trail_row_ends(t_ns, frame_times_ns))) if len(t_ns) else np.zeros(0, dtype=np.int64)
 
 
 def _at(timeline: str, t_ns: Int64[ndarray, " n"]) -> list[rr.TimeColumn]:
@@ -133,20 +138,21 @@ def send_trail(
 
 def send_trajectory(
     entity: str,
-    at_ns: int,
+    t_ns: Int64[ndarray, " n"],
     positions: Float64[ndarray, "n 3"],
     colors: UInt8[ndarray, "n 3"] | tuple[int, int, int],
     *,
+    frame_times_ns: Int64[ndarray, " f"] | None = None,
     timeline: str = TIMELINE,
     radius_ui: float = PATH_RADIUS_UI,
     recording: rr.RecordingStream | None = None,
 ) -> None:
-    """Send the whole path at ``entity`` as one row at ``at_ns``, through at most ``PATH_MAX_POINTS`` of its poses
+    """Send the whole path at ``entity`` as one row at the last pose, through one pose per camera frame
     (``path_indices``), each segment in the colour of its later pose, or in one colour (static, with the ui-point radius)."""
     flat: bool = isinstance(colors, tuple)
-    kept: Int64[ndarray, " k"] = path_indices(len(positions))
+    kept: Int64[ndarray, " k"] = path_indices(t_ns, frame_times_ns)
     strips = rr.LineStrips3D.columns(strips=list(segments(positions[kept])), colors=None if flat else colors[kept[1:]])
-    rr.send_columns(entity, indexes=_at(timeline, np.array([at_ns], dtype=np.int64)), columns=strips.partition([len(kept) - 1]), recording=recording)
+    rr.send_columns(entity, indexes=_at(timeline, t_ns[-1:]), columns=strips.partition([len(kept) - 1]), recording=recording)
     rr.log(entity, rr.LineStrips3D.from_fields(colors=colors if flat else None, radii=rr.Radius.ui_points(radius_ui)), static=True, recording=recording)
 
 
@@ -189,5 +195,5 @@ def send_walk_path(
     gradient: UInt8[ndarray, "n 3"] = walk_colors(t_ns, int(t_ns[0]), int(t_ns[-1])) if color is None else np.tile(np.asarray(color, dtype=np.uint8), (len(t_ns), 1))
     path_colors: UInt8[ndarray, "n 3"] | tuple[int, int, int] = gradient if color is None else color
     send_trail(f"{run}/{TRAIL}", t_ns, positions, path_colors, timeline=timeline, radius_ui=radius_ui, recording=recording)
-    send_trajectory(f"{run}/{TRAJECTORY}", int(t_ns[-1]), positions, path_colors, timeline=timeline, radius_ui=radius_ui, recording=recording)
+    send_trajectory(f"{run}/{TRAJECTORY}", t_ns, positions, path_colors, timeline=timeline, radius_ui=radius_ui, recording=recording)
     send_endpoints(f"{run}/{ENDPOINTS}", int(t_ns[-1]), positions[0], positions[-1], (gradient[0], gradient[-1]), timeline=timeline, recording=recording)

@@ -13,11 +13,11 @@ import rerun.chunk as rrc  # noqa: E402
 
 from simplecv.rerun_walk_path import (  # noqa: E402
     ENDPOINTS,
-    PATH_MAX_POINTS,
     PATH_RADIUS_UI,
     TIMELINE,
     TRAIL,
     TRAJECTORY,
+    path_indices,
     segments,
     send_trail,
     send_walk_path,
@@ -199,15 +199,37 @@ def test_a_trail_no_faster_than_the_camera_keeps_one_row_per_pose(tmp_path: Path
         np.testing.assert_allclose(drawn[k], positions[k - 1 : k + 1])
 
 
-def test_a_long_whole_path_is_capped_to_a_point_budget_that_keeps_its_ends(tmp_path: Path) -> None:
-    """A 1 kHz track of 50 s: the whole path keeps at most ``PATH_MAX_POINTS`` of its poses, in order, the first and the last
-    among them, joined as segments; the trail beside it still draws every pose."""
-    count: int = 2 * PATH_MAX_POINTS + 7
-    times_ns, positions = _walk(count, period_ns=1_000_000)
+def test_a_whole_path_no_faster_than_the_camera_keeps_every_pose() -> None:
+    """A 20 Hz track under a 30 fps camera (LaMAria's controlled gt): the whole path is the whole track, however long."""
+    times_ns, _ = _walk(30_000, period_ns=50_000_000)
+    np.testing.assert_array_equal(path_indices(times_ns, np.arange(0, 1_500_000_000_000, 33_333_333, dtype=np.int64)), np.arange(30_000))
+
+
+def test_a_fast_whole_path_keeps_one_pose_per_camera_frame_and_both_ends() -> None:
+    """A 1 kHz track under a 25 fps camera: the first pose, then each frame's last pose; the poses after the last frame
+    end at the last pose. Without frame times the same rule runs at 30 frames a second."""
+    times_ns, _ = _walk(1000, period_ns=1_000_000)
+    frame_times_ns: Int64[ndarray, " f"] = np.arange(25, dtype=np.int64) * 40_000_000
+    assert path_indices(times_ns, frame_times_ns).tolist() == [*range(0, 961, 40), 999]
+    assert len(path_indices(times_ns, None)) == 31
+
+
+def test_a_whole_path_keeps_the_last_pose_before_a_gap_and_resumes_within_a_frame() -> None:
+    """Two bursts of 1 kHz poses 2 s apart under 25 fps: the path still joins them, from the last pose before the gap
+    to the first frame's pose after it, as the full track did."""
+    times_ns, _ = _walk(1000, period_ns=1_000_000)
+    times_ns[500:] += 2_000_000_000
+    kept: list[int] = path_indices(times_ns, np.arange(0, 3_000_000_000, 40_000_000, dtype=np.int64)).tolist()
+    assert 499 in kept, "the last pose before the gap"
+    after: int = min(k for k in kept if k >= 500)
+    assert times_ns[after] - times_ns[500] <= 40_000_000, "the path resumes within one frame of the gap's end"
+
+
+def test_the_whole_path_and_the_trail_share_the_rule(tmp_path: Path) -> None:
+    """``send_walk_path``'s whole path of a 1 kHz track draws the first pose and each row end of its trail, in order."""
+    times_ns, positions = _walk(1000, period_ns=1_000_000)
     store: rrc.ChunkStore = _store(tmp_path, times_ns, positions, (1, 2, 3))
     whole: Float64[ndarray, "s 2 3"] = np.asarray(_rows(store, f"{RUN}/{TRAJECTORY}:LineStrips3D:strips").column(1).to_pylist()[0])
     kept: Float64[ndarray, "k 3"] = np.concatenate([whole[:1, 0], whole[:, 1]])
-    assert len(kept) <= PATH_MAX_POINTS
     np.testing.assert_allclose(whole[1:, 0], whole[:-1, 1], err_msg="the segments join end to end")
-    np.testing.assert_allclose(kept[[0, -1]], positions[[0, -1]])
-    assert np.all(np.diff(kept[:, 0]) > 0), "kept poses stay in walk order (x grows one per pose)"
+    np.testing.assert_allclose(kept, positions[path_indices(times_ns, None)])
