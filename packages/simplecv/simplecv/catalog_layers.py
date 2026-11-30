@@ -79,6 +79,7 @@ def atomic_recording(
     default_blueprint: rrb.Blueprint | None = None,
     send_properties: bool = True,
     optimize: bool = False,
+    optimize_max_bytes: int | None = None,
 ) -> Iterator[rr.RecordingStream]:
     """Yield a recording saved to a temp file that replaces ``target`` on success.
 
@@ -95,13 +96,14 @@ def atomic_recording(
             Explicit ``send_property`` calls land either way.
         optimize: Compact column batches for object-store publication. Only use on layers whose full payload fits
             in memory; mesh layers keep their lazy-loading boundaries.
+        optimize_max_bytes: Leave larger unpublished recordings in their original chunked format.
     """
     # The recording stream is the inner context on purpose: it flushes and closes before atomic_write reaches its os.replace.
     with atomic_write(target) as temp_path:
         with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
             recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
             yield recording
-        if optimize:
+        if optimize and (optimize_max_bytes is None or temp_path.stat().st_size <= optimize_max_bytes):
             # Work on the unpublished artifact; a failed optimization must leave the old target intact.
             with atomic_write(temp_path) as optimized:
                 store: rrc.ChunkStore = rrc.RrdReader(temp_path).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE)

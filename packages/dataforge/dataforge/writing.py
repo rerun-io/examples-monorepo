@@ -18,11 +18,10 @@ from typing import Any
 
 import rerun as rr
 import rerun.blueprint as rrb
-from rerun import bindings
 from rerun.catalog import DatasetEntry
-from rerun.recording_stream import RecordingStream
 from simplecv import catalog_layers
-from simplecv.catalog_layers import atomic_write
+from simplecv.catalog_layers import atomic_write as atomic_write
+from simplecv.rerun_blueprints import blueprint_stream
 
 from dataforge import schema
 from dataforge.identity import SequenceIdentity
@@ -133,13 +132,7 @@ def save_table_blueprint(
         fields: Columns each layout shows by default; see ``TableFields``.
         columns: Every column of the segment table at publish time; see ``published_columns``.
     """
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_write(target) as temp_path, RecordingStream._from_native(
-        bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
-    ) as stream:
-        stream.save(str(temp_path))
-        stream.set_time("blueprint", sequence=0)
-        blueprint._log_to_stream(stream)
+    with blueprint_stream(blueprint, APPLICATION_ID, target) as stream:
         link: str = rr.escape_entity_path_part(SEGMENT_LINK_COLUMN)
         view_paths: list[str] = [view.blueprint_path() for view in blueprint_views(blueprint)]
         published: PublishedColumns = published_columns(fields, columns)
