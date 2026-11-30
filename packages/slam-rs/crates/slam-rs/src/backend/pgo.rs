@@ -225,7 +225,7 @@ impl MapBackend {
         if let Some(reviews) = &loops.reviews {
             let nodes = graph.copy.len().min(MAX_GRAPH_NODES);
             reviews.push_pgo(PgoReview {
-                run: run.clone(),
+                run,
                 before: graph.copy[..nodes].iter().map(|pose| pose.translation.into()).collect(),
                 after: poses[..nodes].iter().map(|pose| pose.translation.into()).collect(),
                 edges: graph.edges.iter().filter(|edge| edge.from < nodes && edge.to < nodes)

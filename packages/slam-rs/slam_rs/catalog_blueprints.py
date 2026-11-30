@@ -63,7 +63,8 @@ def catalog_blueprints(
 ) -> tuple[tuple[str, rrb.Blueprint], ...]:
     """Return the seven approved layouts for this dataset's camera profile."""
     rig: list[str] = [f"{VIO}/rig", *(f"{VIO}/rig/cam_{i:02d}/pinhole" for i in range(len(tracked)))]
-    textured_rig: list[str] = [*rig, *(f"{pinhole}/video" for pinhole in rig[1:])]
+    rig_images: list[str] = [f"{pinhole}/video" for pinhole in rig[1:]]
+    textured_rig: list[str] = [*rig, *rig_images]
     predicted: list[str] = [entity.replace(f"{VIO}/rig", f"{VIO}/imu_prediction/rig") for entity in rig]
     local_plane: str = f"{RIG}/cam_{tracked[0]:02d}/pinhole"
     follow: str = f"{VIO}/follow"
@@ -75,12 +76,13 @@ def catalog_blueprints(
     for entity in (rig[0], predicted[0]):
         imu_rig_styles[entity] = [rr.TransformAxes3D(0.030)]
     cloud: str = f"{MAP}/map/points/**"
+    # Rerun can draw an image plane in the scaled map frame, but the pinhole outline needs an isometric transform.
     map_contents: list[str] = [
-        *textured_rig, f"{VIO}/trail", f"{MAP}/trail",
+        rig[0], *rig_images, f"{VIO}/trail", f"{MAP}/trail",
         f"{MAP}/pgo/trajectory", f"{MAP}/keyframes", cloud,
     ]
     final_contents: list[str] = [
-        *rig, f"{VIO}/trajectory", f"{MAP}/pgo/trajectory", f"{MAP}/trajectory", cloud, f"{MAP}/gba/keyframes",
+        rig[0], f"{VIO}/trajectory", f"{MAP}/pgo/trajectory", f"{MAP}/trajectory", cloud, f"{MAP}/gba/keyframes",
     ]
     raw_imu = rrb.Horizontal(
         *(rrb.TimeSeriesView(origin=IMU, contents=[f"{IMU}/{sensor}"], name=name,
@@ -95,7 +97,11 @@ def catalog_blueprints(
             grid_columns=1 if len(tracked) <= 2 else 2,
         ) for side in ("query", "candidate")),
     )
-    correction: list[str] = [cloud, f"{MAP}/loop_review/scene/**", f"{MAP}/pgo/event/**", f"{MAP}/loops"]
+    loop_scene: str = f"{MAP}/loop_review/scene"
+    correction: list[str] = [
+        cloud, f"{loop_scene}/**", f"{MAP}/pgo/event/**", f"{MAP}/loops",
+        f"- {loop_scene}/query/cam_00/pinhole", f"- {loop_scene}/candidate/cam_00/pinhole",
+    ]
     layouts: tuple[tuple[str, rrb.Container], ...] = (
         (OVERVIEW, rrb.Vertical(
             rrb.Horizontal(world_view(PATH_COLORS, map_contents, trails=True, focus=MAP_FRAME, eye=MAP_EYE), camera_grid(tracked, tracks=True), column_shares=[2, 1]),

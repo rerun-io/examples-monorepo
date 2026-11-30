@@ -1,7 +1,7 @@
 //! Owned, bounded copies of stage evidence. Reviews never hold the backend's map lock.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::loop_closing::{LoopDetection, LoopOutcome, LoopStages};
 use super::{KeyframeMap, PgoRun};
@@ -186,7 +186,7 @@ impl StageReviews {
     }
 
     fn push(&self, event: Review) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.pgo_solves += u64::from(matches!(event, Review::Pgo(_)));
         if state.events.len() == MAX_PENDING {
             state.dropped += 1;
