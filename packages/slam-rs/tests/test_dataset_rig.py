@@ -97,7 +97,7 @@ def test_dump_clip_opens_a_euroc_segment_on_the_device_clock(monkeypatch: pytest
 @pytest.mark.integration
 @pytest.mark.usefixtures("live_catalog")
 def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> None:
-    """MH_01_easy as registered: two radtan cameras with no valid radius, imu0/sensor.yaml's noise model, no clock shift, ground truth."""
+    """MH_01_easy as registered: two radtan cameras with no valid radius, Basalt's EuRoC IMU model, no clock shift, ground truth."""
     from rerun.catalog import CatalogClient
 
     if "euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
@@ -112,9 +112,9 @@ def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> 
         assert [(camera.model, camera.width, camera.height, camera.distortion_valid_radius) for camera in feed.cameras] == [
             ("radtan8", 752, 480, None)
         ] * 2
-        # The dataset's own model (imu0/sensor.yaml), not Basalt's tuned sigmas (docs/reproduce.md, EuRoC, has the A/B).
+        # The model RootSLAM and Basalt run EuRoC with (euroc_ds_calib.json), not imu0/sensor.yaml's: docs/reproduce.md has the A/B.
         assert (feed.imu.accel_noise_std, feed.imu.gyro_noise_std, feed.imu.accel_bias_std, feed.imu.gyro_bias_std) == (
-            2.0e-3, 1.6968e-04, 3.0e-3, 1.9393e-05
+            0.016, 0.000282, 0.001, 0.0001
         )
         assert feed.has_ground_truth
         truth = feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1]))
