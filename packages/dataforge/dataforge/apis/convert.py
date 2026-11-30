@@ -128,7 +128,7 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
-    selected: list[tuple[SequenceIdentity, object]] = dataset.select(dataset.discover())[: config.max_sequences]
+    selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
     print(f"converting {len(selected)} sequence(s), {config.jobs} at once")
     failed: list[str] = []
     source_version: str = converter_version()

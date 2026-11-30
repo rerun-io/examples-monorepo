@@ -54,10 +54,55 @@ def test_every_entry_that_matches_nothing_is_named_in_one_error() -> None:
         select("index", "MIO99", "quest")
 
 
-def test_an_empty_selection_is_an_error_not_an_empty_run() -> None:
-    # ``msd --sequences`` with no value parses to (); converting nothing and exiting cleanly would hide the mistake.
+@pytest.mark.parametrize("command", sorted(dataset_defaults))
+def test_an_empty_selection_is_refused_when_the_config_is_built(command: str) -> None:
+    # ``<dataset> --sequences`` with no value parses to (); refusing it here keeps it from every discover and download,
+    # including the datasets that select by their own rule.
     with pytest.raises(ValueError, match="names no sequence"):
-        MsdConfig(sequences=()).setup().select(DISCOVERED)
+        replace(dataset_defaults[command], sequences=())
+
+
+def test_an_empty_selection_never_reaches_a_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``dataforge-download lamaria --sequences`` must not rewrite a populated manifest with zero records."""
+    import serde.json
+    from test_lamaria import manifest_fixture
+
+    from dataforge.datasets import lamaria
+
+    calls: list[str] = []
+
+    class TransportSpy:
+        def __getattr__(self, name: str) -> object:
+            calls.append(name)
+            raise AssertionError(f"transports.{name} reached")
+
+    monkeypatch.setattr(lamaria, "transports", TransportSpy())
+    manifest: Path = tmp_path / lamaria.MANIFEST_NAME
+    manifest.write_text(serde.json.to_json(manifest_fixture()))
+    before: str = manifest.read_text()
+    with pytest.raises((ValueError, SystemExit)):
+        download.main(tyro.cli(download.Config, args=["lamaria", "--root", str(tmp_path), "--sequences"], console_outputs=False))
+    assert calls == []
+    assert manifest.read_text() == before
+
+
+def test_a_repeated_entry_is_selected_once_even_by_a_dataset_with_its_own_rule(tmp_path: Path) -> None:
+    from dataforge.datasets.umetrack import UmetrackConfig
+
+    key: str = "real/hand_hand/training/user_03/recording_05"
+    (tmp_path / key).parent.mkdir(parents=True)
+    for suffix in (".json", ".mp4"):
+        (tmp_path / f"{key}{suffix}").touch()
+    config = UmetrackConfig(root=tmp_path, sequences=(key, key))
+    assert config.sequences == (key,)
+    assert [identity.sequence_key for identity in config.setup().sequences()] == [key]
+
+
+def test_sequences_lists_what_convert_selects() -> None:
+    dataset = MsdConfig(sequences=("g2/MIO01",)).setup()
+    dataset.discover = lambda: DISCOVERED  # type: ignore[method-assign]
+    assert [identity.sequence_key for identity in dataset.sequences()] == ["g2/MIO01"]
+    assert [identity.sequence_key for identity, _ in dataset.selected()] == ["g2/MIO01"]
 
 
 def test_cli_takes_the_selection_after_the_dataset_as_one_list() -> None:

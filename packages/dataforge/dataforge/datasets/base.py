@@ -53,6 +53,18 @@ class DataforgeDatasetConfig:
     its recording id or any one part and may match several; an entry that matches nothing is an error. A dataset that
     selects while it discovers or downloads (``DataforgeDataset.selects_in_discover``) takes the keys its docs name instead."""
 
+    def __post_init__(self) -> None:
+        """Refuse an empty selection and drop repeated entries, before any discover or download sees them.
+
+        A repeated entry would make a dataset that builds its work list from the entries (umetrack, aria_gen2_pilot)
+        schedule one recording twice; a subclass with its own ``__post_init__`` calls this one first.
+        """
+        if self.sequences is None:
+            return
+        if not self.sequences:
+            raise ValueError("--sequences names no sequence: drop it to select every one")
+        self.sequences = tuple(dict.fromkeys(self.sequences))
+
     @property
     def name(self) -> str:
         """Catalog dataset name and the ``dataset`` part of every ``SequenceIdentity``.
@@ -110,12 +122,10 @@ def select_sequences(  # noqa: UP047 — beartype requires legacy generics
     together for prefetch) and holds each sequence once, however many entries match it. None keeps every pair.
 
     Raises:
-        ValueError: The selection is empty, or one or more entries match nothing; the error names every one of them.
+        ValueError: One or more entries match nothing; the error names every one of them.
     """
     if sequences is None:
         return discovered
-    if not sequences:
-        raise ValueError("--sequences names no sequence: drop it to select every one")
     wanted: set[str] = set(sequences)
     matched: set[str] = set()
     selected: list[tuple[SequenceIdentity, SourceT]] = []
@@ -239,8 +249,12 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """Walk the raw tree once, pairing every convertible sequence with its source."""
 
     def sequences(self) -> list[SequenceIdentity]:
-        """Identities of every convertible sequence found on disk."""
-        return [identity for identity, _ in self.discover()]
+        """Identities of the selected sequences, the ones ``dataforge-convert`` converts (``selected``)."""
+        return [identity for identity, _ in self.selected()]
+
+    def selected(self) -> list[tuple[SequenceIdentity, SourceT]]:
+        """The discovered ``(identity, source)`` pairs ``config.sequences`` selects; ``discover()`` stays the raw inventory."""
+        return self.select(self.discover())
 
     selects_in_discover: ClassVar[bool] = False
     """True when ``discover()`` already narrows to ``config.sequences`` by the dataset's own rule (archive prefixes, exact

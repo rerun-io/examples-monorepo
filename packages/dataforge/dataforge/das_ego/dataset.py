@@ -208,6 +208,7 @@ class DasEgoConfig(DataforgeDatasetConfig):
     """Pinned Hub commit; an override must be a full commit sha."""
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         transports.require_commit_sha(self.revision)
         shard([], self.shard_index, self.num_shards)
 

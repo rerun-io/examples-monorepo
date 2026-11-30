@@ -209,6 +209,7 @@ class MsdConfig(DataforgeDatasetConfig):
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         transports.require_commit_sha(self.revision)
 
     @property
