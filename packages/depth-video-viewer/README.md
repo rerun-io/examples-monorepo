@@ -86,6 +86,34 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
   same `re_rav1d` decoder in wasm instead and gets the same exact codes (`packages/canonical-viewer`). The in-tree
   branch has no web path.
 
+## Measurements
+
+Size, ARKitScenes 47115416 (`arkit_depth`, 1,499 frames of 256x192, 2026-11-27 canonical-viewer demo,
+`sizes-compare.json` on the NAS scratch `canonical-viewer-demo/`). The same frames three ways:
+
+| Storage | Arrow chunk bytes | Per frame | Optimized depth-only `.rrd` (LZ4) | Max error against the source mm |
+|---|--:|--:|--:|--:|
+| `DepthVideoStream`, AV1 10-bit lossless (libaom, GOP 10) | 17,509,656 | 11.7 kB | 17,539,505 | 4.74 mm (step 9.48 mm) |
+| `EncodedDepthImage`, the source 16-bit PNGs | 41,960,351 | 28.0 kB | 42,039,397 | 0 |
+| `DepthImage`, raw u16 | 147,405,746 | 98.3 kB | 95,254,146 | 0 |
+
+So the video is 2.4x smaller than the PNGs and 8.4x smaller than raw u16 in Arrow bytes, 5.43x smaller than raw u16 on
+disk. The step is the capture's maximum depth / 1023, so the error varies by capture. The decoded codes always equal
+the encoded codes.
+
+Corpus estimate: a 10-capture sample of ARKitScenes v2 (36 conversions, 2026-11-27, `arkitscenes-depth-video-sample/REPORT.md`
+on the NAS scratch) extrapolates the four depth layers from 1,954 GB to about 1,055 GB. Steps there are 3.3-15.5 mm on
+`arkit_depth` and up to 48 mm on `gt_depth`.
+
+Decode time per frame, steady state:
+
+| Where | Clip | ms per frame |
+|---|---|--:|
+| Native `re_rav1d` (asm), the 10-capture sample (hosts per row in its report) | `arkit_depth` 256x192 | 0.8-1.2 (rav1d's thread count), 0.6-0.9 (one thread) |
+| Web, `re_rav1d` in wasm, one thread ([#847](https://github.com/rerun-io/examples-monorepo/pull/847)) | a 640x480 lossless depth probe clip | iPad 5.3, iPhone 6.6, Chromium 7.6 |
+
+Every web run decoded exact codes.
+
 ## TODO: 12-bit and log codes (LeRobot depth)
 
 LeRobot (v0.6.0+) stores depth as lossless 12-bit gray video (`gray12le`, HEVC by default, AV1 optional) with log

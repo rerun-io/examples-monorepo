@@ -9,92 +9,81 @@ apps, pages and agents all open this one build.
     <td width="50%"><img src="media/sog.gif" alt="PlayCanvas skull SOG: blurry preview in stock Rerun, full decode in rerun-canonical"></td>
   </tr>
   <tr>
-    <td><b>Gaussian splats</b>: the gsplat compute renderer (pretrained NeRF-synthetic Lego, 325k splats).<br>
-    <b>7.3x faster</b> than stock on Lego, <b>41x</b> on Garden (5.2M splats): viewer frame time, RTX 5090.</td>
-    <td><b>SOG</b>: stock draws a 15k-splat preview; canonical decodes all 247k splats (PlayCanvas <code>skull.sog</code>).<br>
-    <b>11x smaller</b> than the same splats as a PLY (5.4 MB against 61 MB).</td>
+    <td><b>Gaussian splats</b> (NeRF-synthetic Lego): the gsplat compute renderer, <b>7.3x faster</b> than stock.</td>
+    <td><b>SOG</b> (PlayCanvas skull): all 247k splats, where stock draws a 15k-splat preview; the file is <b>about 11x smaller</b> than a PLY.</td>
   </tr>
   <tr>
     <td><img src="media/asog.gif" alt="Animated SOG person: still preview in stock Rerun, playing clip in rerun-canonical"></td>
     <td><img src="media/av1-arm64.gif" alt="AV1 on linux-aarch64: decode error in stock Rerun, RGB and depth video in rerun-canonical"></td>
   </tr>
   <tr>
-    <td><b>Animated SOG</b>: stock shows one still pose; canonical plays the clip (4DAnyone person from Pexels clip 2785536).<br>
-    <b>12.3 MB</b> for 328k Gaussians over 121 frames: one PLY frame alone is 81 MB.</td>
-    <td><b>AV1 on Linux arm64</b> (DGX Spark): stock cannot decode AV1 (rerun-io/rerun#7755); canonical decodes it.<br>
-    <b>Works</b> where stock fails.</td>
+    <td><b>Animated SOG</b> (Pexels clip 2785536): the clip plays, where stock shows one pose; 121 frames in a <b>12.3 MB</b> payload.</td>
+    <td><b>AV1 on Linux arm64</b> (DGX Spark, ARKitScenes 47115416): canonical decodes AV1, where stock fails
+    (<a href="https://github.com/rerun-io/rerun/issues/7755">rerun#7755</a>).</td>
   </tr>
   <tr>
     <td><img src="media/sog-lod.gif" alt="PlayCanvas Skatepark pulling back to a wide view, LOD off and LOD on side by side, same picture"></td>
     <td><img src="media/hexels.gif" alt="Hexels Garden scene turning in rerun-canonical"></td>
   </tr>
   <tr>
-    <td><b>SOG LOD</b>: each part of the scene drawn at the coarsest level that still looks the same (PlayCanvas Skatepark, 8.2M splats).<br>
-    <b>5.3x to 8.6x faster</b> on wide views of a 5.0M-splat capture, 1.2x to 1.7x close up; this Skatepark set: 3.6x wide.
-    Cost: the file is 2.81x a plain SOG, GPU memory 2x; small scenes gain little.</td>
-    <td><b>Hexels</b>: planar hexagons with a colour field each (Honeycomb-Surfels paper checkpoint, Mip-NeRF 360 Garden, 139k hexels).<br>
-    Stock draws only their centre points.</td>
+    <td><b>SOG LOD</b> (PlayCanvas Skatepark): coarser levels where splats project below 1 px; <b>3.6x faster</b> at this wide view.</td>
+    <td><b>Hexels</b> (Mip-NeRF 360 Garden): planar hexagons with a colour field each; stock draws only their centres.</td>
   </tr>
   <tr>
     <td colspan="2"><img src="media/depth-video.gif" alt="ARKitScenes capture: mesh and depth cloud in 3D, RGB video, colormapped depth video"></td>
   </tr>
   <tr>
-    <td colspan="2"><b>Depth video</b>: depth as 10-bit lossless AV1 (<code>DepthVideoStream</code>), exact codes, drawn in 2D and as a
-    3D depth cloud. Stock draws no depth (ARKitScenes 47115416).<br>
-    <b>2.4x smaller</b> than per-frame PNG depth, <b>8.4x</b> smaller than raw 16-bit; decodes in about 1 ms per frame native, 5.3 ms on an iPad.</td>
+    <td colspan="2"><b>Depth video</b> (ARKitScenes 47115416): exact 10-bit depth in 2D and as a 3D cloud, where stock draws none;
+    <b>2.4x smaller</b> than the source PNGs.</td>
   </tr>
 </table>
 
 ## What it adds over stock Rerun 0.44
 
-| Capability | Stock 0.44 | `rerun-canonical` | Gain |
-|---|---|---|---|
-| `GaussianSplats3D` | Rerun's splat renderer | gsplat compute renderer; the view frames the splats | viewer frame, RTX 5090: Lego 1.88 ms against 13.6 ms (**7.3x**), Garden 7.12 ms against 291 ms (**41x**); web: 2.7 ms against 28.9 ms (Lego) and 326 ms (2.9M splats) |
-| SOG (`SogSplats3D`) | only the preview (every k-th splat, at most 16,384 rows) | every splat, decoded in the viewer | file **11x** smaller than a PLY of the same splats (skull: 5.4 MB against 61.2 MB) |
-| SOG LOD (`SogLodSplats3D`) | only the preview | each part of the scene at the coarsest level that looks the same | wide view **5.3x to 8.6x** faster than plain SOG (a 5.0M-splat capture, five machines); close views 1.2x to 1.7x; public Skatepark set: 3.6x wide (37.2 -> 10.2 ms, RTX 3060). Cost: the file is 2.81x a plain SOG, GPU memory doubles; small scenes (Garden) gain almost nothing |
-| Animated SOG (`AnimatedSogSplats3D`, `.asog`) | one still preview (the mid-clip pose) | plays the clip on any timeline | 4.84 s clip in **12.3 MB**: about 800x smaller than a PLY per frame (121 x 81.3 MB) |
-| `Hexels3D` | the fallback points | planar hexagons | stock draws only the centre points (speed not measured) |
-| `DepthVideoStream` (10-bit lossless AV1 depth) | not drawn | exact 10-bit codes: colormapped in `Spatial2DView`, depth cloud under a `Pinhole` in `Spatial3DView`; native and web | 11.7 kB per frame against 28.0 kB as PNG (**2.4x**) and 98.3 kB raw (**8.4x**); decode 0.6 to 1.2 ms per frame native, 5.3 ms on an iPad (640x480) |
-| AV1 `VideoStream` on Linux arm64 | "Failed to decode" ([#7755](https://github.com/rerun-io/rerun/issues/7755)) | decodes (`re_rav1d`) | **works** against fails (speed not measured) |
-| iPad and iPhone (WebKit) | WebGL | WebGPU when WebKit offers it, so splats use the compute renderer; desktop Safari stays on WebGL | clean splats instead of a warning and speckles (iPad mini 8; not timed) |
-| A stalled live reader (background tab, sleeping iPad) | blocks the logger and every other viewer | skips its oldest messages after 1 s | the logger and other viewers keep running |
+Beyond the GIFs:
 
-**Costs.** The web build is 17.8 MB brotli against 10.6 MB for stock 0.44.0 (+7.2 MB; depth video is 0.3 MB of it). A
-depth-video step is set per capture (unit = max depth / 1023): ARKitScenes 47115416 has 9.48 mm steps, a 4.74 mm
-maximum error against the source millimetres. The decoded codes are exact.
+- **Previews.** For SOG, SOG LOD and animated SOG, stock draws only the `GaussianSplats3D` preview stored beside the
+  payload (every k-th splat, at most 16,384 rows; animated SOG: the mid-clip pose). Animated SOG plays on any timeline.
+- **SOG LOD rule.** Per region, the coarsest level whose 90th-percentile splat projects to at most 1 px
+  (`GSPLAT_LOD_PX`). At 1 px some sets soften slightly (Skatepark: 0.5 px is safe and gives 1.9x). On a 5.0M-splat scan,
+  wide views are 5.3x to 8.6x faster on five machines and close views 1.2x to 1.7x; small scenes such as Garden gain
+  almost nothing. Cost on that scan: the file is 2.81x a plain SOG, and the GPU scene buffers take 2.34 GB against 1.18 GB.
+- **Depth step.** Codes are linear with a step per capture (maximum depth / 1023): 9.48 mm in the GIF's recording, so
+  up to 4.74 mm from the source millimetres. The decoded codes are exact. Sizes and decode times:
+  [depth-video-viewer, Measurements](../depth-video-viewer/README.md#measurements).
+- **iPad and iPhone.** WebGPU when WebKit offers it, so splats use the compute renderer; stock 0.44 sends every WebKit
+  browser to WebGL. Desktop Safari stays on WebGL.
+- **Live proxy.** A stalled reader (a background tab, a sleeping iPad) no longer blocks the logger and every other
+  viewer; after 1 s it skips its oldest messages ([limits](#rerun-patches)).
 
 <details>
 <summary>Where the numbers come from</summary>
 
-- **Splat speed**: `packages/gsplat-rust-renderer/README.md`, "Measurements" (viewer with a moving eye at `f9c949cc`,
-  1080p, RTX 5090; stock = Rerun's native renderer) and "Web viewer" (headless Chromium, RTX 5090, stock 0.42.0 web viewer).
-- **SOG LOD**: PR #796 (`gsplat probe`, ms per fresh splat frame at 1920x1080, LOD level set against the plain SOG
-  recording, both in the canonical viewer). RTX 5090 14.54 -> 2.29 ms, RTX 3060 5.30x, GB10 6.93x, M4 7.46x, M5 Pro 8.63x.
-- **SOG LOD, Skatepark**: the gsplat LOD work's `lod-bench` (2026-11-25, RTX 3060, 1920x1080, offline renderer, levels
-  1 and coarser, threshold 1 px), overview camera: 4.09M rows in 37.2 ms with LOD off, 0.72M rows in 10.2 ms with LOD on.
-  The same work found that LOD saves nothing on Garden (it draws 97 % of the rows). The GIF shows the set's PlayCanvas
-  levels with `GSPLAT_LOD_MODE=off` (left) and the default (right) on the same camera path.
-- **Hexels**: the public Honeycomb-Surfels checkpoints (Kaushik, Paul, Yuille; Hugging Face `jhu-ccvl/Hexels`),
-  `hexels_v3-sh3_fixed-sfm` on Mip-NeRF 360 Garden, exported with `packages/hexels` (`hexels_bench.apis.export`).
-- **SOG size**: computed for this README. `skull.sog` is 5,431,881 B for 246,821 splats with SH degree 3. The same
-  splats as a 3DGS PLY take 62 float32 per splat: 61,211,608 B.
-- **ASOG size**: computed for this README from the 4DAnyone `asog.rrd` of Pexels clip 2785536: 12,295,749 B for
-  328,000 Gaussians (SH degree 3), 4.84 s at 25 fps. One 3DGS PLY of 328,000 Gaussians is 81,344,000 B.
-- **Depth video**: ARKitScenes 47115416 demo (2026-11-27, `canonical-viewer-demo/sizes-compare.json` on the NAS
-  scratch): 1,499 frames of 256x192, the same frames as AV1 lossless (libaom, GOP 10), the source PNGs and raw u16.
-  Native decode: the 10-capture ARKitScenes depth sample report (arkit_depth, `re_rav1d` with asm). Web decode:
-  canonical-viewer PR 5b (re_rav1d in wasm, one thread, a 640x480 lossless depth clip: iPad 5.3, iPhone 6.6, Chromium
-  7.6 ms per frame, all exact). Over the four ARKitScenes v2 depth layers, the sample extrapolates 1,954 GB -> about 1,055 GB.
-- **Web build size**: canonical-viewer PR 5b.
-- **iPad**: the WebKit patch PR (iPad mini 8, iPadOS 27.2.1, the 4DAnyone catalog segment, before and after the patch).
+- **7.3x (splats)**: [gsplat-rust-renderer, Measurements](../gsplat-rust-renderer/README.md#measurements): viewer frame
+  with a moving eye at `f9c949cc`, 1080p, RTX 5090, against stock's native renderer: Lego 1.88 ms against 13.6 ms
+  (7.3x), Garden (5.2M splats) 7.12 ms against 291 ms (41x). The web pairs, headless Chromium on the same GPU, are
+  against the **stock 0.42.0** web viewer: 2.7 ms against 28.9 ms (325k-splat Lego) and 2.7 ms against 326 ms (2.9M
+  splats) ([Web viewer](../gsplat-rust-renderer/README.md#web-viewer)).
+- **11x (SOG)**: an estimate. `skull.sog` is 5,431,881 B for 246,821 splats with SH degree 3; the same splats as a
+  binary 3DGS PLY need 62 float32 per splat, a 61,211,608 B vertex payload.
+- **12.3 MB (animated SOG)**: the embedded `.asog` payload, 12,295,749 B (its `.rrd` is 12,934,456 B), for 328,000
+  Gaussians (SH degree 3) over 4.84 s at 25 fps. As an estimate, 121 full binary PLY snapshots of 328,000 rows would be
+  9.84 GB, about 800x more.
+- **3.6x (SOG LOD)**: the LOD work's `lod-bench` on the Skatepark set (2026-11-25, RTX 3060, 1920x1080, offline
+  renderer, levels 1 and coarser, 1 px), overview camera: 4.09M rows in 37.2 ms with LOD off, 0.72M rows in 10.2 ms
+  with LOD on. The same work measured that LOD draws 97 % of the rows on Garden. 5.3x to 8.6x and the costs:
+  [#796](https://github.com/rerun-io/examples-monorepo/pull/796) (`gsplat probe`, ms per fresh splat frame at
+  1920x1080, the level set against the plain SOG recording; RTX 5090 14.54 to 2.29 ms; RTX 3060 5.30x, GB10 6.93x,
+  M4 7.46x, M5 Pro 8.63x).
+- **2.4x (depth)**: Arrow chunk bytes of the same 1,499 frames, 17.5 MB as AV1 against 42.0 MB as the source PNGs
+  ([Measurements](../depth-video-viewer/README.md#measurements) also gives raw u16 and on-disk sizes).
+- **iPad**: [#876](https://github.com/rerun-io/examples-monorepo/pull/876), before and after the patch on an iPad
+  mini 8 (iPadOS 27.2.1).
 </details>
-
-`rerun-canonical` leaves out analytics, the OSS server (`rerun server`: the catalog server stays on stock `rerun`) and
-`--serve-web`. A recording with no extension data renders pixel-identical in both viewers (`tests/test_stock_parity.py`).
 
 ## Use
 
-`rerun-canonical` takes every stock `rerun` argument. The fleet installs it beside stock `rerun`.
+`rerun-canonical` is the stock `rerun` command line with the extensions. Its entry points:
 
 ```bash
 rerun-canonical recording.rrd                     # native viewer
@@ -103,10 +92,14 @@ rerun-canonical mcp                               # MCP server for agents
 rerun-canonical rrd stats recording.rrd           # the stock rrd tools
 ```
 
+It leaves out analytics, the OSS server (`rerun server`: the catalog server stays on stock `rerun`) and `--serve-web`.
+
+- **Install**: the fleet installs the conda package `rerun-canonical` beside stock `rerun`.
 - **Python**: `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`.
 - **Gradio**: apps embed the canonical web viewer through ai-demos' conda `gradio-rerun-canonical`.
 - **Pages**: `/rerun-viewer/embed.js` opens the canonical web viewer on every page without an installed `data-version`.
-- **Stills and videos**: the `rerun-viewer-validation` skill's scripts use `rerun-canonical` when it is on PATH.
+- **Stills and videos**: the `rerun-viewer-validation` skill's scripts default to `--rerun-bin rerun`; pass
+  `--rerun-bin rerun-canonical`.
 
 From the repository root:
 
@@ -138,20 +131,19 @@ protocol: `packages/gsplat-rust-renderer/docs/architecture.md`.
 `rust/crates/web` is the web entry point. It installs the same hooks before JavaScript constructs the stock
 `WebHandle`, so pages keep the stock `@rerun-io/web-viewer` API. gsplat's page flags still work:
 `force_no_subgroups=1`, `profile=1`. The compute renderer needs WebGPU subgroups (Chrome or Edge 134+); without them
-gsplat falls back to Rerun's splat renderer. On the web, depth video uses the same decoder (`re_rav1d`, no asm, one
-thread, on the viewer's thread) and gives the same exact codes. The web build is 17.8 MB brotli (stock 0.44.0:
-10.6 MB); depth video adds 0.3 MB of it.
+gsplat falls back to Rerun's splat renderer. Depth video uses the same decoder as native (`re_rav1d`, no asm, one
+thread, on the viewer's thread) and gives the same exact codes.
+
+Size: 17.77 MB brotli, of which depth video is 0.30 MB ([#847](https://github.com/rerun-io/examples-monorepo/pull/847)),
+against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/rerun-io/examples-monorepo/pull/835)).
 </details>
 
 ## Extensions
 
-An extension is a library crate that exports `pub const EXTENSION`, listed in `canonical_viewer::EXTENSIONS`
-(`rust/crates/app/src/lib.rs`).
-
-| Extension | Crate | Adds | Goldens |
+| Extension | Crate | Device needs, replaced fallbacks | Goldens |
 |---|---|---|---|
-| `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | compute Gaussian-splat renderer; `Spatial3DView` visualizers for `GaussianSplats3D` (compute), `Hexels3D`, SOG, SOG LOD and animated SOG; device needs: `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
-| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | `DepthVideoStream` (depth as AV1 10-bit monochrome lossless video, exact 10-bit codes) in `Spatial2DView` (colormapped image) and `Spatial3DView` (depth cloud under a `Pinhole`); no device needs | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
+| `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
+| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
 
 ## Kinds of viewer change
 
@@ -163,8 +155,10 @@ An extension is a library crate that exports `pub const EXTENSION`, listed in `c
 
 Design: `/mnt/nas/ssd-8tb/scratch/canonical-viewer/DESIGN.md`.
 
+## How it works
+
 <details>
-<summary>How it works</summary>
+<summary>Hooks, device needs and the patched checkout</summary>
 
 `patches/re_viewer-0.44.0-extension-hooks.patch` adds two hooks to `re_viewer`, at the two places every viewer
 (native, headless, web) passes through: the device request in `wgpu_options()` (it receives the adapter and Rerun's
@@ -224,15 +218,14 @@ The stalled-proxy-reader patch has two limits:
 
 ## Distribution
 
-| Surface | How |
-|---|---|
-| Native, any machine | the conda package `rerun-canonical` (`recipe/recipe.yaml`), installed by the fleet beside stock `rerun`; stock `rerun` stays the catalog server and the SDK's own CLI |
-| Python spawn | `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`; the SDK warns when the viewer's release differs from its own |
-| Stills, videos, posters | the `rerun-viewer-validation` skill's scripts default to `rerun-canonical` when it is on PATH |
-| Web pages | `canonical-viewer-web-build`, then agent-fleet `rerun_viewer_install <tag>-canonical-<sha7> --from-dir <out> --canonical`: embed.js opens it on every page without an installed `data-version` |
+One conda package, `rerun-canonical`, for linux-64, linux-aarch64 and osx-arm64, published from ai-demos. Pages get the
+web build through agent-fleet's shared viewer.
 
 <details>
-<summary>Build the package and release it</summary>
+<summary>Build, publish and release</summary>
+
+The recipe is `recipe/recipe.yaml`; stock `rerun` stays the catalog server and the SDK's own CLI. The SDK warns when the
+viewer's release differs from its own.
 
 Build the package from the repo root on each platform (linux-64, linux-aarch64, osx-arm64). brush-src builds first:
 the gsplat Cargo workspace names Brush crates, and rattler-build gives later recipes the earlier outputs.
@@ -251,6 +244,9 @@ uploads them to prefix.dev/ai-demos (osx-arm64 through its Mac mini staging). A 
 moves that commit (ai-demos README, "Canonical viewer"); after the upload, a pull request here moves the
 `gradio-rerun-canonical` pins in `[feature.common]` and `[feature.fdanyone-rerun]`. The ai-demos web build uses thin
 LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonical-viewer-web-build` here (110 MB).
+
+For pages, run `canonical-viewer-web-build`, then agent-fleet
+`rerun_viewer_install <tag>-canonical-<sha7> --from-dir <out> --canonical`.
 </details>
 
 ## Tests
@@ -277,10 +273,23 @@ LTO to fit 16 GB hosted runners, so its wasm (158 MB) is larger than a `canonica
 <details>
 <summary>How the GIFs were made</summary>
 
-Captured from `rerun-canonical` 0.44.0 and stock `rerun` 0.44.0 with the `rerun-viewer-validation` skill's
-`rrd_to_video.py`: RTX 5090 (Vulkan) for the splats, LOD, hexels and depth video; a DGX Spark (GB10, linux-aarch64, stock =
-conda-forge `rerun-sdk` 0.44.0) for AV1. Splat scenes turn under a fixed eye. Sources: nerfbaselines' pretrained
-NeRF-synthetic Lego, PlayCanvas engine `examples/assets/splats/skull.sog`, the PlayCanvas Skatepark streamed SOG
-(`code.playcanvas.com/examples_data/example_skatepark_03`), the Hexels Garden checkpoint, the 4DAnyone ASOG of Pexels
-clip 2785536, and ARKitScenes capture 47115416.
+Captured with the `rerun-viewer-validation` skill's `rrd_to_video.py`, from `rerun-canonical` 0.44.0 and stock
+`rerun` 0.44.0 (`--rerun-bin rerun-canonical` or `--rerun-bin rerun`). The splats, LOD, hexels and depth video come
+from an RTX 5090 (Vulkan). AV1 comes from a DGX Spark (GB10, linux-aarch64), where stock is conda-forge `rerun-sdk`
+0.44.0. Splat scenes turn under a fixed eye. The LOD GIF runs one binary twice on the same camera path:
+`GSPLAT_LOD_MODE=off` (left) and the default (right).
+
+```bash
+python rrd_to_video.py --rrd scene.rrd --rbl scene.rbl --rerun-bin rerun-canonical --timeline frame --fps 15 \
+  --size 960x720 --keep-frames --out scene.mp4      # then ffmpeg: crop, palettegen/paletteuse to GIF
+```
+
+Public inputs:
+- Lego: [NerfBaselines pretrained Gaussian splatting](https://nerfbaselines.github.io/m-gaussian-splatting) (NeRF-synthetic).
+- Skull: [PlayCanvas engine `skull.sog`](https://github.com/playcanvas/engine/blob/main/examples/assets/splats/skull.sog).
+- Skatepark: [PlayCanvas streamed SOG](https://code.playcanvas.com/examples_data/example_skatepark_03/lod-meta.json).
+- Hexels: [Honeycomb-Surfels checkpoints](https://huggingface.co/jhu-ccvl/Hexels) ([paper](https://arxiv.org/abs/2610.37668)),
+  `hexels_v3-sh3_fixed-sfm` on Mip-NeRF 360 Garden (139k hexels), exported with `packages/hexels`.
+- Animated SOG: the 4DAnyone person of [Pexels clip 2785536](https://www.pexels.com/video/woman-doing-a-jump-rope-exercise-2785536/).
+- Both room GIFs (AV1, depth video): [ARKitScenes](https://github.com/apple/ARKitScenes) capture 47115416.
 </details>
