@@ -155,6 +155,16 @@ pub struct PgoRun {
     pub iterations: usize,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgoReview {
+    pub current: FrameId,
+    pub before: Vec<[f64; 3]>,
+    pub after: Vec<[f64; 3]>,
+    pub edges: Vec<[usize; 2]>,
+    pub fixed: Vec<bool>,
+    pub solve_ns: u64,
+}
+
 /// What the PGO has done: the runs, the corrections, the epoch.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PgoState {
@@ -165,6 +175,7 @@ pub struct PgoState {
     /// The pose each moved keyframe had before its first correction (the
     /// window's final pose); culled keyframes leave.
     pub raw: BTreeMap<FrameId, Se3<f64>>,
+    pub(super) reviews: Option<Vec<PgoReview>>,
 }
 
 impl PgoState {
@@ -194,7 +205,9 @@ impl MapBackend {
             ),
             loops.config(),
         );
+        let started = std::time::Instant::now();
         let solved = graph.solve();
+        let solve_ns = crate::duration_ns(started);
         let Some(loops) = self.loops.as_mut() else {
             return false;
         };
@@ -211,6 +224,16 @@ impl MapBackend {
             }
         };
         let moved: Vec<FrameId> = apply(&mut self.map, &graph, &poses, &mut loops.pgo.raw);
+        if let Some(reviews) = &mut loops.pgo.reviews {
+            reviews.push(PgoReview {
+                current: detection.current,
+                before: graph.copy.iter().map(|pose| pose.translation.into()).collect(),
+                after: poses.iter().map(|pose| pose.translation.into()).collect(),
+                edges: graph.edges.iter().map(|edge| [edge.from, edge.to]).collect(),
+                fixed: graph.fixed,
+                solve_ns,
+            });
+        }
         loops.pgo.runs.push(PgoRun {
             current: detection.current,
             candidate: detection.candidate,

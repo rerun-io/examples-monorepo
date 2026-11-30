@@ -30,6 +30,7 @@ from slam_rs.gba_log import log_map_result
 from slam_rs.landmark_colors import LandmarkColors
 from slam_rs.map_loops import PGO_CORRECTION_COLOR, PGO_CORRECTIONS_ENTITY, RUN_ENTITY, correction_segments, log_loops, log_pose_graph
 from slam_rs.map_point_blocks import MapPointBlocks
+from slam_rs.stage_diagnostics import StageDiagnostics
 from slam_rs.tracking import DropReason, Lockstep
 from slam_rs.trajectory import MIN_ASSOCIATED_POSES, AteResult, PoseLog, Trajectory, ate
 
@@ -214,6 +215,7 @@ class VioLogger:
     the base camera's own pixels."""
     columns: ColumnLog = field(default_factory=ColumnLog)
     """The rows not sent yet, and the recording they go to."""
+    diagnostics: StageDiagnostics | None = None
     corrections_shown: bool = False
     """Whether pose-graph corrections are drawn from the last map read on (:meth:`_log_corrections`)."""
     poses: PoseLog = field(default_factory=PoseLog)
@@ -244,6 +246,7 @@ class VioLogger:
     """Estimator time of the last map-keyframes draw; None before the first."""
     map_points_t_ns: int | None = None
     """Estimator time of the last map-points draw; None before the first."""
+    last_local_cloud_ns: int | None = None
     map_keyframes_every_ns: int = MAP_KEYFRAMES_EVERY_NS
     """Least video time between two map-keyframes draws (:data:`MAP_KEYFRAMES_EVERY_NS`)."""
     map_points_every_ns: int = MAP_POINTS_EVERY_NS
@@ -295,14 +298,19 @@ class VioLogger:
         t: int = self.video_t_ns(result.t_ns)
         self._log_keypoints(frame, t, colors)
         self._log_window(snapshot, t)
-        self.columns.static_once(f"{VIO_RUN_ENTITY}/landmarks", lambda: rr.Points3D.from_fields(radii=LANDMARK_RADIUS_M))
-        self.columns.add_batch(f"{VIO_RUN_ENTITY}/landmarks", rr.Points3D.columns, t, positions=snapshot.landmark_positions,
-                               colors=self.landmark_colors.lookup(snapshot.landmark_ids, LANDMARK_COLOR))
+        if self.diagnostics is None or self.last_local_cloud_ns is None or t - self.last_local_cloud_ns >= 100_000_000:
+            limit: int | None = 1500 if self.diagnostics is not None else None
+            self.columns.static_once(f"{VIO_RUN_ENTITY}/landmarks", lambda: rr.Points3D.from_fields(radii=LANDMARK_RADIUS_M))
+            self.columns.add_batch(f"{VIO_RUN_ENTITY}/landmarks", rr.Points3D.columns, t, positions=snapshot.landmark_positions[:limit],
+                                   colors=self.landmark_colors.lookup(snapshot.landmark_ids[:limit], LANDMARK_COLOR))
+            self.last_local_cloud_ns = t
         if map_delta is not None:
             self._log_map_delta(map_delta, snapshot.t_ns)
             map_keyframes: Int64[ndarray, " k"] = map_delta.map_keyframes.t_ns
             self.map_keyframe = int(map_keyframes[-1]) if len(map_keyframes) else None
         self._log_scalars(snapshot, elapsed_ms, t)
+        if self.diagnostics is not None:
+            self.diagnostics.estimator(snapshot, t)
         if self.framesets % ATE_EVERY == 0 and len(self.ground_truth):
             # The only two readers of the whole estimate, and the reason it is
             # not built every frameset: three arrays over lists that grow with
@@ -331,6 +339,7 @@ class VioLogger:
     def _log_keypoints(self, frame: _core.FlowFrame, t: int, colors: list[UInt8[ndarray, "ch cw 3"]] | None) -> None:
         """Each camera's tracked keypoints on its base camera, in that camera's pixels; with ``colors``, a new track's
         landmark also takes the image's colour under its keypoint (:class:`LandmarkColors`)."""
+        camera0_new_ids: Int64[ndarray, " n0"] = np.empty(0, dtype=np.int64)
         for index, (position, scale) in enumerate(zip(self.camera_positions, self.keypoint_scale, strict=True)):
             ids: Int64[ndarray, " n_tracks"] = frame.ids(index)
             tracked: Float32[ndarray, "n_tracks 2"] = frame.positions(index)
@@ -338,8 +347,12 @@ class VioLogger:
                 self.landmark_colors.remember(ids, tracked, colors[index], self.tracked_resolution[index])
             entity: str = f"{camera_entity(position)}/keypoints"
             self.columns.static_once(entity, lambda radius=KEYPOINT_RADIUS_PX * scale: rr.Points2D.from_fields(radii=radius))
-            self.columns.add_batch(entity, rr.Points2D.columns, t, positions=tracked if scale == 1.0 else tracked * np.float32(scale),
-                                   colors=track_colors(ids))
+            positions: Float32[ndarray, "n_tracks 2"] = tracked if scale == 1.0 else tracked * np.float32(scale)
+            self.columns.add_batch(entity, rr.Points2D.columns, t, positions=positions, colors=track_colors(ids))
+            if self.diagnostics is not None:
+                if index == 0:
+                    camera0_new_ids = ids[len(ids) - frame.num_new(0) :]
+                self.diagnostics.frontend(frame, index, position, ids, positions, camera0_new_ids, t)
 
     def _draw_slot(
         self, family: SlotFamily, k: int, t_ns: int, pose: Float64[ndarray, " 7"], color: tuple[int, int, int, int], t: int, *, pictures: bool
@@ -442,7 +455,7 @@ class VioLogger:
         otherwise or with the back end off. Never waits for the back end."""
         return vio.map_delta(self.map_point_blocks.revision) if self.map_is_due(snapshot) else None
 
-    def log_final_map(self, map_snapshot: _core.MapSnapshot, t_ns: int) -> None:
+    def log_final_map(self, map_snapshot: _core.MapSnapshot, t_ns: int, *, include_graph: bool = True) -> None:
         """Draw the map once more after the run's flush, keyframes and points, so the recording ends on the final map.
 
         Args:
@@ -460,7 +473,8 @@ class VioLogger:
         self.columns.add_batch(MAP_POINTS_ENTITY, rr.Points3D.columns, t, positions=map_snapshot.points_world,
                                colors=self.landmark_colors.lookup(map_snapshot.point_ids, MAP_POINT_COLOR))
         self.map_points_t_ns = t_ns
-        log_pose_graph(map_snapshot, self.columns, t)
+        if include_graph:
+            log_pose_graph(map_snapshot, self.columns, t)
         self.flush()
 
     def log_final_alignment(self, final: Trajectory) -> None:
@@ -708,6 +722,8 @@ class VioStage:
             self.times.add("imu", frontend["imu"])
             self.times.add("estimator", calls[-1] - flow - frontend["imu"])
         self.bootstrap.log_new(vio)
+        if self.logger.diagnostics is not None:
+            self.logger.diagnostics.input_imu(frameset)
 
     def tracked(self, held: Frameset, result: _core.VioResult) -> None:
         """Log a result with the keypoints and timestamp of its own input frame."""
@@ -726,7 +742,12 @@ class VioStage:
         final: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
         last_t_ns: int | None = self.logger.poses.last_t_ns()
         if final is not None and last_t_ns is not None:
-            self.logger.log_final_map(final, last_t_ns)
+            diagnostics: StageDiagnostics | None = self.logger.diagnostics
+            if diagnostics is None:
+                self.logger.log_final_map(final, last_t_ns)
+            else:
+                diagnostics.backend(final, self.logger.cam_time_offset_ns)
+                log_pose_graph(final, self.logger.columns, self.logger.video_t_ns(last_t_ns))
         self.bootstrap.log_new(self.lockstep.vio)
         self.logger.flush()
 
@@ -741,8 +762,16 @@ class VioStage:
         if len(final):
             self.logger.log_final_alignment(final)
             if map_result is not None:
-                log_map_result(map_result, self.logger.columns, self.logger.video_t_ns(int(final.t_ns[-1])))
-        self.logger.flush()
+                last_t_ns: int = int(final.t_ns[-1])
+                t_ns: int = self.logger.video_t_ns(last_t_ns)
+                if self.logger.diagnostics is not None:
+                    snapshot: _core.MapSnapshot | None = self.lockstep.vio.map_snapshot()
+                    if snapshot is not None:
+                        self.logger.log_final_map(snapshot, last_t_ns, include_graph=False)
+                    self.logger.diagnostics.gba(map_result, t_ns)
+                self.logger.columns.drain()
+                log_map_result(map_result, self.logger.columns, t_ns)
+        self.logger.columns.drain()
 
     def summary(self) -> str:
         """One line on what the stage did, for the end of a run; the run that tracked nothing still names its IMU-uncovered framesets."""

@@ -9,7 +9,9 @@ framesets, so the memory stays bounded on a four-hour run.
 Rows carry their own stamp on ``video_time``: nothing reads the global time cursor.
 """
 
+from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
@@ -55,6 +57,8 @@ class ColumnLog:
     """Held rows by entity path, archetype and mode, in the order they first came."""
     styled: set[str] = field(default_factory=set)
     """Entities whose static style (:meth:`static_once`) is already logged."""
+    writer: Executor | None = None
+    pending: deque[Future[None]] = field(default_factory=deque)
 
     def static_once(self, entity: str, style: Callable[[], rr.AsComponents]) -> None:
         """Log what every row of ``entity`` shares (a radius, a colour) once, static, the first time it is asked for.
@@ -105,7 +109,23 @@ class ColumnLog:
 
     def flush(self) -> None:
         """Send every held row, one ``send_columns`` per entity and archetype, and forget them."""
-        for (entity, _, mode), held in self.rows.items():
+        batches: dict[tuple[str, str, RowMode], EntityRows] = self.rows
+        self.rows = {}
+        if self.writer is None:
+            self._send(batches)
+        elif batches:
+            if len(self.pending) >= 2:
+                self.pending.popleft().result()
+            self.pending.append(self.writer.submit(self._send, batches))
+
+    def drain(self) -> None:
+        """Flush pending batches and propagate errors before the recording closes."""
+        self.flush()
+        while self.pending:
+            self.pending.popleft().result()
+
+    def _send(self, batches: dict[tuple[str, str, RowMode], EntityRows]) -> None:
+        for (entity, _, mode), held in batches.items():
             if not held.t_ns:
                 continue
             times: Int64[ndarray, " n"] = np.asarray(held.t_ns, dtype=np.int64)
@@ -115,7 +135,6 @@ class ColumnLog:
             else:
                 columns = held.columns_of(**{name: _joined(values) for name, values in held.fields.items()}).partition(held.counts)
             rr.send_columns(entity, indexes=[rr.TimeColumn(TIMELINE, duration=times.astype("timedelta64[ns]"))], columns=columns, recording=self.recording)
-        self.rows.clear()
 
     def _held(self, entity: str, columns_of: ColumnsOf, mode: RowMode) -> EntityRows:
         key: tuple[str, str, RowMode] = (entity, columns_of.__qualname__, mode)

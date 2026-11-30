@@ -589,6 +589,38 @@ class VioSnapshot:
     """
 
     @property
+    def lm_cost_components(self) -> tuple[float, float, float] | None:
+        """Visual, IMU and prior objective terms at the last accepted step."""
+
+    @property
+    def vel_bias(self) -> tuple[list[float], list[float], list[float]] | None:
+        """World velocity, gyro bias and accelerometer bias at the newest state."""
+
+    @property
+    def imu_span(self) -> tuple[int, list[float], list[float], list[float], list[float], list[float], list[float]] | None:
+        """Duration, rotation, position, velocity, variance and the predicted pose."""
+
+    @property
+    def cam0_support(self) -> tuple[int, int]:
+        """Connected and total camera-zero observations at the keyframe decision."""
+
+    @property
+    def took_keyframe(self) -> bool:
+        """Whether the estimator admitted this frame as a keyframe."""
+
+    @property
+    def keyframe_vote(self) -> bool:
+        """Whether the camera-zero support and spacing gates voted for a keyframe."""
+
+    @property
+    def evictions(self) -> list[tuple[int, str]]:
+        """Evicted keyframe timestamps and reasons."""
+
+    @property
+    def window_counts(self) -> tuple[int, int, int]:
+        """Full states, pose-only states, and frames since the latest keyframe."""
+
+    @property
     def t_ns(self) -> int:
         """Frameset timestamp of the newest state in the window."""
 
@@ -835,6 +867,15 @@ class Vio:
         the call asks for a new one from ``since``; :meth:`flush` makes it current.
         """
 
+    def enable_map_reviews(self) -> None:
+        """Retain compact loop and PGO diagnostics for the layer writer."""
+
+    def loop_reviews(self) -> list[tuple[int, int | None, int, list[int], list[tuple[int, list[float]]]]]:
+        """Loop query and candidate stamps, counts, and verified query-side pixels."""
+
+    def pgo_reviews(self) -> list[tuple[int, list[list[float]], list[list[float]], list[list[int]], list[bool], int]]:
+        """Per-solve before/after positions, edges, fixed-node mask and time."""
+
     def map_snapshot(self) -> MapSnapshot | None:
         """A copy of the persistent keyframe map and the back end's counters at one moment; None when ``backend.enabled`` is off (the default).
 
@@ -850,6 +891,10 @@ class VioConfig:
 
     def __init__(self) -> None:
         """Default VIO configuration."""
+
+    @property
+    def keyframe_vote_threshold(self) -> float:
+        """Camera-zero support threshold for a keyframe vote."""
 
     @staticmethod
     def from_json(text: str) -> VioConfig:

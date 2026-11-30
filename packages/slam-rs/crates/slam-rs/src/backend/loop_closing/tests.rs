@@ -1152,7 +1152,11 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
         let loops = backend.loops.as_ref().unwrap();
         let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images);
         let initial = loops.initial_matches(&query, A).unwrap();
-        backend.validate(&mut query, A, initial).unwrap()
+        let mut stages = LoopStages {
+            initial_matches: initial,
+            ..LoopStages::default()
+        };
+        backend.validate(&mut query, A, &mut stages).unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();

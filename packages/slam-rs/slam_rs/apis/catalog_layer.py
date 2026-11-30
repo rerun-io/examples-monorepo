@@ -1,17 +1,22 @@
 """Run one catalog segment and replace its single slam_rs results layer."""
 
 import dataclasses
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 from time import perf_counter
 from typing import Literal
 
 from dataforge.writing import atomic_recording
 from rerun.catalog import DatasetEntry, OnDuplicateSegmentLayer
+from simplecv.catalog_layers import register_named_blueprint
 from simplecv.catalog_video_reader import DecodeDevice, DecodeRequest, select_decode_device
 from simplecv.run_record import RunStart, start_run, write_run_record
 
 from slam_rs import BackendRequest, _core
+from slam_rs.catalog_blueprints import OVERVIEW, catalog_blueprints, save_named_blueprint
 from slam_rs.catalog_feed import (
     ROBOCAP_RIG,
     CatalogSegment,
@@ -45,6 +50,8 @@ class Config:
     detail: LayerDetail = "full"
     """``full``: the layer also holds what the run saw frameset by frameset (keypoints, window, landmarks, map, counters),
     from the same single run; ``poses``: both runs' paths alone."""
+    stage_blueprints: bool = False
+    """Publish seven named stage layouts alongside a full-detail result."""
     mask_entity: str | None = None
     """Segmentation masks, read from a layer of the segment: the name of each camera's mask entity under its ``pinhole``
     (e.g. ``people_mask`` reads ``<camera>/pinhole/people_mask``). The frontend neither detects nor keeps tracks where a
@@ -55,6 +62,8 @@ def main(config: Config) -> None:
     """Track the complete segment before publishing any replacement."""
     if Path(config.segment).name != config.segment:
         raise ValueError("segment ID must not contain path separators")
+    if config.stage_blueprints and config.detail != "full":
+        raise ValueError("stage blueprints require a full-detail layer")
     settings: SlamConfig = load_slam_config()
     dataset_name: str = config.segment.split("__", 1)[0]
     is_robocap: bool = dataset_name == "robocap"
@@ -67,6 +76,11 @@ def main(config: Config) -> None:
     if dataset is None:
         raise ValueError(f"{config.segment}: catalog resolution returned no dataset handle")
     output: Path = config.output_dir.resolve() / f"{config.segment}.rrd"
+    if config.stage_blueprints or output.exists():
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output = Path(mkdtemp(prefix=f"{config.segment}-", dir=output.parent)) / output.name
+        # Spark opens the finished files by path under its own user account.
+        output.parent.chmod(0o755)
     decode_device: DecodeDevice = select_decode_device(config.decode_device)
     print(f"Loading {config.segment}: video index, then chunked reads, decode={decode_device}", flush=True)
     started: float = perf_counter()
@@ -82,17 +96,33 @@ def main(config: Config) -> None:
         print(f"{config.segment}: profile={config.profile}, backend={backend}, decode={decode_device}, load={load_s:.1f}s, "
               f"{len(feed.frame_t_ns)} framesets, cameras={feed.camera_positions}", flush=True)
         # Every row goes into the temporary file; a refused run leaves the registered layer as it was.
-        with atomic_recording(output, recording_id=config.segment, send_properties=False) as rec:
+        with (
+            atomic_recording(output, recording_id=config.segment, send_properties=False, optimize=config.stage_blueprints) as rec,
+            (ThreadPoolExecutor(max_workers=1, thread_name_prefix="slam-rrd") if config.stage_blueprints else nullcontext()) as writer,
+        ):
             layer: LayerRun = track_layer(rec, feed, vio, config_text=config_text, calibration=calibration, run_gba=True,
                                           detail=config.detail, profile=config.profile,
-                                          animate_base_rig=not segment.has_ground_truth, strict=True)
+                                          animate_base_rig=not segment.has_ground_truth, strict=True,
+                                          stage_blueprints=config.stage_blueprints, writer=writer)
             write_run_record(rec, run_start.finish(POSE_SOURCE, config.segment))
         run: SegmentRun = layer.run
         if run.gba_failure is not None:
             print(f"global BA: failed: {run.gba_failure}; the final run is re-anchored on the map after loops and PGO", flush=True)
         for drop in run.dropped:
             print(f"Dropped frameset {drop.t_ns}: {drop.reason}", flush=True)
+        blueprint_files: list[tuple[str, Path]] = []
+        if config.stage_blueprints:
+            for index, (name, blueprint) in enumerate(catalog_blueprints(feed.camera_positions, tuple(range(feed.rig_cameras)))):
+                path: Path = output.parent / f"stage-{index}.rbl"
+                save_named_blueprint(blueprint, dataset_name, path)
+                path.chmod(0o644)
+                blueprint_files.append((name, path))
+    output.chmod(0o644)
     dataset.register([output.as_uri()], layer_name=POSE_SOURCE, on_duplicate=OnDuplicateSegmentLayer.REPLACE).wait()
+    for name, path in blueprint_files:
+        register_named_blueprint(dataset, path.as_uri(), name, set_default=False)
+    if blueprint_files:
+        dataset.set_default_blueprint(dataset.get_blueprint_by_name(OVERVIEW))
     print(f"Registered {len(run.estimate)} poses / {run.framesets} framesets, {len(run.dropped)} explained drops; "
           f"{run.wall_s:.1f} s, {run.framesets / run.wall_s:.1f} framesets/s; {output}")
     print(dataset.segment_url(config.segment))

@@ -137,6 +137,10 @@ pub struct Vio {
     inner: slam_rs::Vio<f32>,
 }
 
+type LoopReviewRow = (i64, Option<i64>, usize, [usize; 5], Vec<(usize, [f32; 2])>);
+type PgoReviewRow = (i64, Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[usize; 2]>, Vec<bool>, u64);
+type ImuSpanRow = (i64, [f32; 3], [f32; 3], [f32; 3], [f32; 9], [f32; 3], [f32; 4]);
+
 #[pymethods]
 impl Vio {
     /// Build an f32 pipeline from calibration and configuration.
@@ -461,6 +465,32 @@ impl Vio {
         .map(Some)
     }
 
+    fn enable_map_reviews(&mut self) {
+        self.inner.enable_map_reviews();
+    }
+
+    fn loop_reviews(&self) -> Vec<LoopReviewRow> {
+        self.inner.read_map(|backend| {
+            backend.reviews().0.iter().map(|review| {
+                let stages = review.stages;
+                let counts = [
+                    stages.initial_matches, stages.island_matches, stages.inliers,
+                    stages.reprojection_matches, stages.reprojection_inliers,
+                ];
+                (review.current, review.candidate, review.retrieved, counts, review.inliers.clone())
+            }).collect()
+        }).unwrap_or_default()
+    }
+
+    fn pgo_reviews(&self) -> Vec<PgoReviewRow> {
+        self.inner.read_map(|backend| {
+            backend.reviews().1.iter().map(|review| (
+                review.current, review.before.clone(), review.after.clone(),
+                review.edges.clone(), review.fixed.clone(), review.solve_ns,
+            )).collect()
+        }).unwrap_or_default()
+    }
+
     /// What changed in the map since revision ``since`` (``0``: everything):
     /// every keyframe pose and the loops, and the points of only the keyframes
     /// a write moved since. ``None`` with ``backend.enabled`` off.
@@ -531,6 +561,14 @@ pub struct VioSnapshot {
     lm_lambda: f64,
     lm_error_before: f64,
     lm_error_after: f64,
+    lm_cost_components: Option<(f32, f32, f32)>,
+    vel_bias: Option<slam_rs::estimator::VelBias<f32>>,
+    imu_span: Option<slam_rs::estimator::ImuSpan<f32>>,
+    cam0_support: (usize, usize),
+    took_keyframe: bool,
+    keyframe_vote: bool,
+    evictions: Vec<(i64, &'static str)>,
+    window_counts: (usize, usize, i32),
     num_observations: usize,
     frame_update: &'static str,
     timings: slam_rs::estimator::StageTimings,
@@ -610,6 +648,26 @@ impl VioSnapshot {
                 .lm
                 .last()
                 .map_or(0.0, |step| f64::from(step.error_after)),
+            lm_cost_components: stats.lm.iter().rev().find(|step| step.accepted).map(|step| {
+                (step.vision_error, step.imu_error, step.marg_prior_error)
+            }),
+            vel_bias: window.states.last().and_then(|state| state.vel_bias),
+            imu_span: stats.imu_span,
+            cam0_support: (stats.connected[0], stats.connected[0] + stats.unconnected[0]),
+            took_keyframe: stats.took_keyframe,
+            keyframe_vote: stats.keyframe_vote,
+            evictions: stats.marginalization.as_ref().map_or_else(Vec::new, |value| {
+                use slam_rs::estimator::EvictionReason;
+                value.evictions.iter().map(|eviction| (
+                    eviction.frame_id,
+                    match eviction.reason {
+                        EvictionReason::FeatureRatio => "low feature support",
+                        EvictionReason::DistanceScore => "distance score",
+                        EvictionReason::ForwardVector => "viewing direction",
+                    },
+                )).collect()
+            }),
+            window_counts: (window.states.len(), window.poses.len(), stats.frames_after_kf),
             num_observations: stats.num_observations,
             frame_update: stats.frame_update.as_str(),
             timings: stats.timings,
@@ -624,6 +682,49 @@ impl VioSnapshot {
     #[getter]
     fn t_ns(&self) -> i64 {
         self.t_ns
+    }
+
+    #[getter]
+    fn lm_cost_components(&self) -> Option<(f32, f32, f32)> {
+        self.lm_cost_components
+    }
+
+    #[getter]
+    fn vel_bias(&self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        self.vel_bias.map(|value| (value.vel_w_i.into(), value.bias_gyro.into(), value.bias_accel.into()))
+    }
+
+    #[getter]
+    fn imu_span(&self) -> Option<ImuSpanRow> {
+        self.imu_span.map(|span| (
+            span.dt_ns, span.delta_rotation.into(), span.delta_position.into(), span.delta_velocity.into(),
+            span.variance, span.predicted_pose.translation.into(), span.predicted_pose.rotation.quaternion_xyzw(),
+        ))
+    }
+
+    #[getter]
+    fn cam0_support(&self) -> (usize, usize) {
+        self.cam0_support
+    }
+
+    #[getter]
+    fn took_keyframe(&self) -> bool {
+        self.took_keyframe
+    }
+
+    #[getter]
+    fn keyframe_vote(&self) -> bool {
+        self.keyframe_vote
+    }
+
+    #[getter]
+    fn evictions(&self) -> Vec<(i64, &'static str)> {
+        self.evictions.clone()
+    }
+
+    #[getter]
+    fn window_counts(&self) -> (usize, usize, i32) {
+        self.window_counts
     }
 
     /// Timestamps of the window's frames: `int64[n]`.
@@ -968,6 +1069,10 @@ pub struct VioConfig {
 
 #[pymethods]
 impl VioConfig {
+    #[getter]
+    fn keyframe_vote_threshold(&self) -> f32 {
+        self.inner.vio_new_kf_keypoints_thresh
+    }
     /// Default VIO configuration.
     #[new]
     fn new() -> Self {

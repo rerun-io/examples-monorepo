@@ -31,7 +31,7 @@ use crate::types::{FrameId, LandmarkId};
 pub use anchor::{AnchorError, reanchor, reanchor_arrays};
 pub use covisibility::{CovisibilityGraph, PoseGraphEdge, PoseGraphEdgeKind};
 pub use gba::{GbaDriverError, GbaRig, GbaRun, MapResult};
-pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopEvent, LoopOutcome};
+pub use loop_closing::{LoopClosing, LoopCounts, LoopDetection, LoopEvent, LoopOutcome, LoopReview};
 pub use map::{KeyframeMap, MapKeyframe, MapLandmark, MapStats};
 pub use pgo::{PgoRun, PgoState};
 pub use runner::{BackendCounters, BackendRunner, BackendView, BackendWork};
@@ -233,6 +233,22 @@ impl MapBackend {
     /// The map.
     pub fn map(&self) -> &KeyframeMap {
         &self.map
+    }
+
+    pub fn enable_reviews(&mut self) {
+        if let Some(loops) = &mut self.loops {
+            loops.reviews.get_or_insert_with(Vec::new);
+            loops.pgo.reviews.get_or_insert_with(Vec::new);
+        }
+    }
+
+    pub fn reviews(&self) -> (&[LoopReview], &[pgo::PgoReview]) {
+        self.loops.as_ref().map_or((&[], &[]), |loops| {
+            (
+                loops.reviews.as_deref().unwrap_or_default(),
+                loops.pgo.reviews.as_deref().unwrap_or_default(),
+            )
+        })
     }
 
     /// The covisibility graph.

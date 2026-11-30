@@ -54,6 +54,7 @@ from slam_rs.catalog_layer import log_layer
 from slam_rs.columns import ColumnLog
 from slam_rs.follow_frame import follow_entity
 from slam_rs.landmark_colors import pack_rgba
+from slam_rs.stage_diagnostics import StageDiagnostics
 from slam_rs.tracking import Lockstep, SegmentRun, track
 from slam_rs.trajectory import AteResult, Trajectory, ate, empty_trajectory
 from slam_rs.vio_log import (
@@ -147,6 +148,7 @@ def drive(
     video_entities: tuple[str, ...] = (),
     camera_positions: tuple[int, ...] = (),
     base_downscale: int = 1,
+    stage_diagnostics: bool = False,
 ) -> Logged:
     """Run ``FRAMESETS`` framesets of the synthetic rig through the stage as :func:`slam_rs.catalog_layer.track_layer`
     does (:func:`slam_rs.tracking.track`, :func:`slam_rs.catalog_layer.log_layer`, :meth:`VioStage.finish`), and read
@@ -182,6 +184,7 @@ def drive(
                                   ground_truth=None, colors=colors))
     with rr.RecordingStream("slam-rs-vio-log-test", recording_id=f"vio-log-{output.parent.name}") as recording:
         recording.save(output)
+        columns: ColumnLog = ColumnLog(recording=recording)
         logger: VioLogger = VioLogger(
             cameras=cameras,
             ground_truth=references,
@@ -192,7 +195,8 @@ def drive(
             map_points_every_ns=map_every_ns[1],
             camera_positions=camera_positions,
             base_downscale=base_downscale,
-            columns=ColumnLog(recording=recording),
+            columns=columns,
+            diagnostics=StageDiagnostics(columns, 0.7, 0) if stage_diagnostics else None,
         )
         watch: KeyframeWatch = KeyframeWatch(VioStage(Lockstep(vio), logger))
         tracked: list[int] = [result.t_ns for result in track(framesets, watch.stage.lockstep, watch)]
@@ -207,6 +211,20 @@ def drive(
                   walk_span_ns=(int(frame_t_ns[0]), int(frame_t_ns[-1])), strict=False)
         watch.stage.finish(final_run, None)
     return Logged(rows=read_rows(output), tracked=tracked, logger=logger, recording=output, newest_keyframes=watch.newest)
+
+
+def test_stage_layer_carries_real_estimator_signals_and_track_tails(
+    pipeline: PipelineFactory, camera: CameraFactory, texture: TextureFactory, read_rows: RowsReader, tmp_path: Path,
+) -> None:
+    recorded: Logged = drive(
+        pipeline(2), (camera(0, 0.0), camera(1, 0.1)), empty_trajectory(), texture, tmp_path / "stages.rrd", read_rows,
+        stage_diagnostics=True,
+    )
+    assert "/stats/slam/events" in recorded.rows
+    assert "/stats/slam/imu/span/dt_ms" in recorded.rows
+    assert "/stats/slam/vio/gyro_bias_rad_s" in recorded.rows
+    assert "/world/runs/slam_rs_vio/imu_prediction/rig" in recorded.rows
+    assert "/world/rig_00/cam_00/pinhole/slam_tracks" in recorded.rows
 
 
 @pytest.fixture

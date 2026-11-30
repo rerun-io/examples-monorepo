@@ -177,6 +177,15 @@ pub struct LoopStages {
     pub reprojection_inliers: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LoopReview {
+    pub current: FrameId,
+    pub retrieved: usize,
+    pub stages: LoopStages,
+    pub candidate: Option<FrameId>,
+    pub inliers: Vec<(CamId, [f32; 2])>,
+}
+
 /// What applying a verified loop did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopOutcome {
@@ -253,6 +262,7 @@ pub struct LoopClosing {
     descriptors: BTreeMap<FrameId, KeyframeDescriptors>,
     images: BTreeMap<FrameId, KeyframeImages>,
     events: Vec<LoopEvent>,
+    pub(super) reviews: Option<Vec<LoopReview>>,
     counts: LoopCounts,
     /// What the pose-graph optimization has done (PR c2).
     pub(super) pgo: PgoState,
@@ -287,6 +297,7 @@ impl LoopClosing {
             descriptors: BTreeMap::new(),
             images: BTreeMap::new(),
             events: Vec::new(),
+            reviews: None,
             counts: LoopCounts::default(),
             pgo: PgoState::default(),
             pool: config
@@ -625,6 +636,28 @@ impl MapBackend {
 
     /// Index `keyframe` and look for a loop at it.
     fn detect_loop(&mut self, keyframe: FrameId) -> Option<LoopDetection> {
+        let mut review = LoopReview {
+            current: keyframe,
+            ..LoopReview::default()
+        };
+        let detection = self.detect_with_review(keyframe, &mut review);
+        if let Some(reviews) = self.loops.as_mut().and_then(|loops| loops.reviews.as_mut()) {
+            if let Some(hit) = &detection {
+                review.candidate = Some(hit.candidate);
+                review.stages = hit.stages;
+                review.inliers = hit
+                    .matches
+                    .iter()
+                    .take(128)
+                    .map(|m| (m.cam, m.pixel.into()))
+                    .collect();
+            }
+            reviews.push(review);
+        }
+        detection
+    }
+
+    fn detect_with_review(&mut self, keyframe: FrameId, review: &mut LoopReview) -> Option<LoopDetection> {
         let loops = self.loops.as_mut()?;
         let images: Option<KeyframeImages> = loops.images.remove(&keyframe);
         loops.images.retain(|&id, _| id > keyframe);
@@ -635,6 +668,7 @@ impl MapBackend {
         let keypoints = self.map.keyframe(keyframe)?.keypoints.clone();
         let bags = loops.index(keyframe, &keypoints, &images);
         let candidates: Vec<FrameId> = retrieve(&loops.bow, &bags, keyframe, &loops.config);
+        review.retrieved = candidates.len();
         if candidates.is_empty() {
             return None;
         }
@@ -656,10 +690,20 @@ impl MapBackend {
         });
         for (candidate, initial) in candidates.into_iter().zip(initial_matches) {
             self.loops.as_mut()?.counts.candidates += 1;
-            if let Some(initial) = initial
-                && let Some(detection) = self.validate(&mut query, candidate, initial)
-            {
-                return Some(detection);
+            if let Some(initial) = initial {
+                let mut stages = LoopStages {
+                    initial_matches: initial,
+                    ..LoopStages::default()
+                };
+                let detection = self.validate(&mut query, candidate, &mut stages);
+                if (stages.inliers, stages.island_matches, stages.initial_matches)
+                    > (review.stages.inliers, review.stages.island_matches, review.stages.initial_matches)
+                {
+                    review.stages = stages;
+                }
+                if detection.is_some() {
+                    return detection;
+                }
             }
         }
         None
@@ -672,7 +716,7 @@ impl MapBackend {
         &mut self,
         query: &mut LoopQuery<'_>,
         candidate: FrameId,
-        initial: usize,
+        stages: &mut LoopStages,
     ) -> Option<LoopDetection> {
         let current = query.current;
         let loops = self.loops.as_ref()?;
@@ -706,11 +750,7 @@ impl MapBackend {
             island_matches.extend_from_slice(matches);
         }
         let island_matches = consolidate(island_matches);
-        let mut stages = LoopStages {
-            initial_matches: initial,
-            island_matches: island_matches.len(),
-            ..LoopStages::default()
-        };
+        stages.island_matches = island_matches.len();
         if island_matches.len() < config.min_island_matches {
             return None;
         }
@@ -763,7 +803,7 @@ impl MapBackend {
             island,
             corrected_pose: pose,
             matches,
-            stages,
+            stages: *stages,
         })
     }
 

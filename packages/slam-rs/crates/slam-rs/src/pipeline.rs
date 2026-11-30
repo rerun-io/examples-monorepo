@@ -308,6 +308,13 @@ impl<S: Scalar> Vio<S> {
             .map(|backend| backend.read(|map_backend, _| read(map_backend)))
     }
 
+    #[cfg(feature = "backend")]
+    pub fn enable_map_reviews(&mut self) {
+        if let Some(runner) = &mut self.map_runner {
+            runner.update(crate::backend::MapBackend::enable_reviews);
+        }
+    }
+
     /// A copy of the map and the back end's counters at the moment it was
     /// taken; `None` when `backend.enabled` is off. Never waits for the back
     /// end ([`crate::backend::BackendRunner::view`]).

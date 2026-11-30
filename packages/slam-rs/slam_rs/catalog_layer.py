@@ -7,6 +7,7 @@ merge with the ground truth in every catalog query. The layer is still named
 
 import dataclasses
 from collections.abc import Sequence
+from concurrent.futures import Executor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeAlias
@@ -20,11 +21,13 @@ from numpy import ndarray
 from simplecv.rerun_walk_path import ENDPOINTS, TRAIL, segments, send_endpoints, send_trail, walk_colors
 
 from slam_rs import _core
+from slam_rs.catalog_blueprints import STATS
 from slam_rs.catalog_feed import RIG_ENTITY, TIMELINE, CameraCalib, SegmentFeed
 from slam_rs.columns import ColumnLog
 from slam_rs.config import config_text_sha256
 from slam_rs.follow_frame import follow_entity, follow_yaw, yaw_quaternion_xyzw
 from slam_rs.gba_log import GBA_RIG_ENTITY
+from slam_rs.stage_diagnostics import StageDiagnostics, log_input_index
 from slam_rs.tracking import Lockstep, SegmentRun, drive
 from slam_rs.trajectory import Trajectory, shift_clock
 from slam_rs.vio_log import COLOR_DOWNSCALE, VioLogger, VioStage, dataset_videos, log_rig
@@ -65,6 +68,8 @@ def track_layer(
     strict: bool,
     max_framesets: int | None = None,
     stop_ns: int | None = None,
+    stage_blueprints: bool = False,
+    writer: Executor | None = None,
 ) -> LayerRun:
     """Track the segment once and write its whole result layer into ``rec``: the one driver of every tool that writes one.
 
@@ -91,24 +96,36 @@ def track_layer(
     """
     lockstep: Lockstep = Lockstep(vio)
     stage: VioStage | None = None
+    diagnostics: StageDiagnostics | None = None
     cam_offset_ns: int = feed.imu.cam_time_offset_ns
     if detail == "full":
-        # The landmarks take their colour from the frames: the estimator's own stay gray, the logger gets an RGB copy.
-        feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE)
+        columns: ColumnLog = ColumnLog(recording=rec, writer=writer)
+        if stage_blueprints:
+            diagnostics = StageDiagnostics(columns, _core.VioConfig.from_json(config_text).keyframe_vote_threshold, cam_offset_ns)
+            vio.enable_map_reviews()
+            log_input_index(rec, feed, stop_ns, max_framesets)
+            log_rig(feed.cameras, "/world/runs/slam_rs_vio/imu_prediction/rig", recording=rec)
+        else:
+            feed = dataclasses.replace(feed, color_downscale=COLOR_DOWNSCALE)
         logger: VioLogger = VioLogger(
             cameras=feed.cameras,
             ground_truth=feed.ground_truth_between(int(feed.frame_t_ns[0]), int(feed.frame_t_ns[-1])),
             tracked_resolution=tuple(vio.tracked_resolution),
             cam_time_offset_ns=cam_offset_ns,
             # The base's own lens videos: the window's frusta reference their frames, nothing is encoded again.
-            video_entities=dataset_videos(feed.camera_positions),
+            video_entities=() if stage_blueprints else dataset_videos(feed.camera_positions),
             camera_positions=feed.camera_positions,
             base_downscale=feed.profile.downscale,
-            columns=ColumnLog(recording=rec),
+            columns=columns,
+            diagnostics=diagnostics,
         )
         stage = VioStage(lockstep=lockstep, logger=logger)
     run: SegmentRun = drive(feed, lockstep, stop_ns, max_framesets, config_sha256=config_text_sha256(config_text), calibration=calibration,
                             run_gba=run_gba, observer=stage)
+    if diagnostics is not None:
+        diagnostics.reviews(vio, feed)
+        for drop in run.dropped:
+            diagnostics.columns.add(f"{STATS}/input/events", rr.TextLog.columns, drop.t_ns - feed.video_time_offset_ns, text=str(drop.reason))
     log_layer(rec, run, clock_offset_ns=feed.video_time_offset_ns, profile=profile, backend=str(_core.gpu_backend) if vio.gpu else "cpu",
               decoder=feed.decode_device, detail=detail, animate_base_rig=animate_base_rig,
               lenses=tuple(zip(feed.cameras, dataset_videos(feed.camera_positions), strict=True)),
