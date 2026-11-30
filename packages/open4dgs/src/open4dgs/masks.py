@@ -1,7 +1,7 @@
 """Foreground (union of people) mattes: BiRefNet on a person crop of the stored frames, a ``people_matte`` catalog layer, and its reader.
 
-The matte model is BiRefNet (``ZhengPeng7/BiRefNet``, the weights fdanyone already pins under
-``$FDANYONE_MODEL_DIR/birefnet``), run in fp16 at 1024x1024 on a crop around the people: the crop is the box of the
+The matte model is BiRefNet (``ZhengPeng7/BiRefNet`` at the revision ``open4dgs.birefnet_snapshot`` pins, in the
+weights store ``$FDANYONE_MODEL_DIR``), run in fp16 at 1024x1024 on a crop around the people: the crop is the box of the
 segment's SMPL-X vertices projected with the camera's pinhole, padded so hair, hands and loose clothes stay inside.
 The crop keeps the studio hardware and other cameras out of the matte and gives a small person the full model resolution.
 

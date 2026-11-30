@@ -23,7 +23,8 @@ rerun-canonical '<segment URL the run prints at the end>'     # reopen a finishe
 
 The first run downloads ~21 GB of weights and builds the Mojo SSIM kernels and the BiRefNet TensorRT engine for this
 machine; later runs skip all three. The weights are the manifest in `src/fdanyone/assets.py` (immutable revisions, sizes,
-SHA-256), fetched by `fdanyone_rerun.download` into `$FDANYONE_MODEL_DIR/<revision-digest>` (default `data/models`; set it
+SHA-256; BiRefNet's from `open4dgs.birefnet_snapshot`), fetched and checked by `fdanyone_rerun.download` into
+`$FDANYONE_MODEL_DIR/<revision-digest>` and `$FDANYONE_MODEL_DIR/birefnet-<revision>` (default `data/models`; set it
 in the shell to share one copy between checkouts, as our hosts do with `/mnt/nas/ssd-8tb/fdanyone-rerun/models`). The runs register on
 `$FDANYONE_CATALOG_URL` (default `rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input
 video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.

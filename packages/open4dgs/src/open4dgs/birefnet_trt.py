@@ -135,7 +135,10 @@ def export_onnx(model_dir: Path, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
 def register_plugins() -> None:
     """Load TensorRT's plugin library, once per process: the parser maps ``DeformConv`` onto its ``ModulatedDeformConv2d``
     plugin, and an engine holding that plugin deserialises only once the library is registered."""
-    import tensorrt
+    try:
+        import tensorrt
+    except ImportError as error:  # the wrapper is installed (tensorrt_available) but its compiled binding does not load
+        raise RuntimeError(f"the TensorRT bindings do not import: {error}") from error
 
     trt: Any = tensorrt  # the compiled bindings have incomplete stubs (as in trtkit.trt_builder)
     if not trt.init_libnvinfer_plugins(trt.Logger(trt.Logger.WARNING), ""):
@@ -184,4 +187,6 @@ def load_matte_model(model_dir: Path, device: torch.device, cache_dir: Path = DE
             f"A damaged engine under {cache_dir / 'trt'} can be deleted to rebuild it; --person.matte-backend torch / "
             "--matte-backend torch skips TensorRT."
         )
-        return load_birefnet(model_dir, device)
+    # Outside the handler: the exception's traceback, and the engine buffers its frames hold, are gone before torch
+    # allocates on the same GPU.
+    return load_birefnet(model_dir, device)

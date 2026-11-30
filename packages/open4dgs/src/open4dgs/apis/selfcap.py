@@ -10,7 +10,6 @@ Layers go on the local companion dataset ``open4dgs-selfcap`` (same segment id a
   ``apis.train`` reads with ``--init-rrd``.
 """
 
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +20,7 @@ import numpy as np
 import torch
 from simplecv.catalog_layers import atomic_recording
 
+from open4dgs.birefnet_snapshot import default_store, resolve_snapshot
 from open4dgs.birefnet_trt import MatteBackend, load_matte_model
 from open4dgs.catalog_clip import LOCAL_CATALOG, SPARK_CATALOG
 from open4dgs.init_cloud import log_init_cloud
@@ -58,7 +58,8 @@ class Config:
     register_dataset: str = COMPANION_DATASET
     register: bool = True
     output_root: Path = Path("/mnt/nas/ssd-8tb/open4dgs")
-    model_dir: Path = Path(os.environ.get("FDANYONE_MODEL_DIR", "/mnt/nas/ssd-8tb/fdanyone-rerun/models")) / "birefnet"
+    model_dir: Path | None = None
+    """The BiRefNet snapshot directory; None: the pinned snapshot in ``$FDANYONE_MODEL_DIR`` (``open4dgs.birefnet_snapshot``)."""
     matte_backend: MatteBackend = "auto"
     """``masks``: ``auto`` = this machine's BiRefNet TensorRT engine, built on first use (torch where it fails); ``torch``."""
     pad_fraction: float = 0.25
@@ -82,7 +83,7 @@ def _masks(config: Config) -> None:
     timed: TimedClip = read_timed_clip(config.catalog_url, config.dataset, config.segment_id, config.time_start_s, config.num_frames)
     clip = timed.clip
     device = torch.device("cuda")
-    model = load_matte_model(config.model_dir, device, backend=config.matte_backend)
+    model = load_matte_model(resolve_snapshot(default_store(), config.model_dir), device, backend=config.matte_backend)
     started: float = time.perf_counter()
     joints = timed.joints
     assert joints is not None
