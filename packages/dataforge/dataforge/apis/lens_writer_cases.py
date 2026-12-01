@@ -20,7 +20,7 @@ from jaxtyping import Bool, Float64
 from numpy import ndarray
 from serde import serde
 from serde.json import to_json
-from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Fisheye62Parameters, KannalaBrandtDistortion, PinholeParameters
+from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, PinholeParameters
 from simplecv.catalog_calibration import CatalogCameraCalibration, camera_models_from_static_table
 from simplecv.rrd_query_utils import first_valid_value
 from simplecv.sensors.camera.brown_conrady import project_brown_conrady_grid
@@ -77,12 +77,14 @@ def case(
     source: str,
     model: str,
     coefficients: Float64[ndarray, " c"],
-    k: Float64[ndarray, "3 3"],
+    intrinsics: Intrinsics,
     points: Float64[ndarray, "n 3"],
     pixels: Float64[ndarray, "n 2"],
 ) -> WriterCase:
-    """Keep the points the writer placed."""
+    """Keep the points the writer placed; ``intrinsics`` gives the fx fy cx cy the viewer reads from the ``Pinhole``."""
     placed: Bool[ndarray, " n"] = np.isfinite(pixels).all(axis=1)
+    k: Float64[ndarray, "3 3"] | None = intrinsics.k_matrix
+    assert k is not None, f"{source}: no K"
     return WriterCase(
         source=source,
         model=model,
@@ -109,9 +111,13 @@ def genrobot(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     ds: DoubleSphere = DoubleSphere.from_coefficients(first_valid_value(static_table(path, [entity]).column(f"{entity}:ds_coefficients")))
     contract: tuple[str, Float64[ndarray, " 2"]] = ds.catalog_distortion()
-    k: Float64[ndarray, "3 3"] = np.array([[ds.fx, 0.0, ds.cx], [0.0, ds.fy, ds.cy], [0.0, 0.0, 1.0]])
+    logged: Intrinsics = logged_lens(path, entity).pinhole.intrinsics
+    # fx fy cx cy at the lens's full precision; the logged Pinhole holds the same values as float32.
+    intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
+        camera_conventions="RDF", fl_x=ds.fx, fl_y=ds.fy, cx=ds.cx, cy=ds.cy, width=logged.width, height=logged.height
+    )
     points: Float64[ndarray, "n 3"] = fan(100.0)
-    return case(f"{path.name}:{entity}", contract[0], contract[1], k, points, ds.project(points))
+    return case(f"{path.name}:{entity}", contract[0], contract[1], intrinsics, points, ds.project(points))
 
 
 def umetrack(path: Path) -> WriterCase:
@@ -129,7 +135,7 @@ def umetrack(path: Path) -> WriterCase:
         f"{path.name}:{entity}",
         lens.distortion.model,
         lens.distortion.coefficients,
-        lens.pinhole.intrinsics.k_matrix,
+        lens.pinhole.intrinsics,
         points,
         project_fisheye62(points, camera),
     )
@@ -147,7 +153,7 @@ def euroc(path: Path) -> WriterCase:
     )
     points: Float64[ndarray, "n 3"] = fan(45.0)
     pixels: Float64[ndarray, "1 1 n 2"] = project_brown_conrady_grid(points[None], [camera])
-    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics.k_matrix, points, pixels[0, 0])
+    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics, points, pixels[0, 0])
 
 
 def insta360(path: Path) -> WriterCase:
@@ -159,7 +165,7 @@ def insta360(path: Path) -> WriterCase:
     camera: MeiCamera = MeiCamera(lens.mei.model, lens.mei.gamma_x, lens.mei.gamma_y, lens.mei.cx, lens.mei.cy, lens.mei.sphere_coefficients())
     points: Float64[ndarray, "n 3"] = fan(95.0)
     projected: tuple[Float64[ndarray, "n 2"], Bool[ndarray, " n"]] = camera.project(points)
-    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics.k_matrix, points, projected[0])
+    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics, points, projected[0])
 
 
 def main(config: Config) -> None:
