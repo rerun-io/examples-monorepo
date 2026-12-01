@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 import torch
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
+from onnx import numpy_helper
 from serde import serde
 from serde.json import to_json
 
@@ -56,6 +58,8 @@ class ExportDetNetConfig:
     (f32 [k, 8]: center l.x, l.y, r.x, r.y, radius l, r, presence logit l, r). The frames (``detnet_pooled_u8.bin``) are the same for
     every version: drawn from these held-out frames only when ``golden_dir`` has none."""
     golden_dir: Path = Path(__file__).resolve().parents[3] / "robocap-live/crates/robocap-live/tests/data/nets"
+    fold_heads: bool = False
+    """Pool the last backbone activation once and compose its linear projection with the three heads."""
 
 
 def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
@@ -95,6 +99,37 @@ def main(config: ExportDetNetConfig) -> DetNetExportReport:
     return export(config, *sample_heldout(config.sample_per_dataset, config.upright, config.catalog_url))
 
 
+def fold_detector_heads(path: Path) -> None:
+    """In the exported DetNet-F, each output is reshape(mean(head(projection(x)))); both convolutions are affine 1x1s."""
+    model = onnx.load(path)
+    graph = model.graph
+    producer = {value: node for node in graph.node for value in node.output}
+    tensors = {tensor.name: tensor for tensor in graph.initializer}
+    pools = [producer[producer[output.name].input[0]] for output in graph.output]
+    heads = [producer[pool.input[0]] for pool in pools]
+    projection = producer[heads[0].input[0]]
+    weights, bias = (numpy_helper.to_array(tensors[key]).astype(np.float64) for key in projection.input[1:])
+    # mean(Wx + b) = W mean(x) + b. Compose in float64 before rounding the new weights to FP32.
+    pooled = onnx.helper.make_node("GlobalAveragePool", [projection.input[0]], ["pooled_features"], name="pooled_features")
+    graph.node.insert(list(graph.node).index(projection), pooled)
+    for head, pool in zip(heads, pools, strict=True):
+        weight_key, bias_key = head.input[1:]
+        head_weights = numpy_helper.to_array(tensors[weight_key])[:, :, 0, 0].astype(np.float64)
+        head_bias = numpy_helper.to_array(tensors[bias_key])
+        combined = (head_weights @ weights[:, :, 0, 0])[:, :, None, None]
+        tensors[weight_key].CopyFrom(numpy_helper.from_array(combined.astype(np.float32), weight_key))
+        tensors[bias_key].CopyFrom(numpy_helper.from_array((head_weights @ bias + head_bias).astype(np.float32), bias_key))
+        head.input[0] = pooled.output[0]
+        head.output[0] = pool.output[0]
+        graph.node.remove(pool)
+    graph.node.remove(projection)
+    for key in projection.input[1:]:
+        graph.initializer.remove(tensors[key])
+    del graph.value_info[:]
+    onnx.checker.check_model(model)
+    onnx.save(model, path)
+
+
 def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], dataset: Int64[ndarray, "n"]) -> DetNetExportReport:
     """Export both graphs on ``pooled`` held-out frames, write the PyTorch references and the report."""
     torch.set_num_threads(config.threads)
@@ -124,9 +159,13 @@ def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], data
     graphs: list[GraphRecord] = []
     path: Path = config.out_dir / "detnet_pooled_b1.onnx"
     export_graph(DetNetGraph(model, pooled=True), (torch.from_numpy(pooled_feed[:1]),), path, ["image"], OUTPUTS, False, config.opset)
+    if config.fold_heads:
+        fold_detector_heads(path)
     graphs.append(check_graph(path, [pooled_feed], list(references), 1, OUTPUTS, config.threads))
     path = config.out_dir / "detnet_full.onnx"
     export_graph(DetNetGraph(model, pooled=False), (torch.from_numpy(full_feed[:2]),), path, ["image"], OUTPUTS, True, config.opset)
+    if config.fold_heads:
+        fold_detector_heads(path)
     graphs.append(check_graph(path, [full_feed], list(references), None, OUTPUTS, config.threads))
     report: DetNetExportReport = DetNetExportReport(str(config.weights), sha256, torch.__version__, ort.__version__, config.opset, graphs)
     (config.out_dir / "export_report.json").write_text(to_json(report) + "\n")

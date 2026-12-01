@@ -1,4 +1,4 @@
-"""Batch-one CUDA reference for the RKNN 2.3.2 MMSE KeyNet graph.
+"""CUDA reference for the RKNN 2.3.2 MMSE KeyNet graph.
 
 Use the optimized IR and simulator quantization table from the same RKNN build.
 Inputs are the ONNX crop (u8 / 255) and the 63 float priors. Convolutions use
@@ -85,11 +85,12 @@ def _convolution(node: NodeProto, table: dict[str, Quantization], constants: dic
         packed = F.pad(matrix, (0, _multiple_of_32(outputs) - outputs, 0, pad_k)).T.contiguous().T
 
         def accumulate(patches: Tensor) -> Tensor:
-            h, w = patches.shape[2:4]
-            rows = patches.permute(0, 2, 3, 4, 5, 1).reshape(h * w, contraction)
-            padded = F.pad(rows, (0, pad_k, 0, _multiple_of_32(h * w) - h * w))
-            products = torch._int_mm(padded, packed)[: h * w, :outputs]
-            return (products + correction - rows.sum(1, keepdim=True, dtype=torch.int32) * weight_zero).reshape(1, h, w, outputs)
+            batch, _, h, w = patches.shape[:4]
+            count = batch * h * w
+            rows = patches.permute(0, 2, 3, 4, 5, 1).reshape(count, contraction)
+            padded = F.pad(rows, (0, pad_k, 0, _multiple_of_32(count) - count))
+            products = torch._int_mm(padded, packed)[:count, :outputs]
+            return (products + correction - rows.sum(1, keepdim=True, dtype=torch.int32) * weight_zero).reshape(batch, h, w, outputs)
 
     def apply(image: Tensor) -> Tensor:
         if padding:
@@ -114,7 +115,7 @@ class RknnKeyNet:
         self.shapes = {n.name: tuple(constants[n.input[1]].tolist()) for n in self.nodes if n.op_type == "Reshape"}
         self.bounds = {n.name: (float(constants[n.input[1]].item()), float(constants[n.input[2]].item())) for n in self.nodes if n.op_type == "Clip"}
 
-    def __call__(self, crop: Float32[Tensor, "1 1 96 96"], keypoints: Float32[Tensor, "1 63"]) -> KeyNetOutput:
+    def __call__(self, crop: Float32[Tensor, "b 1 96 96"], keypoints: Float32[Tensor, "b 63"]) -> KeyNetOutput:
         values = {"crop": crop, "keypoints": keypoints}
 
         def decoded(name: str) -> Tensor:
@@ -130,7 +131,7 @@ class RknnKeyNet:
                     values[output] = quant.encode(values[first]) if quant.dtype == "int8" else decoded(first)
                     continue
                 case "Reshape":
-                    values[output] = values[first].reshape(self.shapes[node.name])
+                    values[output] = values[first].reshape(crop.shape[0], *self.shapes[node.name][1:])
                     continue
                 case "Conv" | "ConvTranspose":
                     result = self.convolutions[node.name](values[first])
