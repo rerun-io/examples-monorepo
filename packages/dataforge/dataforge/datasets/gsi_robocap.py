@@ -1,8 +1,8 @@
-"""GSI RoboCap-10k: one public rrd per episode, repacked into the exoego:v2 layout the GSI six-view converter writes.
+"""GSI RoboCap-10k: one public rrd per episode, repacked into the exoego:v2 layout.
 
 RoboCap-10k (1,378,462 episodes, ~128 TB) is public: a manifest and one rrd per episode, plain GET, sha256 in the
-manifest. An episode holds the partner release's ``hands.rrd`` and ``slam.rrd`` content in one file, so the six-view
-reader and layer writers do the work (``dataforge.gsi.source``, ``dataforge.gsi.layers``); this module adds the download,
+manifest. An episode holds the partner release's ``hands.rrd`` and ``slam.rrd`` content in one file, which the GSI
+reader and layer writers turn into layers (``dataforge.gsi.source``, ``dataforge.gsi.layers``); this module adds the download,
 the timed captions as an ``actions`` layer, the typed extras as properties, and the SOMA-X ``hand_mesh`` layer in the blueprint.
 GSI ships no hand vertices here: the ``dataforge-soma-x`` step poses GSI's MANO parameters and fits SOMA-X hands to them
 (``gsi_robocap_hands``). Download keeps the raw files as shipped; convert never deletes them. See docs/gsi-robocap.md.
@@ -144,7 +144,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         if not pending:
             return targets[paths.BASE_LAYER]
         with self.timer.stage("read"):
-            track: Episode = read_episode(source, source, with_vertices=False)
+            track: Episode = read_episode(source)
             extras: Extras = read_extras(source, track, row)
         if paths.BASE_LAYER in pending:
             with self.timer.stage(f"write:{paths.BASE_LAYER}"):
@@ -158,7 +158,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         return targets[paths.BASE_LAYER]
 
     def write_base(self, identity: SequenceIdentity, source: Path, target: Path, track: Episode, row: ManifestRow, extras: Extras) -> None:
-        """The six-view base layer with RoboCap-10k's capture properties and typed extras; outside ``write_layers`` so it keeps
+        """The base layer (``write_base_layer``) with RoboCap-10k's capture properties and typed extras; outside ``write_layers`` so it keeps
         GSI's ``RecordingInfo`` start time, the capture's own."""
         with writing.atomic_recording(
             target, recording_id=identity.recording_id, default_blueprint=self.default_blueprint(), send_properties=False
@@ -166,7 +166,6 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
             write_base_layer(
                 recording,
                 identity,
-                source,
                 source,
                 track,
                 rig_name=self.config.command,
@@ -288,7 +287,7 @@ def send_extras(recording: rr.RecordingStream, row: ManifestRow, extras: Extras)
 
 
 def write_pose(recording: rr.RecordingStream, track: Episode) -> None:
-    """The six-view ``pose`` layer, plus how GSI's MANO record is encoded in this release."""
+    """The ``pose`` layer (``write_pose_layer``), plus how GSI's MANO record is encoded in this release."""
     write_pose_layer(recording, track)
     encoding: dict[str, str] = {f"{name}_encoding": text for name, text in SOURCE_ENCODING.items()}
     recording.send_property("gsi_mano", rr.AnyValues(model=SOURCE_MODEL, **encoding))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones

@@ -14,7 +14,6 @@ from dataforge.datasets.epfl import EpflConfig
 from dataforge.datasets.gen_humanego import GenHumanEgoConfig
 from dataforge.datasets.genrobot import GenrobotConfig
 from dataforge.datasets.gsi_robocap import GsiRobocapConfig
-from dataforge.datasets.gsi_six_view import GsiSixViewConfig
 from dataforge.datasets.harmony4d import Harmony4dConfig
 from dataforge.datasets.hocap import HocapConfig
 from dataforge.datasets.hot3d import Hot3dAriaConfig, Hot3dQuest3Config
@@ -31,7 +30,7 @@ from dataforge.datasets.vslam_lab import VslamLabConfig
 from dataforge.datasets.wildcap import WildcapConfig
 
 dataset_defaults: dict[str, DataforgeDatasetConfig] = {
-    config.command: config for config in (AriaGen2PilotConfig(), Assembly101Config(), Egoexo4dConfig(), EpflConfig(), EurocConfig(), GenHumanEgoConfig(), GenrobotConfig(), GsiRobocapConfig(), GsiSixViewConfig(), Harmony4dConfig(), HocapConfig(), Hot3dAriaConfig(), Hot3dQuest3Config(), Insta360Config(), LamariaConfig(), MammaConfig(), MsdConfig(), RobocapConfig(), SelfcapConfig(), Show3dConfig(), TartanAirConfig(), TumViConfig(), UmetrackConfig(), VslamLabConfig(), WildcapConfig())
+    config.command: config for config in (AriaGen2PilotConfig(), Assembly101Config(), Egoexo4dConfig(), EpflConfig(), EurocConfig(), GenHumanEgoConfig(), GenrobotConfig(), GsiRobocapConfig(), Harmony4dConfig(), HocapConfig(), Hot3dAriaConfig(), Hot3dQuest3Config(), Insta360Config(), LamariaConfig(), MammaConfig(), MsdConfig(), RobocapConfig(), SelfcapConfig(), Show3dConfig(), TartanAirConfig(), TumViConfig(), UmetrackConfig(), VslamLabConfig(), WildcapConfig())
 }
 """Every dataset dataforge knows about, keyed by its CLI subcommand (``config.command``).
 

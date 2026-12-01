@@ -7,15 +7,21 @@
   `rrd_key`, `rrd_bytes`, `rrd_sha256`, `duration_s`, `task`, `hf_shard` and `hf_episode_index`; each episode is one
   rrd at `https://public.rrd.store/<rrd_key>` (plain GET; the bucket cannot be listed).
 - Catalog dataset `gsi-robocap`; one segment per episode, recording id `gsi-robocap__<episode_id>`.
-- An episode rrd (rerun-sdk 0.38, application `gsi-oss-six-view`, recording id = episode id) holds what the partner
-  release (`docs/gsi-six-view.md`) split into `hands.rrd` and `slam.rrd`, minus the hand vertices, plus timed captions,
-  a dense-caption record, a per-frame yield index, provenance and calibration JSON and a SLAM clip report. The
-  six-view reader reads the one file as both; this converter adds the download, the captions, the typed extras, and the
-  hands' mesh, which the GPU `dataforge-soma-x` step fits from GSI's MANO parameters.
+- An episode rrd (rerun-sdk 0.38, application `gsi-oss-six-view`, recording id = episode id) holds six H.265 views
+  with their pinholes and rig extrinsics, GSI's SLAM pose, both hands' keypoints and MANO parameters (no vertices),
+  timed captions, a dense-caption record, a per-frame yield index, provenance and calibration JSON and a SLAM clip
+  report. Convert repacks it into the exoego:v2 layout without decoding a video: GSI's cameras, pinholes, H.265 samples
+  and SLAM pose are moved as chunks, and the hands are read column-wise and moved to the world frame. The GPU
+  `dataforge-soma-x` step fits the hands' mesh from GSI's MANO parameters.
 - `property:capture:*` on base: `category` (the manifest's `task`), `gsi_release`, `rrd_sha256`, `gop` (the videos'
   GOP length), plus what every GSI release states (`num_cameras`, `num_frames`, `camera_names`, `source_resolution`,
   `slam_missing_frames`). GSI's `property:episode:*` (caption, duration, device, asset, source frame range, `start_ns`,
-  `view_set`) and its `RecordingInfo` start time are kept as shipped; `property:gsi_calibration:*` as in gsi-six-view.
+  `view_set`) and its `RecordingInfo` start time are kept as shipped.
+- `property:gsi_calibration:*` on base: the `/meta/calibration` fields no camera entity states: the eye and front
+  stereo rectification (`*_P1`, `*_P2`, `*_R1`, `*_R2`, `*_Q`, `*_T_1_0`, `*_baseline`, `Q_frame`), the IMU
+  extrinsics and time shifts (`*_T_cam_imu`, `*_timeshift_cam_imu`, `side_extrinsic_source`), `body_frame` and
+  `frame_version`. `K`, `resolution`, `views`, `flu_from_opt`, `P_view_from_left_front`, `T_view_from_left_front` and
+  `T_view_optical_from_left_front` are left out: the pinholes, `rig_T_cam` and `camera_names` carry them.
 - Typed extras on base: `property:dense_captions:*` (`schema`, `caption_mode`, `caption`, `scene`, `task_ids`,
   `high_level_tasks`, `n_units`), `property:gsi_provenance:*` (`release`, `hf_shard`, `hf_episode_index`, GSI's
   `converter_script` and its sha256, and the upstream `source_files` with their `source_sha256` and `source_bytes`),
@@ -44,32 +50,46 @@ the raw episodes and never deletes them.
 
 | Shipped stream | Rate / clock | Layer | Entity or not ingested: reason |
 | --- | --- | --- | --- |
-| `/camera/<view>/image` `VideoStream`, `Pinhole`; `/camera/<view>` `Transform3D` | H.265, 30 fps; static | base | as gsi-six-view: `/world/rig_00/cam_NN/...`, FLU to RDF |
+| `/camera/<view>/image` `VideoStream`, `Pinhole`; `/camera/<view>` `Transform3D` | H.265, 30 fps; static | base | `/world/rig_00/cam_NN/pinhole/video` (samples unchanged), `pinhole` (K, resolution and image-plane distance as shipped, `camera_xyz` FLU → RDF), `cam_NN` (`rig_T_cam` between RDF frames, see Frames) |
 | `/slam/rig` | per frame | base | `/world/rig_00` `world_T_rig` (RDF rig frame); the whole path and the trail are drawn from it |
 | `/camera`, `/hand` | per frame | — | not ingested: the same pose as `/slam/rig` (convert checks it) |
 | `/slam/path` | static | — | not ingested: the whole path comes from the pose track, a point per camera frame (below) |
 | `/slam/trail` | per frame | — | not ingested: a precomputed rolling window; base logs a row per camera frame |
 | `/slam/index`, `/slam/meta` | static | base | `/world/runs/slam/{index,meta}` as shipped |
 | `/slam/clip_manifest` (JSON) | static | base | `property:gsi_slam:*` (coverage); the rest is GSI's alignment log |
-| `/hand/<side>/keypoints3d` | per frame | pose, projections | as gsi-six-view: COCO-133 slots 91-132 in the world; `coco133_uv_projected` per view |
+| `/hand/<side>/keypoints3d` | per frame | pose, projections | `/world/gt/coco133_xyz` slots 91-132, world frame; `cam_NN/pinhole/coco133_uv_projected` per view |
 | `/hand/<side>/mano` | per frame | pose | `/world/gt/hands/<side>/mano` as shipped (rig frame), encoding in `property:gsi_mano:*`; posed again by `dataforge-soma-x` |
 | `/captions` (timed units, `TextLog`) | per unit | actions | `/task/actions/{high_level,low_level}` `StateChange` lanes; unit fields as `property:actions:*` |
 | `/__properties/dense_captions` | static | base | typed `property:dense_captions:*`; the JSON blob is dropped after convert checks that its units equal `/captions` |
 | `/meta/yield_index` | static | base | `gop` only; the per-frame columns repeat `frame`, `capture_time`, `source_frame` and `is_usable`, which convert checks |
 | `/episode/provenance` (JSON) | static | base | `property:gsi_provenance:*` |
 | `/episode/calibration_six_view` (JSON) | static | — | not ingested: the side cameras of `/meta/calibration`, which convert checks it equals |
-| `/meta/calibration`, `/__properties/episode`, `RecordingInfo` | static | base | as gsi-six-view |
+| `/meta/calibration`, `/__properties/episode`, `RecordingInfo` | static | base | `property:gsi_calibration:*` (above); episode properties and start time as shipped; `/` `ViewCoordinates` FLU (GSI's world) |
 | `/` `AnnotationContext`, embedded blueprint `gsi-oss-six-view` | static | — | replaced by the shared COCO-133 context and dataforge's blueprints |
 
 ## Clocks
 
-As gsi-six-view: `video_time` = `capture_time` minus the episode's `start_ns` (0 at frame 0), `frame` becomes
-`frame_index`, `capture_time` stays on base rows. Caption lanes start at each unit's `start_ns` and end at its
+`video_time` = GSI's `capture_time` minus the episode's `start_ns` (its first frame), so 0 at frame 0. `capture_time`
+(GSI's device duration, ns) stays on the video samples streamed from GSI's file; `frame` becomes `frame_index`;
+`source_frame` is dropped (it is `frame_index` plus `property:episode:source_frame_start`). The rig pose, path and trail,
+which base logs from the pose track, and the derived layers carry `video_time` and `frame_index`. Caption lanes start at each unit's `start_ns` and end at its
 `end_ns` (half-open), on the same clock; the hand_mesh layer carries the pose layer's `video_time` and `frame_index`.
 
 ## Frames
 
-As gsi-six-view (left_front's RDF frame is the rig frame; the hands move to the world by each frame's SLAM pose).
+- GSI's rig frame is left_front's FLU body frame (`/camera/left_front` is the identity), and its cameras are FLU too
+  (`Pinhole:camera_xyz` = FLU). exoego:v2 asks for RDF cameras and an identity reference camera, so the rig frame
+  becomes left_front's RDF frame: `world_T_rig` = GSI's pose · `FLU_R_RDF`, `rig_T_cam` = `FLU_R_RDF`ᵀ · GSI's ·
+  `FLU_R_RDF`, `camera_xyz` = RDF. Every camera keeps its world pose (`test_every_camera_keeps_gsis_world_pose_in_an_rdf_frame`).
+- The episode gives `/camera` and `/hand` the same pose as `/slam/rig` on every frame, so GSI's hands live in its rig
+  frame; convert moves them to the world with that pose and refuses an episode where `/hand` and `/slam/rig` differ.
+- GSI's SLAM can skip a single frame while the video and hands go on. Per exoego:v2 that frame gets a NaN
+  `world_T_rig`, so the rig and its frustums disappear for it (the follow view, rooted at the rig, is blank for that
+  frame); it has no world keypoints, wrist or trail segment, but keeps its `projections`, which need no SLAM. The count
+  is `property:capture:slam_missing_frames`.
+- Each pinhole is the calibration's `K` for its view, not the rectified `P1`/`P2`, and the shipped videos are
+  undistorted (straight lines stay straight), so the panes draw the hands live through the pinholes and the
+  `projections` layer uses the same pinholes.
 
 The whole path follows the shared camera-frame rule (`simplecv.rerun_walk_path.path_indices` with the video frame
 times), and so does the trail (`log_trail_segments`). GSI's SLAM pose is per video frame, so the path keeps every pose
@@ -108,9 +128,20 @@ the rotations at the mid level of detail; the mesh is posed again at XLO (134 ve
 
 ## Layers and entities
 
-- `base`: as gsi-six-view, with the path and trail drawn from the pose track and RoboCap-10k's typed extras.
-- `pose`: as gsi-six-view, plus `property:gsi_mano:*` (the encoding above).
-- `projections`: as gsi-six-view.
+- `base`: the rig node (`schema_version`, `reference` = `cam_00`, `num_cameras`), six cameras (`name` = GSI's view,
+  `kind`, `camera_model` = `pinhole`, source keys), pinholes, H.265 samples, `world_T_rig`, the whole path and the
+  trail (both from the pose track by the camera-frame rule) and RoboCap-10k's typed extras. The base streams GSI's
+  chunks in one pass, in GSI's own layout (already GOP-sized): nothing is materialized or re-chunked, so each video byte
+  is read once and written once. GSI logs `is_keyframe=false` on every non-key sample, which Rerun rejects (the flag is
+  a sparse marker); the retime map nulls those cells, so only the keyframes carry the flag. The retime is a chunk map
+  rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline. GSI's H.265 makes ffmpeg
+  skip SEI NALUs (type 39) and, after a seek, an IDR slice header (type 5); GSI's untouched files log the same
+  warnings, and every view still renders.
+- `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived, confidence 1.0 for
+  every finite joint: GSI ships no score), `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
+  `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame). Plus
+  `property:gsi_mano:*` (the encoding above).
+- `projections`: `coco133_uv_projected` of every view, through its pinhole, NaN off the image.
 - `actions`: `/task/actions/high_level` (one lane per task across its units) and `/task/actions/low_level` (one lane
   per unit) as `StateChange`; `property:actions:unit_{task_ids,start_frames,end_frames,low_level_tasks,high_level_tasks}`.
 - `hand_mesh` (written by `dataforge-soma-x`): per side, `schema.hand_mesh_path(side)` = `/world/gt/hands/<side>/mesh`
