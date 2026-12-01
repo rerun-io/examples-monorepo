@@ -117,7 +117,7 @@ class GenHumanEgoConfig(DasEgoConfig):
     """Gen-HumanEgo episodes, fetched from the Hub one at a time."""
 
     command: ClassVar[str] = "gen-humanego"
-    """Registry key and catalog dataset."""
+    """Registry key; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: GenHumanEgoDataset)
     """Dataset instantiated by setup."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "gen-humanego")

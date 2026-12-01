@@ -151,8 +151,8 @@ def test_registers_base_and_gt_as_separate_layers(tmp_path: Path, catalog: FakeE
     register.main(Config(dataset=RobocapConfig()))
     assert catalog.registered[paths.BASE_LAYER] == [path.resolve().as_uri() for path in base]
     assert catalog.registered[paths.GT_LAYER] == [path.resolve().as_uri() for path in gt]
-    # The dataset's registry key is its catalog name, and the decoy rrds are another dataset's.
-    assert catalog.opened_as == ("rerun+http://127.0.0.1:51235", "robocap")
+    # The catalog dataset is the dataset's name with the dataforge- prefix, and the decoy rrds are another dataset's.
+    assert catalog.opened_as == ("rerun+http://127.0.0.1:51235", "dataforge-robocap")
 
 
 def test_gt_is_optional(tmp_path: Path, catalog: FakeEntry) -> None:
@@ -188,7 +188,7 @@ def test_a_run_retires_the_blueprint_entries_it_replaces(tmp_path: Path, catalog
     make_rrds(root, paths.BASE_LAYER, ["robocap__a.rrd"])
     blueprint_dir: Path = (root / "blueprints").resolve()
     blueprint_dir.mkdir()
-    old: list[Path] = [blueprint_dir / "robocap.rbl", blueprint_dir / "robocap-table.rbl"]
+    old: list[Path] = [blueprint_dir / "dataforge-robocap.rbl", blueprint_dir / "dataforge-robocap-table.rbl"]
     foreign: Path = tmp_path / "elsewhere.rbl"
     for path in (*old, foreign):
         path.write_bytes(b"rbl")
@@ -204,7 +204,7 @@ def test_retiring_deletes_only_this_datasets_rbl_files(tmp_path: Path, catalog: 
     make_rrds(tmp_path, paths.BASE_LAYER, ["robocap__a.rrd"])
     blueprint_dir: Path = (tmp_path / "blueprints").resolve()
     blueprint_dir.mkdir()
-    mine: Path = blueprint_dir / "robocap-20260101-000000-000000.rbl"
+    mine: Path = blueprint_dir / "dataforge-robocap-20260101-000000-000000.rbl"
     other_dataset: Path = blueprint_dir / "other-20260101-000000-000000.rbl"
     layer_file: Path = blueprint_dir / "robocap__a.rrd"
     for path in (mine, other_dataset, layer_file):
@@ -224,7 +224,7 @@ def test_back_to_back_runs_keep_only_the_latest_blueprints(tmp_path: Path, catal
     # register_named_blueprint retires each name's holder; the sweep of every listed entry drops them again (a no-op).
     assert sorted(set(catalog.unregistered)) == ["rec_new_1", "rec_new_2"]
     assert sorted((tmp_path / "blueprints").iterdir()) == sorted(registered_files(catalog)[2:])
-    assert catalog.names == {"rec_new_3": "robocap", "rec_new_4": "robocap table"}, "the latest pair holds the stable names"
+    assert catalog.names == {"rec_new_3": "dataforge-robocap", "rec_new_4": "dataforge-robocap table"}, "the latest pair holds the stable names"
 
 
 def test_reports_a_count_per_layer(tmp_path: Path, catalog: FakeEntry, capsys) -> None:
@@ -243,7 +243,7 @@ def test_a_per_device_dataset_registers_only_its_own_two_layers(tmp_path: Path, 
 
     register.main(Config(dataset=MsdConfig(device="g2")))
 
-    assert catalog.opened_as[1] == "msd-g2"
+    assert catalog.opened_as[1] == "dataforge-msd-g2"
     for layer in (paths.BASE_LAYER, paths.GT_LAYER):
         assert [Path(uri).name for uri in catalog.registered[layer]] == ["msd-g2__MGO_others__MGO09.rrd"]
     printed: str = capsys.readouterr().out

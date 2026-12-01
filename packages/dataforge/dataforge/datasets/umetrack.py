@@ -24,7 +24,7 @@ class UmetrackConfig(FrameLimitedConfig):
     """Read stacked source MP4s and their label files."""
 
     command: ClassVar[str] = "umetrack"
-    """CLI and catalog dataset name."""
+    """CLI name; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: UmetrackDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "umetrack/raw_data")

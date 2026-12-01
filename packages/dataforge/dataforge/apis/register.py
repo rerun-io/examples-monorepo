@@ -32,13 +32,13 @@ class Config:
     """Register a dataset's converted recordings into a catalog."""
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
-    """Dataset whose rrds get registered; its registry key is the catalog dataset name. ``<dataset> --sequences a b`` registers only
+    """Dataset whose rrds get registered, into the catalog dataset ``dataforge-<name>``. ``<dataset> --sequences a b`` registers only
     the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
     dataset's own ``discover`` applies."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None
-    """Override the catalog name without changing file identities."""
+    """Override the catalog name (default ``dataforge-<dataset name>``) without changing file identities."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment, instead of skipping it.
 
@@ -66,7 +66,7 @@ def main(config: Config) -> None:
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 
-    catalog_name: str = config.catalog_name or dataset_config.name
+    catalog_name: str = config.catalog_name or f"dataforge-{dataset_config.name}"
     client: CatalogClient = CatalogClient(config.catalog_url)
     entry: DatasetEntry = client.create_dataset(catalog_name, exist_ok=True)
     on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.REPLACE if config.replace else OnDuplicateSegmentLayer.SKIP

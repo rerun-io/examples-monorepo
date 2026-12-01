@@ -55,7 +55,7 @@ class RegisterRecord:
     """One catalog registration run."""
 
     dataset: str
-    """Catalog dataset name."""
+    """Catalog dataset name (``dataforge-<name>`` unless ``--catalog-name`` overrides it)."""
     started_at: str
     """ISO UTC start."""
     layer_s: dict[str, float]

@@ -72,7 +72,7 @@ class Harmony4dConfig(FrameLimitedConfig):
     """The release as ``dataforge-download harmony4d`` lays it out: ``<root>/<split>/<scene>.zip``."""
 
     command: ClassVar[str] = "harmony4d"
-    """CLI and catalog dataset name."""
+    """CLI name; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: Harmony4dDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "harmony4d")

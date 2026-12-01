@@ -54,7 +54,7 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
     (the whole release is ~128 TB); convert takes every downloaded episode without."""
 
     command: ClassVar[str] = "gsi-robocap"
-    """CLI and catalog dataset name."""
+    """CLI name; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: GsiRobocapDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "robocap-10k")

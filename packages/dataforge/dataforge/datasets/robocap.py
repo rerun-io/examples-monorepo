@@ -229,7 +229,7 @@ class RobocapConfig(DataforgeDatasetConfig):
     """RoboCap capture-rig recordings (6 fisheye cameras, 3 IMUs, no labels)."""
 
     command: ClassVar[str] = "robocap"
-    """Registry key, catalog dataset name, and identity ``dataset`` part."""
+    """Registry key and identity ``dataset`` part; the catalog dataset is ``dataforge-<name>``."""
 
     _target: type = field(default_factory=lambda: RobocapDataset)
     """Dataset class instantiated by ``setup()``."""

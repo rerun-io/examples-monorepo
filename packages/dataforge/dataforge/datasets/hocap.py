@@ -31,7 +31,7 @@ class HocapConfig(FrameLimitedConfig):
     """Read the original release directly from its zip archives."""
 
     command: ClassVar[str] = "hocap"
-    """CLI and catalog name."""
+    """CLI name; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: HocapDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "hocap")

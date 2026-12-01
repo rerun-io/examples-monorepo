@@ -70,7 +70,7 @@ class Egoexo4dConfig(FrameLimitedConfig):
     """Raw root as `dataforge-download egoexo4d` lays it out: the egoexo CLI tree plus ``hm/`` and ``body_models/``."""
 
     command: ClassVar[str] = "egoexo4d"
-    """CLI and catalog dataset name."""
+    """CLI name; the catalog dataset is ``dataforge-<name>``."""
     _target: type = field(default_factory=lambda: Egoexo4dDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "egoexo4d")
