@@ -5,7 +5,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
+import rerun as rr
 import torch
+from rerun.experimental.spans import Curation
 from serde import serde
 from serde.json import from_json, to_json
 
@@ -15,8 +17,18 @@ from handtrack.data.cache import DetNetCache, KeyNetCache
 from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_segments, select_split
 from handtrack.data.echo import EchoStream, KeyNetProducer, Producer
 from handtrack.data.keynet_holdout import HoldoutSource, load_holdout
-from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, stream_cuts
-from handtrack.data.rerun_source import DATASET_SPECS, build_curation, nvdec_producer, rerun_producer, source_spec, training_finish
+from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, rrd_cuts, stream_cuts
+from handtrack.data.rerun_source import (
+    DATASET_SPECS,
+    build_curation,
+    curated_frames,
+    nvdec_producer,
+    rerun_producer,
+    rrd_producer,
+    sampled_curation,
+    source_spec,
+    training_finish,
+)
 from handtrack.data.stream import CatalogStream, KeyNetAugment, StreamConfig, sample_count
 from handtrack.train.loop import LoopSettings, Nets, OptimiserSettings, Trainer
 
@@ -28,6 +40,11 @@ class DetectorHoldout:
     note: str
     segments: dict[str, list[str]]
     """Catalog dataset name -> held-out segment ids."""
+    held_shards: dict[str, list[str]] = field(default_factory=dict)
+    """Catalog dataset name -> held-out GSI ``hf_shard``s (one scene each): training drops every episode of them, also ones
+    registered after the freeze."""
+    shard_scene_types: dict[str, str] = field(default_factory=dict)
+    """Held-out shard -> the coarse scene type it was picked for (documentation)."""
 
 
 @serde(deny_unknown_fields=True)
@@ -67,6 +84,19 @@ class RerunStreamSettings:
     manifest_dir: Path = Path("/mnt/nas/ssd-8tb/scratch/hand-detector/manifests")
     """Where each dataset's frozen sampling curation (its segments' frame ranges) is written once and reused."""
     catalog_url: str = CATALOG_URL
+    sample_spans: bool = False
+    """Sample ~3 fps per episode with a per-episode cap (``rerun_source.sampled_curation``) instead of every frame (nvdec decode)."""
+    fetch_block_size: int = 1024
+    """Samples per dataloader fetch block (nvdec decode); each block's decoded frames stay on the device until it is consumed."""
+    frame_source: Literal["dataloader", "rrd"] = "dataloader"
+    """nvdec decode: frames through the Rerun dataloader, or straight from each segment's base ``.rrd`` (``data.rrd_frames``; needs
+    ``sample_spans``), when the catalog serves video too slowly."""
+    rrd_threads: int = 6
+    """``frame_source=rrd``: segments read and decoded at once per dataset."""
+    validation_catalog_url: str | None = None
+    """KeyNet: the catalog of the frozen holdout (None: ``catalog_url``), when training reads another one."""
+    keynet_validation_datasets: tuple[str, ...] | None = None
+    """KeyNet: the frozen-holdout datasets validation cuts (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
 
     def __post_init__(self) -> None:
         if len(self.workers) != len(self.datasets) or min(self.workers) < 1:
@@ -184,7 +214,10 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
             raise ValueError("stream.rerun feeds one net at a time; train with nets=detnet or nets=keynet")
         return rerun_source(settings, settings.rerun, torch.device(device), nets)
     if settings.rerun is not None and nets == "keynet":  # validation scores the frozen holdout (``data.keynet_holdout_cuts``), cut anew
-        holdout_source: HoldoutSource = HoldoutSource(load_holdout(settings.rerun.catalog_url, torch.device(device)), settings.keynet_batch, device)
+        rerun_settings: RerunStreamSettings = settings.rerun
+        frozen = load_holdout(rerun_settings.validation_catalog_url or rerun_settings.catalog_url, torch.device(device),
+                              **({} if rerun_settings.keynet_validation_datasets is None else {"datasets": rerun_settings.keynet_validation_datasets}))
+        holdout_source: HoldoutSource = HoldoutSource(frozen, settings.keynet_batch, device)
         rows: int = sample_count(holdout_source.samples)
         if rows > settings.max_val_batches * settings.keynet_batch:
             raise ValueError(f"the KeyNet holdout has {rows} rows but validation reads at most {settings.max_val_batches} x {settings.keynet_batch}; "
@@ -244,7 +277,17 @@ def training_segments(name: str, holdout: DetectorHoldout, catalog_url: str) -> 
     held: set[str] = set(holdout.segments.get(name, []))
     if not held:
         raise ValueError(f"{name} has no held-out episodes in the holdout file; freeze them before training")
-    return sorted(set(dataset.segment_ids()) - held)
+    segments: set[str] = set(dataset.segment_ids())
+    shards: set[str] = set(holdout.held_shards.get(name, []))
+    if DATASET_SPECS[name][2] == "coco133_mesh" or shards:
+        table = dataset.segment_table().to_arrow_table()
+        ids: list[str] = table["rerun_segment_id"].to_pylist()
+        if DATASET_SPECS[name][2] == "coco133_mesh":  # mesh labels need the hand_mesh layer (300 Gen-HumanEgo segments lack it)
+            segments &= {s for s, layers in zip(ids, table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
+        if shards:  # whole held-out scenes, including episodes registered after the freeze
+            column: list = table["property:gsi_provenance:hf_shard"].to_pylist()
+            segments -= {s for s, shard in zip(ids, column, strict=True) if shard and shard[0] in shards}
+    return sorted(segments - held)
 
 
 def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: torch.device, nets: Nets = "detnet") -> EchoStream:
@@ -254,8 +297,22 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
     if nets == "keynet":
         augment: KeyNetAugment = KeyNetAugment(negative_margin=settings.keynet_negative_margin, full_rotation_probability=rerun.keynet_full_rotation,
                                                zero_input_probability=0.0)
-        cuts: list[CutStream] = [stream_cuts(name, index, training_segments(name, holdout, rerun.catalog_url), catalog_url=rerun.catalog_url, device=device,
-                                             augments=[augment] * rerun.keynet_cuts, seed=settings.seed + index, endless=True) for index, name in enumerate(rerun.datasets)]
+        cuts: list[CutStream] = []
+        for index, name in enumerate(rerun.datasets):
+            segments = training_segments(name, holdout, rerun.catalog_url)
+            digest = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
+            spans = (sampled_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.spans.parquet",
+                                      seed=settings.seed) if rerun.sample_spans else None)
+            if rerun.frame_source == "rrd":
+                if spans is None:
+                    raise ValueError("stream.rerun.frame_source=rrd needs stream.rerun.sample_spans")
+                frames = curated_frames(Curation.from_parquet(rr.catalog.CatalogClient(rerun.catalog_url).get_dataset(name), spans))
+                cuts.append(rrd_cuts(name, index, segments, frames, catalog_url=rerun.catalog_url, device=device, augments=[augment] * rerun.keynet_cuts,
+                                     seed=settings.seed + index, endless=True, threads=rerun.rrd_threads))
+                continue
+            cuts.append(stream_cuts(name, index, segments, catalog_url=rerun.catalog_url, device=device, augments=[augment] * rerun.keynet_cuts,
+                                    seed=settings.seed + index, endless=True, fetch_block_size=rerun.fetch_block_size if rerun.sample_spans else None,
+                                    curation_path=spans))
         crops: list[KeyNetProducer] = [lambda epoch, cut=cut: (samples for samples, _, _ in cut(epoch)) for cut in cuts]
         return EchoStream(crops, batch_size=settings.keynet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                           device=device, seed=settings.seed, finish=keynet_finish(rerun.keynet_draw), epoch_steps=rerun.epoch_steps, min_echo=rerun.min_echo,
@@ -264,7 +321,18 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
     for index, (name, workers) in enumerate(zip(rerun.datasets, rerun.workers, strict=True)):
         segments: list[str] = training_segments(name, holdout, rerun.catalog_url)
         if rerun.decode == "nvdec":
-            producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, catalog_url=rerun.catalog_url, device=device, endless=True))
+            digest = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
+            spans: Path | None = (sampled_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.spans.parquet",
+                                                   seed=settings.seed) if rerun.sample_spans else None)
+            if rerun.frame_source == "rrd":
+                if spans is None:
+                    raise ValueError("stream.rerun.frame_source=rrd needs stream.rerun.sample_spans")
+                frames = curated_frames(Curation.from_parquet(rr.catalog.CatalogClient(rerun.catalog_url).get_dataset(name), spans))
+                producers.append(rrd_producer(source_spec(name, index, settings.upright), segments, frames, catalog_url=rerun.catalog_url, device=device,
+                                              endless=True, threads=rerun.rrd_threads))
+                continue
+            producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, catalog_url=rerun.catalog_url, device=device, endless=True,
+                                            fetch_block_size=rerun.fetch_block_size, curation_path=spans))
             continue
         digest: str = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
         curation: Path = build_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.curation.parquet")

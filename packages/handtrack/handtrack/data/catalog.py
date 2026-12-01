@@ -25,7 +25,10 @@ from handtrack.geometry.letterbox import Letterbox, letterbox_for
 from handtrack.hand.pose import HandPose, Side, generic_hand_model, hand_model_from_profile
 from handtrack.labels.keypoint_input import hand_scale
 
-CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
+CATALOG_URL: str = "rerun+http://dgx-spark:51235"
+"""The shared catalog (UmeTrack, SHOW3D, HOT3D, HO-Cap and the older GSI / Gen-HumanEgo sets)."""
+TRAINING_CATALOG_URL: str = "rerun+http://dgx-spark:51234"
+"""GSI RoboCap-10k (``dataforge-gsi-robocap``) and the whole Gen-HumanEgo (``dataforge-gen-humanego``)."""
 TIMELINE: str = "video_time"
 
 DatasetName: TypeAlias = Literal["dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3"]
@@ -116,13 +119,16 @@ UPRIGHT_TURNS: dict[str, tuple[int, ...]] = {
     "dataforge-hot3d-quest3": (0, 0),
     "gsi-six-view": (0, 0, 2, 2, 0, 0),
     "dataforge-gen-humanego-subset": (0, 0, 0, 0, 0, 0),
+    "dataforge-hocap": (0, 0, 0, 0, 0, 0, 0, 0),
+    "dataforge-gsi-robocap": (0, 0, 2, 2, 0, 0),
+    "dataforge-gen-humanego": (0, 0, 0, 0, 0, 0),
 }
 """Clockwise quarter turns that make each stored camera image upright (image up = world up), per streamed camera in order.
 Measured 2026-11-08 from calibration alone (world up from the dataset's ViewCoordinates, confirmed as the axis most stable in the
 rig frame; up_cam = R_cam_rig R_rig_world up, over 4 segments; /tmp/hand-detector-scratch/orientation_table.py). UmeTrack ships
 raw sensor orientation; its release's source_camera_angle_deg (0, 90, 90, 180) agrees (cameras 0 and 3 sit ~40 degrees off any
 quarter turn). SHOW3D and HOT3D are stored upright portrait (the legacy letterbox turned them sideways). GSI's cameras 2-3 look
-down and are stored upside down; 4-5 lean about 33 degrees. Gen-HumanEgo is upright."""
+down and are stored upside down; 4-5 lean about 33 degrees. Gen-HumanEgo is upright. GSI RoboCap-10k has the six-view rig: cameras 2-3 upside down (checked on a frame, 2026-12-01)."""
 
 
 def is_show3d(dataset: str) -> bool:

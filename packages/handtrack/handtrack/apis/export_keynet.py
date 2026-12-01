@@ -88,6 +88,8 @@ class Config:
     """The catalog the frozen holdout is cut from (``data.keynet_holdout.load_holdout``)."""
     device: str = "cuda"
     """Where the holdout is decoded and cut; the export itself runs on the CPU."""
+    datasets: tuple[str, ...] | None = None
+    """Frozen-holdout datasets to cut the reference crops from (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
     golden_dir: Path | None = None
     """Also write these weights' PyTorch outputs on the Rust crate's golden crops (``packages/robocap-live/crates/robocap-live/tests/
     data/nets``): ``keynet_out_f32.bin`` (f32 [k, 7184]: heatmaps, distance, presence logit, pinch logit) and
@@ -133,7 +135,7 @@ def dataset_rows(names: tuple[str, ...], arrays: dict[str, ndarray]) -> list[Dat
 
 
 def main(config: Config) -> KeyNetExportReport:
-    return export(config, load_holdout(config.catalog_url, torch.device(config.device)))
+    return export(config, load_holdout(config.catalog_url, torch.device(config.device), **({} if config.datasets is None else {"datasets": config.datasets})))
 
 
 def export(config: Config, holdout: KeyNetHoldout) -> KeyNetExportReport:

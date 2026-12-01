@@ -1,0 +1,56 @@
+"""HO-Cap labels (``data.hocap``): a hand without a MANO fit is PARTIAL and the image still scores the other hand."""
+
+import math
+
+import pyarrow as pa
+import torch
+from jaxtyping import Bool, Float32
+from torch import Tensor
+
+from handtrack.data.hocap import HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS, hocap_hands, mano_present
+from handtrack.geometry.letterbox import letterbox_for
+from handtrack.labels.coco2d import COCO_SLOTS
+from handtrack.labels.validity import HandLabel
+
+
+def _image(left: tuple[float, float] | None, right: tuple[float, float] | None) -> tuple[Float32[Tensor, "1 133 2"], Float32[Tensor, "1 133"]]:
+    """One image with each given hand as a ring of its 20 COCO keypoints (radius 10 px), confidence 1; other slots NaN, confidence 0."""
+    uv: Float32[Tensor, "1 133 2"] = torch.full((1, 133, 2), math.nan)
+    confidence: Float32[Tensor, "1 133"] = torch.zeros((1, 133))
+    for offset, centre in ((0, left), (21, right)):
+        if centre is None:
+            continue
+        for k, slot in enumerate(sorted(COCO_SLOTS)):
+            angle: float = 2 * math.pi * k / len(COCO_SLOTS)
+            uv[0, slot + offset] = torch.tensor([centre[0] + 10.0 * math.cos(angle), centre[1] + 10.0 * math.sin(angle)])
+            confidence[0, slot + offset] = 1.0
+    return uv, confidence
+
+
+def test_a_hand_without_a_mano_fit_is_partial_and_the_image_stays_valid() -> None:
+    uv, confidence = _image(None, (300.0, 200.0))
+    present: Bool[Tensor, "1 2"] = torch.tensor([[False, True]])
+    hands = hocap_hands(uv, confidence, present, letterbox_for(640, 480))
+    assert hands.image_valid.tolist() == [True]
+    assert hands.hand_label.tolist() == [[int(HandLabel.PARTIAL), int(HandLabel.PRESENT)]]
+    torch.testing.assert_close(hands.circles[0, 1], torch.tensor([300.0, 200.0, 10.0]), atol=0.05, rtol=0.0)
+
+
+def test_a_fitted_hand_outside_every_keypoint_is_absent() -> None:
+    uv, confidence = _image(None, (300.0, 200.0))
+    hands = hocap_hands(uv, confidence, torch.tensor([[True, True]]), letterbox_for(640, 480))
+    assert hands.hand_label.tolist() == [[int(HandLabel.ABSENT), int(HandLabel.PRESENT)]]
+
+
+def test_mano_present_reads_each_side_and_a_null_row_is_no_fit() -> None:
+    table = pa.table({
+        "/world/gt/hands/left/mano:present": pa.array([[True], [False], None], type=pa.list_(pa.bool_())),
+        "/world/gt/hands/right/mano:present": pa.array([[True], [True], [True]], type=pa.list_(pa.bool_())),
+    })
+    assert mano_present(table).tolist() == [[True, True], [False, True], [False, True]]
+
+
+def test_the_keynet_holdout_cuts_every_camera_of_every_segment() -> None:
+    assert len(HOCAP_HOLDOUT_SEGMENTS) == len(set(HOCAP_HOLDOUT_SEGMENTS)) == 16
+    assert {(cut.segment, cut.camera) for cut in HOCAP_HOLDOUT_CUTS} == {(s, c) for s in range(16) for c in range(8)}
+    assert all(max(cut.frames) < 446 for cut in HOCAP_HOLDOUT_CUTS)  # the shortest segment's frame count

@@ -38,8 +38,10 @@ def coco133_hands(
     confidence: Float32[Tensor, 'n 133'],
     trusted: Bool[Tensor, 'n 2'],
     letterbox: Letterbox,
+    hidden: Bool[Tensor, 'n 2 21'] | None = None,
 ) -> Coco2dHands:
-    """Label both hands of n images from source-pixel COCO-133 keypoints with the base visibility rules."""
+    """Label both hands of n images from source-pixel COCO-133 keypoints with the base visibility rules; ``hidden`` keypoints (behind
+    the other hand, ``labels.visibility``) do not count."""
     slots: Int64[Tensor, '20'] = torch.tensor(list(COCO_SLOTS))
     landmarks: Int64[Tensor, '20'] = torch.tensor(list(COCO_SLOTS.values()))
     count: int = uv.shape[0]
@@ -51,6 +53,8 @@ def coco133_hands(
     inside: Bool[Tensor, 'n 2 21'] = ((source[..., 0] >= -0.5) & (source[..., 0] < letterbox.source_width - 0.5)
                                       & (source[..., 1] >= -0.5) & (source[..., 1] < letterbox.source_height - 0.5))
     counted: Bool[Tensor, 'n 2 21'] = source.isfinite().all(dim=-1) & (weight > 0) & inside
+    if hidden is not None:
+        counted = counted & ~hidden
     net_xy: Float32[Tensor, 'n 2 21 2'] = letterbox.to_net(source)
     visible: Int64[Tensor, 'n 2'] = counted.sum(dim=-1)
     hand_label: Int64[Tensor, 'n 2'] = torch.where(visible >= MIN_VISIBLE_COCO_KEYPOINTS, int(HandLabel.PRESENT),
