@@ -129,8 +129,8 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
     def download(self) -> None:
         """Fetch the selected sequences and the shared files at the pinned revisions; resumable, never deletes."""
         for root in (self.config.root, self.config.annotations):
-            if root.resolve().is_relative_to(paths.NAS_ROOT):
-                raise ValueError(f"Assembly101 downloads go to local disk, never the NAS: {root}")
+            if any(root.resolve().is_relative_to(share) for share in paths.NAS_RAW_ROOTS):
+                raise ValueError(f"Assembly101 downloads go to local disk or the NAS SSD tier, never an HDD share: {root}")
         if self.config.annotations.name != "annotations":
             raise ValueError(f"annotations_root must end in annotations/ (the official repo's layout): {self.config.annotations}")
         report: FetchReport = FetchReport()
