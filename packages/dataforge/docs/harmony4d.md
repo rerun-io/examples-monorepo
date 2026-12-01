@@ -1,5 +1,10 @@
 # Harmony4D
 
+![Harmony4D: two SMPL bodies in the GoPro ring, both Aria views and eight GoPro views](media/datasets/harmony4d.webp)
+
+*`harmony4d__test__01_hugging__002_hugging` at 7.5 s: the two SMPL bodies inside the ring of GoPro frustums (left); both
+Aria RGB cameras (right); eight of the GoPros with the projected keypoints and boxes (bottom).*
+
 ## Source
 
 - Harmony4D (Khirodkar, Song, Cao, Luo, Kitani; NeurIPS 2024 Datasets and Benchmarks): close two-person interactions

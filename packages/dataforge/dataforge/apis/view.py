@@ -9,8 +9,9 @@ import rerun as rr
 from simplecv.rerun_log_utils import RerunTyroConfig
 
 from dataforge import paths
-from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
+from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.datasets.robocap import RobocapConfig
 
 
 @dataclass

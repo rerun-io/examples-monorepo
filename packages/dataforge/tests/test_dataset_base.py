@@ -16,8 +16,8 @@ import rerun.blueprint as rrb
 from conftest import assert_raw_root_guarded, read_back, read_chunks, recording_properties
 
 from dataforge import paths
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.identity import SequenceIdentity
 
 LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER)

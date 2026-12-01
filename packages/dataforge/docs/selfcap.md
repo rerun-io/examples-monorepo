@@ -1,5 +1,10 @@
 # SelfCap
 
+![SelfCap: Quest hands in 3D, the OAK and Quest views, and the four phones](media/datasets/selfcap.webp)
+
+*`selfcap__2025-11-24__027d8215__ep001` at 61 s: the Quest hands and the OAK frustum in 3D (top left); the OAK RGB and
+stereo pair and the Quest pair (top right); the four phones (bottom).*
+
 ## Source
 
 - Self-collected captures. Up to four iPhones film the scene (exo). A head-worn OAK-D Pro W (ego) and a Quest 3S

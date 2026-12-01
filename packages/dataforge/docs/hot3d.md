@@ -1,5 +1,10 @@
 # HOT3D Aria and Quest 3
 
+![HOT3D: hand and object meshes around the Aria frustums, and the RGB and SLAM views](media/datasets/hot3d.webp)
+
+*`hot3d-aria__P0001_4bf4e21a` at mid-sequence: the hand meshes, the object meshes and the Aria frustums, following the
+headset (left); the RGB and both SLAM cameras with the projected hands (right).*
+
 ## Source
 
 HOT3D CDN release `v4.0.0`: <https://www.projectaria.com/datasets/hot3D/>.

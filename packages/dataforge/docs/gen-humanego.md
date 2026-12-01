@@ -1,5 +1,10 @@
 # Gen-HumanEgo (GenRobot DAS-Ego, hands)
 
+![Gen-HumanEgo: six fisheye views, depth and hands](media/datasets/gen-humanego.webp)
+
+*`gen-humanego__0003946848af465d9544e451b165fddc` at 87 s: the depth point cloud and the rig in 3D (top left), the task
+and the action lanes (bottom left), camera2 with the hands and its depth (top right), the other five fisheye views.*
+
 The hands release of GenRobot's DAS-Ego corpus. It is the same six-camera rig and MCAP topic family as
 [Gen-HumanWholeBody](genrobot.md), without the body track and with metric depth. dataforge converts both
 with one converter (`DasEgoDataset` in `dataforge/das_ego/dataset.py`); this page lists only what differs. Read

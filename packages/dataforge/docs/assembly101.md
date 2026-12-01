@@ -1,5 +1,11 @@
 # Assembly101
 
+![Assembly101: camera frustums and hand keypoints in 3D, four ego views and eight exo views](media/datasets/assembly101.webp)
+
+*`assembly101__nusar-2021_action_both_9022-b06c_9022_user_id_2021-02-23_112257` at 122 s: the camera frustums and both
+hands' keypoints in 3D (top left), the current fine action (left), the four ego views (right), the eight exo views
+(bottom).*
+
 ## Source
 
 Three pinned Hugging Face sources, all fetched by `dataforge-download`:

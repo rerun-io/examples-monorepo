@@ -1,5 +1,10 @@
 # Gen-HumanWholeBody (GenRobot DAS-Ego)
 
+![Gen-HumanWholeBody: six fisheye views, the body and hands](media/datasets/genrobot.webp)
+
+*`genrobot__000e6aac95f54aad8bdcd119606a8fde` at 90 s: the wearer's body, hands and head rig in 3D (top left), the task
+and the action lanes (bottom left), the six fisheye views with the projected body and hands (right).*
+
 ## Source
 
 - Hugging Face dataset `genrobot2025/Gen-HumanWholeBody`, pinned at commit

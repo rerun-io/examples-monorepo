@@ -9,8 +9,8 @@ import tyro
 
 from dataforge import paths
 from dataforge.apis import convert, download
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.msd import MsdConfig
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.datasets.robocap import RobocapConfig, RobocapDataset
 from dataforge.datasets.show3d import Show3dConfig
 from dataforge.identity import SequenceIdentity

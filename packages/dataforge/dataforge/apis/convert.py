@@ -16,8 +16,9 @@ from threading import local
 from simplecv.run_record import RunStart, start_run
 
 from dataforge import paths
-from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.datasets.robocap import RobocapConfig
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import ConvertRecord, SequenceTimer, append_record
 from dataforge.writing import CONVERT_SCHEMA_VERSION

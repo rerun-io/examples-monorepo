@@ -1,5 +1,10 @@
 # Aria Gen2 Pilot
 
+![Aria Gen2 pilot: the glasses' cameras and hand keypoints in 3D, and the RGB and four SLAM views](media/datasets/aria_gen2_pilot.webp)
+
+*`aria_gen2_pilot__clean_0` at mid-sequence: the glasses' camera frustums and the hand keypoints in 3D, following the
+headset (left); the RGB and the four SLAM cameras (right).*
+
 ## Source
 
 Aria Gen2 Pilot Dataset release `v1.0` (projectaria.com), 12 sequences:

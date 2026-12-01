@@ -3,7 +3,7 @@
 The review stack lands shared modules first and then one dataset per PR, so every
 prefix of it must import cleanly; the datasets are therefore read off the files
 present, never listed here. A dataset owns ``datasets/<dataset>.py`` and every
-``datasets/<dataset>_*.py``; ``datasets/base.py`` is shared, and ``datasets/__init__.py``
+``datasets/<dataset>_*.py``; ``datasets/base.py`` is shared, and ``datasets/registry.py``
 is the registry that imports them all.
 """
 
@@ -36,7 +36,7 @@ def _dataset_owner(stem: str, datasets: set[str]) -> str:
 
 
 def test_datasets_import_no_other_dataset() -> None:
-    stems: set[str] = {path.stem for path in DATASETS_DIR.glob("*.py")} - {"__init__"} - SHARED_DATASET_MODULES
+    stems: set[str] = {path.stem for path in DATASETS_DIR.glob("*.py")} - {"__init__", "registry"} - SHARED_DATASET_MODULES
     datasets: set[str] = {stem for stem in stems if not any(stem.startswith(f"{other}_") for other in stems if other != stem)}
     assert datasets, f"no dataset modules under {DATASETS_DIR}"
     problems: list[str] = []

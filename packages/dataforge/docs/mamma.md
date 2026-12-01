@@ -1,5 +1,10 @@
 # MAMMA (MPI collections)
 
+![MAMMA: two SMPL-X bodies among the Vicon cameras, and eight camera views](media/datasets/mamma.webp)
+
+*`mamma-eval__dance__250225_WestCoastSwing_Improv22_03675_03676_1` at 1 s: two SMPL-X bodies among the camera frustums
+(top); eight of the 32 cameras with the projected keypoints (bottom).*
+
 ## Source
 
 - MAMMA (MPI for Intelligent Systems, https://mamma.is.tue.mpg.de): markerless multi-person capture with 16- and

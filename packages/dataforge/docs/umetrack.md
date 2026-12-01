@@ -1,5 +1,10 @@
 # UmeTrack
 
+![UmeTrack: the skinned hands in 3D and the four fisheye views](media/datasets/umetrack.webp)
+
+*`umetrack__real__hand_hand__training__user_03__recording_05` at mid-sequence: the hand mesh, keypoints and camera
+frustums in 3D (left), the four fisheye views (right).*
+
 ## Source
 
 - Source: `https://github.com/facebookresearch/UmeTrack_data` at commit `950bda2ab602d0ca5591476e04c993ec6f3cac4f` (2023-05-03, the repository's only commit and still `main`), raw stacked videos and labels. Source revision property: `github.com/facebookresearch/UmeTrack_data@950bda2ab602d0ca5591476e04c993ec6f3cac4f`. The earlier local mirror is byte-identical to this commit (checked on `real/hand_hand/training/user_03/recording_05`).

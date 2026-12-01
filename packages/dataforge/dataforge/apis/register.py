@@ -21,8 +21,9 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import register_named_blueprint
 
 from dataforge import paths, schema, writing
-from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
+from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.datasets.robocap import RobocapConfig
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
 
 

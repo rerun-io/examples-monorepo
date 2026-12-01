@@ -1,5 +1,10 @@
 # MammaSyn (MAMMA's synthetic training set)
 
+![MammaSyn: rendered SMPL-X bodies among the cameras, and the eight rendered views](media/datasets/mamma-syn.webp)
+
+*`mamma-syn__b1_all_2-6_C_200_00__be_zKWfBuy3QUaE_seq_000110` at 2.4 s: the SMPL-X bodies and the camera frustums (top);
+the eight rendered cameras with the projected keypoints (bottom).*
+
 ## Source
 
 - MammaSyn is MAMMA's synthetic training data (https://mamma.is.tue.mpg.de), the gated Hugging Face dataset

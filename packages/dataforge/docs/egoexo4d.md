@@ -1,5 +1,10 @@
 # Ego-Exo4D with Ego-Exo4D-HM
 
+![Ego-Exo4D: the SMPL-H body among the GoPros, the Aria cameras and the GoPro views](media/datasets/egoexo4d.webp)
+
+*`egoexo4d__cmu_bike02_4` at mid-sequence: the SMPL-H body and the GoPro frustums in 3D (left); the Aria RGB, SLAM and
+eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no frame at this time).*
+
 ## Source
 
 - Takes: Ego-Exo4D v2 (https://ego-exo4d-data.org), the public S3 release `s3://ego4d-consortium-sharing/egoexo-public/v2`

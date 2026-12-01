@@ -1,5 +1,10 @@
 # TUM-VI (tum-vi)
 
+![TUM-VI: the rig path, the stereo fisheye pair and IMU plots](media/datasets/tum-vi.webp)
+
+*`tum-vi__corridor1` at mid-sequence: the path (top left), the rig that follows it (bottom left), the stereo pair
+(right), gyroscope and accelerometer (bottom).*
+
 The TUM Visual-Inertial benchmark, 512×512 16-bit release, recorded with a hand-held rig. The converted tree holds 20
 sequences: `room1-6`, `corridor1-5`, `magistrale1-6` and `slides1-3`. TUM also ships `outdoors1-8`; they are not in
 the tree. Each has a hardware-synchronized fisheye stereo pair, a 200 Hz IMU and

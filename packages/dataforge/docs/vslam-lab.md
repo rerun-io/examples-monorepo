@@ -1,5 +1,10 @@
 # SLAM benchmarks through VSLAM-LAB (vslam-lab)
 
+![VSLAM-LAB: a TUM RGB-D sequence with the point cloud, RGB and depth](media/datasets/vslam-lab.webp)
+
+*`vslam-lab-rgbdtum__rgbd_dataset_freiburg1_360` at mid-sequence: the points and path (left), the RGB and depth frames
+(top right), and our own keyframe depth and normals layers on the same segment (bottom right).*
+
 ## Source
 
 - [VSLAM-LAB](https://github.com/VSLAM-LAB/VSLAM-LAB) fetches some thirty SLAM benchmarks. It rewrites each sequence

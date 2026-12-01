@@ -40,7 +40,7 @@ from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsi
 from simplecv.rerun_eye_controls import FOLLOW_AHEAD_M
 
 from dataforge import aria, blueprints, paths, schema
-from dataforge.datasets import dataset_defaults, lamaria, lamaria_source
+from dataforge.datasets import lamaria, lamaria_source
 from dataforge.datasets.lamaria import (
     DEFAULT_SEQUENCES,
     LamariaConfig,
@@ -49,6 +49,7 @@ from dataforge.datasets.lamaria import (
     LamariaSource,
     SequenceRecord,
 )
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import TRAIL_RADIUS_UI_POINTS, TRAJECTORY_RADIUS_UI_POINTS, GtTrajectory, ImuChannel
 from dataforge.world_up import MEASURED_UP_WINDOW_NS, MeasuredUp, measured_world_up

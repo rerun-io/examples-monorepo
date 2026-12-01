@@ -1,5 +1,10 @@
 # WildCap
 
+![WildCap: three ego streams and four exo phones, videos only](media/datasets/wildcap.webp)
+
+*`wildcap-selfcap__2025-11-24_027d8215_ep001` at 61 s: the three ego streams (top) and the four exo phones (bottom);
+videos only, no calibration.*
+
 ## Source
 
 - In-the-wild footage that the user collects: bare mp4s with no calibration, no metadata and no sync.

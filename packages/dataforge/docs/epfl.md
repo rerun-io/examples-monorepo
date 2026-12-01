@@ -1,5 +1,10 @@
 # EPFL-Smart-Kitchen-30
 
+![EPFL Smart Kitchen: the 3D kitchen with the SMPL body, the HoloLens view and nine exo views](media/datasets/epfl.webp)
+
+*`epfl__train__YH2025__2023_06_09_09_17_42` at 633 s: the kitchen in 3D with the SMPL body and MANO hands (left), the
+HoloLens view (right), the nine exo cameras (bottom).*
+
 ## Source
 
 - Canonical release: https://zenodo.org/records/15535461 (videos) and https://zenodo.org/records/15551913 (poses and annotations).

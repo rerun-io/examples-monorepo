@@ -1,5 +1,10 @@
 # Monado SLAM Datasets: what was measured, and what was decided
 
+![Monado SLAM: the headset path, four grey cameras, IMU and magnetometer plots](media/datasets/msd.webp)
+
+*`msd-g2__MGO_others__MGO01_low_light` at mid-sequence: the ground-truth path (top left), the rig that follows it
+(bottom left), the four grey cameras (right), gyroscope, accelerometer and magnetometer (bottom).*
+
 The [README](../README.md#monado-slam-datasets-msd) says how to run the converter
 and what comes out. This note is the other half: the claims the converter makes
 about a corpus that does not document itself, the evidence behind each, and the

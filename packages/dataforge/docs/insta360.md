@@ -1,5 +1,10 @@
 # Insta360
 
+![Insta360: SLAM map points and trajectories, and both fisheye lenses](media/datasets/insta360.webp)
+
+*`insta360__VID_20261113_145021_00_003` at 42 s: the map points and trajectories of our own SLAM layer on this segment
+(left); both fisheye lenses with the tracked features (right).*
+
 ## Source
 
 - Local device captures from Insta360 dual-fisheye cameras (the X4 Air and the X5 have device profiles). There is
