@@ -27,8 +27,6 @@ from handtrack.labels.keypoint_input import hand_scale
 
 CATALOG_URL: str = "rerun+http://dgx-spark:51235"
 """The shared catalog (UmeTrack, SHOW3D, HOT3D, HO-Cap and the older GSI / Gen-HumanEgo sets)."""
-TRAINING_CATALOG_URL: str = "rerun+http://dgx-spark:51234"
-"""GSI RoboCap-10k (``dataforge-gsi-robocap``) and the whole Gen-HumanEgo (``dataforge-gen-humanego``)."""
 TIMELINE: str = "video_time"
 
 DatasetName: TypeAlias = Literal["dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3"]
