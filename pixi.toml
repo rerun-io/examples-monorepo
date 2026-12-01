@@ -2146,6 +2146,19 @@ depends-on = ["canonical-viewer-prepare"]
 cwd = "packages/canonical-viewer"
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
 
+# lens-viewer (packages/lens-viewer): the lens contract reader the canonical viewer's lens extension builds on.
+[feature.canonical-viewer.tasks.lens-viewer-rust-check]
+cmd = "cargo-fmt -- --check && cargo-clippy clippy --locked --all-targets -- -D warnings && cargo test --locked"
+cwd = "packages/lens-viewer"
+description = "Check lens-viewer's Rust formatting, run Clippy and its unit lane"
+
+[feature.canonical-viewer.tasks.lens-viewer-writer-parity]
+cmd = "cargo test --locked --test writer_parity -- --ignored"
+env = { LENS_WRITER_CASES = "target/writer_cases.json" }
+cwd = "packages/lens-viewer"
+depends-on = [{ task = "lens-viewer-writer-cases", environment = "dataforge" }]
+description = "Project every logged lens model through lens-viewer and its writer's Python code; needs the NAS recordings"
+
 # The canonical web viewer (rust/crates/web) in the stock /rerun-viewer/<version>/ layout.
 [feature.canonical-viewer-web]
 platforms = ["linux-64", "linux-aarch64"]
@@ -3451,6 +3464,11 @@ cmd = "python tools/apps/swap_layer.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Swap one catalog layer in idle-gated batches with exact segment IDs and SKIP"
+
+[feature.dataforge.tasks.lens-viewer-writer-cases]
+cmd = "python tools/dev/lens_writer_cases.py --out ../lens-viewer/target/writer_cases.json"
+cwd = "packages/dataforge"
+description = "Write lens-viewer's writer-parity cases from real recordings on the NAS (lens-viewer-writer-parity runs them)"
 
 [feature.dataforge.tasks.dataforge-publish-blueprints]
 cmd = "python tools/apps/publish_blueprints.py"

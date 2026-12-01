@@ -1,0 +1,18 @@
+[package]
+name = "lens-viewer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Canonical-viewer extension for lens (fisheye) cameras: reads the simplecv lens contract"
+
+[dependencies]
+kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d" }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# kornia-algebra 0.2 pulls rand 0.10 -> getrandom 0.4, which has no wasm32-unknown-unknown backend by default; the
+# canonical web viewer builds this crate, so pick the browser's crypto there.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
