@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from dataforge.doc_inventory import collect_raw_types, logged_count, read_inventory
+from dataforge.doc_inventory import NOT_DATASET_DOCS, collect_raw_types, logged_count, read_inventory
 
 DOCS: Path = Path(__file__).parents[2] / "docs"
 RAW_TYPES: Path = Path(__file__).parents[2] / "tests" / "fixtures" / "raw_types"
@@ -29,7 +29,7 @@ class Counts:
 def main(config: Pin | Counts) -> None:
     if isinstance(config, Counts):
         for doc in sorted(DOCS.glob("*.md")):
-            if doc.name not in ("dataset-doc-template.md", "datasets.md"):
+            if doc.name not in NOT_DATASET_DOCS:
                 logged, total = logged_count(read_inventory(doc.read_text()))
                 print(f"{doc.name}: {logged} of {total}")
         return

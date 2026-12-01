@@ -24,6 +24,8 @@ Status: TypeAlias = Literal["✅", "⚠️", "❌"]
 STATUSES: tuple[Status, ...] = ("✅", "⚠️", "❌")
 HEADER: tuple[str, ...] = ("", "Shipped file or stream", "Rate", "Layer", "Archetype", "Logged as, or why not")
 TAR_SUFFIXES: tuple[str, ...] = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
+NOT_DATASET_DOCS: frozenset[str] = frozenset({"dataset-doc-template.md", "datasets.md", "gsi-six-view.md"})
+"""Docs without a dataset inventory: the template, the overview, and the GSI six-view doc, which its own PR removes."""
 IGNORED_NAMES: frozenset[str] = frozenset({"__MACOSX", ".DS_Store"})
 """Archive tool residue, not shipped data."""
 

@@ -5,14 +5,20 @@ from zipfile import ZipFile
 
 import pytest
 
-from dataforge.doc_inventory import InventoryRow, collect_raw_types, logged_count, overview_counts, raw_type, read_inventory, uncovered
+from dataforge.doc_inventory import (
+    NOT_DATASET_DOCS,
+    InventoryRow,
+    collect_raw_types,
+    logged_count,
+    overview_counts,
+    raw_type,
+    read_inventory,
+    uncovered,
+)
 
 DOCS: Path = Path(__file__).parent.parent / "docs"
 RAW_TYPES: Path = Path(__file__).parent / "fixtures" / "raw_types"
-NOT_DATASET_DOCS: frozenset[str] = frozenset({"dataset-doc-template.md", "datasets.md"})
 DATASET_DOCS: list[Path] = sorted(path for path in DOCS.glob("*.md") if path.name not in NOT_DATASET_DOCS)
-NOT_IN_OVERVIEW: frozenset[str] = frozenset({"gsi-six-view.md"})
-"""Superseded by gsi-robocap: it keeps its doc, but the overview leaves it out."""
 
 ICON: str = '<img src="media/icons/view_2d.svg" width="14" alt="">'
 SAMPLE: str = f"""# Sample
@@ -108,7 +114,7 @@ def test_doc_inventory_covers_every_pinned_raw_type(pinned: Path) -> None:
 
 def test_overview_counts_match_the_docs() -> None:
     counts: dict[str, str] = overview_counts((DOCS / "datasets.md").read_text())
-    assert sorted(counts) == [path.name for path in DATASET_DOCS if path.name not in NOT_IN_OVERVIEW]
+    assert sorted(counts) == [path.name for path in DATASET_DOCS]
     for name, cell in counts.items():
         logged, total = logged_count(read_inventory((DOCS / name).read_text()))
         assert cell == f"{logged} of {total}", f"datasets.md row for {name}"
