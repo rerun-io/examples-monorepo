@@ -6,7 +6,8 @@ double-sphere lens in Python. A second file adds the lens contract (``double_sph
 shipped ``ds_coefficients``). The camera view is captured three times on a black background, with no video:
 
 - control: the shipped 2D keypoints, drawn by stock ``Points2D``: proves the image-to-screen mapping;
-- lens: ``coco133_xyz`` through the extension's ``LensPoints3D``;
+- lens: ``coco133_xyz`` through the extension's ``LensPoints3D``, in a view whose origin is the camera's image entity,
+  below the pinhole that logs the lens;
 - stock: ``coco133_xyz`` through stock ``Points3D`` (a pinhole), which must miss.
 """
 
@@ -127,8 +128,9 @@ def hits(mask: Bool[np.ndarray, "h w"], points: Float64[np.ndarray, "n 2"], tole
 
 
 def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewer: Path, tmp_path: Path) -> None:
-    if not (LAYERS / "pose" / f"{SEGMENT}.rrd").is_file():
-        pytest.skip(f"the published GenRobot layers of {SEGMENT} are not under {LAYERS}")
+    missing: list[str] = [layer for layer in ("base", "pose", "projections") if not (LAYERS / layer / f"{SEGMENT}.rrd").is_file()]
+    if missing:
+        pytest.skip(f"GenRobot layers {', '.join(missing)} of {SEGMENT} are not under {LAYERS} (NAS)")
     chunks: list[rrc.Chunk] = slice_chunks()
     ds, keypoints, connections = shipped(chunks)
 
@@ -137,7 +139,7 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
         "control": rrb.Spatial2DView(
             origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
         ),
-        "lens": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("LensPoints3D")}),
+        "lens": rrb.Spatial2DView(origin=IMAGE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("LensPoints3D")}),
         "stock": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}),
     }
     masks: dict[str, Bool[np.ndarray, "h w"]] = {}
