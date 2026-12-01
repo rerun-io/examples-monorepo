@@ -227,7 +227,6 @@ def test_a_scale_that_does_not_reach_the_lens_size_is_an_error(tmp_path: Path) -
 @pytest.mark.integration
 def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_path: Path) -> None:
     """From the catalog: the files of base, cube and lens_mask; the masks equal the file route's; the layer is registered."""
-    from rerun.catalog import CatalogClient
     from simplecv.catalog_layers import ensure_dataset, register_layer, registered_layer_files
 
     from dataforge.apis.insta360_face_masks import Config, main, write_face_masks
@@ -238,12 +237,12 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     write_masks(masks, STAMPS)
     write_face_masks(base, masks, faces, by_file, _run())
     with rr.server.Server() as server:
-        entry = ensure_dataset(server.client(), "insta360")
+        entry = ensure_dataset(server.client(), "dataforge-insta360")
         register_layer(entry, [base], None)
         register_layer(entry, [faces], "cube")
         register_layer(entry, [masks], "lens_mask")
         main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out"))
-        registered = registered_layer_files(CatalogClient(server.url()).get_dataset(name="insta360"), "insta360__clip")
+        registered = registered_layer_files(entry, "insta360__clip")
         # An output directory holding another layer's file under the segment's name would replace it: the base (a link
         # to it), or a later step's layer such as slam_rs.
         same: Path = tmp_path / "inputs" / "insta360__clip.rrd"

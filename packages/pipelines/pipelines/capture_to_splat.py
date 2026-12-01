@@ -2,7 +2,8 @@
 
 Each step is a stage package's pixi task, which reads its inputs from the catalog and writes, registers and records one
 layer of the segment. The flow passes only the catalog URL, the segment and an output directory. The catalog dataset is
-the segment's prefix (``insta360__<clip>``: dataset ``insta360``), which is also how slam-rs finds its rig.
+``dataforge-`` and the segment's prefix (``insta360__<clip>``: dataset ``dataforge-insta360``), as ``dataforge-register``
+names it; slam-rs finds its rig the same way. RoboCap keeps the shared catalog's ``robocap``.
 """
 
 from pathlib import Path

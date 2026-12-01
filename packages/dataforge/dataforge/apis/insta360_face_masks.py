@@ -39,7 +39,7 @@ class Config:
     """Join a segment's lens mask layer into its cube faces and register the face mask layer, all through the catalog."""
 
     segment: str
-    """The Insta360 segment, in the catalog dataset named by its prefix, with its base, cube and lens_mask layers."""
+    """The Insta360 segment (``insta360__<clip>``), in the catalog dataset ``dataforge-insta360``, with its base, cube and lens_mask layers."""
     catalog_url: str
     """The catalog; it holds the layers as files at paths this host reads too."""
     output_dir: Path
