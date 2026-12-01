@@ -654,7 +654,7 @@ readers in `asl_tumvi_source.py`. One sequence is three layers under
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>   # --processes N for converters that hold the GIL
 pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 ```
 

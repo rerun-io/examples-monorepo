@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
+import pyarrow as pa
 import pytest
 import requests
 import rerun as rr
@@ -577,3 +578,40 @@ def test_the_canonical_panes_show_each_view_with_its_keypoints_and_both_meshes(t
     scene, card = writing.blueprint_views(dataset.table_blueprint())
     assert isinstance(card, rrb.Spatial2DView) and card.origin == schema.pinhole_path(0, 0), "the card decodes left_front only"
     assert all(f"- {schema.video_path(0, cam)}/**" in list(scene.contents) for cam in range(6))  # type: ignore[arg-type]
+
+
+
+@pytest.mark.parametrize("frames", [[0, 1, 2], [0, None, 2]])
+def test_the_retimer_keeps_every_framed_row_and_moves_it_onto_the_exoego_clocks(tmp_path: Path, frames: list[int | None]) -> None:
+    """Every framed row survives with its value, on video_time and frame_index; a row without a frame goes."""
+    from dataforge.gsi.source import Retimer
+
+    rec: rr.RecordingStream = rr.RecordingStream("retimer", recording_id="retimer", send_properties=False)
+    rec.save(tmp_path / "in.rrd")
+    for row, frame in enumerate(frames):
+        rec.set_time(schema.CAPTURE_TIMELINE, duration=np.timedelta64(5_000_000_000 + row, "ns"))
+        if frame is None:
+            rec.disable_timeline("frame")
+        else:
+            rec.set_time("frame", sequence=frame)
+        rec.log("/camera/left_front", rr.Scalars(float(row)))
+    rec.flush()
+    del rec
+    moved: list[pa.RecordBatch] = [
+        out.to_record_batch() for chunk in rrc.RrdReader(tmp_path / "in.rrd").stream().to_chunks() if not chunk.is_static
+        for out in Retimer(5_000_000_000)(chunk)
+    ]  # fmt: skip
+    table: pa.Table = pa.Table.from_batches(moved).sort_by(schema.FRAME_INDEX)
+    kept: list[int] = [row for row, frame in enumerate(frames) if frame is not None]
+    assert table.column(schema.FRAME_INDEX).to_pylist() == [frames[row] for row in kept]
+    assert [value.value for value in table.column(schema.TIMELINE).to_pylist()] == kept, "video_time counts from the first frame"
+    assert [values[0] for values in table.column("Scalars:scalars").to_pylist()] == [float(row) for row in kept]
+    assert not {"frame", "source_frame"} & set(table.column_names)
+
+
+def test_keyframe_markers_keep_true_cells_and_null_the_rest_on_sliced_empty_and_null_cells() -> None:
+    from dataforge.gsi.source import keyframe_markers
+
+    flags: pa.ListArray = pa.array([[True], [False], None, [], [True], [False]], type=pa.list_(pa.bool_()))
+    assert keyframe_markers(flags).to_pylist() == [[True], None, None, None, [True], None]
+    assert keyframe_markers(flags.slice(3)).to_pylist() == [None, [True], None], "a slice keeps its offset into the values"

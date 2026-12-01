@@ -27,15 +27,17 @@
 ```bash
 R="$HOME/datasets/robocap-10k"   # raw root: manifest.parquet and episodes/<episode_id>.rrd, kept as shipped
 pixi run -e dataforge --frozen dataforge-download gsi-robocap --root "$R" --sequences <episode_id> ...
-pixi run -e dataforge --frozen dataforge-convert gsi-robocap --root "$R" --sequences <episode_id> ...   # CPU layers
+pixi run -e dataforge --frozen dataforge-convert --processes 8 gsi-robocap --root "$R" --sequences <episode_id> ...   # CPU layers
 pixi run -e dataforge-soma-x --frozen dataforge-soma-x --dataset gsi-robocap --sequences <episode_id> ...  # GPU: hand_mesh
 pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-robocap --root "$R"
 ```
 
 `DATAFORGE_OUTPUT_ROOT` sets where the layers go (default `data/dataforge/rrd` in the package). Download fetches the
-manifest once, then each named episode; it refuses to run without `--sequences` (the release is 128 TB). Every file
-streams to a `.part` beside its name, gets mode 644, and takes its name only once its size and sha256 match the
-manifest; a file already on disk and matching is not fetched again. `--list-remote` reads the manifest. Convert reads
+manifest once, then the named episodes, `--download-jobs` (16) at once; it refuses to run without `--sequences` (the
+release is 128 TB). Every file streams to a `.part` beside its name, hashed on the way in (no read-back), gets mode 644,
+and takes its name only once its size and sha256 match the manifest; a file already on disk and matching is not fetched
+again. Convert's `--processes` runs that many spawned workers with one BLAS thread each; threaded `--jobs` stall on the
+GIL here. `--list-remote` reads the manifest. Convert reads
 the raw episodes and never deletes them.
 
 ## Raw inventory
@@ -133,8 +135,15 @@ Not applicable.
 
 ## Timing
 
-pablo-dl-server (32 cores, RTX 5090, a shared host), ten random episodes (131 s of video for the nine new ones):
-download 16.8 MB/s from one connection, file after file (4.6-25.9 MB/s per episode); convert 0.37-0.86 s per
-episode (read 0.1 s, base 0.2-0.6 s); `dataforge-soma-x` 0.36-0.63 s per episode after a 2 s model setup;
-register 0.4 s for all fifty layer files. Each command also spends about 5 s starting (`pixi run` and imports), which
-dominates a ten-episode run (32.8 s end to end for nine episodes).
+pablo-dl-server (32 cores, RTX 5090, 10 GbE to the NAS SSD over NFS, a shared host), 100 random episodes (9.52 GB, 45.5
+min of video), wall time per command including its ~3 s of imports:
+
+| Step | Before | After | What changed | Limit now |
+|---|---|---|---|---|
+| download | 287 s (33.9 MB/s) | 45 s (263 MB/s in the tool) | 16 streams; sha256 on the way in, no read-back | NAS SSD writes |
+| convert | 113 s | 41 s | `--processes 8`, one BLAS thread each; no copy of the video in the retimer | NFS read + write of the base layer |
+| dataforge-soma-x | 81 s | 44 s | batch 1024; XLO posed from the fit's matrices; read ahead, write behind | the fit's host-side Python (GPU 77 % busy) |
+| register | 5.6 s | 7.4 s | (into a 110-segment dataset) | |
+
+Threaded convert `--jobs 8` gave 1.55x (GIL). Several fit processes do not help: CUDA contexts take turns on the GPU,
+and four of them ran out of its 32 GB. One stream from the public bucket moves ~100 MB/s; 32 streams ~470 MB/s.

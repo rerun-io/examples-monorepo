@@ -22,7 +22,6 @@ from dataforge import blueprints, hands, meshes, paths, schema, writing
 from dataforge.gsi.source import (
     CALIBRATION_IN_ENTITIES,
     FLU_R_RDF,
-    OPTIMIZE,
     RIG,
     RUN_SOURCE,
     SIDES,
@@ -174,7 +173,6 @@ def write_base_layer(
     shipped: rrc.ChunkStore = rrc.RrdReader(hands_rrd).stream().filter(content=["/meta/calibration", "/__properties/episode"]).collect()
     start_ns: int = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
     frames: int = int(static_value(shipped, "/__properties/episode", "n_frames")[0])
-    compacted: rrc.ChunkStore = base_stream(hands_rrd, slam_rrd, start_ns).collect(optimize=OPTIMIZE)
     calibration: pa.Table = shipped.reader(index=None, contents="/meta/calibration").to_arrow_table()
     extras: dict[str, pa.Array] = {
         name.rsplit(":", 1)[1]: calibration.column(name).combine_chunks().flatten()
@@ -190,7 +188,7 @@ def write_base_layer(
         resolutions.append(
             log_camera_source(recording, RIG, cam, name=view, source_width=SOURCE_SIZE[0], source_height=SOURCE_SIZE[1], video_codec="h265", source_num_frames=frames)
         )
-    recording.send_chunks(compacted)
+    recording.send_chunks(base_stream(hands_rrd, slam_rrd, start_ns))  # streamed: no copy of the six videos in memory
     # world_T_rig of the RDF rig frame (GSI's pose · FLU_R_RDF), dense: a SLAM dropout is a NaN row, which hides the rig.
     rdf_turn: Float64[ndarray, "4 4"] = np.eye(4)
     rdf_turn[:3, :3] = FLU_R_RDF
@@ -210,7 +208,7 @@ def write_base_layer(
         recording=recording,
     )
     log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=pose_times, translations_xyz=translations, frame_times_ns=track.times_ns)
-    recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties/episode"))
+    recording.send_chunks(shipped.stream().filter(content="/__properties/episode"))
     recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
     recording.send_property("gsi_calibration", rr.AnyValues(**extras))
     writing.send_capture_properties(

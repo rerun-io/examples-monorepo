@@ -61,6 +61,8 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
     """Raw root: ``manifest.parquet`` and ``episodes/<episode_id>.rrd`` as shipped; convert reads them and leaves them."""
     url: str = PUBLIC_URL
     """The public bucket."""
+    download_jobs: int = 16
+    """Episodes fetched at once: one stream from the public bucket moved ~100 MB/s, 32 streams ~470 MB/s (docs/gsi-robocap.md)."""
 
 
 class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
@@ -109,18 +111,15 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         if unknown:
             raise ValueError(f"{self.config.command}: the manifest has no episode(s) {unknown}")
         report: transports.FetchReport = transports.FetchReport()
-        for episode in selected:
-            row: ManifestRow = self.manifest[episode]
-            dest: Path = self.config.root / "episodes" / f"{episode}.rrd"
-            expected: transports.FileIntegrity = transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256)
-            if transports.matches_file(dest, expected):
-                report.count(False, row.rrd_bytes)
-                continue
-            staged: Path = dest.with_name(dest.name + ".part")
-            transports.http_fetch(f"{self.config.url}/{row.rrd_key}", dest=staged)
-            staged.chmod(0o644)
-            transports.publish_verified(staged, dest, expected)
-            report.count(True, row.rrd_bytes)
+        jobs: list[transports.FetchJob] = [
+            transports.FetchJob(
+                f"{self.config.url}/{row.rrd_key}",
+                self.config.root / "episodes" / f"{row.episode_id}.rrd",
+                transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256),
+            )
+            for row in (self.manifest[episode] for episode in selected)
+        ]
+        transports.fetch_verified_many(jobs, workers=self.config.download_jobs, report=report)
         print(f"{self.config.command}: {report.summary()}")
 
     def remote_sequences(self) -> list[RemoteSequence]:

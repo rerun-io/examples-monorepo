@@ -23,7 +23,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import IO, Literal, NamedTuple, cast
+from typing import IO, Literal, NamedTuple, Protocol, cast, runtime_checkable
 from zipfile import ZipFile, ZipInfo
 
 import httpx
@@ -193,19 +193,41 @@ class FileIntegrity:
             raise ValueError(f"a digest needs its algorithm and an algorithm its digest, got {self.algorithm!r} {self.digest!r}")
 
 
-def content_digest(path: Path, algorithm: DigestAlgorithm) -> str:
-    """Hex digest of ``path`` under ``algorithm``, streamed in ``CHUNK_BYTES`` blocks."""
+@runtime_checkable
+class Hasher(Protocol):
+    """What ``hashlib`` returns: fed in order, read once at the end."""
+
+    def update(self, data: bytes, /) -> None: ...
+
+    def hexdigest(self) -> str: ...
+
+
+def new_hasher(algorithm: DigestAlgorithm, size_bytes: int) -> Hasher:
+    """An empty hasher for ``algorithm``; git's blob sha1 hashes a header that holds the file's size."""
     match algorithm:
         case "sha256":
-            hasher = hashlib.sha256()
+            return hashlib.sha256()
         case "sha1":
-            hasher = hashlib.sha1()
+            return hashlib.sha1()
         case "git-sha1":
-            # Git hashes a "blob <size>\0" header before the content.
-            hasher = hashlib.sha1(f"blob {path.stat().st_size}\0".encode())
+            return hashlib.sha1(f"blob {size_bytes}\0".encode())
+
+
+def feed(hasher: Hasher, path: Path, start: int, stop: int) -> None:
+    """Hash bytes ``[start, stop)`` of ``path`` in ``CHUNK_BYTES`` blocks."""
     with path.open("rb") as source:
-        while block := source.read(CHUNK_BYTES):
+        source.seek(start)
+        left: int = stop - start
+        while left > 0 and (block := source.read(min(CHUNK_BYTES, left))):
             hasher.update(block)
+            left -= len(block)
+
+
+def content_digest(path: Path, algorithm: DigestAlgorithm) -> str:
+    """Hex digest of ``path`` under ``algorithm``, streamed in ``CHUNK_BYTES`` blocks."""
+    size: int = path.stat().st_size
+    hasher: Hasher = new_hasher(algorithm, size)
+    feed(hasher, path, 0, size)
     return hasher.hexdigest()
 
 
@@ -248,6 +270,61 @@ def publish_verified(staged: Path, dest: Path, expected: FileIntegrity, *, set_a
         if kept is not None:
             kept.rename(dest)
         raise
+
+
+@dataclass(frozen=True, slots=True)
+class FetchJob:
+    """One file to fetch over HTTP and publish once it matches its source's promise."""
+
+    url: str
+    dest: Path
+    expected: FileIntegrity
+
+
+def fetch_verified(url: str, dest: Path, expected: FileIntegrity, *, timeout_s: float = 60.0, attempts: int = ATTEMPTS) -> bool:
+    """Fetch ``url`` unless ``dest`` already holds the expected bytes; return whether bytes were fetched.
+
+    The bytes stream into ``<dest>.part`` (resumed when a run left one) and are hashed on the way in, so the check costs
+    no read-back; mode 644 is set before the rename, so ``dest`` only ever holds verified, world-readable bytes.
+
+    Raises:
+        IntegrityError: The fetched size or digest differs from ``expected``; the bytes are kept as
+            ``<dest>.part.corrupt-<n>`` and a rerun fetches afresh.
+    """
+    if matches_file(dest, expected):
+        return False
+    staged: Path = dest.with_name(dest.name + ".part")
+    digest: str | None = stream_to(url, staged, timeout_s=timeout_s, attempts=attempts, label=None, algorithm=expected.algorithm, size_bytes=expected.size_bytes)
+    size: int = staged.stat().st_size
+    if size != expected.size_bytes or digest != expected.digest:
+        kept: Path = set_aside(staged, "corrupt")
+        raise IntegrityError(f"{url}: {size} bytes, {expected.algorithm} {digest}; the source lists {expected.size_bytes}, {expected.digest} (kept as {kept})")
+    staged.chmod(0o644)
+    os.replace(staged, dest)
+    return True
+
+
+def fetch_verified_many(jobs: Sequence[FetchJob], *, workers: int, report: FetchReport, timeout_s: float = 60.0) -> None:
+    """``fetch_verified`` every job, ``workers`` at once; the first lasting failure cancels what has not started and raises.
+
+    One HTTP stream rarely fills a fast link (RoboCap-10k's public bucket: ~100 MB/s for one stream, ~470 MB/s for 32), so
+    files go in parallel.
+    """
+    if workers < 1:
+        raise ValueError("workers must be positive")
+
+    def fetch(job: FetchJob) -> None:
+        fetched: bool = fetch_verified(job.url, job.dest, job.expected, timeout_s=timeout_s)
+        report.count(fetched, job.expected.size_bytes)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as executor:
+        futures: list[Future[None]] = [executor.submit(fetch, job) for job in jobs]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        finally:
+            for future in futures:
+                future.cancel()
 
 
 HF_ZIP_BLOCK_BYTES: int = 16 * 1024 * 1024
@@ -456,6 +533,21 @@ def http_fetch(url: str, *, dest: Path, timeout_s: float = 60.0, attempts: int =
             can fix — delete it and refetch.
         RuntimeError: Every attempt failed; the partial file is kept.
     """
+    stream_to(url, dest, timeout_s=timeout_s, attempts=attempts, label=label, algorithm=None, size_bytes=0)
+    return dest
+
+
+def stream_to(
+    url: str, dest: Path, *, timeout_s: float, attempts: int, label: str | None, algorithm: DigestAlgorithm | None, size_bytes: int
+) -> str | None:
+    """``http_fetch``'s transfer, hashing under ``algorithm`` every byte that ends in ``dest`` as it is written.
+
+    The digest costs no second read of ``dest`` (on a network share, a read-back doubles each download's traffic):
+    only a prefix left by an earlier run or a torn write is read back, once. ``size_bytes`` is the expected size, for
+    git's blob header. Returns the hex digest of ``dest``, or ``None`` without ``algorithm``.
+    """
+    hasher: Hasher | None = None
+    hashed: int = 0  # bytes of ``dest``, from its start, that ``hasher`` has consumed
     shown: str = url if label is None else label
     last_failure: str = ""
     for attempt in attempts_of(shown, attempts):
@@ -469,7 +561,11 @@ def http_fetch(url: str, *, dest: Path, timeout_s: float = 60.0, attempts: int =
             have: int = dest.stat().st_size if dest.is_file() else 0
             if total is not None:
                 if have == total:
-                    return dest
+                    if algorithm is None:
+                        return None
+                    hasher = hasher if hasher is not None else new_hasher(algorithm, size_bytes)
+                    feed(hasher, dest, hashed, have)
+                    return hasher.hexdigest()
                 if have > total:
                     raise StaleLocalFile(f"{dest} holds {have} bytes but {shown} is only {total}; delete it and refetch")
 
@@ -478,14 +574,24 @@ def http_fetch(url: str, *, dest: Path, timeout_s: float = 60.0, attempts: int =
                 response.raise_for_status()
                 # A 200 to a Range request means the server sent the whole file again.
                 resuming: bool = have > 0 and response.status_code == 206
+                if algorithm is not None:
+                    if resuming:  # catch up on the prefix this call did not write (an earlier run's, or a torn write)
+                        hasher = hasher if hasher is not None else new_hasher(algorithm, size_bytes)
+                        feed(hasher, dest, hashed, have)
+                    else:
+                        hasher = new_hasher(algorithm, size_bytes)
+                    hashed = have if resuming else 0
                 with dest.open("ab" if resuming else "wb") as sink:
                     for block in response.iter_content(chunk_size=CHUNK_BYTES):
                         sink.write(block)
+                        if hasher is not None:
+                            hasher.update(block)
+                            hashed += len(block)
 
             written: int = dest.stat().st_size
             if total is not None and written != total:
                 raise ValueError(f"{dest} holds {written} of {total} bytes after fetching {shown}; resuming from there")
-            return dest
+            return None if hasher is None else hasher.hexdigest()  # the resumed prefix and every written block are in it
         except StaleLocalFile:
             raise
         except (requests.RequestException, ValueError) as failure:

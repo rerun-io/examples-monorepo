@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from multiprocessing import get_context
 from pathlib import Path
 from socket import gethostname
-from threading import Lock, local
+from threading import local
 
 from simplecv.run_record import RunStart, start_run
 
@@ -35,12 +37,17 @@ class Config:
     jobs: int = 1
     """Sequences converted at once (no prefetch when above 1). Encoder sessions are shared through ``DATAFORGE_NVENC_SLOTS``, so
     jobs only overlap the CPU, decode and write stages of different sequences."""
+    processes: int = 1
+    """Sequences converted at once in spawned worker processes, one sequence each at a time. For converters whose work holds
+    the GIL, where threaded ``jobs`` stall (GSI RoboCap-10k: 8 threads gave 1.55x); exclusive with ``jobs``."""
     max_sequences: int | None = None
     """Convert only the first N sequences of the dataset's selection (timing runs)."""
 
     def __post_init__(self) -> None:
-        if self.jobs < 1 or (self.max_sequences is not None and self.max_sequences < 1):
-            raise ValueError("jobs and max_sequences must be positive")
+        if self.jobs < 1 or self.processes < 1 or (self.max_sequences is not None and self.max_sequences < 1):
+            raise ValueError("jobs, processes and max_sequences must be positive")
+        if self.jobs > 1 and self.processes > 1:
+            raise ValueError("jobs (threads) and processes are exclusive")
 
 
 def converter_version() -> str:
@@ -116,6 +123,22 @@ def convert_one(
     )
 
 
+WORKER_DATASET: list[DataforgeDataset] = []
+"""The dataset of a ``--processes`` worker, set up once by ``start_worker``."""
+
+
+def start_worker(dataset_config: DataforgeDatasetConfig, run_start: RunStart) -> None:
+    """Set up a worker process's own dataset; its layers carry the run identity the command took before dispatching."""
+    dataset: DataforgeDataset = dataset_config.setup()
+    dataset.run = run_start
+    WORKER_DATASET.append(dataset)
+
+
+def convert_in_worker(identity: SequenceIdentity, source: object, force: bool, version: str) -> ConvertRecord:
+    """``convert_one`` in a worker process, on the dataset ``start_worker`` set up."""
+    return convert_one(WORKER_DATASET[0], identity, source, force=force, version=version)
+
+
 def main(config: Config) -> None:
     """Convert every selected sequence serially, surviving individual failures.
 
@@ -129,27 +152,41 @@ def main(config: Config) -> None:
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
-    print(f"converting {len(selected)} sequence(s), {config.jobs} at once")
+    print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")
     failed: list[str] = []
     source_version: str = converter_version()
     root: Path = paths.output_root()
-    if config.jobs > 1:
-        records = Lock()
+    if config.jobs > 1 or config.processes > 1:
         workers = local()  # convert_one keeps its timer on the dataset: one dataset per worker thread
 
-        def convert_pair(pair: tuple[SequenceIdentity, object]) -> None:
+        def convert_in_thread(identity: SequenceIdentity, source: object, force: bool, version: str) -> ConvertRecord:
             if not hasattr(workers, "dataset"):
                 workers.dataset = dataset_config.setup()
                 workers.dataset.run = run_start
-            record: ConvertRecord = convert_one(workers.dataset, pair[0], pair[1], force=config.force, version=source_version)
-            with records:
+            return convert_one(workers.dataset, identity, source, force=force, version=version)
+
+        if config.processes > 1:
+            # One BLAS/OpenMP thread per worker, unless the caller chose: each worker otherwise starts a pool the size of the
+            # machine for small matmuls (GSI projections: 8 workers took 21x longer at a load of 42). A spawned worker
+            # imports numpy while it unpickles its task, so the variables must be in the environment it starts with.
+            for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+                os.environ.setdefault(variable, "1")
+            pool: Executor = ProcessPoolExecutor(
+                config.processes, mp_context=get_context("spawn"), initializer=start_worker, initargs=(dataset_config, run_start)
+            )
+            task: Callable[[SequenceIdentity, object, bool, str], ConvertRecord] = convert_in_worker
+        else:
+            pool, task = ThreadPoolExecutor(max_workers=config.jobs), convert_in_thread
+        with pool:
+            futures: dict[Future[ConvertRecord], SequenceIdentity] = {
+                pool.submit(task, identity, source, config.force, source_version): identity for identity, source in selected
+            }
+            for future in as_completed(futures):
+                record: ConvertRecord = future.result()
                 append_record(root / "timing/convert.jsonl", record)
                 if record.error is not None:
-                    print(f"FAILED {pair[0].sequence_key}: {record.error}")
-                    failed.append(pair[0].sequence_key)
-
-        with ThreadPoolExecutor(max_workers=config.jobs) as pool:
-            list(pool.map(convert_pair, selected))
+                    print(f"FAILED {futures[future].sequence_key}: {record.error}")
+                    failed.append(futures[future].sequence_key)
         if failed:
             raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")
         return

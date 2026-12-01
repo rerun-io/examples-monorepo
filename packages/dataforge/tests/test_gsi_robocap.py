@@ -162,7 +162,8 @@ def episode_rrd(*, caption_drift: bool = False) -> bytes:
         recording.set_time("frame", sequence=frame)
         recording.set_time("source_frame", sequence=100 + frame)
         for view in VIEWS:
-            recording.log(f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame])))
+            # GSI flags every sample, false on the non-key ones.
+            recording.log(f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame]), is_keyframe=frame % 4 == 0))
         pose: Float64[ndarray, "4 4"] = world_T_rig(frame)
         for entity in ("/slam/rig", "/camera", "/hand"):
             recording.log(entity, rr.Transform3D(translation=pose[:3, 3], quaternion=Rotation.from_matrix(pose[:3, :3]).as_quat()))
@@ -350,3 +351,41 @@ def test_a_manifest_row_that_does_not_name_an_rrd_is_refused_naming_the_episode(
         assert [row.episode_id for row in manifest_rows(manifest, ["ep_a"])] == ["ep_a"], "only the selected rows are decoded"
         with pytest.raises(ValueError, match=f"the row of {name} does not decode"):
             manifest_rows(manifest, None)
+
+
+def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per_episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--processes`` converts in spawned workers (the GIL caps threaded jobs); the parent keeps the timing file."""
+    from dataforge.apis import convert
+    from dataforge.timing import ConvertRecord, load_records
+
+    raw: Path = tmp_path / "raw"
+    (raw / "episodes").mkdir(parents=True)
+    data: bytes = episode_rrd()
+    (raw / f"episodes/{EPISODE}.rrd").write_bytes(data)
+    rows: dict[str, list[object]] = {
+        "episode_id": [EPISODE], "rrd_key": [f"RoboCap-10k/episodes/{EPISODE}.rrd"], "rrd_bytes": [len(data)],
+        "rrd_sha256": [hashlib.sha256(data).hexdigest()], "duration_s": [0.1], "task": ["Picks up a cup."], "hf_shard": ["shard-0000"], "hf_episode_index": [7],
+    }  # fmt: skip
+    pq.write_table(pa.table(rows), raw / "manifest.parquet")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
+    dataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
+    [(identity, _)] = dataset.discover()
+    targets: dict[str, Path] = dataset.targets(identity)
+    assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
+    [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
+    assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
+
+
+def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GSI's ``is_keyframe=false`` is not a marker (Rerun reads the flag sparsely): the base keeps the true flags only, and every
+    sample byte for byte, in frame order, on the exoego clocks."""
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    store: rrc.ChunkStore = read_back(targets["base"])
+    for cam in range(len(VIEWS)):
+        table: pa.Table = store.reader(index=schema.FRAME_INDEX, contents=schema.video_path(0, cam)).to_arrow_table().sort_by(schema.FRAME_INDEX)
+        samples: list[bytes] = [bytes(cell[0]) for cell in table.column(f"{schema.video_path(0, cam)}:VideoStream:sample").to_pylist()]
+        assert samples == [b"\x00\x00\x00\x01" + bytes([frame]) for frame in range(FRAMES)]
+        flags: list[list[bool] | None] = table.column(f"{schema.video_path(0, cam)}:VideoStream:is_keyframe").to_pylist()
+        assert [frame for frame, flag in enumerate(flags) if flag] == [frame for frame in range(FRAMES) if frame % 4 == 0]
+        assert all(flag is None or flag == [True] for flag in flags), "no false marker"

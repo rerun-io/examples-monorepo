@@ -29,8 +29,9 @@ from dataforge import soma_x
 
 SOMA_X_FILES: tuple[str, ...] = ("SOMA_neutral.npz", "SOMAHand.npz", "SOMA_procedural_transforms.json", "SOMA_template_rig.usda", "MANO/*", "LICENSE")
 """The pinned files the hand layers read."""
-FIT_BATCH: int = 256
-"""Frames per inversion call."""
+FIT_BATCH: int = 1024
+"""Frames per PoseInversion call. The fit is bound by the host (kernels ran 27 % of a 256-frame batch's wall), so a bigger
+batch pays the per-call overhead less often: 1024 fit one 1,158-frame episode 1.47x faster than 256 (smoke-100 profile)."""
 MANO_JOINT_NAMES: tuple[str, ...] = (
     "Hand",
     "HandThumb1", "HandThumb2", "HandThumb3", "HandThumbEnd",
@@ -131,7 +132,7 @@ class HandFitter:
             wrist: Float32[ndarray, "n 3"] the MANO wrist joint of each frame, world metres; the fit runs centred on it.
         """
         identity: Tensor = torch.as_tensor(betas[None], dtype=torch.float32, device=self.device)
-        rotations: list[Float32[ndarray, "b j 3"]] = []
+        matrices: list[Tensor] = []
         translations: list[Float32[ndarray, "b 3"]] = []
         errors: list[Float32[ndarray, "b"]] = []
         with torch.no_grad():
@@ -141,23 +142,23 @@ class HandFitter:
                 posed: Tensor = torch.as_tensor(vertices[start : start + FIT_BATCH], device=self.device)
                 target: Tensor = self.fit_layer.identity_model._to_soma_interp(posed - centre[:, None])
                 result: dict[str, Tensor] = self.inversion.fit(target, body_iters=0, finger_iters=0, full_iters=1, lie_iters=3)
-                matrices: Float64[ndarray, "b j 3 3"] = result["rotations"].double().cpu().numpy()
-                rotations.append(Rotation.from_matrix(matrices.reshape(-1, 3, 3)).as_rotvec().reshape(*matrices.shape[:2], 3).astype(np.float32))
+                matrices.append(result["rotations"].float())
                 translations.append((result["root_translation"] + centre).float().cpu().numpy())
                 per_vertex: Tensor = result["per_vertex_error"]
                 kept: Tensor = torch.ones(per_vertex.shape[1], dtype=torch.bool, device=self.device)
                 kept[self.excluded] = False
                 errors.append((per_vertex[:, kept].median(dim=1).values * 1000.0).float().cpu().numpy())
-            fitted_rotations: Float32[ndarray, "n j 3"] = np.concatenate(rotations)
+            rotation_matrices: Tensor = torch.cat(matrices)
             root_translation: Float32[ndarray, "n 3"] = np.concatenate(translations)
             self.xlo.prepare_identity(identity.expand(len(vertices), -1))
-            matrices_all: Tensor = torch.as_tensor(
-                Rotation.from_rotvec(fitted_rotations.reshape(-1, 3)).as_matrix().reshape(*fitted_rotations.shape[:2], 3, 3),
-                dtype=torch.float32,
-                device=self.device,
-            )
+            # XLO poses straight from the fit's matrices; the axis-angle form is only for the logged parameters, and the
+            # matrices are rotations by construction (assume_valid skips scipy's per-matrix SVD: 14 % of the step's time).
             posed_xlo: dict[str, Tensor] = self.xlo.pose(
-                matrices_all, pose2rot=False, absolute_pose=True, global_translation=torch.as_tensor(root_translation, device=self.device)
+                rotation_matrices, pose2rot=False, absolute_pose=True, global_translation=torch.as_tensor(root_translation, device=self.device)
+            )
+            as_matrices: Float64[ndarray, "n j 3 3"] = rotation_matrices.double().cpu().numpy()
+            fitted_rotations: Float32[ndarray, "n j 3"] = (
+                Rotation.from_matrix(as_matrices.reshape(-1, 3, 3), assume_valid=True).as_rotvec().reshape(*as_matrices.shape[:2], 3).astype(np.float32)
             )
         return Fitted(
             rotations=fitted_rotations,
