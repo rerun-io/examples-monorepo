@@ -31,7 +31,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [RoboCap](robocap.md#raw-inventory) | ✅ 6 fisheye | — | ⚠️ 1 of 3 IMUs | — | — | — | — | — | 6 of 15 |
 | [SelfCap](selfcap.md#raw-inventory) | ✅ 4 phones, OAK, Quest | — | ⚠️ OAK IMU | ⚠️ Quest head | ✅ Quest hands | ❌ Quest body | — | — | 12 of 18 |
 | [SHOW3D](show3d.md#raw-inventory) | ✅ 8 rig, 2 headset | — | — | ✅ headset | ✅ UmeTrack | — | ✅ 6-DoF pose, meshes | ✅ captions | 20 of 27 |
-| [TartanAir V2](tartanair.md#raw-inventory) | ✅ stereo pinhole, fisheye, equirect · ❌ cube faces | ❌ | ✅ | ✅ ground truth | — | — | — | — | 8 of 22 |
+| [TartanAir V2](tartanair.md#raw-inventory) | ✅ stereo pinhole, fisheye, equirect · ❌ cube faces | ❌ | ✅ | ✅ ground truth | — | — | — | — | 9 of 23 |
 | [TUM-VI](tum-vi.md#raw-inventory) | ⚠️ stereo pairs, 8-bit | — | ✅ | ✅ motion capture | — | — | — | — | 5 of 11 |
 | [UmeTrack](umetrack.md#raw-inventory) | ✅ 4 grey fisheye | — | — | ⚠️ headset | ✅ UmeTrack | — | — | — | 11 of 14 |
 | [VSLAM-LAB](vslam-lab.md#raw-inventory) | ⚠️ listed frames | ⚠️ paired frames | ✅ where shipped | ✅ ground truth | — | — | — | — | 9 of 24 |

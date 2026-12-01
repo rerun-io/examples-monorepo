@@ -36,8 +36,8 @@ device index in a file name. Only `<serial>_session_<S>` folders convert: copies
 | ❌ | `<serial>_session_<S>/IMUWriter_dev{1,2}_session<S>_segment<G>.db` | ~200 Hz | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | Only the middle IMU (dev0) is logged; dev1 and dev2 are a TODO |
 | ❌ | `<serial>_session_<S>/MAGWriter_dev3_session<S>_segment<G>.db` | ~110 Hz | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | The converter does not read the magnetometer |
 | ✅ | `0factory-calibration-<serial>/imus_cam_<pair>_extrinsic/imus_cam_<pair>_extrinsic-camchain-imucam.yaml`: `intrinsics`, `distortion_coeffs`, `resolution`, `T_cam_imu`; `<pair>` = `lr_front`, `lr_eye`, `l`, `r` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_NN`: Kannala-Brandt k1-k4 pinhole, OpenCV RDF; `rig_T_cam` from `T_cam_imu`; node `name`, `kind` `grayscale` |
-| ✅ | Same file: `timeshift_cam_imu` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Each camera's shift as `camera_imu_time_offset_ns` on `cam_NN`; the mean of `left_front`, `right_front`, `left`, `right` is subtracted from the IMU stamps and stated on `imu_00` as `applied_time_shift_ns`, `time_shift_source`, `time_shift_spread_ns` |
-| ✅ | `0factory-calibration-<serial>/imus_intrinsic/imu_mid_0.yaml` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuCalibration` (custom) | `/world/rig_00/imu_00`: gyro and accel noise densities, bias random walks, update rate, source file |
+| ✅ | Same file: `timeshift_cam_imu` | static | sensor_metadata | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `CameraImuTimeOffset` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuTimeShift` (custom) | Each camera's shift as `CameraImuTimeOffset` on `cam_NN`; the mean of `left_front`, `right_front`, `left`, `right` is subtracted from the IMU stamps and stated on `imu_00` as `ImuTimeShift` (applied shift, source, spread) |
+| ✅ | `0factory-calibration-<serial>/imus_intrinsic/imu_mid_0.yaml` | static | sensor_metadata | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuCalibration` (custom) | `/world/rig_00/imu_00`: gyro and accel noise densities, bias random walks, update rate, source file |
 | ❌ | `0factory-calibration-<serial>/imus_intrinsic/imu_{right_1,left_2}.yaml` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`ImuCalibration`* (custom) | Noise models of dev1 and dev2, which are not logged |
 | ❌ | `0factory-calibration-<serial>/imus_cam_<pair>_extrinsic/imus_cam_<pair>_extrinsic-imu.yaml` | static | — | — | Kalibr's IMU input for each camera-IMU run; the noise model comes from `imus_intrinsic/imu_mid_0.yaml` |
 | ❌ | `0factory-calibration-<serial>/imus_cam_<pair>_extrinsic/cam_<pair>_intrinsic-camchain.yaml` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`PinholeWithDistortion`* (custom) | Camera-only Kalibr result; the camera-IMU file repeats these intrinsics with the extrinsic |
@@ -50,9 +50,8 @@ device index in a file name. Only `<serial>_session_<S>` folders convert: copies
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
 
-**Archetype check:** the camera-to-IMU time shifts (`timeshift_cam_imu`: `camera_imu_time_offset_ns` on each camera,
-`applied_time_shift_ns` and `time_shift_spread_ns` on `imu_00`) are untyped `AnyValues`. They need a typed time-offset
-component, for example on `ImuCalibration` or a sensor-sync archetype. Every other row uses a matching typed archetype.
+**Archetype check:** every row uses a matching typed archetype. The camera-to-IMU time shifts are typed
+`CameraImuTimeOffset` and `ImuTimeShift` in the `sensor_metadata` layer.
 
 ## Clocks
 
