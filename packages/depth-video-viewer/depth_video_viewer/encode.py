@@ -143,8 +143,9 @@ class Libaom:
 
 
 NVENC_GUARD = 32
-"""The guard for `Nvenc` at QP 1-4: on real depth (ARKitScenes, HO-Cap, LeRobot outdoor and table-top data) NVENC turned a
-hole into at most code 18 (linear codes) or 12 (log codes), and a synthetic noise band into code 22."""
+"""The guard for `Nvenc` at QP 1-4. On real depth (ARKitScenes, HO-Cap, LeRobot outdoor and table-top data) NVENC turned
+a hole into at most code 13 (the default log codes) or 19 (linear codes, or log codes with a 0.5 m shift), and a
+synthetic noise band into code 22."""
 
 
 @dataclass(frozen=True, slots=True)

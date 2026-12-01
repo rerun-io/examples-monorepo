@@ -80,8 +80,9 @@ The code mapping:
   lossy streams carry one. A lossy encoder turns a hole (code 0) into a small code; without the guard that is a point
   at `depth_min`, at the camera (139k such points in 300 HO-Cap frames at NVENC QP 1). A lossless stream returns
   code 0 exactly, so a guard would only cost depth codes: 32 guard codes make every log step 3 % coarser. NVENC
-  streams use `NVENC_GUARD` = 32: the largest code a hole became on real depth was 18 (linear codes, outdoor) and
-  12 (log codes, QP 1-4), and 22 on a synthetic noise band.
+  streams use `NVENC_GUARD` = 32: the largest code a hole became on real depth was 13 with the default log codes and
+  19 with linear codes (QP 1-4), and 22 on a synthetic noise band. With the guard, no NVENC run below made a single
+  false point.
 
 Log codes decode on the CPU: a table of the 1024 depths computed in float64 (libm `ln`/`exp`, as the Python reference
 `LogCodes.metres_per_code`) and rounded once to `f32`, so every decoded depth is the `f32` nearest the float64 reference
@@ -91,7 +92,15 @@ costs one lookup per pixel per decoded frame. The texture is `F32`, twice the by
 
 ### Defaults: libaom lossless, log codes 0.1-20 m, shift 0
 
-MEASUREMENTS_DEFAULTS
+Pure log keeps the step a fixed fraction of depth (0.52 % per code over 0.1-20 m, so the largest rounding error is
+0.26 % of depth): fine near the camera, where manipulation happens and sensors are best, and coarse far away, where
+depth sensors are noisy anyway. On the four datasets in Measurements, p99 error stays at 0.24-0.26 % of depth in
+every depth bin. Below 1 m it is 1.1-2.4 mm, against 2.2-2.9 mm with LeRobot's parameters (0.01-10 m, shift 3.5, which
+make the codes nearly linear: 5.0 mm steps at 0.3 m) and 4.6-15.8 mm with linear codes (the step follows the clip's
+largest depth). The range ends at 20 m, not LeRobot's 10 m: 4.6 % of the valid pixels of `lerobot/outdoor-depth` lie
+beyond 10 m and none beyond 20 m (0.0001 % sit at the sensor's 32.767 m saturation value); a 10 m range clamps them,
+with errors in metres (p99 4.2 m), while 20 m costs steps 15 % coarser. Steps with code 0 kept for no depth, 0.1-20 m:
+1.6 / 2.6 / 5.2 / 10.4 / 15.6 mm at 0.3 / 0.5 / 1 / 2 / 3 m.
 
 ### Encoding (`encode.py`)
 
@@ -136,18 +145,106 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
 
 ## Measurements
 
+### Log against linear codes, lossless (libaom)
+
+2026-11-30, RTX 5090 host (pablo-dl-server). Every row encodes the same frames and compares the decoded depth with the
+source; raw rows and the scripts are on the NAS scratch `depth-video-log/results/` (`sweep1.jsonl`, `sweep2.jsonl`).
+Data: ARKitScenes 47115416 `arkit_depth` (1,499 frames, 256x192, LiDAR, 1.4-6.1 m p1-p99), HO-Cap subject_5
+20231027_112303 camera 037522251142 (300 frames, 640x480, RealSense, 0.5-2.0 m), `lerobot/outdoor-depth` (181 frames,
+1280x720, RealSense, 1.2-14 m), and the first 600 frames of `CarolinePascal/depth_dataset_video_20260628_201813`
+(640x480, 0.26-1.6 m: their LeRobot 12-bit log HEVC decoded to metres with their `info.json` parameters, LeRobot's code
+0 as no depth, then re-encoded here).
+
+| Data | linear (unit = max / 1023): kB/frame, max / p99 / RMS mm | **log 0.1-20 m (default)** | log, LeRobot's 0.01-10 m, shift 3.5 |
+|---|--:|--:|--:|
+| ARKitScenes | 11.7, 4.7 / 4.7 / 2.7 | **10.5, 24 / 10.0 / 4.1** | 12.2, 8 / 4.7 / 2.4 |
+| HO-Cap | 33.7, 1.0 / 1.0 / 0.6 | **26.1, 5 / 4.8 / 1.9** | 24.4, 3 / 3.4 / 1.8 |
+| LeRobot outdoor | 247, 16 / 15.7 / 9.3 | **307, 12767 / 28 / 24** | 350, 22767 / 4186 / 730 |
+| LeRobot table-top (Caroline) | 33.2, 5.3 / 4.8 / 2.7 | **65.1, 22 / 3.2 / 1.0** | 46.6, 7 / 3.1 / 1.5 |
+
+The outdoor maximum of the default is the sensor's 32.767 m saturation value (0.0001 % of pixels) clamped to 20 m.
+p99 error by depth, mm (% of depth):
+
+| Data, depth bin | linear | **log 0.1-20 m** | LeRobot's |
+|---|--:|--:|--:|
+| HO-Cap 0.5-1 m | 1.0 (0.18) | **2.4 (0.26)** | 2.8 (0.49) |
+| HO-Cap 1-2 m | 1.0 (0.09) | **4.9 (0.26)** | 3.4 (0.27) |
+| Caroline 0-0.5 m | 4.9 (1.69) | **1.1 (0.26)** | 2.2 (0.76) |
+| Caroline 0.5-1 m | 4.8 (0.93) | **2.0 (0.25)** | 2.8 (0.44) |
+| ARKitScenes 2-3 m | 4.7 (0.22) | **6.8 (0.26)** | 4.0 (0.17) |
+| ARKitScenes 3-5 m | 4.7 (0.14) | **10.1 (0.26)** | 4.8 (0.13) |
+| outdoor 3-5 m | 15.6 (0.39) | **11.9 (0.25)** | 5.4 (0.12) |
+| outdoor 10-20 m | 15.7 (0.15) | **35.8 (0.26)** | 6828 (40.6, clamped at 10 m) |
+
+Linear codes win where the clip's whole range is short (HO-Cap stops at 2 m: 2 mm steps); log codes win near the
+camera when the clip also holds far depths (Caroline), and never depend on the clip's largest depth. Log codes cost
+size on noisy near-range sensors: finer near steps keep more sensor noise (Caroline 65.1 against 33.2 kB/frame), and
+save it on ARKitScenes and HO-Cap. The source 16-bit PNGs of ARKitScenes are 28.0 kB/frame (below).
+
+### NVENC (lossy) against libaom (lossless)
+
+Default log codes with `NVENC_GUARD` on both encoders here, so the rows differ only by encoder (a lossless stream needs
+no guard: the first table has the libaom default; the guard costs under 2 % in size and 5 % in RMS error). Encode fps is one stream through the
+ffmpeg pipe; decode is ffmpeg's libdav1d on one thread (rav1d is its port). "Edge" pixels are valid pixels next to a
+hole or a depth jump over 5 % in their 3x3 neighbourhood; "flying" pixels are off by more than max(10 mm, 2 % of depth).
+
+| Data, encoder | kB/frame | encode fps | decode ms | codes changed | max / p99 / RMS mm | edge p99 mm | flying | false points |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| ARKitScenes, libaom | 10.3 | 383 | 0.66 | 0 | 25 / 10.4 / 4.2 | 12.7 | 0 | 0 |
+| ARKitScenes, NVENC QP 1 | 5.5 | 2,867 | 0.42 | 14.5 % | 444 / 19.8 / 6.3 | 56.6 | 0.050 % | 0 |
+| ARKitScenes, NVENC QP 4 | 2.5 | 2,853 | 0.26 | 23.5 % | 370 / 23.7 / 7.3 | 62.2 | 0.063 % | 0 |
+| HO-Cap, libaom | 26.0 | 149 | 1.73 | 0 | 5 / 4.8 / 2.0 | 4.7 | 0 | 0 |
+| HO-Cap, NVENC QP 1 | 21.4 | 559 | 1.70 | 4.3 % | 84 / 9.2 / 2.8 | 11.1 | 0.008 % | 0 |
+| HO-Cap, NVENC QP 4 | 14.3 | 553 | 1.38 | 8.1 % | 88 / 10.7 / 3.3 | 13.8 | 0.007 % | 0 |
+| Caroline, libaom | 65.5 | 105 | 3.53 | 0 | 26 / 2.5 / 1.0 | 2.8 | 0 | 0 |
+| Caroline, NVENC QP 1 | 33.4 | 918 | 2.40 | 6.8 % | 139 / 3.6 / 1.2 | 4.4 | 0 | 0 |
+| Caroline, NVENC QP 4 | 22.4 | 917 | 1.97 | 12.0 % | 245 / 4.3 / 1.4 | 6.6 | 0.001 % | 0 |
+| outdoor, libaom | 305.7 | 19 | 26.0 | 0 | 12767 / 25.8 / 23.7 | 31.3 | 0.002 % | 0 |
+| outdoor, NVENC QP 1 | 160.8 | 123 | 16.4 | 13.2 % | 12874 / 51.5 / 26.1 | 79.3 | 0.002 % | 0 |
+| outdoor, NVENC QP 4 | 117.0 | 90 | 12.6 | 19.0 % | 12874 / 62.8 / 27.4 | 95.1 | 0.002 % | 0 |
+
+The host ran other jobs during these runs (load 10-38 on 32 cores), so encode fps are approximate; libaom shares the
+CPU with them, NVENC does not.
+NVENC changes 4-24 % of the codes, by 1-2 codes at p99 and up to 14-19. With log codes a code error is a fixed
+fraction of depth (0.54 % per code with the guard), so the worst errors sit at far edges: ARKitScenes' 444 mm is an edge pixel at
+8.98 m, 9 codes off; of its 4,625 pixels off by more than 100 mm (0.006 %), 83 % are edge pixels, median depth 5.0 m. Without the guard NVENC turns holes into false points at `depth_min` (HO-Cap QP 1: 139k in 300 frames;
+linear codes at QP 1: 227k on HO-Cap, 329k on Caroline); with it, none. No valid pixel became a hole.
+
+HO-Cap at capture scale, 8 cameras of 640x480 encoded at once (realtime = 8 x 30 = 240 frames/s):
+
+| Encoder | frames/s, 8 cameras at once | x realtime | frames/s, one camera alone | kB/frame |
+|---|--:|--:|--:|--:|
+| **libaom lossless** (8 threads per camera, 32 cores) | **683** | **2.8** | 145 | 29.4 |
+| NVENC QP 1, preset p4 | 540 | 2.2 | 566 | 23.7 |
+| NVENC QP 1, preset p1 | 622 | 2.6 | 547 | 26.5 |
+
+300 frames per camera, default log codes (NVENC with the guard), ffmpeg pipes, GPU lock held, another job using about
+4 cores. The cameras share the GPU's encoders, so NVENC gains little from running them together, while libaom spreads
+over the cores: on this 32-core host the lossless default keeps up with HO-Cap's 8 cameras with room to spare. NVENC
+is the faster choice for one stream (3.9x) or a host with few cores.
+
+### NVDEC and the viewer
+
+- NVDEC (`av1_cuvid`, RTX 5090) returns the same codes as libdav1d for libaom (monochrome) and NVENC (4:2:0) streams,
+  and for libaom that is every encoded code. The canonical viewer decodes with `re_rav1d` (CPU), native and wasm.
+- `tests/test_viewer_pixels.py` draws an NVENC stream pixel-identical to stock Rerun drawing its decoded depths.
+- `av1_nvenc` cannot write 12-bit: AV1 Main and its 4:2:0 path stop at 10 bits (`hevc_nvenc` writes 10-bit even from
+  12/16-bit input). `hevc_nvenc -tune lossless` (P010, 10-bit) is exact, but the viewer decodes only AV1, so it is
+  useful only as an archival or transcode step; not built here.
+
+### Earlier: linear codes (2026-11-27)
+
 Size, ARKitScenes 47115416 (`arkit_depth`, 1,499 frames of 256x192, 2026-11-27 canonical-viewer demo,
 `sizes-compare.json` on the NAS scratch `canonical-viewer-demo/`). The same frames three ways:
 
 | Storage | Arrow chunk bytes | Per frame | Optimized depth-only `.rrd` (LZ4) | Max error against the source mm |
 |---|--:|--:|--:|--:|
-| `DepthVideoStream`, AV1 10-bit lossless (libaom, GOP 10) | 17,509,656 | 11.7 kB | 17,539,505 | 4.74 mm (step 9.48 mm) |
+| `DepthVideoStream`, AV1 10-bit lossless linear (libaom, GOP 10) | 17,509,656 | 11.7 kB | 17,539,505 | 4.74 mm (step 9.48 mm) |
 | `EncodedDepthImage`, the source 16-bit PNGs | 41,960,351 | 28.0 kB | 42,039,397 | 0 |
 | `DepthImage`, raw u16 | 147,405,746 | 98.3 kB | 95,254,146 | 0 |
 
 So the video is 2.4x smaller than the PNGs and 8.4x smaller than raw u16 in Arrow bytes, 5.43x smaller than raw u16 on
-disk. The step is the capture's maximum depth / 1023, so the error varies by capture. The decoded codes always equal
-the encoded codes.
+disk.
 
 Corpus estimate: a 10-capture sample of ARKitScenes v2 (36 conversions, 2026-11-27, `arkitscenes-depth-video-sample/REPORT.md`
 on the NAS scratch) extrapolates the four depth layers from 1,954 GB to about 1,055 GB. Steps there are 3.3-15.5 mm on
