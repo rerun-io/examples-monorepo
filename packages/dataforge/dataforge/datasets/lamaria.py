@@ -263,11 +263,11 @@ class LamariaSource:
     split: LamariaSplit
     """``training`` or ``test``; part of the raw path and of the capture properties."""
     vrs_url: str
-    """Where the VRS is fetched from on demand."""
+    """Where ``download`` fetches the VRS from."""
     vrs_display_bytes: int
     """The manifest's display size, for the fetch's progress line only."""
     vrs_path: Path
-    """``<root>/<split>/<seq>/raw_data/<seq>.vrs``; deleted after convert unless ``--keep-raw``."""
+    """``<root>/<split>/<seq>/raw_data/<seq>.vrs``; deleted after convert unless ``--keep-raw`` (``raw_files``)."""
     calibration_path: Path
     """``.../aria_calibrations/<seq>.json``, the published calibration; always kept."""
     pseudo_gt_path: Path | None
@@ -358,7 +358,7 @@ class RecordingSummary:
 
 @dataclass
 class LamariaConfig(DataforgeDatasetConfig):
-    """LaMAria: Aria Gen1 egocentric SLAM sequences, fetched from ETH CVG on demand."""
+    """LaMAria: Aria Gen1 egocentric SLAM sequences, fetched from ETH CVG."""
 
     command: ClassVar[str] = "lamaria"
     """Registry key, catalog dataset name, and identity ``dataset`` part."""
@@ -372,8 +372,6 @@ class LamariaConfig(DataforgeDatasetConfig):
     """Sequences to select. Unset means ``DEFAULT_SEQUENCES`` at ``download`` and
     every downloaded sequence at ``convert``; a name the archive does not list is
     an error at ``download``."""
-    keep_raw: bool = False
-    """Keep the fetched VRS and the encoded mp4s instead of deleting them."""
     base_url: str = "https://cvg-data.inf.ethz.ch/lamaria/"
     """Archive root; every index page and every file hangs off it."""
 
@@ -684,15 +682,9 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
     download_selects = True
     """``download()`` resolves the selection, ``DEFAULT_SEQUENCES`` when unset."""
 
-    def __init__(self, config: LamariaConfig) -> None:
-        super().__init__(config)
-        self.fetched_vrs: set[Path] = set()
-
-    def fetch_vrs(self, source: LamariaSource) -> None:
-        """Verify or resume once; only a completed fetch is reusable without HTTP."""
-        if source.vrs_path not in self.fetched_vrs or not source.vrs_path.is_file():
-            transports.http_fetch(source.vrs_url, dest=source.vrs_path)
-            self.fetched_vrs.add(source.vrs_path)
+    def raw_files(self, identity: SequenceIdentity, source: LamariaSource) -> tuple[Path, ...]:
+        """The VRS only: the gt layer rebuilds from the calibration and ground-truth files in place, so they stay."""
+        return (source.vrs_path,)
 
     def archive_url(self, *parts: str) -> str:
         """Absolute URL of one archive path, e.g. ``raw_data/training/R_01_easy.vrs``."""
@@ -727,9 +719,9 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
 
         The manifest is what ``download`` resolved from the archive, so it is the
         selection unless ``--sequences`` narrows it. What proves ``download``
-        finished for a sequence is its ground truth on disk: the VRS is fetched
-        on demand, and the published calibration the gt layer reads lands in the
-        same pass as the ground truth. A sequence missing those files is
+        finished for a sequence is its ground truth on disk: the published
+        calibration the gt layer reads lands in the same pass, and the VRS after
+        them (convert refuses a pending base without it). A sequence missing those files is
         announced and skipped rather than fatal, since a name the archive really
         does not have is already a hard error at ``download``.
         """
@@ -747,14 +739,10 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         return pairs
 
     def download(self) -> None:
-        """Resolve the archive's index pages, write the manifest, fetch the small files.
+        """Resolve the archive's index pages, write the manifest, fetch the small files, then each VRS (resumed, size-checked).
 
-        Deliberately **not** a bulk fetch: the default selection alone is 18.2 GB
-        of VRS and ``convert`` pulls one sequence at a time, so what is worth
-        having up front is the few megabytes of calibration and ground truth
-        plus a record of what the archive holds. Which ``raw_data/<split>/``
-        index lists a sequence is what resolves its split; the two ground-truth
-        indexes resolve what it ships.
+        Which ``raw_data/<split>/`` index lists a sequence is what resolves its split; the two ground-truth indexes resolve
+        what it ships. ``convert`` reads only these local files.
         """
         selected: list[str] = sorted(set(DEFAULT_SEQUENCES if self.config.sequences is None else self.config.sequences))
         splits: dict[str, LamariaSplit] = {}
@@ -809,11 +797,13 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
                 transports.http_fetch(self.archive_url(PSEUDO_GT_REMOTE_DIR, f"{record.sequence}.txt"), dest=source.pseudo_gt_path)
             if source.control_points_path is not None:
                 transports.http_fetch(self.archive_url(CONTROL_POINTS_REMOTE_DIR, f"{record.sequence}.json"), dest=source.control_points_path)
+        for record in records:
+            transports.http_fetch(record.vrs_url, dest=self.source(record).vrs_path)
 
         total_display_bytes: int = sum(record.vrs_display_bytes for record in records)
         print(
             f"lamaria: {len(records)} sequence(s) from {self.config.base_url}, "
-            f"{total_display_bytes / 1e9:.1f} GB of VRS for convert to fetch one at a time"
+            f"{total_display_bytes / 1e9:.1f} GB of VRS"
         )
         for record in records:
             ground_truth: str = ", ".join(
@@ -822,17 +812,11 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
             print(f"  {record.sequence:<16} {record.split:<8} {record.vrs_display_bytes / 1e9:5.1f} GB  {ground_truth or 'no ground truth'}")
         print(f"  small files → {self.config.root}/<split>/<seq>/, manifest → {manifest_path}")
 
-    def prefetch(self, identity: SequenceIdentity, source: LamariaSource, *, force: bool) -> None:
-        """Fetch only the next pending base's VRS; its conversion owns cleanup."""
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        if not writing.should_skip(target, force=force):
-            self.fetch_vrs(source)
-
     def convert(self, identity: SequenceIdentity, source: LamariaSource, *, force: bool) -> Path:
         """Write whichever of the two layers is missing, base first.
 
         The layers are gated on their own files, and the base recording is the
-        canonical raw: it is fetched, encoded and written when *its* rrd is
+        canonical raw: the downloaded VRS is encoded and written when *its* rrd is
         missing, and the gt layer is written when *its* rrd is missing, out of
         the published ground truth plus the accelerometer read back from the
         base. So a corpus-wide gt rebuild is ``rm gt/*.rrd`` and a convert —
@@ -840,11 +824,10 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         makes that read possible. A sequence the archive publishes no ground
         truth for (the whole test split) is done once its base rrd exists.
 
-        The NVENC check comes before the fetch: a machine that cannot encode AV1
-        should find out in a second rather than after a multi-gigabyte download.
-        Failure keeps the VRS (a retry then resumes rather than refetching) but
-        removes the temp mp4s, so the next attempt starts from a clean scratch
-        directory. Nothing outside the sequence's own directory is touched.
+        Nothing is fetched here: a pending base without its VRS is refused. The temp
+        mp4s are removed whether the base is written or not; ``dataforge-convert``
+        deletes the VRS afterwards (``raw_files``). Nothing outside the sequence's
+        own directory is touched.
         """
         target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
         gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
@@ -852,28 +835,19 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
             print(f"skip base {identity.sequence_key} → {target}")
         else:
             require_av1_nvenc(resolve_ffmpeg())
-            if source.vrs_path.is_file():
-                print(f"  {source.vrs_path.stat().st_size / 1e9:.2f} GB already in {source.vrs_path.parent}; the fetch resumes or verifies it")
-            else:
-                print(f"  fetching {source.vrs_display_bytes / 1e9:.1f} GB from {source.vrs_url}")
-            with self.timer.stage("fetch"):
-                self.fetch_vrs(source)
+            if not source.vrs_path.is_file():
+                raise FileNotFoundError(f"{source.vrs_path}: run dataforge-download lamaria --sequences {source.sequence} first")
             work_dir: Path = source.vrs_path.parent / f"{source.sequence}-mp4"
             work_dir.mkdir(parents=True, exist_ok=True)
             try:
                 summary: RecordingSummary = self.write_recording(identity, source, work_dir=work_dir, target=target)
             except BaseException:
                 remove_tree(work_dir)
-                retained: int = source.vrs_path.stat().st_size if source.vrs_path.is_file() else 0
-                print(f"  kept {retained / 1e9:.2f} GB of VRS in {source.vrs_path.parent} so a retry resumes instead of refetching")
+                print(f"  kept the VRS in {source.vrs_path.parent} for a retry")
                 raise
-            if self.config.keep_raw:
-                print(f"  keeping raw: {source.vrs_path.name} and the mp4s in {work_dir}")
-            else:
-                # A removal that fails on the success path is a real problem (a full
-                # disk, a stale mount): only the failure path above swallows it.
-                shutil.rmtree(work_dir)
-                source.vrs_path.unlink(missing_ok=True)
+            # A removal that fails on the success path is a real problem (a full disk, a stale mount): only the failure path
+            # above swallows it.
+            shutil.rmtree(work_dir)
             print(
                 f"done base {identity.sequence_key} → {target} "
                 f"({len(lamaria_source.CAMERA_STREAM_IDS)} cameras, {summary.num_frames} frames, {summary.duration_s:.1f} s)"
