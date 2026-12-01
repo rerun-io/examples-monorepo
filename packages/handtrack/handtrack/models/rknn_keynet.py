@@ -121,7 +121,9 @@ class RknnKeyNet:
             from torch.fx.experimental.proxy_tensor import make_fx
 
             # Trace the tensor operations once so the compiler sees the integer math without the protobuf interpreter.
-            graph = make_fx(self._heads)(torch.zeros(compile_batch, 1, 96, 96, device=device), torch.zeros(compile_batch, 63, device=device))
+            graph = make_fx(lambda crop, prior: self._heads(crop, prior))(
+                torch.zeros(compile_batch, 1, 96, 96, device=device), torch.zeros(compile_batch, 63, device=device)
+            )
             self.compiled = torch.compile(graph, fullgraph=True, dynamic=False,
                                           options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True})
 

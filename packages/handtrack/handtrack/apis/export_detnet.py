@@ -60,6 +60,8 @@ class ExportDetNetConfig:
     golden_dir: Path = Path(__file__).resolve().parents[3] / "robocap-live/crates/robocap-live/tests/data/nets"
     fold_heads: bool = False
     """Pool the last backbone activation once and compose its linear projection with the three heads."""
+    gpu_reference: bool = False
+    """Write the pooled model with FP16 tensors and weights for strongly typed TensorRT inference."""
 
 
 def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
@@ -162,6 +164,11 @@ def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], data
     if config.fold_heads:
         fold_detector_heads(path)
     graphs.append(check_graph(path, [pooled_feed], list(references), 1, OUTPUTS, config.threads))
+    if config.gpu_reference:
+        from onnxruntime.transformers.float16 import convert_float_to_float16
+
+        fp16 = convert_float_to_float16(onnx.load(path), keep_io_types=False, op_block_list=[], min_positive_val=2**-24, max_finite_val=65504)
+        onnx.save(fp16, config.out_dir / "detnet_pooled_b1_fp16.onnx")
     path = config.out_dir / "detnet_full.onnx"
     export_graph(DetNetGraph(model, pooled=False), (torch.from_numpy(full_feed[:2]),), path, ["image"], OUTPUTS, True, config.opset)
     if config.fold_heads:
