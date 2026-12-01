@@ -16,7 +16,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from conftest import read_back, recording_properties, static_values
-from jaxtyping import Float64
+from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from test_soma_x import FRAMES, hand_mesh_layer  # pyrefly: ignore[missing-import]
@@ -66,6 +66,25 @@ def world_T_rig(frame: int) -> Float64[ndarray, "4 4"]:
     return pose
 
 
+def view_pose(cam: int) -> Float64[ndarray, "4 4"]:
+    """A view's shipped ``rig_T_cam`` (FLU to FLU): a yaw and an offset that grow with the camera; left_front is the rig frame."""
+    pose: Float64[ndarray, "4 4"] = np.eye(4)
+    pose[:3, :3] = Rotation.from_euler("z", 5.0 * cam, degrees=True).as_matrix()
+    pose[:3, 3] = [0.01 * cam, 0.0, 0.0]
+    return pose
+
+
+def view_intrinsics(cam: int) -> Float64[ndarray, "3 3"]:
+    """A view's shipped K; the focal length moves with the camera, so a swapped view shows."""
+    return np.array([[500.0 + cam, 0.0, 960.0], [0.0, 501.0, 540.0], [0.0, 0.0, 1.0]])
+
+
+def rig_keypoints(frame: int, side: int) -> Float32[ndarray, "21 3"]:
+    """A hand's 21 joints in GSI's rig frame: half a metre ahead of left_front, one hand each side, moving with the frame."""
+    wrist: Float64[ndarray, "3"] = np.array([0.5, 0.1 - 0.2 * side, -0.2 + 0.01 * frame])
+    return (wrist + 0.004 * np.arange(21)[:, None]).astype(np.float32)
+
+
 def unit_record(start: int, end: int, task: str, high: str, low: str) -> dict[str, object]:
     """One caption unit as GSI writes it (both in ``/captions`` and in the dense-caption JSON)."""
     return {
@@ -74,8 +93,9 @@ def unit_record(start: int, end: int, task: str, high: str, low: str) -> dict[st
     }  # fmt: skip
 
 
-def episode_rrd(*, caption_drift: bool = False) -> bytes:
-    """A RoboCap-10k episode with the shipped layout (one file); ``caption_drift`` makes ``/captions`` disagree with the dense units."""
+def episode_rrd(*, caption_drift: bool = False, dropout_frame: int | None = None) -> bytes:
+    """A RoboCap-10k episode with the shipped layout (one file); ``caption_drift`` makes ``/captions`` disagree with the dense units,
+    ``dropout_frame`` leaves that frame without a SLAM pose, as some of GSI's episodes do."""
     recording = rr.RecordingStream("gsi-oss-six-view", recording_id=EPISODE, send_properties=False)
     stream = rr.binary_stream(recording)
     recording.log("/", rr.ViewCoordinates.FLU, static=True)
@@ -90,7 +110,7 @@ def episode_rrd(*, caption_drift: bool = False) -> bytes:
     }  # fmt: skip
     recording.send_property("dense_captions", rr.AnyValues(json=[json.dumps(dense)], scene="A kitchen.", schema="oss-10k.dense_captions.v1"))
     side_k: dict[str, Float64[ndarray, "3 3"]] = {
-        view: np.array([[500.0 + cam, 0.0, 960.0], [0.0, 501.0, 540.0], [0.0, 0.0, 1.0]]) for cam, view in enumerate(VIEWS)
+        view: view_intrinsics(cam) for cam, view in enumerate(VIEWS)
     }
     recording.log(
         "/meta/calibration",
@@ -146,7 +166,7 @@ def episode_rrd(*, caption_drift: bool = False) -> bytes:
     for cam, view in enumerate(VIEWS):
         recording.log(
             f"/camera/{view}",
-            rr.Transform3D(mat3x3=Rotation.from_euler("z", 5.0 * cam, degrees=True).as_matrix(), translation=[0.01 * cam, 0.0, 0.0]),
+            rr.Transform3D(mat3x3=view_pose(cam)[:3, :3], translation=view_pose(cam)[:3, 3]),
             static=True,
         )
         recording.log(
@@ -166,10 +186,11 @@ def episode_rrd(*, caption_drift: bool = False) -> bytes:
             recording.log(f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame]), is_keyframe=frame % 4 == 0))
         pose: Float64[ndarray, "4 4"] = world_T_rig(frame)
         for entity in ("/slam/rig", "/camera", "/hand"):
-            recording.log(entity, rr.Transform3D(translation=pose[:3, 3], quaternion=Rotation.from_matrix(pose[:3, :3]).as_quat()))
+            if frame != dropout_frame:
+                recording.log(entity, rr.Transform3D(translation=pose[:3, 3], quaternion=Rotation.from_matrix(pose[:3, :3]).as_quat()))
         for side_index, side in enumerate(("left", "right")):
             wrist: Float64[ndarray, "3"] = np.array([0.5, 0.1 - 0.2 * side_index, -0.2 + 0.01 * frame])
-            recording.log(f"/hand/{side}/keypoints3d", rr.Points3D.from_fields(positions=(wrist + 0.004 * np.arange(21)[:, None]).astype(np.float32)))
+            recording.log(f"/hand/{side}/keypoints3d", rr.Points3D.from_fields(positions=rig_keypoints(frame, side_index)))
             recording.log(
                 f"/hand/{side}/mano",
                 rr.AnyValues(
@@ -239,6 +260,18 @@ def converted(bucket: PublicBucket, raw: Path, out: Path, monkeypatch: pytest.Mo
     [(identity, source)] = dataset.discover()
     dataset.convert(identity, source, force=False)
     return dataset.targets(identity)
+
+
+def local_raw(raw: Path, data: bytes) -> Path:
+    """A raw root holding one episode and its manifest row, as download leaves it; for converts that need no bucket."""
+    (raw / "episodes").mkdir(parents=True)
+    (raw / f"episodes/{EPISODE}.rrd").write_bytes(data)
+    rows: dict[str, list[object]] = {
+        "episode_id": [EPISODE], "rrd_key": [f"RoboCap-10k/episodes/{EPISODE}.rrd"], "rrd_bytes": [len(data)],
+        "rrd_sha256": [hashlib.sha256(data).hexdigest()], "duration_s": [0.1], "task": ["Picks up a cup."], "hf_shard": ["shard-0000"], "hf_episode_index": [7],
+    }  # fmt: skip
+    pq.write_table(pa.table(rows), raw / "manifest.parquet")
+    return raw
 
 
 def test_download_fetches_the_manifest_and_only_the_named_episode_verified_and_world_readable(bucket: PublicBucket, tmp_path: Path) -> None:
@@ -358,15 +391,7 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     from dataforge.apis import convert
     from dataforge.timing import ConvertRecord, load_records
 
-    raw: Path = tmp_path / "raw"
-    (raw / "episodes").mkdir(parents=True)
-    data: bytes = episode_rrd()
-    (raw / f"episodes/{EPISODE}.rrd").write_bytes(data)
-    rows: dict[str, list[object]] = {
-        "episode_id": [EPISODE], "rrd_key": [f"RoboCap-10k/episodes/{EPISODE}.rrd"], "rrd_bytes": [len(data)],
-        "rrd_sha256": [hashlib.sha256(data).hexdigest()], "duration_s": [0.1], "task": ["Picks up a cup."], "hf_shard": ["shard-0000"], "hf_episode_index": [7],
-    }  # fmt: skip
-    pq.write_table(pa.table(rows), raw / "manifest.parquet")
+    raw: Path = local_raw(tmp_path / "raw", episode_rrd())
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
     dataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
@@ -389,3 +414,128 @@ def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(bucket: 
         flags: list[list[bool] | None] = table.column(f"{schema.video_path(0, cam)}:VideoStream:is_keyframe").to_pylist()
         assert [frame for frame, flag in enumerate(flags) if flag] == [frame for frame in range(FRAMES) if frame % 4 == 0]
         assert all(flag is None or flag == [True] for flag in flags), "no false marker"
+
+
+# ── The shared GSI reader and writers (dataforge.gsi): frames, world hands, projections, a SLAM dropout ──
+
+
+def rows(store: rrc.ChunkStore, entity: str, component: str) -> list:
+    """One component of an entity, one value per ``frame_index`` row in order."""
+    table = store.reader(index=schema.FRAME_INDEX, contents=entity).to_arrow_table().sort_by(schema.FRAME_INDEX)
+    return table.column(next(name for name in table.column_names if name.endswith(component))).to_pylist()
+
+
+def rig_T_cam(store: rrc.ChunkStore, cam: int) -> Float64[ndarray, "4 4"]:
+    """A camera's static ``rig_T_cam`` as written."""
+    values: dict[str, object] = static_values(store, schema.cam_path(0, cam))
+    pose: Float64[ndarray, "4 4"] = np.eye(4)
+    pose[:3, :3] = np.asarray(values["mat3x3"], dtype=np.float64).reshape(3, 3).T
+    pose[:3, 3] = np.asarray(values["translation"], dtype=np.float64).reshape(3)
+    return pose
+
+
+def written_world_T_rig(store: rrc.ChunkStore, frame: int) -> Float64[ndarray, "4 4"]:
+    """The rig node's temporal pose on one frame, as written."""
+    pose: Float64[ndarray, "4 4"] = np.eye(4)
+    pose[:3, :3] = np.asarray(rows(store, schema.rig_path(0), "Transform3D:mat3x3")[frame], dtype=np.float64).reshape(3, 3).T
+    pose[:3, 3] = np.asarray(rows(store, schema.rig_path(0), "Transform3D:translation")[frame], dtype=np.float64).reshape(3)
+    return pose
+
+
+def flu_rdf() -> Float64[ndarray, "4 4"]:
+    """The fixed turn from an RDF camera frame to GSI's FLU one, as a pose."""
+    from dataforge.gsi.source import FLU_R_RDF
+
+    turn: Float64[ndarray, "4 4"] = np.eye(4)
+    turn[:3, :3] = FLU_R_RDF
+    return turn
+
+
+def test_every_camera_keeps_gsis_world_pose_in_an_rdf_frame(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    base: rrc.ChunkStore = read_back(converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)["base"])
+
+    np.testing.assert_allclose(rig_T_cam(base, 0), np.eye(4), atol=1e-6, err_msg="cam_00, left_front, is the rig frame")
+    for cam in range(len(VIEWS)):
+        pinhole: dict[str, object] = static_values(base, schema.pinhole_path(0, cam))
+        assert pinhole["camera_xyz"] == [3, 2, 5], "RDF"
+        np.testing.assert_allclose(np.asarray(pinhole["image_from_camera"]).reshape(3, 3).T, view_intrinsics(cam), err_msg="K as shipped")
+        for frame in range(FRAMES):
+            expected: Float64[ndarray, "4 4"] = world_T_rig(frame) @ view_pose(cam) @ flu_rdf()
+            np.testing.assert_allclose(written_world_T_rig(base, frame) @ rig_T_cam(base, cam), expected, atol=1e-5)
+
+
+def test_the_hands_reach_the_world_and_every_view_through_its_pinhole(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
+    pose: rrc.ChunkStore = read_back(targets["pose"])
+    projections: rrc.ChunkStore = read_back(targets["projections"])
+
+    for frame in range(FRAMES):
+        coco: Float32[ndarray, "133 3"] = np.asarray(rows(pose, schema.coco133_xyz_path(), ":positions")[frame], dtype=np.float32)
+        for side, slots in ((0, slice(91, 112)), (1, slice(112, 133))):
+            expected: Float64[ndarray, "21 3"] = rig_keypoints(frame, side) @ world_T_rig(frame)[:3, :3].T + world_T_rig(frame)[:3, 3]
+            np.testing.assert_allclose(coco[slots], expected, atol=1e-5)
+        assert np.isnan(coco[:91]).all()
+    assert rows(pose, f"{schema.hands_path('left')}/confidence", "Scalars:scalars") == [[1.0]] * FRAMES, "GSI's is_usable"
+    for cam in range(len(VIEWS)):
+        pixels: Float32[ndarray, "133 2"] = np.asarray(rows(projections, schema.coco133_uv_projected_path(0, cam), ":positions")[0], dtype=np.float32)
+        in_cam: Float64[ndarray, "21 3"] = (rig_keypoints(0, 0) - view_pose(cam)[:3, 3]) @ view_pose(cam)[:3, :3]
+        optical: Float64[ndarray, "21 3"] = np.stack([-in_cam[:, 1], -in_cam[:, 2], in_cam[:, 0]], axis=1)
+        expected_px: Float64[ndarray, "21 2"] = (optical @ view_intrinsics(cam).T)[:, :2] / optical[:, 2:]
+        inside = (optical[:, 2] > 0) & (expected_px[:, 0] >= 0) & (expected_px[:, 0] < 1920) & (expected_px[:, 1] >= 0) & (expected_px[:, 1] < 1080)
+        np.testing.assert_allclose(pixels[91:112][inside], expected_px[inside], atol=1e-2)
+        assert np.isnan(pixels[91:112][~inside]).all()
+
+
+def test_a_slam_dropout_hides_the_rig_and_the_world_hands_for_that_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw: Path = local_raw(tmp_path / "raw", episode_rrd(dropout_frame=1))
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    dataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
+    [(identity, source)] = dataset.discover()
+    dataset.convert(identity, source, force=False)
+    targets: dict[str, Path] = dataset.targets(identity)
+    base: rrc.ChunkStore = read_back(targets["base"])
+    pose: rrc.ChunkStore = read_back(targets["pose"])
+
+    assert np.isnan(written_world_T_rig(base, 1)[:3]).all(), "exoego:v2: a NaN world_T_rig on the dropout frame"
+    np.testing.assert_allclose(written_world_T_rig(base, 2) @ rig_T_cam(base, 3), world_T_rig(2) @ view_pose(3) @ flu_rdf(), atol=1e-5)
+    assert recording_properties(base, "capture")["slam_missing_frames"] == 1
+    assert base.reader(index=schema.TIMELINE, contents=schema.trail_path("slam")).to_arrow_table().num_rows == FRAMES - 1
+    assert np.isnan(np.asarray(rows(pose, schema.coco133_xyz_path(), ":positions")[1], dtype=np.float32)).all(), "no world position without a pose"
+    pixels = np.asarray(rows(read_back(targets["projections"]), schema.coco133_uv_projected_path(0, 0), ":positions")[1], dtype=np.float32)
+    assert np.isfinite(pixels[91:133]).all(), "projections need no SLAM: the hands are in GSI's rig frame"
+
+
+@pytest.mark.parametrize("frames", [[0, 1, 2], [0, None, 2]])
+def test_the_retimer_keeps_every_framed_row_and_moves_it_onto_the_exoego_clocks(tmp_path: Path, frames: list[int | None]) -> None:
+    """Every framed row survives with its value, on video_time and frame_index; a row without a frame goes."""
+    from dataforge.gsi.source import Retimer
+
+    rec: rr.RecordingStream = rr.RecordingStream("retimer", recording_id="retimer", send_properties=False)
+    rec.save(tmp_path / "in.rrd")
+    for row, frame in enumerate(frames):
+        rec.set_time(schema.CAPTURE_TIMELINE, duration=np.timedelta64(5_000_000_000 + row, "ns"))
+        if frame is None:
+            rec.disable_timeline("frame")
+        else:
+            rec.set_time("frame", sequence=frame)
+        rec.log("/camera/left_front", rr.Scalars(float(row)))
+    rec.flush()
+    del rec
+    moved: list[pa.RecordBatch] = [
+        out.to_record_batch() for chunk in rrc.RrdReader(tmp_path / "in.rrd").stream().to_chunks() if not chunk.is_static
+        for out in Retimer(5_000_000_000)(chunk)
+    ]  # fmt: skip
+    table: pa.Table = pa.Table.from_batches(moved).sort_by(schema.FRAME_INDEX)
+    kept: list[int] = [row for row, frame in enumerate(frames) if frame is not None]
+    assert table.column(schema.FRAME_INDEX).to_pylist() == [frames[row] for row in kept]
+    assert [value.value for value in table.column(schema.TIMELINE).to_pylist()] == kept, "video_time counts from the first frame"
+    assert [values[0] for values in table.column("Scalars:scalars").to_pylist()] == [float(row) for row in kept]
+    assert not {"frame", "source_frame"} & set(table.column_names)
+
+
+def test_keyframe_markers_keep_true_cells_and_null_the_rest_on_sliced_empty_and_null_cells() -> None:
+    from dataforge.gsi.source import keyframe_markers
+
+    flags: pa.ListArray = pa.array([[True], [False], None, [], [True], [False]], type=pa.list_(pa.bool_()))
+    assert keyframe_markers(flags).to_pylist() == [[True], None, None, None, [True], None]
+    assert keyframe_markers(flags.slice(3)).to_pylist() == [None, [True], None], "a slice keeps its offset into the values"
