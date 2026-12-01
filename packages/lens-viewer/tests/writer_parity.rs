@@ -45,6 +45,12 @@ fn every_logged_lens_projects_like_its_writer() {
             case.source,
             case.points.len()
         );
+        assert_eq!(
+            case.points.len(),
+            case.pixels.len(),
+            "{}: one writer pixel per point",
+            case.source
+        );
         for (point, pixel) in case.points.iter().zip(&case.pixels) {
             let projected = camera.project(*point).unwrap_or_else(|err| {
                 panic!(
