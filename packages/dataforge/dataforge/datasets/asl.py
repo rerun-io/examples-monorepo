@@ -122,9 +122,10 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
     download_selects = True
 
     def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
-        """The sequence's extracted files and the archive they came from."""
+        """The sequence's camera frames and the archive they came from. The small files stay: the gt and sensor_metadata
+        layers rebuild from them in place (these datasets keep no sidecars)."""
         archive: Path = self.config.root / self.layout.archive(self.layout.sequence_name(source))
-        return (*(path for path in source.rglob("*") if path.is_file()), archive)
+        return (*(source / "mav0").glob("cam*/data/*.png"), archive)
 
     def download(self) -> None:
         """Fetch the archives holding the selected sequences, extract what convert reads, and verify the tree.

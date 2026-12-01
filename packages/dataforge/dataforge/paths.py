@@ -152,10 +152,11 @@ def remove_raw(path: Path, *, root: Path) -> None:
         ValueError: ``path`` is not below ``root``.
     """
     base: Path = root.resolve()
-    if not path.resolve().is_relative_to(base) or path.resolve() == base:
+    real: Path = path.resolve()  # unlink and prune the resolved file only, so no symlink leads the deletion outside
+    if not real.is_relative_to(base) or real == base:
         raise ValueError(f"raw file {path} is outside the raw root {root}")
-    path.unlink(missing_ok=True)
-    parent: Path = path.resolve().parent
+    real.unlink(missing_ok=True)
+    parent: Path = real.parent
     while parent != base and parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
         parent = parent.parent

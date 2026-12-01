@@ -71,3 +71,33 @@ def test_a_raw_file_outside_the_raw_root_is_refused_before_any_convert(tmp_path:
 def test_a_dataset_keeps_its_raw_files_unless_it_names_them() -> None:
     dataset = RobocapConfig().setup()
     assert dataset.raw_files(SequenceIdentity("robocap", ("s0",)), object()) == ()
+
+
+def test_raw_removal_never_touches_a_path_outside_the_root_through_a_symlink(tmp_path: Path) -> None:
+    """``raw/session`` links outside the root and ``outside/frame`` links back in: nothing outside may be deleted."""
+    raw, outside = tmp_path / "raw", tmp_path / "outside"
+    raw.mkdir()
+    outside.mkdir()
+    (raw / "retained").write_bytes(b"x")
+    (raw / "session").symlink_to(outside)
+    (outside / "frame").symlink_to(raw / "retained")
+    paths.remove_raw(raw / "session" / "frame", root=raw)
+    assert outside.is_dir() and (outside / "frame").is_symlink()
+
+
+def test_a_partial_umetrack_rebuild_keeps_the_raw_files_its_other_layers_read(tmp_path: Path) -> None:
+    from dataforge.datasets.umetrack import UmetrackConfig
+
+    identity = SequenceIdentity("umetrack", ("real", "hand_hand", "training", "user_03", "recording_05"))
+    source = tmp_path / "real/hand_hand/training/user_03/recording_05.json"
+    assert UmetrackConfig(root=tmp_path).setup().raw_files(identity, source) != ()
+    assert UmetrackConfig(root=tmp_path, only_layers=("base", "projections")).setup().raw_files(identity, source) == ()
+
+
+def test_epfl_names_only_the_raw_files_under_its_root(tmp_path: Path) -> None:
+    """A separate ``--video-root`` is not the raw root: its videos stay, the poses and annotations under ``root`` go."""
+    from dataforge.datasets.epfl import EpflConfig
+
+    dataset = EpflConfig(root=tmp_path / "raw", video_root=tmp_path / "videos").setup()
+    files = dataset.raw_files(SequenceIdentity("epfl", ("train", "YH2040", "s")), "train/YH2040/s")
+    assert files and all(path.is_relative_to(tmp_path / "raw") for path in files)

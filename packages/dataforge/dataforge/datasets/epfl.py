@@ -144,8 +144,9 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
 
     def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
-        """The session's files; the SMPL model stays (a model, not the session's data)."""
-        return tuple(self.config.local_root(path) / path for path in session_files(source))
+        """The session's files under ``root``; videos under a separate ``--video-root`` and the SMPL model stay."""
+        files: list[Path] = [self.config.local_root(path) / path for path in session_files(source)]
+        return tuple(path for path in files if path.resolve().is_relative_to(self.config.root.resolve()))
 
     def discover(self) -> list[tuple[SequenceIdentity, str]]:
         """Sessions whose raw files are all present; others (absent, partial, or pruned after conversion) are skipped."""

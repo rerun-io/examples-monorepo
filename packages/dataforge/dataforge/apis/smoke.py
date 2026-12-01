@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from time import perf_counter
 
 from dataforge.apis import convert, download, register
-from dataforge.datasets.base import DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
 
@@ -31,12 +31,13 @@ def main(config: Config) -> None:
     """download → convert → (``dataforge-soma-x`` for a dataset with GPU layers) → register, stopping at the first failure."""
     sample: DataforgeDatasetConfig = config.dataset.smoke()
     # A download that cannot select (it verifies or lists the whole corpus, or takes its own selection) gets no --sequences.
-    fetched: DataforgeDatasetConfig = sample if sample.setup().download_selects else replace(sample, sequences=None)
+    dataset: DataforgeDataset = sample.setup()
+    fetched: DataforgeDatasetConfig = sample if dataset.download_selects else replace(sample, sequences=None)
     steps: list[tuple[str, Callable[[], object]]] = [
         ("download", lambda: download.main(download.Config(dataset=fetched))),
         ("convert", lambda: convert.main(convert.Config(dataset=sample))),
     ]
-    if sample.setup().gpu_layers:  # the GPU step lives in its own (CUDA) environment
+    if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
         command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", sample.name, "--sequences", *sample.smoke_sequences]
         steps.append(("dataforge-soma-x", lambda: subprocess.run(command, check=True)))
     steps.append(("register", lambda: register.main(register.Config(dataset=sample, catalog_url=config.catalog_url))))

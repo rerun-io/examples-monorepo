@@ -46,7 +46,8 @@ class Config:
     """Convert only the first N sequences of the dataset's selection (timing runs)."""
     keep_raw: bool = False
     """Keep the raw files a converted sequence leaves behind; by default each one goes once no other selected sequence needs it
-    (``DataforgeDataset.raw_files``; datasets whose raw data stays name none)."""
+    (``DataforgeDataset.raw_files``; datasets whose raw data stays name none). SHOW3D, Ego-Exo4D, Gen-HumanWholeBody and
+    Gen-HumanEgo still fetch and delete inside their own convert; their ``<dataset> --keep-raw`` keeps those files."""
 
     def __post_init__(self) -> None:
         if self.jobs < 1 or self.processes < 1 or (self.max_sequences is not None and self.max_sequences < 1):

@@ -358,7 +358,8 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         selected user, unless ``--keep-raw``.
 
         Empty, the default, keeps every raw file: our own captures (RoboCap, SelfCap, WildCap, Insta360) and raw data that
-        cannot be fetched again, or that a layer rebuild reads in place, stay.
+        cannot be fetched again stay. Files a dataset's doc promises a rebuild without the network reads stay too (LaMAria's
+        ground truth, MSD's calibration, the ASL datasets' csv and yaml files); other derived-layer rebuilds download again.
         """
         return ()
 

@@ -55,6 +55,11 @@ def test_euroc_download_fetches_the_sequences_room_and_extracts_what_convert_rea
     assert fetched == ["vicon_room1.zip"]
     assert files_under(tmp_path / "V1_02_medium") == sorted(EUROC_MEMBERS)
     assert not (tmp_path / "V1_01_easy").exists()
+    # Convert deletes the frames and the archive; the small files stay for the gt and sensor_metadata rebuild.
+    [(identity, source)] = dataset.discover()
+    assert sorted(path.relative_to(tmp_path).as_posix() for path in dataset.raw_files(identity, source)) == [
+        "V1_02_medium/mav0/cam0/data/1.png", "vicon_room1.zip",
+    ]
     with pytest.raises(ValueError, match="MH_99"):
         EurocConfig(root=tmp_path, sequences=("MH_99",)).setup().download()
 

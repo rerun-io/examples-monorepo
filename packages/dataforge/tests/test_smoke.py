@@ -121,5 +121,5 @@ def test_msd_still_lists_its_smoke_sequence(device: str, tmp_path: Path) -> None
     from dataforge.datasets.msd import MsdConfig
 
     config = MsdConfig(device=device, root=tmp_path)  # pyrefly: ignore[bad-argument-type]
-    stems: set[str] = {source.sequence for _, source in config.setup().discover()}
+    stems: set[str] = {source.sequence for source in config.setup().list_hub()}
     assert set(config.smoke_sequences) <= stems
