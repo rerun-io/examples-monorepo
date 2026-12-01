@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip('torch', reason='requires handtrack environment')
 import torch
 
+from handtrack.apis.distill_residuals import objective
 from handtrack.data.batches import DetNetBatch, KeyNetBatch
 from handtrack.models.detnet import DetNetF
 from handtrack.models.keynet import KeyNetLoss, KeyNetOutput
@@ -73,6 +74,23 @@ class InterruptSource(FakeSource):
         batch = super().next_keynet_batch()
         self.trainer.handle_sigterm(signal.SIGTERM, None)
         return batch
+
+
+@pytest.mark.parametrize("net", ["detnet", "keynet"])
+def test_distillation_keeps_ground_truth_when_teacher_disagrees(net: str) -> None:
+    source = FakeSource()
+    if net == "detnet":
+        batch = source.det
+        logits = torch.zeros(2, 2, requires_grad=True)
+        heads = (batch.circle[..., :2], batch.circle[..., 2], logits)
+    else:
+        batch = source.key
+        logits = torch.zeros(2, 1, requires_grad=True)
+        heads = (batch.heatmaps, batch.distance, logits, torch.zeros_like(logits))
+    teacher = tuple(torch.full_like(x, -4.0) if x is logits else x.detach() for x in heads)
+    supervised, distilled = objective(batch, heads, teacher)
+    assert (torch.autograd.grad(supervised, logits)[0] < 0).all()  # GT present
+    assert (torch.autograd.grad(distilled, logits)[0] > 0).all()  # teacher absent
 
 
 @pytest.mark.parametrize('nets,steps', [('detnet', 2), ('keynet', 3), ('both', 5)])
