@@ -1,5 +1,13 @@
 # MAMMA (MPI collections)
 
+```mermaid
+flowchart LR
+  video["Vicon camera or iPhone videos, calibration"] --> base
+  gt["SMPL-X ground truth or predictions"] --> body_pose & body_mesh & projections
+  masks["Person masks"] --> masks_layer["masks"]
+  markers["Marker positions"] --> markers_layer["markers"]
+```
+
 ## Source
 
 - MAMMA (MPI for Intelligent Systems, https://mamma.is.tue.mpg.de): markerless multi-person capture with 16- and

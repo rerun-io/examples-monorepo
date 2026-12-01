@@ -1,5 +1,10 @@
 # GSI RoboCap-10k
 
+![GSI RoboCap-10k: SOMA-X hands, the rig path, six views and the caption lanes](media/datasets/gsi-robocap.webp)
+
+*`gsi-robocap__ep_017a6f1bd37d9bec5d0f88c2` at 19 s: the hands and the rig path in 3D (left), the caption lanes
+(bottom left), the six views with the projected hands (right).*
+
 ## Source
 
 - GSI's public RoboCap-10k release (`oss-10k/v1`, 2026-11-19): 1,378,462 episodes, about 10,140 h and 128 TB, no

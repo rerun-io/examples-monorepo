@@ -1,5 +1,13 @@
 # Insta360
 
+```mermaid
+flowchart LR
+  insv["VID_*.insv: 2 fisheye lenses, IMU, exposure, lens calibration"] --> base
+  insv --> panorama & cube & cube_view
+  profile["Device profile: IMU noise model"] --> sensor_metadata
+  other["LRV previews, thumbnails, card index files"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - Local device captures from Insta360 dual-fisheye cameras (the X4 Air and the X5 have device profiles). There is

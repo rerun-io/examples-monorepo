@@ -1,5 +1,12 @@
 # WildCap
 
+```mermaid
+flowchart LR
+  exo["exo/*.mp4, one per static camera"] --> base
+  ego["ego/*.mp4, one head-mounted device"] --> base
+  other["Audio tracks, .mov files"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - In-the-wild footage that the user collects: bare mp4s with no calibration, no metadata and no sync.

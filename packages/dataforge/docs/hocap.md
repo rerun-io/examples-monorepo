@@ -1,5 +1,10 @@
 # HO-Cap
 
+![HO-Cap: eight RealSense cameras and the HoloLens around a table, with MANO hands and the object meshes in 3D](media/datasets/hocap.webp)
+
+*`hocap__subject_1__20231025_165502` at 12 s: the 3D world with the nine camera frustums, the right hand's MANO mesh and
+the object meshes (top left); the HoloLens view (top right); the eight RealSense views (bottom).*
+
 ## Source
 
 Original archive mirror: `pablovela5620/hocap-original` at

@@ -1,5 +1,14 @@
 # HOT3D Aria and Quest 3
 
+```mermaid
+flowchart LR
+  vrs["Aria or Quest 3 VRS: cameras, Aria IMUs"] --> base
+  gt["Headset trajectory, camera models"] --> base
+  hands["UmeTrack and MANO hands"] --> hand_pose & hand_mesh & projections
+  objects["Object poses, GLB meshes"] --> object_pose & object_mesh
+  other["MPS outputs, 2D boxes, eye gaze"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 HOT3D CDN release `v4.0.0`: <https://www.projectaria.com/datasets/hot3D/>.

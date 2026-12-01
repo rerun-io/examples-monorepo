@@ -1,5 +1,13 @@
 # SHOW3D observations and layer mapping
 
+```mermaid
+flowchart LR
+  rig["8 back-rig cameras, 2 headset cameras, calibration"] --> base
+  hands["UmeTrack hand pose and profiles"] --> hand_pose & hand_mesh
+  objects["Object poses, GLB models"] --> object_pose & object_mesh
+  captions["Captions"] --> captions_layer["captions"]
+```
+
 This observations document predates [dataset-doc-template.md](dataset-doc-template.md)
 and keeps its own structure.
 

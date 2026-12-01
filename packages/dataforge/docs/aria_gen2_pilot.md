@@ -1,5 +1,13 @@
 # Aria Gen2 Pilot
 
+```mermaid
+flowchart LR
+  vrs["Main VRS: RGB, 4 SLAM cameras, 2 IMUs, calibration"] --> base
+  slam["MPS SLAM trajectory"] --> base
+  hands["MPS hand tracking"] --> hand_pose & projections
+  other["Eye cameras, depth, audio, other sensors, scene, diarization"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 Aria Gen2 Pilot Dataset release `v1.0` (projectaria.com), 12 sequences:

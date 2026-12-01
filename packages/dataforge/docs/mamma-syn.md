@@ -1,5 +1,12 @@
 # MammaSyn (MAMMA's synthetic training set)
 
+```mermaid
+flowchart LR
+  shards["WebDataset shards: rendered frames, masks, per-frame records"] --> base & body_pose & body_mesh & projections
+  shards --> masks & visibility & contacts
+  other["Camera-frame copies, crop boxes, training lists"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - MammaSyn is MAMMA's synthetic training data (https://mamma.is.tue.mpg.de), the gated Hugging Face dataset

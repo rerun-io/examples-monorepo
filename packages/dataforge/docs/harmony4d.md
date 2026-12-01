@@ -1,5 +1,13 @@
 # Harmony4D
 
+```mermaid
+flowchart LR
+  exo["About 20 GoPro JPEG streams, COLMAP calibration"] --> base
+  aria["Aria RGB and SLAM images, per-frame calibration"] --> base
+  smpl["SMPL parameters, vertices, COCO-17 poses, boxes"] --> body_pose & body_mesh & projections
+  other["2D poses, COLMAP points"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - Harmony4D (Khirodkar, Song, Cao, Luo, Kitani; NeurIPS 2024 Datasets and Benchmarks): close two-person interactions

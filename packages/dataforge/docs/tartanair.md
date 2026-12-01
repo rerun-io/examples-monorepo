@@ -1,5 +1,10 @@
 # TartanAir V2
 
+![TartanAir V2: the rig path, stereo pinhole views and IMU plots](media/datasets/tartanair.webp)
+
+*`tartanair-pinhole__ArchVizTinyHouseDay_easy_P003` at 7.5 s: the path (top left), the rig that follows it (bottom
+left), the front stereo pair (right), gyroscope and accelerometer (bottom).*
+
 ## Source
 
 - Upstream: the Hugging Face dataset [`theairlabcmu/tartanair2`](https://huggingface.co/datasets/theairlabcmu/tartanair2),

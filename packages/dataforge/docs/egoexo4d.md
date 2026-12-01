@@ -1,5 +1,13 @@
 # Ego-Exo4D with Ego-Exo4D-HM
 
+```mermaid
+flowchart LR
+  gopro["GoPro videos and calibration"] --> base
+  aria["Aria RGB, SLAM, eye videos and trajectory"] --> base
+  hm["Ego-Exo4D-HM SMPL-H fits"] --> body_pose & body_mesh & projections
+  other["IMU, gaze, audio, annotations"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - Takes: Ego-Exo4D v2 (https://ego-exo4d-data.org), the public S3 release `s3://ego4d-consortium-sharing/egoexo-public/v2`

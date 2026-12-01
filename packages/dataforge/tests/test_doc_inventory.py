@@ -1,5 +1,6 @@
 """Every dataset doc's raw inventory: its table, its coverage of the pinned raw file types, and the overview counts."""
 
+import re
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -102,6 +103,15 @@ def test_dataset_doc_has_an_inventory_with_archetypes(doc: Path) -> None:
     rows: list[InventoryRow] = read_inventory(doc.read_text())
     assert rows, f"{doc.name}: the raw inventory is empty"
     assert "**Archetype check:**" in doc.read_text(), f"{doc.name}: no Archetype check line"
+
+
+@pytest.mark.parametrize("doc", DATASET_DOCS, ids=lambda path: path.stem)
+def test_dataset_doc_shows_its_picture_above_the_first_section(doc: Path) -> None:
+    top: str = doc.read_text().split("\n## ", 1)[0]
+    still: re.Match[str] | None = re.search(r"!\[[^\]]+\]\((media/datasets/[\w-]+\.webp)\)", top)
+    assert still is not None or "```mermaid" in top, f"{doc.name}: no still or diagram above the first section"
+    if still is not None:
+        assert (DOCS / still.group(1)).is_file(), f"{doc.name}: {still.group(1)} is missing"
 
 
 @pytest.mark.parametrize("pinned", sorted(RAW_TYPES.glob("*.txt")), ids=lambda path: path.stem)

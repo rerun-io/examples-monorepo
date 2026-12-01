@@ -1,5 +1,10 @@
 # EuRoC MAV (euroc)
 
+![EuRoC MAV: trajectory, stereo pair and IMU plots](media/datasets/euroc.webp)
+
+*`euroc__MH_01_easy` at mid-sequence: the ground-truth path (top left), the rig that follows it (bottom left), the
+stereo pair (right), gyroscope and accelerometer (bottom).*
+
 ETH ASL's micro aerial vehicle benchmark: 11 sequences flown in a machine hall (MH_01-05) and a Vicon room (V1_01-03,
 V2_01-03), each a hardware-synchronized stereo pair, a 200 Hz IMU and ground truth. dataforge converts the raw ASL tree
 directly (`datasets/asl_euroc.py` over the shared `datasets/asl.py`, the path TUM-VI also takes); VSLAM-LAB's copy is not

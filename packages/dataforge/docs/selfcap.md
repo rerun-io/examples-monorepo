@@ -1,5 +1,13 @@
 # SelfCap
 
+```mermaid
+flowchart LR
+  exo["4 phone videos with audio"] --> base
+  oak["OAK RGB and stereo, IMU"] --> base
+  quest["Quest stereo, head pose, hands"] --> base
+  other["Quest body poses, session records"] -.->|not logged| none["—"]
+```
+
 ## Source
 
 - Self-collected captures. Up to four iPhones film the scene (exo). A head-worn OAK-D Pro W (ego) and a Quest 3S

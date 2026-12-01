@@ -193,6 +193,7 @@ Inventory: [hot3d.md](hot3d.md#raw-inventory).
 flowchart LR
   insv["VID_*.insv: 2 fisheye lenses, IMU, exposure, lens calibration"] --> base
   insv --> panorama & cube & cube_view
+  profile["Device profile: IMU noise model"] --> sensor_metadata
   other["LRV previews, thumbnails, card index files"] -.->|not logged| none["—"]
 ```
 
@@ -260,7 +261,8 @@ Inventory: [msd.md](msd.md#raw-inventory).
 flowchart LR
   video["6 fisheye videos"] --> base
   imu["dev0 IMU"] --> base
-  calib["Kalibr camera-IMU calibration, IMU intrinsics"] --> base
+  calib["Kalibr camera-IMU calibration"] --> base
+  timing["IMU intrinsics, camera-IMU time shifts"] --> sensor_metadata
   mesh["Cap mesh"] --> base
   other["dev1 and dev2 IMUs, magnetometer, Basalt calibration"] -.->|not logged| none["—"]
 ```

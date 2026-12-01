@@ -1,5 +1,15 @@
 # RoboCap (robocap)
 
+```mermaid
+flowchart LR
+  video["6 fisheye videos"] --> base
+  imu["dev0 IMU"] --> base
+  calib["Kalibr camera-IMU calibration"] --> base
+  timing["IMU intrinsics, camera-IMU time shifts"] --> sensor_metadata
+  mesh["Cap mesh"] --> base
+  other["dev1 and dev2 IMUs, magnetometer, Basalt calibration"] -.->|not logged| none["—"]
+```
+
 Our own head-worn capture rig: six fisheye cameras and three IMUs on one cap. dataforge converts each
 `(device, session)` into one `base` recording (`datasets/robocap.py`). The factory Kalibr calibration supplies the
 cameras and the IMU noise model (`dataforge/robocap_kalibr.py`). The captures are private.

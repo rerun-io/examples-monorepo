@@ -1,5 +1,10 @@
 # LaMAria
 
+![LaMAria: the rig in the control-point cloud, the SLAM and RGB cameras and IMU plots](media/datasets/lamaria.webp)
+
+*`lamaria__R_01_easy` at mid-sequence: the rig and the points (top left), the rig that follows the path (bottom left),
+the SLAM and RGB cameras (right), both IMUs (bottom).*
+
 ## Source
 
 - [LaMAria](https://github.com/cvg/lamaria) (ETH CVG) is an Aria Gen1 egocentric SLAM benchmark. Its archive is a plain
