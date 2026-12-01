@@ -42,24 +42,40 @@ the raw episodes and never deletes them.
 
 ## Raw inventory
 
-| Shipped stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `/camera/<view>/image` `VideoStream`, `Pinhole`; `/camera/<view>` `Transform3D` | H.265, 30 fps; static | base | as gsi-six-view: `/world/rig_00/cam_NN/...`, FLU to RDF |
-| `/slam/rig` | per frame | base | `/world/rig_00` `world_T_rig` (RDF rig frame); the whole path and the trail are drawn from it |
-| `/camera`, `/hand` | per frame | — | not ingested: the same pose as `/slam/rig` (convert checks it) |
-| `/slam/path` | static | — | not ingested: the whole path comes from the pose track, a point per camera frame (below) |
-| `/slam/trail` | per frame | — | not ingested: a precomputed rolling window; base logs a row per camera frame |
-| `/slam/index`, `/slam/meta` | static | base | `/world/runs/slam/{index,meta}` as shipped |
-| `/slam/clip_manifest` (JSON) | static | base | `property:gsi_slam:*` (coverage); the rest is GSI's alignment log |
-| `/hand/<side>/keypoints3d` | per frame | pose, projections | as gsi-six-view: COCO-133 slots 91-132 in the world; `coco133_uv_projected` per view |
-| `/hand/<side>/mano` | per frame | pose | `/world/gt/hands/<side>/mano` as shipped (rig frame), encoding in `property:gsi_mano:*`; posed again by `dataforge-soma-x` |
-| `/captions` (timed units, `TextLog`) | per unit | actions | `/task/actions/{high_level,low_level}` `StateChange` lanes; unit fields as `property:actions:*` |
-| `/__properties/dense_captions` | static | base | typed `property:dense_captions:*`; the JSON blob is dropped after convert checks that its units equal `/captions` |
-| `/meta/yield_index` | static | base | `gop` only; the per-frame columns repeat `frame`, `capture_time`, `source_frame` and `is_usable`, which convert checks |
-| `/episode/provenance` (JSON) | static | base | `property:gsi_provenance:*` |
-| `/episode/calibration_six_view` (JSON) | static | — | not ingested: the side cameras of `/meta/calibration`, which convert checks it equals |
-| `/meta/calibration`, `/__properties/episode`, `RecordingInfo` | static | base | as gsi-six-view |
-| `/` `AnnotationContext`, embedded blueprint `gsi-oss-six-view` | static | — | replaced by the shared COCO-133 context and dataforge's blueprints |
+The release ships `manifest.parquet` and one Rerun recording per episode. Paths after the recording's name are its
+entity paths. `<view>` is one of `left_front`, `right_front`, `left_eye`, `right_eye`, `left_side`, `right_side`.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ⚠️ | `manifest.parquet` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `task` → `property:capture:category`, `rrd_sha256` → `property:capture:rrd_sha256`, `hf_shard` and `hf_episode_index` → `property:gsi_provenance:*`; `rrd_key` and `rrd_bytes` only drive the download; `duration_s` repeats `property:episode:duration_s` |
+| ✅ | `episodes/ep_<id>.rrd: /camera/<view>/image`, `VideoStream` | H.265, 30 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (H.265) | `/world/rig_00/cam_NN/pinhole/video`, samples unchanged; the retime map nulls GSI's `is_keyframe=false` cells |
+| ✅ | `episodes/ep_<id>.rrd: /camera/<view>/image`, `Pinhole` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` | `/world/rig_00/cam_NN/pinhole` as shipped, `camera_xyz` FLU → RDF |
+| ✅ | `episodes/ep_<id>.rrd: /camera/<view>`, `Transform3D` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/cam_NN`: `rig_T_cam` between RDF frames |
+| ✅ | `episodes/ep_<id>.rrd: /slam/rig`, `Transform3D` | 30 Hz, per frame | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `/world/rig_00` `world_T_rig` (the rig frame turned to RDF); the whole path at `/world/runs/slam/trajectory` and the trail at `/world/runs/slam/trail` are drawn from it, a point per camera frame |
+| ❌ | `episodes/ep_<id>.rrd: /camera`, `/hand`, `Transform3D` | 30 Hz, per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | The same pose as `/slam/rig` (convert checks it) |
+| ❌ | `episodes/ep_<id>.rrd: /slam/path`, `LineStrips3D` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`LineStrips3D`* | The whole path comes from the pose track (Frames) |
+| ❌ | `episodes/ep_<id>.rrd: /slam/trail`, `LineStrips3D` | 30 Hz, per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`LineStrips3D`* | A precomputed rolling window; base logs a row per camera frame instead |
+| ✅ | `episodes/ep_<id>.rrd: /slam/index`, `/slam/meta` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/runs/slam/{index,meta}` as shipped |
+| ⚠️ | `episodes/ep_<id>.rrd: /slam/clip_manifest` (JSON) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:gsi_slam:*`: schema, policy and coverage; the rest is GSI's alignment log |
+| ✅ | `episodes/ep_<id>.rrd: /hand/<side>/keypoints3d` | 30 Hz, per frame | pose · projections | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/gt/coco133_xyz` slots 91-132 in the world; `<pinhole>/coco133_uv_projected` per view; joint 0 places `/world/gt/hands/<side>/wrist` |
+| ✅ | `episodes/ep_<id>.rrd: /hand/<side>/mano` | 30 Hz, per frame | pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/gt/hands/<side>/mano` as shipped (rig frame), its encoding in `property:gsi_mano:*`; `is_usable` → `/world/gt/hands/<side>/confidence`; `global_orient` → the wrist rotation |
+| ✅ | Same `/hand/<side>/mano`, fitted to SOMA-X by `dataforge-soma-x` | 30 Hz, per frame | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mesh` (XLO); `soma_x/joints`; `soma_x/params` (identity, rotations, root translation, errors) and `soma_x/source` (GSI's MANO record) |
+| ✅ | `episodes/ep_<id>.rrd: /captions` (timed units, `TextLog`) | per unit | actions | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `StateChange` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `/task/actions/{high_level,low_level}` lanes; the unit fields as `property:actions:*` |
+| ✅ | `episodes/ep_<id>.rrd: /__properties/dense_captions` (JSON) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:dense_captions:*`; the JSON is dropped after convert checks that its units equal `/captions` |
+| ⚠️ | `episodes/ep_<id>.rrd: /meta/yield_index` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:capture:gop` only; its per-frame columns repeat `frame`, `capture_time`, `source_frame` and `is_usable` (convert checks them) |
+| ✅ | `episodes/ep_<id>.rrd: /episode/provenance` (JSON) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:gsi_provenance:*` |
+| ❌ | `episodes/ep_<id>.rrd: /episode/calibration_six_view` (JSON) | static | — | — | The side cameras of `/meta/calibration`; convert checks that they are equal |
+| ⚠️ | `episodes/ep_<id>.rrd: /meta/calibration` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:gsi_calibration:*`; what the cameras already state is left out |
+| ✅ | `episodes/ep_<id>.rrd: /__properties/episode`, `RecordingInfo` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:*` and the start time as shipped |
+| ❌ | `episodes/ep_<id>.rrd: /` `AnnotationContext`, embedded blueprint `gsi-oss-six-view` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`AnnotationContext`* | Replaced by the shared COCO-133 context and dataforge's blueprints |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** GSI's MANO record (`/hand/<side>/mano`, and its copy at `soma_x/source`) and the SOMA-X fit
+parameters (`soma_x/params`) are untyped `AnyValues`; they need typed archetypes with named fields. `/slam/index` and
+`/slam/meta` are untyped `AnyValues`; the index needs a typed table, the metadata typed properties. Every other row uses
+a matching typed archetype.
 
 ## Clocks
 

@@ -12,6 +12,43 @@ Upstream is [`collabora/monado-slam-datasets`](https://huggingface.co/datasets/c
 (CC-BY 4.0): three VR headsets, ~350 GB of per-sequence zips holding PNG frames
 plus EuRoC-style csv sensor logs.
 
+## Raw inventory
+
+Paths in a sequence archive are members under `<SEQ>/mav0/`. The other paths hang off `M_monado_datasets/` and
+`M_monado_datasets/<device_dir>/`. The converter reads the archives of six collections: `MIO_others`, `MIPB_beat_saber`,
+`MIPP_pistol_whip` and `MIPT_thrill_of_the_fight` (Index), `MGO_others` (G2) and `MOO_others` (Odyssey+). The rig is
+`/world/rig_00`; the base layer holds the sensors and the gt layer holds the ground truth.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `{MIO_others,MIPB_beat_saber,MIPP_pistol_whip,MIPT_thrill_of_the_fight,MGO_others,MOO_others}/<SEQ>.zip`, multi-volume `{MGO_others,MOO_others,MIPB_beat_saber}/<SEQ>.z<NN>`: `cam<N>/data/<ts>.png` grayscale frames; Index 2 × 960×960, G2 4 × 640×480, Odyssey+ 2 × 640×480 | Index ~54 Hz, G2 and Odyssey+ ~30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_<NN>/pinhole/video`; frames turned upright by `image_rotation_cw_deg` (G2 only); the archive is deleted after the encode |
+| ✅ | `cam<N>/data.csv`: frame timestamp and file name | per frame | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | Sample times of each video on `video_time` (device clock minus `start_time_ns`); the file order is the frame order |
+| ❌ | `cam<N>/data.extra.csv`: aligned, original and host timestamps | per frame | — | — | Only `data.csv` is read; its timestamp is already the aligned one |
+| ✅ | `imu0/data.csv`: gyro (rad/s) and accelerometer (m/s²) | ~1 kHz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/imu_00/{gyro,accel}`; the node carries an identity `rig_T_imu` (the rig frame is the IMU frame) and `name`/`kind` tags |
+| ❌ | `imu0/data.raw.csv`: the same channels before calibration | ~1 kHz | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | Only the calibrated `data.csv` is read |
+| ❌ | `imu0/data.extra.csv`, `mag0/data.extra.csv`: host timestamps | per sample | — | — | Host-clock receive times; the converter uses only the device clock |
+| ✅ | `mag0/data.csv`: 3-axis field, unlabelled sensor units (G2 and Odyssey+ only) | 50 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Arrows3D` · `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/mag_00/field` in sensor units; `/heading`, the field normalized to 0.15 m arrows; the node carries an identity `rig_T_mag` and `name`/`kind` tags |
+| ❌ | `mag0/data.raw.csv`: the field before calibration | 50 Hz | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | Only `data.csv` is read |
+| ✅ | `gt/data.csv`: position (m) and quaternion (wxyz) of the IMU in the world | ~1 kHz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · `LineStrips3D` · `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `world_T_rig` on `/world/rig_00`, every pose; `/world/runs/gt/trajectory` (one pose per frame) and `/world/runs/gt/trail`; root `ViewCoordinates` from the device's measured up axis; `property:gt:*` (pose count, repaired quaternions, up-axis check); copied verbatim to the `gt.csv` sidecar |
+| ❌ | `gt/data.raw.csv`: Lighthouse or MoCap poses before time alignment | ~1 kHz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | On the tracker's clock and frame; `data.csv` is the aligned copy |
+| ⚠️ | `extras/calibration.json`: basalt `T_imu_cam`, intrinsics (`kb4` or `pinhole-radtan8`), resolution, IMU noise and bias | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_<NN>` (`rig_T_cam`) and `/pinhole`, rolled with the frames; node tags `camera_model`, `distortion_valid_radius` (`rpmax`), `image_rotation_cw_deg`. Left out: `calib_accel_bias`, `calib_gyro_bias`, the noise and bias-walk std, `imu_update_rate`, `cam_time_offset_ns`, `vignette` |
+| ❌ | `extras/calibration.{factory,kb4,raw,rt8}.json`, `extras/calibration.yaml`, `extras/calibration.{kb4,rt8}.yaml` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`PinholeWithDistortion`* (custom) | Other camera models, the factory and raw calibrations, and YAML copies; each device keeps one calibration |
+| ❌ | `extras/factory.json`: the headset's factory calibration dump | static | — | — | Superseded by `calibration.json` |
+| ❌ | `extras/mocap_calibration.json` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Tracker-to-IMU alignment; `gt/data.csv` is already aligned |
+| ❌ | `other_calibrations/calibration<N>.json`, `other_calibrations/mocap_calibration<N>.json`, `other_calibrations/README.md`, `camcalib<N>.results/calibration.json`, `imucalib<N>.results/calibration.json`, `imucalib<N>.results/mocap_calibration.json`, `results.<SEQ>/calibration.json`, `results.<SEQ>/mocap_calibration.json` | static | — | — | Results of the separate calibration runs; the device's chosen `calibration.json` is used |
+| ❌ | `{MIC_calibration,MGC_calibration,MOC_calibration}/<SEQ>.zip`: camera, IMU, magnetometer and static-IMU calibration recordings, same `mav0` members | as above | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Not in any device's collection list: they are calibration captures, not SLAM sequences |
+| ❌ | `other_datasets/<SEQ>.zip` (`MOX01_low_light`), `other_datasets/README.md` | as above | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | An extra Odyssey+ capture outside `MOO_others`; not converted |
+| ❌ | `previews/<SEQ>.webm`, `previews/overview.webm` | video | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`AssetVideo`* | Low-resolution previews of the frames the converter encodes itself |
+| ❌ | `extras/aprilgrid_6x6.json`, `MOC_calibration/aprilgrid_6x6.json`, `calibration-target/target.pdf`, `calibration-target/README.md` | static | — | — | The calibration target; no sequence shows it in use |
+| ❌ | `extras/time_alignment.md`, `README.md` (repository, device and collection levels), `extras/cover.png`, `extras/wmr2bslt_calib.py` | static | — | — | Documentation, a cover image and the factory-to-basalt conversion script |
+| ❌ | `.gitattributes`, `.gitignore`, `.vscode/ltex.dictionary.en-US.txt` | static | — | — | Repository housekeeping |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** every row uses a matching typed archetype. The `AnyValues` are node tags and properties only. The
+IMU noise and bias in `calibration.json` are not logged; a follow-up could log them as `ImuCalibration` (custom).
+
 ## The world up axis is measured, not documented
 
 MSD states no world axes at all. The Index's ground truth comes from SteamVR
