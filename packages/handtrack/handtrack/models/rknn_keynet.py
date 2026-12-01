@@ -94,7 +94,8 @@ def _convolution(node: NodeProto, table: dict[str, Quantization], constants: dic
 
     def apply(image: Tensor) -> Tensor:
         if padding:
-            image = F.pad(image, (padding,) * 4, value=input_zero)
+            # Zero-fill in offset codes. Inductor can miscompile a nonzero INT8 pad (e.g. -128 becomes -1).
+            image = F.pad(image ^ input_zero, (padding,) * 4) ^ input_zero
         patches = image.unfold(2, height, stride).unfold(3, width, stride)
         result = (accumulate(patches).float() * scale + offset).permute(0, 3, 1, 2)
         return F.pixel_shuffle(result, 2) if transpose else result
@@ -105,7 +106,7 @@ def _convolution(node: NodeProto, table: dict[str, Quantization], constants: dic
 class RknnKeyNet:
     """Replay the static IR written by RKNN on CUDA, with each model's own scales."""
 
-    def __init__(self, ir: Path, device: torch.device) -> None:
+    def __init__(self, ir: Path, device: torch.device, compile_batch: int | None = None) -> None:
         model = onnx.load(ir)
         metadata = {prop.key: prop.value for prop in model.metadata_props}
         self.quantization: dict[str, Quantization] = from_json(dict[str, Quantization], metadata["rknn.mmse"])
@@ -114,8 +115,22 @@ class RknnKeyNet:
         self.convolutions = {n.name: _convolution(n, self.quantization, constants, device) for n in self.nodes if n.op_type in ("Conv", "ConvTranspose")}
         self.shapes = {n.name: tuple(constants[n.input[1]].tolist()) for n in self.nodes if n.op_type == "Reshape"}
         self.bounds = {n.name: (float(constants[n.input[1]].item()), float(constants[n.input[2]].item())) for n in self.nodes if n.op_type == "Clip"}
+        self.compile_batch = compile_batch
+        self.compiled: Callable[[Tensor, Tensor], tuple[Tensor, Tensor, Tensor, Tensor]] | None = None
+        if compile_batch is not None:
+            from torch.fx.experimental.proxy_tensor import make_fx
+
+            # Trace the tensor operations once so the compiler sees the integer math without the protobuf interpreter.
+            graph = make_fx(self._heads)(torch.zeros(compile_batch, 1, 96, 96, device=device), torch.zeros(compile_batch, 63, device=device))
+            self.compiled = torch.compile(graph, fullgraph=True, dynamic=False,
+                                          options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True})
 
     def __call__(self, crop: Float32[Tensor, "b 1 96 96"], keypoints: Float32[Tensor, "b 63"]) -> KeyNetOutput:
+        run = self.compiled if self.compiled is not None and crop.shape[0] == self.compile_batch else self._heads
+        heatmaps, distance, presence, pinch = run(crop, keypoints)
+        return KeyNetOutput(heatmaps, distance, presence, pinch_logit=pinch)
+
+    def _heads(self, crop: Tensor, keypoints: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         values = {"crop": crop, "keypoints": keypoints}
 
         def decoded(name: str) -> Tensor:
@@ -133,6 +148,9 @@ class RknnKeyNet:
                 case "Reshape":
                     values[output] = values[first].reshape(crop.shape[0], *self.shapes[node.name][1:])
                     continue
+                case "Transpose":
+                    values[output] = values[first].permute(tuple(node.attribute[0].ints))
+                    continue
                 case "Conv" | "ConvTranspose":
                     result = self.convolutions[node.name](values[first])
                 case "Relu":
@@ -146,4 +164,4 @@ class RknnKeyNet:
                 case other:
                     raise ValueError(f"unsupported RKNN KeyNet operator {other}")
             values[output] = result if quant.qmode_dtype == "float32" else quant.encode(result)
-        return KeyNetOutput(values["heatmaps"], values["distance"], values["presence_logit"].flatten(), pinch_logit=values["pinch_logit"].flatten())
+        return values["heatmaps"], values["distance"], values["presence_logit"].flatten(), values["pinch_logit"].flatten()

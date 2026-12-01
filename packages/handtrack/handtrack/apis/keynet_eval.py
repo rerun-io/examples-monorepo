@@ -82,6 +82,8 @@ class Config:
     """The catalog the frozen holdout is cut from (``data.keynet_holdout.load_holdout``)."""
     device: str = "cuda"
     batch: int = 1024
+    compile_reference: bool = False
+    """Fuse the RKNN integer reference on CUDA with TorchInductor. Its first call compiles the graph."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +134,10 @@ def main(config: Config) -> None:
     rows: list[ScoreRow] = []
     predictions: dict[tuple[str, str], Predictions] = {}
     for name, path in zip(config.names, config.weights, strict=True):
-        model = RknnKeyNet(path, device) if path.name.endswith(".gpu.onnx") else keynet_from_state(read_state(path)[0]).to(device).eval()
+        if path.name.endswith(".gpu.onnx"):
+            model = RknnKeyNet(path, device, compile_batch=min(config.batch, 4) if config.compile_reference else None)
+        else:
+            model = keynet_from_state(read_state(path)[0]).to(device).eval()
         for prior in ("tracked", "zero"):
             predicted: Predictions = predict(model, samples, prior == "zero", device, config.batch)
             predictions[(name, prior)] = predicted
