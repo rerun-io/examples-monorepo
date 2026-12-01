@@ -64,9 +64,10 @@ the whole edition takes about 2.4 h.
 | `hands.rrd` `/` `AnnotationContext` | static | — | replaced by the shared COCO-133 context |
 | `hands.rrd` `/`, `/__properties` | static | base | `ViewCoordinates` FLU (GSI's world), episode properties and start time as shipped |
 | `slam.rrd` `/slam/rig` | per frame | base | `/world/rig_00` `world_T_rig` (the rig frame turned to RDF), dense `mat3x3` rows with a NaN row on a frame SLAM skips; its two `capture_time`-only rows are dropped |
-| `slam.rrd` `/slam/path`, `/slam/index`, `/slam/meta` | static | base | `/world/runs/slam/{trajectory,index,meta}` |
+| `slam.rrd` `/slam/index`, `/slam/meta` | static | base | `/world/runs/slam/{index,meta}` |
+| `slam.rrd` `/slam/path` | static | — | not ingested: base draws the whole path at `/world/runs/slam/trajectory` from the pose track, a point per camera frame (`path_indices`); GSI's path is the same per-frame track (docs/gsi-robocap.md, Frames) |
 | `slam.rrd` `/camera`, `/hand` | per frame | — | not ingested: the same pose as `/slam/rig` (convert checks it for `/hand`) |
-| `slam.rrd` `/slam/trail` | per frame | — | not ingested: a rolling window precomputed on every row (the last 29 segments, about 1 s); base logs one segment per pose at `/world/runs/slam/trail` instead, which the blueprints show through the shared 10 s window |
+| `slam.rrd` `/slam/trail` | per frame | — | not ingested: a rolling window precomputed on every row (the last 29 segments, about 1 s); base logs one row per camera frame at `/world/runs/slam/trail` instead (one per pose: GSI's SLAM is per frame), which the blueprints show through the shared 10 s window |
 
 ## Clocks
 
@@ -95,8 +96,8 @@ the whole edition takes about 2.4 h.
 ## Layers and entities
 
 - `base`: the rig node (`schema_version`, `reference` = `cam_00`, `num_cameras`), six cameras (`name` = GSI's view,
-  `kind`, `camera_model` = `pinhole`, source keys), pinholes, H.265 samples, `world_T_rig`, the SLAM path and its
-  per-pose trail.
+  `kind`, `camera_model` = `pinhole`, source keys), pinholes, H.265 samples, `world_T_rig`, the whole path
+  and the trail, both from the pose track by the camera-frame rule.
 - `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived, confidence 1.0 for
   every finite joint: GSI ships no score), `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
   `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame).

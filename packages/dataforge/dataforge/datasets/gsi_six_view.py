@@ -19,7 +19,8 @@ import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
-from dataforge.datasets.gsi_six_view_layers import (
+from dataforge.datasets.gsi_six_view_remote import API_URL, GsiSession, Manifest, ManifestEpisode, fetch_episodes, fetch_manifest, read_manifest
+from dataforge.gsi.layers import (
     POSE_LAYER,
     trail_overrides,
     write_base_layer,
@@ -27,8 +28,7 @@ from dataforge.datasets.gsi_six_view_layers import (
     write_pose_layer,
     write_projections_layer,
 )
-from dataforge.datasets.gsi_six_view_remote import API_URL, GsiSession, Manifest, ManifestEpisode, fetch_episodes, fetch_manifest, read_manifest
-from dataforge.datasets.gsi_six_view_source import (
+from dataforge.gsi.source import (
     FILES,
     RIG,
     SIDES,
@@ -171,7 +171,23 @@ class GsiSixViewDataset(DataforgeDataset[GsiSixViewConfig, Path]):
     ) -> None:
         """The base layer (``write_base_layer``), outside ``write_layers`` so that it keeps GSI's ``RecordingInfo`` start time, the capture's own."""
         with writing.atomic_recording(target, recording_id=identity.recording_id, default_blueprint=self.default_blueprint(), send_properties=False) as recording:
-            write_base_layer(recording, identity, hands_rrd, slam_rrd, track, manifest=manifest, episode=episode, edition=self.config.edition)
+            write_base_layer(
+                recording,
+                identity,
+                hands_rrd,
+                slam_rrd,
+                track,
+                rig_name=self.config.command,
+                capture={
+                    "category": episode.category,
+                    "gsi_edition": self.config.edition,
+                    "gsi_source_release": manifest.source_release,
+                    "gsi_rrd_contract": manifest.rrd_contract,
+                    "gsi_privacy_status": manifest.privacy_status,
+                    "hands_rrd_sha256": episode.hands_rrd.sha256,
+                    "slam_rrd_sha256": episode.slam_rrd.sha256,
+                },
+            )
 
     def world_contents(self) -> list[str]:
         """The rig with its frustums and videos, the SLAM path, the hands; no 2D projections on the image planes."""
