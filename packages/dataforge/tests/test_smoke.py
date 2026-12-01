@@ -13,7 +13,7 @@ OPEN_DATASETS: tuple[str, ...] = (
 
 
 def test_every_open_dataset_names_a_smoke_sample() -> None:
-    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.registry import dataset_defaults
 
     empty: list[str] = [command for command in OPEN_DATASETS if not dataset_defaults[command].smoke_sequences]
     assert not empty
@@ -93,7 +93,7 @@ def test_the_source_still_lists_every_smoke_id(command: str, tmp_path: Path) -> 
     """A smoke id names a listed key or a sequence inside one (HO-Cap lists subject archives, the ids name sequences in them)."""
     from dataclasses import replace
 
-    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.registry import dataset_defaults
 
     config = replace(dataset_defaults[command], root=tmp_path)  # pyrefly: ignore[unexpected-keyword]  (every listed config has a root)
     keys: set[str] = {row.key for row in config.setup().remote_sequences()}
