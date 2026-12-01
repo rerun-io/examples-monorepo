@@ -309,7 +309,7 @@ def test_sensor_metadata_is_basalts_euroc_model_not_the_sensor_yaml_and_a_zero_t
         "docs/euroc.md",
     ):
         assert named in imu.source
-    assert table.column(f"{schema.imu_path(0, 0)}:applied_time_shift_ns").to_pylist()[0] == [0]
+    assert table.column(f"{schema.imu_path(0, 0)}:simplecv.ImuTimeShift:applied_ns").to_pylist()[0] == [0]
 
 
 def test_a_forced_refresh_with_a_bad_camera_replaces_no_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

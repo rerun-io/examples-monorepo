@@ -28,6 +28,7 @@ from simplecv.camera_parameters import (
     KannalaBrandtDistortion,
     PinholeParameters,
 )
+from simplecv.imu_calibration import ImuCalibration
 
 from dataforge.basalt import (
     BasaltPose,
@@ -38,6 +39,7 @@ from dataforge.basalt import (
     camera_parameters,
     follow_frame,
     load_calibration,
+    parse_imu_noise,
     rotate_camera_cw,
     upright_quarter_turns,
 )
@@ -527,3 +529,38 @@ def test_a_camera_rolled_half_a_quarter_turn_is_refused_as_ambiguous() -> None:
 def test_an_up_axis_that_is_not_a_direction_is_refused() -> None:
     with pytest.raises(ValueError, match="direction"):
         upright_quarter_turns(UPRIGHT_PAIR[0], (0.0, 0.0, 0.0))
+
+
+# What slam-rs-import-imu-calibration registered for every MSD headset (msd-rrd sensor_metadata, 2026-11):
+# the parity target for the converter's own sensor_metadata layer.
+MSD_IMU_NOISE: tuple[float, float, float, float, float] = (0.000282, 0.016, 0.0001, 0.001, 1000.0)
+MSD_CALIBRATION_SHA256: dict[str, str] = {
+    "index": "d7d24cc7091b2ba2e1e755309d225b738cf0fff5d9a7ee640601d46dee0186d0",
+    "g2": "5e81991f060c437eb61233bb8c3e7fd30f610557c3407a5cec7b21249d14b9f6",
+    "odyssey": "89c837bd553159e6c57c5dad5620d1079e80c49af772581a23c8c4c8dc136f77",
+}
+
+
+@pytest.mark.parametrize("device", ["index", "g2", "odyssey"])
+def test_the_imu_noise_model_is_the_one_slam_rs_imported_for_every_headset(device: str) -> None:
+    noise: ImuCalibration = parse_imu_noise(calibration_fixture(device).read_bytes(), origin=device, label=f"MSD {device}: basalt extras/calibration.json")
+    assert (noise.gyro_noise_density, noise.accel_noise_density, noise.gyro_bias_random_walk, noise.accel_bias_random_walk, noise.rate_hz) == MSD_IMU_NOISE
+    assert noise.source is not None and noise.source.startswith(f"MSD {device}: basalt extras/calibration.json; ") and f"sha256={MSD_CALIBRATION_SHA256[device]}" in noise.source
+
+
+def test_a_noise_that_differs_per_axis_is_refused_not_averaged(tmp_path: Path) -> None:
+    document: dict[str, Any] = json.loads(calibration_fixture("index").read_text())
+    document["value0"]["gyro_noise_std"] = [0.000282, 0.000282, 0.0003]
+    path: Path = tmp_path / "calibration.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=r"gyro_noise_std.*per axis"):
+        parse_imu_noise(path.read_bytes(), origin=str(path), label="MSD index")
+
+
+def test_a_calibration_without_the_imu_block_names_the_file(tmp_path: Path) -> None:
+    document: dict[str, Any] = json.loads(calibration_fixture("index").read_text())
+    del document["value0"]["accel_bias_std"]
+    path: Path = tmp_path / "calibration.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=str(path)):
+        parse_imu_noise(path.read_bytes(), origin=str(path), label="MSD index")

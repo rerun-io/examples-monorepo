@@ -292,7 +292,7 @@ def test_sensor_metadata_is_the_noise_model_and_a_zero_time_shift_on_the_imu(tmp
         200.0,
     )
     # The catalog feed refuses an IMU without the shift it must add; TUM-VI's is zero.
-    assert table.column(f"{schema.imu_path(0, 0)}:applied_time_shift_ns").to_pylist()[0] == [0]
+    assert table.column(f"{schema.imu_path(0, 0)}:simplecv.ImuTimeShift:applied_ns").to_pylist()[0] == [0]
 
 
 def test_a_forced_refresh_with_a_bad_camchain_replaces_no_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,4 +1,4 @@
-"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, and on request a derived panorama layer.
+"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, a sensor_metadata layer for a profiled body, and on request a derived panorama layer.
 
 The base is ``insta360_io.InsvReader``'s chunk stream (packages/insta360-io; the reader's module docstring states its
 entities, the device profile and the clock) with ``entity_path`` the rig ``/world/rig_00`` and ``timeline_name``
@@ -64,7 +64,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -80,7 +80,7 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import MeiParameters
 from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 from simplecv.ops.gpu_image import area_downscale_uint8
 from torch import Tensor
 
@@ -364,10 +364,29 @@ class Insta360Config(FrameLimitedConfig):
     does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
 
 
-class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
-    """Converts ``.insv`` clips into a base layer (lens videos, IMU, calibration) and, on request, a panorama layer."""
+def write_sensor_metadata(recording: rr.RecordingStream, noise: insta360_io.ImuNoise) -> None:
+    """The sensor_metadata layer: the device profile's IMU noise model and the zero time shift on the IMU."""
+    imu_node: str = schema.imu_path(RIG, 0)
+    recording.log(
+        imu_node,
+        ImuCalibration(
+            gyro_noise_density=noise.gyro_noise_density,
+            accel_noise_density=noise.accel_noise_density,
+            gyro_bias_random_walk=noise.gyro_bias_random_walk,
+            accel_bias_random_walk=noise.accel_bias_random_walk,
+            rate_hz=noise.rate_hz,
+            source=noise.source,
+        ),
+        static=True,
+    )
+    recording.log(imu_node, ImuTimeShift(applied_ns=0, source="none applied: frames carry the profile's time model"), static=True)
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, PANORAMA_LAYER, CUBE_LAYER, CUBE_VIEW_LAYER)
+
+class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
+    """Converts ``.insv`` clips into a base layer (lens videos, IMU, calibration), a sensor_metadata layer (the IMU noise
+    model, for a profiled body) and, on request, a panorama layer."""
+
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.SENSOR_METADATA_LAYER, PANORAMA_LAYER, CUBE_LAYER, CUBE_VIEW_LAYER)
 
     def download(self) -> None:
         """Local device captures: check that the clip directory holds a clip."""
@@ -388,7 +407,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         return [(SequenceIdentity(self.config.name, (path.stem,)), ClipSource(path)) for path in paths if not is_lens_1_member(path)]
 
     def convert(self, identity: SequenceIdentity, source: ClipSource, *, force: bool) -> Path:
-        """Write the pending layers of one clip: the base, and the panorama under ``--panorama``."""
+        """Write the pending layers of one clip: the base, the sensor_metadata of a profiled body, and the panorama under ``--panorama``."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         if not self.config.panorama:
             pending = [layer for layer in pending if layer != PANORAMA_LAYER]
@@ -406,23 +425,29 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
                 max_lens_size=LENS_MAX_SIZE,
                 videos=False,
             )
+            writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+                paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, reader),
+                PANORAMA_LAYER: lambda recording: self.write_panorama(recording, targets[paths.BASE_LAYER]),
+                CUBE_LAYER: lambda recording: self.write_cube(recording, targets[paths.BASE_LAYER]),
+                CUBE_VIEW_LAYER: lambda recording: self.write_cube_view(recording, targets[paths.BASE_LAYER]),
+            }
+            noise: insta360_io.ImuNoise | None = reader.rig.imu_noise
+            if noise is None:  # an unprofiled body has no noise model, so slam-rs refuses it; nothing to write
+                pending = [layer for layer in pending if layer != paths.SENSOR_METADATA_LAYER]
+            else:
+                writers[paths.SENSOR_METADATA_LAYER] = functools.partial(write_sensor_metadata, noise=noise)
             self.write_layers(
                 identity,
                 targets,
                 pending,
-                {
-                    paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, reader),
-                    PANORAMA_LAYER: lambda recording: self.write_panorama(recording, targets[paths.BASE_LAYER]),
-                    CUBE_LAYER: lambda recording: self.write_cube(recording, targets[paths.BASE_LAYER]),
-                    CUBE_VIEW_LAYER: lambda recording: self.write_cube_view(recording, targets[paths.BASE_LAYER]),
-                },
+                writers,
                 base_blueprint=segment_layout(panorama=PANORAMA_LAYER in pending, view_faces=CUBE_VIEW_LAYER in pending),
             )
         return targets[paths.BASE_LAYER]
 
     def write_base(self, recording: rr.RecordingStream, identity: SequenceIdentity, reader: insta360_io.InsvReader) -> None:
         """The reader's chunks (cameras at the stored size, exposure, IMU), the lens videos re-encoded, then the exoego:v2
-        tags, the IMU noise and the capture properties."""
+        tags and the capture properties."""
         rig: insta360_io.InsvRig = reader.rig
         width, height = rig.resolution
         stored: tuple[int, int] = reader.stored_size
@@ -433,23 +458,7 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
         # Without a device profile the IMU has no pose in the rig (the reader logged the reason), so no sensor is the
         # rig frame and the IMU gets no noise model: slam-rs refuses such a rig instead of running VIO on it.
         log_rig_node(recording, RIG, reference="imu_00" if profiled else None, num_cameras=2, name=rig.camera_type)
-        imu_node: str = schema.imu_path(RIG, 0)
-        recording.log(imu_node, rr.AnyValues(name="imu", kind="imu"), static=True)
-        noise: insta360_io.ImuNoise | None = rig.imu_noise
-        if noise is not None:
-            recording.log(
-                imu_node,
-                ImuCalibration(
-                    gyro_noise_density=noise.gyro_noise_density,
-                    accel_noise_density=noise.accel_noise_density,
-                    gyro_bias_random_walk=noise.gyro_bias_random_walk,
-                    accel_bias_random_walk=noise.accel_bias_random_walk,
-                    rate_hz=noise.rate_hz,
-                    source=noise.source,
-                ),
-                static=True,
-            )
-            recording.log(imu_node, rr.AnyValues(applied_time_shift_ns=0, time_shift_source="none: frames carry the profile's time model"), static=True)
+        recording.log(schema.imu_path(RIG, 0), rr.AnyValues(name="imu", kind="imu"), static=True)
         for cam in range(2):
             name: str = f"lens{cam}"
             recording.log(schema.cam_path(RIG, cam), rr.AnyValues(name=name, kind="rgb"), static=True)
