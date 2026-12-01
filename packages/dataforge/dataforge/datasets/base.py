@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, Generic, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -64,6 +64,23 @@ class DataforgeDatasetConfig:
         if not self.sequences:
             raise ValueError("--sequences names no sequence: drop it to select every one")
         self.sequences = tuple(dict.fromkeys(self.sequences))
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The ``sequences`` entries ``dataforge-smoke`` runs: the smallest sequence and one near the median size, within about
+        5 GB of download (only the smallest when the pair is larger). Empty for a dataset whose data needs a person
+        (a licence form, signed links, a sign-in) or that has no public source. Each dataset says how it picked them."""
+        return ()
+
+    def smoke(self) -> Self:
+        """This config narrowed to its smoke sample.
+
+        Raises:
+            ValueError: The dataset has no smoke sample.
+        """
+        if not self.smoke_sequences:
+            raise ValueError(f"{self.command} has no smoke sample: its raw data needs a person or has no public source")
+        return replace(self, sequences=self.smoke_sequences)
 
     @property
     def name(self) -> str:
@@ -256,6 +273,9 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             raise ValueError(f"no writer for pending layers {rest}")
         with ExitStack() as stack:
             together({layer: stack.enter_context(self.layer_recording(identity, layer, targets[layer])) for layer in rest})
+
+    gpu_layers: ClassVar[tuple[str, ...]] = ()
+    """Layers ``dataforge-convert`` leaves to the GPU step ``dataforge-soma-x`` (its own environment)."""
 
     optimized_layers: ClassVar[tuple[str, ...]] = ()
     """Small columnar layers compacted before publication; mesh layers must keep their boundaries."""

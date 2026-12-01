@@ -194,3 +194,9 @@ class EurocConfig(AslConfig):
     """EuRoC's calibration, ground truth and world."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "euroc")
     """The raw tree holding one directory per sequence (``MH_01_easy`` ...); only read."""
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Two sequences of ``vicon_room1`` (6.04 GB; ETH serves one archive per room, ``vicon_room2`` is 6.01 GB and
+        ``machine_hall`` 12.7 GB): its smallest and median sequence by the size of their ASL zips, 668 and 801 MB (2026-11-30)."""
+        return ("V1_02_medium", "V1_03_difficult")

@@ -127,9 +127,11 @@ def uncovered(types: Iterable[str], rows: Iterable[InventoryRow]) -> list[str]:
 
 
 def _shipped(name: str) -> bool:
-    """False for archive residue and for licence files, which the inventories leave out."""
+    """False for archive residue, for download bookkeeping in hidden directories (huggingface_hub's ``.cache``, dataforge's
+    staging) and for licence files, which the inventories leave out."""
     parts: tuple[str, ...] = PurePosixPath(name).parts
-    return IGNORED_NAMES.isdisjoint(parts) and PurePosixPath(name).stem.lower() not in ("license", "licence")
+    hidden: bool = any(part.startswith(".") for part in parts[:-1])
+    return not hidden and IGNORED_NAMES.isdisjoint(parts) and PurePosixPath(name).stem.lower() not in ("license", "licence")
 
 
 def collect_raw_types(roots: Iterable[Path]) -> set[str]:

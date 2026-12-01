@@ -377,6 +377,11 @@ class LamariaConfig(DataforgeDatasetConfig):
     base_url: str = "https://cvg-data.inf.ethz.ch/lamaria/"
     """Archive root; every index page and every file hangs off it."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The smallest VRS of the archive's index, 0.9 GB (2026-11-30); with the median (about 8 GB) the pair exceeds 5 GB."""
+        return ("R_01_easy",)
+
 
 def sequence_set(sequence: str) -> LamariaSet:
     """Which upstream collection a sequence name belongs to.

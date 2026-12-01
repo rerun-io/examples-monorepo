@@ -7,12 +7,17 @@ used, because its `rgb.csv` pairs the two cameras by row count.
 
 ## Source
 
-The ETH research collection's per-sequence zips (`<sequence>.zip`, the ASL format). Fetch them by hand and extract one
-directory per sequence; `dataforge-download euroc` only checks the tree.
+The ETH research collection serves one zip per room: `machine_hall.zip` (12.7 GB), `vicon_room1.zip` (6.0 GB) and
+`vicon_room2.zip` (6.0 GB). Each holds a ROS bag and an ASL zip (`<sequence>.zip`) per sequence; only the ASL zip is read.
+Fetch a room by hand and extract one directory per sequence; `dataforge-download euroc` only checks the tree.
 
 ## Get the raw data
 
 ```bash
+# a room archive: the ASL zips of its sequences, each extracted to <raw tree>/euroc/<sequence>/mav0/
+curl -L -o vicon_room1.zip https://www.research-collection.ethz.ch/server/api/core/bitstreams/02ecda9a-298f-498b-970c-b7c44334d880/content
+# machine_hall: .../bitstreams/7b2419c1-62b5-4714-b7f8-485e5fe3e5fe/content, vicon_room2: .../ea12bc01-3677-4b4c-853d-87c7870b8c44/content
+unzip -j vicon_room1.zip vicon_room1/V1_02_medium/V1_02_medium.zip && unzip V1_02_medium.zip -d <raw tree>/euroc/V1_02_medium
 export DATAFORGE_RAW_ROOT=<raw tree>       # holds euroc/MH_01_easy/mav0/ ...; read in place, never written
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
 pixi run -e dataforge --frozen dataforge-download euroc

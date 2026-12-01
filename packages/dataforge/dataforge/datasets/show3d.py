@@ -119,6 +119,12 @@ class Show3dConfig(DataforgeDatasetConfig):
         super().__post_init__()
         transports.require_commit_sha(self.revision)
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (11 MB) and median (249 MB) of the 2,137 scene directories at ``REVISION``, summed from the Hub's file listing
+        (2026-11-30)."""
+        return ("BBL925/mustard_shake-vigorously_da70", "SPI102/milk_pouring-out_cfa8")
+
 
 class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
     """Publish each missing layer, then remove only the scene videos."""

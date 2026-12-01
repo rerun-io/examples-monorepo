@@ -33,6 +33,11 @@ class UmetrackConfig(FrameLimitedConfig):
     """Convert only these layers, e.g. ``base projections`` to apply the upright turn: hand_pose and hand_mesh are world-space and
     do not change with it. None converts every layer."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (6.6 MB) and median (76 MB) of the 2,410 recordings by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("synthetic/hand_hand/training/user_08/recording_01", "real/separate_hand/training/user_26/recording_18")
+
 
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""

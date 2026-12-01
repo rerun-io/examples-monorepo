@@ -174,6 +174,10 @@ with the rest.
 """
 
 
+SMOKE_SEQUENCES: dict[MsdDeviceChoice, str] = {"index": "MIO09_short_1_updown", "g2": "MGO09_short_1_updown", "odyssey": "MOO09_short_1_updown"}
+"""Each headset's smoke sequence (``MsdConfig.smoke_sequences``)."""
+
+
 @dataclass(frozen=True, slots=True)
 class MsdSource:
     """One remote sequence as discovery found it; ``convert`` needs nothing else."""
@@ -218,6 +222,12 @@ class MsdConfig(DataforgeDatasetConfig):
     def name(self) -> str:
         """Catalog dataset and identity ``dataset`` part: one per device layout."""
         return f"{self.command}-{self.device}"
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """One sequence of the chosen headset: its smallest archive (Index 100 MB, G2 78 MB, Odyssey+ 50 MB by the Hub listing
+        ``discover`` reads, 2026-11-30)."""
+        return (SMOKE_SEQUENCES[self.device],)
 
 
 def list_collection_files(repo_id: str, collection_path: str, revision: str) -> list[tuple[str, int]]:

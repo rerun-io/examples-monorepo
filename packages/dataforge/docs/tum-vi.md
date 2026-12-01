@@ -14,11 +14,15 @@ motion-capture ground truth. dataforge converts the raw ASL tree directly (`data
 
 ## Get the raw data
 
-Fetch the sequences by hand and extract one `dataset-<name>_512_16/` directory per sequence under `--root`.
+Fetch each sequence's tar from TUM's server and extract it under `--root`: one `dataset-<name>_512_16/` directory per
+sequence. The 28 tars are 1.1 GB (`corridor4`) to 20 GB (`outdoors6`); TUM serves about 5 MB/s.
 `dataforge-download tum-vi` only checks the tree. The converter reads the tree in place and never writes to it.
 
 ```bash
+curl -LO https://cdn3.vision.in.tum.de/tumvi/exported/euroc/512_16/dataset-corridor4_512_16.tar   # index: .../512_16/
+tar -xf dataset-corridor4_512_16.tar -C <dir>
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
+pixi run -e dataforge --frozen dataforge-download tum-vi --root <dir>
 pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>
 pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 ```

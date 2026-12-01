@@ -19,7 +19,7 @@
 ## Get the raw data
 
 ```bash
-pixi run -e dataforge dataforge-download harmony4d --list-remote                     # the 22 zips and their sizes
+pixi run -e dataforge dataforge-download --list-remote harmony4d                     # the 22 zips and their sizes
 pixi run -e dataforge dataforge-download harmony4d --sequences test/01_hugging       # one zip (1.7 GB) + the SMPL model
 pixi run -e dataforge dataforge-convert harmony4d --sequences test/01_hugging/002_hugging
 ```

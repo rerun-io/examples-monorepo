@@ -82,6 +82,11 @@ class EpflConfig(FrameLimitedConfig):
         """Directory a mirror path lives under: video_root for videos, root for everything else."""
         return (self.video_root or self.root) if repo_path.startswith(f"{VIDEO_DIR}/") else self.root
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.70 GB) and median (1.87 GB) of the 51 sessions by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("train/YH2040/2023_09_12_09_50_41", "test/YH2011/2023_07_03_15_02_04")
+
 
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
     """Session discovery and atomic multi-layer conversion with one pose CSV pass."""

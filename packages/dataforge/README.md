@@ -36,6 +36,15 @@ pixi run -e dataforge --frozen dataforge-register <dataset>              # --cat
 pixi run -e dataforge --frozen dataforge-view --rr-config.headless <dataset>   # <dataset> --sequences <key>: exactly one recording
 ```
 
+To check a dataset end to end on a small sample, `dataforge-smoke` runs steps 2-4 on the dataset's `smoke_sequences`
+(its smallest sequence and one near the median size, within about 5 GB of download). Give it fresh roots and a
+catalog of its own, never the shared one:
+
+```bash
+DATAFORGE_RAW_ROOT=<fresh raw dir> DATAFORGE_OUTPUT_ROOT=<fresh rrd dir> \
+  pixi run -e dataforge --frozen dataforge-smoke --catalog-url rerun+http://127.0.0.1:<own port> <dataset>
+```
+
 Open the catalog with `rerun rerun+http://127.0.0.1:51235`, or a web viewer
 with `?url=rerun+http://<host>:51235`. Reload the viewer after re-registering;
 it caches catalog entries. The `register` and `view` tasks set

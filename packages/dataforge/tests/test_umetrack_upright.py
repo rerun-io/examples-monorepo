@@ -53,10 +53,24 @@ def test_one_gpu_graph_crops_turns_and_names_every_camera() -> None:
     assert gpu_tile_graph(crops, [0, 3, 3, 2]) == (
         "[0:v]hwdownload,format=nv12,split=4[tile0][tile1][tile2][tile3];"
         "[tile0]crop=636:480:0:0,hwupload_cuda[cam0];"
-        "[tile1]crop=636:480:636:0,hwupload_cuda,transpose_cuda=dir=cclock[cam1];"
-        "[tile2]crop=636:480:1272:0,hwupload_cuda,transpose_cuda=dir=cclock[cam2];"
-        "[tile3]crop=636:480:1908:0,hwupload_cuda,transpose_cuda=dir=reversal[cam3]"
+        "[tile1]crop=636:480:636:0,transpose=dir=cclock,hwupload_cuda[cam1];"
+        "[tile2]crop=636:480:1272:0,transpose=dir=cclock,hwupload_cuda[cam2];"
+        "[tile3]crop=636:480:1908:0,hflip,vflip,hwupload_cuda[cam3]"
     )
+
+
+def test_the_gpu_graph_names_only_filters_the_environment_ffmpeg_has() -> None:
+    """The workspace's conda-forge ffmpeg has scale_cuda but no transpose_cuda (8.1.2 build 906): a graph naming it fails every recording."""
+    import re
+    import subprocess
+
+    from dataforge.video_encoding import gpu_tile_graph, resolve_ffmpeg
+
+    listing = subprocess.run([str(resolve_ffmpeg()), "-hide_banner", "-filters"], capture_output=True, text=True, check=True).stdout
+    available = {line.split()[1] for line in listing.splitlines()[8:] if len(line.split()) > 2}
+    graph = gpu_tile_graph([(636, 480, 636 * k, 0) for k in range(4)], [0, 1, 2, 3])
+    named = {re.sub(r"=.*", "", stage) for chain in graph.split(";") for stage in re.sub(r"\[[^]]*\]", "", chain).split(",")}
+    assert named <= available, named - available
 
 
 def test_a_turn_rebuild_can_skip_the_world_space_layers() -> None:

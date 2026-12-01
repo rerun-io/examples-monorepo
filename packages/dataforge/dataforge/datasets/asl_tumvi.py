@@ -81,3 +81,9 @@ class TumViConfig(AslConfig):
     """TUM-VI's calibration, ground truth and world."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "tum-vi")
     """The raw tree holding the ``dataset-<name>_512_16`` directories; only read."""
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The smallest of the 28 ``512_16`` tars on TUM's server, 1.1 GB (2026-11-30); with the median (``slides3``, 4.5 GB) the pair
+        exceeds 5 GB."""
+        return ("corridor4",)
