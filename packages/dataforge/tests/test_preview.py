@@ -30,6 +30,7 @@ def times(count: int) -> rr.TimeColumn:
 
 def test_a_short_segment_is_whole_and_a_long_one_keeps_its_middle() -> None:
     assert preview.window(0, 10_000_000_000) == (0, 10_000_000_001)
+    assert preview.window(0, 15_000_000_000) == (0, 15_000_000_001), "a segment of exactly the window keeps its last sample"
     assert preview.window(0, 100_000_000_000) == (42_500_000_000, 57_500_000_000)
 
 
@@ -44,6 +45,19 @@ def test_the_camera_is_the_reference_of_the_ego_rig_else_of_rig_0_and_rgb_beats_
     )
     with pytest.raises(ValueError, match="no camera with a video"):
         preview.choose_camera({}, {}, {(1, 0)})
+
+
+def test_a_square_camera_is_fitted_into_the_preview_frame_and_padded() -> None:
+    image: preview.ImageMap = preview.ImageMap.fit(512.0, 512.0)
+    assert (image.fitted, image.offset) == ((270, 270), (105, 0))
+    pinhole: Chunk = Chunk.from_columns(
+        "/cam",
+        indexes=[],
+        columns=rr.Pinhole.columns(image_from_camera=[np.array([[512.0, 0, 256], [0, 512, 256], [0, 0, 1]])], resolution=[[512, 512]]),
+    )
+    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), image)
+    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([270, 0, 0, 0, 270, 0, 240, 135, 1])
+    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
 
 
 def card() -> rrb.Blueprint:
@@ -84,6 +98,11 @@ def test_the_window_rows_move_to_preview_time_and_frames_follow_their_entities()
     )
     moved: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 0, 20 * FRAME_NS))
     assert set(moved.column("Transform3D:parent_frame").flatten().to_pylist()) == {"tf#/preview/world/rig_00"}
+    seeded: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 5 * FRAME_NS, 15 * FRAME_NS, seed=2 * FRAME_NS))
+    assert seeded.column(preview.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist()[:2] == [5 * FRAME_NS, 5 * FRAME_NS], (
+        "the latest row before the window starts it"
+    )
+    assert preview.window_seeds([pose], 5 * FRAME_NS) == {preview.seed_key(pose): 4 * FRAME_NS}
     static: Chunk = Chunk.from_columns("/world/object", indexes=[], columns=rr.Asset3D.columns(blob=[np.zeros(16, np.uint8)]))
     assert batch_of(preview.copy_window(static, "/preview/world/object", 0, FRAME_NS)).num_rows == 1, "static rows stay static"
 

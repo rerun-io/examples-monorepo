@@ -724,7 +724,7 @@ copy of an entity the other layers write.
 /preview/<path>                          a copy of <path> (e.g. /preview/world/gt/hands/left/...), window rows only
 /preview/camera                          static Transform3D, identity, parent_frame = tf#/preview/<source camera entity>
 /preview/camera/pinhole                  the source camera's Pinhole, intrinsics and resolution scaled to the preview video
-  /video                                 VideoStream: the source camera's video, re-encoded (AV1, 480 wide, keyframe every 30 frames, no B-frames)
+  /video                                 VideoStream: the source camera's video, re-encoded (AV1, 480x270, keyframe every 30 frames, no B-frames)
   /<child>                               the source pinhole's other children the card draws, 2D positions scaled the same way
 ```
 
@@ -732,12 +732,15 @@ copy of an entity the other layers write.
   rows; only rows inside the window exist, and the layer has no other timeline. A card set to `preview_time` loops over
   the window.
 - **Window**: the whole segment if it lasts 15 s or less, else its middle 15 s, on `video_time` of the source camera's
-  video. Video samples are decoded from the keyframe before the window. `window_start_ns` (inclusive) and
+  video. Video samples are decoded from the keyframe before the window. The latest row before the window of each copied component is kept at the
+  window start, so state set before the window holds in it. `window_start_ns` (inclusive) and
   `window_end_ns` (exclusive) record it.
 - **Source camera**: the reference camera (§4) of the ego rig (`kind = "ego"`) if there is one, else of `rig_00`; if
   that reference is a grayscale camera and the rig has an RGB one, the RGB one. A reference that is not a camera falls
   back to the rig's first camera with a video. A dataset may name another camera. `source_camera` records the video's
   entity path.
+- **Video size**: 480x270. A source of another aspect is scaled to fit inside and padded with black; the scaled
+  pinhole's principal point and the 2D children's positions take the same scale and offset.
 - **Copies** are exactly what the dataset's table card shows, at full rate inside the window, each at its own path below
   `/preview`, so the card's view origins, content rules and overrides move by one prefix. Transform frames move with
   them: `tf#/<path>` becomes `tf#/preview/<path>`. Only the source camera's video is re-encoded. A preview that comes
