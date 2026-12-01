@@ -118,8 +118,8 @@ def test_the_source_still_lists_every_smoke_id(command: str, tmp_path: Path) -> 
 @pytest.mark.integration
 @pytest.mark.parametrize("device", ["index", "g2", "odyssey"])
 def test_msd_still_lists_its_smoke_sequence(device: str, tmp_path: Path) -> None:
-    from dataforge.datasets.msd import MsdConfig
+    from dataforge.datasets.msd import MsdConfig, MsdDataset
 
     config = MsdConfig(device=device, root=tmp_path)  # pyrefly: ignore[bad-argument-type]
-    stems: set[str] = {source.sequence for source in config.setup().list_hub()}
+    stems: set[str] = {source.sequence for source in MsdDataset(config).list_hub()}
     assert set(config.smoke_sequences) <= stems
