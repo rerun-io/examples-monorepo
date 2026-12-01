@@ -169,6 +169,10 @@ def insta360(path: Path) -> WriterCase:
 
 
 def main(config: Config) -> None:
+    sources: list[Path] = [config.genrobot_base, config.umetrack_base, config.euroc_base, config.insta360_clip]
+    missing: list[str] = [str(path) for path in sources if not path.is_file()]
+    if missing:
+        raise SystemExit(f"lens-viewer writer cases need these recordings (NAS), missing: {', '.join(missing)}")
     cases: list[WriterCase] = [
         genrobot(config.genrobot_base),
         umetrack(config.umetrack_base),
