@@ -11,7 +11,7 @@ covers the per-sequence pipeline itself; this doc covers **running it at corpus 
   `<layer>/<video_id>.rrd` + `blueprints/`, ~1.9 TB.
 - **S3:** `rerun-datasets-scratch-…-us-east-1-an/arkitscenes.2026.07.22/` and the
   curated bucket copy (us-west-2), byte-verified against HF.
-- **Local working set (this deployment):** `/mnt/nas/datasets/arkitscenes/arkitscenes.2026.07.22/`
+- **Local working set (this deployment):** `<dataset root>/arkitscenes.2026.07.22/`
   (single canonical dir, 8 required layers + blueprints, fixed GT boxes).
 - **Catalogs:** local OSS server on `:51235` (5,015 segments × 8 required layers) and the
   internal cloud stack (`arkitscenes`, registered via `register_prefix` per layer).

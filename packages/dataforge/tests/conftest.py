@@ -36,11 +36,13 @@ import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
-from jaxtyping import UInt8
+from jaxtyping import Float64, UInt8
 from numpy import ndarray
+from scipy.spatial.transform import Rotation
 from serde import from_dict
 
 if TYPE_CHECKING:
+    from dataforge.basalt import CalibratedCamera
     from dataforge.datasets.show3d_hands import HandFrame
     from dataforge.datasets.show3d_layers import Scene
     from dataforge.datasets.show3d_source import FrameClock, IndexRow
@@ -269,6 +271,15 @@ def assert_readers_match_projectaria(vrs: VrsFile, fixture: str) -> None:
             dtype=np.int64,
         )
         assert {"count": int(hashes.size), "sha256": digest(hashes)} == sdk_frames, f"{stream_id} decoded frames"
+
+
+def rig_T_cam(camera: CalibratedCamera) -> Float64[ndarray, "4 4"]:
+    """A camera's rig pose as a 4x4, built from the stored xyzw quaternion and translation."""
+    pose = camera.rig_pose
+    matrix: Float64[ndarray, "4 4"] = np.eye(4)
+    matrix[:3, :3] = Rotation.from_quat([pose.qx, pose.qy, pose.qz, pose.qw]).as_matrix()
+    matrix[:3, 3] = [pose.px, pose.py, pose.pz]
+    return matrix
 
 
 def raw_asset(what: str, path: Path) -> Path:

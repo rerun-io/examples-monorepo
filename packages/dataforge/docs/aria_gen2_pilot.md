@@ -33,7 +33,7 @@ Without `--url-file`, `download` verifies each discovered `video.vrs` against th
 
 The default raw root is `$DATAFORGE_RAW_ROOT/aria_gen2_pilot` (`DATAFORGE_RAW_ROOT`
 defaulting to `data/raw`), as for every dataset; `--root` points at any directory with the
-release layout. The release also lives on the NAS at `/mnt/nas/datasets/aria-gen2-pilot`.
+release layout.
 
 The converter reads only `<seq>/video.vrs` and `<seq>/mps/`. Raw roots are
 read-only: the converter refuses an output or work root beneath the raw root

@@ -72,3 +72,47 @@ def test_opens_only_dataset_layers(tmp_path: Path, opened: list[Path], show3d: b
         target.touch()
     view.main(Config(rr_config=RerunTyroConfig(headless=True), dataset=Show3dConfig() if show3d else MsdConfig(device="index")))
     assert [path.parent.name for path in opened] == (["base", "hand_pose", "captions"] if show3d else ["base", "gt", "sensor_metadata"])
+
+
+def write_bases(*parts: tuple[str, ...]) -> list[Path]:
+    """Put an empty base rrd of each msd-index sequence in the base layer directory."""
+    written: list[Path] = []
+    for sequence_parts in parts:
+        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=SequenceIdentity("msd-index", sequence_parts))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.touch()
+        written.append(target)
+    return written
+
+
+def view_selection(*sequences: str) -> None:
+    view.main(Config(rr_config=RerunTyroConfig(headless=True), dataset=MsdConfig(device="index", sequences=sequences)))
+
+
+def test_the_selection_opens_the_one_recording_it_names(opened: list[Path]) -> None:
+    targets = write_bases(("MIO_others", "MIO09"), ("MIO_others", "MIO10"))
+    view_selection("MIO10")
+    assert opened == [targets[1]]
+
+
+@pytest.mark.parametrize(
+    ("sequences", "error"),
+    [(("MIO_others",), "names 2 recordings"), (("MIO09", "MIO10"), "names 2 recordings"), (("MIO11",), "No sequence matches 'MIO11'")],
+    ids=["one-entry-two-matches", "two-entries", "no-match"],
+)
+def test_the_selection_must_name_exactly_one_recording(opened: list[Path], sequences: tuple[str, ...], error: str) -> None:
+    write_bases(("MIO_others", "MIO09"), ("MIO_others", "MIO10"))
+    with pytest.raises(ValueError, match=error):
+        view_selection(*sequences)
+    assert opened == []
+
+
+def test_the_selection_reads_parts_that_end_in_underscores(opened: list[Path], tmp_path: Path) -> None:
+    base: Path = tmp_path / paths.BASE_LAYER
+    base.mkdir(parents=True)
+    for stem in ("msd-index__day___episode", "msd-index__take____clip"):
+        (base / f"{stem}.rrd").touch()
+    view_selection("take_/_clip")
+    assert opened == [base / "msd-index__take____clip.rrd"]
+    with pytest.raises(ValueError, match=r"'episode'.*full recording id"):
+        view_selection("episode")  # ("day_", "episode") or ("day", "_episode")

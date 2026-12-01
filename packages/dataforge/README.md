@@ -9,25 +9,28 @@ work plan — is in **[docs/dataforge-design-report.html](docs/dataforge-design-
 
 ## Run it
 
-From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `tum-vi`:
+From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`:
 
 ```bash
 # 1. Catalog server, in a tmux session so it outlives your shell. Registrations
 #    live in its memory only: if it restarts, repeat step 4 for each dataset.
 tmux new -d -s dataforge-catalog 'pixi run -e dataforge --frozen dataforge-serve'   # rerun server on :51235
 
-# 2. Fetch the raw corpus, or verify a local one (--root <dir> if it is not at the default)
+# 2. Fetch the raw corpus, or verify a local one (--root <dir> if it is not at the default).
+#    Only a dataset that fetches per sequence takes --sequences here; the others refuse it
 pixi run -e dataforge --frozen dataforge-download <dataset>
 
 # 3. One rrd per sequence per layer; existing rrds are skipped
-#    --sequence belongs to the verb, so it goes BEFORE the dataset subcommand
-pixi run -e dataforge --frozen dataforge-convert <dataset>               # --sequence <key> | --force
+#    --sequences belongs to the dataset, so it goes AFTER the dataset subcommand, as one list:
+#    <dataset> --sequences <key> <key>. An entry names a sequence key, a recording id or one
+#    part; a dataset that downloads per sequence takes the keys its doc names instead
+pixi run -e dataforge --frozen dataforge-convert <dataset>               # <dataset> --sequences <key> ... | --force
 
 # 4. Register the rrds and the dataset's two blueprints
 pixi run -e dataforge --frozen dataforge-register <dataset>              # --catalog-url <url>
 
 # 5. Open one recording straight from disk
-pixi run -e dataforge --frozen dataforge-view <dataset> --rr-config.headless   # --sequence <key>
+pixi run -e dataforge --frozen dataforge-view --rr-config.headless <dataset>   # <dataset> --sequences <key>: exactly one recording
 ```
 
 Open the catalog with `rerun rerun+http://127.0.0.1:51235`, or a web viewer
@@ -115,20 +118,23 @@ cameras answer zero turns and are byte-for-byte unchanged, while all four of the
 G2's rolled cameras (90°, 90°, 270°, 270°) stop showing the room sideways.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/msd-rrd     # rrds go to the NAS
+export DATAFORGE_OUTPUT_ROOT=<rrd dir>      # layer rrds (default data/dataforge/rrd): fast storage with room
 pixi run -e dataforge --frozen dataforge-download msd --device index
-pixi run -e dataforge --frozen dataforge-convert --sequence MIO09_short_1_updown msd --device index
+pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO09_short_1_updown MIO10_short_2_panorama
+pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO_others   # an entry that names a part takes every sequence under it
 pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
 # Regenerate just the gt layer across the corpus: no archive is fetched (sensor_metadata: same, its own folder)
-rm /mnt/nas/datasets/msd-rrd/gt/msd-index__*.rrd
+rm <rrd dir>/gt/msd-index__*.rrd
 pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
 ```
 
-`--root` is scratch, not storage: point it at local NVMe (it defaults to
-`packages/dataforge/data/raw/msd`). `--raw-budget-gb` (default 50) caps what
+`--root` is per-sequence scratch, not storage (it defaults to
+`$DATAFORGE_RAW_ROOT/msd`, `packages/dataforge/data/raw/msd` when that is unset):
+every byte written there is deleted again after the sequence. Put it on fast
+storage with room for one sequence's archives. `--raw-budget-gb` (default 50) caps what
 that directory may hold — this sequence's archives **plus** everything already
 in it, minus HuggingFace's own `.cache/` bookkeeping — so a batch run that fails
 halfway cannot fill the disk. Two things ride on top of the cap and are not
@@ -173,11 +179,10 @@ layout, so the upstream evaluation tools run on it unchanged:
 ```
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/dataforge-lamaria-rrd    # rrds go to the NAS
-export DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg          # the ffmpeg with av1_nvenc
+export DATAFORGE_OUTPUT_ROOT=<rrd dir>                               # layer rrds (default data/dataforge/rrd): fast storage with room
+export DATAFORGE_FFMPEG=<ffmpeg with av1_nvenc>                       # see "Environment variables" below
 pixi run -e dataforge --frozen dataforge-download lamaria                 # --sequences A B C
-# --sequence belongs to the verb, so it goes before the dataset subcommand
-pixi run -e dataforge --frozen dataforge-convert --sequence R_01_easy lamaria
+pixi run -e dataforge --frozen dataforge-convert lamaria --sequences R_01_easy
 pixi run -e dataforge --frozen dataforge-convert lamaria                  # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register lamaria                 # --catalog-url <url> goes first
 ```
@@ -189,7 +194,8 @@ low-light capture, and every ground-truth shape — and every sequence the
 manifest holds at `convert`, so a narrower `download --sequences` needs no flag
 at all afterwards. A name the archive does not list is a hard error at
 `download`; a sequence whose ground-truth files are not on disk is announced and
-skipped at `convert`. `--root` is scratch, not storage: point it at local NVMe.
+skipped at `convert`. `--root` holds the raw VRS until each rrd exists: put it on
+fast storage with room.
 
 One sequence is one recording, `lamaria__<seq>`. The rig frame is **imu-right**,
 which is what the published calibration uses as its body frame, so the rig node
@@ -258,7 +264,8 @@ then registers both layers under one dataset:
 
 ```bash
 # --catalog-url belongs to the verb, so it precedes the dataset subcommand
-RERUN_INSECURE_SKIP_HOST_CHECK=1 DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/dataforge-lamaria-rrd \
+OUT="$HOME/datasets/dataforge-rrd"   # the convert's DATAFORGE_OUTPUT_ROOT: fast storage with room
+RERUN_INSECURE_SKIP_HOST_CHECK=1 DATAFORGE_OUTPUT_ROOT="$OUT" \
   pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://127.0.0.1:9988 lamaria
 ```
 
@@ -272,13 +279,13 @@ the source MP4s unless `--keep-raw`. Each layer skips its own existing file unle
 `--force` is set. Retained sidecars rebuild annotations without reading video.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/datasets/show3d-rrd
-export DATAFORGE_FFMPEG=/home/pablo/.pixi/bin/ffmpeg
+export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/dataforge-rrd"   # fast storage with room
+export DATAFORGE_FFMPEG="$(command -v ffmpeg)"                 # it must offer av1_nvenc; see "Environment variables"
 pixi run -e dataforge --frozen dataforge-download show3d
 pixi run -e dataforge --frozen dataforge-convert show3d --sequences SPI102/keyboard_toss-away_83ef LYA722/birdhousetoy_shaking_8eca --keep-raw
 pixi run -e dataforge --frozen dataforge-convert show3d --split train
 pixi run -e dataforge --frozen dataforge-register show3d
-pixi run -e dataforge --frozen dataforge-view --sequence SPI102/keyboard_toss-away_83ef show3d --rr-config.headless
+pixi run -e dataforge --frozen dataforge-view --rr-config.headless show3d --sequences SPI102/keyboard_toss-away_83ef
 ```
 
 Object scenes come first, followed by remaining train and test scenes. Seven
@@ -327,9 +334,9 @@ sidecar and five layers, and deletes the MCAP. The camera H.264 is passed throug
 cleared), so the base layer is about the size of the MCAP.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/home/pablo/exoego-data/genrobot-pilot/rrd   # local disk; copy to the NAS afterwards
+# rrds go to data/dataforge/rrd in the package, on local disk (DATAFORGE_OUTPUT_ROOT overrides it); copy them to shared storage afterwards
 pixi run -e dataforge --frozen dataforge-download genrobot
-pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --sequences <uuid> adds episodes
+pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --extra-episodes <uuid> adds episodes
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
 ```
 
@@ -351,11 +358,12 @@ The hands release of the same DAS-Ego corpus (`genrobot2025/Gen-HumanEgo`, pinne
 (`DasEgoDataset` in `dataforge/das_ego/`: readers, lenses, clock, calibration, MANO check) and adds a `depth` layer.
 
 ```bash
-export DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gen-humanego   # the SSD tier takes pipeline output
-pixi run -e dataforge --frozen dataforge-download gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw
-pixi run -e dataforge --frozen dataforge-convert gen-humanego --root /mnt/nas/ssd-8tb/scratch/gen-humanego/raw \
+RAW="$HOME/datasets/gen-humanego/raw"                           # raw MCAPs: fast storage with room
+export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/gen-humanego/rrd"   # pipeline output, same rule
+pixi run -e dataforge --frozen dataforge-download gen-humanego --root "$RAW"
+pixi run -e dataforge --frozen dataforge-convert gen-humanego --root "$RAW" \
   --budget-tb 1.0 --shard-index 0 --num-shards 8   # one process per shard
-pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://dgx-spark:51235 --catalog-name dataforge-gen-humanego-subset gen-humanego
+pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-gen-humanego-subset gen-humanego   # --catalog-url for a remote catalog
 ```
 
 | Layer | Contents |
@@ -393,9 +401,9 @@ the download is deleted afterwards.
 
 ```bash
 source ~/.secrets.env
-R=/mnt/nas/ssd-8tb/downloads/gsi/egocentric-six-view-10h
-pixi run -e dataforge --frozen dataforge-download gsi-six-view --root $R --sequences <episode_id>
-DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/gsi-six-view pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root $R
+R="$HOME/datasets/gsi/egocentric-six-view-10h"   # fast storage with room (174 GB peak)
+pixi run -e dataforge --frozen dataforge-download gsi-six-view --root "$R"   # --sequences <episode_id> for a subset
+DATAFORGE_OUTPUT_ROOT="$HOME/datasets/dataforge-rrd" pixi run -e dataforge --frozen dataforge-convert gsi-six-view --root "$R"
 ```
 
 The API, the layers, the frames and the clocks are in [docs/gsi-six-view.md](docs/gsi-six-view.md).
@@ -412,9 +420,14 @@ dataset, one per benchmark because each has its own sensor layout:
 | `--benchmark` | VSLAM-LAB dir | dataset | streams | ground truth |
 | --- | --- | --- | --- | --- |
 | `rgbdtum` | `RGBDTUM` | `vslam-lab-rgbdtum` | RGB 640×480 @ 30 Hz + registered depth (`depth_factor` 5000) | motion capture, the camera's optical centre |
-| `euroc` | `EUROC` | `vslam-lab-euroc` | stereo gray 752×480 @ 20 Hz + 200 Hz IMU | `state_groundtruth_estimate0`, world_T_imu0 at 200 Hz |
 | `7scenes` | `7SCENES` | `vslam-lab-7scenes` | Kinect RGB + registered depth | KinectFusion camera poses (`pose.txt`) |
 | `kitti` | `KITTI` | `vslam-lab-kitti` | stereo pair, no IMU | odometry `poses/NN.txt`, cam0 |
+
+EuRoC MAV has its own converter, [`euroc`](#euroc-mav-euroc), from the raw
+ASL tree: VSLAM-LAB writes EuRoC's `rgb.csv` by row count, which pairs frames
+taken up to 20.6 s apart where one camera has frames the other lacks
+(V2_03_difficult, MH_04_difficult). `--benchmark euroc` stays only for the
+published `vslam-lab-euroc` layers; the EuRoC notes below describe it.
 
 A further benchmark is one `BENCHMARKS` entry: its camera, depth and IMU
 counts, its ground truth, and the two claims its files do not make, the world
@@ -430,9 +443,9 @@ ground truth described below.
 ```bash
 export DATAFORGE_RAW_ROOT=<dir>                                # holds VSLAM-LAB-Benchmark/
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark euroc
-pixi run -e dataforge --frozen dataforge-convert --sequence MH_01_easy vslam-lab --benchmark euroc
-pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-vslam-lab-euroc vslam-lab --benchmark euroc
+pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark rgbdtum
+pixi run -e dataforge --frozen dataforge-convert vslam-lab --benchmark rgbdtum --sequences rgbd_dataset_freiburg1_xyz
+pixi run -e dataforge --frozen dataforge-register vslam-lab --benchmark rgbdtum
 ```
 
 One sequence is up to three layers under `vslam-lab-<benchmark>__<sequence>`:
@@ -562,11 +575,58 @@ COLMAP's `cam_from_world` is `T_world_C` inverted. The panorama has one centre a
 (33.3 mm on the X4 Air, 31.9 mm on the X5) outside the seam band: each half is read from its own lens. With the profiles' zero lever
 arm the panorama centre is the IMU origin.
 
-### TUM-VI (tum-vi)
+### ASL-format datasets: EuRoC MAV (euroc) and TUM-VI (tum-vi)
 
-`datasets/tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
+EuRoC MAV and TUM-VI ship each sequence as the same `mav0/` tree (ETH ASL's
+format: `cam<N>/data.csv` + PNGs, `imu0/data.csv`, a pose csv), so one
+converter, `datasets/asl.py`, writes both. Each dataset is an `AslLayout` on its
+config: where its calibration is and how it reads, which csv is the ground
+truth, its noise model, its world's up axis and the follow view. A third
+dataset in this format is one more layout. Both keep only the frames the two
+cameras took at the same stamp; a frame only one camera has is dropped and
+counted in the capture properties (`unpaired_cam0`, `unpaired_cam1`). Every
+stream keeps the dataset's own nanosecond stamps, unshifted. Like vslam-lab,
+they keep no sidecars: the derived layers read the sequence's small files in
+place.
+
+#### EuRoC MAV (euroc)
+
+`datasets/asl_euroc.py` converts the raw ASL tree, one directory per sequence
+(`MH_01_easy` ... `V2_03_difficult`, each sequence zip extracted under
+`--root`). One sequence is three layers under `euroc__<name>`:
+
+- `base`: cam0 and cam1 as AV1 videos at their pinholes, radtan4 from each
+  `cam<N>/sensor.yaml` (basalt's `pinhole-radtan8` with a zero tail and no
+  validity radius), `rig_T_cam` = the file's `T_BS` (the body frame is the
+  IMU's: `imu0`'s `T_BS` is the identity, and the converter refuses a file
+  where it is not); the 200 Hz IMU;
+- `gt`: `state_groundtruth_estimate0`, world_T_imu0 at 200 Hz, every sample
+  (ASL's fit of the Vicon or Leica poses and the IMU). It starts 0.9-2.4 s
+  after the first frame and ends about 1 s before the last; one span;
+- `sensor_metadata`: Basalt's EuRoC IMU noise model (`euroc_ds_calib.json`) as
+  `ImuCalibration` on the IMU node, with `ImuTimeShift.applied_ns` 0, not the
+  values in `imu0/sensor.yaml`: an 11-sequence slam-rs A/B chose it
+  ([docs/euroc.md](docs/euroc.md) has both value sets, the A/B and the
+  follow-up).
+
+Stereo pairs on the raw tree: eight sequences have the same stamps in both
+cameras; MH_04_difficult drops 1 cam0 frame (2032 pairs), V1_02_medium 1 cam1
+frame (1710), V2_03_difficult 1 cam0 and 415 cam1 frames (1921; cam0 runs at
+10 Hz in stretches from 21.4 s on). Not converted: `leica0` and `vicon0` (the
+raw tracker measurements the ground truth is fitted to) and `pointcloud0` (the
+Vicon Room's laser scan, a static map a later layer can add).
+
+```bash
+export DATAFORGE_OUTPUT_ROOT=<rrd tree>
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc --root <dir holding MH_01_easy/ ...>
+pixi run -e dataforge --frozen dataforge-register euroc --root <same dir>
+```
+
+#### TUM-VI (tum-vi)
+
+`datasets/asl_tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
 release (`dataset-<name>_512_16/`, extracted by hand under `--root`), with the
-readers in `tumvi_source.py`. One sequence is three layers under
+readers in `asl_tumvi_source.py`. One sequence is three layers under
 `tum-vi__<name>` (`room1`, `magistrale4`, ...):
 
 - `base`: cam0 and cam1 as AV1 videos at their KB4 pinholes (Kalibr's
@@ -580,10 +640,6 @@ readers in `tumvi_source.py`. One sequence is three layers under
   gaps over 1 s (in-room occlusions split them too: room2 has 6);
 - `sensor_metadata`: `dso/imu_config.yaml` as `ImuCalibration` on the IMU node,
   with `ImuTimeShift.applied_ns` 0.
-
-Every stream keeps the dataset's own nanosecond stamps, unshifted. Like
-vslam-lab, it keeps no sidecars: the derived layers read the sequence's small
-files in place.
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
@@ -600,7 +656,7 @@ pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 | `DATAFORGE_FFMPEG` | the env's ffmpeg | an ffmpeg with hardware encoding, used both to re-encode B-frame sources (most phone HEVC) and to encode image sequences. Without `av1_nvenc` the encoder refuses to start rather than falling back to a software encode that looks like a hang. Check yours with `ffmpeg -hide_banner -encoders \| grep av1_nvenc` |
 | `DATAFORGE_NVENC_SLOTS` | `6` | Positive integer limiting machine-wide concurrent dataforge NVENC sessions. Use the same value across simultaneous jobs. |
 
-Paths in `--root`/`--sequence` and the defaults above are relative to
+Paths in `--root` and the defaults above are relative to
 `packages/dataforge/` (the tasks run there).
 
 ## What exists
@@ -684,7 +740,7 @@ host pass `--no-local-catalog`. `--gate-timeout-s` defaults to 600
 seconds per batch and raises `TimeoutError` if the gate stays busy; the wait
 prints progress every 30 seconds. Each batch prints its layer and exact segment
 IDs before unregistering, so an interrupted swap leaves a recovery record. With
-`--nfs-mount /mnt/nas/datasets`, it also requires average NFS READ execute
+`--nfs-mount <mount point>`, it also requires average NFS READ execute
 time below 100 ms over 20 seconds. The swap drops only the named segment IDs
 and layer, then registers with `SKIP`. It reads no segment table and does not
 republish blueprints. Files must already be published at their final paths.
@@ -785,7 +841,8 @@ port. Apply these rules:
   Report the base `video_time` span in seconds through `self.timer.capture_s`.
   Read either JSONL file with `dataforge.timing.load_records(path, ConvertRecord)`
   or `load_records(path, RegisterRecord)`.
-- Register review subsets with `--catalog-name <dataset>-sample --sequences
-  <recording_id ...>`. File identities stay unchanged.
+- Register review subsets with `--catalog-name <dataset>-sample <dataset> --sequences
+  <recording_id> <recording_id> ...` (an entry may also be a sequence key or one part).
+  File identities stay unchanged.
 - Compare layer data with `python tools/dev/compare_layers.py <a.rrd> <b.rrd>`
   in the dataforge environment. Float tolerance defaults to 1e-6.

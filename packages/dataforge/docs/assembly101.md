@@ -56,12 +56,12 @@ member restarts. The pose-member stream runs beside the eight-file hub pool. Siz
 Hub ships (the LFS sha256, else the git blob sha1 of a file stored in git) are checked after each fetch; a file that fails the check is deleted and the download
 stops, and the first failure cancels the queued files. Transfer errors name the file and the HTTP
 status only, never the signed CDN URL. Apart from rejected files and stale temp files the download
-deletes nothing, and it refuses a root below `/mnt/nas`. It ends with a one-line summary: files
+deletes nothing, and it refuses a root below the shared network storage root (`paths.NAS_ROOT`). It ends with a one-line summary: files
 fetched and skipped, bytes, MB/s, seconds, and `no annotations` when the gated repo refused access.
 
 `--root` and `--annotations-root` override the two locations (`annotations_root` must end in
 `annotations/`; left unset it follows `--root`, as `<root>/official/annotations`). Conversion refuses destinations
-below either input root or `/mnt/nas`. `--frame-limit N` writes under `preview-firstN`, keeping
+below either input root or a protected raw NAS share (`paths.NAS_RAW_ROOTS`). `--frame-limit N` writes under `preview-firstN`, keeping
 previews separate from full recordings.
 
 Discovery lists, in sorted order, only the sequences whose raw files are all present: 12 videos
@@ -181,7 +181,7 @@ perspective projection and midpoint construction do not commute.
 ## Parity with simplecv
 
 Measured 2026-09-25 on pablo-dl-server. The reference is simplecv's own rrds
-(`/mnt/nas/datasets/exoego-forge-catalog-rig/assembly101/all/<seq>.rrd`). A fresh run of
+(`<simplecv reference root>/assembly101/all/<seq>.rrd`). A fresh run of
 `tools/batch_raw_to_rrd.py assembly101` from simplecv `main` @ 34ee7f4c (prod env, local layout) gives the
 same values. dataforge ran `dataforge-convert assembly101` @ bef78372 in its prod env. Rows match by
 frame k = round(video_time · 60): simplecv's `video_time` comes from the mirror's CFR PTS, dataforge's from

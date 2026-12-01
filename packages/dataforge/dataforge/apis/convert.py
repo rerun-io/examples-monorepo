@@ -1,4 +1,4 @@
-"""``dataforge-convert``: write the layer rrds of one or every sequence."""
+"""``dataforge-convert``: write the layer rrds of the selected sequences (every one by default)."""
 
 from __future__ import annotations
 
@@ -29,34 +29,18 @@ class Config:
     """Convert discovered sequences into their base (and derived) layer recordings."""
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
-    """Dataset to convert; the raw-tree location lives on the dataset config."""
-    sequence: str | None = None
-    """Convert only this sequence (its ``sequence_key``, ``recording_id``, or any part)."""
+    """Dataset to convert; the raw-tree location and the selection (``<dataset> --sequences a b``) live on the dataset config."""
     force: bool = False
     """Rewrite recordings that already exist instead of skipping them."""
     jobs: int = 1
     """Sequences converted at once (no prefetch when above 1). Encoder sessions are shared through ``DATAFORGE_NVENC_SLOTS``, so
     jobs only overlap the CPU, decode and write stages of different sequences."""
     max_sequences: int | None = None
-    """Convert only the first N selected sequences (timing runs)."""
+    """Convert only the first N sequences of the dataset's selection (timing runs)."""
 
     def __post_init__(self) -> None:
         if self.jobs < 1 or (self.max_sequences is not None and self.max_sequences < 1):
             raise ValueError("jobs and max_sequences must be positive")
-
-
-def select(discovered: list[tuple[SequenceIdentity, object]], sequence: str | None) -> list[tuple[SequenceIdentity, object]]:
-    """Filter discovered ``(identity, source)`` pairs by key, recording id, or a single part."""
-    if sequence is None:
-        return discovered
-    matches: list[tuple[SequenceIdentity, object]] = [
-        (identity, source)
-        for identity, source in discovered
-        if sequence in (identity.sequence_key, identity.recording_id) or sequence in identity.parts
-    ]
-    if not matches:
-        raise ValueError(f"No sequence matches {sequence!r} among {len(discovered)} discovered sequences")
-    return matches
 
 
 def converter_version() -> str:
@@ -144,7 +128,7 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
-    selected: list[tuple[SequenceIdentity, object]] = select(dataset.discover(), config.sequence)[: config.max_sequences]
+    selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
     print(f"converting {len(selected)} sequence(s), {config.jobs} at once")
     failed: list[str] = []
     source_version: str = converter_version()

@@ -17,23 +17,16 @@ import pyarrow as pa
 import pytest
 import rerun.chunk as rrc
 from av.video.codeccontext import VideoCodecContext
-from conftest import column_rows, raw_asset, read_back, recording_properties  # pyrefly: ignore[missing-import]
+from conftest import column_rows, raw_asset, read_back, recording_properties, rig_T_cam  # pyrefly: ignore[missing-import]
 from jaxtyping import Float64, UInt8, UInt16
 from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from dataforge import paths, schema
 from dataforge.basalt import CalibratedCamera, Kb4Intrinsics
 from dataforge.datasets import dataset_defaults
-from dataforge.datasets.tumvi import TumViConfig, TumViDataset
-from dataforge.datasets.tumvi_source import (
-    MocapSpan,
-    StereoFrames,
-    mocap_spans,
-    pair_stereo,
-    read_camchain,
-    read_imu_noise,
-)
+from dataforge.datasets.asl import AslDataset, GtSpan, StereoFrames, gt_spans, pair_stereo
+from dataforge.datasets.asl_tumvi import TumViConfig
+from dataforge.datasets.asl_tumvi_source import read_camchain, read_imu_noise
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
 
@@ -112,15 +105,6 @@ REAL_FRAME: int = 100
 """That frame's stereo-pair number."""
 
 
-def rig_T_cam(camera: CalibratedCamera) -> Float64[ndarray, "4 4"]:
-    """A camera's rig pose as a 4x4, built from the stored xyzw quaternion and translation."""
-    pose = camera.rig_pose
-    matrix: Float64[ndarray, "4 4"] = np.eye(4)
-    matrix[:3, :3] = Rotation.from_quat([pose.qx, pose.qy, pose.qz, pose.qw]).as_matrix()
-    matrix[:3, 3] = [pose.px, pose.py, pose.pz]
-    return matrix
-
-
 def decode_gray8(samples: list[bytes]) -> list[UInt8[ndarray, "h w"]]:
     """A camera's VideoStream samples, in order, through dav1d and ``reformat(format="gray8")``: slam-rs's CPU decode."""
     decoder = av.CodecContext.create("libdav1d", "r")
@@ -166,13 +150,13 @@ def tumvi_sequence(root: Path, name: str = "room1") -> Path:
     return sequence
 
 
-def dataset(root: Path) -> TumViDataset:
+def dataset(root: Path) -> AslDataset:
     built = replace(TumViConfig(), root=root).setup()
-    assert isinstance(built, TumViDataset)
+    assert isinstance(built, AslDataset)
     return built
 
 
-def rebuild_derived_layers(built: TumViDataset, identity: SequenceIdentity, source: Path) -> None:
+def rebuild_derived_layers(built: AslDataset, identity: SequenceIdentity, source: Path) -> None:
     """The rebuild path: base is published and the frames are gone, so gt and sensor_metadata come from the small files."""
     base: Path = built.targets(identity)[paths.BASE_LAYER]
     base.parent.mkdir(parents=True)
@@ -253,10 +237,10 @@ def test_stamps_that_do_not_increase_are_refused() -> None:
         pair_stereo(cam0, cam0)
 
 
-def test_mocap_splits_into_spans_at_every_gap_over_one_second() -> None:
+def test_the_ground_truth_splits_into_spans_at_every_gap_over_one_second() -> None:
     times_ns = np.array([0, 8_000_000, 16_000_000, 3_000_000_000, 3_008_000_000], dtype=np.int64)
-    assert mocap_spans(times_ns) == (MocapSpan(0, 16_000_000, 3), MocapSpan(3_000_000_000, 3_008_000_000, 2))
-    assert mocap_spans(np.array([], dtype=np.int64)) == ()
+    assert gt_spans(times_ns) == (GtSpan(0, 16_000_000, 3), GtSpan(3_000_000_000, 3_008_000_000, 2))
+    assert gt_spans(np.array([], dtype=np.int64)) == ()
 
 
 def test_discover_finds_complete_512_16_sequences_only(tmp_path: Path) -> None:
@@ -272,7 +256,7 @@ def test_discover_finds_complete_512_16_sequences_only(tmp_path: Path) -> None:
 def test_gt_is_every_mocap_sample_as_world_t_imu_on_the_dataset_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = tumvi_sequence(tmp_path / "raw")
-    built: TumViDataset = dataset(tmp_path / "raw")
+    built: AslDataset = dataset(tmp_path / "raw")
     identity, _ = built.discover()[0]
     rebuild_derived_layers(built, identity, source)
     store: rrc.ChunkStore = read_back(paths.rrd_path(tmp_path / "out", layer=paths.GT_LAYER, identity=identity))
@@ -292,7 +276,7 @@ def test_gt_is_every_mocap_sample_as_world_t_imu_on_the_dataset_clock(tmp_path: 
 def test_sensor_metadata_is_the_noise_model_and_a_zero_time_shift_on_the_imu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = tumvi_sequence(tmp_path / "raw")
-    built: TumViDataset = dataset(tmp_path / "raw")
+    built: AslDataset = dataset(tmp_path / "raw")
     identity, _ = built.discover()[0]
     rebuild_derived_layers(built, identity, source)
     store: rrc.ChunkStore = read_back(paths.rrd_path(tmp_path / "out", layer=paths.SENSOR_METADATA_LAYER, identity=identity))
@@ -314,12 +298,12 @@ def test_sensor_metadata_is_the_noise_model_and_a_zero_time_shift_on_the_imu(tmp
 def test_a_forced_refresh_with_a_bad_camchain_replaces_no_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = tumvi_sequence(tmp_path / "raw")
-    built: TumViDataset = dataset(tmp_path / "raw")
+    built: AslDataset = dataset(tmp_path / "raw")
     identity, _ = built.discover()[0]
     rebuild_derived_layers(built, identity, source)
     published: dict[str, bytes] = {layer: target.read_bytes() for layer, target in built.targets(identity).items()}
     (source / "dso/camchain.yaml").write_text(CAMCHAIN.replace("equidistant", "radtan"))
-    monkeypatch.setattr(TumViDataset, "write_base", lambda *_: pytest.fail("base was rewritten before the camchain was read"))
+    monkeypatch.setattr(AslDataset, "write_base", lambda *_: pytest.fail("base was rewritten before the camchain was read"))
     with pytest.raises(ValueError, match="camchain"):
         built.convert(identity, source, force=True)
     assert {layer: target.read_bytes() for layer, target in built.targets(identity).items()} == published
@@ -328,7 +312,7 @@ def test_a_forced_refresh_with_a_bad_camchain_replaces_no_layer(tmp_path: Path, 
 def test_output_beneath_the_raw_tree_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "raw" / "rrd"))
     tumvi_sequence(tmp_path / "raw")
-    built: TumViDataset = dataset(tmp_path / "raw")
+    built: AslDataset = dataset(tmp_path / "raw")
     identity, source = built.discover()[0]
     with pytest.raises(ValueError, match="refusing to write beneath protected input"):
         built.convert(identity, source, force=False)
@@ -339,7 +323,7 @@ def test_a_sequence_converts_to_the_base_schema_on_its_stereo_pairs(tmp_path: Pa
     """The cut fixture: a three-pair sequence written by this test, converted, and its base rrd read back."""
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     tumvi_sequence(tmp_path / "raw")
-    built: TumViDataset = dataset(tmp_path / "raw")
+    built: AslDataset = dataset(tmp_path / "raw")
     identity, source = built.discover()[0]
     store: rrc.ChunkStore = read_back(built.convert(identity, source, force=False))
     for camera in (0, 1):

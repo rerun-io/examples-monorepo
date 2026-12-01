@@ -552,7 +552,6 @@ def segment_layout(
             *([rrb.Spatial2DView(name="Panorama", origin=PANO_ENTITY)] if panorama else []),
             active_tab=0,
         ),
-        # An explicit TimePanel is not collapsed by collapse_panels, so it states its own state.
-        rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+        blueprints.time_panel(),
         collapse_panels=True,
     )

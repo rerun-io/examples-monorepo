@@ -131,6 +131,20 @@ class BasaltPose:
     """Quaternion w (basalt writes xyzw fields, scalar last)."""
 
 
+def rig_pose(imu_T_cam: Float64[ndarray, "4 4"]) -> BasaltPose:
+    """A camera's pose in the rig (IMU) frame, from the 4x4 a calibration file states (after any inversion it needs)."""
+    quaternion_xyzw: Float64[ndarray, "4"] = Rotation.from_matrix(imu_T_cam[:3, :3]).as_quat()
+    return BasaltPose(
+        px=float(imu_T_cam[0, 3]),
+        py=float(imu_T_cam[1, 3]),
+        pz=float(imu_T_cam[2, 3]),
+        qx=float(quaternion_xyzw[0]),
+        qy=float(quaternion_xyzw[1]),
+        qz=float(quaternion_xyzw[2]),
+        qw=float(quaternion_xyzw[3]),
+    )
+
+
 @serde.serde
 @dataclass(frozen=True, slots=True)
 class _RawIntrinsics:

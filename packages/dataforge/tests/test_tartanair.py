@@ -192,6 +192,14 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
     for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk", "rate_hz"):
         assert imu_node[name] > 0.0  # pyrefly: ignore[unsupported-operation]
     assert recording_properties(base, "capture")["start_time_ns"] == 0
+    # table_fields() names columns by string, so a renamed property would strand a card field silently.
+    written: set[str] = {
+        name for store in (base, gt) for name in store.reader(index=None, contents="/__properties/**").to_arrow_table().column_names if name.startswith("property:")
+    }
+    fields = dataset.table_fields()
+    declared: set[str] = {field.column for field in (*fields.cards, *fields.table)}
+    assert declared, "tartanair shows every property column unless it names the ones a card should carry"
+    assert declared <= written, f"table_fields() names columns no layer writes: {sorted(declared - written)}"
     frame_ns: list[int] = []
     for index, camera in enumerate(CAMERA_SETS[camera_set]):
         pinhole: dict[str, object] = static_values(base, schema.pinhole_path(0, index))

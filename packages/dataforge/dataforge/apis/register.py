@@ -22,7 +22,7 @@ from simplecv.catalog_layers import register_named_blueprint
 
 from dataforge import paths, schema, writing
 from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
 
 
@@ -31,13 +31,13 @@ class Config:
     """Register a dataset's converted recordings into a catalog."""
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
-    """Dataset whose rrds get registered; its registry key is the catalog dataset name."""
+    """Dataset whose rrds get registered; its registry key is the catalog dataset name. ``<dataset> --sequences a b`` registers only
+    the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
+    dataset's own ``discover`` applies."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None
     """Override the catalog name without changing file identities."""
-    sequences: tuple[str, ...] | None = None
-    """Register only these recording IDs."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment, instead of skipping it.
 
@@ -59,11 +59,9 @@ def main(config: Config) -> None:
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
     paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
-    if config.sequences is not None:
-        missing: set[str] = set(config.sequences) - {path.stem for path in paths_by_layer[paths.BASE_LAYER]}
-        if missing:
-            raise ValueError(f"Unknown recording IDs: {sorted(missing)}")
-        paths_by_layer = {layer: [path for path in files if path.stem in config.sequences] for layer, files in paths_by_layer.items()}
+    if dataset_config.sequences is not None:
+        wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
+        paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 

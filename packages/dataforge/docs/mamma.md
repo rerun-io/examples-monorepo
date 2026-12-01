@@ -4,7 +4,7 @@
 
 - MAMMA (MPI for Intelligent Systems, https://mamma.is.tue.mpg.de): markerless multi-person capture with 16- and
   32-camera IOI rigs and four iPhones. Access needs an MPI account. The six MPI collections (~221 GB, every video HEVC Rext
-  4:4:4 CRF 16 at 30 fps) were downloaded 2026-07-27..29 to `/mnt/nas/datasets/mamma` and verified complete. MammaSyn, the
+  4:4:4 CRF 16 at 30 fps) were downloaded 2026-07-27..29 to the raw root (`mamma/`) and verified complete. MammaSyn, the
   synthetic WebDataset part, is in [mamma-syn.md](mamma-syn.md).
 - One command, one catalog dataset per family (`--family`): `dataforge-mamma-eval` (`mamma_eval_singles`, `_extra`, `_dance`:
   MoSh++ ground truth from Vicon markers), `dataforge-mamma-markerless-dance`, `dataforge-mamma-markerless-multiple-people` and
@@ -29,10 +29,12 @@
 ## Get the raw data
 
 ```bash
-pixi run -e dataforge dataforge-download mamma --family eval --root /mnt/nas/datasets/mamma      # models + verify in place
-pixi run -e dataforge dataforge-download mamma --family markerless-iphones --root /mnt/nas/datasets/mamma \
+# --root defaults to data/raw/mamma in the package; DATAFORGE_RAW_ROOT overrides the raw root.
+RAW_ROOT="$HOME/datasets"   # fast storage with room: about 221 GB
+pixi run -e dataforge dataforge-download mamma --family eval --root "$RAW_ROOT/mamma"      # models + verify in place
+pixi run -e dataforge dataforge-download mamma --family markerless-iphones --root "$RAW_ROOT/mamma" \
     --sequences indoors/crossing_arms --fetch-into /local/scratch                                 # MPI fetch proof
-pixi run -e dataforge dataforge-convert mamma --family eval --root /mnt/nas/datasets/mamma --sequences dance/250225_WestCoastSwing_Basic_Whip_03675_03676_1
+pixi run -e dataforge dataforge-convert mamma --family eval --root "$RAW_ROOT/mamma" --sequences dance/250225_WestCoastSwing_Basic_Whip_03675_03676_1
 ```
 
 - `download` never re-downloads the release. It fetches the three model files (pinned, sha256-verified) and verifies the
@@ -46,7 +48,7 @@ pixi run -e dataforge dataforge-convert mamma --family eval --root /mnt/nas/data
   without `--sequences`. 2026-10-10: `indoors/crossing_arms` (387 MB, 72 s) and eval Dance `Basic_Whip` (1.5 GB, 370 s) came back
   byte-identical. The server sent Python clients HTML in July 2026, which is why `mamma-download-dataset` uses wget; it no
   longer does.
-- The release is read in place and never modified (`/mnt/nas` is a protected input root); output goes to `DATAFORGE_OUTPUT_ROOT`.
+- The release is read in place and never modified (conversion refuses output below the release root or a protected raw NAS share, `paths.NAS_RAW_ROOTS`); output goes to `DATAFORGE_OUTPUT_ROOT`.
 
 ## Raw inventory
 

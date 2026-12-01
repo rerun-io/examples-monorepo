@@ -25,7 +25,7 @@ The first run downloads ~21 GB of weights and builds the Mojo SSIM kernels and t
 machine; later runs skip all three. The weights are the manifest in `src/fdanyone/assets.py` (immutable revisions, sizes,
 SHA-256; BiRefNet's from `open4dgs.birefnet_snapshot`), fetched and checked by `fdanyone_rerun.download` into
 `$FDANYONE_MODEL_DIR/<revision-digest>` and `$FDANYONE_MODEL_DIR/birefnet-<revision>` (default `data/models`; set it
-in the shell to share one copy between checkouts, as our hosts do with `/mnt/nas/ssd-8tb/fdanyone-rerun/models`). The runs register on
+in the shell to share one copy between checkouts, on fast storage with room). The runs register on
 `$FDANYONE_CATALOG_URL` (default `rerun+http://127.0.0.1:51235`); add `--rr-config.headless` without a display. Input
 video: one person, full or upper body, mild camera motion, at least 121 frames; 1080p+ portrait is best.
 
@@ -126,9 +126,9 @@ versus 0.897 for the default).
 ## Goldens
 
 - `tests-golden` compares a fresh example run (six views, seed 42) with the banked reference recording
-  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-fp8.rrd`. The banked copy of the default (FP8) build is
-  `/mnt/nas/ssd-8tb/fdanyone-rerun/golden/example-fp8.rrd` (RTX 5090, 2026-11-15).
+  `$FDANYONE_GOLDEN_RRD`, by default `data/golden/example-fp8.rrd`. The default (FP8) build's copy is banked
+  as `fdanyone-rerun/golden/example-fp8.rrd` in the shared storage area, outside this repository (RTX 5090, 2026-11-15).
 - The band is per-view SSIM at frames 0/30/60/90/120, calibrated from a same-code repeat of the default build
   (see `tests/test_golden.py`). FP8 (dynamic activation scales) and SageAttention do not give bit-identical runs.
-- The earlier BF16 + full-VAE reference stays at `/mnt/nas/ssd-8tb/fdanyone-rerun/golden/example.rrd`: against it the
+- The earlier BF16 + full-VAE reference stays banked beside it as `fdanyone-rerun/golden/example.rrd`: against it the
   default scores 0.897 mean SSIM.

@@ -62,7 +62,7 @@ class FakePipeline:
         self.calls.append((env, command))
         task: str = command[command.index("--frozen") + 1]
         arguments: list[str] = command[command.index("--frozen") + 2 :]
-        for flag in ("--segment-ids", "--segment", "--sequence"):
+        for flag in ("--segment-ids", "--segment", "--sequences"):
             segment: str = arguments[arguments.index(flag) + 1] if flag in arguments else ""
             if segment:
                 break
@@ -275,7 +275,7 @@ def test_a_malformed_segment_id_is_refused_before_any_step(config: Config, pipel
 
 def test_segment_ids_reach_the_tasks_as_recording_ids_once_each(config: Config, pipeline: FakePipeline) -> None:
     run.main(replace(config, segment_ids=(SEGMENT_A.removeprefix("selfcap__"), SEGMENT_A)))
-    assert [command[-2:] for command in pipeline.commands_of("dataforge-convert")] == [[SEGMENT_A, "selfcap"]]
+    assert [command[-3:] for command in pipeline.commands_of("dataforge-convert")] == [["selfcap", "--sequences", SEGMENT_A]]
 
 
 def test_a_raw_root_without_selfcap_captures_is_refused(config: Config, tmp_path: Path) -> None:
@@ -387,8 +387,8 @@ def test_a_raw_root_run_with_segment_ids_ingests_only_those_one_at_a_time(config
     root: Path = tmp_path / "run"
     env: dict[str, str] = {"DATAFORGE_RAW_ROOT": str(tmp_path / "input/raw"), "DATAFORGE_OUTPUT_ROOT": f"{root}/rrd"}
     assert pipeline.calls[:2] == [
-        (env, pixi("dataforge", "dataforge-convert", "--sequence", SEGMENT_A, "selfcap")),
-        (env, pixi("dataforge", "dataforge-convert", "--sequence", SEGMENT_B, "selfcap")),
+        (env, pixi("dataforge", "dataforge-convert", "selfcap", "--sequences", SEGMENT_A)),
+        (env, pixi("dataforge", "dataforge-convert", "selfcap", "--sequences", SEGMENT_B)),
     ]
     messages: list[str] = progress_messages(root)
     assert f"ingest ok   {SEGMENT_A} (0 s)" in messages

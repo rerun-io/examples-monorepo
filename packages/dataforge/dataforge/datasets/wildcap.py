@@ -158,7 +158,7 @@ def build_blueprint(exo: list[str], ego: list[str], *, exo_page: int = 8, ego_pa
     groups: list[rrb.Container] = [
         paged(views, name, page) for name, views, page in (("Ego", ego_views, ego_page), ("Exo", exo_views, exo_page)) if views
     ]
-    return rrb.Blueprint(rrb.Vertical(*groups), collapse_panels=True)
+    return rrb.Blueprint(rrb.Vertical(*groups), blueprints.time_panel(), collapse_panels=True)
 
 
 class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
@@ -192,10 +192,7 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
 
     def table_blueprint(self) -> rrb.Blueprint:
         """Cheap preview card: the first exo camera's video, nothing else decoded."""
-        return rrb.Blueprint(
-            blueprints.camera_view("exo 0", 0, 0),
-            collapse_panels=True,
-        )
+        return rrb.Blueprint(blueprints.camera_view("exo 0", 0, 0), blueprints.time_panel(), collapse_panels=True)
 
     def download(self) -> None:
         """Verify the local tree; WildCap is user-assembled and has no upstream fetch."""
