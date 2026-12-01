@@ -169,3 +169,14 @@ def test_the_step_keeps_one_write_in_flight_and_freezes_each_segments_time_when_
     records: list[ConvertRecord] = load_records(tmp_path / "timing/soma_x.jsonl", ConvertRecord)
     assert sorted(record.recording_id for record in records) == [f"gsi-robocap__{episode}" for episode in episodes]
     assert all(record.error is None and record.total_s < 1.0 for record in records)
+
+
+def test_the_step_selects_segments_by_the_generic_rule_and_refuses_one_that_matches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--sequences`` reads like every other verb's (``select_recordings``): a name that matches no pose layer is an error."""
+    from dataforge.apis import soma_x as step
+
+    monkeypatch.setitem(step.SOURCES, "robocap", lambda pose: [])  # any registered dataset; selection happens before reading
+    (tmp_path / "pose").mkdir()
+    (tmp_path / "pose/robocap__ep_a.rrd").touch()
+    with pytest.raises(ValueError, match="ep_missing"):
+        step.main(step.Config(dataset="robocap", output_root=tmp_path, sequences=("ep_missing",)))

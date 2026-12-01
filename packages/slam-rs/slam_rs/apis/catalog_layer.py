@@ -31,7 +31,7 @@ class Config:
     """Read catalog cameras and IMU, run VIO, then replace one pose layer."""
 
     segment: str
-    """Full segment ID, including the known dataset prefix (robocap or a slam.toml ``[[dataset]]``, e.g. msd-g2 or vslam-lab-euroc)."""
+    """Full segment ID, including the known dataset prefix (robocap or a slam.toml ``[[dataset]]``, e.g. msd-g2 or euroc)."""
     output_dir: Path
     """This dataset's results directory, visible at the same path to this host and the catalog server."""
     catalog: str | None = None

@@ -50,7 +50,8 @@ ACTION_LEVELS: tuple[str, ...] = ("high_level", "low_level")
 
 @dataclass
 class GsiRobocapConfig(DataforgeDatasetConfig):
-    """GSI's public RoboCap-10k; every verb works on the episodes named in ``sequences``."""
+    """GSI's public RoboCap-10k; every verb works on the episodes named in ``sequences`` (episode ids). Download needs them
+    (the whole release is ~128 TB); convert takes every downloaded episode without."""
 
     command: ClassVar[str] = "gsi-robocap"
     """CLI and catalog dataset name."""
@@ -58,8 +59,6 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "robocap-10k")
     """Raw root: ``manifest.parquet`` and ``episodes/<episode_id>.rrd`` as shipped; convert reads them and leaves them."""
-    sequences: tuple[str, ...] | None = None
-    """Episode ids to download and convert; download needs them (the whole release is ~128 TB), convert takes every downloaded one without."""
     url: str = PUBLIC_URL
     """The public bucket."""
     download_jobs: int = 16
@@ -73,6 +72,10 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
     optimized_layers: ClassVar[tuple[str, ...]] = (POSE_LAYER, paths.PROJECTIONS_LAYER, paths.ACTIONS_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (paths.HAND_MESH_LAYER,)
     """Layers the GPU ``dataforge-soma-x`` step writes; convert leaves them."""
+    selects_in_discover = True
+    """``discover()`` keeps the downloaded episodes whose id is selected."""
+    download_selects = True
+    """``download()`` fetches only the selected episodes, and refuses to run without a selection."""
 
     @property
     def manifest_path(self) -> Path:
@@ -212,7 +215,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
                 ),
                 column_shares=[2, 3],
             ),
-            rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+            blueprints.time_panel(),
             collapse_panels=True,
         )
 

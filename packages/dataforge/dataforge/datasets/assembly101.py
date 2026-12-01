@@ -58,8 +58,6 @@ class Assembly101Config(FrameLimitedConfig):
     """Mirror layout containing videos, extracted pose members and nimble calibration."""
     annotations_root: Path | None = None
     """Official annotations directory (ends in ``annotations/``); defaults to root/official/annotations."""
-    sequences: tuple[str, ...] | None = None
-    """Sequence directories to download or convert, or all of them."""
 
     @property
     def annotations(self) -> Path:
@@ -79,6 +77,11 @@ class Assembly101Source:
 
 class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source]):
     """No meshes or object annotations are fabricated."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER)
 

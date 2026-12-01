@@ -22,7 +22,7 @@ exoego ports"; state only how this dataset applies them.
 
 ## Get the raw data
 
-- `dataforge-download` commands: everything, `--sequences`, `--list-remote`
+- `dataforge-download` commands: everything, `<dataset> --sequences` (or say that download refuses it), `--list-remote`
   (or "verify only" when the source can no longer be fetched).
 - Sizes, what is fetched and what is skipped, shared files that must stay.
 - Resume, verification and mismatch policy; what, if anything, is deleted.

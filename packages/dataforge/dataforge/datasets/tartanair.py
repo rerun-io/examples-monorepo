@@ -428,3 +428,15 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             eye_controls=blueprints.follow_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
             front_pane=blueprints.camera_view(self.cameras[0].name, RIG, 0, contents=[schema.video_path(RIG, 0)]),
         )
+
+    def table_fields(self) -> writing.TableFields:
+        """Which trajectory, how long and how far, on every card and table row, ordered by environment."""
+        fields: tuple[writing.TableField, ...] = (
+            writing.TableField("property:capture:environment", "environment"),
+            writing.TableField("property:capture:difficulty", "difficulty"),
+            writing.TableField("property:capture:trajectory", "trajectory"),
+            writing.TableField("property:capture:num_frames", "frames"),
+            writing.TableField("property:capture:duration_s", "duration_s"),
+            writing.TableField("property:gt:trajectory_len_m", "gt path m"),
+        )
+        return writing.TableFields(cards=fields, table=fields, sort_by="property:capture:environment")

@@ -20,7 +20,7 @@ from numpy import ndarray
 
 from dataforge import paths, soma_x
 from dataforge.datasets import dataset_defaults
-from dataforge.datasets.base import DataforgeDataset
+from dataforge.datasets.base import DataforgeDataset, select_recordings
 from dataforge.datasets.gsi_robocap_hands import read_hands as gsi_robocap_hands
 from dataforge.identity import SequenceIdentity
 from dataforge.soma_x_fit import Fitted, HandFitter, mano_model
@@ -43,7 +43,8 @@ class Config:
     output_root: Path = field(default_factory=paths.output_root)
     """The converted tree: reads ``pose/``, writes ``hand_mesh/`` and ``timing/soma_x.jsonl``."""
     sequences: tuple[str, ...] | None = None
-    """Segments to fit (their last identity part, e.g. the episode id); None fits every converted one."""
+    """Segments to fit, named as every verb names them (``datasets.base.select_recordings``: a key, a recording id or a part);
+    None fits every converted one. A name that matches no pose layer is an error."""
     force: bool = False
     """Rewrite a ``hand_mesh`` layer that already exists."""
     device: str = "cuda"
@@ -180,10 +181,8 @@ def main(config: Config) -> None:
     if config.dataset not in SOURCES:
         raise ValueError(f"dataforge-soma-x has no MANO reader for {config.dataset!r}; known: {sorted(SOURCES)}")
     dataset: DataforgeDataset = dataset_defaults[config.dataset].setup()
-    poses: list[Path] = sorted((config.output_root / "pose").glob(f"{config.dataset}__*.rrd"))
+    poses: list[Path] = select_recordings(sorted((config.output_root / "pose").glob(f"{config.dataset}__*.rrd")), config.dataset, config.sequences)
     identities: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity(config.dataset, tuple(pose.stem.split("__")[1:])), pose) for pose in poses]
-    if config.sequences is not None:
-        identities = [(identity, pose) for identity, pose in identities if identity.parts[-1] in set(config.sequences)]
     todo: list[tuple[SequenceIdentity, Path, Path]] = [
         (identity, pose, target)
         for identity, pose in identities

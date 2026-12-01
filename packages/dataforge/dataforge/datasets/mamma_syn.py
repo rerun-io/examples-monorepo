@@ -26,7 +26,7 @@ from numpy import ndarray
 from dataforge import blueprints, hands, paths, schema, transports, writing
 from dataforge.clocks import frame_times
 from dataforge.datasets.base import DataforgeDataset
-from dataforge.datasets.mamma import MammaConfig, layout, scene_view, select_sequences
+from dataforge.datasets.mamma import MammaConfig, layout, refuse_selection_without_fetch_into, scene_view, select_sequences
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_layers import (
     MASK_DOWNSCALE,
@@ -503,7 +503,10 @@ def write_contacts(recording: rr.RecordingStream, people: list[PersonFit], posed
 
 def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], list[tuple[Path, list[str]]]]) -> None:
     """Fetch the SMPL-X models and verify the family's shards in place against the pinned Hub listing; with ``fetch_into``,
-    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them."""
+    fetch the shards holding the chosen sequences (``selected``: each one's directory and shard names) and compare them.
+
+    ``selected`` reads the dataset's discovery, which fails on a key it cannot find, before the first proof fetch."""
+    refuse_selection_without_fetch_into(config)
     fetched: int = fetch_models(config.model_root)
     listing: list[HfFileInfo] = transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION)
     files, problems = verify_syn(config.root, family, listing)
@@ -524,6 +527,11 @@ def syn_download(config: MammaConfig, family: SynFamily, selected: Callable[[], 
 
 class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     """Convert one MammaSyn sequence at a time from the shards in place."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
 
     layers = SYN_LAYERS
 
@@ -778,6 +786,11 @@ def bedlam_visibility(read: CameraRead[BedlamView], labels: BedlamLabels, posed:
 class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     """Convert one BEDLAM clip at a time from the shards in place, in its camera frame."""
 
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys (``select_sequences``)."""
+    download_selects = True
+    """``download()`` takes a selection only with ``--fetch-into`` (it refuses one without) and checks every key first."""
+
     layers = SYN_LAYERS
 
     def __init__(self, config: MammaConfig) -> None:
@@ -862,7 +875,7 @@ class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     def default_blueprint(self) -> rrb.Blueprint:
         """The scene beside the camera: closeup clips are portrait, and a pane under the scene showed them ~102x180 px."""
         pane: rrb.Spatial2DView = blueprints.camera_view("Camera", 1, 0)
-        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"), collapse_panels=True)
+        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), blueprints.time_panel(), collapse_panels=True)
 
     def table_blueprint(self) -> rrb.Blueprint:
         return blueprints.exoego_table_blueprint(scene_view(1, card=True), blueprints.camera_view("Camera", 1, 0))

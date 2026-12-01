@@ -261,6 +261,7 @@ def publish_verified(staged: Path, dest: Path, expected: FileIntegrity, *, set_a
     ``<name>.stale-<n>`` instead of replacing it; if the rename onto ``dest`` then fails, the old file moves back.
     """
     verify_file(staged, expected)
+    staged.chmod(0o644)  # a file without its own mode in an NFS ACL directory can later read as mode 000
     dest.parent.mkdir(parents=True, exist_ok=True)
     kept: Path | None = set_aside(dest, "stale") if set_aside_replaced and dest.exists() else None
     try:
