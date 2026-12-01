@@ -9,7 +9,7 @@ work plan — is in **[docs/dataforge-design-report.html](docs/dataforge-design-
 
 ## Run it
 
-From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `tum-vi`:
+From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`:
 
 ```bash
 # 1. Catalog server, in a tmux session so it outlives your shell. Registrations
@@ -412,9 +412,14 @@ dataset, one per benchmark because each has its own sensor layout:
 | `--benchmark` | VSLAM-LAB dir | dataset | streams | ground truth |
 | --- | --- | --- | --- | --- |
 | `rgbdtum` | `RGBDTUM` | `vslam-lab-rgbdtum` | RGB 640×480 @ 30 Hz + registered depth (`depth_factor` 5000) | motion capture, the camera's optical centre |
-| `euroc` | `EUROC` | `vslam-lab-euroc` | stereo gray 752×480 @ 20 Hz + 200 Hz IMU | `state_groundtruth_estimate0`, world_T_imu0 at 200 Hz |
 | `7scenes` | `7SCENES` | `vslam-lab-7scenes` | Kinect RGB + registered depth | KinectFusion camera poses (`pose.txt`) |
 | `kitti` | `KITTI` | `vslam-lab-kitti` | stereo pair, no IMU | odometry `poses/NN.txt`, cam0 |
+
+EuRoC MAV has its own converter, [`euroc`](#euroc-mav-euroc), from the raw
+ASL tree: VSLAM-LAB writes EuRoC's `rgb.csv` by row count, which pairs frames
+taken up to 20.6 s apart where one camera has frames the other lacks
+(V2_03_difficult, MH_04_difficult). `--benchmark euroc` stays only for the
+published `vslam-lab-euroc` layers; the EuRoC notes below describe it.
 
 A further benchmark is one `BENCHMARKS` entry: its camera, depth and IMU
 counts, its ground truth, and the two claims its files do not make, the world
@@ -430,9 +435,9 @@ ground truth described below.
 ```bash
 export DATAFORGE_RAW_ROOT=<dir>                                # holds VSLAM-LAB-Benchmark/
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark euroc
-pixi run -e dataforge --frozen dataforge-convert vslam-lab --benchmark euroc --sequences MH_01_easy
-pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-vslam-lab-euroc vslam-lab --benchmark euroc
+pixi run -e dataforge --frozen dataforge-download vslam-lab --benchmark rgbdtum
+pixi run -e dataforge --frozen dataforge-convert vslam-lab --benchmark rgbdtum --sequences rgbd_dataset_freiburg1_xyz
+pixi run -e dataforge --frozen dataforge-register vslam-lab --benchmark rgbdtum
 ```
 
 One sequence is up to three layers under `vslam-lab-<benchmark>__<sequence>`:
@@ -562,11 +567,58 @@ COLMAP's `cam_from_world` is `T_world_C` inverted. The panorama has one centre a
 (33.3 mm on the X4 Air, 31.9 mm on the X5) outside the seam band: each half is read from its own lens. With the profiles' zero lever
 arm the panorama centre is the IMU origin.
 
-### TUM-VI (tum-vi)
+### ASL-format datasets: EuRoC MAV (euroc) and TUM-VI (tum-vi)
 
-`datasets/tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
+EuRoC MAV and TUM-VI ship each sequence as the same `mav0/` tree (ETH ASL's
+format: `cam<N>/data.csv` + PNGs, `imu0/data.csv`, a pose csv), so one
+converter, `datasets/asl.py`, writes both. Each dataset is an `AslLayout` on its
+config: where its calibration is and how it reads, which csv is the ground
+truth, its noise model, its world's up axis and the follow view. A third
+dataset in this format is one more layout. Both keep only the frames the two
+cameras took at the same stamp; a frame only one camera has is dropped and
+counted in the capture properties (`unpaired_cam0`, `unpaired_cam1`). Every
+stream keeps the dataset's own nanosecond stamps, unshifted. Like vslam-lab,
+they keep no sidecars: the derived layers read the sequence's small files in
+place.
+
+#### EuRoC MAV (euroc)
+
+`datasets/asl_euroc.py` converts the raw ASL tree, one directory per sequence
+(`MH_01_easy` ... `V2_03_difficult`, each sequence zip extracted under
+`--root`). One sequence is three layers under `euroc__<name>`:
+
+- `base`: cam0 and cam1 as AV1 videos at their pinholes, radtan4 from each
+  `cam<N>/sensor.yaml` (basalt's `pinhole-radtan8` with a zero tail and no
+  validity radius), `rig_T_cam` = the file's `T_BS` (the body frame is the
+  IMU's: `imu0`'s `T_BS` is the identity, and the converter refuses a file
+  where it is not); the 200 Hz IMU;
+- `gt`: `state_groundtruth_estimate0`, world_T_imu0 at 200 Hz, every sample
+  (ASL's fit of the Vicon or Leica poses and the IMU). It starts 0.9-2.4 s
+  after the first frame and ends about 1 s before the last; one span;
+- `sensor_metadata`: Basalt's EuRoC IMU noise model (`euroc_ds_calib.json`) as
+  `ImuCalibration` on the IMU node, with `applied_time_shift_ns` 0, not the
+  values in `imu0/sensor.yaml`: an 11-sequence slam-rs A/B chose it
+  ([docs/euroc.md](docs/euroc.md) has both value sets, the A/B and the
+  follow-up).
+
+Stereo pairs on the raw tree: eight sequences have the same stamps in both
+cameras; MH_04_difficult drops 1 cam0 frame (2032 pairs), V1_02_medium 1 cam1
+frame (1710), V2_03_difficult 1 cam0 and 415 cam1 frames (1921; cam0 runs at
+10 Hz in stretches from 21.4 s on). Not converted: `leica0` and `vicon0` (the
+raw tracker measurements the ground truth is fitted to) and `pointcloud0` (the
+Vicon Room's laser scan, a static map a later layer can add).
+
+```bash
+export DATAFORGE_OUTPUT_ROOT=<rrd tree>
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc --root <dir holding MH_01_easy/ ...>
+pixi run -e dataforge --frozen dataforge-register euroc --root <same dir>
+```
+
+#### TUM-VI (tum-vi)
+
+`datasets/asl_tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
 release (`dataset-<name>_512_16/`, extracted by hand under `--root`), with the
-readers in `tumvi_source.py`. One sequence is three layers under
+readers in `asl_tumvi_source.py`. One sequence is three layers under
 `tum-vi__<name>` (`room1`, `magistrale4`, ...):
 
 - `base`: cam0 and cam1 as AV1 videos at their KB4 pinholes (Kalibr's
@@ -580,10 +632,6 @@ readers in `tumvi_source.py`. One sequence is three layers under
   gaps over 1 s (in-room occlusions split them too: room2 has 6);
 - `sensor_metadata`: `dso/imu_config.yaml` as `ImuCalibration` on the IMU node,
   with `applied_time_shift_ns` 0.
-
-Every stream keeps the dataset's own nanosecond stamps, unshifted. Like
-vslam-lab, it keeps no sidecars: the derived layers read the sequence's small
-files in place.
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>

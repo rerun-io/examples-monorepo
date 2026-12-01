@@ -117,7 +117,7 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
 fn a_euroc_segment_is_refused_not_read_as_msd() {
     let Err(error) = catalog::load(
         "rerun+http://127.0.0.1:1",
-        "vslam-lab-euroc__MH_01_easy",
+        "euroc__MH_01_easy",
         None,
     ) else {
         panic!("a EuRoC segment was accepted");
@@ -125,7 +125,7 @@ fn a_euroc_segment_is_refused_not_read_as_msd() {
     assert!(
         error
             .to_string()
-            .contains("unsupported dataset \"vslam-lab-euroc\""),
+            .contains("unsupported dataset \"euroc\""),
         "{error}"
     );
 }
