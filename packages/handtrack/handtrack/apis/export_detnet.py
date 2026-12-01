@@ -54,7 +54,7 @@ class ExportDetNetConfig:
     datasets: tuple[str, ...] | None = None
     """Datasets to sample (None: ``detector_eval``'s default list)."""
     holdout: Path | None = None
-    """Frozen holdout to sample from (None: ``detector_eval``'s default); read straight from each segment's base ``.rrd`` when set."""
+    """Frozen holdout to sample from (None: ``detector_eval``'s default)."""
     golden_version: str | None = None
     """Also write this DetNet's PyTorch outputs on the Rust crate's golden frames, ``golden_dir/detnet/<version>/detnet_out_f32.bin``
     (f32 [k, 8]: center l.x, l.y, r.x, r.y, radius l, r, presence logit l, r). The frames (``detnet_pooled_u8.bin``) are the same for
@@ -65,8 +65,7 @@ class ExportDetNetConfig:
 def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0, datasets: tuple[str, ...] | None = None,
                    holdout_path: Path | None = None) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
     """Draw ``per_dataset`` frames from each dataset's evaluation segments (``detector_eval.eval_segments``), decoded, luma'd and
-    letterboxed exactly as the training stream does: the pooled frames and their dataset index. With ``holdout_path`` the frames
-    come straight from the segments' base ``.rrd`` files (``rerun_source.rrd_producer``)."""
+    letterboxed exactly as the training stream does: the pooled frames and their dataset index."""
     import json
 
     from serde.json import from_json
@@ -74,7 +73,7 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
     from handtrack.apis.detector_eval import DetectorEvalConfig, eval_segments
     from handtrack.apis.train import DetectorHoldout
     from handtrack.data.catalog import CATALOG_URL
-    from handtrack.data.rerun_source import nvdec_producer, rrd_producer, source_spec, spanned_frames
+    from handtrack.data.rerun_source import nvdec_producer, source_spec
 
     defaults: DetectorEvalConfig = DetectorEvalConfig(names=("x",), weights=(Path(),), out_dir=Path())
     url: str = catalog_url or CATALOG_URL
@@ -85,15 +84,7 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
     for index, dataset in enumerate(datasets or defaults.datasets):
         segments: list[str] = eval_segments(dataset, holdout, url, 8, seed)  # a few segments are plenty for an export check
         kept: list[ndarray] = []
-        spec = source_spec(dataset, index, upright)
-        if holdout_path is not None:
-            import rerun as rr
-
-            segments = segments[:8]
-            entry = rr.catalog.CatalogClient(url).get_dataset(dataset)
-            producer = rrd_producer(spec, segments, spanned_frames(entry, segments, seed), catalog_url=url, device=torch.device("cuda"), threads=2)
-        else:
-            producer = nvdec_producer(spec, segments, catalog_url=url, device=torch.device("cuda"))
+        producer = nvdec_producer(source_spec(dataset, index, upright), segments, catalog_url=url, device=torch.device("cuda"))
         for samples in producer(seed):
             kept.append(samples.pooled.cpu().numpy())
             if sum(len(k) for k in kept) >= 8 * per_dataset:

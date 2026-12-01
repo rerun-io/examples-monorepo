@@ -43,8 +43,6 @@ class DetectorHoldout:
     held_shards: dict[str, list[str]] = field(default_factory=dict)
     """Catalog dataset name -> held-out GSI ``hf_shard``s (one scene each): training drops every episode of them, also ones
     registered after the freeze."""
-    shard_scene_types: dict[str, str] = field(default_factory=dict)
-    """Held-out shard -> the coarse scene type it was picked for (documentation)."""
 
 
 @serde(deny_unknown_fields=True)
@@ -93,8 +91,6 @@ class RerunStreamSettings:
     ``sample_spans``), when the catalog serves video too slowly."""
     rrd_threads: int = 6
     """``frame_source=rrd``: segments read and decoded at once per dataset."""
-    validation_catalog_url: str | None = None
-    """KeyNet: the catalog of the frozen holdout (None: ``catalog_url``), when training reads another one."""
     keynet_validation_datasets: tuple[str, ...] | None = None
     """KeyNet: the frozen-holdout datasets validation cuts (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
 
@@ -217,7 +213,7 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
         return rerun_source(settings, settings.rerun, torch.device(device), nets)
     if settings.rerun is not None and nets == "keynet":  # validation scores the frozen holdout (``data.keynet_holdout_cuts``), cut anew
         rerun_settings: RerunStreamSettings = settings.rerun
-        frozen = load_holdout(rerun_settings.validation_catalog_url or rerun_settings.catalog_url, torch.device(device),
+        frozen = load_holdout(rerun_settings.catalog_url, torch.device(device),
                               rerun_settings.keynet_validation_datasets or HOLDOUT_DATASETS)
         holdout_source: HoldoutSource = HoldoutSource(frozen, settings.keynet_batch, device)
         rows: int = sample_count(holdout_source.samples)
@@ -265,6 +261,7 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
             keynet_crop=settings.keynet_crop,
             keynet=KeyNetAugment(negative_margin=settings.keynet_negative_margin),
             upright=settings.upright,
+            catalog_url=CATALOG_URL if settings.rerun is None else settings.rerun.catalog_url,  # validation reads the training catalog
         )
     )
 

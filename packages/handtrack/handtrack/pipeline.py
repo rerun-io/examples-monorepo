@@ -34,6 +34,7 @@ from handtrack.data.catalog import (
     read_rig,
     read_statics,
 )
+from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import SegmentLabels, segment_labels
 from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox
@@ -57,8 +58,8 @@ class SegmentData:
     timeline: HandTimeline
     labels: SegmentLabels
     """Ground truth for every timeline row, in row order."""
-    videos: tuple[ChunkedVideoDecoder, ...]
-    """One per camera, in ``rig.names`` order, over one shared reader."""
+    videos: tuple[ChunkedVideoDecoder, ...] | tuple[RrdVideo, ...]
+    """One per camera, in ``rig.names`` order, over one shared reader (or each from the base ``.rrd``: ``eval.coco_segment``)."""
     camera_angles: tuple[float, ...] = ()
     """Native camera roll for UmeTrack perspective crops (``catalog.camera_angles``). SHOW3D and HOT3D: 0 degrees (UmeTrack gets the native image and its own camera model);
     measured 2026-09-29 on 600 frames of show3d__HLU829: -90 -> L 40 / R 128 mm, 0 -> 28 / 46 mm, +90 -> 64 / 46 mm; the hands prefer

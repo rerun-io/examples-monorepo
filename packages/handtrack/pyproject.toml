@@ -38,7 +38,6 @@ ignore = ["E501", "F722", "F821", "UP037", "UP040"]
 [tool.vulture]
 paths = ["handtrack", "tests"]
 ignore_names = [
-    "shard_scene_types",  # serde field of DetectorHoldout (documentation in the holdout file)
     "weights_sha256",  # DetNetExportReport field, serialised
     # apis.keynet_eval: ScoreRow fields written through serde.
     "error_crop_px", "pck05", "pck10", "error_net_px", "presence_accuracy", "presence_recall", "presence_precision",
@@ -50,6 +49,7 @@ ignore_names = [
     "contact_f1", "contact_precision", "contact_recall", "hidden_error_share", "mka", "mka_truth", "mkpe", "mpvpe", "mpvpe_p90",
     "onset_latency_frames", "onset_precision", "onset_recall", "over100", "over50", "p90", "p95", "pinch_distance_mae", "pinch_f1",
     "pinch_precision", "pinch_recall", "scored_frames", "read_truth", "frame_scores", "score_hand",
+    "coco_truth",  # eval.coco_segment: read_truth for GSI, called by the overnight runner
     # torch.backends.cudnn.benchmark, a torch switch set in apis/train.py.
     "benchmark",
     # Upstream fake CPU network methods called by the external HandTracker.

@@ -239,24 +239,5 @@
    "shard-0372",
    "shard-0383"
   ]
- },
- "shard_scene_types": {
-  "shard-0035": "packing/sorting",
-  "shard-0043": "other",
-  "shard-0048": "packing/sorting",
-  "shard-0054": "electronics/office",
-  "shard-0071": "food/kitchen",
-  "shard-0084": "mechanical/assembly",
-  "shard-0085": "mechanical/assembly",
-  "shard-0087": "sewing/textile",
-  "shard-0111": "electronics/office",
-  "shard-0121": "mechanical/assembly",
-  "shard-0218": "craft/personal care",
-  "shard-0234": "food/kitchen",
-  "shard-0268": "craft/personal care",
-  "shard-0290": "sewing/textile",
-  "shard-0315": "other",
-  "shard-0372": "food/kitchen",
-  "shard-0383": "sewing/textile"
  }
 }

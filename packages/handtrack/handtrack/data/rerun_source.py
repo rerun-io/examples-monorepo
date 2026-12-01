@@ -397,16 +397,6 @@ def sampled_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str
     return path
 
 
-def spanned_frames(dataset, segments: Sequence[str], seed: int = 0) -> dict[str, Int64[ndarray, "n"]]:
-    """Segment -> the frames ``frame_spans`` picks in its ``frame_index`` range (the evaluation's fixed ~3 fps set)."""
-    ranges: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
-    rng: np.random.Generator = np.random.default_rng(seed)
-    out: dict[str, Int64[ndarray, "n"]] = {}
-    for segment, lo, hi in zip(ranges["segment_id"].to_pylist(), ranges["start"].cast(pa.int64()).to_pylist(), ranges["end"].cast(pa.int64()).to_pylist(), strict=True):
-        out[segment] = np.concatenate([np.arange(a, b + 1) for a, b in frame_spans(lo, hi, rng)]).astype(np.int64)
-    return out
-
-
 def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
     """Segment -> the frame indices a curation selects."""
     table: pa.Table = curation.to_arrow()
@@ -557,8 +547,6 @@ def rrd_producer(spec: SourceSpec, segments: Sequence[str], frames: dict[str, In
         paths: dict[str, str] = base_paths(dataset)
         listed: list[str] = [s for s in segments if s in paths and s in frames]
         infos: dict = {i.segment_id: i for i in list_segments(dataset, spec.dataset)} if spec.labels == "hand_model" else {}
-        reported: float = time.monotonic()
-        images: int = 0
         for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
             order: list[str] = [listed[i] for i in np.random.default_rng(seed).permutation(len(listed))]
             nets: list[Tensor] = []
@@ -568,12 +556,8 @@ def rrd_producer(spec: SourceSpec, segments: Sequence[str], frames: dict[str, In
                     nets.extend(decoded.unbind(0))
                     rows.extend((labels, int(f), c) for f in kept)
                 while len(nets) >= chunk:
-                    images += chunk
                     yield _samples(spec, nets[:chunk], rows[:chunk], device)
                     nets, rows = nets[chunk:], rows[chunk:]
-                if time.monotonic() - reported > METRICS_EVERY_S:
-                    print(json.dumps({"rrd_producer": spec.dataset, "images": images}), flush=True)
-                    reported = time.monotonic()
             if nets:
                 yield _samples(spec, nets, rows, device)
 
