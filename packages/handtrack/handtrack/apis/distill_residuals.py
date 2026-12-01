@@ -78,7 +78,7 @@ def main(config: Config) -> None:
     else:
         teacher = KeyNetGraph(keynet_from_state(state))
         input_names, output_names = ["crop", "keypoints"], ["heatmaps", "distance", "presence_logit", "pinch_logit"]
-    teacher.eval().to(device, memory_format=torch.channels_last)
+    nn.utils.convert_conv2d_weight_memory_format(teacher.eval().to(device), torch.channels_last)
     student = copy.deepcopy(teacher)
     for name, block in list(student.named_modules()):
         if isinstance(block, InvertedResidual) and block.residual:
