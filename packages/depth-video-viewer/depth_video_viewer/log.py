@@ -12,7 +12,7 @@ import rerun as rr
 from jaxtyping import Int64
 from numpy import ndarray
 
-from depth_video_viewer.encode import Libaom, LinearCodes, LogCodes, Nvenc
+from depth_video_viewer.encode import LinearCodes, LogCodes
 
 ARCHETYPE = "rerun.archetypes.DepthVideoStream"
 
@@ -27,10 +27,7 @@ class DepthVideoProperties:
     """The static part of a `DepthVideoStream`: how decoded codes map to depth and color."""
 
     codes: LinearCodes | LogCodes
-    """How codes map to depth: `meter` for linear codes; `use_log` with `depth_min`, `depth_max`, `shift` for log codes."""
-    encoder: Libaom | Nvenc
-    """The encoder that wrote the samples: recorded as `encoder` (text) and `exact` (whether the decoded codes are the
-    codes that were encoded), so a reader knows when the depth is lossy."""
+    """How codes map to depth: `meter` for linear codes; `use_log`, `depth_min`, `depth_max` (metres) for log codes."""
     colormap: rr.components.Colormap | None = None
     """The viewer uses Rerun's depth colormap without it."""
     depth_range: tuple[float, float] | None = None
@@ -38,28 +35,20 @@ class DepthVideoProperties:
     (default [depth_min, depth_max])."""
     point_fill_ratio: float | None = None
 
-    def __post_init__(self) -> None:
-        if not self.encoder.exact and self.codes.guard == 0:
-            raise ValueError(f"{self.encoder.describe()} turns holes (code 0) into small codes: give the codes a guard (NVENC_GUARD)")
-
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
-    """Codec (AV1), the code mapping and the display properties, to log once with `static=True`."""
+    """Codec (AV1) and the depth properties, to log once with `static=True`."""
     batches = [_described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec")]
     match props.codes:
         case LinearCodes(meter=meter):
             batches.append(_described(rr.components.DepthMeterBatch([meter]), "meter"))
-        case LogCodes(depth_min=depth_min, depth_max=depth_max, shift=shift):
-            batches.append(_described(rr.components.BoolBatch([True]), "use_log"))
-            # Scalar is float64, so the viewer decodes with exactly the parameters the encoder used.
+        case LogCodes(depth_min=depth_min, depth_max=depth_max):
+            # Scalar is float64, so the viewer decodes with exactly the range the encoder used.
             batches += [
-                _described(rr.components.ScalarBatch([value]), name)
-                for name, value in (("depth_min", depth_min), ("depth_max", depth_max), ("shift", shift))
+                _described(rr.components.BoolBatch([True]), "use_log"),
+                _described(rr.components.ScalarBatch([depth_min]), "depth_min"),
+                _described(rr.components.ScalarBatch([depth_max]), "depth_max"),
             ]
-    if props.codes.guard:
-        batches.append(_described(rr.components.ScalarBatch([float(props.codes.guard)]), "guard"))
-    batches.append(_described(rr.components.TextBatch([props.encoder.describe()]), "encoder"))
-    batches.append(_described(rr.components.BoolBatch([props.encoder.exact]), "exact"))
     if props.colormap is not None:
         batches.append(_described(rr.components.ColormapBatch([props.colormap]), "colormap"))
     if props.depth_range is not None:
@@ -87,6 +76,8 @@ def log_depth_video(
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
     if any(len(s) == 0 for s in samples):
         raise ValueError("a zero-byte sample: the viewer cannot decode it (an empty batch, not an empty sample, clears)")
+    if isinstance(props.codes, LinearCodes) and not props.codes.meter > 0:
+        raise ValueError(f"meter must be positive, got {props.codes.meter}")
     rr.log(entity, static_components(props), static=True, recording=recording)
     sample = _described(rr.components.VideoSampleBatch(samples), "sample")
     rr.send_columns(

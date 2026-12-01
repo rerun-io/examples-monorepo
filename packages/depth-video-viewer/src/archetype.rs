@@ -9,12 +9,8 @@
 //! - `codec` (required): only AV1 decodes at full bit depth here;
 //! - `sample`: one AV1 temporal unit per frame, no B-frames;
 //! - `meter`: linear codes per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
-//! - `use_log` (`Bool`): the codes are log codes (`crate::codes`), with `depth_min`, `depth_max` and `shift`
-//!   (`Scalar`, metres, float64); `meter` is then unused. Without it the codes are linear, as in older recordings;
-//! - `guard` (`Scalar`, a whole number, default 0): codes 1 to `guard` also mean no depth, so a lossy encoder that
-//!   turns a hole into a small code draws no point at the camera;
-//! - `encoder` (`Text`) and `exact` (`Bool`): what wrote the samples and whether the decoded codes are the encoded
-//!   ones (libaom lossless) or not (NVENC); read by people and tools, not by the visualizer;
+//! - `use_log` (`Bool`): the codes are log codes (`crate::codes`) over `depth_min` to `depth_max` (`Scalar`, metres);
+//!   `meter` is then unused. Without it the codes are linear, as in older recordings;
 //! - `colormap` (default: Rerun's depth colormap);
 //! - `depth_range`: visible range in decoded units: codes for linear codes (default `[0, 2^bit_depth - 1]`), metres
 //!   for log codes (default `[depth_min, depth_max]`);
@@ -36,27 +32,19 @@ pub enum Field {
     UseLog,
     DepthMin,
     DepthMax,
-    Shift,
-    Guard,
-    Encoder,
-    Exact,
     Colormap,
     DepthRange,
     PointFillRatio,
 }
 
 impl Field {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 9] = [
         Self::Codec,
         Self::Sample,
         Self::Meter,
         Self::UseLog,
         Self::DepthMin,
         Self::DepthMax,
-        Self::Shift,
-        Self::Guard,
-        Self::Encoder,
-        Self::Exact,
         Self::Colormap,
         Self::DepthRange,
         Self::PointFillRatio,
@@ -71,10 +59,6 @@ impl Field {
             Self::UseLog => ("use_log", components::Bool::name()),
             Self::DepthMin => ("depth_min", components::Scalar::name()),
             Self::DepthMax => ("depth_max", components::Scalar::name()),
-            Self::Shift => ("shift", components::Scalar::name()),
-            Self::Guard => ("guard", components::Scalar::name()),
-            Self::Encoder => ("encoder", components::Text::name()),
-            Self::Exact => ("exact", components::Bool::name()),
             Self::Colormap => ("colormap", components::Colormap::name()),
             Self::DepthRange => ("depth_range", components::ValueRange::name()),
             Self::PointFillRatio => ("point_fill_ratio", components::FillRatio::name()),

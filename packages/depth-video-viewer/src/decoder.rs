@@ -32,7 +32,7 @@ pub enum DecodeError {
     #[error("no AV1 keyframe within {0} samples before this one")]
     NoKeyframe(usize),
     #[error("{0}")]
-    CodeMap(String),
+    LogCodes(String),
 }
 
 /// One decoded depth frame: the coded luma values as packed little-endian `u16` rows (an `L16` image).

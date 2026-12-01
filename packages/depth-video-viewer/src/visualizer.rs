@@ -10,7 +10,7 @@
 //! `process_entity_view_as_depth_cloud`).
 
 use crate::archetype::{self, Field};
-use crate::codes::CodeMap;
+use crate::codes::LogCodes;
 use crate::decoder::{
     DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, is_keyframe, latest_at,
 };
@@ -236,8 +236,6 @@ fn depth_texture(
         Field::UseLog,
         Field::DepthMin,
         Field::DepthMax,
-        Field::Shift,
-        Field::Guard,
         Field::Colormap,
         Field::DepthRange,
         Field::PointFillRatio,
@@ -249,8 +247,6 @@ fn depth_texture(
         use_log_c,
         min_c,
         max_c,
-        shift_c,
-        guard_c,
         colormap_c,
         range_c,
         fill_c,
@@ -274,26 +270,18 @@ fn depth_texture(
         Some(codec) => return Err(format!("DepthVideoStream supports AV1 only, got {codec:?}")),
         None => return Err("DepthVideoStream has no codec".to_owned()),
     }
-    // Without `use_log` the codes are linear, and without `guard` only code 0 means no depth, as in older recordings.
-    let scalar = |c| properties.get_mono::<Scalar>(c).map(|s| s.0.0);
-    let guard = scalar(guard_c).unwrap_or(0.0);
-    let code_map = if properties
+    // Without `use_log` the codes are linear, as in recordings from before log codes.
+    let log = if properties
         .get_mono::<Bool>(use_log_c)
-        .is_some_and(|use_log| use_log.0.0)
+        .is_some_and(|b| b.0.0)
     {
-        let (Some(depth_min), Some(depth_max), Some(shift)) =
-            (scalar(min_c), scalar(max_c), scalar(shift_c))
-        else {
-            return Err(
-                "DepthVideoStream with use_log needs depth_min, depth_max and shift".to_owned(),
-            );
+        let scalar = |c| properties.get_mono::<Scalar>(c).map(|s| s.0.0);
+        let (Some(depth_min), Some(depth_max)) = (scalar(min_c), scalar(max_c)) else {
+            return Err("DepthVideoStream with use_log needs depth_min and depth_max".to_owned());
         };
-        CodeMap::log(depth_min, depth_max, shift, guard)?
+        Some(LogCodes::new(depth_min, depth_max)?)
     } else {
-        let meter = properties
-            .get_mono::<DepthMeter>(meter_c)
-            .map_or(archetype::DEFAULT_METER, |m| *m.0);
-        CodeMap::linear(meter, guard)?
+        None
     };
 
     let entity_path = &data.entity_path;
@@ -306,12 +294,12 @@ fn depth_texture(
                 entity_path,
                 query.timeline,
                 query.latest_at,
-                code_map,
+                log,
             )
         })
         .map_err(|err| format!("Failed to decode depth video: {err}"))?;
-    let (row_id, frame, converted) = match shown {
-        Shown::Frame(row_id, frame, converted) => (row_id, frame, converted),
+    let (row_id, frame, metres) = match shown {
+        Shown::Frame(row_id, frame, metres) => (row_id, frame, metres),
         Shown::Nothing => return Ok(None),
         Shown::Loading => {
             output.set_missing_chunks();
@@ -325,30 +313,45 @@ fn depth_texture(
     let fill_ratio = properties
         .get_mono::<FillRatio>(fill_c)
         .map_or(archetype::DEFAULT_POINT_FILL_RATIO, |f| *f.0);
-    // Codes upload as `U16` (linear) or as metres in `F32` (log), keyed by the sample's row id, so the texture manager
-    // uploads each decoded frame once; converted frames also by the mapping, since a blueprint override may change it.
-    let (meter, datatype, default_range) = match code_map {
-        CodeMap::Linear { meter, .. } => (
-            meter,
-            ChannelDatatype::U16,
-            [0.0, ((1_u32 << frame.bit_depth) - 1) as f32],
-        ),
-        CodeMap::Log { log, .. } => (
+    let component = Field::Sample.component();
+    // Keyed by the sample's row id, so the texture manager uploads each decoded frame once: linear codes as they are
+    // (`U16`), log codes as metres (`F32`, keyed by the range too, since a blueprint override may change it).
+    let (image, meter, default_range) = match (log, metres) {
+        (Some(log), Some(metres)) => (
+            ImageInfo {
+                buffer_content_hash: StoredBlobCacheKey(Hash64::hash((
+                    row_id,
+                    component,
+                    [log.depth_min, log.depth_max].map(f64::to_bits),
+                ))),
+                buffer: metres,
+                format: re_sdk_types::components::ImageFormat::depth(
+                    [frame.width, frame.height],
+                    ChannelDatatype::F32,
+                )
+                .0,
+                kind: re_sdk_types::image::ImageKind::Depth,
+            },
             1.0,
-            ChannelDatatype::F32,
             [log.depth_min as f32, log.depth_max as f32],
         ),
-    };
-    let component = Field::Sample.component();
-    let image = ImageInfo {
-        buffer_content_hash: match converted {
-            Some(_) => StoredBlobCacheKey(Hash64::hash((row_id, component, code_map.key()))),
-            None => StoredBlobCacheKey::new(row_id, component),
-        },
-        buffer: converted.unwrap_or_else(|| frame.data.clone()),
-        format: re_sdk_types::components::ImageFormat::depth([frame.width, frame.height], datatype)
-            .0,
-        kind: re_sdk_types::image::ImageKind::Depth,
+        _ => (
+            ImageInfo::from_stored_blob(
+                row_id,
+                component,
+                frame.data.clone(),
+                re_sdk_types::components::ImageFormat::depth(
+                    [frame.width, frame.height],
+                    ChannelDatatype::U16,
+                )
+                .0,
+                re_sdk_types::image::ImageKind::Depth,
+            ),
+            properties
+                .get_mono::<DepthMeter>(meter_c)
+                .map_or(archetype::DEFAULT_METER, |m| *m.0),
+            [0.0, ((1_u32 << frame.bit_depth) - 1) as f32],
+        ),
     };
     let value_range = properties
         .get_mono::<ValueRange>(range_c)
@@ -462,7 +465,7 @@ enum Shown {
     Loading,
     /// No sample at or before the cursor, or a clear.
     Nothing,
-    /// The decoded frame, its sample's row id and, unless the codes upload as they are, the converted frame.
+    /// The decoded frame, its sample's row id and, for log codes, the frame in metres.
     Frame(RowId, Arc<LumaFrame>, Option<Blob>),
 }
 
@@ -476,29 +479,29 @@ struct CachedStream {
     /// Rebuilt after the entity's sample chunks change.
     index: Option<Vec<Sample<SampleKey, RowKind>>>,
     decoder: StreamDecoder<SampleKey>,
-    /// The last converted frame (`CodeMap::convert`): its row id, the mapping's key, the rows.
-    converted: Option<(RowId, [u64; 4], Blob)>,
+    /// The last frame in metres: its row id, the log range, the `F32` rows.
+    metres: Option<(RowId, LogCodes, Blob)>,
     used: bool,
 }
 
 impl DecoderCache {
-    /// The frame `entity_path` shows at `time`, and converted for `code_map` unless its codes upload as they are. Only the rows from the keyframe to `time`
-    /// are read (and their chunks requested); clears never reach the decoder, which keeps its reference state across
-    /// them.
+    /// The frame `entity_path` shows at `time`, with log codes also in metres. Only the rows from the keyframe to
+    /// `time` are read (and their chunks requested); clears never reach the decoder, which keeps its reference state
+    /// across them.
     fn frame(
         &mut self,
         recording: &EntityDb,
         entity_path: &EntityPath,
         timeline: TimelineName,
         time: TimeInt,
-        code_map: CodeMap,
+        log: Option<LogCodes>,
     ) -> Result<Shown, DecodeError> {
         let stream = match self.streams.entry((entity_path.hash(), timeline)) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(CachedStream {
                 index: None,
                 decoder: StreamDecoder::new()?,
-                converted: None,
+                metres: None,
                 used: false,
             }),
         };
@@ -532,22 +535,22 @@ impl DecoderCache {
         let target = samples.len() - 1;
         let row_id = samples[target].key.1;
         let frame = stream.decoder.frame(&samples, target)?;
-        let key = code_map.key();
+        let Some(log) = log else {
+            return Ok(Shown::Frame(row_id, frame, None));
+        };
         if stream
-            .converted
+            .metres
             .as_ref()
-            .is_none_or(|(cached_row, cached_key, _)| (*cached_row, *cached_key) != (row_id, key))
+            .is_none_or(|(row, range, _)| (*row, *range) != (row_id, log))
         {
-            stream.converted = code_map
-                .convert(&frame)
-                .map_err(DecodeError::CodeMap)?
-                .map(|converted| (row_id, key, converted));
+            let metres = log.to_metres(&frame).map_err(DecodeError::LogCodes)?;
+            stream.metres = Some((row_id, log, metres));
         }
-        let converted = stream
-            .converted
-            .as_ref()
-            .map(|(_, _, converted)| converted.clone());
-        Ok(Shown::Frame(row_id, frame, converted))
+        Ok(Shown::Frame(
+            row_id,
+            frame,
+            stream.metres.as_ref().map(|(_, _, metres)| metres.clone()),
+        ))
     }
 }
 
@@ -581,7 +584,7 @@ impl re_viewer_context::Cache for DecoderCache {
                     if *stream_entity == entity {
                         stream.index = None;
                         stream.decoder.forget();
-                        stream.converted = None;
+                        stream.metres = None;
                     }
                 }
             }
@@ -591,16 +594,16 @@ impl re_viewer_context::Cache for DecoderCache {
 
 impl re_byte_size::MemUsageTreeCapture for DecoderCache {
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        // The index holds no sample bytes; the decoded and converted frames are ours.
+        // The index holds no sample bytes; the decoded frame and its metres are ours.
         let bytes = self
             .streams
             .values()
             .map(|stream| {
                 stream.decoder.last().map_or(0, |frame| frame.data.len())
                     + stream
-                        .converted
+                        .metres
                         .as_ref()
-                        .map_or(0, |(_, _, converted)| converted.len())
+                        .map_or(0, |(_, _, metres)| metres.len())
             })
             .sum::<usize>() as u64;
         re_byte_size::MemUsageTree::Bytes(bytes)
@@ -662,7 +665,7 @@ mod tests {
             &ENTITY.into(),
             *timeline().name(),
             TimeInt::new_temporal(time),
-            CodeMap::linear(1000.0, 0.0).unwrap(),
+            None,
         )
     }
 
@@ -711,36 +714,6 @@ mod tests {
         assert_frame(&db, &mut cache, 1, 1);
     }
 
-    /// With log parameters the frame also comes back in metres, one table lookup per code; other parameters for the
-    /// same row give other metres.
-    #[test]
-    fn log_codes_come_back_in_metres() {
-        let mut db = new_db();
-        let mut cache = DecoderCache::default();
-        add(&mut db, &mut cache, &chunk(&frame_rows(0..3, |f| f as i64)));
-        let mut tables = Vec::new();
-        for code_map in [
-            CodeMap::log(0.1, 10.0, 0.0, 0.0).unwrap(),
-            CodeMap::log(0.01, 10.0, 3.5, 24.0).unwrap(),
-        ] {
-            let time = TimeInt::new_temporal(2);
-            let Ok(Shown::Frame(_, frame, Some(metres))) =
-                cache.frame(&db, &ENTITY.into(), *timeline().name(), time, code_map)
-            else {
-                panic!("{code_map:?}: no frame in metres");
-            };
-            assert_eq!(codes(&frame), expected(2));
-            let want = code_map.convert(&frame).unwrap().unwrap();
-            assert_eq!(
-                metres.as_ref() as &[u8],
-                want.as_ref() as &[u8],
-                "{code_map:?}"
-            );
-            tables.push(metres);
-        }
-        assert_ne!(tables[0].as_ref() as &[u8], tables[1].as_ref() as &[u8]);
-    }
-
     /// New sample rows may change the decode history of a frame already drawn: the next draw restarts at a keyframe.
     #[test]
     fn new_sample_rows_restart_the_decode() {
@@ -752,6 +725,33 @@ mod tests {
         assert!(cache.streams.values().all(|s| s.decoder.last().is_none()));
         assert_frame(&db, &mut cache, 4, 4);
         assert_frame(&db, &mut cache, 7, 7);
+    }
+
+    /// With a log range the frame also comes back in metres; another range for the same row gives other metres.
+    #[test]
+    fn log_codes_come_back_in_metres() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..3, |f| f as i64)));
+        let mut seen = Vec::new();
+        for log in [
+            LogCodes::new(0.1, 10.0).unwrap(),
+            LogCodes::new(0.5, 4.0).unwrap(),
+        ] {
+            let time = TimeInt::new_temporal(2);
+            let Ok(Shown::Frame(_, frame, Some(metres))) =
+                cache.frame(&db, &ENTITY.into(), *timeline().name(), time, Some(log))
+            else {
+                panic!("{log:?}: no frame in metres");
+            };
+            assert_eq!(codes(&frame), expected(2));
+            assert_eq!(
+                metres.as_ref() as &[u8],
+                log.to_metres(&frame).unwrap().as_ref() as &[u8]
+            );
+            seen.push(metres);
+        }
+        assert_ne!(seen[0].as_ref() as &[u8], seen[1].as_ref() as &[u8]);
     }
 
     /// Both chunks are in the manifest, only the first GOP is loaded: its frames draw, a later time waits for its

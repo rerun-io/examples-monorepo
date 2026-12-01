@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from depth_video_viewer.encode import MAX_CODE, MAX_GOP, LogCodes, Nvenc, decode_av1, encode_av1, join_ivf, split_ivf, to_codes, to_log_codes
+from depth_video_viewer.encode import MAX_CODE, MAX_GOP, LogCodes, decode_av1, encode_av1, join_ivf, split_ivf, to_codes, to_log_codes
 
 
 def ramp(n: int, h: int, w: int) -> np.ndarray:
@@ -63,68 +63,28 @@ def test_positive_depths_that_would_become_no_depth_are_rejected() -> None:
         to_codes(np.array([[[0, 1, 3000]]], np.uint16))
 
 
-def test_log_codes_keep_zero_for_no_depth_and_pin_the_range_ends() -> None:
-    log = LogCodes(depth_min=0.1, depth_max=10.0, shift=0.0)
-    depth_m = np.array([[[0.0, 0.1, 10.0, 0.05, 25.0, np.nan]]])
-    codes = to_log_codes(depth_m, log)
-    # Below depth_min and above depth_max clamp to the range ends, as LeRobot clips; zero and NaN are no depth.
+def test_log_codes_keep_zero_for_no_depth_and_clamp_to_the_range() -> None:
+    log = LogCodes(depth_min=0.1, depth_max=10.0)
+    codes = to_log_codes(np.array([[[0.0, 0.1, 10.0, 0.05, 25.0, np.nan]]]), log)
     assert codes.tolist() == [[[0, 1, 1023, 1, 1023, 0]]]
     assert log.to_metres(codes).tolist() == [[[0.0, 0.1, 10.0, 0.1, 10.0, 0.0]]]
 
 
 def test_log_codes_follow_lerobots_normalisation_over_1022_steps() -> None:
-    log = LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5)
-    depth_m = np.linspace(0.01, 10.0, 5001)[None, None]
-    a, b = np.log(0.01 + 3.5), np.log(10.0 + 3.5)
-    expected = 1 + np.rint(1022 * (np.log(depth_m + 3.5) - a) / (b - a))
-    assert np.array_equal(to_log_codes(depth_m, log), expected)
+    depth_m = np.linspace(0.3, 4.0, 5001)[None, None]
+    expected = 1 + np.rint(1022 * (np.log(depth_m) - np.log(0.3)) / (np.log(4.0) - np.log(0.3)))
+    assert np.array_equal(to_log_codes(depth_m, LogCodes(depth_min=0.3, depth_max=4.0)), expected)
 
 
 def test_every_log_code_decodes_and_encodes_back_to_itself() -> None:
-    for log in (LogCodes(), LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5)):
-        codes = np.arange(MAX_CODE + 1, dtype=np.uint16)[None, None]
-        depth_m = log.to_metres(codes)
-        assert np.all(np.diff(depth_m[0, 0]) > 0)
-        assert np.array_equal(to_log_codes(depth_m, log), codes)
+    log = LogCodes(depth_min=0.1, depth_max=10.0)
+    codes = np.arange(MAX_CODE + 1, dtype=np.uint16)[None, None]
+    depth_m = log.to_metres(codes)
+    assert np.all(np.diff(depth_m[0, 0]) > 0)
+    assert np.array_equal(to_log_codes(depth_m, log), codes)
 
 
-def test_log_step_grows_with_depth() -> None:
-    # Pure log 0.1-10 m: the step is depth x ln(100) / 1022, 4.5 mm at 1 m.
-    depth_m = LogCodes(depth_min=0.1, depth_max=10.0, shift=0.0).to_metres(np.arange(1, MAX_CODE + 1, dtype=np.uint16)[None, None])[0, 0]
-    at_1m = int(np.searchsorted(depth_m, 1.0))
-    assert 1e3 * (depth_m[at_1m] - depth_m[at_1m - 1]) == pytest.approx(4.5, abs=0.02)
-
-
-@pytest.mark.parametrize(("depth_min", "depth_max", "shift"), [(0.0, 10.0, 0.0), (1.0, 1.0, 0.0), (0.1, np.inf, 0.0), (0.1, 10.0, -0.2)])
-def test_log_parameters_that_cannot_quantise_are_rejected(depth_min: float, depth_max: float, shift: float) -> None:
+@pytest.mark.parametrize(("depth_min", "depth_max"), [(0.0, 10.0), (1.0, 1.0), (0.1, np.inf)])
+def test_log_ranges_that_cannot_quantise_are_rejected(depth_min: float, depth_max: float) -> None:
     with pytest.raises(ValueError, match="log codes"):
-        LogCodes(depth_min=depth_min, depth_max=depth_max, shift=shift)
-
-
-def test_a_guard_moves_depth_above_the_codes_that_mean_no_depth() -> None:
-    log = LogCodes(depth_min=0.1, depth_max=10.0, shift=0.0, guard=24)
-    codes = to_log_codes(np.array([[[0.0, 0.1, 1.0, 10.0]]]), log)
-    assert codes[0, 0, [0, 1, 3]].tolist() == [0, 25, 1023]
-    table = log.metres_per_code()
-    assert np.all(table[:25] == 0.0) and table[25] == 0.1 and table[1023] == 10.0
-    assert np.all(np.diff(table[25:]) > 0)
-    every = np.arange(25, MAX_CODE + 1, dtype=np.uint16)[None, None]
-    assert np.array_equal(to_log_codes(log.to_metres(every), log), every)
-
-
-def test_linear_depths_that_would_land_in_the_guard_are_rejected() -> None:
-    # unit 1 mm: 5 mm rounds to code 5, inside a guard of 8.
-    with pytest.raises(ValueError, match="codes 0-8"):
-        to_codes(np.array([[[0, 5, 1000]]], np.uint16), guard=8)
-
-
-@pytest.mark.parametrize("shift", [1e15, 1e20])
-def test_a_shift_that_collapses_the_log_range_is_rejected(shift: float) -> None:
-    # depth_min + shift == depth_max + shift (or nearly) in float64: codes would decode to one depth or to garbage.
-    with pytest.raises(ValueError, match="increasing depths"):
-        LogCodes(depth_min=0.1, depth_max=20.0, shift=shift)
-
-
-def test_nvenc_rejects_odd_frame_sizes() -> None:
-    with pytest.raises(ValueError, match="even"):
-        Nvenc().frames(np.zeros((1, 121, 160), np.uint16))
+        LogCodes(depth_min=depth_min, depth_max=depth_max)

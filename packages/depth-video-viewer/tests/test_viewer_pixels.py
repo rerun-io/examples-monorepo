@@ -2,18 +2,14 @@
 
 For each code mapping, two recordings hold one depth sequence under one pinhole, with the same range, colormap and
 layout: one as AV1 video (this package's extension), one as a stock depth image. Linear codes compare with 16-bit PNGs
-of the same codes (`EncodedDepthImage`, same meter); log codes compare with a float64 decode in metres written out in
-this test (not encode.py's table) as `F32` `DepthImage` (meter 1), so a wrong log decode in the viewer cannot pass.
-The references hold the codes the stream decodes to (ffmpeg's libdav1d), so the lossy NVENC case checks the viewer too. Each view of the video recording must
+of the same codes (`EncodedDepthImage`, same meter); log codes compare with their float64 decode in metres, written
+out in this test (not encode.py's table), as an `F32` `DepthImage` (meter 1). Each view of the video recording must
 equal the same view of the reference recording pixel for pixel, in 2D and as a 3D cloud, at a frame in each GOP. One
 3D view adds gsplat splats, so both extensions draw together in one view.
 """
 
-import subprocess
 import time
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import pytest
@@ -23,7 +19,7 @@ from canonical_viewer.pixels import capture, spawn_viewer
 from jaxtyping import Float32, Float64, Int64, UInt8, UInt16
 
 from depth_video_viewer.apis.comparison import png_u16
-from depth_video_viewer.encode import NVENC_GUARD, Libaom, LinearCodes, LogCodes, Nvenc, decode_av1, encode_av1, to_codes, to_log_codes
+from depth_video_viewer.encode import LinearCodes, LogCodes, encode_av1, to_codes, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 pytestmark = pytest.mark.golden
@@ -33,123 +29,76 @@ DEPTH = f"{PINHOLE}/depth"
 BOUNDS = f"{PINHOLE}/image_bounds"
 SPLATS = "/world/splats"
 TIMELINE = "video_time"
-FRAMES, GOP = 14, 10
+WIDTH, HEIGHT, FRAMES, GOP = 64, 48, 14, 10
 FRAME_NS = 100_000_000
 SHOWN_FRAMES = (3, 12)
 """One frame in each GOP: the second needs a seek to the next keyframe."""
-RANGE_M = 1.5
+LOG = LogCodes(depth_min=0.4, depth_max=2.0)
+"""Log codes over the sequence's depths (0.5-1.5 m): 0.6-1.9 mm steps."""
 EYE = rrb.EyeControls3D(position=(0.0, -0.6, -0.9), look_target=(0.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0))
 
 
-@dataclass(frozen=True, slots=True)
-class Case:
-    """One code mapping and encoder, drawn at one size."""
-
-    codes: Literal["linear", "log"]
-    encoder: Libaom | Nvenc
-    width: int
-    height: int
-    log: LogCodes = LogCodes()
-    """For log codes; the default 0.1-20 m gives about 3-8 mm steps across the sequence's 0.5-1.5 m."""
-
-
-CASES = {
-    "linear-libaom": Case("linear", Libaom(), 64, 48),
-    "log-libaom": Case("log", Libaom(), 64, 48),
-    # LeRobot's parameters: a nonzero shift.
-    "log-shift-libaom": Case("log", Libaom(), 64, 48, LogCodes(depth_min=0.01, depth_max=10.0, shift=3.5)),
-    # NVENC rejects frames below about 160x96 (128x128 fails on an RTX 5090); its holes need the guard.
-    "log-nvenc": Case("log", Nvenc(), 160, 120, LogCodes(guard=NVENC_GUARD)),
-}
-
-
-def reference_metres(codes: UInt16[np.ndarray, "n h w"], log: LogCodes) -> Float64[np.ndarray, "n h w"]:
-    """The log decode as the archetype states it, written out here so the reference does not share encode.py's table:
-    codes 0 to guard are no depth (0), code c is exp(a + (c - guard - 1) (b - a) / (1022 - guard)) - shift metres."""
-    a: float = float(np.log(log.depth_min + log.shift))
-    b: float = float(np.log(log.depth_max + log.shift))
-    steps: Float64[np.ndarray, "n h w"] = codes.astype(np.float64) - log.guard - 1
-    metres: Float64[np.ndarray, "n h w"] = np.exp(a + steps * (b - a) / (1022 - log.guard)) - log.shift
-    return np.where(codes > log.guard, metres, 0.0)
-
-
-def nvenc_available() -> bool:
-    probe = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=gray:s=160x120:d=0.1,format=p010le", "-c:v", "av1_nvenc", "-f", "null", "-"]
-    return subprocess.run(probe, capture_output=True).returncode == 0
-
-
-def depth_sequence(width: int, height: int) -> UInt16[np.ndarray, "n h w"]:
+def depth_sequence() -> UInt16[np.ndarray, "n h w"]:
     """A tilted plane (600-1500 mm) with a disc that moves right, and a hole of no depth (0) in one corner."""
-    y, x = np.mgrid[0:height, 0:width]
-    scale: float = width / 64
+    y, x = np.mgrid[0:HEIGHT, 0:WIDTH]
     frames: list[UInt16[np.ndarray, "h w"]] = []
     for frame in range(FRAMES):
-        depth: Float32[np.ndarray, "h w"] = (600.0 + 800.0 * x / (width - 1) + 100.0 * y / (height - 1)).astype(np.float32)
-        depth[(x - scale * (8 + 3 * frame)) ** 2 + (y - height // 2) ** 2 < (8 * scale) ** 2] = 500.0
-        depth[: int(8 * scale), : int(8 * scale)] = 0.0
+        depth: Float32[np.ndarray, "h w"] = (600.0 + 800.0 * x / (WIDTH - 1) + 100.0 * y / (HEIGHT - 1)).astype(np.float32)
+        depth[(x - 8 - 3 * frame) ** 2 + (y - HEIGHT // 2) ** 2 < 8**2] = 500.0
+        depth[:8, :8] = 0.0
         frames.append(depth.astype(np.uint16))
     return np.stack(frames)
 
 
-@dataclass(frozen=True, slots=True)
-class Encoded:
-    """The depth sequence of a case, encoded once: both recordings of the case use these samples."""
-
-    code_map: LinearCodes | LogCodes
-    display_range: tuple[float, float]
-    """In codes for linear codes, in metres for log codes."""
-    samples: list[bytes]
+def reference_metres(codes: UInt16[np.ndarray, "n h w"]) -> Float64[np.ndarray, "n h w"]:
+    """The log decode as the archetype states it: code 0 is no depth, code c is exp(a + (c - 1) (b - a) / 1022)."""
+    a: float = float(np.log(LOG.depth_min))
+    b: float = float(np.log(LOG.depth_max))
+    metres: Float64[np.ndarray, "n h w"] = np.exp(a + (codes.astype(np.float64) - 1) * (b - a) / 1022)
+    return np.where(codes > 0, metres, 0.0)
 
 
-def encode_case(case: Case) -> Encoded:
-    depth_mm: UInt16[np.ndarray, "n h w"] = depth_sequence(case.width, case.height)
-    if case.codes == "linear":
-        codes, unit_mm = to_codes(depth_mm)
-        return Encoded(LinearCodes(1000.0 / unit_mm), (0.0, 1000.0 * RANGE_M / unit_mm), encode_av1(codes, gop=GOP, encoder=case.encoder))
-    return Encoded(case.log, (0.0, RANGE_M), encode_av1(to_log_codes(depth_mm / 1000.0, case.log), gop=GOP, encoder=case.encoder))
-
-
-def write_scene(path: Path, case: Case, encoded: Encoded, as_video: bool) -> dict[str, rrb.View]:
-    """Save the depth sequence as video or as the stock reference, with splats and the same layout either way; return
-    its views by name.
-
-    The reference holds the codes the video decodes to (ffmpeg's libdav1d; for libaom these are the encoded codes), as
-    stock Rerun draws them: linear codes as 16-bit PNGs with the same meter, log codes as their float64 decode in
-    metres (`F32`, meter 1) with the guard codes as no depth.
-    """
-    width, height = case.width, case.height
-    code_map, display_range, samples = encoded.code_map, encoded.display_range, encoded.samples
+def write_scene(path: Path, log: bool, as_video: bool) -> dict[str, rrb.View]:
+    """Save the depth sequence (linear or log codes) as video or as the stock reference, with splats and the same layout
+    either way; return its views by name."""
+    depth_mm: UInt16[np.ndarray, "n h w"] = depth_sequence()
     times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
     views: dict[str, rrb.View] = {
-        "2d": rrb.Spatial2DView(origin=PINHOLE, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(width)], y_range=[0.0, float(height)])),
+        "2d": rrb.Spatial2DView(origin=PINHOLE, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])),
         "cloud": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
         "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
     }
-    recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{path.stem}")
+    recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{log}-{as_video}")
     recording.save(path)
     recording.send_blueprint(rrb.Blueprint(rrb.Horizontal(*views.values()), collapse_panels=True))
     # Explicit frustum and axis sizes: Rerun's defaults follow the scene bounds, which the out-of-tree visualizer cannot
-    # extend (the reference's stock visualizer does), so the defaults would differ between the two recordings.
-    pinhole = rr.Pinhole(focal_length=60.0 * width / 64, width=width, height=height, image_plane_distance=0.3)
-    recording.log(PINHOLE, pinhole, rr.TransformAxes3D(0.1), static=True)
+    # extend (the PNG cloud's stock visualizer does), so the defaults would differ between the two recordings.
+    recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
     index = [rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))]
-    if as_video:
-        props = DepthVideoProperties(code_map, case.encoder, rr.components.Colormap.Turbo, display_range, point_fill_ratio=1.0)
-        log_depth_video(DEPTH, samples, times_ns, props, timeline=TIMELINE, recording=recording)
-    else:
-        decoded: UInt16[np.ndarray, "n h w"] = decode_av1(samples, height, width)
-        if isinstance(code_map, LinearCodes):
-            recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=code_map.meter, depth_range=display_range, colormap="turbo",
-                                                                  point_fill_ratio=1.0), static=True)  # fmt: skip
-            recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in decoded]))
+    if log:
+        codes = to_log_codes(depth_mm / 1000.0, LOG)
+        if as_video:
+            props = DepthVideoProperties(LOG, rr.components.Colormap.Turbo, (0.0, 1.5), point_fill_ratio=1.0)
+            log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
         else:
-            depth_m: Float64[np.ndarray, "n h w"] = reference_metres(decoded, code_map)
-            f32 = rr.components.ImageFormat(width=width, height=height, channel_datatype="F32")
-            recording.log(DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=display_range, colormap="turbo", point_fill_ratio=1.0),
+            f32 = rr.components.ImageFormat(width=WIDTH, height=HEIGHT, channel_datatype="F32")
+            recording.log(DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=(0.0, 1.5), colormap="turbo", point_fill_ratio=1.0),
                           static=True)  # fmt: skip
-            recording.send_columns(DEPTH, indexes=index, columns=rr.DepthImage.columns(buffer=[d.astype(np.float32).tobytes() for d in depth_m]))
+            buffers = [d.astype(np.float32).tobytes() for d in reference_metres(codes)]
+            recording.send_columns(DEPTH, indexes=index, columns=rr.DepthImage.columns(buffer=buffers))
+    else:
+        codes, unit_mm = to_codes(depth_mm)
+        meter: float = 1000.0 / unit_mm
+        code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
+        if as_video:
+            props = DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, point_fill_ratio=1.0)
+            log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+        else:
+            recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",
+                                                                  point_fill_ratio=1.0), static=True)  # fmt: skip
+            recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))
     # The out-of-tree visualizer gives a 2D view no bounds; a transparent box over the image does (both recordings have it).
-    recording.log(BOUNDS, rr.Boxes2D(mins=[0, 0], sizes=[width, height], colors=[[0, 0, 0, 0]]), static=True)
+    recording.log(BOUNDS, rr.Boxes2D(mins=[0, 0], sizes=[WIDTH, HEIGHT], colors=[[0, 0, 0, 0]]), static=True)
     recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
                                               quaternions=[[0, 0, 0, 1], [0, 0, 0, 1]], colors=[[255, 60, 200, 255], [60, 255, 120, 255]]),
                   static=True)  # fmt: skip
@@ -158,26 +107,21 @@ def write_scene(path: Path, case: Case, encoded: Encoded, as_video: bool) -> dic
     return views
 
 
-@pytest.mark.parametrize("case_name", list(CASES))
-def test_depth_video_draws_the_reference_alone_and_beside_splats(canonical_viewer: Path, tmp_path: Path, case_name: str) -> None:
-    case: Case = CASES[case_name]
-    if isinstance(case.encoder, Nvenc) and not nvenc_available():
-        pytest.skip("av1_nvenc is not available (needs an NVIDIA GPU with AV1 NVENC)")
-    encoded: Encoded = encode_case(case)
+@pytest.mark.parametrize("log", [False, True], ids=["linear", "log"])
+def test_depth_video_draws_the_reference_alone_and_beside_splats(canonical_viewer: Path, tmp_path: Path, log: bool) -> None:
     shown: dict[tuple[bool, str, int], UInt8[np.ndarray, "h w 3"]] = {}
     messages: list[str] = []
     problems: list[str] = []
     # Reference first: its pixels are what each video view must reach once its frame has decoded.
     for as_video in (False, True):
-        kind: str = f"{case_name}-{'video' if as_video else 'reference'}"
-        recording_path: Path = tmp_path / f"depth-{kind}.rrd"
-        views: dict[str, rrb.View] = write_scene(recording_path, case, encoded, as_video)
-        with spawn_viewer(canonical_viewer, tmp_path / f"{kind}-state") as viewer:
+        recording_path: Path = tmp_path / f"depth-{'video' if as_video else 'png'}.rrd"
+        views: dict[str, rrb.View] = write_scene(recording_path, log, as_video)
+        with spawn_viewer(canonical_viewer, tmp_path / f"{'video' if as_video else 'png'}-state") as viewer:
             viewer.open(str(recording_path))
             for frame in SHOWN_FRAMES:
                 viewer.set_time(TIMELINE, duration=np.timedelta64(frame * FRAME_NS, "ns"), play_state="paused")
                 for name, view in views.items():
-                    path: Path = tmp_path / f"{kind}-{name}-{frame}.png"
+                    path: Path = tmp_path / f"{'video' if as_video else 'png'}-{name}-{frame}.png"
                     deadline: float = time.monotonic() + 60.0
                     pixels = capture(viewer, view, path)
                     while as_video and not np.array_equal(pixels, shown[False, name, frame]) and (remaining := deadline - time.monotonic()) > 0:
@@ -192,7 +136,7 @@ def test_depth_video_draws_the_reference_alone_and_beside_splats(canonical_viewe
             video, reference = shown[True, name, frame], shown[False, name, frame]
             assert video.shape == reference.shape, f"{name}, frame {frame}"
             differ: float = float((video != reference).mean())
-            assert differ == 0.0, f"{case_name} {name}, frame {frame}: the video differs from the reference in {differ:.4%} of values"
+            assert differ == 0.0, f"{name}, frame {frame}: the video differs from the reference in {differ:.4%} of values"
         first, second = (shown[True, name, frame] for frame in SHOWN_FRAMES)
         assert not np.array_equal(first, second), f"{name}: both frames draw the same pixels"
     # The magenta splat: turbo never has red and blue high together, so only the gsplat extension draws these pixels.
