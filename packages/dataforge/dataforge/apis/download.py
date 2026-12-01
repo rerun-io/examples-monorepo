@@ -6,8 +6,9 @@ from dataclasses import dataclass, field
 
 from serde.json import to_json
 
-from dataforge.datasets import AnnotatedDatasetUnion, RobocapConfig
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.datasets.robocap import RobocapConfig
 
 
 @dataclass

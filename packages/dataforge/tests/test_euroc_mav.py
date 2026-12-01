@@ -21,9 +21,9 @@ from numpy import ndarray
 
 from dataforge import paths, schema
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, follow_frame
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.asl import AslDataset, StereoFrames, pair_stereo
 from dataforge.datasets.asl_euroc import FOLLOW, EurocConfig, read_imu_sensor, read_sensor_cameras
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
 

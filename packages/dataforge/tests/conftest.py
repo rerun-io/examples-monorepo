@@ -215,7 +215,7 @@ def assert_raw_root_guarded(command: str, source: object, tmp_path: Path, monkey
     from its own test module with a source of the type its ``convert`` accepts;
     the guard runs first, so the source only has to have that type.
     """
-    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.registry import dataset_defaults
     from dataforge.identity import SequenceIdentity
 
     raw: Path = tmp_path / "raw"
