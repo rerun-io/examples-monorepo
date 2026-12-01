@@ -489,7 +489,14 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         camera's stream — one bad file must not lose the rest of a session.
         """
         target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
+        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
         if writing.should_skip(target, force=force):
+            if not metadata_target.exists():
+                # Which shift the base's IMU stamps carry is not known here: a legacy base carries CAMERA_TO_IMU_OFFSET_NS.
+                print(
+                    f"  warning: {target} has no sensor_metadata layer; reconvert it with --force, or run "
+                    "dataforge-robocap-calibration for a legacy session"
+                )
             print(f"skip {identity.sequence_key} → {target}")
             return target
 
@@ -519,11 +526,6 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
             )
         segment_starts_ns: dict[int, int] = {segment: min(epochs.values()) for segment, epochs in segment_epochs.items() if epochs}
         ordered_segment_starts_ns: list[int] = [segment_starts_ns[segment] for segment in sorted(segment_starts_ns)]
-
-        camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
-        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
-        with self.layer_recording(identity, paths.SENSOR_METADATA_LAYER, metadata_target) as recording:
-            self.log_sensor_metadata(recording, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
         with writing.atomic_recording(
             target,
@@ -561,6 +563,10 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 num_timed_segments=len(segment_starts_ns),
                 segment_starts_ns=ordered_segment_starts_ns,
             )
+            # Last, inside the base's block: the metadata describes this base, so it is published only once the base is written.
+            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
+            with self.layer_recording(identity, paths.SENSOR_METADATA_LAYER, metadata_target) as metadata:
+                self.log_sensor_metadata(metadata, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
         print(f"done {identity.sequence_key} → {target} ({len(camera_names)} cameras, {len(source.segments)} segments, {max(frames_per_camera.values())} frames)")
         return target

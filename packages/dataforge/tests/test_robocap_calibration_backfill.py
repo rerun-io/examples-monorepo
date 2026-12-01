@@ -98,8 +98,8 @@ def test_registration_restores_saved_sensor_metadata_after_a_catalog_restart(tmp
         assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
 
 
-def test_rerunning_the_backfill_rewrites_its_own_untyped_layer_as_typed_records(tmp_path: Path) -> None:
-    """The migration path for legacy sessions: the previous release wrote the legacy shift as an untyped column."""
+def test_the_backfill_refuses_its_own_untyped_layer_and_leaves_it_registered(tmp_path: Path) -> None:
+    """No fallback, not even for the backfill: a session its previous release wrote untyped is reconverted."""
     device: str = "f408193e6447b3b0"
     segment: str = f"robocap__{device}__s00000015"
     write_factory(tmp_path, device)
@@ -113,7 +113,9 @@ def test_rerunning_the_backfill_rewrites_its_own_untyped_layer_as_typed_records(
         client: CatalogClient = server.client()
         dataset: DatasetEntry = client.get_dataset("robocap")
         dataset.register([old_layer.as_uri()], layer_name="sensor_metadata").wait()
-        main(Config(catalog_url=server.url(), root=tmp_path, output_dir=tmp_path / "calibration", segments=(segment,)))
+        with pytest.raises(ValueError, match=rf"{segment}: .*applied_time_shift_ns.*rewrite"):
+            main(Config(catalog_url=server.url(), root=tmp_path, output_dir=tmp_path / "calibration", segments=(segment,)))
         table = dataset.filter_contents(["/world/rig_00/imu_00"]).reader(index=None).to_arrow_table()
-        assert ImuTimeShift.from_catalog(table, "/world/rig_00/imu_00").applied_ns == -14_902_432
-        assert "/world/rig_00/imu_00:applied_time_shift_ns" not in table.column_names, "the typed layer replaced the untyped one"
+        assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
+        assert not (tmp_path / "calibration").exists()
+

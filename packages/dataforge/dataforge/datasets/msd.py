@@ -1,4 +1,4 @@
-"""Monado SLAM Datasets (MSD): download-on-demand VR headset captures → a base and a gt rrd per sequence.
+"""Monado SLAM Datasets (MSD): download-on-demand VR headset captures → a base, a gt and a sensor_metadata rrd per sequence.
 
 Upstream is the HuggingFace dataset ``collabora/monado-slam-datasets`` (CC-BY 4.0),
 a tree of per-sequence zip archives::
@@ -68,7 +68,7 @@ from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import group_archives, open_member_reader, remove_tree, resolve_seven_zip
-from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, load_calibration, parse_calibration, parse_imu_noise
+from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, parse_calibration, parse_imu_noise
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.msd_layers import (
     GT_SIDECAR_NAME,
@@ -352,7 +352,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         """Fetch the device's ``calibration.json`` into ``root`` and return where it landed.
 
         The one place the calibration is pulled from the hub: ``download`` calls
-        it to have the file up front, and ``calibration()`` calls it when a
+        it to have the file up front, and ``calibration_file()`` calls it when a
         ``convert`` runs against a scratch dir that ``download`` never touched.
         """
         transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
@@ -363,20 +363,9 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         local_path: Path = self.config.root / self.calibration_path
         return local_path if local_path.is_file() else self.fetch_calibration()
 
-    def calibration(self) -> tuple[CalibratedCamera, ...]:
-        """Load and validate the device calibration's cameras.
-
-        The camera count is checked against the device table here rather than at
-        each use: a file that lists a different number of cameras is the wrong
-        file or a corpus change, and either way the per-camera loop below would
-        otherwise walk off the end of one list or quietly ignore a camera.
-        """
-        return load_calibration(self.calibration_file(), expected_cameras=self.device.num_cameras)
-
-    def imu_noise(self, data: bytes | None = None) -> ImuCalibration:
-        """The headset IMU's noise model from the same ``calibration.json`` (``data``: bytes the caller already read)."""
-        path: Path = self.calibration_file()
-        return parse_imu_noise(path.read_bytes() if data is None else data, origin=str(path), label=f"MSD {self.config.device}: basalt {self.calibration_path}")
+    def imu_noise(self, path: Path, data: bytes) -> ImuCalibration:
+        """The headset IMU's noise model from ``data``, the bytes of its ``calibration.json`` at ``path``."""
+        return parse_imu_noise(data, origin=str(path), label=f"MSD {self.config.device}: basalt {self.calibration_path}")
 
     def download(self) -> None:
         """Fetch the calibration, prove the machine can encode, and print the plan.
@@ -558,7 +547,8 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                 )
             if not metadata_done:
                 with writing.atomic_write(locations.metadata_target) as staged_metadata:
-                    write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise())
+                    calibration: Path = self.calibration_file()
+                    write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise(calibration, calibration.read_bytes()))
                 print(f"rebuilt sensor_metadata {identity.sequence_key} → {locations.metadata_target} (from the calibration, no archive)")
             return locations.target
         if base_done:
@@ -571,11 +561,10 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             resolve_seven_zip()
         self.enforce_raw_budget(source, locations.archives)
         # One read of the calibration for the cameras and the IMU; an invalid block fails here, not after an hour of fetch and encode.
-        calibration_bytes: bytes = self.calibration_file().read_bytes()
-        cameras: tuple[CalibratedCamera, ...] = parse_calibration(
-            calibration_bytes.decode(), origin=str(self.calibration_file()), expected_cameras=self.device.num_cameras
-        )
-        noise: ImuCalibration = self.imu_noise(calibration_bytes)
+        calibration: Path = self.calibration_file()
+        calibration_bytes: bytes = calibration.read_bytes()
+        cameras: tuple[CalibratedCamera, ...] = parse_calibration(calibration_bytes.decode(), origin=str(calibration), expected_cameras=self.device.num_cameras)
+        noise: ImuCalibration = self.imu_noise(calibration, calibration_bytes)
         self.warn_on_follow_frame(cameras)
 
         on_disk: int = sum(1 for archive in locations.archives if archive.is_file())

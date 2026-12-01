@@ -1,4 +1,4 @@
-"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, and on request a derived panorama layer.
+"""Insta360 dual-fisheye ``.insv`` clips: one base recording per clip, a sensor_metadata layer for a profiled body, and on request a derived panorama layer.
 
 The base is ``insta360_io.InsvReader``'s chunk stream (packages/insta360-io; the reader's module docstring states its
 entities, the device profile and the clock) with ``entity_path`` the rig ``/world/rig_00`` and ``timeline_name``

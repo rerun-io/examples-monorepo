@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{
     Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, ListArray, RecordBatch,
     StringArray, UInt8Array,
@@ -539,32 +539,53 @@ fn string(statics: &Statics, key: &str) -> Result<String> {
     ensure!(values.len() == 1, "{key}: expected one string");
     Ok(values.value(0).into())
 }
-/// Fails on an untyped column an unmigrated layer carries in place of a typed record; readers never read it.
-fn refuse_untyped(statics: &Statics, typed: &str, untyped: &str) -> Result<()> {
-    ensure!(
-        statics.contains_key(typed) || !statics.contains_key(untyped),
-        "{untyped} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
-        typed
-            .rsplit_once(':')
-            .map_or(typed, |(archetype, _)| archetype)
-    );
+/// Fails on the untyped columns an unmigrated layer carries in place of a typed record; readers never read them.
+fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<()> {
+    if statics.contains_key(typed) {
+        return Ok(());
+    }
+    if let Some(column) = untyped.iter().find(|column| statics.contains_key(*column)) {
+        bail!(
+            "{column} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
+            typed
+                .rsplit_once(':')
+                .map_or(typed, |(archetype, _)| archetype)
+        );
+    }
     Ok(())
 }
 /// The world's gravity magnitude, `simplecv.Gravity` on `/world` (finite and positive); `None` when the recording states none.
 fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
     let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
-    refuse_untyped(statics, &key, &format!("{IMU}:gravity_ms2"))?;
-    let magnitude = optional_number(statics, &key)?;
+    refuse_untyped(statics, &key, &[format!("{IMU}:gravity_ms2")])?;
+    if !statics.contains_key(&key) {
+        return Ok(None);
+    }
+    // float64 m/s², as Python reads it; a cast would accept an integer column.
+    let magnitude = flat(statics, &key)?;
+    let magnitude = magnitude
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .with_context(|| format!("{key}: expected float64 m/s²"))?;
     ensure!(
-        magnitude.is_none_or(|g| g > 0.0),
-        "{key}: gravity must be finite and positive, got {magnitude:?}"
+        magnitude.len() == 1 && magnitude.value(0).is_finite() && magnitude.value(0) > 0.0,
+        "{key}: expected one finite, positive gravity magnitude"
     );
-    Ok(magnitude)
+    Ok(Some(magnitude.value(0)))
 }
 /// The shift conversion already added to the IMU stamps, `simplecv.ImuTimeShift:applied_ns`.
 fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
     let key = format!("{IMU}:simplecv.ImuTimeShift:applied_ns");
-    refuse_untyped(statics, &key, &format!("{IMU}:applied_time_shift_ns"))?;
+    refuse_untyped(
+        statics,
+        &key,
+        &[
+            "applied_time_shift_ns",
+            "time_shift_source",
+            "time_shift_spread_ns",
+        ]
+        .map(|column| format!("{IMU}:{column}")),
+    )?;
     ensure!(
         statics.contains_key(&key),
         "IMU states no applied time shift ({key}); 0 when none was applied"
@@ -716,6 +737,25 @@ mod tests {
                 BTreeMap::from([(format!("{IMU}:simplecv.ImuTimeShift:applied_ns"), value)]);
             assert!(applied_imu_shift_ns(&statics).is_err());
         }
+    }
+
+    #[test]
+    fn any_untyped_shift_column_is_refused_with_the_fix() {
+        let source: ArrayRef = Arc::new(StringArray::from(vec!["legacy"]));
+        let statics = BTreeMap::from([(format!("{IMU}:time_shift_source"), source)]);
+        let error = applied_imu_shift_ns(&statics).unwrap_err().to_string();
+        assert!(
+            error.contains("time_shift_source") && error.contains("rewrite"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_integer_gravity_is_refused() {
+        let integer: ArrayRef = Arc::new(Int64Array::from(vec![10]));
+        let statics =
+            BTreeMap::from([(format!("{WORLD}:simplecv.Gravity:magnitude_ms2"), integer)]);
+        assert!(gravity_ms2(&statics).is_err());
     }
 
     #[test]
