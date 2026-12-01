@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 canonical-viewer-extension.workspace = true
 depth-video-viewer.workspace = true
+lens-viewer.workspace = true
 gsplat-viewer.workspace = true
 re_log.workspace = true
 re_viewer.workspace = true

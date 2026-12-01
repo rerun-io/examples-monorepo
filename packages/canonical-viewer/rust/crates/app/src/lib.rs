@@ -11,6 +11,7 @@ use canonical_viewer_extension::{Extension, wgpu};
 pub const EXTENSIONS: &[Extension] = &[
     gsplat_viewer::setup::EXTENSION,
     depth_video_viewer::EXTENSION,
+    lens_viewer::EXTENSION,
 ];
 
 /// Point the patched `re_viewer`'s hooks at [`EXTENSIONS`]; call once, before the viewer starts.
