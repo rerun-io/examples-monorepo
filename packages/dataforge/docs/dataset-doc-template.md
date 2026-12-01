@@ -7,7 +7,7 @@ exoego ports"; state only how this dataset applies them.
 
 ## Source
 
-- Upstream release, mirror and pinned revision; license or access gate.
+- Upstream release, mirror and pinned revision; access gate.
 - Catalog name, sample catalog name and recording identity.
 - Capture and episode properties, including `source_revision` and `clock_source`.
 - Camera-source metadata, written only through `logging_toolkit.log_camera_source`. Every

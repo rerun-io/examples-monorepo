@@ -200,7 +200,7 @@ perspective projection and midpoint construction do not commute.
 
 ## Parity with simplecv
 
-Measured 2026-09-25 on pablo-dl-server. The reference is simplecv's own rrds
+Measured 2026-09-25. The reference is simplecv's own rrds
 (`<simplecv reference root>/assembly101/all/<seq>.rrd`). A fresh run of
 `tools/batch_raw_to_rrd.py assembly101` from simplecv `main` @ 34ee7f4c (prod env, local layout) gives the
 same values. dataforge ran `dataforge-convert assembly101` @ bef78372 in its prod env. Rows match by
@@ -229,7 +229,7 @@ Read `<output_root>/timing/convert.jsonl` with `dataforge.timing.load_records(pa
 `write:base`, `write:hand_pose` and `write:actions`; `remux` is nested in base. No transcode stage runs.
 Capture length is the longest stream / 60.
 
-**Baseline vs dataforge**, 2026-09-25, pablo-dl-server, prod envs, one process per sequence (dataforge: one
+**Baseline vs dataforge**, 2026-09-25, prod envs, one process per sequence (dataforge: one
 process for both), inputs on local NVMe. simplecv has no preprocessing step for Assembly101: its loaders
 read the 720p mirror directly (the mirror was built outside the repo), so the baseline is its conversion
 alone. simplecv time = its batch timer ("Total time taken"), dataforge time = `total_s`; neither includes
