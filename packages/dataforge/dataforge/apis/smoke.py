@@ -12,9 +12,9 @@ from dataclasses import dataclass, field
 from time import perf_counter
 
 from dataforge.apis import convert, download, register
+from dataforge.datasets.base import DataforgeDatasetConfig
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
-from dataforge.datasets.base import DataforgeDatasetConfig
 
 
 @dataclass
