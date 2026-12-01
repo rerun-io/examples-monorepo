@@ -45,10 +45,16 @@ pub(super) fn load(url: &str, segment: &str, limit: Option<usize>) -> Result<Rep
         .strip_prefix("rerun+")
         .filter(|s| s.starts_with("http://"))
         .context("expected rerun+http://host:port")?;
+    // dataforge-register names the catalog dataset dataforge-<prefix>; RoboCap keeps the shared catalog's own name.
+    let entry = if dataset == "robocap" {
+        dataset.to_owned()
+    } else {
+        format!("dataforge-{dataset}")
+    };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(load_async(endpoint, dataset, segment, limit))
+        .block_on(load_async(endpoint, &entry, segment, limit))
 }
 
 fn request<T>(body: T, dataset: &str) -> Result<tonic::Request<T>> {

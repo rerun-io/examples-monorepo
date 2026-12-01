@@ -27,8 +27,8 @@ from slam_rs.reference import (
 
 def test_benchmarks_hold_ten_msd_eleven_euroc_and_twenty_tum_vi_segments(benchmarks: Benchmarks) -> None:
     assert len(benchmarks.segments) == 41
-    assert sum(segment.dataset_name == "euroc" for segment in benchmarks.segments) == 11
-    assert sum(segment.dataset_name == "tum-vi" for segment in benchmarks.segments) == 20
+    assert sum(segment.dataset_name == "dataforge-euroc" for segment in benchmarks.segments) == 11
+    assert sum(segment.dataset_name == "dataforge-tum-vi" for segment in benchmarks.segments) == 20
     assert benchmarks.schema_version == 1
 
 
@@ -58,7 +58,7 @@ def test_the_tiers_are_the_ones_the_plan_names(benchmarks: Benchmarks) -> None:
     ]
     assert len(benchmarks.in_tier("euroc")) == 11
     assert len(benchmarks.in_tier("tumvi")) == 20
-    assert {segment.dataset_name for segment in benchmarks.in_tier("smoke")} == {"msd-index", "msd-g2"}
+    assert {segment.dataset_name for segment in benchmarks.in_tier("smoke")} == {"dataforge-msd-index", "dataforge-msd-g2"}
 
 
 def test_any_robocap_session_of_the_device_replays_without_a_reference(benchmarks: Benchmarks, settings: SlamConfig) -> None:
@@ -236,7 +236,7 @@ def test_malformed_toml_is_refused_with_the_file_name(tmp_path: Path) -> None:
 
 def test_dataset_settings_cover_unlisted_odyssey_and_preserve_holdouts(benchmarks: Benchmarks, settings: SlamConfig) -> None:
     assert {dataset.name for dataset in settings.datasets} == {
-        "msd-index", "msd-g2", "msd-odyssey", "euroc", "tum-vi", "tartanair-pinhole", "tartanair-fisheye", "insta360",
+        "dataforge-msd-index", "dataforge-msd-g2", "dataforge-msd-odyssey", "dataforge-euroc", "dataforge-tum-vi", "dataforge-tartanair-pinhole", "dataforge-tartanair-fisheye", "dataforge-insta360",
     }
     assert sum(segment.hold_out for segment in benchmarks.segments) == 2
     assert {segment.segment_id.split("__")[-1].split("_")[0] for segment in benchmarks.in_tier("release")} == {"MIO07", "MGO07", "MIO14"}
@@ -284,7 +284,7 @@ def test_baseline_duplicates_include_host(settings: SlamConfig, host: str, dupli
 
 def test_euroc_has_its_own_tier_with_every_sequence_and_no_baseline_yet(benchmarks: Benchmarks) -> None:
     """RootSLAM's EMH/EV1/EV2 groups: all eleven sequences in the ``euroc`` tier, with no baseline yet."""
-    euroc: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "euroc"]
+    euroc: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "dataforge-euroc"]
     assert [segment.segment_id.removeprefix("euroc__")[:5] for segment in euroc] == [
         "MH_01", "MH_02", "MH_03", "MH_04", "MH_05", "V1_01", "V1_02", "V1_03", "V2_01", "V2_02", "V2_03",
     ]
@@ -293,12 +293,12 @@ def test_euroc_has_its_own_tier_with_every_sequence_and_no_baseline_yet(benchmar
 
 def test_euroc_and_tum_vi_record_the_device_clock_in_video_time(settings: SlamConfig) -> None:
     """dataforge's euroc and tum-vi keep the dataset's own stamps on ``video_time``; MSD's are relative to the capture start."""
-    assert {dataset.name for dataset in settings.datasets if dataset.video_time_is_absolute} == {"euroc", "tum-vi"}
+    assert {dataset.name for dataset in settings.datasets if dataset.video_time_is_absolute} == {"dataforge-euroc", "dataforge-tum-vi"}
 
 
 def test_tum_vi_has_its_own_tier_with_rootslams_four_groups_and_no_baseline(benchmarks: Benchmarks) -> None:
     """RootSLAM's TC/TM/TR/TS: corridor 1-5, magistrale 1-6, room 1-6, slides 1-3, all in the ``tumvi`` tier."""
-    tumvi: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "tum-vi"]
+    tumvi: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "dataforge-tum-vi"]
     groups: dict[str, int] = {}
     for segment in tumvi:
         name: str = segment.segment_id.removeprefix("tum-vi__").rstrip("0123456789")
@@ -314,8 +314,8 @@ def test_tum_vi_config_differs_from_msd_only_where_rootslams_tumvi_config_does(s
     read by neither stack; it is copied as RootSLAM writes it. Plus RootSLAM's TUM-VI loop gates (Pablo, option a: loop
     settings per dataset; the values are pinned in config.rs). The rest is msdmg's.
     """
-    msd: dict = json.loads(settings.vio_config_text("msd-g2"))["value0"]
-    tumvi: dict = json.loads(settings.vio_config_text("tum-vi"))["value0"]
+    msd: dict = json.loads(settings.vio_config_text("dataforge-msd-g2"))["value0"]
+    tumvi: dict = json.loads(settings.vio_config_text("dataforge-tum-vi"))["value0"]
     assert tumvi.keys() - msd.keys() == {
         "backend.loop_closing.pnp_min_inliers",
         "backend.loop_closing.reprojected_pnp_min_inliers",
@@ -334,8 +334,8 @@ def test_tum_vi_config_differs_from_msd_only_where_rootslams_tumvi_config_does(s
 def test_euroc_config_differs_from_msd_only_in_sensor_facts(settings: SlamConfig) -> None:
     """A pinhole rig has no fisheye circle to mask, its recall patch norms are RootSLAM's EuRoC values, and so are its loop
     gates (Pablo, option a; the values are pinned in config.rs)."""
-    msd: dict = json.loads(settings.vio_config_text("msd-g2"))["value0"]
-    euroc: dict = json.loads(settings.vio_config_text("euroc"))["value0"]
+    msd: dict = json.loads(settings.vio_config_text("dataforge-msd-g2"))["value0"]
+    euroc: dict = json.loads(settings.vio_config_text("dataforge-euroc"))["value0"]
     assert {key for key in msd if msd[key] != euroc[key]} == {
         "config.optical_flow_image_safe_radius",
         "config.optical_flow_recall_max_patch_norms",
@@ -372,7 +372,7 @@ def test_runtime_settings_refuse_unknown_keys_and_wrong_types_with_path(tmp_path
 
 def test_benchmarks_refuse_an_unknown_dataset_with_table_and_path(settings: SlamConfig, tmp_path: Path) -> None:
     broken: Path = tmp_path / "unknown-dataset.toml"
-    broken.write_text(BENCHMARKS_PATH.read_text().replace('dataset_name = "msd-index"', 'dataset_name = "missing"', 1))
+    broken.write_text(BENCHMARKS_PATH.read_text().replace('dataset_name = "dataforge-msd-index"', 'dataset_name = "missing"', 1))
     with pytest.raises(ValueError, match="unknown-dataset.toml.*segment.*missing"):
         load_benchmarks(settings, broken)
 

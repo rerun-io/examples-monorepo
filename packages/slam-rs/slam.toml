@@ -5,29 +5,29 @@ schema_version = 2
 catalog_url = "rerun+http://127.0.0.1:51235"
 
 [[dataset]]
-name = "msd-index"
+name = "dataforge-msd-index"
 vio_config = "configs/msdmi_config.json"
 
 [[dataset]]
-name = "msd-g2"
+name = "dataforge-msd-g2"
 vio_config = "configs/msdmg_config.json"
 
 [[dataset]]
-name = "msd-odyssey"
+name = "dataforge-msd-odyssey"
 vio_config = "configs/msdmo_config.json"
 
 # EuRoC MAV (RootSLAM's EMH/EV1/EV2) as dataforge's euroc conversion of the raw ASL tree: radtan stereo, Basalt's
 # EuRoC IMU model (docs/reproduce.md has the A/B), the dataset's own clock on video_time. The conversion keeps only frames both cameras
 # share, so framesets match exactly.
 [[dataset]]
-name = "euroc"
+name = "dataforge-euroc"
 vio_config = "configs/euroc_config.json"
 video_time_is_absolute = true
 
 # TUM-VI 512x512 16-bit (RootSLAM's TC/TM/TR/TS) as dataforge's tum-vi conversion: KB4 stereo, imu_config.yaml's noise
 # model, the dataset's own clock on video_time. The conversion keeps only frames both cameras share, so framesets match exactly.
 [[dataset]]
-name = "tum-vi"
+name = "dataforge-tum-vi"
 vio_config = "configs/tumvi_config.json"
 video_time_is_absolute = true
 
@@ -42,15 +42,16 @@ calibration = "configs/robocap_calib_downscale3.json"
 # differences: `optical_flow_matching_default_depth` is 10.0 for pinhole and 2.0 for fisheye (the
 # pinhole value was raised because the 2 m default lost the stereo matches on the OldTown street scene).
 [[dataset]]
-name = "tartanair-pinhole"
+name = "dataforge-tartanair-pinhole"
 vio_config = "configs/tartanair_pinhole_config.json"
 
 [[dataset]]
-name = "tartanair-fisheye"
+name = "dataforge-tartanair-fisheye"
 vio_config = "configs/tartanair_fisheye_config.json"
 
-# Insta360 X4 Air (dataforge insta360, mei_v6 cameras) as a plain two-lens rig. The name is the segment-id prefix
-# (`insta360__<clip>`), which is how replay and catalog_layer find a segment's dataset.
+# Insta360 X4 Air (dataforge insta360, mei_v6 cameras) as a plain two-lens rig. A [[dataset]] name is the catalog dataset
+# dataforge-register makes: `dataforge-` and the segment-id prefix (`insta360__<clip>`), which is how replay and
+# catalog_layer find a segment's dataset.
 [[dataset]]
-name = "insta360"
+name = "dataforge-insta360"
 vio_config = "configs/insta360_native_config.json"
