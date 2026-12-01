@@ -3416,6 +3416,17 @@ platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 pytorch-gpu = ">=2.12,<2.13"
 cuda-version = "13.0.*"
 
+[feature.dataforge-soma-x]
+# The SOMA-X step of dataforge: a GPU step that reads a segment's pose layer and writes its hand_mesh layer
+# (SOMA-X hands fitted to the source's MANO meshes). dataforge itself stays CPU-only.
+platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
+
+[feature.dataforge-soma-x.tasks.dataforge-soma-x]
+cmd = "python tools/apps/soma_x.py"
+cwd = "packages/dataforge"
+description = "Write the hand_mesh layer (SOMA-X hands at XLO, joints, parameters, fit errors) of segments from their pose layers"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
+
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
 # Decodes the JPEG bytes of VRS image records straight to YUV planes (HOT3D);
@@ -4920,6 +4931,25 @@ dataforge-cuda-dev = { features = [
     "ffmpeg",
     "torchcodec",
 ], solve-group = "stages", no-default-feature = true }
+dataforge-soma-x = { features = [
+    "common",
+    "dataforge",
+    "dataforge-cuda",
+    "soma-runtime",
+    "dataforge-soma-x",
+    "ffmpeg",
+    "torchcodec",
+], solve-group = "dataforge-soma-x", no-default-feature = true }
+dataforge-soma-x-dev = { features = [
+    "common",
+    "dataforge",
+    "dataforge-cuda",
+    "soma-runtime",
+    "dataforge-soma-x",
+    "dev",
+    "ffmpeg",
+    "torchcodec",
+], solve-group = "dataforge-soma-x", no-default-feature = true }
 handtrack = { features = [
     "catalog-common",
     "rerun-prerelease",

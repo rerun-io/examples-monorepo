@@ -8,6 +8,7 @@ from hub_fake import HubStore
 
 from dataforge import transports
 from dataforge.transports import (
+    FetchJob,
     FetchReport,
     FileIntegrity,
     HfFileInfo,
@@ -15,6 +16,8 @@ from dataforge.transports import (
     StaleLocalFile,
     content_digest,
     extract_zip_members,
+    fetch_verified,
+    fetch_verified_many,
     hf_fetch,
     hf_fetch_verified,
     hf_lfs_files,
@@ -208,6 +211,76 @@ def test_http_fetch_retries_a_stalled_transfer_and_resumes_it(
     assert dest.read_bytes() == PAYLOAD
     assert [entry.range_header for entry in archive.served if entry.method == "GET"] == [None, f"bytes={len(PAYLOAD) // 2}-"]
     assert "attempt 1/4 stalled" in capsys.readouterr().out, "a silent retry looks like a slow link"
+
+
+@pytest.mark.integration
+def test_fetch_verified_hashes_in_flight_and_never_reads_the_file_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a network share, a read-back hash doubles the traffic of every download: the digest comes from the stream."""
+    monkeypatch.setattr(transports, "content_digest", lambda *_: pytest.fail("the staged file was read back to hash it"))
+    dest: Path = tmp_path / "episodes" / "file.bin"
+    expected: FileIntegrity = FileIntegrity(len(PAYLOAD), "sha256", hashlib.sha256(PAYLOAD).hexdigest())
+    with serve({FILE_PATH: PAYLOAD}) as archive:
+        assert fetch_verified(f"{archive.base_url}{FILE_PATH}", dest, expected, timeout_s=5.0) is True
+    assert dest.read_bytes() == PAYLOAD and (dest.stat().st_mode & 0o777) == 0o644
+    assert list(dest.parent.iterdir()) == [dest], "no staged file is left behind"
+
+
+@pytest.mark.integration
+def test_fetch_verified_resumes_a_staged_prefix_and_its_digest_covers_it(tmp_path: Path) -> None:
+    dest: Path = tmp_path / "file.bin"
+    dest.with_name("file.bin.part").write_bytes(PAYLOAD[:4_096])
+    expected: FileIntegrity = FileIntegrity(len(PAYLOAD), "sha256", hashlib.sha256(PAYLOAD).hexdigest())
+    with serve({FILE_PATH: PAYLOAD}) as archive:
+        fetch_verified(f"{archive.base_url}{FILE_PATH}", dest, expected, timeout_s=5.0)
+    assert dest.read_bytes() == PAYLOAD
+    assert [entry.range_header for entry in archive.served if entry.method == "GET"] == ["bytes=4096-"]
+
+
+@pytest.mark.integration
+def test_fetch_verified_restarted_by_a_server_that_ignores_the_range_hashes_only_the_new_copy(tmp_path: Path) -> None:
+    dest: Path = tmp_path / "file.bin"
+    dest.with_name("file.bin.part").write_bytes(b"x" * 1_000)  # not even a prefix of the file: a restart must drop it from the digest
+    expected: FileIntegrity = FileIntegrity(len(PAYLOAD), "sha256", hashlib.sha256(PAYLOAD).hexdigest())
+    with serve({FILE_PATH: PAYLOAD}, honor_ranges=False) as archive:
+        fetch_verified(f"{archive.base_url}{FILE_PATH}", dest, expected, timeout_s=5.0)
+    assert dest.read_bytes() == PAYLOAD
+
+
+@pytest.mark.integration
+def test_fetch_verified_keeps_bytes_that_differ_aside_and_never_publishes_them(tmp_path: Path) -> None:
+    dest: Path = tmp_path / "file.bin"
+    expected: FileIntegrity = FileIntegrity(len(PAYLOAD), "sha256", "0" * 64)
+    with serve({FILE_PATH: PAYLOAD}) as archive, pytest.raises(IntegrityError, match="sha256"):
+        fetch_verified(f"{archive.base_url}{FILE_PATH}", dest, expected, timeout_s=5.0)
+    assert not dest.exists()
+    assert [path.name for path in tmp_path.iterdir()] == ["file.bin.part.corrupt-0"], "kept for a look, and a rerun fetches afresh"
+
+
+@pytest.mark.integration
+def test_fetch_verified_many_fetches_in_parallel_skips_complete_files_and_counts_both(tmp_path: Path) -> None:
+    bodies: dict[str, bytes] = {f"/{name}.bin": PAYLOAD[: 1_000 * (index + 1)] for index, name in enumerate("abcdef")}
+    (tmp_path / "a.bin").write_bytes(bodies["/a.bin"])
+    report: FetchReport = FetchReport()
+    with serve(bodies) as archive:
+        jobs: list[FetchJob] = [
+            FetchJob(f"{archive.base_url}{path}", tmp_path / path[1:], FileIntegrity(len(body), "sha256", hashlib.sha256(body).hexdigest()))
+            for path, body in bodies.items()
+        ]
+        fetch_verified_many(jobs, workers=3, report=report, timeout_s=5.0)
+    assert all((tmp_path / path[1:]).read_bytes() == body for path, body in bodies.items())
+    assert (report.fetched, report.skipped) == (5, 1)
+    assert report.fetched_bytes == sum(len(body) for path, body in bodies.items() if path != "/a.bin")
+
+
+@pytest.mark.integration
+def test_fetch_verified_many_raises_the_first_failure(tmp_path: Path) -> None:
+    bodies: dict[str, bytes] = {"/a.bin": PAYLOAD, "/b.bin": PAYLOAD}
+    with serve(bodies) as archive, pytest.raises(IntegrityError):
+        fetch_verified_many(
+            [FetchJob(f"{archive.base_url}/a.bin", tmp_path / "a.bin", FileIntegrity(len(PAYLOAD), "sha256", "0" * 64)),
+             FetchJob(f"{archive.base_url}/b.bin", tmp_path / "b.bin", FileIntegrity(len(PAYLOAD), "sha256", hashlib.sha256(PAYLOAD).hexdigest()))],
+            workers=2, report=FetchReport(), timeout_s=5.0,
+        )  # fmt: skip
 
 
 # ── http_index ────────────────────────────────────────────────────────────

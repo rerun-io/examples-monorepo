@@ -58,7 +58,7 @@ GSI ships `manifest.json` and two Rerun recordings per episode. Paths after a re
 | | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
 | --- | --- | --- | --- | --- | --- |
 | ⚠️ | `manifest.json` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:capture:*`: `category`, `gsi_source_release`, `gsi_rrd_contract`, `gsi_privacy_status`, `hands_rrd_sha256`, `slam_rrd_sha256`; file paths and sizes only drive the download; caption, duration and view count repeat `hands.rrd` |
-| ✅ | `<episode>/hands.rrd: /camera/<view>/image`, `VideoStream` | H.265 (`hev1`), 30 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (H.265) | `/world/rig_00/cam_NN/pinhole/video`, samples unchanged; `is_keyframe` derived again from the samples (`fix_keyframe`) |
+| ✅ | `<episode>/hands.rrd: /camera/<view>/image`, `VideoStream` | H.265 (`hev1`), 30 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (H.265) | `/world/rig_00/cam_NN/pinhole/video`, samples unchanged; the retime map nulls GSI's `is_keyframe=false` cells, so only keyframes carry the flag |
 | ✅ | `<episode>/hands.rrd: /camera/<view>/image`, `Pinhole` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` | `/world/rig_00/cam_NN/pinhole`: K, resolution and image-plane distance as shipped, `camera_xyz` FLU → RDF |
 | ✅ | `<episode>/hands.rrd: /camera/<view>`, `Transform3D` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/cam_NN`: `rig_T_cam` between RDF frames (see Frames) |
 | ✅ | `<episode>/hands.rrd: /hand/<side>/keypoints3d`, `Points3D` | 30 Hz, per frame | pose · projections | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/gt/coco133_xyz` slots 91-132, world frame; `projections`: `cam_NN/pinhole/coco133_uv_projected`; joint 0 is the translation of `/world/gt/hands/<side>/wrist` |
@@ -67,11 +67,11 @@ GSI ships `manifest.json` and two Rerun recordings per episode. Paths after a re
 | ⚠️ | `<episode>/hands.rrd: /meta/calibration`, `AnyValues` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:gsi_calibration:*`; `K`, `resolution`, `views` and the view transforms left out: the cameras state them |
 | ❌ | `<episode>/hands.rrd: /`, `AnnotationContext` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`AnnotationContext`* | Replaced by the shared COCO-133 context |
 | ✅ | `<episode>/hands.rrd: /` `ViewCoordinates`, `/__properties` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `ViewCoordinates` FLU (GSI's world); `property:episode:*` and the `RecordingInfo` start time as shipped; the recording name is dataforge's |
-| ✅ | `<episode>/slam.rrd: /slam/rig`, `Transform3D` | 30 Hz, per frame | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `/world/rig_00` `world_T_rig` (the rig frame turned to RDF), dense `mat3x3` rows with a NaN row on a frame SLAM skips; its two `capture_time`-only rows are dropped; one trail segment per pose at `/world/runs/slam/trail` |
-| ✅ | `<episode>/slam.rrd: /slam/path`, `LineStrips3D` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `/world/runs/slam/trajectory` |
+| ✅ | `<episode>/slam.rrd: /slam/rig`, `Transform3D` | 30 Hz, per frame | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `/world/rig_00` `world_T_rig` (the rig frame turned to RDF), dense `mat3x3` rows with a NaN row on a frame SLAM skips; its two `capture_time`-only rows are dropped; the whole path and the trail (one row per camera frame) are drawn from it |
+| ❌ | `<episode>/slam.rrd: /slam/path`, `LineStrips3D` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`LineStrips3D`* | Base draws the whole path at `/world/runs/slam/trajectory` from the pose track, a point per camera frame (`path_indices`); GSI's path is the same per-frame track ([gsi-robocap.md](gsi-robocap.md#frames)) |
 | ✅ | `<episode>/slam.rrd: /slam/index`, `/slam/meta`, `AnyValues` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/runs/slam/{index,meta}`: `frame_idx`, `t_ns`, `matched`, `n_poses` arrays and a `json` string, as shipped |
 | ❌ | `<episode>/slam.rrd: /camera`, `/hand`, `Transform3D` | 30 Hz, per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | The same pose as `/slam/rig` (convert checks it for `/hand`) |
-| ❌ | `<episode>/slam.rrd: /slam/trail`, `LineStrips3D` | 30 Hz, per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`LineStrips3D`* | A rolling window precomputed on every row (the last 29 segments, about 1 s); base logs one segment per pose at `/world/runs/slam/trail` instead, which the blueprints show through the shared 10 s window |
+| ❌ | `<episode>/slam.rrd: /slam/trail`, `LineStrips3D` | 30 Hz, per frame | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`LineStrips3D`* | A rolling window precomputed on every row (the last 29 segments, about 1 s); base logs one row per camera frame at `/world/runs/slam/trail` instead (one per pose: GSI's SLAM is per frame), which the blueprints show through the shared 10 s window |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
@@ -107,16 +107,18 @@ named fields. The SLAM frame index (`/slam/index`) and the SLAM metadata (`/slam
 ## Layers and entities
 
 - `base`: the rig node (`schema_version`, `reference` = `cam_00`, `num_cameras`), six cameras (`name` = GSI's view,
-  `kind`, `camera_model` = `pinhole`, source keys), pinholes, H.265 samples, `world_T_rig`, the SLAM path and its
-  per-pose trail.
+  `kind`, `camera_model` = `pinhole`, source keys), pinholes, H.265 samples, `world_T_rig`, the whole path
+  and the trail, both from the pose track by the camera-frame rule.
 - `pose`: `/world/gt/coco133_xyz` (GSI's 21 joints per hand in COCO-133 slots, nothing derived, confidence 1.0 for
   every finite joint: GSI ships no score), `/world/gt/hands/<side>/{confidence,wrist,mano}`. `confidence` is GSI's
   `is_usable`; `wrist` puts joint 0 at the MANO `global_orient`; `mano` keeps GSI's record (rig frame).
 - `hand_mesh`: GSI's skinned MANO vertices in the world frame, on the frames GSI marks usable.
 - `projections`: `coco133_uv_projected` of every view, through its pinhole, NaN off the image.
-- The base is compacted with the object-store profile plus `fix_keyframe`. GSI logs `is_keyframe=false` on every
-  non-key sample, which Rerun 0.42 rejects (the flag is a sparse marker), and the optimizer then leaves the video
-  un-batched; `fix_keyframe` derives the flags from the H.265 samples.
+- The base streams GSI's chunks in one pass, in GSI's own layout (already GOP-sized, 66-132 samples a chunk): nothing is
+  materialized or re-chunked, so each video byte is read once and written once. GSI logs `is_keyframe=false` on every
+  non-key sample, which Rerun rejects (the flag is a sparse marker); the retime map nulls those cells, so only the
+  keyframes carry the flag (on the 100 smoke-100 episodes, the same flags `fix_keyframe` derived from the H.265 samples).
+  The retime is a chunk map rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline.
 - Default blueprint: the hands, frustums with their videos, the path (thin, dim) and the last 10 s of trail
   (`blueprints.trail_window_range`) in a view that rides the rig, beside the six
   views in eye, front and side pairs; each view shows its video, its `coco133_uv_projected` and both meshes. Table

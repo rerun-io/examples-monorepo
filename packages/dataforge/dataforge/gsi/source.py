@@ -6,7 +6,6 @@ without decoding a sample. ``read_episode`` reads the hands, the SLAM poses and 
 derived layers (``gsi_six_view_layers``). See docs/gsi-six-view.md.
 """
 
-import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +21,7 @@ from scipy.spatial.transform import Rotation
 from dataforge import hands, schema
 from dataforge.logging_toolkit import (
     FRAME_INDEX_FIELD,
+    VIDEO_KEYFRAME_COMPONENT,
     time_column,
 )
 
@@ -35,9 +35,6 @@ RUN_SOURCE: str = "slam"
 """``/world/runs/slam``: GSI's SLAM path, the only trajectory the release ships."""
 SIDES: tuple[hands.Side, ...] = ("left", "right")
 """GSI's two hands, ``/hand/<side>``."""
-OPTIMIZE: rrc.OptimizationProfile = dataclasses.replace(rrc.OptimizationProfile.OBJECT_STORE, fix_keyframe=True)
-"""Catalog compaction. GSI marks every non-key video sample ``is_keyframe=false``, which Rerun 0.42 rejects (the flag is a
-sparse marker) and then leaves the video un-batched; ``fix_keyframe`` derives the flags from the H.265 samples instead."""
 PINHOLE_COMPONENTS: list[str] = ["Pinhole:image_from_camera", "Pinhole:resolution", "Pinhole:camera_xyz", "Pinhole:image_plane_distance"]
 """What GSI logs for a pinhole on the entity that also carries its video."""
 FLU_R_RDF: Float64[ndarray, "3 3"] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -62,9 +59,25 @@ VIDEO_TIME_FIELD: pa.Field = (
 """Rerun-derived index field of the ``video_time`` duration timeline."""
 
 
+def keyframe_markers(flags: pa.ListArray) -> pa.ListArray:
+    """GSI's ``is_keyframe`` as markers: a ``true`` cell stays, a ``false`` cell becomes null (the row logs no flag).
+
+    GSI flags every sample, but Rerun reads the flag sparsely (a ``false`` is rejected, and the video is then left
+    un-batched). A lens cannot do this: its selector sees the flags inside the cells, so it could only make ``[null]``.
+    """
+    offsets: Int64[ndarray, "o"] = flags.offsets.to_numpy().astype(np.int64)  # into flags.values, which a slice keeps whole
+    values: pa.Array = flags.values.slice(int(offsets[0]), int(offsets[-1] - offsets[0]))
+    offsets = offsets - offsets[0]
+    present: Bool[ndarray, "v"] = values.fill_null(False).to_numpy(zero_copy_only=False).astype(bool)
+    first: Bool[ndarray, "r"] = present[np.minimum(offsets[:-1], len(present) - 1)] if len(present) else np.zeros(len(flags), dtype=bool)
+    keyframe: Bool[ndarray, "r"] = (np.diff(offsets) > 0) & first & flags.is_valid().to_numpy(zero_copy_only=False)
+    return pa.ListArray.from_arrays(pa.array(offsets, type=flags.offsets.type), values, type=flags.type, mask=pa.array(~keyframe))
+
+
 @dataclass(frozen=True, slots=True)
 class Retimer:
-    """Moves a GSI chunk onto the exoego clocks: ``video_time`` from the first frame, ``frame`` renamed ``frame_index``.
+    """Moves a GSI chunk onto the exoego clocks: ``video_time`` from the first frame, ``frame`` renamed ``frame_index``; and
+    keeps ``is_keyframe`` only on the keyframes (``keyframe_markers``).
 
     ``capture_time`` stays. ``source_frame`` goes: it is ``frame`` plus the episode's ``source_frame_start``; so does an SDK ``log_time``. Rows
     without a ``frame`` go too: ``slam.rrd`` logs two such poses besides its one pose per frame.
@@ -79,7 +92,8 @@ class Retimer:
             return [chunk]
         if "frame" not in batch.schema.names:
             return []
-        batch = batch.filter(batch.column("frame").is_valid())
+        if batch.column("frame").null_count:  # filter copies every column, video samples included: only when a row has to go
+            batch = batch.filter(batch.column("frame").is_valid())
         if batch.num_rows == 0:
             return []
         index: int = batch.schema.get_field_index("frame")
@@ -87,6 +101,9 @@ class Retimer:
         for dropped in ("source_frame", "log_time", "log_tick"):
             if dropped in batch.schema.names:
                 batch = batch.remove_column(batch.schema.get_field_index(dropped))
+        if VIDEO_KEYFRAME_COMPONENT in batch.schema.names:
+            at: int = batch.schema.get_field_index(VIDEO_KEYFRAME_COMPONENT)
+            batch = batch.set_column(at, batch.schema.field(at), keyframe_markers(batch.column(at)))
         capture: Int64[ndarray, "n"] = np.asarray(batch.column(schema.CAPTURE_TIMELINE).cast(pa.int64()))
         video_time: pa.Array = pa.array(capture - self.t0_ns, type=pa.duration("ns"))
         return rrc.Chunk.from_record_batch(batch.add_column(1, VIDEO_TIME_FIELD, video_time))  # after the row ids
@@ -118,12 +135,17 @@ def rdf_rig_T_cam_translation(translation: pa.FixedSizeListArray) -> pa.Array:
 
 
 def base_stream(hands_rrd: Path, slam_rrd: Path, t0_ns: int) -> rrc.LazyChunkStream:
-    """GSI's cameras, pinholes, videos and SLAM path at their exoego paths, retimed and turned to RDF; no sample is decoded.
+    """GSI's cameras, pinholes, videos and SLAM index and meta at their exoego paths, retimed and turned to RDF; no sample is decoded.
 
-    The rig pose is not here: ``write_base`` writes it dense, so a SLAM dropout gets its NaN row (exoego:v2).
+    One streaming pass in GSI's own chunk layout, which is already GOP-sized (66-132 samples per chunk): nothing is
+    materialized or re-chunked, so each video byte is read once and written once. The retime stays a chunk map
+    (``Retimer``): lenses read and write components only, and Rerun 0.44 has no lens or chunk call that reads, renames or
+    drops a timeline. The rig pose, the whole path and the trail are not here: ``write_base_layer`` writes them from the
+    pose track, the pose dense so that a SLAM dropout gets its NaN row (exoego:v2).
     """
     retimer: Retimer = Retimer(t0_ns)
-    cameras: rrc.LazyChunkStream = rrc.RrdReader(hands_rrd).stream().filter(content="/camera/**").flat_map(retimer)
+    # Each view's subtree, not ``/camera/**``: RoboCap-10k's one file also carries the rig pose on ``/camera`` itself.
+    cameras: rrc.LazyChunkStream = rrc.RrdReader(hands_rrd).stream().filter(content=[f"/camera/{view}/**" for view in VIEWS]).flat_map(retimer)
     pinholes, cameras = cameras.split(components=PINHOLE_COMPONENTS)
     pinholes = pinholes.map(renamed({f"/camera/{view}/image": schema.pinhole_path(RIG, cam) for cam, view in enumerate(VIEWS)}))
     pinholes = pinholes.lenses(rrc.MutateLens("Pinhole:camera_xyz", rrc.Selector(".").pipe(rdf_camera_xyz)), output_mode="forward_unmatched")
@@ -143,9 +165,11 @@ def base_stream(hands_rrd: Path, slam_rrd: Path, t0_ns: int) -> rrc.LazyChunkStr
         content=[schema.cam_path(RIG, cam) for cam in range(len(VIEWS))],
         output_mode="forward_unmatched",
     )
+
     run: str = schema.run_path(RUN_SOURCE)
-    slam: rrc.LazyChunkStream = rrc.RrdReader(slam_rrd).stream().filter(content=["/slam/path", "/slam/index", "/slam/meta"]).flat_map(retimer)
-    slam = slam.map(renamed({"/slam/path": schema.trajectory_path(RUN_SOURCE), "/slam/index": f"{run}/index", "/slam/meta": f"{run}/meta"}))
+    # GSI's /slam/path is not copied: write_base_layer draws the whole path from the pose track, a point per camera frame.
+    slam: rrc.LazyChunkStream = rrc.RrdReader(slam_rrd).stream().filter(content=["/slam/index", "/slam/meta"]).flat_map(retimer)
+    slam = slam.map(renamed({"/slam/index": f"{run}/index", "/slam/meta": f"{run}/meta"}))
     return rrc.LazyChunkStream.merge(pinholes, cameras, slam)
 
 
@@ -159,10 +183,10 @@ class Episode:
     """``video_time`` of each frame."""
     rig_keypoints: Float32[ndarray, "f 2 21 3"]
     """Both hands' 21 joints in GSI's order (COCO-WholeBody hand order), in GSI's rig frame (left_front, FLU)."""
-    rig_vertices: Float32[ndarray, "f 2 778 3"]
-    """Both MANO meshes as GSI skinned them, in the rig frame."""
-    faces: tuple[UInt32[ndarray, "t 3"], UInt32[ndarray, "t 3"]]
-    """Each hand's triangle list; GSI logs one per frame and they never change."""
+    rig_vertices: Float32[ndarray, "f 2 778 3"] | None
+    """Both MANO meshes as GSI skinned them, in the rig frame; None for a release without vertices (RoboCap-10k)."""
+    faces: tuple[UInt32[ndarray, "t 3"], UInt32[ndarray, "t 3"]] | None
+    """Each hand's triangle list (GSI logs one per frame and they never change); None without vertices."""
     mano: dict[str, pa.Array]
     """GSI's ``/hand/<side>/mano`` columns of both hands, stacked as ``<field>_<side>``, one row per frame."""
     usable: Bool[ndarray, "f 2"]
@@ -224,8 +248,10 @@ def stacked(values: pa.ChunkedArray, width: int) -> Float32[ndarray, "f k"]:
     return np.asarray(values.combine_chunks().flatten().flatten(), dtype=np.float32).reshape(len(values), width)
 
 
-def read_episode(hands_rrd: Path, slam_rrd: Path) -> Episode:
+def read_episode(hands_rrd: Path, slam_rrd: Path, *, with_vertices: bool = True) -> Episode:
     """Both hands, the SLAM poses and the shipped calibration of one episode.
+
+    RoboCap-10k ships the content of both files in one rrd (pass it twice) and no hand vertices (``with_vertices=False``).
 
     Raises:
         ValueError: The SLAM poses of ``/hand`` and ``/slam/rig`` differ, so GSI's hands would not sit in its rig frame;
@@ -261,14 +287,15 @@ def read_episode(hands_rrd: Path, slam_rrd: Path) -> Episode:
     usable: list[Bool[ndarray, "f"]] = []
     for side in SIDES:
         keypoints.append(stacked(column(frame_rows(store, f"/hand/{side}/keypoints3d"), "Points3D:positions"), 21 * 3).reshape(-1, 21, 3))
-        mesh: pa.Table = frame_rows(store, f"/hand/{side}/vertices")
-        vertices.append(stacked(column(mesh, "Mesh3D:vertex_positions"), 778 * 3).reshape(-1, 778, 3))
-        triangles: pa.ListArray = column(mesh, "Mesh3D:triangle_indices").combine_chunks()
-        counts: Int64[ndarray, "f"] = np.diff(np.asarray(triangles.offsets, dtype=np.int64))
-        indices: UInt32[ndarray, "n"] = np.asarray(triangles.flatten().flatten(), dtype=np.uint32)
-        if not (counts == counts[0]).all() or not (indices.reshape(len(counts), -1) == indices[: counts[0] * 3]).all():
-            raise ValueError(f"{hands_rrd}: the {side} hand changes its triangle list")
-        faces.append(indices[: counts[0] * 3].reshape(-1, 3))
+        if with_vertices:
+            mesh: pa.Table = frame_rows(store, f"/hand/{side}/vertices")
+            vertices.append(stacked(column(mesh, "Mesh3D:vertex_positions"), 778 * 3).reshape(-1, 778, 3))
+            triangles: pa.ListArray = column(mesh, "Mesh3D:triangle_indices").combine_chunks()
+            counts: Int64[ndarray, "f"] = np.diff(np.asarray(triangles.offsets, dtype=np.int64))
+            indices: UInt32[ndarray, "n"] = np.asarray(triangles.flatten().flatten(), dtype=np.uint32)
+            if not (counts == counts[0]).all() or not (indices.reshape(len(counts), -1) == indices[: counts[0] * 3]).all():
+                raise ValueError(f"{hands_rrd}: the {side} hand changes its triangle list")
+            faces.append(indices[: counts[0] * 3].reshape(-1, 3))
         flags: pa.Table = frame_rows(store, f"/hand/{side}/mano")
         for name in ("hand_pose", "betas", "global_orient", "transl", "is_detected", "is_interpolated", "is_usable"):
             values: pa.Array = column(flags, name).combine_chunks()
@@ -282,8 +309,8 @@ def read_episode(hands_rrd: Path, slam_rrd: Path) -> Episode:
         frames=np.arange(len(times), dtype=np.int64),
         times_ns=capture - start_ns,
         rig_keypoints=np.stack(keypoints, axis=1),
-        rig_vertices=np.stack(vertices, axis=1),
-        faces=(faces[0], faces[1]),
+        rig_vertices=np.stack(vertices, axis=1) if with_vertices else None,
+        faces=(faces[0], faces[1]) if with_vertices else None,
         mano=mano,
         usable=np.stack(usable, axis=1),
         world_T_rig=world_T_rig,

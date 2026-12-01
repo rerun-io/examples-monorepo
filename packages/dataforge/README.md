@@ -400,6 +400,25 @@ DATAFORGE_OUTPUT_ROOT="$HOME/datasets/dataforge-rrd" pixi run -e dataforge --fro
 
 The API, the layers, the frames and the clocks are in [docs/gsi-six-view.md](docs/gsi-six-view.md).
 
+### GSI RoboCap-10k (gsi-robocap)
+
+GSI's public RoboCap-10k (1.38 M episodes, 128 TB, no sign-in) ships one rrd per episode with the six-view layout,
+GSI's MANO parameters (no vertices), timed captions and provenance. `download` takes the named episodes from the public
+manifest (sha256-checked, kept as shipped); `convert` writes base, pose, projections and actions (captions as
+`StateChange` lanes, extras as typed properties) through the six-view reader; the GPU step `dataforge-soma-x` (its
+own `dataforge-soma-x` environment) poses GSI's MANO and fits SOMA-X hands to it, written as the `hand_mesh` layer at
+XLO in EgoHand's look, with each frame's fit and joint errors.
+
+```bash
+R="$HOME/datasets/robocap-10k"
+pixi run -e dataforge --frozen dataforge-download gsi-robocap --root "$R" --sequences <episode_id> ...
+pixi run -e dataforge --frozen dataforge-convert gsi-robocap --root "$R" --sequences <episode_id> ...
+pixi run -e dataforge-soma-x --frozen dataforge-soma-x --dataset gsi-robocap --sequences <episode_id> ...
+pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-robocap --root "$R"
+```
+
+GSI's MANO encoding, the fit, the errors and the layers are in [docs/gsi-robocap.md](docs/gsi-robocap.md).
+
 ### SLAM benchmarks through VSLAM-LAB (vslam-lab)
 
 [VSLAM-LAB](https://github.com/VSLAM-LAB/VSLAM-LAB) fetches some thirty SLAM
@@ -635,7 +654,7 @@ readers in `asl_tumvi_source.py`. One sequence is three layers under
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>   # --processes N for converters that hold the GIL
 pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 ```
 

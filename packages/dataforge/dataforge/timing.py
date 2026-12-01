@@ -7,6 +7,7 @@ Converters report stages and the base frame-clock capture span on that timer.
 
 import fcntl
 import json
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -102,6 +103,7 @@ def append_record(path: Path, record: ConvertRecord | RegisterRecord) -> None:
     """Append a complete JSON line under a process lock, creating directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as output:
+        os.fchmod(output.fileno(), 0o644)  # NFS readers and the catalog host need world-readable files
         fcntl.flock(output, fcntl.LOCK_EX)  # held until close() has flushed the line
         output.write(to_json(record) + "\n")
 
