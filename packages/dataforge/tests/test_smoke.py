@@ -64,6 +64,20 @@ def test_smoke_runs_each_verb_on_the_sample_in_order(monkeypatch: pytest.MonkeyP
     assert calls == [("download", sample), ("convert", sample), ("register", "rerun+http://127.0.0.1:51240")]
 
 
+def test_a_download_that_cannot_select_gets_the_sample_without_its_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
+    """TartanAir's download takes the smoke trajectory, not ``--sequences`` (it refuses a selection); convert takes both."""
+    from dataforge.apis import convert, download, register, smoke
+    from dataforge.datasets.tartanair import TartanAirConfig
+
+    calls: list[tuple[str, object, object]] = []
+    monkeypatch.setattr(download, "main", lambda config: calls.append(("download", config.dataset.sequences, config.dataset.trajectories)))
+    monkeypatch.setattr(convert, "main", lambda config: calls.append(("convert", config.dataset.sequences, config.dataset.trajectories)))
+    monkeypatch.setattr(register, "main", lambda config: None)
+    smoke.main(smoke.Config(catalog_url="rerun+http://127.0.0.1:51240", dataset=TartanAirConfig()))
+    trajectory = ("ArchVizTinyHouseDay/hard/P000",)
+    assert calls == [("download", None, trajectory), ("convert", ("ArchVizTinyHouseDay_hard_P000",), trajectory)]
+
+
 def test_smoke_runs_the_gpu_step_of_a_dataset_with_gpu_layers(monkeypatch: pytest.MonkeyPatch) -> None:
     from dataforge.apis import convert, download, register, smoke
     from dataforge.datasets.gsi_robocap import GsiRobocapConfig
@@ -83,7 +97,7 @@ def test_smoke_runs_the_gpu_step_of_a_dataset_with_gpu_layers(monkeypatch: pytes
     ]
 
 
-LISTED: tuple[str, ...] = ("epfl", "gsi-robocap", "hocap", "umetrack")
+LISTED: tuple[str, ...] = ("assembly101", "epfl", "gsi-robocap", "harmony4d", "hocap", "umetrack")
 """Datasets whose source the code lists (``remote_sequences``); MSD lists its source in ``discover``."""
 
 

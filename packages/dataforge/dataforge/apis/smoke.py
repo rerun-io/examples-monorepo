@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 
 from dataforge.apis import convert, download, register
@@ -30,8 +30,10 @@ class Config:
 def main(config: Config) -> None:
     """download → convert → (``dataforge-soma-x`` for a dataset with GPU layers) → register, stopping at the first failure."""
     sample: DataforgeDatasetConfig = config.dataset.smoke()
+    # A download that cannot select (it verifies or lists the whole corpus, or takes its own selection) gets no --sequences.
+    fetched: DataforgeDatasetConfig = sample if sample.setup().download_selects else replace(sample, sequences=None)
     steps: list[tuple[str, Callable[[], object]]] = [
-        ("download", lambda: download.main(download.Config(dataset=sample))),
+        ("download", lambda: download.main(download.Config(dataset=fetched))),
         ("convert", lambda: convert.main(convert.Config(dataset=sample))),
     ]
     if sample.setup().gpu_layers:  # the GPU step lives in its own (CUDA) environment

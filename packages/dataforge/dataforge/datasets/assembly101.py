@@ -64,6 +64,11 @@ class Assembly101Config(FrameLimitedConfig):
         """annotations_root, falling back to root/official/annotations (where download() puts them)."""
         return self.annotations_root or self.root / "official/annotations"
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.12 GB) and median (1.48 GB) of the 354 sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311", "nusar-2021_action_both_9082-c07b_9082_user_id_2021-02-16_133255")
+
 
 @dataclass(frozen=True, slots=True)
 class Assembly101Source:
