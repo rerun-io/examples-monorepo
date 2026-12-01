@@ -862,7 +862,7 @@ class MammaBedlamDataset(DataforgeDataset[MammaConfig, BedlamClip]):
     def default_blueprint(self) -> rrb.Blueprint:
         """The scene beside the camera: closeup clips are portrait, and a pane under the scene showed them ~102x180 px."""
         pane: rrb.Spatial2DView = blueprints.camera_view("Camera", 1, 0)
-        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"), collapse_panels=True)
+        return rrb.Blueprint(rrb.Horizontal(scene_view(1), pane), blueprints.time_panel(), collapse_panels=True)
 
     def table_blueprint(self) -> rrb.Blueprint:
         return blueprints.exoego_table_blueprint(scene_view(1, card=True), blueprints.camera_view("Camera", 1, 0))

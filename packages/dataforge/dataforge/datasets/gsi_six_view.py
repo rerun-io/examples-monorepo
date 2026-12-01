@@ -192,7 +192,7 @@ class GsiSixViewDataset(DataforgeDataset[GsiSixViewConfig, Path]):
                 ),
                 column_shares=[2, 3],
             ),
-            rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+            blueprints.time_panel(),
             collapse_panels=True,
         )
 
