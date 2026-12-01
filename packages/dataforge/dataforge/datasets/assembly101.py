@@ -51,7 +51,7 @@ class Assembly101Config(FrameLimitedConfig):
     """Raw inputs (written only by download); outputs use DATAFORGE_OUTPUT_ROOT."""
 
     command: ClassVar[str] = "assembly101"
-    """CLI name; the catalog dataset is ``dataforge-<name>``."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: Assembly101Dataset)
     """Dataset implementation."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "assembly101")

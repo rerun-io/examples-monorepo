@@ -49,7 +49,7 @@ class GsiSixViewConfig(DataforgeDatasetConfig):
     """GSI's partner edition of Egocentric Six-View, fetched with the partner sign-in in ``GSI_PARTNER_USERNAME``/``GSI_PARTNER_PASSWORD``."""
 
     command: ClassVar[str] = "gsi-six-view"
-    """CLI name; the catalog dataset is ``dataforge-<name>``."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: GsiSixViewDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "gsi-six-view")

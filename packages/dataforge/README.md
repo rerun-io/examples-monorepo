@@ -62,7 +62,7 @@ pixi run -e dataforge --frozen dataforge-convert  wildcap --corpus <corpus> --ro
 pixi run -e dataforge --frozen dataforge-register wildcap --corpus <corpus> --root data/raw/wildcap-<corpus>
 ```
 
-That registers dataset `wildcap-<corpus>`. `.mov` is skipped with a warning
+That registers dataset `dataforge-wildcap-<corpus>`. `.mov` is skipped with a warning
 (remux: `ffmpeg -i in.mov -c copy out.mp4`).
 
 ### Monado SLAM Datasets (msd)
@@ -748,7 +748,7 @@ For a bounded replacement without `REPLACE`, supply one layer and explicit
 files named `<recording_id>.rrd`:
 
 ```bash
-pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name selfcap --layer calib --files /stage/<recording_id>.rrd
+pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name dataforge-selfcap --layer calib --files /stage/<recording_id>.rrd
 ```
 
 Before any mutation, every file must contain exactly one recording whose ID

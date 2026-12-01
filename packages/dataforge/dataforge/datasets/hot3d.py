@@ -57,7 +57,7 @@ class Hot3dAriaConfig(Hot3dConfig):
     """Read-only HOT3D Aria source selection."""
 
     command: ClassVar[str] = "hot3d-aria"
-    """CLI name; the catalog dataset is ``dataforge-<name>``."""
+    """CLI name."""
     device: ClassVar[Device] = "aria"
     """Source device."""
 
@@ -67,7 +67,7 @@ class Hot3dQuest3Config(Hot3dConfig):
     """Read-only HOT3D Quest 3 source selection."""
 
     command: ClassVar[str] = "hot3d-quest3"
-    """CLI name; the catalog dataset is ``dataforge-<name>``."""
+    """CLI name."""
     device: ClassVar[Device] = "quest3"
     """Source device."""
 

@@ -373,7 +373,7 @@ class SelfcapConfig(DataforgeDatasetConfig):
     """Self-collected exo/ego/Quest captures, cut into per-task episodes."""
 
     command: ClassVar[str] = "selfcap"
-    """Registry key and identity ``dataset`` part; the catalog dataset is ``dataforge-<name>``."""
+    """Registry key and identity ``dataset`` part."""
 
     _target: type = field(default_factory=lambda: SelfcapDataset)
     """Dataset class instantiated by ``setup()``."""

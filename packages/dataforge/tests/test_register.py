@@ -151,7 +151,7 @@ def test_registers_base_and_gt_as_separate_layers(tmp_path: Path, catalog: FakeE
     register.main(Config(dataset=RobocapConfig()))
     assert catalog.registered[paths.BASE_LAYER] == [path.resolve().as_uri() for path in base]
     assert catalog.registered[paths.GT_LAYER] == [path.resolve().as_uri() for path in gt]
-    # The catalog dataset is the dataset's name with the dataforge- prefix, and the decoy rrds are another dataset's.
+    # The decoy rrds are another dataset's.
     assert catalog.opened_as == ("rerun+http://127.0.0.1:51235", "dataforge-robocap")
 
 

@@ -66,7 +66,7 @@ def main(config: Config) -> None:
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 
-    catalog_name: str = config.catalog_name or f"dataforge-{dataset_config.name}"
+    catalog_name: str = config.catalog_name or f"dataforge-{name}"
     client: CatalogClient = CatalogClient(config.catalog_url)
     entry: DatasetEntry = client.create_dataset(catalog_name, exist_ok=True)
     on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.REPLACE if config.replace else OnDuplicateSegmentLayer.SKIP

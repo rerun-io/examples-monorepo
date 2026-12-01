@@ -53,7 +53,7 @@ class EpflConfig(FrameLimitedConfig):
     """Raw tree as `dataforge-download epfl` lays it out under root; videos and SMPL may live elsewhere."""
 
     command: ClassVar[str] = "epfl"
-    """CLI name; the catalog dataset is ``dataforge-<name>``."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: EpflDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "epfl")
