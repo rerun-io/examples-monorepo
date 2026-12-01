@@ -159,7 +159,7 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
         entry = server.client().create_dataset("test")
         entry.register([base.as_uri()], layer_name="base").wait()
         target: Path = tmp_path / "preview" / "test__seg.rrd"
-        result: preview.PreviewResult = preview.build_preview(entry, "test__seg", target, card())
+        result: preview.PreviewResult = preview.build_preview([base], "test__seg", target, card())
         entry.register([target.as_uri()], layer_name="preview").wait()
         assert preview.has_preview(entry)
         properties: dict = entry.segment_table().to_arrow_table().select(["property:preview:source_camera", "property:preview:width"]).to_pylist()[0]

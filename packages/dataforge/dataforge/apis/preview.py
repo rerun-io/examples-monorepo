@@ -1,7 +1,8 @@
 """``dataforge-preview``: write the ``preview`` layer of a dataset's registered segments (``dataforge.preview``).
 
 The files go to ``<output root>/preview/<segment>.rrd``, where ``dataforge-register`` registers them and then publishes
-the card table on ``preview_time``. The step only reads the catalog.
+the card table on ``preview_time``. The catalog gives the segment list and each segment's layer files (one query); every
+build then reads those files from disk, so the catalog serves no per-segment queries.
 """
 
 import sys
@@ -9,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import unquote, urlparse
 
+import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
@@ -34,8 +37,8 @@ class Config:
     """Catalog dataset name, if not the dataset's registry key."""
     force: bool = False
     """Replace existing preview files (re-register with ``dataforge-register --replace``)."""
-    workers: int = 2
-    """Segments built at once; each holds one NVENC session."""
+    workers: int = 16
+    """Segments built at once; the NVENC encodes among them share ``video_encoding``'s session slots."""
 
 
 def main(config: Config) -> None:
@@ -52,9 +55,12 @@ def main(config: Config) -> None:
     card: rrb.Blueprint | rrb.table.TableBlueprint = dataset.catalog_blueprints(entry)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
-    segments: list[str] = [
-        path.name for path in select_recordings([Path(s) for s in sorted(entry.segment_ids())], dataset_config.name, dataset_config.sequences)
-    ]
+    table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
+    files: dict[str, list[Path]] = {
+        segment: [Path(unquote(urlparse(url).path)) for name, url in zip(names, urls, strict=True) if name != preview.PREVIEW_LAYER]
+        for segment, names, urls in zip(*(table[c].to_pylist() for c in table.column_names), strict=True)
+    }
+    segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(files)], dataset_config.name, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
 
     def build(segment: str) -> bool:
@@ -65,7 +71,7 @@ def main(config: Config) -> None:
             return True
         target.unlink(missing_ok=True)
         try:
-            result: preview.PreviewResult = preview.build_preview(entry, segment, target, card, dataset.preview_camera)
+            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, dataset.preview_camera)
         except BeartypeException:
             raise
         except Exception as error:

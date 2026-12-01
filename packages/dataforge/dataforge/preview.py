@@ -18,6 +18,7 @@ RecordingInfo: a second one would collide with the base's when the catalog stack
 import copy
 import re
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,15 +27,13 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
-from datafusion import col, lit
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from rerun.chunk import Chunk, LazyChunkStream, LazyStore, OptimizationProfile
+from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
 from simplecv.catalog_layers import atomic_write
-from simplecv.catalog_video import CatalogVideo, packet_views
+from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
 from simplecv.catalog_video_codec import wrap_mp4
-from simplecv.catalog_video_reader import StreamIndex, read_video_index
 
 from dataforge import schema
 from dataforge.video_encoding import nvenc_av1_options, resolve_ffmpeg, run_nvenc
@@ -159,33 +158,37 @@ RIG_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)")
 CAM_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)/cam_(\d+)")
 
 
-def segment_camera(entry: DatasetEntry, segment: str) -> PreviewCamera:
-    """``choose_camera`` on what the segment holds: one schema read and one static row."""
-    view = entry.filter_segments(segment)
-    columns: list[tuple[str, str]] = [(str(c.entity_path), str(c.component)) for c in view.schema().component_columns()]
+def read_segment(files: Sequence[Path], *, content: list[str] | None = None, is_static: bool | None = None) -> list[Chunk]:
+    """The recording chunks of one segment's layer files that pass the filter, read straight from disk (skipped chunks are not read)."""
+    chunks: list[Chunk] = []
+    for path in files:
+        reader: RrdReader = RrdReader(path)
+        chunks += reader.stream(store=reader.recordings()[0]).filter(content=content, is_static=is_static).to_chunks()
+    return chunks
+
+
+def segment_camera(chunks: Sequence[Chunk]) -> PreviewCamera:
+    """``choose_camera`` on what the segment's chunks hold: its videos and the static rig and camera metadata."""
     videos: set[tuple[int, int]] = set()
-    nodes: set[str] = set()
-    for entity, component in columns:
-        cam: re.Match[str] | None = CAM_NODE.fullmatch(entity.removesuffix("/pinhole/video"))
-        if component == "VideoStream:sample" and entity.endswith("/pinhole/video") and cam:
-            videos.add((int(cam[1]), int(cam[2])))
-        if component.split(":")[-1] in ("kind", "reference") and (RIG_NODE.fullmatch(entity) or CAM_NODE.fullmatch(entity)):
-            nodes.add(entity)
-    # The schema is the dataset's; this segment's static row has only the columns it holds.
-    rows: list[dict[str, object]] = view.filter_contents(sorted(nodes)).reader(index=None).to_arrow_table().to_pylist() if nodes else []
-    row: dict[str, object] = {name: value for name, value in (rows[0] if rows else {}).items() if name.split(":")[-1] in ("kind", "reference")}
     rigs: dict[int, dict[str, str]] = {}
     cameras: dict[tuple[int, int], str] = {}
-    for name, value in row.items():
-        entity, _, component = name.partition(":")
-        text: str | None = _text(value)
-        if text is None:
+    for chunk in chunks:
+        path: str = str(chunk.entity_path)
+        if (cam := CAM_NODE.fullmatch(path.removesuffix("/pinhole/video"))) and path.endswith("/pinhole/video"):
+            videos.add((int(cam[1]), int(cam[2])))
+        node: re.Match[str] | None = CAM_NODE.fullmatch(path) or RIG_NODE.fullmatch(path)
+        if not (chunk.is_static and node):
             continue
-        if cam_match := CAM_NODE.fullmatch(entity):
-            if component.endswith("kind"):
-                cameras[(int(cam_match[1]), int(cam_match[2]))] = text
-        elif rig_match := RIG_NODE.fullmatch(entity):
-            rigs.setdefault(int(rig_match[1]), {})[component.split(":")[-1]] = text
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        for name in batch.schema.names:
+            key: str = name.split(":")[-1]
+            text: str | None = _text(batch.column(name).to_pylist()[0]) if key in ("kind", "reference") else None
+            if text is None:
+                continue
+            if node.re is CAM_NODE and key == "kind":
+                cameras[(int(node[1]), int(node[2]))] = text
+            elif node.re is RIG_NODE:
+                rigs.setdefault(int(node[1]), {})[key] = text
     return choose_camera(rigs, cameras, videos)
 
 
@@ -226,22 +229,17 @@ def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
     return moved
 
 
-def card_entities(entry: DatasetEntry, segment: str, card: rrb.Blueprint, camera: PreviewCamera) -> list[str]:
+def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
-    view = entry.filter_segments(segment)
     selected: set[str] = set()
     for card_view in blueprint_views(card):
         rules: list[str] = card_rules(card_view)
         if isinstance(card_view, rrb.Spatial2DView):  # the pane's 2D children come from the preview camera's pinhole
             pane: str = str(card_view.origin)
             rules = [rule.replace(pane, camera.pinhole) for rule in rules]
-        selected |= {str(path) for path in view.filter_contents(rules).schema().entity_paths()}
-    ancestors: list[str] = ["/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)]
-    return sorted(
-        (selected | set(ancestors))
-        - {"/__properties", camera.video}
-        - {p for p in selected if p.endswith("/pinhole/video") or p.startswith("/__properties")}
-    )
+        selected |= {str(chunk.entity_path) for chunk in LazyChunkStream.from_iter(chunks).filter(content=rules).to_chunks()}
+    ancestors: set[str] = {"/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)}
+    return {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
 
 
 def _rename_frames(batch: pa.RecordBatch) -> pa.RecordBatch:
@@ -373,28 +371,44 @@ def window_seeds(chunks: list[Chunk], lo: int) -> dict[tuple[str, tuple[str, ...
     return seeds
 
 
-def read_video_samples(entry: DatasetEntry, segment: str, index: StreamIndex, first: int, last: int) -> CatalogVideo:
-    """Samples ``first`` to ``last`` (exclusive) of a video, as views into the Arrow column.
+def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo:
+    """The source camera's samples on ``video_time``, in time order, with their keyframe flags and codec.
 
     Raises:
-        RuntimeError: If the catalog returns other samples than the index promised.
+        ValueError: If the video has no samples, no codec or repeated timestamps.
     """
-    sample_column: str = f"{index.entity}:VideoStream:sample"
-    start: pa.Scalar = pa.scalar(int(index.t_ns[first]), pa.duration("ns"))
-    stop: pa.Scalar = pa.scalar(int(index.t_ns[last - 1]), pa.duration("ns"))
-    table: pa.Table = (
-        entry.filter_segments(segment)
-        .filter_contents([index.entity])
-        .reader(index=schema.TIMELINE)
-        .filter((col(schema.TIMELINE) >= lit(start)) & (col(schema.TIMELINE) <= lit(stop)))
-        .select(schema.TIMELINE, sample_column)
-        .to_arrow_table()
+    own: list[Chunk] = [chunk for chunk in chunks if str(chunk.entity_path) == camera.video]
+    codecs: list[pa.Array] = [b.column("VideoStream:codec") for b in (c.to_record_batch() for c in own) if "VideoStream:codec" in b.schema.names]
+    times: list[Int64[ndarray, "r"]] = []
+    samples: list[pa.Array] = []
+    keyframe_times: set[int] = set()
+    for chunk in own:
+        if chunk.is_static or schema.TIMELINE not in chunk.timeline_names:
+            continue
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        stamps: Int64[ndarray, "r"] = batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        if "VideoStream:is_keyframe" in batch.schema.names:
+            flags: pa.Array = batch.column("VideoStream:is_keyframe")
+            keyframe_times |= {int(s) for s, flag in zip(stamps, flags.to_pylist(), strict=True) if flag and flag[0]}
+        if "VideoStream:sample" in batch.schema.names:
+            column: pa.Array = batch.column("VideoStream:sample")
+            valid: pa.Array = column.is_valid()
+            times.append(stamps[valid.to_numpy(zero_copy_only=False)])
+            samples.append(column.filter(valid))
+    if not times:
+        raise ValueError(f"{camera.video}: no samples")
+    all_times: Int64[ndarray, "n"] = np.concatenate(times)
+    order: Int64[ndarray, "n"] = np.argsort(all_times, kind="stable")
+    all_times = all_times[order]
+    if np.any(np.diff(all_times) <= 0):
+        raise ValueError(f"{camera.video}: expected strictly increasing sample times")
+    ordered: pa.Array = pa.concat_arrays(samples).take(pa.array(order))
+    return CatalogVideo(
+        all_times,
+        packet_views(pa.chunked_array([ordered])),
+        [int(s) in keyframe_times for s in all_times],
+        catalog_codec(pa.chunked_array(codecs), camera.video),
     )
-    table = table.filter(table[sample_column].is_valid())  # rows of other components (keyframe flags) carry no sample
-    times: Int64[ndarray, "k"] = index.t_ns[first:last]
-    if not np.array_equal(table[schema.TIMELINE].cast(pa.int64()).to_numpy(), times):
-        raise RuntimeError(f"{index.entity}: the catalog returned {table.num_rows} samples for {len(times)} indexed ones")
-    return CatalogVideo(times, packet_views(table[sample_column]), index.keyframes[first:last].tolist(), index.codec)
 
 
 def read_ivf(path: Path) -> list[bytes]:
@@ -409,50 +423,49 @@ def read_ivf(path: Path) -> list[bytes]:
     return frames
 
 
-def reencode(
-    entry: DatasetEntry, segment: str, index: StreamIndex, lo: int, hi: int, image: ImageMap, work_dir: Path
-) -> tuple[Int64[ndarray, "k"], list[bytes]]:
-    """The [lo, hi) window as PREVIEW_SIZE AV1 from NVENC (``image``: fit, pad), one frame per sample; decoding starts at the keyframe before it.
+def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap, work_dir: Path) -> tuple[Int64[ndarray, "k"], list[bytes]]:
+    """The [lo, hi) window as PREVIEW_SIZE AV1: decoded on NVDEC, scaled on the GPU (two bilinear halvings, close to an area
+    filter), padded (``image``), encoded on NVENC, one frame per sample; decoding starts at the keyframe before it.
 
     Raises:
         ValueError: If the window holds no sample or no keyframe precedes it.
         RuntimeError: If ffmpeg fails or returns another number of frames.
     """
-    first: int = int(np.searchsorted(index.t_ns, lo))
-    last: int = int(np.searchsorted(index.t_ns, hi))
+    t_ns: Int64[ndarray, "n"] = source_video.t_ns
+    first: int = int(np.searchsorted(t_ns, lo))
+    last: int = int(np.searchsorted(t_ns, hi))
     if first == last:
-        raise ValueError(f"{index.entity}: no samples in the window")
-    keyframes: Int64[ndarray, "j"] = np.flatnonzero(index.keyframes[: first + 1])
+        raise ValueError(f"{entity}: no samples in the window")
+    keyframes: Int64[ndarray, "j"] = np.flatnonzero(source_video.keyframes[: first + 1])
     if not len(keyframes):
-        raise ValueError(f"{index.entity}: no keyframe at or before sample {first}")
+        raise ValueError(f"{entity}: no keyframe at or before sample {first}")
     key: int = int(keyframes[-1])
-    video: CatalogVideo = read_video_samples(entry, segment, index, key, last)
     source: Path = work_dir / "source.mp4"
     low: Path = work_dir / "preview.ivf"
-    source.write_bytes(wrap_mp4(video.samples, video.keyframes, MUX_FPS, video.codec))
+    source.write_bytes(wrap_mp4(source_video.samples[key:last], source_video.keyframes[key:last], MUX_FPS, source_video.codec))
     options: dict[str, int] = nvenc_av1_options(gop=GOP, cq=CQ)
     command: list[str] = [
-        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-        "-vf", f"select=gte(n\\,{first - key}),scale={image.fitted[0]}:{image.fitted[1]}:flags=area,pad={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}:{image.offset[0]}:{image.offset[1]}", "-fps_mode", "passthrough",
+        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(source),
+        "-vf", f"select=gte(n\\,{first - key}),scale_cuda={2 * image.fitted[0]}:{2 * image.fitted[1]}:interp_algo=bilinear,scale_cuda={image.fitted[0]}:{image.fitted[1]}:interp_algo=bilinear,hwdownload,format=nv12,pad={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}:{image.offset[0]}:{image.offset[1]}", "-fps_mode", "passthrough",
         "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(options["cq"]), "-bf", "0", "-g", str(options["g"]), "-pix_fmt", "yuv420p", "-f", "ivf", str(low),
     ]  # fmt: skip
     result: subprocess.CompletedProcess[str] = run_nvenc(
         lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False)
     )
     if result.returncode != 0:
-        raise RuntimeError(f"{index.entity}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
+        raise RuntimeError(f"{entity}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
     frames: list[bytes] = read_ivf(low)
-    kept: Int64[ndarray, "k"] = index.t_ns[first:last]
+    kept: Int64[ndarray, "k"] = t_ns[first:last]
     if len(frames) != len(kept):
-        raise RuntimeError(f"{index.entity}: re-encode gave {len(frames)} frames for {len(kept)} source samples")
+        raise RuntimeError(f"{entity}: re-encode gave {len(frames)} frames for {len(kept)} source samples")
     return kept, frames
 
 
-def build_preview(entry: DatasetEntry, segment: str, target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None) -> PreviewResult:
+def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None) -> PreviewResult:
     """Write the preview layer of one segment to the new file ``target``; it appears complete or not at all.
 
     Args:
-        entry: Dataset that holds the segment; only read.
+        files: The segment's layer files (its base and other layers), read straight from disk.
         segment: The segment; it is also the recording id of the layer file.
         target: New layer file; an existing one is refused.
         card: The dataset's table card (not yet moved under /preview); it decides what is copied.
@@ -463,13 +476,16 @@ def build_preview(entry: DatasetEntry, segment: str, target: Path, card: rrb.Blu
     """
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"refusing to write {target}: it exists")
-    camera = camera or segment_camera(entry, segment)
-    (index,) = read_video_index(entry, segment, [camera.video], schema.TIMELINE)
-    lo, hi = window(int(index.t_ns[0]), int(index.t_ns[-1]))
-    store: LazyStore = entry.segment_store(segment)
+    statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
+    camera = camera or segment_camera(statics)
+    others: set[str] = {str(c.entity_path) for c in statics if str(c.entity_path).endswith("/pinhole/video")} - {camera.video}
+    segment_chunks: list[Chunk] = read_segment(files, content=["+ /**", *(f"- {video}/**" for video in sorted(others))])  # one video, not all
+    video: CatalogVideo = camera_video(segment_chunks, camera)
+    lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
-    source: list[Chunk] = list(store.stream().filter(content=card_entities(entry, segment, card, camera)).to_chunks())
+    selected: set[str] = card_entities(segment_chunks, card, camera)
+    source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
     seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
     for chunk in source:
         path: str = str(chunk.entity_path)
@@ -515,7 +531,7 @@ def build_preview(entry: DatasetEntry, segment: str, target: Path, card: rrb.Blu
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{segment}.", dir=target.parent) as work_dir:
-        times, frames = reencode(entry, segment, index, lo, hi, image, Path(work_dir))
+        times, frames = reencode(video, camera.video, lo, hi, image, Path(work_dir))
         chunks.append(Chunk.from_columns(VIDEO, indexes=[], columns=rr.VideoStream.columns(codec=[rr.components.VideoCodec.AV1])))
         chunks.append(
             Chunk.from_columns(
