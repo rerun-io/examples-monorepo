@@ -77,3 +77,11 @@ def test_frame_spans_sample_three_fps_with_a_per_episode_cap() -> None:
         assert all(lo <= a <= b <= hi and b - a + 1 == SPAN_FRAMES for a, b in spans)
         assert all(b1 < a2 for (_, b1), (a2, _) in zip(spans, spans[1:], strict=False)), "spans do not overlap"
     assert frame_spans(0, 3, rng) == [(0, 3)], "an episode shorter than a span is one clipped span"
+
+
+def test_training_keeps_only_episodes_with_one_known_non_held_shard() -> None:
+    from handtrack.apis.train import known_shard_segments
+
+    ids = ["kept", "held-at-freeze", "held-registered-later", "no-provenance", "empty", "two-shards"]
+    shards = [["shard-0001"], ["shard-0072"], ["shard-0072"], None, [], ["shard-0001", "shard-0002"]]
+    assert known_shard_segments(ids, shards, {"shard-0072"}) == ["kept"]

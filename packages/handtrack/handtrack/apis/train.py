@@ -188,6 +188,8 @@ class Config:
     """Shared stream factory settings."""
     keynet_init: Path | None = None
     """Start KeyNet from these weights (a ``*.weights.pt`` with its ``.sha256`` sidecar) instead of from scratch."""
+    detnet_init: Path | None = None
+    """Start DetNet from these weights (a ``*.weights.pt`` with its ``.sha256`` sidecar) instead of from scratch."""
 
 
 SPLITS: dict[str, SplitName] = {"training": "train", "train": "train", "validation": "val", "val": "val", "testing": "test", "test": "test"}
@@ -277,17 +279,26 @@ def training_segments(name: str, holdout: DetectorHoldout, catalog_url: str) -> 
     held: set[str] = set(holdout.segments.get(name, []))
     if not held:
         raise ValueError(f"{name} has no held-out episodes in the holdout file; freeze them before training")
-    segments: set[str] = set(dataset.segment_ids())
     shards: set[str] = set(holdout.held_shards.get(name, []))
-    if DATASET_SPECS[name][2] == "coco133_mesh" or shards:
-        table = dataset.segment_table().to_arrow_table()
-        ids: list[str] = table["rerun_segment_id"].to_pylist()
-        if DATASET_SPECS[name][2] == "coco133_mesh":  # mesh labels need the hand_mesh layer (300 Gen-HumanEgo segments lack it)
-            segments &= {s for s, layers in zip(ids, table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
-        if shards:  # whole held-out scenes, including episodes registered after the freeze
-            column: list = table["property:gsi_provenance:hf_shard"].to_pylist()
-            segments -= {s for s, shard in zip(ids, column, strict=True) if shard and shard[0] in shards}
+    if DATASET_SPECS[name][2] != "coco133_mesh" and not shards:
+        return sorted(set(dataset.segment_ids()) - held)
+    table = dataset.segment_table().to_arrow_table()
+    ids: list[str] = table["rerun_segment_id"].to_pylist()
+    segments: set[str] = set(ids)
+    if DATASET_SPECS[name][2] == "coco133_mesh":  # mesh labels need the hand_mesh layer (300 Gen-HumanEgo segments lack it)
+        segments &= {s for s, layers in zip(ids, table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
+    if shards:  # whole held-out scenes, also episodes registered after the freeze
+        segments &= set(known_shard_segments(ids, table[HF_SHARD].to_pylist() if HF_SHARD in table.column_names else [None] * len(ids), shards))
     return sorted(segments - held)
+
+
+HF_SHARD: str = "property:gsi_provenance:hf_shard"
+
+
+def known_shard_segments(ids: list[str], shards: list[list[str] | None], held_shards: set[str]) -> list[str]:
+    """The segments with exactly one known shard that is not held out. Fails closed: a segment without shard provenance (null,
+    empty, several values) could belong to a held-out scene, so it is left out."""
+    return [s for s, shard in zip(ids, shards, strict=True) if shard is not None and len(shard) == 1 and shard[0] and shard[0] not in held_shards]
 
 
 def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: torch.device, nets: Nets = "detnet") -> EchoStream:
@@ -364,7 +375,7 @@ def main(config: Config) -> None:
     cap_gpu_memory(config.stream.gpu_memory_gb, config.device)
     trainer: Trainer = Trainer(config.nets, config.detnet, config.keynet, config.loop, config.run_dir, config.device,
                                resume=config.resume, max_val_batches=config.stream.max_val_batches, config_json=to_json(config),
-                               keynet_init=config.keynet_init)
+                               keynet_init=config.keynet_init, detnet_init=config.detnet_init)
     source: BatchSource = build_source(config.stream, config.stream.train_split, config.nets, device=config.device)
     try:
         validation: BatchSource = build_source(config.stream, config.stream.val_split, config.nets, device=config.device)

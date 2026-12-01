@@ -246,8 +246,12 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
     points_world, known = coco_landmarks(torch.from_numpy(xyz), torch.from_numpy(weight), coefficients)
     meshes = _segment_meshes(dataset, segment, mesh_frames, _frame_rows(frames)) if labels == "coco133_mesh" else None
     if meshes is not None:
-        # Without a frame list every row needs its mesh; with one, only the listed rows are judged (the others serve as priors).
-        mesh_ok: Bool[ndarray, "k 2"] = np.full((len(frames), 2), mesh_frames is not None)
+        # Every scored row needs a finite mesh of the hand: all rows without a frame list, the listed rows with one (a listed frame the
+        # mesh query does not return stays untrusted). Unlisted rows only feed the priors and keep their keypoint trust.
+        mesh_ok: Bool[ndarray, "k 2"] = np.ones((len(frames), 2), dtype=bool) if mesh_frames is not None else np.zeros((len(frames), 2), dtype=bool)
+        if mesh_frames is not None:
+            listed: Bool[ndarray, "k"] = np.isin(frames, mesh_frames)
+            mesh_ok[listed] = False
         mesh_ok[meshes[0]] = meshes[2].numpy()
         trusted &= mesh_ok
     valid: Bool[Tensor, "k 2"] = torch.from_numpy(trusted) & known.all(dim=-1)

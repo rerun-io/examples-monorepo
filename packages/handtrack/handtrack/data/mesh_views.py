@@ -34,20 +34,23 @@ _FACES: dict[str, Int64[Tensor, "f 3"]] = {}
 
 
 def mesh_faces(dataset, name: str, segment: str) -> Int64[Tensor, "f 3"]:
-    """The hands' triangle indices: static (GSI) or on the first mesh row of each chunk (Gen-HumanEgo), read once per dataset; both
-    sides share one topology (the left one is used)."""
+    """The hands' triangle indices: static (GSI) or on the first mesh row of each chunk (Gen-HumanEgo), from whichever hand logs them
+    (a segment can have only one hand's mesh), read once per dataset; both sides share one topology."""
     if name not in _FACES:
         import datafusion
 
-        column: str = f"{MESH_ENTITIES[0]}:Mesh3D:triangle_indices"
-        selection = dataset.filter_segments([segment]).filter_contents([MESH_ENTITIES[0]])
-        rows: pa.Table = selection.reader(index=None).to_arrow_table()
-        if column not in rows.column_names or not rows[column].combine_chunks().is_valid().to_numpy(zero_copy_only=False).any():
-            rows = selection.reader(index="frame_index").select(column).filter(datafusion.col(column).is_not_null()).limit(1).to_arrow_table()
-        valid = [row for row in rows[column].combine_chunks() if row.is_valid and len(row)] if column in rows.column_names else []
-        if not valid:
-            raise ValueError(f"{name} {segment}: no {column}; the segment lacks the hand_mesh layer")
-        _FACES[name] = torch.from_numpy(np.asarray(valid[0].values.flatten().to_numpy(zero_copy_only=False), dtype=np.int64).reshape(-1, 3))
+        for entity in MESH_ENTITIES:
+            column: str = f"{entity}:Mesh3D:triangle_indices"
+            selection = dataset.filter_segments([segment]).filter_contents([entity])
+            rows: pa.Table = selection.reader(index=None).to_arrow_table()
+            if column not in rows.column_names or not rows[column].combine_chunks().is_valid().to_numpy(zero_copy_only=False).any():
+                rows = selection.reader(index="frame_index").select(column).filter(datafusion.col(column).is_not_null()).limit(1).to_arrow_table()
+            valid = [row for row in rows[column].combine_chunks() if row.is_valid and len(row)] if column in rows.column_names else []
+            if valid:
+                _FACES[name] = torch.from_numpy(np.asarray(valid[0].values.flatten().to_numpy(zero_copy_only=False), dtype=np.int64).reshape(-1, 3))
+                break
+        else:
+            raise ValueError(f"{name} {segment}: neither hand logs Mesh3D:triangle_indices; the segment lacks the hand_mesh layer")
     return _FACES[name]
 
 
