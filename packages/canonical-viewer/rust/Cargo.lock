@@ -1281,6 +1281,7 @@ dependencies = [
  "canonical-viewer-extension",
  "depth-video-viewer",
  "gsplat-viewer",
+ "lens-viewer",
  "mimalloc",
  "re_build_info",
  "re_error",
@@ -5054,12 +5055,12 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 name = "lens-viewer"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "canonical-viewer-extension",
  "getrandom 0.4.3",
  "glam 0.33.11",
  "kornia-staging-3d",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
+ "re_viewer",
 ]
 
 [[package]]

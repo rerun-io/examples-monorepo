@@ -16,6 +16,7 @@ canonical-viewer-extension = { path = "crates/extension" }
 # Extension crates, beside their domain packages. Without default features: their own apps stay out of this build.
 depth-video-viewer = { path = "../../depth-video-viewer", default-features = false }
 gsplat-viewer = { path = "../../gsplat-rust-renderer/crates/gsplat-viewer", default-features = false }
+lens-viewer = { path = "../../lens-viewer" }
 # viewer-probe's report types: the camera spec and the source provenance.
 gsplat-core = { path = "../../gsplat-rust-renderer/crates/gsplat-core", features = ["serde", "provenance"] }
 # lens-viewer's camera models.

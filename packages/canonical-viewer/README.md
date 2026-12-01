@@ -144,6 +144,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 |---|---|---|---|
 | `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
 | `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
+| `lens` | `packages/lens-viewer` (`EXTENSION`): `LensPoints3D` (world `Points3D` and their keypoint connections through a camera's lens, in its 2D view) and `LensFrustum` (the lens's frustum in 3D), for cameras that log the simplecv lens contract; a blueprint picks them per entity | none; replaces no fallback (beside a lens camera, stock and lens drawings both show unless the blueprint picks one) | `tests/test_lens_viewer_pixels.py` on a published GenRobot segment (NAS) |
 
 ## Kinds of viewer change
 
