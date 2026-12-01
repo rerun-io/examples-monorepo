@@ -15,9 +15,10 @@ use re_renderer::{
 };
 use re_sdk_types::archetypes::{Pinhole, Points3D};
 use re_sdk_types::components::{
-    ClassId, Color, ImagePlaneDistance, KeypointId, PinholeProjection, Position3D, ViewCoordinates,
+    ClassId, Color, ImagePlaneDistance, KeypointId, PinholeProjection, Position3D,
+    TransformFrameId, ViewCoordinates,
 };
-use re_sdk_types::{ComponentIdentifier, FromArrow as _};
+use re_sdk_types::{ComponentIdentifier, FromArrow as _, TransformFrameIdHash};
 use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
 use re_viewer::external::{
     arrow, re_chunk_store::LatestAtQuery, re_log_types::EntityPath, re_renderer, re_sdk_types,
@@ -38,19 +39,25 @@ const LINE_RADIUS: Size = Size::ONE_UI_POINT;
 const SEGMENT_PIECES: usize = 16;
 const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
-/// The lens logged on `pinhole_entity` with the pinhole's K, `None` when it logs none, an error when it cannot be read.
+/// The lens logged on `entity` or its nearest ancestor, with the pinhole's K; `None` when none logs one, an error when
+/// it cannot be read.
 fn lens_at(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
-    pinhole_entity: &EntityPath,
+    entity: &EntityPath,
     k: &PinholeProjection,
 ) -> Option<Result<CameraModelKind<f64>, String>> {
     let model_id = ComponentIdentifier::from(MODEL);
     let coefficients_id = ComponentIdentifier::from(COEFFICIENTS);
-    let results = ctx
-        .recording()
-        .latest_at(query, pinhole_entity, [model_id, coefficients_id]);
-    let model = results.component_batch_raw(model_id)?;
+    // The view's origin may sit below the pinhole entity that logs the lens: take the nearest one at or above it.
+    let (results, model) = std::iter::successors(Some(entity.clone()), EntityPath::parent)
+        .find_map(|path| {
+            let results = ctx
+                .recording()
+                .latest_at(query, &path, [model_id, coefficients_id]);
+            let model = results.component_batch_raw(model_id)?;
+            Some((results, model))
+        })?;
     Some((|| {
         let model = model
             .as_any()
@@ -363,10 +370,18 @@ impl VisualizerSystem for LensFrustum {
         let mut lines = LineDrawableBuilder::new(ctx.viewer_ctx.render_ctx());
 
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
-            let Some(Ok(info)) = transforms.target_from_entity_path(data.entity_path.hash()) else {
-                continue;
-            };
-            let frame = info.tree_root();
+            // The camera's frame is `Pinhole:child_frame`, else the entity's own (as the stock camera visualizer reads it).
+            let frame = ctx
+                .recording()
+                .latest_at(
+                    &latest_at,
+                    &data.entity_path,
+                    [Pinhole::descriptor_child_frame().component],
+                )
+                .component_batch_raw(Pinhole::descriptor_child_frame().component)
+                .and_then(|array| TransformFrameId::from_arrow(&array).ok())
+                .and_then(|frames| frames.first().map(TransformFrameIdHash::new))
+                .unwrap_or_else(|| TransformFrameIdHash::from_entity_path(&data.entity_path));
             let (Some(camera), Some(world_from_cam)) = (
                 transforms.pinhole_tree_root_info(frame),
                 transforms.target_from_pinhole_root(frame),

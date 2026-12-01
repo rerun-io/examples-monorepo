@@ -12,7 +12,7 @@ package:
   name: rerun-canonical
   version: ${{ rerun_version }}
 
-# The Cargo workspace (rust/) reaches the extension crates by relative path, so the three packages keep their
+# The Cargo workspace (rust/) reaches the extension crates by relative path, so the packages keep their
 # packages/ layout. The same excludes in each leave out the build trees (tens of GB) and caches: rattler-build reads no
 # .gitignore above a path source, and a recipe has no list variables or YAML anchors.
 source:
@@ -28,22 +28,15 @@ source:
     target_directory: depth-video-viewer
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
-  # lens-viewer is a member of rust/'s workspace; it reaches kornia-staging-3d by path. Only the root manifest (the
-  # workspace its crates inherit from) and the two crates it builds: pixi fingerprints every file under a path source.
   - path: ../../lens-viewer
     target_directory: lens-viewer
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
-  - path: ../../kornia-staging/Cargo.toml
+  # lens-viewer's camera models (kornia-staging-3d), with the workspace root its manifest inherits from.
+  - path: ../../kornia-staging
     target_directory: kornia-staging
-  - path: ../../kornia-staging/crates/kornia-staging-3d
-    target_directory: kornia-staging/crates/kornia-staging-3d
     filter:
-      exclude: ["**/target/**"]
-  - path: ../../kornia-staging/crates/kornia-staging-algebra
-    target_directory: kornia-staging/crates/kornia-staging-algebra
-    filter:
-      exclude: ["**/target/**"]
+      exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.

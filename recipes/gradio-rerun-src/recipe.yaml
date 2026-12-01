@@ -73,12 +73,17 @@ source:
   - path: ../../packages/depth-video-viewer/src/visualizer.rs
     target_directory: depth-video-viewer/src
     use_gitignore: false
-  # lens-viewer is a member of the canonical workspace: its manifest and its whole src/ (every module lib.rs declares;
-  # tests/ stays out).
   - path: ../../packages/lens-viewer/Cargo.toml
     target_directory: lens-viewer
     use_gitignore: false
-  - path: ../../packages/lens-viewer/src
+  # The library files only: tests/ stays out.
+  - path: ../../packages/lens-viewer/src/lib.rs
+    target_directory: lens-viewer/src
+    use_gitignore: false
+  - path: ../../packages/lens-viewer/src/contract.rs
+    target_directory: lens-viewer/src
+    use_gitignore: false
+  - path: ../../packages/lens-viewer/src/visualizers.rs
     target_directory: lens-viewer/src
     use_gitignore: false
   # lens-viewer's camera models: kornia-staging-3d, its algebra crate and the workspace root their manifests inherit from.
