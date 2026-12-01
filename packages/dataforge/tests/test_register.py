@@ -291,7 +291,7 @@ def test_sample_name_subset_and_timing(tmp_path: Path, catalog: FakeEntry) -> No
     from dataforge.timing import RegisterRecord, load_records
 
     make_rrds(tmp_path, "base", ["robocap__a.rrd", "robocap__b.rrd"])
-    register.main(Config(dataset=RobocapConfig(), catalog_name="robocap-sample", sequences=("robocap__b",)))
+    register.main(Config(dataset=RobocapConfig(sequences=("robocap__b",)), catalog_name="robocap-sample"))
     assert catalog.opened_as[1] == "robocap-sample"
     assert [Path(uri).stem for uri in catalog.registered["base"]] == ["robocap__b"]
     record = load_records(tmp_path / "timing/register.jsonl", RegisterRecord)[0]
@@ -299,3 +299,48 @@ def test_sample_name_subset_and_timing(tmp_path: Path, catalog: FakeEntry) -> No
     assert record.segment_count == 1
     assert set(record.layer_s) == {"base"}
     assert record.total_s >= record.blueprint_s >= 0.0
+
+
+def test_register_selects_files_by_key_recording_id_or_part(tmp_path: Path, catalog: FakeEntry) -> None:
+    names: list[str] = ["msd-g2__MGO_others__MGO09.rrd", "msd-g2__MGO_others__MGO10.rrd", "msd-g2__MGO_short__MGO11.rrd", "msd-g2__MGO_short__MGO12.rrd"]
+    make_rrds(tmp_path, paths.BASE_LAYER, names)
+    make_rrds(tmp_path, paths.GT_LAYER, names)
+    register.main(Config(dataset=MsdConfig(device="g2", sequences=("MGO10", "msd-g2__MGO_short__MGO12", "MGO_short/MGO12"))))
+    for layer in (paths.BASE_LAYER, paths.GT_LAYER):
+        assert [Path(uri).stem for uri in catalog.registered[layer]] == ["msd-g2__MGO_others__MGO10", "msd-g2__MGO_short__MGO12"]
+
+
+def test_register_names_every_entry_that_matches_no_file(tmp_path: Path, catalog: FakeEntry) -> None:
+    make_rrds(tmp_path, paths.BASE_LAYER, ["robocap__a.rrd", "robocap__b.rrd"])
+    with pytest.raises(ValueError, match=r"'c', 'robocap__d'.*among 2"):
+        register.main(Config(dataset=RobocapConfig(sequences=("a", "c", "robocap__d"))))
+    assert not catalog.registered
+
+
+# ("day_", "episode") and ("take_", "_clip") are legal parts whose underscores touch the "__" joints: splitting the stem
+# on "__" reads them back differently.
+BOUNDARY_FILES: list[str] = ["robocap__day___episode.rrd", "robocap__take____clip.rrd", "robocap__plain__other.rrd"]
+
+
+@pytest.mark.parametrize(
+    ("sequences", "registered"),
+    [
+        (("robocap__take____clip",), ["robocap__take____clip"]),
+        (("day_/episode", "take_/_clip"), ["robocap__day___episode", "robocap__take____clip"]),
+        (("other",), ["robocap__plain__other"]),
+    ],
+    ids=["recording-id", "full-keys", "unambiguous-part"],
+)
+def test_register_selects_files_whose_parts_end_in_underscores(
+    tmp_path: Path, catalog: FakeEntry, sequences: tuple[str, ...], registered: list[str]
+) -> None:
+    make_rrds(tmp_path, paths.BASE_LAYER, BOUNDARY_FILES)
+    register.main(Config(dataset=RobocapConfig(sequences=sequences)))
+    assert [Path(uri).stem for uri in catalog.registered[paths.BASE_LAYER]] == registered
+
+
+def test_register_asks_for_the_full_id_when_a_part_may_belong_to_either_side_of_a_joint(tmp_path: Path, catalog: FakeEntry) -> None:
+    make_rrds(tmp_path, paths.BASE_LAYER, BOUNDARY_FILES)
+    with pytest.raises(ValueError, match=r"'episode'.*robocap__day___episode.*full recording id"):
+        register.main(Config(dataset=RobocapConfig(sequences=("episode",))))
+    assert not catalog.registered

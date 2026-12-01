@@ -366,8 +366,8 @@ class LamariaConfig(DataforgeDatasetConfig):
     _target: type = field(default_factory=lambda: LamariaDataset)
     """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "lamaria")
-    """Raw tree in the official layout. Point it at local NVMe: every VRS written
-    here is deleted again once its rrd exists."""
+    """Raw tree in the official layout, on fast storage with room; every VRS written here is deleted again once its
+    rrd exists."""
     sequences: tuple[str, ...] | None = None
     """Sequences to select. Unset means ``DEFAULT_SEQUENCES`` at ``download`` and
     every downloaded sequence at ``convert``; a name the archive does not list is
@@ -673,6 +673,11 @@ def build_table_blueprint() -> rrb.Blueprint:
 
 class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
     """Converts LaMAria sequences into exoego:v2 base-layer recordings."""
+
+    selects_in_discover = True
+    """``discover()`` keeps the manifest's sequences whose name is selected; one without its ground truth on disk drops out."""
+    download_selects = True
+    """``download()`` resolves the selection, ``DEFAULT_SEQUENCES`` when unset."""
 
     def __init__(self, config: LamariaConfig) -> None:
         super().__init__(config)

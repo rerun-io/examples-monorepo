@@ -165,7 +165,12 @@ def test_a_camera_with_another_distortion_model_is_refused_naming_the_file(tmp_p
 def test_the_imu_sensor_yaml_reads_as_the_file_states_it(tmp_path: Path) -> None:
     """Kept readable for the A/B follow-up (docs/euroc.md), though the layer carries Basalt's model."""
     imu = read_imu_sensor(write_sensors(tmp_path / "mav0") / "imu0/sensor.yaml")
-    noise: tuple[float, ...] = (imu.gyroscope_noise_density, imu.gyroscope_random_walk, imu.accelerometer_noise_density, imu.accelerometer_random_walk)
+    noise: tuple[float, ...] = (
+        imu.gyroscope_noise_density,
+        imu.gyroscope_random_walk,
+        imu.accelerometer_noise_density,
+        imu.accelerometer_random_walk,
+    )
     assert (*noise, imu.rate_hz) == (1.6968e-04, 1.9393e-05, 2.0e-3, 3.0e-3, 200.0)
 
 
@@ -234,6 +239,14 @@ def test_discover_finds_complete_sequences_by_their_own_name(tmp_path: Path) -> 
     assert found[1][1] == tmp_path / "V2_03_difficult"
 
 
+def test_a_selection_names_sequences_by_their_own_name_and_download_cannot_select(tmp_path: Path) -> None:
+    euroc_sequence(tmp_path, "V2_03_difficult")
+    euroc_sequence(tmp_path, "MH_01_easy")
+    built = replace(EurocConfig(), root=tmp_path, sequences=("V2_03_difficult",)).setup()
+    assert [identity.recording_id for identity in built.sequences()] == ["euroc__V2_03_difficult"]
+    assert not built.download_selects, "the raw tree is fetched by hand; dataforge-download only verifies all of it"
+
+
 def test_gt_is_the_state_estimate_as_world_t_imu_on_the_dataset_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     source: Path = euroc_sequence(tmp_path / "raw")
@@ -289,7 +302,12 @@ def test_sensor_metadata_is_basalts_euroc_model_not_the_sensor_yaml_and_a_zero_t
         200.0,
     )
     assert imu.source is not None
-    for named in ("euroc_ds_calib.json", "sha256=ad8c5a18c48c55dacf61d18ebbc18cd7d4f3acccd5840bd5a5cd8646adb6271c", "imu0/sensor.yaml", "docs/euroc.md"):
+    for named in (
+        "euroc_ds_calib.json",
+        "sha256=ad8c5a18c48c55dacf61d18ebbc18cd7d4f3acccd5840bd5a5cd8646adb6271c",
+        "imu0/sensor.yaml",
+        "docs/euroc.md",
+    ):
         assert named in imu.source
     assert table.column(f"{schema.imu_path(0, 0)}:applied_time_shift_ns").to_pylist()[0] == [0]
 

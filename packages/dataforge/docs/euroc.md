@@ -16,7 +16,7 @@ directory per sequence; `dataforge-download euroc` only checks the tree.
 export DATAFORGE_RAW_ROOT=<raw tree>       # holds euroc/MH_01_easy/mav0/ ...; read in place, never written
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
 pixi run -e dataforge --frozen dataforge-download euroc
-pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc                      # or: euroc --sequences V2_03_difficult MH_04_difficult
 pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog> euroc
 ```
 

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import ast
+from collections.abc import Iterable, Iterator
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -97,3 +99,52 @@ def test_imu_plots_are_one_imu_s_gyroscope_and_accelerometer_panes() -> None:
     gyro, accel = blueprints.imu_plots(2, 1)
     assert (gyro.name, gyro.origin, gyro.contents) == ("Gyroscope", schema.imu_path(2, 1), schema.gyro_path(2, 1))
     assert (accel.name, accel.origin, accel.contents) == ("Accelerometer", schema.imu_path(2, 1), schema.accel_path(2, 1))
+
+
+# ── the time panel ────────────────────────────────────────────────────────
+
+
+def dataset_blueprints(tmp_path: Path) -> Iterator[tuple[str, rrb.Blueprint]]:
+    """Every registered dataset's default segment blueprint and table card; wildcap derives its default from a capture."""
+    from dataclasses import replace
+
+    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.wildcap import WildcapConfig
+
+    (tmp_path / "capture/exo").mkdir(parents=True)
+    (tmp_path / "capture/exo/cam.mp4").write_bytes(b"")
+    for name, config in sorted(dataset_defaults.items()):
+        built = (replace(config, root=tmp_path) if isinstance(config, WildcapConfig) else config).setup()
+        yield f"{name} default", built.default_blueprint()
+        yield f"{name} table", built.table_blueprint()
+
+
+def test_every_dataset_blueprint_shows_the_time_panel_collapsed(tmp_path: Path) -> None:
+    """Collapsed: the timeline bar without the streams tree. An explicit TimePanel is not collapsed by ``collapse_panels``."""
+    states: dict[str, object] = {name: getattr(getattr(blueprint, "time_panel", None), "state", None) for name, blueprint in dataset_blueprints(tmp_path)}
+    assert {name: state for name, state in states.items() if str(state) != "collapsed"} == {}
+
+
+def test_every_blueprint_in_dataforge_takes_its_time_panel_from_the_one_helper() -> None:
+    """A blueprint built anywhere in the package (per-recording ones too) passes ``blueprints.time_panel()``, and nothing
+    else constructs a TimePanel: the rule holds for a dataset that does not exist yet."""
+    package: Path = Path(blueprints.__file__).parent
+    offenders: list[str] = []
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Call):
+                continue
+            called: str = ast.unparse(node.func)
+            where: str = f"{path.relative_to(package)}:{node.lineno}"
+            if called.endswith("TimePanel") and not (path.name == "blueprints.py" and where in helper_lines(path)):
+                offenders.append(f"{where} constructs {called}")
+            if called in ("rrb.Blueprint", "Blueprint") and not any(isinstance(arg, ast.Call) and ast.unparse(arg.func).endswith("time_panel") for arg in node.args):
+                offenders.append(f"{where} builds a Blueprint without time_panel()")
+    assert offenders == []
+
+
+def helper_lines(path: Path) -> set[str]:
+    """``blueprints.py:<line>`` of every call inside ``time_panel`` itself."""
+    tree: ast.Module = ast.parse(path.read_text())
+    helper: ast.FunctionDef = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "time_panel")
+    return {f"{path.name}:{node.lineno}" for node in ast.walk(helper) if isinstance(node, ast.Call)}
