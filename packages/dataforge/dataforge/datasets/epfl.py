@@ -60,8 +60,6 @@ class EpflConfig(FrameLimitedConfig):
     """Raw root: Public_release_pose (and by default Public_release_videos and body_models), as download() writes it."""
     video_root: Path | None = None
     """Root containing Public_release_videos; defaults to root. download() fetches videos here too."""
-    sequences: tuple[str, ...] | None = None
-    """Split/subject/session selections."""
     smpl_model_root: Path | None = None
     """Official neutral SMPL model root, containing smpl/SMPL_NEUTRAL.pkl; defaults to root/body_models."""
 
@@ -87,6 +85,11 @@ class EpflConfig(FrameLimitedConfig):
 
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
     """Session discovery and atomic multi-layer conversion with one pose CSV pass."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers = (
         paths.BASE_LAYER,

@@ -17,7 +17,7 @@ class Config:
     """Register fresh device assets and default and segment-table blueprints of one existing dataset."""
 
     dataset: AnnotatedDatasetUnion
-    """Dataset whose layouts and assets get published."""
+    """Dataset whose layouts and assets get published; a selection (``--sequences``) is refused."""
     catalog_url: str
     """Catalog that holds the dataset; its server must read ``output_root``."""
     catalog_name: str
@@ -28,6 +28,8 @@ class Config:
 
 def main(config: Config) -> None:
     """Publish the assets and both layouts as the defaults and retire the older entries; no layer is written or changed."""
+    if config.dataset.sequences is not None:
+        raise ValueError("dataforge-publish-blueprints publishes the layouts of the whole dataset: drop --sequences")
     entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name)
     dataset: DataforgeDataset = config.dataset.setup()
     dataset.register_assets(entry, config.output_root)

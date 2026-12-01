@@ -75,8 +75,6 @@ class Egoexo4dConfig(FrameLimitedConfig):
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "egoexo4d")
     """Raw root: takes.json, takes/, captures/, hm/, body_models/."""
-    sequences: tuple[str, ...] | None = None
-    """Take names; None selects every take with an HM fit."""
     aws_profile: str = "egoexo4d"
     """AWS profile holding the Ego-Exo4D licence keys (they expire 14 days after issue)."""
     keep_raw: bool = False
@@ -94,6 +92,11 @@ class Egoexo4dConfig(FrameLimitedConfig):
 
 class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
     """Fetch, convert and prune one take at a time."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers = (paths.BASE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER)
 

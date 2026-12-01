@@ -116,11 +116,17 @@ class Show3dConfig(DataforgeDatasetConfig):
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
     def __post_init__(self) -> None:
+        super().__post_init__()
         transports.require_commit_sha(self.revision)
 
 
 class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
     """Publish each missing layer, then remove only the scene videos."""
+
+    selects_in_discover = True
+    """``discover()`` takes scene ids or ``subject/scene`` keys and fails on one absent from the split."""
+    download_selects = True
+    """``download()`` fetches the shared indexes and checks the selection against them; scenes come at convert."""
 
     layers: tuple[str, ...] = (
         paths.BASE_LAYER,

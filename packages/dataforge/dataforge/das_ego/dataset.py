@@ -48,7 +48,7 @@ from dataforge.das_ego.source import (
     parse_hub_path,
     read_episode,
 )
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_sequences
 from dataforge.identity import SequenceIdentity
 from dataforge.records import read_json
 from dataforge.writing import TableField, TableFields
@@ -192,8 +192,8 @@ class DasEgoConfig(DataforgeDatasetConfig):
 
     root: Path = field(default_factory=lambda: paths.raw_root() / "genrobot")
     """Local scratch: the manifest and the MCAPs being converted. Never the NAS."""
-    sequences: tuple[str, ...] | None = None
-    """Episode uuids to convert, added to the samples below."""
+    extra_episodes: tuple[str, ...] | None = None
+    """Episode uuids added to the samples below (``--sequences`` instead takes only the named episodes); an empty list is refused."""
     per_domain: int | None = None
     """Sample this many episodes of every top-level domain, in uuid order (uuids are random hex)."""
     budget_tb: float | None = None
@@ -208,6 +208,9 @@ class DasEgoConfig(DataforgeDatasetConfig):
     """Pinned Hub commit; an override must be a full commit sha."""
 
     def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.extra_episodes is not None and not self.extra_episodes:
+            raise ValueError("--extra-episodes names no episode: drop it, or it would leave every episode of the release eligible")
         transports.require_commit_sha(self.revision)
         shard([], self.shard_index, self.num_shards)
 
@@ -218,6 +221,9 @@ DasEgoConfigT = TypeVar("DasEgoConfigT", bound=DasEgoConfig)
 
 class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
     """Fetch, verify, convert and delete one MCAP at a time; a release sets the class attributes."""
+
+    selects_in_discover = True
+    """``discover()`` narrows the sample by the generic rule before sharding, so a shard never fails on another shard's episode."""
 
     repo_id: ClassVar[str] = REPO_ID
     """Hugging Face dataset repository."""
@@ -252,8 +258,8 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
         episodes: list[HubEpisode] = self.manifest().episodes
         config: DasEgoConfig = self.config
         chosen: list[HubEpisode] = episodes
-        if config.per_domain is not None or config.sequences is not None or config.budget_tb is not None:
-            wanted: set[str] = set(config.sequences or ())
+        if config.per_domain is not None or config.extra_episodes is not None or config.budget_tb is not None:
+            wanted: set[str] = set(config.extra_episodes or ())
             unknown: set[str] = wanted - {episode.uuid for episode in episodes}
             if unknown:
                 raise ValueError(f"episodes absent from {config.revision}: {sorted(unknown)}")
@@ -267,8 +273,11 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
             if config.budget_tb is not None:
                 picked.update((episode.path, episode) for episode in stratified_subset(episodes, int(config.budget_tb * 1e12)))
             chosen = sorted(picked.values(), key=lambda episode: episode.path)
-        chosen = shard(chosen, config.shard_index, config.num_shards)
-        return [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in chosen]
+        if config.sequences is None:  # shard first: a worker builds identities for its own episodes only
+            return [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in shard(chosen, config.shard_index, config.num_shards)]
+        # Select first, so an entry another shard converts still counts as matched.
+        pairs: list[tuple[SequenceIdentity, HubEpisode]] = [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in chosen]
+        return shard(select_sequences(pairs, config.sequences), config.shard_index, config.num_shards)
 
     def sidecar(self, identity: SequenceIdentity) -> Path:
         """Where the episode's non-camera topics are kept."""

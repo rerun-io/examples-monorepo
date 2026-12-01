@@ -49,6 +49,14 @@ def test_discover_finds_every_sequence_in_the_zips_and_selects_by_archive_or_seq
         Harmony4dConfig(root=root, sequences=("train/09_karate",)).setup().discover()
 
 
+def test_the_selection_the_verbs_read_keeps_the_archive_prefix_rule(tmp_path: Path) -> None:
+    # An archive key is no sequence key, recording id or part: the generic rule would refuse it, so the dataset keeps its own.
+    root = tmp_path / "raw"
+    write_release(root, tmp_path)
+    dataset = Harmony4dConfig(root=root, sequences=("test/01_hugging",)).setup()
+    assert [identity.sequence_key for identity, _ in dataset.select(dataset.discover())] == ["test/01_hugging/002_hugging", "test/01_hugging/003_hugging"]
+
+
 def harmony_hub(monkeypatch: pytest.MonkeyPatch) -> HubStore:
     store = HubStore({SOURCE_REPO: SOURCE_REVISION, BODY_MODELS_REPO: BODY_MODELS_REVISION})
     for path in ("test/01_hugging.zip", "train/02_grappling.zip", "README.md"):
