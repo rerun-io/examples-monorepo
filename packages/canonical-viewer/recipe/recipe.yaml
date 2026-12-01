@@ -12,7 +12,7 @@ package:
   name: rerun-canonical
   version: ${{ rerun_version }}
 
-# The Cargo workspace (rust/) reaches the extension crates by relative path, so the three packages keep their
+# The Cargo workspace (rust/) reaches the extension crates by relative path, so the packages keep their
 # packages/ layout. The same excludes in each leave out the build trees (tens of GB) and caches: rattler-build reads no
 # .gitignore above a path source, and a recipe has no list variables or YAML anchors.
 source:
@@ -26,6 +26,15 @@ source:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
   - path: ../../depth-video-viewer
     target_directory: depth-video-viewer
+    filter:
+      exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  - path: ../../lens-viewer
+    target_directory: lens-viewer
+    filter:
+      exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  # lens-viewer's camera models (kornia-staging-3d), with the workspace root its manifest inherits from.
+  - path: ../../kornia-staging
+    target_directory: kornia-staging
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
 

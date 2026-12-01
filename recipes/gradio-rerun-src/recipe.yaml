@@ -73,6 +73,29 @@ source:
   - path: ../../packages/depth-video-viewer/src/visualizer.rs
     target_directory: depth-video-viewer/src
     use_gitignore: false
+  - path: ../../packages/lens-viewer/Cargo.toml
+    target_directory: lens-viewer
+    use_gitignore: false
+  # The library files only: tests/ stays out.
+  - path: ../../packages/lens-viewer/src/lib.rs
+    target_directory: lens-viewer/src
+    use_gitignore: false
+  - path: ../../packages/lens-viewer/src/contract.rs
+    target_directory: lens-viewer/src
+    use_gitignore: false
+  - path: ../../packages/lens-viewer/src/visualizers.rs
+    target_directory: lens-viewer/src
+    use_gitignore: false
+  # lens-viewer's camera models: kornia-staging-3d, its algebra crate and the workspace root their manifests inherit from.
+  - path: ../../packages/kornia-staging/Cargo.toml
+    target_directory: kornia-staging
+    use_gitignore: false
+  - path: ../../packages/kornia-staging/crates/kornia-staging-3d
+    target_directory: kornia-staging/crates/kornia-staging-3d
+    use_gitignore: false
+  - path: ../../packages/kornia-staging/crates/kornia-staging-algebra
+    target_directory: kornia-staging/crates/kornia-staging-algebra
+    use_gitignore: false
   # The stock @rerun-io/web-viewer 0.44.0 package: the shell around the canonical re_viewer.js / re_viewer_bg.wasm.
   - url: https://registry.npmjs.org/@rerun-io/web-viewer/-/web-viewer-0.44.0.tgz
     sha256: 2a4802e337c3c1eb7b6d7df5687723b927f52cfeb996a3b3fde0e0355c1ea558
