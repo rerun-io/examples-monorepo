@@ -16,8 +16,10 @@ masks, colsfm on the six faces). ``robocap``: the cap's fisheye cameras, no mask
 
 
 def dataset_of(segment: str) -> str:
-    """The catalog dataset of a segment: its prefix before ``__``."""
-    return segment.split("__", 1)[0]
+    """The catalog dataset of a segment: ``dataforge-<prefix>``, as ``dataforge-register`` names it; RoboCap keeps the
+    shared catalog's ``robocap``."""
+    prefix: str = segment.split("__", 1)[0]
+    return prefix if prefix == "robocap" else f"dataforge-{prefix}"
 
 
 def flow_steps(profile: InputProfile, *, segment: str, catalog_url: str, output_root: Path) -> tuple[Step, ...]:

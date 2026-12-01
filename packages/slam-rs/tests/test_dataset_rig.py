@@ -47,10 +47,10 @@ def _capture_profile(monkeypatch: pytest.MonkeyPatch, module: object) -> list[Ri
 
 
 def test_msd_datasets_read_as_msd_and_euroc_reads_the_device_clock(settings: SlamConfig) -> None:
-    for name in ("msd-index", "msd-g2", "msd-odyssey"):
+    for name in ("dataforge-msd-index", "dataforge-msd-g2", "dataforge-msd-odyssey"):
         assert dataset_rig(settings.dataset(name)) == MSD_RIG
-    assert dataset_rig(settings.dataset("euroc")) == EUROC_RIG
-    assert dataset_rig(settings.dataset("tum-vi")) == TUMVI_RIG
+    assert dataset_rig(settings.dataset("dataforge-euroc")) == EUROC_RIG
+    assert dataset_rig(settings.dataset("dataforge-tum-vi")) == TUMVI_RIG
 
 
 @pytest.mark.parametrize(("segment", "absolute"), [(EUROC_SEGMENT, True), ("msd-g2__MGO_others__MGO07_mapping_easy", False)])
@@ -100,10 +100,10 @@ def test_euroc_opens_from_the_catalog_on_its_own_clock(settings: SlamConfig) -> 
     """MH_01_easy as registered: two radtan cameras with no valid radius, Basalt's EuRoC IMU model, no clock shift, ground truth."""
     from rerun.catalog import CatalogClient
 
-    if "euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
+    if "dataforge-euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
         pytest.skip(f"euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
     with open_segment(
-        CatalogSegment(settings.catalog_url, "euroc", EUROC_SEGMENT), profile=dataset_rig(settings.dataset("euroc"))
+        CatalogSegment(settings.catalog_url, "dataforge-euroc", EUROC_SEGMENT), profile=dataset_rig(settings.dataset("dataforge-euroc"))
     ) as feed:
         assert feed.export_offset_ns == 0
         assert feed.imu.cam_time_offset_ns == 0
@@ -133,11 +133,11 @@ def test_every_frame_both_euroc_cameras_took_together_is_fed(settings: SlamConfi
     """
     from rerun.catalog import CatalogClient
 
-    if "euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
+    if "dataforge-euroc" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
         pytest.skip(f"euroc is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
     with open_segment(
-        CatalogSegment(settings.catalog_url, "euroc", f"euroc__{sequence}"),
-        profile=dataset_rig(settings.dataset("euroc")),
+        CatalogSegment(settings.catalog_url, "dataforge-euroc", f"euroc__{sequence}"),
+        profile=dataset_rig(settings.dataset("dataforge-euroc")),
         include_ground_truth=False,
     ) as feed:
         assert len(feed.frame_t_ns) == framesets
@@ -152,9 +152,9 @@ def test_tum_vi_opens_from_the_catalog_as_kb4_stereo_on_its_own_clock(settings: 
     """room1 as registered: two 512x512 KB4 cameras, imu_config.yaml's noise model, no clock shift, every stereo pair, mocap GT."""
     from rerun.catalog import CatalogClient
 
-    if "tum-vi" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
+    if "dataforge-tum-vi" not in {entry.name for entry in CatalogClient(settings.catalog_url).datasets()}:
         pytest.skip(f"tum-vi is not registered on {settings.catalog_url}; register it as packages/slam-rs/docs/reproduce.md describes")
-    with open_segment(CatalogSegment(settings.catalog_url, "tum-vi", TUMVI_SEGMENT), profile=dataset_rig(settings.dataset("tum-vi"))) as feed:
+    with open_segment(CatalogSegment(settings.catalog_url, "dataforge-tum-vi", TUMVI_SEGMENT), profile=dataset_rig(settings.dataset("dataforge-tum-vi"))) as feed:
         assert feed.export_offset_ns == 0
         assert feed.imu.cam_time_offset_ns == 0
         assert int(feed.frame_t_ns[0]) == TUMVI_FIRST_PAIR_NS

@@ -160,7 +160,7 @@ def main(config: Config) -> None:
         ValueError: If the catalog lacks one of the three layers as a file, or the output is another layer's file.
     """
     run: RunStart = start_run(config, source=Path(__file__))
-    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=config.segment.split("__", 1)[0])
+    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(name=f"dataforge-{config.segment.split('__', 1)[0]}")
     files: dict[str, Path] = registered_layer_files(entry, config.segment)
     needed: tuple[str, ...] = (paths.BASE_LAYER, CUBE_LAYER, LENS_MASK_LAYER)
     missing: list[str] = [layer for layer in needed if layer not in files]
