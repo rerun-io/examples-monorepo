@@ -220,17 +220,25 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """The hands in 3D without any video, beside left_front with its hands: the one stream a card decodes."""
+        """The hand skeletons in 3D without any video, beside left_front with its hand skeletons: the one stream a card decodes.
+
+        No hand mesh on a card: a per-frame mesh is most of what a card would load (the full view keeps it).
+        """
+        meshes: list[str] = [schema.hand_mesh_path(side) for side in SIDES]
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name=HAND_LABEL,
                 origin=schema.rig_path(RIG),
-                contents=[*self.world_contents(), *blueprints.video_exclusions((RIG, cam) for cam in range(len(VIEWS)))],
+                contents=[
+                    *self.world_contents(),
+                    *(f"- {mesh}" for mesh in meshes),
+                    *blueprints.video_exclusions((RIG, cam) for cam in range(len(VIEWS))),
+                ],
                 eye_controls=FOLLOW_EYE,
                 line_grid=False,
                 overrides=trail_overrides(),
             ),
-            blueprints.camera_view(f"{VIEWS[0]}: {HAND_LABEL}", RIG, 0, contents=self.pane_contents(0)),
+            blueprints.camera_view(f"{VIEWS[0]}: {HAND_LABEL}", RIG, 0, contents=[path for path in self.pane_contents(0) if path not in meshes]),
         )
 
     def table_fields(self) -> writing.TableFields:

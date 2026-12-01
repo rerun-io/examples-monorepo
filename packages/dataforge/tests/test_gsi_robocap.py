@@ -389,3 +389,12 @@ def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(bucket: 
         flags: list[list[bool] | None] = table.column(f"{schema.video_path(0, cam)}:VideoStream:is_keyframe").to_pylist()
         assert [frame for frame, flag in enumerate(flags) if flag] == [frame for frame in range(FRAMES) if frame % 4 == 0]
         assert all(flag is None or flag == [True] for flag in flags), "no false marker"
+
+
+def test_the_table_card_draws_hand_skeletons_but_no_hand_mesh(tmp_path: Path) -> None:
+    card: rrb.Blueprint = GsiRobocapConfig(root=tmp_path).setup().table_blueprint()
+    scene, pane = writing.blueprint_views(card)
+    meshes: set[str] = {schema.hand_mesh_path(side) for side in ("left", "right")}
+    assert all(f"- {mesh}" in scene.contents for mesh in meshes)  # type: ignore[operator]
+    assert not meshes & set(pane.contents), "the pane projects joints only"  # type: ignore[arg-type]
+    assert {soma_x.joints_path(side) for side in ("left", "right")} <= set(pane.contents)  # type: ignore[arg-type]
