@@ -144,7 +144,6 @@ objects. Paths below are the members after extraction; the zip that holds them f
 | ❌ | `<seq>_mps_slam_summary.zip: slam/summary.json`, also `eye_gaze/summary.json` | static | — | — | MPS diagnostics |
 | ❌ | `mps/Hot3DAria_v4.0.0_<seq>_mps_artifacts.zip`: the same `slam/` and `eye_gaze/` files, empty `hand_tracking/` | — | — | — | Copies of the MPS rows above; the shipped benchmark hands are the hand source |
 | ❌ | `<seq>/Hot3D{Aria,Quest}_v4.0.0_<seq>_preview_rgb.mp4` | ~30 Hz, derived preview | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Not read or downloaded: the VRS is the image source |
-| ❌ | `<seq>/license.txt`, `assets/license.txt` | document | — | — | Outside recording content; download does not extract it |
 | ❌ | `Hot3D{Aria,Quest,Assets}_download_urls*.json` | release metadata | — | — | Download only: names, sizes and sha1sums go, without URLs, into `Hot3D{Aria,Quest}_manifest.json`; URLs are never logged or written |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;

@@ -55,7 +55,7 @@ Paths are relative to the session in their release tree (`Public_release_videos/
 | ❌ | `videos_depth/{output0,Aoutput<N>,Boutput<N>}.mp4`, `timestamps_depth/{output0,Aoutput<N>,Boutput<N>}.txt` | source depth clock | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`DepthImage`* | Depth deferred; not fetched by `download` |
 | ❌ | `IMUs/*.csv` (one per session, named by date and time), `IMUs/knife.csv`, `IMUs/spatula.csv` | source IMU clock | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | EPFL IMU is outside this lane's agreed scope; not fetched by `download` |
 | ❌ | Audio, if present in the video containers | container clock | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`AssetAudio`* | Audio deferred |
-| ❌ | Mirror `README.md`, `LICENSE`, `manifests/{sequences.csv,encode_report.csv,encode_report.json,upload_payload.txt}` | static | — | — | Corpus metadata, not read; the converter states the revision, resolution and re-encode provenance in `property:capture:{source_revision,source_resolution,video_source}` |
+| ❌ | Mirror `README.md`, `manifests/{sequences.csv,encode_report.csv,encode_report.json,upload_payload.txt}` | static | — | — | Corpus metadata, not read; the converter states the revision, resolution and re-encode provenance in `property:capture:{source_revision,source_resolution,video_source}` |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.

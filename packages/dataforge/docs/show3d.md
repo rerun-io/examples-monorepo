@@ -139,7 +139,7 @@ Paths are relative to the `facebook/show3d-dataset` repository, except the `obje
 | ✅ | Same file: `wrist_rotation`, `wrist_translation` | 60 Hz, sparse | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Hand `/wrist`: world-from-wrist, metres |
 | ✅ | Same file: `confidence` | 60 Hz, same index | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | Hand `/confidence` on every frame, zero included |
 | ✅ | Same file: `joint_angles` | 60 Hz, sparse | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Hand `/joint_angles`: 22 float32 radians per row; confidence-zero rows kept |
-| ❌ | Same file: `landmarks_3d_mm_local` | 60 Hz, same index | — | — | Wrist-local copy of the world landmarks |
+| ❌ | Same file: `landmarks_3d_mm_local` | 60 Hz, same index | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Wrist-local copy of the world landmarks |
 | ✅ | `hand_pose/hand_profiles/<subject>/profile_umetrack.json` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/world/gt/hands/profile`, verbatim, `application/json` |
 | ✅ | `profile_umetrack.json` + `joint_angles` + wrist | 60 Hz, same index | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/{left,right}/mesh`, skinned, metres; empty vertex rows where the hand's confidence is not > 0 |
 | ❌ | `hand_pose/v1/<scene>/hand_pose.json`, `hand_pose/v{1,2}/index.parquet` | 60 Hz | — | — | v1 is superseded by v2 (its landmarks were mis-scaled); the per-tree indexes repeat the dataset index flags |
@@ -150,7 +150,7 @@ Paths are relative to the `facebook/show3d-dataset` repository, except the `obje
 | ⚠️ | `object_models/models_info.json` (HOT3D BOP) | static | object_mesh | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Resolves each alias to a BOP id by name; `object_mesh` group: `mesh_id`, `mesh_source`; `diameter`, sizes and `symmetries_discrete` are not logged |
 | ✅ | `object_models/obj_<id>.glb`, 22 mapped objects | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<alias>/mesh`; `KHR_texture_transform` stripped at download; temporal `albedo_factor` hides the mesh where confidence is not > 0.5; confidence repeated as `Scalars` |
 | ❌ | `README.md`, `hand_pose/README.md`, `object_pose/README.md`, `captions/README.md`, `scenes/README.md` | static | — | — | Release documentation |
-| ❌ | `quickstart.ipynb`, `figures/show3d_teaser.png`, `LICENSE`, `CODE_OF_CONDUCT.md`, `.gitattributes` | static | — | — | Loader notebook, teaser figure and repository files; no recording data |
+| ❌ | `quickstart.ipynb`, `figures/show3d_teaser.png`, `CODE_OF_CONDUCT.md`, `.gitattributes` | static | — | — | Loader notebook, teaser figure and repository files; no recording data |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.

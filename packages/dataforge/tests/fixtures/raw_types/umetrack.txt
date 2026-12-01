@@ -2,7 +2,6 @@
 .gitattributes
 CODE_OF_CONDUCT.md
 CONTRIBUTING.md
-LICENSE
 README.md
 testing/labels.torch.bin
 testing/labels.torch.idx

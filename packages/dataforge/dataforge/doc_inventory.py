@@ -5,6 +5,10 @@ numbers and hashes masked: ``subject_1/<seq>/105322251564/color_000123.jpg`` bec
 ``*/color_*.jpg``. ``collect_raw_types`` reads them from a raw tree, including the members
 of its zip and tar archives; the dev tool pins the result under ``tests/fixtures/raw_types``,
 and a test checks that each doc's inventory names every pinned type.
+
+The check works on file types, not on streams: one doc pattern such as ``<serial>/color_*.jpg``
+covers every raw type it matches, so a pattern that is too wide can cover a stream the table
+does not describe. Name each stream's own directory where two streams share a file name.
 """
 
 import re
@@ -120,20 +124,35 @@ def uncovered(types: Iterable[str], rows: Iterable[InventoryRow]) -> list[str]:
     )
 
 
+def _shipped(name: str) -> bool:
+    """False for archive residue and for licence files, which the inventories leave out."""
+    parts: tuple[str, ...] = PurePosixPath(name).parts
+    return IGNORED_NAMES.isdisjoint(parts) and PurePosixPath(name).stem.lower() not in ("license", "licence")
+
+
 def collect_raw_types(roots: Iterable[Path]) -> set[str]:
-    """Raw file types under each root (a directory or one file), plus the members of every zip and tar archive."""
-    names: list[str] = []
+    """Raw file types under each root (a directory or one file), plus the members of every zip and tar archive.
+
+    Raises:
+        ValueError: a root does not exist, or the roots hold no raw files.
+    """
+    types: set[str] = set()
     for root in roots:
-        files: list[Path] = [root] if root.is_file() else sorted(path for path in root.rglob("*") if path.is_file())
+        if not root.exists():
+            raise ValueError(f"{root} does not exist")
+        files: Iterable[Path] = [root] if root.is_file() else (path for path in root.rglob("*") if path.is_file())
         for file in files:
-            names.append(file.relative_to(root.parent if root.is_file() else root).as_posix())
+            names: list[str] = [file.relative_to(root.parent if root.is_file() else root).as_posix()]
             if file.suffix == ".zip" and is_zipfile(file):
                 with ZipFile(file) as archive:
                     names.extend(name for name in archive.namelist() if not name.endswith("/"))
             elif file.name.endswith(TAR_SUFFIXES) and tarfile.is_tarfile(file):
                 with tarfile.open(file) as archive:
                     names.extend(member.name for member in archive if member.isfile())
-    return {raw_type(name) for name in names if IGNORED_NAMES.isdisjoint(PurePosixPath(name).parts)}
+            types.update(raw_type(name) for name in names if _shipped(name))
+    if not types:
+        raise ValueError("no raw files under the roots")
+    return types
 
 
 def logged_count(rows: Iterable[InventoryRow]) -> tuple[int, int]:

@@ -40,7 +40,7 @@ One recording is one label JSON and one stacked MP4 under `raw_data/`. JSON rows
 | ✅ | `coco133_xyz` through each camera's FishEye62 model | hand-pose clock | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected`; derived, not shipped |
 | ❌ | `torch_data/<domain>/<interaction>/<shard>/<split>/labels.torch.bin`, `<split>/labels.torch.idx` | — | — | — | Training shards of the same labels for upstream's torch loader; the converter reads `raw_data/` |
 | ❌ | `torch_data/<domain>/<interaction>/<shard>/<split>/mono.torch.bin`, `<split>/mono.torch.idx` | — | — | — | Training shards of the same images for upstream's torch loader; the converter reads the MP4s |
-| ❌ | `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE`, `.gitattributes` | static | — | — | Repository files, no recording data |
+| ❌ | `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.gitattributes` | static | — | — | Repository files, no recording data |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.

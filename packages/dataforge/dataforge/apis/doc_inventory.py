@@ -11,7 +11,7 @@ RAW_TYPES: Path = Path(__file__).parents[2] / "tests" / "fixtures" / "raw_types"
 
 @dataclass(frozen=True, slots=True)
 class Pin:
-    """Write ``tests/fixtures/raw_types/<doc>.txt`` from a raw tree, and print the types the doc does not name."""
+    """Write ``tests/fixtures/raw_types/<doc>.txt`` from a raw tree."""
 
     doc: str
     """Dataset doc stem, e.g. ``hocap``."""

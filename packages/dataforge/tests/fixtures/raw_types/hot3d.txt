@@ -6,7 +6,6 @@ P*_*cbdc/box*d_objects.csv
 P*_*cbdc/camera_models.json
 P*_*cbdc/dynamic_objects.csv
 P*_*cbdc/headset_trajectory.csv
-P*_*cbdc/license.txt
 P*_*cbdc/mano_hand_pose_trajectory.jsonl
 P*_*cbdc/metadata.json
 P*_*cbdc/recording.vrs
@@ -18,7 +17,6 @@ P*_*eabc*a/box*d_objects.csv
 P*_*eabc*a/camera_models.json
 P*_*eabc*a/dynamic_objects.csv
 P*_*eabc*a/headset_trajectory.csv
-P*_*eabc*a/license.txt
 P*_*eabc*a/mano_hand_pose_trajectory.jsonl
 P*_*eabc*a/metadata.json
 P*_*eabc*a/recording.vrs
@@ -27,7 +25,6 @@ P*_*eabc*a/umetrack_hand_pose_trajectory.jsonl
 P*_*eabc*a/umetrack_hand_user_profile.json
 assets/*.glb
 assets/instance.json
-assets/license.txt
 eye_gaze/general_eye_gaze.csv
 eye_gaze/personalized_eye_gaze.csv
 eye_gaze/summary.json

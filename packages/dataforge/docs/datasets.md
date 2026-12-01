@@ -22,7 +22,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
 | [Harmony4D](harmony4d.md#raw-inventory) | ✅ about 20 GoPros, Aria | — | — | ✅ Aria per frame | — | ✅ SMPL, COCO-17 | — | — | 11 of 16 |
 | [HO-Cap](hocap.md#raw-inventory) | ✅ 8 RealSense, HoloLens | ❌ RealSense depth | — | ✅ HoloLens | ✅ MANO, 3D and 2D keypoints | — | ✅ 6-DoF pose, textured mesh | ⚠️ task ID only | 13 of 19 |
-| [HOT3D](hot3d.md#raw-inventory) | ✅ Aria or Quest 3 | — | ✅ Aria IMUs | ✅ headset | ✅ UmeTrack, MANO | — | ✅ 6-DoF pose, meshes | — | 17 of 29 |
+| [HOT3D](hot3d.md#raw-inventory) | ✅ Aria or Quest 3 | — | ✅ Aria IMUs | ✅ headset | ✅ UmeTrack, MANO | — | ✅ 6-DoF pose, meshes | — | 17 of 28 |
 | [Insta360](insta360.md#raw-inventory) | ✅ 2 fisheye lenses | — | ✅ | — | — | — | — | — | 9 of 17 |
 | [LaMAria](lamaria.md#raw-inventory) | ✅ RGB, 2 SLAM | — | ✅ 2 IMUs | ✅ pseudo ground truth | — | — | — | — | 10 of 26 |
 | [MAMMA](mamma.md#raw-inventory) | ✅ Vicon cameras or iPhones | — | — | — | ✅ in SMPL-X | ✅ SMPL-X, markers | — | ✅ keywords | 13 of 17 |

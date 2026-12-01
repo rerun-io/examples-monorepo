@@ -3,7 +3,6 @@ IMUs/* *h*.csv
 IMUs/*-*-* *h*.csv
 IMUs/knife.csv
 IMUs/spatula.csv
-LICENSE
 README.md
 annotations/actions_annotations.xlsx
 annotations/activity_annotations.json

@@ -74,6 +74,19 @@ def test_collect_raw_types_reads_zip_members(tmp_path: Path) -> None:
     assert collect_raw_types([tmp_path]) == {"seq_*/meta.yaml", "labels.zip", "cam*/label_*.npz"}
 
 
+def test_collect_raw_types_skips_licence_files(tmp_path: Path) -> None:
+    for name in ("LICENSE", "license.txt", "data.csv"):
+        (tmp_path / name).write_text("x")
+    assert collect_raw_types([tmp_path]) == {"data.csv"}
+
+
+def test_collect_raw_types_rejects_a_missing_root_or_an_empty_tree(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="does not exist"):
+        collect_raw_types([tmp_path / "missing"])
+    with pytest.raises(ValueError, match="no raw files"):
+        collect_raw_types([tmp_path])
+
+
 def test_logged_count_counts_every_row_that_is_not_missing() -> None:
     assert logged_count(read_inventory(SAMPLE)) == (2, 3)
 
@@ -88,6 +101,7 @@ def test_dataset_doc_has_an_inventory_with_archetypes(doc: Path) -> None:
 @pytest.mark.parametrize("pinned", sorted(RAW_TYPES.glob("*.txt")), ids=lambda path: path.stem)
 def test_doc_inventory_covers_every_pinned_raw_type(pinned: Path) -> None:
     types: set[str] = {line for line in pinned.read_text().splitlines() if line and not line.startswith("#")}
+    assert types, f"{pinned.name}: no pinned types"
     rows: list[InventoryRow] = read_inventory((DOCS / f"{pinned.stem}.md").read_text())
     assert uncovered(types, rows) == [], f"{pinned.stem}.md: raw file types missing from the inventory"
 

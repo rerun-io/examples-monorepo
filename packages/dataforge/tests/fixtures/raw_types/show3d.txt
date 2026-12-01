@@ -3,7 +3,6 @@
 AAN*/profile_umetrack.json
 ASC*/profile_umetrack.json
 CODE_OF_CONDUCT.md
-LICENSE
 LWA*/profile_umetrack.json
 README.md
 aria_inspecting_f*e*/caption.json
