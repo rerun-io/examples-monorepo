@@ -623,8 +623,8 @@ place.
 #### EuRoC MAV (euroc)
 
 `datasets/asl_euroc.py` converts the raw ASL tree, one directory per sequence
-(`MH_01_easy` ... `V2_03_difficult`, each sequence zip extracted under
-`--root`). One sequence is three layers under `euroc__<name>`:
+(`MH_01_easy` ... `V2_03_difficult`, extracted under `--root` by `download` from
+ETH's room archives). One sequence is three layers under `euroc__<name>`:
 
 - `base`: cam0 and cam1 as AV1 videos at their pinholes, radtan4 from each
   `cam<N>/sensor.yaml` (basalt's `pinhole-radtan8` with a zero tail and no
@@ -649,14 +649,15 @@ Vicon Room's laser scan, a static map a later layer can add).
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc --root <dir holding MH_01_easy/ ...>
+pixi run -e dataforge --frozen dataforge-download euroc --root <dir> --sequences V1_02_medium   # drop --sequences for all 11
+pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc --root <dir>
 pixi run -e dataforge --frozen dataforge-register euroc --root <same dir>
 ```
 
 #### TUM-VI (tum-vi)
 
 `datasets/asl_tumvi.py` converts the raw ASL tree of TUM-VI's 512x512 16-bit
-release (`dataset-<name>_512_16/`, extracted by hand under `--root`), with the
+release (`dataset-<name>_512_16/`, fetched and extracted under `--root` by `download`), with the
 readers in `asl_tumvi_source.py`. One sequence is three layers under
 `tum-vi__<name>` (`room1`, `magistrale4`, ...):
 
@@ -674,6 +675,7 @@ readers in `asl_tumvi_source.py`. One sequence is three layers under
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
+pixi run -e dataforge --frozen dataforge-download tum-vi --root <dir> --sequences corridor4   # drop --sequences for all 28
 pixi run -e dataforge --frozen dataforge-convert --jobs 2 tum-vi --root <dir>   # --processes N for converters that hold the GIL
 pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 ```
