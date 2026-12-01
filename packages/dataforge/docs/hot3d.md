@@ -1,13 +1,9 @@
 # HOT3D Aria and Quest 3
 
-```mermaid
-flowchart LR
-  vrs["Aria or Quest 3 VRS: cameras, Aria IMUs"] --> base
-  gt["Headset trajectory, camera models"] --> base
-  hands["UmeTrack and MANO hands"] --> hand_pose & hand_mesh & projections
-  objects["Object poses, GLB meshes"] --> object_pose & object_mesh
-  other["MPS outputs, 2D boxes, eye gaze"] -.->|not logged| none["—"]
-```
+![HOT3D: hand and object meshes around the Aria frustums, and the RGB and SLAM views](media/datasets/hot3d.webp)
+
+*`hot3d-aria__P0001_4bf4e21a` at mid-sequence: the hand meshes, the object meshes and the Aria frustums, following the
+headset (left); the RGB and both SLAM cameras with the projected hands (right).*
 
 ## Source
 

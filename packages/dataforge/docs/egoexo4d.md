@@ -1,12 +1,9 @@
 # Ego-Exo4D with Ego-Exo4D-HM
 
-```mermaid
-flowchart LR
-  gopro["GoPro videos and calibration"] --> base
-  aria["Aria RGB, SLAM, eye videos and trajectory"] --> base
-  hm["Ego-Exo4D-HM SMPL-H fits"] --> body_pose & body_mesh & projections
-  other["IMU, gaze, audio, annotations"] -.->|not logged| none["—"]
-```
+![Ego-Exo4D: the SMPL-H body among the GoPros, the Aria cameras and the GoPro views](media/datasets/egoexo4d.webp)
+
+*`egoexo4d__cmu_bike02_4` at mid-sequence: the SMPL-H body and the GoPro frustums in 3D (left); the Aria RGB, SLAM and
+eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no frame at this time).*
 
 ## Source
 

@@ -38,17 +38,13 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [WildCap](wildcap.md#raw-inventory) | ✅ exo and ego videos | — | — | — | — | — | — | — | 3 of 5 |
 
 The stills come from each dataset's catalog segment in the canonical viewer, with its default blueprint.
-Private and restricted datasets show a diagram of their sensors and layers, not a frame.
 
 ## Aria Gen2 pilot
 
-```mermaid
-flowchart LR
-  vrs["Main VRS: RGB, 4 SLAM cameras, 2 IMUs, calibration"] --> base
-  slam["MPS SLAM trajectory"] --> base
-  hands["MPS hand tracking"] --> hand_pose & projections
-  other["Eye cameras, depth, audio, other sensors, scene, diarization"] -.->|not logged| none["—"]
-```
+![Aria Gen2 pilot: the glasses' cameras and hand keypoints in 3D, and the RGB and four SLAM views](media/datasets/aria_gen2_pilot.webp)
+
+*`aria_gen2_pilot__clean_0` at mid-sequence: the glasses' camera frustums and the hand keypoints in 3D, following the
+headset (left); the RGB and the four SLAM cameras (right).*
 
 Meta's Aria Gen2 glasses, recorded with machine perception outputs.
 **Logged:** the RGB and SLAM cameras, both IMUs, the factory calibration, the MPS trajectory and hand tracking.
@@ -70,13 +66,10 @@ Inventory: [assembly101.md](assembly101.md#raw-inventory).
 
 ## Ego-Exo4D
 
-```mermaid
-flowchart LR
-  gopro["GoPro videos and calibration"] --> base
-  aria["Aria RGB, SLAM, eye videos and trajectory"] --> base
-  hm["Ego-Exo4D-HM SMPL-H fits"] --> body_pose & body_mesh & projections
-  other["IMU, gaze, audio, annotations"] -.->|not logged| none["—"]
-```
+![Ego-Exo4D: the SMPL-H body among the GoPros, the Aria cameras and the GoPro views](media/datasets/egoexo4d.webp)
+
+*`egoexo4d__cmu_bike02_4` at mid-sequence: the SMPL-H body and the GoPro frustums in 3D (left); the Aria RGB, SLAM and
+eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no frame at this time).*
 
 Skilled activities, recorded by GoPros and an Aria wearer, with the Ego-Exo4D-HM body fits.
 **Logged:** the localized GoPros, the Aria cameras and trajectory, SMPL-H parameters, keypoints and mesh.
@@ -145,13 +138,10 @@ Inventory: [gsi-robocap.md](gsi-robocap.md#raw-inventory).
 
 ## Harmony4D
 
-```mermaid
-flowchart LR
-  exo["About 20 GoPro JPEG streams, COLMAP calibration"] --> base
-  aria["Aria RGB and SLAM images, per-frame calibration"] --> base
-  smpl["SMPL parameters, vertices, COCO-17 poses, boxes"] --> body_pose & body_mesh & projections
-  other["2D poses, COLMAP points"] -.->|not logged| none["—"]
-```
+![Harmony4D: two SMPL bodies in the GoPro ring, both Aria views and eight GoPro views](media/datasets/harmony4d.webp)
+
+*`harmony4d__test__01_hugging__002_hugging` at 7.5 s: the two SMPL bodies inside the ring of GoPro frustums (left); both
+Aria RGB cameras (right); eight of the GoPros with the projected keypoints and boxes (bottom).*
 
 Close human-human interaction, recorded by about 20 GoPros and Aria glasses.
 **Logged:** all cameras, calibration, Aria poses, SMPL parameters and vertices, COCO-17 keypoints and boxes.
@@ -173,14 +163,10 @@ Inventory: [hocap.md](hocap.md#raw-inventory).
 
 ## HOT3D
 
-```mermaid
-flowchart LR
-  vrs["Aria or Quest 3 VRS: cameras, Aria IMUs"] --> base
-  gt["Headset trajectory, camera models"] --> base
-  hands["UmeTrack and MANO hands"] --> hand_pose & hand_mesh & projections
-  objects["Object poses, GLB meshes"] --> object_pose & object_mesh
-  other["MPS outputs, 2D boxes, eye gaze"] -.->|not logged| none["—"]
-```
+![HOT3D: hand and object meshes around the Aria frustums, and the RGB and SLAM views](media/datasets/hot3d.webp)
+
+*`hot3d-aria__P0001_4bf4e21a` at mid-sequence: the hand meshes, the object meshes and the Aria frustums, following the
+headset (left); the RGB and both SLAM cameras with the projected hands (right).*
 
 Hand-object interaction, recorded by Aria glasses or a Quest 3.
 **Logged:** the cameras, the Aria IMUs, the headset trajectory, UmeTrack and MANO hands, object poses and meshes.
@@ -189,13 +175,10 @@ Inventory: [hot3d.md](hot3d.md#raw-inventory).
 
 ## Insta360
 
-```mermaid
-flowchart LR
-  insv["VID_*.insv: 2 fisheye lenses, IMU, exposure, lens calibration"] --> base
-  insv --> panorama & cube & cube_view
-  profile["Device profile: IMU noise model"] --> sensor_metadata
-  other["LRV previews, thumbnails, card index files"] -.->|not logged| none["—"]
-```
+![Insta360: SLAM map points and trajectories, and both fisheye lenses](media/datasets/insta360.webp)
+
+*`insta360__VID_20261113_145021_00_003` at 42 s: the map points and trajectories of our own SLAM layer on this segment
+(left); both fisheye lenses with the tracked features (right).*
 
 Our own clips from an Insta360 dual-fisheye camera.
 **Logged:** both lenses, the IMU, exposure, the lens calibration, and the derived panorama and cube faces.
@@ -216,13 +199,10 @@ Inventory: [lamaria.md](lamaria.md#raw-inventory).
 
 ## MAMMA
 
-```mermaid
-flowchart LR
-  video["Vicon camera or iPhone videos, calibration"] --> base
-  gt["SMPL-X ground truth or predictions"] --> body_pose & body_mesh & projections
-  masks["Person masks"] --> masks_layer["masks"]
-  markers["Marker positions"] --> markers_layer["markers"]
-```
+![MAMMA: two SMPL-X bodies among the Vicon cameras, and eight camera views](media/datasets/mamma.webp)
+
+*`mamma-eval__dance__250225_WestCoastSwing_Improv22_03675_03676_1` at 1 s: two SMPL-X bodies among the camera frustums
+(top); eight of the 32 cameras with the projected keypoints (bottom).*
 
 Markerless and marker-based multi-person motion capture (eval, dance, multiple people, iPhones).
 **Logged:** all cameras, the Vicon lens, SMPL-X parameters, keypoints and mesh, masks, markers and visibility.
@@ -231,12 +211,10 @@ Inventory: [mamma.md](mamma.md#raw-inventory).
 
 ## MammaSyn
 
-```mermaid
-flowchart LR
-  shards["WebDataset shards: rendered frames, masks, per-frame records"] --> base & body_pose & body_mesh & projections
-  shards --> masks & visibility & contacts
-  other["Camera-frame copies, crop boxes, training lists"] -.->|not logged| none["—"]
-```
+![MammaSyn: rendered SMPL-X bodies among the cameras, and the eight rendered views](media/datasets/mamma-syn.webp)
+
+*`mamma-syn__b1_all_2-6_C_200_00__be_zKWfBuy3QUaE_seq_000110` at 2.4 s: the SMPL-X bodies and the camera frustums (top);
+the eight rendered cameras with the projected keypoints (bottom).*
 
 Synthetic renders and BEDLAM clips with SMPL-X ground truth.
 **Logged:** the frames, cameras, SMPL-X parameters, keypoints and mesh, masks, visibility and contacts.
@@ -257,15 +235,10 @@ Inventory: [msd.md](msd.md#raw-inventory).
 
 ## RoboCap
 
-```mermaid
-flowchart LR
-  video["6 fisheye videos"] --> base
-  imu["dev0 IMU"] --> base
-  calib["Kalibr camera-IMU calibration"] --> base
-  timing["IMU intrinsics, camera-IMU time shifts"] --> sensor_metadata
-  mesh["Cap mesh"] --> base
-  other["dev1 and dev2 IMUs, magnetometer, Basalt calibration"] -.->|not logged| none["—"]
-```
+![RoboCap: a SLAM trajectory and four of the six fisheye views](media/datasets/robocap.webp)
+
+*`robocap__f408193e6447b3b0__s00000008` at mid-sequence: the trajectory of our own SLAM layer on this segment (left);
+four of the six fisheye cameras (right).*
 
 Our own head-worn capture cap with six fisheye cameras.
 **Logged:** the six videos, the dev0 IMU, the factory calibration and the cap mesh.
@@ -274,13 +247,10 @@ Inventory: [robocap.md](robocap.md#raw-inventory).
 
 ## SelfCap
 
-```mermaid
-flowchart LR
-  exo["4 phone videos with audio"] --> base
-  oak["OAK RGB and stereo, IMU"] --> base
-  quest["Quest stereo, head pose, hands"] --> base
-  other["Quest body poses, session records"] -.->|not logged| none["—"]
-```
+![SelfCap: Quest hands in 3D, the OAK and Quest views, and the four phones](media/datasets/selfcap.webp)
+
+*`selfcap__2025-11-24__027d8215__ep001` at 61 s: the Quest hands and the OAK frustum in 3D (top left); the OAK RGB and
+stereo pair and the Quest pair (top right); the four phones (bottom).*
 
 Our own exo and ego capture: four phones, an OAK camera and a Quest.
 **Logged:** all nine cameras, phone audio, the OAK IMU, the Quest head pose and hands.
@@ -289,13 +259,10 @@ Inventory: [selfcap.md](selfcap.md#raw-inventory).
 
 ## SHOW3D
 
-```mermaid
-flowchart LR
-  rig["8 back-rig cameras, 2 headset cameras, calibration"] --> base
-  hands["UmeTrack hand pose and profiles"] --> hand_pose & hand_mesh
-  objects["Object poses, GLB models"] --> object_pose & object_mesh
-  captions["Captions"] --> captions_layer["captions"]
-```
+![SHOW3D: hands and back-rig cameras in 3D, the caption, the headset and back-rig views](media/datasets/show3d.webp)
+
+*`show3d__LSU826__cancoke_shake_89d0` at 25 s: the hands and the camera frustums in the back-rig frame, and the caption
+(left); the two headset cameras (right); the eight back-rig cameras (bottom).*
 
 Hand-object capture with a back rig and a Quest 3.
 **Logged:** all ten cameras, calibration, blur boxes, UmeTrack hands and meshes, object poses and models, captions.
@@ -352,12 +319,10 @@ Inventory: [vslam-lab.md](vslam-lab.md#raw-inventory).
 
 ## WildCap
 
-```mermaid
-flowchart LR
-  exo["exo/*.mp4, one per static camera"] --> base
-  ego["ego/*.mp4, one head-mounted device"] --> base
-  other["Audio tracks, .mov files"] -.->|not logged| none["—"]
-```
+![WildCap: three ego streams and four exo phones, videos only](media/datasets/wildcap.webp)
+
+*`wildcap-selfcap__2025-11-24_027d8215_ep001` at 61 s: the three ego streams (top) and the four exo phones (bottom);
+videos only, no calibration.*
 
 Your own footage: videos only, calibrated by later layers.
 **Logged:** the exo and ego videos.

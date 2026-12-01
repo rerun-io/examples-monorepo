@@ -1,12 +1,9 @@
 # Insta360
 
-```mermaid
-flowchart LR
-  insv["VID_*.insv: 2 fisheye lenses, IMU, exposure, lens calibration"] --> base
-  insv --> panorama & cube & cube_view
-  profile["Device profile: IMU noise model"] --> sensor_metadata
-  other["LRV previews, thumbnails, card index files"] -.->|not logged| none["—"]
-```
+![Insta360: SLAM map points and trajectories, and both fisheye lenses](media/datasets/insta360.webp)
+
+*`insta360__VID_20261113_145021_00_003` at 42 s: the map points and trajectories of our own SLAM layer on this segment
+(left); both fisheye lenses with the tracked features (right).*
 
 ## Source
 

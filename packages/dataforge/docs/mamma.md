@@ -1,12 +1,9 @@
 # MAMMA (MPI collections)
 
-```mermaid
-flowchart LR
-  video["Vicon camera or iPhone videos, calibration"] --> base
-  gt["SMPL-X ground truth or predictions"] --> body_pose & body_mesh & projections
-  masks["Person masks"] --> masks_layer["masks"]
-  markers["Marker positions"] --> markers_layer["markers"]
-```
+![MAMMA: two SMPL-X bodies among the Vicon cameras, and eight camera views](media/datasets/mamma.webp)
+
+*`mamma-eval__dance__250225_WestCoastSwing_Improv22_03675_03676_1` at 1 s: two SMPL-X bodies among the camera frustums
+(top); eight of the 32 cameras with the projected keypoints (bottom).*
 
 ## Source
 

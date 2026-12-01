@@ -1,11 +1,9 @@
 # MammaSyn (MAMMA's synthetic training set)
 
-```mermaid
-flowchart LR
-  shards["WebDataset shards: rendered frames, masks, per-frame records"] --> base & body_pose & body_mesh & projections
-  shards --> masks & visibility & contacts
-  other["Camera-frame copies, crop boxes, training lists"] -.->|not logged| none["—"]
-```
+![MammaSyn: rendered SMPL-X bodies among the cameras, and the eight rendered views](media/datasets/mamma-syn.webp)
+
+*`mamma-syn__b1_all_2-6_C_200_00__be_zKWfBuy3QUaE_seq_000110` at 2.4 s: the SMPL-X bodies and the camera frustums (top);
+the eight rendered cameras with the projected keypoints (bottom).*
 
 ## Source
 

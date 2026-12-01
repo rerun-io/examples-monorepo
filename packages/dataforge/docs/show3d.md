@@ -1,12 +1,9 @@
 # SHOW3D observations and layer mapping
 
-```mermaid
-flowchart LR
-  rig["8 back-rig cameras, 2 headset cameras, calibration"] --> base
-  hands["UmeTrack hand pose and profiles"] --> hand_pose & hand_mesh
-  objects["Object poses, GLB models"] --> object_pose & object_mesh
-  captions["Captions"] --> captions_layer["captions"]
-```
+![SHOW3D: hands and back-rig cameras in 3D, the caption, the headset and back-rig views](media/datasets/show3d.webp)
+
+*`show3d__LSU826__cancoke_shake_89d0` at 25 s: the hands and the camera frustums in the back-rig frame, and the caption
+(left); the two headset cameras (right); the eight back-rig cameras (bottom).*
 
 This observations document predates [dataset-doc-template.md](dataset-doc-template.md)
 and keeps its own structure.

@@ -1,14 +1,9 @@
 # RoboCap (robocap)
 
-```mermaid
-flowchart LR
-  video["6 fisheye videos"] --> base
-  imu["dev0 IMU"] --> base
-  calib["Kalibr camera-IMU calibration"] --> base
-  timing["IMU intrinsics, camera-IMU time shifts"] --> sensor_metadata
-  mesh["Cap mesh"] --> base
-  other["dev1 and dev2 IMUs, magnetometer, Basalt calibration"] -.->|not logged| none["—"]
-```
+![RoboCap: a SLAM trajectory and four of the six fisheye views](media/datasets/robocap.webp)
+
+*`robocap__f408193e6447b3b0__s00000008` at mid-sequence: the trajectory of our own SLAM layer on this segment (left);
+four of the six fisheye cameras (right).*
 
 Our own head-worn capture rig: six fisheye cameras and three IMUs on one cap. dataforge converts each
 `(device, session)` into one `base` recording (`datasets/robocap.py`). The factory Kalibr calibration supplies the

@@ -1,12 +1,9 @@
 # Harmony4D
 
-```mermaid
-flowchart LR
-  exo["About 20 GoPro JPEG streams, COLMAP calibration"] --> base
-  aria["Aria RGB and SLAM images, per-frame calibration"] --> base
-  smpl["SMPL parameters, vertices, COCO-17 poses, boxes"] --> body_pose & body_mesh & projections
-  other["2D poses, COLMAP points"] -.->|not logged| none["—"]
-```
+![Harmony4D: two SMPL bodies in the GoPro ring, both Aria views and eight GoPro views](media/datasets/harmony4d.webp)
+
+*`harmony4d__test__01_hugging__002_hugging` at 7.5 s: the two SMPL bodies inside the ring of GoPro frustums (left); both
+Aria RGB cameras (right); eight of the GoPros with the projected keypoints and boxes (bottom).*
 
 ## Source
 

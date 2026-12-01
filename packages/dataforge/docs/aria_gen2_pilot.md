@@ -1,12 +1,9 @@
 # Aria Gen2 Pilot
 
-```mermaid
-flowchart LR
-  vrs["Main VRS: RGB, 4 SLAM cameras, 2 IMUs, calibration"] --> base
-  slam["MPS SLAM trajectory"] --> base
-  hands["MPS hand tracking"] --> hand_pose & projections
-  other["Eye cameras, depth, audio, other sensors, scene, diarization"] -.->|not logged| none["—"]
-```
+![Aria Gen2 pilot: the glasses' cameras and hand keypoints in 3D, and the RGB and four SLAM views](media/datasets/aria_gen2_pilot.webp)
+
+*`aria_gen2_pilot__clean_0` at mid-sequence: the glasses' camera frustums and the hand keypoints in 3D, following the
+headset (left); the RGB and the four SLAM cameras (right).*
 
 ## Source
 

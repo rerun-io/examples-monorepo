@@ -1,12 +1,9 @@
 # SelfCap
 
-```mermaid
-flowchart LR
-  exo["4 phone videos with audio"] --> base
-  oak["OAK RGB and stereo, IMU"] --> base
-  quest["Quest stereo, head pose, hands"] --> base
-  other["Quest body poses, session records"] -.->|not logged| none["—"]
-```
+![SelfCap: Quest hands in 3D, the OAK and Quest views, and the four phones](media/datasets/selfcap.webp)
+
+*`selfcap__2025-11-24__027d8215__ep001` at 61 s: the Quest hands and the OAK frustum in 3D (top left); the OAK RGB and
+stereo pair and the Quest pair (top right); the four phones (bottom).*
 
 ## Source
 

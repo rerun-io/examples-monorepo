@@ -106,12 +106,18 @@ def test_dataset_doc_has_an_inventory_with_archetypes(doc: Path) -> None:
 
 
 @pytest.mark.parametrize("doc", DATASET_DOCS, ids=lambda path: path.stem)
-def test_dataset_doc_shows_its_picture_above_the_first_section(doc: Path) -> None:
+def test_dataset_doc_shows_its_still_above_the_first_section(doc: Path) -> None:
     top: str = doc.read_text().split("\n## ", 1)[0]
     still: re.Match[str] | None = re.search(r"!\[[^\]]+\]\((media/datasets/[\w-]+\.webp)\)", top)
-    assert still is not None or "```mermaid" in top, f"{doc.name}: no still or diagram above the first section"
-    if still is not None:
-        assert (DOCS / still.group(1)).is_file(), f"{doc.name}: {still.group(1)} is missing"
+    assert still is not None, f"{doc.name}: no still above the first section"
+    assert (DOCS / still.group(1)).is_file(), f"{doc.name}: {still.group(1)} is missing"
+
+
+def test_overview_shows_a_still_per_dataset() -> None:
+    overview: str = (DOCS / "datasets.md").read_text()
+    stills: list[str] = re.findall(r"!\[[^\]]+\]\((media/datasets/[\w-]+\.webp)\)", overview)
+    assert len(stills) == len(DATASET_DOCS)
+    assert all((DOCS / still).is_file() for still in stills)
 
 
 @pytest.mark.parametrize("pinned", sorted(RAW_TYPES.glob("*.txt")), ids=lambda path: path.stem)
