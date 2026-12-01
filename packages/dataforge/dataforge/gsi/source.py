@@ -21,6 +21,7 @@ from scipy.spatial.transform import Rotation
 from dataforge import hands, schema
 from dataforge.logging_toolkit import (
     FRAME_INDEX_FIELD,
+    VIDEO_KEYFRAME_COMPONENT,
     time_column,
 )
 
@@ -58,21 +59,19 @@ VIDEO_TIME_FIELD: pa.Field = (
 """Rerun-derived index field of the ``video_time`` duration timeline."""
 
 
-KEYFRAME_COLUMN: str = "VideoStream:is_keyframe"
-"""GSI's per-sample keyframe flag."""
-
-
 def keyframe_markers(flags: pa.ListArray) -> pa.ListArray:
     """GSI's ``is_keyframe`` as markers: a ``true`` cell stays, a ``false`` cell becomes null (the row logs no flag).
 
     GSI flags every sample, but Rerun reads the flag sparsely (a ``false`` is rejected, and the video is then left
     un-batched). A lens cannot do this: its selector sees the flags inside the cells, so it could only make ``[null]``.
     """
-    offsets: Int64[ndarray, "o"] = flags.offsets.to_numpy().astype(np.int64)  # into flags.values, slicing included
-    values: Bool[ndarray, "v"] = flags.values.fill_null(False).to_numpy(zero_copy_only=False).astype(bool)
-    first: Bool[ndarray, "r"] = values[np.minimum(offsets[:-1], len(values) - 1)] if len(values) else np.zeros(len(flags), dtype=bool)
+    offsets: Int64[ndarray, "o"] = flags.offsets.to_numpy().astype(np.int64)  # into flags.values, which a slice keeps whole
+    values: pa.Array = flags.values.slice(int(offsets[0]), int(offsets[-1] - offsets[0]))
+    offsets = offsets - offsets[0]
+    present: Bool[ndarray, "v"] = values.fill_null(False).to_numpy(zero_copy_only=False).astype(bool)
+    first: Bool[ndarray, "r"] = present[np.minimum(offsets[:-1], len(present) - 1)] if len(present) else np.zeros(len(flags), dtype=bool)
     keyframe: Bool[ndarray, "r"] = (np.diff(offsets) > 0) & first & flags.is_valid().to_numpy(zero_copy_only=False)
-    return pa.ListArray.from_arrays(flags.offsets, flags.values, type=flags.type, mask=pa.array(~keyframe))
+    return pa.ListArray.from_arrays(pa.array(offsets, type=flags.offsets.type), values, type=flags.type, mask=pa.array(~keyframe))
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,8 +101,8 @@ class Retimer:
         for dropped in ("source_frame", "log_time", "log_tick"):
             if dropped in batch.schema.names:
                 batch = batch.remove_column(batch.schema.get_field_index(dropped))
-        if KEYFRAME_COLUMN in batch.schema.names:
-            at: int = batch.schema.get_field_index(KEYFRAME_COLUMN)
+        if VIDEO_KEYFRAME_COMPONENT in batch.schema.names:
+            at: int = batch.schema.get_field_index(VIDEO_KEYFRAME_COMPONENT)
             batch = batch.set_column(at, batch.schema.field(at), keyframe_markers(batch.column(at)))
         capture: Int64[ndarray, "n"] = np.asarray(batch.column(schema.CAPTURE_TIMELINE).cast(pa.int64()))
         video_time: pa.Array = pa.array(capture - self.t0_ns, type=pa.duration("ns"))

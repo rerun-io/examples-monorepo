@@ -607,3 +607,11 @@ def test_the_retimer_keeps_every_framed_row_and_moves_it_onto_the_exoego_clocks(
     assert [value.value for value in table.column(schema.TIMELINE).to_pylist()] == kept, "video_time counts from the first frame"
     assert [values[0] for values in table.column("Scalars:scalars").to_pylist()] == [float(row) for row in kept]
     assert not {"frame", "source_frame"} & set(table.column_names)
+
+
+def test_keyframe_markers_keep_true_cells_and_null_the_rest_on_sliced_empty_and_null_cells() -> None:
+    from dataforge.gsi.source import keyframe_markers
+
+    flags: pa.ListArray = pa.array([[True], [False], None, [], [True], [False]], type=pa.list_(pa.bool_()))
+    assert keyframe_markers(flags).to_pylist() == [[True], None, None, None, [True], None]
+    assert keyframe_markers(flags.slice(3)).to_pylist() == [None, [True], None], "a slice keeps its offset into the values"

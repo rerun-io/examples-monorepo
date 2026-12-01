@@ -208,7 +208,7 @@ def write_base_layer(
         recording=recording,
     )
     log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=pose_times, translations_xyz=translations, frame_times_ns=track.times_ns)
-    recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties/episode"))
+    recording.send_chunks(shipped.stream().filter(content="/__properties/episode"))
     recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
     recording.send_property("gsi_calibration", rr.AnyValues(**extras))
     writing.send_capture_properties(
