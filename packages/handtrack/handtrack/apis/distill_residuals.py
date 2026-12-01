@@ -46,6 +46,15 @@ class Config:
             raise ValueError("steps and checkpoint_every must be positive and batch must divide into four equal dataset shares")
 
 
+def resize_detector(image: Tensor) -> Tensor:
+    """Area-average 160x120 to 128x96 with the same pixel footprints as OpenCV INTER_AREA."""
+    weight = image.new_tensor([0.8, 0.6, 0.4, 0.2])
+    for axis in (-1, -2):
+        groups = image.transpose(axis, -1).unflatten(-1, (-1, 5))
+        image = (groups[..., :-1] * weight + groups[..., 1:] * (1 - weight)).flatten(-2).transpose(axis, -1)
+    return image.contiguous(memory_format=torch.channels_last)
+
+
 def objective(batch: DetNetBatch | KeyNetBatch, heads: tuple[Tensor, ...], targets: tuple[Tensor, ...]) -> tuple[Tensor, Tensor]:
     """Mix-1's labeled loss plus supervision from the teacher on the identical augmented draw."""
     if isinstance(batch, DetNetBatch):
@@ -119,7 +128,7 @@ def train(config: Config, source: BatchSource) -> None:
                 with torch.no_grad():
                     targets = tuple(v.float() for v in teacher(*args))
                 if config.net == "detnet" and config.detector_width == 128:
-                    args = (F.interpolate(args[0], size=(96, 128), mode="area"),)
+                    args = (resize_detector(args[0]),)
                 heads = tuple(v.float() for v in student(*args))
             sup, kd = objective(batch, heads, targets)
             loss = sup + kd

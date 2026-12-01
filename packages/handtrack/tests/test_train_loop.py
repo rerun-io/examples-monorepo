@@ -380,3 +380,14 @@ def test_the_warm_up_grows_the_learning_rate_linearly_before_the_cosine(tmp_path
     trainer.run(FakeSource(4, 0), FakeSource(1, 1))
     assert trainer.state.step == 4
     assert trainer.optimisers['detnet'].param_groups[0]['lr'] == pytest.approx(0.001 * 5 / 10)
+
+
+def test_128_detector_training_receives_the_same_area_means_as_deployment() -> None:
+    import cv2
+
+    from handtrack.apis.distill_residuals import resize_detector
+
+    torch.manual_seed(0)
+    image = torch.rand(2, 1, 120, 160)
+    expected = torch.stack([torch.from_numpy(cv2.resize(frame[0].numpy(), (128, 96), interpolation=cv2.INTER_AREA)) for frame in image])
+    torch.testing.assert_close(resize_detector(image)[:, 0], expected, rtol=0, atol=2e-7)
