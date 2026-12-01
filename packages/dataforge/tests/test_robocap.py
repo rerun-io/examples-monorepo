@@ -252,11 +252,11 @@ def test_factory_metadata_states_the_cap_the_applied_mean_shift_and_the_per_came
     assert imu.gyro_noise_density == 0.0007
     assert imu.rate_hz == 200.0
     assert imu.source == f"0factory-calibration-{DEVICE}/imus_intrinsic/imu_mid_0.yaml"
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-1_221_003]]
-    assert table["/world/rig_00/imu_00:time_shift_spread_ns"].to_pylist() == [[725_775]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
-    assert table["/world/rig_00/cam_02:camera_imu_time_offset_ns"].to_pylist() == [[1_591_904]]
-    assert table["/world/rig_00/cam_02:time_offset_reference"].to_pylist() == [["/world/rig_00/imu_00"]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-1_221_003]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:spread_ns"].to_pylist() == [[725_775]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[FACTORY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns"].to_pylist() == [[1_591_904]]
+    assert table["/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:reference"].to_pylist() == [["/world/rig_00/imu_00"]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
     assert table["/world/rig_00:cap_serial"].to_pylist() == [[DEVICE]]
     assert table["/world/rig_00:calibration_source"].to_pylist() == [[f"0factory-calibration-{DEVICE}"]]
@@ -268,6 +268,83 @@ def test_backfill_metadata_states_the_legacy_shift_old_recordings_carry(tmp_path
     write_factory(tmp_path, DEVICE)
     dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=tmp_path))
     table: pa.Table = read_metadata(dataset, tmp_path / "metadata.rrd", CAMERA_TO_IMU_OFFSET_NS, LEGACY_TIME_SHIFT_SOURCE)
-    assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
-    assert table["/world/rig_00/imu_00:time_shift_source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-14_902_432]]
+    assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
+
+
+@pytest.fixture
+def one_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[RobocapDataset, SequenceIdentity, RobocapSource]:
+    """A raw root with Cap A's factory calibration and one session of one tiny H.264 camera stream, converting into ``out``."""
+    import subprocess
+
+    from dataforge.video_encoding import resolve_ffmpeg
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    root: Path = tmp_path / "raw"
+    write_factory(root, DEVICE)
+    session_dir: Path = root / f"{DEVICE}_session_1"
+    session_dir.mkdir()
+    video: Path = session_dir / "video_dev1_session1_segment1_left-front.mp4"
+    subprocess.run(
+        [str(resolve_ffmpeg()), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30", "-frames:v", "3", "-c:v", "libx264", "-bf", "0",
+         "-pix_fmt", "yuv420p", "-metadata", "comment=1000000", str(video)],
+        check=True,
+    )
+    dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=root))
+    ((identity, source),) = dataset.discover()
+    return dataset, identity, source
+
+
+def test_convert_writes_the_imu_metadata_into_its_own_sensor_metadata_layer(one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource]) -> None:
+    """The base carries the samples; the noise model, the applied shift and the cap facts are in the sensor_metadata layer."""
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
+
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))
+    assert "cap_serial" not in static_values(base, schema.rig_path(0))
+    imu: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
+    assert imu["applied_ns"] == -1_221_003  # simplecv.ImuTimeShift: minus Cap B's mean SLAM-camera shift
+    assert imu["gyro_noise_density"] == 0.0007  # simplecv.ImuCalibration
+    assert static_values(metadata, schema.rig_path(0))["cap_serial"] == DEVICE
+
+
+def test_a_failed_forced_reconversion_keeps_the_published_metadata(
+    one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The metadata describes the base beside it, so it is published only once that base is written."""
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    dataset.convert(identity, source, force=False)
+    metadata: Path = dataset.targets(identity)[paths.SENSOR_METADATA_LAYER]
+    published: bytes = metadata.read_bytes()
+
+    def fail(*_: object) -> None:
+        raise RuntimeError("IMU database unreadable")
+
+    monkeypatch.setattr(dataset, "_log_imu", fail)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        dataset.convert(identity, source, force=True)
+    assert metadata.read_bytes() == published
+
+
+def test_a_base_without_metadata_is_left_for_an_explicit_reconversion(
+    one_session: tuple[RobocapDataset, SequenceIdentity, RobocapSource], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A base of unknown provenance gets no metadata invented for it: its shift may be the legacy one."""
+    from dataforge import paths
+
+    dataset, identity, source = one_session
+    base: Path = dataset.convert(identity, source, force=False)
+    metadata: Path = dataset.targets(identity)[paths.SENSOR_METADATA_LAYER]
+    metadata.unlink()
+    assert dataset.convert(identity, source, force=False) == base
+    assert not metadata.exists()
+    assert "--force" in capsys.readouterr().out

@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use arrow::array::{
     Array, ArrayRef, FixedSizeListArray, Float64Array, Int64Array, ListArray, RecordBatch,
     StringArray, UInt8Array,
@@ -20,6 +20,7 @@ use slam_rs::catalog_timing::{Frameset, MSD_G2, ROBOCAP, match_framesets, pair_i
 
 use crate::{Clip, ImuRow, ReplayInput};
 
+const WORLD: &str = "/world";
 const RIG: &str = "/world/rig_00";
 const IMU: &str = "/world/rig_00/imu_00";
 type Client = rerun_cloud_service_client::RerunCloudServiceClient<tonic::transport::Channel>;
@@ -224,7 +225,8 @@ async fn load_statics(
         ensure!(matches.len() == 1, "expected one camera named {name}");
         cameras.push(matches.remove(0));
     }
-    let calibration = calibration(&statics, &cameras, profile)?;
+    let calibration = calibration(&statics, &cameras, profile)
+        .with_context(|| format!("{dataset}/{segment}: catalog calibration"))?;
     let video_paths: Vec<String> = cameras
         .iter()
         .map(|p| format!("{p}/pinhole/video"))
@@ -537,6 +539,69 @@ fn string(statics: &Statics, key: &str) -> Result<String> {
     ensure!(values.len() == 1, "{key}: expected one string");
     Ok(values.value(0).into())
 }
+/// Fails on the untyped columns an unmigrated layer carries in place of a typed record; readers never read them.
+fn refuse_untyped(statics: &Statics, typed: &str, untyped: &[String]) -> Result<()> {
+    if statics.contains_key(typed) {
+        return Ok(());
+    }
+    if let Some(column) = untyped.iter().find(|column| statics.contains_key(*column)) {
+        bail!(
+            "{column} is an untyped column from before {}; rewrite this segment's sensor_metadata layer (or reconvert it) to carry the typed record",
+            typed
+                .rsplit_once(':')
+                .map_or(typed, |(archetype, _)| archetype)
+        );
+    }
+    Ok(())
+}
+/// The world's gravity magnitude, `simplecv.Gravity` on `/world` (finite and positive); `None` when the recording states none.
+fn gravity_ms2(statics: &Statics) -> Result<Option<f64>> {
+    let key = format!("{WORLD}:simplecv.Gravity:magnitude_ms2");
+    refuse_untyped(statics, &key, &[format!("{IMU}:gravity_ms2")])?;
+    if !statics.contains_key(&key) {
+        return Ok(None);
+    }
+    // float64 m/s², as Python reads it; a cast would accept an integer column.
+    let magnitude = flat(statics, &key)?;
+    let magnitude = magnitude
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .with_context(|| format!("{key}: expected float64 m/s²"))?;
+    ensure!(
+        magnitude.len() == 1 && magnitude.value(0).is_finite() && magnitude.value(0) > 0.0,
+        "{key}: expected one finite, positive gravity magnitude"
+    );
+    Ok(Some(magnitude.value(0)))
+}
+/// The shift conversion already added to the IMU stamps, `simplecv.ImuTimeShift:applied_ns`.
+fn applied_imu_shift_ns(statics: &Statics) -> Result<i64> {
+    let key = format!("{IMU}:simplecv.ImuTimeShift:applied_ns");
+    refuse_untyped(
+        statics,
+        &key,
+        &[
+            "applied_time_shift_ns",
+            "time_shift_source",
+            "time_shift_spread_ns",
+        ]
+        .map(|column| format!("{IMU}:{column}")),
+    )?;
+    ensure!(
+        statics.contains_key(&key),
+        "IMU states no applied time shift ({key}); 0 when none was applied"
+    );
+    // int64 nanoseconds; a cast would round a float or turn a bad value into null.
+    let shift = flat(statics, &key)?;
+    let shift = shift
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .with_context(|| format!("{key}: expected int64 nanoseconds"))?;
+    ensure!(
+        shift.len() == 1 && shift.is_valid(0),
+        "{key}: expected one IMU time shift"
+    );
+    Ok(shift.value(0))
+}
 fn calibration(
     statics: &Statics,
     cameras: &[String],
@@ -588,15 +653,7 @@ fn calibration(
             i64::from(downscale),
         )?);
     }
-    let shift = cast(
-        &flat(statics, &format!("{IMU}:applied_time_shift_ns"))?,
-        &DataType::Int64,
-    )?;
-    let shift = shift
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .context("IMU time shift")?;
-    ensure!(shift.len() == 1, "expected one IMU time shift");
+    let shift = applied_imu_shift_ns(statics)?;
     let scalar = |name: &str| {
         numbers::<1>(statics, &format!("{IMU}:simplecv.ImuCalibration:{name}")).map(|v| Some(v[0]))
     };
@@ -606,8 +663,104 @@ fn calibration(
         accel_noise_density: scalar("accel_noise_density")?,
         gyro_bias_random_walk: scalar("gyro_bias_random_walk")?,
         accel_bias_random_walk: scalar("accel_bias_random_walk")?,
-        applied_time_shift_ns: shift.value(0),
-        gravity_ms2: optional_number(statics, &format!("{IMU}:gravity_ms2"))?,
+        applied_time_shift_ns: shift,
+        gravity_ms2: gravity_ms2(statics)?,
     })?;
     Ok(Calibration::from_catalog_parts(&parts, &imu)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn statics_with(column: &str, value: i64) -> Statics {
+        let shift: ArrayRef = Arc::new(Int64Array::from(vec![value]));
+        BTreeMap::from([(format!("{IMU}:{column}"), shift)])
+    }
+
+    #[test]
+    fn the_typed_shift_is_read() {
+        let statics = statics_with("simplecv.ImuTimeShift:applied_ns", -1_221_003);
+        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), -1_221_003);
+    }
+
+    #[test]
+    fn the_untyped_shift_of_an_unmigrated_layer_is_refused_with_the_fix() {
+        let statics = statics_with("applied_time_shift_ns", -14_902_432);
+        let error = applied_imu_shift_ns(&statics).unwrap_err().to_string();
+        assert!(
+            error.contains("applied_time_shift_ns") && error.contains("rewrite"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_typed_shift_wins_over_the_untyped_column_a_base_keeps() {
+        let mut statics = statics_with("simplecv.ImuTimeShift:applied_ns", 0);
+        statics.extend(statics_with("applied_time_shift_ns", -14_902_432));
+        assert_eq!(applied_imu_shift_ns(&statics).unwrap(), 0);
+    }
+
+    #[test]
+    fn gravity_is_read_from_the_world_and_an_untyped_imu_column_is_refused() {
+        let number = |value: f64| -> ArrayRef { Arc::new(Float64Array::from(vec![value])) };
+        let typed = BTreeMap::from([(
+            format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
+            number(9.8),
+        )]);
+        let untyped = BTreeMap::from([(format!("{IMU}:gravity_ms2"), number(9.79))]);
+        assert_eq!(gravity_ms2(&typed).unwrap(), Some(9.8));
+        for invalid in [0.0, -9.8] {
+            let stated = BTreeMap::from([(
+                format!("{WORLD}:simplecv.Gravity:magnitude_ms2"),
+                number(invalid),
+            )]);
+            assert!(gravity_ms2(&stated).is_err(), "accepted gravity {invalid}");
+        }
+        assert!(
+            gravity_ms2(&untyped)
+                .unwrap_err()
+                .to_string()
+                .contains("rewrite")
+        );
+        assert_eq!(gravity_ms2(&Statics::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_shift_that_is_not_one_valid_int64_is_refused() {
+        let float: ArrayRef = Arc::new(Float64Array::from(vec![1.5]));
+        let null: ArrayRef = Arc::new(Int64Array::from(vec![None::<i64>]));
+        for value in [float, null] {
+            let statics =
+                BTreeMap::from([(format!("{IMU}:simplecv.ImuTimeShift:applied_ns"), value)]);
+            assert!(applied_imu_shift_ns(&statics).is_err());
+        }
+    }
+
+    #[test]
+    fn any_untyped_shift_column_is_refused_with_the_fix() {
+        let source: ArrayRef = Arc::new(StringArray::from(vec!["legacy"]));
+        let statics = BTreeMap::from([(format!("{IMU}:time_shift_source"), source)]);
+        let error = applied_imu_shift_ns(&statics).unwrap_err().to_string();
+        assert!(
+            error.contains("time_shift_source") && error.contains("rewrite"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_integer_gravity_is_refused() {
+        let integer: ArrayRef = Arc::new(Int64Array::from(vec![10]));
+        let statics =
+            BTreeMap::from([(format!("{WORLD}:simplecv.Gravity:magnitude_ms2"), integer)]);
+        assert!(gravity_ms2(&statics).is_err());
+    }
+
+    #[test]
+    fn an_imu_without_a_shift_is_refused() {
+        let error = applied_imu_shift_ns(&Statics::new()).unwrap_err();
+        assert!(error.to_string().contains("no applied time shift"));
+    }
 }

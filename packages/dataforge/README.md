@@ -82,14 +82,22 @@ as a static `LineStrips3D` at `/world/runs/gt/trajectory`, a per-pose two-point
 `LineStrips3D` at `/world/runs/gt/trail` that the default blueprint shows through
 a −10 s cursor-relative window, and the root `ViewCoordinates`.
 
-Both layers follow [the layer rule](#the-layer-rule). Only `base` needs the
+`sensor_metadata` holds the headset IMU's noise model, read from the device's
+`extras/calibration.json` (basalt: per-axis densities that must be equal, else the
+convert fails), as `ImuCalibration` on `/world/rig_00/imu_00`, and
+`ImuTimeShift(applied_ns=0)`: every MSD stream shares one device clock, so nothing
+is shifted. slam-rs's catalog feed needs both.
+
+All three layers follow [the layer rule](#the-layer-rule). Only `base` needs the
 archive, so the one member `gt` still needs afterwards — `gt/data.csv`, a few MB
 at 1 kHz — is published verbatim to `sidecars/<recording_id>/gt.csv`, and `gt` is
 built from that plus the accelerometer and clock origin read back out of the base
 rrd. A whole-corpus gt rebuild is therefore `rm gt/*.rrd`, a `dataforge-convert`
 and a `dataforge-register --replace`: seconds per sequence, no network, no
-encode. A full conversion stages both rrds and the sidecar and publishes them
-back to back, so a corpus never holds a base rrd whose gt pass died halfway.
+encode. `sensor_metadata` needs only the calibration, so `rm sensor_metadata/*.rrd`
+and a convert rebuild it the same way. A full conversion stages the three rrds and
+the sidecar and publishes them back to back, so a corpus never holds a base rrd
+whose gt pass died halfway.
 
 One headset is one catalog dataset, because a catalog dataset holds one default
 blueprint and the three headsets have different camera counts:
@@ -120,7 +128,7 @@ pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences 
 pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
-# Regenerate just the gt layer across the corpus: no archive is fetched
+# Regenerate just the gt layer across the corpus: no archive is fetched (sensor_metadata: same, its own folder)
 rm <rrd dir>/gt/msd-index__*.rrd
 pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
@@ -618,7 +626,7 @@ place.
   (ASL's fit of the Vicon or Leica poses and the IMU). It starts 0.9-2.4 s
   after the first frame and ends about 1 s before the last; one span;
 - `sensor_metadata`: Basalt's EuRoC IMU noise model (`euroc_ds_calib.json`) as
-  `ImuCalibration` on the IMU node, with `applied_time_shift_ns` 0, not the
+  `ImuCalibration` on the IMU node, with `ImuTimeShift.applied_ns` 0, not the
   values in `imu0/sensor.yaml`: an 11-sequence slam-rs A/B chose it
   ([docs/euroc.md](docs/euroc.md) has both value sets, the A/B and the
   follow-up).
@@ -653,7 +661,7 @@ readers in `asl_tumvi_source.py`. One sequence is three layers under
   their start and end only; `property:gt:span_*` lists the spans between
   gaps over 1 s (in-room occlusions split them too: room2 has 6);
 - `sensor_metadata`: `dso/imu_config.yaml` as `ImuCalibration` on the IMU node,
-  with `applied_time_shift_ns` 0.
+  with `ImuTimeShift.applied_ns` 0.
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
@@ -706,17 +714,17 @@ is a nominal-rate fiction for such a file.
 
 | dataset | one sequence | rrd contents |
 | --- | --- | --- |
-| `robocap` | one `(device, session)`; file-roll segments merge at convert | 6 fisheye video streams, the dev0 IMU, the cap mesh |
+| `robocap` | one `(device, session)`; file-roll segments merge at convert | `base` with 6 fisheye video streams, the dev0 IMU, the cap mesh; `sensor_metadata` with the cap, its IMU noise model, the applied time shift and each camera's factory offset |
 | `selfcap` | one cut episode | 4 phone exo rigs + the OAK ego rig + the Quest (9 cameras), the OAK IMU, the Quest head-pose track |
 | `wildcap` | one capture directory | the videos only: no `Pinhole`, no `ViewCoordinates`, no transforms — calibration, sync and localization are later layers |
-| `msd` | one Monado SLAM sequence, fetched on demand | **two** rrds: `base` with 2 or 4 grayscale video streams (AV1-encoded from the archive's PNGs), the IMU and on the G2/Odyssey+ the magnetometer; `gt` with the ~1 kHz `world_T_rig`, its path and trail, and the root `ViewCoordinates` |
+| `msd` | one Monado SLAM sequence, fetched on demand | **three** rrds: `base` with 2 or 4 grayscale video streams (AV1-encoded from the archive's PNGs), the IMU and on the G2/Odyssey+ the magnetometer; `gt` with the ~1 kHz `world_T_rig`, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model and time shift |
 | `lamaria` | one Aria Gen1 sequence, its VRS fetched on demand | **two** rrds: `base` with 3 AV1 video streams (2 gray SLAM + 1 RGB, turned 90° clockwise so the scene is upright) and both raw IMUs (`imu_01` carrying its real `rig_T_imu`), on Aria's unshifted device clock; `gt` with the published `world_T_rig` (20 Hz on the controlled set, ~3 Hz on the surveyed ones), its path and trail, the surveyed control points and their 2D detections, and the root `ViewCoordinates` |
 | `egoexo4d` | one Ego-Exo4D take with an Ego-Exo4D-HM fit; take files fetched on demand (licence keys) and deleted after base | **four** rrds: `base` with the localized GoPros (KB4, 1080p AV1), the Aria RGB/SLAM/eye cameras and its trajectory; `body_pose` (SMPL-H parameters, COCO-133 keypoints), `body_mesh` (SMPL-H, 10 Hz), `projections`; see [docs/egoexo4d.md](docs/egoexo4d.md) |
 | `mamma` | one MAMMA sequence of the `--family` (eval, markerless-dance, markerless-multiple-people, markerless-iphones; syn and syn-bedlam: the MammaSyn renders and BEDLAM clips from their WebDataset shards), read in place from the release | **four to six** rrds: `base` with every camera (AV1, videos above 3.2 MP at half size, the Vicon radial lens as data); `body_pose` (SMPL-X parameters and COCO-133 keypoints per person, tagged `mosh_gt`, `mamma_pred` or `synthetic_gt`), `body_mesh` (SMPL-X, 10 Hz; syn: every 6 Hz frame), `projections` (through the Vicon lens; syn: pinhole); eval and syn add `masks` (palette PNGs at a quarter size) and, on Extra, `markers`; see [docs/mamma.md](docs/mamma.md) and [docs/mamma-syn.md](docs/mamma-syn.md) |
 | `harmony4d` | one Harmony4D sequence, read in place from its release zip (one zip per scene and split, fetched from the Hub) | **four** rrds: `base` with ~20 GoPros (OPENCV_FISHEYE, 4K JPEG frames as 1080p AV1) and, when worn, both Aria glasses' rgb/slam cameras (upright) and per-frame poses; `body_pose` (SMPL parameters, SMPL-45 joints, COCO-17 keypoints in COCO-133 per person), `body_mesh` (shipped SMPL vertices, 10 Hz), `projections` (through each full lens, plus the shipped boxes); see [docs/harmony4d.md](docs/harmony4d.md) |
 | `gsi-six-view` | one GSI episode, its two shipped rrds fetched through GSI's API | exoego:v2: `base` (rig, six H.265 views with GSI's pinholes in RDF, SLAM pose and path), `pose` (COCO-133 hands, wrists, confidence, MANO records), `hand_mesh`, `projections`; see [docs/gsi-six-view.md](docs/gsi-six-view.md) |
 | `vslam-lab` | one VSLAM-LAB benchmark sequence, read from a local VSLAM-LAB tree | up to **three** rrds: `base` with one AV1 video per camera, depth as the sensor's 16-bit PNGs (`EncodedDepthImage`) where the benchmark has it, the IMU where it has one; `gt` with world_T_body, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model |
-| `insta360` | one Insta360 dual-fisheye `.insv` clip in `--root` | `base` with both lenses as AV1 `VideoStream`s at most 1920 wide, each lens a `mei_v6` camera with its readout and exposure, the IMU as the rig reference; with `--panorama` also `panorama`, the RGB AV1 equirectangular panorama at twice the lens width (3840x1920 at 1920), flow seam on CUDA, on the frame times |
+| `insta360` | one Insta360 dual-fisheye `.insv` clip in `--root` | `base` with both lenses as AV1 `VideoStream`s at most 1920 wide, each lens a `mei_v6` camera with its readout and exposure, the IMU as the rig reference; on a body with a device profile `sensor_metadata`, the IMU noise model and time shift; with `--panorama` also `panorama`, the RGB AV1 equirectangular panorama at twice the lens width (3840x1920 at 1920), flow seam on CUDA, on the frame times |
 
 A config's `command` is its CLI subcommand; its `name` is the catalog dataset
 and the prefix of every recording id. They are equal for robocap, selfcap and

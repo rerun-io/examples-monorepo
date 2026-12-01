@@ -184,11 +184,14 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
     ((identity, source),) = dataset.discover()
     base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
     gt: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.GT_LAYER])
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
 
     rig: dict[str, object] = static_values(base, schema.rig_path(0))
     assert rig["reference"] == "imu_00"
-    imu_node: dict[str, object] = static_values(base, schema.imu_path(0, 0))
-    assert imu_node["applied_time_shift_ns"] == 0
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))  # IMU metadata lives in its own layer
+    imu_node: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
+    assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert static_values(metadata, schema.WORLD)["magnitude_ms2"] == 9.8  # simplecv.Gravity
     for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk", "rate_hz"):
         assert imu_node[name] > 0.0  # pyrefly: ignore[unsupported-operation]
     assert recording_properties(base, "capture")["start_time_ns"] == 0
@@ -223,3 +226,23 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
             integrated = integrated * Rotation.from_rotvec(0.5 * (rates[j] + rates[j + 1]) * 0.01)
         relative: Rotation = world_R_rig[first].inv() * world_R_rig[last]
         assert np.degrees((integrated.inv() * relative).magnitude()) < 0.5
+
+
+def test_imu_metadata_states_a_zero_shift_on_the_imu_and_the_synthesis_gravity_once_on_the_world(tmp_path: Path) -> None:
+    import rerun as rr
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import schema
+    from dataforge.datasets import tartanair
+
+    path: Path = tmp_path / "imu.rrd"
+    with rr.RecordingStream("tartanair-test", recording_id="t") as recording:
+        recording.save(path)
+        tartanair.log_imu_metadata(recording)
+    store: rrc.ChunkStore = read_back(path)
+    imu_node: dict[str, object] = static_values(store, schema.imu_path(0, 0))
+    assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert imu_node["rate_hz"] == 100.0  # simplecv.ImuCalibration, the synthetic 100 Hz
+    assert "gravity_ms2" not in imu_node, "gravity is the world's, stated once on /world"
+    assert static_values(store, "/world")["magnitude_ms2"] == 9.8  # simplecv.Gravity: the value the synthetic IMU used

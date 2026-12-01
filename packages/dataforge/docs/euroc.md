@@ -59,7 +59,7 @@ The extracted zips also hold macOS residue (`.DS_Store`, `__MACOSX/`); it is not
 ## Clocks
 
 Every stream keeps the dataset's own nanosecond stamps (Unix epoch) on `video_time`, unshifted; `frame_index` is the stereo
-pair number. The camera and IMU stamps share one clock (`applied_time_shift_ns` 0). The ground truth starts 0.9-2.4 s
+pair number. The camera and IMU stamps share one clock (`ImuTimeShift.applied_ns` 0). The ground truth starts 0.9-2.4 s
 after the first frame and ends about 1 s before the last; one span on every sequence (largest gap 5 ms).
 
 ## Layers and entities

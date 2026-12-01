@@ -370,6 +370,10 @@ fields rather than substitute another device's calibration.
 | `rate_hz` | Nominal sensor sample rate; not measured stream cadence |
 | `source` | Calibration source and any assumption or placeholder status |
 
+Values are scalars: one value per quantity for all three axes. A source that
+states them per axis (basalt) is accepted only when the three are equal; unequal
+values are an error, never averaged.
+
 The catalog column is, for example,
 `/world/rig_00/imu_00:simplecv.ImuCalibration:gyro_noise_density`.
 `ImuCalibration.from_catalog(table, imu_entity)` reads a static query into the
@@ -379,22 +383,67 @@ those remain the existing `Transform3D`.
 
 ### Calibration timing versus applied correction
 
-These are separate static `AnyValues` fields:
+The calibrated offset is a property of the source; the applied correction is a
+property of the conversion. They are logged apart, both `static=True`.
 
-| Entity | Fields | Meaning |
+**Applied correction**: `simplecv.imu_calibration.ImuTimeShift` on the IMU entity.
+
+| Field | Catalog column | Meaning / units |
 |---|---|---|
-| Camera | `camera_imu_time_offset_ns`, `time_offset_reference`, `time_offset_source` | Factory estimate: `t_imu = t_camera + offset`; reference is the full IMU entity path, source identifies the calibration entry. |
-| IMU | `applied_time_shift_ns`, `time_shift_source` | Signed relative alignment shift already added to the source IMU timestamps during ingestion, in ns; applies to gyro/accel children. |
+| `applied_ns` | `/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns` (int64) | Signed relative alignment shift already added to the source IMU stamps during ingestion, in ns: `t_logged = t_raw + applied_ns`; applies to the gyro/accel children. |
+| `source` | `...:simplecv.ImuTimeShift:source` | Where the shift comes from, or "none applied". |
+| `spread_ns` | `...:simplecv.ImuTimeShift:spread_ns` (int64) | Spread of the per-camera offsets the shift was averaged from, in ns (RoboCap); absent when not averaged. |
+
+`ImuTimeShift.from_catalog(table, imu_entity)` reads it. Readers accept only the
+typed records in this section. Layers written before these archetypes state the
+same values as untyped `AnyValues` columns (`applied_time_shift_ns`,
+`time_shift_source`, `time_shift_spread_ns`, `camera_imu_time_offset_ns`,
+`time_offset_reference`, `time_offset_source`, and `gravity_ms2` on the IMU). A
+segment that carries such a column and not the typed record's key field
+(`applied_ns`, `offset_ns`, `magnitude_ms2`) is refused with an error that names
+the column: rewrite its `sensor_metadata` layer, or reconvert it. Where a
+rewritten layer sits over a base that keeps the old columns, the typed record is
+read and the old columns are ignored. Readers also refuse a malformed typed
+column: one valid value of the field's Arrow type (float64, int64 nanoseconds
+with component type `simplecv.components.Nanoseconds`, or text), never coerced.
+
+**Calibrated offset**: `simplecv.imu_calibration.CameraImuTimeOffset` on each camera entity.
+
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `offset_ns` | `/world/rig_00/cam_02:simplecv.CameraImuTimeOffset:offset_ns` (int64) | Factory estimate: `t_imu = t_camera + offset_ns`, in ns. |
+| `reference` | `...:simplecv.CameraImuTimeOffset:reference` | Full path of the IMU entity the offset is to. |
+| `source` | `...:simplecv.CameraImuTimeOffset:source` | The calibration entry it comes from. |
+
 
 The applied correction describes a relative sensor alignment adjustment, not a
 shared timeline-origin change such as subtracting capture start from all sensors.
 For legacy RoboCap it is **-14,902,432 ns**. Log an explicit `0` where ingestion
-applied no relative correction; absence means unknown. These fields describe
-existing timestamps and must not trigger a second relative correction. Kalibr's
-floating-point seconds are rounded to integer nanoseconds at ingestion.
+applied no relative correction; absence means unknown, and a VIO consumer that
+needs the shift refuses the recording. These fields describe existing timestamps
+and must not trigger a second relative correction. Kalibr's floating-point
+seconds are rounded to integer nanoseconds at ingestion.
 
-Calibration and timing provenance belong to the recording. A static-only
-`sensor_metadata` layer can add them to an existing catalog segment without
+### Gravity
+
+`simplecv.imu_calibration.Gravity`, logged once on `/world` with `static=True`:
+gravity belongs to the world the recording was made in, not to one sensor, and a
+rig with two IMUs must not state it twice.
+
+| Field | Catalog column | Meaning / units |
+|---|---|---|
+| `magnitude_ms2` | `/world:simplecv.Gravity:magnitude_ms2` | Gravity magnitude, m/s². |
+| `source` | `/world:simplecv.Gravity:source` | Where the value comes from. |
+
+Absent means unknown; slam-rs then uses 9.81 m/s². A synthetic dataset states the
+value its IMU was generated with (TartanAir: 9.8). `Gravity.from_catalog(table, "/world")`
+refuses a table that holds an untyped `gravity_ms2` on any entity (an unmigrated
+layer) and no typed magnitude, instead of reading it as unknown; query the IMU
+entity together with `/world`.
+
+Calibration and timing provenance belong to the recording. dataforge writes each
+record a source states in the segment's static-only `sensor_metadata` layer, never in the
+base, so they can be rewritten, or added to an existing catalog segment, without
 rewriting its videos, samples, or poses. No existing entity paths change, so this
 optional extension remains `exoego:v2`.
 

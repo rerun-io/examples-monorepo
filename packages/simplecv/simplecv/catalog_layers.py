@@ -79,6 +79,7 @@ def atomic_recording(
     default_blueprint: rrb.Blueprint | None = None,
     send_properties: bool = True,
     optimize: bool = False,
+    exclusive: bool = False,
 ) -> Iterator[rr.RecordingStream]:
     """Yield a recording saved to a temp file that replaces ``target`` on success.
 
@@ -95,9 +96,10 @@ def atomic_recording(
             Explicit ``send_property`` calls land either way.
         optimize: Compact column batches for object-store publication. Only use on layers whose full payload fits
             in memory; mesh layers keep their lazy-loading boundaries.
+        exclusive: Never replace ``target`` (``atomic_write(exclusive=True)``).
     """
     # The recording stream is the inner context on purpose: it flushes and closes before atomic_write reaches its os.replace.
-    with atomic_write(target) as temp_path:
+    with atomic_write(target, exclusive=exclusive) as temp_path:
         with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
             recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
             yield recording
