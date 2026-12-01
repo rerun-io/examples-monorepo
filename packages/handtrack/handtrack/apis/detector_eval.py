@@ -15,6 +15,7 @@ from typing import Literal
 import rerun as rr
 import torch
 from jaxtyping import Bool, Float32, Int64
+from rerun.experimental.spans import Curation
 from serde import serde
 from serde.json import from_json, to_json
 from torch import Tensor
@@ -22,7 +23,8 @@ from torch import Tensor
 from handtrack.apis.train import DetectorHoldout
 from handtrack.data.catalog import CATALOG_URL, SplitName, list_segments, select_split
 from handtrack.data.hocap import HOCAP
-from handtrack.data.rerun_source import nvdec_producer, rrd_producer, source_spec, spanned_frames
+from handtrack.data.rerun_source import curated_frames, nvdec_producer, rrd_producer, sampled_curation, source_spec
+from handtrack.data.rrd_frames import base_paths
 from handtrack.data.stream import DetNetSamples
 from handtrack.eval.boxes import MIN_IOU, NET_SCALE, PRESENCE_THRESHOLD, BoxCounts, box_counts, square_iou
 from handtrack.models.detnet import DetNetF
@@ -56,8 +58,8 @@ class DetectorEvalConfig:
     catalog_url: str = CATALOG_URL
     device: str = "cuda:0"
     frame_source: Literal["dataloader", "rrd"] = "dataloader"
-    """dataloader: every frame through the Rerun dataloader; rrd: a fixed ~3 fps set (``rerun_source.spanned_frames``) read straight
-    from each segment's base ``.rrd`` (``data.rrd_frames``), when the catalog serves video too slowly."""
+    """Both score the same frozen ~3 fps frames (``rerun_source.sampled_curation``, written to ``out_dir``): through the Rerun dataloader,
+    or read straight from each segment's base ``.rrd`` (``data.rrd_frames``) when the catalog serves video too slowly."""
 
     def __post_init__(self) -> None:
         if not self.names or len(self.names) != len(self.weights) or len(set(self.names)) != len(self.names):
@@ -192,11 +194,19 @@ def main(config: DetectorEvalConfig) -> DetectorEvalReport:
         found: Examples = Examples()
         images: int = 0
         spec = source_spec(dataset, index, config.upright)
+        # One frozen frame selection (~3 fps, ``sampled_curation``) for both readers, checked to cover every segment before scoring.
+        entry = rr.catalog.CatalogClient(config.catalog_url).get_dataset(dataset)
+        selection: Path = sampled_curation(spec, segments, config.catalog_url, config.out_dir / f"{dataset}.frames.parquet", seed=config.seed)
+        selected = curated_frames(Curation.from_parquet(entry, selection))
+        uncovered: list[str] = sorted(set(segments) - set(selected))
         if config.frame_source == "rrd":
-            entry = rr.catalog.CatalogClient(config.catalog_url).get_dataset(dataset)
-            producer = rrd_producer(spec, segments, spanned_frames(entry, segments, config.seed), catalog_url=config.catalog_url, device=device)
+            uncovered = sorted(set(uncovered) | (set(segments) - set(base_paths(entry))))
+        if uncovered:
+            raise ValueError(f"{dataset}: {len(uncovered)} of {len(segments)} segments have no frames to score ({uncovered[:4]}...)")
+        if config.frame_source == "rrd":
+            producer = rrd_producer(spec, segments, selected, catalog_url=config.catalog_url, device=device)
         else:
-            producer = nvdec_producer(spec, segments, catalog_url=config.catalog_url, device=device)
+            producer = nvdec_producer(spec, segments, catalog_url=config.catalog_url, device=device, curation_path=selection)
         for samples in producer(0):
             images += int(samples.pooled.shape[0])
             frames: Float32[Tensor, "n 1 120 160"] = samples.pooled[:, None].float() / 255.0

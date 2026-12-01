@@ -347,7 +347,7 @@ def build_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str, 
     dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(spec.dataset)
     curation = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index")
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial: Path = path.with_suffix(".partial.parquet")
+    partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
     curation.write_parquet(partial)
     # On the NAS's NFS shares a file created over NFS can refuse later opens until its mode is set explicitly.
     os.chmod(partial, 0o644)
@@ -390,7 +390,7 @@ def sampled_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str
     table: pa.Table = pa.table({"segment_id": pa.array(ids, type=full["segment_id"].type), "start": pa.array(starts, type=pa.int64()).cast(full["start"].type),
                                 "end": pa.array(ends, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial: Path = path.with_suffix(".partial.parquet")
+    partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
     Curation.from_arrow(dataset, table).write_parquet(partial)
     os.chmod(partial, 0o644)
     os.replace(partial, path)

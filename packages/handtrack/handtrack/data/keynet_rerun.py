@@ -275,6 +275,7 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
         uv[~seen] = np.nan
         hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(np.where(seen[:, None], uv_weight, np.float32(0.0))), torch.from_numpy(trusted), letterboxes[c])
         hand_label[:, c] = torch.where(torch.from_numpy(trusted), hands.hand_label, torch.full_like(hands.hand_label, int(HandLabel.PARTIAL)))
+        image_valid[:, c] &= torch.from_numpy(seen)  # a camera without keypoint rows on a frame cannot score it (HO-Cap has gaps)
     # A keypoint counts for crop fitting and in-crop counts when it is in front and confidently placed.
     truth = dataclasses.replace(truth, in_front=truth.in_front & known[:, None])
     extrapolated, extrapolated_valid, stale, stale_valid = _point_priors(points_world, valid, frames)

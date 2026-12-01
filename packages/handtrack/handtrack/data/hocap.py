@@ -4,7 +4,7 @@ Eight fixed RealSense cameras (``/world/rig_00..07/cam_00``, 640x480 AV1, stored
 no transform); ``rig_08`` is the moving HoloLens and is not used. Labels are the MANO joints as COCO-133 keypoints, in the world
 (``/world/gt/coco133_xyz``) and projected per camera (``<camera>/pinhole/coco133_uv``, confidence 1 inside the image, else 0).
 HO-Cap fits MANO only to the hands a task uses (``mano_sides``), so a hand without a fit on a frame
-(``/world/gt/hands/<side>/mano:present`` false) can still be in view: it is labelled PARTIAL (scored neither present nor absent)
+(no finite ``/world/gt/hands/<side>/mano:translation`` on that frame) can still be in view: it is labelled PARTIAL (scored neither present nor absent)
 and the image still scores the other hand.
 """
 
@@ -41,9 +41,15 @@ HOCAP_HOLDOUT_CUTS: tuple[HoldoutCut, ...] = tuple(HoldoutCut(s, c, range(40, 44
 
 
 def mano_present(table: pa.Table) -> Bool[ndarray, "f 2"]:
-    """Per row and side (left, right): the frame has a MANO fit of that hand (a null row has none)."""
-    columns: list[list] = [table[f"{HANDS}/{side}/mano:present"].to_pylist() for side in SIDES]
-    return np.asarray([[bool(v and v[0]) for v in column] for column in columns], dtype=bool).T.reshape(table.num_rows, 2)
+    """Per row and side (left, right): the frame has a MANO fit of that hand, i.e. a finite ``mano:translation`` on that row
+    (``mano:present`` is a static per-segment flag, so it cannot say which frames are fitted)."""
+    out: Bool[ndarray, "f 2"] = np.zeros((table.num_rows, 2), dtype=bool)
+    for side, name in enumerate(SIDES):
+        column: str = f"{HANDS}/{name}/mano:translation"
+        if column in table.column_names:
+            values, has = dense_rows(table[column], 1, inner=3)
+            out[:, side] = has & np.isfinite(values).all(axis=(1, 2))
+    return out
 
 
 def hocap_hands(uv: Float32[Tensor, "n 133 2"], confidence: Float32[Tensor, "n 133"], present: Bool[Tensor, "n 2"], letterbox: Letterbox) -> Coco2dHands:

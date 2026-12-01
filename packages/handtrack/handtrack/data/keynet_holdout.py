@@ -119,8 +119,12 @@ def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ..
 
 
 def _rrd_images(dataset, name: str, wanted: dict[tuple[str, int], list[int]], device: torch.device) -> dict[tuple[str, int, int], Tensor]:
-    """``load_holdout``'s decoded luma per (segment, camera, frame_index) from the base ``.rrd`` files: each frame index takes the
-    latest sample at or before it, as the catalog decoder does."""
+    """``load_holdout``'s decoded luma per (segment, camera, frame_index) from the base ``.rrd`` files, joined exactly on
+    ``frame_index``.
+
+    Raises:
+        ValueError: a cut frame has no sample of its own in the camera's video (no neighbouring image is substituted).
+    """
     from handtrack.data.rrd_frames import base_paths, decode_frames, read_videos
 
     paths: dict[str, str] = base_paths(dataset)
@@ -132,10 +136,10 @@ def _rrd_images(dataset, name: str, wanted: dict[tuple[str, int], list[int]], de
                 continue
             video = videos[camera]
             values: Int64[np.ndarray, "m"] = np.asarray(sorted(set(frames)), dtype=np.int64)
-            samples: Int64[np.ndarray, "m"] = video.frames[np.clip(np.searchsorted(video.frames, values, side="right") - 1, 0, None)]
-            kept, grey = decode_frames(video, np.unique(samples), device, grey_from_rgb)
-            by_sample: dict[int, Tensor] = dict(zip(kept.tolist(), grey.cpu(), strict=True))
-            images.update({(segment, camera, int(v)): by_sample[int(s)] for v, s in zip(values, samples, strict=True) if int(s) in by_sample})
+            kept, grey = decode_frames(video, values, device, grey_from_rgb)
+            if len(kept) != len(values):
+                raise ValueError(f"{name} {segment} camera {camera}: frames {sorted(set(values.tolist()) - set(kept.tolist()))} have no decodable sample")
+            images.update({(segment, camera, int(v)): image for v, image in zip(kept.tolist(), grey.cpu(), strict=True)})
     return images
 
 

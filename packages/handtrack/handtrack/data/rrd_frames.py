@@ -67,9 +67,8 @@ def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
         if "VideoStream:sample" in names:
             column: pa.Array = batch.column("VideoStream:sample")
             valid: Bool[ndarray, "r"] = column.is_valid().to_numpy(zero_copy_only=False)
-            views: list[UInt8[ndarray, "b"]] = packet_views(pa.chunked_array([column]))
             entry["frames"].extend(frame[valid].tolist())
-            entry["samples"].extend(view for view, ok in zip(views, valid, strict=True) if ok)
+            entry["samples"].extend(packet_views(pa.chunked_array([column.filter(pa.array(valid))])))  # one view per non-null row
         if "VideoStream:is_keyframe" in names:
             flags: pa.Array = batch.column("VideoStream:is_keyframe")
             set_flags: list = flags.to_pylist()

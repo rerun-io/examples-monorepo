@@ -42,10 +42,12 @@ def test_a_fitted_hand_outside_every_keypoint_is_absent() -> None:
     assert hands.hand_label.tolist() == [[int(HandLabel.ABSENT), int(HandLabel.PRESENT)]]
 
 
-def test_mano_present_reads_each_side_and_a_null_row_is_no_fit() -> None:
+def test_mano_present_is_a_finite_per_frame_translation_not_the_static_flag() -> None:
+    xyz = pa.list_(pa.list_(pa.float32(), 3))
     table = pa.table({
-        "/world/gt/hands/left/mano:present": pa.array([[True], [False], None], type=pa.list_(pa.bool_())),
-        "/world/gt/hands/right/mano:present": pa.array([[True], [True], [True]], type=pa.list_(pa.bool_())),
+        "/world/gt/hands/left/mano:present": pa.array([[True], [True], [True]], type=pa.list_(pa.bool_())),  # static: says nothing per frame
+        "/world/gt/hands/left/mano:translation": pa.array([[[0.0, 0.1, 0.5]], [[float("nan")] * 3], None], type=xyz),
+        "/world/gt/hands/right/mano:translation": pa.array([[[0.2, 0.1, 0.5]], [[0.2, 0.1, 0.5]], [[0.2, 0.1, 0.5]]], type=xyz),
     })
     assert mano_present(table).tolist() == [[True, True], [False, True], [False, True]]
 
