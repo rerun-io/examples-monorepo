@@ -33,6 +33,8 @@ the pixels, so the calibration it logs always describes the image it wrote.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -52,6 +54,7 @@ from simplecv.camera_parameters import (
     KannalaBrandtDistortion,
     PinholeParameters,
 )
+from simplecv.imu_calibration import ImuCalibration
 
 CameraModel: TypeAlias = Literal["kb4", "pinhole-radtan8"]
 """``camera_type`` values basalt writes in ``calibration.json``; MSD uses no others."""
@@ -324,7 +327,12 @@ def _required_coefficients(raw: _RawIntrinsics, *, keys: Sequence[str], index: i
 
 
 def load_calibration(path: Path, *, expected_cameras: int | None = None) -> tuple[CalibratedCamera, ...]:
-    """Read one device's ``calibration.json`` into validated per-camera records.
+    """Read one device's ``calibration.json`` from disk; see :func:`parse_calibration`."""
+    return parse_calibration(path.read_text(), origin=str(path), expected_cameras=expected_cameras)
+
+
+def parse_calibration(text: str, *, origin: str, expected_cameras: int | None = None) -> tuple[CalibratedCamera, ...]:
+    """Parse one device's ``calibration.json`` into validated per-camera records.
 
     Everything a later reader would otherwise have to assume is settled here: the
     three lists are the same length, each resolution is two positive ints, the
@@ -332,7 +340,8 @@ def load_calibration(path: Path, *, expected_cameras: int | None = None) -> tupl
     are all present rather than defaulted to zero.
 
     Args:
-        path: The device's ``extras/calibration.json``.
+        text: The device's ``extras/calibration.json``, as read once by the caller.
+        origin: Where the text came from, for error messages.
         expected_cameras: Cameras the caller's device table says this headset has;
             ``None`` accepts whatever the file holds. Given, a mismatch is an
             error — a device whose calibration lists a different number of cameras
@@ -344,21 +353,21 @@ def load_calibration(path: Path, *, expected_cameras: int | None = None) -> tupl
     Raises:
         ValueError: Any of the above does not hold.
     """
-    raw: _RawCalibration = serde.json.from_json(_RawCalibration, path.read_text())
+    raw: _RawCalibration = serde.json.from_json(_RawCalibration, text)
     value: _RawCalibrationValue = raw.value0
     counts: tuple[int, int, int] = (len(value.T_imu_cam), len(value.intrinsics), len(value.resolution))
     if len(set(counts)) != 1:
         raise ValueError(
-            f"{path} lists {counts[0]} T_imu_cam pose(s), {counts[1]} intrinsics block(s) and {counts[2]} resolution(s); "
+            f"{origin} lists {counts[0]} T_imu_cam pose(s), {counts[1]} intrinsics block(s) and {counts[2]} resolution(s); "
             "the three are per-camera and must agree"
         )
     if expected_cameras is not None and counts[0] != expected_cameras:
-        raise ValueError(f"{path} describes {counts[0]} camera(s) but this device has {expected_cameras}")
+        raise ValueError(f"{origin} describes {counts[0]} camera(s) but this device has {expected_cameras}")
 
     cameras: list[CalibratedCamera] = []
     for index, (pose, camera, resolution) in enumerate(zip(value.T_imu_cam, value.intrinsics, value.resolution, strict=True)):
         if len(resolution) != 2 or any(side <= 0 for side in resolution):
-            raise ValueError(f"{path} gives cam{index} the resolution {resolution}; it must be one positive [width, height] pair")
+            raise ValueError(f"{origin} gives cam{index} the resolution {resolution}; it must be one positive [width, height] pair")
         if camera.camera_type == "kb4":
             model: Kb4Intrinsics | Radtan8Intrinsics = Kb4Intrinsics(
                 **_required_coefficients(camera.intrinsics, keys=KB4_COEFFICIENTS, index=index, camera_type=camera.camera_type)
@@ -368,9 +377,73 @@ def load_calibration(path: Path, *, expected_cameras: int | None = None) -> tupl
                 **_required_coefficients(camera.intrinsics, keys=RADTAN8_COEFFICIENTS, index=index, camera_type=camera.camera_type)
             )
         else:
-            raise ValueError(f"{path} gives cam{index} the camera_type {camera.camera_type!r}; only 'kb4' and 'pinhole-radtan8' are known")
+            raise ValueError(f"{origin} gives cam{index} the camera_type {camera.camera_type!r}; only 'kb4' and 'pinhole-radtan8' are known")
         cameras.append(CalibratedCamera(index=index, rig_pose=pose, resolution=(resolution[0], resolution[1]), model=model))
     return tuple(cameras)
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class _RawImuValue:
+    """basalt's IMU noise block: continuous-time densities per axis and the rate they are stated for."""
+
+    imu_update_rate: float
+    """Nominal IMU rate, Hz."""
+    gyro_noise_std: list[float]
+    """Gyroscope white-noise density per axis, rad/s/sqrt(Hz)."""
+    accel_noise_std: list[float]
+    """Accelerometer white-noise density per axis, m/s²/sqrt(Hz)."""
+    gyro_bias_std: list[float]
+    """Gyroscope bias random walk per axis, rad/s²/sqrt(Hz)."""
+    accel_bias_std: list[float]
+    """Accelerometer bias random walk per axis, m/s³/sqrt(Hz)."""
+
+
+@serde.serde
+@dataclass(frozen=True, slots=True)
+class _RawImuCalibration:
+    """The IMU part of a ``calibration.json``; the camera lists and basalt's other keys are read elsewhere or not at all."""
+
+    value0: _RawImuValue
+    """cereal's single-root wrapper."""
+
+
+def parse_imu_noise(data: bytes, *, origin: str, label: str) -> ImuCalibration:
+    """Parse a ``calibration.json``'s IMU noise model as the isotropic ``ImuCalibration`` the catalog carries.
+
+    basalt states every density per axis. ``ImuCalibration`` holds one value per quantity, so three equal values
+    become that value and unequal ones are an error: averaging would discard what the file says.
+
+    Every field is required: a value the file does not state is not stated metadata (slam-rs's own parser defaults
+    them for running; this reader does not).
+
+    Args:
+        data: The file's bytes, read once by the caller; ``source`` carries their sha256.
+        origin: Where the bytes came from, for error messages.
+        label: What the file is (``MSD g2: basalt extras/calibration.json``); ``source`` is this and the file's sha256.
+
+    Raises:
+        ValueError: The file lacks the IMU block, or a density differs between axes.
+    """
+    try:
+        value: _RawImuValue = serde.json.from_json(_RawImuCalibration, data.decode()).value0
+    except (serde.SerdeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{origin}: no readable basalt IMU noise block ({error})") from error
+    per_axis: dict[str, list[float]] = {
+        "gyro_noise_std": value.gyro_noise_std, "accel_noise_std": value.accel_noise_std,
+        "gyro_bias_std": value.gyro_bias_std, "accel_bias_std": value.accel_bias_std,
+    }
+    for key, values in per_axis.items():
+        if len(values) != 3 or len(set(values)) != 1:
+            raise ValueError(f"{origin}: {key} {values} is not one value per axis repeated three times; ImuCalibration is isotropic")
+    return ImuCalibration(
+        gyro_noise_density=value.gyro_noise_std[0],
+        accel_noise_density=value.accel_noise_std[0],
+        gyro_bias_random_walk=value.gyro_bias_std[0],
+        accel_bias_random_walk=value.accel_bias_std[0],
+        rate_hz=value.imu_update_rate,
+        source=f"{label}; sha256={hashlib.sha256(data).hexdigest()}",
+    )
 
 
 def camera_parameters(camera: CalibratedCamera, *, name: str) -> PinholeParameters | Fisheye62Parameters:

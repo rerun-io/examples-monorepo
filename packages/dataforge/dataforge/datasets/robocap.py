@@ -30,7 +30,7 @@ therefore ``t_imu_ns - offset``, where ``offset`` is the cap's own factory camer
 drift (session 28, 2026-11-26). A serial missing from ``CAPS``, a missing calibration folder or a SLAM camera without a
 time shift stops the conversion. One shift serves all four cameras because slam-rs matches them into framesets within
 1 ms and gives a frameset one time; Cap A's per-camera factory shifts spread 6.7 ms, so the recording states the spread
-(``time_shift_spread_ns``) and each camera's own shift. Nothing is resampled: raw
+(``ImuTimeShift.spread_ns``) and each camera's own shift. Nothing is resampled: raw
 samples land at their native rate. ``video_time`` is deliberately a *duration*
 timeline — retagging it as ``timestamp`` would render the boot clock as
 1970-01-01T00:00:25. Segments recorded within one boot share the axis, which
@@ -60,7 +60,7 @@ from numpy import ndarray
 from serde import SerdeError, serde
 from serde.yaml import from_yaml
 from simplecv.camera_parameters import Fisheye62Parameters
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import CameraImuTimeOffset, ImuCalibration, ImuTimeShift
 from yaml import YAMLError
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -88,11 +88,11 @@ CAMERA_TO_IMU_OFFSET_NS: int = 14_902_432
 before 2026-11-27 carries, whatever its cap; only the calibration backfill states it. Conversions use the cap's own
 factory shift (``FactoryCalibration.mean_time_shift_ns``)."""
 LEGACY_TIME_SHIFT_SOURCE: str = "DataForge legacy RoboCap ingestion; Basalt kCameraToImuOffsetNs; Cap A four-camera factory median, applied to every cap"
-"""``time_shift_source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry ``CAMERA_TO_IMU_OFFSET_NS``."""
 TIME_SHIFT_CAMERAS: tuple[str, ...] = ("left_front", "right_front", "left", "right")
 """The cameras whose factory ``timeshift_cam_imu`` the IMU shift averages: the ones slam-rs's RoboCap rig feeds."""
 FACTORY_TIME_SHIFT_SOURCE: str = f"DataForge RoboCap ingestion; mean factory Kalibr timeshift_cam_imu of {', '.join(TIME_SHIFT_CAMERAS)}"
-"""``time_shift_source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
+"""``ImuTimeShift.source`` of a recording whose IMU samples carry the cap's ``FactoryCalibration.mean_time_shift_ns``."""
 IMAGE_PLANE_DISTANCE: float = 0.025
 """Frustum length in metres."""
 RIG: int = 0
@@ -482,14 +482,21 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
 
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: RobocapSource, *, force: bool) -> Path:
-        """Write one session's base-layer rrd: every segment merged on the shared device clock.
+        """Write one session's sensor_metadata layer and its base-layer rrd: every segment merged on the shared device clock.
 
         A stream that cannot be placed on the clock (a missing ``comment`` epoch
         tag, a defect in the corpus) degrades to a warning and a gap in that
         camera's stream — one bad file must not lose the rest of a session.
         """
         target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
+        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
         if writing.should_skip(target, force=force):
+            if not metadata_target.exists():
+                # Which shift the base's IMU stamps carry is not known here: a legacy base carries CAMERA_TO_IMU_OFFSET_NS.
+                print(
+                    f"  warning: {target} has no sensor_metadata layer; reconvert it with --force, or run "
+                    "dataforge-robocap-calibration for a legacy session"
+                )
             print(f"skip {identity.sequence_key} → {target}")
             return target
 
@@ -528,8 +535,6 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
             # Deliberately NO ViewCoordinates at "/": the pose layer owns the root
             # ViewCoordinates (its world is gravity-aligned Z-up).
             self.log_scene(recording, {name: cameras[name] for name in camera_names})
-            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
-            self.log_sensor_metadata(recording, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
             frames_per_camera: dict[str, int] = dict.fromkeys(camera_names, 0)
             for cam_name in camera_names:
@@ -558,6 +563,10 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 num_timed_segments=len(segment_starts_ns),
                 segment_starts_ns=ordered_segment_starts_ns,
             )
+            # Last, inside the base's block: the metadata describes this base, so it is published only once the base is written.
+            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
+            with self.layer_recording(identity, paths.SENSOR_METADATA_LAYER, metadata_target) as metadata:
+                self.log_sensor_metadata(metadata, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
         print(f"done {identity.sequence_key} → {target} ({len(camera_names)} cameras, {len(source.segments)} segments, {max(frames_per_camera.values())} frames)")
         return target
@@ -611,18 +620,16 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
                 source=str(noise_path.relative_to(self.config.root)),
             ), static=True)
         recording.log(
-            imu_entity,
-            rr.AnyValues(applied_time_shift_ns=-applied_shift_ns, time_shift_source=time_shift_source, time_shift_spread_ns=factory.time_shift_spread_ns),
-            static=True,
+            imu_entity, ImuTimeShift(applied_ns=-applied_shift_ns, source=time_shift_source, spread_ns=factory.time_shift_spread_ns), static=True
         )
         for name, entity in camera_entities.items():
             camera: _FactoryCamera | None = factory.cameras.get(name)
             if camera is None or camera.entry.timeshift_cam_imu is None:
                 continue
-            recording.log(entity, rr.AnyValues(
-                camera_imu_time_offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
-                time_offset_reference=imu_entity,
-                time_offset_source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
+            recording.log(entity, CameraImuTimeOffset(
+                offset_ns=round(camera.entry.timeshift_cam_imu * 1e9),
+                reference=imu_entity,
+                source=f"{camera.path.relative_to(self.config.root)}#cam{camera.index}",
             ), static=True)
 
     def _log_mesh(self, recording: rr.RecordingStream) -> None:

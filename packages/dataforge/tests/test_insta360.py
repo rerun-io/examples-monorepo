@@ -128,6 +128,10 @@ def test_the_clip_converts_into_mei_cameras_on_the_imu_with_their_readout_and_ex
     assert (insta360["source_file"], insta360["firmware"], insta360["profile"], insta360["profile_version"]) == (converted.clip.name, clip.firmware, "x4-air", 1)
     assert recording_properties(store, "capture")["num_frames"] == FRAMES
     assert static_values(store, schema.rig_path(0))["reference"] == "imu_00"
+    assert "applied_ns" not in static_values(store, schema.imu_path(0, 0))  # IMU metadata lives in its own layer
+    metadata: dict[str, object] = static_values(read_back(converted.targets[paths.SENSOR_METADATA_LAYER]), schema.imu_path(0, 0))
+    assert metadata["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert metadata["rate_hz"] > 0.0  # pyrefly: ignore[unsupported-operation]
     assert clip.rolling_shutter_ms is not None
     frame_ns: Int64[ndarray, " n"] = video_times(converted.targets[paths.BASE_LAYER], schema.video_path(0, 0))
     assert frame_ns.size == FRAMES
@@ -158,9 +162,11 @@ def test_a_clip_without_a_profile_converts_without_a_rig_reference_or_imu_noise(
     """The base of an unprofiled body names no rig reference and carries no IMU noise model, so slam-rs refuses it."""
     from dataforge import paths, schema
 
-    store: rrc.ChunkStore = read_back(convert_layers(insv_x3_clip, tmp_path, panorama=False)[paths.BASE_LAYER])
+    targets: dict[str, Path] = convert_layers(insv_x3_clip, tmp_path, panorama=False)
+    store: rrc.ChunkStore = read_back(targets[paths.BASE_LAYER])
     assert "reference" not in static_values(store, schema.rig_path(0))
     assert not any(key.startswith("ImuCalibration") or "noise" in key for key in static_values(store, schema.imu_path(0, 0)))
+    assert not targets[paths.SENSOR_METADATA_LAYER].exists()  # no noise model, so no sensor_metadata layer
     assert recording_properties(store, "insta360")["profile"] == "none"
 
 

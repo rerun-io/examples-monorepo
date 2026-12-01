@@ -263,6 +263,7 @@ def write_segment_layer(
     *,
     application_id: str = "dataforge",
     register: bool = True,
+    replace: bool = True,
 ) -> list[str]:
     """Write one ``<segment>.rrd`` per segment under ``output_dir`` and register them as ``layer``.
 
@@ -272,16 +273,17 @@ def write_segment_layer(
     joins that segment; an existing copy of the layer is replaced. A layer never
     restates recording properties: a second ``/__properties`` chunk collides with
     the base segment's when the catalog merges layers. Returns the registered
-    file URIs (``register=False`` only prepares the files).
+    file URIs (``register=False`` only prepares the files). ``replace=False``
+    never overwrites a file nor a registered layer: either is an error.
     """
     outputs: list[str] = []
     for segment in segments:
         output: Path = output_dir.resolve() / f"{segment}.rrd"
-        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False) as recording:
+        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False, exclusive=not replace) as recording:
             log(segment, recording)
         outputs.append(output.as_uri())
     if register:
-        catalog_layers.register_layer(entry, [output_dir.resolve() / f"{segment}.rrd" for segment in segments], layer)
+        catalog_layers.register_layer(entry, [output_dir.resolve() / f"{segment}.rrd" for segment in segments], layer, replace=replace)
     return outputs
 
 

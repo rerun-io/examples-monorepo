@@ -92,6 +92,6 @@ def imu_calib(calibration: ImuCalibration, imu_T_body: Float64[ndarray, "4 4"], 
     The inverse ingestion shift moves *both* cameras and IMU to the historical
     estimator time origin. It must never be applied only to the camera stream.
     Factory per-camera offsets are provenance; ingestion already aligned samples.
-    ``gravity_ms2`` is the IMU node's own magnitude, None when the recording states none.
+    ``gravity_ms2`` is the world's ``simplecv.Gravity`` magnitude, None when the recording states none.
     """
     return _core.catalog_imu_calib(calibration, imu_T_body, applied_time_shift_ns, gravity_ms2)

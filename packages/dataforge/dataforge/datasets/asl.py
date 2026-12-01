@@ -21,7 +21,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Bool, Int64
 from numpy import ndarray
-from simplecv.imu_calibration import ImuCalibration
+from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.basalt import CalibratedCamera, FollowFrame, camera_parameters
@@ -264,7 +264,7 @@ def write_sensor_metadata(recording: rr.RecordingStream, imu: ImuCalibration) ->
     recording.log(
         schema.imu_path(RIG, IMU),
         imu,
-        rr.AnyValues(applied_time_shift_ns=0, time_shift_source="camera and IMU stamps share one clock; no shift applied at conversion"),
+        ImuTimeShift(applied_ns=0, source="none applied: camera and IMU stamps share one clock"),
         static=True,
     )
 

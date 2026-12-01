@@ -247,6 +247,8 @@ def test_the_imu_noise_model_lands_on_the_imu_node_as_sensor_metadata(tmp_path: 
         2e-2,
         200.0,
     )
+    # The catalog feed refuses an IMU without the shift conversion applied; VSLAM-LAB's stamps are left as they are.
+    assert table.column(f"{schema.imu_path(0, 0)}:simplecv.ImuTimeShift:applied_ns").to_pylist()[0] == [0]
 
 
 def test_derived_layers_read_the_sequence_files_in_place_and_keep_no_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
