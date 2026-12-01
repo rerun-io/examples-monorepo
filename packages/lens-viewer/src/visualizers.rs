@@ -35,8 +35,6 @@ const COEFFICIENTS: &str = "simplecv.components.DistortionCoefficients";
 /// Points have no size in pixels when they come from 3D, so they get one, as large as the stock 2D point default.
 const POINT_RADIUS: Size = Size(-2.5); // negative: UI points (`Size::ONE_UI_POINT`)
 const LINE_RADIUS: Size = Size::ONE_UI_POINT;
-/// Each 3D keypoint connection is cut into this many pieces, so it bends along the lens.
-const SEGMENT_PIECES: usize = 16;
 const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
 /// The lens logged on `entity` or its nearest ancestor, with the pinhole's K; `None` when none logs one, an error when
@@ -176,9 +174,19 @@ impl VisualizerSystem for LensPoints3D {
                 None => return Ok(output),
             }
         };
+        // The camera's image: what it can see. Points and lines are cut to it, as the writers' 2D projections are.
+        let k = &camera.pinhole_projection.image_from_camera;
+        let size = camera.pinhole_projection.resolution.map_or_else(
+            || {
+                let c = k.principal_point();
+                [2.0 * f64::from(c.x), 2.0 * f64::from(c.y)]
+            },
+            |r| [f64::from(r.x()), f64::from(r.y())],
+        );
         let project = |rdf: DVec3| {
             lens.project(rdf.to_array())
                 .ok()
+                .filter(|[u, v]| (0.0..=size[0]).contains(u) && (0.0..=size[1]).contains(v))
                 .map(|[u, v]| Vec3::new(u as f32, v as f32, 0.0))
         };
         // Above the image, as stock 2D points are: one past the largest depth offset in the view.
@@ -302,27 +310,14 @@ impl VisualizerSystem for LensPoints3D {
                     ) else {
                         continue;
                     };
-                    // The straight 3D segment is a curve in a lens image; draw each run of pieces the lens can place.
-                    let mut run: Vec<Vec3> = Vec::new();
-                    for piece in 0..=SEGMENT_PIECES {
-                        match project(a.lerp(*b, piece as f64 / SEGMENT_PIECES as f64)) {
-                            Some(pixel) => run.push(pixel),
-                            None => {
-                                if run.len() > 1 {
-                                    batch
-                                        .add_strip(std::mem::take(&mut run).into_iter())
-                                        .color(color)
-                                        .radius(LINE_RADIUS);
-                                }
-                                run.clear();
-                            }
-                        }
-                    }
-                    if run.len() > 1 {
-                        batch
-                            .add_strip(run.into_iter())
-                            .color(color)
-                            .radius(LINE_RADIUS);
+                    // The straight 3D segment is a curve in a lens image, cut where it leaves the image.
+                    for run in
+                        crate::segment::project_segment(&lens, a.to_array(), b.to_array(), size)
+                    {
+                        let points = run
+                            .into_iter()
+                            .map(|[u, v]| Vec3::new(u as f32, v as f32, 0.0));
+                        batch.add_strip(points).color(color).radius(LINE_RADIUS);
                     }
                 }
             }

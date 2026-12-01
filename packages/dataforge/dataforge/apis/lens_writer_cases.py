@@ -9,6 +9,7 @@ camera-frame points is projected by the writer's Python model (dataforge ``Doubl
 reader. The pixi task ``lens-viewer-writer-parity`` runs both.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +32,20 @@ from dataforge.das_ego.source import DoubleSphere
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
+class SegmentCase:
+    """A straight 3D segment and the curve its writer's model draws of it inside the image."""
+
+    a: list[float]
+    """Start, camera frame, metres."""
+    b: list[float]
+    """End, camera frame, metres."""
+    pixels: list[list[float] | None]
+    """The writer's pixels of ``SEGMENT_SAMPLES`` evenly spaced points of the segment, in order; ``None`` where the
+    point is outside the image or the model has no pixel for it."""
+
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class WriterCase:
     """One logged camera and the pixels its writer's model gives a fan of camera-frame points."""
 
@@ -46,6 +61,12 @@ class WriterCase:
     """Camera-frame points (x right, y down, z forward), metres."""
     pixels: list[list[float]]
     """The writer's pixel for each point."""
+    width: int
+    """Image width, pixels."""
+    height: int
+    """Image height, pixels."""
+    segments: list[SegmentCase]
+    """The room's grid lines (``room()``) through the writer's model."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,16 +94,55 @@ def fan(max_angle_deg: float) -> Float64[ndarray, "n 3"]:
     return 1.5 * rays.reshape(-1, 3)
 
 
+SEGMENT_SAMPLES = 1001
+
+
+def room() -> list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]]:
+    """Straight lines a lens must bend: a 2 m cube around the camera, each wall gridded at 0.5 m (60 segments)."""
+    grid: Float64[ndarray, "5"] = np.linspace(-1.0, 1.0, 5)
+    segments: list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]] = []
+    for axis in range(3):
+        u, v = [other for other in range(3) if other != axis]
+        for wall in (-1.0, 1.0):
+            for along, across in ((u, v), (v, u)):
+                for value in grid:
+                    a: Float64[ndarray, "3"] = np.zeros(3)
+                    a[axis], a[across], a[along] = wall, value, -1.0
+                    b: Float64[ndarray, "3"] = a.copy()
+                    b[along] = 1.0
+                    segments.append((a, b))
+    return segments
+
+
 def case(
     source: str,
     model: str,
     coefficients: Float64[ndarray, " c"],
     intrinsics: Intrinsics,
-    points: Float64[ndarray, "n 3"],
-    pixels: Float64[ndarray, "n 2"],
+    project: Callable[[Float64[ndarray, "n 3"]], Float64[ndarray, "n 2"]],
+    max_angle_deg: float,
 ) -> WriterCase:
-    """Keep the points the writer placed; ``intrinsics`` gives the fx fy cx cy the viewer reads from the ``Pinhole``."""
-    placed: Bool[ndarray, " n"] = np.isfinite(pixels).all(axis=1)
+    """A fan of points (``fan(max_angle_deg)``) and the room's lines through the writer's ``project``; points the
+    writer places outside the image are dropped. ``intrinsics`` gives the fx fy cx cy the viewer reads from the
+    ``Pinhole`` and the image size."""
+    width: int = int(intrinsics.width)
+    height: int = int(intrinsics.height)
+
+    def in_image(pixels: Float64[ndarray, "n 2"]) -> Bool[ndarray, " n"]:
+        return np.isfinite(pixels).all(axis=1) & (pixels[:, 0] >= 0) & (pixels[:, 0] <= width) & (pixels[:, 1] >= 0) & (pixels[:, 1] <= height)
+
+    points: Float64[ndarray, "n 3"] = fan(max_angle_deg)
+    pixels: Float64[ndarray, "n 2"] = project(points)
+    placed: Bool[ndarray, " n"] = in_image(pixels)
+    segments: list[SegmentCase] = []
+    for a, b in room():
+        samples: Float64[ndarray, "s 3"] = a + np.linspace(0.0, 1.0, SEGMENT_SAMPLES)[:, None] * (b - a)
+        curve: Float64[ndarray, "s 2"] = project(samples)
+        inside: Bool[ndarray, " s"] = in_image(curve)
+        if inside.sum() >= 2:
+            segments.append(
+                SegmentCase(a=a.tolist(), b=b.tolist(), pixels=[xy.tolist() if ok else None for xy, ok in zip(curve, inside, strict=True)])
+            )
     k: Float64[ndarray, "3 3"] | None = intrinsics.k_matrix
     assert k is not None, f"{source}: no K"
     return WriterCase(
@@ -92,6 +152,9 @@ def case(
         focal_and_principal_point=[float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])],
         points=points[placed].tolist(),
         pixels=pixels[placed].tolist(),
+        width=width,
+        height=height,
+        segments=segments,
     )
 
 
@@ -116,8 +179,7 @@ def genrobot(path: Path) -> WriterCase:
     intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
         camera_conventions="RDF", fl_x=ds.fx, fl_y=ds.fy, cx=ds.cx, cy=ds.cy, width=logged.width, height=logged.height
     )
-    points: Float64[ndarray, "n 3"] = fan(100.0)
-    return case(f"{path.name}:{entity}", contract[0], contract[1], intrinsics, points, ds.project(points))
+    return case(f"{path.name}:{entity}", contract[0], contract[1], intrinsics, ds.project, 100.0)
 
 
 def umetrack(path: Path) -> WriterCase:
@@ -130,14 +192,13 @@ def umetrack(path: Path) -> WriterCase:
         intrinsics=lens.pinhole.intrinsics,
         distortion=KannalaBrandtDistortion(*(float(value) for value in lens.distortion.coefficients)),
     )
-    points: Float64[ndarray, "n 3"] = fan(85.0)
     return case(
         f"{path.name}:{entity}",
         lens.distortion.model,
         lens.distortion.coefficients,
         lens.pinhole.intrinsics,
-        points,
-        project_fisheye62(points, camera),
+        lambda points: project_fisheye62(points, camera),
+        85.0,
     )
 
 
@@ -151,9 +212,14 @@ def euroc(path: Path) -> WriterCase:
         intrinsics=lens.pinhole.intrinsics,
         distortion=BrownConradyDistortion(*(float(value) for value in lens.distortion.coefficients)),
     )
-    points: Float64[ndarray, "n 3"] = fan(45.0)
-    pixels: Float64[ndarray, "1 1 n 2"] = project_brown_conrady_grid(points[None], [camera])
-    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics, points, pixels[0, 0])
+    return case(
+        f"{path.name}:{entity}",
+        lens.distortion.model,
+        lens.distortion.coefficients,
+        lens.pinhole.intrinsics,
+        lambda points: project_brown_conrady_grid(points[None], [camera])[0, 0],
+        45.0,
+    )
 
 
 def insta360(path: Path) -> WriterCase:
@@ -163,9 +229,14 @@ def insta360(path: Path) -> WriterCase:
     lens: CatalogCameraCalibration = camera_models_from_static_table(table, [entity], str(path))[entity]
     assert lens.distortion is not None and lens.mei is not None, lens.distortion
     camera: MeiCamera = MeiCamera(lens.mei.model, lens.mei.gamma_x, lens.mei.gamma_y, lens.mei.cx, lens.mei.cy, lens.mei.sphere_coefficients())
-    points: Float64[ndarray, "n 3"] = fan(95.0)
-    projected: tuple[Float64[ndarray, "n 2"], Bool[ndarray, " n"]] = camera.project(points)
-    return case(f"{path.name}:{entity}", lens.distortion.model, lens.distortion.coefficients, lens.pinhole.intrinsics, points, projected[0])
+    return case(
+        f"{path.name}:{entity}",
+        lens.distortion.model,
+        lens.distortion.coefficients,
+        lens.pinhole.intrinsics,
+        lambda points: camera.project(points)[0],
+        95.0,
+    )
 
 
 def main(config: Config) -> None:

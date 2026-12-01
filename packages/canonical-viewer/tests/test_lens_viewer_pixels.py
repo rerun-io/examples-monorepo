@@ -8,6 +8,7 @@ shipped ``ds_coefficients``). The camera view is captured three times on a black
 - control: the shipped 2D keypoints, drawn by stock ``Points2D``: proves the image-to-screen mapping;
 - lens: ``coco133_xyz`` through the extension's ``LensPoints3D``, in a view whose origin is the camera's image entity,
   below the pinhole that logs the lens;
+- lens-wide: the lens view with room around the image, where nothing may be drawn;
 - stock: ``coco133_xyz`` through stock ``Points3D`` (a pinhole), which must miss.
 """
 
@@ -40,6 +41,8 @@ IMAGE = f"{PINHOLE}/image"
 XYZ = "/world/gt/coco133_xyz"
 WIDTH, HEIGHT = 1600, 1300
 TOLERANCE_PX = 3
+MARGIN = 300.0
+"""Image pixels of room around the image in the ``lens-wide`` capture."""
 BONE_TOLERANCE_PX = 5
 
 
@@ -110,11 +113,13 @@ def lit(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
     return pixels.max(axis=2) > 40
 
 
-def to_screen(uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...]) -> Float64[np.ndarray, "n 2"]:
-    """Image pixels to view pixels: the view fits the image's visual bounds, centred, aspect kept."""
+def to_screen(uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...], margin: float = 0.0) -> Float64[np.ndarray, "n 2"]:
+    """Image pixels to view pixels: the view fits the visual bounds (the image plus ``margin`` on every side), centred,
+    aspect kept."""
     height, width = shape[:2]
-    scale: float = min(width / WIDTH, height / HEIGHT)
-    return uv * scale + [(width - WIDTH * scale) / 2.0, (height - HEIGHT * scale) / 2.0]
+    span_x, span_y = WIDTH + 2.0 * margin, HEIGHT + 2.0 * margin
+    scale: float = min(width / span_x, height / span_y)
+    return (uv + margin) * scale + [(width - span_x * scale) / 2.0, (height - span_y * scale) / 2.0]
 
 
 def hits(mask: Bool[np.ndarray, "h w"], points: Float64[np.ndarray, "n 2"], tolerance_px: float = TOLERANCE_PX) -> float:
@@ -140,6 +145,13 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
             origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
         ),
         "lens": rrb.Spatial2DView(origin=IMAGE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("LensPoints3D")}),
+        # The lens view again with room around the image: the camera sees nothing there, so nothing may be drawn there.
+        "lens-wide": rrb.Spatial2DView(
+            origin=IMAGE,
+            contents=[IMAGE, XYZ],
+            visual_bounds=rrb.VisualBounds2D(x_range=[-MARGIN, WIDTH + MARGIN], y_range=[-MARGIN, HEIGHT + MARGIN]),
+            overrides={XYZ: rrb.Visualizer("LensPoints3D")},
+        ),
         "stock": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}),
     }
     masks: dict[str, Bool[np.ndarray, "h w"]] = {}
@@ -169,5 +181,15 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     )
     assert len(bones) >= 20, len(bones)
     assert hits(masks["lens"], bones, BONE_TOLERANCE_PX) >= 0.95
+    # Nothing is drawn outside the image (the long arm bones run past its border): every lit pixel of the wide capture
+    # is inside the image's rectangle (plus 4 px: half a point or line drawn on the border), bar the viewer's start-up
+    # toast in the top rows.
+    wide: Bool[np.ndarray, "h w"] = masks["lens-wide"]
+    corners: Float64[np.ndarray, "2 2"] = to_screen(np.array([[0.0, 0.0], [WIDTH, HEIGHT]]), wide.shape, MARGIN)
+    rows, cols = np.mgrid[: wide.shape[0], : wide.shape[1]]
+    outside: Bool[np.ndarray, "h w"] = (
+        (cols < corners[0, 0] - 4) | (cols > corners[1, 0] + 4) | (rows < corners[0, 1] - 4) | (rows > corners[1, 1] + 4)
+    )
+    assert int((wide & outside)[60:].sum()) == 0, f"{int((wide & outside)[60:].sum())} lens pixels drawn outside the image"
     # The stock pinhole misses most keypoints (6 of 51 land in the image at this frame).
     assert hits(masks["stock"], points) <= 0.3
