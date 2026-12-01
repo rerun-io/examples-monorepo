@@ -15,6 +15,7 @@ use re_viewer::external::re_sdk_types::{self, View as _};
 )]
 mod calibrations;
 pub mod contract;
+pub mod segment;
 mod visualizers;
 
 pub const EXTENSION: Extension = Extension {
