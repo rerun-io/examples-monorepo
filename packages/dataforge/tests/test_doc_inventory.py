@@ -94,6 +94,7 @@ def test_collect_raw_types_skips_download_bookkeeping_in_hidden_directories(tmp_
     (tmp_path / ".dataforge-staging").mkdir()
     (tmp_path / ".dataforge-staging/subject_1.zip.part").write_text("")
     (tmp_path / "data.csv").write_text("x")
+    (tmp_path / "._.DS_Store").write_text("")  # macOS AppleDouble residue, as EuRoC's room zips ship it
     assert collect_raw_types([tmp_path]) == {"data.csv"}
 
 

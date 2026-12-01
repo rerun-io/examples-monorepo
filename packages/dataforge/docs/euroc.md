@@ -53,6 +53,8 @@ Paths are per sequence, under `<sequence>/mav0/`. The machine hall (MH) ships `l
 | ❌ | `pointcloud0/data.ply` (V1, V2): Leica MS50 laser scan of the Vicon room from 6 positions, about 110 MB | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | A static map; a later layer can add it |
 | ❌ | `pointcloud0/sensor.yaml` (V1, V2): the scan's `T_WR` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Belongs to the scan, which is not logged |
 | ❌ | `mav0/body.yaml`: a comment that names the MAV (AscTec Firefly) | static | — | — | No data |
+| ❌ | `<room>.zip` (machine hall, Vicon room 1 or 2) and the `<sequence>.zip` (ASL) inside it per sequence | static | — | — | The archives `download` fetches; it extracts the rows above from `<sequence>.zip`, and `convert` deletes both once their sequences are converted |
+| ❌ | `<sequence>.bag`: a ROS bag beside each `<sequence>.zip` | — | — | — | The same streams as the ASL tree; never extracted |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
