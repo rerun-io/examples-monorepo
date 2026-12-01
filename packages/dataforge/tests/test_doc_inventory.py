@@ -1,0 +1,98 @@
+"""Every dataset doc's raw inventory: its table, its coverage of the pinned raw file types, and the overview counts."""
+
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from dataforge.doc_inventory import InventoryRow, collect_raw_types, logged_count, overview_counts, read_inventory, raw_type, uncovered
+
+DOCS: Path = Path(__file__).parent.parent / "docs"
+RAW_TYPES: Path = Path(__file__).parent / "fixtures" / "raw_types"
+NOT_DATASET_DOCS: frozenset[str] = frozenset({"dataset-doc-template.md", "datasets.md"})
+DATASET_DOCS: list[Path] = sorted(path for path in DOCS.glob("*.md") if path.name not in NOT_DATASET_DOCS)
+
+ICON: str = '<img src="media/icons/view_2d.svg" width="14" alt="">'
+SAMPLE: str = f"""# Sample
+
+## Raw inventory
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<serial>/color_*.jpg` | 30 Hz | base | {ICON} `VideoStream` | `/world/rig_00/cam_00/pinhole/video` |
+| ⚠️ | `calibration/extrinsics/*.yaml` | static | base | {ICON} `Transform3D` | `tag_1` only |
+| ❌ | `models/<id>/cleaned_mesh_{{10000,2000}}.obj` | static | — | — | Untextured copies |
+
+## Clocks
+"""
+
+
+def test_read_inventory_parses_rows() -> None:
+    rows: list[InventoryRow] = read_inventory(SAMPLE)
+    assert [row.status for row in rows] == ["✅", "⚠️", "❌"]
+    assert rows[0].shipped == "`<serial>/color_*.jpg`"
+    assert rows[0].archetype == f"{ICON} `VideoStream`"
+    assert rows[2].logged_as == "Untextured copies"
+
+
+def test_read_inventory_rejects_missing_section_and_old_header() -> None:
+    with pytest.raises(ValueError, match="Raw inventory"):
+        read_inventory("# Doc\n\n## Clocks\n")
+    old: str = "## Raw inventory\n\n| Shipped file or stream | Rate / clock | Layer | Entity |\n| --- | --- | --- | --- |\n| `a` | b | c | d |\n"
+    with pytest.raises(ValueError, match="header"):
+        read_inventory(old)
+
+
+def test_read_inventory_rejects_unknown_status_and_bare_logged_archetype() -> None:
+    with pytest.raises(ValueError, match="status"):
+        read_inventory(SAMPLE.replace("| ✅ |", "| yes |"))
+    with pytest.raises(ValueError, match="archetype"):
+        read_inventory(SAMPLE.replace(f"{ICON} `VideoStream`", "—"))
+
+
+def test_raw_type_keeps_the_parent_and_masks_numbers_and_hashes() -> None:
+    assert raw_type("subject_1/20231025_165502/105322251564/color_000123.jpg") == "*/color_*.jpg"
+    assert raw_type("cam0/data.csv") == "cam*/data.csv"
+    assert raw_type("takes/3f1c9e2a-7b44-4c1e-9a0b-1234567890ab/take.json") == "*/take.json"
+    assert raw_type("subject_1.zip") == "subject_*.zip"
+
+
+def test_uncovered_matches_shipped_patterns() -> None:
+    rows: list[InventoryRow] = read_inventory(SAMPLE)
+    types: set[str] = {"*/color_*.jpg", "extrinsics/*.yaml", "*/cleaned_mesh_*.obj", "*/depth_*.png"}
+    assert uncovered(types, rows) == ["*/depth_*.png"]
+
+
+def test_collect_raw_types_reads_zip_members(tmp_path: Path) -> None:
+    (tmp_path / "seq_0001").mkdir()
+    (tmp_path / "seq_0001" / "meta.yaml").write_text("a: 1\n")
+    with ZipFile(tmp_path / "labels.zip", "w") as archive:
+        archive.writestr("labels/seq/cam0/label_000001.npz", b"")
+        archive.writestr("__MACOSX/labels/._x", b"")
+    assert collect_raw_types([tmp_path]) == {"seq_*/meta.yaml", "labels.zip", "cam*/label_*.npz"}
+
+
+def test_logged_count_counts_every_row_that_is_not_missing() -> None:
+    assert logged_count(read_inventory(SAMPLE)) == (2, 3)
+
+
+@pytest.mark.parametrize("doc", DATASET_DOCS, ids=lambda path: path.stem)
+def test_dataset_doc_has_an_inventory_with_archetypes(doc: Path) -> None:
+    rows: list[InventoryRow] = read_inventory(doc.read_text())
+    assert rows, f"{doc.name}: the raw inventory is empty"
+    assert "**Archetype check:**" in doc.read_text(), f"{doc.name}: no Archetype check line"
+
+
+@pytest.mark.parametrize("pinned", sorted(RAW_TYPES.glob("*.txt")), ids=lambda path: path.stem)
+def test_doc_inventory_covers_every_pinned_raw_type(pinned: Path) -> None:
+    types: set[str] = {line for line in pinned.read_text().splitlines() if line and not line.startswith("#")}
+    rows: list[InventoryRow] = read_inventory((DOCS / f"{pinned.stem}.md").read_text())
+    assert uncovered(types, rows) == [], f"{pinned.stem}.md: raw file types missing from the inventory"
+
+
+def test_overview_counts_match_the_docs() -> None:
+    counts: dict[str, str] = overview_counts((DOCS / "datasets.md").read_text())
+    assert sorted(counts) == [path.name for path in DATASET_DOCS]
+    for name, cell in counts.items():
+        logged, total = logged_count(read_inventory((DOCS / name).read_text()))
+        assert cell == f"{logged} of {total}", f"datasets.md row for {name}"

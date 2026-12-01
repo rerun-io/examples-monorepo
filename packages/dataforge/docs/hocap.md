@@ -67,29 +67,35 @@ registration. No raw file is modified or removed.
 
 ## Raw inventory
 
-Paths below are zip members, not extracted inputs.
+Paths are zip members, after the zip's name.
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `subject_N.zip: subject_N/seq/meta.yaml` | static | base | Capture/episode properties: subject, object IDs, task integer, sides, counts; selects extrinsics and cameras |
-| `subject_N.zip: .../<serial>/color_*.jpg` (8 RealSense, 640×480) | inferred 30 Hz | base | `/world/rig_00..07/cam_00/pinhole/video`, serial-sorted |
-| `subject_N.zip: .../hololens_kv5h72/color_*.jpg` (1280×720) | same index | base | `/world/rig_08/cam_00/pinhole/video` |
-| `subject_N.zip: .../<serial>/depth_*.png` | same index | — | Not ingested: depth deferred; source uint16 mm, zero invalid, color-registered |
-| `calibration.zip: calibration/intrinsics/<serial>.yaml: color` | static | base | Color pinholes, source resolution; distortion not applied because shipped pixels match the undistorted pinhole |
-| Intrinsics `coeffs`, `depth`, `depth2color` | static | — | Not ingested: distortion would worsen label fit; depth calibration deferred with depth |
-| `calibration.zip: calibration/extrinsics/<meta.extrinsics>` | static | base | `inv(tag_1) @ master_T_cam` on each RealSense camera; tag_0 unused |
-| `calibration.zip: calibration/mano/subject_N.yaml` | static | hand_pose | Betas at `/world/gt/hands/<side>/mano`, shared by both hands |
-| `poses.zip: .../poses_pv.npy` | same index | base | `/world/rig_08` temporal world-from-PV transform; repeated rows retained; invalid rows NaN, no carry-forward |
-| `poses.zip: .../poses_m.npy` | same index | hand_pose | `/world/gt/hands/<side>/mano`: global orientation, 45 PCA coefficients, translation; −1 sentinel rows become NaN |
-| Same `poses_m` plus betas and local MANO assets | same index | hand_mesh | `/world/gt/hands/<side>/mesh`, metres; absent sides omitted, invalid frame vertices empty |
-| `poses.zip: .../poses_o.npy` | same index | object_pose | `/world/gt/objects/<id>` transforms and `/confidence`; xyzw + metres, metadata slot order |
-| `labels.zip: .../<serial>/label_*.npz: hand_joints_3d` | same index | hand_pose | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
-| Same label: `hand_joints_2d` | same index | hand_pose | Eight `<pinhole>/coco133_uv` entities; no HoloLens 2D labels are invented |
-| Same label: `cam_K`, `obj_poses` | same index | — | Not ingested separately: redundant copies of calibration and object poses, in camera frame |
-| Same label: `seg_mask` | same index | — | Not ingested: segmentation deferred |
-| Same label: `obj_class_inds`, `obj_class_names` | same index | — | Not ingested: segmentation visibility class lists deferred with masks; object identities come from metadata |
-| `models.zip: models/<id>/textured_mesh.obj` + `.mtl` + `textured_mesh_0.png` | static | object_mesh | `/world/gt/objects/<id>/mesh`: Asset3D GLB built in memory from OBJ/MTL/PNG through the shared writer; confidence Scalars on the mesh entity |
-| Same model: `cleaned_mesh_10000.obj`, `cleaned_mesh_2000.obj` | static | — | Not ingested: alternative untextured geometry; full textured mesh selected |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `subject_<N>.zip: <seq>/meta.yaml` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Capture and episode properties: subject, object IDs, task integer, sides, counts; selects extrinsics and cameras |
+| ✅ | `subject_<N>.zip: <seq>/<serial>/color_*.jpg`, 8 RealSense, 640×480 | 30 Hz, inferred | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00..07/cam_00/pinhole/video`, serial-sorted |
+| ✅ | `subject_<N>.zip: <seq>/hololens_kv5h72/color_*.jpg`, 1280×720 | 30 Hz, same index | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_08/cam_00/pinhole/video` |
+| ❌ | `subject_<N>.zip: <seq>/<serial>/depth_*.png` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`EncodedDepthImage`* | Depth deferred: uint16 mm, zero invalid, colour-registered |
+| ✅ | `calibration.zip: intrinsics/<serial>.yaml: color`, also `hololens_kv5h72.yaml` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Colour pinholes and source resolution on each `cam_00/pinhole`; the shipped pixels match the undistorted pinhole |
+| ❌ | Intrinsics `coeffs`, `depth`, `depth2color` | static | — | — | Distortion would worsen the label fit; depth calibration waits for depth |
+| ⚠️ | `calibration.zip: extrinsics/extrinsics_<date>.yaml` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `inv(tag_1) @ master_T_cam` on each RealSense camera; `tag_0` not used |
+| ✅ | `calibration.zip: mano/subject_<N>.yaml` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Betas at `/world/gt/hands/<side>/mano`, shared by both hands |
+| ✅ | `poses.zip: <seq>/poses_pv.npy` | 30 Hz, same index | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_08` world-from-PV; repeated rows kept; invalid rows NaN, no carry-forward |
+| ✅ | `poses.zip: <seq>/poses_m.npy` | 30 Hz, same index | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mano`: global orientation, 45 PCA coefficients, translation; −1 sentinel rows become NaN |
+| ✅ | `poses_m.npy` + betas + local MANO assets | 30 Hz, same index | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`, metres; absent sides omitted, invalid frames empty |
+| ✅ | `poses.zip: <seq>/poses_o.npy` | 30 Hz, same index | object_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>` and its `/confidence`; xyzw + metres, metadata slot order |
+| ✅ | `labels.zip: <seq>/<serial>/label_*.npz: hand_joints_3d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
+| ✅ | Same label: `hand_joints_2d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv` on the 8 RealSense cameras; no HoloLens 2D labels are invented |
+| ❌ | Same label: `cam_K`, `obj_poses` | 30 Hz, same index | — | — | Copies of the calibration and the object poses, in camera frame |
+| ❌ | Same label: `seg_mask` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`SegmentationImage`* | Segmentation deferred |
+| ❌ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`AnnotationContext`* | Class lists of the masks, deferred with them; object identities come from `meta.yaml` |
+| ✅ | `models.zip: <id>/textured_mesh.obj`, `textured_mesh.mtl`, `textured_mesh_0.png` | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>/mesh`: GLB built in memory from OBJ, MTL and PNG; confidence on the mesh entity |
+| ❌ | `models.zip: <id>/cleaned_mesh_{10000,2000}.obj` | static | — | — | Untextured copies; the textured mesh is used |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the MANO betas and pose (`poses_m.npy`, `mano/subject_<N>.yaml`) are untyped `AnyValues`. They need
+a typed archetype with named fields. Every other row uses a matching typed archetype.
 
 ## Clocks
 
