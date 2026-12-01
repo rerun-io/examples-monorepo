@@ -23,7 +23,9 @@ tmux new -d -s dataforge-catalog 'pixi run -e dataforge --frozen dataforge-serve
 #    Only a dataset that fetches per sequence takes --sequences here; the others refuse it
 pixi run -e dataforge --frozen dataforge-download <dataset>
 
-# 3. One rrd per sequence per layer; existing rrds are skipped
+# 3. One rrd per sequence per layer; existing rrds are skipped. Convert reads only local raw files; once a sequence's layers
+#    are written it deletes the raw files its download fetched (DataforgeDataset.raw_files; --keep-raw keeps them).
+#    Our own captures and raw data that cannot be fetched again stay.
 #    --sequences belongs to the dataset, so it goes AFTER the dataset subcommand, as one list:
 #    <dataset> --sequences <key> <key>. An entry names a sequence key, a recording id or one
 #    part; a dataset that downloads per sequence takes the keys its doc names instead
@@ -78,10 +80,14 @@ That registers dataset `wildcap-<corpus>`. `.mov` is skipped with a warning
 
 [`collabora/monado-slam-datasets`](https://huggingface.co/datasets/collabora/monado-slam-datasets)
 (CC-BY 4.0) ships each VR-headset sequence as a zip of PNG frames plus csv
-sensor logs — about 350 GB in total. dataforge never keeps that: `download`
-fetches only the device calibration and prints the plan, and `convert` fetches
-**one** sequence, streams its PNGs straight into the AV1 encoder, writes the
-rrds, and deletes the archive again.
+sensor logs — about 350 GB in total. `download` lists the device on the Hub,
+writes that listing to `<root>/M_monado_datasets/<device_dir>/sequences.json`
+(so `discover` runs offline), and fetches the calibration and the archives of
+the selected sequences (`--sequences`; every sequence of the device without it).
+`convert` reads only those local files: it streams each sequence's PNGs straight
+into the AV1 encoder, writes the rrds, and deletes the archive (`--keep-raw`
+keeps it). A sequence whose archive is not on disk is refused with the
+`dataforge-download msd --device <d> --sequences <key>` to run.
 
 One sequence is **two** rrds plus **one** sidecar under one recording id, so the
 catalog stacks the rrds as layers of one segment: `base/` holds the video, the
@@ -131,31 +137,26 @@ G2's rolled cameras (90°, 90°, 270°, 270°) stop showing the room sideways.
 
 ```bash
 export DATAFORGE_OUTPUT_ROOT=<rrd dir>      # layer rrds (default data/dataforge/rrd): fast storage with room
-pixi run -e dataforge --frozen dataforge-download msd --device index
+pixi run -e dataforge --frozen dataforge-download msd --device index --sequences MIO09_short_1_updown MIO10_short_2_panorama
 pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO09_short_1_updown MIO10_short_2_panorama
 pixi run -e dataforge --frozen dataforge-convert msd --device index --sequences MIO_others   # an entry that names a part takes every sequence under it
-pixi run -e dataforge --frozen dataforge-convert msd --device index   # every sequence, one at a time
+pixi run -e dataforge --frozen dataforge-convert msd --device index   # every listed sequence; each needs its archive downloaded
 pixi run -e dataforge --frozen dataforge-register msd --device index
 
-# Regenerate just the gt layer across the corpus: no archive is fetched (sensor_metadata: same, its own folder)
+# Regenerate just the gt layer across the corpus: no archive is read (sensor_metadata: same, its own folder)
 rm <rrd dir>/gt/msd-index__*.rrd
 pixi run -e dataforge --frozen dataforge-convert msd --device index
 pixi run -e dataforge --frozen dataforge-register --replace msd --device index
 ```
 
-`--root` is per-sequence scratch, not storage (it defaults to
-`$DATAFORGE_RAW_ROOT/msd`, `packages/dataforge/data/raw/msd` when that is unset):
-every byte written there is deleted again after the sequence. Put it on fast
-storage with room for one sequence's archives. `--raw-budget-gb` (default 50) caps what
-that directory may hold — this sequence's archives **plus** everything already
-in it, minus HuggingFace's own `.cache/` bookkeeping — so a batch run that fails
-halfway cannot fill the disk. Two things ride on top of the cap and are not
-counted: one camera's extracted PNGs (split archives only) and the temp mp4s,
-both of which live in `work/` for the length of one sequence. A sequence whose
-archives alone exceed the cap — the Index and G2 long sessions, at 66 and 55 GB
-— warns and is converted anyway, but leftovers that breach the cap on their own
-are still a hard error naming the files to delete. `--keep-raw` keeps the
-archive and the encoded mp4s for debugging.
+`--root` is the raw tree (it defaults to `$DATAFORGE_RAW_ROOT/msd`,
+`packages/dataforge/data/raw/msd` when that is unset): the listing, the
+calibration and the downloaded archives, which stay until their sequence
+converts. Put it on fast storage with room for the selection's archives — the
+Index and G2 long sessions alone are 66 and 55 GB; `download` prints the
+selection's total before it fetches. While a sequence converts, one camera's
+extracted PNGs (split archives only) and the temp mp4s also live in `work/`;
+they are removed after the sequence whether it converted or not.
 
 Three of the corpus's sequences ship as Info-ZIP multi-volume sets
 (`.z01 … .zip`), which Python's `zipfile` cannot read; those go through the `7zz`
@@ -175,12 +176,11 @@ SLAM benchmark served from a plain Apache-indexed archive at
 per sequence (897 MB to 10 GB), a published body-frame calibration, and — for
 the training split — dense pseudo ground truth plus surveyed control points.
 
-dataforge never keeps the VRS. `download` reads the archive's index pages,
-resolves each selected sequence's split and ground truth, writes
-`<root>/manifest.json`, and fetches only the small files; `convert` then fetches
-**one** VRS (resuming, and retrying a stalled transfer up to four times),
-encodes its three camera streams to AV1, writes the rrd, and deletes the VRS and
-the temp mp4s again. `--keep-raw` keeps them. The raw tree is the *official*
+`download` reads the archive's index pages, resolves each selected sequence's
+split and ground truth, writes `<root>/manifest.json`, and fetches the small
+files and then each VRS (resuming, and retrying a stalled transfer up to four
+times); `convert` encodes the three camera streams to AV1, writes the rrd,
+removes its temp mp4s and deletes the VRS (`--keep-raw` keeps it). The raw tree is the *official*
 layout, so the upstream evaluation tools run on it unchanged:
 
 ```
@@ -726,8 +726,8 @@ is a nominal-rate fiction for such a file.
 | `robocap` | one `(device, session)`; file-roll segments merge at convert | `base` with 6 fisheye video streams, the dev0 IMU, the cap mesh; `sensor_metadata` with the cap, its IMU noise model, the applied time shift and each camera's factory offset |
 | `selfcap` | one cut episode | 4 phone exo rigs + the OAK ego rig + the Quest (9 cameras), the OAK IMU, the Quest head-pose track |
 | `wildcap` | one capture directory | the videos only: no `Pinhole`, no `ViewCoordinates`, no transforms — calibration, sync and localization are later layers |
-| `msd` | one Monado SLAM sequence, fetched on demand | **three** rrds: `base` with 2 or 4 grayscale video streams (AV1-encoded from the archive's PNGs), the IMU and on the G2/Odyssey+ the magnetometer; `gt` with the ~1 kHz `world_T_rig`, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model and time shift |
-| `lamaria` | one Aria Gen1 sequence, its VRS fetched on demand | **two** rrds: `base` with 3 AV1 video streams (2 gray SLAM + 1 RGB, turned 90° clockwise so the scene is upright) and both raw IMUs (`imu_01` carrying its real `rig_T_imu`), on Aria's unshifted device clock; `gt` with the published `world_T_rig` (20 Hz on the controlled set, ~3 Hz on the surveyed ones), its path and trail, the surveyed control points and their 2D detections, and the root `ViewCoordinates` |
+| `msd` | one Monado SLAM sequence, its archive fetched by download | **three** rrds: `base` with 2 or 4 grayscale video streams (AV1-encoded from the archive's PNGs), the IMU and on the G2/Odyssey+ the magnetometer; `gt` with the ~1 kHz `world_T_rig`, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model and time shift |
+| `lamaria` | one Aria Gen1 sequence, its VRS fetched by download | **two** rrds: `base` with 3 AV1 video streams (2 gray SLAM + 1 RGB, turned 90° clockwise so the scene is upright) and both raw IMUs (`imu_01` carrying its real `rig_T_imu`), on Aria's unshifted device clock; `gt` with the published `world_T_rig` (20 Hz on the controlled set, ~3 Hz on the surveyed ones), its path and trail, the surveyed control points and their 2D detections, and the root `ViewCoordinates` |
 | `egoexo4d` | one Ego-Exo4D take with an Ego-Exo4D-HM fit; take files fetched on demand (licence keys) and deleted after base | **four** rrds: `base` with the localized GoPros (KB4, 1080p AV1), the Aria RGB/SLAM/eye cameras and its trajectory; `body_pose` (SMPL-H parameters, COCO-133 keypoints), `body_mesh` (SMPL-H, 10 Hz), `projections`; see [docs/egoexo4d.md](docs/egoexo4d.md) |
 | `mamma` | one MAMMA sequence of the `--family` (eval, markerless-dance, markerless-multiple-people, markerless-iphones; syn and syn-bedlam: the MammaSyn renders and BEDLAM clips from their WebDataset shards), read in place from the release | **four to six** rrds: `base` with every camera (AV1, videos above 3.2 MP at half size, the Vicon radial lens as data); `body_pose` (SMPL-X parameters and COCO-133 keypoints per person, tagged `mosh_gt`, `mamma_pred` or `synthetic_gt`), `body_mesh` (SMPL-X, 10 Hz; syn: every 6 Hz frame), `projections` (through the Vicon lens; syn: pinhole); eval and syn add `masks` (palette PNGs at a quarter size) and, on Extra, `markers`; see [docs/mamma.md](docs/mamma.md) and [docs/mamma-syn.md](docs/mamma-syn.md) |
 | `harmony4d` | one Harmony4D sequence, read in place from its release zip (one zip per scene and split, fetched from the Hub) | **four** rrds: `base` with ~20 GoPros (OPENCV_FISHEYE, 4K JPEG frames as 1080p AV1) and, when worn, both Aria glasses' rgb/slam cameras (upright) and per-frame poses; `body_pose` (SMPL parameters, SMPL-45 joints, COCO-17 keypoints in COCO-133 per person), `body_mesh` (shipped SMPL vertices, 10 Hz), `projections` (through each full lens, plus the shipped boxes); see [docs/harmony4d.md](docs/harmony4d.md) |

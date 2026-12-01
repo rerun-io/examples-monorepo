@@ -164,7 +164,7 @@ def test_convert_max_sequences_takes_the_first_of_the_selection(tmp_path: Path, 
 
 
 # Their download fetches or verifies the whole corpus (or, for the DAS-Ego releases, only the listing).
-WHOLE_CORPUS_DOWNLOADS: tuple[str, ...] = ("msd", "robocap", "tartanair", "vslam-lab", "insta360", "selfcap", "wildcap", "genrobot", "gen-humanego")
+WHOLE_CORPUS_DOWNLOADS: tuple[str, ...] = ("robocap", "tartanair", "vslam-lab", "insta360", "selfcap", "wildcap", "genrobot", "gen-humanego")
 
 
 @pytest.mark.parametrize("command", WHOLE_CORPUS_DOWNLOADS)
