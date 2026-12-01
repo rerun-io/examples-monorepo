@@ -107,6 +107,10 @@ class Config:
     """Score only the first N held-out samples (0 = all)."""
     single_core_mode: bool = False
     """RKNN's RK3588 single-core build (smaller model, no multi-core); off by default."""
+    keynet_calibration_list: Path | None = None
+    """Existing RKNN batch-one crop/prior dataset.txt to reuse for MMSE, keeping evaluation data out of calibration."""
+    gpu_reference: bool = False
+    """Also save the batch-one KeyNet MMSE simulator IR and tensor scales for handtrack.models.rknn_keynet."""
     score_device: Path | None = None
     """Instead of building: score device outputs (``nets_bench --heldout <set dir> --out <this dir>``) against ``device_set``."""
     device_set: EvalSet = "heldout"
@@ -426,7 +430,10 @@ def run_build(config: Config, build: Build) -> BuildRecord:
             raise RuntimeError(f"{build.name}: config/load_onnx failed")
         sources: dict[str, int] = {}
         listing: Path | None = None
-        if build.precision == "int8":
+        if build.name == "keynet_b1_int8_mmse" and config.keynet_calibration_list is not None:
+            listing = config.keynet_calibration_list.resolve()
+            sources["keynet_calibration_list"] = len(listing.read_text().splitlines())
+        elif build.precision == "int8":
             listing, sources = calibration(build, work, config.calibration_dir)
         if rknn.build(do_quantization=build.precision == "int8", dataset=None if listing is None else str(listing)) != 0:
             raise RuntimeError(f"{build.name}: build failed")
@@ -436,6 +443,16 @@ def run_build(config: Config, build: Build) -> BuildRecord:
         built: float = time.perf_counter()
         if rknn.init_runtime() != 0:
             raise RuntimeError(f"{build.name}: simulator init failed")
+        if config.gpu_reference and build.name == "keynet_b1_int8_mmse":
+            import onnx
+
+            gpu_ir: Path = artifact.with_suffix(".gpu.onnx")
+            rknn.rknn_base.ir.save_onnx(str(gpu_ir))
+            graph = onnx.load(gpu_ir)
+            table = rknn.rknn_base.simulator.quant_tab
+            quant = {name: {k: entry[k] for k in ("dtype", "scale", "zero_point", "qmode_dtype") if k in entry} for name, entry in table.items()}
+            graph.metadata_props.add(key="rknn.mmse", value=json.dumps(quant, default=lambda a: a.tolist()))
+            onnx.save(graph, gpu_ir)
         scores: dict[str, dict] = {}
         for which in ("heldout", "s66"):
             reference: dict[str, ndarray] | None = load_reference(config, build.net, which)
