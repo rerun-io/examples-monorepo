@@ -12,7 +12,10 @@ canonical-viewer-extension = { path = "../canonical-viewer/rust/crates/extension
 glam = "0.33"
 kornia-staging-3d = { path = "../kornia-staging/crates/kornia-staging-3d" }
 # Rerun 0.44.0 is not on crates.io: its release tag, with the egui family patched below (as in depth-video-viewer).
+re_math = "0.33.0"
+re_video = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_viewer = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
+smallvec = "1"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

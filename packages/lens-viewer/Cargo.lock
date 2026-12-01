@@ -4677,9 +4677,12 @@ dependencies = [
  "getrandom 0.4.3",
  "glam 0.33.12",
  "kornia-staging-3d",
+ "re_math",
+ "re_video",
  "re_viewer",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

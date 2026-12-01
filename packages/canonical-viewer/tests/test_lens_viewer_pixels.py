@@ -14,6 +14,7 @@ shipped ``ds_coefficients``). The camera view is captured three times on a black
 
 import io
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float64, UInt8
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from canonical_viewer.pixels import capture, spawn_viewer
 
@@ -55,7 +56,9 @@ def slice_chunks() -> list[rrc.Chunk]:
     return chunks
 
 
-def write_scene(path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float], view: rrb.Spatial2DView) -> None:
+def write_scene(
+    path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float], view: rrb.View, extra: Callable[[rr.RecordingStream], None] | None = None
+) -> None:
     """The slice, camera 2's lens contract (``double_sphere``, ``[xi, alpha]``; fx fy cx cy are already its ``Pinhole``'s)
     and one camera view, in one file."""
     recording = rr.RecordingStream("dataforge", recording_id=SEGMENT)
@@ -74,6 +77,8 @@ def write_scene(path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float
     black = io.BytesIO()
     Image.new("L", (WIDTH, HEIGHT)).save(black, format="PNG")
     recording.log(IMAGE, rr.EncodedImage(contents=black.getvalue(), media_type="image/png"), static=True)
+    if extra is not None:
+        extra(recording)
     recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
     recording.flush()
 
@@ -130,6 +135,15 @@ def hits(mask: Bool[np.ndarray, "h w"], points: Float64[np.ndarray, "n 2"], tole
         return 0.0
     near: list[bool] = [bool((np.linalg.norm(lit_xy - point, axis=1) <= tolerance_px).any()) for point in points]
     return float(np.mean(near))
+
+
+def covered(mask: Bool[np.ndarray, "h w"], by: Bool[np.ndarray, "h w"], tolerance_px: int) -> float:
+    """Fraction of ``mask``'s lit pixels with a lit pixel of ``by`` within ``tolerance_px`` (a square neighbourhood)."""
+    grown: Bool[np.ndarray, "h w"] = by.copy()
+    for dy in range(-tolerance_px, tolerance_px + 1):
+        for dx in range(-tolerance_px, tolerance_px + 1):
+            grown |= np.roll(np.roll(by, dy, axis=0), dx, axis=1)
+    return float((mask & grown).sum() / max(int(mask.sum()), 1))
 
 
 def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewer: Path, tmp_path: Path) -> None:
@@ -193,3 +207,109 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     assert int((wide & outside)[60:].sum()) == 0, f"{int((wide & outside)[60:].sum())} lens pixels drawn outside the image"
     # The stock pinhole misses most keypoints (6 of 51 land in the image at this frame).
     assert hits(masks["stock"], points) <= 0.3
+
+
+def camera_pose(chunks: list[rrc.Chunk]) -> Float64[np.ndarray, "4 4"]:
+    """``world_from_cam`` of camera 2 at ``FRAME``: the rig's pose (parent from child) after the camera's static
+    ``Transform3D`` (logged child from parent)."""
+
+    def cell(entity: str, column: str, static: bool) -> Any:
+        for chunk in chunks:
+            if chunk.entity_path != entity or chunk.is_static != static:
+                continue
+            batch: pa.RecordBatch = chunk.to_record_batch()
+            if column not in batch.schema.names:
+                continue
+            if static:
+                return batch.column(column)[0].as_py()
+            frames: list[int] = batch.column("frame_index").to_pylist()
+            if FRAME in frames:
+                return batch.column(column)[frames.index(FRAME)].as_py()
+        raise AssertionError(f"{entity}:{column} missing")
+
+    x, y, z, w = np.asarray(cell("/world/rig_00", "Transform3D:quaternion", False), dtype=np.float64).reshape(-1)[:4]
+    rig_rotation: Float64[np.ndarray, "3 3"] = np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+    world_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
+    world_from_rig[:3, :3] = rig_rotation
+    world_from_rig[:3, 3] = np.asarray(cell("/world/rig_00", "Transform3D:translation", False), dtype=np.float64).reshape(-1)[:3]
+    cam_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
+    cam_from_rig[:3, :3] = np.asarray(cell(CAM, "Transform3D:mat3x3", True), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
+    cam_from_rig[:3, 3] = np.asarray(cell(CAM, "Transform3D:translation", True), dtype=np.float64).reshape(-1)[:3]
+    assert cell(CAM, "Transform3D:relation", True) == [2], "camera transform is not child-from-parent"
+    return world_from_rig @ np.linalg.inv(cam_from_rig)
+
+
+def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_viewer: Path, tmp_path: Path) -> None:
+    """The image in 3D sits on the lens's ray surface: seen from the camera's own position, a marker drawn into the image
+    at each shipped keypoint pixel covers that keypoint's 3D point. The stock flat image puts the markers elsewhere."""
+    missing: list[str] = [layer for layer in ("base", "pose", "projections") if not (LAYERS / layer / f"{SEGMENT}.rrd").is_file()]
+    if missing:
+        pytest.skip(f"GenRobot layers {', '.join(missing)} of {SEGMENT} are not under {LAYERS} (NAS)")
+    chunks: list[rrc.Chunk] = slice_chunks()
+    ds, keypoints, _ = shipped(chunks)
+    world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks)
+    markers: Image.Image = Image.new("L", (WIDTH, HEIGHT))
+    draw = ImageDraw.Draw(markers)
+    for u, v in keypoints.values():
+        draw.ellipse([u - 6, v - 6, u + 6, v + 6], fill=255)
+    marker_png = io.BytesIO()
+    markers.save(marker_png, format="PNG")
+    # Look from the camera's centre towards the left hand (keypoints 91..111, about 90 degrees off its axis).
+    xyz_world: Float64[np.ndarray, "n 3"] = np.array(
+        next(
+            batch.column("Points3D:positions")[batch.column("frame_index").to_pylist().index(FRAME)].as_py()
+            for batch in (chunk.to_record_batch() for chunk in chunks if chunk.entity_path == XYZ and not chunk.is_static)
+            if FRAME in batch.column("frame_index").to_pylist()
+        ),
+        dtype=np.float64,
+    )
+    eye: Float64[np.ndarray, "3"] = world_from_cam[:3, 3]
+    target: Float64[np.ndarray, "3"] = np.nanmean(xyz_world[91:112], axis=0)
+    look = rrb.EyeControls3D(
+        kind=rrb.Eye3DKind.FirstPerson, position=eye.tolist(), look_target=target.tolist(), eye_up=(-world_from_cam[:3, 1]).tolist()
+    )
+    marker_entity = f"{PINHOLE}/markers"
+
+    def view(contents: list[str], overrides: dict[str, Any]) -> rrb.Spatial3DView:
+        return rrb.Spatial3DView(
+            origin="/world", contents=contents, overrides=overrides, eye_controls=look, background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False)
+        )
+
+    # The points alone: class 103 ("face") has no keypoint connections, so no skeleton lines are drawn with them.
+    views: dict[str, rrb.Spatial3DView] = {
+        "points": view([XYZ], {XYZ: rr.Points3D.from_fields(radii=[-3.0], colors=[[255, 255, 255]], class_ids=[103])}),
+        "lens": view([marker_entity], {marker_entity: rrb.Visualizer("LensEncodedImage")}),
+        "flat": view([marker_entity], {marker_entity: rrb.Visualizer("EncodedImage")}),
+    }
+    masks: dict[str, Bool[np.ndarray, "h w"]] = {}
+
+    def extra(recording: rr.RecordingStream) -> None:
+        # The image surface 2 m out, behind the hand (about 0.5 m away), so from the eye each marker sits where its point is.
+        recording.log(PINHOLE, rr.Pinhole.from_fields(image_plane_distance=2.0), static=True)
+        recording.log(marker_entity, rr.EncodedImage(contents=marker_png.getvalue(), media_type="image/png"), static=True)
+
+    for name, v in views.items():
+        scene_path: Path = tmp_path / f"eye-{name}.rrd"
+        write_scene(scene_path, chunks, ds, v, extra)
+        with spawn_viewer(canonical_viewer, tmp_path / f"eye-{name}-state") as viewer:
+            viewer.open(str(scene_path))
+            deadline: float = time.monotonic() + 60.0
+            while (state := viewer.get_state()).loading or state.active_recording is None:
+                assert time.monotonic() < deadline, f"{name}: the scene did not load"
+                time.sleep(0.1)
+            viewer.set_time("frame_index", sequence=FRAME, play_state="paused")
+            masks[name] = lit(capture(viewer, v, tmp_path / f"eye-{name}.png"))
+
+    # Below the viewer's start-up toast (top rows).
+    masks = {name: mask[60:] for name, mask in masks.items()}
+    points_lit: int = int(masks["points"].sum())
+    assert points_lit >= 100, f"only {points_lit} point pixels in view"
+    # Fraction of the 3D points' pixels with a marker pixel within 6 px.
+    assert covered(masks["points"], masks["lens"], 6) >= 0.9
+    assert covered(masks["points"], masks["flat"], 6) <= 0.3

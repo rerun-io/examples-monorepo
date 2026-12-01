@@ -39,7 +39,7 @@ const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
 /// The lens logged on `entity` or its nearest ancestor, with the pinhole's K; `None` when none logs one, an error when
 /// it cannot be read.
-fn lens_at(
+pub(crate) fn lens_at(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
     entity: &EntityPath,
@@ -92,8 +92,23 @@ fn lens_at(
     })())
 }
 
+/// The pinhole's `image_plane_distance`: the radial distance at which the lens's frustum and image are drawn in 3D.
+pub(crate) fn image_plane_distance(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    pinhole_entity: &EntityPath,
+) -> f64 {
+    let component = Pinhole::descriptor_image_plane_distance().component;
+    ctx.recording()
+        .latest_at(query, pinhole_entity, [component])
+        .component_batch_raw(component)
+        .and_then(|array| ImagePlaneDistance::from_arrow(&array).ok())
+        .and_then(|d| d.first().copied())
+        .map_or(1.0, |d| f64::from(f32::from(d)))
+}
+
 /// Rotation from the camera's own axes to RDF (x right, y down, z forward), the lens models' frame.
-fn rdf_from_cam(view_coordinates: &ViewCoordinates) -> DMat3 {
+pub(crate) fn rdf_from_cam(view_coordinates: &ViewCoordinates) -> DMat3 {
     view_coordinates.from_rdf().transpose().as_dmat3()
 }
 
@@ -403,17 +418,7 @@ impl VisualizerSystem for LensFrustum {
                 },
                 |r| [f64::from(r.x()), f64::from(r.y())],
             );
-            let distance = ctx
-                .recording()
-                .latest_at(
-                    &latest_at,
-                    &data.entity_path,
-                    [Pinhole::descriptor_image_plane_distance().component],
-                )
-                .component_batch_raw(Pinhole::descriptor_image_plane_distance().component)
-                .and_then(|array| ImagePlaneDistance::from_arrow(&array).ok())
-                .and_then(|d| d.first().copied())
-                .map_or(1.0, |d| f64::from(f32::from(d)));
+            let distance = image_plane_distance(ctx, &latest_at, &data.entity_path);
             let world_from_rdf = world_from_cam
                 * DAffine3::from_mat3(
                     rdf_from_cam(&camera.pinhole_projection.view_coordinates).transpose(),
