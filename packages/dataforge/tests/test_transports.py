@@ -271,6 +271,16 @@ def test_publish_verified_renames_only_verified_bytes(tmp_path: Path) -> None:
     assert dest.read_bytes() == b"newer" and (tmp_path / "out/a.bin.stale-0").read_bytes() == b"new"
 
 
+def test_publish_verified_makes_the_file_world_readable(tmp_path: Path) -> None:
+    # A file created over NFS in an ACL directory without a mode of its own can later read as mode 000.
+    staged: Path = tmp_path / "a.bin.part"
+    staged.write_bytes(b"new")
+    staged.chmod(0o600)
+    dest: Path = tmp_path / "a.bin"
+    publish_verified(staged, dest, FileIntegrity(3, None, None))
+    assert dest.stat().st_mode & 0o777 == 0o644
+
+
 def test_publish_verified_restores_the_set_aside_file_when_the_rename_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     staged: Path = tmp_path / "staging/a.bin"
     staged.parent.mkdir()
