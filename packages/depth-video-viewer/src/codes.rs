@@ -55,13 +55,13 @@ impl LogCodes {
             ));
         }
         let table = self.metres_per_code();
-        // rav1d keeps 10-bit samples below 1024, so the index is in range.
+        // A 10-bit sample is below 1024, so the index is in range.
         let metres: Vec<u8> = frame
             .data
             .as_chunks::<2>()
             .0
             .iter()
-            .flat_map(|&code| table[usize::from(u16::from_le_bytes(code)) & MAX_CODE].to_le_bytes())
+            .flat_map(|&code| table[usize::from(u16::from_le_bytes(code))].to_le_bytes())
             .collect();
         Ok(metres.into())
     }

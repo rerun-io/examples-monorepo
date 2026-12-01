@@ -75,28 +75,26 @@ def write_scene(path: Path, log: bool, as_video: bool) -> dict[str, rrb.View]:
     # extend (the PNG cloud's stock visualizer does), so the defaults would differ between the two recordings.
     recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
     index = [rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))]
+    mapping: LinearCodes | LogCodes
     if log:
-        codes = to_log_codes(depth_mm / 1000.0, LOG)
-        if as_video:
-            props = DepthVideoProperties(LOG, rr.components.Colormap.Turbo, (0.0, 1.5), point_fill_ratio=1.0)
-            log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
-        else:
-            f32 = rr.components.ImageFormat(width=WIDTH, height=HEIGHT, channel_datatype="F32")
-            recording.log(DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=(0.0, 1.5), colormap="turbo", point_fill_ratio=1.0),
-                          static=True)  # fmt: skip
-            buffers = [d.astype(np.float32).tobytes() for d in reference_metres(codes)]
-            recording.send_columns(DEPTH, indexes=index, columns=rr.DepthImage.columns(buffer=buffers))
+        codes, mapping, visible = to_log_codes(depth_mm / 1000.0, LOG), LOG, (0.0, 1.5)
     else:
         codes, unit_mm = to_codes(depth_mm)
-        meter: float = 1000.0 / unit_mm
-        code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
-        if as_video:
-            props = DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, point_fill_ratio=1.0)
-            log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
-        else:
-            recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",
-                                                                  point_fill_ratio=1.0), static=True)  # fmt: skip
-            recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))
+        mapping, visible = LinearCodes(1000.0 / unit_mm), (0.0, 1500.0 / unit_mm)
+    if as_video:
+        props = DepthVideoProperties(mapping, rr.components.Colormap.Turbo, visible, point_fill_ratio=1.0)
+        log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+    elif isinstance(mapping, LogCodes):
+        f32 = rr.components.ImageFormat(width=WIDTH, height=HEIGHT, channel_datatype="F32")
+        recording.log(
+            DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=visible, colormap="turbo", point_fill_ratio=1.0), static=True
+        )
+        buffers = [d.astype(np.float32).tobytes() for d in reference_metres(codes)]
+        recording.send_columns(DEPTH, indexes=index, columns=rr.DepthImage.columns(buffer=buffers))
+    else:
+        recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=mapping.meter, depth_range=visible, colormap="turbo",
+                                                              point_fill_ratio=1.0), static=True)  # fmt: skip
+        recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))
     # The out-of-tree visualizer gives a 2D view no bounds; a transparent box over the image does (both recordings have it).
     recording.log(BOUNDS, rr.Boxes2D(mins=[0, 0], sizes=[WIDTH, HEIGHT], colors=[[0, 0, 0, 0]]), static=True)
     recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
