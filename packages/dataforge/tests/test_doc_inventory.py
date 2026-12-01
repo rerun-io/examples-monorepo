@@ -5,7 +5,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from dataforge.doc_inventory import InventoryRow, collect_raw_types, logged_count, overview_counts, read_inventory, raw_type, uncovered
+from dataforge.doc_inventory import InventoryRow, collect_raw_types, logged_count, overview_counts, raw_type, read_inventory, uncovered
 
 DOCS: Path = Path(__file__).parent.parent / "docs"
 RAW_TYPES: Path = Path(__file__).parent / "fixtures" / "raw_types"

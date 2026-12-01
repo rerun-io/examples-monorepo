@@ -98,7 +98,9 @@ def _patterns(row: InventoryRow) -> list[str]:
     for span in re.findall(r"`([^`]+)`", row.shipped):
         for token in re.split(r"[\s,+:]+(?![^{]*\})", span):
             braced: re.Match[str] | None = re.search(r"\{([^}]*)\}", token)
-            variants: list[str] = [token[: braced.start()] + option + token[braced.end() :] for option in braced.group(1).split(",")] if braced else [token]
+            variants: list[str] = (
+                [token[: braced.start()] + option + token[braced.end() :] for option in braced.group(1).split(",")] if braced else [token]
+            )
             for variant in variants:
                 parts: tuple[str, ...] = PurePosixPath(re.sub(r"<[^>]*>", "*", variant)).parts[-2:]
                 if parts:
@@ -114,9 +116,7 @@ def uncovered(types: Iterable[str], rows: Iterable[InventoryRow]) -> list[str]:
     """
     patterns: list[str] = [pattern for row in rows for pattern in _patterns(row)]
     return sorted(
-        kind
-        for kind in set(types)
-        if not any(fnmatchcase(kind if "/" in pattern else kind.rsplit("/", 1)[-1], pattern) for pattern in patterns)
+        kind for kind in set(types) if not any(fnmatchcase(kind if "/" in pattern else kind.rsplit("/", 1)[-1], pattern) for pattern in patterns)
     )
 
 
