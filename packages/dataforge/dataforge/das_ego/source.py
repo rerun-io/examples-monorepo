@@ -157,6 +157,11 @@ class DoubleSphere:
         fx, fy, cx, cy, xi, alpha = (float(value) for value in coefficients)
         return cls(fx=fx, fy=fy, cx=cx, cy=cy, xi=xi, alpha=alpha)
 
+    def catalog_distortion(self) -> tuple[str, Float64[ndarray, " 2"]]:
+        """The ``DistortionModel`` name and ``DistortionCoefficients`` this lens is logged with (exoego:v2 section 4):
+        ``double_sphere`` and ``[xi, alpha]``, beside a ``Pinhole`` that holds ``fx fy cx cy``."""
+        return "double_sphere", np.array([self.xi, self.alpha], dtype=np.float64)
+
     def project(self, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
         """Pixels of camera-frame points; NaN where the model has no image of the point (paper eq. 40-45).
 

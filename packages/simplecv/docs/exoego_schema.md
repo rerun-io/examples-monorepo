@@ -179,8 +179,8 @@ seeing `0.0` would conclude the model holds nowhere.
 **Camera models on `pinhole`.** The `Pinhole` is what a viewer draws and projects with: a plain pinhole. A camera
 whose model is more than a pinhole also carries `simplecv.components.DistortionModel` (a name) and
 `simplecv.components.DistortionCoefficients` (a float32 list) on the same entity (`PinholeWithDistortion`), and those
-are authoritative. For `brown_conrady` and `kannala_brandt` the `Pinhole` focal is the model's own (it is also the
-paraxial focal), and the coefficients are only the distortion. A model whose focal is *not* a pinhole focal states
+are authoritative. For `brown_conrady`, `kannala_brandt` and `double_sphere` (`xi, alpha`) the `Pinhole` focal is the
+model's own, and the coefficients are only the distortion. A model whose focal is *not* a pinhole focal states
 its own intrinsics in the coefficients, and the `Pinhole` holds the paraxial approximation only: the unified sphere
 (Mei, `simplecv.camera_parameters.MeiParameters`) is logged as `mei_v6_unified` (`gamma_x, gamma_y, xi,
 half_field_rad, d0 .. d12`) or `mei_v3_unified` (`... k1, k2, k3, p1, p2`), with the `Pinhole` focal
