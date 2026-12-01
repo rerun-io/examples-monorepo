@@ -269,9 +269,9 @@ def log_imu_metadata(recording: rr.RecordingStream) -> None:
 
 
 class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
-    """Range-extracts TartanAir V2 trajectories and converts them into base and gt layers for one camera set."""
+    """Range-extracts TartanAir V2 trajectories and converts them into base, gt and sensor_metadata layers for one camera set."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER)
 
     def __init__(self, config: TartanAirConfig) -> None:
         super().__init__(config)
@@ -313,7 +313,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         return found
 
     def convert(self, identity: SequenceIdentity, source: TrajectorySource, *, force: bool) -> Path:
-        """Write the pending base and gt layers of one trajectory, after reading and checking its clocks."""
+        """Write the pending base, gt and sensor_metadata layers of one trajectory, after reading and checking its clocks."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         poses: Float64[ndarray, "n 7"] = np.loadtxt(source.directory / "pose_lcam_front.txt", ndmin=2)
         gyro_ned, accel_ned = read_imu(source.directory / "imu")
@@ -328,6 +328,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             {
                 paths.BASE_LAYER: lambda recording: self.write_base(recording, identity, source, frames, imu, gyro_ned, accel_ned),
                 paths.GT_LAYER: lambda recording: self.write_gt(recording, gt, frames_ns),
+                paths.SENSOR_METADATA_LAYER: log_imu_metadata,
             },
         )
         return targets[paths.BASE_LAYER]
@@ -342,7 +343,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         gyro_ned: Float64[ndarray, "n_imu 3"],
         accel_ned: Float64[ndarray, "n_imu 3"],
     ) -> None:
-        """Videos and calibration of this set's cameras, the IMU in the rig frame with its synthetic noise model, the properties."""
+        """Videos and calibration of this set's cameras, the IMU samples in the rig frame, the properties."""
         log_rig_node(recording, RIG, reference="imu_00", num_cameras=len(self.cameras), name="tartanair", kind="ego")
         frames_ns: Int64[ndarray, "k"] = frames * FRAME_PERIOD_NS
         with work_dir(f"{identity.recording_id}-") as work:
@@ -377,7 +378,6 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         gyro: Float64[ndarray, "m 3"] = imu_in_rig(gyro_ned[imu])
         accel: Float64[ndarray, "m 3"] = imu_in_rig(accel_ned[imu])
         log_imu(recording, RIG, 0, gyro=ImuChannel(imu_ns, gyro), accel=ImuChannel(imu_ns, accel), name="imu")
-        log_imu_metadata(recording)
         self.timer.capture_s = float(frames_ns[-1] - frames_ns[0]) / 1e9
         environment, difficulty, number = source.directory.parts[-3:]
         writing.send_capture_properties(

@@ -482,7 +482,7 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
 
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: RobocapSource, *, force: bool) -> Path:
-        """Write one session's base-layer rrd: every segment merged on the shared device clock.
+        """Write one session's sensor_metadata layer and its base-layer rrd: every segment merged on the shared device clock.
 
         A stream that cannot be placed on the clock (a missing ``comment`` epoch
         tag, a defect in the corpus) degrades to a warning and a gap in that
@@ -520,6 +520,11 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         segment_starts_ns: dict[int, int] = {segment: min(epochs.values()) for segment, epochs in segment_epochs.items() if epochs}
         ordered_segment_starts_ns: list[int] = [segment_starts_ns[segment] for segment in sorted(segment_starts_ns)]
 
+        camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
+        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
+        with self.layer_recording(identity, paths.SENSOR_METADATA_LAYER, metadata_target) as recording:
+            self.log_sensor_metadata(recording, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
+
         with writing.atomic_recording(
             target,
             recording_id=identity.recording_id,
@@ -528,8 +533,6 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
             # Deliberately NO ViewCoordinates at "/": the pose layer owns the root
             # ViewCoordinates (its world is gravity-aligned Z-up).
             self.log_scene(recording, {name: cameras[name] for name in camera_names})
-            camera_entities: dict[str, str] = {name: schema.cam_path(RIG, CAMERA_DISPLAY_ORDER.index(name)) for name in camera_names}
-            self.log_sensor_metadata(recording, factory, camera_entities, applied_shift_ns=factory.mean_time_shift_ns, time_shift_source=FACTORY_TIME_SHIFT_SOURCE)
 
             frames_per_camera: dict[str, int] = dict.fromkeys(camera_names, 0)
             for cam_name in camera_names:

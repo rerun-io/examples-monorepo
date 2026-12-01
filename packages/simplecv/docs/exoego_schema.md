@@ -441,8 +441,9 @@ refuses a table that holds an untyped `gravity_ms2` on any entity (an unmigrated
 layer) and no typed magnitude, instead of reading it as unknown; query the IMU
 entity together with `/world`.
 
-Calibration and timing provenance belong to the recording. A static-only
-`sensor_metadata` layer can add them to an existing catalog segment without
+Calibration and timing provenance belong to the recording. dataforge writes all
+four records in each segment's static-only `sensor_metadata` layer, never in the
+base, so they can be rewritten, or added to an existing catalog segment, without
 rewriting its videos, samples, or poses. No existing entity paths change, so this
 optional extension remains `exoego:v2`.
 

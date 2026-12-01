@@ -184,11 +184,14 @@ def test_two_seconds_of_a_real_trajectory_agree_across_gt_gyro_and_frames(
     ((identity, source),) = dataset.discover()
     base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
     gt: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.GT_LAYER])
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
 
     rig: dict[str, object] = static_values(base, schema.rig_path(0))
     assert rig["reference"] == "imu_00"
-    imu_node: dict[str, object] = static_values(base, schema.imu_path(0, 0))
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))  # IMU metadata lives in its own layer
+    imu_node: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
     assert imu_node["applied_ns"] == 0  # simplecv.ImuTimeShift
+    assert static_values(metadata, schema.WORLD)["magnitude_ms2"] == 9.8  # simplecv.Gravity
     for name in ("gyro_noise_density", "accel_noise_density", "gyro_bias_random_walk", "accel_bias_random_walk", "rate_hz"):
         assert imu_node[name] > 0.0  # pyrefly: ignore[unsupported-operation]
     assert recording_properties(base, "capture")["start_time_ns"] == 0

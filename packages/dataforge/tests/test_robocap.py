@@ -271,3 +271,37 @@ def test_backfill_metadata_states_the_legacy_shift_old_recordings_carry(tmp_path
     assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:applied_ns"].to_pylist() == [[-14_902_432]]
     assert table["/world/rig_00/imu_00:simplecv.ImuTimeShift:source"].to_pylist() == [[LEGACY_TIME_SHIFT_SOURCE]]
     assert table["/world/rig_00:cap_name"].to_pylist() == [["Cap A"]]
+
+
+def test_convert_writes_the_imu_metadata_into_its_own_sensor_metadata_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The base carries the samples; the noise model, the applied shift and the cap facts are in the sensor_metadata layer."""
+    import subprocess
+
+    import rerun.chunk as rrc
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import paths
+    from dataforge.video_encoding import resolve_ffmpeg
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    root: Path = tmp_path / "raw"
+    write_factory(root, DEVICE)
+    session_dir: Path = root / f"{DEVICE}_session_1"
+    session_dir.mkdir()
+    video: Path = session_dir / "video_dev1_session1_segment1_left-front.mp4"
+    subprocess.run(
+        [str(resolve_ffmpeg()), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30", "-frames:v", "3", "-c:v", "libx264", "-bf", "0",
+         "-pix_fmt", "yuv420p", "-metadata", "comment=1000000", str(video)],
+        check=True,
+    )
+    dataset: RobocapDataset = RobocapDataset(RobocapConfig(root=root))
+    ((identity, source),) = dataset.discover()
+    base: rrc.ChunkStore = read_back(dataset.convert(identity, source, force=False))
+    metadata: rrc.ChunkStore = read_back(dataset.targets(identity)[paths.SENSOR_METADATA_LAYER])
+
+    assert "applied_ns" not in static_values(base, schema.imu_path(0, 0))
+    assert "cap_serial" not in static_values(base, schema.rig_path(0))
+    imu: dict[str, object] = static_values(metadata, schema.imu_path(0, 0))
+    assert imu["applied_ns"] == -1_221_003  # simplecv.ImuTimeShift: minus Cap B's mean SLAM-camera shift
+    assert imu["gyro_noise_density"] == 0.0007  # simplecv.ImuCalibration
+    assert static_values(metadata, schema.rig_path(0))["cap_serial"] == DEVICE
