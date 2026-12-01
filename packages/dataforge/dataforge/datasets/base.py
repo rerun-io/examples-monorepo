@@ -352,6 +352,24 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """Prefetch with the current source available for shared scratch budgets."""
         self.prefetch(identity, source, force=force)
 
+    def raw_files(self, identity: SequenceIdentity, source: SourceT) -> tuple[Path, ...]:
+        """The raw files ``download`` fetched for this sequence, its share of files other sequences also use included, all under
+        ``raw_root``. ``dataforge-convert`` deletes them once the sequence's layers are written, a shared one after its last
+        selected user, unless ``--keep-raw``.
+
+        Empty, the default, keeps every raw file: our own captures (RoboCap, SelfCap, WildCap, Insta360) and raw data that
+        cannot be fetched again, or that a layer rebuild reads in place, stay.
+        """
+        return ()
+
+    @property
+    def raw_root(self) -> Path:
+        """The directory raw deletion never leaves: the config's ``root``."""
+        root: object = getattr(self.config, "root", None)
+        if not isinstance(root, Path):
+            raise TypeError(f"{type(self.config).__name__} has no root to delete raw files under")
+        return root
+
     @abstractmethod
     def convert(self, identity: SequenceIdentity, source: SourceT, *, force: bool) -> Path:
         """Write the base (and derived) layer rrds of one sequence; return the base path."""
