@@ -25,8 +25,7 @@ from handtrack.geometry.letterbox import Letterbox, letterbox_for
 from handtrack.hand.pose import HandPose, Side, generic_hand_model, hand_model_from_profile
 from handtrack.labels.keypoint_input import hand_scale
 
-CATALOG_URL: str = "rerun+http://dgx-spark:51235"
-"""The shared catalog (UmeTrack, SHOW3D, HOT3D, HO-Cap and the older GSI / Gen-HumanEgo sets)."""
+CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
 TIMELINE: str = "video_time"
 
 DatasetName: TypeAlias = Literal["dataforge-umetrack", "dataforge-show3d", "dataforge-hot3d-quest3"]
