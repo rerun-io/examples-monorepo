@@ -711,5 +711,39 @@ so a per-camera label lands on that image and on nothing else (§13).
 - Contact and visibility do not change the body: a reader that ignores them
   reads the same person.
 
+## 16. Preview layer *(optional — first writer: dataforge / `dataforge-preview`)*
+
+A segment may carry a **preview** layer: a short, small copy of what its segment-table card shows, so a table of many
+cards loads fast. A reader that ignores it reads the same segment. The layer holds nothing new: every entity in it is a
+copy of an entity the other layers write.
+
+**Layout:**
+
+```
+/__properties/preview                    property group: window_start_ns, window_end_ns, source_camera, width, height, encoder
+/preview/<path>                          a copy of <path> (e.g. /preview/world/gt/hands/left/...), window rows only
+/preview/camera                          static Transform3D, identity, parent_frame = tf#/preview/<source camera entity>
+/preview/camera/pinhole                  the source camera's Pinhole, intrinsics and resolution scaled to the preview video
+  /video                                 VideoStream: the source camera's video, re-encoded (AV1, 480 wide, keyframe every 30 frames, no B-frames)
+  /<child>                               the source pinhole's other children the card draws, 2D positions scaled the same way
+```
+
+- **Layer** `preview`; **timeline** `preview_time` (duration). Its values are the `video_time` values of the copied
+  rows; only rows inside the window exist, and the layer has no other timeline. A card set to `preview_time` loops over
+  the window.
+- **Window**: the whole segment if it lasts 15 s or less, else its middle 15 s, on `video_time` of the source camera's
+  video. Video samples are decoded from the keyframe before the window. `window_start_ns` (inclusive) and
+  `window_end_ns` (exclusive) record it.
+- **Source camera**: the reference camera (§4) of the ego rig (`kind = "ego"`) if there is one, else of `rig_00`; if
+  that reference is a grayscale camera and the rig has an RGB one, the RGB one. A reference that is not a camera falls
+  back to the rig's first camera with a video. A dataset may name another camera. `source_camera` records the video's
+  entity path.
+- **Copies** are exactly what the dataset's table card shows, at full rate inside the window, each at its own path below
+  `/preview`, so the card's view origins, content rules and overrides move by one prefix. Transform frames move with
+  them: `tf#/<path>` becomes `tf#/preview/<path>`. Only the source camera's video is re-encoded. A preview that comes
+  out large (a few MB) is fixed in the dataset's card (a skeleton instead of a per-frame mesh), not in this layer.
+- The layer writes no `RecordingInfo` and no segment property other than its own `preview` group: a second
+  `RecordingInfo` would collide with the base's when layers are stacked.
+
 These additive sections retain `exoego:v2`. An incompatible change to existing
 paths or meanings must increment the schema version and update this document.

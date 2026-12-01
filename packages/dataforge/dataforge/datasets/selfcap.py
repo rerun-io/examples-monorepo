@@ -546,13 +546,9 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
         """See ``selfcap_blueprint.table_blueprint``."""
         return selfcap_blueprint.table_blueprint(posed_phones=posed_phones)
 
-    def preview_table_blueprint(self, columns: list[str]) -> rrb.table.TableBlueprint:
-        """See ``selfcap_blueprint.preview_table_blueprint``."""
-        return selfcap_blueprint.preview_table_blueprint(columns, self.table_fields())
-
-    def catalog_blueprints(self, entry: DatasetEntry) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
+    def catalog_blueprints(self, entry: DatasetEntry) -> tuple[rrb.Blueprint, rrb.Blueprint]:
         """See ``selfcap_blueprint.catalog_blueprints``."""
-        return selfcap_blueprint.catalog_blueprints(entry, self.table_fields())
+        return selfcap_blueprint.catalog_blueprints(entry)
 
     def register_assets(self, entry: DatasetEntry, output_root: Path) -> None:
         """Attach the OAK, Quest and phone models to each segment at the rigs it holds them on (``device_asset_id``).
