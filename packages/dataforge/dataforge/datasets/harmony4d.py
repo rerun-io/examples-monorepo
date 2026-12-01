@@ -99,6 +99,11 @@ def archive_key(path: str) -> str:
 class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
     """Download the release zips, then convert each sequence from its zip in place."""
 
+    selects_in_discover = True
+    """``discover()`` applies ``Harmony4dConfig.selects`` (archive or sequence keys) without opening an unselected zip."""
+    download_selects = True
+    """``download()`` fetches only the zips the selection names."""
+
     layers = LAYERS
     _open: tuple[Path, dict[str, ZipSequenceFiles]] | None = None
     """The zip the last sequence came from, kept open with every sequence of it listed: discover sorts a zip's sequences

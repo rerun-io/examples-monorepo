@@ -18,7 +18,7 @@ from slam_rs.catalog_calibration import ImuCalib
 from slam_rs.config import SlamConfig
 from slam_rs.reference import Benchmarks
 
-EUROC_SEGMENT: str = "vslam-lab-euroc__MH_01_easy"
+EUROC_SEGMENT: str = "euroc__MH_01_easy"
 """Any reference segment: the stand-in feed stops the run before a frame."""
 
 

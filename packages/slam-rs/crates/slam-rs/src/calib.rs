@@ -1583,7 +1583,7 @@ mod tests {
         use kornia_staging_3d::camera::CameraModelKind;
         use nalgebra::{Vector2, Vector4};
 
-        // vslam-lab-euroc MH_01_easy cam_00 as the catalog stores it: brown_conrady,
+        // euroc MH_01_easy cam_00 as the catalog stores it: brown_conrady,
         // k1 k2 p1 p2 and a zero tail, column-major K, ChildFromParent pose.
         let mut coefficients: Vec<f64> = vec![-0.2834081, 0.07395907, 0.00019359, 1.76187114e-05];
         coefficients.resize(14, 0.0);
