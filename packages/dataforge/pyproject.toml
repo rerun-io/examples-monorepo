@@ -78,7 +78,6 @@ ignore_names = [
     "protocol_version",
     "do_HEAD",
     "do_GET",
-    "do_POST",
     "log_message",
     # pytest's module-level skip marker.
     "pytestmark",

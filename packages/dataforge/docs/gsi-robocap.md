@@ -70,8 +70,9 @@ the raw episodes and never deletes them.
 ## Clocks
 
 `video_time` = GSI's `capture_time` minus the episode's `start_ns` (its first frame), so 0 at frame 0. `capture_time`
-(GSI's device duration, ns) stays on every base row; `frame` becomes `frame_index`; `source_frame` is dropped (it is
-`frame_index` plus `property:episode:source_frame_start`). The derived layers carry `video_time` and `frame_index`. Caption lanes start at each unit's `start_ns` and end at its
+(GSI's device duration, ns) stays on the video samples streamed from GSI's file; `frame` becomes `frame_index`;
+`source_frame` is dropped (it is `frame_index` plus `property:episode:source_frame_start`). The rig pose, path and trail,
+which base logs from the pose track, and the derived layers carry `video_time` and `frame_index`. Caption lanes start at each unit's `start_ns` and end at its
 `end_ns` (half-open), on the same clock; the hand_mesh layer carries the pose layer's `video_time` and `frame_index`.
 
 ## Frames

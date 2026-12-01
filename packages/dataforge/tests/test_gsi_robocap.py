@@ -67,9 +67,10 @@ def world_T_rig(frame: int) -> Float64[ndarray, "4 4"]:
 
 
 def view_pose(cam: int) -> Float64[ndarray, "4 4"]:
-    """A view's shipped ``rig_T_cam`` (FLU to FLU): a yaw and an offset that grow with the camera; left_front is the rig frame."""
+    """A view's shipped ``rig_T_cam`` (FLU to FLU): a yaw, a pitch and an offset that grow with the camera, so the later views see
+    part of each hand off the image; left_front is the rig frame."""
     pose: Float64[ndarray, "4 4"] = np.eye(4)
-    pose[:3, :3] = Rotation.from_euler("z", 5.0 * cam, degrees=True).as_matrix()
+    pose[:3, :3] = Rotation.from_euler("zy", [12.0 * cam, -7.0 * cam], degrees=True).as_matrix()
     pose[:3, 3] = [0.01 * cam, 0.0, 0.0]
     return pose
 
@@ -94,8 +95,8 @@ def unit_record(start: int, end: int, task: str, high: str, low: str) -> dict[st
 
 
 def episode_rrd(*, caption_drift: bool = False, dropout_frame: int | None = None) -> bytes:
-    """A RoboCap-10k episode with the shipped layout (one file); ``caption_drift`` makes ``/captions`` disagree with the dense units,
-    ``dropout_frame`` leaves that frame without a SLAM pose, as some of GSI's episodes do."""
+    """A RoboCap-10k episode with the shipped layout (one file), the left hand unusable on frame 1; ``caption_drift`` makes
+    ``/captions`` disagree with the dense units, ``dropout_frame`` leaves that frame without a SLAM pose, as some of GSI's episodes do."""
     recording = rr.RecordingStream("gsi-oss-six-view", recording_id=EPISODE, send_properties=False)
     stream = rr.binary_stream(recording)
     recording.log("/", rr.ViewCoordinates.FLU, static=True)
@@ -159,7 +160,7 @@ def episode_rrd(*, caption_drift: bool = False, dropout_frame: int | None = None
         "/meta/yield_index",
         rr.AnyValues(
             frame_idx=np.arange(FRAMES), t_ns=T0_NS + np.arange(FRAMES) * FRAME_NS, source_frame=100 + np.arange(FRAMES),
-            left_usable=[True] * FRAMES, right_usable=[True] * FRAMES, gop=[33],
+            left_usable=[frame != 1 for frame in range(FRAMES)], right_usable=[True] * FRAMES, gop=[33],
         ),
         static=True,
     )  # fmt: skip
@@ -195,7 +196,7 @@ def episode_rrd(*, caption_drift: bool = False, dropout_frame: int | None = None
                 f"/hand/{side}/mano",
                 rr.AnyValues(
                     hand_pose=np.tile(np.eye(3).reshape(-1), 15), betas=np.zeros(10), global_orient=np.eye(3).reshape(-1), transl=wrist,
-                    is_detected=[True], is_interpolated=[False], is_usable=[True],
+                    is_detected=[True], is_interpolated=[False], is_usable=[(side_index, frame) != (0, 1)],
                 ),
             )  # fmt: skip
     for unit in units:
@@ -475,7 +476,8 @@ def test_the_hands_reach_the_world_and_every_view_through_its_pinhole(bucket: Pu
             expected: Float64[ndarray, "21 3"] = rig_keypoints(frame, side) @ world_T_rig(frame)[:3, :3].T + world_T_rig(frame)[:3, 3]
             np.testing.assert_allclose(coco[slots], expected, atol=1e-5)
         assert np.isnan(coco[:91]).all()
-    assert rows(pose, f"{schema.hands_path('left')}/confidence", "Scalars:scalars") == [[1.0]] * FRAMES, "GSI's is_usable"
+    assert rows(pose, f"{schema.hands_path('left')}/confidence", "Scalars:scalars") == [[1.0], [0.0], [1.0]], "GSI's is_usable"
+    off_image: int = 0
     for cam in range(len(VIEWS)):
         pixels: Float32[ndarray, "133 2"] = np.asarray(rows(projections, schema.coco133_uv_projected_path(0, cam), ":positions")[0], dtype=np.float32)
         in_cam: Float64[ndarray, "21 3"] = (rig_keypoints(0, 0) - view_pose(cam)[:3, 3]) @ view_pose(cam)[:3, :3]
@@ -484,6 +486,8 @@ def test_the_hands_reach_the_world_and_every_view_through_its_pinhole(bucket: Pu
         inside = (optical[:, 2] > 0) & (expected_px[:, 0] >= 0) & (expected_px[:, 0] < 1920) & (expected_px[:, 1] >= 0) & (expected_px[:, 1] < 1080)
         np.testing.assert_allclose(pixels[91:112][inside], expected_px[inside], atol=1e-2)
         assert np.isnan(pixels[91:112][~inside]).all()
+        off_image += int((~inside).sum())
+    assert 0 < off_image < 21 * len(VIEWS), "the views see joints both on and off the image"
 
 
 def test_a_slam_dropout_hides_the_rig_and_the_world_hands_for_that_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
