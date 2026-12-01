@@ -49,8 +49,6 @@ TABLE_FIELDS: tuple[tuple[str, str], ...] = (
     (f"property:{SOMA_QUALITY_PROPERTY}:status", "SOMA quality"),
 )
 """Segment-table columns every layout shows, as (column, header)."""
-ALWAYS_HIDDEN_COLUMNS: tuple[str, ...] = ("property:capture:collector",)
-"""Hidden even when the segment table does not list them at publish time."""
 TABLE_SORT_COLUMN: str = "property:calib:session"
 """Column that orders the segment table."""
 HIDDEN_PINHOLE_OVERLAYS: tuple[str, ...] = ("sapiens2", "pred", "coco133_uv_projected", "quest_coco133_uv_projected")
@@ -270,9 +268,9 @@ def preview_table_blueprint(columns: list[str], fields: writing.TableFields) -> 
         ]
 
     return rrb.table.TableBlueprint(
-        table_layout=rrb.table.TableLayout(columns=layout_columns(fields.table, published.table_hidden)),
+        table_layout=rrb.table.TableLayout(columns=layout_columns(published.table_shown, published.table_hidden)),
         card_layout=rrb.table.CardLayout(
-            title="property:RecordingInfo:name", link=writing.SEGMENT_LINK_COLUMN, fields=layout_columns(fields.cards, published.cards_hidden)
+            title="property:RecordingInfo:name", link=writing.SEGMENT_LINK_COLUMN, fields=layout_columns(published.cards_shown, published.cards_hidden)
         ),
         default_layout="cards",
         previews_config=rrb.table.PreviewsConfig(timeline=PREVIEW_TIMELINE, start_point=0.0, play_state="Playing"),
@@ -306,8 +304,8 @@ def catalog_blueprints(entry: DatasetEntry, fields: writing.TableFields) -> tupl
 def table_fields() -> writing.TableFields:
     """Session, phone count and SOMA quality at a glance; every other column stays selectable in the viewer's menu.
 
-    The calibration session combines capture date and session prefix, and orders the rows. The collector's name
-    stays hidden even in a catalog that does not hold the column yet.
+    The calibration session combines capture date and session prefix, and orders the rows. Every undeclared column, the
+    collector's name among them, is hidden; a column a layer adds later is hidden by the republish of that register run.
     """
     fields: tuple[writing.TableField, ...] = tuple(writing.TableField(column, name) for column, name in TABLE_FIELDS)
-    return writing.TableFields(cards=fields, table=fields, hidden=ALWAYS_HIDDEN_COLUMNS, sort_by=TABLE_SORT_COLUMN)
+    return writing.TableFields(cards=fields, table=fields, sort_by=TABLE_SORT_COLUMN)
