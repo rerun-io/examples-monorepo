@@ -557,6 +557,10 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
         root.mkdir(exist_ok=True)
         return root
 
+    def raw_files(self, identity: SequenceIdentity, source: SynSequence) -> tuple[Path, ...]:
+        """The sequence's shards and its metadata.json, as the Hub ships them."""
+        return (*source.shards, source.metadata)
+
     def download(self) -> None:
         syn_download(self.config, "syn", lambda: [(sequence.directory, [shard.name for shard in sequence.shards]) for _, sequence in self.discover()])
 

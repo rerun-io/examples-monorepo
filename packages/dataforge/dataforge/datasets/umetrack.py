@@ -58,6 +58,10 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
             raise ValueError(f"umetrack has no layers {sorted(unknown)}; it writes {sorted(targets)}")
         return {layer: path for layer, path in targets.items() if layer in self.config.only_layers}
 
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The recording's label JSON and video, and the shared index ``download`` wrote."""
+        return (source, source.with_suffix(".mp4"), *self.config.root.glob("umetrack_index_*.json"))
+
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every recording whose label and video are both present; a selected key must be."""
         sources: dict[str, Path] = {

@@ -132,6 +132,7 @@ TUMVI: AslLayout = AslLayout(
     # The stereo baseline is ~10 cm.
     image_plane_distance=0.1,
     fetch=fetch_sequences,
+    archive=lambda name: f"dataset-{name}_512_16.tar",
 )
 """TUM-VI's place in the ASL format."""
 

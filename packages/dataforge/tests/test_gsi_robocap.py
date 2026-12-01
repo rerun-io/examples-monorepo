@@ -368,11 +368,12 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     }  # fmt: skip
     pq.write_table(pa.table(rows), raw / "manifest.parquet")
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
     dataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
     [(identity, _)] = dataset.discover()
+    convert.main(convert.Config(dataset=GsiRobocapConfig(root=raw, sequences=(EPISODE,)), processes=2))
     targets: dict[str, Path] = dataset.targets(identity)
     assert all(targets[layer].is_file() for layer in ("base", "pose", "projections", "actions"))
+    assert list(raw.iterdir()) == [], "the converted episode and its manifest are deleted (raw_files)"
     [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
     assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
 

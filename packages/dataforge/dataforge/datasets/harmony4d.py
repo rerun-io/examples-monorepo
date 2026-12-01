@@ -152,6 +152,10 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
                 raise ValueError(f"harmony4d: {missing} not under {self.config.root}; download the archive first")
         return found
 
+    def raw_files(self, identity: SequenceIdentity, source: Harmony4dSequence) -> tuple[Path, ...]:
+        """The scene's zip, shared by its sequences; the SMPL model stays (a model, not a sequence's data)."""
+        return (source.archive,)
+
     def sequence_files(self, source: Harmony4dSequence) -> ZipSequenceFiles:
         """``source``'s files, from the zip already open when the last sequence came from the same one."""
         if self._open is None or self._open[0] != source.archive:

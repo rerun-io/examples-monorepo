@@ -225,6 +225,7 @@ EUROC: AslLayout = AslLayout(
     # The stereo baseline is 11 cm.
     image_plane_distance=0.1,
     fetch=fetch_sequences,
+    archive=lambda name: f"{EUROC_SEQUENCES[name]}.zip",
 )
 """EuRoC's place in the ASL format."""
 

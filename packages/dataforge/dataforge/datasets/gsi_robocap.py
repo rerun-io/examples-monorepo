@@ -135,6 +135,10 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
     def identity(self, episode_id: str) -> SequenceIdentity:
         return SequenceIdentity(self.config.name, (episode_id,))
 
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The episode as shipped, and the shared manifest."""
+        return (source, self.manifest_path)
+
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Every downloaded episode, or the selected ones."""
         selected: set[str] | None = None if self.config.sequences is None else set(self.config.sequences)

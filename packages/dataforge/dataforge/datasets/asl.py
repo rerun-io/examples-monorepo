@@ -85,6 +85,8 @@ class AslLayout:
     fetch: Callable[[Path, tuple[str, ...] | None], None]
     """Fetches and verifies the archives holding the selected sequences (every one for None) into the root, and extracts
     the members convert reads. Refuses (``ValueError``) a sequence the source does not ship."""
+    archive: Callable[[str], str]
+    """A sequence name → the root-relative archive ``fetch`` lands it in (shared when it holds several sequences)."""
 
 
 @dataclass
@@ -118,6 +120,11 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
         ]
 
     download_selects = True
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The sequence's extracted files and the archive they came from."""
+        archive: Path = self.config.root / self.layout.archive(self.layout.sequence_name(source))
+        return (*(path for path in source.rglob("*") if path.is_file()), archive)
 
     def download(self) -> None:
         """Fetch the archives holding the selected sequences, extract what convert reads, and verify the tree.

@@ -143,6 +143,10 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         if failures:
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
 
+    def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        """The session's files; the SMPL model stays (a model, not the session's data)."""
+        return tuple(self.config.local_root(path) / path for path in session_files(source))
+
     def discover(self) -> list[tuple[SequenceIdentity, str]]:
         """Sessions whose raw files are all present; others (absent, partial, or pruned after conversion) are skipped."""
         pose_root = self.config.pose_root

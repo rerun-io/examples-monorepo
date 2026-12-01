@@ -168,6 +168,11 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         report.fetched_bytes += zip_report.fetched_bytes
         print(f"assembly101: {len(keys)} sequence(s); {report.summary()}" + ("" if annotations else "; no annotations"))
 
+    def raw_files(self, identity: SequenceIdentity, source: Assembly101Source) -> tuple[Path, ...]:
+        """The sequence's 12 videos and pose members; the shared files stay (calibration matches every sequence against them)."""
+        videos: list[Path] = [camera.path for camera in camera_sources(self.config.root, source.sequence)]
+        return (*videos, *(pose_path(self.config.root, member, source.sequence) for member in POSE_MEMBERS if source.has_poses))
+
     def convert(self, identity: SequenceIdentity, source: Assembly101Source, *, force: bool) -> Path:
         """Publish only available layers, atomically, sharing the recording identity."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root, self.config.annotations, *paths.NAS_RAW_ROOTS])

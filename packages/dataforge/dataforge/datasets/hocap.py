@@ -131,6 +131,10 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             pairs.append((SequenceIdentity("hocap", tuple(key.split("/"))), key))
         return pairs
 
+    def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        """The subject's archive, shared by its sequences, and the four shared archives."""
+        return tuple(self.config.root / name for name in (f"{source.split('/')[0]}.zip", *SHARED_ARCHIVES))
+
     def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
         """Open each archive at most once and publish each requested layer atomically."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])

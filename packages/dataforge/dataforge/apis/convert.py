@@ -148,7 +148,7 @@ class RawCleanup:
     """Deletes each converted sequence's raw files, a file shared by several selected sequences after the last of them."""
 
     def __init__(self, dataset: DataforgeDataset, selected: list[tuple[SequenceIdentity, object]], *, keep: bool) -> None:
-        self.files: dict[str, set[Path]] = {identity.recording_id: set(dataset.raw_files(identity, source)) for identity, source in selected}
+        self.files: dict[str, set[Path]] = {} if keep else {identity.recording_id: set(dataset.raw_files(identity, source)) for identity, source in selected}
         self.users: Counter[Path] = Counter(path for files in self.files.values() for path in files)
         self.root: Path | None = dataset.raw_root if self.users else None
         for path in self.users:  # refused before anything converts
