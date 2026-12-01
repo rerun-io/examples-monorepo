@@ -33,7 +33,7 @@ from serde.json import from_json, to_json
 from simplecv.umetrack_temp.generic_hand_model_torch import HandModelTorch
 
 from handtrack.data.catalog import CATALOG_URL, UMETRACK, DatasetName, SegmentInfo, SplitName, list_segments, select_split
-from handtrack.eval.coco_segment import COCO_DATASETS, CocoDatasetName, coco_segment_info, read_coco_segment
+from handtrack.eval.coco_segment import COCO_DATASETS, CocoDatasetName, coco_segment_infos, read_coco_segment
 from handtrack.eval.segment import (
     DetectionScore,
     DetNetAloneMetrics,
@@ -178,7 +178,7 @@ def select_segments(config: RunConfig, entry: DatasetEntry) -> tuple[SegmentInfo
     if config.dataset in COCO_DATASETS:
         if not config.segments:
             raise ValueError(f"{config.dataset}: name the segments (--segments)")
-        return tuple(coco_segment_info(entry, config.dataset, segment) for segment in config.segments)[config.shard :: config.shards]
+        return coco_segment_infos(entry, config.dataset, config.segments[config.shard :: config.shards])
     listed: tuple[SegmentInfo, ...] = list_segments(entry, config.dataset)
     if config.segments:
         by_id: dict[str, SegmentInfo] = {info.segment_id: info for info in listed}

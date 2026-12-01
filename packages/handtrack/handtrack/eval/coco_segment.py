@@ -10,6 +10,7 @@ hand, and the mesh-vertex and mesh-contact scores stay NaN. Video comes from the
 the catalog it opens in 7-50 s. Timeline rows are ``frame_index`` values, and ``video_time_ns`` holds them.
 """
 
+from collections.abc import Sequence
 from typing import Literal, TypeAlias, get_args
 
 import datafusion
@@ -40,20 +41,24 @@ CocoDatasetName: TypeAlias = Literal["dataforge-gsi-robocap"]
 COCO_DATASETS: tuple[str, ...] = get_args(CocoDatasetName)
 
 
-def _segment_row(entry: DatasetEntry, segment: str) -> dict[str, list]:
-    """The segment table row of one segment (filtered on the server: the whole GSI table takes ~11 s)."""
-    table: pa.Table = entry.segment_table().filter(datafusion.col("rerun_segment_id") == datafusion.lit(segment)).to_arrow_table()
-    if table.num_rows != 1:
-        raise ValueError(f"{segment}: {table.num_rows} segment table rows")
-    return {name: table[name][0].as_py() for name in table.column_names}
+def _segment_rows(entry: DatasetEntry, segments: Sequence[str]) -> dict[str, dict[str, list]]:
+    """The segment table rows of these segments, in one query: each query costs ~15 s on GSI's 4,110 segments, filtered or not."""
+    table: pa.Table = entry.segment_table().filter(
+        datafusion.functions.in_list(datafusion.col("rerun_segment_id"), [datafusion.lit(segment) for segment in segments])).to_arrow_table()
+    rows: dict[str, dict[str, list]] = {row["rerun_segment_id"]: row for row in table.to_pylist()}
+    missing: list[str] = [segment for segment in segments if segment not in rows]
+    if missing:
+        raise ValueError(f"segments not in the dataset: {missing}")
+    return rows
 
 
-def coco_segment_info(entry: DatasetEntry, name: str, segment: str) -> SegmentInfo:
-    """A ``SegmentInfo`` from the segment's capture properties (frame count, duration)."""
-    row: dict[str, list] = _segment_row(entry, segment)
-    frames: int = int(row["property:capture:num_frames"][0])
-    return SegmentInfo(dataset=name, segment_id=segment, domain="real", interaction="", split="test", subject="", num_frames=frames,
-                       fps=round(frames / float(row["property:episode:duration_s"][0])))
+def coco_segment_infos(entry: DatasetEntry, name: str, segments: Sequence[str]) -> tuple[SegmentInfo, ...]:
+    """``SegmentInfo`` of each segment from its capture properties (frame count, duration)."""
+    rows: dict[str, dict[str, list]] = _segment_rows(entry, segments)
+    return tuple(SegmentInfo(dataset=name, segment_id=segment, domain="real", interaction="", split="test", subject="",
+                             num_frames=int(rows[segment]["property:capture:num_frames"][0]),
+                             fps=round(int(rows[segment]["property:capture:num_frames"][0]) / float(rows[segment]["property:episode:duration_s"][0])))
+                 for segment in segments)
 
 
 def coco_labels(rig: CameraRig, letterboxes: tuple[Letterbox, ...], world_from_rig: Float32[Tensor, "k 4 4"], points_world: Float32[Tensor, "k 2 21 3"],
@@ -118,7 +123,7 @@ def coco_truth(entry: DatasetEntry, info: SegmentInfo) -> Truth:
 def read_coco_segment(entry: DatasetEntry, info: SegmentInfo, device: torch.device) -> SegmentData:
     """``pipeline.read_segment`` for a COCO-133 segment: the video from its base ``.rrd`` on the local disk or NAS."""
     rig, letterboxes, timeline, labels = _truth(entry, info)
-    row: dict[str, list] = _segment_row(entry, info.segment_id)
+    row: dict[str, list] = _segment_rows(entry, [info.segment_id])[info.segment_id]
     paths: list[str] = [url.removeprefix("file://") for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
                         if layer == "base" and url.startswith("file://")]
     if len(paths) != 1:

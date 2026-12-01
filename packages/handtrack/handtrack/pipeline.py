@@ -114,8 +114,9 @@ def decoded_frames(data: SegmentData, frames: int, device: torch.device) -> Iter
         position: Int64[ndarray, "f"] = np.clip(np.searchsorted(video.index.t_ns, times), 0, len(video) - 1)
         positions.append(position)
         matched.append(video.index.t_ns[position] == times)
-    for begin in range(0, frames, DECODE_CHUNK):
-        end: int = min(begin + DECODE_CHUNK, frames)
+    rows: int = DECODE_CHUNK if len(data.videos) <= 4 else DECODE_CHUNK // 4  # GSI's six 1080p cameras: 8 rows, ~0.6 GB less GPU memory
+    for begin in range(0, frames, rows):
+        end: int = min(begin + rows, frames)
         per_camera: list[UInt8[Tensor, "m 480 640"]] = []
         native: list[UInt8[Tensor, "m h w"]] = []
         for camera, decoder in enumerate(data.videos):
