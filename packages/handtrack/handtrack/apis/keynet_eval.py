@@ -84,6 +84,8 @@ class Config:
     """Holdout sets to score (``data.keynet_holdout.EVAL_CUTS``); add ``dataforge-hocap`` for the HO-Cap test set."""
     device: str = "cuda"
     batch: int = 1024
+    frames_from_rrd: bool = False
+    """Decode the holdout frames from each segment's base ``.rrd`` (``load_holdout(rrd=True)``) instead of the catalog's video queries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +129,7 @@ def main(config: Config) -> None:
     if len(config.weights) != len(config.names):
         raise ValueError("one name per weights file")
     device: torch.device = torch.device(config.device)
-    holdout: KeyNetHoldout = load_holdout(config.catalog_url, device, config.datasets)
+    holdout: KeyNetHoldout = load_holdout(config.catalog_url, device, config.datasets, rrd=config.frames_from_rrd)
     samples: KeyNetSamples = holdout.samples
     rows: list[ScoreRow] = []
     predictions: dict[tuple[str, str], Predictions] = {}

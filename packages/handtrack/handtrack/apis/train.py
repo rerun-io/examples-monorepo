@@ -16,7 +16,7 @@ from handtrack.data.batches import BatchSource
 from handtrack.data.cache import DetNetCache, KeyNetCache
 from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_segments, select_split
 from handtrack.data.echo import EchoStream, KeyNetProducer, Producer
-from handtrack.data.keynet_holdout import HoldoutSource, load_holdout
+from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, HoldoutSource, load_holdout
 from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, rrd_cuts, stream_cuts
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
@@ -216,7 +216,7 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
     if settings.rerun is not None and nets == "keynet":  # validation scores the frozen holdout (``data.keynet_holdout_cuts``), cut anew
         rerun_settings: RerunStreamSettings = settings.rerun
         frozen = load_holdout(rerun_settings.validation_catalog_url or rerun_settings.catalog_url, torch.device(device),
-                              **({} if rerun_settings.keynet_validation_datasets is None else {"datasets": rerun_settings.keynet_validation_datasets}))
+                              rerun_settings.keynet_validation_datasets or HOLDOUT_DATASETS)
         holdout_source: HoldoutSource = HoldoutSource(frozen, settings.keynet_batch, device)
         rows: int = sample_count(holdout_source.samples)
         if rows > settings.max_val_batches * settings.keynet_batch:
