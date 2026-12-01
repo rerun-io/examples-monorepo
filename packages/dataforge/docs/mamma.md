@@ -52,22 +52,36 @@ pixi run -e dataforge dataforge-convert mamma --family eval --root "$RAW_ROOT/ma
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `videos_crf16/IOI_NN.mp4`, `videos/<iphone>.mp4` | 30 Hz, frame `i` | base | `/world/rig_NN/cam_00/pinhole/video`, AV1 4:2:0 (NVDEC decodes the 4:4:4 source, `scale_cuda` converts it) |
-| `gt/IOI_NN.npz`, `meta/<cam>.npz`: `cam_int`, `cam_ext`, `cam_img_w/h` | static | base | `Pinhole` (K scaled to the stored size) and `world_T_cam`; translations over 200 units would be read as millimetres (none are) |
-| same, `cam_portrait` | static | — | not read: portrait cameras ship upright, `cam_img_w` < `cam_img_h` says it |
-| same, `vicon_radial_2` (IOI only) | static | base | `/world/rig_NN/cam_00` `vicon_radial_2`; used by projections |
-| same, eval `is_body_in_img` (frames × people), Dance `visibility` (frames × people × 10,475, float64 0/1) | per frame | visibility | `/world/rig_NN/cam_00/pinhole/visibility/person_NN`: `in_image` (all 52 eval sequences), `visible` (list<bool>, the 18 Dance ones), MammaNet's 512 landmarks drawn on Dance |
-| same, iPhone `img_abs_path`, `img_rel_path`, empty `bbox` | — | — | not ingested: the upstream JPEG names |
-| `gt/global.npz` (eval): `pose_world`, `pose_trans_world`, `shape`, `gender`, `v_template`, `flat_hand_mean`, `subject_name`, `method_used` | 30 Hz | body_pose | `/world/gt/people/person_NN/body/smplx` (`pose`, `trans` per frame, float64 as shipped; `betas`, `v_template` static) |
-| same, `people_len` | — | — | not read: the length of `subject_name` |
-| same, `keywords` (eval: the sequence's words, e.g. `WestCoastSwing`, `Whip`, `Side`) | — | base | `property:episode:keywords` |
-| `meta/global.npz` (markerless): `fps`, `frames_len`, `seq_name`, `method_used` (iPhones: `frame_start/end`, `ioi_dir`, `c3d_path`) | — | base | the clock and the episode properties; upstream paths not ingested |
-| `pred/params_XX.npz`: `poses`, `trans`, `betas` (16), `gender`, `flat_hand_mean`, `mocap_frame_rate` | 30 Hz | body_pose | `/world/pred/mamma/people/person_NN/body/smplx` (model output, see body_pose), one person per file in name order; `mocap_frame_rate` must equal `fps` |
-| `masks/IOI_NN_masks.tar` (eval): `mask_<frame>_<person>.png`, 0/255 at the native size | 30 Hz | masks | `/world/rig_NN/cam_00/pinhole/masks/person_NN`, a two-colour palette PNG at a quarter of the stored size |
-| `markers/labels_m37.npy`, `vicon_m37.npy`, `baseline_m37.npy` (eval Extra) | 30 Hz | markers | `/world/gt/markers/vicon` and `/world/gt/markers/mosh_baseline`, 37 labelled points, world metres |
-| `mamma_markerless_dance/bachata_improv_2p_32cam` | — | — | not ingested: a variant tree with only `videos_crf24`, `proxies_720p` and `meta` (no CRF 16 clips, no predictions) |
+Paths are relative to a sequence directory of a collection (`mamma_eval_dance/<sequence>/`,
+`mamma_markerless_iphones/indoors/<scene>/`); `<NN>` is the camera number.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `videos_crf16/IOI_<NN>.mp4`, `videos/{A001,B001,C001,D001}.mp4` (iPhones), HEVC Rext 4:4:4 CRF 16 | 30 Hz, frame `i` | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_NN/cam_00/pinhole/video`, AV1 4:2:0 (NVDEC decodes the 4:4:4 source, `scale_cuda` converts it) |
+| ✅ | `gt/IOI_<NN>.npz` (eval), `meta/{IOI_<NN>,A001,B001,C001,D001}.npz` (markerless): `cam_int`, `cam_ext`, `cam_img_w/h` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Pinhole (K scaled to the stored size) and `world_T_cam` on `/world/rig_NN/cam_00`; translations over 200 units would be read as millimetres (none are) |
+| ❌ | Same, `cam_portrait` | static | — | — | Not read: portrait cameras ship upright; `cam_img_w` < `cam_img_h` says it |
+| ✅ | Same, `vicon_radial_2` (IOI only) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/rig_NN/cam_00` `vicon_radial_2` (`[cx, cy, k1, k2, k3]`); projections uses it |
+| ✅ | Same, eval `is_body_in_img` (frames × people); Dance `visibility` (frames × people × 10,475, float64 0/1) | per frame | visibility | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `DynamicArchetype` (`dataforge.VertexVisibility`) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2D` | `/world/rig_NN/cam_00/pinhole/visibility/person_NN`: `in_image` (all 52 eval sequences), `visible` (list<bool>, the 18 Dance ones); MammaNet's 512 landmarks drawn on Dance |
+| ❌ | Same, iPhone `img_abs_path`, `img_rel_path`, empty `bbox` | — | — | — | The upstream JPEG names; the boxes are empty |
+| ✅ | `gt/global.npz` (eval): `pose_world`, `pose_trans_world`, `shape`, `gender`, `v_template`, `flat_hand_mean`, `subject_name`, `method_used` | 30 Hz | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/people/person_NN/body/smplx` (`pose`, `trans` per frame, float64 as shipped; `betas`, `v_template` static); `subject`, `gender`, `source`, `fit_method`, `model` on `person_NN` |
+| ❌ | Same, `people_len` | — | — | — | Not read: the length of `subject_name` |
+| ✅ | Same, `keywords` (eval: the sequence's words, e.g. `WestCoastSwing`, `Whip`, `Side`) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:keywords` |
+| ⚠️ | `meta/global.npz` (markerless): `fps`, `frames_len`, `seq_name`, `method_used` (iPhones: `frame_start/end`, `ioi_dir`, `c3d_path`) | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | The clock and `property:capture:{fps,source_num_frames}`, `property:episode:{sequence,fit_method}`; the upstream paths and frame range are not logged |
+| ✅ | `pred/params_<XX>.npz`: `poses`, `trans`, `betas` (16), `gender`, `flat_hand_mean`, `mocap_frame_rate` | 30 Hz | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/pred/mamma/people/person_NN/body/smplx` (model output), one person per file in name order; `mocap_frame_rate` must equal `fps` |
+| ✅ | Body parameters + the SMPL-X model | 30 Hz | body_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `.../person_NN/coco133_xyz` from the posed SMPL-X, all 133 slots, confidence 1.0 |
+| ✅ | Body parameters + the SMPL-X model | 10 Hz (every third frame) | body_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `.../person_NN/body/mesh`; empty where the person is absent |
+| ✅ | `coco133_xyz` through each camera's `vicon_radial_2` (IOI) or pinhole (iPhones) | 30 Hz | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected/person_NN` (markerless: `<pinhole>/pred/mamma/coco133_uv_projected/person_NN`), stored pixels; no measured 2D ships |
+| ✅ | `masks/IOI_<NN>_masks.tar: mask_<frame>_<person>.png` (eval), 0/255 at the native size | 30 Hz | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedImage` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_NN/cam_00/pinhole/masks/person_NN`, a two-colour palette PNG at a quarter of the stored size, laid over the video by a static scale |
+| ✅ | `markers/labels_m37.npy`, `markers/vicon_m37.npy`, `markers/baseline_m37.npy` (eval Extra) | 30 Hz | markers | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` | `/world/gt/markers/vicon` and `/world/gt/markers/mosh_baseline`, 37 labelled points, world metres |
+| ❌ | `mamma_markerless_dance/bachata_improv_2p_32cam`: `videos_crf24/IOI_<NN>.mp4`, `proxies_720p/IOI_<NN>.mp4`, `meta/IOI_<NN>.npz` | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | A variant tree with no CRF 16 clips and no predictions |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the SMPL-X parameters (`gt/global.npz`, `pred/params_<XX>.npz`) and the `vicon_radial_2` lens are untyped
+`AnyValues`. The parameters need a typed body-model archetype with named fields; the lens needs a lens-model component (Rerun's
+`Pinhole` cannot hold it). Visibility uses a named `DynamicArchetype` (`dataforge.VertexVisibility`), not a Rerun built-in.
+Every other row uses a matching typed archetype.
 
 ## Clocks
 

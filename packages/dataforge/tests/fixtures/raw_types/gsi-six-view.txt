@@ -1,0 +1,4 @@
+# Raw file types of gsi-six-view, read from the edition download: manifest.json and the hands.rrd and slam.rrd of all 1,685 episodes (file names only) (tools/dev/doc_inventory.py pin).
+ep_v*_*/hands.rrd
+ep_v*_*/slam.rrd
+manifest.json

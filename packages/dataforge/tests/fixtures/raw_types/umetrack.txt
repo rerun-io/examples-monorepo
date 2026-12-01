@@ -1,0 +1,16 @@
+# Raw file types of umetrack, read from GitHub tree of facebookresearch/UmeTrack_data at 950bda2ab602 (every path, empty-file mirror); raw_data paths from the download index (tools/dev/doc_inventory.py pin).
+.gitattributes
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+LICENSE
+README.md
+testing/labels.torch.bin
+testing/labels.torch.idx
+testing/mono.torch.bin
+testing/mono.torch.idx
+training/labels.torch.bin
+training/labels.torch.idx
+training/mono.torch.bin
+training/mono.torch.idx
+user_*/recording_*.json
+user_*/recording_*.mp*

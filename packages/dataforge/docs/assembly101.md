@@ -71,29 +71,43 @@ error. Partial pose trees always fail verification.
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `videos/av1-720-new/<seq>/C*_rgb_low.mp4` | 60 Hz, start-aligned | base | `/world/rig_00..07/cam_00/pinhole/video`, AV1 VideoStream |
-| `videos/av1-720-new/<seq>/HMC_*_mono10bit_low.mp4` | 60 Hz, start-aligned | base | `/world/rig_08/cam_00..03/pinhole/video` |
-| `camera_extrinsics_fixed/<seq>.json` | static | base | Eight camera transforms, mm → m; also calibration-session identity |
-| `camera_extrinsics_ego/<seq>.json` | 60 Hz, real frame keys | base | Temporal `/world/rig_08`, four static camera offsets |
-| `nimble_json_calib/<seq>.json` | static | base | Per-camera Pinhole K and CameraDistortion model/coefficients |
-| `timestamp/<seq>.json` | rounded device seconds | base | Capture `timestamp_t0` and clock evidence; not used as noisy video timing |
-| `landmarks3D/<seq>.json` | 60 Hz, real keys | hand_pose | `/world/gt/coco133_xyz`, Points3DWithConfidence, mm → m |
-| `landmarks2D/<seq>.json` | 60 Hz, real keys | hand_pose | All 12 `<pinhole>/coco133_uv`, Points2DWithConfidence; exo ×2/3, ego ×1 |
-| `hand_confidences/<seq>.json` | per hand per frame | hand_pose | Confidence of every present joint of that hand, including derived slots |
-| `fine-grained-annotations/{train,validation,test}.csv` | 30 Hz segment boundaries | actions | `/task/actions/fine`, all active labels, union across views |
-| `coarse-annotations/coarse_labels/{assembly,disassembly}_<seq>.txt` | 30 Hz segment boundaries | actions | `/task/actions/coarse`, labels retain their assembly/disassembly part |
-| `manifests/sequences.csv` | sequence metadata | — | Verification of pose coverage; not a separate stream |
-| Other manifests, README | metadata | — | Source inventory/provenance; not sensor data |
-| Action vocabularies, `head_actions.txt`, `tail_actions.txt`, coarse splits and view lists | metadata | — | Not ingested: segment rows already contain labels; benchmark splits are not streams |
-| `camera_position_fixed`, `camera_position_ego` | static / 60 Hz | — | Not ingested: exact duplicate of extrinsic translation |
-| `hand_bboxes` | 60 Hz | — | Not ingested: derived from shipped 2D landmarks |
-| `xf_transf` | 60 Hz | — | Not ingested: wrist frame derived from 3D; axes are undocumented |
-| `assembly-hands/annotations/{train,val}/*` | separate benchmark | — | Not ingested: separate AssemblyHands annotation product, pending decision |
-| Official `poses@60fps`, TSM/DINOv2 features | alternate representations | — | Not ingested: outside the agreed source scope |
-| Official full-resolution recordings | 60 Hz | — | Not ingested: this port uses the pinned AV1 mirror |
-| `AssemblyPoses.zip` | archive transport | — | Selected members only; duplicate loose pose copies are not additional streams |
+Three sources ship the files below: the 720p mirror, the members of its `AssemblyPoses.zip`, and the official
+repository. Paths of zip members follow the zip's name; each member lies below `assembly101_camera_and_hand_poses/`.
+The mirror also ships loose copies of `camera_extrinsics_ego`, `camera_extrinsics_fixed` and `landmarks3D`, and the
+official repository ships the same `AssemblyPoses.zip`. These copies are not separate streams.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `videos/av1-720-new/<seq>/C*_rgb_low.mp4`, 8 exo, 1280×720 AV1 | 60 Hz, start-aligned | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00..07/cam_00/pinhole/video`, fixed serial order; packets remuxed, never transcoded |
+| ✅ | `videos/av1-720-new/<seq>/HMC_*_mono10bit_low.mp4`, 4 ego, 636×480 AV1 | 60 Hz, start-aligned | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_08/cam_00..03/pinhole/video`, serials sorted numerically; 8-bit yuv420p as the mirror ships it |
+| ✅ | `AssemblyPoses.zip: camera_extrinsics_fixed/<seq>.json` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Eight exo camera transforms on `/world/rig_00..07/cam_00`, mm → m; also the calibration-session identity |
+| ✅ | `AssemblyPoses.zip: camera_extrinsics_ego/<seq>.json` | 60 Hz, real frame keys | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Temporal `/world/rig_08` (smallest headset serial is the reference); four static `rig_T_cam` offsets |
+| ✅ | `assemblyhands-toolkit/calib/nimble_json_calib/<seq>.json`, 20 files | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · `CameraDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Per-camera K scaled to the stored size and the distortion model/coefficients on each `cam_00/pinhole`; `name`, `kind`, `camera_model`, `calibration_source` on the camera node. Sessions without a nimble file get no exo Pinhole (`calibration_source = "none"`) |
+| ⚠️ | `AssemblyPoses.zip: timestamp/<seq>.json` | 60 Hz, 1 ms rounded device seconds | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Only `property:capture:timestamp_t0` and clock evidence; the per-frame values are too coarse for video timing, so `video_time = frame_index / 60` |
+| ✅ | `AssemblyPoses.zip: landmarks3D/<seq>.json` | 60 Hz, real keys | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, mm → m; Assembly-21 mapped to COCO-133 |
+| ✅ | `AssemblyPoses.zip: landmarks2D/<seq>.json` | 60 Hz, real keys | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | All 12 `<pinhole>/coco133_uv`; exo ×2/3, ego ×1 |
+| ✅ | `AssemblyPoses.zip: hand_confidences/<seq>.json` | 60 Hz, per hand | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | Confidence of every present joint of that hand, including derived slots, in 3D and 2D |
+| ✅ | `annotations/fine-grained-annotations/{train,validation,test}.csv` | 30 Hz segment boundaries | actions | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/task/actions/fine`: all active labels, union across views |
+| ✅ | `annotations/coarse-annotations/coarse_labels/{assembly,disassembly}_<seq>.txt` | 30 Hz segment boundaries | actions | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/task/actions/coarse`; labels keep their assembly/disassembly part |
+| ❌ | `manifests/sequences.csv` | static | — | — | Verifies pose coverage and marks video-only sequences; not a stream |
+| ❌ | `manifests/smoke_test_sequences_*_seed_*.txt`, `manifests/upload_payload.txt`, `README.md`, `annotations/README.md` | static | — | — | Mirror provenance and documentation; not sensor data |
+| ❌ | `fine-grained-annotations/{actions.csv,head_actions.txt}`, `coarse-annotations/{actions.csv,tail_actions.txt}`, `coarse-annotations/coarse_seq_views.txt` | static | — | — | Action vocabularies and view lists; the segment rows already hold the labels |
+| ❌ | `coarse-annotations/coarse_splits/{train,val,test}_coarse_*.txt` | static | — | — | Benchmark splits, not streams |
+| ❌ | `AssemblyPoses.zip: camera_position_fixed/<seq>.json`, `camera_position_ego/<seq>.json` | static / 60 Hz | — | — | Exact duplicate of the extrinsic translation |
+| ❌ | `AssemblyPoses.zip: hand_bboxes/<seq>.json` | 60 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Boxes2D`* | Derived from the shipped 2D landmarks; not fetched |
+| ❌ | `AssemblyPoses.zip: xf_transf/<seq>.json` | 60 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Wrist frame derived from 3D; axes are undocumented; not fetched |
+| ❌ | `assembly-hands/annotations/{train,val}/assemblyhands_*.json` | separate benchmark | — | — | Separate AssemblyHands annotation product (calibration, ego data, 3D joints); decision pending |
+| ❌ | Official `poses@60fps/<seq>.json` | 60 Hz | — | — | Alternate representation of the same poses; outside the agreed source scope |
+| ❌ | Official `TSM_features/{C*_rgb,HMC_*_mono10bit}.zip`, `TSM_features/read_lmdb.py`, `DINOv2_features/C*_rgb.zip` | per frame | — | — | Model features, not sensor data; outside the agreed source scope |
+| ❌ | Official `skill_labels.zip` | static | — | — | Skill labels; outside the agreed source scope |
+| ❌ | Official `recordings/<seq>/C*_rgb.mp4`, `recordings/<seq>/HMC_*_mono10bit.mp4` | 60 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Full-resolution recordings; this port uses the pinned AV1 mirror |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the two action rows log `TextDocument` tracks (`actions.log_actions`). Action segments need
+`StateChange` tracks (`actions.log_action_states`, as genrobot does) and a state timeline view in the blueprint. Every
+other row uses a matching typed archetype.
 
 ## Clocks
 

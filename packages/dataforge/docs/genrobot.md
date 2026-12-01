@@ -55,24 +55,37 @@ pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genro
 
 ## Raw inventory
 
-Every episode has the same 26 topics. All of them share one clock (see *Clocks*).
+Each episode is one MCAP, `data/<domain…>/<shard>/<uuid>.mcap`. Every episode has the same 26 topics, and the rows
+below name them. All of them share one clock (see *Clocks*).
 
-| Shipped topic | Rate | Layer | Entity, or not ingested: reason |
-| --- | --- | --- | --- |
-| `/robot0/sensor/camera{0..5}/compressed` (`foxglove.CompressedImage`, H.264, 1600×1300) | 30 Hz | base | `rig_00/cam_0N/pinhole/video` (`VideoStream`); exposure fields at `rig_00/cam_0N/exposure` |
-| `/robot0/sensor/camera{0..5}/camera_info` (double sphere, plus `T_b_c`) | once | base, sidecar | `rig_00/cam_0N`: `rig_T_cam`, a frustum `Pinhole`, the coefficients as shipped |
-| `/robot0/sensor/camera{2,3}/camera_info_resize` | once | — | not ingested: describes a 960×780 image the file does not contain |
-| `/robot0/vio/eef_pose` (`foxglove.PoseInFrame`) | 30 Hz | base, sidecar | `rig_00` `Transform3D` = `world_T_rig` |
-| `/robot0/vio/relative_eef_pose` | 30 Hz | — | not ingested: identity on every frame |
-| `robotx/motioncapture/human_pose_fuse_smooth_concat` (`foxglove.PosesInFrame`, SMPL-X body22) | 30 Hz | pose (sidecar) | `world/gt/body/smplx22`, COCO-133 body slots; rotations not ingested (see *Layers*) |
-| `/robot0/handtracking/{left,right}` (21 bones, MANO, flags) | 30 Hz | pose, hand_mesh (sidecar) | COCO-133 hand slots, `world/gt/hands/<side>/{wrist,mano,quality,confidence,mesh}` |
-| `/robot0/sensor/imu` | 200 Hz | base, sidecar | `rig_00/imu_00/{gyro,accel}` |
-| `/robot0/sensor/audio` (16 kHz stereo PCM16, 64 ms chunks) | 15.6 Hz | sidecar | not in the recording: exoego:v2 has no audio slot; newer Rerun releases log audio, so a later layer can add it from the sidecar |
-| `/robot0/annotation_v2` | once | base, actions (sidecar) | `task/instruction`, `task/actions/{coarse,fine}`, `property:actions:*`, `property:episode:*` |
-| `/robot0/frame_validity` | 30 Hz | base, sidecar | `/frames` |
-| `/robot0/time_range_validity` | once | base, sidecar | `property:episode:invalid_*` |
-| `/robot0/sim/robot_info` | 30 Hz | — | `robot_name` → `property:episode:device_name`; its `base_link` is the VIO pose, bit for bit |
-| `/robot0/system_info` | ~1 Hz | base, sidecar | `property:episode:*` from the first message; only the CPU load varies |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<shard>/<uuid>.mcap: /robot0/sensor/camera{0..5}/compressed` (`foxglove.CompressedImage`, H.264, 1600×1300): pixels | 30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (H.264) | `rig_00/cam_0N/pinhole/video`, bitstream passed through, SPS flag cleared |
+| ✅ | Same message: exposure fields (`integration_time`, `analog_gain`, `aperture`, `wb_rgain`, `wb_bgain`, `wb_ct`, `metadata`) | 30 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N/exposure`, as shipped; only the fields the schema carries |
+| ✅ | `/robot0/sensor/camera{0..5}/camera_info` (double sphere, plus `T_b_c`) | once | base, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N`: `rig_T_cam`, a frustum `Pinhole`; `ds_coefficients`, `calib_T_cam` and `calibration_frame_id` as shipped |
+| ❌ | `/robot0/sensor/camera{2,3}/camera_info_resize` | once | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* | Describes a 960×780 image the file does not contain |
+| ✅ | `/robot0/vio/eef_pose` (`foxglove.PoseInFrame`) | 30 Hz | base, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `rig_00` = `world_T_rig` |
+| ❌ | `/robot0/vio/relative_eef_pose` | 30 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Identity on every frame |
+| ⚠️ | `robotx/motioncapture/human_pose_fuse_smooth_concat` (`foxglove.PosesInFrame`, SMPL-X body22) | 30 Hz | pose, projections (sidecar) | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2D` | Positions: `world/gt/body/smplx22` with its own `AnnotationContext`, COCO-133 body slots 5–16 in `world/gt/coco133_xyz`, `pinhole/smplx22_uv_projected`; rotations stay in the sidecar (see *Layers*) |
+| ✅ | `/robot0/handtracking/{left,right}`: 21 bones | 30 Hz | pose, projections (sidecar) | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | COCO-133 hand slots in `world/gt/coco133_xyz`, `pinhole/coco133_uv_projected`; `world/gt/hands/<side>/{wrist,confidence}` |
+| ✅ | Same message: MANO parameters | 30 Hz | pose, hand_mesh (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `world/gt/hands/<side>/mano` (`betas`, `global_orient_rotmat`, `hand_pose_rotmat`, `global_transl`); `world/gt/hands/<side>/mesh` when the hand passes its MANO check |
+| ✅ | Same message: flags `is_valid`, `reproj_loss`, `bbox_touches_edge` | 30 Hz | pose (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `world/gt/hands/<side>/quality`, verbatim; not used as confidence |
+| ✅ | `/robot0/sensor/imu` | 200 Hz | base, sidecar | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `rig_00/imu_00/{gyro,accel}` (accel in m/s², from g); static `rig_T_imu` |
+| ❌ | `/robot0/sensor/audio` (16 kHz stereo PCM16, 64 ms chunks) | 15.6 Hz | sidecar | — | Not in the recording: exoego:v2 has no audio slot and Rerun 0.44 has no streamed-audio archetype; the sidecar keeps it for a later layer |
+| ✅ | `/robot0/annotation_v2` | once | base, actions (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `StateChange` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `task/instruction`; `task/actions/{coarse,fine}`; `property:actions:*`, `property:episode:*` |
+| ✅ | `/robot0/frame_validity` | 30 Hz | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/frames`: `source_frame_id`, `source_timestamp_{s,ns}`, `is_valid`, `failures`, `missing_cameras`; also the `frame_index` timeline |
+| ✅ | `/robot0/time_range_validity` | once | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:invalid_*` |
+| ⚠️ | `/robot0/sim/robot_info` | 30 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `robot_name` → `property:episode:device_name` and the `rig_00` name; its `base_link` is the VIO pose, bit for bit |
+| ⚠️ | `/robot0/system_info` | ~1 Hz | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:*` from the first message; only the CPU load varies |
+| ❌ | `README.md`, `assets/overview.jpg` | static | — | — | Dataset card and its picture |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** five rows log untyped `AnyValues` for structured data. The MANO parameters need a typed archetype
+with named fields. The camera exposure fields, the hand flags and the `/frames` columns need `Scalars` (or a typed
+frame-table archetype). The double-sphere `ds_coefficients` need a typed lens component; `calib_T_cam` repeats the
+`Transform3D`. Every other row uses a matching typed archetype.
 
 The sidecar (`sidecars/<recording_id>/source.rrd`, about a tenth of the MCAP) keeps every
 ingested non-camera topic protobuf-decoded, with each topic's schema and the MCAP's

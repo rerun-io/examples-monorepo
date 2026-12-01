@@ -35,20 +35,32 @@ pixi run -e dataforge dataforge-convert harmony4d --sequences test/01_hugging/00
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `exo/camNN/images/NNNNN.jpg` (3840×2160) | 20 fps, frame number | base | `/world/rig_NN/cam_00/pinhole/video` (AV1, 1920×1080) |
-| `colmap/workplace/cameras.txt` (OPENCV_FISHEYE) | static | base | `Pinhole` + Kannala-Brandt k1..k4 at the stored size, `camera_model` |
-| `colmap/workplace/images.txt` | static | base | `world_T_cam` of each GoPro (its earliest registration), scale divided out |
-| `colmap/workplace/colmap_from_aria_transforms.pkl` / `scale.npy` | static | base | the world mapping; `property:capture:world_frame` names which |
-| `colmap/workplace/{points3D.txt,temp.db,project.ini,aria_from_colmap_transforms.pkl}` | — | — | not ingested: the reconstruction's sparse points and database (the inverse transform is redundant) |
-| `ego/ariaNN/images/{rgb,left,right}/NNNNN.jpg` (upright) | 20 fps | base | `/world/rig_9N/cam_0{0,1,2}/pinhole/video` (AV1, native size) |
-| `ego/ariaNN/calib/NNNNN.txt` (FISHEYE624 + world→camera) | per frame | base, projections | `world_T_rig` per frame on `/world/rig_9N` (rgb camera); first frame's lens and slam offsets static; every frame's lens in projections |
-| `processed_data/poses3d/NNNNN.npy` ({person: 17×(x,y,z,c)}) | 20 fps | body_pose | `/world/gt/people/person_NN/coco133_xyz` (COCO-17 in slots 0–16, shipped confidence) |
-| `processed_data/smpl/NNNNN.npy` (global_orient, body_pose, betas, transl, epoch_loss, vertices, joints) | 20 fps | body_pose, body_mesh | `.../body/smpl` parameters, SMPL-45 `joints`, `fit_loss`; `.../body/mesh` shipped vertices at 10 Hz |
-| `processed_data/bbox/<camera>/<mode>/NNNNN.npy` | 20 fps | projections | `<pinhole>/boxes/person_NN`, as shipped (scaled to the stored GoPro size) |
-| `processed_data/poses2d/<camera>/<mode>/NNNNN.npy` (SMPL-45 2D) | 20 fps | — | not ingested (Pablo, 2026-10-13): the exact projection of the shipped SMPL joints (golden test: ≤ 2.5 px) |
-| `exo/cam01/images/{rgb,output}.mp4` | — | — | not ingested: upstream preview videos (mpeg4) |
+Paths are zip members after the zip's name (`<scene>.zip`, one per scene and split); members sit under `<scene>/<sequence>/`.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<scene>.zip: exo/cam<NN>/images/<frame>.jpg` (3840×2160) | 20 fps, frame number | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_NN/cam_00/pinhole/video` (AV1, 1920×1080) |
+| ✅ | `colmap/workplace/cameras.txt` (OPENCV_FISHEYE) | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) | Pinhole + Kannala-Brandt k1..k4 at the stored size; `camera_model` on the node |
+| ✅ | `colmap/workplace/images.txt` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `world_T_cam` of each GoPro (its earliest registration), scale divided out |
+| ✅ | `colmap/workplace/colmap_from_aria_transforms.pkl` or `colmap/workplace/scale.npy` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | The world mapping of every camera pose; `property:capture:world_frame` names which |
+| ❌ | `colmap/workplace/points3D.txt` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | The reconstruction's sparse points |
+| ❌ | `colmap/workplace/{temp.db,project.ini,aria_from_colmap_transforms.pkl}` | static | — | — | COLMAP's database and project; the inverse transform is redundant |
+| ✅ | `ego/aria<NN>/images/{rgb,left,right}/<frame>.jpg` (upright) | 20 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_9N/cam_0{0,1,2}/pinhole/video` (AV1, native size) |
+| ✅ | `ego/aria<NN>/calib/<frame>.txt` (FISHEYE624 + world→camera) | per frame | base, projections | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) | `world_T_rig` per frame on `/world/rig_9N` (rgb camera); the first frame's lens and slam offsets static; every frame's lens is used by projections |
+| ✅ | `processed_data/poses3d/<frame>.npy` ({person: 17×(x,y,z,c)}) | 20 fps | body_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/people/person_NN/coco133_xyz` (COCO-17 in slots 0–16, shipped confidence) |
+| ✅ | `processed_data/smpl/<frame>.npy`: `global_orient`, `body_pose`, `betas`, `transl`, `joints`, `epoch_loss` | 20 fps | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/people/person_NN/body/smpl` parameters, SMPL-45 `joints`, `fit_loss`; `name`, `source`, `model` on `person_NN` |
+| ✅ | Same file: `vertices` | 10 Hz (every second frame) | body_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `.../body/mesh`, the shipped vertices with the neutral SMPL triangles |
+| ✅ | `processed_data/poses3d` through every lens | 20 fps | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected/person_NN` on every GoPro and Aria camera |
+| ✅ | `processed_data/bbox/cam<NN>/<frame>.npy` (most sequences), `processed_data/bbox/cam<NN>/rgb/<frame>.npy`, `processed_data/bbox/aria<NN>/{rgb,left,right}/<frame>.npy` | 20 fps | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Boxes2D` | `<pinhole>/boxes/person_NN`, as shipped (scaled to the stored GoPro size); the `rgb` level is used when it has files |
+| ❌ | `processed_data/poses2d/cam<NN>/<frame>.npy`, `processed_data/poses2d/cam<NN>/rgb/<frame>.npy`, `processed_data/poses2d/aria<NN>/{rgb,left,right}/<frame>.npy` (SMPL-45 2D) | 20 fps | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Points2D`* | Not logged (Pablo, 2026-10-13): the exact projection of the shipped SMPL joints (golden test: ≤ 2.5 px) |
+| ❌ | `exo/cam01/images/{rgb,output}.mp4` | — | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Upstream preview videos (mpeg4) |
+| ❌ | Authors' leftovers in some image directories: `images/modified_image.jpg`, `images/draw_bbox.py`, masks (train/12_mma/003_mma) | — | — | — | Not frames; only `<frame>.jpg` are read |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the SMPL parameters (`processed_data/smpl/<frame>.npy`) are untyped `AnyValues`. They need a typed body-model
+archetype with named fields. Every other row uses a matching typed archetype.
 
 ## Clocks
 

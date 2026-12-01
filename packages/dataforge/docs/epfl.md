@@ -25,31 +25,44 @@ pixi run -e dataforge dataforge-download epfl --sequences train/YH2007/2023_10_3
 
 ## Raw inventory
 
-Paths below are relative to the session in their release tree.
+Paths are relative to the session in their release tree (`Public_release_videos/<split>/<subject>/<session>/` or
+`Public_release_pose/<split>/<subject>/<session>/`); the listing is the mirror's.
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `Public_release_videos/…/videos/{output0,Aoutput0..3,Boutput0..3}.mp4` | 30 Hz / device clock | base | `/world/rig_00..08/cam_00/pinhole/video`, AV1 samples remuxed without encoding |
-| `videos/hololens.mp4` | release-resampled 30 Hz / same device clock | base | `/world/rig_09/cam_00/pinhole/video` |
-| `meta_data/camera_matrix.json`: `K`, `dist`, `word2cam` | static, per session | base | Camera pinholes, transforms and full 8-coefficient distortion metadata; all nine exo cameras retained |
-| Same JSON: `world2depth`, `depth_K`, `depth_dist` | static | — | not ingested: depth is outside this port |
-| `meta_data/timestamps.txt` | one microsecond timestamp per RGB row | all | `video_time` timeline; unshifted |
-| `meta_data/holo_data_wpose.csv`: `world2holo` | one row per RGB frame | base | `/world/rig_09` world transform, inverse of shipped `cam_T_world`; `[]` becomes a NaN transform |
-| Same CSV: `eyes` | release row clock | — | not ingested: gaze deferred |
-| Same CSV: `hololefts`, `holorights` | release row clock | — | not ingested: raw 26-joint HoloLens tracking deferred by facts §16 |
-| `Public_release_pose/…/pose_3d/pose3d_mano.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | `/world/gt/coco133_xyz`, slots 91–132, shipped joints and confidence |
-| Same CSV: `left/right_poses`, `Rh`, `Th`, `shapes` | release row clock | hand_pose | `/world/gt/hands/<side>/mano`, temporal `poses`, `Rh`, `Th`, `shapes` |
-| Same CSV: `l2_dist_left/right` | release row clock | hand_pose | `/world/gt/hands/<side>/mano/l2_dist`, shipped Scalars, empty cells are NaN |
-| Both pose CSVs: `rgb_frameid` | release row clock | hand_pose | `/world/gt/rgb_frameid`, checked for equality and consecutiveness |
-| `pose_3d/pose3d_smpl.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | `/world/gt/coco133_xyz`, body slots 0–16 |
-| Same CSV: `poses`, `Rh`, `Th`, `shapes`, `l2_dist` | release row clock | body_pose | `/world/gt/body/smpl` parameters and `/world/gt/body/smpl/l2_dist` Scalars |
-| `annotations/actions_annotations.xlsx`: Start, End, Verbs, Nouns, Confusion | seconds from first frame | actions | `/task/actions/fine` TextDocuments; labels retain confusion flag and empty fields |
-| `annotations/activity_annotations.json`: annotations | seconds from first frame | actions | `/task/actions/coarse` TextDocuments; distinct activities also in episode property |
-| Same JSON: `datetime`, `video_file` | metadata | — | not ingested: annotation edit time and redundant source basename are not capture clocks |
-| Optional `videos_depth/*.mp4`, `timestamps_depth/*.txt` | source depth clock | — | not ingested: depth deferred; not staged locally |
-| Optional `IMUs/*.csv` | source IMU clock | — | not ingested: EPFL IMU is outside this lane's agreed scope; not staged locally |
-| Audio, if present in video containers | container clock | — | not ingested: audio deferred |
-| Mirror `README.md`, `LICENSE`, `manifests/{sequences.csv,encode_report.csv,encode_report.json,upload_payload.txt}` | corpus metadata | — | not ingested as streams; revision, resolution and re-encode provenance recorded in capture properties |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `videos/{output0,Aoutput<N>,Boutput<N>}.mp4` (N = 0–3), AV1, 1280×720 | 30 Hz, device clock | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_00..08/cam_00/pinhole/video`, AV1 samples remuxed without encoding |
+| ✅ | `videos/hololens.mp4`, AV1, 896×504 | 30 Hz, resampled by the release to the same rows | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` | `/world/rig_09/cam_00/pinhole/video` |
+| ✅ | `meta_data/camera_matrix.json`: `K`, `word2cam` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Pinhole and `world_T_cam` on `/world/rig_00..08/cam_00`; all nine exo cameras kept; HoloLens is a zero-distortion pinhole at the rig origin |
+| ✅ | Same JSON: `dist` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `distortion` on each exo `cam_00`, the full eight coefficients; `camera_model` on the node; projections uses it |
+| ❌ | Same JSON: `world2depth`, `depth_K`, `depth_dist` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* | Depth is outside this port |
+| ✅ | `meta_data/timestamps.txt` | one microsecond stamp per RGB row | all | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `video_time` (timeline) | The `video_time` index of every layer, not rebased; MP4 PTS are replaced with it |
+| ✅ | `meta_data/holo_data_wpose.csv`: `world2holo` | one row per RGB frame | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_09` world transform, the inverse of the shipped `cam_T_world`; `[]` becomes a NaN transform |
+| ❌ | Same CSV: `eyes` | release row clock | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Arrows3D`* | Gaze deferred |
+| ❌ | Same CSV: `hololefts`, `holorights` | release row clock | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Raw 26-joint HoloLens hand tracking deferred (facts §16) |
+| ✅ | `pose_3d/pose3d_mano.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, slots 91–132, shipped joints and confidence |
+| ✅ | Same CSV: `left/right_poses`, `Rh`, `Th`, `shapes` | release row clock | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mano`: temporal `poses`, `Rh`, `Th`, `shapes`; static `use_pca`, `root`, `translation_pivot`, `source` |
+| ✅ | Same parameters + simplecv MANO | release row clock | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`, full rate; rejected rows are empty |
+| ✅ | Same CSV: `l2_dist_left/right` | release row clock | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/hands/<side>/mano/l2_dist`; empty cells are NaN |
+| ✅ | Both pose CSVs: `rgb_frameid` | release row clock | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/rgb_frameid`, checked for equality and consecutiveness |
+| ✅ | `pose_3d/pose3d_smpl.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, body slots 0–16 |
+| ✅ | Same CSV: `poses`, `Rh`, `Th`, `shapes` | release row clock | body_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/body/smpl` parameters; static `gender="neutral (assumed)"` |
+| ✅ | Same CSV: `l2_dist` | release row clock | body_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/body/smpl/l2_dist` |
+| ✅ | Same parameters + neutral SMPL | 10 Hz (every third row) | body_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/body/mesh`, a display layer |
+| ✅ | Both pose CSVs `kp3ds` through `camera_matrix.json` | release row clock | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected` on the nine exo cameras; the release ships no 2D |
+| ✅ | `annotations/actions_annotations.xlsx`: Start, End, Verbs, Nouns, Confusion | seconds from first frame | actions | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/task/actions/fine`; labels keep the confusion flag and empty fields |
+| ✅ | `annotations/activity_annotations.json`: annotations | seconds from first frame | actions | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `/task/actions/coarse`; distinct activities also in `property:episode:activity` |
+| ❌ | Same JSON: `datetime`, `video_file` | metadata | — | — | Annotation edit time and a redundant source basename; not capture clocks |
+| ❌ | `videos_depth/{output0,Aoutput<N>,Boutput<N>}.mp4`, `timestamps_depth/{output0,Aoutput<N>,Boutput<N>}.txt` | source depth clock | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`DepthImage`* | Depth deferred; not fetched by `download` |
+| ❌ | `IMUs/*.csv` (one per session, named by date and time), `IMUs/knife.csv`, `IMUs/spatula.csv` | source IMU clock | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`Scalars`* | EPFL IMU is outside this lane's agreed scope; not fetched by `download` |
+| ❌ | Audio, if present in the video containers | container clock | — | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> *`AssetAudio`* | Audio deferred |
+| ❌ | Mirror `README.md`, `LICENSE`, `manifests/{sequences.csv,encode_report.csv,encode_report.json,upload_payload.txt}` | static | — | — | Corpus metadata, not read; the converter states the revision, resolution and re-encode provenance in `property:capture:{source_revision,source_resolution,video_source}` |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the MANO and SMPL parameters (`pose3d_mano.csv`, `pose3d_smpl.csv`) and the lens `distortion` are untyped
+`AnyValues`. The parameters need a typed body-model archetype with named fields; the distortion needs a lens-model component
+(Rerun's `Pinhole` cannot hold it). Every other row uses a matching typed archetype.
 
 ## Clocks
 

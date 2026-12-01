@@ -1,0 +1,21 @@
+# Raw file types of mamma, read from one sequence of each of the six MPI collections, two iPhone scenes and the bachata variant tree, mask tar members included (tools/dev/doc_inventory.py pin).
+gt/IOI_*.npz
+gt/global.npz
+markers/baseline_m*.npy
+markers/labels_m*.npy
+markers/vicon_m*.npy
+mask_*_*.png
+masks/IOI_*_masks.tar
+meta/A*.npz
+meta/B*.npz
+meta/C*.npz
+meta/D*.npz
+meta/IOI_*.npz
+meta/global.npz
+pred/params_*.npz
+proxies_*p/IOI_*.mp*
+videos/A*.mp*
+videos/B*.mp*
+videos/C*.mp*
+videos/D*.mp*
+videos_crf*/IOI_*.mp*
