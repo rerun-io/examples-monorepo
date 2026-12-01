@@ -1,0 +1,15 @@
+# Raw file types of euroc, read from three extracted sequence zips (MH_01_easy, V1_01_easy, V2_03_difficult): every file type of the machine hall and the Vicon room (tools/dev/doc_inventory.py pin).
+cam*/data.csv
+cam*/sensor.yaml
+data/*.png
+imu*/data.csv
+imu*/sensor.yaml
+leica*/data.csv
+leica*/sensor.yaml
+mav*/body.yaml
+pointcloud*/data.ply
+pointcloud*/sensor.yaml
+state_groundtruth_estimate*/data.csv
+state_groundtruth_estimate*/sensor.yaml
+vicon*/data.csv
+vicon*/sensor.yaml

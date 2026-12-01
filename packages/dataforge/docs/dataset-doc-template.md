@@ -30,12 +30,31 @@ exoego ports"; state only how this dataset applies them.
 
 ## Raw inventory
 
-Account for every shipped file and stream, including unused ones.
+Account for every shipped file and stream, including unused ones. Name each shipped path in backticks with its
+parent directory (`<serial>/color_*.jpg`, `cam0/data.csv`); write a varying part as `<name>`, `*` or `{a,b}`.
+For a dataset with a raw tree or a member list, pin its raw file types with
+`pixi run -e dataforge-dev python tools/dev/doc_inventory.py pin --doc <doc> --roots <raw dirs or archives> --source "<what was read>"`;
+`tests/test_doc_inventory.py` then fails when the table misses one.
 
-| Shipped file or stream | Rate / clock | Layer | Entity or not ingested: reason |
-| --- | --- | --- | --- |
-| `<path>` | `<native rate and clock>` | `<layer>` | `<entity>` |
-| `<path>` | `<native rate and clock>` | — | not ingested: `<reason>` |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<path>` | `<native rate>` | `<layer>` | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `<Archetype>` | `<entity>` |
+| ⚠️ | `<path>` | `<native rate>` | `<layer>` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `<Archetype>` | `<entity>`; what is left out |
+| ❌ | `<path>` | `<native rate>` | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`<Archetype>`* | `<reason>` |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+- Status: ✅ the converter logs all of it, ⚠️ only part of it, ❌ none of it.
+- Archetype: the archetype the converter logs, read from the code. Icons, from the Rerun viewer:
+  <img src="media/icons/view_2d.svg" width="14" alt="2D"> 2D (`VideoStream`, `Pinhole`, `Points2D`, images),
+  <img src="media/icons/view_3d.svg" width="14" alt="3D"> 3D (`Transform3D`, `Points3D`, `Mesh3D`, `Asset3D`, `LineStrips3D`),
+  <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> time series (`Scalars`),
+  <img src="media/icons/view_dataframe.svg" width="14" alt="data"> data (`AnyValues`, properties, `TextDocument`).
+  Mark untyped `AnyValues` that hold structured data with "⚠️ untyped".
+
+**Archetype check:** one line that names each row with untyped `AnyValues` for structured data, or with a wrong
+archetype, and what it needs; or "every row uses a matching typed archetype".
 
 ## Clocks
 

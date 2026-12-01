@@ -1,5 +1,10 @@
 # UmeTrack
 
+![UmeTrack: the skinned hands in 3D and the four fisheye views](media/datasets/umetrack.webp)
+
+*`umetrack__real__hand_hand__training__user_03__recording_05` at mid-sequence: the hand mesh, keypoints and camera
+frustums in 3D (left), the four fisheye views (right).*
+
 ## Source
 
 - Source: `https://github.com/facebookresearch/UmeTrack_data` at commit `950bda2ab602d0ca5591476e04c993ec6f3cac4f` (2023-05-03, the repository's only commit and still `main`), raw stacked videos and labels. Source revision property: `github.com/facebookresearch/UmeTrack_data@950bda2ab602d0ca5591476e04c993ec6f3cac4f`. The earlier local mirror is byte-identical to this commit (checked on `real/hand_hand/training/user_03/recording_05`).
@@ -23,21 +28,32 @@
 
 ## Raw inventory
 
-| Shipped file or stream | Rate / clock | Layer | Entity or use |
-| --- | --- | --- | --- |
-| `recording_YY.mp4`, four horizontal tiles | MP4 PTS | base | `/world/rig_00/cam_0k/pinhole/video`, VideoStream |
-| JSON `cameras`, list order | Static | base | Camera Transform3D, typed Pinhole and Kannala–Brandt distortion components; one AnyValues group preserves source coefficient names and crop roll |
-| JSON `camera_angles` | Static degrees | base | `source_camera_angle_deg` at each pinhole; also used for measured headset up |
-| JSON `camera_to_world_transforms` | One row per frame, mm | base | `/world/rig_00`, metric Transform3D and `untracked`; static camera-relative extrinsics |
-| JSON `hand_model` | Static | hand_pose | `/world/gt/hands/profile`, verbatim sub-object as JSON TextDocument |
-| JSON `joint_angles` | One row per frame, radians | hand_pose | `/world/gt/hands/<side>/joint_angles`, only confidence-positive rows |
-| JSON `wrist_transforms` | One row per frame, mm | hand_pose | `/world/gt/hands/<side>/wrist`, metric Transform3D on confidence-positive rows |
-| JSON `hand_confidences` | One row per frame | hand_pose | `/world/gt/hands/<side>/confidence`, Scalars including zeros; also per-keypoint confidence |
-| GitHub tree + LFS pointers at the pinned commit | No clock | — | `umetrack_index_<rev>.json`: path, size and hash of every raw file, for `download()` and `--list-remote` |
-| Derived COCO-133 through each camera’s lens model | Hand-pose clock | projections | `<pinhole>/coco133_uv_projected`, Points2DWithConfidence |
-| Profile rest geometry, weights, topology, joint limits, hand scale | Static | hand_pose / hand_mesh | Preserved in full profile; geometry and weights drive FK and meshes |
+One recording is one label JSON and one stacked MP4 under `raw_data/`. JSON rows name the field inside the recording's label JSON.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `raw_data/<domain>/<interaction>/<split>/user_<NN>/recording_<NN>.mp4`, four horizontal grayscale tiles (real 2544×480, synthetic 2560×480) | MP4 PTS, mostly 30 fps, 77 recordings at 18–29 fps | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_0k/pinhole/video`: each tile cropped, turned upright and re-encoded |
+| ✅ | `raw_data/<domain>/<interaction>/<split>/user_<NN>/recording_<NN>.json`: `cameras`, list order | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_0k` and its `pinhole`: typed pinhole with Kannala–Brandt (FishEye62) distortion, `camera_model`; one AnyValues group keeps the source coefficient names (`k1`–`k6`, `p1`–`p4`) and the crop roll. Synthetic `p3`/`p4` are kept but not projected |
+| ✅ | Same JSON: `camera_angles` | static, degrees | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `source_camera_angle_deg` and `upright_quarter_turns_cw` at each pinhole; also gives the measured headset up (`property:capture:headset_up`) |
+| ⚠️ | Same JSON: `camera_to_world_transforms`, four cameras | one row per frame, mm | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00`: camera 0's world pose in metres, and an `untracked` flag. The other cameras become static camera-relative extrinsics from the first tracked frame; their per-frame poses are not logged |
+| ✅ | Same JSON: `hand_model` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/world/gt/hands/profile`, the verbatim sub-object as JSON; rest geometry, weights, topology, joint limits and hand scale drive FK and the meshes |
+| ✅ | Same JSON: `joint_angles` | one row per frame, radians | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/joint_angles`: 22 angles, only on confidence-positive rows |
+| ✅ | Same JSON: `wrist_transforms` | one row per frame, mm | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/gt/hands/<side>/wrist`, metres, on confidence-positive rows |
+| ✅ | Same JSON: `hand_confidences` | one row per frame | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/hands/<side>/confidence`, zeros included; also the per-keypoint confidence of `coco133_xyz` |
+| ✅ | `hand_model` + `joint_angles` + `wrist_transforms`, skinned landmarks | one row per frame | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, world metres; missing joints NaN with confidence 0 |
+| ✅ | `hand_model` + `joint_angles` + `wrist_transforms`, skinned mesh | one row per frame | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`; absent rows cleared as empty meshes |
+| ✅ | `coco133_xyz` through each camera's FishEye62 model | hand-pose clock | projections | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv_projected`; derived, not shipped |
+| ❌ | `torch_data/<domain>/<interaction>/<shard>/<split>/labels.torch.bin`, `<split>/labels.torch.idx` | — | — | — | Training shards of the same labels for upstream's torch loader; the converter reads `raw_data/` |
+| ❌ | `torch_data/<domain>/<interaction>/<shard>/<split>/mono.torch.bin`, `<split>/mono.torch.idx` | — | — | — | Training shards of the same images for upstream's torch loader; the converter reads the MP4s |
+| ❌ | `README.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.gitattributes` | static | — | — | Repository files, no recording data |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** the joint angles (`joint_angles`) are untyped `AnyValues`. They need a typed hand-pose archetype with named joints. Every other row uses a matching typed archetype.
 
 There are no shipped 2D points, landmarks, depth, segmentation, IMU, or object tracks. No `coco133_uv` is created.
+The download writes `umetrack_index_<rev>.json` in the raw root from the GitHub tree and the LFS pointers at the pinned commit. It holds the path, size and hash of every raw file, for `download()` and `--list-remote`. It is not shipped data.
 
 ## Clocks
 

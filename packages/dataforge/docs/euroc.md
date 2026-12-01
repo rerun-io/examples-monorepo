@@ -1,5 +1,10 @@
 # EuRoC MAV (euroc)
 
+![EuRoC MAV: trajectory, stereo pair and IMU plots](media/datasets/euroc.webp)
+
+*`euroc__MH_01_easy` at mid-sequence: the ground-truth path (top left), the rig that follows it (bottom left), the
+stereo pair (right), gyroscope and accelerometer (bottom).*
+
 ETH ASL's micro aerial vehicle benchmark: 11 sequences flown in a machine hall (MH_01-05) and a Vicon room (V1_01-03,
 V2_01-03), each a hardware-synchronized stereo pair, a 200 Hz IMU and ground truth. dataforge converts the raw ASL tree
 directly (`datasets/asl_euroc.py` over the shared `datasets/asl.py`, the path TUM-VI also takes); VSLAM-LAB's copy is not
@@ -24,19 +29,37 @@ Put both trees on fast storage: the conversion reads every PNG once (6-14 s a se
 
 ## Raw inventory
 
-Per sequence, `mav0/`:
+Paths are per sequence, under `<sequence>/mav0/`. The machine hall (MH) ships `leica0`; the Vicon room (V1, V2) ships
+`vicon0` and `pointcloud0`.
 
-| path | content |
-| --- | --- |
-| `cam0/`, `cam1/` | `data.csv` + `data/<ns>.png`, 752x480 8-bit gray, 20 Hz; `sensor.yaml`: pinhole, radial-tangential (k1 k2 p1 p2), `T_BS` = body_T_cam |
-| `imu0/` | `data.csv`: 200 Hz gyro (rad/s) + accel (m/s²), ADIS16448; `sensor.yaml`: `T_BS` identity (the body is the IMU), noise model |
-| `state_groundtruth_estimate0/data.csv` | world_T_imu0 at 200 Hz, quaternion w first: ASL's batch fit of the tracker poses and the IMU |
-| `leica0/` (MH) / `vicon0` + `pointcloud0` (V) | not converted: the raw tracker measurements the ground truth is fitted to, and the Vicon room's laser scan |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ⚠️ | `mav0/cam{0,1}/data.csv` and `cam{0,1}/data/<ns>.png`: 752×480 8-bit grey | 20 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_{00,01}/pinhole/video` on the csv stamps. Only the frames both cameras took at one stamp are logged; the rest are counted in `property:capture:unpaired_cam{0,1}` (notes below) |
+| ✅ | `cam{0,1}/sensor.yaml`: pinhole intrinsics, radial-tangential k1 k2 p1 p2, resolution, `T_BS` = body_T_cam | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/cam_{00,01}`: basalt's `pinhole-radtan8` with a zero tail and no validity radius; `rig_T_cam` = `T_BS`; node tags `name`, `kind`, `camera_model` |
+| ✅ | `imu0/data.csv`: gyro (rad/s) and accel (m/s²), ADIS16448 | 200 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/rig_00/imu_00/gyro` and `/accel`; identity `rig_T_imu` and node tags on `/world/rig_00/imu_00` |
+| ⚠️ | `imu0/sensor.yaml`: `T_BS`, noise densities, random walks, rate | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `T_BS` must be the identity, else the converter refuses the sequence; so the identity `rig_T_imu` on `imu_00` holds. The noise values are not logged (they would be *`ImuCalibration`*): the next row replaces them |
+| ✅ | Not shipped: Basalt's EuRoC noise model, `euroc_ds_calib.json`, as constants in the converter | static | sensor_metadata | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuCalibration` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `ImuTimeShift` (custom) | `/world/rig_00/imu_00`: four sigmas and the rate, `source` names the file and its sha256; a zero `ImuTimeShift`. Its static biases are not carried ("Why Basalt's IMU noise") |
+| ⚠️ | `state_groundtruth_estimate0/data.csv`: world_T_imu0, quaternion w first; ASL's batch fit of the tracker poses and the IMU | 200 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `ViewCoordinates` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Every pose on `/world/rig_00`; the path at `/world/runs/gt/trajectory` and its trail at `/world/runs/gt/trail`, a row per stereo pair; `+z` up on `/`; `property:gt:*` spans. The velocity `v_RS_R` and the IMU bias columns `b_w_RS_S`, `b_a_RS_S` are not logged: they would be *`Scalars`* |
+| ❌ | `state_groundtruth_estimate0/sensor.yaml`: how the estimate was made, `T_BS` identity | static | — | — | Not read; the gt layer's `source` property names the estimate |
+| ❌ | `leica0/data.csv` (MH): Leica Nova MS50 prism positions | about 20 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | The raw tracker measurements the ground truth is fitted to |
+| ❌ | `leica0/sensor.yaml` (MH): the prism's `T_BS` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Belongs to `leica0/data.csv`, which is not logged |
+| ❌ | `vicon0/data.csv` (V1, V2): Vicon marker-body poses | 100 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | The raw tracker measurements the ground truth is fitted to |
+| ❌ | `vicon0/sensor.yaml` (V1, V2): the marker body's `T_BS` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Belongs to `vicon0/data.csv`, which is not logged |
+| ❌ | `pointcloud0/data.ply` (V1, V2): Leica MS50 laser scan of the Vicon room from 6 positions, about 110 MB | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | A static map; a later layer can add it |
+| ❌ | `pointcloud0/sensor.yaml` (V1, V2): the scan's `T_WR` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Belongs to the scan, which is not logged |
+| ❌ | `mav0/body.yaml`: a comment that names the MAV (AscTec Firefly) | static | — | — | No data |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** every row uses a matching typed archetype. The `AnyValues` are node tags and properties.
 
 Stereo pairs: the cameras share stamps, but not every frame exists in both. MH_04_difficult drops 1 cam0 frame (2032
 pairs), V1_02_medium 1 cam1 frame (1710), V2_03_difficult 1 cam0 and 415 cam1 frames (1921: cam0 runs at 10 Hz in
 stretches from 21.4 s on); the other eight have the same stamps in both. Only frames both cameras took at the same stamp
 are converted; the rest are counted in `property:capture:unpaired_cam0` / `unpaired_cam1`.
+
+The extracted zips also hold macOS residue (`.DS_Store`, `__MACOSX/`); it is not data.
 
 ## Clocks
 

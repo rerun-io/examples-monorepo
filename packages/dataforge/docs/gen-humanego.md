@@ -1,5 +1,10 @@
 # Gen-HumanEgo (GenRobot DAS-Ego, hands)
 
+![Gen-HumanEgo: six fisheye views, depth and hands](media/datasets/gen-humanego.webp)
+
+*`gen-humanego__0003946848af465d9544e451b165fddc` at 87 s: the depth point cloud and the rig in 3D (top left), the task
+and the action lanes (bottom left), camera2 with the hands and its depth (top right), the other five fisheye views.*
+
 The hands release of GenRobot's DAS-Ego corpus. It is the same six-camera rig and MCAP topic family as
 [Gen-HumanWholeBody](genrobot.md), without the body track and with metric depth. dataforge converts both
 with one converter (`DasEgoDataset` in `dataforge/das_ego/dataset.py`); this page lists only what differs. Read
@@ -39,18 +44,46 @@ GenRobot's `das-datakit` decoder.
 
 ## Raw inventory
 
-Every episode seen ships these topics in addition to the whole-body ones (minus the body topic):
+Each episode is one MCAP, `data/<domain>/<scene>/<category>/<task>/<shard>/<uuid>.mcap`. It ships the whole-body
+topics without the body topic, plus the depth, raw-hand and score topics; [genrobot.md](genrobot.md#raw-inventory)
+gives the details of the shared rows. Every hand, score and depth message is stamped on a reference (camera2) frame.
+Paths in `egov4_urdf.zip` are zip members, after the zip's name.
 
-| Shipped topic | Rate | Layer | Entity, or not ingested: reason |
-| --- | --- | --- | --- |
-| `/robot0/sensor/camera2/depth` (`foxglove.CompressedImage`, `predz_i_zstd;dtype=float16`) | 30 Hz | depth | `rig_00/cam_06/pinhole/depth` (`EncodedDepthImage`, uint16 mm PNG) |
-| `/robot0/sensor/camera2/depth_info` (`foxglove.DepthInfo`) | once | depth, sidecar | `rig_00/cam_06`: `kind = depth`, its own lens (`ds_coefficients`), the codec |
-| `/robot0/sensor/camera2/conf_vis_compressed` (H.264) | 30 Hz | — | not ingested: a picture of the depth confidence over the image, not data |
-| `/robot0/sensor/depth/vis_compressed` (H.264) | 30 Hz | — | not ingested: a colour-mapped rendering of the depth topic |
-| `/robot0/handtracking/scores_debug` | 30 Hz | pose, sidecar | `world/gt/hands/<side>/scores`: `pred_score`, `pred_score_quality`, `pred_quality` (3) |
-| `/robot0/handtracking_raw/{left,right}` | 30 Hz | sidecar | not in a layer: its MANO parameters land 0.26-0.29 m from its own bones under every convention tried |
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `<shard>/<uuid>.mcap: /robot0/sensor/camera{0..5}/compressed` (H.264, 1600×1300): pixels | 30 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (H.264) | `rig_00/cam_0N/pinhole/video`, passed through |
+| ✅ | Same message: exposure fields, where the firmware ships them | 30 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N/exposure`, as shipped |
+| ✅ | `/robot0/sensor/camera{0..5}/camera_info` (double sphere, plus `T_b_c`) | once | base, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N`: `rig_T_cam`, a frustum `Pinhole`; `ds_coefficients`, `calib_T_cam` as shipped |
+| ❌ | `/robot0/sensor/camera{2,3}/camera_info_resize` | once | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* | Describes a 960×780 image the file does not contain |
+| ✅ | `/robot0/sensor/camera2/depth` (`foxglove.CompressedImage`, `predz_i_zstd;dtype=float16`) | 30 Hz | depth, depth_pinhole | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedDepthImage` | `rig_00/cam_06/pinhole/depth` (uint16 mm PNG, `meter = 1000`); resampled onto a pinhole grid at `rig_00/cam_07/pinhole/depth` |
+| ✅ | `/robot0/sensor/camera2/depth_info` (`foxglove.DepthInfo`) | once | depth, depth_pinhole, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_06`: `kind = depth`, a frustum from `K`, its own lens (`ds_coefficients`), the codec; `rig_00/cam_07`: the ideal pinhole grid |
+| ❌ | `/robot0/sensor/camera2/conf_vis_compressed` (H.264) | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | A picture of the depth confidence over the image, not data |
+| ❌ | `/robot0/sensor/depth/vis_compressed` (H.264) | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | A colour-mapped rendering of the depth topic |
+| ✅ | `/robot0/vio/eef_pose` (`foxglove.PoseInFrame`) | 30 Hz | base, pose, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `rig_00` = `world_T_rig`; the whole path as one static strip at `world/runs/vio/trajectory` |
+| ❌ | `/robot0/vio/relative_eef_pose` | 30 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Identity on every frame |
+| ✅ | `/robot0/handtracking/{left,right}`: 21 bones | 30 Hz | pose, projections (sidecar) | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | COCO-133 hand slots in `world/gt/coco133_xyz`, `pinhole/coco133_uv_projected`; `world/gt/hands/<side>/{wrist,confidence}` |
+| ✅ | Same message: MANO parameters | 30 Hz | pose, hand_mesh (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `world/gt/hands/<side>/mano`; `world/gt/hands/<side>/mesh` when the hand passes its MANO check (left root mirrored or not, per episode) |
+| ✅ | Same message: flags `is_valid`, `reproj_loss`, `bbox_touches_edge` | 30 Hz | pose (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `world/gt/hands/<side>/quality`, verbatim |
+| ✅ | `/robot0/handtracking/scores_debug` | 30 Hz | pose, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `world/gt/hands/<side>/scores`: `pred_score`, `pred_score_quality`, `pred_quality` (3) |
+| ❌ | `/robot0/handtracking_raw/{left,right}` | 30 Hz | sidecar | — | Not in a layer: its MANO parameters land 0.26-0.29 m from its own bones under every convention tried |
+| ✅ | `/robot0/sensor/imu` | 200 Hz | base, sidecar | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `rig_00/imu_00/{gyro,accel}`; static `rig_T_imu` |
+| ❌ | `/robot0/sensor/audio` | 15.6 Hz | sidecar | — | Not in the recording, as in whole-body; some episodes ship a corrupt `AudioData` schema (see below) |
+| ✅ | `/robot0/annotation_v2` | once | base, actions (sidecar) | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `StateChange` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `task/instruction`; `task/actions/{coarse,fine}`; `property:actions:*`, `property:episode:*` |
+| ✅ | `/robot0/frame_validity` | 30 Hz | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/frames`; also the `frame_index` timeline |
+| ✅ | `/robot0/time_range_validity` | once | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:invalid_*` |
+| ⚠️ | `/robot0/sim/robot_info` | 30 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `robot_name` only; its `base_link` repeats the VIO pose |
+| ⚠️ | `/robot0/system_info`, where the firmware ships it | ~1 Hz | base, sidecar | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `property:episode:*` from the first message |
+| ❌ | `egov4_urdf.zip: egov4_urdf/urdf/egov4_urdf.urdf`, `meshes/{base_link,imu_link,camera<N>_Link}.STL` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Asset3D`* | The DAS-Ego link structure and part meshes; not ingested: the shipped `T_b_c` already places every camera |
+| ❌ | `egov4_urdf.zip: urdf/egov4_urdf.csv`, `config/joint_names_egov4_urdf.yaml`, `launch/{display,gazebo}.launch`, `egov4_urdf/{CMakeLists.txt,package.xml,export.log}` | static | — | — | ROS package files of the URDF export: build, launch and joint-name files |
+| ❌ | `README.md`, `assets/banner.jpg` | static | — | — | Dataset card and its picture |
 
-Every hand, score and depth message is stamped on a reference (camera2) frame.
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+**Archetype check:** seven rows log untyped `AnyValues` for structured data. The MANO parameters need a typed
+archetype with named fields. The camera exposure fields, the hand flags, the hand scores and the `/frames` columns
+need `Scalars` (or a typed frame-table archetype). The double-sphere `ds_coefficients` of the cameras and of the depth
+node need a typed lens component. Every other row uses a matching typed archetype.
 
 Firmware differences seen in the subset run (dataforge handles both):
 

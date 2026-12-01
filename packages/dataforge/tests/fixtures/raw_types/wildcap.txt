@@ -1,0 +1,8 @@
+# Raw file types of wildcap, read from one wildcap corpus: 5 captures, 4 exo phone mp4s and 3 ego mp4s each (file names only) (tools/dev/doc_inventory.py pin).
+ego/left.mp*
+ego/rgb.mp*
+ego/right.mp*
+exo/Dragon-*A*CC*.mp*
+exo/Tiger-FE*F.mp*
+exo/Titanium-B*F*.mp*
+exo/Wol*.mp*

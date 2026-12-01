@@ -7,6 +7,9 @@ The full design — decisions, evidence from a 9-system study, and the ranked
 work plan — is in **[docs/dataforge-design-report.html](docs/dataforge-design-report.html)**
 (single self-contained file; open it in a browser).
 
+Every dataset dataforge converts, what its source ships and what we log from it, is in
+**[docs/datasets.md](docs/datasets.md)**.
+
 ## Run it
 
 From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`:

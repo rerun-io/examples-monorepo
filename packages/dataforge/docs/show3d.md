@@ -1,5 +1,10 @@
 # SHOW3D observations and layer mapping
 
+![SHOW3D: hands and back-rig cameras in 3D, the caption, the headset and back-rig views](media/datasets/show3d.webp)
+
+*`show3d__LSU826__cancoke_shake_89d0` at 25 s: the hands and the camera frustums in the back-rig frame, and the caption
+(left); the two headset cameras (right); the eight back-rig cameras (bottom).*
+
 This observations document predates [dataset-doc-template.md](dataset-doc-template.md)
 and keeps its own structure.
 
@@ -116,6 +121,50 @@ and are removed even after failure. Each layer skips its own existing file unles
 fetching MP4s or reading the base recording. A hand-only rebuild reads metadata,
 hand JSON, and the subject profile; it needs no calibration or blur sidecars.
 Publication and execution order is base → hand_pose → captions → object_pose → object_mesh → hand_mesh.
+
+## Raw inventory
+
+Paths are relative to the `facebook/show3d-dataset` repository, except the `object_models/` files: they come from
+`bop-benchmark/hot3d`. `<scene>` is `<subject>/<scene>` under each tree's `scenes/` directory.
+
+| | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
+| --- | --- | --- | --- | --- | --- |
+| ✅ | `dataset_index_{train,test}.parquet` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Scene discovery, camera and annotation flags; `episode` group: `subject_id`, `split`, `object_alias`, `action` |
+| ⚠️ | `metadata/recording_info.json` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `capture` census: `num_frames`, `source_start_frame_id`; `fps` sets the re-encode rate; `resolution` is checked against the census; the `blur` flag is not logged |
+| ✅ | `metadata/frame_info.json` | 60 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/frames`: `source_frame_id`, `source_timestamp_s`, `missing_cameras`; sets `video_time` and `frame_index`; `source_start_time_s` property |
+| ✅ | `<scene>/rig<N>.mp4`, 8 back-rig cameras, grayscale 1024×1280 or 1280×1024, undistorted | 60 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_00..07/pinhole/video`, fixed indices; grayscale AV1 re-encode with the same frame count; source MP4s are deleted after base unless `--keep-raw` |
+| ✅ | `<scene>/headset{0,1}.mp4`, Quest 3 pair, 1280×1024, undistorted | 60 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_01/cam_00`, `cam_01` `/pinhole/video` |
+| ✅ | `camera_calibration/rig<N>.json`: intrinsics, `T_WorldFromCamera` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Camera `/pinhole` (`PinholePlane`, no coefficients) and rig-from-camera transform in metres; verbatim JSON at `source_calibration_json`; camera-source keys; the empty `inverse` field is ignored |
+| ✅ | `camera_calibration/headset0.json`: intrinsics, `T_WorldFromCamera_by_index` | 60 Hz poses, static intrinsics | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Temporal `/world/rig_01` world-from-headset; NaN where a pose is missing or `is_pose_valid` is false; `is_synthesized`, `pose_source`, `is_pose_valid` columns on `rig_01`; intrinsics-only JSON at `source_calibration_json` |
+| ⚠️ | `camera_calibration/headset1.json` | 60 Hz poses, static intrinsics | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Pinhole` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `cam_01` pinhole; the per-frame poses become one constant stereo transform (mean over paired valid poses, about 63.8 mm); the scene fails if they drift |
+| ✅ | `blur_info/rig<N>.mp4.json`, `blur_info/headset{0,1}.mp4.json` | 60 Hz, sparse | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Boxes2D` | `<camera>/pinhole/boxes/face`, class 103 (`face`), static `source="blur_info"`; inverted boxes are normalized |
+| ❌ | `blur_info/config.json` | static | — | — | Face-blur tracker settings (tracker, scale, triangulation); fetched, not read |
+| ✅ | `hand_pose/v2/<scene>/hand_pose.json`: `landmarks_3d_mm` | 60 Hz, same index | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, metres, UmeTrack order mapped to COCO-133; per-hand confidence on each slot; placed only where the hand's confidence is > 0 |
+| ✅ | Same file: `landmarks_2d` | 60 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `/world/rig_01/cam_0{0,1}/pinhole/coco133_uv`, headset cameras only; null points become NaN with zero confidence |
+| ✅ | Same file: `wrist_rotation`, `wrist_translation` | 60 Hz, sparse | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | Hand `/wrist`: world-from-wrist, metres |
+| ✅ | Same file: `confidence` | 60 Hz, same index | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | Hand `/confidence` on every frame, zero included |
+| ✅ | Same file: `joint_angles` | 60 Hz, sparse | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Hand `/joint_angles`: 22 float32 radians per row; confidence-zero rows kept |
+| ❌ | Same file: `landmarks_3d_mm_local` | 60 Hz, same index | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Wrist-local copy of the world landmarks |
+| ✅ | `hand_pose/hand_profiles/<subject>/profile_umetrack.json` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` | `/world/gt/hands/profile`, verbatim, `application/json` |
+| ✅ | `profile_umetrack.json` + `joint_angles` + wrist | 60 Hz, same index | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/{left,right}/mesh`, skinned, metres; empty vertex rows where the hand's confidence is not > 0 |
+| ❌ | `hand_pose/v1/<scene>/hand_pose.json`, `hand_pose/v{1,2}/index.parquet` | 60 Hz | — | — | v1 is superseded by v2 (its landmarks were mis-scaled); the per-tree indexes repeat the dataset index flags |
+| ❌ | `hand_pose/v2/<scene>/viz.mp4`, 60 scenes | 60 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | Rendered label overlays; the viewer draws the labels itself; never fetched |
+| ✅ | `object_pose/v1/<scene>/object_pose.json`: `R`, `t`, `confidence` | 60 Hz, same index | object_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<alias>`, metres, only where confidence > 0; `/confidence` on every frame; 468 train scenes; `vertices_world_space`, where present, is ignored |
+| ❌ | `object_pose/v1/index.parquet`, `captions/v1/index.parquet` | static | — | — | Per-tree indexes; the dataset index carries the same flags |
+| ✅ | `captions/v1/<scene>/caption.json`, ten fields | static | captions | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `TextDocument` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `/task/instruction` Markdown, overall caption first; `captions` group: `version`, `hand`, `overall_caption` |
+| ⚠️ | `object_models/models_info.json` (HOT3D BOP) | static | object_mesh | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Resolves each alias to a BOP id by name; `object_mesh` group: `mesh_id`, `mesh_source`; `diameter`, sizes and `symmetries_discrete` are not logged |
+| ✅ | `object_models/obj_<id>.glb`, 22 mapped objects | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<alias>/mesh`; `KHR_texture_transform` stripped at download; temporal `albedo_factor` hides the mesh where confidence is not > 0.5; confidence repeated as `Scalars` |
+| ❌ | `README.md`, `hand_pose/README.md`, `object_pose/README.md`, `captions/README.md`, `scenes/README.md` | static | — | — | Release documentation |
+| ❌ | `quickstart.ipynb`, `figures/show3d_teaser.png`, `CODE_OF_CONDUCT.md`, `.gitattributes` | static | — | — | Loader notebook, teaser figure and repository files; no recording data |
+
+Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
+*italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.
+
+The Hub README describes a depth tree; the repository does not ship it at the pinned commit.
+
+**Archetype check:** the UmeTrack `joint_angles` are untyped `AnyValues`. They need a typed hand-pose archetype with
+named joints. The `/frames` columns, the headset provenance flags and `source_calibration_json` are scalar or verbatim
+text columns beside typed data. Every other row uses a matching typed archetype.
 
 ## Frames, clocks, and calibration variants
 
