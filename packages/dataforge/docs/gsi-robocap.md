@@ -43,7 +43,7 @@ release is 128 TB). Every file streams to a `.part` beside its name, hashed on t
 and takes its name only once its size and sha256 match the manifest; a file already on disk and matching is not fetched
 again. Convert's `--processes` runs that many spawned workers with one BLAS thread each; threaded `--jobs` stall on the
 GIL here. `--list-remote` reads the manifest. Convert reads
-the raw episodes and never deletes them.
+the raw episodes and deletes each one, and the manifest after the last, once its layers are written (`--keep-raw` keeps them).
 
 ## Raw inventory
 

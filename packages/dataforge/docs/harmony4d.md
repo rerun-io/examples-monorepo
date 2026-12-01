@@ -32,8 +32,8 @@ pixi run -e dataforge dataforge-convert harmony4d --sequences test/01_hugging/00
 - `--sequences` takes archive keys (`train/04_sword_part1`) or sequence keys (`test/01_hugging/002_hugging`); a zip is the unit
   to fetch and prune (`remote_sequences` lists one entry per zip). Each zip is checked against its LFS sha256; complete files are
   not fetched again (huggingface_hub does not resume a broken transfer, it restarts it).
-- Conversion reads the members straight from the zip; nothing is extracted. A zip may be deleted once its sequences are
-  converted; the full run (2026-10-13) did exactly that, one zip at a time, keeping the local footprint under 55 GB.
+- Conversion reads the members straight from the zip; nothing is extracted. `convert` deletes a zip once the last selected
+  sequence in it is converted (`--keep-raw` keeps it), as the full run (2026-10-13) did by hand, one zip at a time.
 - `body_mesh` needs the official neutral SMPL (only for its triangle list): `--smpl-model-root`, by default `<root>/body_models`,
   which `download` fills from the private `pablovela5620/mamma-streaming-data` (EPFL's pinned copy); anyone else places
   `smpl/SMPL_NEUTRAL.pkl` there.
