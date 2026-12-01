@@ -19,9 +19,9 @@ from jaxtyping import Bool, Float32
 from numpy import ndarray
 
 from dataforge import paths, soma_x
-from dataforge.datasets import dataset_defaults
 from dataforge.datasets.base import DataforgeDataset, select_recordings
 from dataforge.datasets.gsi_robocap_hands import read_hands as gsi_robocap_hands
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.identity import SequenceIdentity
 from dataforge.soma_x_fit import Fitted, HandFitter, mano_model
 from dataforge.timing import ConvertRecord, SequenceTimer, append_record

@@ -25,7 +25,7 @@ from numpy import ndarray
 from test_vslam_lab_source import EUROC_CALIBRATION, TUM_CALIBRATION  # pyrefly: ignore[missing-import]
 
 from dataforge import paths, schema, writing
-from dataforge.datasets import dataset_defaults
+from dataforge.datasets.registry import dataset_defaults
 from dataforge.datasets.vslam_lab import (
     BENCHMARKS,
     GT_PATH_COLOR,

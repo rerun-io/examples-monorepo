@@ -670,7 +670,7 @@ packages/arkitscenes-download/   <span class="dim"># own verbs; migrates in late
     <span class="add">transports.py</span>    <span class="dim"># hf / http / gdrive / local + markers</span>
     <span class="add">writing.py</span>       <span class="dim"># atomic_recording: tmp → os.replace</span>
     datasets/
-      <span class="kept">__init__.py</span>    <span class="dim"># dataset_defaults dict → tyro union</span>
+      <span class="kept">registry.py</span>    <span class="dim"># dataset_defaults dict → tyro union</span>
       <span class="add">robocap.py</span>     <span class="dim"># one file per dataset — spec + streams</span>
       <span class="add">hocap.py</span>       <span class="dim">#   + gt layer stream</span>
     apis/            <span class="dim"># one Config + main per verb</span>
@@ -697,7 +697,7 @@ class HocapDataset(DataforgeDataset):
     def layer_streams(self, seq) -> dict[str, LazyChunkStream]:
         return {"gt": self._gt_stream(seq)}      # MANO + keypoints as a layer
 
-# dataforge/datasets/__init__.py — the whole registry
+# dataforge/datasets/registry.py — the whole registry
 dataset_defaults: dict[str, DataforgeDatasetConfig] = {
     "robocap": RobocapConfig(),
     "hocap": HocapConfig(),

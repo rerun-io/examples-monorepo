@@ -108,7 +108,7 @@ def dataset_blueprints(tmp_path: Path) -> Iterator[tuple[str, rrb.Blueprint]]:
     """Every registered dataset's default segment blueprint and table card; wildcap derives its default from a capture."""
     from dataclasses import replace
 
-    from dataforge.datasets import dataset_defaults
+    from dataforge.datasets.registry import dataset_defaults
     from dataforge.datasets.wildcap import WildcapConfig
 
     (tmp_path / "capture/exo").mkdir(parents=True)
