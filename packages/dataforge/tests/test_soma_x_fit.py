@@ -82,3 +82,14 @@ def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
     assert fit.trusted.tolist() == present.tolist()
     assert np.isnan(fit.fit_error_mm[~present]).all() and np.isfinite(fit.fit_error_mm[present]).all()
     assert len(fit.vertices) == present.sum()
+
+
+def test_the_step_selects_segments_by_the_generic_rule_and_refuses_one_that_matches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--sequences`` reads like every other verb's (``select_recordings``): a name that matches no pose layer is an error."""
+    from dataforge.apis import soma_x as step
+
+    monkeypatch.setitem(step.SOURCES, "robocap", lambda pose: [])  # any registered dataset; selection happens before reading
+    (tmp_path / "pose").mkdir()
+    (tmp_path / "pose/robocap__ep_a.rrd").touch()
+    with pytest.raises(ValueError, match="ep_missing"):
+        step.main(step.Config(dataset="robocap", output_root=tmp_path, sequences=("ep_missing",)))

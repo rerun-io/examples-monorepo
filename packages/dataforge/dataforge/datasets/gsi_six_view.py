@@ -54,8 +54,6 @@ class GsiSixViewConfig(DataforgeDatasetConfig):
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "gsi-six-view")
     """Download root: ``manifest.json`` and ``episodes/<episode_id>/{hands,slam}.rrd`` until each episode is converted."""
-    sequences: tuple[str, ...] | None = None
-    """Episode ids to download and convert; None selects the whole edition."""
     edition: str = "01a0f166-7994-7b43-a622-a325541c4356"
     """GSI edition id: Egocentric Six-View, 10 h, release 2026-09-v2."""
     api_url: str = API_URL
@@ -70,6 +68,11 @@ class GsiSixViewConfig(DataforgeDatasetConfig):
 
 class GsiSixViewDataset(DataforgeDataset[GsiSixViewConfig, Path]):
     """One catalog dataset in the exoego:v2 layout; one segment per episode."""
+
+    selects_in_discover = True
+    """``discover()`` keeps the downloaded episodes whose id is selected; one not on disk (converted and pruned) drops out."""
+    download_selects = True
+    """``download()`` fetches only the selected episodes."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
     optimized_layers: ClassVar[tuple[str, ...]] = (POSE_LAYER, paths.PROJECTIONS_LAYER)
@@ -208,7 +211,7 @@ class GsiSixViewDataset(DataforgeDataset[GsiSixViewConfig, Path]):
                 ),
                 column_shares=[2, 3],
             ),
-            rrb.TimePanel(timeline=schema.TIMELINE, state="collapsed"),
+            blueprints.time_panel(),
             collapse_panels=True,
         )
 

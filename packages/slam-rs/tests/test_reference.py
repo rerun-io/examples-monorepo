@@ -27,7 +27,7 @@ from slam_rs.reference import (
 
 def test_benchmarks_hold_ten_msd_eleven_euroc_and_twenty_tum_vi_segments(benchmarks: Benchmarks) -> None:
     assert len(benchmarks.segments) == 41
-    assert sum(segment.dataset_name == "vslam-lab-euroc" for segment in benchmarks.segments) == 11
+    assert sum(segment.dataset_name == "euroc" for segment in benchmarks.segments) == 11
     assert sum(segment.dataset_name == "tum-vi" for segment in benchmarks.segments) == 20
     assert benchmarks.schema_version == 1
 
@@ -48,7 +48,7 @@ def test_the_tiers_are_the_ones_the_plan_names(benchmarks: Benchmarks) -> None:
     assert len(benchmarks.in_tier("smoke")) == 2
     assert len(benchmarks.in_tier("release")) == 3
     assert len(benchmarks.in_tier("listed")) == 5
-    # EuRoC has its own tier, so `--tier listed` runs the same five MSD clips on a catalog without vslam-lab-euroc.
+    # EuRoC has its own tier, so `--tier listed` runs the same five MSD clips on a catalog without euroc.
     assert [segment.segment_id for segment in benchmarks.in_tier("listed")] == [
         "msd-index__MIO_others__MIO04_hand_shooter_hard",
         "msd-index__MIPT_thrill_of_the_fight__MIPT03_thrillofthefight_fight_2",
@@ -236,7 +236,7 @@ def test_malformed_toml_is_refused_with_the_file_name(tmp_path: Path) -> None:
 
 def test_dataset_settings_cover_unlisted_odyssey_and_preserve_holdouts(benchmarks: Benchmarks, settings: SlamConfig) -> None:
     assert {dataset.name for dataset in settings.datasets} == {
-        "msd-index", "msd-g2", "msd-odyssey", "vslam-lab-euroc", "tum-vi", "tartanair-pinhole", "tartanair-fisheye", "insta360",
+        "msd-index", "msd-g2", "msd-odyssey", "euroc", "tum-vi", "tartanair-pinhole", "tartanair-fisheye", "insta360",
     }
     assert sum(segment.hold_out for segment in benchmarks.segments) == 2
     assert {segment.segment_id.split("__")[-1].split("_")[0] for segment in benchmarks.in_tier("release")} == {"MIO07", "MGO07", "MIO14"}
@@ -284,16 +284,16 @@ def test_baseline_duplicates_include_host(settings: SlamConfig, host: str, dupli
 
 def test_euroc_has_its_own_tier_with_every_sequence_and_no_baseline_yet(benchmarks: Benchmarks) -> None:
     """RootSLAM's EMH/EV1/EV2 groups: all eleven sequences in the ``euroc`` tier, with no baseline yet."""
-    euroc: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "vslam-lab-euroc"]
-    assert [segment.segment_id.removeprefix("vslam-lab-euroc__")[:5] for segment in euroc] == [
+    euroc: list[ReferenceSegment] = [segment for segment in benchmarks.segments if segment.dataset_name == "euroc"]
+    assert [segment.segment_id.removeprefix("euroc__")[:5] for segment in euroc] == [
         "MH_01", "MH_02", "MH_03", "MH_04", "MH_05", "V1_01", "V1_02", "V1_03", "V2_01", "V2_02", "V2_03",
     ]
     assert all(segment.tier == "euroc" and not segment.hold_out and segment.baseline == () for segment in euroc)
 
 
 def test_euroc_and_tum_vi_record_the_device_clock_in_video_time(settings: SlamConfig) -> None:
-    """VSLAM-LAB and dataforge's tum-vi keep the benchmark's own stamps on ``video_time``; MSD's are relative to the capture start."""
-    assert {dataset.name for dataset in settings.datasets if dataset.video_time_is_absolute} == {"vslam-lab-euroc", "tum-vi"}
+    """dataforge's euroc and tum-vi keep the dataset's own stamps on ``video_time``; MSD's are relative to the capture start."""
+    assert {dataset.name for dataset in settings.datasets if dataset.video_time_is_absolute} == {"euroc", "tum-vi"}
 
 
 def test_tum_vi_has_its_own_tier_with_rootslams_four_groups_and_no_baseline(benchmarks: Benchmarks) -> None:
@@ -335,7 +335,7 @@ def test_euroc_config_differs_from_msd_only_in_sensor_facts(settings: SlamConfig
     """A pinhole rig has no fisheye circle to mask, its recall patch norms are RootSLAM's EuRoC values, and so are its loop
     gates (Pablo, option a; the values are pinned in config.rs)."""
     msd: dict = json.loads(settings.vio_config_text("msd-g2"))["value0"]
-    euroc: dict = json.loads(settings.vio_config_text("vslam-lab-euroc"))["value0"]
+    euroc: dict = json.loads(settings.vio_config_text("euroc"))["value0"]
     assert {key for key in msd if msd[key] != euroc[key]} == {
         "config.optical_flow_image_safe_radius",
         "config.optical_flow_recall_max_patch_norms",

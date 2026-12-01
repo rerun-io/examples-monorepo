@@ -29,8 +29,6 @@ class UmetrackConfig(FrameLimitedConfig):
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "umetrack/raw_data")
     """Raw recording root, the source repository's ``raw_data/`` inside the dataset directory; ``download()`` fills it and conversion only reads it."""
-    sequences: tuple[str, ...] | None = None
-    """Domain/interaction/split/user/recording keys; None selects all."""
     only_layers: tuple[str, ...] | None = None
     """Convert only these layers, e.g. ``base projections`` to apply the upright turn: hand_pose and hand_mesh are world-space and
     do not change with it. None converts every layer."""
@@ -38,6 +36,11 @@ class UmetrackConfig(FrameLimitedConfig):
 
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""
+
+    selects_in_discover = True
+    """``discover()`` takes exact sequence keys and fails on one it cannot find."""
+    download_selects = True
+    """``download()`` fetches only the selected sequences."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
 
