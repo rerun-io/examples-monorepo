@@ -18,6 +18,16 @@ identity `aria_gen2_pilot__<seq>`. Properties: `property:capture:source_resoluti
 
 ## Get the raw data
 
+### Access
+
+Manual, about 5 minutes; the links last about a month.
+
+1. Open <https://www.projectaria.com/datasets/gen2pilot/>, sign in with a Meta account and accept the terms.
+2. Download `AriaGen2PilotDataset_download_urls.json` and keep it outside the repository (mode 600); it is a secret.
+3. Check: `pixi run -e dataforge dataforge-download --list-remote aria_gen2_pilot --url-file <URL file>` lists 12 sequences.
+4. Renew when `download` reports an expired link: repeat steps 1-2 (a fresh file lists the same bytes).
+
+
 Download `AriaGen2PilotDataset_download_urls.json` from
 https://www.projectaria.com/datasets/gen2pilot/ (its signed links expire after about a month; a fresh file lists the
 same bytes), then:

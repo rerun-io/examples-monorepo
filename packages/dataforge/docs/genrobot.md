@@ -38,6 +38,17 @@ and the action lanes (bottom left), the six fisheye views with the projected bod
 
 ## Get the raw data
 
+### Access
+
+Manual; Hugging Face grants access per account, sometimes after a review.
+
+1. Open <https://huggingface.co/datasets/genrobot2025/Gen-HumanWholeBody> while signed in with the account whose token
+   dataforge uses, and request access.
+2. Log that account in on the machine: `hf auth login` (or `HF_TOKEN` in `~/.secrets.env`).
+3. Check: `hf download genrobot2025/Gen-HumanWholeBody README.md --repo-type dataset` succeeds, and one MCAP does not
+   answer 403 "not in the authorized list" (listing works without access; the MCAPs do not).
+
+
 ```bash
 pixi run -e dataforge --frozen dataforge-download genrobot      # writes data/raw/genrobot/manifest.json
 # rrds go to data/dataforge/rrd in the package, on local disk, never the NAS; DATAFORGE_OUTPUT_ROOT overrides it.

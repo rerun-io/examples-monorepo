@@ -117,13 +117,18 @@ layers answer different questions and never borrow from each other.
   estimated after ingest. Everything else about provenance (source file, model,
   version, parameters) goes in the layer's property group and in static
   `AnyValues` on the entity.
-- Each entity is written by exactly one layer. Root statics that other layers
-  depend on (`ViewCoordinates`, the `AnnotationContext` of §6) are written by the
-  base layer.
+- Each component of an entity is written by exactly one layer. Two layers may
+  write one entity: base writes a rig node's static `AnyValues` and the gt layer its
+  temporal `world_T_rig`; a `sensor_metadata` layer adds calibration components to
+  an `imu_NN` node base declares. Root statics that other layers depend on
+  (`ViewCoordinates`, the `AnnotationContext` of §6) are written by the base layer.
 - The base layer carries the source's metadata as property groups named for what
-  they describe (`capture`, `episode`). Every other layer carries exactly one
-  property group named after the layer, so `property:<layer>:*` always says which
-  file produced it. A layer that carries only properties is not a layer.
+  they describe (`capture`, `episode`). Every other layer carries at most two: one
+  named after the layer (what it holds; optional when there is nothing to state) and
+  `run_<layer>`, the run record the shared writer adds to every layer (command,
+  commit, host, wall time). So `property:<layer>:*` and `property:run_<layer>:*`
+  always say which file produced a value. A layer that carries only properties is
+  not a layer. `dataforge-check-paths` checks these rules on a segment's files.
 - A layer that re-renders shipped numbers without changing them stays under `gt`
   (a mesh skinned from shipped joint angles, an asset placed by a shipped pose).
   A layer that changes numbers or adds model output writes under

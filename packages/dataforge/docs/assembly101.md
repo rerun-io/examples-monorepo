@@ -38,6 +38,15 @@ coverage and action/hand availability. Exo source images are 1920×1080, stored 
 
 ## Get the raw data
 
+### Access
+
+Manual, once; only the annotations are gated.
+
+1. Open <https://huggingface.co/datasets/cvml-nus/assembly101> while signed in to Hugging Face and accept the terms.
+2. Log that account in on the machine: `hf auth login` (or `HF_TOKEN` in `~/.secrets.env`).
+3. Check: `hf download cvml-nus/assembly101 README.md --repo-type dataset` succeeds (without access `dataforge-download` prints `no annotations` and conversion writes no actions layer).
+
+
 ```bash
 export DATAFORGE_RAW_ROOT=/path/to/raw      # the dataset lands in $DATAFORGE_RAW_ROOT/assembly101
 pixi run -e dataforge dataforge-download --list-remote assembly101        # JSON lines: key, size_bytes, files

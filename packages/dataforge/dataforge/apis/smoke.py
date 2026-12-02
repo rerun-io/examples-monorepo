@@ -25,6 +25,8 @@ class Config:
     """gRPC URL of the catalog the sample is registered into; deliberately no default, so a smoke run never lands on a shared one."""
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset to smoke; its ``smoke_sequences`` replace any ``--sequences``."""
+    keep_raw: bool = False
+    """Keep the sample's raw files after convert (re-converting while iterating on a converter skips the download)."""
 
 
 def main(config: Config) -> None:
@@ -35,7 +37,7 @@ def main(config: Config) -> None:
     fetched: DataforgeDatasetConfig = sample if dataset.download_selects else replace(sample, sequences=None)
     steps: list[tuple[str, Callable[[], object]]] = [
         ("download", lambda: download.main(download.Config(dataset=fetched))),
-        ("convert", lambda: convert.main(convert.Config(dataset=sample))),
+        ("convert", lambda: convert.main(convert.Config(dataset=sample, keep_raw=config.keep_raw))),
     ]
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
         command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", sample.name, "--sequences", *sample.smoke_sequences]
