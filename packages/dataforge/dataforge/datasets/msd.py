@@ -41,7 +41,7 @@ Each sequence becomes a ``base`` rrd (video, IMU, magnetometer), a ``gt`` rrd
 (``world_T_rig`` at the full ~1 kHz rate, plus its path and trail) and a
 ``gt.csv`` sidecar, all under one recording id, following the rule in
 ``packages/dataforge/README.md#the-layer-rule``. ``--device`` picks the corpus
-*and* the catalog dataset (``msd-index``, ``msd-g2``, ``msd-odyssey``).
+*and* the catalog dataset (``dataforge-msd-index``, ``dataforge-msd-g2``, ``dataforge-msd-odyssey``).
 
 What was measured, what it answered, and why each format decision went the way
 it did is in ``packages/dataforge/docs/msd.md``. Three modules hold what is not
@@ -216,7 +216,7 @@ class MsdConfig(DataforgeDatasetConfig):
     _target: type = field(default_factory=lambda: MsdDataset)
     """Dataset class instantiated by ``setup()``."""
     device: MsdDeviceChoice = "index"
-    """Headset to work on; also the catalog dataset (``msd-<device>``)."""
+    """Headset to work on; also the catalog dataset (``dataforge-msd-<device>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "msd")
     """Raw tree: the listing, the calibration and the selected sequences' archives that ``download`` fetched, plus each
     sequence's extractions and temp mp4s under ``work/`` while it converts. ``dataforge-convert`` deletes a converted
@@ -230,7 +230,7 @@ class MsdConfig(DataforgeDatasetConfig):
 
     @property
     def name(self) -> str:
-        """Catalog dataset and identity ``dataset`` part: one per device layout."""
+        """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per device layout."""
         return f"{self.command}-{self.device}"
 
     @property

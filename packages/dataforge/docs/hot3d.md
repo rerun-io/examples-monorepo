@@ -9,7 +9,7 @@ headset (left); the RGB and both SLAM cameras with the projected hands (right).*
 
 HOT3D CDN release `v4.0.0`: <https://www.projectaria.com/datasets/hot3D/>.
 
-Catalog names are `hot3d-aria` and `hot3d-quest3`; recording identities are
+Catalog names are `dataforge-hot3d-aria` and `dataforge-hot3d-quest3`; recording identities are
 `hot3d-<device>__<sequence>`. Samples are registered by the driver as
 `hot3d-aria-sample` and `hot3d-quest3-sample`.
 `property:capture:source_resolution` preserves each native stream's resolution,

@@ -14,7 +14,7 @@ motion-capture ground truth. dataforge converts the raw ASL tree directly (`data
 ## Source
 
 - TUM's per-sequence `dataset-<name>_512_16` release, in ETH ASL's `mav0/` format plus a `dso/` directory.
-- Catalog name `tum-vi`. A sequence becomes the recording `tum-vi__<name>` (`room1`, `magistrale4`, ...).
+- Catalog name `dataforge-tum-vi`. A sequence becomes the recording `tum-vi__<name>` (`room1`, `magistrale4`, ...).
 - Capture properties: `sequence`, `num_frames`, `duration_s`, `unpaired_cam0`, `unpaired_cam1` and `clock_source`.
 
 ## Get the raw data

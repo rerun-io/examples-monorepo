@@ -11,7 +11,7 @@
   sign-in. `https://public.rrd.store/RoboCap-10k/manifest.parquet` (202 MB) lists every episode with its
   `rrd_key`, `rrd_bytes`, `rrd_sha256`, `duration_s`, `task`, `hf_shard` and `hf_episode_index`; each episode is one
   rrd at `https://public.rrd.store/<rrd_key>` (plain GET; the bucket cannot be listed).
-- Catalog dataset `gsi-robocap`; one segment per episode, recording id `gsi-robocap__<episode_id>`.
+- Catalog dataset `dataforge-gsi-robocap`; one segment per episode, recording id `gsi-robocap__<episode_id>`.
 - An episode rrd (rerun-sdk 0.38, application `gsi-oss-six-view`, recording id = episode id) holds what the partner
   release (`docs/gsi-six-view.md`) split into `hands.rrd` and `slam.rrd`, minus the hand vertices, plus timed captions,
   a dense-caption record, a per-frame yield index, provenance and calibration JSON and a SLAM clip report. The

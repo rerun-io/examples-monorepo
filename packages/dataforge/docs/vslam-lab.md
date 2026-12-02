@@ -12,7 +12,7 @@
   VSLAM-LAB's `download-sequence` task fetches the tree; `dataforge-download vslam-lab` only verifies it and, on EuRoC,
   extracts the ground truth.
 - One converter, `datasets/vslam_lab.py`, reads that layout through the readers in `datasets/vslam_lab_source.py`.
-  `--benchmark` picks the VSLAM-LAB directory and the catalog dataset `vslam-lab-<benchmark>`: `rgbdtum` (`RGBDTUM`),
+  `--benchmark` picks the VSLAM-LAB directory and the catalog dataset `dataforge-vslam-lab-<benchmark>`: `rgbdtum` (`RGBDTUM`),
   `7scenes` (`7SCENES`), `kitti` (`KITTI`) and `euroc` (`EUROC`). Each `BENCHMARKS` entry declares the camera,
   depth and IMU counts, the ground-truth file, the world up axis and where the rig looks.
 - Recording identity: `vslam-lab-<benchmark>__<sequence>`. Layers: `base`, `gt` and, where `calibration.yaml` has

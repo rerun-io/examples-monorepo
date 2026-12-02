@@ -12,7 +12,7 @@ cameras and the IMU noise model (`dataforge/robocap_kalibr.py`). The captures ar
 ## Source
 
 - The corpus is our own recordings, copied from the caps. There is no upstream release.
-- Catalog name `robocap`. Recording id `robocap__<serial>__s<session, 8 digits>`.
+- Catalog name `dataforge-robocap`. Recording id `robocap__<serial>__s<session, 8 digits>`.
 - One recording is one session. The recorder rolls every stream to new files every ~10 minutes (a segment).
   `convert` merges all segments of a session on the shared device clock. It remuxes the video; it does not re-encode.
 - The converter accepts only caps that `CAPS` lists by serial (Cap A, Cap B). Each cap has its own factory calibration
