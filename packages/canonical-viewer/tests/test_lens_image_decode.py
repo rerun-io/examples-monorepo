@@ -94,7 +94,7 @@ def reports(viewer: ViewerClient, view: rrb.View, timeout_s: float = 10.0) -> li
 
 def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_path: Path) -> None:
     behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
-    names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "near", "far"]
+    names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "cornered", "near", "far"]
     views: dict[str, rrb.Spatial3DView] = {
         name: rrb.Spatial3DView(
             origin=f"/{name}",
@@ -125,9 +125,13 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     for name in names:
         if name == "unsized":
             camera(rec, f"/{name}/cam", principal_point=(49.5, 99.5), resolution=False)
+        elif name == "cornered":
+            # No resolution and the principal point at the image's corner: twice it is no size at all.
+            camera(rec, f"/{name}/cam", principal_point=(0.0, 0.0), resolution=False)
         else:
             camera(rec, f"/{name}/cam")
     rec.log("/unsized/cam/image", rr.EncodedImage(contents=split_png(0.3), media_type="image/png"), static=True)
+    rec.log("/cornered/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
     for name in ("near", "far"):
         rec.log(f"/{name}/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
     for frame, colour in ((1, (255, 0, 0)), (2, (0, 0, 255))):
@@ -165,6 +169,8 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
         axis: tuple[int, int, int] = centre(shots["unsized"])
         if not (axis[0] > 150 and axis[2] < 80):
             failures.append(f"unsized: the optical axis shows {axis}, not the image's left part: the image size is wrong")
+        if red_pixels(shots["cornered"]) < 500:
+            failures.append("cornered: an image without a resolution whose principal point is at (0, 0) is not drawn")
         near, far = red_pixels(shots["near"]), red_pixels(shots["far"])
         if not (near > 500 and 3.0 < far / max(near, 1) < 5.0):
             failures.append(f"image area {near} px at the logged distance 1, {far} px at the frustum's override 2: it must grow 4x")

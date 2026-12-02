@@ -441,16 +441,25 @@ impl LensImage<'_> {
         let world_from_rdf = world_from_cam
             * DAffine3::from_mat3(camera.rdf_from_cam.transpose())
             * DAffine3::from_scale(DVec3::splat(distance));
-        if let Err(err) = crate::surface::check_size(camera.size) {
-            return report(format!("{entity}: {err}"));
-        }
-        // Not decoded while off screen: last frame's eye against the surface's box (the rays at unit distance).
-        let surface = ctx
-            .viewer_ctx
-            .store_context
-            .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size));
-        let corners: Vec<DVec3> = surface
-            .bbox
+        // Not decoded while off screen: last frame's eye against the surface's box (the rays at unit distance). Without a
+        // logged resolution the image's extent is not known before decoding: the whole sphere of rays stands in.
+        let surface = if camera.size_logged {
+            if let Err(err) = crate::surface::check_size(camera.size) {
+                return report(format!("{entity}: {err}"));
+            }
+            Some(
+                ctx.viewer_ctx
+                    .store_context
+                    .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size)),
+            )
+        } else {
+            None
+        };
+        let bbox = surface.as_ref().map_or_else(
+            || re_math::BoundingBox::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
+            |surface| surface.bbox,
+        );
+        let corners: Vec<DVec3> = bbox
             .corners()
             .iter()
             .map(|c| world_from_rdf.transform_point3(c.as_dvec3()))
@@ -468,12 +477,12 @@ impl LensImage<'_> {
         if let Err(err) = crate::surface::check_size(size) {
             return report(format!("{entity}: {err}"));
         }
-        let surface = if size == camera.size {
-            surface
-        } else {
-            ctx.viewer_ctx
+        let surface = match surface {
+            Some(surface) if size == camera.size => surface,
+            _ => ctx
+                .viewer_ctx
                 .store_context
-                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size))
+                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size)),
         };
         if surface.triangles.is_empty() {
             return;
