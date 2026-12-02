@@ -89,3 +89,26 @@ fn fisheye624_inverse_rejects_the_excluded_horizon() {
         Err(UnprojectError::OutsideDomain)
     );
 }
+
+#[test]
+fn fisheye624_domain_ends_strictly_before_an_interior_fold() {
+    // r(theta) = theta (1 - theta^2 / 2) turns at theta = sqrt(2 / 3), 47 degrees: the writer's domain is
+    // theta < theta_max (simplecv `project_fisheye62`), so the fold ray itself and the rim pixel are outside.
+    let camera = Fisheye624::fisheye62(
+        [100.0f64, 100.0, 0.0, 0.0],
+        [-0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0],
+    )
+    .unwrap();
+    let fold = camera.max_angle();
+    assert!((fold - (2.0f64 / 3.0).sqrt()).abs() < 1e-9, "{fold}");
+    let ray = |theta: f64| [theta.sin(), 0.0, theta.cos()];
+    assert!(camera.project(ray(fold - 1e-6)).is_ok());
+    assert_eq!(
+        camera.project(ray(fold)),
+        Err(ProjectionReject::OutsideDomain)
+    );
+    let rim = 100.0 * fold * (1.0 - 0.5 * fold * fold);
+    assert!(camera.unproject([rim - 1e-3, 0.0]).is_ok());
+    assert!(camera.unproject([rim, 0.0]).is_err());
+}
