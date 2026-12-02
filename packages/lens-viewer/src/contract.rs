@@ -199,12 +199,18 @@ fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
     let mut roots = sign_changes(&g);
     roots.extend(sign_changes(&den));
     // A pole of even order (the denominator only touches zero, at a root of its derivative) ends the branch too; the
-    // numerator may share it and hide it from `g`. "Zero" is within Horner's rounding bound at that point.
+    // numerator may share it and hide it from `g`. A candidate is a pole when the denominator is zero there within
+    // Horner's rounding bound and the radial factor `num / den` blows up toward it from both sides (about 100-fold
+    // from 1e-2 s to 1e-4 s away at a pole); a factor that stays bounded there (a tiny positive minimum shared with the
+    // numerator) is no pole.
+    let horner = |p: &[f64], s: f64| p.iter().rev().fold(0.0, |v, c| v * s + c);
+    let factor = |s: f64| (horner(&num, s) / horner(&den, s)).abs();
     roots.extend(sign_changes(&dden).into_iter().filter(|&s| {
-        let (value, scale) = den.iter().rev().fold((0.0_f64, 0.0_f64), |(v, m), c| {
-            (v * s + c, m * s.abs() + c.abs())
-        });
-        value.abs() <= 16.0 * f64::EPSILON * scale
+        let scale = den.iter().rev().fold(0.0, |m, c| m * s + c.abs());
+        horner(&den, s).abs() <= 16.0 * f64::EPSILON * scale
+            && [-1.0, 1.0].iter().all(|side| {
+                factor(s * (1.0 + side * 1e-4)) > 10.0 * factor(s * (1.0 + side * 1e-2))
+            })
     }));
     roots.sort_by(f64::total_cmp);
     roots.into_iter().find(|&s| s > 0.0).map(f64::sqrt)
@@ -550,6 +556,24 @@ mod tests {
         assert!(lens.project([0.99, 0.0, 1.0]).is_some());
         assert_eq!(lens.project([2.0, 0.0, 1.0]), None);
         assert_eq!(lens.project([-2.0, 0.0, 1.0]), None);
+    }
+
+    #[test]
+    fn a_brown_conrady_denominator_with_a_tiny_positive_minimum_is_no_pole() {
+        // t = 2^-45, k1 k2 k3 = -4 4 t, k4 k5 k6 = -4 4 t (Codex's probe): numerator and denominator are both
+        // (1 - 2 s)^2 + t s^3, so the radial factor is one everywhere, though the denominator dips to 2^-48 at s = 1/2.
+        let t = 2.0_f64.powi(-45);
+        let lens = Lens::new(
+            [100.0, 100.0, 50.0, 50.0],
+            "brown_conrady",
+            &[-4.0, 4.0, 0.0, 0.0, t, -4.0, 4.0, t],
+        )
+        .unwrap();
+        let pixel = lens.project([1.0, 0.0, 1.0]).unwrap();
+        assert!(
+            (pixel[0] - 150.5).abs() < 1e-9 && (pixel[1] - 50.5).abs() < 1e-9,
+            "{pixel:?}"
+        );
     }
 
     #[test]
