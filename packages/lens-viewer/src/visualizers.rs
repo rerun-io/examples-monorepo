@@ -32,7 +32,6 @@ use crate::segment::{in_image, project_segment};
 use crate::surface::SurfaceCache;
 
 const LINE_RADIUS: Size = Size::ONE_UI_POINT;
-const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
 /// The image radius, in pixels, of a sphere of `radius` metres at `point` (camera frame): how far its pixel moves
 /// when the point moves `radius` across its ray, toward the optical axis first (every contract field is a cone around
@@ -388,12 +387,20 @@ impl VisualizerSystem for LensFrustum {
                     Pinhole::descriptor_image_plane_distance().component,
                 ),
             ));
-            let color = resolved
-                .get_mono::<Color>(Pinhole::descriptor_color().component)
-                .map_or(FRUSTUM_COLOR, Color32::from);
-            let radius = resolved
-                .get_mono::<Radius>(Pinhole::descriptor_line_width().component)
-                .map_or(LINE_RADIUS, |r| Size(*r.0));
+            // Colour and line width as the stock camera visualizer resolves them: logged value, blueprint override,
+            // else the stock fallback (grey, thin), so a lens camera looks like any other camera.
+            let color = Color32::from(
+                resolved.get_mono_with_fallback::<Color>(Pinhole::descriptor_color().component),
+            );
+            let radius = Size(
+                *resolved
+                    .get_mono_with_fallback::<Radius>(Pinhole::descriptor_line_width().component)
+                    .0,
+            );
+            let outline = query
+                .highlights
+                .entity_outline_mask(data.entity_path.hash())
+                .overall;
             if let Err(err) = crate::surface::check_size(size) {
                 output.report_unspecified_source(
                     instruction.id,
@@ -407,12 +414,29 @@ impl VisualizerSystem for LensFrustum {
                 .store_context
                 .memoizer(|cache: &mut SurfaceCache| cache.get(&lens, size));
             let world_from_rdf = world_from_cam * DAffine3::from_mat3(rdf_from_cam.transpose());
-            let at = |v: u32| surface.rays[v as usize] * distance as f32;
+            // Flat at z = distance for a narrow lens (as stock), on the sphere of that radius for a wide one.
+            let at = |v: u32| surface.point(v) * distance as f32;
 
             let mut batch = lines
                 .batch(data.entity_path.to_string())
                 .world_from_obj(world_from_rdf.as_affine3a())
+                .outline_mask_ids(outline)
                 .picking_object_id(PickingLayerObjectId(data.entity_path.hash64()));
+            // Stock's "up" triangle above the image's top edge, where the lens sees that edge: its base spans 40 % to
+            // 60 % of the width, its tip sits a tenth of the width above the edge.
+            let [w, _] = size;
+            let top = |u: f64| lens.unproject([u, 0.0]).map(|r| DVec3::from(r) / r[2]);
+            if let (Some(a), Some(b)) = (top(0.4 * w), top(0.6 * w)) {
+                let tip = (a + b) / 2.0 - DVec3::Y * a.distance(b) / 2.0;
+                let place = |p: DVec3| {
+                    let p = if surface.planar { p } else { p.normalize() };
+                    (p * distance).as_vec3()
+                };
+                batch
+                    .add_strip([place(a), place(tip), place(b)].into_iter())
+                    .color(color)
+                    .radius(radius);
+            }
             for rim in &surface.rims {
                 let closed: Vec<Vec3> = rim.iter().chain(rim.first()).map(|&v| at(v)).collect();
                 batch
@@ -462,6 +486,8 @@ impl VisualizerSystem for LensFrustum {
                 // A depth at the pointer is the z of the hovered point; along the ray that is z / dir.z.
                 let near = if pos.z > 0.0 && pos.z.is_finite() && dir.z > 1e-6 {
                     f64::from(pos.z) / dir.z
+                } else if surface.planar && dir.z > 1e-6 {
+                    distance / dir.z // ends on the flat surface at z = distance
                 } else {
                     distance
                 };
@@ -512,6 +538,60 @@ impl VisualizerSystem for LensFrustum {
             .with_draw_data([lines.into_draw_data()?.into()])
             .with_visualizer_data(bounds))
     }
+}
+
+/// The visualizers that draw a camera in 3D: stock's frustum and the lens frustum.
+const CAMERA_VISUALIZERS: [&str; 2] = ["Cameras", "LensFrustum"];
+
+/// Stock's fallback for `TransformAxes3D:axis_length`, extended to lens cameras: a camera drawn by either frustum
+/// visualizer gets axes half its image-plane distance long; anything else gets 5 % of the scene's size, else 0.3.
+/// (Stock looks only for its own camera visualizer, so a lens camera's axes came out at the scene-size length.)
+pub(crate) fn register_axis_length(registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>) {
+    use re_sdk_types::archetypes::TransformAxes3D;
+    use re_sdk_types::components::AxisLength;
+    use re_viewer_context::ViewStateExt as _;
+    registrator.register_fallback_provider(
+        TransformAxes3D::descriptor_axis_length().component,
+        |ctx| {
+            let query_result = ctx.viewer_ctx().lookup_query_result(ctx.view_ctx.view_id);
+            let camera = query_result
+                .tree
+                .lookup_result_by_path(ctx.target_entity_path.hash())
+                .cloned()
+                .and_then(|data_result| {
+                    let instruction = data_result
+                        .visualizer_instructions
+                        .iter()
+                        .find(|i| CAMERA_VISUALIZERS.contains(&i.visualizer_type.as_str()))?
+                        .clone();
+                    Some(
+                        data_result
+                            .latest_at_with_blueprint_resolved_data::<Pinhole>(
+                                ctx.view_ctx,
+                                &ctx.query,
+                                Some(&instruction),
+                            )
+                            .get_mono_with_fallback::<ImagePlaneDistance>(
+                                Pinhole::descriptor_image_plane_distance().component,
+                            ),
+                    )
+                });
+            if let Some(distance) = camera {
+                return AxisLength::from(f32::from(distance) * 0.5);
+            }
+            if let Ok(state) = ctx.view_state().downcast_ref::<SpatialViewState>() {
+                let scene = state
+                    .bounding_boxes
+                    .region_of_interest_smoothed
+                    .size()
+                    .length();
+                if scene.is_finite() && scene > 0.0 {
+                    return AxisLength::from(scene * 0.05);
+                }
+            }
+            AxisLength::from(0.3)
+        },
+    );
 }
 
 #[cfg(test)]
