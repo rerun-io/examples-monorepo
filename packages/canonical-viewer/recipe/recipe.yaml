@@ -28,6 +28,22 @@ source:
     target_directory: depth-video-viewer
     filter:
       exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  # lens-viewer is a member of rust/'s workspace; it reaches kornia-staging-3d by path. Only the root manifest (the
+  # workspace its crates inherit from) and the two crates it builds: pixi fingerprints every file under a path source.
+  - path: ../../lens-viewer
+    target_directory: lens-viewer
+    filter:
+      exclude: ["**/target/**", "data/**", ".pixi/**", "**/__pycache__/**", ".pytest_cache/**", ".ruff_cache/**"]
+  - path: ../../kornia-staging/Cargo.toml
+    target_directory: kornia-staging
+  - path: ../../kornia-staging/crates/kornia-staging-3d
+    target_directory: kornia-staging/crates/kornia-staging-3d
+    filter:
+      exclude: ["**/target/**"]
+  - path: ../../kornia-staging/crates/kornia-staging-algebra
+    target_directory: kornia-staging/crates/kornia-staging-algebra
+    filter:
+      exclude: ["**/target/**"]
 
 build:
   # Raise for every change to the extensions or patches at the same Rerun tag.

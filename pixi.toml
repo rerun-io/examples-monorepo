@@ -2163,16 +2163,18 @@ cwd = "packages/canonical-viewer"
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
 
 # lens-viewer (packages/lens-viewer): the lens contract reader the canonical viewer's lens extension builds on.
+# It is a member of the canonical workspace (rust/Cargo.toml): built against the patched checkout it ships with.
 [feature.canonical-viewer.tasks.lens-viewer-rust-check]
-cmd = "cargo-fmt -- --check && cargo-clippy clippy --locked --all-targets -- -D warnings && cargo test --locked"
-cwd = "packages/lens-viewer"
+cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p lens-viewer -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target -p lens-viewer --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target -p lens-viewer"
+depends-on = ["canonical-viewer-prepare"]
+cwd = "packages/canonical-viewer"
 description = "Check lens-viewer's Rust formatting, run Clippy and its unit lane"
 
 [feature.canonical-viewer.tasks.lens-viewer-writer-parity]
-cmd = "cargo test --locked --test writer_parity -- --ignored"
-env = { LENS_WRITER_CASES = "target/writer_cases.json" }
-cwd = "packages/lens-viewer"
-depends-on = [{ task = "lens-viewer-writer-cases", environment = "dataforge" }]
+cmd = "cargo test --locked --manifest-path rust/Cargo.toml --target-dir target -p lens-viewer --test writer_parity -- --ignored"
+env = { LENS_WRITER_CASES = "../lens-viewer/target/writer_cases.json" }
+cwd = "packages/canonical-viewer"
+depends-on = ["canonical-viewer-prepare", { task = "lens-viewer-writer-cases", environment = "dataforge" }]
 description = "Project every logged lens model through lens-viewer and its writer's Python code; needs the NAS recordings"
 
 # The canonical web viewer (rust/crates/web) in the stock /rerun-viewer/<version>/ layout.
