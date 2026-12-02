@@ -1,4 +1,5 @@
 {
   "libnvinfer": "tensorrt-cu13-libs",
-  "gradio-rerun-canonical": "gradio-rerun"
+  "gradio-rerun-canonical": "gradio-rerun",
+  "torchcodec": "torchcodec"
 }

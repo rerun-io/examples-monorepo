@@ -152,7 +152,7 @@ def test_decode_backend_names_nvdec() -> None:
 
 
 def test_decode_backend_names_the_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An input that NVDEC rejects (e.g. H.264 4:4:4) is visibly on the slow path in the run summary."""
+    """A stream that NVDEC rejects is visibly on the slow path in the run summary."""
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", types.SimpleNamespace(VideoDecoder=_FallbackDecoder))
     monkeypatch.setattr(torch.cuda, "set_device", lambda _index: None)
     with pytest.warns(RuntimeWarning):

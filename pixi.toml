@@ -42,7 +42,6 @@ pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
@@ -91,7 +90,6 @@ pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
@@ -207,7 +205,7 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 # A constraint: applies only where an environment already pulls ffmpeg.
 [feature.ffmpeg.constraints]
-# 9.0, not 9.1: ffmpeg 9.1 builds need libjxl 0.13; the torch 2.12 envs hold 0.12.
+# 9.0, not 9.1: ffmpeg 9.1 builds need libjxl 0.13; libopencv 5.0 and colmap-caspar (on torch 2.12's abseil) hold 0.12.
 ffmpeg = "9.0.*"
 
 # ─── ide feature (standalone dev env for Zed/IDE tooling) ────────────────────
@@ -573,9 +571,6 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.monoprior-catalog.dependencies]
 # The rerun dataloader extra comes from rerun-prerelease.
 av = ">=18"
-# conda-forge anyio 4.15.0 declares typing_extensions >=4.5 but imports typing_extensions.sentinel (4.16),
-# which the workspace's <4.16 cap excludes; gradio's fastapi then fails at import.
-anyio = "<4.15"
 
 [feature.monoprior-catalog.tasks.monoprior-stereo-catalog]
 cmd = "python tools/apps/stereo_catalog.py"
@@ -615,6 +610,8 @@ onnx = "*"
 
 [feature.prompt-da.activation.env]
 PACKAGE_DIR = "packages/prompt-da"
+# The raw ARKitScenes decoder (torchcodec) runs only in the prompt-da-stream envs, which typecheck it.
+PYREFLY_EXTRA_ARGS = "--project-excludes=src/rerun_prompt_da/apis/prompt_da_arkitscenes_raw.py"
 
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
 [feature.prompt-da-demo]
@@ -671,10 +668,13 @@ imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-ffmpeg = "*"
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
+
+# Listed before prompt-da in its environments, so this (empty) value wins and the raw decoder is typechecked here.
+[feature.prompt-da-stream.activation.env]
+PYREFLY_EXTRA_ARGS = ""
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes]
 cmd = "python tools/catalog_promptda.py"
@@ -761,7 +761,6 @@ depth-png = { path = "packages/depth-png" }
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-ffmpeg = "*"
 # torch.cuda.utilization() backend for the IO-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -1049,8 +1048,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.posekit-egohand.dependencies]
 hydra-core = "*"
-python-dateutil = "<3"
-anyio = "<4.15"
 
 [feature.posekit-egohand.pypi-dependencies]
 warp-lang = "==1.11.1"
@@ -1102,16 +1099,12 @@ warp-lang = "==1.11.*"
 platforms = ["linux-64"]
 
 [feature.posekit-body.dependencies]
-# The posekit-egohand holds: s3fs needs python-dateutil <3, AnyIO <4.15 keeps typing_extensions.
-python-dateutil = "<3"
-anyio = "<4.15"
 # SAM2-streaming (the posekit feature) passes version_base="1.2", which Hydra 1.4 rejects; this solve picked 1.4.0rc1.
 hydra-core = "<1.4"
 audioop-lts = "*"
 pydub = "*"
 open3d = ">=0.19.0,<0.20"
 h5py = ">=3.11"
-fsspec = ">=2025.3,<=2026.2.0"
 
 [feature.posekit-body.pypi-dependencies]
 monopriors = { path = "packages/monoprior", editable = true }
@@ -1363,6 +1356,7 @@ python-dateutil = "<3"
 [feature.selfcap-soma.pypi-dependencies]
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+# dataforge imports simplecv (dataforge.writing); editable like every workspace package.
 simplecv = { path = "packages/simplecv", editable = true }
 selfcap-soma = { path = "packages/selfcap-soma", editable = true }
 
@@ -1697,7 +1691,7 @@ depth-png = { path = "packages/depth-png" }
 # The map surface: keyframes re-fused into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
 tsdf-rs = { path = "packages/tsdf-rs" }
 python = "3.12.*"
-ffmpeg = ">=7.1.0"
+ffmpeg = "*"  # simplecv.rerun_log_utils.log_video transcodes through the FFmpeg CLI
 open3d = ">=0.19.0,<0.20"
 # mkl 2026 (forced by cuda13/torch-2.12) breaks faiss's mkl builds (.so.2 vs
 # .so.3 soname clash). Routing BLAS through OpenBLAS drops mkl entirely; GPU
@@ -1866,7 +1860,6 @@ cmake = "*"
 pkg-config = "*"
 numpy = "*"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 av = "*"
 py-opencv = "*"
 huggingface_hub = "*"
@@ -2370,11 +2363,6 @@ description = "Build the lietorch-mojo extension (CPU + GPU kernels for the loca
 inputs = ["packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/lietorch-mojo/lietorch_mojo/_lietorch_mojo_backends.so"]
 
-# typecheck imports the built module, so the gate builds it first (as feature.mast3r-slam.tasks.gate does).
-[feature.lietorch-mojo-pkg.tasks.gate]
-depends-on = ["_lietorch-mojo-build", "lint", "typecheck", "deadcode", "tests", "tests-integration"]
-description = "Build the extension, then run the author pre-merge checks for the package"
-
 # The documented manual build (packages/lietorch-mojo/README.md); consumers depend on the hidden _lietorch-mojo-build.
 [feature.lietorch-mojo-pkg.tasks.lietorch-mojo-build]
 depends-on = ["_lietorch-mojo-build"]
@@ -2415,11 +2403,6 @@ cwd = "packages/sam2-streaming"
 description = "Build SAM 2's connected-components kernel in Mojo (GPU kernels for the local GPU)"
 inputs = ["packages/sam2-streaming/sam2/mojo/*.mojo", "packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/sam2-streaming/sam2/_sam2_mojo.so"]
-
-# typecheck imports the built kernel, so the gate builds it first.
-[feature.sam2-streaming.tasks.gate]
-depends-on = ["sam2-mojo-build", "lint", "typecheck", "deadcode", "tests", "tests-integration"]
-description = "Build the Mojo kernel, then run the author pre-merge checks for the package"
 
 [feature.sam2-streaming.tasks.tests]
 cmd = "cd $PACKAGE_DIR && pytest -q"
@@ -2987,7 +2970,6 @@ pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 scipy = "*"
 tqdm = "*"
 # simplecv declares it, and the conda build spares uv a Rust source build.
@@ -3205,7 +3187,7 @@ platforms = ["linux-64"]
 python = "3.12.*"
 # Depth PNG encode/decode (Up filter, Rust): packages/depth-png.
 depth-png = { path = "packages/depth-png" }
-ffmpeg = ">=8.1"
+ffmpeg = "*"  # ingest/mov.py and the modal jobs run the FFmpeg CLI (av1_nvenc)
 imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
@@ -3283,7 +3265,6 @@ imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-ffmpeg = "*"
 einops = "*"
 # gsplat 1.6.0 (upstream v1.6.0 commit c3d59bbb, not on PyPI) prebuilt on the ai-demos channel
 # for cuda 13.0 / torch 2.12 / py312, linux-64 and linux-aarch64: no source build at install,
@@ -3648,7 +3629,6 @@ python = "3.12.*"
 tyro = ">=0.9.1,<0.10"
 einops = ">=0.8.0,<0.9"
 av = ">=18"
-ffmpeg = "*"
 # torch.cuda.utilization() backend for the data-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -4081,10 +4061,9 @@ description = "Launch the MetricTrail Gradio app: upload a video, watch the run 
 # feature's task.
 [feature.metrictrail.tasks.tests]
 cmd = "pytest -q"
-# The unit tests import the dpvo and vipe Mojo kernels too.
-depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build"]
+depends-on = ["_lietorch-mojo-build"]
 cwd = "packages/metrictrail"
-description = "Build the lietorch-mojo extension and the DPVO and ViPE kernels, then run the package unit tests"
+description = "Build the lietorch-mojo extension, then run the package unit tests"
 
 # The full-pipeline integration test imports lietorch_mojo's Mojo extension and the dpvo and vipe Mojo kernels; this
 # shadows the dev feature's task.
@@ -4539,7 +4518,6 @@ prompt-da = { features = [
     "cuda",
     "prompt-da",
     "prompt-da-demo",
-    "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da", no-default-feature = true }
 prompt-da-dev = { features = [
@@ -4547,7 +4525,6 @@ prompt-da-dev = { features = [
     "cuda",
     "prompt-da",
     "dev",
-    "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da", no-default-feature = true }
 # Catalog-lane env: catalog-common (rerun-pin-free) so rerun-prerelease's pin wins.
@@ -4555,8 +4532,8 @@ prompt-da-stream = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da-stream", no-default-feature = true }
@@ -4564,8 +4541,8 @@ prompt-da-stream-dev = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "dev",
     "torchcodec",
     "ffmpeg",

@@ -7,12 +7,13 @@ import pytest
 import torch
 
 pytest.importorskip("vipe_mojo")
-from vipe_mojo.slam_ext import _PoseSystem
 
 
 @pytest.mark.integration
 def test_device_pose_solve_capture() -> None:
     """A positive definite reduced system and a failed factorization keep CPU semantics."""
+    from vipe_mojo.slam_ext import _PoseSystem
+
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
     ii = torch.tensor([0, 1, 1, 2])
