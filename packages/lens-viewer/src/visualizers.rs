@@ -16,7 +16,9 @@ use re_sdk_types::components::{
     ClassId, Color, ImagePlaneDistance, PinholeProjection, Position3D, Radius,
 };
 use re_view::{AnnotationMapCache, DataResultQuery as _, VisualizerInstructionQueryResults};
-use re_view_spatial::{EntityDepthOffsets, SpatialViewVisualizerData, TransformTreeContext};
+use re_view_spatial::{
+    EntityDepthOffsets, SpatialViewState, SpatialViewVisualizerData, TransformTreeContext,
+};
 use re_viewer::external::re_log_types::Instance;
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
 use re_viewer_context::{
@@ -457,7 +459,27 @@ impl VisualizerSystem for LensFrustum {
                 } else {
                     distance
                 };
-                let (end, far) = ((dir * near).as_vec3(), (dir * near * 10.0).as_vec3());
+                // As stock: the thin part runs far past the scene (ten times its size), so it reaches what the pixel
+                // shows wherever that is; ten times the image-plane distance stopped short of a hand half a metre away.
+                let scene = ctx
+                    .view_state
+                    .as_any()
+                    .downcast_ref::<SpatialViewState>()
+                    .map_or(0.0, |state| {
+                        f64::from(
+                            state
+                                .bounding_boxes
+                                .region_of_interest_smoothed
+                                .size()
+                                .length(),
+                        )
+                    });
+                let length = if scene.is_finite() {
+                    (scene * 10.0).max(near * 10.0)
+                } else {
+                    near * 10.0
+                };
+                let (end, far) = ((dir * near).as_vec3(), (dir * length).as_vec3());
                 batch
                     .add_segment(Vec3::ZERO, end)
                     .color(ray_color)
