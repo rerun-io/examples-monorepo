@@ -15,7 +15,6 @@ WINDOW_S, else its middle WINDOW_S; video samples are fetched from the keyframe 
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
 
-import copy
 import re
 import subprocess
 from collections.abc import Sequence
@@ -37,11 +36,11 @@ from simplecv.catalog_video_codec import wrap_mp4
 
 from dataforge import schema
 from dataforge.video_encoding import nvenc_av1_options, resolve_ffmpeg, run_nvenc
-from dataforge.writing import APPLICATION_ID, blueprint_views
+from dataforge.writing import APPLICATION_ID, blueprint_views, view_rules
 
 PREVIEW_LAYER: str = "preview"
 """Layer name; ``dataforge-register`` publishes the preview card once any segment holds it."""
-PREVIEW_TIMELINE: str = "preview_time"
+PREVIEW_TIMELINE: str = schema.PREVIEW_TIMELINE
 """Timeline of the layer: same values as ``video_time``, only inside the window."""
 PREFIX: str = "/preview"
 """Root of every entity of the layer."""
@@ -201,11 +200,17 @@ def _text(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def card_rules(view: rrb.View) -> list[str]:
-    """A view's content rules with ``$origin`` filled in."""
-    raw: object = view.contents
-    contents: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
-    return [rule.replace("$origin", str(view.origin)) for rule in contents]
+CARD_PANE: re.Pattern[str] = re.compile(r"^/world/rig_(\d+)/cam_(\d+)/pinhole$")
+
+
+def pane_camera(card: rrb.Blueprint) -> PreviewCamera | None:
+    """The camera the card's 2D pane shows: what the preview plays when the dataset sets no ``preview_camera`` (an exo-only
+    dataset has no ego reference camera, and a take without glasses has no ego video)."""
+    for view in blueprint_views(card):
+        match: re.Match[str] | None = CARD_PANE.match(str(view.origin)) if isinstance(view, rrb.Spatial2DView) else None
+        if match is not None:
+            return PreviewCamera(rig=int(match.group(1)), cam=int(match.group(2)))
+    return None
 
 
 def _move_rule(rule: str, pane_pinhole: str | None) -> str:
@@ -216,24 +221,61 @@ def _move_rule(rule: str, pane_pinhole: str | None) -> str:
     return sign + preview_path(path)
 
 
+def _moved_eye(eye: rrb.EyeControls3D) -> rrb.EyeControls3D:
+    """``eye`` tracking the /preview copy of its entity; every other field as it was."""
+    def value(batch: object) -> object:
+        return None if batch is None else batch.as_arrow_array().to_pylist()[0]  # type: ignore[attr-defined]
+
+    tracked: object = value(eye.tracking_entity)
+    return rrb.EyeControls3D(
+        kind=value(eye.kind),  # type: ignore[arg-type]
+        position=value(eye.position),  # type: ignore[arg-type]
+        look_target=value(eye.look_target),  # type: ignore[arg-type]
+        eye_up=value(eye.eye_up),  # type: ignore[arg-type]
+        speed=value(eye.speed),  # type: ignore[arg-type]
+        spin_speed=value(eye.spin_speed),  # type: ignore[arg-type]
+        tracking_entity=None if tracked is None else preview_path(str(tracked)),
+    )
+
+
 def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
-    """The dataset's table card with every path under /preview; a 2D pane plays the preview video instead of its own."""
-    moved: rrb.Blueprint = copy.deepcopy(card)
-    for view in blueprint_views(moved):
+    """The dataset's table card with every path under /preview; a 2D pane plays the preview video instead of its own.
+
+    It edits ``card`` in place (callers pass a freshly built card): ``copy.deepcopy`` turns an eye's arrow fields nullable,
+    and the 0.44 viewer then rejects the whole card. A chase eye tracks the /preview copy of its trail; the trail windows
+    already hold on ``preview_time`` too (``blueprints.cursor_window``).
+    """
+    for view in blueprint_views(card):
+        eye: object = view.properties.get("EyeControls3D")
+        if isinstance(eye, rrb.EyeControls3D) and eye.tracking_entity is not None:
+            view.properties["EyeControls3D"] = _moved_eye(eye)
         pane: str | None = str(view.origin) if isinstance(view, rrb.Spatial2DView) else None
-        view.contents = [_move_rule(rule, pane) for rule in card_rules(view) if not (pane and rule.lstrip("+- ") == f"{pane}/video")]
+        view.contents = [_move_rule(rule, pane) for rule in view_rules(view) if not (pane and rule.lstrip("+- ") == f"{pane}/video")]
         if pane:
             view.contents.append(f"+ {VIDEO}")
         view.origin = PINHOLE if pane else preview_path(str(view.origin))
         view.visualizer_overrides = {preview_path(str(path)): value for path, value in view.visualizer_overrides.items()}
-    return moved
+    return card
+
+
+def without_preview(layout: rrb.Blueprint) -> rrb.Blueprint:
+    """``layout`` with every view, of every kind, dropping the preview layer: preview content is for the table card only.
+
+    The layer copies the card's scene under ``PREFIX`` without the rig pose, so a segment view that selected it would draw a
+    second, static rig at the origin (dataforge-msd-odyssey, 2026-12-02). Edits ``layout`` in place, like ``preview_card``.
+    """
+    for view in blueprint_views(layout):
+        raw: object = view.contents
+        rules: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+        view.contents = [*rules, f"- {PREFIX}/**"]
+    return layout
 
 
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
     selected: set[str] = set()
     for card_view in blueprint_views(card):
-        rules: list[str] = card_rules(card_view)
+        rules: list[str] = view_rules(card_view)
         if isinstance(card_view, rrb.Spatial2DView):  # the pane's 2D children come from the preview camera's pinhole
             pane: str = str(card_view.origin)
             rules = [rule.replace(pane, camera.pinhole) for rule in rules]

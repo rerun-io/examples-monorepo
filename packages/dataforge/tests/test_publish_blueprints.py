@@ -22,7 +22,7 @@ from dataforge import preview, schema  # noqa: E402
 from dataforge.apis import publish_blueprints  # noqa: E402
 from dataforge.datasets.selfcap import SelfcapConfig, SelfcapDataset  # noqa: E402
 from dataforge.logging_toolkit import log_rig_node  # noqa: E402
-from dataforge.writing import blueprint_views, recording_to  # noqa: E402
+from dataforge.writing import blueprint_views, recording_to, view_rules  # noqa: E402
 
 FOUR: str = "selfcap__2025-12-20__25aeb66a__ep001"
 THREE: str = "selfcap__2025-12-21__1dbe8c49__ep002"
@@ -82,10 +82,10 @@ def test_the_preview_card_is_the_table_card_moved_under_preview_once_any_segment
 
     card: rrb.Blueprint = SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1]
     scene, pane = blueprint_views(preview.preview_card(card))
-    source_scene = blueprint_views(card)[0]
+    source_scene = blueprint_views(SelfcapDataset(SelfcapConfig()).catalog_blueprints(entry)[1])[0]  # preview_card edits its card in place
     assert str(scene.origin) == preview.preview_path(str(source_scene.origin)) and str(pane.origin) == preview.PINHOLE
-    assert all(rule.lstrip("+- ").startswith("/preview/") for view in (scene, pane) for rule in preview.card_rules(view))
-    assert f"+ {preview.VIDEO}" in preview.card_rules(pane)
+    assert all(rule.lstrip("+- ").startswith("/preview/") for view in (scene, pane) for rule in view_rules(view))
+    assert f"+ {preview.VIDEO}" in view_rules(pane)
     assert set(scene.visualizer_overrides) == {preview.preview_path(str(path)) for path in source_scene.visualizer_overrides}
 
 

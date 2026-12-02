@@ -548,3 +548,32 @@ def test_capture_column_preserves_duration_nanoseconds() -> None:
     column: rr.TimeColumn = capture_column(stamps)
     assert column.timeline == schema.CAPTURE_TIMELINE
     assert column.as_arrow_array().equals(pa.array([0, 17181303], type=pa.duration("ns")))
+
+
+def test_a_gt_gap_breaks_the_path_and_the_trail(tmp_path: Path) -> None:
+    """Two spans 5 s apart (TUM-VI's ground truth exists only inside the motion-capture room): the whole path is one strip
+    per span, no trail row joins the spans, and the rig track keeps exactly the shipped poses (hiding the rig in a gap
+    empties the 0.44 viewer's 3D views; ``log_gt_path``)."""
+    first: Int64[ndarray, "n"] = np.arange(0, 1_000_000_000, 100_000_000, dtype=np.int64)
+    second: Int64[ndarray, "n"] = first + 6_000_000_000
+    times_ns: Int64[ndarray, "n_poses"] = np.concatenate([first, second])
+    positions_xyz: Float64[ndarray, "n_poses 3"] = np.concatenate([np.zeros((10, 3)), np.full((10, 3), 9.0)])
+    trajectory: GtTrajectory = GtTrajectory(times_ns, positions_xyz, np.tile([0.0, 0.0, 0.0, 1.0], (20, 1)))
+    target: Path = tmp_path / "gt.rrd"
+    with rr.RecordingStream("dataforge", recording_id="gt") as recording:
+        recording.save(target)
+        log_gt_path(recording, 0, trajectory, frame_times_ns=None)
+    store: rrc.ChunkStore = read_back(target)
+
+    trajectory_path: str = schema.trajectory_path(schema.GT_RUN_SOURCE)
+    strips: list[list[list[float]]] = store.reader(index=None, contents=trajectory_path).to_arrow_table().to_pylist()[0][f"{trajectory_path}:LineStrips3D:strips"]
+    assert [{tuple(point) for point in strip} for strip in strips] == [{(0.0, 0.0, 0.0)}, {(9.0, 9.0, 9.0)}]
+    for row in trail_rows(store):
+        assert len({tuple(point) for strip in row for point in strip}) == 1, "no trail row joins the two spans"
+
+    rig: pa.Table = column_rows(store, f"{schema.rig_path(0)}:Transform3D:translation")
+    assert rig.column(0).cast(pa.int64()).to_pylist() == times_ns.tolist()
+
+
+def trail_rows(store: rrc.ChunkStore) -> list[list[list[list[float]]]]:
+    return column_rows(store, f"{schema.trail_path(schema.GT_RUN_SOURCE)}:LineStrips3D:strips").column(1).to_pylist()

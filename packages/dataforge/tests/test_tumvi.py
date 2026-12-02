@@ -23,12 +23,13 @@ from numpy import ndarray
 
 from dataforge import paths, schema
 from dataforge.basalt import CalibratedCamera, Kb4Intrinsics
-from dataforge.datasets.asl import AslDataset, GtSpan, StereoFrames, gt_spans, pair_stereo
+from dataforge.datasets.asl import AslDataset, StereoFrames, pair_stereo
 from dataforge.datasets.asl_tumvi import TumViConfig
 from dataforge.datasets.asl_tumvi_source import read_camchain, read_imu_noise
 from dataforge.datasets.registry import dataset_defaults
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
+from dataforge.logging_toolkit import gt_span_bounds
 
 CAMCHAIN: str = """cam0:
   T_cam_imu:
@@ -239,8 +240,8 @@ def test_stamps_that_do_not_increase_are_refused() -> None:
 
 def test_the_ground_truth_splits_into_spans_at_every_gap_over_one_second() -> None:
     times_ns = np.array([0, 8_000_000, 16_000_000, 3_000_000_000, 3_008_000_000], dtype=np.int64)
-    assert gt_spans(times_ns) == (GtSpan(0, 16_000_000, 3), GtSpan(3_000_000_000, 3_008_000_000, 2))
-    assert gt_spans(np.array([], dtype=np.int64)) == ()
+    assert gt_span_bounds(times_ns) == [(0, 3), (3, 5)]
+    assert gt_span_bounds(np.array([], dtype=np.int64)) == []
 
 
 def test_discover_finds_complete_512_16_sequences_only(tmp_path: Path) -> None:

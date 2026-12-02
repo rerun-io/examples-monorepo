@@ -12,7 +12,8 @@ pixi tasks run with ``cwd = packages/dataforge``):
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
+from datetime import datetime
 from pathlib import Path
 
 from dataforge.identity import SequenceIdentity
@@ -102,6 +103,74 @@ def layer_targets(identity: SequenceIdentity, layers: Sequence[str], *, frame_li
         raise ValueError(f"frame_limit must be positive, got {frame_limit}")
     root: Path = output_root() if frame_limit is None else output_root() / f"preview-first{frame_limit}"
     return {layer: rrd_path(root, layer=layer, identity=identity) for layer in layers}
+
+
+RUN_STAMP: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+"""This process's version stamp: every layer file one forced run rebuilds lands in the same ``v<stamp>/`` directory."""
+
+
+DROPPED: str = ".dropped"
+"""Suffix of a layer's tombstone, ``<dir>/v<stamp>/<segment>.dropped``: a rebuild that no longer has the layer (``drop_layer``)."""
+
+
+def current_version(target: Path) -> Path:
+    """The newest version of a layer file: ``target``, its latest ``<dir>/v<stamp>/<name>`` copy, or a newer tombstone
+    (``DROPPED``); ``target`` itself (which need not exist) when there is none."""
+    versions: list[Path] = sorted(
+        [*target.parent.glob(f"v*/{target.name}"), *target.parent.glob(f"v*/{target.stem}{DROPPED}")], key=lambda path: path.parent.name
+    )
+    return versions[-1] if versions else target
+
+
+def write_target(target: Path, *, force: bool, stamp: str = RUN_STAMP) -> Path:
+    """Where a converter writes the layer file ``target``. A registered rrd is never rewritten in place (a live server holds
+    it open, and over NFS a rewrite or a rename over it leaves the server a stale handle), so:
+
+    * nothing written yet: ``target``;
+    * written, no ``force``: its current version, which exists, so the caller skips it (``writing.should_skip``);
+    * written, ``force``, or dropped since (``drop_layer``): a new version ``<dir>/v<stamp>/<name>`` beside it, which
+      registration takes (``layer_files``).
+    """
+    current: Path = current_version(target)
+    if current.suffix == DROPPED or (current.exists() and force):
+        return target.parent / f"v{stamp}" / target.name
+    return current if current.exists() else target
+
+
+def drop_layer(target: Path, *, stamp: str = RUN_STAMP) -> None:
+    """Mark the layer file ``target`` dropped by this run, if it has a written version: a tombstone in ``v<stamp>/``, so
+    registration stops taking it. The registered file stays; the catalog keeps serving it until the layer is removed there."""
+    if current_version(target).suffix == ".rrd" and current_version(target).exists():
+        tombstone: Path = target.parent / f"v{stamp}" / f"{target.stem}{DROPPED}"
+        tombstone.parent.mkdir(parents=True, exist_ok=True)
+        tombstone.touch()
+
+
+def layer_files(layer_dir: Path, name: str) -> list[Path]:
+    """Dataset ``name``'s rrds in one layer directory (``*``: every dataset's), one per segment (by stem), in segment order.
+
+    A registered rrd is never rewritten in place (a live server holds it open, and over NFS a rewrite leaves it a stale
+    handle), so a rebuild writes ``<layer_dir>/v<stamp>/<segment>.rrd`` beside it; the newest version wins, and a newer
+    tombstone (``drop_layer``) leaves the segment out.
+    """
+    stems: set[str] = {path.stem for pattern in (f"{name}__*.rrd", f"v*/{name}__*.rrd", f"v*/{name}__*{DROPPED}") for path in layer_dir.glob(pattern)}
+    newest: list[Path] = [current_version(layer_dir / f"{stem}.rrd") for stem in sorted(stems)]
+    return [path for path in newest if path.suffix == ".rrd"]
+
+
+def rebuild_target(layer_dir: Path, segment: str, *, force: bool, stamp: str, registered: Set[Path] = frozenset()) -> Path | None:
+    """Where a derived layer's file for ``segment`` goes: the plain ``<layer_dir>/<segment>.rrd`` the first time, ``None``
+    once one exists, and with ``force`` a new version ``<layer_dir>/v<stamp>/<segment>.rrd`` (``layer_files`` takes it).
+
+    Raises:
+        ValueError: If that path is one a catalog has registered (``registered``; a registered file deleted by hand, say).
+    """
+    target: Path = write_target(layer_dir / f"{segment}.rrd", force=force, stamp=stamp)
+    if target.exists():
+        return None
+    if target.resolve() in {path.resolve() for path in registered}:
+        raise ValueError(f"refusing to write {target}: a catalog has registered it, and a registered rrd is never rewritten")
+    return target
 
 
 def require_outside(destinations: Iterable[Path], *, roots: Iterable[Path]) -> None:

@@ -88,6 +88,7 @@ from dataforge.datasets.msd_layers import (
 )
 from dataforge.identity import SequenceIdentity
 from dataforge.video_encoding import require_av1_nvenc, resolve_ffmpeg
+from dataforge.world_up import WorldUpAxis
 
 REVISION: str = "74c07d42d980c55775dd0edc06e58c486b848be1"
 REPO_ID: str = "collabora/monado-slam-datasets"
@@ -174,6 +175,14 @@ sequence and warn rather than re-aiming or reorienting a single rrd out of step
 with the rest.
 """
 
+
+CHASE_DISTANCE_M: float = 1.5
+"""How far the chase eye sits from the trail: a headset played in place moves under a metre."""
+
+FLOOR_M: float = -2.8
+"""Estimated floor height on world +y, where the ground grid lies: the origin of every MSD world sits above the headset.
+The headset's median height in the *09_short_1_updown smoke segments is -1.17 (G2), -1.21 (Index) and -1.19 m (Odyssey);
+less a 1.6 m standing eye height, that is -2.8 m. An estimate: the release ships no floor."""
 
 SMOKE_SEQUENCES: dict[MsdDeviceChoice, str] = {"index": "MIO09_short_1_updown", "g2": "MGO09_short_1_updown", "odyssey": "MOO09_short_1_updown"}
 """Each headset's smoke sequence (``MsdConfig.smoke_sequences``)."""
@@ -264,13 +273,13 @@ def camera_views(num_cameras: int) -> list[rrb.Spatial2DView]:
     return [blueprints.camera_view(f"cam{index}", RIG, index) for index in range(num_cameras)]
 
 
-def build_blueprint(num_cameras: int, *, has_magnetometer: bool, follow: FollowFrame) -> rrb.Blueprint:
+def build_blueprint(num_cameras: int, *, has_magnetometer: bool, world_up: WorldUpAxis) -> rrb.Blueprint:
     """Default layout: the rig in 3D beside a camera grid, over the sensor plots.
 
     Args:
         num_cameras: Cameras the device carries; the grid holds one pane each.
         has_magnetometer: Whether to add the third plot pane.
-        follow: The device's forward and up in the rig frame; it orients the Follow view.
+        world_up: The device's declared world up axis; it orients the chase eye.
 
     Returns:
         The blueprint embedded in every base-layer rrd of this device and
@@ -283,23 +292,23 @@ def build_blueprint(num_cameras: int, *, has_magnetometer: bool, follow: FollowF
         camera_views(num_cameras),
         rig=RIG,
         run_source=schema.GT_RUN_SOURCE,
-        eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+        chase=blueprints.ChaseEye(world_up, CHASE_DISTANCE_M, FLOOR_M),
         plots=plots,
     )
 
 
-def build_table_blueprint(num_cameras: int, *, follow: FollowFrame) -> rrb.Blueprint:
+def build_table_blueprint(num_cameras: int, *, world_up: WorldUpAxis) -> rrb.Blueprint:
     """Segment-table preview card: the 3D rig with no video textures, plus ``cam0``.
 
     Args:
         num_cameras: Cameras the device carries; all but ``cam0``'s video are excluded.
-        follow: The device's forward and up in the rig frame; it orients the Follow view.
+        world_up: The device's declared world up axis; it orients the chase eye.
     """
     return blueprints.table_blueprint(
         num_cameras,
         rig=RIG,
         run_source=schema.GT_RUN_SOURCE,
-        eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+        chase=blueprints.ChaseEye(world_up, CHASE_DISTANCE_M, FLOOR_M),
         front_pane=blueprints.camera_view("cam0", RIG, 0),
     )
 
@@ -383,11 +392,11 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
 
     def default_blueprint(self) -> rrb.Blueprint:
         """Device-wide layout: every sequence of one headset has the same sensors."""
-        return build_blueprint(self.device.num_cameras, has_magnetometer=self.device.has_magnetometer, follow=self.device.follow)
+        return build_blueprint(self.device.num_cameras, has_magnetometer=self.device.has_magnetometer, world_up=self.device.world_up)
 
     def table_blueprint(self) -> rrb.Blueprint:
         """Cheap preview card for the device's segment table."""
-        return build_table_blueprint(self.device.num_cameras, follow=self.device.follow)
+        return build_table_blueprint(self.device.num_cameras, world_up=self.device.world_up)
 
     @property
     def calibration_path(self) -> str:
@@ -427,15 +436,15 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             self.fetch_archives(source, self.sequence_paths(identity, source).archives)
         print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
 
-    def sequence_paths(self, identity: SequenceIdentity, source: MsdSource) -> SequencePaths:
-        """Everywhere this sequence's conversion touches disk, worked out in one place."""
+    def sequence_paths(self, identity: SequenceIdentity, source: MsdSource, *, force: bool = False) -> SequencePaths:
+        """Everywhere this sequence's conversion touches disk, worked out in one place; layer files by ``paths.write_target``."""
         output_root: Path = paths.output_root()
         return SequencePaths(
             archives=tuple(self.config.root / archive_path for archive_path in source.archive_paths),
             work_dir=self.config.root / "work" / source.sequence,
-            target=paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity),
-            gt_target=paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity),
-            metadata_target=paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity),
+            target=paths.write_target(paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity), force=force),
+            gt_target=paths.write_target(paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity), force=force),
+            metadata_target=paths.write_target(paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity), force=force),
             sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
         )
 
@@ -480,7 +489,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         Returns:
             The base rrd path, because that is the layer every dataforge verb keys on.
         """
-        locations: SequencePaths = self.sequence_paths(identity, source)
+        locations: SequencePaths = self.sequence_paths(identity, source, force=force)
         base_done: bool = writing.should_skip(locations.target, force=force)
         gt_done: bool = writing.should_skip(locations.gt_target, force=force)
         metadata_done: bool = writing.should_skip(locations.metadata_target, force=force)

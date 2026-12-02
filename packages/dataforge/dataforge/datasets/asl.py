@@ -19,12 +19,12 @@ from typing import ClassVar
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Bool, Int64
+from jaxtyping import Int64
 from numpy import ndarray
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
-from dataforge.basalt import CalibratedCamera, FollowFrame, camera_parameters
+from dataforge.basalt import CalibratedCamera, camera_parameters
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.euroc import (
     GT_VALUE_COLUMNS,
@@ -37,7 +37,7 @@ from dataforge.euroc import (
     read_numeric_csv,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.logging_toolkit import GtTrajectory, ImuChannel, log_camera_node, log_gt_path, log_imu, log_rig_node, log_video_stream
+from dataforge.logging_toolkit import GtTrajectory, ImuChannel, gt_span_bounds, log_camera_node, log_gt_path, log_imu, log_rig_node, log_video_stream
 from dataforge.video_encoding import FrameSource, encode_frames_to_mp4, require_av1_nvenc, resolve_ffmpeg, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES, WorldUpAxis
 
@@ -49,10 +49,6 @@ RIG_REFERENCE: str = "imu_00"
 """Every extrinsic is stated against the IMU, so the rig frame is the IMU frame."""
 NUM_CAMERAS: int = 2
 """One stereo pair, ``cam0`` (left) and ``cam1``."""
-GT_GAP_NS: int = 1_000_000_000
-"""A pause in the ground truth longer than this starts a new span. On TUM-VI it splits the exits from the motion-capture
-room and also the in-room occlusions, which stay under 3.5 s: a span is a stretch without a gap over 1 s, not a visit
-to the room. EuRoC's ground truth has one span (its largest gap is 5 ms)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,8 +74,8 @@ class AslLayout:
     """The gt layer's ``source`` property."""
     world_up: WorldUpAxis
     """The ground truth world's up axis, measured: gravity read through the gt rotation."""
-    follow: FollowFrame
-    """Where the rig looks and which way is up, in the IMU frame (``basalt.follow_frame`` of the cameras)."""
+    chase_distance_m: float
+    """How far the chase eye of the card and the Now view sits from the trail (``blueprints.ChaseEye``)."""
     image_plane_distance: float
     """Frustum length in metres."""
     fetch: Callable[[Path, tuple[str, ...] | None], None]
@@ -169,6 +165,7 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
         """The sensor layer: both cameras' videos over their stereo pairs, the IMU, the capture properties."""
         require_av1_nvenc(resolve_ffmpeg())
         mav0: Path = source / "mav0"
+        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.layout.world_up], static=True, recording=recording)
         log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=len(cameras), name=self.layout.label, kind="ego")
         frame_indices: Int64[ndarray, "n_pairs"] = np.arange(stereo.times_ns.size, dtype=np.int64)
         with work_dir(f"{identity.recording_id}-") as work:
@@ -222,10 +219,10 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
         )
 
     def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_pairs"]) -> None:
-        """The ground-truth layer: world_T_imu0 on the rig node, the path (its trail a row per stereo pair), the world axes,
+        """The ground-truth layer: world_T_imu0 on the rig node, the path (its trail a row per stereo pair)
         and the spans it covers."""
-        spans: tuple[GtSpan, ...] = gt_spans(poses.times_ns)
-        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.layout.world_up], static=True, recording=recording)
+        times_ns: Int64[ndarray, "n_poses"] = poses.times_ns
+        spans: list[tuple[int, int]] = gt_span_bounds(times_ns)
         log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
         recording.send_property(
             "gt",
@@ -236,9 +233,9 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
                 world_up=self.layout.world_up,
                 source=self.layout.gt_source,
                 num_spans=len(spans),
-                span_start_ns=[span.start_ns for span in spans],
-                span_stop_ns=[span.stop_ns for span in spans],
-                span_num_poses=[span.num_poses for span in spans],
+                span_start_ns=[int(times_ns[start]) for start, _ in spans],
+                span_stop_ns=[int(times_ns[stop - 1]) for _, stop in spans],
+                span_num_poses=[stop - start for start, stop in spans],
             ),
         )
 
@@ -248,7 +245,7 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
             [blueprints.camera_view(f"cam{index}", RIG, index) for index in range(NUM_CAMERAS)],
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(self.layout.follow.forward, self.layout.follow.up),
+            chase=blueprints.ChaseEye(self.layout.world_up, self.layout.chase_distance_m),
             plots=blueprints.imu_plots(RIG, IMU),
         )
 
@@ -258,7 +255,7 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
             NUM_CAMERAS,
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(self.layout.follow.forward, self.layout.follow.up),
+            chase=blueprints.ChaseEye(self.layout.world_up, self.layout.chase_distance_m),
             front_pane=blueprints.camera_view("cam0", RIG, 0),
         )
 
@@ -321,26 +318,3 @@ def pair_stereo(cam0: list[CameraRow], cam1: list[CameraRow]) -> StereoFrames:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class GtSpan:
-    """One stretch of the ground truth without a pause longer than ``GT_GAP_NS``."""
-
-    start_ns: int
-    """First sample's stamp."""
-    stop_ns: int
-    """Last sample's stamp."""
-    num_poses: int
-    """Samples in the span."""
-
-
-def gt_spans(times_ns: Int64[ndarray, "n_poses"]) -> tuple[GtSpan, ...]:
-    """Split the ground truth's stamps at every pause over ``GT_GAP_NS``."""
-    if times_ns.size == 0:
-        return ()
-    breaks: Bool[ndarray, "n_gaps"] = np.diff(times_ns) > GT_GAP_NS
-    starts: Int64[ndarray, "n_spans"] = np.concatenate([[0], np.flatnonzero(breaks) + 1]).astype(np.int64)
-    stops: Int64[ndarray, "n_spans"] = np.concatenate([starts[1:], [times_ns.size]]).astype(np.int64)
-    return tuple(
-        GtSpan(start_ns=int(times_ns[start]), stop_ns=int(times_ns[stop - 1]), num_poses=int(stop - start))
-        for start, stop in zip(starts, stops, strict=True)
-    )

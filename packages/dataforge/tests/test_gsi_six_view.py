@@ -21,7 +21,7 @@ from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
-from dataforge import blueprints, schema, transports, writing
+from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.datasets.gsi_six_view import GsiSixViewConfig, GsiSixViewDataset
 from dataforge.datasets.gsi_six_view_remote import fetch_signed
 from dataforge.gsi.source import FLU_R_RDF, VIEWS
@@ -546,7 +546,8 @@ def test_a_converted_episode_downloads_again_and_rebuilds_with_force(gsi: FakeGs
     assert gsi.fetched == ["ep_v1_aaaa/hands.rrd", "ep_v1_aaaa/slam.rrd"] * 2
     [(identity, source)] = dataset.discover()
     dataset.convert(identity, source, force=True)
-    assert all(target.stat().st_mtime_ns > published[layer] for layer, target in targets.items()), "every layer rebuilt"
+    assert all(paths.current_version(target).stat().st_mtime_ns > published[layer] for layer, target in targets.items()), "every layer rebuilt"
+    assert all(target.stat().st_mtime_ns == published[layer] for layer, target in targets.items()), "as a new version beside it"
     assert not source.exists()
 
 
@@ -574,7 +575,7 @@ def test_the_canonical_panes_show_each_view_with_its_keypoints_and_both_meshes(t
             schema.video_path(0, cam), schema.coco133_uv_projected_path(0, cam), schema.hand_mesh_path("left"), schema.hand_mesh_path("right")
         ]  # fmt: skip
     for view in (world, writing.blueprint_views(dataset.table_blueprint())[0]):
-        assert (view.visualizer_overrides or {})[schema.trail_path("slam")] == blueprints.trail_window_range(), "the trail shows the shared cursor window"
+        assert (view.visualizer_overrides or {})[schema.trail_path("slam")] == blueprints.cursor_window(blueprints.TRAIL_WINDOW_S), "the trail shows the shared cursor window"
     scene, card = writing.blueprint_views(dataset.table_blueprint())
     assert isinstance(card, rrb.Spatial2DView) and card.origin == schema.pinhole_path(0, 0), "the card decodes left_front only"
     assert all(f"- {schema.video_path(0, cam)}/**" in list(scene.contents) for cam in range(6))  # type: ignore[arg-type]

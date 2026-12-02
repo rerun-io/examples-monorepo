@@ -312,10 +312,10 @@ def send_extras(recording: rr.RecordingStream, row: ManifestRow, extras: Extras)
 
 
 def write_pose(recording: rr.RecordingStream, track: Episode) -> None:
-    """The six-view ``pose`` layer, plus how GSI's MANO record is encoded in this release."""
+    """The six-view ``pose`` layer, plus how GSI's MANO record is encoded in this release (in the layer's own ``pose`` group)."""
     write_pose_layer(recording, track)
-    encoding: dict[str, str] = {f"{name}_encoding": text for name, text in SOURCE_ENCODING.items()}
-    recording.send_property("gsi_mano", rr.AnyValues(model=SOURCE_MODEL, **encoding))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+    encoding: dict[str, str] = {f"mano_{name}_encoding": text for name, text in SOURCE_ENCODING.items()}
+    recording.send_property("pose", rr.AnyValues(mano_model=SOURCE_MODEL, **encoding))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
 def write_actions_layer(recording: rr.RecordingStream, track: Episode, extras: Extras) -> None:

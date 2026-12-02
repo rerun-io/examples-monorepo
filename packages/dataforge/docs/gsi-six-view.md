@@ -109,7 +109,7 @@ the whole edition takes about 2.4 h.
   keyframes carry the flag (on the 100 smoke-100 episodes, the same flags `fix_keyframe` derived from the H.265 samples).
   The retime is a chunk map rather than a lens: in Rerun 0.44 no lens or chunk call reads, renames or drops a timeline.
 - Default blueprint: the hands, frustums with their videos, the path (thin, dim) and the last 10 s of trail
-  (`blueprints.trail_window_range`) in a view that rides the rig, beside the six
+  (`blueprints.cursor_window(TRAIL_WINDOW_S)`) in a view that rides the rig, beside the six
   views in eye, front and side pairs; each view shows its video, its `coco133_uv_projected` and both meshes. Table
   card: the same 3D view without videos beside left_front.
 - GSI's H.265 makes ffmpeg skip SEI NALUs (type 39) and, after a seek, an IDR slice header (type 5). GSI's untouched

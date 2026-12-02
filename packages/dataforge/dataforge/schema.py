@@ -17,6 +17,10 @@ from typing import Final
 TIMELINE: Final = "video_time"
 """The aligned duration timeline every dataforge stream logs on."""
 
+PREVIEW_TIMELINE: Final = "preview_time"
+"""The preview layer's clock (``dataforge.preview``): the same values as ``video_time``, only inside the card's window.
+``blueprints.cursor_window`` sets every trail window on both clocks, so one card works on a segment and on its preview."""
+
 CAPTURE_TIMELINE: Final = "capture_time"
 """As-cut duration clock preserved when video_time is aligned by curation."""
 

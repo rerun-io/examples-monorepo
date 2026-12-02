@@ -216,7 +216,7 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
         No root ``ViewCoordinates``, no ``Pinhole``, no transforms — see the
         module docstring; those belong to the calibration/localization layers.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force):
             print(f"skip {identity.sequence_key} → {target}")
             return target
