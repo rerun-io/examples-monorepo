@@ -15,10 +15,12 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+import rerun as rr
 import rerun.chunk as rrc
 from insta360_io import InsvReader, MeiCamera
 from jaxtyping import Bool, Float64
 from numpy import ndarray
+from scipy.spatial.transform import Rotation
 from serde import serde
 from serde.json import to_json
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, PinholeParameters
@@ -81,6 +83,8 @@ class Config:
     """A VSLAM-LAB EuRoC base layer: ``brown_conrady`` (radtan4)."""
     insta360_clip: Path = Path("/mnt/nas/ssd-8tb/datasets/insta360/samples/x5-public/vid_20250416_143628_00_005.insv")
     """A public Insta360 X5 clip: ``mei_v6_unified`` as insta360_io's reader logs it."""
+    assembly101: Path = Path("/mnt/nas/datasets/dataforge-assembly101-rrd")
+    """Assembly101 layers (``base``, ``hand_pose``): the pixel golden's second camera, a Fisheye62 ego camera."""
 
 
 def fan(max_angle_deg: float) -> Float64[ndarray, "n 3"]:
@@ -245,8 +249,68 @@ def insta360(path: Path) -> WriterCase:
     )
 
 
+ASSEMBLY101_SEGMENT = "assembly101__nusar-2021_action_both_9011-a01_9011_user_id_2021-02-01_153724"
+ASSEMBLY101_RIG = "/world/rig_08"
+ASSEMBLY101_CAM = f"{ASSEMBLY101_RIG}/cam_00"
+ASSEMBLY101_FRAME = 13180
+"""Ego camera 0's hands near the image edges (median 318 px from the centre of a 636x480 image)."""
+
+
+def assembly101_reference(root: Path, out: Path) -> int:
+    """Frame 13180's world hand keypoints through the logged camera's pose and simplecv's ``project_fisheye62``, written
+    to ``out`` as the static ``Points2D`` ``<pinhole>/writer_projection`` (the writer's convention: pixel centres at
+    integers): the reference of the canonical viewer's Assembly101 pixel golden. Returns how many lie in the image."""
+    base: Path = root / "base" / f"{ASSEMBLY101_SEGMENT}.rrd"
+    pose: Path = root / "hand_pose" / f"{ASSEMBLY101_SEGMENT}.rrd"
+    lens: CatalogCameraCalibration = logged_lens(base, ASSEMBLY101_CAM)
+    if lens.distortion is None or lens.distortion.model != "kannala_brandt":
+        raise ValueError(f"{base}:{ASSEMBLY101_CAM}: expected a kannala_brandt lens, read {lens.distortion}")
+    chunks: list[rrc.Chunk] = rrc.RrdReader(base).stream().filter(content=[ASSEMBLY101_RIG, ASSEMBLY101_CAM]).to_chunks()
+    chunks += rrc.RrdReader(pose).stream().filter(content=["/world/gt/coco133_xyz"]).to_chunks()
+    table: pa.Table = rrc.ChunkStore.from_chunks(chunks).reader(index="frame_index").to_arrow_table()
+    row: int = table.column("frame_index").to_pylist().index(ASSEMBLY101_FRAME)
+
+    def cell(column: str) -> list[float]:
+        value: list[float] | None = table.column(column)[row].as_py()
+        if value is None:
+            raise ValueError(f"{base}: {column} has no value at frame {ASSEMBLY101_FRAME}")
+        return value
+
+    # World from rig (logged parent from child), and the camera's static transform (logged child from parent).
+    world_from_rig: Float64[ndarray, "4 4"] = np.eye(4)
+    world_from_rig[:3, :3] = Rotation.from_quat(
+        np.asarray(cell(f"{ASSEMBLY101_RIG}:Transform3D:quaternion"), dtype=np.float64).reshape(-1)[:4]
+    ).as_matrix()
+    world_from_rig[:3, 3] = np.asarray(cell(f"{ASSEMBLY101_RIG}:Transform3D:translation"), dtype=np.float64).reshape(-1)[:3]
+    cam_from_rig: Float64[ndarray, "4 4"] = np.eye(4)
+    cam_from_rig[:3, :3] = np.asarray(cell(f"{ASSEMBLY101_CAM}:Transform3D:mat3x3"), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
+    cam_from_rig[:3, 3] = np.asarray(cell(f"{ASSEMBLY101_CAM}:Transform3D:translation"), dtype=np.float64).reshape(-1)[:3]
+    world_from_cam: Float64[ndarray, "4 4"] = world_from_rig @ np.linalg.inv(cam_from_rig)
+    xyz: Float64[ndarray, "n 3"] = np.asarray(cell("/world/gt/coco133_xyz:Points3D:positions"), dtype=np.float64).reshape(-1, 3)
+    points_cam: Float64[ndarray, "n 3"] = (np.c_[xyz, np.ones(len(xyz))] @ np.linalg.inv(world_from_cam).T)[:, :3]
+    camera: Fisheye62Parameters = Fisheye62Parameters(
+        name=ASSEMBLY101_CAM,
+        extrinsics=Extrinsics(cam_R_world=np.eye(3), cam_t_world=np.zeros(3)),
+        intrinsics=lens.pinhole.intrinsics,
+        distortion=KannalaBrandtDistortion(*(float(value) for value in lens.distortion.coefficients)),
+    )
+    pixels: Float64[ndarray, "n 2"] = project_fisheye62(points_cam, camera)
+    placed: Float64[ndarray, "m 2"] = pixels[np.isfinite(pixels).all(axis=1)]
+    rec = rr.RecordingStream("lens-viewer-writer-cases", recording_id=ASSEMBLY101_SEGMENT)
+    rec.save(out)
+    rec.log(f"{ASSEMBLY101_CAM}/pinhole/writer_projection", rr.Points2D(placed), static=True)
+    rec.flush()
+    return len(placed)
+
+
 def main(config: Config) -> None:
-    sources: list[Path] = [config.genrobot_base, config.umetrack_base, config.euroc_base, config.insta360_clip]
+    sources: list[Path] = [
+        config.genrobot_base,
+        config.umetrack_base,
+        config.euroc_base,
+        config.insta360_clip,
+        *(config.assembly101 / layer / f"{ASSEMBLY101_SEGMENT}.rrd" for layer in ("base", "hand_pose")),
+    ]
     missing: list[str] = [str(path) for path in sources if not path.is_file()]
     if missing:
         raise SystemExit(f"lens-viewer writer cases need these recordings (NAS), missing: {', '.join(missing)}")
@@ -260,3 +324,5 @@ def main(config: Config) -> None:
     config.out.write_text(to_json(cases))
     for written in cases:
         print(f"{written.model:16s} {len(written.points):4d} points  {written.source}")
+    placed: int = assembly101_reference(config.assembly101, config.out.with_name("assembly101_golden.rrd"))
+    print(f"assembly101 golden: {placed} keypoints in the image, frame {ASSEMBLY101_FRAME}")
