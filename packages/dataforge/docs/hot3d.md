@@ -47,6 +47,17 @@ Raw gyro/accel values are retained without rectification.
 
 ## Get the raw data
 
+### Access
+
+Manual, about 5 minutes; the links last about three weeks.
+
+1. Open <https://www.projectaria.com/datasets/hot3D/>, sign in with a Meta account and accept the terms.
+2. Download `Hot3DAria_download_urls.json`, `Hot3DQuest_download_urls.json` and `Hot3DAssets_download_urls.json`.
+3. Keep the three files outside the repository (for example `~/Downloads`, mode 600); they are secrets.
+4. Check: `pixi run -e dataforge dataforge-download --list-remote hot3d-aria --url-file <Aria URL file>` lists sequences.
+5. Renew when `download` reports an expired link: repeat steps 1-2.
+
+
 The release is fetched from Meta's CDN with the signed URL files you
 download (after accepting the licence) from
 <https://www.projectaria.com/datasets/hot3D/>: `Hot3DAria_download_urls*.json`,

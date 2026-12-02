@@ -55,6 +55,16 @@ the eight rendered cameras with the projected keypoints (bottom).*
 
 ## Get the raw data
 
+### Access
+
+Manual, once.
+
+1. Open <https://huggingface.co/datasets/Intelligent-Systems/MammaSyn> while signed in to Hugging Face and accept the terms.
+2. Log that account in on the machine: `hf auth login` (or `HF_TOKEN` in `~/.secrets.env`).
+3. The SMPL-X models come with the MAMMA login: see [mamma.md](mamma.md#access).
+4. Check: `hf download Intelligent-Systems/MammaSyn README.md --repo-type dataset` succeeds.
+
+
 The release must be on disk again before any of these commands (the raw copy is deleted, see Source); about 6.6 TB, gated (accept
 the terms on the Hub first):
 

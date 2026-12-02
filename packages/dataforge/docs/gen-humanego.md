@@ -24,6 +24,15 @@ the IMU mounting, the H.264 pass-through and the MANO check.
 - Catalog name `dataforge-gen-humanego`; the subset registers as `dataforge-gen-humanego-subset`. The recording id is
   `gen-humanego__<uuid>`. Properties are the whole-body ones (`property:capture:*`, `property:episode:*`).
 
+## Access
+
+Manual; Hugging Face grants access per account.
+
+1. Open <https://huggingface.co/datasets/genrobot2025/Gen-HumanEgo> while signed in with the account whose token dataforge
+   uses, and request access.
+2. Log that account in on the machine: `hf auth login` (or `HF_TOKEN` in `~/.secrets.env`).
+3. Check: `hf download genrobot2025/Gen-HumanEgo README.md --repo-type dataset` succeeds.
+
 ## What differs from Gen-HumanWholeBody
 
 | | Gen-HumanWholeBody (`genrobot`) | Gen-HumanEgo (`gen-humanego`) |
