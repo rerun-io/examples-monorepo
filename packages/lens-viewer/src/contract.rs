@@ -190,8 +190,8 @@ pub fn camera_model(
 /// are left out of this bound.
 ///
 /// With `s = r^2`, `d rho / d r = g(s) / den(s)^2` for the polynomial `g = num den + 2 s (num' den - num den')`
-/// (degree at most 6): the fold is the first positive root where `g` or `den` changes sign, found exactly by real-root
-/// isolation (no sampling, no angle cap).
+/// (degree at most 6): the fold is the first positive root where `g` or `den` changes sign, or where `den` touches zero,
+/// found exactly by real-root isolation (no sampling, no angle cap).
 fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
     let [k1, k2, k3, k4, k5, k6] = [p[4], p[5], p[8], p[9], p[10], p[11]];
     let (num, den) = ([1.0, k1, k2, k3], [1.0, k4, k5, k6]);
@@ -214,6 +214,14 @@ fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
     }
     let mut roots = sign_changes(&g);
     roots.extend(sign_changes(&den));
+    // A pole of even order (the denominator only touches zero, at a root of its derivative) ends the branch too; the
+    // numerator may share it and hide it from `g`. "Zero" is within Horner's rounding bound at that point.
+    roots.extend(sign_changes(&dden).into_iter().filter(|&s| {
+        let (value, scale) = den.iter().rev().fold((0.0_f64, 0.0_f64), |(v, m), c| {
+            (v * s + c, m * s.abs() + c.abs())
+        });
+        value.abs() <= 16.0 * f64::EPSILON * scale
+    }));
     roots.sort_by(f64::total_cmp);
     roots.into_iter().find(|&s| s > 0.0).map(f64::sqrt)
 }
@@ -541,6 +549,23 @@ mod tests {
                 "{coefficients:?} at r = {folded}"
             );
         }
+    }
+
+    #[test]
+    fn a_brown_conrady_pole_of_even_order_ends_the_lens() {
+        // k1 = -1, k4 = -2, k5 = 1 (Codex's probe): rho = r (1 - r^2) / (1 - r^2)^2 = r / (1 - r^2) has a pole at r = 1
+        // where neither the denominator nor the derivative's numerator changes sign. Past it, r = 2 lands on the pixel
+        // of r = 0.5 mirrored: that ray is outside the lens.
+        let lens = Lens::new(
+            [100.0, 100.0, 0.0, 0.0],
+            "brown_conrady",
+            &[-1.0, 0.0, 0.0, 0.0, 0.0, -2.0, 1.0, 0.0],
+        )
+        .unwrap();
+        assert!(lens.project([0.5, 0.0, 1.0]).is_some());
+        assert!(lens.project([0.99, 0.0, 1.0]).is_some());
+        assert_eq!(lens.project([2.0, 0.0, 1.0]), None);
+        assert_eq!(lens.project([-2.0, 0.0, 1.0]), None);
     }
 
     #[test]
