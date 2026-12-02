@@ -7,7 +7,12 @@ dependencies = [
     # common: numpy, scipy, jaxtyping, rerun-sdk, gradio, gradio-rerun,
     #         huggingface_hub, hf-transfer, tqdm, pyserde, av, opencv
     "tyro",
+    # dataforge.writing (atomic_write, catalog layers) and most dataset readers.
+    "simplecv",
 ]
+
+[tool.uv.sources]
+simplecv = { path = "../simplecv", editable = true }
 
 [build-system]
 requires = ["hatchling"]
