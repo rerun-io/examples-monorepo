@@ -1068,15 +1068,6 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.posekit-yolo.pypi-dependencies]
 ultralytics = "==8.4.52"
 
-# NVDEC decode of 8-bit 4:4:4 video (simplecv.nvdec_444 through PyNvVideoCodec): torchcodec's CUDA decoders take
-# 4:2:0 only. Opt-in: composed by environments that decode 4:4:4 (mamma's iPhone videos); without it simplecv's
-# reader keeps the CPU fallback.
-[feature.nvdec444]
-platforms = ["linux-64", "linux-aarch64"]
-
-[feature.nvdec444.pypi-dependencies]
-pynvvideocodec = "==2.2.4"
-
 # Transformers types its wrappers' .to() as a decorated function that pyrefly misbinds as an unbound method,
 # and Sam3Config.vision_config as `dict | PreTrainedConfig | None`; every posekit lane uses this baseline.
 [feature.posekit-egohand.activation.env]
@@ -5062,7 +5053,6 @@ mamma = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mamma", no-default-feature = true }
@@ -5071,7 +5061,6 @@ mamma-dev = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "dev",
     "torchcodec",
     "ffmpeg",
