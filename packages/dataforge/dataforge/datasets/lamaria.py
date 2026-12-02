@@ -813,8 +813,8 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         deletes the VRS afterwards (``raw_files``). Nothing outside the sequence's
         own directory is touched.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
+        gt_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force):
             print(f"skip base {identity.sequence_key} → {target}")
         else:

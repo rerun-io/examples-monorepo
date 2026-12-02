@@ -213,10 +213,12 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         }
         self.write_layers(identity, targets, pending, writers)
         if force:
-            # A forced rebuild drops what an earlier conversion published for a layer this sequence no longer has.
-            for optional in (paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER):
+            # A forced rebuild drops what an earlier conversion published for a layer this sequence no longer has: a
+            # tombstone, never a deletion (a catalog may hold the file open).
+            plain: dict[str, Path] = paths.layer_targets(identity, (paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER), frame_limit=self.config.frame_limit)
+            for optional, target in plain.items():
                 if optional not in available:
-                    targets[optional].unlink(missing_ok=True)
+                    paths.drop_layer(target)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:

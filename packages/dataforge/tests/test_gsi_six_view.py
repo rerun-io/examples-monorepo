@@ -21,7 +21,7 @@ from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
-from dataforge import blueprints, schema, transports, writing
+from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.datasets.gsi_six_view import GsiSixViewConfig, GsiSixViewDataset
 from dataforge.datasets.gsi_six_view_remote import fetch_signed
 from dataforge.gsi.source import FLU_R_RDF, VIEWS
@@ -546,7 +546,8 @@ def test_a_converted_episode_downloads_again_and_rebuilds_with_force(gsi: FakeGs
     assert gsi.fetched == ["ep_v1_aaaa/hands.rrd", "ep_v1_aaaa/slam.rrd"] * 2
     [(identity, source)] = dataset.discover()
     dataset.convert(identity, source, force=True)
-    assert all(target.stat().st_mtime_ns > published[layer] for layer, target in targets.items()), "every layer rebuilt"
+    assert all(paths.current_version(target).stat().st_mtime_ns > published[layer] for layer, target in targets.items()), "every layer rebuilt"
+    assert all(target.stat().st_mtime_ns == published[layer] for layer, target in targets.items()), "as a new version beside it"
     assert not source.exists()
 
 

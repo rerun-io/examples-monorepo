@@ -889,7 +889,7 @@ def test_a_sequence_with_both_layers_already_written_is_skipped_without_fetching
 
 
 @pytest.mark.integration
-def test_force_rewrites_an_existing_recording(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
+def test_force_rebuilds_an_existing_recording_beside_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
     with converting(tmp_path, monkeypatch) as fake:
         dataset: LamariaDataset = LamariaDataset(fake.config)
         identity, source = dataset.discover()[0]
@@ -897,8 +897,9 @@ def test_force_rewrites_an_existing_recording(tmp_path: Path, monkeypatch: pytes
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"stale")
 
-        assert dataset.convert(identity, source, force=True) == target
-        assert target.read_bytes() != b"stale"
+        rebuilt: Path = dataset.convert(identity, source, force=True)
+        assert rebuilt == target.parent / f"v{paths.RUN_STAMP}" / target.name and rebuilt.read_bytes() != b"stale"
+        assert target.read_bytes() == b"stale", "a catalog may hold the old file open: never rewritten"
 
 
 @pytest.mark.integration

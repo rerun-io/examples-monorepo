@@ -288,7 +288,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
 
     def needs_mcap(self, identity: SequenceIdentity, *, force: bool) -> bool:
         """Only the sidecar and ``mcap_layers`` read the MCAP."""
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         return not self.sidecar(identity).is_file() or any(not writing.should_skip(targets[layer], force=force) for layer in self.mcap_layers)
 
     def fetch(self, source: HubEpisode) -> Path:

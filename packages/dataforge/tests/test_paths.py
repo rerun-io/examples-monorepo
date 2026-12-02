@@ -112,3 +112,14 @@ def test_the_guard_sees_a_registered_file_through_a_relative_output_root(tmp_pat
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="registered"):
         paths.rebuild_target(Path("preview"), "ds__seg", force=False, stamp="s1", registered={tmp_path / "preview/ds__seg.rrd"})
+
+
+def test_a_dropped_layer_is_a_tombstone_registration_skips(tmp_path: Path) -> None:
+    """A rebuild that no longer has a layer cannot delete the registered file: it marks the layer dropped in its version."""
+    first: Path = tmp_path / "ds__a.rrd"
+    first.touch()
+    (tmp_path / "ds__b.rrd").touch()
+    paths.drop_layer(first, stamp="s1")
+    assert first.is_file(), "the registered file stays"
+    assert paths.layer_files(tmp_path, "ds") == [tmp_path / "ds__b.rrd"]
+    assert paths.write_target(first, force=False, stamp="s2") == tmp_path / "vs2/ds__a.rrd", "a later run writes beside it"

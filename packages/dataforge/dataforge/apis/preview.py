@@ -18,7 +18,7 @@ import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
-from dataforge import paths, preview
+from dataforge import paths, preview, writing
 from dataforge.apis.register import published_layouts
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
@@ -66,7 +66,7 @@ def main(config: Config) -> None:
     files: dict[str, list[Path]] = {
         segment: [path for name, path in found if name != preview.PREVIEW_LAYER] for segment, found in layer_files.items()
     }
-    registered: set[Path] = {path for found in layer_files.values() for _, path in found}
+    registered: set[Path] = writing.registered_paths(entry)
     segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(files)], dataset_config.name, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
     camera: preview.PreviewCamera | None = dataset.preview_camera or preview.pane_camera(card)

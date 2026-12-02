@@ -481,8 +481,8 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         tag, a defect in the corpus) degrades to a warning and a gap in that
         camera's stream — one bad file must not lose the rest of a session.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
+        metadata_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force):
             if not metadata_target.exists():
                 # Which shift the base's IMU stamps carry is not known here: a legacy base carries CAMERA_TO_IMU_OFFSET_NS.

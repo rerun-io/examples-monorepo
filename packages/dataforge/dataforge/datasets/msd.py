@@ -436,15 +436,15 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             self.fetch_archives(source, self.sequence_paths(identity, source).archives)
         print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
 
-    def sequence_paths(self, identity: SequenceIdentity, source: MsdSource) -> SequencePaths:
-        """Everywhere this sequence's conversion touches disk, worked out in one place."""
+    def sequence_paths(self, identity: SequenceIdentity, source: MsdSource, *, force: bool = False) -> SequencePaths:
+        """Everywhere this sequence's conversion touches disk, worked out in one place; layer files by ``paths.write_target``."""
         output_root: Path = paths.output_root()
         return SequencePaths(
             archives=tuple(self.config.root / archive_path for archive_path in source.archive_paths),
             work_dir=self.config.root / "work" / source.sequence,
-            target=paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity),
-            gt_target=paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity),
-            metadata_target=paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity),
+            target=paths.write_target(paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity), force=force),
+            gt_target=paths.write_target(paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity), force=force),
+            metadata_target=paths.write_target(paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity), force=force),
             sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
         )
 
@@ -489,7 +489,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         Returns:
             The base rrd path, because that is the layer every dataforge verb keys on.
         """
-        locations: SequencePaths = self.sequence_paths(identity, source)
+        locations: SequencePaths = self.sequence_paths(identity, source, force=force)
         base_done: bool = writing.should_skip(locations.target, force=force)
         gt_done: bool = writing.should_skip(locations.gt_target, force=force)
         metadata_done: bool = writing.should_skip(locations.metadata_target, force=force)

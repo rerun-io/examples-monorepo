@@ -554,9 +554,12 @@ def test_force_republishes_both_layers_and_the_sidecar(tmp_path: Path, monkeypat
     sidecar: Path = paths.sidecar_path(paths.output_root(), identity, msd.GT_SIDECAR_NAME)
     before: tuple[list[int], list[list[float]]] = gt_rows(gt_target)
 
-    assert dataset.convert(identity, source, force=True) == base_target
+    rebuilt: Path = dataset.convert(identity, source, force=True)
+    assert rebuilt == base_target.parent / f"v{paths.RUN_STAMP}" / base_target.name, "a new version beside the registered file"
+    gt_target = paths.current_version(gt_target)
+    assert gt_target.parent.name == f"v{paths.RUN_STAMP}"
 
-    for published in (base_target, gt_target, sidecar):
+    for published in (rebuilt, gt_target, sidecar):
         assert published.is_file(), f"{published} was not republished"
         assert not list(published.parent.glob("*.tmp")), f"a staged temp survived beside {published}"
     assert gt_rows(gt_target) == before, "the same inputs give the same layer"

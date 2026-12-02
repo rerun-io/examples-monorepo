@@ -625,8 +625,8 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         """Write one episode's base-layer rrd (nine cameras, ego IMU, Quest pose and hands)."""
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
+        gt_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force) and gt_target.is_file():
             print(f"skip {identity.sequence_key} → {target}")
             return target

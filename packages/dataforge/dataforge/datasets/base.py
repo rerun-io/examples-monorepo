@@ -231,10 +231,11 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """The convert command's run identity (``simplecv.run_record.start_run``), taken before any sequence and shared by
         its sequences; None outside it, where each layer takes a fresh one when it opens."""
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
-        """Layer destinations for one sequence; a ``FrameLimitedConfig`` preview lands in its own tree."""
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
+        """Layer files for one sequence (``paths.write_target``): the current version of each written layer, and under
+        ``force`` a new version beside it, never the registered file; a ``FrameLimitedConfig`` preview lands in its own tree."""
         frame_limit: int | None = self.config.frame_limit if isinstance(self.config, FrameLimitedConfig) else None
-        return paths.layer_targets(identity, self.layers, frame_limit=frame_limit)
+        return {layer: paths.write_target(target, force=force) for layer, target in paths.layer_targets(identity, self.layers, frame_limit=frame_limit).items()}
 
     def pending_layers(self, identity: SequenceIdentity, *, force: bool, roots: Iterable[Path]) -> tuple[dict[str, Path], list[str]]:
         """First half of a conversion: the sequence's targets and, in order, the layers it still has to write.
@@ -243,7 +244,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         protected inputs, before anything is read. A layer already published is pending
         only under ``force``.
         """
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         paths.require_outside([*targets.values(), paths.work_root()], roots=roots)
         pending: list[str] = [layer for layer, target in targets.items() if not writing.should_skip(target, force=force)]
         return targets, pending

@@ -52,8 +52,8 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
-        targets: dict[str, Path] = super().targets(identity)
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
+        targets: dict[str, Path] = super().targets(identity, force=force)
         if self.config.only_layers is None:
             return targets
         unknown: set[str] = set(self.config.only_layers) - set(targets)
