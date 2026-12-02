@@ -80,7 +80,7 @@ gRPC sink included, steady state after tick 60:
 
 | mode | flags | wall | steady |
 |---|---|---|---|
-| start (HEVC 4:4:4 4K → CPU decode, eager MammaNet) | defaults | 80.2 s | 4.5 ticks/s |
+| start (HEVC 4:4:4 4K → CPU decode under torchcodec < 1.0, eager MammaNet) | defaults | 80.2 s | 4.5 ticks/s |
 | quality: every stage every frame | `--trt-engine <fp8 plan>` | 27.5 s | 14.5 ticks/s |
 | realtime: body observed at 15 Hz, video/timeline at 30 Hz | `--trt-engine <fp8 plan> --tracker.compile-image-encoder --tracker.track-stride 2 --fitter.tick-iters 16 --observe-tracked-only` | 15.3–15.7 s | 26–30 ticks/s |
 
@@ -93,9 +93,9 @@ pixi run -e mamma --frozen python tools/eval_mammaeval.py --seq-dir <prepared Ma
 
 Notes:
 
-- torchcodec's CUDA decoder rejects HEVC 4:4:4 (the HF `videos_light` clip and all raw
-  MAMMA videos); it falls back to CPU decode. Use 4:2:0 inputs (AV1 1080p mirror, or
-  the prepared MammaEval copies) for realtime runs.
+- torchcodec >= 1.0 decodes HEVC 4:4:4 (the HF `videos_light` clip and all raw MAMMA
+  videos) on NVDEC, but 4K 4:4:4 is still the heaviest decode. Use 4:2:0 inputs (AV1
+  1080p mirror, or the prepared MammaEval copies) for realtime runs.
 - Full-rate 30 fps is not reached on GB10: at full rate the per-tick GPU work
   (tracker ~22 ms, FP8 MammaNet ~15 ms, fit ~9 ms, resize ~3 ms) already exceeds the
   33 ms budget. The realtime mode halves tracker/landmark/fit work by observing the

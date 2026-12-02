@@ -28,8 +28,6 @@ class _Metadata:
     height: int = 2
     num_frames: int = 6
     average_fps: float = 30.0
-    pixel_format: str = "yuv420p"
-    color_space: str | None = None
 
 
 class _FrameBatch:
@@ -124,10 +122,10 @@ def test_multi_reader_thread_owned_keeps_each_decoder_on_its_thread(monkeypatch:
 
 
 def test_cpu_fallback_is_reported_once(fake_cuda: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stream NVDEC rejects (HEVC 4:4:4) decodes on the CPU; the reader says so instead of staying silent."""
+    """A stream NVDEC rejects (H.264 4:4:4) decodes on the CPU; the reader says so instead of staying silent."""
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", types.SimpleNamespace(VideoDecoder=_FakeFallbackDecoder))
     with pytest.warns(RuntimeWarning, match="Video not supported"):
-        reader: TorchCodecVideoReader = TorchCodecVideoReader(Path("hevc444.mp4"), device="cuda")
+        reader: TorchCodecVideoReader = TorchCodecVideoReader(Path("h264_444.mp4"), device="cuda")
     assert reader.cpu_fallback
 
 
@@ -197,7 +195,7 @@ def test_nvdec_reader_survives_a_new_thread_per_chunk(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_yuv444_stream_reports_cpu_fallback(tmp_path: Path) -> None:
-    """NVDEC rejects 4:4:4; torchcodec decodes on the CPU and the reader reports it."""
+    """NVDEC rejects H.264 4:4:4; torchcodec decodes on the CPU and the reader reports it."""
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU (NVDEC)")
     clip: Path = _encode_clip(tmp_path / "h264_444.mp4", "yuv444p")
