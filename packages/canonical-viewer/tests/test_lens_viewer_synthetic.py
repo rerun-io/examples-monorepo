@@ -206,3 +206,4 @@ def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canoni
     if len(radii) == 2 and not 1.7 < radii["frustum-far"] / radii["frustum"] < 2.3:
         failures.append(f"rim radius {radii}: an image_plane_distance override of 2 must double it")
     assert not failures, "\n".join(failures)
+

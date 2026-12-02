@@ -32,17 +32,21 @@ const LINE_RADIUS: Size = Size::ONE_UI_POINT;
 const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
 /// The image radius, in pixels, of a sphere of `radius` metres at `point` (camera frame): how far its pixel moves
-/// when the point moves `radius` across its ray (to either side: one may leave the lens's field at its rim).
+/// when the point moves `radius` across its ray, toward the optical axis first (every contract field is a cone around
+/// it, so that side stays in the field at its edge), else any other way across.
 fn pixel_radius(
     lens: &crate::contract::Lens,
     point: DVec3,
     pixel: [f64; 2],
     radius: f64,
 ) -> Option<f32> {
-    let across = point.try_normalize()?.any_orthonormal_vector() * radius;
-    [point + across, point - across]
-        .iter()
-        .find_map(|moved| lens.project(moved.to_array()))
+    let ray = point.try_normalize()?;
+    let inward = (DVec3::Z - ray * ray.dot(DVec3::Z)).try_normalize();
+    let across = ray.any_orthonormal_vector();
+    inward
+        .into_iter()
+        .chain([across, -across])
+        .find_map(|d| lens.project((point + d * radius).to_array()))
         .map(|moved| DVec2::from(moved).distance(DVec2::from(pixel)) as f32)
 }
 
@@ -433,5 +437,14 @@ mod tests {
         // Just inside the 90-degree rim: one side of the ball leaves the field, the other does not.
         let rim = DVec3::new(1.0, 0.0, 0.001);
         assert!(pixel_radius(&lens, rim, lens.project(rim.to_array()).unwrap(), 0.01).is_some());
+        // At the edge of a 45-degree field both sideways offsets leave it (Codex's probe): toward the axis does not.
+        let mei = Lens::new(
+            [100.0, 100.0, 50.0, 50.0],
+            "mei_v3",
+            &[0.0, 45_f64.to_radians(), 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let edge = DVec3::new(0.99999, 0.0, 1.0);
+        assert!(pixel_radius(&mei, edge, mei.project(edge.to_array()).unwrap(), 0.01).is_some());
     }
 }
