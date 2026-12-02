@@ -714,4 +714,161 @@ mod tests {
             "texel (5, 1) shown at ({u}, {v})"
         );
     }
+
+    /// The mesh 9c53c4309 drew, for the before/after report: a 128-cell grid over `[0, W] x [0, H]`, each vertex at
+    /// its pixel's ray in the calibration's own convention (no half-pixel shift), a cell drawn only if all four corners
+    /// unproject.
+    fn grid_before_review(
+        k: [f64; 4],
+        model: &str,
+        coefficients: &[f64],
+        size: [f64; 2],
+    ) -> Surface {
+        let calibration = camera_model(k, model, coefficients).unwrap();
+        let [w, h] = size;
+        let [nx, ny] = [w, h].map(|side| ((128.0 * side / w.max(h)).round() as u32).max(1));
+        let mut surface = Surface::default();
+        let mut valid = Vec::new();
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let p = DVec2::new(
+                    f64::from(i) / f64::from(nx) * w,
+                    f64::from(j) / f64::from(ny) * h,
+                );
+                let ray = calibration
+                    .unproject(p.to_array())
+                    .ok()
+                    .map(|r| DVec3::from(r).normalize());
+                surface.pixels.push(p);
+                surface.rays.push(ray.unwrap_or(DVec3::Z).as_vec3());
+                valid.push(ray.is_some());
+            }
+        }
+        let index = |i: u32, j: u32| j * (nx + 1) + i;
+        for j in 0..ny {
+            for i in 0..nx {
+                let [a, b, c, d] = [
+                    index(i, j),
+                    index(i + 1, j),
+                    index(i, j + 1),
+                    index(i + 1, j + 1),
+                ];
+                if [a, b, c, d].iter().all(|&v| valid[v as usize]) {
+                    surface.triangles.push(glam::UVec3::new(a, b, c));
+                    surface.triangles.push(glam::UVec3::new(c, b, d));
+                }
+            }
+        }
+        surface
+    }
+
+    /// Before/after numbers for the validation page, at full resolution:
+    /// `cargo test --release -p lens-viewer --lib full_size_report -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a report, at full resolution (minutes in a debug build)"]
+    fn full_size_report() {
+        let cases: [Case; 4] = [
+            (
+                "GenRobot double sphere",
+                [
+                    508.3254130426,
+                    509.8772917662,
+                    831.3277462404,
+                    668.4778376156,
+                ],
+                "double_sphere",
+                &[0.0004869995154, 0.5648301899],
+                [1600.0, 1300.0],
+            ),
+            (
+                "UmeTrack Fisheye62",
+                [
+                    237.3129425049,
+                    237.5085449219,
+                    316.810760498,
+                    239.6474456787,
+                ],
+                "kannala_brandt",
+                &[
+                    -0.02072750032,
+                    0.1058211327,
+                    -0.09265342355,
+                    0.0331768766,
+                    -0.006634352729,
+                    0.0006159384502,
+                    -0.0007341865567,
+                    -0.0005631177919,
+                ],
+                [636.0, 480.0],
+            ),
+            (
+                "EuRoC Brown-Conrady",
+                [458.6539916992, 457.2959899902, 367.2149963379, 248.375],
+                "brown_conrady",
+                &[
+                    -0.2834081054,
+                    0.07395906746,
+                    0.0001935900073,
+                    1.761871135e-05,
+                ],
+                [752.0, 480.0],
+            ),
+            (
+                "Insta360 X5 Mei",
+                [
+                    1027.9614257812,
+                    1028.0457763672,
+                    1920.7650146484,
+                    1930.7626953125,
+                ],
+                "mei_v6_unified",
+                &[
+                    3083.884277,
+                    3084.137451,
+                    2.0,
+                    1.745329261,
+                    0.2425984293,
+                    1.331837773,
+                    0.03402104974,
+                    -4.604480743,
+                    0.0,
+                    -0.0007877600146,
+                    -0.001092090039,
+                    0.01341256965,
+                    0.003418140113,
+                    -0.005050660111,
+                    0.0007031700225,
+                    -0.008312949911,
+                    -0.002884649904,
+                ],
+                [3840.0, 3840.0],
+            ),
+        ];
+        println!(
+            "| Lens | valid texels | before: missed / drawn outside / worst px | after: missed / drawn outside / worst px | after: triangles, build ms |"
+        );
+        for (name, k, model, coefficients, size) in cases {
+            let lens = Lens::new(k, model, coefficients).unwrap();
+            let before = coverage(
+                &lens,
+                &grid_before_review(k, model, coefficients, size),
+                size,
+            );
+            let start = std::time::Instant::now();
+            let surface = build(&lens, size);
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            let after = coverage(&lens, &surface, size);
+            println!(
+                "| {name} | {} | {} / {} / {:.3} | {} / {} / {:.3} | {}, {ms:.0} |",
+                after.valid,
+                before.valid_missed,
+                before.invalid_covered,
+                before.worst_px,
+                after.valid_missed,
+                after.invalid_covered,
+                after.worst_px,
+                surface.triangles.len()
+            );
+        }
+    }
 }
