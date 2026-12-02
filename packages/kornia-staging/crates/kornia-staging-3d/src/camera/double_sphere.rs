@@ -16,14 +16,14 @@ pub struct DoubleSphere<S: Scalar> {
 impl<S: Scalar> DoubleSphere<S> {
     /// Build a double sphere camera.
     /// # Arguments
-    /// * `param` - `[fx, fy, cx, cy, xi, alpha]`, `xi` in `[-1, 1]`, `alpha` in `[0, 1]`.
+    /// * `param` - `[fx, fy, cx, cy, xi, alpha]`, `xi` in `(-1, 1]`, `alpha` in `[0, 1]`.
     /// # Errors
-    /// Rejects non-finite parameters, nonpositive focals, `xi`/`alpha` out of range, or a domain bound that is not
-    /// finite (`xi = -1` with `alpha = 0.5`).
+    /// Rejects non-finite parameters, nonpositive focals, `xi`/`alpha` out of range (`xi = -1` puts the second
+    /// sphere's centre on the first, where distinct pixels unproject to one ray), or a domain bound that is not finite.
     pub fn new(param: [S; 6]) -> Result<Self, InvalidCalibration> {
         validate_parameters(&param)?;
         let [.., xi, alpha] = param;
-        if xi.abs() > S::one() || !(S::zero()..=S::one()).contains(&alpha) {
+        if xi <= -S::one() || xi > S::one() || !(S::zero()..=S::one()).contains(&alpha) {
             return Err(InvalidCalibration);
         }
         let w1 = if alpha > c(0.5) {

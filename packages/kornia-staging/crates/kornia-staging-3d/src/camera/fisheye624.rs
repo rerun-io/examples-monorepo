@@ -230,7 +230,8 @@ impl<S: Scalar> CameraModel<S> for Fisheye624<S> {
             Err(ProjectionReject::BelowMinDepth)
         } else if !norm.is_finite() {
             Err(ProjectionReject::NonFinite)
-        } else if theta > self.theta_max {
+        } else if theta >= self.theta_max {
+            // Open at the branch end, as the writers' `theta < theta_max`: the fold ray has no unique pixel.
             Err(ProjectionReject::OutsideDomain)
         } else {
             Ok(())
@@ -248,8 +249,8 @@ impl<S: Scalar> CameraModel<S> for Fisheye624<S> {
             return Ok([S::zero(), S::zero(), S::one()]);
         }
         let theta = angular::invert(radius, &self.param[4..10], self.theta_max, self.r_max)?;
-        // The horizon is excluded by this model's positive-depth checked domain.
-        if theta >= c(std::f64::consts::FRAC_PI_2) {
+        // The branch end (an interior fold, or the horizon, which the positive-depth domain excludes) is outside.
+        if theta >= self.theta_max {
             return Err(UnprojectError::OutsideDomain);
         }
         let (sin, cos) = theta.sin_cos();
