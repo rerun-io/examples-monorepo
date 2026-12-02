@@ -33,7 +33,7 @@ from serde.json import from_json, to_json
 from simplecv.umetrack_temp.generic_hand_model_torch import HandModelTorch
 
 from handtrack.data.catalog import CATALOG_URL, UMETRACK, DatasetName, SegmentInfo, SplitName, list_segments, select_split
-from handtrack.eval.coco_segment import COCO_DATASETS, CocoDatasetName, coco_segment_infos, read_coco_segment
+from handtrack.eval.coco_segment import COCO_DATASETS, CocoDatasetName, CocoSegmentInfo, coco_segment_infos, read_coco_segment
 from handtrack.eval.segment import (
     DetectionScore,
     DetNetAloneMetrics,
@@ -357,7 +357,7 @@ def run_segment(config: RunConfig, entry: DatasetEntry, info: SegmentInfo, netwo
     """Track one segment in every configured hand mode, write the records and scores, return the scores."""
     identity: str = ensure_run_identity(config, networks)
     start: float = time.perf_counter()
-    data: SegmentData = read_coco_segment(entry, info, device) if info.dataset in COCO_DATASETS else read_segment(entry, info)
+    data: SegmentData = read_coco_segment(entry, info, device) if isinstance(info, CocoSegmentInfo) else read_segment(entry, info)
     read_s: float = time.perf_counter() - start
     frames: int = data.frames if config.max_frames is None else min(config.max_frames, data.frames)
     truth: GroundTruthViews = GroundTruthViews.from_labels(data.labels)
