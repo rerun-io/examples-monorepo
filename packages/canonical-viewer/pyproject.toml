@@ -31,6 +31,8 @@ paths = ["canonical_viewer", "tests", "tools"]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/target/*", "*/.ruff_cache/*"]
 sort_by_size = true
 min_confidence = 80
+# `__exit__`'s `*exc` (canonical_viewer.pixels.ViewerUi) is the context-manager protocol, not dead code.
+ignore_names = ["exc"]
 
 [tool.pytest.ini_options]
 # pytest-beartype: beartype checks canonical_viewer only while pytest runs (AGENTS.md, Beartype).
