@@ -338,7 +338,7 @@ A101_CAM = f"{A101_RIG}/cam_00"
 A101_FRAME = 13180
 A101_REFERENCE = Path(__file__).resolve().parents[2] / "lens-viewer/target/assembly101_golden.rrd"
 """Frame 13180's hand keypoints through simplecv's ``project_fisheye62`` (the writer's code), as the static ``Points2D``
-``<pinhole>/writer_projection``: written by the dataforge task ``lens-viewer-writer-cases`` (simplecv is not in this
+``<pinhole>/writer_projection``: written by the dataforge task ``lens-viewer-golden-reference`` (simplecv is not in this
 environment)."""
 
 
@@ -349,7 +349,7 @@ def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(can
     if missing:
         pytest.skip(f"Assembly101 layers {', '.join(missing)} of {A101_SEGMENT} are not under {A101_LAYERS} (NAS)")
     if not A101_REFERENCE.is_file():
-        pytest.skip(f"{A101_REFERENCE} is missing: run `pixi run -e dataforge lens-viewer-writer-cases` (NAS)")
+        pytest.skip(f"{A101_REFERENCE} is missing: run `pixi run -e dataforge lens-viewer-golden-reference` (NAS)")
     pinhole: str = f"{A101_CAM}/pinhole"
     writer: list[rrc.Chunk] = rrc.RrdReader(A101_REFERENCE).stream().filter(content=[f"{pinhole}/writer_projection"]).to_chunks()
     chunks: list[rrc.Chunk] = (

@@ -1,16 +1,19 @@
-//! A lens camera's image in 3D views, on the lens's ray surface: `LensVideoStream` and `LensEncodedImage`.
+//! A lens camera's image in 3D views, on the lens's image surface: `LensVideoStream` and `LensEncodedImage`.
 //!
 //! Stock Rerun shows a camera's image in 3D as a flat rectangle at the pinhole's image plane. Through a lens each pixel
-//! looks along its own ray, so here the image is a mesh: a grid of pixels, each moved along its unprojected ray to the
-//! pinhole's `image_plane_distance` (radial, as `LensFrustum` draws the rim), textured with the frame. Seen from the
-//! camera's own position, every pixel then covers exactly the 3D points it shows.
+//! looks along its own ray, so here the image is the lens's image surface ([`crate::surface`]), scaled to the pinhole's
+//! `image_plane_distance` and textured with the frame. Seen from the camera's own position, every pixel covers the 3D
+//! points it shows.
 //!
-//! Frames come from the same video player as the stock visualizers: a `VideoStream`, or an `EncodedImage` decoded as a
-//! one-frame image sequence (as stock Rerun 0.44 decodes it).
+//! The surface and its GPU mesh are built once per calibration, image size and texture (the video player updates its
+//! texture in place); each frame only finds them and places them. Frames come from the same video player as the stock
+//! visualizers: a `VideoStream`, or an `EncodedImage` decoded as a one-frame image sequence (as stock Rerun 0.44
+//! decodes it). Until a frame is shown, and when the player fails, the surface is drawn grey.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use glam::{DAffine3, DVec3, UVec3, Vec2, Vec3};
+use glam::{DAffine3, DVec3, Vec2, Vec3};
 use re_renderer::mesh::{CpuMesh, GpuMesh, Material};
 use re_renderer::renderer::{GpuMeshInstance, MeshDrawData};
 use re_renderer::resource_managers::GpuTexture2D;
@@ -18,9 +21,10 @@ use re_renderer::{
     PickingLayerId, PickingLayerInstanceId, PickingLayerObjectId, Rgba, Rgba32Unmul,
 };
 use re_sdk_types::archetypes::{EncodedImage, Pinhole, VideoStream};
-use re_sdk_types::components::{Blob, MediaType, PinholeProjection, VideoCodec, VideoSample};
+use re_sdk_types::components::{Blob, ImagePlaneDistance, MediaType, VideoCodec, VideoSample};
 use re_sdk_types::{ComponentIdentifier, FromArrow as _, View as _};
-use re_view_spatial::TransformTreeContext;
+use re_video::player::{InsufficientSampleDataError, VideoPlaybackIssueSeverity, VideoPlayerError};
+use re_view_spatial::{SpatialViewState, TransformTreeContext};
 use re_viewer::external::{
     re_chunk_store::LatestAtQuery, re_log_types::EntityPath, re_renderer, re_sdk_types,
     re_view_spatial, re_viewer_context,
@@ -28,44 +32,106 @@ use re_viewer::external::{
 use re_viewer_context::{
     IdentifiedViewSystem, VideoStoreSource, VideoStreamCache, ViewContext, ViewContextCollection,
     ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier, ViewerReportSeverity,
-    VisualizerExecutionOutput, VisualizerInstruction, VisualizerQueryInfo, VisualizerSystem,
+    VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem, typed_fallback_for,
     video_stream_time_from_query,
 };
 
-use crate::visualizers::{image_plane_distance, lens_at, rdf_from_cam};
+use re_viewer::external::re_view::DataResultQuery as _;
 
-/// Grid cells along the image's longer side; a cell spans about `max(width, height) / GRID` pixels.
-const GRID: u32 = 128;
+use crate::camera;
+use crate::surface::{Surface, SurfaceCache};
+
 /// The stock video visualizer's player salt (`re_view_spatial` `AT_TIME_CURSOR_SALT`), so both share one decoder.
+/// A copy of a private constant: check it when Rerun is bumped.
 const AT_TIME_CURSOR_SALT: u64 = 0x12356;
+/// The surface's colour while no frame is shown.
+const PLACEHOLDER: Rgba = Rgba::from_rgb(0.35, 0.35, 0.35);
+/// The tint of a frame far behind the requested time (a long seek), as stock video dims under its loading indicator.
+const FAR_BEHIND: Rgba = Rgba::from_rgb(0.5, 0.5, 0.5);
 
-/// The entity at or above `entity` that logs the `Pinhole`.
-fn pinhole_entity(
-    ctx: &ViewContext<'_>,
-    query: &LatestAtQuery,
-    entity: &EntityPath,
-) -> Option<EntityPath> {
-    let component = Pinhole::descriptor_image_from_camera().component;
-    std::iter::successors(Some(entity.clone()), EntityPath::parent).find(|path| {
-        ctx.recording()
-            .latest_at(query, path, [component])
-            .component_batch_raw(component)
-            .is_some()
-    })
+/// How the surface is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Look {
+    Frame,
+    FarBehind,
+    Placeholder,
 }
 
-/// The decoded frame of `entity` at the time cursor; `None` while it decodes (a repaint is requested).
+/// What the video player's answer means for this frame.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameState {
+    /// Draw the decoded texture; `stale` while an older frame stands in for the requested one, `far` when it is so far
+    /// behind (a long seek) that it is shown dimmed, as the stock video shows a loading indicator over it.
+    Ready { stale: bool, far: bool },
+    /// Draw the placeholder; `poll` while the decoder or the data may still deliver this frame.
+    Waiting { poll: bool },
+    /// Draw the placeholder and report `message`; `poll` when the decoder may recover by itself.
+    Failed { message: String, poll: bool },
+}
+
+/// The frame state from the player's error and frame: an error decides first (its severity and retry policy), then
+/// whether a texture came back. `has_sample`: the entity has a sample at or before the cursor, so "no key frame before
+/// the cursor" means its samples do not decode, not that the cursor is before the first frame.
+/// What the player handed back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decoded {
+    /// No texture yet.
+    Nothing,
+    /// A texture; `stale` while an older frame stands in for the requested one, `far` when it is far behind.
+    Texture { stale: bool, far: bool },
+}
+
+fn frame_state(error: Option<&VideoPlayerError>, decoded: Decoded, has_sample: bool) -> FrameState {
+    if let Some(error) = error {
+        return match error.severity() {
+            VideoPlaybackIssueSeverity::Error => FrameState::Failed {
+                message: error.to_string(),
+                poll: error.should_request_more_frames(),
+            },
+            // Sample data still streaming in.
+            VideoPlaybackIssueSeverity::Loading => FrameState::Waiting { poll: true },
+            VideoPlaybackIssueSeverity::Informational => match error {
+                // No sample at this time (the cursor before the first frame, a negative timestamp): nothing will come.
+                VideoPlayerError::InsufficientSampleData(
+                    InsufficientSampleDataError::NoKeyFramesPriorToRequestedTimestamp
+                    | InsufficientSampleDataError::NoSamplesPriorToRequestedTimestamp,
+                )
+                | VideoPlayerError::NegativeTimestamp
+                    if !has_sample =>
+                {
+                    FrameState::Waiting { poll: false }
+                }
+                // The samples there cannot be played (none decodable, gaps, disorder): say so.
+                _ => FrameState::Failed {
+                    message: error.to_string(),
+                    poll: false,
+                },
+            },
+        };
+    }
+    match decoded {
+        Decoded::Texture { stale, far } => FrameState::Ready { stale, far },
+        // Decoding, first frame not out yet.
+        Decoded::Nothing => FrameState::Waiting { poll: true },
+    }
+}
+
+/// The decoded frame of `entity` at the time cursor, and what to do about it.
 fn frame_texture(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
     entity: &EntityPath,
     sample: ComponentIdentifier,
     codec: re_video::VideoCodec,
-    report: &dyn Fn(String),
-) -> Option<GpuTexture2D> {
+) -> (Option<GpuTexture2D>, FrameState) {
+    re_tracing::profile_function!();
     let latest_at = query.latest_at_query();
     // A latest-at query on the sample component gives the cache something to hook onto, as in the stock visualizers.
-    ctx.recording().latest_at(&latest_at, entity, [sample]);
+    let has_sample = ctx
+        .recording()
+        .latest_at(&latest_at, entity, [sample])
+        .component_batch_raw(sample)
+        .is_some();
     let video = match ctx
         .viewer_ctx
         .store_context
@@ -81,8 +147,14 @@ fn frame_texture(
         }) {
         Ok(video) => video,
         Err(err) => {
-            report(err.to_string());
-            return None;
+            let message = err.to_string();
+            return (
+                None,
+                FrameState::Failed {
+                    message,
+                    poll: false,
+                },
+            );
         }
     };
     let frame = {
@@ -107,159 +179,387 @@ fn frame_texture(
             },
         )
     };
-    if let Some(error) = &frame.error {
-        match error.severity() {
-            re_video::player::VideoPlaybackIssueSeverity::Error => report(error.to_string()),
-            // Sample data still streaming in: draw again once it has arrived.
-            re_video::player::VideoPlaybackIssueSeverity::Loading => {
-                ctx.egui_ctx().request_repaint()
-            }
-            re_video::player::VideoPlaybackIssueSeverity::Informational => {}
-        }
-        if error.should_request_more_frames() {
-            ctx.egui_ctx().request_repaint();
-        }
-    }
-    let Some(frame) = frame.output else {
-        // Nothing decoded yet: draw again once the decoder has the frame (a failed decode was reported above).
-        if frame.error.is_none() {
-            ctx.egui_ctx().request_repaint();
-        }
-        return None;
+    let stale = frame
+        .output
+        .as_ref()
+        .is_some_and(|f| f.decoder_delay_state.should_request_more_frames());
+    let far = frame
+        .output
+        .as_ref()
+        .is_some_and(|f| f.show_loading_indicator);
+    let texture = frame.output.and_then(|f| f.texture);
+    let decoded = if texture.is_some() {
+        Decoded::Texture { stale, far }
+    } else {
+        Decoded::Nothing
     };
-    if frame.decoder_delay_state.should_request_more_frames() || frame.texture.is_none() {
-        ctx.egui_ctx().request_repaint();
-    }
-    frame.texture
+    let state = frame_state(frame.error.as_ref(), decoded, has_sample);
+    (texture, state)
 }
 
-fn lens_image(
-    ctx: &ViewContext<'_>,
-    query: &ViewQuery<'_>,
-    transforms: &TransformTreeContext,
-    entity: &EntityPath,
-    texture: GpuTexture2D,
-    report: &dyn Fn(String),
-) -> Option<GpuMeshInstance> {
-    let latest_at = query.latest_at_query();
-    let Some(Ok(info)) = transforms.target_from_entity_path(entity.hash()) else {
-        return None;
-    };
-    let frame = info.tree_root();
-    let (camera, world_from_cam) = (
-        transforms.pinhole_tree_root_info(frame)?,
-        transforms.target_from_pinhole_root(frame)?,
-    );
-    let pinhole = pinhole_entity(ctx, &latest_at, entity)?;
-    let k: &PinholeProjection = &camera.pinhole_projection.image_from_camera;
-    let lens = match lens_at(ctx, &latest_at, &pinhole, k)? {
-        Ok(lens) => lens,
-        Err(err) => {
-            report(err);
-            return None;
-        }
-    };
-    let [w, h] = camera.pinhole_projection.resolution.map_or_else(
-        || texture.width_height().map(f64::from),
-        |r| [f64::from(r.x()), f64::from(r.y())],
-    );
-    let distance = image_plane_distance(ctx, &latest_at, &pinhole);
-    let world_from_rdf = world_from_cam
-        * DAffine3::from_mat3(
-            rdf_from_cam(&camera.pinhole_projection.view_coordinates).transpose(),
-        );
+/// Whether a mesh texture can show `format`: the stock mesh material samples a filterable float texture.
+fn mesh_can_sample(format: re_renderer::external::wgpu::TextureFormat) -> bool {
+    matches!(
+        format.sample_type(None, None),
+        Some(re_renderer::external::wgpu::TextureSampleType::Float { filterable: true })
+    )
+}
 
-    // Vertices on a pixel grid, each at its ray; a cell is drawn when all four corners have a ray.
-    let [nx, ny] = [w, h].map(|side| ((f64::from(GRID) * side / w.max(h)).round() as u32).max(1));
-    let mut positions = Vec::with_capacity(((nx + 1) * (ny + 1)) as usize);
-    let mut texcoords = Vec::with_capacity(positions.capacity());
-    let mut valid = Vec::with_capacity(positions.capacity());
-    for j in 0..=ny {
-        for i in 0..=nx {
-            let (s, t) = (f64::from(i) / f64::from(nx), f64::from(j) / f64::from(ny));
-            let ray = lens
-                .unproject([s * w, t * h])
-                .ok()
-                .map(DVec3::from)
-                .filter(|r| r.is_finite());
-            positions.push(ray.map_or(Vec3::ZERO, |r| (r.normalize() * distance).as_vec3()));
-            texcoords.push(Vec2::new(s as f32, t as f32));
-            valid.push(ray.is_some());
+/// GPU meshes of surfaces by lens, image size and texture: rebuilt only when the decoder hands over another texture.
+#[derive(Default)]
+struct MeshCache {
+    meshes: HashMap<MeshKey, (Arc<GpuMesh>, u64)>,
+    frame: u64,
+}
+
+/// Lens key, image size bits, the texture (`None`: the placeholder) and how it is drawn.
+type MeshKey = (u64, [u64; 2], Option<re_renderer::GpuTextureHandle>, Look);
+
+impl MeshCache {
+    fn get(
+        &mut self,
+        key: MeshKey,
+        build: impl FnOnce() -> Result<GpuMesh, String>,
+    ) -> Result<Arc<GpuMesh>, String> {
+        let frame = self.frame;
+        if let Some((mesh, used)) = self.meshes.get_mut(&key) {
+            *used = frame;
+            return Ok(mesh.clone());
         }
+        let mesh = Arc::new(build()?);
+        self.meshes.insert(key, (mesh.clone(), frame));
+        Ok(mesh)
     }
-    let index = |i: u32, j: u32| j * (nx + 1) + i;
-    let mut triangles = Vec::new();
-    for j in 0..ny {
-        for i in 0..nx {
-            let [a, b, c, d] = [
-                index(i, j),
-                index(i + 1, j),
-                index(i, j + 1),
-                index(i + 1, j + 1),
-            ];
-            if [a, b, c, d].iter().all(|&v| valid[v as usize]) {
-                triangles.push(UVec3::new(a, b, c));
-                triangles.push(UVec3::new(c, b, d));
-            }
-        }
+}
+
+impl re_viewer_context::Cache for MeshCache {
+    fn name(&self) -> &'static str {
+        "LensImageMeshCache"
     }
-    if triangles.is_empty() {
-        return None;
+
+    fn begin_frame(&mut self) {
+        self.frame += 1;
+        let frame = self.frame;
+        // A texture handle that was not drawn last frame is gone (the player made a new one), and so is its mesh.
+        self.meshes.retain(|_, (_, used)| frame - *used <= 1);
     }
-    let num_indices = (triangles.len() * 3) as u32;
-    let mesh = CpuMesh {
+
+    fn purge_memory(&mut self) {
+        self.meshes.clear();
+    }
+}
+
+impl re_byte_size::MemUsageTreeCapture for MeshCache {
+    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
+        re_byte_size::MemUsageTree::Bytes(0)
+    }
+}
+
+/// The surface as a CPU mesh: unit rays, the frame as its texture (or white, tinted grey, for the placeholder).
+fn cpu_mesh(
+    entity: &EntityPath,
+    surface: &Surface,
+    size: [f64; 2],
+    texture: GpuTexture2D,
+    look: Look,
+) -> CpuMesh {
+    re_tracing::profile_function!();
+    let num_indices = (surface.triangles.len() * 3) as u32;
+    CpuMesh {
         label: format!("{entity} lens image").into(),
-        triangle_indices: triangles,
-        bbox: re_math::BoundingBox::from_points(positions.iter().copied()),
-        vertex_colors: vec![Rgba32Unmul::WHITE; positions.len()],
+        triangle_indices: surface.triangles.clone(),
+        bbox: surface.bbox,
+        vertex_colors: vec![Rgba32Unmul::WHITE; surface.rays.len()],
         // Zero normals: unshaded, the frame's own colours.
-        vertex_normals: vec![Vec3::ZERO; positions.len()],
-        vertex_positions: positions,
-        vertex_texcoords: texcoords,
+        vertex_normals: vec![Vec3::ZERO; surface.rays.len()],
+        vertex_positions: surface.rays.clone(),
+        vertex_texcoords: surface
+            .pixels
+            .iter()
+            .map(|p| Vec2::new((p.x / size[0]) as f32, (p.y / size[1]) as f32))
+            .collect(),
         materials: smallvec::smallvec![Material {
             label: format!("{entity} frame").into(),
             index_range: re_video::Span::from_start_len(0, num_indices),
             albedo: texture,
-            albedo_factor: Rgba::WHITE,
+            albedo_factor: match look {
+                Look::Frame => Rgba::WHITE,
+                Look::FarBehind => FAR_BEHIND,
+                Look::Placeholder => PLACEHOLDER,
+            },
         }],
-    };
-    let gpu_mesh = match GpuMesh::new(ctx.viewer_ctx.render_ctx(), &mesh) {
-        Ok(gpu_mesh) => Arc::new(gpu_mesh),
-        Err(err) => {
-            report(format!("lens image mesh: {err}"));
-            return None;
-        }
-    };
-    let mut instance = GpuMeshInstance::new(gpu_mesh);
-    instance.world_from_mesh = world_from_rdf.as_affine3a();
-    instance.picking_layer_id = PickingLayerId {
-        object: PickingLayerObjectId(entity.hash64()),
-        instance: PickingLayerInstanceId(0),
-    };
-    instance.outline_mask_ids = query.highlights.entity_outline_mask(entity.hash()).overall;
-    instance.cull_mode = None;
-    Some(instance)
-}
-
-fn draw(
-    ctx: &ViewContext<'_>,
-    instances: &[GpuMeshInstance],
-    output: VisualizerExecutionOutput,
-) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-    if instances.is_empty() {
-        return Ok(output);
     }
-    let draw_data = MeshDrawData::new(ctx.viewer_ctx.render_ctx(), instances)
-        .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
-    Ok(output.with_draw_data([draw_data.into()]))
 }
 
-fn reporter<'a>(
-    output: &'a VisualizerExecutionOutput,
-    instruction: &'a VisualizerInstruction,
-) -> impl Fn(String) + 'a {
-    move |message| {
-        output.report_unspecified_source(instruction.id, ViewerReportSeverity::Error, message)
+/// Whether a world-space box lies entirely outside last frame's eye frustum (one frame behind, so with a margin): its
+/// frame need not be decoded. Without an eye (first frame, orthographic) nothing is skipped.
+fn off_screen(ctx: &ViewContext<'_>, corners: &[DVec3]) -> bool {
+    let Some(state) = ctx.view_state.as_any().downcast_ref::<SpatialViewState>() else {
+        return false;
+    };
+    let Some(eye) = &state.state_3d.eye_state.last_eye else {
+        return false;
+    };
+    let Some(fov_y) = eye.fov_y else { return false };
+    let world_from_view = eye.world_from_rub_view;
+    let origin = world_from_view.translation().as_dvec3();
+    let rotation = world_from_view.rotation().as_dquat();
+    let (right, up, forward) = (
+        rotation * DVec3::X,
+        rotation * DVec3::Y,
+        rotation * -DVec3::Z,
+    );
+    // The vertical half angle widened by a quarter (stock `ExtendedEyeFrustum`); the view's aspect ratio is not known
+    // here, so nothing is rejected sideways.
+    let half_y = (0.5 * f64::from(fov_y) * 1.25).min(std::f64::consts::FRAC_PI_2);
+    outside_frustum(
+        origin,
+        (right, up, forward),
+        (std::f64::consts::FRAC_PI_2, half_y),
+        corners,
+    )
+}
+
+/// Whether every corner lies behind the eye, or beyond one side plane of the frustum with these half angles.
+fn outside_frustum(
+    origin: DVec3,
+    (right, up, forward): (DVec3, DVec3, DVec3),
+    (half_x, half_y): (f64, f64),
+    corners: &[DVec3],
+) -> bool {
+    let (sx, cx) = half_x.sin_cos();
+    let (sy, cy) = half_y.sin_cos();
+    // Inward plane normals through the eye.
+    let planes = [
+        forward,
+        right * -cx + forward * sx,
+        right * cx + forward * sx,
+        up * -cy + forward * sy,
+        up * cy + forward * sy,
+    ];
+    planes
+        .iter()
+        .any(|n| corners.iter().all(|c| (*c - origin).dot(*n) < 0.0))
+}
+
+struct LensImage<'a> {
+    ctx: &'a ViewContext<'a>,
+    query: &'a ViewQuery<'a>,
+    transforms: &'a TransformTreeContext,
+    output: VisualizerExecutionOutput,
+    instances: Vec<GpuMeshInstance>,
+}
+
+impl LensImage<'_> {
+    /// Draw `entity`'s frame on its lens camera's surface; `decode` is called only for an on-screen lens camera.
+    fn draw(
+        &mut self,
+        data: &re_viewer_context::DataResult,
+        instruction: &re_viewer_context::VisualizerInstruction,
+        decode: impl FnOnce() -> (Option<GpuTexture2D>, FrameState),
+    ) {
+        re_tracing::profile_function!();
+        let (ctx, entity) = (self.ctx, &data.entity_path);
+        let output = &self.output;
+        let report = |message: String| {
+            output.report_unspecified_source(instruction.id, ViewerReportSeverity::Error, message);
+        };
+        let latest_at: LatestAtQuery = self.query.latest_at_query();
+        let Some(Ok(info)) = self.transforms.target_from_entity_path(entity.hash()) else {
+            return;
+        };
+        let frame = info.tree_root();
+        let Some(world_from_cam) = self.transforms.target_from_pinhole_root(frame) else {
+            return;
+        };
+        // Not under a lens camera: the stock visualizer's business, and no decoding.
+        let camera =
+            match camera::pinhole_entity(ctx, &latest_at, frame, entity).and_then(|pinhole| {
+                camera::camera(ctx, &latest_at, &pinhole, None).map(|c| (pinhole, c))
+            }) {
+                None => return,
+                Some((_, Err(err))) => return report(err),
+                Some((pinhole, Ok(camera))) => (pinhole, camera),
+            };
+        let (pinhole, camera) = camera;
+        // The image must be the camera's whole sensor: one moved or cropped inside the pinhole's 2D space is not drawn.
+        let image_frame = self.transforms.transform_frame_id_for(entity.hash());
+        if image_frame != frame {
+            let shifted = self
+                .transforms
+                .transform_forest()
+                .root_from_frame(image_frame)
+                .is_none_or(|t| !t.target_from_source.abs_diff_eq(DAffine3::IDENTITY, 1e-9));
+            if shifted {
+                return report(format!(
+                    "{entity}: an image transformed inside the pinhole's 2D space is not drawn on the lens surface"
+                ));
+            }
+        }
+        // The distance the frustum of this camera is drawn at, where the view holds one (its blueprint overrides
+        // included); else an override on this image's instruction, the camera's logged value, the stock fallback.
+        let distance_id = Pinhole::descriptor_image_plane_distance().component;
+        let frustum = self
+            .query
+            .iter_visualizer_instruction_for(crate::visualizers::LensFrustum::identifier())
+            .find(|(frustum, _)| frustum.entity_path == pinhole)
+            .map(|(frustum, frustum_instruction)| {
+                frustum
+                    .latest_at_with_blueprint_resolved_data_for_component(
+                        ctx,
+                        &latest_at,
+                        distance_id,
+                        Some(frustum_instruction),
+                    )
+                    .get_mono_with_fallback::<ImagePlaneDistance>(distance_id)
+            });
+        let distance = frustum
+            .or_else(|| {
+                data.latest_at_with_blueprint_resolved_data_for_component(
+                    ctx,
+                    &latest_at,
+                    distance_id,
+                    Some(instruction),
+                )
+                .get_mono::<ImagePlaneDistance>(distance_id)
+            })
+            .or_else(|| {
+                let logged = ctx
+                    .recording()
+                    .latest_at(&latest_at, &pinhole, [distance_id])
+                    .component_batch_raw(distance_id)?;
+                ImagePlaneDistance::from_arrow(&logged)
+                    .ok()?
+                    .first()
+                    .copied()
+            })
+            .unwrap_or_else(|| {
+                let query_ctx = ctx.query_context(data, latest_at.clone(), instruction.id);
+                typed_fallback_for(&query_ctx, distance_id)
+            });
+        let distance = f64::from(f32::from(distance));
+        let world_from_rdf = world_from_cam
+            * DAffine3::from_mat3(camera.rdf_from_cam.transpose())
+            * DAffine3::from_scale(DVec3::splat(distance));
+        if let Err(err) = crate::surface::check_size(camera.size) {
+            return report(format!("{entity}: {err}"));
+        }
+        // Not decoded while off screen: last frame's eye against the surface's box (the rays at unit distance).
+        let surface = ctx
+            .viewer_ctx
+            .store_context
+            .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size));
+        let corners: Vec<DVec3> = surface
+            .bbox
+            .corners()
+            .iter()
+            .map(|c| world_from_rdf.transform_point3(c.as_dvec3()))
+            .collect();
+        if off_screen(ctx, &corners) {
+            return;
+        }
+
+        let (texture, state) = decode();
+        // Without a logged resolution, the decoded image's size is the camera's.
+        let size = match &texture {
+            Some(texture) if !camera.size_logged => texture.width_height().map(f64::from),
+            _ => camera.size,
+        };
+        if let Err(err) = crate::surface::check_size(size) {
+            return report(format!("{entity}: {err}"));
+        }
+        let surface = if size == camera.size {
+            surface
+        } else {
+            ctx.viewer_ctx
+                .store_context
+                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size))
+        };
+        if surface.triangles.is_empty() {
+            return;
+        }
+        let (texture, look) = match (texture, state) {
+            (Some(texture), FrameState::Ready { stale, far }) => {
+                if stale {
+                    ctx.egui_ctx().request_repaint();
+                }
+                if mesh_can_sample(texture.format()) {
+                    (
+                        Some(texture),
+                        if far { Look::FarBehind } else { Look::Frame },
+                    )
+                } else {
+                    report(format!(
+                        "{entity}: frame format {:?} cannot be drawn on the lens surface; log 8-bit or float images",
+                        texture.format()
+                    ));
+                    (None, Look::Placeholder)
+                }
+            }
+            (_, FrameState::Waiting { poll }) => {
+                if poll {
+                    ctx.egui_ctx().request_repaint();
+                }
+                (None, Look::Placeholder)
+            }
+            (_, FrameState::Failed { message, poll }) => {
+                if poll {
+                    ctx.egui_ctx().request_repaint();
+                }
+                report(format!("{entity}: {message}"));
+                (None, Look::Placeholder)
+            }
+            (None, FrameState::Ready { .. }) => (None, Look::Placeholder),
+        };
+        let render_ctx = ctx.viewer_ctx.render_ctx();
+        let texture = texture.unwrap_or_else(|| {
+            render_ctx
+                .texture_manager_2d
+                .white_texture_unorm_handle()
+                .clone()
+        });
+        let key: MeshKey = (
+            camera.lens.key(),
+            size.map(f64::to_bits),
+            (look != Look::Placeholder).then(|| texture.handle()),
+            look,
+        );
+        let mesh = ctx
+            .viewer_ctx
+            .store_context
+            .memoizer(|cache: &mut MeshCache| {
+                cache.get(key, || {
+                    GpuMesh::new(render_ctx, &cpu_mesh(entity, &surface, size, texture, look))
+                        .map_err(|err| format!("lens image mesh: {err}"))
+                })
+            });
+        let mesh = match mesh {
+            Ok(mesh) => mesh,
+            Err(err) => return report(err),
+        };
+        let mut instance = GpuMeshInstance::new(mesh);
+        instance.world_from_mesh = world_from_rdf.as_affine3a();
+        instance.picking_layer_id = PickingLayerId {
+            object: PickingLayerObjectId(entity.hash64()),
+            instance: PickingLayerInstanceId(0),
+        };
+        instance.outline_mask_ids = self
+            .query
+            .highlights
+            .entity_outline_mask(entity.hash())
+            .overall;
+        instance.cull_mode = None;
+        self.instances.push(instance);
+    }
+
+    fn finish(self) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+        let output = self.output;
+        if self.instances.is_empty() {
+            return Ok(output);
+        }
+        let draw_data = MeshDrawData::new(self.ctx.viewer_ctx.render_ctx(), &self.instances)
+            .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
+        Ok(output.with_draw_data([draw_data.into()]))
     }
 }
 
@@ -294,6 +594,7 @@ impl VisualizerSystem for LensVideoStream {
         query: &ViewQuery<'_>,
         systems: &ViewContextCollection,
     ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+        re_tracing::profile_function!();
         let output = VisualizerExecutionOutput::default();
         let transforms = systems.get::<TransformTreeContext>(&output)?;
         let latest_at = query.latest_at_query();
@@ -301,9 +602,14 @@ impl VisualizerSystem for LensVideoStream {
             VideoStream::descriptor_sample().component,
             VideoStream::descriptor_codec().component,
         );
-        let mut instances = Vec::new();
+        let mut images = LensImage {
+            ctx,
+            query,
+            transforms,
+            output,
+            instances: Vec::new(),
+        };
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
-            let report = reporter(&output, instruction);
             let entity = &data.entity_path;
             let Some(codec) = ctx
                 .recording()
@@ -314,13 +620,11 @@ impl VisualizerSystem for LensVideoStream {
             else {
                 continue;
             };
-            let Some(texture) = frame_texture(ctx, query, entity, sample, codec.into(), &report)
-            else {
-                continue;
-            };
-            instances.extend(lens_image(ctx, query, transforms, entity, texture, &report));
+            images.draw(data, instruction, || {
+                frame_texture(ctx, query, entity, sample, codec.into())
+            });
         }
-        draw(ctx, &instances, output)
+        images.finish()
     }
 }
 
@@ -355,6 +659,7 @@ impl VisualizerSystem for LensEncodedImage {
         query: &ViewQuery<'_>,
         systems: &ViewContextCollection,
     ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+        re_tracing::profile_function!();
         let output = VisualizerExecutionOutput::default();
         let transforms = systems.get::<TransformTreeContext>(&output)?;
         let latest_at = query.latest_at_query();
@@ -362,9 +667,14 @@ impl VisualizerSystem for LensEncodedImage {
             EncodedImage::descriptor_blob().component,
             EncodedImage::descriptor_media_type().component,
         );
-        let mut instances = Vec::new();
+        let mut images = LensImage {
+            ctx,
+            query,
+            transforms,
+            output,
+            instances: Vec::new(),
+        };
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
-            let report = reporter(&output, instruction);
             let entity = &data.entity_path;
             let media_type = ctx
                 .recording()
@@ -373,19 +683,170 @@ impl VisualizerSystem for LensEncodedImage {
                 .and_then(|array| MediaType::from_arrow(&array).ok())
                 .and_then(|types| types.into_iter().next())
                 .map(|media_type| media_type.to_string());
-            // As stock Rerun 0.44 decodes it: a one-frame image sequence.
-            let Some(texture) = frame_texture(
-                ctx,
-                query,
-                entity,
-                blob,
-                re_video::VideoCodec::ImageSequence(media_type),
-                &report,
-            ) else {
-                continue;
-            };
-            instances.extend(lens_image(ctx, query, transforms, entity, texture, &report));
+            images.draw(data, instruction, || {
+                frame_texture(
+                    ctx,
+                    query,
+                    entity,
+                    blob,
+                    re_video::VideoCodec::ImageSequence(media_type),
+                )
+            });
         }
-        draw(ctx, &instances, output)
+        images.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::DVec3;
+    use re_video::player::{
+        InsufficientSampleDataError, UnloadedSampleDataError, VideoPlayerError,
+    };
+
+    use super::{Decoded, FrameState, frame_state, outside_frustum};
+
+    #[test]
+    fn a_frame_is_drawn_once_decoded_and_polled_while_stale() {
+        assert_eq!(
+            frame_state(
+                None,
+                Decoded::Texture {
+                    stale: false,
+                    far: false
+                },
+                true
+            ),
+            FrameState::Ready {
+                stale: false,
+                far: false
+            }
+        );
+        assert_eq!(
+            frame_state(
+                None,
+                Decoded::Texture {
+                    stale: true,
+                    far: true
+                },
+                true
+            ),
+            FrameState::Ready {
+                stale: true,
+                far: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_still_decoding_or_loading_is_polled() {
+        assert_eq!(
+            frame_state(None, Decoded::Nothing, true),
+            FrameState::Waiting { poll: true }
+        );
+        assert_eq!(
+            frame_state(None, Decoded::Nothing, false),
+            FrameState::Waiting { poll: true }
+        );
+        let loading =
+            VideoPlayerError::UnloadedSampleData(UnloadedSampleDataError::ExpectedSampleNotLoaded);
+        assert_eq!(
+            frame_state(Some(&loading), Decoded::Nothing, true),
+            FrameState::Waiting { poll: true }
+        );
+    }
+
+    #[test]
+    fn no_sample_at_the_cursor_is_not_polled_forever() {
+        // The paused cursor before the first frame: the player returns an output without texture and this error.
+        let before_first = VideoPlayerError::InsufficientSampleData(
+            InsufficientSampleDataError::NoSamplesPriorToRequestedTimestamp,
+        );
+        assert_eq!(
+            frame_state(Some(&before_first), Decoded::Nothing, false),
+            FrameState::Waiting { poll: false }
+        );
+    }
+
+    #[test]
+    fn samples_that_cannot_be_played_are_reported_not_awaited() {
+        // A corrupt image sample: the cache finds no key frame in it.
+        let corrupt =
+            VideoPlayerError::InsufficientSampleData(InsufficientSampleDataError::NoKeyFrames);
+        let state = frame_state(Some(&corrupt), Decoded::Nothing, true);
+        assert!(
+            matches!(state, FrameState::Failed { poll: false, .. }),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn no_key_frame_before_a_logged_sample_means_it_does_not_decode() {
+        // What the player says for a corrupt image sample: the sample is there, but no key frame came out of it.
+        let corrupt = VideoPlayerError::InsufficientSampleData(
+            InsufficientSampleDataError::NoKeyFramesPriorToRequestedTimestamp,
+        );
+        let state = frame_state(Some(&corrupt), Decoded::Nothing, true);
+        assert!(
+            matches!(state, FrameState::Failed { poll: false, .. }),
+            "{state:?}"
+        );
+        assert_eq!(
+            frame_state(Some(&corrupt), Decoded::Nothing, false),
+            FrameState::Waiting { poll: false }
+        );
+    }
+
+    #[test]
+    fn a_failed_decode_is_reported_and_not_polled_unless_the_decoder_retries() {
+        let state = frame_state(Some(&VideoPlayerError::BadData), Decoded::Nothing, true);
+        assert!(
+            matches!(state, FrameState::Failed { poll: false, .. }),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn a_box_behind_or_beside_the_eye_is_off_screen() {
+        let axes = (DVec3::X, DVec3::Y, -DVec3::Z);
+        let half = (0.6, 0.5);
+        let cube = |centre: DVec3| -> Vec<DVec3> {
+            (0..8)
+                .map(|i| {
+                    centre
+                        + DVec3::new(
+                            f64::from(i & 1),
+                            f64::from((i >> 1) & 1),
+                            f64::from((i >> 2) & 1),
+                        )
+                        - 0.5
+                })
+                .collect()
+        };
+        assert!(!outside_frustum(
+            DVec3::ZERO,
+            axes,
+            half,
+            &cube(DVec3::new(0.0, 0.0, -5.0))
+        ));
+        assert!(outside_frustum(
+            DVec3::ZERO,
+            axes,
+            half,
+            &cube(DVec3::new(0.0, 0.0, 5.0))
+        ));
+        assert!(outside_frustum(
+            DVec3::ZERO,
+            axes,
+            half,
+            &cube(DVec3::new(50.0, 0.0, -5.0))
+        ));
+        // Straddling the eye: drawn.
+        assert!(!outside_frustum(
+            DVec3::ZERO,
+            axes,
+            half,
+            &cube(DVec3::ZERO)
+        ));
     }
 }
