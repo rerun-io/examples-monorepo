@@ -478,3 +478,41 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
             if crossed < 2:
                 misses.append(f"{angle:.0f} deg: the hover ray crosses {crossed} of its 2 markers (0.3 m and 1.6 m along the lens ray)")
     assert not misses, "\n".join(misses)
+
+
+def test_a_mesh_is_drawn_through_the_lens_in_its_2d_view(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A world Mesh3D in a lens camera's 2D view lands where the lens puts it. A small square 60 degrees off the axis: the
+    equidistant lens puts its centre at u = c + f theta = 99.5 + 50 * 1.047 = 151.9 px; a plain pinhole would put it at
+    c + f tan(theta) = 186.1 px. The square's own colour must fill the lens position and not the pinhole one."""
+    mesh = "/world/mesh"
+    theta: float = math.radians(60.0)
+    centre: Float64[np.ndarray, "3"] = np.array([math.sin(theta), 0.0, math.cos(theta)])
+    half: float = 0.05
+    right: Float64[np.ndarray, "3"] = np.array([math.cos(theta), 0.0, -math.sin(theta)])
+    down: Float64[np.ndarray, "3"] = np.array([0.0, 1.0, 0.0])
+    corners: Float64[np.ndarray, "4 3"] = np.array([centre + sx * half * right + sy * half * down for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+    view = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", mesh],
+        background=[0, 0, 0],
+        visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
+        overrides={mesh: rrb.Visualizer("LensMesh3D")},
+    )
+    scene: Path = tmp_path / "mesh.rrd"
+    rec = rr.RecordingStream("lens-mesh", recording_id="lens-mesh")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log(mesh, rr.Mesh3D(vertex_positions=corners, triangle_indices=[[0, 1, 2], [0, 2, 3]], albedo_factor=[255, 0, 255, 255]), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "mesh-state") as viewer:
+        viewer.open(str(scene))
+        shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "mesh.png", blank_ok=True)
+
+    lens_px: Float64[np.ndarray, "2"] = np.array([C + 0.5 + F * theta, C + 0.5])
+    pinhole_px: Float64[np.ndarray, "2"] = np.array([C + 0.5 + F * math.tan(theta), C + 0.5])
+    assert colour_near(shot, lens_px, 2)[0] > 150 and colour_near(shot, lens_px, 2)[2] > 150, f"no mesh at the lens position {lens_px}"
+    assert max(colour_near(shot, pinhole_px, 2)) < 60, f"mesh drawn at the pinhole position {pinhole_px}"
