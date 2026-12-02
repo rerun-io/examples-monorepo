@@ -171,3 +171,17 @@ class ViewerUi:
         self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
         with Image.open(path) as screenshot:
             return np.asarray(screenshot.convert("RGB"), dtype=np.uint8)
+
+    def click(self, x: float, y: float, viewer: ViewerClient, *, tries: int = 3) -> list[str]:
+        """Click (x, y) and return the selection. A headless viewer reads GPU picking a frame late, so a click can land
+        before the pick under the pointer is known and select what lies behind it (the image); such a miss is clicked
+        again, up to ``tries`` times. A wrong pick is returned as it is."""
+        selected: list[str] = []
+        for _ in range(tries):
+            self.hover(x, y, Path(tempfile.gettempdir()) / "viewer-ui-click.png")
+            self.tool("ui_click", {"pos": {"x": x, "y": y}})
+            self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+            selected = [str(item) for item in viewer.get_selection().items]
+            if not any("/image" in item or "SelectedView" in item for item in selected):
+                break
+        return selected
