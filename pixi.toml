@@ -2169,7 +2169,7 @@ cwd = "packages/lens-viewer"
 description = "Check lens-viewer's Rust formatting, run Clippy and its unit lane"
 
 [feature.canonical-viewer.tasks.lens-viewer-writer-parity]
-cmd = "cargo test --locked --test writer_parity -- --ignored"
+cmd = "cargo test --locked --test writer_parity --test segment_parity -- --ignored"
 env = { LENS_WRITER_CASES = "target/writer_cases.json" }
 cwd = "packages/lens-viewer"
 depends-on = [{ task = "lens-viewer-writer-cases", environment = "dataforge" }]
