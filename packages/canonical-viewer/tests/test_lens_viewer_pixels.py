@@ -118,11 +118,13 @@ def lit(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
     return pixels.max(axis=2) > 40
 
 
-def to_screen(uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...], margin: float = 0.0) -> Float64[np.ndarray, "n 2"]:
-    """Image pixels to view pixels: the view fits the visual bounds (the image plus ``margin`` on every side), centred,
-    aspect kept."""
+def to_screen(
+    uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...], margin: float = 0.0, size: tuple[float, float] = (WIDTH, HEIGHT)
+) -> Float64[np.ndarray, "n 2"]:
+    """Image pixels to view pixels: the view fits the visual bounds (the image of ``size`` plus ``margin`` on every
+    side), centred, aspect kept."""
     height, width = shape[:2]
-    span_x, span_y = WIDTH + 2.0 * margin, HEIGHT + 2.0 * margin
+    span_x, span_y = size[0] + 2.0 * margin, size[1] + 2.0 * margin
     scale: float = min(width / span_x, height / span_y)
     return (uv + margin) * scale + [(width - span_x * scale) / 2.0, (height - span_y * scale) / 2.0]
 
@@ -209,8 +211,8 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     assert hits(masks["stock"], points) <= 0.3
 
 
-def camera_pose(chunks: list[rrc.Chunk]) -> Float64[np.ndarray, "4 4"]:
-    """``world_from_cam`` of camera 2 at ``FRAME``: the rig's pose (parent from child) after the camera's static
+def camera_pose(chunks: list[rrc.Chunk], rig: str = "/world/rig_00", cam: str = CAM, frame: int = FRAME) -> Float64[np.ndarray, "4 4"]:
+    """``world_from_cam`` of ``cam`` at ``frame``: the rig's pose (parent from child) after the camera's static
     ``Transform3D`` (logged child from parent)."""
 
     def cell(entity: str, column: str, static: bool) -> Any:
@@ -223,11 +225,11 @@ def camera_pose(chunks: list[rrc.Chunk]) -> Float64[np.ndarray, "4 4"]:
             if static:
                 return batch.column(column)[0].as_py()
             frames: list[int] = batch.column("frame_index").to_pylist()
-            if FRAME in frames:
-                return batch.column(column)[frames.index(FRAME)].as_py()
+            if frame in frames:
+                return batch.column(column)[frames.index(frame)].as_py()
         raise AssertionError(f"{entity}:{column} missing")
 
-    x, y, z, w = np.asarray(cell("/world/rig_00", "Transform3D:quaternion", False), dtype=np.float64).reshape(-1)[:4]
+    x, y, z, w = np.asarray(cell(rig, "Transform3D:quaternion", False), dtype=np.float64).reshape(-1)[:4]
     rig_rotation: Float64[np.ndarray, "3 3"] = np.array(
         [
             [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -237,11 +239,11 @@ def camera_pose(chunks: list[rrc.Chunk]) -> Float64[np.ndarray, "4 4"]:
     )
     world_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
     world_from_rig[:3, :3] = rig_rotation
-    world_from_rig[:3, 3] = np.asarray(cell("/world/rig_00", "Transform3D:translation", False), dtype=np.float64).reshape(-1)[:3]
+    world_from_rig[:3, 3] = np.asarray(cell(rig, "Transform3D:translation", False), dtype=np.float64).reshape(-1)[:3]
     cam_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
-    cam_from_rig[:3, :3] = np.asarray(cell(CAM, "Transform3D:mat3x3", True), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
-    cam_from_rig[:3, 3] = np.asarray(cell(CAM, "Transform3D:translation", True), dtype=np.float64).reshape(-1)[:3]
-    assert cell(CAM, "Transform3D:relation", True) == [2], "camera transform is not child-from-parent"
+    cam_from_rig[:3, :3] = np.asarray(cell(cam, "Transform3D:mat3x3", True), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
+    cam_from_rig[:3, 3] = np.asarray(cell(cam, "Transform3D:translation", True), dtype=np.float64).reshape(-1)[:3]
+    assert cell(cam, "Transform3D:relation", True) == [2], "camera transform is not child-from-parent"
     return world_from_rig @ np.linalg.inv(cam_from_rig)
 
 
@@ -276,16 +278,14 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     )
     marker_entity = f"{PINHOLE}/markers"
 
-    def view(contents: list[str], overrides: dict[str, Any]) -> rrb.Spatial3DView:
-        return rrb.Spatial3DView(
-            origin="/world", contents=contents, overrides=overrides, eye_controls=look, background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False)
-        )
-
+    common: dict[str, Any] = dict(origin="/world", eye_controls=look, background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False))
     # The points alone: class 103 ("face") has no keypoint connections, so no skeleton lines are drawn with them.
     views: dict[str, rrb.Spatial3DView] = {
-        "points": view([XYZ], {XYZ: rr.Points3D.from_fields(radii=[-3.0], colors=[[255, 255, 255]], class_ids=[103])}),
-        "lens": view([marker_entity], {marker_entity: rrb.Visualizer("LensEncodedImage")}),
-        "flat": view([marker_entity], {marker_entity: rrb.Visualizer("EncodedImage")}),
+        "points": rrb.Spatial3DView(
+            contents=[XYZ], overrides={XYZ: rr.Points3D.from_fields(radii=[-3.0], colors=[[255, 255, 255]], class_ids=[103])}, **common
+        ),
+        "lens": rrb.Spatial3DView(contents=[marker_entity], overrides={marker_entity: rrb.Visualizer("LensEncodedImage")}, **common),
+        "flat": rrb.Spatial3DView(contents=[marker_entity], overrides={marker_entity: rrb.Visualizer("EncodedImage")}, **common),
     }
     masks: dict[str, Bool[np.ndarray, "h w"]] = {}
 
@@ -313,3 +313,104 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     # Fraction of the 3D points' pixels with a marker pixel within 6 px.
     assert covered(masks["points"], masks["lens"], 6) >= 0.9
     assert covered(masks["points"], masks["flat"], 6) <= 0.3
+
+
+A101_LAYERS = Path("/mnt/nas/datasets/dataforge-assembly101-rrd")
+A101_SEGMENT = "assembly101__nusar-2021_action_both_9011-a01_9011_user_id_2021-02-01_153724"
+A101_RIG = "/world/rig_08"
+A101_CAM = f"{A101_RIG}/cam_00"
+A101_FRAME = 13180
+"""Ego camera 0's hands near the image edges (median 318 px from the centre of a 636x480 image)."""
+
+
+def fisheye62(
+    points_cam: Float64[np.ndarray, "n 3"], k: Float64[np.ndarray, "4"], coefficients: Float64[np.ndarray, "8"], size: tuple[float, float]
+) -> Float64[np.ndarray, "n 2"]:
+    """simplecv's ``project_fisheye62`` (the Assembly101 writer's projection; simplecv is not in this environment): rays
+    in front of the lens and short of the polynomial's fold, ``theta (1 + k1 theta^2 + ... + k6 theta^12)`` with
+    Fisheye62's tangential terms (p1 on x), NaN outside the image."""
+    k1, k2, k3, k4, k5, k6, p1, p2 = coefficients
+    roots = np.polynomial.polynomial.polyroots([1.0, *((2 * i + 1) * c for i, c in enumerate((k1, k2, k3, k4, k5, k6), 1))])
+    fold: float = min([float(np.sqrt(r.real)) for r in roots if abs(r.imag) < 1e-10 and 0 < r.real < (np.pi / 2) ** 2], default=np.pi / 2)
+    radius: Float64[np.ndarray, " n"] = np.hypot(points_cam[:, 0], points_cam[:, 1])
+    theta: Float64[np.ndarray, " n"] = np.arctan2(radius, points_cam[:, 2])
+    valid: Bool[np.ndarray, " n"] = np.isfinite(points_cam).all(axis=1) & (points_cam[:, 2] > 0) & (theta < fold)
+    normalized: Float64[np.ndarray, "n 2"] = points_cam[:, :2] * np.divide(theta, radius, out=np.zeros_like(theta), where=radius > 0)[:, None]
+    r2: Float64[np.ndarray, "n 1"] = np.clip((normalized * normalized).sum(axis=-1, keepdims=True), -(np.pi**2), np.pi**2)
+    uv: Float64[np.ndarray, "n 2"] = normalized * (1 + k1 * r2 + k2 * r2**2 + k3 * r2**3 + k4 * r2**4 + k5 * r2**5 + k6 * r2**6)
+    x, y = uv[:, 0].copy(), uv[:, 1].copy()
+    rr2: Float64[np.ndarray, " n"] = x * x + y * y
+    uv = np.stack([x + 2 * p2 * x * y + p1 * (rr2 + 2 * x * x), y + 2 * p1 * x * y + p2 * (rr2 + 2 * y * y)], axis=-1)
+    pixels: Float64[np.ndarray, "n 2"] = uv * k[:2] + k[2:]
+    valid &= (pixels[:, 0] >= 0) & (pixels[:, 0] < size[0]) & (pixels[:, 1] >= 0) & (pixels[:, 1] < size[1])
+    pixels[~valid] = np.nan
+    return pixels
+
+
+def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A second dataset and model: Assembly101's ego camera logs a Fisheye62 lens (``kannala_brandt`` with k5 k6 p1 p2).
+    Its 2D keypoints are human annotations, so the reference is the writer's projection of the 3D keypoints."""
+    missing: list[str] = [layer for layer in ("base", "hand_pose") if not (A101_LAYERS / layer / f"{A101_SEGMENT}.rrd").is_file()]
+    if missing:
+        pytest.skip(f"Assembly101 layers {', '.join(missing)} of {A101_SEGMENT} are not under {A101_LAYERS} (NAS)")
+    pinhole: str = f"{A101_CAM}/pinhole"
+    chunks: list[rrc.Chunk] = (
+        rrc.RrdReader(A101_LAYERS / "base" / f"{A101_SEGMENT}.rrd").stream().filter(content=["/", A101_RIG, A101_CAM, pinhole]).to_chunks()
+    )
+    chunks += rrc.RrdReader(A101_LAYERS / "hand_pose" / f"{A101_SEGMENT}.rrd").stream().filter(content=[XYZ]).to_chunks()
+
+    def static(column: str) -> Any:
+        return next(
+            c.to_record_batch().column(column)[0].as_py()
+            for c in chunks
+            if c.entity_path == pinhole and c.is_static and column in c.to_record_batch().schema.names
+        )
+
+    assert static("simplecv.components.DistortionModel") == ["kannala_brandt"]
+    coefficients: Float64[np.ndarray, "8"] = np.asarray(static("simplecv.components.DistortionCoefficients")[0], dtype=np.float64)
+    k_matrix: Float64[np.ndarray, "3 3"] = np.asarray(static("Pinhole:image_from_camera"), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
+    width, height = (float(v) for v in np.asarray(static("Pinhole:resolution"), dtype=np.float64).reshape(-1)[:2])
+    world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks, A101_RIG, A101_CAM, A101_FRAME)
+    xyz: Float64[np.ndarray, "n 3"] = np.array(
+        next(
+            batch.column("Points3D:positions")[batch.column("frame_index").to_pylist().index(A101_FRAME)].as_py()
+            for batch in (chunk.to_record_batch() for chunk in chunks if chunk.entity_path == XYZ and not chunk.is_static)
+            if A101_FRAME in batch.column("frame_index").to_pylist()
+        ),
+        dtype=np.float64,
+    )
+    points_cam: Float64[np.ndarray, "n 3"] = (np.c_[xyz, np.ones(len(xyz))] @ np.linalg.inv(world_from_cam).T)[:, :3]
+    k: Float64[np.ndarray, "4"] = np.array([k_matrix[0, 0], k_matrix[1, 1], k_matrix[0, 2], k_matrix[1, 2]])
+    reference: Float64[np.ndarray, "n 2"] = fisheye62(points_cam, k, coefficients, (width, height))
+    reference = reference[np.isfinite(reference).all(axis=1)]
+    assert len(reference) >= 15, len(reference)
+
+    black_png = io.BytesIO()
+    Image.new("L", (int(width), int(height))).save(black_png, format="PNG")
+    black: str = f"{pinhole}/black"
+    bounds = rrb.VisualBounds2D(x_range=[0.0, width], y_range=[0.0, height])
+    masks: dict[str, Bool[np.ndarray, "h w"]] = {}
+    for name, visualizer in (("lens", "LensPoints3D"), ("stock", "Points3D")):
+        view = rrb.Spatial2DView(origin=pinhole, contents=[black, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer(visualizer)})
+        path: Path = tmp_path / f"a101-{name}.rrd"
+        recording = rr.RecordingStream("dataforge", recording_id=A101_SEGMENT)
+        recording.save(path)
+        rr.send_chunks(chunks, recording=recording)
+        recording.log(black, rr.EncodedImage(contents=black_png.getvalue(), media_type="image/png"), static=True)
+        recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+        recording.flush()
+        with spawn_viewer(canonical_viewer, tmp_path / f"a101-{name}-state") as viewer:
+            viewer.open(str(path))
+            deadline: float = time.monotonic() + 60.0
+            while (state := viewer.get_state()).loading or state.active_recording is None:
+                assert time.monotonic() < deadline, f"{name}: the scene did not load"
+                time.sleep(0.1)
+            viewer.set_time("frame_index", sequence=A101_FRAME, play_state="paused")
+            try:
+                masks[name] = lit(capture(viewer, view, tmp_path / f"a101-{name}.png", timeout_s=15.0))
+            except RuntimeError:
+                # A blank view never settles: stock may place no keypoint in the image at all.
+                masks[name] = np.zeros((1, 1), dtype=bool)
+    screen: Float64[np.ndarray, "n 2"] = to_screen(reference, masks["lens"].shape, size=(width, height))
+    assert hits(masks["lens"], screen) >= 0.95
+    assert masks["stock"].shape == (1, 1) or hits(masks["stock"], to_screen(reference, masks["stock"].shape, size=(width, height))) <= 0.3
