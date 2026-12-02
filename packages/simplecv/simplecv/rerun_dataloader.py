@@ -8,25 +8,32 @@ Upstream's video decoder (rerun-io/reality PR #2893) wraps each sample's keyfram
 and is slower than dav1d, with no decode-session reuse across calls. ``SegmentNvdecDecoder`` instead decodes from
 GOP-aligned chunks of the segment on one GPU decoder per chunk.
 
+``KeyedBatchNvdecDecoder`` instead decodes the GOP windows the dataloader fetched (it declares the ``is_keyframe`` sibling, as
+``VideoFrameDecoder`` does): no per-segment index queries, no ``DatasetEntry``, so it pickles. Prefer it for curated training.
+
 TODO(rerun#upstream): delete this module once the dataloader decodes video fast enough on its own. Holding a
-``DatasetEntry`` makes it unpicklable (so ``num_workers`` must stay 0), and the cached CUDA decoder does not survive
-``decode_threads > 1``.
+``DatasetEntry`` makes ``SegmentNvdecDecoder`` unpicklable (so ``num_workers`` must stay 0), and the cached CUDA decoder does not
+survive ``decode_threads > 1``.
 """
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 from time import perf_counter
 from typing import Generic, Literal, TypeAlias, TypeVar
 
 import numpy as np
+import pyarrow as pa
 import torch
-from jaxtyping import Shaped, UInt8
+from jaxtyping import Bool, Shaped, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, FieldBatch, VideoFrameDecoder, Yuv420Frame
 from torch import Tensor
 
-from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
+from simplecv.catalog_video import packet_views
+from simplecv.catalog_video_codec import CatalogCodecName, wrap_mp4
+from simplecv.catalog_video_reader import MP4_FPS, ChunkedVideoDecoder, open_decoders
 
 TimedeltaNs: TypeAlias = Shaped[ndarray, " n_samples"]
 """Catalog index values in timeline order, preserving the timeline dtype."""
@@ -205,3 +212,86 @@ class KeyedVideoFrameDecoder(VideoFrameDecoder[Literal["yuv420p"]]):
             None if frame is None else KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=frame)
             for request, frame in zip(requests, frames, strict=True)
         ]
+
+
+class KeyedBatchNvdecDecoder(ColumnDecoder[Tensor]):
+    """Decode the GOP windows the dataloader fetched (NVDEC on a ``cuda`` device); each value names its segment and integer index.
+
+    It declares the ``is_keyframe`` sibling as ``VideoFrameDecoder`` does, so the loader fetches each sample's window from its prior
+    keyframe through the sample, each GOP once per block. Per segment of a block the union of those windows becomes one MP4 (every
+    window opens on a keyframe), decoded by one decoder. It never queries the catalog and holds no ``DatasetEntry``, so it pickles.
+    A request whose window does not start at a keyframe (a sample before the stream's first keyframe) decodes to None.
+    """
+
+    prior_keyframe_path = VideoFrameDecoder.prior_keyframe_path
+
+    def __init__(
+        self,
+        codec: CatalogCodecName,
+        device: torch.device,
+        *,
+        max_frames_per_call: int | None = None,
+        transform: Callable[[UInt8[Tensor, "n 3 h w"]], Tensor] | None = None,
+    ) -> None:
+        """Args:
+        codec: Codec of the column's samples.
+        device: ``cuda`` decodes on NVDEC.
+        max_frames_per_call: Frames per decode call (None: one call per segment run); bounds the RGB peak before ``transform``.
+        transform: Applied on the device to each decoded slice (``n 3 h w`` uint8); its output's first dimension must stay ``n``.
+        """
+        if max_frames_per_call is not None and max_frames_per_call < 1:
+            raise ValueError("max_frames_per_call must be positive")
+        self.codec: CatalogCodecName = codec
+        self.device: torch.device = device
+        self.max_frames: int | None = max_frames_per_call
+        self.transform: Callable[[UInt8[Tensor, "n 3 h w"]], Tensor] | None = transform
+        self._fallback_said: bool = False
+
+    # pyrefly: ignore  # bad-override — the base decodes to Tensor; the dataloader only moves the value into the sample dict.
+    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[Tensor] | None]:
+        """One decoder per segment run of ``requests`` (they arrive grouped by segment)."""
+        decoded: list[KeyedFrame[Tensor] | None] = [None] * len(requests)
+        for _, run in groupby(range(len(requests)), key=lambda position: requests[position].segment_id):
+            group: list[int] = [position for position in run if requests[position].starts_at_keyframe]
+            if group:
+                self._decode_segment(batch, requests, group, decoded)
+        return decoded
+
+    def _decode_segment(self, batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int], decoded: list[KeyedFrame[Tensor] | None]) -> None:
+        from torchcodec.decoders import VideoDecoder
+
+        rows: list[int] = sorted({row for position in group for row in requests[position].decode_row_indices})
+        window_starts: set[int] = {requests[position].decode_row_indices[0] for position in group}
+        column: pa.Array = batch.rows(rows[0], rows[-1] + 1).take(pa.array([row - rows[0] for row in rows], type=pa.int64()))
+        # Rows another field of the block needed carry no sample of this one.
+        present: Bool[ndarray, " r"] = np.asarray(column.is_valid()) & (np.diff(np.asarray(column.offsets, dtype=np.int64)) > 0)
+        kept: list[int] = [row for row, ok in zip(rows, present.tolist(), strict=True) if ok]
+        samples: list[UInt8[ndarray, " b"]] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
+        if len(samples) != len(kept) or not kept or kept[0] not in window_starts:
+            raise ValueError(f"{requests[group[0]].segment_id}: the fetched windows hold {len(samples)} samples for {len(kept)} rows and must open on a keyframe")
+        position_of: dict[int, int] = {row: position for position, row in enumerate(kept)}
+        wanted: list[tuple[int, int]] = [(p, position_of[requests[p].output_row_indices[0]]) for p in group if requests[p].output_row_indices[0] in position_of]
+        if not wanted:
+            return
+        if self.device.type == "cuda":
+            from simplecv.video_io import bind_cuda_device
+
+            bind_cuda_device(str(self.device))
+        mp4: bytes = wrap_mp4(samples, [row in window_starts for row in kept], MP4_FPS, codec=self.codec)
+        decoder = VideoDecoder(mp4, device=str(self.device), seek_mode="exact", num_ffmpeg_threads=0)
+        frames: list[int] = sorted({frame for _, frame in wanted})
+        step: int = self.max_frames or len(frames)
+        images: dict[int, Tensor] = {}
+        for first in range(0, len(frames), step):
+            part: list[int] = frames[first : first + step]
+            nchw: Tensor = decoder.get_frames_at(part).data
+            if self.transform is not None:
+                nchw = self.transform(nchw)
+            images.update(zip(part, nchw.unbind(0), strict=True))
+        # torchcodec decodes on the CPU by itself when NVDEC cannot (no libnvcuvid, an unsupported stream): never silently.
+        if decoder.cpu_fallback and not self._fallback_said:
+            self._fallback_said = True
+            print(f"simplecv: {requests[group[0]].segment_id} decodes on the CPU although {self.device} was asked for: {decoder.cpu_fallback}", flush=True)
+        for position, frame in wanted:
+            request: DecodeRequest = requests[position]
+            decoded[position] = KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=images[frame])

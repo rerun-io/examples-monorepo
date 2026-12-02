@@ -25,6 +25,7 @@ from simplecv.catalog_video_reader import (  # noqa: E402
     iter_chunks,
     open_decoders,
     read_video_index,
+    read_video_indexes,
     relay_video,
     select_decode_device,
 )
@@ -40,13 +41,11 @@ CAMERAS: dict[str, tuple[int, int, int, bool]] = {
 }
 
 
-@pytest.fixture(scope="module")
-def recording(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    path: Path = tmp_path_factory.mktemp("video") / "cameras.rrd"
-    with rr.RecordingStream("test", recording_id="segment") as rec:
+def _write_cameras(path: Path, recording_id: str, seed: int = 0) -> Path:
+    with rr.RecordingStream("test", recording_id=recording_id) as rec:
         rec.save(path)
-        for seed, (entity, (frames, gop, offset_ns, sparse)) in enumerate(CAMERAS.items()):
-            samples: list[tuple[bytes, bool]] = encode_h264(frames, gop, seed)
+        for offset, (entity, (frames, gop, offset_ns, sparse)) in enumerate(CAMERAS.items()):
+            samples: list[tuple[bytes, bool]] = encode_h264(frames - seed, gop, seed + offset)
             times = (offset_ns + FRAME_NS * np.arange(len(samples), dtype=np.int64)).astype("timedelta64[ns]")
             rec.log(entity, rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
             rec.send_columns(
@@ -60,6 +59,11 @@ def recording(tmp_path_factory: pytest.TempPathFactory) -> Path:
                 columns=rr.VideoStream.columns(is_keyframe=flagged.tolist()),
             )
     return path
+
+
+@pytest.fixture(scope="module")
+def recording(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _write_cameras(tmp_path_factory.mktemp("video") / "cameras.rrd", "segment")
 
 
 @pytest.fixture(scope="module")
@@ -424,3 +428,17 @@ def test_the_decoder_binds_its_cuda_device_on_the_thread_that_decodes(
     worker.join()
     # NVDEC needs the CUDA context current on the decoding thread, which a fresh worker thread does not have.
     assert bound == [("cuda", worker.ident)]
+
+
+def test_one_index_query_per_stream_for_many_segments_equals_the_per_segment_index(recording: Path, tmp_path: Path) -> None:
+    """Rows of one cross-segment query are split by segment, per stream (cameras need not share frames, flags may be sparse)."""
+    other: Path = _write_cameras(tmp_path / "other.rrd", "other", seed=5)
+    with rr.server.Server(datasets={"test": [recording, other]}) as running:
+        dataset = running.client().get_dataset("test")
+        many = read_video_indexes(dataset, ["segment", "other"], list(CAMERAS), "video_time")
+        for segment in ("segment", "other"):
+            for one, batched in zip(read_video_index(dataset, segment, list(CAMERAS), "video_time"), many[segment], strict=True):
+                assert (one.entity, one.codec) == (batched.entity, batched.codec)
+                np.testing.assert_array_equal(one.times, batched.times)
+                np.testing.assert_array_equal(one.keyframes, batched.keyframes)
+        assert len(many["other"][0].times) == CAMERAS["/rig/cam_a/video"][0] - 5
