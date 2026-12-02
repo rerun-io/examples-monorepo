@@ -204,18 +204,48 @@ fn logs_pinhole(ctx: &ViewContext<'_>, query: &LatestAtQuery, entity: &EntityPat
         .is_some()
 }
 
-/// The entity whose `Pinhole` defines `frame`: `near` or its nearest ancestor that does, else any entity in the
-/// recording that does (a camera reached through an explicit `child_frame` from outside its subtree).
+/// How `entity` defines `frame` at `query`: `None` if it does not, else whether by temporal data (a temporal
+/// `child_frame` takes the frame over from a static one at its sample, as Rerun's transform resolver does).
+fn defines(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    frame: TransformFrameIdHash,
+    entity: &EntityPath,
+) -> Option<bool> {
+    if !logs_pinhole(ctx, query, entity) || pinhole_frame(ctx, query, entity) != frame {
+        return None;
+    }
+    let component = Pinhole::descriptor_child_frame().component;
+    Some(
+        ctx.recording()
+            .latest_at(query, entity, [component])
+            .get(component)
+            .is_some_and(|chunk| !chunk.is_static()),
+    )
+}
+
+/// The entity whose `Pinhole` defines `frame` at `query`: among `near` and its ancestors, else among every entity of
+/// the recording that logs a `Pinhole` (a camera reached through an explicit `child_frame` from outside its subtree);
+/// a temporal definition wins over a static one.
 pub(crate) fn pinhole_entity(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
     frame: TransformFrameIdHash,
     near: &EntityPath,
 ) -> Option<EntityPath> {
-    let defines = |path: &EntityPath| {
-        logs_pinhole(ctx, query, path) && pinhole_frame(ctx, query, path) == frame
+    let pick = |paths: Vec<EntityPath>| {
+        let mut best: Option<(bool, EntityPath)> = None;
+        for path in paths {
+            if let Some(temporal) = defines(ctx, query, frame, &path)
+                && best.as_ref().is_none_or(|(b, _)| temporal && !*b)
+            {
+                best = Some((temporal, path));
+            }
+        }
+        best.map(|(_, path)| path)
     };
-    if let Some(path) = std::iter::successors(Some(near.clone()), EntityPath::parent).find(defines)
+    if let Some(path) =
+        pick(std::iter::successors(Some(near.clone()), EntityPath::parent).collect())
     {
         return Some(path);
     }
@@ -241,7 +271,7 @@ pub(crate) fn pinhole_entity(
                 })
                 .clone()
         });
-    candidates.into_iter().find(defines)
+    pick(candidates)
 }
 
 /// A lens camera, read from the one entity that logs its `Pinhole`.
