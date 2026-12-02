@@ -40,6 +40,7 @@ paths = ["handtrack", "tests"]
 ignore_names = [
     "weights_sha256",  # DetNetExportReport field, serialised
     "fill_latest_at",  # data.label_fields.RowValues: read by the Rerun dataloader
+    "_release_cuda_cache",  # tests/test_detector_eval_integration.py: an autouse pytest fixture
     # apis.keynet_eval: ScoreRow fields written through serde.
     "error_crop_px", "pck05", "pck10", "error_net_px", "presence_accuracy", "presence_recall", "presence_precision",
     # apis.keynet_pinch_head: PinchScores / PinchHeadReport fields written through serde.
