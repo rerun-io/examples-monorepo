@@ -1278,7 +1278,6 @@ dependencies = [
 name = "canonical-viewer"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "canonical-viewer-extension",
  "depth-video-viewer",
  "gsplat-viewer",
@@ -5061,13 +5060,10 @@ dependencies = [
  "getrandom 0.4.3",
  "glam 0.33.11",
  "kornia-staging-3d",
- "re_byte_size",
  "re_math",
- "re_tracing",
+ "re_video",
  "re_viewer",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
+ "smallvec",
 ]
 
 [[package]]
