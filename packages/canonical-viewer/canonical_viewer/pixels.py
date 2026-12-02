@@ -63,7 +63,7 @@ def capture(
             not known up front).
         path: Where the screenshot PNG is written (overwritten on each attempt).
         timeout_s: How long to wait for the pixels to settle.
-        blank_ok: Accept a blank view once three captures in a row are equal (a negative control that must draw
+        blank_ok: Accept a blank view once it has stayed the same for two seconds (a negative control that must draw
             nothing); otherwise a blank view is still loading. A missing view or a timeout raises either way.
 
     Returns:
@@ -94,7 +94,7 @@ def capture(
         elif blank_ok:
             same = same + 1 if previous is not None and np.array_equal(previous, pixels) else 0
             previous = pixels
-            if same >= 2:
+            if same >= 20:  # 2 s of 0.1 s polls
                 return pixels
         time.sleep(0.1)
     raise RuntimeError(f"Viewer pixels did not settle: {path}")
