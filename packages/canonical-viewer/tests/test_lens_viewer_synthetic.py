@@ -21,7 +21,7 @@ import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Bool, Float64, UInt8
+from jaxtyping import Bool, Float64, Int64, UInt8
 from PIL import Image
 
 from canonical_viewer.pixels import capture, spawn_viewer
@@ -403,3 +403,78 @@ def test_hovering_a_point_in_3d_outlines_it_in_the_lens_pane(canonical_viewer: P
     # Only the pane changes there: no tooltip reaches the left half (it opens beside the pointer, in the 3D view).
     changed: int = int((np.abs(on[70:-60, : half - 5].astype(int) - away[70:-60, : half - 5].astype(int)).sum(axis=2) > 30).sum())
     assert changed > 20, f"hovering the point in 3D changed {changed} px of the lens pane: no outline on the same point"
+
+
+def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Hovering a pixel in a lens camera's 2D view draws, in 3D, the lens's ray through that pixel, out past the scene.
+
+    Green points sit 1 m from the camera at 0, 45 and 80 degrees off its axis (the equidistant lens puts them at
+    u = c + f theta). Each angle has two markers in its own colour on its true ray: at 0.3 m and at 1.6 m (beyond the
+    point). Hovering a point's pixel in the pane must draw the ray over both of that angle's markers."""
+    from canonical_viewer.pixels import ViewerUi
+
+    angles: list[float] = [0.0, 45.0, 80.0]
+    marker_colours: list[list[int]] = [[255, 0, 0], [0, 128, 255], [255, 0, 255]]
+    directions: Float64[np.ndarray, "n 3"] = np.array([[math.sin(math.radians(a)), 0.0, math.cos(math.radians(a))] for a in angles])
+    pane = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", "/world/points"],
+        background=[0, 0, 0],
+        overrides={"/world/points": rrb.Visualizer("LensPoints3D")},
+    )
+    world = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/points", "/world/markers/**", "/world/cam"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        # Above the camera, looking down onto the x-z plane that holds every ray (-y is up in RDF).
+        eye_controls=rrb.EyeControls3D(position=[0.6, -3.2, 0.6], look_target=[0.6, 0.0, 0.6], eye_up=[0.0, 0.0, 1.0]),
+        overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
+    )
+    scene: Path = tmp_path / "ray.rrd"
+    rec = rr.RecordingStream("lens-ray", recording_id="lens-ray")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=0.05), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log("/world/points", rr.Points3D(directions, colors=[[0, 255, 0]], radii=[-6.0]), static=True)
+    for k, (direction, colour) in enumerate(zip(directions, marker_colours, strict=True)):
+        rec.log(f"/world/markers/{k}", rr.Points3D([direction * 0.3, direction * 1.6], colors=[colour], radii=[-4.0]), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(pane, world), collapse_panels=True))
+    rec.flush()
+
+    def blobs(mask: Bool[np.ndarray, "h w"]) -> list[Float64[np.ndarray, "2"]]:
+        """Centres of the separate dots in a mask, left to right."""
+        ys, xs = np.nonzero(mask)
+        centres: list[Float64[np.ndarray, "2"]] = []
+        taken: Bool[np.ndarray, "n"] = np.zeros(len(xs), dtype=bool)
+        for i in np.argsort(xs):
+            if not taken[i]:
+                near: Bool[np.ndarray, "n"] = (np.abs(xs - xs[i]) < 12) & (np.abs(ys - ys[i]) < 12)
+                taken |= near
+                centres.append(np.array([xs[near].mean(), ys[near].mean()]))
+        return centres
+
+    misses: list[str] = []
+    with spawn_viewer(canonical_viewer, tmp_path / "ray-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        capture(viewer, None, tmp_path / "ray-0.png")
+        away: Int64[np.ndarray, "h w 3"] = ui.hover(1850.0, 150.0, tmp_path / "ray-away.png").astype(np.int64)
+        half: int = away.shape[1] // 2
+        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80) & (away[..., 2] < 80)
+        green[:, half:] = False
+        green[:70] = False
+        dots: list[Float64[np.ndarray, "2"]] = blobs(green)
+        assert len(dots) == 3, f"{len(dots)} points in the pane, not 3"
+        for angle, dot, colour in zip(angles, dots, marker_colours, strict=True):
+            mask: Bool[np.ndarray, "h w"] = np.abs(away - colour).sum(axis=2) < 60
+            mask[:, :half] = False
+            markers: list[Float64[np.ndarray, "2"]] = blobs(mask)
+            assert len(markers) == 2, f"{angle:.0f} deg: {len(markers)} markers in 3D, not 2"
+            on: Int64[np.ndarray, "h w 3"] = ui.hover(float(dot[0]), float(dot[1]), tmp_path / f"ray-{int(angle)}.png").astype(np.int64)
+            changed: Bool[np.ndarray, "h w"] = np.abs(on - away).sum(axis=2) > 30
+            changed[:, :half] = False
+            crossed: int = sum(bool(changed[int(m[1]) - 8 : int(m[1]) + 9, int(m[0]) - 8 : int(m[0]) + 9].any()) for m in markers)
+            if crossed < 2:
+                misses.append(f"{angle:.0f} deg: the hover ray crosses {crossed} of its 2 markers (0.3 m and 1.6 m along the lens ray)")
+    assert not misses, "\n".join(misses)
