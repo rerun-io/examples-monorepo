@@ -324,31 +324,10 @@ A101_SEGMENT = "assembly101__nusar-2021_action_both_9011-a01_9011_user_id_2021-0
 A101_RIG = "/world/rig_08"
 A101_CAM = f"{A101_RIG}/cam_00"
 A101_FRAME = 13180
-"""Ego camera 0's hands near the image edges (median 318 px from the centre of a 636x480 image)."""
-
-
-def fisheye62(
-    points_cam: Float64[np.ndarray, "n 3"], k: Float64[np.ndarray, "4"], coefficients: Float64[np.ndarray, "8"], size: tuple[float, float]
-) -> Float64[np.ndarray, "n 2"]:
-    """simplecv's ``project_fisheye62`` (the Assembly101 writer's projection; simplecv is not in this environment): rays
-    in front of the lens and short of the polynomial's fold, ``theta (1 + k1 theta^2 + ... + k6 theta^12)`` with
-    Fisheye62's tangential terms (p1 on x), NaN outside the image."""
-    k1, k2, k3, k4, k5, k6, p1, p2 = coefficients
-    roots = np.polynomial.polynomial.polyroots([1.0, *((2 * i + 1) * c for i, c in enumerate((k1, k2, k3, k4, k5, k6), 1))])
-    fold: float = min([float(np.sqrt(r.real)) for r in roots if abs(r.imag) < 1e-10 and 0 < r.real < (np.pi / 2) ** 2], default=np.pi / 2)
-    radius: Float64[np.ndarray, " n"] = np.hypot(points_cam[:, 0], points_cam[:, 1])
-    theta: Float64[np.ndarray, " n"] = np.arctan2(radius, points_cam[:, 2])
-    valid: Bool[np.ndarray, " n"] = np.isfinite(points_cam).all(axis=1) & (points_cam[:, 2] > 0) & (theta < fold)
-    normalized: Float64[np.ndarray, "n 2"] = points_cam[:, :2] * np.divide(theta, radius, out=np.zeros_like(theta), where=radius > 0)[:, None]
-    r2: Float64[np.ndarray, "n 1"] = np.clip((normalized * normalized).sum(axis=-1, keepdims=True), -(np.pi**2), np.pi**2)
-    uv: Float64[np.ndarray, "n 2"] = normalized * (1 + k1 * r2 + k2 * r2**2 + k3 * r2**3 + k4 * r2**4 + k5 * r2**5 + k6 * r2**6)
-    x, y = uv[:, 0].copy(), uv[:, 1].copy()
-    rr2: Float64[np.ndarray, " n"] = x * x + y * y
-    uv = np.stack([x + 2 * p2 * x * y + p1 * (rr2 + 2 * x * x), y + 2 * p1 * x * y + p2 * (rr2 + 2 * y * y)], axis=-1)
-    pixels: Float64[np.ndarray, "n 2"] = uv * k[:2] + k[2:]
-    valid &= (pixels[:, 0] >= 0) & (pixels[:, 0] < size[0]) & (pixels[:, 1] >= 0) & (pixels[:, 1] < size[1])
-    pixels[~valid] = np.nan
-    return pixels
+A101_REFERENCE = Path(__file__).resolve().parents[2] / "lens-viewer/target/assembly101_golden.rrd"
+"""Frame 13180's hand keypoints through simplecv's ``project_fisheye62`` (the writer's code), as the static ``Points2D``
+``<pinhole>/writer_projection``: written by the dataforge task ``lens-viewer-writer-cases`` (simplecv is not in this
+environment)."""
 
 
 def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(canonical_viewer: Path, tmp_path: Path) -> None:
@@ -357,36 +336,22 @@ def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(can
     missing: list[str] = [layer for layer in ("base", "hand_pose") if not (A101_LAYERS / layer / f"{A101_SEGMENT}.rrd").is_file()]
     if missing:
         pytest.skip(f"Assembly101 layers {', '.join(missing)} of {A101_SEGMENT} are not under {A101_LAYERS} (NAS)")
+    if not A101_REFERENCE.is_file():
+        pytest.skip(f"{A101_REFERENCE} is missing: run `pixi run -e dataforge lens-viewer-writer-cases` (NAS)")
     pinhole: str = f"{A101_CAM}/pinhole"
+    writer: list[rrc.Chunk] = rrc.RrdReader(A101_REFERENCE).stream().filter(content=[f"{pinhole}/writer_projection"]).to_chunks()
     chunks: list[rrc.Chunk] = (
         rrc.RrdReader(A101_LAYERS / "base" / f"{A101_SEGMENT}.rrd").stream().filter(content=["/", A101_RIG, A101_CAM, pinhole]).to_chunks()
     )
     chunks += rrc.RrdReader(A101_LAYERS / "hand_pose" / f"{A101_SEGMENT}.rrd").stream().filter(content=[XYZ]).to_chunks()
-
-    def static(column: str) -> Any:
-        return next(
-            c.to_record_batch().column(column)[0].as_py()
-            for c in chunks
-            if c.entity_path == pinhole and c.is_static and column in c.to_record_batch().schema.names
-        )
-
-    assert static("simplecv.components.DistortionModel") == ["kannala_brandt"]
-    coefficients: Float64[np.ndarray, "8"] = np.asarray(static("simplecv.components.DistortionCoefficients")[0], dtype=np.float64)
-    k_matrix: Float64[np.ndarray, "3 3"] = np.asarray(static("Pinhole:image_from_camera"), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
-    width, height = (float(v) for v in np.asarray(static("Pinhole:resolution"), dtype=np.float64).reshape(-1)[:2])
-    world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks, A101_RIG, A101_CAM, A101_FRAME)
-    xyz: Float64[np.ndarray, "n 3"] = np.array(
-        next(
-            batch.column("Points3D:positions")[batch.column("frame_index").to_pylist().index(A101_FRAME)].as_py()
-            for batch in (chunk.to_record_batch() for chunk in chunks if chunk.entity_path == XYZ and not chunk.is_static)
-            if A101_FRAME in batch.column("frame_index").to_pylist()
-        ),
-        dtype=np.float64,
+    resolution: list[float] = next(
+        c.to_record_batch().column("Pinhole:resolution")[0].as_py()
+        for c in chunks
+        if c.entity_path == pinhole and c.is_static and "Pinhole:resolution" in c.to_record_batch().schema.names
     )
-    points_cam: Float64[np.ndarray, "n 3"] = (np.c_[xyz, np.ones(len(xyz))] @ np.linalg.inv(world_from_cam).T)[:, :3]
-    k: Float64[np.ndarray, "4"] = np.array([k_matrix[0, 0], k_matrix[1, 1], k_matrix[0, 2], k_matrix[1, 2]])
-    reference: Float64[np.ndarray, "n 2"] = fisheye62(points_cam, k, coefficients, (width, height))
-    reference = reference[np.isfinite(reference).all(axis=1)]
+    width, height = (float(v) for v in np.asarray(resolution, dtype=np.float64).reshape(-1)[:2])
+    # The writer's convention puts pixel centres at integers; Rerun draws pixel i over [i, i + 1].
+    reference: Float64[np.ndarray, "n 2"] = np.asarray(writer[0].to_record_batch().column("Points2D:positions")[0].as_py(), dtype=np.float64) + 0.5
     assert len(reference) >= 15, len(reference)
 
     black_png = io.BytesIO()
@@ -410,11 +375,56 @@ def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(can
                 assert time.monotonic() < deadline, f"{name}: the scene did not load"
                 time.sleep(0.1)
             viewer.set_time("frame_index", sequence=A101_FRAME, play_state="paused")
-            try:
-                masks[name] = lit(capture(viewer, view, tmp_path / f"a101-{name}.png", timeout_s=15.0))
-            except RuntimeError:
-                # A blank view never settles: stock may place no keypoint in the image at all.
-                masks[name] = np.zeros((1, 1), dtype=bool)
+            # Stock may place no keypoint in the image: a stable blank capture is a result, not an error.
+            masks[name] = lit(capture(viewer, view, tmp_path / f"a101-{name}.png", blank_ok=True))
     screen: Float64[np.ndarray, "n 2"] = to_screen(reference, masks["lens"].shape, size=(width, height))
     assert hits(masks["lens"], screen) >= 0.95
-    assert masks["stock"].shape == (1, 1) or hits(masks["stock"], to_screen(reference, masks["stock"].shape, size=(width, height))) <= 0.3
+    assert hits(masks["stock"], to_screen(reference, masks["stock"].shape, size=(width, height))) <= 0.3
+
+
+def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_after_a_seek(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Camera 2's real H.265 ``VideoStream`` on its lens surface, seen from behind the camera. Paused before the first
+    sample, the surface is the grey placeholder and the view reports nothing (no sample at that time is not an error);
+    after a seek to ``FRAME`` it shows the decoded frame."""
+    missing: list[str] = [layer for layer in ("base", "pose", "projections") if not (LAYERS / layer / f"{SEGMENT}.rrd").is_file()]
+    if missing:
+        pytest.skip(f"GenRobot layers {', '.join(missing)} of {SEGMENT} are not under {LAYERS} (NAS)")
+    chunks: list[rrc.Chunk] = slice_chunks()
+    ds, _, _ = shipped(chunks)
+    video: str = f"{PINHOLE}/video"
+    chunks += rrc.RrdReader(LAYERS / "base" / f"{SEGMENT}.rrd").stream().filter(content=[video]).to_chunks()
+    world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks)
+    centre: Float64[np.ndarray, "3"] = world_from_cam[:3, 3]
+    forward: Float64[np.ndarray, "3"] = world_from_cam[:3, 2]
+    behind = rrb.EyeControls3D(
+        position=(centre - 2.5 * forward).tolist(), look_target=(centre + forward).tolist(), eye_up=(-world_from_cam[:3, 1]).tolist()
+    )
+    view = rrb.Spatial3DView(
+        origin="/world",
+        contents=[video],
+        eye_controls=behind,
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        overrides={video: rrb.Visualizer("LensVideoStream")},
+    )
+    scene: Path = tmp_path / "video.rrd"
+    write_scene(scene, chunks, ds, view, lambda rec: rec.log(PINHOLE, rr.Pinhole.from_fields(image_plane_distance=1.0), static=True))
+    with spawn_viewer(canonical_viewer, tmp_path / "video-state") as viewer:
+        viewer.open(str(scene))
+        deadline: float = time.monotonic() + 60.0
+        while (state := viewer.get_state()).loading or state.active_recording is None:
+            assert time.monotonic() < deadline, "the scene did not load"
+            time.sleep(0.1)
+        viewer.set_time("frame_index", sequence=-10, play_state="paused")
+        before: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "before.png")
+        before_reports: list[str] = [r.summary for v in viewer.get_state().views if v.view_id == view.id for r in v.reports]
+        viewer.set_time("frame_index", sequence=FRAME, play_state="paused")
+        time.sleep(float(__import__("os").environ.get("LENS_VAL_WAIT", "3")))
+        after: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "after.png", timeout_s=120.0)
+    drawn: Bool[np.ndarray, "h w"] = before.max(axis=2) > 20
+    assert int(drawn.sum()) > 1000, "nothing drawn before the first frame: the placeholder surface must show"
+    spread: UInt8[np.ndarray, " n"] = (before[drawn].max(axis=1) - before[drawn].min(axis=1)).astype(np.uint8)
+    assert float(np.median(spread)) <= 6, "the surface before the first frame is not the grey placeholder"
+    assert before_reports == [], f"no sample at the cursor is not an error: {before_reports}"
+    colourful: Bool[np.ndarray, "h w"] = (after.max(axis=2).astype(int) - after.min(axis=2).astype(int)) > 30
+    assert int(colourful.sum()) > 1000, "after the seek the surface must show the decoded frame"

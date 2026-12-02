@@ -1,0 +1,132 @@
+"""rerun-canonical's lens image in 3D through every decode outcome, on a synthetic camera (no NAS).
+
+An equidistant lens (``kannala_brandt`` without distortion, f = 50 px) whose image circle lies inside its 200 x 200
+sensor, at the world origin looking along +z; each view looks at its image surface (1 m out) from behind the camera.
+The surface's centre shows the image's centre texel.
+
+- a decoded frame is drawn (red), and a seek shows the next frame (blue);
+- a sample that does not decode shows the grey placeholder and reports the error on the view;
+- a 16-bit grey image (which the mesh cannot sample) shows the placeholder and reports it, and the viewer stays up;
+- an image moved inside the pinhole's 2D space is not drawn on the lens surface, and that is reported.
+"""
+
+import io
+import time
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pytest
+import rerun as rr
+import rerun.blueprint as rrb
+from jaxtyping import UInt8
+from PIL import Image
+from rerun.experimental import ViewerClient
+
+from canonical_viewer.pixels import capture, spawn_viewer
+
+pytestmark = pytest.mark.golden
+
+SIZE = 200
+MODEL = "simplecv.components.DistortionModel"
+COEFFICIENTS = "simplecv.components.DistortionCoefficients"
+
+
+def png(colour: tuple[int, int, int]) -> bytes:
+    data = io.BytesIO()
+    Image.new("RGB", (SIZE, SIZE), colour).save(data, format="PNG")
+    return data.getvalue()
+
+
+def grey16_png() -> bytes:
+    data = io.BytesIO()
+    ramp: np.ndarray = np.tile(np.linspace(0, 65535, SIZE, dtype=np.uint16), (SIZE, 1))
+    Image.fromarray(ramp).save(data, format="PNG")  # uint16: a 16-bit grey PNG
+    return data.getvalue()
+
+
+def camera(rec: rr.RecordingStream, path: str) -> None:
+    rec.log(path, rr.Pinhole(focal_length=50.0, principal_point=[99.5, 99.5], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
+    values: list[rr.AnyBatchValue] = [
+        rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array(["kannala_brandt"])),
+        rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([[0.0] * 4], type=pa.list_(pa.float32()))),
+    ]
+    rec.log(path, [rr.DescribedComponentBatch(v, v.component_descriptor()) for v in values], static=True)
+
+
+def centre(pixels: UInt8[np.ndarray, "h w 3"]) -> tuple[int, int, int]:
+    """The view's centre pixel: the image surface's centre seen from behind the camera along its axis."""
+    h, w = pixels.shape[:2]
+    r, g, b = pixels[h // 2, w // 2]
+    return int(r), int(g), int(b)
+
+
+def is_grey(rgb: tuple[int, int, int]) -> bool:
+    return max(rgb) - min(rgb) <= 6 and 40 <= rgb[0] <= 220
+
+
+def reports(viewer: ViewerClient, view: rrb.View, timeout_s: float = 10.0) -> list[str]:
+    """The view's reports; a decoder reports from its own thread, so wait for the first one up to ``timeout_s``."""
+    deadline: float = time.monotonic() + timeout_s
+    while True:
+        found: list[str] = [f"{r.summary} {r.details or ''}" for v in viewer.get_state().views if v.view_id == view.id for r in v.reports]
+        if found or time.monotonic() > deadline:
+            return found
+        time.sleep(0.2)
+
+
+def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_path: Path) -> None:
+    behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    names: list[str] = ["sequence", "corrupt", "grey16", "moved"]
+    views: dict[str, rrb.Spatial3DView] = {
+        name: rrb.Spatial3DView(
+            origin=f"/{name}",
+            contents=[f"/{name}/cam/image"],
+            eye_controls=behind,
+            background=[0, 0, 0],
+            line_grid=rrb.LineGrid3D(visible=False),
+            overrides={f"/{name}/cam/image": rrb.Visualizer("LensEncodedImage")},
+        )
+        for name in names
+    }
+    scene: Path = tmp_path / "decode.rrd"
+    rec = rr.RecordingStream("lens-decode", recording_id="lens-decode")
+    rec.save(scene)
+    for name in names:
+        camera(rec, f"/{name}/cam")
+    for frame, colour in ((1, (255, 0, 0)), (2, (0, 0, 255))):
+        rec.set_time("frame", sequence=frame)
+        rec.log("/sequence/cam/image", rr.EncodedImage(contents=png(colour), media_type="image/png"))
+    rec.log("/corrupt/cam/image", rr.EncodedImage(contents=b"\x89PNG\r\n\x1a\n not an image", media_type="image/png"), static=True)
+    rec.log("/grey16/cam/image", rr.EncodedImage(contents=grey16_png(), media_type="image/png"), static=True)
+    rec.log("/moved/cam/image", rr.Transform3D(translation=[60.0, 0.0, 0.0]), static=True)
+    rec.log("/moved/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Grid(*views.values()), collapse_panels=True))
+    rec.flush()
+
+    failures: list[str] = []
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        viewer.set_time("frame", sequence=1, play_state="paused")
+        # The decoded sequence must draw (a positive control); the others may legitimately draw nothing.
+        shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {
+            name: capture(viewer, view, tmp_path / f"{name}.png", blank_ok=name != "sequence") for name, view in views.items()
+        }
+        red: tuple[int, int, int] = centre(shots["sequence"])
+        if not (red[0] > 150 and red[1] < 80 and red[2] < 80):
+            failures.append(f"frame 1 shows {red}, not its red image")
+        viewer.set_time("frame", sequence=2, play_state="paused")
+        blue: tuple[int, int, int] = centre(capture(viewer, views["sequence"], tmp_path / "sequence-2.png"))
+        if not (blue[2] > 150 and blue[0] < 80 and blue[1] < 80):
+            failures.append(f"after the seek to frame 2 the surface shows {blue}, not its blue image")
+        for name in ("corrupt", "grey16"):
+            if not is_grey(centre(shots[name])):
+                failures.append(f"{name}: the surface shows {centre(shots[name])}, not the grey placeholder")
+            if not any(f"/{name}/cam/image" in r for r in reports(viewer, views[name])):
+                failures.append(f"{name}: no error reported for the image on the view ({reports(viewer, views[name])})")
+        if int(shots["moved"].max()) > 30:
+            failures.append("an image moved inside the pinhole's 2D space is drawn over the whole lens surface")
+        if not any("transformed" in r for r in reports(viewer, views["moved"])):
+            failures.append(f"moved: not reported ({reports(viewer, views['moved'])})")
+        assert viewer.get_state().viewer_version is not None, "the viewer must survive the 16-bit image"
+    assert not failures, "\n".join(failures)
