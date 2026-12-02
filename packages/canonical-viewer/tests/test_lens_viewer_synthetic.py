@@ -211,14 +211,19 @@ def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canoni
 def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical_viewer: Path, tmp_path: Path) -> None:
     """Camera A (f = 50) defines the frame "moving" statically; camera B (f = 25) defines it from frame 2 on (temporal
     data takes a frame over from static data at its sample, in Rerun's transform resolver). A view in "moving" uses
-    A's lens at frame 1 and B's at frame 2, after seeks either way."""
+    A's lens at frame 1 and B's at frame 2, after seeks either way: from outside both cameras' subtrees, and from an
+    image under A (whose static ancestor must not hide B)."""
     scene: Path = tmp_path / "owners.rrd"
-    view = rrb.Spatial2DView(
-        origin="/elsewhere/moving",
-        contents=["/elsewhere/moving", SHORT],
-        visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
-        overrides={SHORT: rrb.Visualizer("LensPoints3D")},
-    )
+    origins: list[str] = ["/elsewhere/moving", "/world/cam_a/moving"]
+    views: list[rrb.Spatial2DView] = [
+        rrb.Spatial2DView(
+            origin=origin,
+            contents=[origin, SHORT],
+            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
+            overrides={SHORT: rrb.Visualizer("LensPoints3D")},
+        )
+        for origin in origins
+    ]
     rec = rr.RecordingStream("lens-owners", recording_id="lens-owners")
     rec.save(scene)
     for path in ("/world/cam_a", "/world/cam_b"):
@@ -228,12 +233,13 @@ def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical
     rec.log("/world/cam_b", rr.Pinhole(focal_length=25.0, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
     rec.set_time("frame", sequence=2)
     rec.log("/world/cam_b", rr.Pinhole(focal_length=25.0, principal_point=[C, C], width=SIZE, height=SIZE, child_frame="moving"))
-    rec.log("/elsewhere/moving", rr.CoordinateFrame("moving"), static=True)
-    rec.log("/elsewhere/moving", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    for origin in origins:
+        rec.log(origin, rr.CoordinateFrame("moving"), static=True)
+        rec.log(origin, rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
     rec.log(SHORT, rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], colors=[WHITE], radii=[-3.0]), static=True)
     rec.set_time("frame", sequence=1)
     rec.log("/tick", rr.Scalars(0.0))
-    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(*views), collapse_panels=True))
     rec.flush()
 
     def side_points(f: float) -> list[Float64[np.ndarray, "2"]]:
@@ -245,7 +251,8 @@ def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical
         viewer.open(str(scene))
         for step, (frame, f) in enumerate(((2, 25.0), (1, 50.0), (2, 25.0))):
             viewer.set_time("frame", sequence=frame, play_state="paused")
-            shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / f"owners-{step}.png", blank_ok=True)
-            if not all(lit_near(shot, uv, 4) > 0 for uv in side_points(f)):
-                failures.append(f"step {step}, frame {frame}: points are not where the lens with f = {f} puts them")
+            for origin, view in zip(origins, views, strict=True):
+                shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / f"owners-{step}-{origin.split('/')[1]}.png", blank_ok=True)
+                if not all(lit_near(shot, uv, 4) > 0 for uv in side_points(f)):
+                    failures.append(f"{origin}, step {step}, frame {frame}: points are not where the lens with f = {f} puts them")
     assert not failures, "\n".join(failures)
