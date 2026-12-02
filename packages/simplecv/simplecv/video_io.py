@@ -36,10 +36,6 @@ if TYPE_CHECKING:
 else:
     VideoDecoder = object
 
-DecodeBackend = Literal["NVDEC", "CPU", "CPU fallback"]
-"""Which decoder produces a reader's frames: torchcodec NVDEC, torchcodec on the CPU, or torchcodec's CPU fallback
-on a CUDA reader."""
-
 
 def validate_video_file_path(video_path: Path) -> Path:
     """Return a valid local video file path."""
@@ -448,7 +444,7 @@ class TorchCodecVideoReader:
                 reader; with it, decodes from several threads also serialise.
 
         Warns (``RuntimeWarning``) when torchcodec's NVDEC rejects the stream and
-        decodes it on the CPU; see :attr:`backend` and :attr:`cpu_fallback`.
+        decodes it on the CPU; see :attr:`cpu_fallback`.
         """
         from torchcodec.decoders import VideoDecoder
 
@@ -469,7 +465,7 @@ class TorchCodecVideoReader:
 
             decode_time_transforms = [_TorchCodecResize(size=list(resize_hw))]
 
-        torchcodec_decoder: VideoDecoder = self._decode(
+        self._decoder: VideoDecoder = self._decode(
             lambda: VideoDecoder(
                 source,
                 device=self.device,
@@ -480,18 +476,15 @@ class TorchCodecVideoReader:
             )
         )
 
-        self._decoder: VideoDecoder = torchcodec_decoder
         # A stream NVDEC rejects decodes on the CPU, uploading every frame: say so instead of running silently slow.
         fallback_reason: str | None = (
-            self._decode(lambda: str(torchcodec_decoder.cpu_fallback) if torchcodec_decoder.cpu_fallback else None)
+            self._decode(lambda: str(self._decoder.cpu_fallback) if self._decoder.cpu_fallback else None)
             if self.device.startswith("cuda")
             else None
         )
-        metadata = self._decode(lambda: torchcodec_decoder.metadata)
-        self.backend: DecodeBackend = "NVDEC" if self.device.startswith("cuda") else "CPU"
-        """Which decoder produces the frames."""
+        metadata = self._decode(lambda: self._decoder.metadata)
+        self._cpu_fallback: bool = fallback_reason is not None
         if fallback_reason is not None:
-            self.backend = "CPU fallback"
             name: str = str(source) if isinstance(source, Path) else f"<{len(source)} bytes>"
             warnings.warn(f"NVDEC cannot decode {name}; torchcodec decodes it on the CPU ({fallback_reason})", RuntimeWarning, stacklevel=2)
 
@@ -534,7 +527,7 @@ class TorchCodecVideoReader:
     @property
     def cpu_fallback(self) -> bool:
         """bool: ``True`` when a CUDA reader decodes on the CPU because NVDEC rejected the stream."""
-        return self.backend == "CPU fallback"
+        return self._cpu_fallback
 
     @property
     def width(self) -> int:
@@ -668,8 +661,7 @@ class TorchCodecVideoReader:
         clamped_stop: int = min(stop, self._frame_cnt)
         if start >= clamped_stop:
             return self.get_frames_in_range(start, clamped_stop), np.zeros(0, dtype=np.float64)
-        decoder = self._decoder
-        batch = self._decode(lambda: decoder.get_frames_in_range(start, clamped_stop))
+        batch = self._decode(lambda: self._decoder.get_frames_in_range(start, clamped_stop))
         return self._maybe_resize(batch.data), batch.pts_seconds.numpy().astype(np.float64)
 
     def iter_chunks(

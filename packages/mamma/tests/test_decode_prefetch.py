@@ -29,8 +29,6 @@ class _Metadata:
     height: int = 2
     num_frames: int = 10
     average_fps: float = 30.0
-    pixel_format: str = "yuv420p"
-    color_space: str | None = None
 
 
 class _FrameBatch:
@@ -154,7 +152,7 @@ def test_decode_backend_names_nvdec() -> None:
 
 
 def test_decode_backend_names_the_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 4:4:4 input that NVDEC rejects is visibly on the slow path in the run summary."""
+    """An input that NVDEC rejects (e.g. H.264 4:4:4) is visibly on the slow path in the run summary."""
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", types.SimpleNamespace(VideoDecoder=_FallbackDecoder))
     monkeypatch.setattr(torch.cuda, "set_device", lambda _index: None)
     with pytest.warns(RuntimeWarning):
@@ -207,7 +205,12 @@ def test_nvdec_chunks_survive_the_prefetch_pool(tmp_path: Path) -> None:
 
 @pytest.mark.integration
 def test_hevc_444_decodes_on_nvdec(tmp_path: Path) -> None:
-    """A 4:4:4 HEVC clip (the MAMMA iPhone format) decodes on torchcodec's NVDEC, within 1 LSB of its CPU decode, over chunks."""
+    """A 4:4:4 HEVC clip (the MAMMA iPhone format) decodes on torchcodec's NVDEC, within 1 LSB of its CPU decode, over chunks.
+
+    No frame-sized host-to-device copy while decoding: a CPU fallback uploads every frame, even one torchcodec reports late.
+    """
+    from simplecv.gpu_residency import CopyCounter
+
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU (NVDEC)")
     ffmpeg: str | None = shutil.which("ffmpeg")
@@ -227,9 +230,17 @@ def test_hevc_444_decodes_on_nvdec(tmp_path: Path) -> None:
         assert decode_backend(reader) == "NVDEC"
         expected: UInt8[torch.Tensor, "b 3 h w"] = cpu.video_readers[0].get_frames_in_range(5, 80)
         ranges: list[tuple[int, int]] = [(s, min(s + 32, 80)) for s in range(5, 80, 32)]
-        with ThreadPoolExecutor(max_workers=1) as cam_pool:
+        with CopyCounter() as copies, ThreadPoolExecutor(max_workers=1) as cam_pool:
             decoded: UInt8[torch.Tensor, "b 3 h w"] = torch.cat([chunk[0] for chunk in iter_decoded_chunks(reader, ranges, cam_pool)])
+            torch.cuda.synchronize()
+        frame_bytes: int = 3 * 320 * 256
+        assert copies.count("HtoD", min_bytes=frame_bytes // 4) == 0, copies.summary()
         assert decoded.device.type == "cuda"
         assert int((decoded.cpu().int() - expected.int()).abs().max()) <= 1
+        # fdanyone samples by presentation time: NVDEC must report the stream's times, as the CPU decode does.
+        _, gpu_pts = reader.video_readers[0].get_frames_in_range_with_pts(0, 80)
+        _, cpu_pts = cpu.video_readers[0].get_frames_in_range_with_pts(0, 80)
+        assert gpu_pts.tolist() == cpu_pts.tolist()
     finally:
         reader.close()
+        cpu.close()
