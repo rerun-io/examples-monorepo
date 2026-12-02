@@ -2,7 +2,7 @@
 name = "selfcap-soma"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["numpy", "scipy", "torch", "py-soma-x==0.3.0", "rerun-sdk", "pyserde", "orjson", "tomli-w", "jaxtyping", "tyro", "opencv-python", "dataforge", "simplecv"]
+dependencies = ["numpy", "scipy", "torch", "py-soma-x==0.3.0", "rerun-sdk", "pyserde", "orjson", "tomli-w", "jaxtyping", "tyro", "opencv-python", "dataforge"]
 
 [build-system]
 requires = ["hatchling"]
@@ -31,4 +31,3 @@ ignore_names = ["pytestmark", "no_catalog"]
 
 [tool.uv.sources]
 dataforge = { path = "../dataforge", editable = true }
-simplecv = { path = "../simplecv", editable = true }
