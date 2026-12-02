@@ -40,10 +40,15 @@ pub fn project_segment(
         b: DVec3::from(b),
         image: (DVec2::ZERO, DVec2::from(size)),
     };
+    // 64 even seeds, plus the point nearest the optical axis: every contract model's field is a cone around +z, so
+    // if any part of the segment is in the field, that point is (a field narrower than the blind-piece angle included).
+    let mut seeds: Vec<f64> = (0..=64).map(|i| f64::from(i) / 64.0).collect();
+    seeds.push(curve.nearest_axis());
+    seeds.sort_by(f64::total_cmp);
+    seeds.dedup();
     let mut pieces: Vec<(DVec2, DVec2)> = Vec::new();
     let mut previous = (0.0, curve.at(0.0));
-    for seed in 1..=64 {
-        let t = f64::from(seed) / 64.0;
+    for &t in &seeds[1..] {
         let next = (t, curve.at(t));
         curve.refine(previous, next, 0, &mut pieces);
         previous = next;
@@ -79,6 +84,23 @@ struct Curve<'a> {
 impl Curve<'_> {
     fn point(&self, t: f64) -> DVec3 {
         self.a.lerp(self.b, t)
+    }
+
+    /// The `t` whose point is closest in angle to the optical axis: the angle to +z along a line has one minimum, found
+    /// by golden-section search to 1e-12.
+    fn nearest_axis(&self) -> f64 {
+        let angle = |t: f64| self.point(t).angle_between(DVec3::Z);
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let (mut lo, mut hi) = (0.0, 1.0);
+        while hi - lo > 1e-12 {
+            let (a, b) = (hi - ratio * (hi - lo), lo + ratio * (hi - lo));
+            if angle(a) < angle(b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+        }
+        f64::midpoint(lo, hi)
     }
 
     /// The pixel of the point at `t`, outside the image too; `None` outside the lens's domain.
@@ -233,6 +255,26 @@ mod tests {
             "{first} .. {last}"
         );
         assert!(piece_lengths(&runs).all(|l| l <= MAX_PIECE_PX + 1e-9));
+    }
+
+    /// A field 2e-5 rad across (Mei, xi = 0, half field 1e-5): the 0.1 m segment crosses it over 0.02 mm, far below
+    /// the angular step between two blind samples; only the point nearest the axis sees it.
+    #[test]
+    fn a_segment_through_a_needle_field_is_found() {
+        let lens = Lens::new(
+            [500_000.0, 500_000.0, 49.5, 49.5],
+            "mei_v3",
+            &[0.0, 0.00001, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let runs = project_segment(
+            &lens,
+            [-0.00031, 0.0, 1.0],
+            [0.09969, 0.0, 1.0],
+            [100.0, 100.0],
+        );
+        let drawn: f64 = piece_lengths(&runs).sum();
+        assert!(drawn > 5.0, "{drawn} px drawn: {runs:?}");
     }
 
     #[test]
