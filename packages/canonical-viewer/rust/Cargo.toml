@@ -30,10 +30,13 @@ serde_json = "1"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread"] }
 # Rerun 0.44.0 is not on crates.io: its release tag, redirected below to the patched checkout.
 re_build_info = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
+re_byte_size = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_error = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_grpc_server = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_log = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_memory = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
+re_query = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
+re_tracing = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_video = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
 re_viewer = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }
 rerun = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0", default-features = false }

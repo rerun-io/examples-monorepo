@@ -7,15 +7,10 @@
 use canonical_viewer_extension::Extension;
 use re_viewer::external::re_sdk_types::{self, View as _};
 
-#[cfg(test)]
-#[path = "../tests/common/calibrations.rs"]
-#[expect(
-    dead_code,
-    reason = "shared with the surface and GPU tests of the next PR"
-)]
-mod calibrations;
+mod camera;
 pub mod contract;
 pub mod segment;
+mod surface;
 mod visualizers;
 
 pub const EXTENSION: Extension = Extension {

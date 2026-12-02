@@ -1,0 +1,295 @@
+//! A lens camera: the entity that logs a `Pinhole` and the lens contract beside it, read together.
+//!
+//! The pinhole, its resolution and image-plane distance and the lens always come from that one entity, so a camera
+//! never pairs one camera's K with another's distortion. The camera of a transform frame is the entity whose
+//! `Pinhole` defines that frame (`Pinhole:child_frame`, else the entity's own frame).
+
+use arrow::array::{Array, Float32Array, ListArray, StringArray};
+use glam::DMat3;
+use re_sdk_types::archetypes::Pinhole;
+use re_sdk_types::components::{PinholeProjection, Resolution, TransformFrameId, ViewCoordinates};
+use re_sdk_types::{ComponentIdentifier, FromArrow as _, TransformFrameIdHash};
+use re_viewer::external::{
+    arrow, re_chunk_store::LatestAtQuery, re_log_types::EntityPath, re_sdk_types,
+    re_viewer_context::ViewContext,
+};
+
+use crate::contract::{ContractError, Lens};
+
+pub(crate) const MODEL: &str = "simplecv.components.DistortionModel";
+pub(crate) const COEFFICIENTS: &str = "simplecv.components.DistortionCoefficients";
+/// The longest coefficient list of the contract (`mei_v6_unified`: gamma 2, xi, field, 13 terms).
+const MAX_COEFFICIENTS: usize = 17;
+
+/// Why a logged lens cannot be read.
+#[derive(Debug, PartialEq, thiserror::Error)]
+pub(crate) enum LensError {
+    #[error("{MODEL}: {0}")]
+    Model(&'static str),
+    #[error("{COEFFICIENTS}: {0}")]
+    Coefficients(String),
+    #[error(transparent)]
+    Contract(#[from] ContractError),
+}
+
+/// The lens of a `Pinhole` (`fx fy cx cy`) from the contract's two Arrow arrays, checked before anything is widened:
+/// one non-null model name, and one non-null list of at most `MAX_COEFFICIENTS` non-null float32 values.
+pub(crate) fn lens_from_arrow(
+    focal_and_principal_point: [f64; 4],
+    model: &dyn Array,
+    coefficients: &dyn Array,
+) -> Result<Lens, LensError> {
+    let model = model
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or(LensError::Model("not a string"))?;
+    if model.len() != 1 || model.null_count() != 0 {
+        return Err(LensError::Model("not one non-null string"));
+    }
+    let list = coefficients
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| LensError::Coefficients("not a list".to_owned()))?;
+    if list.len() != 1 || list.null_count() != 0 {
+        return Err(LensError::Coefficients("not one non-null list".to_owned()));
+    }
+    let offsets = list.value_offsets();
+    let (start, end) = (offsets[0] as usize, offsets[1] as usize);
+    if end - start > MAX_COEFFICIENTS {
+        return Err(LensError::Coefficients(format!(
+            "{} values, the contract has at most {MAX_COEFFICIENTS}",
+            end - start
+        )));
+    }
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or_else(|| LensError::Coefficients("not float32".to_owned()))?;
+    let values = values.slice(start, end - start);
+    if values.null_count() != 0 {
+        return Err(LensError::Coefficients(format!(
+            "{} null values",
+            values.null_count()
+        )));
+    }
+    let mut widened = [0.0; MAX_COEFFICIENTS];
+    for (slot, value) in widened.iter_mut().zip(values.values().iter()) {
+        *slot = f64::from(*value);
+    }
+    Ok(Lens::new(
+        focal_and_principal_point,
+        model.value(0),
+        &widened[..values.len()],
+    )?)
+}
+
+/// The frame a `Pinhole` on `entity` defines: its `child_frame`, else the entity's own.
+pub(crate) fn pinhole_frame(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    entity: &EntityPath,
+) -> TransformFrameIdHash {
+    let component = Pinhole::descriptor_child_frame().component;
+    ctx.recording()
+        .latest_at(query, entity, [component])
+        .component_batch_raw(component)
+        .and_then(|array| TransformFrameId::from_arrow(&array).ok())
+        .and_then(|frames| frames.first().map(TransformFrameIdHash::new))
+        .unwrap_or_else(|| TransformFrameIdHash::from_entity_path(entity))
+}
+
+fn logs_pinhole(ctx: &ViewContext<'_>, query: &LatestAtQuery, entity: &EntityPath) -> bool {
+    let component = Pinhole::descriptor_image_from_camera().component;
+    ctx.recording()
+        .latest_at(query, entity, [component])
+        .component_batch_raw(component)
+        .is_some()
+}
+
+/// The entity whose `Pinhole` defines `frame`: `near` or its nearest ancestor that does, else any entity in the
+/// recording that does (a camera reached through an explicit `child_frame` from outside its subtree).
+pub(crate) fn pinhole_entity(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    frame: TransformFrameIdHash,
+    near: &EntityPath,
+) -> Option<EntityPath> {
+    let defines = |path: &EntityPath| {
+        logs_pinhole(ctx, query, path) && pinhole_frame(ctx, query, path) == frame
+    };
+    if let Some(path) = std::iter::successors(Some(near.clone()), EntityPath::parent).find(defines)
+    {
+        return Some(path);
+    }
+    let mut all: Vec<EntityPath> = ctx
+        .recording()
+        .storage_engine()
+        .store()
+        .all_entities()
+        .into_iter()
+        .collect();
+    all.sort();
+    all.into_iter().find(defines)
+}
+
+/// A lens camera, read from the one entity that logs its `Pinhole`.
+pub(crate) struct Camera {
+    pub lens: Lens,
+    /// The image size in pixels: `Pinhole:resolution`, else the texture's size, else twice the principal point.
+    pub size: [f64; 2],
+    /// Rotation from the camera's own axes to RDF (x right, y down, z forward), the lens models' frame.
+    pub rdf_from_cam: DMat3,
+}
+
+/// The image size: the logged resolution, else the texture's, else twice the principal point.
+pub(crate) fn image_size(
+    resolution: Option<Resolution>,
+    k: &PinholeProjection,
+    texture: Option<[f64; 2]>,
+) -> [f64; 2] {
+    resolution.map_or_else(
+        || {
+            texture.unwrap_or_else(|| {
+                let c = k.principal_point();
+                [2.0 * f64::from(c.x), 2.0 * f64::from(c.y)]
+            })
+        },
+        |r| [f64::from(r.x()), f64::from(r.y())],
+    )
+}
+
+/// The lens camera logged on `entity` (which logs the `Pinhole`); `None` when it logs no lens.
+pub(crate) fn camera(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    entity: &EntityPath,
+    texture: Option<[f64; 2]>,
+) -> Option<Result<Camera, String>> {
+    let [k_id, resolution_id, xyz_id] = [
+        Pinhole::descriptor_image_from_camera().component,
+        Pinhole::descriptor_resolution().component,
+        Pinhole::descriptor_camera_xyz().component,
+    ];
+    let (model_id, coefficients_id) = (
+        ComponentIdentifier::from(MODEL),
+        ComponentIdentifier::from(COEFFICIENTS),
+    );
+    let results = ctx.recording().latest_at(
+        query,
+        entity,
+        [k_id, resolution_id, xyz_id, model_id, coefficients_id],
+    );
+    let model = results.component_batch_raw(model_id)?;
+    let first = |id| results.component_batch_raw(id);
+    Some((|| {
+        let k = first(k_id)
+            .and_then(|a| PinholeProjection::from_arrow(&a).ok())
+            .and_then(|k| k.first().copied())
+            .ok_or_else(|| format!("{entity}: the lens has no Pinhole"))?;
+        let coefficients =
+            first(coefficients_id).ok_or_else(|| format!("{entity}: {COEFFICIENTS} missing"))?;
+        let focal = k.focal_length_in_pixels();
+        let principal = k.principal_point();
+        let lens = lens_from_arrow(
+            [
+                f64::from(focal.x()),
+                f64::from(focal.y()),
+                f64::from(principal.x),
+                f64::from(principal.y),
+            ],
+            &model,
+            &coefficients,
+        )
+        .map_err(|err| format!("{entity}: {err}"))?;
+        let resolution = first(resolution_id)
+            .and_then(|a| Resolution::from_arrow(&a).ok())
+            .and_then(|r| r.first().copied());
+        let view_coordinates = first(xyz_id)
+            .and_then(|a| ViewCoordinates::from_arrow(&a).ok())
+            .and_then(|v| v.first().copied())
+            .unwrap_or(Pinhole::DEFAULT_CAMERA_XYZ);
+        Ok(Camera {
+            lens,
+            size: image_size(resolution, &k, texture),
+            rdf_from_cam: view_coordinates.from_rdf().transpose().as_dmat3(),
+        })
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Float32Array, ListArray, StringArray};
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field};
+
+    use super::{LensError, lens_from_arrow};
+    use re_viewer::external::arrow;
+
+    const K: [f64; 4] = [100.0, 100.0, 50.0, 50.0];
+
+    fn list(values: Vec<Option<f32>>) -> ListArray {
+        let len = i32::try_from(values.len()).unwrap();
+        ListArray::new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            OffsetBuffer::new(vec![0, len].into()),
+            Arc::new(Float32Array::from(values)),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_logged_lens_reads_back() {
+        let lens = lens_from_arrow(
+            K,
+            &StringArray::from(vec!["double_sphere"]),
+            &list(vec![Some(0.1), Some(0.6)]),
+        );
+        assert!(lens.is_ok(), "{lens:?}");
+    }
+
+    #[test]
+    fn a_null_coefficient_is_an_error_not_its_backing_value() {
+        let err = lens_from_arrow(
+            K,
+            &StringArray::from(vec!["double_sphere"]),
+            &list(vec![Some(0.1), None]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            LensError::Coefficients("1 null values".to_owned()),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_list_is_rejected_before_it_is_widened() {
+        let err = lens_from_arrow(
+            K,
+            &StringArray::from(vec!["kannala_brandt"]),
+            &list(vec![Some(0.0); 1_000_000]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LensError::Coefficients(ref m) if m.starts_with("1000000 values")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_null_or_repeated_model_is_an_error() {
+        let coefficients = list(vec![Some(0.1), Some(0.6)]);
+        for model in [
+            StringArray::from(vec![None::<&str>]),
+            StringArray::from(vec!["double_sphere", "double_sphere"]),
+        ] {
+            assert_eq!(
+                lens_from_arrow(K, &model, &coefficients).unwrap_err(),
+                LensError::Model("not one non-null string")
+            );
+        }
+    }
+}
