@@ -32,16 +32,18 @@ const LINE_RADIUS: Size = Size::ONE_UI_POINT;
 const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
 
 /// The image radius, in pixels, of a sphere of `radius` metres at `point` (camera frame): how far its pixel moves
-/// when the point moves `radius` across its ray.
+/// when the point moves `radius` across its ray (to either side: one may leave the lens's field at its rim).
 fn pixel_radius(
     lens: &crate::contract::Lens,
     point: DVec3,
     pixel: [f64; 2],
     radius: f64,
 ) -> Option<f32> {
-    let across = point.any_orthonormal_vector() * radius;
-    let moved = lens.project((point + across).to_array())?;
-    Some(DVec2::from(moved).distance(DVec2::from(pixel)) as f32)
+    let across = point.try_normalize()?.any_orthonormal_vector() * radius;
+    [point + across, point - across]
+        .iter()
+        .find_map(|moved| lens.project(moved.to_array()))
+        .map(|moved| DVec2::from(moved).distance(DVec2::from(pixel)) as f32)
 }
 
 /// World `Points3D`, and their annotation-context keypoint connections, through the lens of the 2D view's camera.
@@ -360,6 +362,14 @@ impl VisualizerSystem for LensFrustum {
             let radius = resolved
                 .get_mono::<Radius>(Pinhole::descriptor_line_width().component)
                 .map_or(LINE_RADIUS, |r| Size(*r.0));
+            if let Err(err) = crate::surface::check_size(size) {
+                output.report_unspecified_source(
+                    instruction.id,
+                    ViewerReportSeverity::Error,
+                    format!("{}: {err}", data.entity_path),
+                );
+                continue;
+            }
             let surface = ctx
                 .viewer_ctx
                 .store_context
@@ -397,5 +407,31 @@ impl VisualizerSystem for LensFrustum {
             }
         }
         Ok(output.with_draw_data([lines.into_draw_data()?.into()]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::DVec3;
+
+    use super::pixel_radius;
+    use crate::contract::Lens;
+
+    #[test]
+    fn a_metric_radius_shrinks_with_range_and_survives_the_rim() {
+        // Equidistant, f = 100: a 5 cm ball 45 degrees off axis spans 100 * 0.05 / d pixels at range d.
+        let lens = Lens::new([100.0, 100.0, 99.5, 99.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        let radius_at = |d: f64| {
+            let point = DVec3::new(0.0, 1.0, 1.0).normalize() * d;
+            pixel_radius(&lens, point, lens.project(point.to_array()).unwrap(), 0.05).unwrap()
+        };
+        let (near, far) = (radius_at(1.0), radius_at(2.0));
+        assert!(
+            (near - 5.0).abs() < 0.1 && (far - 2.5).abs() < 0.05,
+            "{near} {far}"
+        );
+        // Just inside the 90-degree rim: one side of the ball leaves the field, the other does not.
+        let rim = DVec3::new(1.0, 0.0, 0.001);
+        assert!(pixel_radius(&lens, rim, lens.project(rim.to_array()).unwrap(), 0.01).is_some());
     }
 }
