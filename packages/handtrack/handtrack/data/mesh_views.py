@@ -54,11 +54,9 @@ def mesh_faces(dataset, name: str, segment: str) -> Int64[Tensor, "f 3"]:
     return _FACES[name]
 
 
-def mesh_vertices(table: pa.Table) -> tuple[Float32[Tensor, "k 2 v 3"], Bool[Tensor, "k 2"]]:
-    """Both hands' world-frame mesh per row (NaN without one) and where a whole finite mesh exists (no Clear, no dropout)."""
-    columns: list[str] = [f"{entity}:Mesh3D:vertex_positions" for entity in MESH_ENTITIES if f"{entity}:Mesh3D:vertex_positions" in table.column_names]
-    lengths: list[int] = [int(table[c].combine_chunks().value_lengths().fill_null(0).to_numpy(zero_copy_only=False).max(initial=0)) for c in columns]
-    vertex_count: int = max(lengths, default=0)
+def mesh_vertices(table: pa.Table, vertex_count: int) -> tuple[Float32[Tensor, "k 2 v 3"], Bool[Tensor, "k 2"]]:
+    """Both hands' world-frame mesh per row (NaN without one) and where a whole finite mesh exists (no Clear, no dropout).
+    ``vertex_count``: the topology's (``int(mesh_faces(...).max()) + 1``), so rows that all lack a mesh still have the mesh's shape."""
     out: Float32[Tensor, "k 2 v 3"] = torch.full((table.num_rows, 2, vertex_count, 3), torch.nan)
     ok: Bool[Tensor, "k 2"] = torch.zeros((table.num_rows, 2), dtype=torch.bool)
     for side, entity in enumerate(MESH_ENTITIES):

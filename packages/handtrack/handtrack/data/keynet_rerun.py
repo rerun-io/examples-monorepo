@@ -235,12 +235,13 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
     columns = label_columns(dataset, cameras, labels, DATASET_SPECS[name][4], keynet=True)
     names: list[str] = [c for c in columns.all() if c not in (columns.meshes or ())]
     rows = rows_from_table(dataset.filter_segments([segment]).filter_contents(sorted({n.split(":")[0] for n in names})).reader(index="frame_index").to_arrow_table(), names)
-    meshes = _segment_meshes(dataset, segment, mesh_frames, _frame_rows(rows.frames)) if labels == "coco133_mesh" else None
+    meshes: SegmentMeshes | None = None
     faces: Int64[Tensor, "f 3"] | None = None
-    if meshes is not None:
+    if labels == "coco133_mesh":
         from handtrack.data.mesh_views import mesh_faces
 
         faces = mesh_faces(dataset, name, segment)
+        meshes = _segment_meshes(dataset, segment, mesh_frames, _frame_rows(rows.frames), int(faces.max()) + 1)
     return coco3d_row_truth(name, columns, rows, statics, coefficients, generic_rest, None, meshes=meshes, mesh_frames=mesh_frames, faces=faces)
 
 
@@ -360,15 +361,16 @@ def _coco_truth(rig: CameraRig, letterboxes: tuple[Letterbox, ...], frames: Int6
     )
 
 
-def _segment_meshes(dataset, segment: str, frames: Int64[ndarray, "n"] | None, row_of_frame: Int64[ndarray, "F"]) -> SegmentMeshes:
-    """The hand meshes on ``frames`` (all when None): the keypoint-table rows they belong to, their vertices and which are finite."""
+def _segment_meshes(dataset, segment: str, frames: Int64[ndarray, "n"] | None, row_of_frame: Int64[ndarray, "F"], vertex_count: int) -> SegmentMeshes:
+    """The hand meshes on ``frames`` (all when None): the keypoint-table rows they belong to, their vertices and which are finite.
+    ``vertex_count``: the topology's (``mesh_faces``)."""
     from handtrack.data.mesh_views import MESH_ENTITIES, mesh_vertices
     from handtrack.data.rerun_source import frame_rows
 
     table: pa.Table = frame_rows(dataset, segment, MESH_ENTITIES, frames)
     ids: Int64[ndarray, "m"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
     rows: Int64[ndarray, "m"] = np.where(ids < len(row_of_frame), row_of_frame[np.clip(ids, 0, max(len(row_of_frame) - 1, 0))], -1)
-    vertices, has_mesh = mesh_vertices(table)
+    vertices, has_mesh = mesh_vertices(table, vertex_count)
     keep: Bool[ndarray, "m"] = rows >= 0
     return rows[keep], vertices[torch.from_numpy(keep)], has_mesh[torch.from_numpy(keep)]
 
