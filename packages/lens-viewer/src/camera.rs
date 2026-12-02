@@ -148,11 +148,11 @@ impl re_byte_size::MemUsageTreeCapture for LensCache {
     }
 }
 
-/// The entity whose `Pinhole` defines each frame, for frames no ancestor of the view's entity defines (found by a
-/// scan of the recording): cleared whenever the recording changes.
+/// The entities that log a `Pinhole` at any time (a scan of the recording), for frames no ancestor of the view's
+/// entity defines: cleared whenever the recording changes.
 #[derive(Default)]
 pub(crate) struct PinholeIndex {
-    owners: std::collections::HashMap<TransformFrameIdHash, Option<EntityPath>>,
+    candidates: Option<Vec<EntityPath>>,
 }
 
 impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
@@ -161,7 +161,7 @@ impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
     }
 
     fn purge_memory(&mut self) {
-        self.owners.clear();
+        self.candidates = None;
     }
 
     fn on_store_events(
@@ -169,13 +169,15 @@ impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
         _events: &[&re_viewer::external::re_chunk_store::ChunkStoreEvent],
         _entity_db: &re_viewer::external::re_entity_db::EntityDb,
     ) {
-        self.owners.clear();
+        self.candidates = None;
     }
 }
 
 impl re_byte_size::MemUsageTreeCapture for PinholeIndex {
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        re_byte_size::MemUsageTree::Bytes((self.owners.len() * 64) as u64)
+        re_byte_size::MemUsageTree::Bytes(
+            (self.candidates.as_ref().map_or(0, Vec::len) * 64) as u64,
+        )
     }
 }
 
@@ -217,26 +219,29 @@ pub(crate) fn pinhole_entity(
     {
         return Some(path);
     }
-    let known = ctx
+    // The entities that ever log a Pinhole, from the store (cached until it changes); which of them defines `frame`
+    // is decided at this query's time, as a frame's owner may change over time.
+    let candidates = ctx
         .viewer_ctx
         .store_context
-        .memoizer(|index: &mut PinholeIndex| index.owners.get(&frame).cloned());
-    if let Some(owner) = known {
-        return owner;
-    }
-    let mut all: Vec<EntityPath> = ctx
-        .recording()
-        .storage_engine()
-        .store()
-        .all_entities()
-        .into_iter()
-        .collect();
-    all.sort();
-    let owner = all.into_iter().find(defines);
-    ctx.viewer_ctx
-        .store_context
-        .memoizer(|index: &mut PinholeIndex| index.owners.insert(frame, owner.clone()));
-    owner
+        .memoizer(|index: &mut PinholeIndex| {
+            index
+                .candidates
+                .get_or_insert_with(|| {
+                    let store = ctx.recording().storage_engine();
+                    let component = Pinhole::descriptor_image_from_camera().component;
+                    let mut all: Vec<EntityPath> = store
+                        .store()
+                        .all_entities()
+                        .into_iter()
+                        .filter(|path| store.store().entity_has_component(path, component))
+                        .collect();
+                    all.sort();
+                    all
+                })
+                .clone()
+        });
+    candidates.into_iter().find(defines)
 }
 
 /// A lens camera, read from the one entity that logs its `Pinhole`.
