@@ -228,12 +228,17 @@ fn sign_changes(p: &[f64]) -> Vec<f64> {
     };
     let p = &p[..=degree];
     let eval = |x: f64| p.iter().rev().fold(0.0, |v, c| v * x + c);
-    // Cauchy's bound: every root has |x| <= 1 + max |c_i / c_n|.
-    let bound = 1.0
-        + p[..degree]
-            .iter()
-            .map(|c| (c / p[degree]).abs())
-            .fold(0.0, f64::max);
+    if degree == 1 {
+        let root = -p[0] / p[1];
+        return if root > 0.0 { vec![root] } else { Vec::new() };
+    }
+    // Cauchy's bound (every root has |x| <= 1 + max |c_i / c_n|), doubled so no root sits on it after rounding.
+    let bound = 2.0
+        * (1.0
+            + p[..degree]
+                .iter()
+                .map(|c| (c / p[degree]).abs())
+                .fold(0.0, f64::max));
     let derivative: Vec<f64> = p
         .iter()
         .enumerate()
@@ -247,6 +252,13 @@ fn sign_changes(p: &[f64]) -> Vec<f64> {
     for pair in edges.windows(2) {
         let (mut lo, mut hi) = (pair[0], pair[1]);
         let (f_lo, f_hi) = (eval(lo), eval(hi));
+        if f_hi == 0.0 {
+            // A root exactly on the bracket's end (a derivative root): `p` changes sign there if it does past it.
+            if f_lo != 0.0 && eval(hi * (1.0 + 1e-9)).signum() != f_lo.signum() {
+                roots.push(hi);
+            }
+            continue;
+        }
         if f_lo == 0.0 || f_lo.signum() == f_hi.signum() {
             continue;
         }
@@ -509,6 +521,8 @@ mod tests {
         for (coefficients, folded) in [
             ([-0.665_908_75_f32, 0.199_545_49], 1.1),
             ([-1e-10, 0.0], 100_000.0),
+            // A root on the search bound itself (Codex's probe): rho = r - 2^-60 r^3 comes back to 0 at r = 2^30.
+            ([-(2.0_f32.powi(-60)), 0.0], 2.0_f64.powi(30)),
         ] {
             let lens = Lens::new(
                 [100.0, 100.0, 0.0, 0.0],
