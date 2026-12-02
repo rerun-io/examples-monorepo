@@ -466,6 +466,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
         curated_frames,
         curated_segments,
         fields_labelled,
+        nonempty_pass,
         report_metrics,
         source_spec,
         static_entities,
@@ -517,7 +518,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
         for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
             stream.set_epoch(pass_seed)
             group: list[dict] = []
-            for sample in stream:
+            for sample in nonempty_pass(stream, name, listed):
                 for c in range(len(spec.cameras)):
                     if not isinstance(sample[f"cam{c}"], KeyedFrame):
                         raise TypeError(f"{name}: camera {c} decoded to {type(sample[f'cam{c}']).__name__}, not a KeyedFrame")

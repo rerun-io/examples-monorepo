@@ -13,7 +13,7 @@ import json
 import os
 import time
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -279,19 +279,7 @@ def sampled_curation(dataset: DatasetEntry, segments: Sequence[str], path: Path,
     if path.exists():
         return path
     full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
-    rng: np.random.Generator = np.random.default_rng(seed)
-    ids: list[str] = []
-    starts: list[int] = []
-    ends: list[int] = []
-    for segment, lo, hi in zip(full["segment_id"].to_pylist(), full["start"].cast(pa.int64()).to_pylist(), full["end"].cast(pa.int64()).to_pylist(), strict=True):
-        if hi < lo + reach:
-            continue
-        for first, last in frame_spans(lo + reach, hi, rng):
-            ids.append(segment)
-            starts.append(first)
-            ends.append(last)
-    table: pa.Table = pa.table({"segment_id": pa.array(ids, type=full["segment_id"].type), "start": pa.array(starts, type=pa.int64()).cast(full["start"].type),
-                                "end": pa.array(ends, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
+    table: pa.Table = curation_spans(full, segments, np.random.default_rng(seed), reach)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
     Curation.from_arrow(dataset, table).write_parquet(partial)
@@ -299,6 +287,38 @@ def sampled_curation(dataset: DatasetEntry, segments: Sequence[str], path: Path,
     os.chmod(partial, 0o644)
     os.replace(partial, path)
     return path
+
+
+def curation_spans(full: pa.Table, segments: Sequence[str], rng: np.random.Generator, reach: int) -> pa.Table:
+    """``sampled_curation``'s spans from each segment's whole ``frame_index`` range (``full``: segment_id, start, end). A requested
+    segment without a range (no base layer, no frames) fails here instead of silently leaving training."""
+    ids: list[str] = full["segment_id"].to_pylist()
+    missing: list[str] = sorted(set(segments) - set(ids))
+    if missing:
+        raise ValueError(f"{len(missing)} requested segments have no frame_index range (no base layer?): {missing}")
+    starts: list[int] = []
+    ends: list[int] = []
+    kept: list[str] = []
+    for segment, lo, hi in zip(ids, full["start"].cast(pa.int64()).to_pylist(), full["end"].cast(pa.int64()).to_pylist(), strict=True):
+        if hi < lo + reach:
+            continue
+        for first, last in frame_spans(lo + reach, hi, rng):
+            kept.append(segment)
+            starts.append(first)
+            ends.append(last)
+    return pa.table({"segment_id": pa.array(kept, type=full["segment_id"].type), "start": pa.array(starts, type=pa.int64()).cast(full["start"].type),
+                     "end": pa.array(ends, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
+
+
+def nonempty_pass(stream: Iterable[dict], name: str, segments: Sequence[str]) -> Iterator[dict]:
+    """One dataloader pass over ``stream``. A pass that yields no sample raises: an endless producer would otherwise re-run empty
+    passes forever and the trainer would wait on it without a word."""
+    count: int = 0
+    for sample in stream:
+        count += 1
+        yield sample
+    if count == 0:
+        raise ValueError(f"{name}: a dataloader pass over {len(segments)} segments yielded no sample: {list(segments)}")
 
 
 def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
@@ -424,7 +444,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
             nets: list[Tensor] = []
             rows: list[tuple[FrameLabels, int, int]] = []
             group: list[dict] = []
-            for sample in itertools.chain(stream, [None]):
+            for sample in itertools.chain(nonempty_pass(stream, spec.dataset, listed), [None]):
                 if sample is not None:
                     for c in range(len(spec.cameras)):
                         if not isinstance(sample[f"cam{c}"], KeyedFrame):
