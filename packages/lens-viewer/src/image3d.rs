@@ -24,7 +24,7 @@ use re_sdk_types::archetypes::{EncodedImage, Pinhole, VideoStream};
 use re_sdk_types::components::{Blob, ImagePlaneDistance, MediaType, VideoCodec, VideoSample};
 use re_sdk_types::{ComponentIdentifier, FromArrow as _, View as _};
 use re_video::player::{InsufficientSampleDataError, VideoPlaybackIssueSeverity, VideoPlayerError};
-use re_view_spatial::{SpatialViewState, TransformTreeContext};
+use re_view_spatial::{SpatialViewState, SpatialViewVisualizerData, TransformTreeContext};
 use re_viewer::external::{
     re_chunk_store::LatestAtQuery, re_log_types::EntityPath, re_renderer, re_sdk_types,
     re_view_spatial, re_viewer_context,
@@ -348,6 +348,8 @@ struct LensImage<'a> {
     transforms: &'a TransformTreeContext,
     output: VisualizerExecutionOutput,
     instances: Vec<GpuMeshInstance>,
+    /// Each drawn image's 3D bounds: the view frames them and a double-click focuses on them.
+    bounds: SpatialViewVisualizerData,
 }
 
 impl LensImage<'_> {
@@ -498,6 +500,8 @@ impl LensImage<'_> {
         if surface.triangles.is_empty() {
             return;
         }
+        self.bounds
+            .add_bounding_box_3d(entity.hash(), surface.bbox, world_from_rdf.as_affine3a());
         let (texture, look) = match (texture, state) {
             (Some(texture), FrameState::Ready { far, .. }) => {
                 if mesh_can_sample(texture.format()) {
@@ -557,7 +561,7 @@ impl LensImage<'_> {
     }
 
     fn finish(self) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-        let output = self.output;
+        let output = self.output.with_visualizer_data(self.bounds);
         if self.instances.is_empty() {
             return Ok(output);
         }
@@ -612,6 +616,7 @@ impl VisualizerSystem for LensVideoStream {
             transforms,
             output,
             instances: Vec::new(),
+            bounds: SpatialViewVisualizerData::default(),
         };
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let entity = &data.entity_path;
@@ -677,6 +682,7 @@ impl VisualizerSystem for LensEncodedImage {
             transforms,
             output,
             instances: Vec::new(),
+            bounds: SpatialViewVisualizerData::default(),
         };
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let entity = &data.entity_path;

@@ -185,3 +185,46 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
             failures.append(f"moved: not reported ({reports(viewer, views['moved'])})")
         assert viewer.get_state().viewer_version is not None, "the viewer must survive the 16-bit image"
     assert not failures, "\n".join(failures)
+
+
+def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A double-click on the image drawn on the lens surface turns the eye to the clicked point and moves it to 1.5 times
+    the image's bounding radius (Rerun's focus rule, which needs the image's 3D bounds). The 180-degree lens at distance 1
+    draws a half sphere: bounds [-1, 1] x [-1, 1] x [0, 1], centre-to-corner 1.5 m, so the eye ends 2.25 m from the
+    clicked point (it starts 7.6 m away)."""
+    import math
+
+    from canonical_viewer.pixels import ViewerUi
+
+    view = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam/image"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[4.0, -3.0, -5.0], look_target=[0.0, 0.0, 0.5], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam/image": rrb.Visualizer("LensEncodedImage")},
+    )
+    scene: Path = tmp_path / "focus.rrd"
+    rec = rr.RecordingStream("lens-image-focus", recording_id="lens-image-focus")
+    rec.save(scene)
+    camera(rec, "/world/cam")
+    rec.log("/world/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "focus-before.png")
+        red = (before[..., 0] > 150) & (before[..., 1] < 80) & (before[..., 2] < 80)
+        red[:60] = False
+        ys, xs = np.nonzero(red)
+        assert len(xs) > 0, "the image is not drawn on the lens surface"
+        middle = int(np.argmin((xs - np.median(xs)) ** 2 + (ys - np.median(ys)) ** 2))
+        ui.double_click(float(xs[middle]), float(ys[middle]))
+        capture(viewer, None, tmp_path / "focus-after.png")
+        selected: list[str] = [str(item) for item in viewer.get_selection().items]
+        eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
+
+    assert any("/world/cam/image" in item for item in selected), f"the double-click did not hit the image: {selected}"
+    distance: float = math.dist(eye["position"], eye["look_target"])
+    assert abs(distance - 2.25) < 0.05, f"the eye is {distance:.2f} m from the image, not 1.5 x its bounding radius (2.25 m)"
