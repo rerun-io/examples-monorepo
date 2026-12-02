@@ -1,121 +1,247 @@
 //! The image of a straight 3D segment through a lens: a curve, cut to the camera's image.
 
-use kornia_staging_3d::camera::CameraModelKind;
+use glam::{DVec2, DVec3};
 
-/// Longest straight piece of a drawn curve, in pixels: the drawn polyline stays well under a pixel from the true
-/// curve (a 2 px chord of an arc whose radius is the image's is off by far less).
+use crate::contract::Lens;
+
+/// Longest straight piece of a drawn curve, in pixels.
 const MAX_PIECE_PX: f64 = 2.0;
-/// Halvings of one of the 64 starting pieces; the shortest piece is a 64 * 2^12 th of the segment.
-const MAX_DEPTH: u32 = 12;
-/// Widest angle, seen from the camera, of a piece whose two ends both miss the image. A wider piece is halved, since
-/// the segment may cross the image between its ends; a straight line sweeps at most 180 degrees, so this adds at most
-/// about 180 pieces to a segment.
-const MAX_MISSING_PIECE_RAD: f64 = 1.0_f64.to_radians();
+/// Largest distance between a piece's midpoint and the curve's, in pixels, for a piece to be drawn straight.
+const MAX_SAG_PX: f64 = 0.1;
+/// Halvings of one of the 64 starting pieces. A work limit, not a guarantee: a piece longer than `MAX_PIECE_PX` is
+/// drawn only where this many halvings (a 64 * 2^14 th of the segment) do not reach it.
+const MAX_DEPTH: u32 = 14;
+/// Widest angle, seen from the camera, of a piece whose two ends are outside the lens's domain (no pixel). A wider
+/// piece is halved, since the segment may enter the domain between its ends; a straight line sweeps at most 180
+/// degrees, so this adds at most 1,800 pieces to a segment that stays outside.
+const MAX_BLIND_PIECE_RAD: f64 = 0.1 * std::f64::consts::PI / 180.0;
 
-/// The pixels of `a -> b` (camera frame, x right, y down, z forward) that land inside `[0, width] x [0, height]`, as
-/// runs of a polyline: the segment leaves the image or the lens's valid region between runs.
+/// Whether a point's pixel is in the image: the half-open texel area `[0, W) x [0, H)` (Rerun image coordinates), as
+/// a pixel at `W` has no texel.
+pub fn in_image([u, v]: [f64; 2], [w, h]: [f64; 2]) -> bool {
+    (0.0..w).contains(&u) && (0.0..h).contains(&v)
+}
+
+/// The pixels of `a -> b` (camera frame, x right, y down, z forward) on the image `[0, W] x [0, H]`.
+///
+/// Rerun image coordinates, as runs of a polyline: the curve leaves the image or the lens's domain between runs. Each
+/// drawn piece is at most `MAX_PIECE_PX` long and within `MAX_SAG_PX` of the curve at its midpoint, and runs end on the
+/// image's border where the curve crosses it.
 pub fn project_segment(
-    lens: &CameraModelKind<f64>,
+    lens: &Lens,
     a: [f64; 3],
     b: [f64; 3],
     size: [f64; 2],
 ) -> Vec<Vec<[f64; 2]>> {
-    let point = |t: f64| {
-        [
-            a[0] + t * (b[0] - a[0]),
-            a[1] + t * (b[1] - a[1]),
-            a[2] + t * (b[2] - a[2]),
-        ]
+    re_tracing::profile_function!();
+    let curve = Curve {
+        lens,
+        a: DVec3::from(a),
+        b: DVec3::from(b),
+        image: (DVec2::ZERO, DVec2::from(size)),
     };
-    let at = |t: f64| {
-        lens.project(point(t))
-            .ok()
-            .filter(|[u, v]| (0.0..=size[0]).contains(u) && (0.0..=size[1]).contains(v))
-    };
-    // Angle between the camera's rays to the points at `t0` and `t1`.
-    let angle = |t0: f64, t1: f64| {
-        let (p, q) = (point(t0), point(t1));
-        let cross = [
-            p[1] * q[2] - p[2] * q[1],
-            p[2] * q[0] - p[0] * q[2],
-            p[0] * q[1] - p[1] * q[0],
-        ];
-        let dot = p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
-        cross[0].hypot(cross[1]).hypot(cross[2]).atan2(dot)
-    };
-    let mut samples: Vec<Option<[f64; 2]>> = vec![at(0.0)];
-    for piece in 0..64 {
-        let (t0, t1) = (f64::from(piece) / 64.0, f64::from(piece + 1) / 64.0);
-        refine(&at, &angle, t0, at(t0), t1, at(t1), 0, &mut samples);
+    let mut pieces: Vec<(DVec2, DVec2)> = Vec::new();
+    let mut previous = (0.0, curve.at(0.0));
+    for seed in 1..=64 {
+        let t = f64::from(seed) / 64.0;
+        let next = (t, curve.at(t));
+        curve.refine(previous, next, 0, &mut pieces);
+        previous = next;
     }
+    // Clip each piece to the image; consecutive pieces that meet stay one run.
     let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut run: Vec<[f64; 2]> = Vec::new();
-    for sample in samples {
-        match sample {
-            Some(pixel) => run.push(pixel),
-            None => {
-                if run.len() > 1 {
-                    runs.push(std::mem::take(&mut run));
-                }
-                run.clear();
-            }
+    let mut last_end: Option<DVec2> = None;
+    for (p, q) in pieces {
+        let Some((p, q)) = clip(p, q, curve.image) else {
+            last_end = None;
+            continue;
+        };
+        if let (Some(end), Some(run)) = (last_end, runs.last_mut())
+            && end.distance(p) < 1e-9
+        {
+            run.push(q.to_array());
+        } else {
+            runs.push(vec![p.to_array(), q.to_array()]);
         }
-    }
-    if run.len() > 1 {
-        runs.push(run);
+        last_end = Some(q);
     }
     runs
 }
 
-/// Append the samples after `t0` up to and including `t1`, halving any piece longer than `MAX_PIECE_PX`, with one end
-/// outside the image (so a run ends close to where the curve leaves it), or with both ends outside and wider than
-/// `MAX_MISSING_PIECE_RAD` (so a crossing between them is found).
-#[allow(clippy::too_many_arguments)]
-fn refine(
-    at: &impl Fn(f64) -> Option<[f64; 2]>,
-    angle: &impl Fn(f64, f64) -> f64,
-    t0: f64,
-    p0: Option<[f64; 2]>,
-    t1: f64,
-    p1: Option<[f64; 2]>,
-    depth: u32,
-    samples: &mut Vec<Option<[f64; 2]>>,
-) {
-    let short = match (p0, p1) {
-        (Some([u0, v0]), Some([u1, v1])) => (u1 - u0).hypot(v1 - v0) <= MAX_PIECE_PX,
-        (None, None) => angle(t0, t1) <= MAX_MISSING_PIECE_RAD,
-        _ => false,
-    };
-    if short || depth >= MAX_DEPTH {
-        samples.push(p1);
-        return;
+struct Curve<'a> {
+    lens: &'a Lens,
+    a: DVec3,
+    b: DVec3,
+    /// The image's corners, min and max.
+    image: (DVec2, DVec2),
+}
+
+impl Curve<'_> {
+    fn point(&self, t: f64) -> DVec3 {
+        self.a.lerp(self.b, t)
     }
-    let tm = 0.5 * (t0 + t1);
-    let pm = at(tm);
-    refine(at, angle, t0, p0, tm, pm, depth + 1, samples);
-    refine(at, angle, tm, pm, t1, p1, depth + 1, samples);
+
+    /// The pixel of the point at `t`, outside the image too; `None` outside the lens's domain.
+    fn at(&self, t: f64) -> Option<DVec2> {
+        self.lens.project(self.point(t).to_array()).map(DVec2::from)
+    }
+
+    /// Append the drawn pieces of `(t0, p0) -> (t1, p1)`: a straight piece where it is short and flat, halves
+    /// otherwise; nothing where it misses the image or the lens's domain.
+    fn refine(
+        &self,
+        (t0, p0): (f64, Option<DVec2>),
+        (t1, p1): (f64, Option<DVec2>),
+        depth: u32,
+        pieces: &mut Vec<(DVec2, DVec2)>,
+    ) {
+        let tm = f64::midpoint(t0, t1);
+        let pm = self.at(tm);
+        let done = depth >= MAX_DEPTH;
+        match (p0, pm, p1) {
+            (Some(p0), Some(pm), Some(p1)) => {
+                let sag = pm.distance(p0.midpoint(p1));
+                // A piece that bends less than a quarter of its length stays within twice its sag of its points'
+                // box: if that widened box misses the image, so does the piece.
+                let margin = 2.0 * sag;
+                let (lo, hi) = (p0.min(pm).min(p1) - margin, p0.max(pm).max(p1) + margin);
+                let misses = hi.x < self.image.0.x
+                    || hi.y < self.image.0.y
+                    || lo.x > self.image.1.x
+                    || lo.y > self.image.1.y;
+                if misses {
+                    if done || sag < 0.25 * p0.distance(p1) {
+                        return;
+                    }
+                } else if done || (p0.distance(p1) <= MAX_PIECE_PX && sag <= MAX_SAG_PX) {
+                    pieces.push((p0, p1));
+                    return;
+                }
+            }
+            (None, None, None) => {
+                if done || self.point(t0).angle_between(self.point(t1)) <= MAX_BLIND_PIECE_RAD {
+                    return;
+                }
+            }
+            // The curve leaves the lens's domain in between: halve until the depth limit, then stop at the last pixel.
+            _ if done => return,
+            _ => {}
+        }
+        self.refine((t0, p0), (tm, pm), depth + 1, pieces);
+        self.refine((tm, pm), (t1, p1), depth + 1, pieces);
+    }
+}
+
+/// The part of `p -> q` inside the rectangle `(min, max)` (Liang-Barsky).
+fn clip(p: DVec2, q: DVec2, (min, max): (DVec2, DVec2)) -> Option<(DVec2, DVec2)> {
+    let d = q - p;
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (denominator, numerator) in [
+        (-d.x, p.x - min.x),
+        (d.x, max.x - p.x),
+        (-d.y, p.y - min.y),
+        (d.y, max.y - p.y),
+    ] {
+        if denominator == 0.0 {
+            if numerator < 0.0 {
+                return None;
+            }
+        } else {
+            let t = numerator / denominator;
+            if denominator < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+        }
+    }
+    (t0 <= t1).then(|| (p + d * t0, p + d * t1))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::project_segment;
-    use crate::contract::camera_model;
+    use super::{MAX_PIECE_PX, in_image, project_segment};
+    use crate::contract::Lens;
 
-    /// A long segment whose ends both lie far outside the image, but which crosses it: no seed sample lands
-    /// inside, so only the crossing itself shows that the segment is in view.
+    fn piece_lengths(runs: &[Vec<[f64; 2]>]) -> impl Iterator<Item = f64> + '_ {
+        runs.iter()
+            .flat_map(|run| run.windows(2))
+            .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+    }
+
+    /// A long segment whose ends both lie far outside the image, but which crosses it.
     #[test]
     fn a_segment_that_crosses_the_image_between_seed_samples_is_drawn() {
-        let lens = camera_model([100.0, 100.0, 50.0, 50.0], "brown_conrady", &[0.0; 14]).unwrap();
+        let lens = Lens::new([100.0, 100.0, 50.0, 50.0], "brown_conrady", &[0.0; 4]).unwrap();
         let runs = project_segment(
             &lens,
             [-1000.0, 0.0, 1.0],
             [990.0, 0.0, 1.0],
             [100.0, 100.0],
         );
-        // A pinhole images the line y = 0, z = 1 as the row v = 50, from u = 0 to u = 100.
+        // A pinhole images y = 0, z = 1 as the row through the principal point: v = 50.5 in Rerun coordinates.
         assert_eq!(runs.len(), 1, "{runs:?}");
         let (first, last) = (runs[0][0], *runs[0].last().unwrap());
-        assert!(first[0] < 1.0 && last[0] > 99.0, "{first:?} .. {last:?}");
-        assert!(runs[0].iter().all(|[_, v]| (v - 50.0).abs() < 1e-9));
+        assert!(
+            first[0].abs() < 1e-9 && (last[0] - 100.0).abs() < 1e-9,
+            "{first:?} .. {last:?}"
+        );
+        assert!(runs[0].iter().all(|[_, v]| (v - 50.5).abs() < 1e-9));
+    }
+
+    /// A telephoto (f = 500,000 px) sees the 1 m long segment over 0.0002 rad: two ends 53 degrees apart, both far
+    /// outside the image, and the whole row in between.
+    #[test]
+    fn a_narrow_field_still_finds_the_crossing_and_ends_it_on_the_border() {
+        let lens = Lens::new(
+            [500_000.0, 500_000.0, 50.0, 50.0],
+            "brown_conrady",
+            &[0.0; 4],
+        )
+        .unwrap();
+        let runs = project_segment(&lens, [-0.51, 0.0, 1.0], [0.49, 0.0, 1.0], [100.0, 100.0]);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let (first, last) = (runs[0][0], *runs[0].last().unwrap());
+        assert!(
+            first[0].abs() < 1e-6 && (last[0] - 100.0).abs() < 1e-6,
+            "{first:?} .. {last:?}"
+        );
+        assert!(piece_lengths(&runs).all(|l| l <= MAX_PIECE_PX + 1e-9));
+    }
+
+    /// A lens with a 57-degree half field: both ends are in front of it but outside its field (no pixel), and the
+    /// 3 m of the 2 km segment inside the field lie between two of the 64 seed samples.
+    #[test]
+    fn a_segment_whose_ends_have_no_pixel_is_drawn_where_it_enters_the_field() {
+        let lens = Lens::new(
+            [200.0, 200.0, 299.5, 299.5],
+            "mei_v3_unified",
+            &[200.0, 200.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let (a, b) = ([-1000.0, 0.0, 1.0], [1000.0, 0.0, 1.0]);
+        assert!(lens.project(a).is_none() && lens.project(b).is_none());
+        let runs = project_segment(&lens, a, b, [600.0, 600.0]);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        // The run spans the field: from the pixel of the field's edge on one side to the other.
+        let edge = |x: f64| lens.project([x, 0.0, 1.0]).unwrap()[0];
+        let (first, last) = (runs[0][0][0], runs[0].last().unwrap()[0]);
+        let field = 1.0_f64.tan();
+        assert!(
+            (first - edge(-field * 0.99999)).abs() < 0.5
+                && (last - edge(field * 0.99999)).abs() < 0.5,
+            "{first} .. {last}"
+        );
+        assert!(piece_lengths(&runs).all(|l| l <= MAX_PIECE_PX + 1e-9));
+    }
+
+    #[test]
+    fn a_pixel_on_the_far_edge_has_no_texel() {
+        let size = [636.0, 480.0];
+        assert!(in_image([0.0, 0.0], size));
+        assert!(in_image([635.999, 479.999], size));
+        assert!(!in_image([636.0, 10.0], size));
+        assert!(!in_image([10.0, 480.0], size));
+        assert!(!in_image([-1e-9, 10.0], size));
     }
 }

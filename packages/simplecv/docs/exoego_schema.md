@@ -188,6 +188,12 @@ half_field_rad, d0 .. d12`) or `mei_v3_unified` (`... k1, k2, k3, p1, p2`), with
 The older names `mei_v6` / `mei_v3` (coefficients without gamma, `gamma` as the `Pinhole` focal) are still read, so
 bases written before the unified names keep their meaning; readers go through `MeiParameters.from_catalog` (or
 `CatalogCameraCalibration.mei`), which takes both.
+Each model's domain is part of the contract: `kannala_brandt` is the front hemisphere below its radial fold
+(`theta < theta_max`, as `project_fisheye62`), `brown_conrady` stops at its radial fold, `double_sphere` takes
+`xi` in `(-1, 1]`, and Mei stops at `half_field_rad`. **Pixel convention:** the intrinsics and every 2D point a writer
+logs have pixel centres at integer coordinates (OpenCV, ROS `camera_info`, Aria, insta360_io), so the image spans
+`[-0.5, W - 0.5]`; Rerun draws pixel `(i, j)` over `[i, i + 1]`, and the canonical viewer's lens extension
+(`packages/lens-viewer`) adds 0.5 when it places a projected point and subtracts it before it unprojects.
 
 `image_rotation_cw_deg` is a **clockwise rotation of 90, 180 or 270 degrees that
 the writer already applied to this camera's encoded frames**, for a sensor

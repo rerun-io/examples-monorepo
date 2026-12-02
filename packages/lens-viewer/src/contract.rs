@@ -4,52 +4,103 @@
 //! A camera's `<cam>/pinhole` entity holds a stock `Pinhole` and, when the lens is more than a pinhole,
 //! `simplecv.components.DistortionModel` (a name) and `simplecv.components.DistortionCoefficients` (a list):
 //!
-//! | Name | Coefficients | Focal |
-//! |---|---|---|
-//! | `kannala_brandt` | `k1 k2 k3 k4 k5 k6 p1 p2` (Fisheye62; KB4 leaves k5..p2 zero) | the `Pinhole`'s |
-//! | `brown_conrady` | `k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 tau_x tau_y` (OpenCV order; shorter lists end in zeros) | the `Pinhole`'s |
-//! | `double_sphere` | `xi alpha` | the `Pinhole`'s |
-//! | `mei_v6`, `mei_v3` | `xi half_field_rad` + `d0..d12` (v6) or `k1 k2 k3 p1 p2` (v3) | the `Pinhole`'s |
-//! | `mei_v6_unified`, `mei_v3_unified` | `gamma_x gamma_y` + as above | `gamma`; the `Pinhole` holds `gamma / (1 + xi)` |
+//! | Name | Coefficients | Focal | Domain |
+//! |---|---|---|---|
+//! | `kannala_brandt` | `k1 k2 k3 k4 k5 k6 p1 p2` (Fisheye62; KB4 leaves k5..p2 zero) | the `Pinhole`'s | front hemisphere, `theta` below the radial fold |
+//! | `brown_conrady` | `k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 tau_x tau_y` (OpenCV order; shorter lists end in zeros) | the `Pinhole`'s | `z > 0`, inside the radial fold |
+//! | `double_sphere` | `xi alpha` (`xi` in `(-1, 1]`) | the `Pinhole`'s | the model's cone `z > -w2 |p|` |
+//! | `mei_v6`, `mei_v3` | `xi half_field_rad` + `d0..d12` (v6) or `k1 k2 k3 p1 p2` (v3) | the `Pinhole`'s | `half_field_rad` |
+//! | `mei_v6_unified`, `mei_v3_unified` | `gamma_x gamma_y` + as above | `gamma`; the `Pinhole` holds `gamma / (1 + xi)` | as above |
 //!
 //! The principal point is always the `Pinhole`'s.
+//!
+//! **Pixel convention.** Every writer of the contract calibrates with pixel centres at integer coordinates (`OpenCV`,
+//! ROS `camera_info`, Project Aria, `insta360_io`: the image spans `[-0.5, W - 0.5]`). Rerun draws pixel `(i, j)` over
+//! `[i, i + 1] x [j, j + 1]`. [`Lens`] converts once, at this boundary: its pixels are Rerun image coordinates
+//! (calibration + 0.5). [`camera_model`] stays in the calibration's own convention, for comparison with the writers.
 
 use kornia_staging_3d::camera::{
     BrownConrady, CameraModelKind, DoubleSphere, Fisheye624, InvalidCalibration, Mei, MeiDistortion,
 };
 
+/// Rerun image coordinate minus calibration coordinate of the same point: pixel centres move from `i` to `i + 0.5`.
+pub const PIXEL_CENTER_OFFSET: f64 = 0.5;
+
 /// Why a logged lens cannot be read.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ContractError {
     /// A `DistortionModel` this reader does not know.
+    #[error("unknown DistortionModel {0:?}")]
     UnknownModel(String),
     /// Fewer coefficients than the model needs, or more than it has.
+    #[error("{model} takes {expected} coefficients, got {got}")]
     CoefficientCount {
         model: String,
         expected: &'static str,
         got: usize,
     },
     /// kornia-staging-3d rejects the values (non-finite, non-positive focal, out-of-range parameter).
-    Invalid(String),
+    #[error("{model}: invalid calibration ({source})")]
+    Invalid {
+        model: String,
+        source: InvalidCalibration,
+    },
 }
 
-impl std::fmt::Display for ContractError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnknownModel(model) => write!(f, "unknown DistortionModel {model:?}"),
-            Self::CoefficientCount {
-                model,
-                expected,
-                got,
-            } => write!(f, "{model} takes {expected} coefficients, got {got}"),
-            Self::Invalid(model) => write!(f, "{model}: invalid calibration"),
+/// A logged lens, in Rerun image coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lens {
+    calibration: CameraModelKind<f64>,
+    /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
+    key: u64,
+}
+
+impl Lens {
+    /// The lens of a `Pinhole` (`fx fy cx cy`) with the given `DistortionModel` and `DistortionCoefficients`.
+    pub fn new(
+        focal_and_principal_point: [f64; 4],
+        model: &str,
+        coefficients: &[f64],
+    ) -> Result<Self, ContractError> {
+        use std::hash::{Hash as _, Hasher as _};
+        let calibration = camera_model(focal_and_principal_point, model, coefficients)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        model.hash(&mut hasher);
+        for value in focal_and_principal_point.iter().chain(coefficients) {
+            value.to_bits().hash(&mut hasher);
         }
+        Ok(Self {
+            calibration,
+            key: hasher.finish(),
+        })
+    }
+
+    /// The same for the same logged lens (inputs bit for bit).
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The Rerun image position of the camera-frame point (x right, y down, z forward); `None` outside the lens's
+    /// domain.
+    pub fn project(&self, point: [f64; 3]) -> Option<[f64; 2]> {
+        let [u, v] = self.calibration.project(point).ok()?;
+        Some([u + PIXEL_CENTER_OFFSET, v + PIXEL_CENTER_OFFSET])
+    }
+
+    /// The camera-frame ray through a Rerun image position; `None` outside the lens's domain.
+    pub fn unproject(&self, pixel: [f64; 2]) -> Option<[f64; 3]> {
+        let ray = self
+            .calibration
+            .unproject([
+                pixel[0] - PIXEL_CENTER_OFFSET,
+                pixel[1] - PIXEL_CENTER_OFFSET,
+            ])
+            .ok()?;
+        ray.iter().all(|c| c.is_finite()).then_some(ray)
     }
 }
 
-impl std::error::Error for ContractError {}
-
-/// The camera model of a logged lens.
+/// The camera model of a logged lens, in the calibration's own pixel convention (pixel centres at integers).
 ///
 /// `focal_and_principal_point` is `fx fy cx cy` of the camera's `Pinhole`; `model` and `coefficients` are its
 /// `DistortionModel` and `DistortionCoefficients`.
@@ -64,22 +115,20 @@ pub fn camera_model(
         expected,
         got: coefficients.len(),
     };
-    let invalid = |_: InvalidCalibration| ContractError::Invalid(model.to_owned());
-    let padded = |len: usize| -> Vec<f64> {
-        let mut values = coefficients.to_vec();
-        values.resize(len, 0.0);
-        values
+    let invalid = |source: InvalidCalibration| ContractError::Invalid {
+        model: model.to_owned(),
+        source,
     };
     match model {
         "kannala_brandt" => {
             if !(4..=8).contains(&coefficients.len()) {
                 return Err(count("4 to 8"));
             }
-            let c = padded(8);
-            let p = [
-                fx, fy, cx, cy, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], 0.0, 0.0, 0.0, 0.0,
-            ];
-            Fisheye624::new(p)
+            let mut c = [0.0; 8];
+            c[..coefficients.len()].copy_from_slice(coefficients);
+            let [k1, k2, k3, k4, k5, k6, p1, p2] = c;
+            // Fisheye62's p1 acts on x, as kornia's tangential_x_y.
+            Fisheye624::fisheye62([fx, fy, cx, cy], [k1, k2, k3, k4, k5, k6], [p1, p2])
                 .map(CameraModelKind::Fisheye624)
                 .map_err(invalid)
         }
@@ -89,8 +138,8 @@ pub fn camera_model(
             }
             let mut p = [0.0; 18];
             p[..4].copy_from_slice(&[fx, fy, cx, cy]);
-            p[4..].copy_from_slice(&padded(14));
-            BrownConrady::new(p, None)
+            p[4..4 + coefficients.len()].copy_from_slice(coefficients);
+            BrownConrady::new(p, brown_radial_fold(&p))
                 .map(CameraModelKind::BrownConrady)
                 .map_err(invalid)
         }
@@ -103,34 +152,314 @@ pub fn camera_model(
                 .map_err(invalid)
         }
         "mei_v3" | "mei_v6" | "mei_v3_unified" | "mei_v6_unified" => {
-            let (head, gamma) = if model.ends_with("_unified") {
-                let [gx, gy, ..] = coefficients else {
-                    return Err(count("2 + the model's"));
-                };
-                (&coefficients[2..], [*gx, *gy])
-            } else {
-                (coefficients, [fx, fy])
+            let v6 = model.starts_with("mei_v6");
+            let (gamma, rest) = match (model.ends_with("_unified"), coefficients) {
+                (true, [gx, gy, rest @ ..]) => ([*gx, *gy], rest),
+                (true, _) => return Err(count("2 + the model's")),
+                (false, rest) => ([fx, fy], rest),
             };
-            let distortion = match (model.starts_with("mei_v6"), head) {
-                (true, [_, _, d @ ..]) if d.len() == 13 => MeiDistortion::V6 {
-                    d: d.try_into().expect("13 values"),
-                },
-                (false, [_, _, k1, k2, k3, p1, p2]) => MeiDistortion::V3 {
-                    k: [*k1, *k2, *k3],
-                    p: [*p1, *p2],
-                },
-                _ => {
-                    return Err(count(if model.starts_with("mei_v6") {
-                        "xi half_field + 13"
-                    } else {
-                        "xi half_field + 5"
-                    }));
+            let (xi, half_field, distortion) = match (v6, rest) {
+                (true, [xi, half_field, d @ ..]) => {
+                    let Ok(d) = <[f64; 13]>::try_from(d) else {
+                        return Err(count("xi half_field + 13"));
+                    };
+                    (*xi, *half_field, MeiDistortion::V6 { d })
                 }
+                (false, [xi, half_field, k1, k2, k3, p1, p2]) => (
+                    *xi,
+                    *half_field,
+                    MeiDistortion::V3 {
+                        k: [*k1, *k2, *k3],
+                        p: [*p1, *p2],
+                    },
+                ),
+                (true, _) => return Err(count("xi half_field + 13")),
+                (false, _) => return Err(count("xi half_field + 5")),
             };
-            Mei::new([gamma[0], gamma[1], cx, cy, head[0]], head[1], distortion)
+            Mei::new([gamma[0], gamma[1], cx, cy, xi], half_field, distortion)
                 .map(CameraModelKind::Mei)
                 .map_err(invalid)
         }
         _ => Err(ContractError::UnknownModel(model.to_owned())),
+    }
+}
+
+/// Where Brown-Conrady's radial map `rho(r) = r (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6)`
+/// stops increasing (or its denominator reaches zero), in the normalized undistorted plane; `None` when it increases up
+/// to 89 degrees off axis. Past it two rays share a pixel, so the camera's domain ends there. The tangential, prism and
+/// tilt terms are left out of this bound.
+fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
+    let [k1, k2, _, _, k3, k4, k5, k6] = [p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]];
+    // d rho / d r, and whether the denominator is still positive.
+    let increasing = |r: f64| {
+        let s = r * r;
+        let (num, den) = (
+            1.0 + s * (k1 + s * (k2 + s * k3)),
+            1.0 + s * (k4 + s * (k5 + s * k6)),
+        );
+        let (dnum, dden) = (
+            k1 + s * (2.0 * k2 + s * 3.0 * k3),
+            k4 + s * (2.0 * k5 + s * 3.0 * k6),
+        );
+        den > 0.0 && num / den + 2.0 * s * (dnum * den - num * dden) / (den * den) > 0.0
+    };
+    let limit = 89.0_f64.to_radians().tan();
+    // Geometric steps from 1e-3: about 1,100 evaluations; then bisect the first decreasing step to 1e-12.
+    let (mut low, mut r) = (0.0, 1e-3);
+    while r < limit {
+        if !increasing(r) {
+            let mut high = r;
+            while high - low > 1e-12 {
+                let mid = f64::midpoint(low, high);
+                if increasing(mid) {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            return Some(low);
+        }
+        low = r;
+        r *= 1.01;
+    }
+    None
+}
+
+#[cfg(test)]
+#[expect(clippy::unreadable_literal, reason = "calibrations as logged")]
+mod tests {
+    use super::{ContractError, Lens, PIXEL_CENTER_OFFSET, camera_model};
+
+    /// The four real calibrations of the writer-parity cases (fx fy cx cy, model, coefficients, image size), as logged.
+    const GENROBOT: ([f64; 4], &str, &[f64], [f64; 2]) = (
+        [
+            508.3254130426,
+            509.8772917662,
+            831.3277462404,
+            668.4778376156,
+        ],
+        "double_sphere",
+        &[0.0004869995154, 0.5648301899],
+        [1600.0, 1300.0],
+    );
+    const UMETRACK: ([f64; 4], &str, &[f64], [f64; 2]) = (
+        [
+            237.3129425049,
+            237.5085449219,
+            316.810760498,
+            239.6474456787,
+        ],
+        "kannala_brandt",
+        &[
+            -0.02072750032,
+            0.1058211327,
+            -0.09265342355,
+            0.0331768766,
+            -0.006634352729,
+            0.0006159384502,
+            -0.0007341865567,
+            -0.0005631177919,
+        ],
+        [636.0, 480.0],
+    );
+    const EUROC: ([f64; 4], &str, &[f64], [f64; 2]) = (
+        [458.6539916992, 457.2959899902, 367.2149963379, 248.375],
+        "brown_conrady",
+        &[
+            -0.2834081054,
+            0.07395906746,
+            0.0001935900073,
+            1.761871135e-05,
+        ],
+        [752.0, 480.0],
+    );
+    const INSTA360_X5: ([f64; 4], &str, &[f64], [f64; 2]) = (
+        [
+            1027.9614257812,
+            1028.0457763672,
+            1920.7650146484,
+            1930.7626953125,
+        ],
+        "mei_v6_unified",
+        &[
+            3083.884277,
+            3084.137451,
+            2.0,
+            1.745329261,
+            0.2425984293,
+            1.331837773,
+            0.03402104974,
+            -4.604480743,
+            0.0,
+            -0.0007877600146,
+            -0.001092090039,
+            0.01341256965,
+            0.003418140113,
+            -0.005050660111,
+            0.0007031700225,
+            -0.008312949911,
+            -0.002884649904,
+        ],
+        [3840.0, 3840.0],
+    );
+
+    fn lens((k, model, coefficients, _): ([f64; 4], &str, &[f64], [f64; 2])) -> Lens {
+        Lens::new(k, model, coefficients).unwrap()
+    }
+
+    fn ray(theta: f64, phi: f64) -> [f64; 3] {
+        [
+            theta.sin() * phi.cos(),
+            theta.sin() * phi.sin(),
+            theta.cos(),
+        ]
+    }
+
+    #[test]
+    fn kannala_brandt_without_distortion_is_equidistant() {
+        // r = f theta: 0.5 rad off axis along x lands 0.5 f right of the principal point.
+        let model =
+            camera_model([300.0, 300.0, 640.0, 480.0], "kannala_brandt", &[0.0; 4]).unwrap();
+        let [u, v] = model.project(ray(0.5, 0.0)).unwrap();
+        assert!(
+            (u - 790.0).abs() < 1e-9 && (v - 480.0).abs() < 1e-9,
+            "{u} {v}"
+        );
+    }
+
+    #[test]
+    fn brown_conrady_without_distortion_is_the_pinhole() {
+        let model = camera_model([400.0, 300.0, 320.0, 240.0], "brown_conrady", &[0.0; 4]).unwrap();
+        let [u, v] = model.project([0.3, -0.2, 2.0]).unwrap();
+        assert!(
+            (u - 380.0).abs() < 1e-9 && (v - 210.0).abs() < 1e-9,
+            "{u} {v}"
+        );
+    }
+
+    #[test]
+    fn a_unified_mei_lens_takes_its_focal_from_gamma_not_the_pinhole() {
+        // Mei without distortion: u = cx + gamma sin(t) / (cos(t) + xi). The Pinhole holds gamma / (1 + xi) = 250.
+        let (gamma, xi, t) = (500.0, 1.0, 0.4_f64);
+        let mut coefficients = vec![gamma, gamma, xi, 1.5];
+        coefficients.extend([0.0; 5]);
+        let model = camera_model(
+            [250.0, 250.0, 100.0, 100.0],
+            "mei_v3_unified",
+            &coefficients,
+        )
+        .unwrap();
+        let [u, _] = model.project(ray(t, 0.0)).unwrap();
+        assert!(
+            (u - (100.0 + gamma * t.sin() / (t.cos() + xi))).abs() < 1e-9,
+            "{u}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_coefficient_count_or_name_is_an_error() {
+        let k = [1.0, 1.0, 0.0, 0.0];
+        for (model, coefficients, expected) in [
+            ("kannala_brandt", &[0.0; 3][..], "4 to 8"),
+            ("kannala_brandt", &[0.0; 9][..], "4 to 8"),
+            ("brown_conrady", &[0.0; 15][..], "4 to 14"),
+            ("double_sphere", &[0.0; 3][..], "2"),
+            ("mei_v3", &[1.0, 1.0, 0.0][..], "xi half_field + 5"),
+            ("mei_v6", &[1.0, 1.0][..], "xi half_field + 13"),
+            ("mei_v6_unified", &[1.0][..], "2 + the model's"),
+        ] {
+            let Err(ContractError::CoefficientCount { expected: got, .. }) =
+                camera_model(k, model, coefficients)
+            else {
+                panic!("{model} with {} coefficients", coefficients.len());
+            };
+            assert_eq!(got, expected, "{model}");
+        }
+        assert_eq!(
+            camera_model(k, "eucm", &[0.5, 1.0]),
+            Err(ContractError::UnknownModel("eucm".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_lens_is_in_rerun_image_coordinates() {
+        // The optical axis hits the calibration's principal point (10, 20), the centre of pixel (10, 20); Rerun draws
+        // that pixel over [10, 11] x [20, 21].
+        let lens = Lens::new([100.0, 100.0, 10.0, 20.0], "double_sphere", &[0.1, 0.6]).unwrap();
+        assert_eq!(lens.project([0.0, 0.0, 1.0]), Some([10.5, 20.5]));
+        let axis = lens.unproject([10.5, 20.5]).unwrap();
+        assert!(axis[0].abs() < 1e-12 && axis[1].abs() < 1e-12, "{axis:?}");
+        assert!((PIXEL_CENTER_OFFSET - 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn every_real_lens_round_trips_across_its_image() {
+        for case in [GENROBOT, UMETRACK, EUROC, INSTA360_X5] {
+            let lens = lens(case);
+            let [w, h] = case.3;
+            let (mut inside, mut worst) = (0, 0.0_f64);
+            for j in 0..=64 {
+                for i in 0..=64 {
+                    let pixel = [w * f64::from(i) / 64.0, h * f64::from(j) / 64.0];
+                    let Some(ray) = lens.unproject(pixel) else {
+                        continue;
+                    };
+                    let back = lens.project(ray).expect("an unprojected ray projects");
+                    worst = worst.max((back[0] - pixel[0]).hypot(back[1] - pixel[1]));
+                    inside += 1;
+                }
+            }
+            assert!(inside > 1000, "{}: {inside} pixels unproject", case.1);
+            assert!(worst < 1e-6, "{}: pixel round trip {worst} px", case.1);
+            // And rays to pixels to rays, across the field (rays outside the domain have no pixel).
+            for t in 0..=60 {
+                for p in 0..12 {
+                    let r = ray(f64::from(t).to_radians() * 1.8, f64::from(p) * 0.5);
+                    let Some(pixel) = lens.project(r) else {
+                        continue;
+                    };
+                    let back = lens.unproject(pixel).expect("a projected pixel unprojects");
+                    let n = back.iter().map(|c| c * c).sum::<f64>().sqrt();
+                    let dot = (back[0] * r[0] + back[1] * r[1] + back[2] * r[2]) / n;
+                    assert!(dot > 1.0 - 1e-12, "{}: ray round trip {dot}", case.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brown_conrady_ends_at_its_radial_fold() {
+        // k1 = -1: rho(r) = r - r^3 turns at r = 1 / sqrt(3), and rho(1) = 0 puts the ray at r = 1 on the principal
+        // point. That ray is outside the lens; inside the fold both round trips hold.
+        let lens = Lens::new(
+            [100.0, 100.0, 0.0, 0.0],
+            "brown_conrady",
+            &[-1.0, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert_eq!(lens.project([1.0, 0.0, 1.0]), None);
+        let fold = 1.0 / 3.0_f64.sqrt();
+        assert!(lens.project([fold * 0.999, 0.0, 1.0]).is_some());
+        for r in [0.1, 0.3, 0.5, 0.57] {
+            let pixel = lens.project([r, 0.0, 1.0]).unwrap();
+            let back = lens.unproject(pixel).unwrap();
+            assert!((back[0] / back[2] - r).abs() < 1e-9, "r {r}: {back:?}");
+        }
+        // The pixel of the fold's image radius, 100 (rho_max) = 100 * 2 / (3 sqrt 3) = 38.49, and beyond: no ray.
+        assert!(lens.unproject([0.5 + 38.0, 0.5]).is_some());
+        assert!(lens.unproject([0.5 + 39.0, 0.5]).is_none());
+    }
+
+    #[test]
+    fn kannala_brandt_is_the_front_hemisphere() {
+        // An equidistant lens with a 190-degree image circle (f = 300 on 1280 px): the writer (simplecv
+        // `project_fisheye62`) rejects rays with z <= 0, so does the contract: no pixel past 90 degrees, no ray beyond
+        // the 90-degree circle (r = f pi / 2 = 471 px).
+        let lens = Lens::new([300.0, 300.0, 639.5, 639.5], "kannala_brandt", &[0.0; 8]).unwrap();
+        assert!(lens.project(ray(89.9_f64.to_radians(), 0.0)).is_some());
+        assert_eq!(lens.project(ray(90.0_f64.to_radians(), 0.0)), None);
+        assert_eq!(lens.project(ray(95.0_f64.to_radians(), 0.0)), None);
+        assert!(lens.unproject([640.0 + 470.0, 640.0]).is_some());
+        assert!(lens.unproject([640.0 + 472.0, 640.0]).is_none());
     }
 }

@@ -8,9 +8,11 @@
 use canonical_viewer_extension::Extension;
 use re_viewer::external::re_sdk_types::{self, View as _};
 
+mod camera;
 pub mod contract;
 mod image3d;
 pub mod segment;
+mod surface;
 mod visualizers;
 
 pub const EXTENSION: Extension = Extension {

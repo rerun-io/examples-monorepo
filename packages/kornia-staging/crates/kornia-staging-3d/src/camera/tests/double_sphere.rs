@@ -156,13 +156,35 @@ fn double_sphere_rejects_a_domain_bound_that_is_not_finite() {
         DoubleSphere::new([1.0f32, 1.0, 0.0, 0.0, -1.0, 0.5]),
         Err(InvalidCalibration)
     );
-    // Its neighbours keep a finite bound and are accepted.
-    for ok in [
-        [1.0f64, 1.0, 0.0, 0.0, -1.0, 0.6],
-        [1.0, 1.0, 0.0, 0.0, -0.99, 0.5],
-    ] {
-        assert!(DoubleSphere::new(ok).unwrap().domain_bound().is_finite());
+    // Its neighbour inside the supported range keeps a finite bound and is accepted.
+    assert!(DoubleSphere::new([1.0f64, 1.0, 0.0, 0.0, -0.99, 0.5])
+        .unwrap()
+        .domain_bound()
+        .is_finite());
+}
+
+#[test]
+fn double_sphere_rejects_xi_minus_one_whose_pixels_share_one_ray() {
+    // xi = -1 puts the second sphere's centre on the first sphere: with alpha = 0.8, pixels (0, 0) and (0.2, 0) both
+    // unproject to the optical axis, whose projection is not finite.
+    for alpha in [0.6, 0.8] {
+        assert_eq!(
+            DoubleSphere::new([1.0f64, 1.0, 0.0, 0.0, -1.0, alpha]),
+            Err(InvalidCalibration)
+        );
     }
+    // Just inside the bound the model is one-to-one: distinct pixels, distinct rays, and each ray projects back.
+    let camera = DoubleSphere::new([1.0f64, 1.0, 0.0, 0.0, -0.999, 0.8]).unwrap();
+    let (a, b) = (
+        camera.unproject([0.0, 0.0]).unwrap(),
+        camera.unproject([0.2, 0.0]).unwrap(),
+    );
+    assert!((a[0] - b[0]).abs() > 1e-6, "{a:?} {b:?}");
+    let back = camera.project(b).unwrap();
+    assert!(
+        (back[0] - 0.2).abs() < 1e-9 && back[1].abs() < 1e-9,
+        "{back:?}"
+    );
 }
 
 #[test]

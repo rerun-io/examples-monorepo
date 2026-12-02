@@ -116,6 +116,7 @@ def room() -> list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]]:
 
 def case(
     source: str,
+    *,
     model: str,
     coefficients: Float64[ndarray, " c"],
     intrinsics: Intrinsics,
@@ -144,7 +145,8 @@ def case(
                 SegmentCase(a=a.tolist(), b=b.tolist(), pixels=[xy.tolist() if ok else None for xy, ok in zip(curve, inside, strict=True)])
             )
     k: Float64[ndarray, "3 3"] | None = intrinsics.k_matrix
-    assert k is not None, f"{source}: no K"
+    if k is None:
+        raise ValueError(f"{source}: the Pinhole has no K")
     return WriterCase(
         source=source,
         model=model,
@@ -179,13 +181,14 @@ def genrobot(path: Path) -> WriterCase:
     intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
         camera_conventions="RDF", fl_x=ds.fx, fl_y=ds.fy, cx=ds.cx, cy=ds.cy, width=logged.width, height=logged.height
     )
-    return case(f"{path.name}:{entity}", contract[0], contract[1], intrinsics, ds.project, 100.0)
+    return case(f"{path.name}:{entity}", model=contract[0], coefficients=contract[1], intrinsics=intrinsics, project=ds.project, max_angle_deg=100.0)
 
 
 def umetrack(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     lens: CatalogCameraCalibration = logged_lens(path, entity)
-    assert lens.distortion is not None and lens.distortion.model == "kannala_brandt", lens.distortion
+    if lens.distortion is None or lens.distortion.model != "kannala_brandt":
+        raise ValueError(f"{path}:{entity}: expected a kannala_brandt lens, read {lens.distortion}")
     camera: Fisheye62Parameters = Fisheye62Parameters(
         name=entity,
         extrinsics=lens.pinhole.extrinsics,
@@ -194,18 +197,19 @@ def umetrack(path: Path) -> WriterCase:
     )
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: project_fisheye62(points, camera),
-        85.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: project_fisheye62(points, camera),
+        max_angle_deg=85.0,
     )
 
 
 def euroc(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     lens: CatalogCameraCalibration = logged_lens(path, entity)
-    assert lens.distortion is not None and lens.distortion.model == "brown_conrady", lens.distortion
+    if lens.distortion is None or lens.distortion.model != "brown_conrady":
+        raise ValueError(f"{path}:{entity}: expected a brown_conrady lens, read {lens.distortion}")
     camera: PinholeParameters = PinholeParameters(
         name=entity,
         extrinsics=Extrinsics(cam_R_world=np.eye(3), cam_t_world=np.zeros(3)),
@@ -214,11 +218,11 @@ def euroc(path: Path) -> WriterCase:
     )
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: project_brown_conrady_grid(points[None], [camera])[0, 0],
-        45.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: project_brown_conrady_grid(points[None], [camera])[0, 0],
+        max_angle_deg=45.0,
     )
 
 
@@ -227,15 +231,17 @@ def insta360(path: Path) -> WriterCase:
     entity: str = reader.cam(0)
     table: pa.Table = rrc.ChunkStore.from_chunks(list(reader.static_chunks())).reader(index=None).to_arrow_table()
     lens: CatalogCameraCalibration = camera_models_from_static_table(table, [entity], str(path))[entity]
-    assert lens.distortion is not None and lens.mei is not None, lens.distortion
+    if lens.distortion is None or lens.mei is None:
+        raise ValueError(f"{path}:{entity}: expected a Mei lens, read {lens.distortion}")
     camera: MeiCamera = MeiCamera(lens.mei.model, lens.mei.gamma_x, lens.mei.gamma_y, lens.mei.cx, lens.mei.cy, lens.mei.sphere_coefficients())
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: camera.project(points)[0],
-        95.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: camera.project(points)[0],
+        # Up to the X5's 100-degree half field, past 90 degrees (rays behind the lens plane).
+        max_angle_deg=99.5,
     )
 
 

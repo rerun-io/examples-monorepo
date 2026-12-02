@@ -1,0 +1,208 @@
+"""rerun-canonical's lens extension honours Rerun's data rules and finds the right camera, on a synthetic scene.
+
+One recording, no NAS data: an equidistant lens (``kannala_brandt`` without distortion, f = 50 px) whose 180-degree image
+circle (radius 78.5 px) lies inside its 200 x 200 sensor, at the world origin looking along +z (RDF). Each view checks
+one rule against pixels whose place the lens formula gives (u = c + f theta, in Rerun's pixel-centre convention):
+
+- a short colour batch repeats its *last* value (Rerun's clamping), and a blueprint colour override wins;
+- a radius logged in metres is drawn through the lens (a 5 cm ball is larger than a 1 UI-point dot);
+- a visible time range draws every point in it, not only the latest;
+- a plain pinhole below an entity that logs a lens does not borrow that lens;
+- a view attached to the camera through an explicit ``child_frame`` finds the camera's lens;
+- the frustum is the lens's image circle (no rectangle edge unprojects), and follows an ``image_plane_distance`` override.
+"""
+
+import io
+import math
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pytest
+import rerun as rr
+import rerun.blueprint as rrb
+from jaxtyping import Bool, Float64, UInt8
+from PIL import Image
+
+from canonical_viewer.pixels import capture, spawn_viewer
+
+pytestmark = pytest.mark.golden
+
+SIZE = 200
+F = 50.0
+C = 99.5
+"""Calibration principal point (pixel centres at integers): the image centre, (100, 100) in Rerun coordinates."""
+MODEL = "simplecv.components.DistortionModel"
+COEFFICIENTS = "simplecv.components.DistortionCoefficients"
+RED, BLUE, GREEN, WHITE = (255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 255)
+SHORT = "/world/short"
+SIZED = "/world/sized"
+OVERRIDDEN = "/world/overridden"
+TRAIL = "/world/trail"
+
+
+def lens_batches(model: str, coefficients: list[float]) -> list[rr.DescribedComponentBatch]:
+    values: list[rr.AnyBatchValue] = [
+        rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array([model])),
+        rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([coefficients], type=pa.list_(pa.float32()))),
+    ]
+    return [rr.DescribedComponentBatch(value, value.component_descriptor()) for value in values]
+
+
+def black_png() -> bytes:
+    data = io.BytesIO()
+    Image.new("L", (SIZE, SIZE)).save(data, format="PNG")
+    return data.getvalue()
+
+
+def pixel(point: tuple[float, float, float]) -> Float64[np.ndarray, "2"]:
+    """The equidistant lens's Rerun image position of a camera-frame point."""
+    x, y, z = point
+    r: float = math.hypot(x, y)
+    theta: float = math.atan2(r, z)
+    return np.array([C + 0.5 + F * theta * x / r, C + 0.5 + F * theta * y / r]) if r > 0 else np.array([C + 0.5, C + 0.5])
+
+
+def to_view(uv: Float64[np.ndarray, "2"], shape: tuple[int, ...]) -> Float64[np.ndarray, "2"]:
+    """Image pixels to view pixels: the view fits the image, centred, aspect kept."""
+    height, width = shape[:2]
+    scale: float = min(width, height) / SIZE
+    return uv * scale + [(width - SIZE * scale) / 2.0, (height - SIZE * scale) / 2.0]
+
+
+def colour_near(pixels: UInt8[np.ndarray, "h w 3"], uv: Float64[np.ndarray, "2"], radius: int = 6) -> tuple[int, int, int]:
+    """The brightest colour within ``radius`` view pixels of an image position."""
+    x, y = (int(round(c)) for c in to_view(uv, pixels.shape))
+    patch: UInt8[np.ndarray, "k 3"] = pixels[max(y - radius, 0) : y + radius + 1, max(x - radius, 0) : x + radius + 1].reshape(-1, 3)
+    brightest = patch[patch.astype(int).sum(axis=1).argmax()]
+    return int(brightest[0]), int(brightest[1]), int(brightest[2])
+
+
+def lit(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
+    return pixels.max(axis=2) > 60
+
+
+def lit_near(pixels: UInt8[np.ndarray, "h w 3"], uv: Float64[np.ndarray, "2"], radius: int) -> int:
+    x, y = (int(round(c)) for c in to_view(uv, pixels.shape))
+    return int(lit(pixels)[max(y - radius, 0) : y + radius + 1, max(x - radius, 0) : x + radius + 1].sum())
+
+
+def write_scene(path: Path, blueprint: rrb.Blueprint) -> None:
+    rec = rr.RecordingStream("lens-synthetic", recording_id="lens-synthetic")
+    rec.save(path)
+    pinhole = rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=1.0)
+    # The lens camera, and its image (black: views fit it, and the lens drawings must stay above it).
+    rec.log("/world/cam", pinhole, static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    # Lens components on an entity without a Pinhole, above a plain camera: that camera has no lens.
+    rec.log("/world/rig", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/rig/plain", pinhole, static=True)
+    rec.log("/world/rig/plain/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    # A camera whose 2D space is the named frame "lens_cam", and an image attached to it from elsewhere in the tree.
+    rec.log("/world/framed", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, child_frame="lens_cam"), static=True)
+    rec.log("/world/framed", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/elsewhere/image", rr.CoordinateFrame("lens_cam"), static=True)
+    rec.log("/elsewhere/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+
+    rec.log(SHORT, rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], colors=[RED, BLUE], radii=[-3.0]), static=True)
+    rec.log(SIZED, rr.Points3D([[0.0, 0.4, 1.0], [0.0, -0.4, 1.0]], radii=[0.05, -1.0], colors=[WHITE]), static=True)
+    rec.log(OVERRIDDEN, rr.Points3D([[0.4, 0.4, 1.0]], colors=[WHITE], radii=[-3.0]), static=True)
+    for frame, x in enumerate([-0.5, -0.4, -0.3], start=1):
+        rec.set_time("frame", sequence=frame)
+        rec.log(TRAIL, rr.Points3D([[x, 0.4, 1.0]], colors=[WHITE], radii=[-3.0]))
+    rec.send_blueprint(blueprint)
+    rec.flush()
+
+
+def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canonical_viewer: Path, tmp_path: Path) -> None:
+    lens = rrb.Visualizer("LensPoints3D")
+    bounds = rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)])
+    everything = rrb.VisibleTimeRange("frame", start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.cursor_relative())
+    behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    views: dict[str, rrb.View] = {
+        "points": rrb.Spatial2DView(
+            origin="/world/cam/image",
+            contents=["/world/cam/image", SHORT, SIZED, OVERRIDDEN],
+            visual_bounds=bounds,
+            overrides={
+                SHORT: lens,
+                SIZED: lens,
+                OVERRIDDEN: rrb.Visualizer("LensPoints3D", overrides=list(rr.Points3D.from_fields(colors=[GREEN]).as_component_batches())),
+            },
+        ),
+        "trail": rrb.Spatial2DView(
+            origin="/world/cam/image", contents=["/world/cam/image", TRAIL], visual_bounds=bounds, time_ranges=[everything], overrides={TRAIL: lens}
+        ),
+        "plain": rrb.Spatial2DView(
+            origin="/world/rig/plain/image", contents=["/world/rig/plain/image", SHORT], visual_bounds=bounds, overrides={SHORT: lens}
+        ),
+        "framed": rrb.Spatial2DView(origin="/elsewhere/image", contents=["/elsewhere/image", SHORT], visual_bounds=bounds, overrides={SHORT: lens}),
+        "frustum": rrb.Spatial3DView(
+            origin="/world",
+            contents=["/world/cam"],
+            eye_controls=behind,
+            overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
+            background=[0, 0, 0],
+        ),
+        "frustum-far": rrb.Spatial3DView(
+            origin="/world",
+            contents=["/world/cam"],
+            eye_controls=behind,
+            overrides={
+                "/world/cam": rrb.Visualizer("LensFrustum", overrides=list(rr.Pinhole.from_fields(image_plane_distance=2.0).as_component_batches()))
+            },
+            background=[0, 0, 0],
+        ),
+    }
+    scene: Path = tmp_path / "synthetic.rrd"
+    write_scene(scene, rrb.Blueprint(rrb.Grid(*views.values()), collapse_panels=True))
+    shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {}
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        viewer.set_time("frame", sequence=3, play_state="paused")
+        for name, view in views.items():
+            # A view that draws nothing is a result the checks judge (the plain camera must), not a capture error.
+            shots[name] = capture(viewer, view, tmp_path / f"{name}.png", blank_ok=True)
+
+    failures: list[str] = []
+
+    points: UInt8[np.ndarray, "h w 3"] = shots["points"]
+    a, b, c = (pixel((x, 0.0, 1.0)) for x in (-0.3, 0.0, 0.3))
+    if (colour_near(points, a), colour_near(points, b)) != (RED, BLUE):
+        failures.append(f"short batch: first two points {colour_near(points, a)}, {colour_near(points, b)}")
+    # Two colours for three points: the third repeats the last (blue), not the first.
+    if colour_near(points, c) != BLUE:
+        failures.append(f"third point is {colour_near(points, c)}: a short batch must repeat its last colour")
+    if colour_near(points, pixel((0.4, 0.4, 1.0))) != GREEN:
+        failures.append("the blueprint colour override must win")
+    ball, dot = lit_near(points, pixel((0.0, 0.4, 1.0)), 12), lit_near(points, pixel((0.0, -0.4, 1.0)), 12)
+    if not (dot > 0 and ball >= 4 * dot):
+        failures.append(f"5 cm ball {ball} px, 1 UI-point dot {dot} px: a radius in metres must be drawn through the lens")
+
+    trail: UInt8[np.ndarray, "h w 3"] = shots["trail"]
+    if not all(lit_near(trail, pixel((x, 0.4, 1.0)), 5) > 0 for x in (-0.5, -0.4, -0.3)):
+        failures.append("the visible time range must draw every frame's point")
+
+    plain: UInt8[np.ndarray, "h w 3"] = shots["plain"]
+    if sum(lit_near(plain, uv, 5) for uv in (a, b, c)) != 0:
+        failures.append("a plain pinhole must not borrow the lens of the entity above it")
+
+    framed: UInt8[np.ndarray, "h w 3"] = shots["framed"]
+    if not all(lit_near(framed, uv, 5) > 0 for uv in (a, b, c)):
+        failures.append("a view in the camera's named frame must find the camera's lens")
+
+    radii: dict[str, float] = {}
+    for name in ("frustum", "frustum-far"):
+        mask: Bool[np.ndarray, "h w"] = lit(shots[name])
+        ys, xs = np.nonzero(mask)
+        centre: Float64[np.ndarray, "2"] = np.array([mask.shape[1], mask.shape[0]], dtype=np.float64) / 2.0
+        offsets: Float64[np.ndarray, "n 2"] = np.stack([xs, ys], axis=1) - centre
+        octants: int = len(np.unique(np.floor((np.arctan2(offsets[:, 1], offsets[:, 0]) + math.pi) / (math.pi / 4))))
+        if len(xs) < 100 or octants != 8:
+            failures.append(f"{name}: {len(xs)} lit pixels in {octants} octants: the image circle inside the sensor must have a full rim")
+        else:
+            radii[name] = float(np.percentile(np.linalg.norm(offsets, axis=1), 90))
+    if len(radii) == 2 and not 1.7 < radii["frustum-far"] / radii["frustum"] < 2.3:
+        failures.append(f"rim radius {radii}: an image_plane_distance override of 2 must double it")
+    assert not failures, "\n".join(failures)

@@ -51,7 +51,9 @@ def spawn_viewer(binary: Path, state_dir: Path) -> ViewerClient:
     return viewer
 
 
-def capture(viewer: ViewerClient, view: rrb.View | None, path: Path, timeout_s: float = 60.0) -> UInt8[np.ndarray, "h w 3"]:
+def capture(
+    viewer: ViewerClient, view: rrb.View | None, path: Path, timeout_s: float = 60.0, *, blank_ok: bool = False
+) -> UInt8[np.ndarray, "h w 3"]:
     """Screenshot one view (or, with ``view=None``, the whole window) until two captures in a row are equal and not blank;
     return the settled pixels.
 
@@ -61,12 +63,15 @@ def capture(viewer: ViewerClient, view: rrb.View | None, path: Path, timeout_s: 
             not known up front).
         path: Where the screenshot PNG is written (overwritten on each attempt).
         timeout_s: How long to wait for the pixels to settle.
+        blank_ok: Accept a blank view once three captures in a row are equal (a negative control that must draw
+            nothing); otherwise a blank view is still loading. A missing view or a timeout raises either way.
 
     Returns:
         The settled RGB pixels, ``(h, w, 3)`` uint8.
     """
     deadline: float = time.monotonic() + timeout_s
     previous: UInt8[np.ndarray, "h w 3"] | None = None
+    same: int = 0
     while time.monotonic() < deadline:
         if view is not None and not any(state.view_id == view.id for state in viewer.get_state().views):
             time.sleep(0.1)
@@ -86,5 +91,10 @@ def capture(viewer: ViewerClient, view: rrb.View | None, path: Path, timeout_s: 
             if previous is not None and np.array_equal(previous, pixels):
                 return pixels
             previous = pixels
+        elif blank_ok:
+            same = same + 1 if previous is not None and np.array_equal(previous, pixels) else 0
+            previous = pixels
+            if same >= 2:
+                return pixels
         time.sleep(0.1)
     raise RuntimeError(f"Viewer pixels did not settle: {path}")
