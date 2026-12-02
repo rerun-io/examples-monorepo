@@ -18,7 +18,7 @@ from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from torch import Tensor
 
-from handtrack.data.rerun_source import HANDS, dense_rows
+from handtrack.data.label_fields import HANDS, dense_rows
 from handtrack.geometry.camera import CameraRig, in_front, inside_image, project, world_to_cameras
 from handtrack.geometry.letterbox import Letterbox
 from handtrack.labels.circles import enclosing_circles

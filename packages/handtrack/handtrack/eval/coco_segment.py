@@ -13,7 +13,6 @@ the catalog it opens in 7-50 s. Timeline rows are ``frame_index`` values, and ``
 from collections.abc import Sequence
 from typing import Literal, TypeAlias, get_args
 
-import datafusion
 import numpy as np
 import pyarrow as pa
 import torch
@@ -24,7 +23,8 @@ from torch import Tensor
 
 from handtrack.data.catalog import HandTimeline, SegmentInfo
 from handtrack.data.keynet_rerun import COCO_XYZ, _coco_phi, _world_from_rig, coco3d_rig, coco_landmarks, palm_coefficients
-from handtrack.data.rerun_source import DATASET_SPECS, HANDS, SIDES, _scalar, dense_rows
+from handtrack.data.label_fields import HANDS, _scalar, dense_rows
+from handtrack.data.rerun_source import DATASET_SPECS, SIDES
 from handtrack.data.rrd_frames import read_videos
 from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import HandProjection, SegmentLabels, project_hands
@@ -42,10 +42,13 @@ COCO_DATASETS: tuple[str, ...] = get_args(CocoDatasetName)
 
 
 def _segment_rows(entry: DatasetEntry, segments: Sequence[str]) -> dict[str, dict[str, list]]:
-    """The segment table rows of these segments, in one query: each query costs ~15 s on GSI's 4,110 segments, filtered or not."""
-    table: pa.Table = entry.segment_table().filter(
-        datafusion.functions.in_list(datafusion.col("rerun_segment_id"), [datafusion.lit(segment) for segment in segments])).to_arrow_table()
-    rows: dict[str, dict[str, list]] = {row["rerun_segment_id"]: row for row in table.to_pylist()}
+    """The segment table rows of these segments, from the table read once per process (``catalog.segment_table``): each read costs
+    ~15 s on GSI's 4,110 segments, filtered or not, and the scorecard asks once per segment."""
+    from handtrack.data.catalog import segment_table
+
+    table: pa.Table = segment_table(entry)
+    selected: pa.Table = table.filter(pa.array(np.isin(table["rerun_segment_id"].to_numpy(zero_copy_only=False), list(segments))))
+    rows: dict[str, dict[str, list]] = {row["rerun_segment_id"]: row for row in selected.to_pylist()}
     missing: list[str] = [segment for segment in segments if segment not in rows]
     if missing:
         raise ValueError(f"segments not in the dataset: {missing}")

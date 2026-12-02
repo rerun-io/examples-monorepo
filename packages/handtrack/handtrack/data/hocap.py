@@ -18,7 +18,8 @@ from numpy import ndarray
 from torch import Tensor
 
 from handtrack.data.keynet_holdout_cuts import HoldoutCut
-from handtrack.data.rerun_source import HANDS, SIDES, FrameLabels, SourceSpec, _empty_labels, camera_letterbox, dense_rows
+from handtrack.data.label_fields import HANDS, dense_rows
+from handtrack.data.rerun_source import SIDES, FrameLabels, SourceSpec, _empty_labels, camera_letterbox
 from handtrack.geometry.letterbox import Letterbox
 from handtrack.labels.coco2d import Coco2dHands, coco133_hands
 from handtrack.labels.validity import HandLabel
