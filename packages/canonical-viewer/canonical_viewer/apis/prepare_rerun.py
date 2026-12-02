@@ -36,8 +36,8 @@ RERUN_PATCHES: tuple[str, ...] = (
     # live-proxy reader that no longer blocks the logger and every other viewer.
     "patches/rerun-0.44.0-av1-arm64.patch",
     "patches/rerun-0.44.0-proxy-slow-reader.patch",
-    # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
-    "patches/rerun-0.44.0-headless-render-every-step.patch",
+    # Extension visualizers report their 3D bounds (scene framing, double-click focus), as the built-in ones do.
+    "patches/re_view_spatial-0.44.0-export-visualizer-data.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 FINGERPRINT_FILE: str = ".prepared-sha256"
