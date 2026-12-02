@@ -26,7 +26,7 @@ preview = ["pixi-build"]
 
 [pypi-options.dependency-overrides]
 iopath = ">=0.1.10"
-fsspec = ">=2025.3,<=2026.2.0"
+fsspec = ">=2025.3"
 
 # ─── common feature (shared loose base deps) ───────────────────────────────
 # osx-arm64 lets mac-targeting packages compose `common`; an env solves for
@@ -38,7 +38,7 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -87,7 +87,7 @@ platforms = ["linux-64", "linux-aarch64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -930,7 +930,6 @@ av = "*"
 # pin-bump: hold — the macOS lane restates `common`'s exact pin; see AGENTS.md.
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
-typing_extensions = "<4.16"  # PyPI pyserde <0.32 (simplecv) needs <4.16; conda would take 4.16
 pandas = ">=2"
 datasets = ">=4.0.0"
 h5py = ">=3.13.0,<4"
@@ -1108,9 +1107,6 @@ python-dateutil = "<3"
 anyio = "<4.15"
 # SAM2-streaming (the posekit feature) passes version_base="1.2", which Hydra 1.4 rejects; this solve picked 1.4.0rc1.
 hydra-core = "<1.4"
-tomlkit = "==0.12.0"
-# PyPI kernels <=0.12.3 needs huggingface-hub <2; newer kernels need tomlkit >=0.13.3.
-huggingface_hub = "<2"
 audioop-lts = "*"
 pydub = "*"
 open3d = ">=0.19.0,<0.20"
@@ -1352,7 +1348,7 @@ pytorch-gpu = ">=2.12,<2.13"
 cuda-version = "13.0.*"
 numpy = "*"
 scipy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -1361,8 +1357,7 @@ tyro = ">=0.9.1,<0.10"
 huggingface_hub = "*"
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 pandas = ">=2"
-# simplecv's PyPI s3fs pins fsspec exactly and its aiobotocore needs python-dateutil <3 (as feature.posekit-body).
-fsspec = ">=2025.3,<=2026.2.0"
+# simplecv's PyPI s3fs -> aiobotocore 3.10 / botocore 1.43 require python-dateutil <3 (conda would take 4.0).
 python-dateutil = "<3"
 
 [feature.selfcap-soma.pypi-dependencies]
@@ -1877,7 +1872,7 @@ py-opencv = "*"
 huggingface_hub = "*"
 hf-transfer = "*"
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 scipy = "*"
@@ -2191,7 +2186,7 @@ hexels-src = { path = "recipes/hexels-src" }
 hexel-kernel = { path = "recipes/hexels-src" }
 image-gs = { path = "recipes/hexels-src" }
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -2988,7 +2983,7 @@ platforms = ["osx-arm64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
