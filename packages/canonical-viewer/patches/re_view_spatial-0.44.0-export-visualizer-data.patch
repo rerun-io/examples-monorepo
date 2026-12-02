@@ -1,0 +1,13 @@
+diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
+index aa0113f..648a104 100644
+--- a/crates/views/re_view_spatial/src/lib.rs
++++ b/crates/views/re_view_spatial/src/lib.rs
+@@ -39,6 +39,8 @@ pub use view_3d::SpatialView3D;
+ 
+ // Export some other types that are useful for extensions.
+ pub use contexts::{EntityDepthOffsets, TransformTreeContext};
++// Canonical viewer: extension visualizers report their scene bounds (framing, double-click focus) like the built-in ones.
++pub use visualizers::SpatialViewVisualizerData;
+ 
+ /// Whether a space is 2D or 3D.
+ /// Also used for subspaces, e.g. 2D pinhole subspace in 3D.
