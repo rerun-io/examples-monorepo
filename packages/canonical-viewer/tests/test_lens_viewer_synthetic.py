@@ -256,3 +256,52 @@ def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical
                 if not all(lit_near(shot, uv, 4) > 0 for uv in side_points(f)):
                     failures.append(f"{origin}, step {step}, frame {frame}: points are not where the lens with f = {f} puts them")
     assert not failures, "\n".join(failures)
+
+
+def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A double-click on an object turns the eye to the clicked point and moves it to 1.5 times the object's bounding
+    radius (Rerun's focus rule), which needs the object's 3D bounds. The lens frustum is the image circle of a 180-degree
+    lens at distance 1: the circle lies 90 degrees off the axis, so the drawn rim is a flat unit circle through the camera
+    centre, bounds [-1, 1] x [-1, 1] x [0, 0], half-diagonal sqrt(2). The eye must end 1.5 sqrt(2) = 2.12 m from a point
+    on the frustum (it starts 7.6 m away), outside the camera."""
+    from canonical_viewer.pixels import ViewerUi
+
+    view = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[4.0, -3.0, -5.0], look_target=[0.0, 0.0, 0.5], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
+    )
+    scene: Path = tmp_path / "focus.rrd"
+    rec = rr.RecordingStream("lens-focus", recording_id="lens-focus")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "focus-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "focus-before.png")
+        # The frustum's orange line nearest the window's centre (the headless viewer draws one pixel per point).
+        orange: Bool[np.ndarray, "h w"] = np.abs(before.astype(int) - [255, 150, 40]).sum(axis=2) < 90
+        orange[:60] = False
+        ys, xs = np.nonzero(orange)
+        assert len(xs) > 0, "the lens frustum is not drawn"
+        centre: Float64[np.ndarray, "2"] = np.array([before.shape[1] / 2, before.shape[0] / 2])
+        nearest: int = int(np.argmin(((np.stack([xs, ys], axis=1) - centre) ** 2).sum(axis=1)))
+        ui.double_click(float(xs[nearest]), float(ys[nearest]))
+        capture(viewer, None, tmp_path / "focus-after.png")
+        selection = viewer.get_selection()
+        eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
+
+    selected: list[str] = [str(item) for item in selection.items]
+    assert any("/world/cam" in item for item in selected), f"the double-click did not hit the frustum: {selected}"
+    target: Float64[np.ndarray, "3"] = np.array(eye["look_target"], dtype=np.float64)
+    position: Float64[np.ndarray, "3"] = np.array(eye["position"], dtype=np.float64)
+    distance: float = float(np.linalg.norm(position - target))
+    assert np.all(np.abs(target[:2]) <= 1.05) and -0.05 <= target[2] <= 1.05, f"the eye looks at {target}, off the frustum"
+    assert abs(distance - 1.5 * math.sqrt(2.0)) < 0.02, f"the eye is {distance:.2f} m from the frustum, not 1.5 x its bounding radius (2.12 m)"
+    assert np.linalg.norm(position) > 1.0, f"the eye is inside the camera, at {position}"

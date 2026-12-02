@@ -16,7 +16,7 @@ use re_sdk_types::components::{
     ClassId, Color, ImagePlaneDistance, PinholeProjection, Position3D, Radius,
 };
 use re_view::{AnnotationMapCache, DataResultQuery as _, VisualizerInstructionQueryResults};
-use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
+use re_view_spatial::{EntityDepthOffsets, SpatialViewVisualizerData, TransformTreeContext};
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
 use re_viewer_context::{
     IdentifiedViewSystem, ViewContext, ViewContextCollection, ViewQuery, ViewSystemExecutionError,
@@ -327,6 +327,9 @@ impl VisualizerSystem for LensFrustum {
         let transforms = systems.get::<TransformTreeContext>(&output)?;
         let latest_at = query.latest_at_query();
         let mut lines = LineDrawableBuilder::new(ctx.viewer_ctx.render_ctx());
+        // The frustum's 3D bounds, as the stock camera visualizer reports its own: the view frames them and a
+        // double-click focuses on them.
+        let mut bounds = SpatialViewVisualizerData::default();
 
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let frame = camera::pinhole_frame(ctx, &latest_at, &data.entity_path);
@@ -404,14 +407,22 @@ impl VisualizerSystem for LensFrustum {
                 })
                 .collect();
             spokes.dedup();
-            for v in spokes {
+            for v in &spokes {
                 batch
-                    .add_segment(Vec3::ZERO, at(v))
+                    .add_segment(Vec3::ZERO, at(*v))
                     .color(color)
                     .radius(radius);
             }
+            let drawn = surface.rims.iter().flatten().chain(&spokes).map(|&v| at(v));
+            bounds.add_bounding_box_3d(
+                data.entity_path.hash(),
+                re_math::BoundingBox::from_points(drawn.chain([Vec3::ZERO])),
+                world_from_rdf.as_affine3a(),
+            );
         }
-        Ok(output.with_draw_data([lines.into_draw_data()?.into()]))
+        Ok(output
+            .with_draw_data([lines.into_draw_data()?.into()])
+            .with_visualizer_data(bounds))
     }
 }
 

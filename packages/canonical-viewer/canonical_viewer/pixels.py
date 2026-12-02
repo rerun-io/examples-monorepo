@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -98,3 +102,61 @@ def capture(
                 return pixels
         time.sleep(0.1)
     raise RuntimeError(f"Viewer pixels did not settle: {path}")
+
+
+class ViewerUi:
+    """Pointer input for an owned viewer, through the binary's own MCP server (`<binary> mcp`, stdio JSON-RPC): the
+    Python ViewerClient has no click or hover. A context manager; positions are the window's logical points."""
+
+    def __init__(self, binary: Path, viewer: ViewerClient) -> None:
+        self.process = subprocess.Popen([str(binary), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.next_id = 0
+        self.rpc(
+            "initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "canonical-viewer-tests", "version": "1"}}
+        )
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        port: str = viewer.url.split("://", 1)[1].split("/", 1)[0]
+        self.tool("viewer_connect", {"endpoint": f"http://{port}"})
+
+    def __enter__(self) -> "ViewerUi":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.process.kill()
+        self.process.wait()
+
+    def send(self, message: dict[str, Any]) -> None:
+        assert self.process.stdin is not None
+        self.process.stdin.write((json.dumps(message) + "\n").encode())
+        self.process.stdin.flush()
+
+    def rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.next_id += 1
+        self.send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+        assert self.process.stdout is not None
+        while True:
+            line: bytes = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError(f"the viewer's MCP server closed during {method}")
+            if line.lstrip().startswith(b"{"):
+                message: dict[str, Any] = json.loads(line)
+                if message.get("id") == self.next_id:
+                    if "error" in message:
+                        raise RuntimeError(f"{method}: {message['error']}")
+                    return message["result"]
+
+    def tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        result: dict[str, Any] = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        if result.get("isError"):
+            raise RuntimeError(f"{name}: {result.get('content')}")
+        return result
+
+    def double_click(self, x: float, y: float) -> None:
+        """Rest the pointer on (x, y), let a full frame render (a screenshot forces one: picking reads the frame drawn
+        under the pointer, and a headless viewer may not draw one otherwise), then double-click."""
+        self.tool("ui_hover", {"pos": {"x": x, "y": y}})
+        self.tool("ui_wait_for", {"min_steps": 10, "timeout_secs": 30})
+        with tempfile.TemporaryDirectory() as folder:
+            self.tool("viewer_save_screenshot", {"file_path": str(Path(folder) / "frame.png")})
+        self.tool("ui_click", {"pos": {"x": x, "y": y}, "count": 2})
+        self.tool("ui_wait_for", {"min_steps": 60, "timeout_secs": 30})
