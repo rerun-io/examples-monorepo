@@ -305,3 +305,54 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     assert np.all(np.abs(target[:2]) <= 1.05) and -0.05 <= target[2] <= 1.05, f"the eye looks at {target}, off the frustum"
     assert abs(distance - 1.5 * math.sqrt(2.0)) < 0.02, f"the eye is {distance:.2f} m from the frustum, not 1.5 x its bounding radius (2.12 m)"
     assert np.linalg.norm(position) > 1.0, f"the eye is inside the camera, at {position}"
+
+
+def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Hovering a point in a camera's 2D pane highlights that point in the 3D view and, as stock Rerun does for its own
+    cameras, draws the ray from the camera through the hovered pixel into the 3D scene. For a lens camera the ray goes
+    through the lens: it must pass the hovered 3D point, far across the view (stock's ray spans most of it)."""
+    from canonical_viewer.pixels import ViewerUi
+
+    points = "/world/points"
+    pane = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", points],
+        background=[0, 0, 0],
+        overrides={points: rrb.Visualizer("LensPoints3D")},
+    )
+    world = rrb.Spatial3DView(
+        origin="/world",
+        contents=[points, "/world/cam"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[1.5, -1.0, -1.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
+    )
+    scene: Path = tmp_path / "hover.rrd"
+    rec = rr.RecordingStream("lens-hover", recording_id="lens-hover")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=0.3), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log(points, rr.Points3D([[-0.3, 0.0, 1.0], [0.3, 0.0, 1.0]], colors=[[0, 255, 0]], radii=[-6.0]), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(pane, world), collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "hover-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        capture(viewer, None, tmp_path / "hover-0.png")
+        # Away: an empty corner of the 3D view (nothing hovered, so no ray anywhere).
+        away: UInt8[np.ndarray, "h w 3"] = ui.hover(1850.0, 150.0, tmp_path / "hover-away.png")
+        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80)
+        green[:, away.shape[1] // 2 :] = False
+        green[:70] = False
+        ys, xs = np.nonzero(green)
+        left: Bool[np.ndarray, "n"] = xs < np.median(xs)
+        on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(np.median(xs[left])), float(np.median(ys[left])), tmp_path / "hover-on.png")
+
+    half: int = away.shape[1] // 2
+    changed: Bool[np.ndarray, "h w"] = np.abs(on[70:-60, half + 5 :].astype(int) - away[70:-60, half + 5 :].astype(int)).sum(axis=2) > 30
+    cys, cxs = np.nonzero(changed)
+    assert len(cxs) > 0, "hovering the point changed nothing in the 3D view"
+    span: int = max(int(np.ptp(cxs)), int(np.ptp(cys)))
+    assert span > 300, f"the hover marks only {span} px of the 3D view: no ray from the lens camera through the hovered point"
