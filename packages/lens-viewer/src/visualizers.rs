@@ -19,9 +19,9 @@ use re_view::{AnnotationMapCache, DataResultQuery as _, VisualizerInstructionQue
 use re_view_spatial::{EntityDepthOffsets, SpatialViewVisualizerData, TransformTreeContext};
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
 use re_viewer_context::{
-    IdentifiedViewSystem, ViewContext, ViewContextCollection, ViewQuery, ViewSystemExecutionError,
-    ViewSystemIdentifier, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo,
-    VisualizerSystem, typed_fallback_for,
+    IdentifiedViewSystem, ItemContext, ViewContext, ViewContextCollection, ViewQuery,
+    ViewSystemExecutionError, ViewSystemIdentifier, ViewerReportSeverity,
+    VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem, typed_fallback_for,
 };
 
 use crate::camera::{self, Camera};
@@ -406,6 +406,50 @@ impl VisualizerSystem for LensFrustum {
                 })
                 .collect();
             spokes.dedup();
+            // The ray through a pixel hovered or selected in this camera's 2D view, as stock draws it for its own
+            // cameras, but through the lens: a thick line to the hovered depth (or the frustum), then a thin one beyond.
+            let style = ctx.egui_ctx().global_style();
+            let state = ctx.viewer_ctx.selection_state();
+            let pointed = state
+                .hovered_item_context()
+                .map(|c| (c, style.visuals.widgets.active.fg_stroke.color))
+                .into_iter()
+                .chain(
+                    state
+                        .selection_item_contexts()
+                        .map(|c| (c, style.visuals.selection.stroke.color)),
+                );
+            for (context, ray_color) in pointed {
+                let ItemContext::TwoD {
+                    space_2d_target_frame,
+                    pos,
+                } = context
+                else {
+                    continue;
+                };
+                if *space_2d_target_frame != frame {
+                    continue;
+                }
+                let Some(ray) = lens.unproject([f64::from(pos.x), f64::from(pos.y)]) else {
+                    continue;
+                };
+                let dir = DVec3::from_array(ray).normalize();
+                // A depth at the pointer is the z of the hovered point; along the ray that is z / dir.z.
+                let near = if pos.z > 0.0 && pos.z.is_finite() && dir.z > 1e-6 {
+                    f64::from(pos.z) / dir.z
+                } else {
+                    distance
+                };
+                let (end, far) = ((dir * near).as_vec3(), (dir * near * 10.0).as_vec3());
+                batch
+                    .add_segment(Vec3::ZERO, end)
+                    .color(ray_color)
+                    .radius(Size::new_ui_points(1.0));
+                batch
+                    .add_segment(end, far)
+                    .color(ray_color.gamma_multiply(0.7))
+                    .radius(Size::new_ui_points(0.5));
+            }
             for v in &spokes {
                 batch
                     .add_segment(Vec3::ZERO, at(*v))
