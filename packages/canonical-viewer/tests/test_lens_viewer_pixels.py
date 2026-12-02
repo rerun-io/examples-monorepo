@@ -247,6 +247,18 @@ def camera_pose(chunks: list[rrc.Chunk], rig: str = "/world/rig_00", cam: str = 
     return world_from_rig @ np.linalg.inv(cam_from_rig)
 
 
+def rig_cell(chunks: list[rrc.Chunk], column: str, rig: str = "/world/rig_00", frame: int = FRAME) -> list[float]:
+    """The rig's logged ``Transform3D`` ``column`` at ``frame``, flat."""
+    for chunk in chunks:
+        if chunk.entity_path != rig or chunk.is_static:
+            continue
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        frames: list[int] = batch.column("frame_index").to_pylist()
+        if column in batch.schema.names and frame in frames:
+            return [float(v) for v in np.asarray(batch.column(column)[frames.index(frame)].as_py(), dtype=np.float64).reshape(-1)]
+    raise AssertionError(f"{rig}:{column} has no value at frame {frame}")
+
+
 def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_viewer: Path, tmp_path: Path) -> None:
     """The image in 3D sits on the lens's ray surface: seen from the camera's own position, a marker drawn into the image
     at each shipped keypoint pixel covers that keypoint's 3D point. The stock flat image puts the markers elsewhere."""
@@ -394,6 +406,9 @@ def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_a
     video: str = f"{PINHOLE}/video"
     chunks += rrc.RrdReader(LAYERS / "base" / f"{SEGMENT}.rrd").stream().filter(content=[video]).to_chunks()
     world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks)
+    rig_pose_at_frame = rr.Transform3D(
+        translation=rig_cell(chunks, "Transform3D:translation"), quaternion=rr.Quaternion(xyzw=rig_cell(chunks, "Transform3D:quaternion"))
+    )
     centre: Float64[np.ndarray, "3"] = world_from_cam[:3, 3]
     forward: Float64[np.ndarray, "3"] = world_from_cam[:3, 2]
     behind = rrb.EyeControls3D(
@@ -408,7 +423,13 @@ def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_a
         overrides={video: rrb.Visualizer("LensVideoStream")},
     )
     scene: Path = tmp_path / "video.rrd"
-    write_scene(scene, chunks, ds, view, lambda rec: rec.log(PINHOLE, rr.Pinhole.from_fields(image_plane_distance=1.0), static=True))
+
+    def extra(rec: rr.RecordingStream) -> None:
+        rec.log(PINHOLE, rr.Pinhole.from_fields(image_plane_distance=1.0), static=True)
+        # The rig's pose at FRAME, static: it shadows the logged trajectory, so the camera is placed before its first frame.
+        rec.log("/world/rig_00", rig_pose_at_frame, static=True)
+
+    write_scene(scene, chunks, ds, view, extra)
     with spawn_viewer(canonical_viewer, tmp_path / "video-state") as viewer:
         viewer.open(str(scene))
         deadline: float = time.monotonic() + 60.0
@@ -419,8 +440,15 @@ def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_a
         before: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "before.png")
         before_reports: list[str] = [r.summary for v in viewer.get_state().views if v.view_id == view.id for r in v.reports]
         viewer.set_time("frame_index", sequence=FRAME, play_state="paused")
-        time.sleep(float(__import__("os").environ.get("LENS_VAL_WAIT", "3")))
-        after: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "after.png", timeout_s=120.0)
+        # The H.265 decoder needs a few seconds for its first frame; until then the placeholder shows.
+        deadline = time.monotonic() + 120.0
+        while True:
+            after: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "after.png", timeout_s=120.0)
+            if int(((after.max(axis=2).astype(int) - after.min(axis=2).astype(int)) > 30).sum()) > 1000 or time.monotonic() > deadline:
+                break
+            time.sleep(1.0)
+    # Below the viewer's start-up toast (top rows).
+    before, after = before[60:], after[60:]
     drawn: Bool[np.ndarray, "h w"] = before.max(axis=2) > 20
     assert int(drawn.sum()) > 1000, "nothing drawn before the first frame: the placeholder surface must show"
     spread: UInt8[np.ndarray, " n"] = (before[drawn].max(axis=1) - before[drawn].min(axis=1)).astype(np.uint8)
