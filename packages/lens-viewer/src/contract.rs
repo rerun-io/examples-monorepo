@@ -51,6 +51,8 @@ pub enum ContractError {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lens {
     calibration: CameraModelKind<f64>,
+    /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
+    key: u64,
 }
 
 impl Lens {
@@ -60,8 +62,22 @@ impl Lens {
         model: &str,
         coefficients: &[f64],
     ) -> Result<Self, ContractError> {
-        camera_model(focal_and_principal_point, model, coefficients)
-            .map(|calibration| Self { calibration })
+        use std::hash::{Hash as _, Hasher as _};
+        let calibration = camera_model(focal_and_principal_point, model, coefficients)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        model.hash(&mut hasher);
+        for value in focal_and_principal_point.iter().chain(coefficients) {
+            value.to_bits().hash(&mut hasher);
+        }
+        Ok(Self {
+            calibration,
+            key: hasher.finish(),
+        })
+    }
+
+    /// The same for the same logged lens (inputs bit for bit).
+    pub fn key(&self) -> u64 {
+        self.key
     }
 
     /// The Rerun image position of the camera-frame point (x right, y down, z forward); `None` outside the lens's
