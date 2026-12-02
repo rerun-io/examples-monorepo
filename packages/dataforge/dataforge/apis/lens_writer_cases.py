@@ -12,6 +12,7 @@ reader. The pixi task ``lens-viewer-writer-parity`` runs both.
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pyarrow as pa
@@ -74,7 +75,10 @@ class WriterCase:
 @dataclass(frozen=True, slots=True)
 class Config:
     out: Path
-    """JSON file the cases are written to."""
+    """File written: the writer cases (JSON), or with ``what="assembly101-golden"`` the golden's reference (.rrd)."""
+    what: Literal["writer-cases", "assembly101-golden"] = "writer-cases"
+    """``writer-cases``: lens-viewer's parity cases from four recordings; ``assembly101-golden``: the reference pixels
+    of the canonical viewer's Assembly101 golden, from the Assembly101 layers only."""
     genrobot_base: Path = Path("/mnt/nas/datasets/dataforge-genrobot-rrd/base/genrobot__000e6aac95f54aad8bdcd119606a8fde.rrd")
     """A GenRobot base layer: double sphere (``ds_coefficients`` on the camera node)."""
     umetrack_base: Path = Path("/mnt/nas/datasets/dataforge-umetrack-rrd/base/umetrack__real__hand_hand__testing__user_05__recording_00.rrd")
@@ -304,13 +308,16 @@ def assembly101_reference(root: Path, out: Path) -> int:
 
 
 def main(config: Config) -> None:
-    sources: list[Path] = [
-        config.genrobot_base,
-        config.umetrack_base,
-        config.euroc_base,
-        config.insta360_clip,
-        *(config.assembly101 / layer / f"{ASSEMBLY101_SEGMENT}.rrd" for layer in ("base", "hand_pose")),
-    ]
+    if config.what == "assembly101-golden":
+        layers: list[Path] = [config.assembly101 / layer / f"{ASSEMBLY101_SEGMENT}.rrd" for layer in ("base", "hand_pose")]
+        absent: list[str] = [str(path) for path in layers if not path.is_file()]
+        if absent:
+            raise SystemExit(f"the Assembly101 golden reference needs these recordings (NAS), missing: {', '.join(absent)}")
+        config.out.parent.mkdir(parents=True, exist_ok=True)
+        placed: int = assembly101_reference(config.assembly101, config.out)
+        print(f"assembly101 golden: {placed} keypoints in the image, frame {ASSEMBLY101_FRAME}")
+        return
+    sources: list[Path] = [config.genrobot_base, config.umetrack_base, config.euroc_base, config.insta360_clip]
     missing: list[str] = [str(path) for path in sources if not path.is_file()]
     if missing:
         raise SystemExit(f"lens-viewer writer cases need these recordings (NAS), missing: {', '.join(missing)}")
@@ -324,5 +331,3 @@ def main(config: Config) -> None:
     config.out.write_text(to_json(cases))
     for written in cases:
         print(f"{written.model:16s} {len(written.points):4d} points  {written.source}")
-    placed: int = assembly101_reference(config.assembly101, config.out.with_name("assembly101_golden.rrd"))
-    print(f"assembly101 golden: {placed} keypoints in the image, frame {ASSEMBLY101_FRAME}")

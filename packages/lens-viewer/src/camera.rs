@@ -244,6 +244,8 @@ pub(crate) struct Camera {
     pub lens: Lens,
     /// The image size in pixels: `Pinhole:resolution`, else the texture's size, else twice the principal point.
     pub size: [f64; 2],
+    /// Whether `size` is the logged `Pinhole:resolution` (else a decoded image's size should replace it).
+    pub size_logged: bool,
     /// Rotation from the camera's own axes to RDF (x right, y down, z forward), the lens models' frame.
     pub rdf_from_cam: DMat3,
 }
@@ -327,6 +329,7 @@ pub(crate) fn camera(
         Ok(Camera {
             lens,
             size: image_size(resolution, &k, texture),
+            size_logged: resolution.is_some(),
             rdf_from_cam: view_coordinates.from_rdf().transpose().as_dmat3(),
         })
     })())

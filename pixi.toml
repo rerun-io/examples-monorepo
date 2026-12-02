@@ -3493,6 +3493,11 @@ cmd = "python tools/dev/lens_writer_cases.py --out ../lens-viewer/target/writer_
 cwd = "packages/dataforge"
 description = "Write lens-viewer's writer-parity cases from real recordings on the NAS (lens-viewer-writer-parity runs them)"
 
+[feature.dataforge.tasks.lens-viewer-golden-reference]
+cmd = "python tools/dev/lens_writer_cases.py --what assembly101-golden --out ../lens-viewer/target/assembly101_golden.rrd"
+cwd = "packages/dataforge"
+description = "Write the canonical viewer's Assembly101 lens golden reference (simplecv's Fisheye62 projection) from the NAS"
+
 [feature.dataforge.tasks.dataforge-publish-blueprints]
 cmd = "python tools/apps/publish_blueprints.py"
 cwd = "packages/dataforge"

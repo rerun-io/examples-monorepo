@@ -36,6 +36,8 @@ use re_viewer_context::{
     video_stream_time_from_query,
 };
 
+use re_viewer::external::re_view::DataResultQuery as _;
+
 use crate::camera;
 use crate::surface::{Surface, SurfaceCache};
 
@@ -44,12 +46,23 @@ use crate::surface::{Surface, SurfaceCache};
 const AT_TIME_CURSOR_SALT: u64 = 0x12356;
 /// The surface's colour while no frame is shown.
 const PLACEHOLDER: Rgba = Rgba::from_rgb(0.35, 0.35, 0.35);
+/// The tint of a frame far behind the requested time (a long seek), as stock video dims under its loading indicator.
+const FAR_BEHIND: Rgba = Rgba::from_rgb(0.5, 0.5, 0.5);
+
+/// How the surface is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Look {
+    Frame,
+    FarBehind,
+    Placeholder,
+}
 
 /// What the video player's answer means for this frame.
 #[derive(Debug, PartialEq, Eq)]
 enum FrameState {
-    /// Draw the decoded texture; `stale` while an older frame stands in for the requested one.
-    Ready { stale: bool },
+    /// Draw the decoded texture; `stale` while an older frame stands in for the requested one, `far` when it is so far
+    /// behind (a long seek) that it is shown dimmed, as the stock video shows a loading indicator over it.
+    Ready { stale: bool, far: bool },
     /// Draw the placeholder; `poll` while the decoder or the data may still deliver this frame.
     Waiting { poll: bool },
     /// Draw the placeholder and report `message`; `poll` when the decoder may recover by itself.
@@ -64,8 +77,8 @@ enum FrameState {
 enum Decoded {
     /// No texture yet.
     Nothing,
-    /// A texture; `stale` while an older frame stands in for the requested one.
-    Texture { stale: bool },
+    /// A texture; `stale` while an older frame stands in for the requested one, `far` when it is far behind.
+    Texture { stale: bool, far: bool },
 }
 
 fn frame_state(error: Option<&VideoPlayerError>, decoded: Decoded, has_sample: bool) -> FrameState {
@@ -97,7 +110,7 @@ fn frame_state(error: Option<&VideoPlayerError>, decoded: Decoded, has_sample: b
         };
     }
     match decoded {
-        Decoded::Texture { stale } => FrameState::Ready { stale },
+        Decoded::Texture { stale, far } => FrameState::Ready { stale, far },
         // Decoding, first frame not out yet.
         Decoded::Nothing => FrameState::Waiting { poll: true },
     }
@@ -170,9 +183,13 @@ fn frame_texture(
         .output
         .as_ref()
         .is_some_and(|f| f.decoder_delay_state.should_request_more_frames());
+    let far = frame
+        .output
+        .as_ref()
+        .is_some_and(|f| f.show_loading_indicator);
     let texture = frame.output.and_then(|f| f.texture);
     let decoded = if texture.is_some() {
-        Decoded::Texture { stale }
+        Decoded::Texture { stale, far }
     } else {
         Decoded::Nothing
     };
@@ -195,8 +212,8 @@ struct MeshCache {
     frame: u64,
 }
 
-/// Lens key, image size bits, and the texture (`None`: the placeholder).
-type MeshKey = (u64, [u64; 2], Option<re_renderer::GpuTextureHandle>);
+/// Lens key, image size bits, the texture (`None`: the placeholder) and how it is drawn.
+type MeshKey = (u64, [u64; 2], Option<re_renderer::GpuTextureHandle>, Look);
 
 impl MeshCache {
     fn get(
@@ -244,14 +261,14 @@ fn cpu_mesh(
     surface: &Surface,
     size: [f64; 2],
     texture: GpuTexture2D,
-    placeholder: bool,
+    look: Look,
 ) -> CpuMesh {
     re_tracing::profile_function!();
     let num_indices = (surface.triangles.len() * 3) as u32;
     CpuMesh {
         label: format!("{entity} lens image").into(),
         triangle_indices: surface.triangles.clone(),
-        bbox: re_math::BoundingBox::from_points(surface.rays.iter().copied()),
+        bbox: surface.bbox,
         vertex_colors: vec![Rgba32Unmul::WHITE; surface.rays.len()],
         // Zero normals: unshaded, the frame's own colours.
         vertex_normals: vec![Vec3::ZERO; surface.rays.len()],
@@ -265,10 +282,10 @@ fn cpu_mesh(
             label: format!("{entity} frame").into(),
             index_range: re_video::Span::from_start_len(0, num_indices),
             albedo: texture,
-            albedo_factor: if placeholder {
-                PLACEHOLDER
-            } else {
-                Rgba::WHITE
+            albedo_factor: match look {
+                Look::Frame => Rgba::WHITE,
+                Look::FarBehind => FAR_BEHIND,
+                Look::Placeholder => PLACEHOLDER,
             },
         }],
     }
@@ -292,11 +309,15 @@ fn off_screen(ctx: &ViewContext<'_>, corners: &[DVec3]) -> bool {
         rotation * DVec3::Y,
         rotation * -DVec3::Z,
     );
-    // Half angles widened by a quarter (stock `ExtendedEyeFrustum`), and a wide aspect: the view's is not known here.
+    // The vertical half angle widened by a quarter (stock `ExtendedEyeFrustum`); the view's aspect ratio is not known
+    // here, so nothing is rejected sideways.
     let half_y = (0.5 * f64::from(fov_y) * 1.25).min(std::f64::consts::FRAC_PI_2);
-    let half_x =
-        (((0.5 * f64::from(fov_y)).tan() * 3.0).atan() * 1.25).min(std::f64::consts::FRAC_PI_2);
-    outside_frustum(origin, (right, up, forward), (half_x, half_y), corners)
+    outside_frustum(
+        origin,
+        (right, up, forward),
+        (std::f64::consts::FRAC_PI_2, half_y),
+        corners,
+    )
 }
 
 /// Whether every corner lies behind the eye, or beyond one side plane of the frustum with these half angles.
@@ -375,73 +396,120 @@ impl LensImage<'_> {
                 ));
             }
         }
-        let distance = ctx
-            .recording()
-            .latest_at(
-                &latest_at,
-                &pinhole,
-                [Pinhole::descriptor_image_plane_distance().component],
-            )
-            .component_batch_raw(Pinhole::descriptor_image_plane_distance().component)
-            .and_then(|a| ImagePlaneDistance::from_arrow(&a).ok())
-            .and_then(|d| d.first().copied())
+        // The distance the frustum of this camera is drawn at, where the view holds one (its blueprint overrides
+        // included); else an override on this image's instruction, the camera's logged value, the stock fallback.
+        let distance_id = Pinhole::descriptor_image_plane_distance().component;
+        let frustum = self
+            .query
+            .iter_visualizer_instruction_for(crate::visualizers::LensFrustum::identifier())
+            .find(|(frustum, _)| frustum.entity_path == pinhole)
+            .map(|(frustum, frustum_instruction)| {
+                frustum
+                    .latest_at_with_blueprint_resolved_data_for_component(
+                        ctx,
+                        &latest_at,
+                        distance_id,
+                        Some(frustum_instruction),
+                    )
+                    .get_mono_with_fallback::<ImagePlaneDistance>(distance_id)
+            });
+        let distance = frustum
+            .or_else(|| {
+                data.latest_at_with_blueprint_resolved_data_for_component(
+                    ctx,
+                    &latest_at,
+                    distance_id,
+                    Some(instruction),
+                )
+                .get_mono::<ImagePlaneDistance>(distance_id)
+            })
+            .or_else(|| {
+                let logged = ctx
+                    .recording()
+                    .latest_at(&latest_at, &pinhole, [distance_id])
+                    .component_batch_raw(distance_id)?;
+                ImagePlaneDistance::from_arrow(&logged)
+                    .ok()?
+                    .first()
+                    .copied()
+            })
             .unwrap_or_else(|| {
                 let query_ctx = ctx.query_context(data, latest_at.clone(), instruction.id);
-                typed_fallback_for(
-                    &query_ctx,
-                    Pinhole::descriptor_image_plane_distance().component,
-                )
+                typed_fallback_for(&query_ctx, distance_id)
             });
         let distance = f64::from(f32::from(distance));
         let world_from_rdf = world_from_cam
             * DAffine3::from_mat3(camera.rdf_from_cam.transpose())
             * DAffine3::from_scale(DVec3::splat(distance));
+        if let Err(err) = crate::surface::check_size(camera.size) {
+            return report(format!("{entity}: {err}"));
+        }
+        // Not decoded while off screen: last frame's eye against the surface's box (the rays at unit distance).
         let surface = ctx
             .viewer_ctx
             .store_context
             .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size));
-        if surface.triangles.is_empty() {
-            return;
-        }
-        let mut corners: Vec<DVec3> = Vec::with_capacity(8);
-        let bbox = re_math::BoundingBox::from_points(surface.rays.iter().copied());
-        for corner in bbox.corners() {
-            corners.push(world_from_rdf.transform_point3(corner.as_dvec3()));
-        }
+        let corners: Vec<DVec3> = surface
+            .bbox
+            .corners()
+            .iter()
+            .map(|c| world_from_rdf.transform_point3(c.as_dvec3()))
+            .collect();
         if off_screen(ctx, &corners) {
             return;
         }
 
         let (texture, state) = decode();
-        let (texture, placeholder) = match (texture, state) {
-            (Some(texture), FrameState::Ready { stale }) => {
+        // Without a logged resolution, the decoded image's size is the camera's.
+        let size = match &texture {
+            Some(texture) if !camera.size_logged => texture.width_height().map(f64::from),
+            _ => camera.size,
+        };
+        if let Err(err) = crate::surface::check_size(size) {
+            return report(format!("{entity}: {err}"));
+        }
+        let surface = if size == camera.size {
+            surface
+        } else {
+            ctx.viewer_ctx
+                .store_context
+                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size))
+        };
+        if surface.triangles.is_empty() {
+            return;
+        }
+        let (texture, look) = match (texture, state) {
+            (Some(texture), FrameState::Ready { stale, far }) => {
                 if stale {
                     ctx.egui_ctx().request_repaint();
                 }
                 if mesh_can_sample(texture.format()) {
-                    (Some(texture), false)
+                    (
+                        Some(texture),
+                        if far { Look::FarBehind } else { Look::Frame },
+                    )
                 } else {
                     report(format!(
                         "{entity}: frame format {:?} cannot be drawn on the lens surface; log 8-bit or float images",
                         texture.format()
                     ));
-                    (None, true)
+                    (None, Look::Placeholder)
                 }
             }
             (_, FrameState::Waiting { poll }) => {
                 if poll {
                     ctx.egui_ctx().request_repaint();
                 }
-                (None, true)
+                (None, Look::Placeholder)
             }
             (_, FrameState::Failed { message, poll }) => {
                 if poll {
                     ctx.egui_ctx().request_repaint();
                 }
                 report(format!("{entity}: {message}"));
-                (None, true)
+                (None, Look::Placeholder)
             }
-            (None, FrameState::Ready { .. }) => (None, true),
+            (None, FrameState::Ready { .. }) => (None, Look::Placeholder),
         };
         let render_ctx = ctx.viewer_ctx.render_ctx();
         let texture = texture.unwrap_or_else(|| {
@@ -452,19 +520,17 @@ impl LensImage<'_> {
         });
         let key: MeshKey = (
             camera.lens.key(),
-            camera.size.map(f64::to_bits),
-            (!placeholder).then(|| texture.handle()),
+            size.map(f64::to_bits),
+            (look != Look::Placeholder).then(|| texture.handle()),
+            look,
         );
         let mesh = ctx
             .viewer_ctx
             .store_context
             .memoizer(|cache: &mut MeshCache| {
                 cache.get(key, || {
-                    GpuMesh::new(
-                        render_ctx,
-                        &cpu_mesh(entity, &surface, camera.size, texture, placeholder),
-                    )
-                    .map_err(|err| format!("lens image mesh: {err}"))
+                    GpuMesh::new(render_ctx, &cpu_mesh(entity, &surface, size, texture, look))
+                        .map_err(|err| format!("lens image mesh: {err}"))
                 })
             });
         let mesh = match mesh {
@@ -643,12 +709,32 @@ mod tests {
     #[test]
     fn a_frame_is_drawn_once_decoded_and_polled_while_stale() {
         assert_eq!(
-            frame_state(None, Decoded::Texture { stale: false }, true),
-            FrameState::Ready { stale: false }
+            frame_state(
+                None,
+                Decoded::Texture {
+                    stale: false,
+                    far: false
+                },
+                true
+            ),
+            FrameState::Ready {
+                stale: false,
+                far: false
+            }
         );
         assert_eq!(
-            frame_state(None, Decoded::Texture { stale: true }, true),
-            FrameState::Ready { stale: true }
+            frame_state(
+                None,
+                Decoded::Texture {
+                    stale: true,
+                    far: true
+                },
+                true
+            ),
+            FrameState::Ready {
+                stale: true,
+                far: true
+            }
         );
     }
 

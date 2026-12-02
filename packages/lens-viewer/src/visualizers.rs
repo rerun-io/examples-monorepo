@@ -333,6 +333,7 @@ impl VisualizerSystem for LensFrustum {
                 lens,
                 size,
                 rdf_from_cam,
+                ..
             } = match camera::camera(ctx, &latest_at, &data.entity_path, None) {
                 None => continue,
                 Some(Ok(camera)) => camera,

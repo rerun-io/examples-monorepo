@@ -7,7 +7,9 @@ The surface's centre shows the image's centre texel.
 - a decoded frame is drawn (red), and a seek shows the next frame (blue);
 - a sample that does not decode shows the grey placeholder and reports the error on the view;
 - a 16-bit grey image (which the mesh cannot sample) shows the placeholder and reports it, and the viewer stays up;
-- an image moved inside the pinhole's 2D space is not drawn on the lens surface, and that is reported.
+- an image moved inside the pinhole's 2D space is not drawn on the lens surface, and that is reported;
+- without a logged resolution the decoded image's size is the camera's (not twice an off-centre principal point);
+- the image sits where its camera's frustum is drawn, a blueprint override of the frustum's distance included.
 """
 
 import io
@@ -38,6 +40,20 @@ def png(colour: tuple[int, int, int]) -> bytes:
     return data.getvalue()
 
 
+def split_png(red_fraction: float) -> bytes:
+    """Red on the left ``red_fraction`` of the image, blue on the rest."""
+    data = io.BytesIO()
+    pixels: np.ndarray = np.zeros((SIZE, SIZE, 3), dtype=np.uint8)
+    pixels[:, : int(SIZE * red_fraction)] = (255, 0, 0)
+    pixels[:, int(SIZE * red_fraction) :] = (0, 0, 255)
+    Image.fromarray(pixels).save(data, format="PNG")
+    return data.getvalue()
+
+
+def red_pixels(pixels: np.ndarray) -> int:
+    return int(((pixels[..., 0] > 150) & (pixels[..., 1] < 80) & (pixels[..., 2] < 80)).sum())
+
+
 def grey16_png() -> bytes:
     data = io.BytesIO()
     ramp: np.ndarray = np.tile(np.linspace(0, 65535, SIZE, dtype=np.uint16), (SIZE, 1))
@@ -45,8 +61,9 @@ def grey16_png() -> bytes:
     return data.getvalue()
 
 
-def camera(rec: rr.RecordingStream, path: str) -> None:
-    rec.log(path, rr.Pinhole(focal_length=50.0, principal_point=[99.5, 99.5], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
+def camera(rec: rr.RecordingStream, path: str, principal_point: tuple[float, float] = (99.5, 99.5), resolution: bool = True) -> None:
+    size: dict[str, int] = {"width": SIZE, "height": SIZE} if resolution else {}
+    rec.log(path, rr.Pinhole(focal_length=50.0, principal_point=list(principal_point), image_plane_distance=1.0, **size), static=True)
     values: list[rr.AnyBatchValue] = [
         rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array(["kannala_brandt"])),
         rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([[0.0] * 4], type=pa.list_(pa.float32()))),
@@ -77,7 +94,7 @@ def reports(viewer: ViewerClient, view: rrb.View, timeout_s: float = 10.0) -> li
 
 def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_path: Path) -> None:
     behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
-    names: list[str] = ["sequence", "corrupt", "grey16", "moved"]
+    names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "near", "far"]
     views: dict[str, rrb.Spatial3DView] = {
         name: rrb.Spatial3DView(
             origin=f"/{name}",
@@ -89,11 +106,30 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
         )
         for name in names
     }
+    # The camera's frustum in the same view; the far one overrides its distance to 2.
+    for name, distance in (("near", None), ("far", 2.0)):
+        frustum = rrb.Visualizer(
+            "LensFrustum", overrides=list(rr.Pinhole.from_fields(image_plane_distance=distance).as_component_batches()) if distance else None
+        )
+        views[name] = rrb.Spatial3DView(
+            origin=f"/{name}",
+            contents=[f"/{name}/cam", f"/{name}/cam/image"],
+            eye_controls=behind,
+            background=[0, 0, 0],
+            line_grid=rrb.LineGrid3D(visible=False),
+            overrides={f"/{name}/cam/image": rrb.Visualizer("LensEncodedImage"), f"/{name}/cam": frustum},
+        )
     scene: Path = tmp_path / "decode.rrd"
     rec = rr.RecordingStream("lens-decode", recording_id="lens-decode")
     rec.save(scene)
     for name in names:
-        camera(rec, f"/{name}/cam")
+        if name == "unsized":
+            camera(rec, f"/{name}/cam", principal_point=(49.5, 99.5), resolution=False)
+        else:
+            camera(rec, f"/{name}/cam")
+    rec.log("/unsized/cam/image", rr.EncodedImage(contents=split_png(0.3), media_type="image/png"), static=True)
+    for name in ("near", "far"):
+        rec.log(f"/{name}/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
     for frame, colour in ((1, (255, 0, 0)), (2, (0, 0, 255))):
         rec.set_time("frame", sequence=frame)
         rec.log("/sequence/cam/image", rr.EncodedImage(contents=png(colour), media_type="image/png"))
@@ -119,11 +155,19 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
         blue: tuple[int, int, int] = centre(capture(viewer, views["sequence"], tmp_path / "sequence-2.png"))
         if not (blue[2] > 150 and blue[0] < 80 and blue[1] < 80):
             failures.append(f"after the seek to frame 2 the surface shows {blue}, not its blue image")
-        for name in ("corrupt", "grey16"):
+        for name, reason in (("corrupt", "/corrupt/cam/image"), ("grey16", "cannot be drawn on the lens surface")):
             if not is_grey(centre(shots[name])):
                 failures.append(f"{name}: the surface shows {centre(shots[name])}, not the grey placeholder")
-            if not any(f"/{name}/cam/image" in r for r in reports(viewer, views[name])):
-                failures.append(f"{name}: no error reported for the image on the view ({reports(viewer, views[name])})")
+            if not any(reason in r for r in reports(viewer, views[name])):
+                failures.append(f"{name}: no report naming {reason!r} on the view ({reports(viewer, views[name])})")
+        # The optical axis hits the decoded image's column 49.5 of 200 (red); a 99-pixel guess from the principal point
+        # would put it in the middle (blue).
+        axis: tuple[int, int, int] = centre(shots["unsized"])
+        if not (axis[0] > 150 and axis[2] < 80):
+            failures.append(f"unsized: the optical axis shows {axis}, not the image's left part: the image size is wrong")
+        near, far = red_pixels(shots["near"]), red_pixels(shots["far"])
+        if not (near > 500 and 3.0 < far / max(near, 1) < 5.0):
+            failures.append(f"image area {near} px at the logged distance 1, {far} px at the frustum's override 2: it must grow 4x")
         if int(shots["moved"].max()) > 30:
             failures.append("an image moved inside the pinhole's 2D space is drawn over the whole lens surface")
         if not any("transformed" in r for r in reports(viewer, views["moved"])):
