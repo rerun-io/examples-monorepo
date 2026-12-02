@@ -1,5 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import importlib.util
 import logging
 import warnings
 from collections import OrderedDict
@@ -24,7 +23,6 @@ from einops import rearrange
 from jaxtyping import Float64, UInt8
 
 from simplecv.image_types import BGRList, ImageBGR
-from simplecv.nvdec_444 import Nvdec444Decoder, converts_color_space
 from simplecv.ops.gpu_image import area_downscale_uint8
 
 T = TypeVar("T")
@@ -38,9 +36,9 @@ if TYPE_CHECKING:
 else:
     VideoDecoder = object
 
-DecodeBackend = Literal["NVDEC", "NVDEC 4:4:4", "CPU", "CPU fallback"]
-"""Which decoder produces a reader's frames: torchcodec NVDEC, PyNvVideoCodec NVDEC for 8-bit 4:4:4,
-torchcodec on the CPU, or torchcodec's CPU fallback on a CUDA reader."""
+DecodeBackend = Literal["NVDEC", "CPU", "CPU fallback"]
+"""Which decoder produces a reader's frames: torchcodec NVDEC, torchcodec on the CPU, or torchcodec's CPU fallback
+on a CUDA reader."""
 
 
 def validate_video_file_path(video_path: Path) -> Path:
@@ -449,10 +447,8 @@ class TorchCodecVideoReader:
                 gets the CUDA device bound first, so any thread may drive the
                 reader; with it, decodes from several threads also serialise.
 
-        torchcodec's NVDEC takes 4:2:0 only; an 8-bit 4:4:4 file (HEVC or H.264
-        ``yuv444p``) decodes on NVDEC through PyNvVideoCodec when it is installed
-        (``backend == "NVDEC 4:4:4"``). Warns (``RuntimeWarning``) when the stream
-        still falls back to CPU decoding; see :attr:`backend` and :attr:`cpu_fallback`.
+        Warns (``RuntimeWarning``) when torchcodec's NVDEC rejects the stream and
+        decodes it on the CPU; see :attr:`backend` and :attr:`cpu_fallback`.
         """
         from torchcodec.decoders import VideoDecoder
 
@@ -484,9 +480,8 @@ class TorchCodecVideoReader:
             )
         )
 
-        self._decoder: VideoDecoder | Nvdec444Decoder = torchcodec_decoder
-        # torchcodec's NVDEC rejects 4:4:4 and then decodes on the CPU, uploading every frame: try
-        # PyNvVideoCodec for 8-bit 4:4:4, and say so when the CPU still decodes instead of running silently slow.
+        self._decoder: VideoDecoder = torchcodec_decoder
+        # A stream NVDEC rejects decodes on the CPU, uploading every frame: say so instead of running silently slow.
         fallback_reason: str | None = (
             self._decode(lambda: str(torchcodec_decoder.cpu_fallback) if torchcodec_decoder.cpu_fallback else None)
             if self.device.startswith("cuda")
@@ -496,13 +491,7 @@ class TorchCodecVideoReader:
         self.backend: DecodeBackend = "NVDEC" if self.device.startswith("cuda") else "CPU"
         """Which decoder produces the frames."""
         if fallback_reason is not None:
-            nvdec_444: Nvdec444Decoder | None = self._open_nvdec_444(source, metadata.pixel_format, metadata.color_space)
-            if nvdec_444 is not None:
-                self._decoder = nvdec_444
-                self.backend = "NVDEC 4:4:4"
-            else:
-                self.backend = "CPU fallback"
-        if self.backend == "CPU fallback":
+            self.backend = "CPU fallback"
             name: str = str(source) if isinstance(source, Path) else f"<{len(source)} bytes>"
             warnings.warn(f"NVDEC cannot decode {name}; torchcodec decodes it on the CPU ({fallback_reason})", RuntimeWarning, stacklevel=2)
 
@@ -525,26 +514,6 @@ class TorchCodecVideoReader:
         self._read_buffer_start: int = 0
         self._read_buffer_stop: int = 0
 
-    def _open_nvdec_444(self, source: Path | bytes, pixel_format: str | None, color_space: str | None) -> Nvdec444Decoder | None:
-        """A PyNvVideoCodec NVDEC decoder for an 8-bit 4:4:4 file torchcodec's NVDEC rejected, or ``None``.
-
-        ``None`` when the stream is not ``yuv444p``, signals a colour matrix the conversion does not reproduce
-        (torchcodec's CPU decode does), the source is bytes, PyNvVideoCodec is not installed, or NVDEC refuses the
-        stream; the CPU fallback then stays. Frames match the CPU decode within 1 LSB.
-        """
-        if (
-            pixel_format != "yuv444p"
-            or not converts_color_space(color_space)
-            or not isinstance(source, Path)
-            or importlib.util.find_spec("PyNvVideoCodec") is None
-        ):
-            return None
-        try:
-            return self._decode(lambda: Nvdec444Decoder(source, self.device, color_space))
-        except (RuntimeError, ValueError) as error:
-            warnings.warn(f"PyNvVideoCodec cannot decode {source} on NVDEC: {error}", RuntimeWarning, stacklevel=3)
-            return None
-
     def _decode(self, callback: Callable[[], T]) -> T:
         """Run decoder work on the owned thread when one exists, else on the caller, with the CUDA device bound."""
 
@@ -557,9 +526,7 @@ class TorchCodecVideoReader:
         return self._decode_thread.submit(bound).result()
 
     def close(self) -> None:
-        """Stop the owned decoder thread (and a 4:4:4 decoder's own thread). Safe to call more than once."""
-        if isinstance(self._decoder, Nvdec444Decoder):
-            self._decoder.close()
+        """Stop the owned decoder thread. Safe to call more than once."""
         if self._decode_thread is not None:
             self._decode_thread.shutdown(wait=True, cancel_futures=True)
             self._decode_thread = None
@@ -694,13 +661,10 @@ class TorchCodecVideoReader:
         frame rate phone video drifts from it.
 
         Raises:
-            ValueError: If the frame range is invalid, or the stream decodes on the 4:4:4 decoder (PyNvVideoCodec), which
-                reports no presentation times (open the reader on the CPU for such a stream).
+            ValueError: If the frame range is invalid.
         """
         if start < 0 or stop < start:
             raise ValueError(f"invalid frame range [{start}, {stop})")
-        if isinstance(self._decoder, Nvdec444Decoder):
-            raise ValueError(f"{self._source}: the NVDEC 4:4:4 decoder reports no presentation times")
         clamped_stop: int = min(stop, self._frame_cnt)
         if start >= clamped_stop:
             return self.get_frames_in_range(start, clamped_stop), np.zeros(0, dtype=np.float64)
