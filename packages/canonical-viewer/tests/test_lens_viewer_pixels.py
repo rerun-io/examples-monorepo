@@ -313,6 +313,10 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     # Fraction of the 3D points' pixels with a marker pixel within 6 px.
     assert covered(masks["points"], masks["lens"], 6) >= 0.9
     assert covered(masks["points"], masks["flat"], 6) <= 0.3
+    # And the other way: the lens image's lit pixels are markers near the points, not a lit surface (a white or
+    # wrongly sampled texture would cover the points too).
+    lens_near_points: float = covered(masks["lens"], masks["points"], 12)
+    assert lens_near_points >= 0.8
 
 
 A101_LAYERS = Path("/mnt/nas/datasets/dataforge-assembly101-rrd")

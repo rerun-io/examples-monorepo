@@ -34,7 +34,7 @@ use re_viewer_context::{
 
 use crate::visualizers::{image_plane_distance, lens_at, rdf_from_cam};
 
-/// Grid vertices along the image's longer side; a cell spans at most `width / GRID` pixels.
+/// Grid cells along the image's longer side; a cell spans about `max(width, height) / GRID` pixels.
 const GRID: u32 = 128;
 /// The stock video visualizer's player salt (`re_view_spatial` `AT_TIME_CURSOR_SALT`), so both share one decoder.
 const AT_TIME_CURSOR_SALT: u64 = 0x12356;
@@ -107,9 +107,24 @@ fn frame_texture(
             },
         )
     };
+    if let Some(error) = &frame.error {
+        match error.severity() {
+            re_video::player::VideoPlaybackIssueSeverity::Error => report(error.to_string()),
+            // Sample data still streaming in: draw again once it has arrived.
+            re_video::player::VideoPlaybackIssueSeverity::Loading => {
+                ctx.egui_ctx().request_repaint()
+            }
+            re_video::player::VideoPlaybackIssueSeverity::Informational => {}
+        }
+        if error.should_request_more_frames() {
+            ctx.egui_ctx().request_repaint();
+        }
+    }
     let Some(frame) = frame.output else {
-        // Nothing decoded yet: draw again once the decoder has the frame.
-        ctx.egui_ctx().request_repaint();
+        // Nothing decoded yet: draw again once the decoder has the frame (a failed decode was reported above).
+        if frame.error.is_none() {
+            ctx.egui_ctx().request_repaint();
+        }
         return None;
     };
     if frame.decoder_delay_state.should_request_more_frames() || frame.texture.is_none() {
@@ -155,8 +170,7 @@ fn lens_image(
         );
 
     // Vertices on a pixel grid, each at its ray; a cell is drawn when all four corners have a ray.
-    let nx = GRID;
-    let ny = ((f64::from(GRID) * h / w).round() as u32).max(1);
+    let [nx, ny] = [w, h].map(|side| ((f64::from(GRID) * side / w.max(h)).round() as u32).max(1));
     let mut positions = Vec::with_capacity(((nx + 1) * (ny + 1)) as usize);
     let mut texcoords = Vec::with_capacity(positions.capacity());
     let mut valid = Vec::with_capacity(positions.capacity());
