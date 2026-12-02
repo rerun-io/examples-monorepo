@@ -258,6 +258,19 @@ def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
     return card
 
 
+def without_preview(layout: rrb.Blueprint) -> rrb.Blueprint:
+    """``layout`` with every view, of every kind, dropping the preview layer: preview content is for the table card only.
+
+    The layer copies the card's scene under ``PREFIX`` without the rig pose, so a segment view that selected it would draw a
+    second, static rig at the origin (dataforge-msd-odyssey, 2026-12-02). Edits ``layout`` in place, like ``preview_card``.
+    """
+    for view in blueprint_views(layout):
+        raw: object = view.contents
+        rules: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+        view.contents = [*rules, f"- {PREFIX}/**"]
+    return layout
+
+
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
     selected: set[str] = set()

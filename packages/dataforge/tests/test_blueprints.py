@@ -5,13 +5,16 @@ from __future__ import annotations
 import ast
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import rerun.blueprint as rrb
 from conftest import content_rules, eye_vector
 
 from dataforge import blueprints, schema
+
+if TYPE_CHECKING:
+    from dataforge.datasets.base import DataforgeDataset
 
 
 def panes(rig: int, count: int) -> list[rrb.Spatial2DView]:
@@ -104,17 +107,22 @@ def test_imu_plots_are_one_imu_s_gyroscope_and_accelerometer_panes() -> None:
 # ── the time panel ────────────────────────────────────────────────────────
 
 
-def dataset_blueprints(tmp_path: Path) -> Iterator[tuple[str, rrb.Blueprint]]:
-    """Every registered dataset's default segment blueprint and table card; wildcap derives its default from a capture."""
+def datasets(tmp_path: Path) -> Iterator[tuple[str, DataforgeDataset]]:
+    """Every registered dataset, set up; wildcap derives its default blueprint from a capture, so it gets one."""
     from dataclasses import replace
 
     from dataforge.datasets.registry import dataset_defaults
     from dataforge.datasets.wildcap import WildcapConfig
 
-    (tmp_path / "capture/exo").mkdir(parents=True)
+    (tmp_path / "capture/exo").mkdir(parents=True, exist_ok=True)
     (tmp_path / "capture/exo/cam.mp4").write_bytes(b"")
     for name, config in sorted(dataset_defaults.items()):
-        built = (replace(config, root=tmp_path) if isinstance(config, WildcapConfig) else config).setup()
+        yield name, (replace(config, root=tmp_path) if isinstance(config, WildcapConfig) else config).setup()
+
+
+def dataset_blueprints(tmp_path: Path) -> Iterator[tuple[str, rrb.Blueprint]]:
+    """Every registered dataset's default segment blueprint and table card."""
+    for name, built in datasets(tmp_path):
         yield f"{name} default", built.default_blueprint()
         yield f"{name} table", built.table_blueprint()
 
@@ -243,3 +251,57 @@ def test_the_ground_grid_sits_at_the_floor_height_along_world_up(up: blueprints.
     """MSD's origin sits above the headset: a grid through the origin drew as a ceiling."""
     grid = blueprints.ground_grid(blueprints.ChaseEye(world_up=up, distance_m=1.0, floor_m=floor_m))
     assert grid.plane is not None and grid.plane.as_arrow_array().to_pylist() == [pytest.approx(plane)]
+
+
+# ── the preview layer stays in its card ───────────────────────────────────
+
+
+def selects(rules: list[str], entity: str) -> bool:
+    """Whether a view with these content rules shows ``entity``: the most specific matching rule wins, as in the viewer
+    (a longer path beats a shorter one; at one path, an exact rule beats a ``/**`` one)."""
+    matches: list[tuple[int, bool, bool]] = []
+    for rule in rules:
+        excluded: bool = rule.startswith("- ")
+        path: str = rule.removeprefix("- ").removeprefix("+ ").replace("//", "/")
+        subtree: bool = path.endswith("/**")
+        root: str = path.removesuffix("/**").rstrip("/") or "/"
+        hit: bool = entity == root or (subtree and (root == "/" or entity.startswith(root + "/")))
+        if hit:
+            matches.append((len(root), not subtree, not excluded))
+    return bool(matches) and max(matches)[2]
+
+
+def test_no_segment_view_shows_the_preview_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preview content is for the table card only (Pablo, 2026-12-02). The layer copies the card's scene under /preview
+    without the rig pose, so a segment view that selects it draws a second, static rig (dataforge-msd-odyssey). Checked on
+    the segment layout ``dataforge-register`` publishes for every dataset, over every view kind, with the time panel."""
+    from rerun.catalog import DatasetEntry
+
+    from dataforge import preview
+    from dataforge.apis.register import published_layouts
+    from dataforge.datasets.base import DataforgeDataset
+    from dataforge.writing import blueprint_views, view_rules
+
+    copied: list[str] = [preview.PREFIX, preview.preview_path(schema.rig_path(0)), preview.VIDEO, preview.preview_path("/world/anything")]
+    reaching: list[str] = []
+    timelines: dict[str, object] = {}
+    for name, dataset in datasets(tmp_path):
+        # The datasets that read the catalog for their layout get their fixed default; the rest is register's own path.
+        for overriding in type(dataset).__mro__[:-1]:
+            if "catalog_blueprints" in vars(overriding) and overriding is not DataforgeDataset:
+                monkeypatch.setattr(overriding, "catalog_blueprints", DataforgeDataset.catalog_blueprints)
+        segment, _ = published_layouts(DatasetEntry.__new__(DatasetEntry), dataset)
+        reaching += [f"{name}: {view.name} ({type(view).__name__})" for view in blueprint_views(segment) if any(selects(view_rules(view), path) for path in copied)]
+        timelines[name] = getattr(getattr(segment, "time_panel", None), "timeline", None)
+    assert reaching == []
+    assert [name for name, timeline in timelines.items() if schema.PREVIEW_TIMELINE in str(timeline)] == []
+
+
+def test_the_preview_card_still_shows_the_preview_layer() -> None:
+    from dataforge import preview
+    from dataforge.writing import blueprint_views, view_rules
+
+    card: rrb.Blueprint = preview.preview_card(blueprints.table_blueprint(2, rig=0, run_source="gt", chase=CHASE, front_pane=blueprints.camera_view("cam0", 0, 0)))
+    scene, pane = blueprint_views(card)
+    assert selects(view_rules(scene), preview.preview_path(schema.rig_path(0)))
+    assert selects(view_rules(pane), preview.VIDEO)

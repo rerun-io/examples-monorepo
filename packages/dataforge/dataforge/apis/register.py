@@ -103,8 +103,10 @@ def main(config: Config) -> None:
 
 def published_layouts(entry: DatasetEntry, dataset: DataforgeDataset) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
     """The segment layout and the table card a dataset publishes: its own, plus a worn dataset's head trails (from its trail
-    layer, ``dataforge-trail``). ``dataforge-preview`` builds from the same card, so a preview copies what the card shows."""
+    layer, ``dataforge-trail``). No segment view shows the preview layer (``preview.without_preview``). ``dataforge-preview``
+    builds from the same card, so a preview copies what the card shows."""
     segment_layout, table_layout = dataset.catalog_blueprints(entry)
+    segment_layout = preview.without_preview(segment_layout)
     if dataset.trail_rigs:
         segment_layout = blueprints.with_head_trails(segment_layout, dataset.trail_rigs, blueprints.TRAIL_WINDOW_S, whole_path=not dataset.path_sources)
         if isinstance(table_layout, rrb.Blueprint):
