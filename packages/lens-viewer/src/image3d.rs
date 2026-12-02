@@ -272,7 +272,10 @@ fn cpu_mesh(
         vertex_colors: vec![Rgba32Unmul::WHITE; surface.rays.len()],
         // Zero normals: unshaded, the frame's own colours.
         vertex_normals: vec![Vec3::ZERO; surface.rays.len()],
-        vertex_positions: surface.rays.clone(),
+        // Flat for a narrow lens, on the sphere for a wide one: the same surface the frustum draws.
+        vertex_positions: (0..surface.rays.len() as u32)
+            .map(|v| surface.point(v))
+            .collect(),
         vertex_texcoords: surface
             .pixels
             .iter()
