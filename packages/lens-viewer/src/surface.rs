@@ -178,6 +178,7 @@ impl Builder<'_> {
                     corners,
                     centre,
                     cut: false,
+                    holds_axis,
                 });
                 return;
             }
@@ -188,6 +189,7 @@ impl Builder<'_> {
                 corners,
                 centre,
                 cut: true,
+                holds_axis,
             });
             return;
         }
@@ -198,7 +200,11 @@ impl Builder<'_> {
 
     /// The last point from `inside` towards `outside` (lattice points, `inside` unprojects) that unprojects.
     fn edge_cut(&self, inside: Key, outside: Key) -> (DVec2, DVec3) {
-        let (a, b) = (self.pixel(inside), self.pixel(outside));
+        self.cut_between(self.pixel(inside), self.pixel(outside))
+    }
+
+    /// The last point from pixel `a` (which unprojects) towards pixel `b` that unprojects.
+    fn cut_between(&self, a: DVec2, b: DVec2) -> (DVec2, DVec3) {
         let (mut low, mut high) = (0.0, 1.0);
         for _ in 0..EDGE_BISECTIONS {
             let mid = f64::midpoint(low, high);
@@ -223,13 +229,18 @@ struct Leaf {
     centre: Key,
     /// The lens's domain cuts it (it is a finest cell).
     cut: bool,
+    /// The optical axis's image position lies in it.
+    holds_axis: bool,
 }
 
-/// A vertex: a lattice point, or the cut of a lattice edge (inside end, outside end).
+/// A vertex: a lattice point, the cut of a lattice edge (inside end, outside end), the optical axis's image position,
+/// or the cut from it toward a lattice point (an island smaller than a cell around the axis).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Vertex {
     Lattice(Key),
     Cut(Key, Key),
+    Axis,
+    AxisCut(Key),
 }
 
 /// The image surface of `lens` over an image of `size` pixels.
@@ -287,6 +298,14 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
             let (pixel, ray) = match v {
                 Vertex::Lattice(key) => (builder.pixel(key), builder.ray(key).unwrap_or(DVec3::Z)),
                 Vertex::Cut(inside, outside) => builder.edge_cut(inside, outside),
+                Vertex::Axis => {
+                    let axis = builder.axis.unwrap_or(DVec2::ZERO);
+                    (axis, builder.ray_at(axis).unwrap_or(DVec3::Z))
+                }
+                Vertex::AxisCut(outside) => {
+                    let axis = builder.axis.unwrap_or(DVec2::ZERO);
+                    builder.cut_between(axis, builder.pixel(outside))
+                }
             };
             surface.pixels.push(pixel);
             surface.rays.push(ray.as_vec3());
@@ -314,7 +333,22 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
                     _ => {}
                 }
             }
-            if builder.ray(leaf.centre).is_some() {
+            let axis_island = ring.is_empty()
+                && builder.ray(leaf.centre).is_none()
+                && leaf.holds_axis
+                && builder.axis.is_some_and(|a| builder.ray_at(a).is_some());
+            if axis_island {
+                // An island smaller than this cell, around the optical axis: a fan from the axis to its edge.
+                for corner in leaf.corners {
+                    ring.push(vertex(&mut surface, &mut builder, Vertex::AxisCut(corner)));
+                }
+                let axis = vertex(&mut surface, &mut builder, Vertex::Axis);
+                for k in 0..ring.len() {
+                    surface
+                        .triangles
+                        .push(UVec3::new(axis, ring[k], ring[(k + 1) % ring.len()]));
+                }
+            } else if builder.ray(leaf.centre).is_some() {
                 // Around the centre: covers an island whose boundary samples all fail too.
                 if ring.is_empty() {
                     for corner in leaf.corners {
@@ -782,6 +816,30 @@ mod tests {
         let surface = build(&lens, [1024.0, 1024.0]);
         assert!(!surface.triangles.is_empty());
         check("circle of 3.1 px", &lens, [1024.0, 1024.0]);
+    }
+
+    #[test]
+    fn an_image_circle_smaller_than_a_pixel_still_holds_its_centre_texel() {
+        // f = 0.05 px: the 180-degree circle is 0.16 px across, around the centre of texel (1000, 1000) of a 4096 px
+        // image; no lattice sample, not even a finest cell's centre, lies in it (Codex's probe).
+        let lens = Lens::new([0.05, 0.05, 1000.0, 1000.0], "kannala_brandt", &[0.0; 4]).unwrap();
+        let surface = build(&lens, [4096.0, 4096.0]);
+        let texel = DVec2::new(1000.5, 1000.5);
+        assert!(lens.unproject(texel.to_array()).is_some());
+        let holds = surface.triangles.iter().any(|t| {
+            let [a, b, c] = [t.x, t.y, t.z].map(|i| surface.pixels[i as usize]);
+            let area = (b - a).perp_dot(c - a);
+            let (wa, wb) = (
+                (b - texel).perp_dot(c - texel) / area,
+                (c - texel).perp_dot(a - texel) / area,
+            );
+            wa >= -1e-12 && wb >= -1e-12 && 1.0 - wa - wb >= -1e-12
+        });
+        assert!(
+            holds,
+            "{} triangles, none over the texel",
+            surface.triangles.len()
+        );
     }
 
     #[test]
