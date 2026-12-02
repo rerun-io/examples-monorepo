@@ -186,13 +186,13 @@ pub fn camera_model(
 
 /// Where Brown-Conrady's radial map `rho(r) = r (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6)`
 /// stops increasing (or its denominator reaches zero), in the normalized undistorted plane; `None` when it increases up
-/// to 89 degrees off axis. Past it two rays share a pixel, so the camera's domain ends there. The tangential, prism and
-/// tilt terms are left out of this bound.
+/// to `r = 1e4` (89.994 degrees off axis). Past it two rays share a pixel, so the camera's domain ends there. The
+/// tangential, prism and tilt terms are left out of this bound.
 fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
-    let [k1, k2, _, _, k3, k4, k5, k6] = [p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]];
-    // d rho / d r, and whether the denominator is still positive.
-    let increasing = |r: f64| {
-        let s = r * r;
+    let [k1, k2, k3, k4, k5, k6] = [p[4], p[5], p[8], p[9], p[10], p[11]];
+    // With s = r^2, d rho / d r = g(s) / den(s)^2 for the polynomial g below: the map increases while g and den are
+    // both positive.
+    let increasing = |s: f64| {
         let (num, den) = (
             1.0 + s * (k1 + s * (k2 + s * k3)),
             1.0 + s * (k4 + s * (k5 + s * k6)),
@@ -201,15 +201,15 @@ fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
             k1 + s * (2.0 * k2 + s * 3.0 * k3),
             k4 + s * (2.0 * k5 + s * 3.0 * k6),
         );
-        den > 0.0 && num / den + 2.0 * s * (dnum * den - num * dden) / (den * den) > 0.0
+        den > 0.0 && num * den + 2.0 * s * (dnum * den - num * dden) > 0.0
     };
-    let limit = 89.0_f64.to_radians().tan();
-    // Geometric steps from 1e-3: about 1,100 evaluations; then bisect the first decreasing step to 1e-12.
-    let (mut low, mut r) = (0.0, 1e-3);
-    while r < limit {
-        if !increasing(r) {
-            let mut high = r;
-            while high - low > 1e-12 {
+    // Geometric steps of 0.1 % in s from 1e-10 to 1e8 (about 25,000 evaluations, once per calibration: the viewer
+    // caches parsed lenses), then bisect the first step where the map stops increasing.
+    let (mut low, mut s) = (0.0, 1e-10);
+    while s <= 1e8 {
+        if !increasing(s) {
+            let mut high = s;
+            for _ in 0..200 {
                 let mid = f64::midpoint(low, high);
                 if increasing(mid) {
                     low = mid;
@@ -217,10 +217,10 @@ fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
                     high = mid;
                 }
             }
-            return Some(low);
+            return Some(low.sqrt());
         }
-        low = r;
-        r *= 1.01;
+        low = s;
+        s *= 1.001;
     }
     None
 }
@@ -448,6 +448,20 @@ mod tests {
         // The pixel of the fold's image radius, 100 (rho_max) = 100 * 2 / (3 sqrt 3) = 38.49, and beyond: no ray.
         assert!(lens.unproject([0.5 + 38.0, 0.5]).is_some());
         assert!(lens.unproject([0.5 + 39.0, 0.5]).is_none());
+    }
+
+    #[test]
+    fn a_brown_conrady_fold_past_89_degrees_still_ends_the_lens() {
+        // k1 = -1e-5: rho = r - 1e-5 r^3 turns at r = 1 / sqrt(3e-5) = 182.6 (89.7 degrees) and comes back to the
+        // principal point at r = sqrt(1e5) = 316: that ray must not project onto the centre.
+        let lens = Lens::new(
+            [100.0, 100.0, 0.0, 0.0],
+            "brown_conrady",
+            &[-1e-5, 0.0, 0.0, 0.0],
+        )
+        .unwrap();
+        assert_eq!(lens.project([1e5_f64.sqrt(), 0.0, 1.0]), None);
+        assert!(lens.project([180.0, 0.0, 1.0]).is_some());
     }
 
     #[test]

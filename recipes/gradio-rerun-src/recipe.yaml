@@ -98,7 +98,7 @@ source:
 
 build:
   # Bump with every patch or build script change (the build string hash does not follow the recipe content).
-  number: 2
+  number: 3
   noarch: python
   script:
     file: build.sh

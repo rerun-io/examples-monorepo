@@ -24,6 +24,7 @@ use crate::contract::Lens;
 /// Largest distance, in image pixels, between where a drawn surface point shows the image and where the lens puts
 /// that point.
 pub const TOLERANCE_PX: f64 = 0.1;
+
 /// Cells along the image's longer side before refinement: fine enough that a domain feature (an image circle inside the
 /// sensor, a corner) spans several cells.
 const BASE_CELLS: f64 = 64.0;
@@ -32,9 +33,26 @@ const BASE_CELLS: f64 = 64.0;
 pub const RIM_CELL_PX: f64 = 1.0;
 /// Halvings of a cut edge when its last valid pixel is searched: 2^-40 of at most a pixel.
 const EDGE_BISECTIONS: u32 = 40;
+/// The largest image side the surface is built for. A logged resolution is data: one past this (or not finite) is
+/// reported instead of meshed, so a corrupt `Pinhole:resolution` cannot exhaust memory or overflow the lattice.
+pub const MAX_IMAGE_SIDE: f64 = 16_384.0;
+
+/// Why an image size has no surface.
+pub(crate) fn check_size(size: [f64; 2]) -> Result<(), String> {
+    if size
+        .iter()
+        .all(|s| s.is_finite() && *s >= 1.0 && *s <= MAX_IMAGE_SIDE)
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "image size {size:?} is outside 1..={MAX_IMAGE_SIDE} pixels a side; no lens surface is drawn"
+        ))
+    }
+}
 
 /// A lens's image surface (see the module docs).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Surface {
     /// Unit ray of each vertex, camera frame (x right, y down, z forward).
     pub rays: Vec<Vec3>,
@@ -44,6 +62,20 @@ pub struct Surface {
     pub triangles: Vec<UVec3>,
     /// The surface's border: closed loops of vertex indices, in winding order.
     pub rims: Vec<Vec<u32>>,
+    /// Bounding box of the rays (the surface at unit distance), camera frame.
+    pub bbox: re_math::BoundingBox,
+}
+
+impl Surface {
+    fn empty() -> Self {
+        Self {
+            rays: Vec::new(),
+            pixels: Vec::new(),
+            triangles: Vec::new(),
+            rims: Vec::new(),
+            bbox: re_math::BoundingBox::nothing(),
+        }
+    }
 }
 
 /// A lattice point: `origin + (x, y) * unit` in pixels. Cell corners, edge midpoints and centres are all lattice points.
@@ -56,6 +88,9 @@ struct Builder<'a> {
     /// Halvings of a base cell down to the finest cell.
     levels: u32,
     rays: HashMap<Key, Option<DVec3>>,
+    /// The optical axis's image position: the lens's domain always holds it, so a cell holding it is refined even when
+    /// none of its samples unprojects (an image circle smaller than a cell).
+    axis: Option<DVec2>,
 }
 
 impl Builder<'_> {
@@ -133,6 +168,10 @@ impl Builder<'_> {
         ];
         let valid = samples.map(|key| self.ray(key).is_some());
         let finest = level == self.levels;
+        let (lo, hi) = (self.pixel(corners[0]), self.pixel(corners[2]));
+        let holds_axis = self
+            .axis
+            .is_some_and(|a| a.x >= lo.x && a.y >= lo.y && a.x <= hi.x && a.y <= hi.y);
         if valid.iter().all(|&v| v) {
             if finest || self.fan_error(corners, centre) <= TOLERANCE_PX {
                 leaves.push(Leaf {
@@ -142,7 +181,7 @@ impl Builder<'_> {
                 });
                 return;
             }
-        } else if !valid.iter().any(|&v| v) {
+        } else if !valid.iter().any(|&v| v) && !holds_axis {
             return;
         } else if finest {
             leaves.push(Leaf {
@@ -179,7 +218,7 @@ impl Builder<'_> {
 }
 
 struct Leaf {
-    /// Top-left, top-right, bottom-right, bottom-left.
+    /// Top-left, top-right, bottom-right, bottom-left; edge midpoints sit between them (`ring`).
     corners: [Key; 4],
     centre: Key,
     /// The lens's domain cuts it (it is a finest cell).
@@ -196,11 +235,16 @@ enum Vertex {
 /// The image surface of `lens` over an image of `size` pixels.
 pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
     re_tracing::profile_function!();
-    let span = DVec2::new(size[0] - 1.0, size[1] - 1.0);
-    let mut surface = Surface::default();
-    if span.x <= 0.0 || span.y <= 0.0 {
+    let mut surface = Surface::empty();
+    if check_size(size).is_err() {
         return surface;
     }
+    // The hull of the texel centres; an image one texel across uses its pixel footprint on that axis instead.
+    let (origin, span) = {
+        let axis = |s: f64| if s >= 2.0 { (0.5, s - 1.0) } else { (0.0, s) };
+        let ((ox, sx), (oy, sy)) = (axis(size[0]), axis(size[1]));
+        (DVec2::new(ox, oy), DVec2::new(sx, sy))
+    };
     let cell_px = span.max_element() / BASE_CELLS;
     let cells = [
         (span.x / cell_px).round().max(1.0),
@@ -210,10 +254,11 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
     let levels = (cell.max_element() / RIM_CELL_PX).log2().ceil().max(0.0) as u32;
     let mut builder = Builder {
         lens,
-        origin: DVec2::splat(0.5),
+        origin,
         unit: cell / f64::from(2_u32 << levels),
         levels,
         rays: HashMap::new(),
+        axis: lens.project([0.0, 0.0, 1.0]).map(DVec2::from),
     };
     let mut leaves = Vec::new();
     let base = builder.size(0);
@@ -226,7 +271,14 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
     // Vertices that other leaves' edges must pass through: every drawn lattice corner.
     let corners: HashSet<Key> = leaves
         .iter()
-        .flat_map(|leaf| leaf.corners)
+        .flat_map(|leaf| {
+            let samples = boundary_samples(leaf.corners);
+            if leaf.cut {
+                samples.to_vec()
+            } else {
+                leaf.corners.to_vec()
+            }
+        })
         .filter(|&key| builder.ray(key).is_some())
         .collect();
     let mut index: HashMap<Vertex, u32> = HashMap::new();
@@ -244,8 +296,10 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
     for leaf in &leaves {
         let mut ring: Vec<u32> = Vec::new();
         if leaf.cut {
-            for k in 0..4 {
-                let (a, b) = (leaf.corners[k], leaf.corners[(k + 1) % 4]);
+            // The cell's eight boundary samples in order; each change of validity between neighbours is cut exactly.
+            let samples = boundary_samples(leaf.corners);
+            for k in 0..8 {
+                let (a, b) = (samples[k], samples[(k + 1) % 8]);
                 let (va, vb) = (builder.ray(a).is_some(), builder.ray(b).is_some());
                 if va {
                     ring.push(vertex(&mut surface, &mut builder, Vertex::Lattice(a)));
@@ -260,10 +314,29 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
                     _ => {}
                 }
             }
-            for k in 1..ring.len().saturating_sub(1) {
-                surface
-                    .triangles
-                    .push(UVec3::new(ring[0], ring[k], ring[k + 1]));
+            if builder.ray(leaf.centre).is_some() {
+                // Around the centre: covers an island whose boundary samples all fail too.
+                if ring.is_empty() {
+                    for corner in leaf.corners {
+                        ring.push(vertex(
+                            &mut surface,
+                            &mut builder,
+                            Vertex::Cut(leaf.centre, corner),
+                        ));
+                    }
+                }
+                let centre = vertex(&mut surface, &mut builder, Vertex::Lattice(leaf.centre));
+                for k in 0..ring.len() {
+                    surface
+                        .triangles
+                        .push(UVec3::new(centre, ring[k], ring[(k + 1) % ring.len()]));
+                }
+            } else {
+                for k in 1..ring.len().saturating_sub(1) {
+                    surface
+                        .triangles
+                        .push(UVec3::new(ring[0], ring[k], ring[k + 1]));
+                }
             }
         } else {
             for k in 0..4 {
@@ -284,7 +357,23 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
         }
     }
     surface.rims = rims(&surface.triangles);
+    surface.bbox = re_math::BoundingBox::from_points(surface.rays.iter().copied());
     surface
+}
+
+/// A cell's eight boundary samples in order: corner, edge midpoint, corner, ...
+fn boundary_samples(corners: [Key; 4]) -> [Key; 8] {
+    let mid = |a: Key, b: Key| (a.0.midpoint(b.0), a.1.midpoint(b.1));
+    [
+        corners[0],
+        mid(corners[0], corners[1]),
+        corners[1],
+        mid(corners[1], corners[2]),
+        corners[2],
+        mid(corners[2], corners[3]),
+        corners[3],
+        mid(corners[3], corners[0]),
+    ]
 }
 
 /// The lattice corners strictly between `a` and `b` on their edge, in order from `a`: a finer neighbour's corners
@@ -344,35 +433,64 @@ fn rims(triangles: &[UVec3]) -> Vec<Vec<u32>> {
 }
 
 /// Built surfaces by lens and image size: a surface is built once per calibration, not every frame (it takes
-/// milliseconds for a 4K fisheye). Entries unused for `EVICT_AFTER_FRAMES` frames are dropped.
-#[derive(Default)]
+/// milliseconds for a 4K fisheye). Entries unused for `EVICT_AFTER_FRAMES` frames are dropped, and the least recently
+/// used go first once all of them exceed `budget` bytes (a calibration that changes over time makes many).
 pub(crate) struct SurfaceCache {
     surfaces: HashMap<(u64, [u64; 2]), (std::sync::Arc<Surface>, u64)>,
     frame: u64,
+    budget: u64,
+    builds: u64,
 }
 
 const EVICT_AFTER_FRAMES: u64 = 600;
 
+impl Default for SurfaceCache {
+    fn default() -> Self {
+        Self {
+            surfaces: HashMap::new(),
+            frame: 0,
+            budget: 512 << 20,
+            builds: 0,
+        }
+    }
+}
+
+fn surface_bytes(surface: &Surface) -> u64 {
+    (surface.rays.len() * (size_of::<Vec3>() + size_of::<DVec2>())
+        + surface.triangles.len() * size_of::<UVec3>()
+        + surface.rims.iter().map(Vec::len).sum::<usize>() * size_of::<u32>()) as u64
+}
+
 impl SurfaceCache {
     pub(crate) fn get(&mut self, lens: &Lens, size: [f64; 2]) -> std::sync::Arc<Surface> {
         let frame = self.frame;
-        let entry = self
-            .surfaces
-            .entry((lens.key(), size.map(f64::to_bits)))
-            .or_insert_with(|| (std::sync::Arc::new(build(lens, size)), frame));
-        entry.1 = frame;
-        entry.0.clone()
+        let key = (lens.key(), size.map(f64::to_bits));
+        if let Some((surface, used)) = self.surfaces.get_mut(&key) {
+            *used = frame;
+            return surface.clone();
+        }
+        let surface = std::sync::Arc::new(build(lens, size));
+        self.builds += 1;
+        self.surfaces.insert(key, (surface.clone(), frame));
+        while self.heap_bytes() > self.budget && self.surfaces.len() > 1 {
+            let oldest = self
+                .surfaces
+                .iter()
+                .filter(|(k, _)| **k != key)
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(oldest) => self.surfaces.remove(&oldest),
+                None => break,
+            };
+        }
+        surface
     }
 
     fn heap_bytes(&self) -> u64 {
         self.surfaces
             .values()
-            .map(|(surface, _)| {
-                (surface.rays.len() * (size_of::<Vec3>() + size_of::<DVec2>())
-                    + surface.triangles.len() * size_of::<UVec3>()
-                    + surface.rims.iter().map(Vec::len).sum::<usize>() * size_of::<u32>())
-                    as u64
-            })
+            .map(|(surface, _)| surface_bytes(surface))
             .sum()
     }
 }
@@ -405,6 +523,12 @@ mod tests {
     use glam::{DVec2, DVec3};
 
     use super::{RIM_CELL_PX, Surface, TOLERANCE_PX, build};
+
+    /// Largest radial depth error of the drawn surface, as a fraction of the image-plane distance: between its vertices a
+    /// triangle lies inside the sphere of rays (0.5 mm at 1 m). Only a viewer away from the camera's centre sees it; the
+    /// refinement for `TOLERANCE_PX` keeps it under this on the real lenses.
+    const DEPTH_TOLERANCE: f64 = 5e-4;
+
     use crate::contract::{Lens, camera_model};
 
     /// What a camera's image looks like on its surface, texel by texel (centre `(i + 0.5, j + 0.5)` in Rerun
@@ -412,11 +536,17 @@ mod tests {
     struct Coverage {
         /// Texels the lens unprojects that no triangle covers.
         valid_missed: usize,
+        /// Of those, the ones more than 0.01 px from the lens's rim (a polygon cannot hold the sliver between a rim
+        /// chord and its arc, about 1e-3 px deep on the real lenses).
+        missed_inside: usize,
         /// Texels the lens does not unproject that a triangle covers.
         invalid_covered: usize,
         valid: usize,
         /// Largest distance between a covered texel's centre and the lens's pixel of the 3D point the mesh draws there.
         worst_px: f64,
+        /// Largest radial depth error of a drawn texel: how far inside the sphere of the image-plane distance it lies,
+        /// as a fraction of that distance (what a viewer off the camera's centre sees).
+        worst_depth: f64,
     }
 
     /// Rasterize every triangle over the texel grid (texture space) and compare with the lens texel by texel.
@@ -452,9 +582,11 @@ mod tests {
         }
         let mut result = Coverage {
             valid_missed: 0,
+            missed_inside: 0,
             invalid_covered: 0,
             valid: 0,
             worst_px: 0.0,
+            worst_depth: 0.0,
         };
         for j in 0..h {
             for i in 0..w {
@@ -462,13 +594,20 @@ mod tests {
                 let valid = lens.unproject(p).is_some();
                 result.valid += usize::from(valid);
                 match (valid, drawn[j * w + i]) {
-                    (true, None) => result.valid_missed += 1,
+                    (true, None) => {
+                        result.valid_missed += 1;
+                        let near_rim = [[0.01, 0.0], [-0.01, 0.0], [0.0, 0.01], [0.0, -0.01]]
+                            .iter()
+                            .any(|[dx, dy]| lens.unproject([p[0] + dx, p[1] + dy]).is_none());
+                        result.missed_inside += usize::from(!near_rim);
+                    }
                     (false, Some(_)) => result.invalid_covered += 1,
                     (true, Some(ray)) => {
                         let shown = lens
                             .project(ray.to_array())
                             .map_or(f64::INFINITY, |q| DVec2::from(q).distance(DVec2::from(p)));
                         result.worst_px = result.worst_px.max(shown);
+                        result.worst_depth = result.worst_depth.max(1.0 - ray.length());
                     }
                     (false, None) => {}
                 }
@@ -499,10 +638,11 @@ mod tests {
             c.invalid_covered
         );
         assert_eq!(
-            c.valid_missed, 0,
+            c.missed_inside, 0,
             "{name}: {} of {} valid texels missing",
-            c.valid_missed, c.valid
+            c.missed_inside, c.valid
         );
+
         assert!(
             c.worst_px <= TOLERANCE_PX,
             "{name}: {} px between shown and true pixel",
@@ -609,6 +749,11 @@ mod tests {
             let lens = Lens::new(k, model, coefficients).unwrap();
             let c = check(name, &lens, size);
             assert!(c.valid > 1000, "{name}: {} valid texels", c.valid);
+            assert!(
+                c.worst_depth < DEPTH_TOLERANCE,
+                "{name}: depth {}",
+                c.worst_depth
+            );
         }
     }
 
@@ -627,6 +772,61 @@ mod tests {
                 "rim vertex at r = {r}, circle {radius}"
             );
         }
+    }
+
+    #[test]
+    fn an_image_circle_smaller_than_a_cell_is_still_drawn() {
+        // Equidistant with f = 1 px: the 180-degree circle is 3.1 px across, inside one 16 px base cell of a 1024 px
+        // image, and no cell corner, edge midpoint or centre (8 px apart) lies in it.
+        let lens = Lens::new([1.0, 1.0, 20.0, 20.0], "kannala_brandt", &[0.0; 4]).unwrap();
+        let surface = build(&lens, [1024.0, 1024.0]);
+        assert!(!surface.triangles.is_empty());
+        check("circle of 3.1 px", &lens, [1024.0, 1024.0]);
+    }
+
+    #[test]
+    fn an_image_one_pixel_across_has_a_surface() {
+        let lens = Lens::new([100.0, 100.0, 0.0, 24.5], "brown_conrady", &[0.0; 4]).unwrap();
+        assert!(!build(&lens, [1.0, 50.0]).triangles.is_empty());
+    }
+
+    #[test]
+    fn a_surface_is_built_once_per_calibration_and_the_cache_keeps_to_its_budget() {
+        let mut cache = super::SurfaceCache::default();
+        let lens = |f: f64| Lens::new([f, f, 99.5, 99.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        for _ in 0..3 {
+            cache.get(&lens(50.0), [200.0, 200.0]);
+        }
+        assert_eq!(cache.builds, 1);
+        cache.get(&lens(50.0), [100.0, 200.0]);
+        assert_eq!(cache.builds, 2, "another image size is another surface");
+        // A calibration changing every frame: the cache stays within its budget.
+        cache.budget = 4 * super::surface_bytes(&build(&lens(50.0), [200.0, 200.0]));
+        for i in 0..20 {
+            cache.get(&lens(50.0 + f64::from(i)), [200.0, 200.0]);
+        }
+        assert!(
+            cache.heap_bytes() <= cache.budget,
+            "{} > {}",
+            cache.heap_bytes(),
+            cache.budget
+        );
+        assert!(cache.surfaces.len() <= 5, "{}", cache.surfaces.len());
+    }
+
+    #[test]
+    fn a_corrupt_resolution_is_refused_not_meshed() {
+        let lens = Lens::new([100.0, 100.0, 50.0, 50.0], "brown_conrady", &[0.0; 4]).unwrap();
+        for size in [
+            [2f64.powi(40), 2f64.powi(40)],
+            [f64::NAN, 10.0],
+            [0.0, 10.0],
+            [-5.0, 10.0],
+        ] {
+            assert!(super::check_size(size).is_err(), "{size:?}");
+            assert!(build(&lens, size).triangles.is_empty(), "{size:?}");
+        }
+        assert!(super::check_size([3840.0, 3840.0]).is_ok());
     }
 
     #[test]
@@ -727,7 +927,7 @@ mod tests {
         let calibration = camera_model(k, model, coefficients).unwrap();
         let [w, h] = size;
         let [nx, ny] = [w, h].map(|side| ((128.0 * side / w.max(h)).round() as u32).max(1));
-        let mut surface = Surface::default();
+        let mut surface = Surface::empty();
         let mut valid = Vec::new();
         for j in 0..=ny {
             for i in 0..=nx {
@@ -765,7 +965,7 @@ mod tests {
     /// Before/after numbers for the validation page, at full resolution:
     /// `cargo test --release -p lens-viewer --lib full_size_report -- --ignored --nocapture`.
     #[test]
-    #[ignore = "a report, at full resolution (minutes in a debug build)"]
+    #[ignore = "full resolution: run with --release (minutes in a debug build)"]
     fn full_size_report() {
         let cases: [Case; 4] = [
             (
@@ -845,7 +1045,7 @@ mod tests {
             ),
         ];
         println!(
-            "| Lens | valid texels | before: missed / drawn outside / worst px | after: missed / drawn outside / worst px | after: triangles, build ms |"
+            "| Lens | valid texels | before: missed / drawn outside / worst px | after: missed / drawn outside / worst px / depth | after: triangles, build ms |"
         );
         for (name, k, model, coefficients, size) in cases {
             let lens = Lens::new(k, model, coefficients).unwrap();
@@ -859,7 +1059,7 @@ mod tests {
             let ms = start.elapsed().as_secs_f64() * 1e3;
             let after = coverage(&lens, &surface, size);
             println!(
-                "| {name} | {} | {} / {} / {:.3} | {} / {} / {:.3} | {}, {ms:.0} |",
+                "| {name} | {} | {} / {} / {:.3} | {} / {} / {:.3} / {:.1e} | {}, {ms:.0} |",
                 after.valid,
                 before.valid_missed,
                 before.invalid_covered,
@@ -867,7 +1067,24 @@ mod tests {
                 after.valid_missed,
                 after.invalid_covered,
                 after.worst_px,
+                after.worst_depth,
                 surface.triangles.len()
+            );
+            assert_eq!(after.invalid_covered, 0, "{name}");
+            assert_eq!(
+                after.missed_inside, 0,
+                "{name}: {} missed",
+                after.missed_inside
+            );
+            assert!(
+                after.worst_px <= TOLERANCE_PX + 1e-3,
+                "{name}: {} px",
+                after.worst_px
+            );
+            assert!(
+                after.worst_depth < DEPTH_TOLERANCE,
+                "{name}: depth {}",
+                after.worst_depth
             );
         }
     }

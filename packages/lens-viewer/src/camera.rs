@@ -32,56 +32,151 @@ pub(crate) enum LensError {
     Contract(#[from] ContractError),
 }
 
-/// The lens of a `Pinhole` (`fx fy cx cy`) from the contract's two Arrow arrays, checked before anything is widened:
-/// one non-null model name, and one non-null list of at most `MAX_COEFFICIENTS` non-null float32 values.
+/// A logged lens's values, checked before anything is widened: one non-null model name, and one non-null list of at
+/// most `MAX_COEFFICIENTS` non-null float32 values.
+pub(crate) struct LensInputs {
+    model: String,
+    coefficients: [f64; MAX_COEFFICIENTS],
+    count: usize,
+}
+
+impl LensInputs {
+    pub(crate) fn from_arrow(
+        model: &dyn Array,
+        coefficients: &dyn Array,
+    ) -> Result<Self, LensError> {
+        let model = model
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or(LensError::Model("not a string"))?;
+        if model.len() != 1 || model.null_count() != 0 {
+            return Err(LensError::Model("not one non-null string"));
+        }
+        let list = coefficients
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .ok_or_else(|| LensError::Coefficients("not a list".to_owned()))?;
+        if list.len() != 1 || list.null_count() != 0 {
+            return Err(LensError::Coefficients("not one non-null list".to_owned()));
+        }
+        let offsets = list.value_offsets();
+        let (start, end) = (offsets[0] as usize, offsets[1] as usize);
+        if end - start > MAX_COEFFICIENTS {
+            return Err(LensError::Coefficients(format!(
+                "{} values, the contract has at most {MAX_COEFFICIENTS}",
+                end - start
+            )));
+        }
+        let values = list
+            .values()
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .ok_or_else(|| LensError::Coefficients("not float32".to_owned()))?;
+        let values = values.slice(start, end - start);
+        if values.null_count() != 0 {
+            return Err(LensError::Coefficients(format!(
+                "{} null values",
+                values.null_count()
+            )));
+        }
+        let mut widened = [0.0; MAX_COEFFICIENTS];
+        for (slot, value) in widened.iter_mut().zip(values.values().iter()) {
+            *slot = f64::from(*value);
+        }
+        Ok(Self {
+            model: model.value(0).to_owned(),
+            coefficients: widened,
+            count: values.len(),
+        })
+    }
+
+    /// The same for the same values bit for bit, with the same `Pinhole` (`fx fy cx cy`).
+    fn key(&self, focal_and_principal_point: [f64; 4]) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.model.hash(&mut hasher);
+        for value in focal_and_principal_point
+            .iter()
+            .chain(&self.coefficients[..self.count])
+        {
+            value.to_bits().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn lens(&self, focal_and_principal_point: [f64; 4]) -> Result<Lens, LensError> {
+        Ok(Lens::new(
+            focal_and_principal_point,
+            &self.model,
+            &self.coefficients[..self.count],
+        )?)
+    }
+}
+
+/// The lens of a `Pinhole` (`fx fy cx cy`) from the contract's two Arrow arrays.
+#[cfg(test)]
 pub(crate) fn lens_from_arrow(
     focal_and_principal_point: [f64; 4],
     model: &dyn Array,
     coefficients: &dyn Array,
 ) -> Result<Lens, LensError> {
-    let model = model
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or(LensError::Model("not a string"))?;
-    if model.len() != 1 || model.null_count() != 0 {
-        return Err(LensError::Model("not one non-null string"));
+    LensInputs::from_arrow(model, coefficients)?.lens(focal_and_principal_point)
+}
+
+/// Parsed lenses by their logged values: a calibration is parsed once (the Brown-Conrady fold search is the costly
+/// part), not on every frame of every view.
+#[derive(Default)]
+pub(crate) struct LensCache {
+    lenses: std::collections::HashMap<u64, Result<Lens, String>>,
+}
+
+impl re_viewer::external::re_viewer_context::Cache for LensCache {
+    fn name(&self) -> &'static str {
+        "LensCache"
     }
-    let list = coefficients
-        .as_any()
-        .downcast_ref::<ListArray>()
-        .ok_or_else(|| LensError::Coefficients("not a list".to_owned()))?;
-    if list.len() != 1 || list.null_count() != 0 {
-        return Err(LensError::Coefficients("not one non-null list".to_owned()));
+
+    fn purge_memory(&mut self) {
+        self.lenses.clear();
     }
-    let offsets = list.value_offsets();
-    let (start, end) = (offsets[0] as usize, offsets[1] as usize);
-    if end - start > MAX_COEFFICIENTS {
-        return Err(LensError::Coefficients(format!(
-            "{} values, the contract has at most {MAX_COEFFICIENTS}",
-            end - start
-        )));
+}
+
+impl re_byte_size::MemUsageTreeCapture for LensCache {
+    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
+        re_byte_size::MemUsageTree::Bytes(
+            (self.lenses.len() * size_of::<(u64, Result<Lens, String>)>()) as u64,
+        )
     }
-    let values = list
-        .values()
-        .as_any()
-        .downcast_ref::<Float32Array>()
-        .ok_or_else(|| LensError::Coefficients("not float32".to_owned()))?;
-    let values = values.slice(start, end - start);
-    if values.null_count() != 0 {
-        return Err(LensError::Coefficients(format!(
-            "{} null values",
-            values.null_count()
-        )));
+}
+
+/// The entity whose `Pinhole` defines each frame, for frames no ancestor of the view's entity defines (found by a
+/// scan of the recording): cleared whenever the recording changes.
+#[derive(Default)]
+pub(crate) struct PinholeIndex {
+    owners: std::collections::HashMap<TransformFrameIdHash, Option<EntityPath>>,
+}
+
+impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
+    fn name(&self) -> &'static str {
+        "LensPinholeIndex"
     }
-    let mut widened = [0.0; MAX_COEFFICIENTS];
-    for (slot, value) in widened.iter_mut().zip(values.values().iter()) {
-        *slot = f64::from(*value);
+
+    fn purge_memory(&mut self) {
+        self.owners.clear();
     }
-    Ok(Lens::new(
-        focal_and_principal_point,
-        model.value(0),
-        &widened[..values.len()],
-    )?)
+
+    fn on_store_events(
+        &mut self,
+        _events: &[&re_viewer::external::re_chunk_store::ChunkStoreEvent],
+        _entity_db: &re_viewer::external::re_entity_db::EntityDb,
+    ) {
+        self.owners.clear();
+    }
+}
+
+impl re_byte_size::MemUsageTreeCapture for PinholeIndex {
+    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
+        re_byte_size::MemUsageTree::Bytes((self.owners.len() * 64) as u64)
+    }
 }
 
 /// The frame a `Pinhole` on `entity` defines: its `child_frame`, else the entity's own.
@@ -122,6 +217,13 @@ pub(crate) fn pinhole_entity(
     {
         return Some(path);
     }
+    let known = ctx
+        .viewer_ctx
+        .store_context
+        .memoizer(|index: &mut PinholeIndex| index.owners.get(&frame).cloned());
+    if let Some(owner) = known {
+        return owner;
+    }
     let mut all: Vec<EntityPath> = ctx
         .recording()
         .storage_engine()
@@ -130,7 +232,11 @@ pub(crate) fn pinhole_entity(
         .into_iter()
         .collect();
     all.sort();
-    all.into_iter().find(defines)
+    let owner = all.into_iter().find(defines);
+    ctx.viewer_ctx
+        .store_context
+        .memoizer(|index: &mut PinholeIndex| index.owners.insert(frame, owner.clone()));
+    owner
 }
 
 /// A lens camera, read from the one entity that logs its `Pinhole`.
@@ -191,17 +297,26 @@ pub(crate) fn camera(
             first(coefficients_id).ok_or_else(|| format!("{entity}: {COEFFICIENTS} missing"))?;
         let focal = k.focal_length_in_pixels();
         let principal = k.principal_point();
-        let lens = lens_from_arrow(
-            [
-                f64::from(focal.x()),
-                f64::from(focal.y()),
-                f64::from(principal.x),
-                f64::from(principal.y),
-            ],
-            &model,
-            &coefficients,
-        )
-        .map_err(|err| format!("{entity}: {err}"))?;
+        let intrinsics = [
+            f64::from(focal.x()),
+            f64::from(focal.y()),
+            f64::from(principal.x),
+            f64::from(principal.y),
+        ];
+        let inputs = LensInputs::from_arrow(&model, &coefficients)
+            .map_err(|err| format!("{entity}: {err}"))?;
+        let key = inputs.key(intrinsics);
+        let lens = ctx
+            .viewer_ctx
+            .store_context
+            .memoizer(|cache: &mut LensCache| {
+                cache
+                    .lenses
+                    .entry(key)
+                    .or_insert_with(|| inputs.lens(intrinsics).map_err(|err| err.to_string()))
+                    .clone()
+            })
+            .map_err(|err| format!("{entity}: {err}"))?;
         let resolution = first(resolution_id)
             .and_then(|a| Resolution::from_arrow(&a).ok())
             .and_then(|r| r.first().copied());
