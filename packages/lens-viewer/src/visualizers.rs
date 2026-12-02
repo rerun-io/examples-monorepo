@@ -298,7 +298,13 @@ impl VisualizerSystem for LensPoints3D {
                         let points = run
                             .into_iter()
                             .map(|[u, v]| Vec3::new(u as f32, v as f32, 0.0));
-                        batch.add_strip(points).color(color).radius(LINE_RADIUS);
+                        // A connection belongs to no single keypoint: hovering or clicking it means the whole
+                        // entity (u64::MAX is "all instances" in Rerun's picking ids), which outlines every keypoint.
+                        batch
+                            .add_strip(points)
+                            .color(color)
+                            .radius(LINE_RADIUS)
+                            .picking_instance_id(PickingLayerInstanceId(u64::MAX));
                     }
                 }
             }
