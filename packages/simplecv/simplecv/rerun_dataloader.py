@@ -16,6 +16,7 @@ TODO(rerun#upstream): delete this module once the dataloader decodes video fast 
 survive ``decode_threads > 1``.
 """
 
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
@@ -276,7 +277,7 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
         wanted: set[int] = {requests[position].output_row_indices[0] for position in group} & set(fetched.rows)
         if not wanted:
             return
-        built: _StreamDecoder = self._decoders.decoder(fetched.packets[0])
+        built: _StreamDecoder = self._decoders.decoder(segment, fetched.packets[0])
         decoder: VideoPacketDecoder = built.decoder
         frames: dict[int, RawFrame] = {}
         for rows, packets in fetched.windows():
@@ -284,7 +285,7 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
             frames.update((rows[i], frame) for i, frame in window.items())
         if missing := wanted - frames.keys():
             raise ValueError(f"{segment}: the decoder returned no frame for {len(missing)} wanted samples")
-        self._decoders.check(segment, next(iter(frames.values())))
+        self._decoders.check(segment, next(iter(frames.values())), built.stream)
         images: dict[int, NetImage] = self._to_images(frames, built.stream)
         for position in group:
             request: DecodeRequest = requests[position]
@@ -371,10 +372,14 @@ class _FetchedPackets:
 
 
 class _StreamDecoder(NamedTuple):
-    """A packet decoder and the stream format it was built for (``_Decoders.check`` may forget the current one meanwhile)."""
+    """A packet decoder and the format of the stream it was built for."""
 
     decoder: VideoPacketDecoder
     stream: StreamFormat
+
+
+FORMATS_KEPT: int = 1024
+"""Segments whose probed stream format a column keeps (a probe is one CPU decode of a keyframe)."""
 
 
 class _Decoders:
@@ -384,15 +389,15 @@ class _Decoders:
     frame size (ARKitScenes mixes 1920x1440 and 1440x1920), so decoders are not reused across segments. A fresh decoder still
     reuses an NVDEC session, from torchcodec's own cache, keyed by the stream's real format (as fast as reuse on GSI).
 
-    The stream's format comes from ``simplecv.nvdec_color.probe_stream`` once (NVDEC needs the size and pixel format up front;
-    the colour converts each frame right, see ``rgb_from_frame``); every run checks its frames (``check``). Nothing here survives
-    pickling: a copy in another process probes again.
+    Each segment is its own stream: one codec does not fix the colour range, matrix or size. Its format comes from
+    ``simplecv.nvdec_color.probe_stream`` on its first keyframe (NVDEC needs the size and pixel format up front; ``rgb_from_frame``
+    needs the range and matrix), kept per segment. Nothing here survives pickling: a copy in another process probes again.
     """
 
     def __init__(self, codec: CatalogCodecName, device: torch.device) -> None:
         self.codec: CatalogCodecName = codec
         self.device: torch.device = device
-        self.stream: StreamFormat | None = None
+        self._formats: OrderedDict[str, StreamFormat] = OrderedDict()
 
     def __getstate__(self) -> tuple[CatalogCodecName, torch.device]:
         return self.codec, self.device
@@ -400,19 +405,24 @@ class _Decoders:
     def __setstate__(self, state: tuple[CatalogCodecName, torch.device]) -> None:
         self.__init__(*state)
 
-    def decoder(self, keyframe: EncodedSample) -> "_StreamDecoder":
-        """A packet decoder on the device for the stream that ``keyframe`` opens (its format probed the first time)."""
+    def decoder(self, segment: str, keyframe: EncodedSample) -> _StreamDecoder:
+        """A packet decoder on the device for ``segment``'s stream, which ``keyframe`` opens (probed the first time it is seen)."""
         if self.device.type == "cuda":
             from simplecv.video_io import bind_cuda_device
 
             bind_cuda_device(str(self.device))
-        if self.stream is None:
-            self.stream = probe_stream(self.codec, memoryview(keyframe))
-        return _StreamDecoder(VideoPacketDecoder(self.stream.codec_parameters(self.codec), str(self.device)), self.stream)
+        stream: StreamFormat | None = self._formats.get(segment)
+        if stream is None:
+            stream = probe_stream(self.codec, memoryview(keyframe))
+            self._formats[segment] = stream
+            while len(self._formats) > FORMATS_KEPT:
+                self._formats.popitem(last=False)
+        self._formats.move_to_end(segment)
+        return _StreamDecoder(VideoPacketDecoder(stream.codec_parameters(self.codec), str(self.device)), stream)
 
-    def check(self, segment: str, frame: RawFrame) -> None:
-        """Raise if ``frame`` was decoded on the CPU; forget the format if the stream's bit depth differs, so the next run probes again."""
+    def check(self, segment: str, frame: RawFrame, stream: StreamFormat) -> None:
+        """Raise if ``frame`` was decoded on the CPU, or if its bit depth is not the one probed for its stream."""
         if self.device.type == "cuda" and frame.storage_cuda is None:
-            raise RuntimeError(f"{segment}: torchcodec decoded on the CPU although {self.device} was asked for ({self.stream})")
-        if self.stream is not None and frame.bit_depth != self.stream.bit_depth:
-            self.stream = None
+            raise RuntimeError(f"{segment}: torchcodec decoded on the CPU although {self.device} was asked for ({stream})")
+        if frame.bit_depth != stream.bit_depth:
+            raise ValueError(f"{segment}: a {frame.bit_depth}-bit frame in a stream probed as {stream.bit_depth}-bit ({stream})")
