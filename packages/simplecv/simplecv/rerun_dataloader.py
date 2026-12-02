@@ -16,11 +16,14 @@ TODO(rerun#upstream): delete this module once the dataloader decodes video fast 
 survive ``decode_threads > 1``.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from fractions import Fraction
 from itertools import groupby
+from threading import Lock
 from time import perf_counter
-from typing import Generic, Literal, TypeAlias, TypeVar
+from typing import Generic, Literal, NamedTuple, TypeAlias, TypeVar
 
 import numpy as np
 import pyarrow as pa
@@ -30,10 +33,11 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, FieldBatch, VideoFrameDecoder, Yuv420Frame
 from torch import Tensor
+from torchcodec.decoders import ColorConverter, Packet, RawFrame, VideoCodecParameters, VideoPacketDecoder
 
 from simplecv.catalog_video import packet_views
-from simplecv.catalog_video_codec import CatalogCodecName, wrap_mp4
-from simplecv.catalog_video_reader import MP4_FPS, ChunkedVideoDecoder, open_decoders
+from simplecv.catalog_video_codec import CatalogCodecName
+from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
 
 TimedeltaNs: TypeAlias = Shaped[ndarray, " n_samples"]
 """Catalog index values in timeline order, preserving the timeline dtype."""
@@ -214,12 +218,21 @@ class KeyedVideoFrameDecoder(VideoFrameDecoder[Literal["yuv420p"]]):
         ]
 
 
-class KeyedBatchNvdecDecoder(ColumnDecoder[Tensor]):
+FramesRgb: TypeAlias = UInt8[Tensor, "n 3 h w"]
+"""Decoded frames, channels-first RGB on the decoder's device."""
+NetImages: TypeAlias = Shaped[Tensor, "n *image"]
+"""``transform``'s output for ``n`` frames (the RGB frames themselves without one)."""
+NetImage: TypeAlias = Shaped[Tensor, "*image"]
+"""One frame of it, the value ``KeyedBatchNvdecDecoder`` returns."""
+
+
+class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
     """Decode the GOP windows the dataloader fetched (NVDEC on a ``cuda`` device); each value names its segment and integer index.
 
     It declares the ``is_keyframe`` sibling as ``VideoFrameDecoder`` does, so the loader fetches each sample's window from its prior
-    keyframe through the sample, each GOP once per block. Per segment of a block the union of those windows becomes one MP4 (every
-    window opens on a keyframe), decoded by one decoder. It never queries the catalog and holds no ``DatasetEntry``, so it pickles.
+    keyframe through the sample, each GOP once per block. Per segment of a block, each contiguous run of those windows goes through
+    ``decode_window`` on a reused torchcodec ``VideoPacketDecoder``, one access unit per packet: no container, no PyAV. It never
+    queries the catalog and holds no ``DatasetEntry``, so it pickles (the decoders stay behind and are rebuilt in the new process).
     A request whose window does not start at a keyframe (a sample before the stream's first keyframe) decodes to None.
     """
 
@@ -231,67 +244,200 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[Tensor]):
         device: torch.device,
         *,
         max_frames_per_call: int | None = None,
-        transform: Callable[[UInt8[Tensor, "n 3 h w"]], Tensor] | None = None,
+        transform: Callable[[FramesRgb], NetImages] | None = None,
     ) -> None:
         """Args:
         codec: Codec of the column's samples.
         device: ``cuda`` decodes on NVDEC.
-        max_frames_per_call: Frames per decode call (None: one call per segment run); bounds the RGB peak before ``transform``.
-        transform: Applied on the device to each decoded slice (``n 3 h w`` uint8); its output's first dimension must stay ``n``.
+        max_frames_per_call: Frames converted to RGB at once; bounds the RGB peak before ``transform``.
+        transform: Applied on the device to each converted slice (``n 3 h w`` uint8); its output's first dimension must stay ``n``.
         """
         if max_frames_per_call is not None and max_frames_per_call < 1:
             raise ValueError("max_frames_per_call must be positive")
-        self.codec: CatalogCodecName = codec
         self.device: torch.device = device
         self.max_frames: int | None = max_frames_per_call
-        self.transform: Callable[[UInt8[Tensor, "n 3 h w"]], Tensor] | None = transform
-        self._fallback_said: bool = False
+        self.transform: Callable[[FramesRgb], NetImages] | None = transform
+        self._pool: _DecoderPool = _DecoderPool(codec, device)
 
-    # pyrefly: ignore  # bad-override — the base decodes to Tensor; the dataloader only moves the value into the sample dict.
-    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[Tensor] | None]:
-        """One decoder per segment run of ``requests`` (they arrive grouped by segment)."""
-        decoded: list[KeyedFrame[Tensor] | None] = [None] * len(requests)
+    # pyrefly: ignore  # bad-override — the base decodes to the image; the dataloader only moves the value into the sample dict.
+    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[NetImage] | None]:
+        """One decode pass per segment run of ``requests`` (they arrive grouped by segment)."""
+        decoded: list[KeyedFrame[NetImage] | None] = [None] * len(requests)
         for _, run in groupby(range(len(requests)), key=lambda position: requests[position].segment_id):
             group: list[int] = [position for position in run if requests[position].starts_at_keyframe]
             if group:
                 self._decode_segment(batch, requests, group, decoded)
         return decoded
 
-    def _decode_segment(self, batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int], decoded: list[KeyedFrame[Tensor] | None]) -> None:
-        from torchcodec.decoders import VideoDecoder
+    def _decode_segment(self, batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int], decoded: list[KeyedFrame[NetImage] | None]) -> None:
+        segment: str = requests[group[0]].segment_id
+        fetched: _FetchedPackets = _FetchedPackets.of(batch, requests, group)
+        wanted: set[int] = {requests[position].output_row_indices[0] for position in group} & set(fetched.rows)
+        if not wanted:
+            return
+        frames: dict[int, RawFrame] = {}
+        with self._pool.decoder(fetched.packets[0]) as session:
+            for rows, packets in fetched.windows():
+                window: dict[int, RawFrame] = decode_window(session.decoder, packets, keep={i for i, row in enumerate(rows) if row in wanted})
+                frames.update((rows[i], frame) for i, frame in window.items())
+            if missing := wanted - frames.keys():
+                raise ValueError(f"{segment}: the decoder returned no frame for {len(missing)} wanted samples")
+            self._pool.check(segment, next(iter(frames.values())))
+            images: dict[int, NetImage] = self._to_images(session.converter, frames)
+        for position in group:
+            request: DecodeRequest = requests[position]
+            if request.output_row_indices[0] in images:
+                decoded[position] = KeyedFrame(segment_id=segment, index=int(request.index_value), image=images[request.output_row_indices[0]])
 
+    def _to_images(self, converter: ColorConverter, frames: dict[int, RawFrame]) -> dict[int, NetImage]:
+        """RGB on the device, ``max_frames`` at a time, through ``transform``."""
+        rows: list[int] = sorted(frames)
+        step: int = self.max_frames or len(rows)
+        images: dict[int, NetImage] = {}
+        for at in range(0, len(rows), step):
+            part: list[int] = rows[at : at + step]
+            rgb: FramesRgb = torch.stack([converter.convert(frames[row]).data for row in part])
+            out: NetImages = self.transform(rgb) if self.transform is not None else rgb
+            images.update(zip(part, out.unbind(0), strict=True))
+        return images
+
+
+EncodedSample: TypeAlias = UInt8[ndarray, " b"]
+"""One access unit of the video column, viewed in its Arrow buffer."""
+_DISCARD: int = 4
+"""FFmpeg's ``AV_PKT_FLAG_DISCARD``: torchcodec decodes the packet (later frames reference it) but never maps or copies its frame.
+Without it every lead-in frame is copied out of the NVDEC surface: GSI DetNet loads 19 % fewer images per second (2026-12-02)."""
+
+
+def decode_window(decoder: VideoPacketDecoder, packets: Sequence[EncodedSample], keep: set[int]) -> dict[int, RawFrame]:
+    """Decode one window from its keyframe, as after a seek: every packet, then drain and reset.
+
+    Args:
+        decoder: A packet decoder of the window's stream; left reset for the next window.
+        packets: The window's access units in decode order, the first a keyframe.
+        keep: Indices into ``packets`` whose frames are wanted; the others are decoded (later frames reference them) but discarded.
+
+    Returns:
+        The kept frames, keyed by their packet's index.
+    """
+    frames: list[RawFrame] = []
+    for index, sample in enumerate(packets):
+        frames += decoder.decode(Packet.from_bytes(memoryview(sample), pts=index, flags=0 if index in keep else _DISCARD))
+    frames += decoder.drain()
+    decoder.reset()
+    kept: dict[int, RawFrame] = {}
+    for frame in frames:
+        if frame.pts is None:
+            raise ValueError("the decoder returned a frame without the pts of its packet")
+        kept[frame.pts] = frame
+    return kept
+
+
+@dataclass(frozen=True, slots=True)
+class _FetchedPackets:
+    """One segment's fetched rows that hold a sample, in timeline order, with their access units."""
+
+    rows: list[int]
+    """Batch rows, ascending."""
+    packets: list[EncodedSample]
+    """The access unit of each row."""
+    window_starts: set[int]
+    """Rows where a request's window opens (on a keyframe)."""
+
+    @staticmethod
+    def of(batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int]) -> "_FetchedPackets":
         rows: list[int] = sorted({row for position in group for row in requests[position].decode_row_indices})
         window_starts: set[int] = {requests[position].decode_row_indices[0] for position in group}
         column: pa.Array = batch.rows(rows[0], rows[-1] + 1).take(pa.array([row - rows[0] for row in rows], type=pa.int64()))
         # Rows another field of the block needed carry no sample of this one.
         present: Bool[ndarray, " r"] = np.asarray(column.is_valid()) & (np.diff(np.asarray(column.offsets, dtype=np.int64)) > 0)
         kept: list[int] = [row for row, ok in zip(rows, present.tolist(), strict=True) if ok]
-        samples: list[UInt8[ndarray, " b"]] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
-        if len(samples) != len(kept) or not kept or kept[0] not in window_starts:
-            raise ValueError(f"{requests[group[0]].segment_id}: the fetched windows hold {len(samples)} samples for {len(kept)} rows and must open on a keyframe")
-        position_of: dict[int, int] = {row: position for position, row in enumerate(kept)}
-        wanted: list[tuple[int, int]] = [(p, position_of[requests[p].output_row_indices[0]]) for p in group if requests[p].output_row_indices[0] in position_of]
-        if not wanted:
-            return
+        packets: list[EncodedSample] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
+        if len(packets) != len(kept) or not kept or kept[0] not in window_starts:
+            raise ValueError(f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows and must open on a keyframe")
+        return _FetchedPackets(kept, packets, window_starts)
+
+    def windows(self) -> Iterator[tuple[list[int], list[EncodedSample]]]:
+        """Contiguous runs of rows, each from a window start: where rows were not fetched the next run opens on a keyframe."""
+        breaks: list[int] = [i for i in range(1, len(self.rows)) if self.rows[i] != self.rows[i - 1] + 1]
+        for first, end in zip([0, *breaks], [*breaks, len(self.rows)], strict=True):
+            if self.rows[first] not in self.window_starts:
+                raise ValueError(f"fetched rows resume at row {self.rows[first]}, which opens no window")
+            yield self.rows[first:end], self.packets[first:end]
+
+
+class _StreamFormat(NamedTuple):
+    """What NVDEC needs before the first packet: the stream's frame size and pixel format."""
+
+    width: int
+    height: int
+    pixel_format: str
+    bit_depth: int
+    """Compared, with the size, against every run's frames."""
+
+
+@dataclass(slots=True)
+class _Session:
+    """A reusable packet decoder (its NVDEC session) and the colour converter for its frames."""
+
+    decoder: VideoPacketDecoder
+    converter: ColorConverter
+    stream_format: _StreamFormat
+    """The format the decoder was built for."""
+
+
+class _DecoderPool:
+    """Idle packet decoders of one column, by stream format; thread-safe, dropped on pickling.
+
+    NVDEC needs the frame size and pixel format up front: without them torchcodec picks no NVDEC surface format and decodes on the
+    CPU, silently. So the format is read once from a keyframe (``probe``), every run checks its frames against it (``check``), and a
+    frame decoded on the CPU raises.
+    """
+
+    def __init__(self, codec: CatalogCodecName, device: torch.device) -> None:
+        self.codec: CatalogCodecName = codec
+        self.device: torch.device = device
+        self.stream_format: _StreamFormat | None = None
+        self._idle: dict[_StreamFormat, list[_Session]] = {}
+        self._lock: Lock = Lock()
+
+    def __getstate__(self) -> tuple[CatalogCodecName, torch.device]:
+        return self.codec, self.device
+
+    def __setstate__(self, state: tuple[CatalogCodecName, torch.device]) -> None:
+        self.__init__(*state)
+
+    @contextmanager
+    def decoder(self, keyframe: EncodedSample) -> Iterator[_Session]:
+        """An idle decoder for the stream's format (probed from ``keyframe`` the first time), returned to the pool afterwards."""
         if self.device.type == "cuda":
             from simplecv.video_io import bind_cuda_device
 
             bind_cuda_device(str(self.device))
-        mp4: bytes = wrap_mp4(samples, [row in window_starts for row in kept], MP4_FPS, codec=self.codec)
-        decoder = VideoDecoder(mp4, device=str(self.device), seek_mode="exact", num_ffmpeg_threads=0)
-        frames: list[int] = sorted({frame for _, frame in wanted})
-        step: int = self.max_frames or len(frames)
-        images: dict[int, Tensor] = {}
-        for first in range(0, len(frames), step):
-            part: list[int] = frames[first : first + step]
-            nchw: Tensor = decoder.get_frames_at(part).data
-            if self.transform is not None:
-                nchw = self.transform(nchw)
-            images.update(zip(part, nchw.unbind(0), strict=True))
-        # torchcodec decodes on the CPU by itself when NVDEC cannot (no libnvcuvid, an unsupported stream): never silently.
-        if decoder.cpu_fallback and not self._fallback_said:
-            self._fallback_said = True
-            print(f"simplecv: {requests[group[0]].segment_id} decodes on the CPU although {self.device} was asked for: {decoder.cpu_fallback}", flush=True)
-        for position, frame in wanted:
-            request: DecodeRequest = requests[position]
-            decoded[position] = KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=images[frame])
+        if self.stream_format is None:
+            self.stream_format = self.probe(keyframe)
+        stream_format: _StreamFormat = self.stream_format
+        with self._lock:
+            idle: list[_Session] = self._idle.get(stream_format, [])
+            session: _Session | None = idle.pop() if idle else None
+        if session is None:
+            parameters = VideoCodecParameters(
+                self.codec, time_base=Fraction(1, 1), width=stream_format.width, height=stream_format.height, pixel_format=stream_format.pixel_format
+            )
+            session = _Session(VideoPacketDecoder(parameters, str(self.device)), ColorConverter(str(self.device)), stream_format)
+        yield session
+        with self._lock:
+            self._idle.setdefault(stream_format, []).append(session)
+
+    def probe(self, keyframe: EncodedSample) -> _StreamFormat:
+        """The stream's format, from one CPU decode of a keyframe (never a training frame)."""
+        probe = VideoPacketDecoder(VideoCodecParameters(self.codec, time_base=Fraction(1, 1)), "cpu")
+        frame: RawFrame = decode_window(probe, [keyframe], keep={0})[0]
+        return _StreamFormat(frame.width, frame.height, frame.pixel_format, frame.bit_depth)
+
+    def check(self, segment: str, frame: RawFrame) -> None:
+        """Raise if ``frame`` was decoded on the CPU; forget the format if the stream changed it, so the next run probes again."""
+        if self.device.type == "cuda" and frame.storage_cuda is None:
+            raise RuntimeError(f"{segment}: torchcodec decoded on the CPU although {self.device} was asked for ({self.stream_format})")
+        if self.stream_format is not None and (frame.width, frame.height, frame.bit_depth) != (self.stream_format.width, self.stream_format.height, self.stream_format.bit_depth):
+            self.stream_format = None
