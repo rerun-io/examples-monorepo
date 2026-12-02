@@ -356,3 +356,50 @@ def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer
     assert len(cxs) > 0, "hovering the point changed nothing in the 3D view"
     span: int = max(int(np.ptp(cxs)), int(np.ptp(cys)))
     assert span > 300, f"the hover marks only {span} px of the 3D view: no ray from the lens camera through the hovered point"
+
+
+def test_hovering_a_point_in_3d_outlines_it_in_the_lens_pane(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Hovering a point in the 3D view outlines the same point in every view that shows it, the lens pane included (stock
+    Points3D draws the hover outline; the lens pane must too)."""
+    from canonical_viewer.pixels import ViewerUi
+
+    points = "/world/points"
+    pane = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", points],
+        background=[0, 0, 0],
+        overrides={points: rrb.Visualizer("LensPoints3D")},
+    )
+    world = rrb.Spatial3DView(
+        origin="/world",
+        contents=[points],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -1.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
+    )
+    scene: Path = tmp_path / "outline.rrd"
+    rec = rr.RecordingStream("lens-outline", recording_id="lens-outline")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log(points, rr.Points3D([[-0.3, 0.0, 1.0], [0.3, 0.0, 1.0]], colors=[[0, 255, 0]], radii=[-6.0]), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(pane, world), collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "outline-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        first: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "outline-0.png")
+        half: int = first.shape[1] // 2
+        away: UInt8[np.ndarray, "h w 3"] = ui.hover(1850.0, 150.0, tmp_path / "outline-away.png")
+        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80)
+        green[:, :half] = False
+        green[:70] = False
+        ys, xs = np.nonzero(green)
+        assert len(xs) > 0, "the 3D view draws no points"
+        right: Bool[np.ndarray, "n"] = xs > np.median(xs)
+        on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(np.median(xs[right])), float(np.median(ys[right])), tmp_path / "outline-on.png")
+
+    # Only the pane changes there: no tooltip reaches the left half (it opens beside the pointer, in the 3D view).
+    changed: int = int((np.abs(on[70:-60, : half - 5].astype(int) - away[70:-60, : half - 5].astype(int)).sum(axis=2) > 30).sum())
+    assert changed > 20, f"hovering the point in 3D changed {changed} px of the lens pane: no outline on the same point"
