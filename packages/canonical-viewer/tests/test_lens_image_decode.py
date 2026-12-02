@@ -8,7 +8,8 @@ The surface's centre shows the image's centre texel.
 - a sample that does not decode shows the grey placeholder and reports the error on the view;
 - a 16-bit grey image (which the mesh cannot sample) shows the placeholder and reports it, and the viewer stays up;
 - an image moved inside the pinhole's 2D space is not drawn on the lens surface, and that is reported;
-- without a logged resolution the decoded image's size is the camera's (not twice an off-centre principal point);
+- without a logged resolution the decoded image's size is the camera's (not twice an off-centre principal point), and
+  a sample that does not decode reports its decoder error, not a size guessed before decoding;
 - the image sits where its camera's frustum is drawn, a blueprint override of the frustum's distance included.
 """
 
@@ -94,7 +95,7 @@ def reports(viewer: ViewerClient, view: rrb.View, timeout_s: float = 10.0) -> li
 
 def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_path: Path) -> None:
     behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
-    names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "cornered", "near", "far"]
+    names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "cornered", "broken", "near", "far"]
     views: dict[str, rrb.Spatial3DView] = {
         name: rrb.Spatial3DView(
             origin=f"/{name}",
@@ -125,7 +126,7 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     for name in names:
         if name == "unsized":
             camera(rec, f"/{name}/cam", principal_point=(49.5, 99.5), resolution=False)
-        elif name == "cornered":
+        elif name in ("cornered", "broken"):
             # No resolution and the principal point at the image's corner: twice it is no size at all.
             camera(rec, f"/{name}/cam", principal_point=(0.0, 0.0), resolution=False)
         else:
@@ -137,7 +138,8 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     for frame, colour in ((1, (255, 0, 0)), (2, (0, 0, 255))):
         rec.set_time("frame", sequence=frame)
         rec.log("/sequence/cam/image", rr.EncodedImage(contents=png(colour), media_type="image/png"))
-    rec.log("/corrupt/cam/image", rr.EncodedImage(contents=b"\x89PNG\r\n\x1a\n not an image", media_type="image/png"), static=True)
+    for name in ("corrupt", "broken"):
+        rec.log(f"/{name}/cam/image", rr.EncodedImage(contents=b"\x89PNG\r\n\x1a\n not an image", media_type="image/png"), static=True)
     rec.log("/grey16/cam/image", rr.EncodedImage(contents=grey16_png(), media_type="image/png"), static=True)
     rec.log("/moved/cam/image", rr.Transform3D(translation=[60.0, 0.0, 0.0]), static=True)
     rec.log("/moved/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
@@ -171,6 +173,9 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
             failures.append(f"unsized: the optical axis shows {axis}, not the image's left part: the image size is wrong")
         if red_pixels(shots["cornered"]) < 500:
             failures.append("cornered: an image without a resolution whose principal point is at (0, 0) is not drawn")
+        broken: list[str] = reports(viewer, views["broken"])
+        if not any("/broken/cam/image" in r for r in broken) or any("image size" in r for r in broken):
+            failures.append(f"broken: an undecodable image without a resolution must report its decoder error ({broken})")
         near, far = red_pixels(shots["near"]), red_pixels(shots["far"])
         if not (near > 500 and 3.0 < far / max(near, 1) < 5.0):
             failures.append(f"image area {near} px at the logged distance 1, {far} px at the frustum's override 2: it must grow 4x")

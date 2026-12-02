@@ -469,10 +469,21 @@ impl LensImage<'_> {
         }
 
         let (texture, state) = decode();
+        // The decoder's state is settled first: an image without a logged resolution has no extent until a frame decodes.
+        match &state {
+            FrameState::Ready { stale: true, .. }
+            | FrameState::Waiting { poll: true }
+            | FrameState::Failed { poll: true, .. } => ctx.egui_ctx().request_repaint(),
+            _ => {}
+        }
+        if let FrameState::Failed { message, .. } = &state {
+            report(format!("{entity}: {message}"));
+        }
         // Without a logged resolution, the decoded image's size is the camera's.
         let size = match &texture {
-            Some(texture) if !camera.size_logged => texture.width_height().map(f64::from),
-            _ => camera.size,
+            _ if camera.size_logged => camera.size,
+            Some(texture) => texture.width_height().map(f64::from),
+            None => return,
         };
         if let Err(err) = crate::surface::check_size(size) {
             return report(format!("{entity}: {err}"));
@@ -488,10 +499,7 @@ impl LensImage<'_> {
             return;
         }
         let (texture, look) = match (texture, state) {
-            (Some(texture), FrameState::Ready { stale, far }) => {
-                if stale {
-                    ctx.egui_ctx().request_repaint();
-                }
+            (Some(texture), FrameState::Ready { far, .. }) => {
                 if mesh_can_sample(texture.format()) {
                     (
                         Some(texture),
@@ -505,20 +513,7 @@ impl LensImage<'_> {
                     (None, Look::Placeholder)
                 }
             }
-            (_, FrameState::Waiting { poll }) => {
-                if poll {
-                    ctx.egui_ctx().request_repaint();
-                }
-                (None, Look::Placeholder)
-            }
-            (_, FrameState::Failed { message, poll }) => {
-                if poll {
-                    ctx.egui_ctx().request_repaint();
-                }
-                report(format!("{entity}: {message}"));
-                (None, Look::Placeholder)
-            }
-            (None, FrameState::Ready { .. }) => (None, Look::Placeholder),
+            _ => (None, Look::Placeholder),
         };
         let render_ctx = ctx.viewer_ctx.render_ctx();
         let texture = texture.unwrap_or_else(|| {
