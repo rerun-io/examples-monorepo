@@ -346,3 +346,9 @@ def test_output_beneath_the_raw_root_is_refused(tmp_path: Path, monkeypatch: pyt
 def test_default_root_is_the_dataset_directory_under_the_raw_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_RAW_ROOT", "/raw")
     assert HocapConfig().root == Path("/raw/hocap")
+
+
+def test_the_table_card_leaves_out_hand_meshes_and_object_models(tmp_path: Path) -> None:
+    card = HocapConfig(root=tmp_path).setup().table_blueprint()
+    for view in writing.blueprint_views(card):
+        assert {"- /world/gt/hands/left/mesh", "- /world/gt/hands/right/mesh", "- /world/gt/objects/**"} <= set(view.contents)  # type: ignore[arg-type]

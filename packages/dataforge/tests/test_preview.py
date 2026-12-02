@@ -1,0 +1,180 @@
+"""The preview layer: window and camera rules, the card moved under /preview, the copy rules, and one segment end to end."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pytest
+
+pytest.importorskip("rerun.catalog", reason="catalog dependencies are optional outside the dataforge catalog environment")
+
+import rerun as rr  # noqa: E402
+import rerun.blueprint as rrb  # noqa: E402
+from rerun.chunk import Chunk, RrdReader  # noqa: E402
+from rerun.server import Server  # noqa: E402
+
+from dataforge import blueprints, preview, schema  # noqa: E402
+from dataforge.logging_toolkit import log_rig_node  # noqa: E402
+from dataforge.writing import blueprint_views, recording_to  # noqa: E402
+
+FRAME_NS: int = 100_000_000
+"""Ten frames per second."""
+
+
+def times(count: int) -> rr.TimeColumn:
+    return rr.TimeColumn(schema.TIMELINE, duration=(np.arange(count, dtype=np.int64) * FRAME_NS).astype("timedelta64[ns]"))
+
+
+def test_a_short_segment_is_whole_and_a_long_one_keeps_its_middle() -> None:
+    assert preview.window(0, 10_000_000_000) == (0, 10_000_000_001)
+    assert preview.window(0, 15_000_000_000) == (0, 15_000_000_001), "a segment of exactly the window keeps its last sample"
+    assert preview.window(0, 100_000_000_000) == (42_500_000_000, 57_500_000_000)
+
+
+def test_the_camera_is_the_reference_of_the_ego_rig_else_of_rig_0_and_rgb_beats_grayscale() -> None:
+    videos: set[tuple[int, int]] = {(0, 0), (0, 1), (2, 0), (2, 1)}
+    assert preview.choose_camera({0: {"reference": "cam_01"}}, {}, videos) == preview.PreviewCamera(0, 1)
+    assert preview.choose_camera({0: {"reference": "cam_01"}, 2: {"kind": "ego", "reference": "cam_00"}}, {}, videos) == preview.PreviewCamera(2, 0)
+    gray: dict[tuple[int, int], str] = {(0, 0): "grayscale", (0, 1): "rgb"}
+    assert preview.choose_camera({0: {"reference": "cam_00"}}, gray, videos) == preview.PreviewCamera(0, 1)
+    assert preview.choose_camera({0: {"reference": "imu_00"}}, {}, videos) == preview.PreviewCamera(0, 0), (
+        "a sensor reference falls back to the first video"
+    )
+    with pytest.raises(ValueError, match="no camera with a video"):
+        preview.choose_camera({}, {}, {(1, 0)})
+
+
+def test_a_square_camera_is_fitted_into_the_preview_frame_and_padded() -> None:
+    image: preview.ImageMap = preview.ImageMap.fit(512.0, 512.0)
+    assert (image.fitted, image.offset) == ((270, 270), (105, 0))
+    pinhole: Chunk = Chunk.from_columns(
+        "/cam",
+        indexes=[],
+        columns=rr.Pinhole.columns(image_from_camera=[np.array([[512.0, 0, 256], [0, 512, 256], [0, 0, 1]])], resolution=[[512, 512]]),
+    )
+    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), image)
+    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([270, 0, 0, 0, 270, 0, 240, 135, 1])
+    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
+
+
+def card() -> rrb.Blueprint:
+    return blueprints.exoego_table_blueprint(
+        rrb.Spatial3DView(
+            origin="/world/rig_00",
+            contents=["+ /world/**", "- /world/rig_00/cam_00/pinhole/video/**"],
+            overrides={"/world/trail": rr.LineStrips3D.from_fields(radii=0.01)},
+        ),
+        blueprints.camera_view("front", 0, 0, contents=[schema.video_path(0, 0), "/world/rig_00/cam_00/pinhole/keypoints", "/world/hands"]),
+    )
+
+
+def test_the_card_moves_under_preview_and_its_pane_plays_the_preview_video() -> None:
+    scene, pane = blueprint_views(preview.preview_card(card()))
+    assert (str(scene.origin), scene.contents) == (
+        "/preview/world/rig_00",
+        ["+ /preview/world/**", "- /preview/world/rig_00/cam_00/pinhole/video/**"],
+    )
+    assert set(scene.visualizer_overrides) == {"/preview/world/trail"}
+    assert str(pane.origin) == preview.PINHOLE
+    assert pane.contents == [f"{preview.PINHOLE}/keypoints", "/preview/world/hands", f"+ {preview.VIDEO}"], "the source video is not on the card"
+    assert str(blueprint_views(card())[0].origin) == "/world/rig_00", "the dataset's own card is untouched"
+
+
+def batch_of(chunks: list[Chunk]) -> pa.RecordBatch:
+    (chunk,) = chunks
+    return chunk.to_record_batch()
+
+
+def test_the_window_rows_move_to_preview_time_and_frames_follow_their_entities() -> None:
+    points: Chunk = Chunk.from_columns("/world/hands", indexes=[times(20)], columns=rr.Points3D.columns(positions=np.zeros((20, 3), np.float32)))
+    kept: pa.RecordBatch = batch_of(preview.copy_window(points, "/preview/world/hands", 5 * FRAME_NS, 15 * FRAME_NS))
+    assert kept.column(preview.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist() == [i * FRAME_NS for i in range(5, 15)], "every row of the window"
+    assert schema.TIMELINE not in kept.schema.names
+    pose: Chunk = Chunk.from_columns(
+        "/world/rig_01", indexes=[times(20)], columns=rr.Transform3D.columns(translation=np.zeros((20, 3)), parent_frame=["tf#/world/rig_00"] * 20)
+    )
+    moved: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 0, 20 * FRAME_NS))
+    assert set(moved.column("Transform3D:parent_frame").flatten().to_pylist()) == {"tf#/preview/world/rig_00"}
+    seeded: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 5 * FRAME_NS, 15 * FRAME_NS, seed=2 * FRAME_NS))
+    assert seeded.column(preview.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist()[:2] == [5 * FRAME_NS, 5 * FRAME_NS], (
+        "the latest row before the window starts it"
+    )
+    assert preview.window_seeds([pose], 5 * FRAME_NS) == {preview.seed_key(pose): 4 * FRAME_NS}
+    static: Chunk = Chunk.from_columns("/world/object", indexes=[], columns=rr.Asset3D.columns(blob=[np.zeros(16, np.uint8)]))
+    assert batch_of(preview.copy_window(static, "/preview/world/object", 0, FRAME_NS)).num_rows == 1, "static rows stay static"
+
+
+SAMPLES: int = 40
+"""Source frames, 4 s at 10 fps; H.264 with a keyframe every 7."""
+
+
+def write_segment(path: Path, tmp_path: Path) -> None:
+    """Two rigs: rig_00 a static exo camera; rig_01 the moving ego rig whose reference is a grayscale cam_00 beside an RGB cam_01."""
+    source: Path = tmp_path / "source.h264"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10", "-frames:v", str(SAMPLES),
+         "-c:v", "libx264", "-g", "7", "-bf", "0", "-pix_fmt", "yuv420p", "-bsf:v", "h264_mp4toannexb", "-f", "h264", str(source)],
+        check=True,
+    )  # fmt: skip
+    data: bytes = source.read_bytes()
+    starts: list[int] = [i for i in range(len(data) - 4) if data[i : i + 4] == b"\x00\x00\x00\x01" and data[i + 4] & 0x1F in (7, 1)]
+    frames: list[bytes] = [data[a:b] for a, b in zip(starts, [*starts[1:], len(data)], strict=True)]
+    assert len(frames) == SAMPLES
+    with recording_to(path, recording_id="test__seg") as recording:
+        for rig, kind in ((0, "exo"), (1, "ego")):
+            log_rig_node(recording, rig, reference=schema.CAM0_REFERENCE, num_cameras=2, kind=kind)
+            for cam in (0, 1):
+                recording.log(
+                    schema.cam_path(rig, cam),
+                    rr.AnyValues(kind="grayscale" if cam == 0 else "rgb"),
+                    rr.Transform3D(translation=[0.1 * cam, 0, 0]),
+                    static=True,
+                )
+                recording.log(schema.pinhole_path(rig, cam), rr.Pinhole(focal_length=200.0, width=320, height=180), static=True)
+                recording.log(schema.video_path(rig, cam), rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
+                recording.send_columns(
+                    schema.video_path(rig, cam),
+                    indexes=[times(SAMPLES)],
+                    columns=rr.VideoStream.columns(sample=[np.frombuffer(f, np.uint8) for f in frames], is_keyframe=np.arange(SAMPLES) % 7 == 0),
+                )
+        recording.send_columns(
+            schema.rig_path(1), indexes=[times(SAMPLES)], columns=rr.Transform3D.columns(translation=np.tile([0.0, 0.0, 1.0], (SAMPLES, 1)))
+        )
+        recording.send_columns("/world/hands", indexes=[times(SAMPLES)], columns=rr.Points3D.columns(positions=np.ones((SAMPLES, 3), np.float32)))
+        recording.send_columns(
+            f"{schema.pinhole_path(1, 1)}/keypoints",
+            indexes=[times(SAMPLES)],
+            columns=rr.Points2D.columns(positions=np.full((SAMPLES, 2), 160.0, np.float32)),
+        )
+
+
+@pytest.mark.integration
+def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
+    base: Path = tmp_path / "base.rrd"
+    write_segment(base, tmp_path)
+    with Server(port=0) as server:
+        entry = server.client().create_dataset("test")
+        entry.register([base.as_uri()], layer_name="base").wait()
+        target: Path = tmp_path / "preview" / "test__seg.rrd"
+        result: preview.PreviewResult = preview.build_preview([base], "test__seg", target, card())
+        entry.register([target.as_uri()], layer_name="preview").wait()
+        assert preview.has_preview(entry)
+        properties: dict = entry.segment_table().to_arrow_table().select(["property:preview:source_camera", "property:preview:width"]).to_pylist()[0]
+    assert result.camera == preview.PreviewCamera(1, 1), "the ego rig's RGB camera, its reference being grayscale"
+    assert (result.lo_ns, result.hi_ns, result.frames, result.size) == (0, (SAMPLES - 1) * FRAME_NS + 1, SAMPLES, (480, 270))
+    assert properties == {"property:preview:source_camera": [schema.video_path(1, 1)], "property:preview:width": [480]}
+    reader: RrdReader = RrdReader(target)
+    chunks: list[Chunk] = list(reader.stream(store=reader.recordings()[0]).to_chunks())
+    paths: set[str] = {str(chunk.entity_path) for chunk in chunks}
+    assert all(path.startswith("/preview") or path == "/__properties/preview" for path in paths)
+    assert {preview.VIDEO, f"{preview.PINHOLE}/keypoints", "/preview/world/rig_01", "/preview/world/hands"} <= paths
+    assert {name for chunk in chunks for name in chunk.timeline_names} == {preview.PREVIEW_TIMELINE}, "only the window, on its own timeline"
+    pinhole: pa.RecordBatch = next(
+        c.to_record_batch() for c in chunks if str(c.entity_path) == preview.PINHOLE and "Pinhole:resolution" in c.to_record_batch().schema.names
+    )
+    assert pinhole.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
+    keypoints: pa.RecordBatch = next(c.to_record_batch() for c in chunks if str(c.entity_path) == f"{preview.PINHOLE}/keypoints")
+    assert set(keypoints.column("Points2D:positions").flatten().flatten().to_pylist()) == {240.0}, "2D children scale with the image"

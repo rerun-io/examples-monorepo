@@ -98,8 +98,13 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         ``--sequences subject_<n>`` downloads and converts it, and deleting ``files`` frees its archive.
         """
         tree = HfApi().list_repo_tree(SOURCE_REPO, repo_type="dataset", revision=SOURCE_REVISION)
-        subjects: list[RepoFile] = [info for info in tree if isinstance(info, RepoFile) and info.path.startswith("subject_") and info.path.endswith(".zip")]
-        return [RemoteSequence(info.path.removesuffix(".zip"), info.size, (info.path,)) for info in sorted(subjects, key=lambda info: int(info.path[8:-4]))]
+        subjects: list[RepoFile] = [
+            info for info in tree if isinstance(info, RepoFile) and info.path.startswith("subject_") and info.path.endswith(".zip")
+        ]
+        return [
+            RemoteSequence(info.path.removesuffix(".zip"), info.size, (info.path,))
+            for info in sorted(subjects, key=lambda info: int(info.path[8:-4]))
+        ]
 
     def sequence_keys(self) -> list[str]:
         """Sorted ``subject/sequence`` keys of poses.zip, narrowed to ``config.sequences`` (keys or subjects) when set."""
@@ -109,7 +114,9 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             return keys
         missing: list[str] = [sel for sel in selected if not any(key == sel or key.startswith(f"{sel}/") for key in keys)]
         if missing:
-            raise ValueError(f"{self.config.command}: unknown sequence(s) {sorted(missing)}; see `dataforge-download {self.config.command} --list-remote`")
+            raise ValueError(
+                f"{self.config.command}: unknown sequence(s) {sorted(missing)}; see `dataforge-download {self.config.command} --list-remote`"
+            )
         return [key for key in keys if key in selected or key.split("/")[0] in selected]
 
     def discover(self) -> list[tuple[SequenceIdentity, str]]:
@@ -171,14 +178,17 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
+        """The scene and the HoloLens pane with hand skeletons only: per-frame hand meshes and textured object models are
+        most of what a card would load, so they stay in the full view."""
+        no_meshes: list[str] = [*(f"- {schema.hand_mesh_path(side)}" for side in ("left", "right")), "- /world/gt/objects/**"]
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name="Scene",
                 origin="/world",
-                contents=[*world_contents(), *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
+                contents=[*world_contents(), *no_meshes, *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
                 eye_controls=SCENE_EYE,
             ),
-            blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=pane_contents(EGO_RIG)),
+            blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=[*pane_contents(EGO_RIG), *no_meshes]),
         )
 
     def table_fields(self) -> writing.TableFields:

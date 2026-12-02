@@ -118,7 +118,10 @@ def unknown_table_columns(published: PublishedColumns, columns: Sequence[str]) -
 
 def episode_table_fields(*names: str) -> TableFields:
     """Cards and table both show ``property:episode:<name>`` for each of ``names``, then the frame count."""
-    fields: tuple[TableField, ...] = (*(TableField(f"property:episode:{name}", name) for name in names), TableField("property:capture:num_frames", "frames"))
+    fields: tuple[TableField, ...] = (
+        *(TableField(f"property:episode:{name}", name) for name in names),
+        TableField("property:capture:num_frames", "frames"),
+    )
     return TableFields(cards=fields, table=fields)
 
 
@@ -138,7 +141,7 @@ def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
 
 
 def save_table_blueprint(
-    blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str]
+    blueprint: rrb.Blueprint, target: Path, *, timeline: str, fields: TableFields, columns: Sequence[str], loop: bool = False
 ) -> PublishedColumns:
     """Write a Rerun 0.41 segment-table blueprint: the views plus the ``/table`` entities.
 
@@ -155,14 +158,18 @@ def save_table_blueprint(
         timeline: Timeline the previews play on.
         fields: Columns each layout shows by default; see ``TableFields``.
         columns: Every column of the segment table at publish time; see ``published_columns``.
+        loop: Previews play from the start of ``timeline`` on their own (a short preview layer), instead of waiting paused.
 
     Returns:
         The columns the blueprint names, for a check against the table after publication (``unknown_table_columns``).
     """
     target.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_write(target) as temp_path, RecordingStream._from_native(
-        bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
-    ) as stream:
+    with (
+        atomic_write(target) as temp_path,
+        RecordingStream._from_native(
+            bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
+        ) as stream,
+    ):
         stream.save(str(temp_path))
         stream.set_time("blueprint", sequence=0)
         blueprint._log_to_stream(stream)
@@ -179,17 +186,27 @@ def save_table_blueprint(
                 stream.log(f"{prefix}/{rr.escape_entity_path_part(field.column)}", rrb.experimental.TableColumn(visible=True, name=field.name))
             for column in hidden:
                 stream.log(f"{prefix}/{rr.escape_entity_path_part(column)}", rrb.experimental.TableColumn(visible=False))
-        stream.log("/table", rrb.experimental.PreviewsConfig(timeline=timeline))
+        stream.log(
+            "/table",
+            rrb.experimental.PreviewsConfig(timeline=timeline, play_state="Playing", start_point=0.0)
+            if loop
+            else rrb.experimental.PreviewsConfig(timeline=timeline),
+        )
         if published.sort_by is not None:
             stream.log("/table", rrb.experimental.TableBlueprint(sort_by=rrb.table.SortBy(published.sort_by, direction="Ascending")))
-        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)]))
+        stream.log(
+            "/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)])
+        )
         stream.log(
             "/table/layouts/cards",
             rrb.experimental.CardLayout(
-                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
+                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)],
+                title="property:RecordingInfo:name",
+                link=SEGMENT_LINK_COLUMN,
             ),
         )
     return published
+
 
 APPLICATION_ID: str = "dataforge"
 """Rerun application id of every recording this package writes; one package, one app."""

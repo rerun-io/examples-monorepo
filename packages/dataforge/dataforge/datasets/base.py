@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -32,6 +32,9 @@ from dataforge import paths, video_encoding, writing
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import SequenceTimer
 from dataforge.writing import TableFields
+
+if TYPE_CHECKING:  # dataforge.preview loads the video stack, which no dataset import may pull in
+    from dataforge.preview import PreviewCamera
 
 RUN_ENVIRONMENT: tuple[str, ...] = (*paths.ENVIRONMENT, *video_encoding.ENVIRONMENT)
 """The environment variables a conversion reads (output and raw roots, the encoder's ffmpeg and session cap): a layer's
@@ -259,6 +262,8 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     optimized_layers: ClassVar[tuple[str, ...]] = ()
     """Small columnar layers compacted before publication; mesh layers must keep their boundaries."""
+    preview_camera: ClassVar[PreviewCamera | None] = None
+    """Camera whose video the ``preview`` layer plays; None lets ``preview.choose_camera`` pick it per segment."""
 
     @contextmanager
     def layer_recording(
