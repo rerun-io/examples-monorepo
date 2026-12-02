@@ -24,7 +24,28 @@ pub const EXTENSION: Extension = Extension {
     register,
 };
 
+/// The lens of a 2D view's camera, for the renderer (3D content drawn into the view goes through it).
+fn view_lens(
+    ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
+    query: &re_viewer::external::re_chunk_store::LatestAtQuery,
+    frame: re_sdk_types::TransformFrameIdHash,
+    origin: &re_viewer::external::re_log_types::EntityPath,
+) -> Option<re_viewer::external::re_renderer::GpuLens> {
+    let entity = camera::pinhole_entity(ctx, query, frame, origin)?;
+    let camera = camera::camera(ctx, query, &entity, None)?.ok()?;
+    let [intrinsics, size_model, params0, params1, params2, view] = camera.lens.gpu(camera.size)?;
+    Some(re_viewer::external::re_renderer::GpuLens {
+        intrinsics,
+        size_model,
+        params0,
+        params1,
+        params2,
+        view,
+    })
+}
+
 fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
+    re_viewer::external::re_view_spatial::set_lens_provider(view_lens);
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial2DView::identifier(),
         |registrator| {

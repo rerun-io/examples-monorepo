@@ -38,6 +38,8 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.44.0-proxy-slow-reader.patch",
     # Extension visualizers report their 3D bounds (scene framing, double-click focus), as the built-in ones do.
     "patches/re_view_spatial-0.44.0-export-visualizer-data.patch",
+    # 3D content in a 2D camera view goes through the camera's lens in the point and line shaders (lens extension).
+    "patches/rerun-0.44.0-lens-2d.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 FINGERPRINT_FILE: str = ".prepared-sha256"

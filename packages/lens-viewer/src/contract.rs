@@ -20,7 +20,7 @@
 //! (calibration + 0.5). [`camera_model`] stays in the calibration's own convention, for comparison with the writers.
 
 use kornia_staging_3d::camera::{
-    BrownConrady, CameraModelKind, DoubleSphere, Fisheye624, InvalidCalibration, Mei, MeiDistortion,
+    BrownConrady, CameraModelKind, DoubleSphere, Fisheye624, InvalidCalibration, KannalaBrandt4, Mei, MeiDistortion,
 };
 
 /// Rerun image coordinate minus calibration coordinate of the same point: pixel centres move from `i` to `i + 0.5`.
@@ -87,6 +87,37 @@ impl Lens {
         Some([u + PIXEL_CENTER_OFFSET, v + PIXEL_CENTER_OFFSET])
     }
 
+    /// The lens packed for the GPU (`re_renderer::GpuLens`): model 1 is the Kannala–Brandt family. `None` for a
+    /// model the shaders do not have yet.
+    pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 6]> {
+        let (intrinsics, k, p, s, theta_max) = match &self.calibration {
+            CameraModelKind::Kb4(m) => {
+                let q = m.params();
+                ([q[0], q[1], q[2], q[3]], [q[4], q[5], q[6], q[7], 0.0, 0.0], [0.0; 2], [0.0; 4], m.max_angle())
+            }
+            CameraModelKind::Fisheye624(m) => {
+                let q = m.params();
+                (
+                    [q[0], q[1], q[2], q[3]],
+                    [q[4], q[5], q[6], q[7], q[8], q[9]],
+                    [q[10], q[11]],
+                    [q[12], q[13], q[14], q[15]],
+                    m.max_angle(),
+                )
+            }
+            _ => return None,
+        };
+        let f = |v: f64| v as f32;
+        Some([
+            intrinsics.map(f),
+            [f(size[0]), f(size[1]), 1.0, f(theta_max)],
+            [f(k[0]), f(k[1]), f(k[2]), f(k[3])],
+            [f(k[4]), f(k[5]), f(p[0]), f(p[1])],
+            s.map(f),
+            [0.0; 4],
+        ])
+    }
+
     /// The camera-frame ray through a Rerun image position; `None` outside the lens's domain.
     pub fn unproject(&self, pixel: [f64; 2]) -> Option<[f64; 3]> {
         let ray = self
@@ -127,6 +158,13 @@ pub fn camera_model(
             let mut c = [0.0; 8];
             c[..coefficients.len()].copy_from_slice(coefficients);
             let [k1, k2, k3, k4, k5, k6, p1, p2] = c;
+            // Four angular terms only: KB4, whose branch runs to its own end (up to pi), so a lens wider than 180
+            // degrees keeps its outer ring (TartanAir 195, TUM-VI). Fisheye62 stops at 90 degrees.
+            if [k5, k6, p1, p2] == [0.0; 4] {
+                return KannalaBrandt4::new([fx, fy, cx, cy, k1, k2, k3, k4])
+                    .map(CameraModelKind::Kb4)
+                    .map_err(invalid);
+            }
             // Fisheye62's p1 acts on x, as kornia's tangential_x_y.
             Fisheye624::fisheye62([fx, fy, cx, cy], [k1, k2, k3, k4, k5, k6], [p1, p2])
                 .map(CameraModelKind::Fisheye624)

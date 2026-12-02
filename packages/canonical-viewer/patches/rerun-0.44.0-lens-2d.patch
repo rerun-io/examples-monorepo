@@ -1,0 +1,604 @@
+diff --git a/crates/ui_tools/re_renderer/shader/global_bindings.wgsl b/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
+index 75a1662..3c83ed3 100644
+--- a/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
++++ b/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
+@@ -1,3 +1,12 @@
++struct GpuLens {
++    intrinsics: vec4f,  // fx fy cx cy (calibration pixels, centres at integers)
++    size_model: vec4f,  // width height model theta_max
++    params0: vec4f,     // k1 k2 k3 k4
++    params1: vec4f,     // k5 k6 p_x p_y
++    params2: vec4f,     // s1 s2 s3 s4
++    view: vec4f,
++};
++
+ struct FrameUniformBuffer {
+     /// Copy this into a local before you read a column from it.
+     /// Safari can't compile a column read straight from a uniform `mat4x3f` ("no member named 'xyz' in 'PackedVec3<float>'").
+@@ -38,6 +47,8 @@ struct FrameUniformBuffer {
+     /// Focal length in pixels: `framebuffer_resolution / (2 * tan_half_fov)`.
+     /// Zero for orthographic projection.
+     focal_length_in_pixels: vec2f,
++
++    lens: GpuLens,
+ };
+ 
+ @group(0) @binding(0)
+diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
+index 2de188a..3f842de 100644
+--- a/crates/ui_tools/re_renderer/shader/lines.wgsl
++++ b/crates/ui_tools/re_renderer/shader/lines.wgsl
+@@ -6,6 +6,7 @@
+ #import <./utils/size.wgsl>
+ #import <./utils/srgb.wgsl>
+ #import <./utils/depth_offset.wgsl>
++#import <./utils/lens.wgsl>
+ 
+ @group(1) @binding(0)
+ var position_texture: texture_2d<f32>;
+@@ -34,7 +35,11 @@ struct BatchUniformBuffer {
+     depth_offset: f32,
+     triangle_cap_length_factor: f32,
+     triangle_cap_width_factor: f32,
++    flags: u32,
+ };
++
++// Per-batch flags. See lines.rs#gpu_data::BatchUniformBuffer::flags
++const BATCH_FLAG_LENS_WARP: u32 = 1u;
+ @group(2) @binding(0)
+ var<uniform> batch: BatchUniformBuffer;
+ 
+@@ -115,6 +120,8 @@ fn read_strip_data(idx: u32) -> LineStripData {
+ struct PositionData {
+     pos: vec3f,
+     strip_index: u32,
++    lens_ok: bool,
++    lens_range: f32,
+ }
+ 
+ // Read and unpack position data at a given location
+@@ -127,6 +134,15 @@ fn read_position_data(idx: u32) -> PositionData {
+     let pos_4d = batch.world_from_obj * vec4f(raw_data.xyz, 1.0);
+     data.pos = pos_4d.xyz / pos_4d.w;
+     data.strip_index = bitcast<u32>(raw_data.w);
++    data.lens_ok = true;
++    data.lens_range = 0.0;
++    // 3D content in a 2D lens view: the skeleton goes through the lens first; widths and caps are spanned after.
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && data.strip_index != 0xFFFFFFFFu {
++        data.lens_range = lens_range(data.pos);
++        let warp = lens_warp(data.pos);
++        data.pos = warp.pos;
++        data.lens_ok = warp.ok;
++    }
+     return data;
+ }
+ 
+@@ -196,6 +212,21 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // Data valid for the entire strip that this vertex belongs to.
+     let strip_data = read_strip_data(pos_data_current.strip_index);
+ 
++    // A lens view draws a piece only when both of its ends are inside the lens's field and the image.
++    var lens_piece_ok = pos_data_quad_begin.lens_ok && pos_data_quad_end.lens_ok;
++    if is_cap_triangle {
++        if is_right_triangle {
++            lens_piece_ok = pos_data_quad_before.lens_ok && pos_data_quad_begin.lens_ok;
++        } else {
++            lens_piece_ok = pos_data_quad_end.lens_ok && pos_data_quad_after.lens_ok;
++        }
++    }
++    if !lens_piece_ok {
++        var out: VertexOut;
++        out.position = vec4f(0.0, 0.0, 2.0, 1.0);
++        return out;
++    }
++
+     // Compute quad_dir & correct center_position for triangle caps.
+     var quad_dir: vec3f;
+     var is_at_pointy_arrow_end = false;
+@@ -230,6 +261,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     let camera_distance = max(dot(center_position - frame.camera_position, frame.camera_forward), 0.0);
+     let world_scale_factor = average_scale_from_transform(batch.world_from_obj); // TODO(andreas): somewhat costly, should precompute this
+     var strip_radius = unresolved_size_to_world(strip_data.unresolved_radius, camera_distance, world_scale_factor);
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && strip_data.unresolved_radius > 0.0 {
++        // A radius in metres: as wide as at its true range, not at the warped depth.
++        let f = 0.5 * (frame.lens.intrinsics.x + frame.lens.intrinsics.y);
++        strip_radius *= 500.0 * camera_distance / (f * max(pos_data_current.lens_range, 1e-6));
++    }
+ 
+     // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
+     var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
+diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
+index 6440a63..12d5df5 100644
+--- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
++++ b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
+@@ -5,6 +5,7 @@
+ #import <./utils/size.wgsl>
+ #import <./utils/sphere_quad.wgsl>
+ #import <./utils/depth_offset.wgsl>
++#import <./utils/lens.wgsl>
+ 
+ @group(1) @binding(0)
+ var position_data_texture: texture_2d<f32>;
+@@ -47,6 +48,7 @@ const FLAG_ENABLE_SHADING: u32 = 1u;
+ const FLAG_DRAW_AS_CIRCLES: u32 = 2u;
+ const FLAG_PREMULTIPLIED_ALPHA: u32 = 4u;
+ const FLAG_ENABLE_INDEX_LOOKUP: u32 = 8u;
++const FLAG_LENS_WARP: u32 = 16u;
+ 
+ struct VertexOut {
+     @builtin(position)
+@@ -125,7 +127,23 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     }
+ 
+     // Read point data (valid for the entire quad)
+-    let point_data = read_data(point_idx);
++    var point_data = read_data(point_idx);
++
++    // 3D content in a 2D lens view: move the centre through the lens before spanning the quad, so the quad, its
++    // coverage maths, picking and outlines all work around the lens position.
++    let lens_warped = has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active();
++    var lens_range_m = 0.0;
++    if lens_warped {
++        lens_range_m = lens_range(point_data.pos);
++        let warp = lens_warp(point_data.pos);
++        if !warp.ok {
++            // Outside the lens's field or the image: no fragments.
++            var out: VertexOut;
++            out.position = vec4f(0.0, 0.0, 2.0, 1.0);
++            return out;
++        }
++        point_data.pos = warp.pos;
++    }
+ 
+     // Span quad
+     // The pixel size formula `pixel_world_size_from_camera_distance` is derived from
+@@ -133,10 +151,15 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // camera forward axis.
+     let camera_distance = dot(point_data.pos - frame.camera_position, frame.camera_forward);
+     let world_scale_factor = average_scale_from_transform(batch.world_from_obj); // TODO(andreas): somewhat costly, should precompute this
+-    let world_radius = unresolved_size_to_world(point_data.unresolved_radius, camera_distance, world_scale_factor) +
+-                       world_size_from_point_size(draw_data.radius_boost_in_ui_points, camera_distance);
++    var world_radius = unresolved_size_to_world(point_data.unresolved_radius, camera_distance, world_scale_factor);
++    if lens_warped && point_data.unresolved_radius > 0.0 {
++        // A radius in metres: as big as at its true range, not at the warped depth.
++        let f = 0.5 * (frame.lens.intrinsics.x + frame.lens.intrinsics.y);
++        world_radius *= 500.0 * camera_distance / (f * max(lens_range_m, 1e-6));
++    }
++    world_radius += world_size_from_point_size(draw_data.radius_boost_in_ui_points, camera_distance);
+     let quad = sphere_or_circle_quad_span(vertex_idx, point_data.pos, world_radius,
+-                                             has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES));
++                                             lens_warped || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES));
+ 
+     // Output, transform to projection space and done.
+     var out: VertexOut;
+@@ -152,7 +175,7 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+ }
+ 
+ fn coverage(world_position: vec3f, radius: f32, point_center: vec3f, quad_offset_from_center: vec3f) -> f32 {
+-    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES) {
++    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES | FLAG_LENS_WARP) {
+         return circle_quad_coverage(quad_offset_from_center, radius);
+     } else {
+         return sphere_quad_coverage(world_position, radius, point_center);
+diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
+new file mode 100644
+index 0000000..2b05dd3
+--- /dev/null
++++ b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
+@@ -0,0 +1,82 @@
++#import <../global_bindings.wgsl>
++
++// 3D content in a 2D camera view, through the camera's lens (frame.lens; model 0 = no lens).
++//
++// The 2D view's "world" is the stock affine copy of the camera's 3D frame (re_tf, image plane at 500 m):
++//   x2d = cx + fx/500 X,  y2d = cy + fy/500 Y,  z2d = f/500 Z - f   (f = (fx + fy) / 2)
++// and its eye sits at (cx, cy, -f). `lens_warp` undoes the affine, projects the metric camera point through the lens,
++// and puts the vertex back on the eye's line through that lens pixel, at a depth that grows with the point's range
++// r = |P|. Range orders surfaces at every angle off the axis (a ray past 90 degrees has Z < 0) and stays in front of
++// the image plane for any r.
++
++const LENS_MODEL_NONE: f32 = 0.0;
++const LENS_MODEL_KB: f32 = 1.0;
++
++struct LensWarp {
++    pos: vec3f,
++    ok: bool,
++}
++
++fn lens_active() -> bool {
++    return frame.lens.size_model.z != LENS_MODEL_NONE;
++}
++
++// Rerun image position (calibration + 0.5) of a camera-frame point; z = 1 when valid.
++fn lens_project(p: vec3f) -> vec3f {
++    let lens = frame.lens;
++    let r = length(p.xy);
++    if r == 0.0 && p.z <= 0.0 {
++        return vec3f(0.0);
++    }
++    let theta = atan2(r, p.z);
++    if !(theta <= lens.size_model.w) {
++        return vec3f(0.0);
++    }
++    let t2 = theta * theta;
++    let k = lens.params0;
++    let k56 = lens.params1;
++    let poly = 1.0 + t2 * (k.x + t2 * (k.y + t2 * (k.z + t2 * (k.w + t2 * (k56.x + t2 * k56.y)))));
++    var a = 0.0;
++    var b = 0.0;
++    if r > 0.0 {
++        let s = poly * theta / r;
++        a = s * p.x;
++        b = s * p.y;
++    }
++    let px = k56.z;
++    let py = k56.w;
++    let s = lens.params2;
++    let rr = a * a + b * b;
++    let temp = 2.0 * (a * px + b * py);
++    let u = a + temp * a + rr * px + s.x * rr + s.y * rr * rr;
++    let v = b + temp * b + rr * py + s.z * rr + s.w * rr * rr;
++    let i = lens.intrinsics;
++    return vec3f(i.x * u + i.z + 0.5, i.y * v + i.w + 0.5, 1.0);
++}
++
++// A 2D-view position of 3D content moved to where the lens puts it.
++// `ok` is false outside the lens's field or outside the image.
++fn lens_warp(pos_2d: vec3f) -> LensWarp {
++    let lens = frame.lens;
++    let i = lens.intrinsics;
++    let f = 0.5 * (i.x + i.y);
++    let metric = vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f);
++    var out: LensWarp;
++    let uv = lens_project(metric);
++    let w = lens.size_model.x;
++    let h = lens.size_model.y;
++    out.ok = uv.z > 0.0 && uv.x >= 0.0 && uv.x <= w && uv.y >= 0.0 && uv.y <= h;
++    // Range -> view depth: increasing, in (0, 499) m, so always between the eye and the image plane.
++    let range = length(metric);
++    let depth = f / 500.0 * (499.0 * range / (range + 50.0));
++    let c = vec2f(i.z, i.w);
++    out.pos = vec3f(c + (uv.xy - c) * (depth / f), depth - f);
++    return out;
++}
++
++// Metric range of a warped vertex's original point, for metric sizes: pixels = metres * f / range.
++fn lens_range(pos_2d: vec3f) -> f32 {
++    let i = frame.lens.intrinsics;
++    let f = 0.5 * (i.x + i.y);
++    return length(vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f));
++}
+diff --git a/crates/ui_tools/re_renderer/src/global_bindings.rs b/crates/ui_tools/re_renderer/src/global_bindings.rs
+index 1750ddc..acf6a2d 100644
+--- a/crates/ui_tools/re_renderer/src/global_bindings.rs
++++ b/crates/ui_tools/re_renderer/src/global_bindings.rs
+@@ -51,8 +51,38 @@ pub struct FrameUniformBuffer {
+     ///
+     /// Zero for orthographic projection.
+     pub focal_length_in_pixels: glam::Vec2,
++
++    /// The lens of a 2D camera view (all zero: no lens). See [`GpuLens`].
++    pub lens: GpuLens,
++
++    /// Uniform buffers are a multiple of 256 bytes.
++    pub _lens_padding: [wgpu_buffer_types::PaddingRow; 10],
+ }
+ 
++/// A camera lens for 3D content drawn into a 2D camera view, packed in vec4s for uniform-buffer layout rules.
++///
++/// Model 0 is "no lens". Model 1 is the Kannala–Brandt family (KB4, Fisheye62, Fisheye624):
++/// `theta = atan2(|xy|, z)`, radial polynomial in theta up to `theta_max`, then tangential and thin-prism terms.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug, PartialEq, Zeroable, Pod)]
++pub struct GpuLens {
++    /// `fx, fy, cx, cy` of the camera's pinhole (calibration pixel convention, centres at integers).
++    pub intrinsics: [f32; 4],
++    /// `width, height, model, theta_max`.
++    pub size_model: [f32; 4],
++    /// `k1, k2, k3, k4`.
++    pub params0: [f32; 4],
++    /// `k5, k6, p_x, p_y`.
++    pub params1: [f32; 4],
++    /// `s1, s2, s3, s4`.
++    pub params2: [f32; 4],
++    /// `(fx + fy) / 2` (the 2D view's eye distance), unused.
++    pub view: [f32; 4],
++}
++
++static_assertions::const_assert_eq!(std::mem::size_of::<GpuLens>(), 96);
++static_assertions::const_assert_eq!(std::mem::size_of::<FrameUniformBuffer>(), 512);
++
+ /// Global bindings which are always available on bind group 0 for all [`crate::renderer::Renderer`].
+ pub struct GlobalBindings {
+     pub layout: GpuBindGroupLayoutHandle,
+diff --git a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
+index 1cb1d58..e50d001 100644
+--- a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
++++ b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
+@@ -243,6 +243,13 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         self
+     }
+ 
++    /// 3D content in a 2D camera view: draw the batch through the view's lens.
++    #[inline]
++    pub fn lens_warp(mut self, lens_warp: bool) -> Self {
++        self.batch_mut().lens_warp = lens_warp;
++        self
++    }
++
+     /// Sets the depth offset for the entire batch.
+     #[inline]
+     pub fn depth_offset(mut self, depth_offset: DepthOffset) -> Self {
+diff --git a/crates/ui_tools/re_renderer/src/renderer/lines.rs b/crates/ui_tools/re_renderer/src/renderer/lines.rs
+index 16351e9..884ea58 100644
+--- a/crates/ui_tools/re_renderer/src/renderer/lines.rs
++++ b/crates/ui_tools/re_renderer/src/renderer/lines.rs
+@@ -176,7 +176,8 @@ pub mod gpu_data {
+         pub depth_offset: f32,
+         pub triangle_cap_length_factor: f32,
+         pub triangle_cap_width_factor: f32,
+-        pub _padding: f32,
++        /// Bit 0: 3D content in a 2D camera view, through the view's lens.
++        pub flags: u32,
+ 
+         pub end_padding: [wgpu_buffer_types::PaddingRow; 16 - 6],
+     }
+@@ -335,6 +336,9 @@ pub struct LineBatchInfo {
+     /// This controls how wide the triangle/arrow-head is orthogonal to the line's direction.
+     /// (defaults to 2.0)
+     pub triangle_cap_width_factor: f32,
++
++    /// 3D content in a 2D camera view: the strip goes through the view's lens (`frame.lens`).
++    pub lens_warp: bool,
+ }
+ 
+ impl Default for LineBatchInfo {
+@@ -349,6 +353,7 @@ impl Default for LineBatchInfo {
+             depth_offset: 0,
+             triangle_cap_length_factor: 4.0,
+             triangle_cap_width_factor: 2.0,
++            lens_warp: false,
+         }
+     }
+ }
+@@ -495,7 +500,7 @@ impl LineDrawData {
+                     depth_offset: batch_info.depth_offset as f32,
+                     triangle_cap_length_factor: batch_info.triangle_cap_length_factor,
+                     triangle_cap_width_factor: batch_info.triangle_cap_width_factor,
+-                    _padding: 0.0,
++                    flags: u32::from(batch_info.lens_warp),
+                     end_padding: Default::default(),
+                 }
+             }
+diff --git a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
+index 4483e2b..75d6a6d 100644
+--- a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
++++ b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
+@@ -68,6 +68,9 @@ bitflags! {
+         /// This controls vertex data access, not compositing, and is set internally only for
+         /// batches that opt into back-to-front sorting.
+         const FLAG_ENABLE_INDEX_LOOKUP = 0b1000;
++
++        /// 3D content in a 2D camera view: the centre goes through the view's lens (`frame.lens`).
++        const FLAG_LENS_WARP = 0b1_0000;
+     }
+ }
+ 
+diff --git a/crates/ui_tools/re_renderer/src/view_builder.rs b/crates/ui_tools/re_renderer/src/view_builder.rs
+index 55a3850..36067f6 100644
+--- a/crates/ui_tools/re_renderer/src/view_builder.rs
++++ b/crates/ui_tools/re_renderer/src/view_builder.rs
+@@ -280,6 +280,9 @@ pub struct TargetConfiguration {
+     /// If this is `None`, no picking layer will be created.
+     /// For details see [`ViewPickingConfiguration`].
+     pub picking_config: Option<ViewPickingConfiguration>,
++
++    /// The camera lens 3D content is drawn through (2D camera views only; default: no lens).
++    pub lens: crate::GpuLens,
+ }
+ 
+ impl Default for TargetConfiguration {
+@@ -299,6 +302,7 @@ impl Default for TargetConfiguration {
+             outline_config: None,
+             blend_with_background: BlendWithBackground::No,
+             picking_config: None,
++            lens: Default::default(),
+         }
+     }
+ }
+@@ -607,6 +611,8 @@ impl ViewBuilder {
+             },
+             framebuffer_resolution,
+             focal_length_in_pixels: framebuffer_resolution / (2.0 * tan_half_fov),
++            lens: config.lens,
++            _lens_padding: Default::default(),
+         };
+         let frame_uniform_buffer = create_and_fill_uniform_buffer(
+             ctx,
+diff --git a/crates/ui_tools/re_renderer/src/workspace_shaders.rs b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
+index 458cd9e..8f11548 100644
+--- a/crates/ui_tools/re_renderer/src/workspace_shaders.rs
++++ b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
+@@ -199,6 +199,12 @@ pub fn init() {
+         fs.create_file(virtpath, content).unwrap();
+     }
+ 
++    {
++        let virtpath = Path::new("shader/utils/lens.wgsl");
++        let content = include_str!("../shader/utils/lens.wgsl").into();
++        fs.create_file(virtpath, content).unwrap();
++    }
++
+     {
+         let virtpath = Path::new("shader/utils/interpolation.wgsl");
+         let content = include_str!("../shader/utils/interpolation.wgsl").into();
+diff --git a/crates/views/re_view_map/src/map_view.rs b/crates/views/re_view_map/src/map_view.rs
+index b3738a5..89accf2 100644
+--- a/crates/views/re_view_map/src/map_view.rs
++++ b/crates/views/re_view_map/src/map_view.rs
+@@ -392,6 +392,7 @@ fn create_view_builder(
+             blend_with_background: re_renderer::BlendWithBackground::AlphaToCoverage,
+ 
+             picking_config,
++            lens: Default::default(),
+         },
+         view_id,
+     )
+diff --git a/b/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
+new file mode 100644
+index 0000000..8af3c45
+--- /dev/null
++++ b/crates/views/re_view_spatial/src/lens_hook.rs
+@@ -0,0 +1,31 @@
++//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
++
++use std::sync::OnceLock;
++
++use re_chunk_store::LatestAtQuery;
++use re_log_types::EntityPath;
++use re_sdk_types::TransformFrameIdHash;
++use re_viewer_context::ViewContext;
++
++/// Returns the lens of the camera whose pinhole defines `frame` (the 2D view's frame), if it logs one.
++pub type LensProvider =
++    fn(&ViewContext<'_>, &LatestAtQuery, TransformFrameIdHash, &EntityPath) -> Option<re_renderer::GpuLens>;
++
++static PROVIDER: OnceLock<LensProvider> = OnceLock::new();
++
++/// Registers the lens provider; the first registration wins.
++pub fn set_lens_provider(provider: LensProvider) {
++    PROVIDER.set(provider).ok();
++}
++
++pub(crate) fn lens_for_view(
++    ctx: &ViewContext<'_>,
++    query: &LatestAtQuery,
++    frame: TransformFrameIdHash,
++    origin: &EntityPath,
++) -> re_renderer::GpuLens {
++    PROVIDER
++        .get()
++        .and_then(|provider| provider(ctx, query, frame, origin))
++        .unwrap_or_default()
++}
+diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
+index 61fa02c..dc2d9d8 100644
+--- a/crates/views/re_view_spatial/src/ui_2d.rs
++++ b/crates/views/re_view_spatial/src/ui_2d.rs
+@@ -235,6 +235,15 @@ impl SpatialView2D {
+             None
+         };
+         target_config.picking_config = picking_config;
++        if state.pinhole_at_origin.is_some() {
++            let view_ctx = self.view_context(ctx, query.view_id, state, query.space_origin);
++            target_config.lens = crate::lens_hook::lens_for_view(
++                &view_ctx,
++                &query.latest_at_query(),
++                view_target_frame,
++                query.space_origin,
++            );
++        }
+ 
+         let mut view_builder = ViewBuilder::new(
+             ctx.render_ctx(),
+@@ -435,6 +444,7 @@ fn setup_target_config(
+             outline_config: any_outlines.then(|| re_view::outline_config(egui_painter.ctx())),
+             blend_with_background: re_renderer::BlendWithBackground::No,
+             picking_config: None,
++            lens: Default::default(),
+         }
+     })
+ }
+diff --git a/crates/views/re_view_spatial/src/ui_3d.rs b/crates/views/re_view_spatial/src/ui_3d.rs
+index 11ab793..c665689 100644
+--- a/crates/views/re_view_spatial/src/ui_3d.rs
++++ b/crates/views/re_view_spatial/src/ui_3d.rs
+@@ -285,6 +285,7 @@ impl SpatialView3D {
+                 .any_outlines()
+                 .then(|| re_view::outline_config(ui.ctx())),
+             blend_with_background: re_renderer::BlendWithBackground::No,
++            lens: Default::default(),
+             picking_config,
+         };
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/lines3d.rs b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+index 7c0064d..03bec41 100644
+--- a/crates/views/re_view_spatial/src/visualizers/lines3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+@@ -60,6 +60,11 @@ impl Lines3DVisualizer {
+             let mut line_batch = line_builder
+                 .batch(entity_path.to_string())
+                 .depth_offset(ent_context.depth_offset)
++                .lens_warp(
++                    crate::visualizers::utilities::spatial_view_kind_from_view_class(
++                        ctx.view_ctx.view_class_identifier,
++                    ) == crate::SpaceKind::TwoD,
++                )
+                 .world_from_obj(world_from_obj)
+                 .outline_mask_ids(ent_context.highlight.overall)
+                 .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
+index ec411c0..bfef70c 100644
+--- a/crates/views/re_view_spatial/src/visualizers/mod.rs
++++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
+@@ -241,6 +241,7 @@ pub fn load_keypoint_connections(
+     world_from_obj: glam::Affine3A,
+     ent_path: &re_entity_db::EntityPath,
+     keypoints: &Keypoints,
++    lens_warp: bool,
+ ) -> Result<(), ViewSystemExecutionError> {
+     re_tracing::profile_function!();
+ 
+@@ -267,6 +268,7 @@ pub fn load_keypoint_connections(
+     // and should have warned already if there are multiple transforms.
+     let mut line_batch = line_builder
+         .batch("keypoint connections")
++        .lens_warp(lens_warp)
+         .world_from_obj(world_from_obj)
+         .picking_object_id(re_renderer::PickingLayerObjectId(ent_path.hash64()));
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/points2d.rs b/crates/views/re_view_spatial/src/visualizers/points2d.rs
+index bbba83c..8125191 100644
+--- a/crates/views/re_view_spatial/src/visualizers/points2d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/points2d.rs
+@@ -139,6 +139,7 @@ impl Points2DVisualizer {
+                     world_from_obj,
+                     entity_path,
+                     &keypoints,
++                    false,
+                 )?;
+             }
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/points3d.rs b/crates/views/re_view_spatial/src/visualizers/points3d.rs
+index 2cf678c..f6cdb92 100644
+--- a/crates/views/re_view_spatial/src/visualizers/points3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/points3d.rs
+@@ -230,6 +230,10 @@ impl Points3DVisualizer {
+     ) -> Result<(), ViewSystemExecutionError> {
+         re_tracing::profile_function!();
+         let entity_path = ctx.target_entity_path;
++        // 3D content in a 2D view goes through the view's lens (a no-op when the view has none).
++        let lens_warp = crate::visualizers::utilities::spatial_view_kind_from_view_class(
++            ctx.view_ctx.view_class_identifier,
++        ) == SpaceKind::TwoD;
+ 
+         // Opt-in due to the cost of CPU-sorting transparent point clouds every frame.
+         let transparency_enabled = ctx
+@@ -277,6 +281,9 @@ impl Points3DVisualizer {
+                     .object_space_bounding_box(cpu.robust_bounds.exact)
+                     .outline_mask_ids(ent_context.highlight.overall)
+                     .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
++                if lens_warp {
++                    point_batch = point_batch.flags(re_renderer::renderer::PointCloudBatchFlags::FLAG_LENS_WARP);
++                }
+ 
+                 if alpha_blend {
+                     point_batch = point_batch.sort_order(cpu.sort_order_cache(transform_index));
+@@ -320,6 +327,7 @@ impl Points3DVisualizer {
+                         world_from_obj,
+                         entity_path,
+                         &cpu.keypoints,
++                        lens_warp,
+                     )?;
+                 }
+ 
