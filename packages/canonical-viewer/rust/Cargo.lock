@@ -5061,6 +5061,9 @@ dependencies = [
  "glam 0.33.11",
  "kornia-staging-3d",
  "re_viewer",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
 ]
 
 [[package]]
