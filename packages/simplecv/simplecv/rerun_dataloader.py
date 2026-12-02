@@ -17,11 +17,10 @@ survive ``decode_threads > 1``.
 """
 
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import groupby
-from threading import Lock
+from threading import local
 from time import perf_counter
 from typing import Generic, Literal, NamedTuple, TypeAlias, TypeVar
 
@@ -220,6 +219,8 @@ class KeyedVideoFrameDecoder(VideoFrameDecoder[Literal["yuv420p"]]):
 
 FramesRgb: TypeAlias = UInt8[Tensor, "n 3 h w"]
 """Decoded frames, channels-first RGB on the decoder's device."""
+FrameRgb: TypeAlias = UInt8[Tensor, "3 h w"]
+"""One of them."""
 NetImages: TypeAlias = Shaped[Tensor, "n *image"]
 """``transform``'s output for ``n`` frames (the RGB frames themselves without one)."""
 NetImage: TypeAlias = Shaped[Tensor, "*image"]
@@ -231,8 +232,9 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
 
     It declares the ``is_keyframe`` sibling as ``VideoFrameDecoder`` does, so the loader fetches each sample's window from its prior
     keyframe through the sample, each GOP once per block. Per segment of a block, each contiguous run of those windows goes through
-    ``decode_window`` on a reused torchcodec ``VideoPacketDecoder``, one access unit per packet: no container, no PyAV. It never
-    queries the catalog and holds no ``DatasetEntry``, so it pickles (the decoders stay behind and are rebuilt in the new process).
+    ``decode_window`` on a fresh torchcodec ``VideoPacketDecoder`` (its NVDEC session from torchcodec's cache), one access unit per
+    packet: no container, no PyAV. It never queries the catalog and holds no ``DatasetEntry``, so it pickles (the stream format is
+    probed again in the new process).
     A request whose window does not start at a keyframe (a sample before the stream's first keyframe) decodes to None.
     """
 
@@ -257,7 +259,7 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
         self.device: torch.device = device
         self.max_frames: int | None = max_frames_per_call
         self.transform: Callable[[FramesRgb], NetImages] | None = transform
-        self._pool: _DecoderPool = _DecoderPool(codec, device)
+        self._decoders: _Decoders = _Decoders(codec, device)
 
     # pyrefly: ignore  # bad-override — the base decodes to the image; the dataloader only moves the value into the sample dict.
     def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[NetImage] | None]:
@@ -269,34 +271,36 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
                 self._decode_segment(batch, requests, group, decoded)
         return decoded
 
-    def _decode_segment(self, batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int], decoded: list[KeyedFrame[NetImage] | None]) -> None:
+    def _decode_segment(
+        self, batch: FieldBatch, requests: Sequence[DecodeRequest], group: list[int], decoded: list[KeyedFrame[NetImage] | None]
+    ) -> None:
         segment: str = requests[group[0]].segment_id
         fetched: _FetchedPackets = _FetchedPackets.of(batch, requests, group)
         wanted: set[int] = {requests[position].output_row_indices[0] for position in group} & set(fetched.rows)
         if not wanted:
             return
+        decoder: VideoPacketDecoder = self._decoders.decoder(fetched.packets[0])
         frames: dict[int, RawFrame] = {}
-        with self._pool.decoder(fetched.packets[0]) as session:
-            for rows, packets in fetched.windows():
-                window: dict[int, RawFrame] = decode_window(session.decoder, packets, keep={i for i, row in enumerate(rows) if row in wanted})
-                frames.update((rows[i], frame) for i, frame in window.items())
-            if missing := wanted - frames.keys():
-                raise ValueError(f"{segment}: the decoder returned no frame for {len(missing)} wanted samples")
-            self._pool.check(segment, next(iter(frames.values())))
-            images: dict[int, NetImage] = self._to_images(session.converter, frames)
+        for rows, packets in fetched.windows():
+            window: dict[int, RawFrame] = decode_window(decoder, packets, keep={i for i, row in enumerate(rows) if row in wanted})
+            frames.update((rows[i], frame) for i, frame in window.items())
+        if missing := wanted - frames.keys():
+            raise ValueError(f"{segment}: the decoder returned no frame for {len(missing)} wanted samples")
+        self._decoders.check(segment, next(iter(frames.values())))
+        images: dict[int, NetImage] = self._to_images(frames)
         for position in group:
             request: DecodeRequest = requests[position]
             if request.output_row_indices[0] in images:
                 decoded[position] = KeyedFrame(segment_id=segment, index=int(request.index_value), image=images[request.output_row_indices[0]])
 
-    def _to_images(self, converter: ColorConverter, frames: dict[int, RawFrame]) -> dict[int, NetImage]:
+    def _to_images(self, frames: dict[int, RawFrame]) -> dict[int, NetImage]:
         """RGB on the device, ``max_frames`` at a time, through ``transform``."""
         rows: list[int] = sorted(frames)
         step: int = self.max_frames or len(rows)
         images: dict[int, NetImage] = {}
         for at in range(0, len(rows), step):
             part: list[int] = rows[at : at + step]
-            rgb: FramesRgb = torch.stack([converter.convert(frames[row]).data for row in part])
+            rgb: FramesRgb = torch.stack([self._decoders.to_rgb(frames[row]) for row in part])
             out: NetImages = self.transform(rgb) if self.transform is not None else rgb
             images.update(zip(part, out.unbind(0), strict=True))
         return images
@@ -354,7 +358,9 @@ class _FetchedPackets:
         kept: list[int] = [row for row, ok in zip(rows, present.tolist(), strict=True) if ok]
         packets: list[EncodedSample] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
         if len(packets) != len(kept) or not kept or kept[0] not in window_starts:
-            raise ValueError(f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows and must open on a keyframe")
+            raise ValueError(
+                f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows and must open on a keyframe"
+            )
         return _FetchedPackets(kept, packets, window_starts)
 
     def windows(self) -> Iterator[tuple[list[int], list[EncodedSample]]]:
@@ -366,40 +372,48 @@ class _FetchedPackets:
             yield self.rows[first:end], self.packets[first:end]
 
 
+def limit_range(frame: RawFrame) -> None:
+    """Rescale a full-range 8-bit frame's Y, U and V planes, in place, to limited range (Y 16-235, chroma 16-240)."""
+    if frame.bit_depth != 8:
+        raise ValueError(f"full-range {frame.bit_depth}-bit NVDEC frames have no range fix")
+    planes: tuple[UInt8[Tensor, "rows cols"], ...] = tuple(frame.planes)
+    planes[0].copy_((planes[0].float() * (219.0 / 255.0) + 16.0).round().to(torch.uint8))
+    for chroma in planes[1:]:
+        chroma.copy_(((chroma.float() - 128.0) * (224.0 / 255.0) + 128.0).round().to(torch.uint8))
+
+
 class _StreamFormat(NamedTuple):
-    """What NVDEC needs before the first packet: the stream's frame size and pixel format."""
+    """What NVDEC needs before the first packet: a frame size and pixel format. They choose the NVDEC surface format and pass its
+    capability check; the decoder itself takes each stream's real size from the bitstream."""
 
     width: int
     height: int
     pixel_format: str
     bit_depth: int
-    """Compared, with the size, against every run's frames."""
+    """Compared against every run's frames: another depth needs another surface format."""
+    color_space: str
+    """The stream's matrix, as the CPU decoder reads it (``smpte170m``, ``bt709``, ...; ``unknown`` converts as BT.601)."""
+    color_range: str
+    """``tv`` (limited) or ``pc`` (full), as the CPU decoder reads it: NVDEC reports AV1 full range as ``tv`` (see ``to_rgb``)."""
 
 
-@dataclass(slots=True)
-class _Session:
-    """A reusable packet decoder (its NVDEC session) and the colour converter for its frames."""
+class _Decoders:
+    """Packet decoders for one column, a fresh one per segment run.
 
-    decoder: VideoPacketDecoder
-    converter: ColorConverter
-    stream_format: _StreamFormat
-    """The format the decoder was built for."""
-
-
-class _DecoderPool:
-    """Idle packet decoders of one column, by stream format; thread-safe, dropped on pickling.
+    torchcodec keeps a packet decoder's NVDEC session across ``reset`` and does not rebuild it when the next stream has another
+    frame size (ARKitScenes mixes 1920x1440 and 1440x1920), so decoders are not reused across segments. A fresh decoder still
+    reuses an NVDEC session, from torchcodec's own cache, keyed by the stream's real format (as fast as reuse on GSI).
 
     NVDEC needs the frame size and pixel format up front: without them torchcodec picks no NVDEC surface format and decodes on the
-    CPU, silently. So the format is read once from a keyframe (``probe``), every run checks its frames against it (``check``), and a
-    frame decoded on the CPU raises.
+    CPU, silently. So the format is read once from a keyframe (``probe``), every run checks its frames (``check``), and a frame
+    decoded on the CPU raises. Nothing here survives pickling: a copy in another process probes again.
     """
 
     def __init__(self, codec: CatalogCodecName, device: torch.device) -> None:
         self.codec: CatalogCodecName = codec
         self.device: torch.device = device
         self.stream_format: _StreamFormat | None = None
-        self._idle: dict[_StreamFormat, list[_Session]] = {}
-        self._lock: Lock = Lock()
+        self._converters: local = local()
 
     def __getstate__(self) -> tuple[CatalogCodecName, torch.device]:
         return self.codec, self.device
@@ -407,9 +421,8 @@ class _DecoderPool:
     def __setstate__(self, state: tuple[CatalogCodecName, torch.device]) -> None:
         self.__init__(*state)
 
-    @contextmanager
-    def decoder(self, keyframe: EncodedSample) -> Iterator[_Session]:
-        """An idle decoder for the stream's format (probed from ``keyframe`` the first time), returned to the pool afterwards."""
+    def decoder(self, keyframe: EncodedSample) -> VideoPacketDecoder:
+        """A packet decoder on the device for the stream that ``keyframe`` opens (its format probed the first time)."""
         if self.device.type == "cuda":
             from simplecv.video_io import bind_cuda_device
 
@@ -417,27 +430,37 @@ class _DecoderPool:
         if self.stream_format is None:
             self.stream_format = self.probe(keyframe)
         stream_format: _StreamFormat = self.stream_format
-        with self._lock:
-            idle: list[_Session] = self._idle.get(stream_format, [])
-            session: _Session | None = idle.pop() if idle else None
-        if session is None:
-            parameters = VideoCodecParameters(
-                self.codec, time_base=Fraction(1, 1), width=stream_format.width, height=stream_format.height, pixel_format=stream_format.pixel_format
-            )
-            session = _Session(VideoPacketDecoder(parameters, str(self.device)), ColorConverter(str(self.device)), stream_format)
-        yield session
-        with self._lock:
-            self._idle.setdefault(stream_format, []).append(session)
+        parameters = VideoCodecParameters(
+            self.codec, time_base=Fraction(1, 1), width=stream_format.width, height=stream_format.height, pixel_format=stream_format.pixel_format
+        )
+        return VideoPacketDecoder(parameters, str(self.device))
+
+    def to_rgb(self, frame: RawFrame) -> FrameRgb:
+        """RGB on the device with the stream's own range and matrix.
+
+        torchcodec 1.0 takes an NVDEC frame's range and matrix from nvcuvid, which reports AV1 full range as limited (ARKitScenes:
+        up to 21/255 off, luma too). Such a frame's planes are rescaled to limited range in place, so ``ColorConverter`` converts
+        them right (within 2/255 of the CPU decoder). A matrix it would get wrong has no such fix and raises.
+        """
+        stream_format: _StreamFormat | None = self.stream_format
+        if stream_format is not None and frame.storage_cuda is not None:
+            if stream_format.color_space not in ("unknown", "unspecified") and frame.color_space != stream_format.color_space:
+                raise ValueError(f"NVDEC reports matrix {frame.color_space}, the stream is {stream_format.color_space}")
+            if stream_format.color_range == "pc" and frame.color_range == "tv":
+                limit_range(frame)
+        if not hasattr(self._converters, "converter"):
+            self._converters.converter = ColorConverter(str(self.device))
+        return self._converters.converter.convert(frame).data
 
     def probe(self, keyframe: EncodedSample) -> _StreamFormat:
         """The stream's format, from one CPU decode of a keyframe (never a training frame)."""
         probe = VideoPacketDecoder(VideoCodecParameters(self.codec, time_base=Fraction(1, 1)), "cpu")
         frame: RawFrame = decode_window(probe, [keyframe], keep={0})[0]
-        return _StreamFormat(frame.width, frame.height, frame.pixel_format, frame.bit_depth)
+        return _StreamFormat(frame.width, frame.height, frame.pixel_format, frame.bit_depth, frame.color_space, frame.color_range)
 
     def check(self, segment: str, frame: RawFrame) -> None:
-        """Raise if ``frame`` was decoded on the CPU; forget the format if the stream changed it, so the next run probes again."""
+        """Raise if ``frame`` was decoded on the CPU; forget the format if the stream's bit depth differs, so the next run probes again."""
         if self.device.type == "cuda" and frame.storage_cuda is None:
             raise RuntimeError(f"{segment}: torchcodec decoded on the CPU although {self.device} was asked for ({self.stream_format})")
-        if self.stream_format is not None and (frame.width, frame.height, frame.bit_depth) != (self.stream_format.width, self.stream_format.height, self.stream_format.bit_depth):
+        if self.stream_format is not None and frame.bit_depth != self.stream_format.bit_depth:
             self.stream_format = None
