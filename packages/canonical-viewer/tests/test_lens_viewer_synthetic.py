@@ -285,10 +285,12 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     with spawn_viewer(canonical_viewer, tmp_path / "focus-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
         viewer.open(str(scene))
         before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "focus-before.png")
-        # The frustum's orange line nearest the window's centre (the headless viewer draws one pixel per point).
-        orange: Bool[np.ndarray, "h w"] = np.abs(before.astype(int) - [255, 150, 40]).sum(axis=2) < 90
-        orange[:60] = False
-        ys, xs = np.nonzero(orange)
+        # The frustum's grey line nearest the window's centre (the headless viewer draws one pixel per point).
+        p = before.astype(int)
+        grey: Bool[np.ndarray, "h w"] = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
+        grey[:60] = False
+        grey[-40:] = False
+        ys, xs = np.nonzero(grey)
         assert len(xs) > 0, "the lens frustum is not drawn"
         centre: Float64[np.ndarray, "2"] = np.array([before.shape[1] / 2, before.shape[0] / 2])
         nearest: int = int(np.argmin(((np.stack([xs, ys], axis=1) - centre) ** 2).sum(axis=1)))
@@ -627,3 +629,61 @@ def test_hovering_a_keypoint_connection_highlights_the_whole_entity(canonical_vi
     x, y = (int(round(c)) for c in far)
     ring = np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(int) - away[y - 12 : y + 13, x - 12 : x + 13].astype(int)).sum(axis=2) > 40
     assert ring.sum() > 10, "hovering the line does not outline the far keypoint (the whole entity)"
+
+
+def test_a_near_pinhole_lens_camera_looks_like_a_stock_camera(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A Brown-Conrady lens without distortion is a pinhole, and its field stays well under 75 degrees, so the lens
+    camera must draw what stock draws for that pinhole: the same grey frustum (flat, not on a sphere), the same "up"
+    triangle, and the same RGB axes at half the image-plane distance. Two scenes, the same eye: stock's camera, and the
+    lens camera with LensFrustum and TransformAxes3D (the visualizers a blueprint lists for a lens camera)."""
+    pinhole = rr.Pinhole(focal_length=[795.0, 795.0], principal_point=[640.0, 360.0], width=1280, height=720, image_plane_distance=1.0)
+    eye = rrb.EyeControls3D(position=[1.2, -1.4, -1.6], look_target=[0.0, 0.0, 0.6], eye_up=[0.0, -1.0, 0.0])
+    shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {}
+    for name in ("stock", "lens"):
+        overrides = {"/world/cam": [rrb.Visualizer("LensFrustum"), rrb.Visualizer("TransformAxes3D")]} if name == "lens" else None
+        view = rrb.Spatial3DView(
+            origin="/world",
+            contents=["/world/cam"],
+            background=[0, 0, 0],
+            line_grid=rrb.LineGrid3D(visible=False),
+            eye_controls=eye,
+            overrides=overrides,
+        )
+        scene: Path = tmp_path / f"{name}.rrd"
+        rec = rr.RecordingStream("lens-like-stock", recording_id=name)
+        rec.save(scene)
+        rec.log("/world/cam", pinhole, static=True)
+        if name == "lens":
+            rec.log("/world/cam", lens_batches("brown_conrady", [0.0] * 5), static=True)
+        rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+        rec.flush()
+        with spawn_viewer(canonical_viewer, tmp_path / f"{name}-state") as viewer:
+            viewer.open(str(scene))
+            shots[name] = capture(viewer, view, tmp_path / f"{name}.png")
+
+    def grey(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
+        p = pixels.astype(int)
+        lines = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
+        lines[:120] = False  # the viewer's start-up notice (grey text, a new port each run) sits in the top strip
+        return lines
+
+    def red(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
+        p = pixels.astype(int)
+        return (p[..., 0] > 150) & (p[..., 1] < 120) & (p[..., 2] < 120)
+
+    def near(a: Bool[np.ndarray, "h w"], b: Bool[np.ndarray, "h w"], reach: int = 3) -> float:
+        """The share of a's pixels within ``reach`` pixels of one of b's."""
+        grown = b.copy()
+        for dy in range(-reach, reach + 1):
+            for dx in range(-reach, reach + 1):
+                grown |= np.roll(np.roll(b, dy, axis=0), dx, axis=1)
+        return float((a & grown).sum() / max(a.sum(), 1))
+
+    stock_lines, lens_lines = grey(shots["stock"]), grey(shots["lens"])
+    assert stock_lines.sum() > 500, "stock drew no frustum"
+    both_ways: float = min(near(lens_lines, stock_lines), near(stock_lines, lens_lines))
+    assert both_ways > 0.95, f"the lens frustum matches stock's grey frustum for only {both_ways:.0%} of its lines"
+    stock_x, lens_x = red(shots["stock"]), red(shots["lens"])
+    assert stock_x.sum() > 50, "stock drew no x axis"
+    axes: float = min(near(lens_x, stock_x), near(stock_x, lens_x))
+    assert axes > 0.9, f"the lens camera's x axis matches stock's for only {axes:.0%} of its pixels"

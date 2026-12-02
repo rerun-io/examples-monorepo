@@ -62,9 +62,16 @@ pub struct Surface {
     pub triangles: Vec<UVec3>,
     /// The surface's border: closed loops of vertex indices, in winding order.
     pub rims: Vec<Vec<u32>>,
-    /// Bounding box of the rays (the surface at unit distance), camera frame.
+    /// Whether the surface is drawn flat, on the plane `z = distance` as stock draws a pinhole's frustum and image,
+    /// instead of on the sphere of radius `distance`. Set when the whole field stays under [`PLANAR_LIMIT_DEG`] off
+    /// the axis; only a wider lens needs the sphere (a plane cannot hold rays at or past 90 degrees).
+    pub planar: bool,
+    /// Bounding box of the surface at unit distance ([`Self::point`]), camera frame.
     pub bbox: re_math::BoundingBox,
 }
+
+/// The widest field, in degrees off the optical axis, that is still drawn on a flat plane.
+pub const PLANAR_LIMIT_DEG: f64 = 75.0;
 
 impl Surface {
     fn empty() -> Self {
@@ -73,8 +80,15 @@ impl Surface {
             pixels: Vec::new(),
             triangles: Vec::new(),
             rims: Vec::new(),
+            planar: false,
             bbox: re_math::BoundingBox::nothing(),
         }
+    }
+
+    /// Vertex `v` at unit distance: on the plane `z = 1` for a planar surface, else on the unit sphere.
+    pub fn point(&self, v: u32) -> Vec3 {
+        let ray = self.rays[v as usize];
+        if self.planar { ray / ray.z } else { ray }
     }
 }
 
@@ -391,7 +405,10 @@ pub fn build(lens: &Lens, size: [f64; 2]) -> Surface {
         }
     }
     surface.rims = rims(&surface.triangles);
-    surface.bbox = re_math::BoundingBox::from_points(surface.rays.iter().copied());
+    let min_z = PLANAR_LIMIT_DEG.to_radians().cos() as f32;
+    surface.planar = !surface.rays.is_empty() && surface.rays.iter().all(|r| r.z > min_z);
+    surface.bbox =
+        re_math::BoundingBox::from_points((0..surface.rays.len() as u32).map(|v| surface.point(v)));
     surface
 }
 

@@ -19,7 +19,8 @@ mod visualizers;
 pub const EXTENSION: Extension = Extension {
     name: "lens",
     device_needs: None,
-    replaces_fallbacks: &[],
+    // Stock gives a camera's axes half its image-plane distance only for its own frustum visualizer; ours too.
+    replaces_fallbacks: &[("3D", "TransformAxes3D:axis_length")],
     register,
 };
 
@@ -34,6 +35,7 @@ fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
         |registrator| {
+            visualizers::register_axis_length(registrator);
             registrator.register_visualizer::<visualizers::LensFrustum>()?;
             registrator.register_visualizer::<image3d::LensVideoStream>()?;
             registrator.register_visualizer::<image3d::LensEncodedImage>()
