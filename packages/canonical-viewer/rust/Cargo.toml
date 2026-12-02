@@ -239,6 +239,7 @@ re_format = { path = "../target/patch/rerun-0.44.0/crates/utils/re_format" }
 re_grpc_server = { path = "../target/patch/rerun-0.44.0/crates/data_flow/re_grpc_server" }
 re_log = { path = "../target/patch/rerun-0.44.0/crates/utils/re_log" }
 re_memory = { path = "../target/patch/rerun-0.44.0/crates/utils/re_memory" }
+re_query = { path = "../target/patch/rerun-0.44.0/crates/store_app/re_query" }
 re_tracing = { path = "../target/patch/rerun-0.44.0/crates/utils/re_tracing" }
 re_video = { path = "../target/patch/rerun-0.44.0/crates/utils/re_video" }
 re_viewer = { path = "../target/patch/rerun-0.44.0/crates/top/re_viewer" }
