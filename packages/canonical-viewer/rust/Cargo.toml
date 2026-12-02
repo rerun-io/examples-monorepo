@@ -3,7 +3,8 @@
 # never reach the extension crates' home workspaces.
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/extension", "crates/viewer-probe", "crates/web"]
+# lens-viewer has no app or release of its own, so it is built and tested here, against the patched checkout it ships with.
+members = ["crates/app", "crates/extension", "crates/viewer-probe", "crates/web", "../../lens-viewer"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +18,8 @@ depth-video-viewer = { path = "../../depth-video-viewer", default-features = fal
 gsplat-viewer = { path = "../../gsplat-rust-renderer/crates/gsplat-viewer", default-features = false }
 # viewer-probe's report types: the camera spec and the source provenance.
 gsplat-core = { path = "../../gsplat-rust-renderer/crates/gsplat-core", features = ["serde", "provenance"] }
+# lens-viewer's camera models.
+kornia-staging-3d = { path = "../../kornia-staging/crates/kornia-staging-3d" }
 anyhow = "1.0"
 clap = { version = "4", features = ["derive"] }
 # viewer-probe's headless harness; patched below to the egui revision of Rerun 0.44.0.
