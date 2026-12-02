@@ -169,44 +169,82 @@ pub fn camera_model(
 }
 
 /// Where Brown-Conrady's radial map `rho(r) = r (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6)`
-/// stops increasing (or its denominator reaches zero), in the normalized undistorted plane; `None` when it increases up
-/// to `r = 1e4` (89.994 degrees off axis). Past it two rays share a pixel, so the camera's domain ends there. The
-/// tangential, prism and tilt terms are left out of this bound.
+/// stops increasing (or its denominator reaches zero), in the normalized undistorted plane; `None` when it increases
+/// everywhere. Past it two rays share a pixel, so the camera's domain ends there. The tangential, prism and tilt terms
+/// are left out of this bound.
+///
+/// With `s = r^2`, `d rho / d r = g(s) / den(s)^2` for the polynomial `g = num den + 2 s (num' den - num den')`
+/// (degree at most 6): the fold is the first positive root where `g` or `den` changes sign, found exactly by real-root
+/// isolation (no sampling, no angle cap).
 fn brown_radial_fold(p: &[f64; 18]) -> Option<f64> {
     let [k1, k2, k3, k4, k5, k6] = [p[4], p[5], p[8], p[9], p[10], p[11]];
-    // With s = r^2, d rho / d r = g(s) / den(s)^2 for the polynomial g below: the map increases while g and den are
-    // both positive.
-    let increasing = |s: f64| {
-        let (num, den) = (
-            1.0 + s * (k1 + s * (k2 + s * k3)),
-            1.0 + s * (k4 + s * (k5 + s * k6)),
-        );
-        let (dnum, dden) = (
-            k1 + s * (2.0 * k2 + s * 3.0 * k3),
-            k4 + s * (2.0 * k5 + s * 3.0 * k6),
-        );
-        den > 0.0 && num * den + 2.0 * s * (dnum * den - num * dden) > 0.0
-    };
-    // Geometric steps of 0.1 % in s from 1e-10 to 1e8 (about 25,000 evaluations, once per calibration: the viewer
-    // caches parsed lenses), then bisect the first step where the map stops increasing.
-    let (mut low, mut s) = (0.0, 1e-10);
-    while s <= 1e8 {
-        if !increasing(s) {
-            let mut high = s;
-            for _ in 0..200 {
-                let mid = f64::midpoint(low, high);
-                if increasing(mid) {
-                    low = mid;
-                } else {
-                    high = mid;
-                }
-            }
-            return Some(low.sqrt());
+    let (num, den) = ([1.0, k1, k2, k3], [1.0, k4, k5, k6]);
+    let (dnum, dden) = ([k1, 2.0 * k2, 3.0 * k3], [k4, 2.0 * k5, 3.0 * k6]);
+    let mut g = [0.0; 7];
+    for (i, a) in num.iter().enumerate() {
+        for (j, b) in den.iter().enumerate() {
+            g[i + j] += a * b;
         }
-        low = s;
-        s *= 1.001;
     }
-    None
+    for (i, a) in dnum.iter().enumerate() {
+        for (j, b) in den.iter().enumerate() {
+            g[i + j + 1] += 2.0 * a * b;
+        }
+    }
+    for (i, a) in num.iter().enumerate() {
+        for (j, b) in dden.iter().enumerate() {
+            g[i + j + 1] -= 2.0 * a * b;
+        }
+    }
+    let mut roots = sign_changes(&g);
+    roots.extend(sign_changes(&den));
+    roots.sort_by(f64::total_cmp);
+    roots.into_iter().find(|&s| s > 0.0).map(f64::sqrt)
+}
+
+/// The positive real roots where the polynomial `p` (coefficients from the constant up) changes sign, ascending. A
+/// root sits between two consecutive roots of the derivative, so the derivative's roots bracket every sign change; each
+/// bracket is bisected to the last bit. Roots where `p` only touches zero do not end a branch and are left out.
+fn sign_changes(p: &[f64]) -> Vec<f64> {
+    let degree = match p.iter().rposition(|c| *c != 0.0) {
+        Some(degree) if degree > 0 => degree,
+        _ => return Vec::new(),
+    };
+    let p = &p[..=degree];
+    let eval = |x: f64| p.iter().rev().fold(0.0, |v, c| v * x + c);
+    // Cauchy's bound: every root has |x| <= 1 + max |c_i / c_n|.
+    let bound = 1.0
+        + p[..degree]
+            .iter()
+            .map(|c| (c / p[degree]).abs())
+            .fold(0.0, f64::max);
+    let derivative: Vec<f64> = p
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, c)| i as f64 * c)
+        .collect();
+    let mut edges = vec![0.0];
+    edges.extend(sign_changes(&derivative).into_iter().filter(|x| *x < bound));
+    edges.push(bound);
+    let mut roots = Vec::new();
+    for pair in edges.windows(2) {
+        let (mut lo, mut hi) = (pair[0], pair[1]);
+        let (f_lo, f_hi) = (eval(lo), eval(hi));
+        if f_lo == 0.0 || f_lo.signum() == f_hi.signum() {
+            continue;
+        }
+        for _ in 0..200 {
+            let mid = f64::midpoint(lo, hi);
+            if eval(mid).signum() == f_lo.signum() {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        roots.push(lo);
+    }
+    roots
 }
 
 #[cfg(test)]
@@ -446,6 +484,33 @@ mod tests {
         .unwrap();
         assert_eq!(lens.project([1e5_f64.sqrt(), 0.0, 1.0]), None);
         assert!(lens.project([180.0, 0.0, 1.0]).is_some());
+    }
+
+    #[test]
+    fn brown_conrady_folds_are_found_between_samples_and_far_out() {
+        // A float32 calibration whose map turns down and up again within 0.1 % near r = 1 (Codex's probe), and a fold at
+        // r = 57,735 (k1 = -1e-10): neither may wrap a ray back onto an earlier pixel.
+        for (coefficients, folded) in [
+            ([-0.665_908_75_f32, 0.199_545_49], 1.1),
+            ([-1e-10, 0.0], 100_000.0),
+        ] {
+            let lens = Lens::new(
+                [100.0, 100.0, 0.0, 0.0],
+                "brown_conrady",
+                &[
+                    f64::from(coefficients[0]),
+                    f64::from(coefficients[1]),
+                    0.0,
+                    0.0,
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                lens.project([folded, 0.0, 1.0]),
+                None,
+                "{coefficients:?} at r = {folded}"
+            );
+        }
     }
 
     #[test]
