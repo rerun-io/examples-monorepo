@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 import rerun.blueprint as rrb
-from conftest import eye_vector
+from conftest import content_rules, eye_vector
 
 from dataforge import blueprints, schema
 
@@ -148,3 +148,98 @@ def helper_lines(path: Path) -> set[str]:
     tree: ast.Module = ast.parse(path.read_text())
     helper: ast.FunctionDef = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "time_panel")
     return {f"{path.name}:{node.lineno}" for node in ast.walk(helper) if isinstance(node, ast.Call)}
+
+
+# ── rig datasets: the chase eye and the trail windows (trails plan, decided 2026-12-01) ──
+
+
+def window_s(override: object) -> float:
+    """Start of the cursor-relative window in an override list, in seconds before the cursor."""
+    ranges = next(o for o in cast("list[object]", override) if isinstance(o, rrb.VisibleTimeRanges))
+    assert ranges.ranges is not None
+    return -ranges.ranges.as_arrow_array().to_pylist()[0]["range"]["start"] / 1e9
+
+
+def tracked(view: rrb.Spatial3DView) -> str:
+    eye: object = view.properties["EyeControls3D"]
+    assert isinstance(eye, rrb.EyeControls3D) and eye.tracking_entity is not None
+    return eye.tracking_entity.as_arrow_array().to_pylist()[0]
+
+
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye(world_up="+z", distance_m=4.0)
+
+
+def test_rig_card_is_a_world_chase_view_with_a_4_s_trail_and_no_whole_path() -> None:
+    card: rrb.Blueprint = blueprints.table_blueprint(2, rig=0, run_source="gt", chase=CHASE, front_pane=blueprints.camera_view("cam0", 0, 0))
+    view, _ = children(card.root_container, rrb.Horizontal)
+    assert isinstance(view, rrb.Spatial3DView) and view.origin == "/"
+    assert f"- {schema.trajectory_path('gt')}/**" in content_rules(view)
+    assert window_s(view.visualizer_overrides[schema.trail_path("gt")]) == pytest.approx(4.0)
+    assert tracked(view) == schema.trail_path("gt")
+    assert "LineGrid3D" in view.properties
+
+
+def test_rig_segment_has_an_overview_over_a_5_s_chase_view() -> None:
+    layout: rrb.Blueprint = blueprints.rig_blueprint([blueprints.camera_view("cam0", 0, 0)], rig=0, run_source="gt", chase=CHASE, plots=[])
+    views: dict[str, rrb.Spatial3DView] = {str(v.name): v for v in children(children(children(layout.root_container, rrb.Vertical)[0], rrb.Horizontal)[0], rrb.Vertical)}  # type: ignore[union-attr]
+    overview, now = views["Overview"], views["Now"]
+    assert window_s(overview.visualizer_overrides[schema.trail_path("gt")]) == pytest.approx(10.0)
+    assert schema.trajectory_path("gt") in overview.visualizer_overrides, "the whole path drawn thin and dim"
+    assert now.origin == "/" and tracked(now) == schema.trail_path("gt")
+    assert window_s(now.visualizer_overrides[schema.trail_path("gt")]) == pytest.approx(5.0)
+    assert f"- {schema.trajectory_path('gt')}/**" in content_rules(now)
+
+
+@pytest.mark.parametrize(("up", "direction"), [("+z", [0.0, -1.0, 0.6]), ("+y", [0.0, 0.6, 1.0]), ("-y", [0.0, -0.6, 1.0])])
+def test_chase_eye_sits_behind_and_above_in_the_world(up: blueprints.WorldUpAxis, direction: list[float]) -> None:
+    """From behind (a horizontal world axis) and 0.6 of that above; the viewer sets the distance from the trail's size."""
+    eye: rrb.EyeControls3D = blueprints.chase_eye_controls(blueprints.ChaseEye(world_up=up, distance_m=2.0), "gt")
+    assert eye_vector(eye.position) == pytest.approx([2.0 * d for d in direction], abs=1e-5)
+
+
+def test_head_trails_reach_every_3d_view_and_the_whole_path_is_optional() -> None:
+    """A worn dataset's views get its moving rigs' trails through a window; a card, or a dataset that ships its own path of
+    the same poses (Gen-HumanEgo's VIO), drops the derived whole path."""
+    def layout() -> rrb.Blueprint:
+        scene: rrb.Spatial3DView = rrb.Spatial3DView(
+            name="3D", origin="/world", contents=["$origin/**"], overrides={"/world/rig_00": rrb.EntityBehavior(visible=True)},
+            eye_controls=blueprints.headset_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+        )
+        return rrb.Blueprint(rrb.Horizontal(scene, blueprints.camera_view("cam", 0, 0)), blueprints.time_panel())
+
+    card: rrb.Blueprint = blueprints.with_head_trails(layout(), (0, 8), blueprints.CARD_TRAIL_S, whole_path=False)
+    view, _ = children(card.root_container, rrb.Horizontal)
+    assert isinstance(view, rrb.Spatial3DView)
+    assert window_s(view.visualizer_overrides[schema.trail_path("rig_08")]) == pytest.approx(4.0)
+    assert "/world/rig_00" in view.visualizer_overrides, "the view's own overrides stay"
+    assert f"- {schema.trajectory_path('rig_00')}/**" in content_rules(view)
+
+    eye: object = view.properties["EyeControls3D"]
+    assert isinstance(eye, rrb.EyeControls3D) and eye.position is not None
+    assert not eye.position.as_arrow_array().type.value_field.nullable, "the eye keeps the encoding the viewer validates"
+
+    segment: rrb.Blueprint = blueprints.with_head_trails(layout(), (0,), blueprints.TRAIL_WINDOW_S, whole_path=True)
+    view, _ = children(segment.root_container, rrb.Horizontal)
+    assert isinstance(view, rrb.Spatial3DView)
+    assert window_s(view.visualizer_overrides[schema.trail_path("rig_00")]) == pytest.approx(10.0)
+    assert schema.trajectory_path("rig_00") in view.visualizer_overrides, "the whole path drawn thin and dim"
+    assert f"- {schema.trajectory_path('rig_00')}/**" not in content_rules(view)
+
+    own_path: rrb.Blueprint = blueprints.with_head_trails(layout(), (0,), blueprints.TRAIL_WINDOW_S, whole_path=False)
+    view, _ = children(own_path.root_container, rrb.Horizontal)
+    assert isinstance(view, rrb.Spatial3DView)
+    assert f"- {schema.trajectory_path('rig_00')}/**" in content_rules(view)
+    assert schema.trajectory_path("rig_00") not in view.visualizer_overrides
+
+
+def test_a_y_up_world_draws_its_ground_grid_on_z_x() -> None:
+    """MSD's worlds are y-up: the default x-y grid stood as a wall at the horizon."""
+    grid = blueprints.ground_grid(blueprints.ChaseEye(world_up="+y", distance_m=1.0))
+    assert grid.plane is not None and grid.plane.as_arrow_array().to_pylist() == [[0.0, 1.0, 0.0, 0.0]]
+
+
+@pytest.mark.parametrize(("up", "floor_m", "plane"), [("+y", -2.8, [0.0, 1.0, 0.0, -2.8]), ("-z", 1.5, [0.0, 0.0, -1.0, 1.5])])
+def test_the_ground_grid_sits_at_the_floor_height_along_world_up(up: blueprints.WorldUpAxis, floor_m: float, plane: list[float]) -> None:
+    """MSD's origin sits above the headset: a grid through the origin drew as a ceiling."""
+    grid = blueprints.ground_grid(blueprints.ChaseEye(world_up=up, distance_m=1.0, floor_m=floor_m))
+    assert grid.plane is not None and grid.plane.as_arrow_array().to_pylist() == [pytest.approx(plane)]

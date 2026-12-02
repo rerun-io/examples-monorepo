@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pyarrow as pa
@@ -81,6 +82,23 @@ def test_the_card_moves_under_preview_and_its_pane_plays_the_preview_video() -> 
     assert str(pane.origin) == preview.PINHOLE
     assert pane.contents == [f"{preview.PINHOLE}/keypoints", "/preview/world/hands", f"+ {preview.VIDEO}"], "the source video is not on the card"
     assert str(blueprint_views(card())[0].origin) == "/world/rig_00", "the dataset's own card is untouched"
+
+
+def test_a_chase_card_tracks_the_preview_trail_and_keeps_a_valid_eye() -> None:
+    """The rig card's eye tracks the trail: under /preview it must track the copied trail, and the eye's fields must keep the
+    non-null encoding the 0.44 viewer validates (a deep copy made them nullable and the viewer dropped the card)."""
+    rig_card: rrb.Blueprint = blueprints.table_blueprint(
+        1, rig=0, run_source="gt", chase=blueprints.ChaseEye(world_up="+z", distance_m=3.0), front_pane=blueprints.camera_view("cam0", 0, 0)
+    )
+    scene, _ = blueprint_views(preview.preview_card(rig_card))
+    eye: object = scene.properties["EyeControls3D"]
+    assert isinstance(eye, rrb.EyeControls3D) and eye.tracking_entity is not None and eye.position is not None
+    assert eye.tracking_entity.as_arrow_array().to_pylist() == [preview.preview_path(schema.trail_path("gt"))]
+    assert not eye.position.as_arrow_array().type.value_field.nullable
+    window = next(o for o in cast("list[object]", scene.visualizer_overrides[preview.preview_path(schema.trail_path("gt"))]) if isinstance(o, rrb.VisibleTimeRanges))
+    assert window.ranges is not None
+    ranges = {r["timeline"]: r["range"] for r in window.ranges.as_arrow_array().to_pylist()}
+    assert ranges[preview.PREVIEW_TIMELINE] == {"start": -4_000_000_000, "end": 0}, "the copy has no video_time: its window holds on preview_time"
 
 
 def batch_of(chunks: list[Chunk]) -> pa.RecordBatch:
@@ -178,3 +196,9 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     assert pinhole.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
     keypoints: pa.RecordBatch = next(c.to_record_batch() for c in chunks if str(c.entity_path) == f"{preview.PINHOLE}/keypoints")
     assert set(keypoints.column("Points2D:positions").flatten().flatten().to_pylist()) == {240.0}, "2D children scale with the image"
+
+
+def test_the_preview_plays_the_camera_the_card_pane_shows() -> None:
+    """An exo-only dataset (MAMMA) has no rig_00 camera; its card's pane names the camera the preview plays."""
+    exo_card: rrb.Blueprint = blueprints.exoego_table_blueprint(rrb.Spatial3DView(origin="/world"), blueprints.camera_view("Camera 1", 1, 0))
+    assert preview.pane_camera(exo_card) == preview.PreviewCamera(rig=1, cam=0)

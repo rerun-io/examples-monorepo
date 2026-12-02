@@ -134,6 +134,9 @@ class GenHumanEgoConfig(DasEgoConfig):
 class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
     """Gen-HumanEgo: hands, MANO, actions and camera2's metric depth; no body."""
 
+    path_sources: ClassVar[tuple[str, ...]] = (VIO_RUN_SOURCE,)
+    """The pose layer's VIO path (``write_trajectory``); the card excludes it."""
+
     repo_id: ClassVar[str] = REPO_ID
     with_body: ClassVar[bool] = False
     mcap_layers: ClassVar[tuple[str, ...]] = (paths.BASE_LAYER, DEPTH_LAYER)

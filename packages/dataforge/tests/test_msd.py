@@ -21,7 +21,7 @@ import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
-from conftest import calibration_fixture, column_rows, eye_vector, read_back, recording_properties
+from conftest import calibration_fixture, column_rows, content_rules, eye_vector, read_back, recording_properties
 from hub_fake import HubStore
 from jaxtyping import Float64
 from msd_hub import REVISION_SHA, SEQUENCE, FakeHub, build_hub
@@ -119,25 +119,6 @@ def test_a_listing_of_another_revision_is_refused(tmp_path: Path, monkeypatch: p
     MsdDataset(MsdConfig(device="g2", root=tmp_path, revision=REVISION_SHA)).download()
     with pytest.raises(ValueError, match=REVISION_SHA):
         MsdDataset(MsdConfig(device="g2", root=tmp_path, revision="f" * 40)).discover()
-
-
-
-def test_the_follow_eye_chases_the_headset_from_behind_and_above() -> None:
-    """A chase camera: back along forward, up along up, aimed just ahead of the rig.
-
-    The Index's frame goes in, so the numbers are readable by hand: 0.9 m back
-    along +z and 0.45 m up along -x is (-0.45, 0, -0.9), looking at 0.3 m ahead.
-    """
-    eye: rrb.EyeControls3D = blueprints.follow_eye_controls((0.0, 0.0, 1.0), (-1.0, 0.0, 0.0))
-
-    assert eye_vector(eye.position) == pytest.approx([-0.45, 0.0, -0.9], abs=1e-6)
-    assert eye_vector(eye.look_target) == pytest.approx([0.0, 0.0, 0.3], abs=1e-6)
-    assert eye_vector(eye.eye_up) == pytest.approx([-1.0, 0.0, 0.0], abs=1e-6)
-    kind: rrb.components.Eye3DKindBatch | None = eye.kind
-    spin_speed: rrb.components.AngularSpeedBatch | None = eye.spin_speed
-    assert kind is not None and spin_speed is not None
-    assert kind.as_arrow_array().to_pylist() == [rrb.Eye3DKind.Orbital.value]
-    assert spin_speed.as_arrow_array().to_pylist() == [0.0]
 
 
 
@@ -630,30 +611,21 @@ def test_every_declared_follow_frame_is_the_real_calibration_own(device: MsdDevi
 
 
 @pytest.mark.parametrize("device", ["index", "g2", "odyssey"])
-def test_both_follow_views_are_oriented_by_the_device_own_frame(device: MsdDeviceChoice) -> None:
-    """Every headset carries its IMU differently, so one shared eye would tilt two of three."""
-    follow: FollowFrame = MSD_DEVICES[device].follow
+def test_card_and_now_chase_the_trail_with_the_device_world_up(device: MsdDeviceChoice) -> None:
+    """Both chase views track the gt trail, with the eye's up along the device's declared world up (MSD worlds are y-up)."""
     dataset: MsdDataset = MsdDataset(MsdConfig(device=device))
-
+    up: list[float] = [float(axis == "y") for axis in "xyz"] if MSD_DEVICES[device].world_up == "+y" else []
     for blueprint in (dataset.default_blueprint(), dataset.table_blueprint()):
-        view: rrb.View = next(each for each in blueprint_views(blueprint) if each.name == "Follow")
+        view: rrb.View = next(each for each in blueprint_views(blueprint) if each.name == "Now")
         eye: object = view.properties["EyeControls3D"]
         assert isinstance(eye, rrb.EyeControls3D)
-        assert eye_vector(eye.eye_up) == pytest.approx(list(follow.up), abs=1e-6)
-        assert eye_vector(eye.look_target) == pytest.approx([0.3 * axis for axis in follow.forward], abs=1e-6)
-        # Behind the headset and above it: the eye leans against forward and with up.
-        position: list[float] = eye_vector(eye.position)
-        assert float(np.dot(position, follow.forward)) < 0.0
-        assert float(np.dot(position, follow.up)) > 0.0
-
-
-UPRIGHT_FOLLOW: FollowFrame = FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0))
-"""A stand-in frame for the layout tests, which are about panes and not orientation."""
+        assert eye.tracking_entity is not None and eye.tracking_entity.as_arrow_array().to_pylist() == [schema.trail_path("gt")]
+        assert eye_vector(eye.eye_up) == pytest.approx(up, abs=1e-6)
 
 
 def test_only_a_magnetometer_device_gets_the_third_plot_pane() -> None:
-    with_magnetometer: list[rrb.View] = blueprint_views(build_blueprint(4, has_magnetometer=True, follow=UPRIGHT_FOLLOW))
-    without: list[rrb.View] = blueprint_views(build_blueprint(2, has_magnetometer=False, follow=UPRIGHT_FOLLOW))
+    with_magnetometer: list[rrb.View] = blueprint_views(build_blueprint(4, has_magnetometer=True, world_up="+y"))
+    without: list[rrb.View] = blueprint_views(build_blueprint(2, has_magnetometer=False, world_up="+y"))
 
     assert [view.name for view in with_magnetometer if isinstance(view, rrb.TimeSeriesView)] == [
         "Gyroscope",
@@ -667,33 +639,24 @@ def test_only_a_magnetometer_device_gets_the_third_plot_pane() -> None:
     assert str(magnetometer_pane.contents) == schema.field_path(0, 0)
 
     # The gt overrides are inert in a base-only rrd but must already name the gt paths.
-    follow: rrb.View = next(view for view in without if view.name == "Follow")
-    assert set(follow.visualizer_overrides) == {schema.trajectory_path("gt"), schema.trail_path("gt")}
-    rig: rrb.View = next(view for view in without if view.name == "Rig")
-    assert set(rig.visualizer_overrides) == {schema.trail_path("gt"), schema.rig_path(0)}, "hidden trail plus the rig's pose marker"
+    now: rrb.View = next(view for view in without if view.name == "Now")
+    assert set(now.visualizer_overrides) == {schema.trail_path("gt")}
+    overview: rrb.View = next(view for view in without if view.name == "Overview")
+    assert set(overview.visualizer_overrides) == {schema.trajectory_path("gt"), schema.trail_path("gt"), schema.rig_path(0)}, "dim path, trail, rig dot"
 
 
 def test_the_two_3d_views_are_complementary_views_of_one_path() -> None:
-    """The overview hides the trail; the Follow view keeps the whole path as dim context.
+    """The Overview draws the whole path thin and dim with the last 10 s bright; Now drops the path and keeps the last 5 s."""
+    views: list[rrb.View] = blueprint_views(build_blueprint(2, has_magnetometer=False, world_up="+y"))
+    overview: rrb.View = next(view for view in views if view.name == "Overview")
+    now: rrb.View = next(view for view in views if view.name == "Now")
 
-    Hiding the trajectory in the Follow view left the highlighted trail floating
-    with nothing to place it against, so the path stays and is overridden thin and
-    dim instead — context behind the highlight rather than a competing stroke.
-    """
-    views: list[rrb.View] = blueprint_views(build_blueprint(2, has_magnetometer=False, follow=UPRIGHT_FOLLOW))
-    rig: rrb.View = next(view for view in views if view.name == "Rig")
-    follow: rrb.View = next(view for view in views if view.name == "Follow")
-
-    assert rig.visualizer_overrides[schema.trail_path("gt")] == rrb.EntityBehavior(visible=False), "the overview still hides the trail"
-
-    dimmed: object = follow.visualizer_overrides[schema.trajectory_path("gt")]
-    assert isinstance(dimmed, rr.LineStrips3D), "the Follow view styles the path rather than hiding it"
-    assert dimmed.radii is not None and dimmed.colors is not None
-    assert dimmed.radii.as_arrow_array().to_pylist() == [-blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS], "thin, and in ui points"
-    packed: int = dimmed.colors.as_arrow_array().to_pylist()[0]
-    assert ((packed >> 24) & 0xFF, (packed >> 16) & 0xFF, (packed >> 8) & 0xFF) == blueprints.DIM_TRAJECTORY_COLOR
-    trail_override: object = follow.visualizer_overrides[schema.trail_path("gt")]
-    assert isinstance(trail_override, rrb.VisibleTimeRanges), "the trail is still the cursor-relative window"
+    dimmed: object = overview.visualizer_overrides[schema.trajectory_path("gt")]
+    assert isinstance(dimmed, rr.LineStrips3D) and dimmed.radii is not None
+    assert dimmed.radii.as_arrow_array().to_pylist() == [-blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS]
+    assert overview.visualizer_overrides[schema.trail_path("gt")] == blueprints.trail_style(blueprints.TRAIL_WINDOW_S)
+    assert f"- {schema.trajectory_path('gt')}/**" in content_rules(now)
+    assert now.visualizer_overrides[schema.trail_path("gt")] == blueprints.trail_style(blueprints.NOW_TRAIL_S)
 
 
 @pytest.mark.integration

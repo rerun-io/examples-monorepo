@@ -66,8 +66,9 @@ class Assembly101Config(FrameLimitedConfig):
 
     @property
     def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (0.12 GB) and median (1.48 GB) of the 354 sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311", "nusar-2021_action_both_9082-c07b_9082_user_id_2021-02-16_133255")
+        """The two smallest sequences (0.59, 0.61 GB; toys c10a and a21) that are nimble calibration sessions themselves, so
+        all 12 cameras resolve a lens: an exo camera of any other session has intrinsics only if its fixed extrinsics match one."""
+        return ("nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458", "nusar-2021_action_both_9062-a21_9062_user_id_2021-02-09_151231")
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,9 @@ class Assembly101Source:
 
 class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source]):
     """No meshes or object annotations are fabricated."""
+
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
 
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""

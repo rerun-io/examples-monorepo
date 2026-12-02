@@ -1,13 +1,15 @@
 """``dataforge-preview``: write the ``preview`` layer of a dataset's registered segments (``dataforge.preview``).
 
 The files go to ``<output root>/preview/<segment>.rrd``, where ``dataforge-register`` registers them and then publishes
-the card table on ``preview_time``. The catalog gives the segment list and each segment's layer files (one query); every
+the card table on ``preview_time``. A rebuild (``--force``) writes a new version, ``preview/v<stamp>/<segment>.rrd``, and
+never a file the catalog has registered (``paths.rebuild_target``); ``dataforge-register --replace`` then registers it. The catalog gives the segment list and each segment's layer files (one query); every
 build then reads those files from disk, so the catalog serves no per-segment queries.
 """
 
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import unquote, urlparse
@@ -17,6 +19,7 @@ import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
 from dataforge import paths, preview
+from dataforge.apis.register import published_layouts
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
@@ -36,7 +39,7 @@ class Config:
     catalog_name: str | None = None
     """Catalog dataset name, if not the dataset's registry key."""
     force: bool = False
-    """Replace existing preview files (re-register with ``dataforge-register --replace``)."""
+    """Build a new version of existing previews (``preview/v<stamp>/``; register it with ``dataforge-register --replace``)."""
     workers: int = 16
     """Segments built at once; the NVENC encodes among them share ``video_encoding``'s session slots."""
 
@@ -52,26 +55,32 @@ def main(config: Config) -> None:
     dataset_config: DataforgeDatasetConfig = config.dataset
     dataset: DataforgeDataset = dataset_config.setup()
     entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or dataset_config.name)
-    card: rrb.Blueprint | rrb.table.TableBlueprint = dataset.catalog_blueprints(entry)[1]
+    card: rrb.Blueprint | rrb.table.TableBlueprint = published_layouts(entry, dataset)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
     table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
-    files: dict[str, list[Path]] = {
-        segment: [Path(unquote(urlparse(url).path)) for name, url in zip(names, urls, strict=True) if name != preview.PREVIEW_LAYER]
+    layer_files: dict[str, list[tuple[str, Path]]] = {
+        segment: [(name, Path(unquote(urlparse(url).path))) for name, url in zip(names, urls, strict=True)]
         for segment, names, urls in zip(*(table[c].to_pylist() for c in table.column_names), strict=True)
     }
+    files: dict[str, list[Path]] = {
+        segment: [path for name, path in found if name != preview.PREVIEW_LAYER] for segment, found in layer_files.items()
+    }
+    registered: set[Path] = {path for found in layer_files.values() for _, path in found}
     segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(files)], dataset_config.name, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
+    camera: preview.PreviewCamera | None = dataset.preview_camera or preview.pane_camera(card)
+    stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
     def build(segment: str) -> bool:
         started: float = perf_counter()
-        target: Path = output / f"{segment}.rrd"
-        if target.exists() and not config.force:
-            print(f"preview skip {segment}: {target} exists", flush=True)
+        target: Path | None = paths.rebuild_target(output, segment, registered=registered, force=config.force, stamp=stamp)
+        if target is None:
+            print(f"preview skip {segment}: built already (--force builds a new version)", flush=True)
             return True
-        target.unlink(missing_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, dataset.preview_camera)
+            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, camera)
         except BeartypeException:
             raise
         except Exception as error:
@@ -88,6 +97,6 @@ def main(config: Config) -> None:
     with ThreadPoolExecutor(config.workers) as pool:
         built: list[bool] = list(pool.map(build, segments))
     failed: int = built.count(False)
-    print(f"wrote {len(segments) - failed}/{len(segments)} preview files to {output}")
+    print(f"wrote {len(segments) - failed}/{len(segments)} preview files to {output}" + (" (re-register with --replace)" if config.force else ""))
     if failed:
         raise SystemExit(f"preview failed for {failed} of {len(segments)} segments")

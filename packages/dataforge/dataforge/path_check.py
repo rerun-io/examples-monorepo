@@ -14,6 +14,7 @@ from typing import Literal, TypeAlias
 
 import rerun.chunk as rc
 
+from dataforge import paths
 from dataforge.paths import BASE_LAYER
 
 Rule: TypeAlias = Literal["top", "world", "pad", "writer", "root", "props", "cam", "pinhole", "video", "rig"]
@@ -115,10 +116,10 @@ def check_segment(layers: Mapping[str, Path]) -> list[Violation]:
 
 
 def segment_layers(root: Path) -> dict[str, dict[str, Path]]:
-    """Group a dataset output root's layer files by segment: ``<root>/<layer>/<segment>.rrd`` -> {segment: {layer: path}}."""
+    """Group a dataset output root's layer files by segment: ``<root>/<layer>/<segment>.rrd`` -> {segment: {layer: path}};
+    a rebuilt layer's newest ``<layer>/v<stamp>/`` version, the file ``dataforge-register`` registers (``paths.layer_files``)."""
     segments: dict[str, dict[str, Path]] = defaultdict(dict)
-    for path in sorted(root.glob("*/*.rrd")):
-        if path.parent.name in NOT_LAYERS:
-            continue
-        segments[path.stem][path.parent.name] = path
+    for layer_dir in sorted(path for path in root.iterdir() if path.is_dir() and path.name not in NOT_LAYERS):
+        for path in paths.layer_files(layer_dir, "*"):
+            segments[path.stem][layer_dir.name] = path
     return dict(segments)

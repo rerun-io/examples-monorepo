@@ -85,6 +85,9 @@ class Hot3dQuest3Config(Hot3dConfig):
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
     """Native clocks and one recording identity across all available layers."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` keeps the complete local sequences whose name is selected; one not on disk drops out."""
     download_selects = True

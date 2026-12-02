@@ -574,7 +574,7 @@ def test_the_canonical_panes_show_each_view_with_its_keypoints_and_both_meshes(t
             schema.video_path(0, cam), schema.coco133_uv_projected_path(0, cam), schema.hand_mesh_path("left"), schema.hand_mesh_path("right")
         ]  # fmt: skip
     for view in (world, writing.blueprint_views(dataset.table_blueprint())[0]):
-        assert (view.visualizer_overrides or {})[schema.trail_path("slam")] == blueprints.trail_window_range(), "the trail shows the shared cursor window"
+        assert (view.visualizer_overrides or {})[schema.trail_path("slam")] == blueprints.cursor_window(blueprints.TRAIL_WINDOW_S), "the trail shows the shared cursor window"
     scene, card = writing.blueprint_views(dataset.table_blueprint())
     assert isinstance(card, rrb.Spatial2DView) and card.origin == schema.pinhole_path(0, 0), "the card decodes left_front only"
     assert all(f"- {schema.video_path(0, cam)}/**" in list(scene.contents) for cam in range(6))  # type: ignore[arg-type]

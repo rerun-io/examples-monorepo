@@ -28,7 +28,6 @@ from aria_published import PublishedCamera, read_calibration_json  # pyrefly: ig
 from conftest import (  # pyrefly: ignore[missing-import]
     ServedRequest,
     column_rows,
-    eye_vector,
     read_back,
     recording_properties,
     serve,
@@ -37,9 +36,8 @@ from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion
-from simplecv.rerun_eye_controls import FOLLOW_AHEAD_M
 
-from dataforge import aria, blueprints, paths, schema
+from dataforge import aria, paths, schema
 from dataforge.datasets import lamaria, lamaria_source
 from dataforge.datasets.lamaria import (
     DEFAULT_SEQUENCES,
@@ -370,49 +368,10 @@ def test_a_sequence_with_no_published_calibration_is_named_in_the_error(tmp_path
 # ── the follow frame and the blueprints ───────────────────────────────────
 
 
-@pytest.mark.golden
-def test_the_declared_follow_frame_is_the_calibration_own_forward_and_up() -> None:
-    """The eye's axes are typed in by hand, so the calibration has to agree with them.
-
-    ``T_b_s`` for cam0 is ``rig_T_cam`` of camera-slam-left in the imu-right
-    frame, and the Aria device frame *is* that camera's frame (RDF: x right, y
-    down, z along the optical axis). The stereo pair's mean third column is where
-    the wearer looks. Aria records sideways, so the native image-up (``-y``) is the
-    wearer's *left*; the upright (quarter-turned) image's up is the native ``-x``,
-    and that is the wearer's up — gravity confirms it within a degree.
-    """
-    published: dict[str, PublishedCamera] = read_calibration_json(REFERENCE_DIR / "R_01_easy.calibration.json")
-    rig_R_cam0: Float64[ndarray, "3 3"] = published["cam0"].rig_T_cam.to_matrix()[:3, :3]
-    rig_R_cam1: Float64[ndarray, "3 3"] = published["cam1"].rig_T_cam.to_matrix()[:3, :3]
-    up: Float64[ndarray, "3"] = -rig_R_cam0[:, 0]
-    # The pair's mean optical axis, levelled against up: one SLAM camera alone is yawed ~38 deg outward.
-    pair_xyz: Float64[ndarray, "3"] = rig_R_cam0[:, 2] + rig_R_cam1[:, 2]
-    forward: Float64[ndarray, "3"] = pair_xyz - float(pair_xyz @ up) * up
-    forward = forward / np.linalg.norm(forward)
-
-    np.testing.assert_allclose(lamaria.FOLLOW_FORWARD, forward, atol=1e-3)
-    np.testing.assert_allclose(lamaria.FOLLOW_UP, up, atol=1e-3)
-    assert np.linalg.norm(lamaria.FOLLOW_FORWARD) == pytest.approx(1.0, abs=1e-3)
-    assert np.linalg.norm(lamaria.FOLLOW_UP) == pytest.approx(1.0, abs=1e-3)
-    assert float(np.dot(lamaria.FOLLOW_FORWARD, lamaria.FOLLOW_UP)) == pytest.approx(0.0, abs=1e-3)
-
-
-def test_the_follow_eye_chases_the_wearer_from_behind_and_above() -> None:
-    eye: rrb.EyeControls3D = blueprints.follow_eye_controls(lamaria.FOLLOW_FORWARD, lamaria.FOLLOW_UP)
-    forward: Float64[ndarray, "3"] = np.array(lamaria.FOLLOW_FORWARD, dtype=np.float64)
-    up: Float64[ndarray, "3"] = np.array(lamaria.FOLLOW_UP, dtype=np.float64)
-
-    assert eye_vector(eye.look_target) == pytest.approx((FOLLOW_AHEAD_M * forward).tolist(), abs=1e-6)
-    assert eye_vector(eye.eye_up) == pytest.approx(list(lamaria.FOLLOW_UP), abs=1e-6)
-    position: list[float] = eye_vector(eye.position)
-    assert float(np.dot(position, forward)) < 0.0, "the eye leans against forward"
-    assert float(np.dot(position, up)) > 0.0, "and with up"
-
-
 def test_the_default_blueprint_shows_three_cameras_over_the_imu_plots() -> None:
     views: list[rrb.View] = blueprint_views(LamariaDataset(LamariaConfig()).default_blueprint())
 
-    assert [view.name for view in views if isinstance(view, rrb.Spatial3DView)] == ["Rig", "Follow"]
+    assert [view.name for view in views if isinstance(view, rrb.Spatial3DView)] == ["Overview", "Now"]
     assert [view.name for view in views if isinstance(view, rrb.Spatial2DView)] == ["camera-slam-left", "camera-slam-right", "camera-rgb"]
     assert [view.name for view in views if isinstance(view, rrb.TimeSeriesView)] == ["Gyroscope", "Accelerometer"]
     plots: list[rrb.View] = [view for view in views if isinstance(view, rrb.TimeSeriesView)]
@@ -424,23 +383,23 @@ def test_the_default_blueprint_shows_three_cameras_over_the_imu_plots() -> None:
 def test_the_default_blueprint_already_names_the_gt_layer_paths() -> None:
     """The overrides are inert in a base-only rrd, and correct once the gt layer stacks on."""
     views: list[rrb.View] = blueprint_views(LamariaDataset(LamariaConfig()).default_blueprint())
-    follow: rrb.View = next(view for view in views if view.name == "Follow")
-    overview: rrb.View = next(view for view in views if view.name == "Rig")
+    now: rrb.View = next(view for view in views if view.name == "Now")
+    overview: rrb.View = next(view for view in views if view.name == "Overview")
 
-    assert set(follow.visualizer_overrides) == {schema.trajectory_path("gt"), schema.trail_path("gt")}
-    assert set(overview.visualizer_overrides) == {schema.trail_path("gt"), schema.rig_path(0)}, "hidden trail plus the rig's pose marker"
+    assert set(now.visualizer_overrides) == {schema.trail_path("gt")}
+    assert set(overview.visualizer_overrides) == {schema.trajectory_path("gt"), schema.trail_path("gt"), schema.rig_path(0)}, "dim path, trail, rig dot"
 
 
 def test_the_table_card_decodes_only_the_slam_left_stream() -> None:
     """Every visible table row renders through this at once, so it excludes the rest."""
     views: list[rrb.View] = blueprint_views(LamariaDataset(LamariaConfig()).table_blueprint())
-    follow: rrb.View = next(view for view in views if view.name == "Follow")
-    contents: str = str(follow.contents)
+    now: rrb.View = next(view for view in views if view.name == "Now")
+    contents: str = str(now.contents)
 
     assert [view.name for view in views if isinstance(view, rrb.Spatial2DView)] == ["camera-slam-left"]
     for index in range(3):
         assert f"- {schema.video_path(0, index)}/**" in contents, "a card must not decode video in the 3D view"
-    assert f"- {schema.trail_path('gt')}/**" in contents
+    assert f"- {schema.trajectory_path('gt')}/**" in contents, "the card shows the trail, not the whole path"
     pane: rrb.View = next(view for view in views if isinstance(view, rrb.Spatial2DView))
     assert pane.origin == schema.pinhole_path(0, 0)
 
@@ -843,10 +802,9 @@ def test_imu_01_carries_its_real_pose_while_imu_00_is_the_rig(converted_easy: Co
 
 
 @pytest.mark.integration
-def test_the_base_layer_owns_no_world_frame(converted_easy: ConvertedSequence) -> None:
-    """The gt layer establishes the world, so it owns the root axes and the rig transform."""
+def test_the_base_layer_logs_no_rig_transform(converted_easy: ConvertedSequence) -> None:
+    """The gt layer owns the rig's pose; base logs no transform on the rig node."""
     store: rrc.ChunkStore = read_back(converted_easy.base)
-    assert "/:ViewCoordinates:xyz" not in store.reader(index=None, contents="/").to_arrow_table().column_names
     rig_columns: list[str] = store.reader(index=None, contents=schema.rig_path(0)).to_arrow_table().column_names
     # A static transform here would permanently shadow the temporal world_T_rig.
     assert not [name for name in rig_columns if "Transform3D" in name]
@@ -1208,13 +1166,13 @@ def test_the_gt_layer_carries_a_full_path_and_a_per_pose_trail(converted_easy: C
 
 
 @pytest.mark.integration
-def test_only_the_gt_layer_states_the_world_axes(converted_easy: ConvertedSequence) -> None:
-    """The pose layer establishes a world frame at all, so it owns the root ViewCoordinates."""
-    gt_root: pa.Table = read_back(converted_easy.gt).reader(index=None, contents="/").to_arrow_table()
+def test_only_the_base_layer_states_the_world_axes(converted_easy: ConvertedSequence) -> None:
+    """Root statics are base's (exoego §3): base states the published Z-up axis, gt states none."""
+    base_root: pa.Table = read_back(converted_easy.base).reader(index=None, contents="/").to_arrow_table()
     declared: list[int] = [int(direction.value) for direction in rr.ViewCoordinates.RIGHT_HAND_Z_UP.coordinates]
-    assert [int(value) for value in gt_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
-    base: rrc.ChunkStore = read_back(converted_easy.base)
-    assert "/:ViewCoordinates:xyz" not in base.reader(index=None, contents="/").to_arrow_table().column_names
+    assert [int(value) for value in base_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
+    gt: rrc.ChunkStore = read_back(converted_easy.gt)
+    assert "/:ViewCoordinates:xyz" not in gt.reader(index=None, contents="/").to_arrow_table().column_names
 
 
 @pytest.mark.integration

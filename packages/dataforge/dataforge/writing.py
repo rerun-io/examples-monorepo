@@ -125,6 +125,13 @@ def episode_table_fields(*names: str) -> TableFields:
     return TableFields(cards=fields, table=fields)
 
 
+def view_rules(view: rrb.View) -> list[str]:
+    """A view's content rules with ``$origin`` filled in (no contents: the viewer's default, ``$origin/**``)."""
+    raw: object = view.contents
+    contents: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+    return [rule.replace("$origin", str(view.origin)) for rule in contents]
+
+
 def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
     """Every view in the blueprint's container tree, in layout order."""
     views: list[rrb.View] = []

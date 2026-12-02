@@ -12,7 +12,7 @@ pixi tasks run with ``cwd = packages/dataforge``):
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from pathlib import Path
 
 from dataforge.identity import SequenceIdentity
@@ -102,6 +102,34 @@ def layer_targets(identity: SequenceIdentity, layers: Sequence[str], *, frame_li
         raise ValueError(f"frame_limit must be positive, got {frame_limit}")
     root: Path = output_root() if frame_limit is None else output_root() / f"preview-first{frame_limit}"
     return {layer: rrd_path(root, layer=layer, identity=identity) for layer in layers}
+
+
+def layer_files(layer_dir: Path, name: str) -> list[Path]:
+    """Dataset ``name``'s rrds in one layer directory (``*``: every dataset's), one per segment (by stem), in segment order.
+
+    A registered rrd is never rewritten in place (a live server holds it open, and over NFS a rewrite leaves it a stale
+    handle), so a rebuild writes ``<layer_dir>/v<stamp>/<segment>.rrd`` beside it; the newest version wins.
+    """
+    newest: dict[str, Path] = {path.stem: path for path in sorted(layer_dir.glob(f"{name}__*.rrd"))}
+    for path in sorted(layer_dir.glob(f"v*/{name}__*.rrd"), key=lambda path: path.parent.name):
+        newest[path.stem] = path
+    return [newest[stem] for stem in sorted(newest)]
+
+
+def rebuild_target(layer_dir: Path, segment: str, *, force: bool, stamp: str, registered: Set[Path] = frozenset()) -> Path | None:
+    """Where a derived layer's file for ``segment`` goes: the plain ``<layer_dir>/<segment>.rrd`` the first time, ``None``
+    once one exists, and with ``force`` a new version ``<layer_dir>/v<stamp>/<segment>.rrd`` (``layer_files`` takes it).
+
+    Raises:
+        ValueError: If that path is one a catalog has registered (``registered``; a registered file deleted by hand, say).
+    """
+    current: bool = any(path.stem == segment for path in layer_files(layer_dir, segment.split("__")[0]))
+    if current and not force:
+        return None
+    target: Path = layer_dir / f"v{stamp}" / f"{segment}.rrd" if current else layer_dir / f"{segment}.rrd"
+    if target.resolve() in {path.resolve() for path in registered}:
+        raise ValueError(f"refusing to write {target}: a catalog has registered it, and a registered rrd is never rewritten")
+    return target
 
 
 def require_outside(destinations: Iterable[Path], *, roots: Iterable[Path]) -> None:

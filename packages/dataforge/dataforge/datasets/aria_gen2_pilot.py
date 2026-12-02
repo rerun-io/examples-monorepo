@@ -117,6 +117,9 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
 class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
     """One recording identity across sensors, measured hands and derived pixels."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The glasses: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True

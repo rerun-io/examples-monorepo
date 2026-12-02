@@ -42,6 +42,9 @@ class UmetrackConfig(FrameLimitedConfig):
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True

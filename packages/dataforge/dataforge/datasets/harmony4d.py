@@ -39,7 +39,8 @@ def scene_view(*, card: bool = False) -> rrb.Spatial3DView:
     """The scene, z up, for takes of up to ``EXO_SLOTS`` GoPros and the glasses on ``EGO_PANES`` (rules on absent entities do nothing).
 
     Lens-projected keypoints and boxes stay in the panes; a card drops every video, a layout hides them (a hidden video is
-    not decoded). The default grid is off: the world origin is aria01's first head pose, ~1.5 m above the floor.
+    not decoded). A card also drops both people's SMPL meshes and shows their skeletons: Pablo, 2026-12-01, meshes later
+    (they made the preview layer 28.9 MB). The default grid is off: the world origin is aria01's first head pose, ~1.5 m above the floor.
     """
     slots: list[tuple[int, int]] = [(rig, 0) for rig in range(1, EXO_SLOTS + 1)] + [(rig, cam) for rig in EGO_PANES for cam in range(len(ARIA_MODES))]
     return rrb.Spatial3DView(
@@ -50,6 +51,7 @@ def scene_view(*, card: bool = False) -> rrb.Spatial3DView:
             *(f"- {schema.coco133_uv_projected_path(rig, cam)}/**" for rig, cam in slots),
             *(f"- {schema.pinhole_path(rig, cam)}/boxes/**" for rig, cam in slots),
             *(blueprints.video_exclusions(slots) if card else []),
+            *((f"- {schema.person_body_path(person, 'mesh')}/**" for person in range(len(EGO_PANES))) if card else ()),
         ],
         overrides=None if card else {schema.video_path(rig, cam): rrb.EntityBehavior(visible=False) for rig, cam in slots},
         eye_controls=rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital),  # no pose: the viewer fits the eye to each take's camera ring
@@ -104,6 +106,9 @@ def archive_key(path: str) -> str:
 
 class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
     """Download the release zips, then convert each sequence from its zip in place."""
+
+    trail_rigs: ClassVar[tuple[int, ...]] = EGO_PANES
+    """Both Aria wearers: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
 
     selects_in_discover = True
     """``discover()`` applies ``Harmony4dConfig.selects`` (archive or sequence keys) without opening an unselected zip."""

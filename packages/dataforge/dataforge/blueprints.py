@@ -1,14 +1,11 @@
 """The blueprint pieces every dataforge dataset builds its layout out of.
 
 A capture rig's viewer layout is the same shape whatever device recorded it: the
-rig in 3D beside a grid of camera panes, over a row of sensor plots, with a
-follow camera that rides the rig once a pose layer animates it. Only the panes,
-the plots, the eye and the run source of the derived trajectory change, so those
-are the arguments and everything else lives here once — including the overrides
-that make the pair of 3D views complementary. The overview shows the whole path
-and hides the trail; the follow view keeps both, with the path repainted thin
-and dim so it reads as context under the highlighted trail rather than as a
-second stroke competing with it.
+world in two 3D views beside a grid of camera panes, over a row of sensor plots.
+The Overview shows the whole path thin and dim with its last seconds bright; the Now
+view chases the trail from behind and above at a fixed world angle. Only the panes,
+the plots, the world up axis and the run source of the derived trajectory change, so
+those are the arguments and everything else lives here once (trails plan, 2026-12-01).
 
 The overrides name entities a base-only recording does not have. That is
 deliberate: an override on a missing entity is inert, so the layout is already
@@ -18,6 +15,7 @@ right the moment a pose or ground-truth layer stacks onto the same segment.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TypeAlias
 
 import rerun as rr
@@ -25,16 +23,26 @@ import rerun.blueprint as rrb
 from rerun.blueprint.api import VisualizerLike
 from rerun.encodings import EntityPathLike
 from simplecv.rerun_eye_controls import eye_controls_from_pose as eye_controls_from_pose
-from simplecv.rerun_eye_controls import follow_eye_controls as follow_eye_controls
+from simplecv.rerun_eye_controls import follow_eye_controls
 
 from dataforge import schema
+from dataforge.world_up import WorldUpAxis
+from dataforge.writing import blueprint_views, view_rules
 
 TRAIL_WINDOW_S: float = 10.0
-"""How far back of the cursor the follow view's motion trail reaches, in seconds."""
+"""How far back of the cursor the Overview's bright trail (and a worn dataset's scene trail) reaches, in seconds."""
+NOW_TRAIL_S: float = 5.0
+"""How far back of the cursor the segment view's Now (chase) view draws the trail."""
+CARD_TRAIL_S: float = 4.0
+"""How far back of the cursor a table card draws the trail: about 4-5 m at walking speed, which a chase eye keeps in frame."""
+TRAIL_RADIUS_UI_POINTS: float = 2.5
+"""Stroke of a trail in every view, in ui points (screen space, the same at any zoom)."""
 DIM_TRAJECTORY_COLOR: tuple[int, int, int] = (90, 110, 140)
-"""Tint the follow view repaints the full path in: cool and desaturated, so it sits behind the trail."""
+"""Tint the Overview repaints the full path in: cool and desaturated, so it sits behind the trail."""
 DIM_TRAJECTORY_RADIUS_UI_POINTS: float = 1.0
-"""How thin the follow view draws the full path, in ui points; the trail is three."""
+"""How thin the Overview draws the full path, in ui points."""
+CHASE_RISE: float = 0.6
+"""The chase eye's height over its distance behind the trail: it looks down at about 31 degrees."""
 CAMERA_GRID_COLUMNS: int = 2
 """Columns in the synchronized-camera grid; two keeps a stereo pair side by side."""
 RIG_COLUMN_SHARES: tuple[int, int] = (3, 2)
@@ -50,6 +58,57 @@ EXO_PANES_PER_TAB: int = 9
 
 ViewOverride: TypeAlias = VisualizerLike | Iterable[VisualizerLike]
 """One entity's override in a view: a time range, a visibility, archetype fields, or a list of them (rerun's own type)."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChaseEye:
+    """How a rig dataset's chase views look at its device: from behind and above, at a fixed world angle."""
+
+    world_up: WorldUpAxis
+    """The world's up axis, as the base layer's root ``ViewCoordinates`` states it."""
+    distance_m: float
+    """How far the eye sits from the trail it tracks; the viewer refits it to the trail's size when tracking starts."""
+    floor_m: float = 0.0
+    """Height of the floor along ``world_up``, where the ground grid lies; 0 for a world whose origin is on the floor."""
+
+    @property
+    def up(self) -> tuple[float, float, float]:
+        """``world_up`` as a unit vector."""
+        sign: float = -1.0 if self.world_up.startswith("-") else 1.0
+        return (sign * float(self.world_up[-1] == "x"), sign * float(self.world_up[-1] == "y"), sign * float(self.world_up[-1] == "z"))
+
+
+BACK_AXIS: dict[str, tuple[float, float, float]] = {"x": (0.0, -1.0, 0.0), "y": (0.0, 0.0, 1.0), "z": (0.0, -1.0, 0.0)}
+"""A horizontal world axis to sit behind, per up axis (the direction only; nothing in the data has a "forward")."""
+
+
+def chase_eye_controls(chase: ChaseEye, source: str) -> rrb.EyeControls3D:
+    """The eye of a world-rooted chase view: it tracks ``source``'s trail at a fixed world direction, from behind and above.
+
+    Tracking the trail, not the rig: an orbital eye tracks an entity through its bounding box, and a rig node holds only a
+    transform (no box), so tracking it leaves the eye at the world origin. The trail's box is the last few seconds of
+    motion, so the eye stays on them at any scale, from a head (cm) to a drone (tens of m).
+    """
+    up: tuple[float, float, float] = chase.up
+    back: tuple[float, float, float] = BACK_AXIS[chase.world_up[-1]]
+    return rrb.EyeControls3D(
+        kind=rrb.Eye3DKind.Orbital,
+        tracking_entity=schema.trail_path(source),
+        position=[chase.distance_m * (b + CHASE_RISE * u) for b, u in zip(back, up, strict=True)],
+        look_target=[0.0, 0.0, 0.0],
+        eye_up=list(up),
+    )
+
+
+def ground_grid(chase: ChaseEye) -> rrb.archetypes.LineGrid3D:
+    """The ground grid of a world-rooted view: on the plane normal to the world's up axis, at the floor height (a y-up
+    world such as MSD, 7-Scenes or KITTI draws it on z-x, not on the default x-y wall)."""
+    return rrb.archetypes.LineGrid3D(visible=True, plane=rr.encodings.Plane3D(chase.up, chase.floor_m))
+
+
+def trail_style(window_s: float, color: tuple[int, int, int] | None = None) -> list[VisualizerLike]:
+    """A trail shown through the last ``window_s`` before the cursor, at the shared stroke; ``color`` overrides the layer's."""
+    return [cursor_window(window_s), rr.LineStrips3D.from_fields(radii=rr.Radius.ui_points(TRAIL_RADIUS_UI_POINTS), colors=color)]
 
 
 def time_panel() -> rrb.TimePanel:
@@ -127,29 +186,16 @@ def headset_eye_controls(forward: tuple[float, float, float], up: tuple[float, f
     return follow_eye_controls(forward, up, back_m=0.4, up_m=0.45, ahead_m=0.5, aim_down_m=0.4, side_m=0.15)
 
 
-def trail_window_range() -> rrb.VisibleTimeRanges:
-    """The cursor-relative window every 3D view shows a motion trail through: the last ``TRAIL_WINDOW_S`` on ``video_time``.
-
-    The rule for a moving rig: its layer logs the trail once, one segment per pose
-    (``logging_toolkit.log_trail_segments`` at ``schema.trail_path(source)``), and the blueprint
-    limits it to this window. A trail precomputed as a rolling window on every row (each row of GSI's
-    ``/slam/trail`` holds the last 29 segments) stores every position again and again, and an unlimited one is the path.
-    """
-    return cursor_window(TRAIL_WINDOW_S)
-
-
 def cursor_window(start_s: float | None) -> rrb.VisibleTimeRanges:
-    """A visible time range on ``video_time`` from ``start_s`` before the cursor (None: the start of the recording) to the cursor.
+    """A visible time range from ``start_s`` before the cursor (None: the start of the recording) to the cursor, on
+    ``video_time`` and on the preview layer's ``preview_time`` (a view uses the range of the timeline it plays).
 
     What makes data logged once at its own time accumulate in a 3D view: a path drawn a segment a pose, or a cloud logged
     a keyframe at a time. A bounded start keeps the query small on a long clip.
     """
+    start: rrb.TimeRangeBoundary = rrb.TimeRangeBoundary.infinite() if start_s is None else rrb.TimeRangeBoundary.cursor_relative(seconds=-start_s)
     return rrb.VisibleTimeRanges(
-        rrb.VisibleTimeRange(
-            schema.TIMELINE,
-            start=rrb.TimeRangeBoundary.infinite() if start_s is None else rrb.TimeRangeBoundary.cursor_relative(seconds=-start_s),
-            end=rrb.TimeRangeBoundary.cursor_relative(),
-        )
+        [rrb.VisibleTimeRange(timeline, start=start, end=rrb.TimeRangeBoundary.cursor_relative()) for timeline in (schema.TIMELINE, schema.PREVIEW_TIMELINE)]
     )
 
 
@@ -190,105 +236,83 @@ def rig_blueprint(
     *,
     rig: int,
     run_source: str,
-    eye_controls: rrb.EyeControls3D,
+    chase: ChaseEye,
     plots: Sequence[rrb.TimeSeriesView],
     extra_run_sources: Sequence[str] = (),
     overview_exclude: Sequence[str] = (),
     path_colors: Mapping[str, tuple[int, int, int]] | None = None,
-    follow_exclude: Sequence[str] = (),
+    now_exclude: Sequence[str] = (),
     overview_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
-    follow_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
+    now_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
 ) -> rrb.Blueprint:
-    """The default layout of a single-rig capture: 3D and cameras over the sensor plots.
+    """The default layout of a single-rig capture: an Overview over a Now view, beside the cameras, over the sensor plots.
 
-    Two 3D views on purpose. The overview is rooted at the world and shows the
-    whole derived path with its cursor trail hidden; the follow view is rooted at
-    the rig and highlights the last ``TRAIL_WINDOW_S`` of motion over the same
-    path drawn thin and dim, so the two together read as "where it went" and
-    "where it is going".
-    Only the overview draws the ground grid: the grid lives in the view origin's
-    frame, and in the rig frame there is no fixed ground plane to draw it on.
+    Both 3D views are rooted at the world and draw its ground grid. The Overview shows the whole path thin and dim with the
+    last ``TRAIL_WINDOW_S`` of it bright and a dot on the rig ("which part of the path is now"), from the viewer's fitted
+    eye. Now is the chase view: the eye tracks the last ``NOW_TRAIL_S`` of trail from behind and above at a fixed world
+    angle (``chase_eye_controls``), and the whole path is dropped.
 
     Args:
         camera_panes: One pane per camera, in display order.
-        rig: Rig index the follow view is rooted at.
-        run_source: Processing source whose trajectory and trail the overrides
-            name (``"gt"``, ``"basalt"``, …).
-        eye_controls: Eye of the follow view.
+        rig: Rig index the Overview marks with its dot.
+        run_source: Processing source whose trajectory and trail the views name (``"gt"``, ``"slam_rs"``, …); Now
+            tracks its trail.
+        chase: World up and distance of Now's chase eye.
         plots: Sensor plot panes for the bottom row.
-        extra_run_sources: Further run sources whose trajectory and trail get the
-            same overrides, for a dataset that carries more than one pose layer.
-        overview_exclude: Entity paths the overview drops (with their subtrees), e.g. a
-            depth stream that would otherwise be back-projected over the paths.
-        path_colors: Run source -> colour of its trajectory and trail in both views (a
-            figure legend), overriding the layer's own colours; a source left out keeps
-            the dim follow path and its layer's colours.
-        follow_exclude: Entity paths the follow view drops (with their subtrees).
-        overview_overrides: Further per-entity overrides of the overview, e.g. a time range on a layer's own entities;
-            they win over the shared ones.
-        follow_overrides: The same for the follow view.
+        extra_run_sources: Further run sources whose trajectory and trail get the same overrides, for a dataset that
+            carries more than one pose layer.
+        overview_exclude: Entity paths the Overview drops (with their subtrees), e.g. a depth stream that would
+            otherwise be back-projected over the paths.
+        path_colors: Run source -> colour of its trajectory and trail in both views (a figure legend), overriding the
+            layer's own colours; a source left out gets the dim path and its layer's trail colour.
+        now_exclude: Entity paths the Now view drops (with their subtrees).
+        overview_overrides: Further per-entity overrides of the Overview; they win over the shared ones.
+        now_overrides: The same for the Now view.
 
     Returns:
-        The blueprint embedded in the dataset's rrds and registered as the
-        catalog dataset's default.
+        The blueprint embedded in the dataset's rrds and registered as the catalog dataset's default.
     """
     sources: tuple[str, ...] = (run_source, *extra_run_sources)
     colors: Mapping[str, tuple[int, int, int]] = path_colors or {}
-    trail_window: rrb.VisibleTimeRanges = trail_window_range()
+
     return rrb.Blueprint(
         rrb.Vertical(
             rrb.Horizontal(
                 rrb.Vertical(
                     rrb.Spatial3DView(
-                        name="Rig",
+                        name="Overview",
                         origin="/",
                         # One rule per item: a newline-joined string reaches the 0.42 viewer as a single entity path, which matches nothing.
                         contents=["$origin/**", *(f"- {path}/**" for path in overview_exclude)],
-                        line_grid=True,
+                        line_grid=ground_grid(chase),
                         overrides={
-                            # The rig is centimetres on a path that can be kilometres, so the
-                            # overview marks its current pose with a screen-space dot: a point
-                            # at the rig's own origin rides the rig transform, and a UI-point
-                            # radius keeps the same pixel size at any zoom. Display only: no
-                            # recorded geometry or calibration changes, and Follow never sees it.
+                            # The rig is centimetres on a path that can be kilometres, so the Overview marks its current
+                            # pose with a screen-space dot: a point at the rig's own origin rides the rig transform, and a
+                            # UI-point radius keeps the same pixel size at any zoom. Display only.
                             schema.rig_path(rig): rr.Points3D(
                                 [[0.0, 0.0, 0.0]], radii=rr.Radius.ui_points(9.0), colors=[255, 220, 0], labels=["rig"], show_labels=True
                             ),
-                            **{schema.trail_path(source): rrb.EntityBehavior(visible=False) for source in sources},
-                            **{schema.trajectory_path(source): rr.LineStrips3D.from_fields(colors=color) for source, color in colors.items()},
-                            **(overview_overrides or {}),
-                        },
-                    ),
-                    rrb.Spatial3DView(
-                        name="Follow",
-                        origin=schema.rig_path(rig),
-                        contents=["/**", *(f"- {path}/**" for path in follow_exclude)],
-                        # No grid: LineGrid3D draws on the origin frame's z = 0 plane,
-                        # and this view's origin is the rig, whose z axis is nowhere
-                        # near vertical on a worn device — the grid stood as a wall
-                        # beside the trail. The world ground is a moving plane in the
-                        # rig frame, so no fixed plane setting can represent it; the
-                        # overview above keeps the real ground.
-                        line_grid=False,
-                        overrides={
-                            # Not hidden: with the path gone the highlighted trail
-                            # floated with nothing to place it against, so it stays
-                            # as thin dim context underneath.
                             **{
                                 schema.trajectory_path(source): rr.LineStrips3D.from_fields(
                                     colors=colors.get(source, DIM_TRAJECTORY_COLOR), radii=rr.Radius.ui_points(DIM_TRAJECTORY_RADIUS_UI_POINTS)
                                 )
                                 for source in sources
                             },
-                            **{
-                                schema.trail_path(source): (
-                                    [trail_window, rr.LineStrips3D.from_fields(colors=colors[source])] if source in colors else trail_window
-                                )
-                                for source in sources
-                            },
-                            **(follow_overrides or {}),
+                            **{schema.trail_path(source): trail_style(TRAIL_WINDOW_S, colors.get(source)) for source in sources},
+                            **(overview_overrides or {}),
                         },
-                        eye_controls=eye_controls,
+                    ),
+                    rrb.Spatial3DView(
+                        name="Now",
+                        origin="/",
+                        contents=[
+                            "$origin/**",
+                            *(f"- {schema.trajectory_path(source)}/**" for source in sources),
+                            *(f"- {path}/**" for path in now_exclude),
+                        ],
+                        line_grid=ground_grid(chase),
+                        overrides={**{schema.trail_path(source): trail_style(NOW_TRAIL_S, colors.get(source)) for source in sources}, **(now_overrides or {})},
+                        eye_controls=chase_eye_controls(chase, run_source),
                     ),
                 ),
                 rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras"),
@@ -355,51 +379,81 @@ def table_blueprint(
     *,
     rig: int,
     run_source: str,
-    eye_controls: rrb.EyeControls3D,
+    chase: ChaseEye,
     front_pane: rrb.Spatial2DView,
     depth_cameras: Sequence[int] = (),
     exclude: Sequence[str] = (),
+    extra_run_sources: Sequence[str] = (),
     path_colors: Mapping[str, tuple[int, int, int]] | None = None,
 ) -> rrb.Blueprint:
-    """The segment-table preview card: the follow-framed rig beside one video pane.
+    """The segment-table card of a rig dataset: a world chase view of the last ``CARD_TRAIL_S`` of motion beside one video.
 
-    Every visible table row renders through this at once, so exactly one stream
-    is decoded: the other cameras' videos and the motion trail are **excluded**
-    rather than hidden, because a hidden entity is still decoded.
+    Every visible table row renders through this at once, so exactly one stream is decoded: the other cameras' videos are
+    **excluded** rather than hidden, because a hidden entity is still decoded. The whole path is excluded too: the card
+    shows where the device is and where it is going, over the ground grid, from the chase eye of ``chase_eye_controls``.
 
     Args:
-        num_cameras: Cameras the rig carries; all their video is excluded, and
-            the one pane that decodes is ``front_pane``.
-        rig: Rig index the 3D view is rooted at.
-        run_source: Processing source whose trail is excluded.
-        eye_controls: Eye of the 3D view.
+        num_cameras: Cameras the rig carries; all their video is excluded, and the one pane that decodes is ``front_pane``.
+        rig: Rig index whose cameras' videos are excluded.
+        run_source: Processing source whose trail the eye tracks.
+        chase: World up and distance of the chase eye.
         front_pane: The single 2D pane the card decodes.
-        depth_cameras: Cameras carrying a depth stream; excluded too, since a 3D view
-            back-projects every depth image into a point cloud.
+        depth_cameras: Cameras carrying a depth stream; excluded too, since a 3D view back-projects every depth image.
         exclude: Further entity paths the card drops (with their subtrees), e.g. derived images.
-        path_colors: Run source -> trajectory colour (a figure legend), overriding the layer's own.
+        extra_run_sources: Further run sources whose trail the card shows through the same window and whose path it drops.
+        path_colors: Run source -> trail colour (a figure legend), overriding the layer's own.
 
     Returns:
         The blueprint registered with ``DatasetEntry.register_table_blueprint``.
     """
+    sources: tuple[str, ...] = (run_source, *extra_run_sources)
+    colors: Mapping[str, tuple[int, int, int]] = path_colors or {}
     return rrb.Blueprint(
         rrb.Horizontal(
             rrb.Spatial3DView(
-                name="Follow",
-                origin=schema.rig_path(rig),
+                name="Now",
+                origin="/",
                 contents=[
-                    "/**",
+                    "$origin/**",
                     *video_exclusions((rig, index) for index in range(num_cameras)),
                     *(f"- {schema.depth_path(rig, index)}/**" for index in depth_cameras),
                     *(f"- {path}/**" for path in exclude),
-                    f"- {schema.trail_path(run_source)}/**",
+                    *(f"- {schema.trajectory_path(source)}/**" for source in sources),
                 ],
-                line_grid=False,  # rig-rooted, same reason as rig_blueprint's Follow view
-                overrides={schema.trajectory_path(source): rr.LineStrips3D.from_fields(colors=color) for source, color in (path_colors or {}).items()},
-                eye_controls=eye_controls,
+                line_grid=ground_grid(chase),
+                overrides={
+                    schema.trail_path(source): trail_style(CARD_TRAIL_S, colors.get(source))
+                    for source in sources
+                },
+                eye_controls=chase_eye_controls(chase, run_source),
             ),
             front_pane,
             column_shares=list(RIG_COLUMN_SHARES),
         ),
         time_panel(),
     )
+
+
+def with_head_trails(layout: rrb.Blueprint, rigs: Sequence[int], window_s: float, *, whole_path: bool) -> rrb.Blueprint:
+    """``layout`` with the derived head trails (``dataforge.trail``) of ``rigs`` in every 3D view, through the last
+    ``window_s`` before the cursor.
+
+    ``whole_path`` draws each rig's derived whole path thin and dim; without it the views drop that path. A card drops it (it
+    shows where the wearer is going, not where they have been), and so does a segment layout whose dataset ships its own path
+    of the same poses (``path_sources``). The view's own contents and overrides stay; its eye and grid too. Applied by
+    ``dataforge-register`` to every dataset with ``trail_rigs``, so no dataset's layout code changes.
+    """
+    # In place, never via copy.deepcopy: a deep copy turns the eye's arrow fields nullable and the 0.44 viewer then rejects
+    # the whole blueprint ("unexpected encodings"), falling back to its heuristic layout. Callers pass a freshly built layout.
+    # A view without contents keeps the viewer's default ($origin/**) under its added rules.
+    sources: list[str] = [f"rig_{rig:02d}" for rig in rigs]
+    added: dict[EntityPathLike, ViewOverride] = {schema.trail_path(source): trail_style(window_s) for source in sources}
+    if whole_path:
+        dim: rr.LineStrips3D = rr.LineStrips3D.from_fields(colors=DIM_TRAJECTORY_COLOR, radii=rr.Radius.ui_points(DIM_TRAJECTORY_RADIUS_UI_POINTS))
+        added.update({schema.trajectory_path(source): dim for source in sources})
+
+    for view in blueprint_views(layout):
+        if isinstance(view, rrb.Spatial3DView):
+            view.contents = [*view_rules(view), *((f"- {schema.trajectory_path(source)}/**" for source in sources) if not whole_path else ())]
+            view.visualizer_overrides = {**(view.visualizer_overrides or {}), **added}
+    return layout

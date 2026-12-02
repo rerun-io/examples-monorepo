@@ -93,6 +93,9 @@ class Egoexo4dConfig(FrameLimitedConfig):
 class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
     """Fetch, convert and prune one take at a time."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The wearer's Aria: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True

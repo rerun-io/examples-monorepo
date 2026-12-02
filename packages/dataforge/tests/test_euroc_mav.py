@@ -20,9 +20,9 @@ from jaxtyping import Float64, UInt8
 from numpy import ndarray
 
 from dataforge import paths, schema
-from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, follow_frame
+from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics
 from dataforge.datasets.asl import AslDataset, StereoFrames, pair_stereo
-from dataforge.datasets.asl_euroc import FOLLOW, EurocConfig, read_imu_sensor, read_sensor_cameras
+from dataforge.datasets.asl_euroc import EurocConfig, read_imu_sensor, read_sensor_cameras
 from dataforge.datasets.registry import dataset_defaults
 from dataforge.euroc import read_camera_index
 from dataforge.identity import SequenceIdentity
@@ -147,12 +147,6 @@ def test_each_camera_is_radtan_posed_in_the_imu_frame_by_its_own_t_bs(tmp_path: 
     # The stereo baseline EuRoC states: 11.0 cm, cam1 to the right of cam0 along the image x axis.
     cam0_T_cam1: Float64[ndarray, "4 4"] = np.linalg.inv(rig_T_cam(cameras[0])) @ rig_T_cam(cameras[1])
     assert 0.109 < cam0_T_cam1[0, 3] < 0.111
-
-
-def test_the_follow_frame_is_the_stereo_pairs_own(tmp_path: Path) -> None:
-    derived = follow_frame(read_sensor_cameras(write_sensors(tmp_path / "mav0")))
-    np.testing.assert_allclose(derived.forward, FOLLOW.forward, atol=2e-3)
-    np.testing.assert_allclose(derived.up, FOLLOW.up, atol=2e-3)
 
 
 def test_a_camera_with_another_distortion_model_is_refused_naming_the_file(tmp_path: Path) -> None:

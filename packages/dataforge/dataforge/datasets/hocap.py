@@ -59,6 +59,9 @@ class Archive:
 class HocapDataset(DataforgeDataset[HocapConfig, str]):
     """Five layers sharing one source frame clock and recording identity."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes ``subject_<n>/<sequence>`` keys or whole ``subject_<n>`` archives (``sequence_keys``)."""
     download_selects = True

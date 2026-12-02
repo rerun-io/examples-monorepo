@@ -85,3 +85,30 @@ def test_the_nas_work_share_is_writable_but_raw_trees_inside_it_stay_protected()
             require_outside([raw / "rrd"], roots=paths.NAS_RAW_ROOTS)
     with pytest.raises(ValueError, match="refusing to write beneath protected input"):
         require_outside([work / "selfcap" / "raw" / "out"], roots=[*paths.NAS_RAW_ROOTS, work / "selfcap" / "raw"])
+
+
+def test_a_rebuilt_layer_file_lives_in_a_version_dir_and_the_newest_one_wins(tmp_path: Path) -> None:
+    """A registered rrd is never rewritten: a rebuild lands in ``v<stamp>/`` beside it, and registration takes the newest."""
+    for relative in ("vslam-lab__a.rrd", "vslam-lab__b.rrd", "v20261202-010000-000000/vslam-lab__a.rrd", "v20261202-020000-000000/vslam-lab__a.rrd"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).touch()
+    assert paths.layer_files(tmp_path, "vslam-lab") == [tmp_path / "v20261202-020000-000000/vslam-lab__a.rrd", tmp_path / "vslam-lab__b.rrd"]
+
+
+def test_a_rebuild_never_writes_over_a_registered_file(tmp_path: Path) -> None:
+    """Rewriting a file a catalog holds open leaves the server reading a stale NFS handle (Harmony4D's preview, 2026-12-01)."""
+    first: Path = tmp_path / "ds__seg.rrd"
+    assert paths.rebuild_target(tmp_path, "ds__seg", force=False, stamp="s1") == first
+    first.touch()
+    assert paths.rebuild_target(tmp_path, "ds__seg", force=False, stamp="s2", registered={first}) is None, "built once: skip"
+    assert paths.rebuild_target(tmp_path, "ds__seg", force=True, stamp="s2", registered={first}) == tmp_path / "vs2/ds__seg.rrd"
+    first.unlink()
+    with pytest.raises(ValueError, match="registered"):
+        paths.rebuild_target(tmp_path, "ds__seg", force=False, stamp="s3", registered={first})
+
+
+def test_the_guard_sees_a_registered_file_through_a_relative_output_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catalog URLs are absolute; an output root given as a relative path must not slip past the guard."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="registered"):
+        paths.rebuild_target(Path("preview"), "ds__seg", force=False, stamp="s1", registered={tmp_path / "preview/ds__seg.rrd"})

@@ -538,6 +538,9 @@ def build_episode_plan(episode_dir: Path) -> EpisodePlan:
 class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     """Converts SelfCap episodes into exoego:v2 base-layer recordings."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (DEFAULT_EXO_CAMERAS, DEFAULT_EXO_CAMERAS + 1)
+    """The OAK head rig and the Quest: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     def default_blueprint(self, *, posed_phones: bool = True) -> rrb.Blueprint:
         """See ``selfcap_blueprint.default_blueprint``."""
         return selfcap_blueprint.default_blueprint(posed_phones=posed_phones)

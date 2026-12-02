@@ -24,7 +24,7 @@ from jaxtyping import Float64, UInt8, UInt16
 from numpy import ndarray
 from test_vslam_lab_source import EUROC_CALIBRATION, TUM_CALIBRATION  # pyrefly: ignore[missing-import]
 
-from dataforge import paths, schema, writing
+from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.registry import dataset_defaults
 from dataforge.datasets.vslam_lab import (
     BENCHMARKS,
@@ -422,7 +422,7 @@ def test_the_card_decodes_no_prediction_image(tmp_path: Path) -> None:
 def test_predictions_take_the_palette_in_source_order_and_their_depth_stays_out_of_the_overview(tmp_path: Path) -> None:
     blueprint: rrb.Blueprint = dataset(tmp_path, "rgbdtum").segment_blueprint(find_predictions(COLUMNS))
     views: list[rrb.View] = writing.blueprint_views(blueprint)
-    rig: rrb.View = next(view for view in views if view.name == "Rig")
+    rig: rrb.View = next(view for view in views if view.name == "Overview")
     overrides = rig.visualizer_overrides
     assert packed_rgb(overrides[schema.trajectory_path(schema.GT_RUN_SOURCE)]) == GT_PATH_COLOR
     assert packed_rgb(overrides[schema.trajectory_path("alpha")]) == PREDICTION_PALETTE[0]
@@ -435,15 +435,15 @@ def test_predictions_take_the_palette_in_source_order_and_their_depth_stays_out_
 def test_a_consumer_legend_replaces_the_palette(tmp_path: Path) -> None:
     legend: dict[str, tuple[int, int, int]] = {schema.GT_RUN_SOURCE: (1, 2, 3), "alpha": (4, 5, 6)}
     blueprint: rrb.Blueprint = dataset(tmp_path, "rgbdtum").segment_blueprint(find_predictions(COLUMNS), path_colors=legend)
-    rig: rrb.View = next(view for view in writing.blueprint_views(blueprint) if view.name == "Rig")
+    rig: rrb.View = next(view for view in writing.blueprint_views(blueprint) if view.name == "Overview")
     assert packed_rgb(rig.visualizer_overrides[schema.trajectory_path("alpha")]) == (4, 5, 6)
-    assert schema.trajectory_path("zeta") not in rig.visualizer_overrides, "a source the legend leaves out keeps its layer's colour"
+    assert packed_rgb(rig.visualizer_overrides[schema.trajectory_path("zeta")]) == blueprints.DIM_TRAJECTORY_COLOR, "a source the legend leaves out is drawn dim"
 
 
 def test_the_converted_layout_is_base_and_ground_truth_only(tmp_path: Path) -> None:
     built: VslamLabDataset = dataset(tmp_path, "7scenes")
     names: set[str] = {str(view.name) for view in writing.blueprint_views(built.default_blueprint())}
-    assert names == {"Rig", "Follow", "rgb_0", "depth_0"}
+    assert names == {"Overview", "Now", "rgb_0", "depth_0"}
 
 
 def test_7scenes_and_kitti_are_minus_y_up() -> None:
