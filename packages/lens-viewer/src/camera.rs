@@ -226,7 +226,7 @@ fn defines(
 
 /// The entity whose `Pinhole` defines `frame` at `query`: among `near` and its ancestors, else among every entity of
 /// the recording that logs a `Pinhole` (a camera reached through an explicit `child_frame` from outside its subtree);
-/// a temporal definition wins over a static one.
+/// a temporal definition wins over a static one wherever it is, as in Rerun's transform resolver.
 pub(crate) fn pinhole_entity(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
@@ -242,11 +242,10 @@ pub(crate) fn pinhole_entity(
                 best = Some((temporal, path));
             }
         }
-        best.map(|(_, path)| path)
+        best
     };
-    if let Some(path) =
-        pick(std::iter::successors(Some(near.clone()), EntityPath::parent).collect())
-    {
+    let ancestor = pick(std::iter::successors(Some(near.clone()), EntityPath::parent).collect());
+    if let Some((true, path)) = ancestor {
         return Some(path);
     }
     // The entities that ever log a Pinhole, from the store (cached until it changes); which of them defines `frame`
@@ -271,7 +270,10 @@ pub(crate) fn pinhole_entity(
                 })
                 .clone()
         });
-    pick(candidates)
+    match (ancestor, pick(candidates)) {
+        (_, Some((true, path))) | (Some((_, path)), _) | (None, Some((_, path))) => Some(path),
+        (None, None) => None,
+    }
 }
 
 /// A lens camera, read from the one entity that logs its `Pinhole`.
