@@ -1,0 +1,549 @@
+"""The ``preview`` layer: a short looping copy of a segment's table card, so catalog cards load fast (exoego:v2 §16).
+
+Everything lives under ``/preview`` on the timeline ``preview_time`` (same values as ``video_time``, only the window):
+  /preview/<path>              every entity the card's views select, the window's rows only, at its own path under
+                               /preview (static rows stay static); transform frames named ``tf#/<path>`` are renamed
+                               ``tf#/preview/<path>`` the same way, so the copies keep their hierarchy among themselves
+  /preview/camera              static identity pose whose parent is the copied source camera's frame
+  /preview/camera/pinhole      the source camera's pinhole, scaled to the preview video
+    .../pinhole/video          the source camera's video, re-encoded to PREVIEW_SIZE AV1 on NVENC (fitted, padded)
+    .../pinhole/<child>        the source pinhole's other children the card's pane draws (Points2D scaled)
+
+The card is the dataset's own table card with every path moved under /preview and its 2D pane moved to the preview
+camera (``preview_card``), so the dataset supplies nothing but its card. The window is the whole segment up to
+WINDOW_S, else its middle WINDOW_S; video samples are fetched from the keyframe before it. The file holds no
+RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
+"""
+
+import copy
+import re
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import pyarrow as pa
+import rerun as rr
+import rerun.blueprint as rrb
+from jaxtyping import Float32, Float64, Int64
+from numpy import ndarray
+from rerun.catalog import DatasetEntry
+from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
+from simplecv.catalog_layers import atomic_write
+from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
+from simplecv.catalog_video_codec import wrap_mp4
+
+from dataforge import schema
+from dataforge.video_encoding import nvenc_av1_options, resolve_ffmpeg, run_nvenc
+from dataforge.writing import APPLICATION_ID, blueprint_views
+
+PREVIEW_LAYER: str = "preview"
+"""Layer name; ``dataforge-register`` publishes the preview card once any segment holds it."""
+PREVIEW_TIMELINE: str = "preview_time"
+"""Timeline of the layer: same values as ``video_time``, only inside the window."""
+PREFIX: str = "/preview"
+"""Root of every entity of the layer."""
+CAMERA: str = f"{PREFIX}/camera"
+"""Static pose of the preview camera, parented on the copied source camera's frame."""
+PINHOLE: str = f"{CAMERA}/pinhole"
+"""The source pinhole, scaled to the preview video; the card's 2D pane is rooted here."""
+VIDEO: str = f"{PINHOLE}/video"
+"""The re-encoded video."""
+WINDOW_S: float = 15.0
+"""Longest window; a longer segment keeps its middle WINDOW_S."""
+PREVIEW_SIZE: tuple[int, int] = (480, 270)
+"""Width and height of the preview video; a source of another aspect is fitted inside and padded with black."""
+GOP: int = 30
+"""Frames between keyframes: a looping card seeks to its start often."""
+CQ: int = 42
+"""NVENC constant quality; a card shows the video at about this size, so lossy is fine (about 0.5 MB per 15 s window)."""
+
+MUX_FPS: int = 30
+"""Nominal rate of the source mp4 handed to ffmpeg; frames are selected by position, so the value does not matter."""
+FRAME_COMPONENTS: tuple[str, ...] = ("Transform3D:parent_frame", "Transform3D:child_frame", "CoordinateFrame:frame")
+"""String components that name transform frames, renamed with their entities."""
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewCamera:
+    """The camera whose video the card plays."""
+
+    rig: int
+    """Rig index."""
+    cam: int
+    """Camera index on the rig."""
+
+    @property
+    def pinhole(self) -> str:
+        return schema.pinhole_path(self.rig, self.cam)
+
+    @property
+    def video(self) -> str:
+        return schema.video_path(self.rig, self.cam)
+
+
+@dataclass(frozen=True, slots=True)
+class PreviewResult:
+    """What one build wrote."""
+
+    segment: str
+    """The segment, also the recording id of the file."""
+    target: Path
+    """The finished layer file."""
+    camera: PreviewCamera
+    """The camera the video came from."""
+    lo_ns: int
+    """Window start on ``video_time``, inclusive."""
+    hi_ns: int
+    """Window end on ``video_time``, exclusive."""
+    size: tuple[int, int]
+    """Width and height of the preview video."""
+    frames: int
+    """Frames of the preview video."""
+    video_bytes: int
+    """Bytes of the re-encoded video samples."""
+    image_bytes: int
+    """Bytes of the 2D children copied onto the preview pinhole (uncompressed Arrow)."""
+    scene_bytes: int
+    """Bytes of every other copy: the card's 3D content (uncompressed Arrow)."""
+    file_bytes: int
+    """Size of the finished file."""
+
+
+def has_preview(entry: DatasetEntry) -> bool:
+    """Whether any segment of ``entry`` holds the preview layer."""
+    layers: list[list[str] | None] = entry.segment_table().select("rerun_layer_names").to_arrow_table()["rerun_layer_names"].to_pylist()
+    return any(PREVIEW_LAYER in (names or []) for names in layers)
+
+
+def preview_path(path: str) -> str:
+    """``path`` moved under /preview."""
+    return PREFIX + ("" if path == "/" else "/" + path.lstrip("/"))
+
+
+def window(first_ns: int, last_ns: int, seconds: float = WINDOW_S) -> tuple[int, int]:
+    """[lo, hi) on the source timeline: the whole span up to ``seconds``, else its middle ``seconds``."""
+    if last_ns - first_ns <= seconds * 1e9:
+        return first_ns, last_ns + 1
+    middle: int = (first_ns + last_ns) // 2
+    half: int = int(seconds * 1e9 / 2)
+    return middle - half, middle + half
+
+
+def choose_camera(rigs: dict[int, dict[str, str]], cameras: dict[tuple[int, int], str], videos: set[tuple[int, int]]) -> PreviewCamera:
+    """The ego rig if there is one, else rig 0; its reference camera, unless that is grayscale and the rig has an RGB one.
+
+    Args:
+        rigs: Rig index -> its static rig metadata (``kind``, ``reference``), as far as written.
+        cameras: (rig, cam) -> the camera's ``kind`` (``rgb`` / ``grayscale``), as far as written.
+        videos: (rig, cam) of every camera with a video.
+
+    Raises:
+        ValueError: If the chosen rig has no camera with a video.
+    """
+    rig: int = next((index for index, meta in sorted(rigs.items()) if meta.get("kind") == "ego"), 0)
+    with_video: list[int] = sorted(cam for r, cam in videos if r == rig)
+    if not with_video:
+        raise ValueError(f"rig {rig} has no camera with a video")
+    reference: str = rigs.get(rig, {}).get("reference", "")
+    cam: int = int(reference.removeprefix("cam_")) if re.fullmatch(r"cam_\d+", reference) and int(reference[4:]) in with_video else with_video[0]
+    if cameras.get((rig, cam)) == "grayscale":
+        cam = next((other for other in with_video if cameras.get((rig, other)) == "rgb"), cam)
+    return PreviewCamera(rig, cam)
+
+
+RIG_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)")
+CAM_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)/cam_(\d+)")
+
+
+def read_segment(files: Sequence[Path], *, content: list[str] | None = None, is_static: bool | None = None) -> list[Chunk]:
+    """The recording chunks of one segment's layer files that pass the filter, read straight from disk (skipped chunks are not read)."""
+    chunks: list[Chunk] = []
+    for path in files:
+        reader: RrdReader = RrdReader(path)
+        chunks += reader.stream(store=reader.recordings()[0]).filter(content=content, is_static=is_static).to_chunks()
+    return chunks
+
+
+def segment_camera(chunks: Sequence[Chunk]) -> PreviewCamera:
+    """``choose_camera`` on what the segment's chunks hold: its videos and the static rig and camera metadata."""
+    videos: set[tuple[int, int]] = set()
+    rigs: dict[int, dict[str, str]] = {}
+    cameras: dict[tuple[int, int], str] = {}
+    for chunk in chunks:
+        path: str = str(chunk.entity_path)
+        if (cam := CAM_NODE.fullmatch(path.removesuffix("/pinhole/video"))) and path.endswith("/pinhole/video"):
+            videos.add((int(cam[1]), int(cam[2])))
+        node: re.Match[str] | None = CAM_NODE.fullmatch(path) or RIG_NODE.fullmatch(path)
+        if not (chunk.is_static and node):
+            continue
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        for name in batch.schema.names:
+            key: str = name.split(":")[-1]
+            text: str | None = _text(batch.column(name).to_pylist()[0]) if key in ("kind", "reference") else None
+            if text is None:
+                continue
+            if node.re is CAM_NODE and key == "kind":
+                cameras[(int(node[1]), int(node[2]))] = text
+            elif node.re is RIG_NODE:
+                rigs.setdefault(int(node[1]), {})[key] = text
+    return choose_camera(rigs, cameras, videos)
+
+
+def _text(value: object) -> str | None:
+    """A static string cell, unwrapped from the lists a component column wraps it in."""
+    while isinstance(value, list):
+        if not value:
+            return None
+        value = value[0]
+    return value if isinstance(value, str) else None
+
+
+def card_rules(view: rrb.View) -> list[str]:
+    """A view's content rules with ``$origin`` filled in."""
+    raw: object = view.contents
+    contents: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+    return [rule.replace("$origin", str(view.origin)) for rule in contents]
+
+
+def _move_rule(rule: str, pane_pinhole: str | None) -> str:
+    """A content rule with its path moved under /preview, or onto the preview pinhole for the pane's own pinhole."""
+    sign, path = (rule[:2], rule[2:]) if rule[:2] in ("+ ", "- ") else ("", rule)
+    if pane_pinhole is not None and (path == pane_pinhole or path.startswith(pane_pinhole + "/")):
+        return sign + PINHOLE + path.removeprefix(pane_pinhole)
+    return sign + preview_path(path)
+
+
+def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
+    """The dataset's table card with every path under /preview; a 2D pane plays the preview video instead of its own."""
+    moved: rrb.Blueprint = copy.deepcopy(card)
+    for view in blueprint_views(moved):
+        pane: str | None = str(view.origin) if isinstance(view, rrb.Spatial2DView) else None
+        view.contents = [_move_rule(rule, pane) for rule in card_rules(view) if not (pane and rule.lstrip("+- ") == f"{pane}/video")]
+        if pane:
+            view.contents.append(f"+ {VIDEO}")
+        view.origin = PINHOLE if pane else preview_path(str(view.origin))
+        view.visualizer_overrides = {preview_path(str(path)): value for path, value in view.visualizer_overrides.items()}
+    return moved
+
+
+def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
+    """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
+    selected: set[str] = set()
+    for card_view in blueprint_views(card):
+        rules: list[str] = card_rules(card_view)
+        if isinstance(card_view, rrb.Spatial2DView):  # the pane's 2D children come from the preview camera's pinhole
+            pane: str = str(card_view.origin)
+            rules = [rule.replace(pane, camera.pinhole) for rule in rules]
+        selected |= {str(chunk.entity_path) for chunk in LazyChunkStream.from_iter(chunks).filter(content=rules).to_chunks()}
+    ancestors: set[str] = {"/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)}
+    return {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
+
+
+def _rename_frames(batch: pa.RecordBatch) -> pa.RecordBatch:
+    """Frame names ``tf#/<path>`` -> ``tf#/preview/<path>``, in every column that names frames."""
+    columns: list[pa.Array] = []
+    for name, column in zip(batch.schema.names, batch.columns, strict=True):
+        if name in FRAME_COMPONENTS or name.endswith(tuple(":" + c.split(":")[1] for c in FRAME_COMPONENTS)):
+            values: list[list[str | None] | None] = column.to_pylist()
+            renamed = [
+                [f"tf#{preview_path(v[3:])}" if isinstance(v, str) and v.startswith("tf#/") else v for v in row] if row is not None else None
+                for row in values
+            ]
+            column = pa.array(renamed, type=column.type)
+        columns.append(column)
+    return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
+@dataclass(frozen=True, slots=True)
+class ImageMap:
+    """Source image pixels -> preview image pixels: ``scale * uv + offset`` (fit inside PREVIEW_SIZE, then pad)."""
+
+    scale: float
+    offset: tuple[int, int]
+    fitted: tuple[int, int]
+    """Size of the scaled source image inside the padded frame."""
+
+    @classmethod
+    def fit(cls, width: float, height: float) -> "ImageMap":
+        scale: float = min(PREVIEW_SIZE[0] / width, PREVIEW_SIZE[1] / height)
+        fitted: tuple[int, int] = (2 * round(width * scale / 2), 2 * round(height * scale / 2))
+        return cls(scale, ((PREVIEW_SIZE[0] - fitted[0]) // 2, (PREVIEW_SIZE[1] - fitted[1]) // 2), fitted)
+
+
+def scale_points_2d(batch: pa.RecordBatch, image: ImageMap) -> pa.RecordBatch:
+    """Map Points2D positions (and radii given in pixels, i.e. positive) from the source image to the preview image."""
+    scale: float = image.scale
+    columns: list[pa.Array] = []
+    for name, column in zip(batch.schema.names, batch.columns, strict=True):
+        if name == "Points2D:positions":
+            xy: pa.Array = column.flatten()
+            values: Float64[ndarray, "m 2"] = xy.flatten().to_numpy(zero_copy_only=False).astype(np.float64).reshape(-1, 2)
+            scaled_xy: Float32[ndarray, "m"] = (values * scale + np.asarray(image.offset)).reshape(-1).astype(np.float32)
+            column = pa.ListArray.from_arrays(
+                column.offsets, pa.FixedSizeListArray.from_arrays(pa.array(scaled_xy), type=xy.type), type=column.type, mask=column.is_null()
+            )
+        elif name == "Points2D:radii":
+            radii: Float64[ndarray, "m"] = column.flatten().to_numpy(zero_copy_only=False).astype(np.float64)
+            scaled_radii: Float32[ndarray, "m"] = np.where(radii > 0, radii * scale, radii).astype(np.float32)
+            column = pa.ListArray.from_arrays(column.offsets, pa.array(scaled_radii), type=column.type, mask=column.is_null())
+        columns.append(column)
+    return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
+def scale_pinhole(batch: pa.RecordBatch, image: ImageMap) -> pa.RecordBatch:
+    """Pinhole intrinsics (fx, fy, skew, cx, cy) and resolution for the preview image of the same camera."""
+    scale: float = image.scale
+    columns: list[pa.Array] = []
+    for name, column in zip(batch.schema.names, batch.columns, strict=True):
+        if name in ("Pinhole:image_from_camera", "Pinhole:resolution"):
+            inner: pa.Array = column.flatten()
+            values: Float32[ndarray, "n k"] = inner.flatten().to_numpy(zero_copy_only=False).astype(np.float32).reshape(len(inner), -1)
+            if name == "Pinhole:resolution":
+                values = np.tile(np.asarray(PREVIEW_SIZE, np.float32), (len(values), 1))
+            else:  # Mat3x3, column-major: rows 0 and 1 of every column scale, the principal point shifts by the padding
+                if not np.allclose(values[:, [2, 5, 8]], [0.0, 0.0, 1.0]):
+                    raise ValueError(f"unexpected intrinsics layout {values[0]}")
+                values[:, [0, 1, 3, 4, 6, 7]] *= scale
+                values[:, [6, 7]] += np.asarray(image.offset, np.float32)
+            scaled: pa.Array = pa.FixedSizeListArray.from_arrays(pa.array(values.reshape(-1), pa.float32()), type=inner.type)
+            column = pa.ListArray.from_arrays(column.offsets, scaled, type=column.type, mask=column.is_null())
+        columns.append(column)
+    return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
+def copy_window(
+    chunk: Chunk, path: str, lo: int, hi: int, *, seed: int | None = None, points: ImageMap | None = None, pinhole: ImageMap | None = None
+) -> list[Chunk]:
+    """Re-path one chunk; temporal rows are cut to [lo, hi) and moved from ``video_time`` to ``preview_time``.
+
+    ``seed`` is the time of the latest rows before ``lo`` (``window_seeds``); they are kept, at ``lo``, so state logged
+    before the window (a pose set once) holds in the preview as it does in the source.
+    """
+    batch: pa.RecordBatch = chunk.to_record_batch()
+    if not chunk.is_static:
+        if schema.TIMELINE not in chunk.timeline_names:
+            return []
+        stamps: Int64[ndarray, "r"] = batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        batch = batch.filter(pa.array(((stamps >= lo) | (stamps == seed)) & (stamps < hi)))
+        if batch.num_rows == 0:
+            return []
+    batch = _rename_frames(batch)
+    if points is not None:
+        batch = scale_points_2d(batch, points)
+    if pinhole is not None:
+        batch = scale_pinhole(batch, pinhole)
+    data: list[int] = [i for i, field in enumerate(batch.schema) if (field.metadata or {}).get(b"rerun:kind") == b"data"]
+    meta: dict[bytes, bytes] = {k: v for k, v in (batch.schema.metadata or {}).items() if k not in (b"rerun:id", b"rerun:entity_path")}
+    meta[b"rerun:entity_path"] = path.encode()
+    if chunk.is_static:
+        out: pa.RecordBatch = pa.RecordBatch.from_arrays(
+            [batch.column(i) for i in data], schema=pa.schema([batch.schema.field(i) for i in data], meta)
+        )
+        return Chunk.from_record_batch(out, index=None, entity_path=path)
+    time_field: pa.Field = pa.field(PREVIEW_TIMELINE, pa.duration("ns"), metadata={"rerun:kind": "index", "rerun:index_name": PREVIEW_TIMELINE})
+    times: pa.Array = pa.array(np.maximum(batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy(), lo)).cast(pa.duration("ns"))
+    out = pa.RecordBatch.from_arrays(
+        [times, *(batch.column(i) for i in data)], schema=pa.schema([time_field, *(batch.schema.field(i) for i in data)], meta)
+    )
+    return Chunk.from_record_batch(out, index=PREVIEW_TIMELINE, entity_path=path)
+
+
+def seed_key(chunk: Chunk) -> tuple[str, tuple[str, ...]]:
+    """A chunk's entity and its data components: rows of one key replace each other under latest-at."""
+    fields: list[pa.Field] = list(chunk.to_record_batch().schema)
+    return str(chunk.entity_path), tuple(sorted(f.name for f in fields if (f.metadata or {}).get(b"rerun:kind") == b"data"))
+
+
+def window_seeds(chunks: list[Chunk], lo: int) -> dict[tuple[str, tuple[str, ...]], int]:
+    """``seed_key`` -> time of its latest rows before ``lo``: the latest-at state the window starts from."""
+    seeds: dict[tuple[str, tuple[str, ...]], int] = {}
+    for chunk in chunks:
+        if chunk.is_static or schema.TIMELINE not in chunk.timeline_names:
+            continue
+        stamps: Int64[ndarray, "r"] = chunk.to_record_batch().column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        before: Int64[ndarray, "b"] = stamps[stamps < lo]
+        if len(before):
+            key: tuple[str, tuple[str, ...]] = seed_key(chunk)
+            seeds[key] = max(seeds.get(key, int(before.max())), int(before.max()))
+    return seeds
+
+
+def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo:
+    """The source camera's samples on ``video_time``, in time order, with their keyframe flags and codec.
+
+    Raises:
+        ValueError: If the video has no samples, no codec or repeated timestamps.
+    """
+    own: list[Chunk] = [chunk for chunk in chunks if str(chunk.entity_path) == camera.video]
+    codecs: list[pa.Array] = [b.column("VideoStream:codec") for b in (c.to_record_batch() for c in own) if "VideoStream:codec" in b.schema.names]
+    times: list[Int64[ndarray, "r"]] = []
+    samples: list[pa.Array] = []
+    keyframe_times: set[int] = set()
+    for chunk in own:
+        if chunk.is_static or schema.TIMELINE not in chunk.timeline_names:
+            continue
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        stamps: Int64[ndarray, "r"] = batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy()
+        if "VideoStream:is_keyframe" in batch.schema.names:
+            flags: pa.Array = batch.column("VideoStream:is_keyframe")
+            keyframe_times |= {int(s) for s, flag in zip(stamps, flags.to_pylist(), strict=True) if flag and flag[0]}
+        if "VideoStream:sample" in batch.schema.names:
+            column: pa.Array = batch.column("VideoStream:sample")
+            valid: pa.Array = column.is_valid()
+            times.append(stamps[valid.to_numpy(zero_copy_only=False)])
+            samples.append(column.filter(valid))
+    if not times:
+        raise ValueError(f"{camera.video}: no samples")
+    all_times: Int64[ndarray, "n"] = np.concatenate(times)
+    order: Int64[ndarray, "n"] = np.argsort(all_times, kind="stable")
+    all_times = all_times[order]
+    if np.any(np.diff(all_times) <= 0):
+        raise ValueError(f"{camera.video}: expected strictly increasing sample times")
+    ordered: pa.Array = pa.concat_arrays(samples).take(pa.array(order))
+    return CatalogVideo(
+        all_times,
+        packet_views(pa.chunked_array([ordered])),
+        [int(s) in keyframe_times for s in all_times],
+        catalog_codec(pa.chunked_array(codecs), camera.video),
+    )
+
+
+def read_ivf(path: Path) -> list[bytes]:
+    """The AV1 temporal units of an IVF file."""
+    data: bytes = path.read_bytes()
+    position: int = int.from_bytes(data[6:8], "little")
+    frames: list[bytes] = []
+    while position < len(data):
+        size: int = int.from_bytes(data[position : position + 4], "little")
+        frames.append(data[position + 12 : position + 12 + size])
+        position += 12 + size
+    return frames
+
+
+def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap, work_dir: Path) -> tuple[Int64[ndarray, "k"], list[bytes]]:
+    """The [lo, hi) window as PREVIEW_SIZE AV1: decoded on NVDEC, scaled on the GPU (two bilinear halvings, close to an area
+    filter), padded (``image``), encoded on NVENC, one frame per sample; decoding starts at the keyframe before it.
+
+    Raises:
+        ValueError: If the window holds no sample or no keyframe precedes it.
+        RuntimeError: If ffmpeg fails or returns another number of frames.
+    """
+    t_ns: Int64[ndarray, "n"] = source_video.t_ns
+    first: int = int(np.searchsorted(t_ns, lo))
+    last: int = int(np.searchsorted(t_ns, hi))
+    if first == last:
+        raise ValueError(f"{entity}: no samples in the window")
+    keyframes: Int64[ndarray, "j"] = np.flatnonzero(source_video.keyframes[: first + 1])
+    if not len(keyframes):
+        raise ValueError(f"{entity}: no keyframe at or before sample {first}")
+    key: int = int(keyframes[-1])
+    source: Path = work_dir / "source.mp4"
+    low: Path = work_dir / "preview.ivf"
+    source.write_bytes(wrap_mp4(source_video.samples[key:last], source_video.keyframes[key:last], MUX_FPS, source_video.codec))
+    options: dict[str, int] = nvenc_av1_options(gop=GOP, cq=CQ)
+    command: list[str] = [
+        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(source),
+        "-vf", f"select=gte(n\\,{first - key}),scale_cuda={2 * image.fitted[0]}:{2 * image.fitted[1]}:interp_algo=bilinear,scale_cuda={image.fitted[0]}:{image.fitted[1]}:interp_algo=bilinear,hwdownload,format=nv12,pad={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}:{image.offset[0]}:{image.offset[1]}", "-fps_mode", "passthrough",
+        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(options["cq"]), "-bf", "0", "-g", str(options["g"]), "-pix_fmt", "yuv420p", "-f", "ivf", str(low),
+    ]  # fmt: skip
+    result: subprocess.CompletedProcess[str] = run_nvenc(
+        lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False)
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"{entity}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
+    frames: list[bytes] = read_ivf(low)
+    kept: Int64[ndarray, "k"] = t_ns[first:last]
+    if len(frames) != len(kept):
+        raise RuntimeError(f"{entity}: re-encode gave {len(frames)} frames for {len(kept)} source samples")
+    return kept, frames
+
+
+def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None) -> PreviewResult:
+    """Write the preview layer of one segment to the new file ``target``; it appears complete or not at all.
+
+    Args:
+        files: The segment's layer files (its base and other layers), read straight from disk.
+        segment: The segment; it is also the recording id of the layer file.
+        target: New layer file; an existing one is refused.
+        card: The dataset's table card (not yet moved under /preview); it decides what is copied.
+        camera: The camera whose video the card plays; None chooses by ``segment_camera``.
+
+    Raises:
+        FileExistsError: If ``target`` exists.
+    """
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"refusing to write {target}: it exists")
+    statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
+    camera = camera or segment_camera(statics)
+    others: set[str] = {str(c.entity_path) for c in statics if str(c.entity_path).endswith("/pinhole/video")} - {camera.video}
+    segment_chunks: list[Chunk] = read_segment(files, content=["+ /**", *(f"- {video}/**" for video in sorted(others))])  # one video, not all
+    video: CatalogVideo = camera_video(segment_chunks, camera)
+    lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))
+    chunks: list[Chunk] = []
+    pinhole_rows: list[Chunk] = []
+    selected: set[str] = card_entities(segment_chunks, card, camera)
+    source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
+    seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
+    for chunk in source:
+        path: str = str(chunk.entity_path)
+        if path == camera.pinhole:
+            pinhole_rows.append(chunk)
+        elif path.startswith(camera.pinhole + "/"):  # the pinhole's 2D children land on the preview pinhole, mapped below
+            pinhole_rows.append(chunk)
+            continue
+        chunks += copy_window(chunk, preview_path(path), lo, hi, seed=seeds.get(seed_key(chunk)))
+    resolution: list[float] = next(
+        chunk.to_record_batch().column("Pinhole:resolution").flatten().flatten().to_numpy(zero_copy_only=False)[:2].tolist()
+        for chunk in pinhole_rows
+        if str(chunk.entity_path) == camera.pinhole and "Pinhole:resolution" in chunk.to_record_batch().schema.names
+    )
+    image: ImageMap = ImageMap.fit(resolution[0], resolution[1])
+    for chunk in pinhole_rows:
+        path = str(chunk.entity_path)
+        destination: str = PINHOLE + path.removeprefix(camera.pinhole)
+        mapped: dict[str, ImageMap] = {"pinhole": image} if path == camera.pinhole else {"points": image}
+        chunks += copy_window(chunk, destination, lo, hi, seed=seeds.get(seed_key(chunk)), **mapped)
+    chunks.append(
+        Chunk.from_columns(
+            CAMERA,
+            indexes=[],
+            columns=rr.Transform3D.columns(
+                translation=[[0.0, 0.0, 0.0]], parent_frame=[f"tf#{preview_path(schema.cam_path(camera.rig, camera.cam))}"]
+            ),
+        )
+    )
+    chunks.append(
+        Chunk.from_columns(
+            "/__properties/preview",
+            indexes=[],
+            columns=rr.AnyValues.columns(
+                window_start_ns=[lo],
+                window_end_ns=[hi],
+                source_camera=[camera.video],
+                width=[PREVIEW_SIZE[0]],
+                height=[PREVIEW_SIZE[1]],
+                encoder=["av1_nvenc"],
+            ),
+        )
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f".{segment}.", dir=target.parent) as work_dir:
+        times, frames = reencode(video, camera.video, lo, hi, image, Path(work_dir))
+        chunks.append(Chunk.from_columns(VIDEO, indexes=[], columns=rr.VideoStream.columns(codec=[rr.components.VideoCodec.AV1])))
+        chunks.append(
+            Chunk.from_columns(
+                VIDEO,
+                indexes=[rr.TimeColumn(PREVIEW_TIMELINE, duration=times.astype("timedelta64[ns]"))],
+                columns=rr.VideoStream.columns(sample=[np.frombuffer(frame, np.uint8) for frame in frames]),
+            )
+        )
+        with atomic_write(target, exclusive=True) as staged:
+            LazyChunkStream.from_iter(chunks).collect(optimize=OptimizationProfile.OBJECT_STORE).write_rrd(
+                staged, application_id=APPLICATION_ID, recording_id=segment
+            )
+    image_bytes: int = sum(c.to_record_batch().nbytes for c in chunks if str(c.entity_path).startswith(PINHOLE + "/") and str(c.entity_path) != VIDEO)
+    scene: int = sum(c.to_record_batch().nbytes for c in chunks if not str(c.entity_path).startswith(PINHOLE))
+    return PreviewResult(segment, target, camera, lo, hi, PREVIEW_SIZE, len(frames), sum(map(len, frames)), image_bytes, scene, target.stat().st_size)

@@ -229,17 +229,32 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """The hands in 3D without any video, beside left_front with its hands: the one stream a card decodes."""
+        """The SOMA-X hand joints in 3D without any video, beside left_front with the joints projected: the one stream a card decodes.
+
+        One skeleton per hand and no mesh on a card: per-frame meshes, GSI's 133-point keypoints and the hands' model
+        parameters (values no view draws) are most of what a card would load; the full view keeps them.
+        """
+        undrawn: list[str] = [path for side in SIDES for path in (schema.hand_mano_path(side), soma_x.params_path(side), soma_x.source_path(side))]
+        hidden: list[str] = [
+            *(schema.hand_mesh_path(side) for side in SIDES),
+            schema.coco133_xyz_path(),
+            schema.coco133_uv_projected_path(RIG, 0),
+            *undrawn,
+        ]
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name=HAND_LABEL,
                 origin=schema.rig_path(RIG),
-                contents=[*self.world_contents(), *blueprints.video_exclusions((RIG, cam) for cam in range(len(VIEWS)))],
+                contents=[
+                    *self.world_contents(),
+                    *(f"- {path}" for path in hidden),
+                    *blueprints.video_exclusions((RIG, cam) for cam in range(len(VIEWS))),
+                ],
                 eye_controls=FOLLOW_EYE,
                 line_grid=False,
                 overrides=trail_overrides(),
             ),
-            blueprints.camera_view(f"{VIEWS[0]}: {HAND_LABEL}", RIG, 0, contents=self.pane_contents(0)),
+            blueprints.camera_view(f"{VIEWS[0]}: {HAND_LABEL}", RIG, 0, contents=[path for path in self.pane_contents(0) if path not in hidden]),
         )
 
     def table_fields(self) -> writing.TableFields:

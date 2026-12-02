@@ -20,7 +20,7 @@ import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import register_named_blueprint
 
-from dataforge import paths, schema, writing
+from dataforge import paths, preview, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
@@ -59,7 +59,8 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
-    paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in dataset.layers}
+    layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, preview.PREVIEW_LAYER)))  # dataforge-preview writes the preview layer
+    paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in layers}
     if dataset_config.sequences is not None:
         wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
         paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
@@ -108,13 +109,14 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
     blueprint_entries: DatasetEntry | None = entry.blueprint_dataset()  # None while the dataset has no blueprints
     retiring: dict[str, Path] = {}
     if blueprint_entries is not None:
-        listed: list[dict[str, Any]] = (
-            blueprint_entries.segment_table().select("rerun_segment_id", "rerun_storage_urls").to_arrow_table().to_pylist()
-        )
+        listed: list[dict[str, Any]] = blueprint_entries.segment_table().select("rerun_segment_id", "rerun_storage_urls").to_arrow_table().to_pylist()
         retiring = {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_urls"][0]).path)) for row in listed}
     stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # microseconds: back-to-back runs never share a file name
     blueprint_path: Path = paths.blueprint_path(output_root, catalog_name, stamp=stamp).resolve()
     segment_layout, table_layout = dataset.catalog_blueprints(entry)
+    timeline: str = schema.TIMELINE
+    if isinstance(table_layout, rrb.Blueprint) and preview.has_preview(entry):  # one built segment is enough to turn the cards on
+        table_layout, timeline = preview.preview_card(table_layout), preview.PREVIEW_TIMELINE
     with writing.atomic_write(blueprint_path) as temp_path:
         segment_layout.save(catalog_name, str(temp_path))
     register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
@@ -126,7 +128,9 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
             table_layout.save(catalog_name, str(temp_path))
         published = writing.published_columns(dataset.table_fields(), columns)
     else:
-        published = writing.save_table_blueprint(table_layout, table_path, timeline=schema.TIMELINE, fields=dataset.table_fields(), columns=columns)
+        published = writing.save_table_blueprint(
+            table_layout, table_path, timeline=timeline, loop=timeline == preview.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
+        )
     register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
     # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.
     unknown: list[str] = writing.unknown_table_columns(published, entry.segment_table().schema().names)
@@ -136,7 +140,9 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         blueprint_entries.unregister(segments_to_drop=list(retiring), layers_to_drop=[]).wait()
         # Only this dataset's own .rbl files in its blueprint directory (both resolved) are deleted: an entry can point anywhere.
         ours: list[Path] = [
-            path for path in retiring.values() if path.parent == blueprint_path.parent and path.suffix == ".rbl" and path.name.startswith(catalog_name)
+            path
+            for path in retiring.values()
+            if path.parent == blueprint_path.parent and path.suffix == ".rbl" and path.name.startswith(catalog_name)
         ]
         for path in ours:
             path.unlink(missing_ok=True)
