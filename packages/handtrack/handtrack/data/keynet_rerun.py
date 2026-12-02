@@ -466,7 +466,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
         curated_frames,
         curated_segments,
         fields_labelled,
-        nonempty_pass,
+        productive_pass,
         report_metrics,
         source_spec,
         static_entities,
@@ -515,10 +515,12 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
                     yield from cutter.cut(truth, c, torch.stack([group[i][f"cam{c}"].image for i in keep]), torch.tensor([rows[i] for i in keep], dtype=torch.int64))
 
         reported: float = time.monotonic()
-        for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+
+        def one_pass(pass_seed: int) -> Iterator[tuple[KeyNetSamples, int, int]]:
+            nonlocal reported
             stream.set_epoch(pass_seed)
             group: list[dict] = []
-            for sample in nonempty_pass(stream, name, listed):
+            for sample in stream:
                 for c in range(len(spec.cameras)):
                     if not isinstance(sample[f"cam{c}"], KeyedFrame):
                         raise TypeError(f"{name}: camera {c} decoded to {type(sample[f'cam{c}']).__name__}, not a KeyedFrame")
@@ -530,6 +532,9 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
                 group.append(sample)
             if group:
                 yield from cut(group)
+
+        for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+            yield from productive_pass(one_pass(pass_seed), name, listed, endless)
 
     return produce
 

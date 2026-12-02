@@ -13,7 +13,7 @@ import json
 import os
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -310,15 +310,17 @@ def curation_spans(full: pa.Table, segments: Sequence[str], rng: np.random.Gener
                      "end": pa.array(ends, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
 
 
-def nonempty_pass(stream: Iterable[dict], name: str, segments: Sequence[str]) -> Iterator[dict]:
-    """One dataloader pass over ``stream``. A pass that yields no sample raises: an endless producer would otherwise re-run empty
-    passes forever and the trainer would wait on it without a word."""
+def productive_pass[T](outputs: Iterator[T], name: str, segments: Sequence[str], endless: bool) -> Iterator[T]:
+    """One producer pass: what it yields to training, counted after label and crop rejection (the final flush included). An endless
+    producer whose pass yields nothing raises: it would re-run such passes forever while the trainer waits. A finite pass may be
+    empty."""
     count: int = 0
-    for sample in stream:
+    for output in outputs:
         count += 1
-        yield sample
-    if count == 0:
-        raise ValueError(f"{name}: a dataloader pass over {len(segments)} segments yielded no sample: {list(segments)}")
+        yield output
+    if endless and count == 0:
+        raise ValueError(f"{name}: a dataloader pass over {len(segments)} segments yielded no training sample (no frame decoded, or "
+                         f"every frame lost its labels or crops): {list(segments)}")
 
 
 def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
@@ -439,12 +441,14 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
 
     def produce(epoch: int) -> Iterator[DetNetSamples]:
         reported: float = time.monotonic()
-        for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+
+        def one_pass(seed: int) -> Iterator[DetNetSamples]:
+            nonlocal reported
             stream.set_epoch(seed)
             nets: list[Tensor] = []
             rows: list[tuple[FrameLabels, int, int]] = []
             group: list[dict] = []
-            for sample in itertools.chain(nonempty_pass(stream, spec.dataset, listed), [None]):
+            for sample in itertools.chain(stream, [None]):
                 if sample is not None:
                     for c in range(len(spec.cameras)):
                         if not isinstance(sample[f"cam{c}"], KeyedFrame):
@@ -469,6 +473,9 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                     yield _samples(spec, nets[:chunk], rows[:chunk], device)
                     nets, rows = nets[chunk:], rows[chunk:]
                     reported = report_metrics(stream, spec.dataset, reported)
+
+        for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+            yield from productive_pass(one_pass(seed), spec.dataset, listed, endless)
 
     return produce
 
