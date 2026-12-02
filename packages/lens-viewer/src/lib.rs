@@ -33,14 +33,11 @@ fn view_lens(
 ) -> Option<re_viewer::external::re_renderer::GpuLens> {
     let entity = camera::pinhole_entity(ctx, query, frame, origin)?;
     let camera = camera::camera(ctx, query, &entity, None)?.ok()?;
-    let [intrinsics, size_model, params0, params1, params2, view] = camera.lens.gpu(camera.size)?;
+    let [intrinsics, size_model, p0, p1, p2, p3, p4] = camera.lens.gpu(camera.size)?;
     Some(re_viewer::external::re_renderer::GpuLens {
         intrinsics,
         size_model,
-        params0,
-        params1,
-        params2,
-        view,
+        params: [p0, p1, p2, p3, p4],
     })
 }
 

@@ -1,21 +1,15 @@
 diff --git a/crates/ui_tools/re_renderer/shader/global_bindings.wgsl b/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
-index 75a1662..3c83ed3 100644
+index 75a1662..7edc59d 100644
 --- a/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/global_bindings.wgsl
-@@ -1,3 +1,12 @@
-+struct GpuLens {
-+    intrinsics: vec4f,  // fx fy cx cy (calibration pixels, centres at integers)
-+    size_model: vec4f,  // width height model theta_max
-+    params0: vec4f,     // k1 k2 k3 k4
-+    params1: vec4f,     // k5 k6 p_x p_y
-+    params2: vec4f,     // s1 s2 s3 s4
-+    view: vec4f,
-+};
+@@ -1,3 +1,6 @@
++
++#import <./utils/lens.wgsl>
 +
  struct FrameUniformBuffer {
      /// Copy this into a local before you read a column from it.
      /// Safari can't compile a column read straight from a uniform `mat4x3f` ("no member named 'xyz' in 'PackedVec3<float>'").
-@@ -38,6 +47,8 @@ struct FrameUniformBuffer {
+@@ -38,6 +41,8 @@ struct FrameUniformBuffer {
      /// Focal length in pixels: `framebuffer_resolution / (2 * tan_half_fov)`.
      /// Zero for orthographic projection.
      focal_length_in_pixels: vec2f,
@@ -25,14 +19,14 @@ index 75a1662..3c83ed3 100644
  
  @group(0) @binding(0)
 diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
-index 2de188a..3f842de 100644
+index 2de188a..638f09c 100644
 --- a/crates/ui_tools/re_renderer/shader/lines.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/lines.wgsl
 @@ -6,6 +6,7 @@
  #import <./utils/size.wgsl>
  #import <./utils/srgb.wgsl>
  #import <./utils/depth_offset.wgsl>
-+#import <./utils/lens.wgsl>
++#import <./utils/lens_warp.wgsl>
  
  @group(1) @binding(0)
  var position_texture: texture_2d<f32>;
@@ -108,14 +102,14 @@ index 2de188a..3f842de 100644
      // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
      var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
 diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
-index 6440a63..12d5df5 100644
+index 6440a63..c1dbb2d 100644
 --- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 @@ -5,6 +5,7 @@
  #import <./utils/size.wgsl>
  #import <./utils/sphere_quad.wgsl>
  #import <./utils/depth_offset.wgsl>
-+#import <./utils/lens.wgsl>
++#import <./utils/lens_warp.wgsl>
  
  @group(1) @binding(0)
  var position_data_texture: texture_2d<f32>;
@@ -182,36 +176,32 @@ index 6440a63..12d5df5 100644
          return sphere_quad_coverage(world_position, radius, point_center);
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
 new file mode 100644
-index 0000000..2b05dd3
+index 0000000..2ec7c09
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
-@@ -0,0 +1,82 @@
-+#import <../global_bindings.wgsl>
-+
-+// 3D content in a 2D camera view, through the camera's lens (frame.lens; model 0 = no lens).
+@@ -0,0 +1,51 @@
++// The lens models: a camera-frame point (x right, y down, z forward) to its Rerun image position.
 +//
-+// The 2D view's "world" is the stock affine copy of the camera's 3D frame (re_tf, image plane at 500 m):
-+//   x2d = cx + fx/500 X,  y2d = cy + fy/500 Y,  z2d = f/500 Z - f   (f = (fx + fy) / 2)
-+// and its eye sits at (cx, cy, -f). `lens_warp` undoes the affine, projects the metric camera point through the lens,
-+// and puts the vertex back on the eye's line through that lens pixel, at a depth that grows with the point's range
-+// r = |P|. Range orders surfaces at every angle off the axis (a ray past 90 degrees has Z < 0) and stays in front of
-+// the image plane for any r.
++// Self-contained (no imports, no globals) so the CPU parity test can run it as is. `GpuLens` is packed by the lens
++// extension (lens-viewer `Lens::gpu`); the meaning of p0..p4 is per model and documented there.
++
++struct GpuLens {
++    intrinsics: vec4f,  // fx fy cx cy (calibration pixels, centres at integers)
++    size_model: vec4f,  // width height model domain
++    // Up to 20 model parameters (separate vec4 fields: WebGL2 reads them with static .xyzw access only).
++    p0: vec4f,
++    p1: vec4f,
++    p2: vec4f,
++    p3: vec4f,
++    p4: vec4f,
++};
 +
 +const LENS_MODEL_NONE: f32 = 0.0;
 +const LENS_MODEL_KB: f32 = 1.0;
 +
-+struct LensWarp {
-+    pos: vec3f,
-+    ok: bool,
-+}
-+
-+fn lens_active() -> bool {
-+    return frame.lens.size_model.z != LENS_MODEL_NONE;
-+}
-+
-+// Rerun image position (calibration + 0.5) of a camera-frame point; z = 1 when valid.
-+fn lens_project(p: vec3f) -> vec3f {
-+    let lens = frame.lens;
++// Rerun image position (calibration + 0.5) of a camera-frame point; z is 1 when the point is in the lens's domain,
++// else 0 (and xy are meaningless).
++fn lens_model_project(lens: GpuLens, p: vec3f) -> vec3f {
 +    let r = length(p.xy);
 +    if r == 0.0 && p.z <= 0.0 {
 +        return vec3f(0.0);
@@ -221,8 +211,8 @@ index 0000000..2b05dd3
 +        return vec3f(0.0);
 +    }
 +    let t2 = theta * theta;
-+    let k = lens.params0;
-+    let k56 = lens.params1;
++    let k = lens.p0;
++    let k56 = lens.p1;
 +    let poly = 1.0 + t2 * (k.x + t2 * (k.y + t2 * (k.z + t2 * (k.w + t2 * (k56.x + t2 * k56.y)))));
 +    var a = 0.0;
 +    var b = 0.0;
@@ -233,13 +223,38 @@ index 0000000..2b05dd3
 +    }
 +    let px = k56.z;
 +    let py = k56.w;
-+    let s = lens.params2;
++    let s = lens.p2;
 +    let rr = a * a + b * b;
 +    let temp = 2.0 * (a * px + b * py);
 +    let u = a + temp * a + rr * px + s.x * rr + s.y * rr * rr;
 +    let v = b + temp * b + rr * py + s.z * rr + s.w * rr * rr;
 +    let i = lens.intrinsics;
 +    return vec3f(i.x * u + i.z + 0.5, i.y * v + i.w + 0.5, 1.0);
++}
+diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
+new file mode 100644
+index 0000000..51e7f61
+--- /dev/null
++++ b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
+@@ -0,0 +1,46 @@
++#import <../global_bindings.wgsl>
++
++// 3D content in a 2D camera view, through the camera's lens (frame.lens).
++//
++// The 2D view's "world" is the stock affine copy of the camera's 3D frame (re_tf, image plane at 500 m):
++//   x2d = cx + fx/500 X,  y2d = cy + fy/500 Y,  z2d = f/500 Z - f   (f = (fx + fy) / 2)
++// and its eye sits at (cx, cy, -f). `lens_warp` undoes the affine, projects the metric camera point through the lens,
++// and puts the vertex back on the eye's line through that lens pixel, at a depth that grows with the point's range
++// r = |P|. Range orders surfaces at every angle off the axis (a ray past 90 degrees has Z < 0) and stays in front of
++// the image plane for any r.
++
++struct LensWarp {
++    pos: vec3f,
++    ok: bool,
++}
++
++fn lens_active() -> bool {
++    return frame.lens.size_model.z != LENS_MODEL_NONE;
 +}
 +
 +// A 2D-view position of 3D content moved to where the lens puts it.
@@ -250,7 +265,7 @@ index 0000000..2b05dd3
 +    let f = 0.5 * (i.x + i.y);
 +    let metric = vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f);
 +    var out: LensWarp;
-+    let uv = lens_project(metric);
++    let uv = lens_model_project(lens, metric);
 +    let w = lens.size_model.x;
 +    let h = lens.size_model.y;
 +    out.ok = uv.z > 0.0 && uv.x >= 0.0 && uv.x <= w && uv.y >= 0.0 && uv.y <= h;
@@ -269,10 +284,10 @@ index 0000000..2b05dd3
 +    return length(vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f));
 +}
 diff --git a/crates/ui_tools/re_renderer/src/global_bindings.rs b/crates/ui_tools/re_renderer/src/global_bindings.rs
-index 1750ddc..acf6a2d 100644
+index 1750ddc..1ce1484 100644
 --- a/crates/ui_tools/re_renderer/src/global_bindings.rs
 +++ b/crates/ui_tools/re_renderer/src/global_bindings.rs
-@@ -51,8 +51,38 @@ pub struct FrameUniformBuffer {
+@@ -51,8 +51,33 @@ pub struct FrameUniformBuffer {
      ///
      /// Zero for orthographic projection.
      pub focal_length_in_pixels: glam::Vec2,
@@ -281,36 +296,44 @@ index 1750ddc..acf6a2d 100644
 +    pub lens: GpuLens,
 +
 +    /// Uniform buffers are a multiple of 256 bytes.
-+    pub _lens_padding: [wgpu_buffer_types::PaddingRow; 10],
++    pub _lens_padding: [wgpu_buffer_types::PaddingRow; 9],
  }
  
-+/// A camera lens for 3D content drawn into a 2D camera view, packed in vec4s for uniform-buffer layout rules.
++/// A camera lens for 3D content drawn into a 2D camera view, packed in vec4s for uniform-buffer layout rules
++/// (WebGL2 and WebGPU: no scalar arrays, no `mat4x3`).
 +///
-+/// Model 0 is "no lens". Model 1 is the Kannala–Brandt family (KB4, Fisheye62, Fisheye624):
-+/// `theta = atan2(|xy|, z)`, radial polynomial in theta up to `theta_max`, then tangential and thin-prism terms.
++/// The model id and the meaning of `params` belong to the lens extension that fills it (`shader/utils/lens.wgsl`
++/// reads it). Model 0 is "no lens": a view without a lens leaves everything zero.
 +#[repr(C)]
 +#[derive(Clone, Copy, Default, Debug, PartialEq, Zeroable, Pod)]
 +pub struct GpuLens {
-+    /// `fx, fy, cx, cy` of the camera's pinhole (calibration pixel convention, centres at integers).
++    /// `fx, fy, cx, cy` of the camera's pinhole (calibration pixel convention: pixel centres at integers).
 +    pub intrinsics: [f32; 4],
-+    /// `width, height, model, theta_max`.
++    /// `width, height, model, domain`: image size in pixels, model id, and the model's domain limit.
 +    pub size_model: [f32; 4],
-+    /// `k1, k2, k3, k4`.
-+    pub params0: [f32; 4],
-+    /// `k5, k6, p_x, p_y`.
-+    pub params1: [f32; 4],
-+    /// `s1, s2, s3, s4`.
-+    pub params2: [f32; 4],
-+    /// `(fx + fy) / 2` (the 2D view's eye distance), unused.
-+    pub view: [f32; 4],
++    /// Up to 20 model parameters.
++    pub params: [[f32; 4]; 5],
 +}
 +
-+static_assertions::const_assert_eq!(std::mem::size_of::<GpuLens>(), 96);
++static_assertions::const_assert_eq!(std::mem::size_of::<GpuLens>(), 112);
 +static_assertions::const_assert_eq!(std::mem::size_of::<FrameUniformBuffer>(), 512);
 +
  /// Global bindings which are always available on bind group 0 for all [`crate::renderer::Renderer`].
  pub struct GlobalBindings {
      pub layout: GpuBindGroupLayoutHandle,
+diff --git a/crates/ui_tools/re_renderer/src/lib.rs b/crates/ui_tools/re_renderer/src/lib.rs
+index 7d8ce9e..2f58afa 100644
+--- a/crates/ui_tools/re_renderer/src/lib.rs
++++ b/crates/ui_tools/re_renderer/src/lib.rs
+@@ -111,7 +111,7 @@ pub use transparent_sort::SortOrderCache;
+ // Re-export used color types directly.
+ pub use ecolor::{Color32, Hsva, Rgba};
+ pub use gaussian_splat_builder::{GaussianSplatBatchBuilder, GaussianSplatBuilder};
+-pub use global_bindings::GlobalBindings;
++pub use global_bindings::{GlobalBindings, GpuLens};
+ pub use importer::{CpuModel, CpuModelMeshKey};
+ pub use line_drawable_builder::{LineBatchBuilder, LineDrawableBuilder, LineStripBuilder};
+ pub use point_cloud_builder::{PointCloudBatchBuilder, PointCloudBuilder};
 diff --git a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
 index 1cb1d58..e50d001 100644
 --- a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
@@ -416,16 +439,22 @@ index 55a3850..36067f6 100644
          let frame_uniform_buffer = create_and_fill_uniform_buffer(
              ctx,
 diff --git a/crates/ui_tools/re_renderer/src/workspace_shaders.rs b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
-index 458cd9e..8f11548 100644
+index 458cd9e..7422a82 100644
 --- a/crates/ui_tools/re_renderer/src/workspace_shaders.rs
 +++ b/crates/ui_tools/re_renderer/src/workspace_shaders.rs
-@@ -199,6 +199,12 @@ pub fn init() {
+@@ -199,6 +199,18 @@ pub fn init() {
          fs.create_file(virtpath, content).unwrap();
      }
  
 +    {
 +        let virtpath = Path::new("shader/utils/lens.wgsl");
 +        let content = include_str!("../shader/utils/lens.wgsl").into();
++        fs.create_file(virtpath, content).unwrap();
++    }
++
++    {
++        let virtpath = Path::new("shader/utils/lens_warp.wgsl");
++        let content = include_str!("../shader/utils/lens_warp.wgsl").into();
 +        fs.create_file(virtpath, content).unwrap();
 +    }
 +
@@ -481,6 +510,26 @@ index 0000000..8af3c45
 +        .and_then(|provider| provider(ctx, query, frame, origin))
 +        .unwrap_or_default()
 +}
+diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
+index 648a104..401e5e4 100644
+--- a/crates/views/re_view_spatial/src/lib.rs
++++ b/crates/views/re_view_spatial/src/lib.rs
+@@ -6,6 +6,7 @@ mod caches;
+ mod contexts;
+ mod eye;
+ mod heuristics;
++mod lens_hook;
+ mod max_image_dimension_subscriber;
+ mod mesh_loader;
+ mod pickable_textured_rect;
+@@ -33,6 +34,7 @@ use re_sdk_types::components::Color;
+ // ---
+ use re_viewer_context::{ViewContext, ViewSystemExecutionError};
+ use re_viewport_blueprint::ViewProperty;
++pub use lens_hook::{LensProvider, set_lens_provider};
+ pub use ui::SpatialViewState;
+ pub use view_2d::SpatialView2D;
+ pub use view_3d::SpatialView3D;
 diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
 index 61fa02c..dc2d9d8 100644
 --- a/crates/views/re_view_spatial/src/ui_2d.rs

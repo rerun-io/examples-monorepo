@@ -89,7 +89,7 @@ impl Lens {
 
     /// The lens packed for the GPU (`re_renderer::GpuLens`): model 1 is the Kannala–Brandt family. `None` for a
     /// model the shaders do not have yet.
-    pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 6]> {
+    pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 7]> {
         let (intrinsics, k, p, s, theta_max) = match &self.calibration {
             CameraModelKind::Kb4(m) => {
                 let q = m.params();
@@ -114,6 +114,7 @@ impl Lens {
             [f(k[0]), f(k[1]), f(k[2]), f(k[3])],
             [f(k[4]), f(k[5]), f(p[0]), f(p[1])],
             s.map(f),
+            [0.0; 4],
             [0.0; 4],
         ])
     }
