@@ -108,11 +108,12 @@ class HandFitter:
         self.xlo: SOMAHandLayer = SOMAHandLayer(**settings, lod=soma_x.LOD).to(self.device)  # type: ignore[arg-type]
         if fix_left_shapedirs and side == "left":
             for layer in (self.fit_layer, self.xlo):
-                layer.identity_model._shapedirs[:, 0, :] *= -1.0
+                # as_tensor returns the buffer itself (torch 2.12 types a Module attribute as Module | Tensor).
+                torch.as_tensor(layer.identity_model._shapedirs)[:, 0, :] *= -1.0
         self.inversion: PoseInversion = PoseInversion(self.fit_layer, low_lod=False)
         names: list[str] = [str(name) for name in self.xlo.rig_data["joint_names"]]
         self.skeleton: soma_x.HandSkeleton = soma_x.HandSkeleton(
-            faces=self.xlo.faces.cpu().numpy().astype(np.uint32),
+            faces=torch.as_tensor(self.xlo.faces).cpu().numpy().astype(np.uint32),
             parents=np.asarray(torch.as_tensor(self.xlo.joint_parent_ids).cpu().tolist(), dtype=np.int64),
             joint_names=tuple(names),
         )

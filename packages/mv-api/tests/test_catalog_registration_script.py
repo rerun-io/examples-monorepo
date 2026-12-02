@@ -91,6 +91,7 @@ def test_pixi_mac_registration_env_is_mac_only_and_lean() -> None:
         "rerun-sdk": {"version": "==0.44.0", "channel": "https://prefix.dev/conda-forge"},
         "pandas": ">=2",
         "python-dateutil": "<3",
+        "typing_extensions": "<4.16",
     }
     assert set(feature["pypi-dependencies"]) == {"datafusion", "simplecv", "tyro"}
     assert feature["pypi-dependencies"]["simplecv"] == {"path": "packages/simplecv", "editable": True}

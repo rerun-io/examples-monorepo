@@ -930,6 +930,7 @@ av = "*"
 # pin-bump: hold — the macOS lane restates `common`'s exact pin; see AGENTS.md.
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 python-dateutil = "<3"  # conda rerun-sdk (ipykernel -> jupyter_client) and pandas would take 4.x; PyPI s3fs -> aiobotocore needs <3
+typing_extensions = "<4.16"  # PyPI pyserde <0.32 (simplecv) needs <4.16; conda would take 4.16
 pandas = ">=2"
 datasets = ">=4.0.0"
 h5py = ">=3.13.0,<4"
@@ -1117,6 +1118,8 @@ anyio = "<4.15"
 # SAM2-streaming (the posekit feature) passes version_base="1.2", which Hydra 1.4 rejects; this solve picked 1.4.0rc1.
 hydra-core = "<1.4"
 tomlkit = "==0.12.0"
+# PyPI kernels <=0.12.3 needs huggingface-hub <2; newer kernels need tomlkit >=0.13.3.
+huggingface_hub = "<2"
 audioop-lts = "*"
 pydub = "*"
 open3d = ">=0.19.0,<0.20"
@@ -1367,10 +1370,14 @@ tyro = ">=0.9.1,<0.10"
 huggingface_hub = "*"
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 pandas = ">=2"
+# simplecv's PyPI s3fs pins fsspec exactly and its aiobotocore needs python-dateutil <3 (as feature.posekit-body).
+fsspec = ">=2025.3,<=2026.2.0"
+python-dateutil = "<3"
 
 [feature.selfcap-soma.pypi-dependencies]
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+simplecv = { path = "packages/simplecv", editable = true }
 selfcap-soma = { path = "packages/selfcap-soma", editable = true }
 
 [feature.selfcap-soma.activation.env]
@@ -2377,6 +2384,11 @@ description = "Build the lietorch-mojo extension (CPU + GPU kernels for the loca
 inputs = ["packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/lietorch-mojo/lietorch_mojo/_lietorch_mojo_backends.so"]
 
+# typecheck imports the built module, so the gate builds it first (as feature.mast3r-slam.tasks.gate does).
+[feature.lietorch-mojo-pkg.tasks.gate]
+depends-on = ["_lietorch-mojo-build", "lint", "typecheck", "deadcode", "tests", "tests-integration"]
+description = "Build the extension, then run the author pre-merge checks for the package"
+
 # The documented manual build (packages/lietorch-mojo/README.md); consumers depend on the hidden _lietorch-mojo-build.
 [feature.lietorch-mojo-pkg.tasks.lietorch-mojo-build]
 depends-on = ["_lietorch-mojo-build"]
@@ -2417,6 +2429,11 @@ cwd = "packages/sam2-streaming"
 description = "Build SAM 2's connected-components kernel in Mojo (GPU kernels for the local GPU)"
 inputs = ["packages/sam2-streaming/sam2/mojo/*.mojo", "packages/lietorch-mojo/lietorch_mojo/mojo/*.mojo"]
 outputs = ["packages/sam2-streaming/sam2/_sam2_mojo.so"]
+
+# typecheck imports the built kernel, so the gate builds it first.
+[feature.sam2-streaming.tasks.gate]
+depends-on = ["sam2-mojo-build", "lint", "typecheck", "deadcode", "tests", "tests-integration"]
+description = "Build the Mojo kernel, then run the author pre-merge checks for the package"
 
 [feature.sam2-streaming.tasks.tests]
 cmd = "cd $PACKAGE_DIR && pytest -q"
@@ -4078,9 +4095,10 @@ description = "Launch the MetricTrail Gradio app: upload a video, watch the run 
 # feature's task.
 [feature.metrictrail.tasks.tests]
 cmd = "pytest -q"
-depends-on = ["_lietorch-mojo-build"]
+# The unit tests import the dpvo and vipe Mojo kernels too.
+depends-on = ["_lietorch-mojo-build", "dpvo-mojo-build", "vipe-mojo-build"]
 cwd = "packages/metrictrail"
-description = "Build the lietorch-mojo extension, then run the package unit tests"
+description = "Build the lietorch-mojo extension and the DPVO and ViPE kernels, then run the package unit tests"
 
 # The full-pipeline integration test imports lietorch_mojo's Mojo extension and the dpvo and vipe Mojo kernels; this
 # shadows the dev feature's task.
@@ -4101,7 +4119,7 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.colsfm.dependencies]
 python = "3.12.*"
-colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_0", channel = "https://prefix.dev/ai-demos" }
+colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_1", channel = "https://prefix.dev/ai-demos" }
 # COLMAP's ONNX Runtime: the same feedstock build as [feature.cuda]'s Python bindings (ci/tests/test_one_onnxruntime.py).
 onnxruntime-cpp = { version = "==1.30.0", build = "*_201_cuda130" }
 # The RaCo-ALIKED and LightGlue+ torch modules the ONNX export (colsfm-raco-export) reads.
@@ -4535,6 +4553,7 @@ prompt-da = { features = [
     "cuda",
     "prompt-da",
     "prompt-da-demo",
+    "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da", no-default-feature = true }
 prompt-da-dev = { features = [
@@ -4542,6 +4561,7 @@ prompt-da-dev = { features = [
     "cuda",
     "prompt-da",
     "dev",
+    "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da", no-default-feature = true }
 # Catalog-lane env: catalog-common (rerun-pin-free) so rerun-prerelease's pin wins.
