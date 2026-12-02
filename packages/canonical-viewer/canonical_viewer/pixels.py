@@ -160,3 +160,14 @@ class ViewerUi:
             self.tool("viewer_save_screenshot", {"file_path": str(Path(folder) / "frame.png")})
         self.tool("ui_click", {"pos": {"x": x, "y": y}, "count": 2})
         self.tool("ui_wait_for", {"min_steps": 60, "timeout_secs": 30})
+
+    def hover(self, x: float, y: float, path: Path) -> UInt8[np.ndarray, "h w 3"]:
+        """Rest the pointer on (x, y); return the window once the hover has been drawn (the first forced frame picks,
+        the next one shows what the pick highlights)."""
+        self.tool("ui_hover", {"pos": {"x": x, "y": y}})
+        self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+        self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
+        self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+        self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
+        with Image.open(path) as screenshot:
+            return np.asarray(screenshot.convert("RGB"), dtype=np.uint8)

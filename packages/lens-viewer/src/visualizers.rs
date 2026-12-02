@@ -17,11 +17,12 @@ use re_sdk_types::components::{
 };
 use re_view::{AnnotationMapCache, DataResultQuery as _, VisualizerInstructionQueryResults};
 use re_view_spatial::{EntityDepthOffsets, SpatialViewVisualizerData, TransformTreeContext};
+use re_viewer::external::re_log_types::Instance;
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
 use re_viewer_context::{
-    IdentifiedViewSystem, ViewContext, ViewContextCollection, ViewQuery, ViewSystemExecutionError,
-    ViewSystemIdentifier, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo,
-    VisualizerSystem, typed_fallback_for,
+    IdentifiedViewSystem, ItemContext, ViewContext, ViewContextCollection, ViewQuery,
+    ViewSystemExecutionError, ViewSystemIdentifier, ViewerReportSeverity,
+    VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem, typed_fallback_for,
 };
 
 use crate::camera::{self, Camera};
@@ -173,6 +174,11 @@ impl VisualizerSystem for LensPoints3D {
             let mut pixel_colors = Vec::new();
             let mut pixel_radii = Vec::new();
             let mut picking = Vec::new();
+            // Hover and selection outlines, as stock Points3D draws them (the same instance in every view).
+            let masks = query
+                .highlights
+                .entity_outline_mask(data.entity_path.hash());
+            let mut outlined = Vec::new();
             for ((time, _), positions, colors, radii, classes, keypoint_ids) in
                 re_query::range_zip_1x4(
                     all_positions.slice::<[f32; 3]>(),
@@ -233,18 +239,28 @@ impl VisualizerSystem for LensPoints3D {
                         pixel_radius(&camera.lens, rdf, pixel, f64::from(radius)).map(Size)
                     };
                     let Some(size) = size else { continue };
+                    if let Some(mask) = masks.instances.get(&Instance::from(i as u64)) {
+                        outlined.push((pixels.len() as u32, *mask));
+                    }
                     pixels.push(Vec3::new(pixel[0] as f32, pixel[1] as f32, 0.0));
                     pixel_colors.push(colors[i]);
                     pixel_radii.push(size);
                     picking.push(PickingLayerInstanceId(i as u64));
                 }
             }
-            points
+            let mut drawn = points
                 .batch(data.entity_path.to_string())
                 .world_from_obj(world_from_obj)
                 .depth_offset(depth_offset)
+                .outline_mask_ids(masks.overall)
                 .picking_object_id(picking_object)
                 .add_points_2d(&pixels, &pixel_radii, &pixel_colors, &picking);
+            for (index, mask) in outlined {
+                drawn = drawn.push_additional_outline_mask_ids_for_range(
+                    re_renderer::Span::from_start_len(index, 1),
+                    mask,
+                );
+            }
 
             let Some(annotations) = annotations else {
                 continue;
@@ -253,6 +269,7 @@ impl VisualizerSystem for LensPoints3D {
                 .batch(format!("{} keypoint connections", data.entity_path))
                 .world_from_obj(world_from_obj)
                 .depth_offset(depth_offset)
+                .outline_mask_ids(masks.overall)
                 .picking_object_id(picking_object);
             let mut groups: Vec<(i64, u16)> = keypoints.keys().map(|&(t, c, _)| (t, c)).collect();
             groups.sort_unstable();
@@ -407,6 +424,50 @@ impl VisualizerSystem for LensFrustum {
                 })
                 .collect();
             spokes.dedup();
+            // The ray through a pixel hovered or selected in this camera's 2D view, as stock draws it for its own
+            // cameras, but through the lens: a thick line to the hovered depth (or the frustum), then a thin one beyond.
+            let style = ctx.egui_ctx().global_style();
+            let state = ctx.viewer_ctx.selection_state();
+            let pointed = state
+                .hovered_item_context()
+                .map(|c| (c, style.visuals.widgets.active.fg_stroke.color))
+                .into_iter()
+                .chain(
+                    state
+                        .selection_item_contexts()
+                        .map(|c| (c, style.visuals.selection.stroke.color)),
+                );
+            for (context, ray_color) in pointed {
+                let ItemContext::TwoD {
+                    space_2d_target_frame,
+                    pos,
+                } = context
+                else {
+                    continue;
+                };
+                if *space_2d_target_frame != frame {
+                    continue;
+                }
+                let Some(ray) = lens.unproject([f64::from(pos.x), f64::from(pos.y)]) else {
+                    continue;
+                };
+                let dir = DVec3::from_array(ray).normalize();
+                // A depth at the pointer is the z of the hovered point; along the ray that is z / dir.z.
+                let near = if pos.z > 0.0 && pos.z.is_finite() && dir.z > 1e-6 {
+                    f64::from(pos.z) / dir.z
+                } else {
+                    distance
+                };
+                let (end, far) = ((dir * near).as_vec3(), (dir * near * 10.0).as_vec3());
+                batch
+                    .add_segment(Vec3::ZERO, end)
+                    .color(ray_color)
+                    .radius(Size::new_ui_points(1.0));
+                batch
+                    .add_segment(end, far)
+                    .color(ray_color.gamma_multiply(0.7))
+                    .radius(Size::new_ui_points(0.5));
+            }
             for v in &spokes {
                 batch
                     .add_segment(Vec3::ZERO, at(*v))
