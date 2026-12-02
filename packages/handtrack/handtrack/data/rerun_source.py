@@ -1,11 +1,9 @@
-"""DetNet producers on the Rerun 0.44 dataloader: catalog -> CPU luma decode -> labels, in spawn workers; letterbox on the GPU.
+"""DetNet producers on the Rerun 0.44 dataloader: catalog -> NVDEC luma + letterbox on the GPU, labels fetched with the frames.
 
-One ``RerunIterableDataset`` per training dataset samples a frozen ``Curation`` (the segments' ``frame_index`` ranges, one field
-per camera video) with a seeded ``BlockShuffle``, so each epoch's order is reproducible. Each decoded frame carries its
-(segment, frame) (simplecv's ``KeyedFrame``), and the worker labels it from a per-segment table it builds once: the existing
-hand-model path (``segment_labels``) for UmeTrack and SHOW3D, ``coco133_hands`` for datasets that ship 2D keypoints (GSI,
-Gen-HumanEgo).
-Workers letterbox and pool too, so only 160x120 samples reach the training process.
+One ``RerunIterableDataset`` per training dataset samples a frozen ``Curation`` (``sampled_curation``) with a seeded ``BlockShuffle``,
+so each pass's order is reproducible. ``KeyedBatchNvdecDecoder`` decodes each fetched GOP window and names the (segment, frame) it
+answers; the 2D-keypoint datasets (GSI, Gen-HumanEgo) label it from label ``Field``s fetched in the same block (``data.label_fields``),
+the hand-model datasets (UmeTrack, SHOW3D) and HO-Cap from a per-segment read (``segment_labels``, ``data.hocap``).
 """
 
 import dataclasses
@@ -17,23 +15,20 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from multiprocessing import resource_tracker
 from pathlib import Path
 from typing import Literal
 
 import numpy as np
 import pyarrow as pa
-import rerun as rr
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset, Yuv420Frame
+from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
 from simplecv.catalog_video_codec import CatalogCodecName
-from simplecv.rerun_dataloader import KeyedFrame, KeyedVideoFrameDecoder
+from simplecv.rerun_dataloader import KeyedFrame
 from torch import Tensor
-from torch.utils.data import DataLoader, IterableDataset
 
 from handtrack.data.augment import DetNetAugment, augment_detnet
 from handtrack.data.batches import DetNetBatch
@@ -51,7 +46,7 @@ from handtrack.data.catalog import (
 )
 from handtrack.data.echo import Producer
 from handtrack.data.label_fields import LabelColumns, LabelRows
-from handtrack.data.luma import grey_from_luma, grey_from_rgb
+from handtrack.data.luma import grey_from_rgb
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
 from handtrack.geometry.letterbox import Letterbox, letterbox_for
@@ -60,13 +55,6 @@ from handtrack.labels.crops import scale_intensity
 
 LabelKind = Literal["hand_model", "coco133", "coco133_mesh"]
 """coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility."""
-SHARING_STRATEGY: str = "file_system"
-"""Tensors from workers travel as named shared-memory files: the default file-descriptor strategy opens an authenticated socket
-per tensor in the training process, and those handshakes starved the training loop."""
-WORKER_NICENESS: int = 10
-RESERVED_CORES: int = 4
-"""The first cores stay free of decode workers, for the training process's threads (kernel launches, producers)."""
-"""Decode workers run at this niceness so the training process preempts them."""
 SIDES: tuple[str, str] = ("left", "right")
 
 
@@ -258,96 +246,6 @@ def _mesh_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, stati
     return hidden, circles, has_mesh & posed[:, None]
 
 
-class LabelledFrames(IterableDataset):
-    """Runs in a spawn worker: samples this worker's shard of the curation and yields ready ``DetNetSamples`` chunks (CPU tensors).
-
-    The worker also letterboxes and pools each image, so only 160x120 bytes cross the process boundary and the training
-    process does no per-image work (its Python threads would otherwise starve the training loop of the interpreter lock).
-    """
-
-    def __init__(self, spec: SourceSpec, segments: Sequence[str], curation_path: str, epoch: int, catalog_url: str, chunk: int = 256) -> None:
-        self.spec, self.segments, self.curation_path, self.epoch, self.catalog_url, self.chunk = spec, list(segments), curation_path, epoch, catalog_url, chunk
-
-    def __iter__(self) -> Iterator[DetNetSamples]:
-        torch.set_num_threads(1)
-        # The file_system strategy starts torch_shm_manager from this worker. It must not inherit the multiprocessing resource
-        # tracker's pipe: the tracker exits only when every copy closes, the manager waits for the training process to disconnect,
-        # and the training process waits for the tracker at exit, so the interpreter never exits.
-        tracker_fd: int | None = getattr(resource_tracker._resource_tracker, "_fd", None)  # private, absent from the stubs
-        if tracker_fd is not None:
-            os.set_inheritable(tracker_fd, False)
-        torch.multiprocessing.set_sharing_strategy(SHARING_STRATEGY)
-        # Decode workers fill every core; the training process must still get CPU at once to keep the GPU fed.
-        os.nice(WORKER_NICENESS)
-        cores: set[int] = os.sched_getaffinity(0)
-        if len(cores) > RESERVED_CORES:
-            os.sched_setaffinity(0, sorted(cores)[RESERVED_CORES:])
-        dataset = rr.catalog.CatalogClient(self.catalog_url).get_dataset(self.spec.dataset)
-        curation = Curation.from_parquet(dataset, self.curation_path)
-        fields = {f"cam{c}": Field(_video_field(camera), decode=KeyedVideoFrameDecoder(codec=self.spec.codec, output_format="yuv420p"))
-                  for c, camera in enumerate(self.spec.cameras)}
-        # The dataset shards itself across this DataLoader's workers. Samples a camera lacks are skipped without a limit, because a
-        # camera can lack video for long stretches; rerun_producer fails a pass that yields nothing.
-        stream = RerunIterableDataset(DataSource(dataset, self.segments, curation=curation), curation.index_name, fields, shuffle_strategy=BlockShuffle(),
-                                      seed=self.epoch, max_consecutive_skipped_samples=None)
-        infos: dict = {i.segment_id: i for i in segment_infos(self.spec.dataset, segment_table(dataset))} if self.spec.labels == "hand_model" else {}
-        cache: dict[str, FrameLabels] = {}
-        pending: list[DetNetSamples] = []
-        for sample in stream:
-            keyed: list[KeyedFrame[Yuv420Frame]] = []
-            for c in range(len(self.spec.cameras)):
-                value = sample[f"cam{c}"]
-                if not isinstance(value, KeyedFrame):
-                    raise TypeError(f"{self.spec.dataset}: camera {c} decoded to {type(value).__name__}, not a KeyedFrame")
-                keyed.append(value)
-            segment: str = keyed[0].segment_id
-            frame: int = keyed[0].index
-            labels = cache.get(segment)
-            if labels is None:
-                cache.clear()  # BlockShuffle keeps a worker on one segment for a block; one segment's labels at a time bounds memory
-                labels = hand_model_labels(dataset, self.spec.dataset, segment, infos, self.spec.quarter_turns) if self.spec.labels == "hand_model" else coco133_labels(dataset, self.spec, segment)
-                cache[segment] = labels
-            if frame >= labels.image_valid.shape[0]:
-                continue
-            for c, camera_frame in enumerate(keyed):
-                if not bool(labels.image_valid[frame, c]):
-                    continue
-                video: Yuv420Frame = camera_frame.image
-                full: Bool[Tensor, "1"] = torch.tensor([str(video.color_range).lower().endswith("full")])
-                grey: UInt8[Tensor, "1 h w"] = grey_from_luma(video.y[:, 0] if video.y.dim() == 4 else video.y, full)
-                net: UInt8[Tensor, "1 480 640"] = camera_letterbox(self.spec, c, int(grey.shape[-1]), int(grey.shape[-2])).apply(grey)
-                hand_label: Int64[Tensor, "1 2"] = labels.hand_label[frame, c][None]
-                truth = ImageHands(net_xy=labels.net_xy[frame, c][None], points_cam=torch.zeros((1, 2, 21, 3)), in_front=labels.in_front[frame, c][None],
-                                   valid=torch.ones((1, 2), dtype=torch.bool))
-                pending.append(detnet_samples(net, hand_label, labels.circles[frame, c][None], truth, self.spec.dataset_index, self.spec.camera_offset + c))
-                if len(pending) == self.chunk:
-                    yield _concat(pending)
-                    pending = []
-        if pending:
-            yield _concat(pending)
-
-
-def _concat(parts: list[DetNetSamples]) -> DetNetSamples:
-    return DetNetSamples(**{f.name: torch.cat([getattr(p, f.name) for p in parts]) for f in dataclasses.fields(DetNetSamples)})
-
-
-def build_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str, path: Path) -> Path:
-    """Freeze the segments' ``frame_index`` ranges into a parquet curation (each epoch shuffles its samples). Reused when it already exists.
-
-    The ranges include frames where a camera has no video; ``LabelledFrames`` skips those while sampling."""
-    if path.exists():
-        return path
-    dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(spec.dataset)
-    curation = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
-    curation.write_parquet(partial)
-    # On the NAS's NFS shares a file created over NFS can refuse later opens until its mode is set explicitly.
-    os.chmod(partial, 0o644)
-    os.replace(partial, path)
-    return path
-
-
 SPAN_FRAMES: int = 6
 SPAN_EVERY: int = 60
 MAX_SPANS: int = 25
@@ -418,31 +316,6 @@ LABEL_CACHE: int = 16
 
 PASS_STRIDE: int = 1_000_000
 """An endless producer's pass p of epoch e shuffles with seed e * PASS_STRIDE + p."""
-
-
-def rerun_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: str, curation_path: Path, workers: int, device: torch.device,
-                   endless: bool = False) -> Producer:
-    """A ``Producer`` for ``EchoStream``: spawn workers stream ready samples (decoded, labelled, letterboxed, pooled).
-    ``endless``: after one pass over the curation start the next (a new shuffle), for ``EchoStream(epoch_steps=...)``.
-
-    Raises:
-        RuntimeError: a whole pass yields no samples (e.g. a camera has no video in any of the segments), which an endless
-            producer would otherwise repeat forever.
-    """
-
-    def produce(epoch: int) -> Iterator[DetNetSamples]:
-        for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
-            torch.multiprocessing.set_sharing_strategy(SHARING_STRATEGY)
-            loader = DataLoader(LabelledFrames(spec, segments, str(curation_path), seed, catalog_url), batch_size=None, num_workers=workers,
-                                multiprocessing_context="spawn", pin_memory=False, prefetch_factor=4, persistent_workers=False)
-            yielded: bool = False
-            for samples in loader:
-                yielded = True
-                yield samples
-            if not yielded:
-                raise RuntimeError(f"{spec.dataset}: a pass over {len(segments)} segments yielded no samples")
-
-    return produce
 
 
 METRICS_EVERY_S: float = 120.0

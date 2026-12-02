@@ -1,5 +1,4 @@
 """Tyro training entry point: DetNet-F, KeyNet-F or both, trained from one catalog stream."""
-import hashlib
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,11 +21,9 @@ from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, s
 from handtrack.data.label_fields import WINDOW_REACH
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
-    build_curation,
     curation_path,
     fields_labelled,
     nvdec_producer,
-    rerun_producer,
     sampled_curation,
     source_spec,
     training_finish,
@@ -53,10 +50,6 @@ class RerunStreamSettings:
     """Train DetNet from the Rerun 0.42 dataloader: one streaming producer per dataset into per-dataset echo pools."""
     datasets: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d", "gsi-six-view", "dataforge-gen-humanego-subset")
     """Training datasets; each gets an equal share of every batch."""
-    decode: Literal["nvdec", "cpu"] = "nvdec"
-    """nvdec: decode on the GPU in the training process (simplecv's segment-wide decoder); cpu: the 0.42 CPU decoder in spawn workers."""
-    workers: tuple[int, ...] = (4, 6, 8, 8)
-    """Spawn decode workers per dataset for ``decode=cpu`` (same order as ``datasets``)."""
     pool_capacity: int = 32_768
     """Images per dataset pool on the device (~20 kB each)."""
     min_fill: int = 4_096
@@ -93,8 +86,6 @@ class RerunStreamSettings:
     """KeyNet: the frozen-holdout datasets validation cuts (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
 
     def __post_init__(self) -> None:
-        if len(self.workers) != len(self.datasets) or min(self.workers) < 1:
-            raise ValueError("rerun.workers needs one positive count per dataset")
         unknown: list[str] = [name for name in self.datasets if name not in DATASET_SPECS]
         if unknown:
             raise ValueError(f"unknown rerun datasets {unknown}; expected some of {sorted(DATASET_SPECS)}")
@@ -320,16 +311,10 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
                           device=device, seed=settings.seed, finish=keynet_finish(rerun.keynet_draw), epoch_steps=rerun.epoch_steps, min_echo=rerun.min_echo,
                           prefetch=rerun.prefetch, keynet=True)
     producers: list[Producer] = []
-    for index, (name, workers) in enumerate(zip(rerun.datasets, rerun.workers, strict=True)):
+    for index, name in enumerate(rerun.datasets):
         segments: list[str] = training_segments(entries[name], name, holdout)
-        if rerun.decode == "nvdec":
-            producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, dataset=entries[name], device=device, endless=True,
-                                            fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0)))
-            continue
-        digest: str = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
-        full: Path = build_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.curation.parquet")
-        producers.append(rerun_producer(source_spec(name, index, settings.upright), segments, catalog_url=rerun.catalog_url, curation_path=full, workers=workers,
-                                        device=device, endless=True))
+        producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, dataset=entries[name], device=device, endless=True,
+                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0)))
     return EchoStream(producers, batch_size=settings.detnet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                       device=device, seed=settings.seed, finish=training_finish(settings.detnet_augment), epoch_steps=rerun.epoch_steps,
                       min_echo=rerun.min_echo, prefetch=rerun.prefetch)
