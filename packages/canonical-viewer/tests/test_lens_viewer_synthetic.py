@@ -478,3 +478,118 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
             if crossed < 2:
                 misses.append(f"{angle:.0f} deg: the hover ray crosses {crossed} of its 2 markers (0.3 m and 1.6 m along the lens ray)")
     assert not misses, "\n".join(misses)
+
+
+def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Three keypoints in a row, joined by their annotation connections, drawn through the lens. Hovering the middle
+    keypoint must pick that keypoint (instance 1), not the connection line over it, and outline it, as stock does for
+    2D keypoints; a click selects the same keypoint."""
+    from canonical_viewer.pixels import ViewerUi
+
+    points = "/world/points"
+    pane = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", points],
+        background=[0, 0, 0],
+        overrides={points: rrb.Visualizer("LensPoints3D")},
+    )
+    scene: Path = tmp_path / "pick.rrd"
+    rec = rr.RecordingStream("lens-pick", recording_id="lens-pick")
+    rec.save(scene)
+    rec.log(
+        "/",
+        rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=0, color=[0, 0, 255]), keypoint_connections=[(0, 1), (1, 2)])]),
+        static=True,
+    )
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log(
+        points,
+        rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], class_ids=[0], keypoint_ids=[0, 1, 2], colors=[[0, 255, 0]], radii=[-4.0]),
+        static=True,
+    )
+    rec.send_blueprint(rrb.Blueprint(pane, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "pick-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        capture(viewer, None, tmp_path / "pick-0.png")
+        away: UInt8[np.ndarray, "h w 3"] = ui.hover(5.0, 600.0, tmp_path / "pick-away.png")
+        # The middle keypoint: the green dot nearest the window's centre (the view sits below the top bar).
+        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80) & (away[..., 2] < 80)
+        green[:70] = False
+        gy, gx = np.nonzero(green)
+        assert len(gx) > 0, "no keypoints drawn"
+        nearest: Bool[np.ndarray, "n"] = np.hypot(gx - np.median(gx), gy - np.median(gy)) < 8
+        middle: Float64[np.ndarray, "2"] = np.array([gx[nearest].mean(), gy[nearest].mean()])
+        on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(middle[0]), float(middle[1]), tmp_path / "pick-on.png")
+        ui.tool("ui_click", {"pos": {"x": float(middle[0]), "y": float(middle[1])}})
+        ui.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+        selected: list[str] = [str(item) for item in viewer.get_selection().items]
+
+    assert any("instance=1" in item for item in selected), f"the click picked {selected}, not keypoint 1"
+    x, y = (int(round(c)) for c in middle)
+    ring = np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(int) - away[y - 12 : y + 13, x - 12 : x + 13].astype(int)).sum(axis=2) > 40
+    ring[9:16, 9:16] = False  # the pointer itself
+    assert ring.sum() > 10, "hovering the keypoint draws no outline around it"
+
+
+def test_hovering_a_keypoint_connection_highlights_the_whole_entity(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A click on a keypoint connection line (between two keypoints) must select the keypoint entity as a whole and
+    outline every keypoint, not report keypoint 0 (lines have no instance of their own)."""
+    from canonical_viewer.pixels import ViewerUi
+
+    points = "/world/points"
+    pane = rrb.Spatial2DView(
+        origin="/world/cam",
+        contents=["/world/cam/image", points],
+        background=[0, 0, 0],
+        overrides={points: rrb.Visualizer("LensPoints3D")},
+    )
+    scene: Path = tmp_path / "line.rrd"
+    rec = rr.RecordingStream("lens-line", recording_id="lens-line")
+    rec.save(scene)
+    rec.log(
+        "/",
+        rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=0, color=[0, 0, 255]), keypoint_connections=[(0, 1), (1, 2)])]),
+        static=True,
+    )
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+    rec.log(
+        points,
+        rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], class_ids=[0], keypoint_ids=[0, 1, 2], colors=[[0, 255, 0]], radii=[-4.0]),
+        static=True,
+    )
+    rec.send_blueprint(rrb.Blueprint(pane, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "line-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        capture(viewer, None, tmp_path / "line-0.png")
+        away: UInt8[np.ndarray, "h w 3"] = ui.hover(5.0, 600.0, tmp_path / "line-away.png")
+        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80) & (away[..., 2] < 80)
+        green[:70] = False
+        gy, gx = np.nonzero(green)
+        # Centres of the three dots, left to right (a dot's first pixel is its top edge, off the line).
+        dots: list[Float64[np.ndarray, "2"]] = []
+        for i in np.argsort(gx):
+            if not dots or abs(gx[i] - dots[-1][0]) > 12:
+                near: Bool[np.ndarray, "n"] = (np.abs(gx - gx[i]) < 12) & (np.abs(gy - gy[i]) < 12)
+                dots.append(np.array([gx[near].mean(), gy[near].mean()], dtype=np.float64))
+        assert len(dots) == 3, f"{len(dots)} keypoints drawn, not 3"
+        between: Float64[np.ndarray, "2"] = (dots[0] + dots[1]) / 2.0  # on the connection line, away from both keypoints
+        on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(between[0]), float(between[1]), tmp_path / "line-on.png")
+        ui.tool("ui_click", {"pos": {"x": float(between[0]), "y": float(between[1])}})
+        ui.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+        selected: list[str] = [str(item) for item in viewer.get_selection().items]
+
+    assert any("/world/points" in item and "instance=None" in item for item in selected), (
+        f"the click on the line selected {selected}, not the whole keypoint entity"
+    )
+    far: Float64[np.ndarray, "2"] = dots[2]
+    x, y = (int(round(c)) for c in far)
+    ring = np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(int) - away[y - 12 : y + 13, x - 12 : x + 13].astype(int)).sum(axis=2) > 40
+    assert ring.sum() > 10, "hovering the line does not outline the far keypoint (the whole entity)"
