@@ -991,7 +991,8 @@ class Runs:
             for target in targets:
                 x, y = screen.to_screen(target.uv[None])[0]
                 result.hovers[target.label] = ui.hover(float(x), float(y), self.root / f"{lens.name}-{pass_name}-hover-{target.label}.png")
-                ui.click(float(x), float(y), viewer)
+                ui.tool("ui_press_key", {"key": "Escape"})
+                ui.click(float(x), float(y), viewer, expect=hover_label(target.entity, target.instance))
                 result.clicks[target.label] = [(str(i.entity_path), i.instance) for i in viewer.get_selection().items if hasattr(i, "entity_path")]
                 ui.hover(20.0, float(shot.shape[0] - 60), self.root / "unhover.png")
         self.results[key] = result
@@ -1500,3 +1501,10 @@ def test_13_hovering_a_point_in_3d_puts_the_2d_hover_marker_at_the_lens_pixel(ru
     )
     assert at_lens >= 15, f"{lens.name}: no hover marker under the lens pixel {lens_uv[0].round(1).tolist()} ({at_lens} px changed there)"
     assert at_pin == 0, f"{lens.name}: a hover marker appears under the stock pinhole pixel ({at_pin} px)"
+
+
+def hover_label(entity: str | None, instance: int | str | None) -> str | None:
+    """What the hover popup names over a target: ``entity[i]`` for one instance, the entity for the whole of it."""
+    if entity is None:
+        return None
+    return f"{entity}[{instance}]" if isinstance(instance, int) else entity

@@ -706,7 +706,7 @@ def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_vie
         nearest: Bool[np.ndarray, "n"] = np.hypot(gx - np.median(gx), gy - np.median(gy)) < 8
         middle: Float64[np.ndarray, "2"] = np.array([gx[nearest].mean(), gy[nearest].mean()])
         on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(middle[0]), float(middle[1]), tmp_path / "pick-on.png")
-        selected: list[str] = ui.click(float(middle[0]), float(middle[1]), viewer)
+        selected: list[str] = ui.click(float(middle[0]), float(middle[1]), viewer, expect="/world/points[1]")
 
     assert any("instance=1" in item for item in selected), f"the click picked {selected}, not keypoint 1"
     x, y = (int(round(c)) for c in middle)
@@ -762,7 +762,7 @@ def test_hovering_a_keypoint_connection_highlights_the_whole_entity(canonical_vi
         assert len(dots) == 3, f"{len(dots)} keypoints drawn, not 3"
         between: Float64[np.ndarray, "2"] = (dots[0] + dots[1]) / 2.0  # on the connection line, away from both keypoints
         on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(between[0]), float(between[1]), tmp_path / "line-on.png")
-        selected: list[str] = ui.click(float(between[0]), float(between[1]), viewer)
+        selected: list[str] = ui.click(float(between[0]), float(between[1]), viewer, expect="/world/points")
 
     assert any("/world/points" in item and "instance=None" in item for item in selected), (
         f"the click on the line selected {selected}, not the whole keypoint entity"

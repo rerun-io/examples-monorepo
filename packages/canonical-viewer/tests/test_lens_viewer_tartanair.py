@@ -773,25 +773,14 @@ class Runs:
                 with ViewerUi(self.binary, viewer) as ui:
                     for target in targets:
                         x, y = screen.to_screen(target.uv[None])[0] + 0.5
-                        # Rest on an empty corner of the image first: the pick there is the image itself, so a pick
-                        # read a frame late can only report the image (which the click retries), never the last target.
-                        ex, ey = screen.to_screen(np.array([[4.0, 4.0]]))[0]
-                        ui.hover(float(ex), float(ey), self.root / f"{camera.name}-{pass_name}-away.png")
                         ui.hover(float(x), float(y), self.root / f"{camera.name}-{pass_name}-hover-{target.label}.png")
-                        # The viewer reads what is under the pointer a frame or more late (more on a busy machine),
-                        # so a click can still report the previous target's pick. Click until two clicks in a row
-                        # agree (at most 5): a late pick does not repeat, a wrong one does and is reported.
-                        got: list[tuple[str, int | None]] = []
-                        previous: list[tuple[str, int | None]] | None = None
-                        for _ in range(5):
-                            ui.tool("ui_press_key", {"key": "Escape"})
-                            ui.tool("ui_wait_for", {"min_steps": 5, "timeout_secs": 30})
-                            ui.click(float(x), float(y), viewer)
-                            got = [(str(item.entity_path), item.instance) for item in viewer.get_selection().items if hasattr(item, "entity_path")]
-                            if got == previous:
-                                break
-                            previous = got
-                        clicks[target.label] = got
+                        # The click waits until the viewer names an object under the pointer (or, for a spot that
+                        # must pick nothing, until the hover settles), so it never clicks on a stale pick.
+                        ui.tool("ui_press_key", {"key": "Escape"})
+                        ui.click(float(x), float(y), viewer, expect=hover_label(target.entity, target.instance))
+                        clicks[target.label] = [
+                            (str(item.entity_path), item.instance) for item in viewer.get_selection().items if hasattr(item, "entity_path")
+                        ]
         result = PassResult(camera, shot, screen, clicks)
         self.results[key] = result
         self.report.setdefault("calibration", {})[f"{camera.name}-{pass_name}"] = {
@@ -1376,3 +1365,10 @@ def test_visual_proof_over_the_video(runs: Runs, camera_set: str) -> None:
     result = runs.run(camera_set, 0, "proof")
     spread = result.shot.max(axis=2).astype(int) - result.shot.min(axis=2).astype(int)
     assert int((spread > 30).sum()) > 20000, f"{camera_set}: the video frame did not show"
+
+
+def hover_label(entity: str | None, instance: int | str | None) -> str | None:
+    """What the hover popup names over a target: ``entity[i]`` for one instance, the entity for the whole of it."""
+    if entity is None:
+        return None
+    return f"{entity}[{instance}]" if isinstance(instance, int) else entity

@@ -180,16 +180,50 @@ class ViewerUi:
         assert pixels is not None
         return pixels
 
-    def click(self, x: float, y: float, viewer: ViewerClient, *, tries: int = 3) -> list[str]:
-        """Click (x, y) and return the selection. A headless viewer reads GPU picking a frame late, so a click can land
-        before the pick under the pointer is known and select what lies behind it (the image); such a miss is clicked
-        again, up to ``tries`` times. A wrong pick is returned as it is."""
-        selected: list[str] = []
-        for _ in range(tries):
-            self.hover(x, y, Path(tempfile.gettempdir()) / "viewer-ui-click.png")
-            self.tool("ui_click", {"pos": {"x": x, "y": y}})
-            self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
-            selected = [str(item) for item in viewer.get_selection().items]
-            if not any("/image" in item or "SelectedView" in item for item in selected):
-                break
-        return selected
+    def hovered(self) -> list[str]:
+        """The entities the hover popup names under the pointer now (``/world/boxes[1]``-style labels, the image too)."""
+        result: dict[str, Any] = self.tool("ui_widget_tree", {"label_contains": "/", "visible_only": True})
+        # Matches nest under matching ancestors (a view titled "world/cam" holds the popup's entries): walk them all.
+        pending: list[dict[str, Any]] = list(json.loads(result["content"][0]["text"]).get("nodes", []))
+        labels: list[str] = []
+        while pending:
+            node: dict[str, Any] = pending.pop()
+            label: str = str(node.get("label", ""))
+            if label.startswith("/"):
+                labels.append(label)
+            pending.extend(node.get("children", []))
+        return labels
+
+    def click(self, x: float, y: float, viewer: ViewerClient, *, expect: str | None, timeout_s: float = 5.0) -> list[str]:
+        """Click (x, y) once the viewer's hover shows what lies there, and return the selection.
+
+        The viewer finds what is under the pointer by reading back a frame it drew, and a viewer without a window draws
+        only when asked. So each wait step forces a frame (a screenshot), then reads the hover popup. With ``expect``
+        (``/world/boxes[1]`` for one instance, ``/world/mesh`` for any part of an entity), the click waits until the
+        popup names it: an older popup still names the previous target. With ``expect=None`` (a spot that must pick
+        nothing), the click comes after two forced frames.
+
+        Raises:
+            AssertionError: the popup does not name ``expect`` within ``timeout_s``; the message says what it named.
+        """
+        self.tool("ui_hover", {"pos": {"x": x, "y": y}})
+        start: float = time.monotonic()
+        hovered: list[str] = []
+        frames: int = 0
+        with tempfile.TemporaryDirectory() as folder:
+            while True:
+                self.tool("ui_wait_for", {"min_steps": 5, "timeout_secs": 30})
+                self.tool("viewer_save_screenshot", {"file_path": str(Path(folder) / "frame.png")})
+                frames += 1
+                hovered = self.hovered()
+                if expect is None and frames >= 2:
+                    break
+                if expect is not None and any(label == expect or label.startswith(expect + "[") for label in hovered):
+                    break
+                if time.monotonic() - start > timeout_s:
+                    raise AssertionError(
+                        f"the hover at ({x:.1f}, {y:.1f}) names {hovered}, not {expect}, after {frames} frames ({time.monotonic() - start:.1f} s)"
+                    )
+        self.tool("ui_click", {"pos": {"x": x, "y": y}})
+        self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+        return [str(item) for item in viewer.get_selection().items]
