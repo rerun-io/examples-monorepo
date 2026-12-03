@@ -158,7 +158,7 @@ def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
     info: SegmentInfo = SegmentInfo(UMETRACK, "s", "real", "separate_hand", "training", "user_00", 3, 30)
     frames: int = 3
     quaternion: list[float] = [0.0, 0.0, 0.0, 1.0]
-    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_000_000, 66_000_000], type=pa.duration("ns"))}
+    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_000_000, 66_000_000], type=pa.duration("ns")), "frame_index": pa.array([0, 1, 2], pa.int64())}
     four = pa.list_(pa.list_(pa.float32(), 4))
     three = pa.list_(pa.list_(pa.float32(), 3))
     names: list[str] = timeline_columns(UMETRACK_LAYOUT)
@@ -266,7 +266,7 @@ def test_hand_timeline_hot3d_reads_a_quaternion_rig_without_untracked_and_its_qa
     scalar = pa.list_(pa.float64())
     names: list[str] = timeline_columns(HOT3D_QUEST3_LAYOUT)
     assert not any(name.endswith(":untracked") for name in names)
-    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_333_333, 66_666_666], type=pa.duration("ns"))}
+    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_333_333, 66_666_666], type=pa.duration("ns")), "frame_index": pa.array([0, 1, 2], pa.int64())}
     columns["/world/rig_00:Transform3D:quaternion"] = pa.array([[quaternion], [quaternion], [[np.nan] * 4]], type=four)
     columns["/world/rig_00:Transform3D:translation"] = pa.array([[[0.0, 0.0, 0.0]]] * frames, type=three)
     for side, present in (("left", True), ("right", False)):
@@ -278,7 +278,7 @@ def test_hand_timeline_hot3d_reads_a_quaternion_rig_without_untracked_and_its_qa
     columns["/world/gt/quality/rig_00/cam_00/qa_pass:Scalars:scalars"] = pa.array([[1.0], [1.0], [0.0]], type=scalar)
     columns["/world/gt/quality/rig_00/cam_01/qa_pass:Scalars:scalars"] = pa.array([[1.0], None, [1.0]], type=scalar)
     table: pa.Table = pa.table(columns)
-    assert sorted(table.column_names[1:]) == sorted(names)
+    assert sorted(table.column_names[2:]) == sorted(names)
     statics: pa.Table = _statics(fisheye=True, layout=HOT3D_QUEST3_LAYOUT, resolution=(1024.0, 1280.0))
     timeline = hand_timeline(table, statics, info)
     assert timeline.headset_valid.tolist() == [True, True, False]

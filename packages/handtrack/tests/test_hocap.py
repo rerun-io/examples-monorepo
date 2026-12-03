@@ -2,12 +2,14 @@
 
 import math
 
+import numpy as np
 import pyarrow as pa
 import torch
 from jaxtyping import Bool, Float32
 from torch import Tensor
 
-from handtrack.data.hocap import HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS, hocap_hands, mano_present
+from handtrack.data.hocap import HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS, hocap_hands
+from handtrack.data.label_fields import LabelColumns, hand_trust, rows_from_samples, rows_from_table
 from handtrack.geometry.letterbox import letterbox_for
 from handtrack.labels.coco2d import COCO_SLOTS
 from handtrack.labels.validity import HandLabel
@@ -42,14 +44,21 @@ def test_a_fitted_hand_outside_every_keypoint_is_absent() -> None:
     assert hands.hand_label.tolist() == [[int(HandLabel.ABSENT), int(HandLabel.PRESENT)]]
 
 
-def test_mano_present_is_a_finite_per_frame_translation_not_the_static_flag() -> None:
+def test_mano_trust_is_a_finite_per_frame_translation_not_the_static_flag() -> None:
     xyz = pa.list_(pa.list_(pa.float32(), 3))
     table = pa.table({
+        "frame_index": pa.array([0, 1, 2], pa.int64()),
         "/world/gt/hands/left/mano:present": pa.array([[True], [True], [True]], type=pa.list_(pa.bool_())),  # static: says nothing per frame
         "/world/gt/hands/left/mano:translation": pa.array([[[0.0, 0.1, 0.5]], [[float("nan")] * 3], None], type=xyz),
         "/world/gt/hands/right/mano:translation": pa.array([[[0.2, 0.1, 0.5]], [[0.2, 0.1, 0.5]], [[0.2, 0.1, 0.5]]], type=xyz),
     })
-    assert mano_present(table).tolist() == [[True, True], [False, True], [False, True]]
+    mano = ("/world/gt/hands/left/mano:translation", "/world/gt/hands/right/mano:translation")
+    columns = LabelColumns(uv=(), uv_weight=(), confidence=None, score=None, mano=mano, xyz=None, xyz_weight=None, rig_translation=None, rig_rotation=None, meshes=None)
+    assert hand_trust(rows_from_table(table, list(mano)), columns, None).tolist() == [[True, True], [False, True], [False, True]]
+    # Through the dataloader every row has three values, a NaN translation included (rows_from_samples): it is still no fit.
+    samples = [{m: (np.asarray(v, dtype=np.float32),) for m, v in zip(mano, values, strict=True)}
+               for values in (([0.0, 0.1, 0.5], [0.2, 0.1, 0.5]), ([float("nan")] * 3, [0.2, 0.1, 0.5]))]
+    assert hand_trust(rows_from_samples([0, 1], samples, list(mano), {}), columns, None).tolist() == [[True, True], [False, True]]
 
 
 def test_the_keynet_holdout_cuts_every_camera_of_every_segment() -> None:

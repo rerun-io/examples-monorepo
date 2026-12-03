@@ -14,7 +14,7 @@ from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from torch import Tensor
 
-from handtrack.data.catalog import CatalogDataError, HandTimeline
+from handtrack.data.catalog import CatalogDataError, HandRows
 from handtrack.geometry.camera import CameraRig, in_front, inside_image, project, world_to_cameras
 from handtrack.geometry.letterbox import Letterbox
 from handtrack.hand.pose import HandPose, Side, extrapolate, landmarks, mesh_vertices
@@ -67,7 +67,7 @@ VISIBILITY_ROWS: int = 128
 """Timeline rows per mesh ray-casting chunk (bounds the skinned meshes held at once)."""
 
 
-def hidden_keypoints(timeline: HandTimeline, rig: CameraRig, world_from_rig: Float32[Tensor, "k 4 4"], poses: tuple[HandPose, HandPose],
+def hidden_keypoints(timeline: HandRows, rig: CameraRig, world_from_rig: Float32[Tensor, "k 4 4"], poses: tuple[HandPose, HandPose],
                      valid: Bool[Tensor, "k 2"], points_cam: Float32[Tensor, "k c 2 21 3"]) -> Bool[Tensor, "k c 2 21"]:
     """``labels.visibility.keypoints_hidden`` for every camera of k frames: both hands' skinned meshes (NaN without a pose), cast
     on the GPU when there is one, returned on the device of ``points_cam``."""
@@ -97,7 +97,7 @@ def hidden_keypoints(timeline: HandTimeline, rig: CameraRig, world_from_rig: Flo
     return torch.cat(hidden) if hidden else torch.zeros(points_cam.shape[:4], dtype=torch.bool, device=points_cam.device)
 
 
-def hand_contacts(timeline: HandTimeline, poses: tuple[HandPose, HandPose], valid: Bool[Tensor, "k 2"]) -> Float32[Tensor, "k 2"]:
+def hand_contacts(timeline: HandRows, poses: tuple[HandPose, HandPose], valid: Bool[Tensor, "k 2"]) -> Float32[Tensor, "k 2"]:
     """Mesh-contact pinch distance per frame and hand (mm; NaN without a pose), in chunks of ``VISIBILITY_ROWS``."""
     frames: int = valid.shape[0]
     out: Float32[Tensor, "k 2"] = torch.full((frames, 2), torch.nan)
@@ -118,7 +118,7 @@ def select_pose(pose: HandPose, rows: Int64[Tensor, "k"]) -> HandPose:
     return HandPose(rotation=pose.rotation[rows], translation=pose.translation[rows], joint_angles=pose.joint_angles[rows])
 
 
-def hand_landmarks(timeline: HandTimeline, poses: tuple[HandPose, HandPose], valid: Bool[Tensor, "k 2"]) -> Float32[Tensor, "k 2 21 3"]:
+def hand_landmarks(timeline: HandRows, poses: tuple[HandPose, HandPose], valid: Bool[Tensor, "k 2"]) -> Float32[Tensor, "k 2 21 3"]:
     """Skinned world landmarks of both hands; NaN where ``valid`` is False (the skinning never sees a NaN pose)."""
     points: list[Float32[Tensor, "k 21 3"]] = []
     for side in Side:
@@ -155,7 +155,7 @@ class SegmentLabels:
     """Pinch as mesh contact per hand (``labels.pinch``), mm; NaN without a pose."""
 
 
-def segment_labels(timeline: HandTimeline, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], pose_gated: bool,
+def segment_labels(timeline: HandRows, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], pose_gated: bool,
                    mesh_labels: bool = True) -> SegmentLabels:
     """Labels for the given timeline rows (all at once).
 
@@ -219,12 +219,12 @@ class KeypointPriors:
     stale_valid: Bool[Tensor, "k 2"]
 
 
-def trusted_poses(timeline: HandTimeline) -> Bool[Tensor, "f 2"]:
+def trusted_poses(timeline: HandRows) -> Bool[Tensor, "f 2"]:
     """Poses a tracker history may come from: a pose with confidence above SHOW3D's 0.1 (UmeTrack confidence is 0 or 1)."""
     return timeline.has_pose & (timeline.confidence > SHOW3D_CONFIDENCE_THRESHOLD)
 
 
-def keypoint_priors(timeline: HandTimeline, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], tracker_step: int) -> KeypointPriors:
+def keypoint_priors(timeline: HandRows, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], tracker_step: int) -> KeypointPriors:
     """The extrapolated and the stale ground-truth priors for the given rows."""
     trusted: Bool[Tensor, "f 2"] = trusted_poses(timeline)
     frames: int = trusted.shape[0]

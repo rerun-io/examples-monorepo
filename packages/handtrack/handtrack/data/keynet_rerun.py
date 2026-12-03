@@ -3,10 +3,13 @@
 Each producer decodes its dataset's cameras with ``simplecv.rerun_dataloader.KeyedBatchNvdecDecoder`` (BlockShuffle over the segments),
 keeps native-resolution luma on the device and cuts ``stream.perspective_keynet_samples`` crops from it. The truth per segment:
 
-* ``hand_model`` (UmeTrack, SHOW3D, HOT3D): the hand-model timeline (``segment_labels`` and ``keypoint_priors``).
-* ``coco133`` (GSI six-view, Gen-HumanEgo): the world COCO-133 keypoints, the rig pose per frame and each camera's extrinsic and
+* ``hand_model`` (UmeTrack, SHOW3D, HOT3D): the hand poses' forward kinematics (``segment_labels`` and ``keypoint_priors``).
+* ``coco133`` (GSI six-view, Gen-HumanEgo, HO-Cap): the world COCO-133 keypoints, the rig pose per frame and each camera's extrinsic and
   lens (pinhole, or the double sphere of ``ds_coefficients``). Projecting them reproduces the stored ``coco133_uv_projected``
   exactly (2026-11-09: 0.000 px on both datasets). Landmark 20 (palm centre, absent in COCO) is built from the palm's rigid points.
+
+Training reads both from label ``Field``s fetched with the frames (``data.label_fields``); the frozen holdout and the ``hand_stats``
+layer read a whole segment with its own queries (``hand_model_truth``, ``coco3d_truth``). Both go through the same row cores.
 
 ``keynet_finish`` augments every draw from an echo pool anew, so a crop drawn several times is seen differently each time.
 """
@@ -34,6 +37,7 @@ from torch import Tensor
 
 from handtrack.data.batches import CropKind, KeyNetBatch
 from handtrack.data.catalog import (
+    HandRows,
     camera_angles,
     column_major_3x3,
     hand_timeline,
@@ -47,10 +51,9 @@ from handtrack.data.catalog import (
     static_number,
     timeline_frames,
 )
-from handtrack.data.hocap import HOCAP, HOCAP_UV, mano_present
-from handtrack.data.label_fields import HANDS, LabelColumns, LabelRows, dense_rows
+from handtrack.data.label_fields import HandColumns, HandStatics, LabelColumns, LabelRows
 from handtrack.data.luma import grey_from_rgb
-from handtrack.data.rerun_source import DATASET_SPECS, PASS_STRIDE, SIDES, _video_field
+from handtrack.data.rerun_source import DATASET_SPECS, PASS_STRIDE, _video_field
 from handtrack.data.segment_labels import STALE_TRACKER_STEPS, HandProjection, KeypointPriors, keypoint_priors, project_hands, segment_labels
 from handtrack.data.stream import ImageHands, KeyNetAugment, KeyNetSamples, perspective_keynet_samples, sample_count
 from handtrack.geometry.camera import CameraRig
@@ -139,21 +142,40 @@ def _frame_rows(frames: Int64[ndarray, "k"]) -> Int64[ndarray, "F"]:
 
 
 def hand_model_truth(dataset, name: str, segment: str, infos: dict, pinch: bool = False) -> SegmentTruth:
-    """UmeTrack / SHOW3D / HOT3D: the old stream's hand-model labels and priors, every timeline row; ``pinch`` also skins both
-    meshes for the mesh-contact pinch label (``segment_labels(mesh_labels=True)``, slower)."""
+    """UmeTrack / SHOW3D / HOT3D truth of one segment from its own queries, every timeline row (the frozen holdout; training reads the
+    same columns as dataloader ``Field``s, ``hand_model_sample_truth``). See ``hand_row_truth``."""
     info = infos[segment]
-    layout = layout_for(name)
     statics: pa.Table = read_statics(dataset, info)
     rig, letterboxes = read_rig(statics, info, None)
     table: pa.Table = read_timeline_table(dataset, info)
-    timeline = hand_timeline(table, statics, info)
     frames, rows = timeline_frames(table)
-    labels = segment_labels(timeline, rig, letterboxes, rows, layout.pose_gated, mesh_labels=pinch)
+    return hand_row_truth(name, hand_timeline(table, statics, info), rig, letterboxes, tuple(math.radians(a) for a in camera_angles(statics, info)), frames, rows,
+                          pinch)
+
+
+def hand_model_sample_truth(name: str, columns: HandColumns, statics: HandStatics, frames: Sequence[int], samples: Sequence[Mapping[str, object]],
+                            pinch: bool = False) -> SegmentTruth:
+    """KeyNet truth of dataloader samples of one segment from their label ``Field`` values (``label_fields``, KeyNet windows): the
+    window rows feed the priors, ``frames`` (the samples' own) are labelled. See ``hand_row_truth``."""
+    from handtrack.data.label_fields import contiguous, hand_rows, keynet_window, rows_from_samples
+
+    rows: LabelRows = contiguous(rows_from_samples(frames, samples, columns.all(), dict.fromkeys(columns.keynet_windowed(), keynet_window(name))))
+    labelled: Int64[ndarray, "k"] = np.unique(np.asarray(frames, dtype=np.int64))
+    return hand_row_truth(name, hand_rows(rows, columns, statics.model), statics.rig, statics.letterboxes, statics.rolls_rad, labelled, labelled - rows.frames[0],
+                          pinch)
+
+
+def hand_row_truth(name: str, hands: HandRows, rig: CameraRig, letterboxes: tuple[Letterbox, ...], rolls_rad: tuple[float, ...], frames: Int64[ndarray, "k"],
+                   rows: Int64[ndarray, "k"], pinch: bool) -> SegmentTruth:
+    """The truth of ``frames``, rows ``rows`` of ``hands`` (one row per frame, so a tracker step back is a fixed number of rows): the
+    labels and the extrapolated and stale priors; ``pinch`` also skins both meshes for the mesh-contact pinch label
+    (``segment_labels(mesh_labels=True)``, slower)."""
+    layout = layout_for(name)
+    labels = segment_labels(hands, rig, letterboxes, rows, layout.pose_gated, mesh_labels=pinch)
     return SegmentTruth(
-        rig=rig, letterboxes=letterboxes, rolls_rad=tuple(math.radians(a) for a in camera_angles(statics, info)), phi=float(timeline.hand_scale),
-        row_of_frame=_frame_rows(frames), image_valid=labels.image_valid, hand_label=labels.hand_label,
-        truth=labels.projection, valid=torch.isfinite(labels.landmarks).all(dim=-1).all(dim=-1),
-        priors=keypoint_priors(timeline, rig, letterboxes, rows, layout.tracker_step), contact_mm=labels.contact_mm if pinch else None,
+        rig=rig, letterboxes=letterboxes, rolls_rad=rolls_rad, phi=float(hands.hand_scale), row_of_frame=_frame_rows(frames), image_valid=labels.image_valid,
+        hand_label=labels.hand_label, truth=labels.projection, valid=torch.isfinite(labels.landmarks).all(dim=-1).all(dim=-1),
+        priors=keypoint_priors(hands, rig, letterboxes, rows, layout.tracker_step), contact_mm=labels.contact_mm if pinch else None,
     )
 
 
@@ -226,11 +248,10 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
     ``hand_stats`` layer; training reads the same columns as dataloader ``Field``s and phi from that layer). See ``coco3d_row_truth``.
 
     ``coco133_mesh`` datasets also read the hand meshes (``data.mesh_views``) on ``mesh_frames`` (every frame when None)."""
+    from handtrack.data.label_fields import label_columns, rows_from_table
+
     cameras, _, labels, _, _ = DATASET_SPECS[name]
     statics: pa.Table = dataset.filter_segments([segment]).filter_contents([*cameras, *(f"{c}/pinhole" for c in cameras)]).reader(index=None).to_arrow_table()
-    if name == HOCAP:
-        return _hocap_truth(dataset, name, segment, statics, coefficients, generic_rest)
-    from handtrack.data.label_fields import label_columns, rows_from_table
 
     columns = label_columns(dataset, cameras, labels, DATASET_SPECS[name][4], keynet=True)
     names: list[str] = [c for c in columns.all() if c not in (columns.meshes or ())]
@@ -248,8 +269,9 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
 def coco3d_row_truth(name: str, columns: LabelColumns, rows: LabelRows, statics: pa.Table, coefficients: Float32[Tensor, "3"],
                      generic_rest: Float32[Tensor, "21 3"], phi: float | None, *, meshes: SegmentMeshes | None = None,
                      mesh_frames: Int64[ndarray, "n"] | None = None, faces: Int64[Tensor, "f 3"] | None = None) -> SegmentTruth:
-    """GSI / Gen-HumanEgo truth of the k frames of ``rows`` (``label_fields.LabelRows``, one segment): from the world COCO-133
-    keypoints, the rig poses and the lenses; priors extrapolated from them (a prior row must be among ``rows``).
+    """GSI / Gen-HumanEgo / HO-Cap truth of the k frames of ``rows`` (``label_fields.LabelRows``, one segment): from the world COCO-133
+    keypoints, the rig poses (HO-Cap: none, its cameras are posed in the world) and the lenses; priors extrapolated from them (a prior
+    row must be among ``rows``). A hand is trusted as ``label_fields.hand_trust`` says (HO-Cap: where MANO fits it).
 
     ``meshes`` (``coco133_mesh``): the rows with a mesh read, their vertices and which are finite, on ``mesh_frames`` (every row when
     None): there a hand is valid only with a finite mesh, and ``truth.hidden`` marks keypoints behind the other hand. Other rows keep
@@ -278,9 +300,9 @@ def coco3d_sample_truth(name: str, columns: LabelColumns, statics: pa.Table, coe
     """KeyNet truth of dataloader samples of one segment from their label ``Field`` values (``label_fields``, KeyNet windows): every
     frame the windows read is a row; ``frames`` are the samples' own. ``mesh_frames``: the frames whose mesh trust applies (the
     segment's curated frames), as ``coco3d_truth``."""
-    from handtrack.data.label_fields import KEYNET_WINDOW, mesh_rows, rows_from_samples
+    from handtrack.data.label_fields import keynet_window, mesh_rows, rows_from_samples
 
-    rows = rows_from_samples(frames, samples, columns.all(), dict.fromkeys(columns.keynet_windowed(), KEYNET_WINDOW),
+    rows = rows_from_samples(frames, samples, columns.all(), dict.fromkeys(columns.keynet_windowed(), keynet_window(name)),
                              mesh_vertices=0 if faces is None else int(faces.max()) + 1)
     meshes: SegmentMeshes | None = None
     if columns.meshes is not None:
@@ -288,28 +310,6 @@ def coco3d_sample_truth(name: str, columns: LabelColumns, statics: pa.Table, coe
         vertices, finite = mesh_rows(rows, columns, at)
         meshes = (at, torch.from_numpy(vertices), torch.from_numpy(finite))
     return coco3d_row_truth(name, columns, rows, statics, coefficients, generic_rest, phi, meshes=meshes, mesh_frames=mesh_frames, faces=faces)
-
-
-def _hocap_truth(dataset, name: str, segment: str, statics: pa.Table, coefficients: Float32[Tensor, "3"], generic_rest: Float32[Tensor, "21 3"]) -> SegmentTruth:
-    """HO-Cap (``data.hocap``): fixed cameras posed in the world, its own keypoint entity, MANO-fit trust."""
-    cameras = DATASET_SPECS[name][0]
-    rig, letterboxes = coco3d_rig(statics, cameras, f"{name} {segment}")
-    entities: list[str] = [COCO_XYZ, *(f"{c}/pinhole/{HOCAP_UV}" for c in cameras), *(f"{HANDS}/{s}/mano" for s in SIDES)]
-    table: pa.Table = dataset.filter_segments([segment]).filter_contents(entities).reader(index="frame_index").to_arrow_table()
-    frames: Int64[ndarray, "k"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
-    pose: Float32[Tensor, "k 4 4"] = torch.eye(4).expand(len(frames), 4, 4).contiguous()
-    xyz, has_xyz = dense_rows(table[f"{COCO_XYZ}:Points3D:positions"], 133, inner=3)
-    weight, has_weight = dense_rows(table[f"{COCO_XYZ}:simplecv.KeypointConfidence3D:confidences"], 133)
-    usable: Bool[ndarray, "k"] = has_xyz & has_weight
-    xyz[~usable] = np.nan
-    weight = np.where(usable[:, None], weight, np.float32(0.0))
-    trusted: Bool[ndarray, "k 2"] = np.repeat(usable[:, None], 2, axis=1) & mano_present(table)
-    uv = []
-    for camera in cameras:
-        points, has_points = dense_rows(table[f"{camera}/pinhole/{HOCAP_UV}:Points2D:positions"], 133, inner=2)
-        uv_weight, has_uv_weight = dense_rows(table[f"{camera}/pinhole/{HOCAP_UV}:simplecv.KeypointConfidence2D:confidences"], 133)
-        uv.append((points, uv_weight, has_points & has_uv_weight))
-    return _coco_truth(rig, letterboxes, frames, pose, xyz, weight, usable, trusted, uv, coefficients, generic_rest)
 
 
 def _coco_truth(rig: CameraRig, letterboxes: tuple[Letterbox, ...], frames: Int64[ndarray, "k"], pose: Float32[Tensor, "k 4 4"], xyz: Float32[ndarray, "k 133 3"],
@@ -453,24 +453,25 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
     """NVDEC decode in this process (``KeyedBatchNvdecDecoder`` on the fetched GOP windows), luma at native resolution, and per run of
     up to ``chunk`` samples of one segment and per camera one ``KeyNetCutter.cut`` (a cut is a cheap grid sample; a decode is not).
 
-    The 2D-keypoint datasets' truth comes from label ``Field``s fetched with the frames (``data.label_fields``; the curation must keep
-    ``WINDOW_REACH`` frames free at each segment start, ``sampled_curation(reach=...)``) and phi from the ``hand_stats`` layer;
-    hand-model datasets and HO-Cap read a segment's truth once per segment. ``fetch_block_size`` None takes the dataset's
-    (``FETCH_BLOCK_SIZE``); ``pinch`` adds the mesh-contact label (hand-model datasets); ``curation`` given: its segments."""
+    The truth comes from label ``Field``s fetched with the frames (``data.label_fields``); their KeyNet windows reach ``window_reach``
+    frames back, and the dataloader skips a frame closer than that to its segment's start (``sampled_curation(reach=...)`` keeps none
+    there). The 2D-keypoint datasets' phi comes from the ``hand_stats`` layer, the hand-model datasets' from the segment's hand profile.
+    ``fetch_block_size`` None takes the dataset's (``FETCH_BLOCK_SIZE``); ``pinch`` adds the mesh-contact label (hand-model datasets);
+    ``curation`` given: its segments."""
     from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder, KeyedFrame
 
-    from handtrack.data.catalog import segment_table
-    from handtrack.data.label_fields import WINDOW_REACH, label_columns, label_fields, segment_phi, segment_statics
-    from handtrack.data.rerun_source import (
-        curated_frames,
-        curated_segments,
-        fields_labelled,
-        productive_pass,
-        report_metrics,
-        source_spec,
-        static_entities,
+    from handtrack.data.catalog import segment_infos, segment_table
+    from handtrack.data.label_fields import (
+        hand_columns,
+        hand_statics,
+        keynet_window,
+        label_columns,
+        label_fields,
+        segment_phi,
+        segment_statics,
     )
+    from handtrack.data.rerun_source import curated_frames, curated_segments, productive_pass, report_metrics, source_spec, static_entities
 
     spec = source_spec(name, dataset_index)
     fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE,
@@ -478,13 +479,14 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
                                 for c, camera in enumerate(spec.cameras)}
     listed: list[str] = curated_segments(name, curation, segments)
     wanted: dict[str, Int64[ndarray, "n"]] = {} if curation is None else curated_frames(curation)
-    labelled: bool = fields_labelled(spec)
-    if labelled:
-        if curation is None:
-            raise ValueError(f"{name}: KeyNet label windows need a curation that keeps {WINDOW_REACH} frames free at each segment start "
-                             "(sampled_curation(reach=WINDOW_REACH)); without one the dataloader skips every early frame")
-        columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=True)
-        fields |= label_fields(columns, keynet=True)
+    columns: LabelColumns | HandColumns
+    if spec.labels == "hand_model":
+        model_columns: HandColumns = hand_columns(layout_for(name))
+        listed_set: set[str] = set(listed)
+        hands: dict[str, HandStatics] = hand_statics(dataset, [i for i in segment_infos(name, segment_table(dataset)) if i.segment_id in listed_set], None)
+        columns = model_columns
+    else:
+        coco_columns: LabelColumns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=True)
         statics: dict[str, pa.Table] = segment_statics(dataset, listed, static_entities(spec))
         phi: dict[str, float] = segment_phi(segment_table(dataset), listed)
         faces: Int64[Tensor, "f 3"] | None = None
@@ -492,19 +494,21 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
             from handtrack.data.mesh_views import mesh_faces
 
             faces = mesh_faces(dataset, name, listed[0])
+        columns = coco_columns
+    fields |= label_fields(columns, keynet_window(name))
     stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index="frame_index", fields=fields,
                                   fetch_block_size=fetch_block_size or FETCH_BLOCK_SIZE.get(name, 1024), shuffle_strategy=BlockShuffle(), decode_threads=len(spec.cameras))
 
     def produce(epoch: int) -> Iterator[tuple[KeyNetSamples, int, int]]:
-        cutter = KeyNetCutter(dataset, name, dataset_index, augments, device, torch.Generator(device=device).manual_seed(seed * 7919 + epoch), pinch,
-                              wanted or None)
+        cutter = KeyNetCutter(dataset, name, dataset_index, augments, device, torch.Generator(device=device).manual_seed(seed * 7919 + epoch), pinch)
 
         def truth_of(group: list[dict]) -> SegmentTruth:
             segment: str = group[0]["cam0"].segment_id
-            if not labelled:
-                return cutter.truth(segment)
-            return coco3d_sample_truth(name, columns, statics[segment], cutter.coefficients, cutter.generic_rest, phi[segment],
-                                       [item["cam0"].index for item in group], group, wanted.get(segment), faces)
+            frames: list[int] = [item["cam0"].index for item in group]
+            if spec.labels == "hand_model":
+                return hand_model_sample_truth(name, model_columns, hands[segment], frames, group, pinch)
+            return coco3d_sample_truth(name, coco_columns, statics[segment], cutter.coefficients, cutter.generic_rest, phi[segment], frames, group,
+                                       wanted.get(segment), faces)
 
         def cut(group: list[dict]) -> Iterator[tuple[KeyNetSamples, int, int]]:
             truth: SegmentTruth = truth_of(group)

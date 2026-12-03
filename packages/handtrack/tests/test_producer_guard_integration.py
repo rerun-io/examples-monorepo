@@ -39,12 +39,12 @@ from pathlib import Path
 from rerun.experimental.spans import Curation
 from handtrack.data import rerun_source
 from handtrack.data.keynet_rerun import KeyNetAugment, stream_cuts
-from handtrack.data.label_fields import WINDOW_REACH
+from handtrack.data.label_fields import window_reach
 url, name, segment, curation_path = sys.argv[1:5]
 rerun_source.DATASET_SPECS[name] = (*rerun_source.DATASET_SPECS[name][:4], 2.0)
 client = rr.catalog.CatalogClient(url)
 entry = client.get_dataset(name)
-curation = Curation.from_parquet(entry, rerun_source.sampled_curation(entry, [segment], Path(curation_path), reach=WINDOW_REACH))
+curation = Curation.from_parquet(entry, rerun_source.sampled_curation(entry, [segment], Path(curation_path), reach=window_reach(name)))
 cuts = stream_cuts(name, 0, [segment], dataset=entry, device=torch.device("cuda"), augments=[KeyNetAugment()], seed=0, endless=True,
                    fetch_block_size=64, chunk=16, curation=curation)
 next(cuts(0))

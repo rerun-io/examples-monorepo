@@ -17,11 +17,10 @@ from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_seg
 from handtrack.data.echo import EchoStream, KeyNetProducer, Producer
 from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, HoldoutSource, load_holdout
 from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, stream_cuts
-from handtrack.data.label_fields import WINDOW_REACH
+from handtrack.data.label_fields import window_reach
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
     curation_path,
-    fields_labelled,
     load_curation,
     nvdec_producer,
     sampled_curation,
@@ -273,7 +272,7 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
         cuts: list[CutStream] = []
         for index, name in enumerate(rerun.datasets):
             segments = training_segments(entries[name], name, holdout)
-            reach: int = WINDOW_REACH if fields_labelled(source_spec(name, index)) else 0
+            reach: int = window_reach(name)
             cuts.append(stream_cuts(name, index, segments, dataset=entries[name], device=device, augments=[augment] * rerun.keynet_cuts,
                                     seed=settings.seed + index, endless=True, fetch_block_size=None,
                                     curation=curation(name, segments, reach)))

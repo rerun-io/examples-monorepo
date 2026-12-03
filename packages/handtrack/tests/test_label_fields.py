@@ -58,7 +58,7 @@ def test_a_group_without_any_mesh_reads_as_meshless_from_producer_shaped_samples
 
 
 def test_a_table_without_any_mesh_reads_as_meshless_at_the_topology_size() -> None:
-    # coco133_labels reads a segment's rows with rows_from_table: all-null (Clear) or absent mesh columns must keep the dataset's
+    # coco3d_truth reads a segment's rows with rows_from_table: all-null (Clear) or absent mesh columns must keep the dataset's
     # vertex count, as rows_from_samples does, not infer 0 vertices from the rows.
     from handtrack.data.label_fields import rows_from_table
 

@@ -2,8 +2,9 @@
 
 One ``RerunIterableDataset`` per training dataset samples a frozen ``Curation`` (``sampled_curation``) with a seeded ``BlockShuffle``,
 so each pass's order is reproducible. ``KeyedBatchNvdecDecoder`` decodes each fetched GOP window and names the (segment, frame) it
-answers; the 2D-keypoint datasets (GSI, Gen-HumanEgo) label it from label ``Field``s fetched in the same block (``data.label_fields``),
-the hand-model datasets (UmeTrack, SHOW3D) and HO-Cap from a per-segment read (``segment_labels``, ``data.hocap``).
+answers, and labels it from label ``Field``s fetched in the same block (``data.label_fields``): the 2D-keypoint datasets (GSI,
+Gen-HumanEgo, HO-Cap) from their stored keypoints, the hand-model datasets (UmeTrack, SHOW3D) from the forward kinematics of their hand
+poses (``data.segment_labels``).
 """
 
 import dataclasses
@@ -12,8 +13,7 @@ import itertools
 import json
 import os
 import time
-from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -32,19 +32,9 @@ from torch import Tensor
 
 from handtrack.data.augment import DetNetAugment, augment_detnet
 from handtrack.data.batches import DetNetBatch
-from handtrack.data.catalog import (
-    UPRIGHT_TURNS,
-    hand_timeline,
-    layout_for,
-    read_rig,
-    read_statics,
-    read_timeline_table,
-    segment_infos,
-    segment_table,
-    timeline_frames,
-)
+from handtrack.data.catalog import UPRIGHT_TURNS, layout_for, segment_infos, segment_table
 from handtrack.data.echo import Producer
-from handtrack.data.label_fields import LabelColumns, LabelRows
+from handtrack.data.label_fields import HandColumns, HandStatics, LabelColumns, LabelRows
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
@@ -52,8 +42,10 @@ from handtrack.geometry.letterbox import Letterbox, letterbox_for
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
 
-LabelKind = Literal["hand_model", "coco133", "coco133_mesh"]
-"""coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility."""
+LabelKind = Literal["hand_model", "coco133", "coco133_mesh", "coco133_mano"]
+"""coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility.
+coco133_mano: HO-Cap (``data.hocap``): per camera ``coco133_uv``, a hand trusted where MANO fits it; an untrusted hand is PARTIAL and the
+image stays."""
 SIDES: tuple[str, str] = ("left", "right")
 
 
@@ -90,7 +82,7 @@ DATASET_SPECS: dict[str, tuple[tuple[str, ...], CatalogCodecName, LabelKind, int
     "gsi-six-view": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "hevc", "coco133", 8, None),
     "dataforge-gen-humanego-subset": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133", 14, 0.8),
     "dataforge-hot3d-quest3": (("/world/rig_00/cam_00", "/world/rig_00/cam_01"), "av1", "hand_model", 6, None),
-    "dataforge-hocap": (tuple(f"/world/rig_0{i}/cam_00" for i in range(8)), "av1", "coco133", 32, None),
+    "dataforge-hocap": (tuple(f"/world/rig_0{i}/cam_00" for i in range(8)), "av1", "coco133_mano", 32, None),
     "dataforge-gsi-robocap": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "hevc", "coco133", 20, None),
     "dataforge-gen-humanego": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133_mesh", 26, 0.8),
 }
@@ -123,25 +115,15 @@ def _video_field(camera: str) -> str:
     return f"{camera}/pinhole/video:VideoStream:sample"
 
 
-def hand_model_labels(dataset, name: str, segment: str, infos: dict, quarter_turns: tuple[int, ...] | None = None) -> FrameLabels:
-    """UmeTrack / SHOW3D: the existing ground-truth labels (hand model forward kinematics, our lens models), without meshes; indexed by
-    the ``frame_index`` of the label rows."""
-    info = infos[segment]
-    layout = layout_for(name)
-    statics: pa.Table = read_statics(dataset, info)
-    rig, letterboxes = read_rig(statics, info, quarter_turns)
-    table: pa.Table = read_timeline_table(dataset, info)
-    timeline = hand_timeline(table, statics, info)
-    frames, rows = timeline_frames(table)
-    labels = segment_labels(timeline, rig, letterboxes, rows, layout.pose_gated, mesh_labels=False)
-    out = _empty_labels(int(frames.max()) + 1 if len(frames) else 0, len(letterboxes))
-    at: Tensor = torch.from_numpy(frames)
-    out.image_valid[at] = labels.image_valid
-    out.hand_label[at] = labels.hand_label
-    out.circles[at] = labels.circles
-    out.net_xy[at] = labels.projection.net_xy
-    out.in_front[at] = labels.projection.in_front
-    return out
+def hand_row_labels(spec: SourceSpec, columns: HandColumns, rows: LabelRows, statics: HandStatics) -> FrameLabels:
+    """UmeTrack / SHOW3D labels of the k frames of ``rows`` (``label_fields.LabelRows``, one segment): the forward kinematics of the hand
+    poses with the segment's hand profile through our lens models (``segment_labels``), without meshes."""
+    from handtrack.data.label_fields import hand_rows
+
+    labels = segment_labels(hand_rows(rows, columns, statics.model), statics.rig, statics.letterboxes, np.arange(len(rows.frames), dtype=np.int64),
+                            layout_for(spec.dataset).pose_gated, mesh_labels=False)
+    return FrameLabels(image_valid=labels.image_valid, hand_label=labels.hand_label, circles=labels.circles, net_xy=labels.projection.net_xy,
+                       in_front=labels.projection.in_front)
 
 
 def _empty_labels(frames: int, cameras: int) -> FrameLabels:
@@ -162,33 +144,6 @@ def frame_rows(dataset, segment: str, entities: Sequence[str], frames: Int64[nda
     return reader.to_arrow_table()
 
 
-def coco133_labels(dataset, spec: SourceSpec, segment: str, frames: Int64[ndarray, "n"] | None = None) -> FrameLabels:
-    """GSI / Gen-HumanEgo labels of one segment from its own queries (evaluation; training reads the same columns as dataloader
-    ``Field``s, ``data.label_fields``), indexed by ``frame_index``. ``frames``: label only these. See ``coco133_row_labels``."""
-    if spec.dataset == "dataforge-hocap":  # its own keypoint entity and MANO-fit trust (data.hocap)
-        from handtrack.data.hocap import hocap_labels
-
-        return hocap_labels(dataset, spec, segment)
-    from handtrack.data.label_fields import label_columns, rows_from_table
-
-    columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
-    statics: pa.Table = dataset.filter_segments([segment]).filter_contents(static_entities(spec)).reader(index=None).to_arrow_table()
-    names: list[str] = columns.all()
-    faces: Int64[Tensor, "f 3"] | None = None
-    if spec.labels == "coco133_mesh":
-        from handtrack.data.mesh_views import mesh_faces
-
-        faces = mesh_faces(dataset, spec.dataset, segment)
-    rows = rows_from_table(frame_rows(dataset, segment, sorted({n.split(":")[0] for n in names}), frames), names,
-                           mesh_vertices=0 if faces is None else int(faces.max()) + 1)
-    labels: FrameLabels = coco133_row_labels(spec, columns, rows, statics, faces)
-    out = _empty_labels(int(rows.frames.max()) + 1 if len(rows.frames) else 0, len(spec.cameras))
-    at: Tensor = torch.from_numpy(rows.frames)
-    for f in dataclasses.fields(FrameLabels):
-        getattr(out, f.name)[at] = getattr(labels, f.name)
-    return out
-
-
 def static_entities(spec: SourceSpec) -> list[str]:
     """The per-segment static entities the labels read: each camera's lens and resolution, and for mesh or KeyNet labels its pose."""
     return [*spec.cameras, *(f"{c}/pinhole" for c in spec.cameras)]
@@ -197,7 +152,9 @@ def static_entities(spec: SourceSpec) -> list[str]:
 def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"] | None) -> FrameLabels:
     """Labels of the k frames of ``rows`` (``label_fields.LabelRows``, one segment): the stored lens-aware ``coco133_uv_projected``
     keypoints and the per-hand trust columns; with ``coco133_mesh`` also the hand meshes (``data.mesh_views``): a hand is trusted only
-    with a finite mesh and a rig pose, its circle encloses the mesh, and keypoints behind the other hand do not count."""
+    with a finite mesh and a rig pose, its circle encloses the mesh, and keypoints behind the other hand do not count. ``coco133_mano``
+    (HO-Cap): a hand without a MANO fit is PARTIAL (scored neither present nor absent) and the image still scores the other hand."""
+    from handtrack.data.hocap import hocap_hands
     from handtrack.data.label_fields import hand_trust
 
     count: int = len(rows.frames)
@@ -219,9 +176,13 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
         usable: Bool[ndarray, "f"] = rows.has(columns.uv[c]) & rows.has(columns.uv_weight[c])
         uv[~usable] = np.nan
         weight: Float32[ndarray, "f 133"] = np.where(usable[:, None], rows.values(columns.uv_weight[c]), np.float32(0.0))
-        hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(weight), torch.from_numpy(trusted), letterboxes[c],
-                              hidden=None if hidden is None else hidden[:, c])
-        out.image_valid[:, c] = hands.image_valid
+        if spec.labels == "coco133_mano":
+            hands = hocap_hands(torch.from_numpy(uv), torch.from_numpy(weight), torch.from_numpy(trusted), letterboxes[c])
+            out.image_valid[:, c] = hands.image_valid & torch.from_numpy(usable)
+        else:
+            hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(weight), torch.from_numpy(trusted), letterboxes[c],
+                                  hidden=None if hidden is None else hidden[:, c])
+            out.image_valid[:, c] = hands.image_valid
         out.hand_label[:, c] = hands.hand_label
         out.circles[:, c] = hands.circles if circles is None else circles[:, c]
         out.net_xy[:, c] = hands.net_xy
@@ -364,10 +325,6 @@ def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
     return {segment: np.unique(np.asarray(frames, dtype=np.int64)) for segment, frames in out.items()}
 
 
-LABEL_CACHE: int = 16
-"""Segments whose labels a producer keeps: a fetch block of a sparse curation spans several segments."""
-
-
 PASS_STRIDE: int = 1_000_000
 """An endless producer's pass p of epoch e shuffles with seed e * PASS_STRIDE + p."""
 
@@ -389,19 +346,17 @@ def report_metrics(stream: RerunIterableDataset, name: str, last: float) -> floa
 NVDEC_SLICE: int = 64
 """Frames per NVDEC call: bounds the RGB peak (64 x 1080p = 400 MB) before the luma + letterbox transform shrinks it."""
 LABEL_GROUP: int = 64
-"""Samples labelled together from their ``Field`` values (one ``coco133_row_labels`` call per segment in the group)."""
+"""Samples labelled together from their ``Field`` values (one row-label call per segment in the group)."""
 
 
-def fields_labelled(spec: SourceSpec) -> bool:
-    """Whether ``spec``'s labels come as dataloader ``Field``s (``data.label_fields``); hand-model datasets and HO-Cap read theirs per
-    segment."""
-    return spec.labels in ("coco133", "coco133_mesh") and spec.dataset != "dataforge-hocap"
+RowLabeller = Callable[[str, LabelRows], FrameLabels]
+"""A segment's labels of the frames of ``LabelRows`` (``coco133_row_labels``, ``hand_row_labels``)."""
 
 
-def coco133_sample_labels(spec: SourceSpec, columns: LabelColumns, statics: dict[str, pa.Table], faces: Int64[Tensor, "f 3"] | None, keys: Sequence[tuple[str, int]],
-                          samples: Sequence[Mapping[str, object]]) -> list[tuple[FrameLabels, int]]:
+def sample_labels(columns: Sequence[str], label: RowLabeller, keys: Sequence[tuple[str, int]], samples: Sequence[Mapping[str, object]],
+                  mesh_vertices: int = 0) -> list[tuple[FrameLabels, int]]:
     """DetNet labels of dataloader samples from their label ``Field`` values (``label_fields``): per sample its segment's
-    ``FrameLabels`` and the sample's row in them. ``keys``: (segment, frame_index) per sample; ``statics``: per segment."""
+    ``FrameLabels`` and the sample's row in them. ``keys``: (segment, frame_index) per sample."""
     from handtrack.data.label_fields import rows_from_samples
 
     by_segment: dict[str, list[int]] = {}
@@ -410,8 +365,8 @@ def coco133_sample_labels(spec: SourceSpec, columns: LabelColumns, statics: dict
     found: dict[int, tuple[FrameLabels, int]] = {}
     for segment, positions in by_segment.items():
         frames: list[int] = [keys[p][1] for p in positions]
-        rows = rows_from_samples(frames, [samples[p] for p in positions], columns.all(), {}, mesh_vertices=0 if faces is None else int(faces.max()) + 1)
-        labels: FrameLabels = coco133_row_labels(spec, columns, rows, statics[segment], faces)
+        rows = rows_from_samples(frames, [samples[p] for p in positions], columns, {}, mesh_vertices=mesh_vertices)
+        labels: FrameLabels = label(segment, rows)
         row_of: dict[int, int] = {int(f): r for r, f in enumerate(rows.frames.tolist())}
         for p, f in zip(positions, frames, strict=True):
             found[p] = (labels, row_of[f])
@@ -430,14 +385,13 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                    endless: bool = False, fetch_block_size: int = 1024, chunk: int = 256) -> Producer:
     """A ``Producer`` that decodes on NVDEC in the training process.
 
-    One ``RerunIterableDataset`` (built once, ``set_epoch`` per pass) fetches each sample's GOP window and, for the 2D-keypoint
-    datasets, its label columns (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows, turns
-    them to luma and letterboxes them on the device. Hand-model datasets and HO-Cap still read their labels once per segment.
-    ``curation`` given: its segments, ``segments`` ignored.
+    One ``RerunIterableDataset`` (built once, ``set_epoch`` per pass) fetches each sample's GOP window and its label columns
+    (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows, turns them to luma and letterboxes
+    them on the device. ``curation`` given: its segments, ``segments`` ignored.
     """
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
 
-    from handtrack.data.label_fields import label_columns, label_fields, segment_statics
+    from handtrack.data.label_fields import hand_columns, hand_statics, label_columns, label_fields, segment_statics
 
     def to_net(camera: int):
         def transform(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 480 640"]:
@@ -448,32 +402,33 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
     fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_net(c)))
                                 for c, camera in enumerate(spec.cameras)}
     listed: list[str] = curated_segments(spec.dataset, curation, segments)
-    labelled: bool = fields_labelled(spec)
-    if labelled:
-        columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
-        fields |= label_fields(columns, keynet=False)
+    columns: LabelColumns | HandColumns
+    mesh_vertices: int = 0
+    if spec.labels == "hand_model":
+        model_columns: HandColumns = hand_columns(layout_for(spec.dataset))
+        columns = model_columns
+        wanted: set[str] = set(listed)
+        hands: dict[str, HandStatics] = hand_statics(dataset, [i for i in segment_infos(spec.dataset, segment_table(dataset)) if i.segment_id in wanted],
+                                                     spec.quarter_turns)
+
+        def label(segment: str, rows: LabelRows) -> FrameLabels:
+            return hand_row_labels(spec, model_columns, rows, hands[segment])
+    else:
+        coco_columns: LabelColumns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
+        columns = coco_columns
         statics: dict[str, pa.Table] = segment_statics(dataset, listed, static_entities(spec))
         faces: Int64[Tensor, "f 3"] | None = None
         if spec.labels == "coco133_mesh":
             from handtrack.data.mesh_views import mesh_faces
 
             faces = mesh_faces(dataset, spec.dataset, listed[0])
+            mesh_vertices = int(faces.max()) + 1
+
+        def label(segment: str, rows: LabelRows) -> FrameLabels:
+            return coco133_row_labels(spec, coco_columns, rows, statics[segment], faces)
+    fields |= label_fields(columns, None)
     stream = RerunIterableDataset(DataSource(dataset, None if curation is not None else list(segments), curation=curation), index="frame_index", fields=fields,
                                   fetch_block_size=fetch_block_size, shuffle_strategy=BlockShuffle(), decode_threads=len(spec.cameras))
-    infos: dict = {i.segment_id: i for i in segment_infos(spec.dataset, segment_table(dataset))} if spec.labels == "hand_model" else {}
-
-    cache: OrderedDict[str, FrameLabels] = OrderedDict()
-
-    def segment_labels_of(segment: str) -> FrameLabels:
-        labels = cache.get(segment)
-        if labels is None:
-            while len(cache) >= LABEL_CACHE:
-                cache.popitem(last=False)
-            labels = (hand_model_labels(dataset, spec.dataset, segment, infos, spec.quarter_turns) if spec.labels == "hand_model"
-                      else coco133_labels(dataset, spec, segment))
-            cache[segment] = labels
-        cache.move_to_end(segment)
-        return labels
 
     def produce(epoch: int) -> Iterator[DetNetSamples]:
         reported: float = time.monotonic()
@@ -492,16 +447,10 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                     group.append(sample)
                     if len(group) < LABEL_GROUP:
                         continue
-                if labelled:
-                    labels_of = coco133_sample_labels(spec, columns, statics, faces, [(item["cam0"].segment_id, item["cam0"].index) for item in group], group)
-                else:
-                    labels_of = []
-                    for item in group:
-                        labels = segment_labels_of(item["cam0"].segment_id)
-                        labels_of.append((labels, item["cam0"].index if item["cam0"].index < labels.image_valid.shape[0] else -1))
+                labels_of = sample_labels(columns.all(), label, [(item["cam0"].segment_id, item["cam0"].index) for item in group], group, mesh_vertices)
                 for item, (labels, row) in zip(group, labels_of, strict=True):
                     for c in range(len(spec.cameras)):
-                        if row >= 0 and bool(labels.image_valid[row, c]):
+                        if bool(labels.image_valid[row, c]):
                             nets.append(item[f"cam{c}"].image)
                             rows.append((labels, row, c))
                 group = []
