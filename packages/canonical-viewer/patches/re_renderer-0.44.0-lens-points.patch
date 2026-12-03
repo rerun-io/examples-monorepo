@@ -1,0 +1,99 @@
+Lens 2D, part 2 of 6: points.
+
+What: a point batch flag (`FLAG_LENS_WARP`) moves each point's centre through the 2D view's lens before the quad is
+spanned (picking and outlines follow); a point outside the lens's field is not drawn; a metric radius is scaled by the
+point's true range; fragments off the image get zero coverage.
+Needs: re_renderer-0.44.0-lens-uniform.
+Drop when: as part 1.
+
+diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
+index 6440a63..42c4c37 100644
+--- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
++++ b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
+@@ -5,6 +5,7 @@
+ #import <./utils/size.wgsl>
+ #import <./utils/sphere_quad.wgsl>
+ #import <./utils/depth_offset.wgsl>
++#import <./utils/lens_warp.wgsl>
+ 
+ @group(1) @binding(0)
+ var position_data_texture: texture_2d<f32>;
+@@ -47,6 +48,7 @@ const FLAG_ENABLE_SHADING: u32 = 1u;
+ const FLAG_DRAW_AS_CIRCLES: u32 = 2u;
+ const FLAG_PREMULTIPLIED_ALPHA: u32 = 4u;
+ const FLAG_ENABLE_INDEX_LOOKUP: u32 = 8u;
++const FLAG_LENS_WARP: u32 = 16u;
+ 
+ struct VertexOut {
+     @builtin(position)
+@@ -125,7 +127,23 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     }
+ 
+     // Read point data (valid for the entire quad)
+-    let point_data = read_data(point_idx);
++    var point_data = read_data(point_idx);
++
++    // 3D content in a 2D lens view: move the centre through the lens before spanning the quad, so the quad, its
++    // coverage maths, picking and outlines all work around the lens position.
++    let lens_warped = has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active();
++    var lens_range_m = 0.0;
++    if lens_warped {
++        let warp = lens_warp(point_data.pos);
++        lens_range_m = warp.range;
++        if !warp.ok {
++            // Outside the lens's field or the image: no fragments.
++            var out: VertexOut;
++            out.position = vec4f(0.0, 0.0, 2.0, 1.0);
++            return out;
++        }
++        point_data.pos = warp.pos;
++    }
+ 
+     // Span quad
+     // The pixel size formula `pixel_world_size_from_camera_distance` is derived from
+@@ -133,10 +151,15 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // camera forward axis.
+     let camera_distance = dot(point_data.pos - frame.camera_position, frame.camera_forward);
+     let world_scale_factor = average_scale_from_transform(batch.world_from_obj); // TODO(andreas): somewhat costly, should precompute this
+-    let world_radius = unresolved_size_to_world(point_data.unresolved_radius, camera_distance, world_scale_factor) +
+-                       world_size_from_point_size(draw_data.radius_boost_in_ui_points, camera_distance);
++    var world_radius = unresolved_size_to_world(point_data.unresolved_radius, camera_distance, world_scale_factor);
++    if lens_warped && point_data.unresolved_radius > 0.0 {
++        // A radius in metres: as big as at its true range, not at the warped depth.
++        let f = 0.5 * (frame.lens.intrinsics.x + frame.lens.intrinsics.y);
++        world_radius *= 500.0 * camera_distance / (f * max(lens_range_m, 1e-6));
++    }
++    world_radius += world_size_from_point_size(draw_data.radius_boost_in_ui_points, camera_distance);
+     let quad = sphere_or_circle_quad_span(vertex_idx, point_data.pos, world_radius,
+-                                             has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES));
++                                             lens_warped || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES));
+ 
+     // Output, transform to projection space and done.
+     var out: VertexOut;
+@@ -152,7 +175,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+ }
+ 
+ fn coverage(world_position: vec3f, radius: f32, point_center: vec3f, quad_offset_from_center: vec3f) -> f32 {
+-    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES) {
++    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
++    if has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active() && !lens_in_image(world_position) {
++        return 0.0;
++    }
++    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES | FLAG_LENS_WARP) {
+         return circle_quad_coverage(quad_offset_from_center, radius);
+     } else {
+         return sphere_quad_coverage(world_position, radius, point_center);
+diff --git a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
+index 4483e2b..75d6a6d 100644
+--- a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
++++ b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
+@@ -68,6 +68,9 @@ bitflags! {
+         /// This controls vertex data access, not compositing, and is set internally only for
+         /// batches that opt into back-to-front sorting.
+         const FLAG_ENABLE_INDEX_LOOKUP = 0b1000;
++
++        /// 3D content in a 2D camera view: the centre goes through the view's lens (`frame.lens`).
++        const FLAG_LENS_WARP = 0b1_0000;
+     }
+ }
+ 

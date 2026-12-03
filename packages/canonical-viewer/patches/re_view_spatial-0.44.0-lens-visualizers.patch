@@ -1,0 +1,302 @@
+Lens 2D, part 6 of 6: the stock 3D visualizers pass the lens on.
+
+What: Points3D sets the points flag; Lines3D, Arrows3D and keypoint links pass `LensSubdivision` to their line batch;
+Mesh3D, Asset3D and the shape visualizers (boxes, ellipsoids, capsules, cylinders) set `lens_warp` on their mesh
+instances, and solid shapes use a finer mesh in a lens view (the solid-mesh cache is keyed by lens).
+Needs: part 5.
+Drop when: as part 5.
+
+diff --git a/crates/views/re_view_spatial/src/proc_mesh.rs b/crates/views/re_view_spatial/src/proc_mesh.rs
+index f7bc419..5f705aa 100644
+--- a/crates/views/re_view_spatial/src/proc_mesh.rs
++++ b/crates/views/re_view_spatial/src/proc_mesh.rs
+@@ -462,18 +462,25 @@ fn capsule_wireframe_lines(length: f32, subdiv: usize, axes_only: bool) -> Vec<V
+ /// Cache for the computation of triangle meshes from [`ProcMeshKey`]s that depict the
+ /// shape as a solid object.
+ #[derive(Default)]
+-pub struct SolidCache(ahash::HashMap<ProcMeshKey, Option<SolidMesh>>);
++pub struct SolidCache(ahash::HashMap<(ProcMeshKey, bool), Option<SolidMesh>>);
+ 
+ impl SolidCache {
+-    pub fn entry(&mut self, key: ProcMeshKey, render_ctx: &RenderContext) -> Option<SolidMesh> {
++    /// The solid mesh of `key`; with `lens`, a finer one for a 2D view's lens to bend (its triangles' edges are drawn
++    /// straight between the corners the lens moves).
++    pub fn entry(
++        &mut self,
++        key: ProcMeshKey,
++        lens: bool,
++        render_ctx: &RenderContext,
++    ) -> Option<SolidMesh> {
+         self.0
+-            .entry(key)
++            .entry((key, lens))
+             .or_insert_with(|| {
+                 re_tracing::profile_scope!("proc_mesh::SolidCache(miss)", format!("{key:?}"));
+ 
+                 re_log::trace!("Generating solid mesh {key:?}…");
+ 
+-                match generate_solid(&key, render_ctx) {
++                match generate_solid(&key, lens, render_ctx) {
+                     Ok(mesh) => Some(mesh),
+                     Err(err) => {
+                         re_log::warn!(
+@@ -503,9 +510,9 @@ impl Cache for SolidCache {
+         let mut items: Vec<_> = self
+             .0
+             .iter()
+-            .map(|(key, mesh)| {
++            .map(|((key, lens), mesh)| {
+                 let bytes_gpu = mesh.as_ref().map_or(0, |m| m.gpu_mesh.gpu_byte_size());
+-                (format!("{key:?}"), bytes_gpu)
++                (format!("{key:?}{}", if *lens { " (lens)" } else { "" }), bytes_gpu)
+             })
+             .collect();
+         items.sort_by(|a, b| a.0.cmp(&b.0));
+@@ -525,7 +532,11 @@ impl re_byte_size::MemUsageTreeCapture for SolidCache {
+ }
+ 
+ /// Generate a solid triangle mesh without caching.
+-fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<SolidMesh, GenError> {
++fn generate_solid(
++    key: &ProcMeshKey,
++    lens: bool,
++    render_ctx: &RenderContext,
++) -> Result<SolidMesh, GenError> {
+     re_tracing::profile_function!();
+ 
+     let bbox = key.simple_bounding_box();
+@@ -619,6 +630,15 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+         }
+     };
+ 
++    let mesh = if lens {
++        // At most a tenth of the shape's size per edge: bent by the lens, a face then stays within a fraction of a
++        // pixel of its true outline for shapes up to a few hundred pixels across.
++        let mut mesh = subdivide(mesh, 0.1 * bbox.size().max_element());
++        mesh.materials = materials_for_uncolored_mesh(render_ctx, mesh.triangle_indices.len());
++        mesh
++    } else {
++        mesh
++    };
+     mesh.sanity_check()?;
+ 
+     Ok(SolidMesh {
+@@ -627,6 +647,53 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+     })
+ }
+ 
++/// Splits every triangle in four (edge midpoints) until no edge is longer than `max_edge`. Positions, normals, colors
++/// and texture coordinates are interpolated linearly; the surface keeps its shape.
++fn subdivide(mut mesh: mesh::CpuMesh, max_edge: f32) -> mesh::CpuMesh {
++    const MAX_TRIANGLES: usize = 1 << 16;
++    let longest = |mesh: &mesh::CpuMesh| {
++        mesh.triangle_indices
++            .iter()
++            .flat_map(|t| [(t.x, t.y), (t.y, t.z), (t.z, t.x)])
++            .map(|(a, b)| {
++                mesh.vertex_positions[a as usize].distance(mesh.vertex_positions[b as usize])
++            })
++            .fold(0.0_f32, f32::max)
++    };
++    while longest(&mesh) > max_edge && mesh.triangle_indices.len() * 4 <= MAX_TRIANGLES {
++        let mut midpoints: ahash::HashMap<(u32, u32), u32> = ahash::HashMap::default();
++        let mut midpoint = |mesh: &mut mesh::CpuMesh, a: u32, b: u32| {
++            *midpoints.entry((a.min(b), a.max(b))).or_insert_with(|| {
++                let (a, b) = (a as usize, b as usize);
++                let p = 0.5 * (mesh.vertex_positions[a] + mesh.vertex_positions[b]);
++                let n = 0.5 * (mesh.vertex_normals[a] + mesh.vertex_normals[b]);
++                let t = 0.5 * (mesh.vertex_texcoords[a] + mesh.vertex_texcoords[b]);
++                let c = mesh.vertex_colors[a];
++                mesh.vertex_positions.push(p);
++                mesh.vertex_normals.push(n.normalize_or_zero());
++                mesh.vertex_texcoords.push(t);
++                mesh.vertex_colors.push(c);
++                (mesh.vertex_positions.len() - 1) as u32
++            })
++        };
++        let triangles = std::mem::take(&mut mesh.triangle_indices);
++        for t in triangles {
++            let (ab, bc, ca) = (
++                midpoint(&mut mesh, t.x, t.y),
++                midpoint(&mut mesh, t.y, t.z),
++                midpoint(&mut mesh, t.z, t.x),
++            );
++            mesh.triangle_indices.extend([
++                uvec3(t.x, ab, ca),
++                uvec3(ab, t.y, bc),
++                uvec3(ca, bc, t.z),
++                uvec3(ab, bc, ca),
++            ]);
++        }
++    }
++    mesh
++}
++
+ /// Creates a cylinder aligned along the Y axis, centered vertically.
+ fn push_cylinder_solid(mesh_gen: &mut MeshGen, radius: f32, height: f32, subdivisions: usize) {
+     let index_offset = mesh_gen.positions.len() as u32;
+diff --git a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
+index cc6a12a..1b32fe7 100644
+--- a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
+@@ -58,6 +58,7 @@ impl Arrows3DVisualizer {
+ 
+             let mut line_batch = line_builder
+                 .batch(entity_path.to_string())
++                .lens(ent_context.lens)
+                 .world_from_obj(world_from_obj)
+                 .outline_mask_ids(ent_context.highlight.overall)
+                 .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+diff --git a/crates/views/re_view_spatial/src/visualizers/assets3d.rs b/crates/views/re_view_spatial/src/visualizers/assets3d.rs
+index 6df9755..07e8c17 100644
+--- a/crates/views/re_view_spatial/src/visualizers/assets3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/assets3d.rs
+@@ -43,6 +43,7 @@ impl Asset3DVisualizer {
+         for asset in asset_data {
+             let primary_row_id = asset.index.1;
+             let picking_instance_hash = re_entity_db::InstancePathHash::entity_all(entity_path);
++            let lens_warp = ent_context.lens.is_some();
+             let outline_mask_ids = ent_context.highlight.index_outline_mask(Instance::ALL);
+ 
+             // TODO(#5974): this is subtly wrong, the key should actually be a hash of everything that got
+@@ -89,6 +90,7 @@ impl Asset3DVisualizer {
+                             additive_tint: re_renderer::Color32::BLACK,
+                             // TODO(andreas): honor the culling settings from the mesh file if any.
+                             cull_mode: Default::default(),
++                            lens_warp,
+                         }
+                     }));
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/lines3d.rs b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+index 7c0064d..feaa0d4 100644
+--- a/crates/views/re_view_spatial/src/visualizers/lines3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+@@ -60,6 +60,7 @@ impl Lines3DVisualizer {
+             let mut line_batch = line_builder
+                 .batch(entity_path.to_string())
+                 .depth_offset(ent_context.depth_offset)
++                .lens(ent_context.lens)
+                 .world_from_obj(world_from_obj)
+                 .outline_mask_ids(ent_context.highlight.overall)
+                 .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+diff --git a/crates/views/re_view_spatial/src/visualizers/meshes.rs b/crates/views/re_view_spatial/src/visualizers/meshes.rs
+index f62f3c2..f1924b1 100644
+--- a/crates/views/re_view_spatial/src/visualizers/meshes.rs
++++ b/crates/views/re_view_spatial/src/visualizers/meshes.rs
+@@ -45,6 +45,7 @@ impl Mesh3DVisualizer {
+         for mesh_entry in mesh_data {
+             let primary_row_id = mesh_entry.index.1;
+             let picking_instance_hash = re_entity_db::InstancePathHash::entity_all(entity_path);
++            let lens_warp = ent_context.lens.is_some();
+             let outline_mask_ids = ent_context.highlight.index_outline_mask(Instance::ALL);
+ 
+             // Skip over empty meshes.
+@@ -90,6 +91,7 @@ impl Mesh3DVisualizer {
+                             ),
+                             additive_tint: re_renderer::Color32::BLACK,
+                             cull_mode: mesh_entry.cull_mode,
++                            lens_warp,
+                         }
+                     }));
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
+index ec411c0..39e5342 100644
+--- a/crates/views/re_view_spatial/src/visualizers/mod.rs
++++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
+@@ -241,6 +241,7 @@ pub fn load_keypoint_connections(
+     world_from_obj: glam::Affine3A,
+     ent_path: &re_entity_db::EntityPath,
+     keypoints: &Keypoints,
++    lens: Option<re_renderer::LensSubdivision>,
+ ) -> Result<(), ViewSystemExecutionError> {
+     re_tracing::profile_function!();
+ 
+@@ -267,6 +268,7 @@ pub fn load_keypoint_connections(
+     // and should have warned already if there are multiple transforms.
+     let mut line_batch = line_builder
+         .batch("keypoint connections")
++        .lens(lens)
+         .world_from_obj(world_from_obj)
+         .picking_object_id(re_renderer::PickingLayerObjectId(ent_path.hash64()));
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/points2d.rs b/crates/views/re_view_spatial/src/visualizers/points2d.rs
+index bbba83c..0a5138b 100644
+--- a/crates/views/re_view_spatial/src/visualizers/points2d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/points2d.rs
+@@ -139,6 +139,7 @@ impl Points2DVisualizer {
+                     world_from_obj,
+                     entity_path,
+                     &keypoints,
++                    None,
+                 )?;
+             }
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/points3d.rs b/crates/views/re_view_spatial/src/visualizers/points3d.rs
+index 2cf678c..ef14268 100644
+--- a/crates/views/re_view_spatial/src/visualizers/points3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/points3d.rs
+@@ -231,6 +231,7 @@ impl Points3DVisualizer {
+         re_tracing::profile_function!();
+         let entity_path = ctx.target_entity_path;
+ 
++
+         // Opt-in due to the cost of CPU-sorting transparent point clouds every frame.
+         let transparency_enabled = ctx
+             .viewer_ctx()
+@@ -258,6 +259,7 @@ impl Points3DVisualizer {
+             // with point clouds: We sent the same point cloud multiple times to the GPU (bad
+             // for memory) and render them with multiple draw calls across different batches (bad
+             // for performance).
++            let lens = ent_context.lens;
+             for (transform_index, world_from_obj) in ent_context
+                 .transform_info
+                 .target_from_instances()
+@@ -277,6 +279,9 @@ impl Points3DVisualizer {
+                     .object_space_bounding_box(cpu.robust_bounds.exact)
+                     .outline_mask_ids(ent_context.highlight.overall)
+                     .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
++                if lens.is_some() {
++                    point_batch = point_batch.flags(re_renderer::renderer::PointCloudBatchFlags::FLAG_LENS_WARP);
++                }
+ 
+                 if alpha_blend {
+                     point_batch = point_batch.sort_order(cpu.sort_order_cache(transform_index));
+@@ -320,6 +325,7 @@ impl Points3DVisualizer {
+                         world_from_obj,
+                         entity_path,
+                         &cpu.keypoints,
++                        lens,
+                     )?;
+                 }
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
+index 9a0310f..07ee3de 100644
+--- a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
++++ b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
+@@ -223,6 +223,7 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+             .line_builder
+             .batch(self.line_batch_debug_label.clone())
+             .depth_offset(ent_context.depth_offset)
++            .lens(ent_context.lens)
+             .outline_mask_ids(ent_context.highlight.overall)
+             .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+ 
+@@ -303,8 +304,9 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+ 
+             if draw_solid {
+                 let store_ctx = query_context.store_ctx();
++                let lens = ent_context.lens.is_some();
+                 let Some(solid_mesh) = store_ctx.memoizer(|c: &mut proc_mesh::SolidCache| {
+-                    c.entry(proc_mesh_key, self.render_ctx)
++                    c.entry(proc_mesh_key, lens, self.render_ctx)
+                 }) else {
+                     return Err(ViewSystemExecutionError::DrawDataCreationError(Arc::new(
+                         std::io::Error::other("Failed to allocate solid mesh"),
+@@ -337,6 +339,7 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+                     } else {
+                         None
+                     },
++                    lens_warp: ent_context.lens.is_some(),
+                 });
+             }
+         }

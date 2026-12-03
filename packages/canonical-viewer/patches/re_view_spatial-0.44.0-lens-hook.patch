@@ -1,0 +1,289 @@
+Lens 2D, part 5 of 6: the spatial view asks an extension for its camera's lens.
+
+What: `set_lens_provider` (the canonical viewer's lens extension registers one) and `ViewLens` (the GPU lens plus a CPU
+projection). A 2D view resolves its lens once per frame and query (cached), passes it to the renderer, gives it to
+every 3D visualizer through `SpatialSceneVisualizerInstructionContext::lens`, and puts labels of 3D points and the
+3D-to-2D hover marker at the lens pixel.
+Needs: parts 1-4.
+Drop when: Rerun has a lens component and draws it itself.
+
+diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
+index 37f8e29..9d48ccb 100644
+--- a/crates/views/re_view_spatial/src/contexts/mod.rs
++++ b/crates/views/re_view_spatial/src/contexts/mod.rs
+@@ -18,6 +18,11 @@ pub struct SpatialSceneVisualizerInstructionContext<'a> {
+ 
+     pub highlight: &'a re_viewer_context::ViewOutlineMasks, // Not part of the context, but convenient to have here.
+     pub view_class_identifier: ViewClassIdentifier,
++
++    /// 3D content drawn into a 2D view whose camera logs a lens: the renderer moves it through that lens
++    /// (`frame.lens`). Pass it to every line batch (`LineBatchBuilder::lens`), and set the lens flag on every point
++    /// batch and mesh instance this instruction draws. `None` everywhere else (stock drawing).
++    pub lens: Option<re_renderer::LensSubdivision>,
+ }
+ 
+ pub fn register_spatial_contexts(
+diff --git a/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
+new file mode 100644
+index 0000000..a0e8b03
+--- /dev/null
++++ b/crates/views/re_view_spatial/src/lens_hook.rs
+@@ -0,0 +1,89 @@
++//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
++
++use std::sync::{Arc, OnceLock};
++
++use re_chunk_store::LatestAtQuery;
++use re_log_types::EntityPath;
++use re_sdk_types::TransformFrameIdHash;
++use re_viewer_context::ViewContext;
++
++/// A camera-frame point (x right, y down, z forward, metres) to its Rerun image position; `None` outside the lens's
++/// field.
++pub type LensProjection = Arc<dyn Fn(glam::DVec3) -> Option<glam::DVec2> + Send + Sync>;
++
++/// The lens of a 2D view's camera.
++#[derive(Clone)]
++pub struct ViewLens {
++    /// For the renderer: 3D content drawn into the view goes through it on the GPU (`frame.lens`).
++    pub gpu: re_renderer::GpuLens,
++    /// The same lens on the CPU, for what the view places itself: labels and the hover marker.
++    pub project: LensProjection,
++}
++
++impl ViewLens {
++    /// A position in the 2D view's world (the stock affine copy of the camera frame, image plane 500 m away) to the
++    /// metric camera-frame point it stands for.
++    pub fn camera_point(&self, pos_2d: glam::Vec3) -> glam::DVec3 {
++        let [fx, fy, cx, cy] = self.gpu.intrinsics.map(f64::from);
++        let f = 0.5 * (fx + fy);
++        let p = pos_2d.as_dvec3();
++        glam::dvec3(
++            (p.x - cx) * 500.0 / fx,
++            (p.y - cy) * 500.0 / fy,
++            (p.z + f) * 500.0 / f,
++        )
++    }
++
++    /// Whether a Rerun image position is in the image.
++    pub fn in_image(&self, pixel: glam::DVec2) -> bool {
++        let [w, h, _, _] = self.gpu.size_model.map(f64::from);
++        (0.0..=w).contains(&pixel.x) && (0.0..=h).contains(&pixel.y)
++    }
++}
++
++/// Returns the lens of the camera whose pinhole defines `frame` (the 2D view's frame), if it logs one.
++pub type LensProvider =
++    fn(&ViewContext<'_>, &LatestAtQuery, TransformFrameIdHash, &EntityPath) -> Option<ViewLens>;
++
++static PROVIDER: OnceLock<LensProvider> = OnceLock::new();
++
++/// Registers the lens provider; the first registration wins.
++pub fn set_lens_provider(provider: LensProvider) {
++    PROVIDER.set(provider).ok();
++}
++
++/// The view's lens, resolved once per egui frame and query: the UI and every 3D visualizer of the view ask for it.
++pub(crate) fn lens_for_view(
++    ctx: &ViewContext<'_>,
++    query: &LatestAtQuery,
++    frame: TransformFrameIdHash,
++    origin: &EntityPath,
++) -> Option<ViewLens> {
++    let provider = PROVIDER.get()?;
++    let egui = ctx.egui_ctx();
++    let frame_nr = egui.cumulative_frame_nr();
++    let id = egui::Id::unique(("lens_for_view", frame, origin.hash()));
++    let key = (
++        frame_nr,
++        query.timeline(),
++        query.at(),
++        ctx.recording().generation(),
++    );
++    type Cached = (
++        (
++            u64,
++            Option<re_log_types::TimelineName>,
++            re_log_types::TimeInt,
++            re_chunk_store::ChunkStoreGeneration,
++        ),
++        Option<ViewLens>,
++    );
++    if let Some((cached_key, lens)) = egui.data(|data| data.get_temp::<Cached>(id))
++        && cached_key == key
++    {
++        return lens;
++    }
++    let lens = provider(ctx, query, frame, origin).filter(|lens| lens.gpu.size_model[2] != 0.0);
++    egui.data_mut(|data| data.insert_temp::<Cached>(id, (key, lens.clone())));
++    lens
++}
+diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
+index 648a104..bcc3fa2 100644
+--- a/crates/views/re_view_spatial/src/lib.rs
++++ b/crates/views/re_view_spatial/src/lib.rs
+@@ -6,6 +6,7 @@ mod caches;
+ mod contexts;
+ mod eye;
+ mod heuristics;
++mod lens_hook;
+ mod max_image_dimension_subscriber;
+ mod mesh_loader;
+ mod pickable_textured_rect;
+@@ -33,6 +34,7 @@ use re_sdk_types::components::Color;
+ // ---
+ use re_viewer_context::{ViewContext, ViewSystemExecutionError};
+ use re_viewport_blueprint::ViewProperty;
++pub use lens_hook::{LensProjection, LensProvider, ViewLens, set_lens_provider};
+ pub use ui::SpatialViewState;
+ pub use view_2d::SpatialView2D;
+ pub use view_3d::SpatialView3D;
+diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
+index 61fa02c..897b779 100644
+--- a/crates/views/re_view_spatial/src/ui_2d.rs
++++ b/crates/views/re_view_spatial/src/ui_2d.rs
+@@ -199,9 +199,37 @@ impl SpatialView2D {
+             return Ok(Default::default());
+         };
+ 
++        // A camera with a lens: 3D content goes through it (renderer), and so do the labels of 3D positions.
++        let view_lens = state.pinhole_at_origin.is_some().then(|| {
++            let view_ctx = self.view_context(ctx, query.view_id, state, query.space_origin);
++            crate::lens_hook::lens_for_view(
++                &view_ctx,
++                &query.latest_at_query(),
++                view_target_frame,
++                query.space_origin,
++            )
++        });
++        let view_lens = view_lens.flatten();
++        let mut ui_labels = collect_ui_labels(&system_output);
++        if let Some(lens) = &view_lens {
++            ui_labels.retain_mut(|label| {
++                let crate::visualizers::UiLabelTarget::Position3D(pos) = label.target else {
++                    return true;
++                };
++                match (lens.project)(lens.camera_point(pos)).filter(|px| lens.in_image(*px)) {
++                    Some(px) => {
++                        label.target =
++                            crate::visualizers::UiLabelTarget::Point2D(pos2(px.x as f32, px.y as f32));
++                        true
++                    }
++                    None => false,
++                }
++            });
++        }
++
+         // Create labels now since their shapes participate are added to scene.ui for picking.
+         let (label_shapes, label_ui_rects) = create_labels(
+-            &collect_ui_labels(&system_output),
++            &ui_labels,
+             ui_from_scene,
+             ui2d_from_world(&target_config, ui_rect),
+             target_config.view_from_world,
+@@ -235,6 +263,9 @@ impl SpatialView2D {
+             None
+         };
+         target_config.picking_config = picking_config;
++        if let Some(lens) = &view_lens {
++            target_config.lens = lens.gpu;
++        }
+ 
+         let mut view_builder = ViewBuilder::new(
+             ctx.render_ctx(),
+@@ -306,6 +337,7 @@ impl SpatialView2D {
+                 &ui_from_scene,
+                 selected_context,
+                 ui.selection_stroke().color,
++                view_lens.as_ref(),
+             ));
+         }
+         if let Some(hovered_context) = ctx.selection_state().hovered_item_context() {
+@@ -315,6 +347,7 @@ impl SpatialView2D {
+                 &ui_from_scene,
+                 hovered_context,
+                 ui.hover_stroke().color,
++                view_lens.as_ref(),
+             ));
+         }
+ 
+@@ -435,6 +468,7 @@ fn setup_target_config(
+             outline_config: any_outlines.then(|| re_view::outline_config(egui_painter.ctx())),
+             blend_with_background: re_renderer::BlendWithBackground::No,
+             picking_config: None,
++            lens: Default::default(),
+         }
+     })
+ }
+@@ -470,6 +504,7 @@ fn show_projections_from_3d_space(
+     ui_from_scene: &RectTransform,
+     item_context: &ItemContext,
+     circle_fill_color: egui::Color32,
++    lens: Option<&crate::lens_hook::ViewLens>,
+ ) -> Vec<Shape> {
+     let mut shapes = Vec::new();
+     if let ItemContext::ThreeD {
+@@ -480,6 +515,24 @@ fn show_projections_from_3d_space(
+             if *space_2d_root == target_frame
+                 && let Some(pos_2d) = pos_2d
+             {
++                // The marker comes as the pinhole's projection (pixel and depth); with a lens, recover the camera
++                // point from it (exact for any non-zero depth) and put the marker where the lens shows it.
++                let pos_2d = match lens {
++                    None => *pos_2d,
++                    Some(lens) => {
++                        let [fx, fy, cx, cy] = lens.gpu.intrinsics.map(f64::from);
++                        let z = f64::from(pos_2d.z);
++                        let camera = glam::dvec3(
++                            (f64::from(pos_2d.x) - cx) * z / fx,
++                            (f64::from(pos_2d.y) - cy) * z / fy,
++                            z,
++                        );
++                        match (lens.project)(camera).filter(|px| z != 0.0 && lens.in_image(*px)) {
++                            Some(px) => glam::vec3(px.x as f32, px.y as f32, pos_2d.z),
++                            None => continue,
++                        }
++                    }
++                };
+                 // User is hovering a 2D point inside a 3D view.
+                 let pos_in_ui = ui_from_scene.transform_pos(pos2(pos_2d.x, pos_2d.y));
+                 let radius = 4.0;
+diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
+index 94b1705..cd6ded8 100644
+--- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
++++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
+@@ -5,6 +5,7 @@ use re_viewer_context::{
+     ViewSystemExecutionError, VisualizerExecutionOutput, VisualizerSystem,
+ };
+ 
++use crate::SpaceKind;
+ use crate::contexts::{
+     EntityDepthOffsets, SpatialSceneVisualizerInstructionContext, TransformTreeContext,
+ };
+@@ -48,6 +49,18 @@ where
+ 
+     let system_identifier = V::identifier();
+     let archetype_kind = spatial_view_kind_from_affinity(visualizer.affinity());
++    // 3D content in a 2D view goes through the view's camera lens, when the camera logs one.
++    let lens = (view_kind == SpaceKind::TwoD && archetype_kind == Some(SpaceKind::ThreeD))
++        .then(|| {
++            crate::lens_hook::lens_for_view(ctx, &latest_at, transforms.target_frame(), query.space_origin)
++        })
++        .flatten()
++        .map(|lens| {
++            let [fx, fy, cx, cy] = lens.gpu.intrinsics;
++            // p4.w: the logged field limit in radians, -1 when there is none.
++            let limit = lens.gpu.params[4][3];
++            re_renderer::LensSubdivision::for_lens(glam::vec2(cx, cy), fx, fy, (limit > 0.0).then_some(limit))
++        });
+ 
+     for (data_result, visualizer_instruction) in
+         query.iter_visualizer_instruction_for(system_identifier)
+@@ -77,6 +90,7 @@ where
+             annotations: annotations.find(entity_path),
+             highlight: query.highlights.entity_outline_mask(entity_path.hash()),
+             view_class_identifier: context_systems.view_class_identifier(),
++            lens,
+         };
+ 
+         let results = data_result.query_archetype_with_history::<A>(
