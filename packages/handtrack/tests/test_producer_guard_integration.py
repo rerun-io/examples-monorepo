@@ -31,7 +31,7 @@ from handtrack.data.rerun_source import nvdec_producer, source_spec
 url, name, segment = sys.argv[1:4]
 client = rr.catalog.CatalogClient(url)
 spec = dataclasses.replace(source_spec(name, 0), min_score=2.0)
-next(nvdec_producer(spec, [segment], dataset=client.get_dataset(name), device=torch.device("cuda"), endless=True, fetch_block_size=256)(0))
+next(nvdec_producer(spec, [segment], dataset=client.get_dataset(name), device=torch.device("cuda"), endless=True, fetch_block_size=64)(0))
 """
 _KEYNET: str = """
 import sys, torch, rerun as rr
