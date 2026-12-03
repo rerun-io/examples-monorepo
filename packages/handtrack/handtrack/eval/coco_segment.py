@@ -1,5 +1,5 @@
-"""A COCO-133 dataset (GSI RoboCap-10k) as a tracker segment: the same ``SegmentData`` and scorecard ``Truth`` the hand-model datasets
-give, so ``run_pipeline`` and ``eval.scorecard`` run on it unchanged.
+"""A COCO-133 dataset (GSI RoboCap-10k) as a tracker segment: the same ``SegmentData`` the hand-model datasets give, so
+``run_pipeline`` runs on it unchanged.
 
 GSI has no hand model or hand pose: the truth is its world COCO-133 hand keypoints (``data.keynet_rerun.coco_landmarks``, landmark 20
 the palm centre built from the generic hand's palm), on the rig pose of each frame, through the static pinhole cameras
@@ -11,9 +11,9 @@ the catalog it opens in 7-50 s. Timeline rows are ``frame_index`` values, and ``
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Literal, TypeAlias, get_args
 
-import datafusion
 import numpy as np
 import pyarrow as pa
 import torch
@@ -24,11 +24,11 @@ from torch import Tensor
 
 from handtrack.data.catalog import HandTimeline, SegmentInfo
 from handtrack.data.keynet_rerun import COCO_XYZ, _coco_phi, _world_from_rig, coco3d_rig, coco_landmarks, palm_coefficients
-from handtrack.data.rerun_source import DATASET_SPECS, HANDS, SIDES, _scalar, dense_rows
+from handtrack.data.label_fields import HANDS, _scalar, dense_rows
+from handtrack.data.rerun_source import DATASET_SPECS, SIDES
 from handtrack.data.rrd_frames import read_videos
 from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import HandProjection, SegmentLabels, project_hands
-from handtrack.eval.scorecard import Truth
 from handtrack.fit.scale import scaled_hand_model
 from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import Letterbox
@@ -41,24 +41,39 @@ CocoDatasetName: TypeAlias = Literal["dataforge-gsi-robocap"]
 COCO_DATASETS: tuple[str, ...] = get_args(CocoDatasetName)
 
 
-def _segment_rows(entry: DatasetEntry, segments: Sequence[str]) -> dict[str, dict[str, list]]:
-    """The segment table rows of these segments, in one query: each query costs ~15 s on GSI's 4,110 segments, filtered or not."""
-    table: pa.Table = entry.segment_table().filter(
-        datafusion.functions.in_list(datafusion.col("rerun_segment_id"), [datafusion.lit(segment) for segment in segments])).to_arrow_table()
-    rows: dict[str, dict[str, list]] = {row["rerun_segment_id"]: row for row in table.to_pylist()}
+@dataclass(frozen=True, slots=True)
+class CocoSegmentInfo(SegmentInfo):
+    """A COCO-133 segment and its base ``.rrd`` on the local disk or NAS, both from one segment-table row."""
+
+    base_path: str
+
+
+def coco_segment_infos(entry: DatasetEntry, name: str, segments: Sequence[str]) -> tuple[CocoSegmentInfo, ...]:
+    """``CocoSegmentInfo`` of each segment from the dataset's segment table, read once per process (``catalog.segment_table``: each
+    read costs ~15 s on GSI's 4,110 segments, filtered or not)."""
+    from handtrack.data.catalog import segment_table
+
+    return coco_infos_from_table(segment_table(entry), name, segments)
+
+
+def coco_infos_from_table(table: pa.Table, name: str, segments: Sequence[str]) -> tuple[CocoSegmentInfo, ...]:
+    """``coco_segment_infos`` from the segment table: frame count and duration from the capture properties, the one local base layer."""
+    selected: pa.Table = table.filter(pa.array(np.isin(table["rerun_segment_id"].to_numpy(zero_copy_only=False), list(segments))))
+    rows: dict[str, dict[str, str | list]] = {row["rerun_segment_id"]: row for row in selected.to_pylist()}
     missing: list[str] = [segment for segment in segments if segment not in rows]
     if missing:
         raise ValueError(f"segments not in the dataset: {missing}")
-    return rows
-
-
-def coco_segment_infos(entry: DatasetEntry, name: str, segments: Sequence[str]) -> tuple[SegmentInfo, ...]:
-    """``SegmentInfo`` of each segment from its capture properties (frame count, duration)."""
-    rows: dict[str, dict[str, list]] = _segment_rows(entry, segments)
-    return tuple(SegmentInfo(dataset=name, segment_id=segment, domain="real", interaction="", split="test", subject="",
-                             num_frames=int(rows[segment]["property:capture:num_frames"][0]),
-                             fps=round(int(rows[segment]["property:capture:num_frames"][0]) / float(rows[segment]["property:episode:duration_s"][0])))
-                 for segment in segments)
+    infos: list[CocoSegmentInfo] = []
+    for segment in segments:
+        row: dict[str, str | list] = rows[segment]
+        paths: list[str] = [url.removeprefix("file://") for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+                            if layer == "base" and url.startswith("file://")]
+        if len(paths) != 1:
+            raise ValueError(f"{segment}: not exactly one local base layer in {row['rerun_storage_urls']}")
+        frames: int = int(row["property:capture:num_frames"][0])
+        infos.append(CocoSegmentInfo(dataset=name, segment_id=segment, domain="real", interaction="", split="test", subject="", num_frames=frames,
+                                     fps=round(frames / float(row["property:episode:duration_s"][0])), base_path=paths[0]))
+    return tuple(infos)
 
 
 def coco_labels(rig: CameraRig, letterboxes: tuple[Letterbox, ...], world_from_rig: Float32[Tensor, "k 4 4"], points_world: Float32[Tensor, "k 2 21 3"],
@@ -114,20 +129,9 @@ def _truth(entry: DatasetEntry, info: SegmentInfo) -> tuple[CameraRig, tuple[Let
     return rig, letterboxes, timeline, labels
 
 
-def coco_truth(entry: DatasetEntry, info: SegmentInfo) -> Truth:
-    """``eval.scorecard.read_truth`` for a COCO-133 segment (no video read)."""
-    _, _, timeline, labels = _truth(entry, info)
-    return Truth(timeline=timeline, labels=labels, fps=float(info.fps))
-
-
-def read_coco_segment(entry: DatasetEntry, info: SegmentInfo, device: torch.device) -> SegmentData:
+def read_coco_segment(entry: DatasetEntry, info: CocoSegmentInfo, device: torch.device) -> SegmentData:
     """``pipeline.read_segment`` for a COCO-133 segment: the video from its base ``.rrd`` on the local disk or NAS."""
     rig, letterboxes, timeline, labels = _truth(entry, info)
-    row: dict[str, list] = _segment_rows(entry, [info.segment_id])[info.segment_id]
-    paths: list[str] = [url.removeprefix("file://") for layer, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
-                        if layer == "base" and url.startswith("file://")]
-    if len(paths) != 1:
-        raise ValueError(f"{info.segment_id}: no local base layer in {row['rerun_storage_urls']}")
-    videos = tuple(RrdVideo(f"{camera}/pinhole/video", video, device) for camera, video in zip(rig.names, read_videos(paths[0], rig.names), strict=True))
+    videos = tuple(RrdVideo(f"{camera}/pinhole/video", video, device) for camera, video in zip(rig.names, read_videos(info.base_path, rig.names), strict=True))
     # Crop roll 0, as keynet_rerun trains GSI and robocap-live cuts RoboCap's crops.
     return SegmentData(info=info, rig=rig, letterboxes=letterboxes, timeline=timeline, labels=labels, videos=videos, camera_angles=(0.0,) * len(videos))

@@ -169,8 +169,29 @@ def _units_per_second(timeline: str, timeline_type: pa.DataType) -> float:
     raise ValueError(f"{timeline} is {timeline_type}, neither a temporal nor a sequence timeline")
 
 
+def _stream_index(table: pa.Table, path: str, timeline: str, where: str) -> StreamIndex:
+    """One stream's index from its rows (timeline, ``is_keyframe``, ``codec``), in timeline order."""
+    times: Shaped[ndarray, " n"] = table[timeline].combine_chunks().to_numpy(zero_copy_only=False)
+    if not len(times) or not np.all(np.diff(times.view(np.int64)) > 0):
+        raise ValueError(f"{where} {path}: expected samples with strictly increasing timestamps")
+    keyframes: Bool[ndarray, " n"] = np.asarray(catalog_keyframes(table[f"{path}:VideoStream:is_keyframe"]), dtype=bool)
+    return StreamIndex(entity=path, times=times, keyframes=keyframes, codec=catalog_codec(table[f"{path}:VideoStream:codec"], f"{where} {path}"))
+
+
+def _check_stream_columns(schema: pa.Schema, path: str, timeline: str, where: str) -> None:
+    if f"{path}:VideoStream:sample" not in schema.names or f"{path}:VideoStream:is_keyframe" not in schema.names:
+        raise ValueError(f"{where} {path}: expected samples with keyframe flags on {timeline}, the recording has none")
+    if f"{path}:VideoStream:codec" not in schema.names:
+        raise ValueError(f"{where} {path}: the video stream carries no codec, so its samples cannot be decoded")
+
+
 def read_video_index(
-    dataset: DatasetEntry, segment_id: str, entities: Sequence[str], timeline: str, *, window_s: float = INDEX_WINDOW_S
+    dataset: DatasetEntry,
+    segment_id: str,
+    entities: Sequence[str],
+    timeline: str,
+    *,
+    window_s: float = INDEX_WINDOW_S,
 ) -> tuple[StreamIndex, ...]:
     """Index every stream: one query per stream and window, the streams' queries run concurrently.
 
@@ -198,11 +219,8 @@ def read_video_index(
     def read_stream(path: str) -> StreamIndex:
         reader: DataFrame = selection.filter_contents([path]).reader(index=timeline)
         schema: pa.Schema = reader.schema()
+        _check_stream_columns(schema, path, timeline, segment_id)
         columns: list[str] = [f"{path}:VideoStream:{component}" for component in ("is_keyframe", "codec")]
-        if f"{path}:VideoStream:sample" not in schema.names or columns[0] not in schema.names:
-            raise ValueError(f"{segment_id} {path}: expected samples with keyframe flags on {timeline}, the recording has none")
-        if columns[1] not in schema.names:
-            raise ValueError(f"{segment_id} {path}: the video stream carries no codec, so its samples cannot be decoded")
         timeline_type: pa.DataType = schema.field(timeline).type
         window_units: int = max(1, int(window_s * _units_per_second(timeline, timeline_type)))
         tables: list[pa.Table] = []
@@ -210,16 +228,53 @@ def read_video_index(
             window: Expr = time_window(timeline, timeline_type, first, min(first + window_units - 1, end))
             # The codec is a static on most recordings (then on every row) and a temporal on some; either way one uint32 a row.
             tables.append(reader.filter(window).select(timeline, *columns).to_arrow_table())
-        table: pa.Table = pa.concat_tables(tables)
-        times: Shaped[ndarray, " n"] = table[timeline].combine_chunks().to_numpy(zero_copy_only=False)
-        if not len(times) or not np.all(np.diff(times.view(np.int64)) > 0):
-            raise ValueError(f"{segment_id} {path}: expected samples with strictly increasing timestamps")
-        keyframes: Bool[ndarray, " n"] = np.asarray(catalog_keyframes(table[columns[0]]), dtype=bool)
-        return StreamIndex(entity=path, times=times, keyframes=keyframes, codec=catalog_codec(table[columns[1]], f"{segment_id} {path}"))
+        return _stream_index(pa.concat_tables(tables), path, timeline, segment_id)
 
     with ThreadPoolExecutor(max_workers=len(paths), thread_name_prefix="video-index") as pool:
         futures: list[Future[StreamIndex]] = [pool.submit(read_stream, path) for path in paths]
         return tuple(future.result() for future in futures)
+
+
+def read_video_indexes(
+    dataset: DatasetEntry, segment_ids: Sequence[str], entities: Sequence[str], timeline: str, *, segments_per_query: int = 64
+) -> dict[str, tuple[StreamIndex, ...]]:
+    """Index every stream of many segments: one query per stream and batch of segments instead of several per segment.
+
+    For episodes of minutes: a query has no time window, so the server reads each queried stream whole once (it reads the
+    blobs to answer). Index hours-long sessions one at a time with :func:`read_video_index`, which windows its queries.
+
+    Returns:
+        Per segment, one index per entity in order.
+
+    Raises:
+        ValueError: If a segment lacks a stream, or a stream lacks keyframe flags or a codec.
+    """
+    paths: list[str] = [_entity_path(entity) for entity in entities]
+    schema: pa.Schema = dataset.filter_contents(paths).reader(index=timeline).schema()  # once: per-segment schemas cost a dataset scan each
+    for path in paths:
+        _check_stream_columns(schema, path, timeline, "the dataset")
+
+    def read_stream(batch: list[str], path: str) -> dict[str, StreamIndex]:
+        columns: list[str] = [f"{path}:VideoStream:{component}" for component in ("is_keyframe", "codec")]
+        table: pa.Table = (
+            dataset.filter_segments(batch).filter_contents([path]).reader(index=timeline).select("rerun_segment_id", timeline, *columns).to_arrow_table()
+        )
+        table = table.sort_by([("rerun_segment_id", "ascending"), (timeline, "ascending")])
+        ids: ndarray = table["rerun_segment_id"].combine_chunks().to_numpy(zero_copy_only=False)
+        bounds: list[int] = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1).tolist(), len(ids)]
+        return {str(ids[lo]): _stream_index(table.slice(lo, hi - lo), path, timeline, str(ids[lo])) for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)}
+
+    out: dict[str, tuple[StreamIndex, ...]] = {}
+    with ThreadPoolExecutor(max_workers=len(paths), thread_name_prefix="video-index") as pool:
+        for first in range(0, len(segment_ids), segments_per_query):
+            batch: list[str] = list(segment_ids[first : first + segments_per_query])
+            per_path: list[dict[str, StreamIndex]] = [future.result() for future in [pool.submit(read_stream, batch, path) for path in paths]]
+            for segment in batch:
+                missing: list[str] = [path for path, found in zip(paths, per_path, strict=True) if segment not in found]
+                if missing:
+                    raise ValueError(f"{segment}: no samples on {timeline} for {missing}")
+                out[segment] = tuple(found[segment] for found in per_path)
+    return out
 
 
 def chunk_starts(streams: Sequence[StreamIndex], chunk_ns: int) -> Int64[ndarray, "n_bounds n_streams"]:
@@ -268,6 +323,7 @@ class CatalogVideoReader:
         *,
         chunk_s: float = CHUNK_S,
         cache_bytes: int = CACHE_BYTES,
+        timeline_type: pa.DataType | None = None,
     ) -> None:
         """Plan the chunks; nothing is fetched until a chunk is asked for.
 
@@ -278,6 +334,8 @@ class CatalogVideoReader:
             timeline: A temporal or a sequence timeline.
             chunk_s: Seconds of every stream per chunk.
             cache_bytes: What :meth:`packets` keeps; the most recent chunk is kept even when larger.
+            timeline_type: The timeline column's Arrow type, when known (e.g. the index's ``times`` dtype was read once per
+                dataset); None asks the server for this segment's schema.
         """
         if not streams:
             raise ValueError("a reader needs at least one stream")
@@ -287,7 +345,7 @@ class CatalogVideoReader:
         self.cache_bytes: int = cache_bytes
         # The dataset, not a DataFrame built from it: a DataFrame that outlives its client's session fails to plan.
         self._dataset: DatasetEntry = dataset
-        self.timeline_type: pa.DataType = self._query().schema().field(timeline).type
+        self.timeline_type: pa.DataType = timeline_type if timeline_type is not None else self._query().schema().field(timeline).type
         units: float = _units_per_second(timeline, self.timeline_type)
         self.starts: Int64[ndarray, "n_bounds n_streams"] = chunk_starts(self.streams, max(1, int(chunk_s * units)))
         self._cache: OrderedDict[int, VideoChunk] = OrderedDict()
@@ -551,12 +609,26 @@ class ChunkedVideoDecoder:
 
 
 def open_decoders(
-    dataset: DatasetEntry, segment_id: str, entities: Sequence[str], timeline: str, device: torch.device, *, chunk_s: float = CHUNK_S
+    dataset: DatasetEntry,
+    segment_id: str,
+    entities: Sequence[str],
+    timeline: str,
+    device: torch.device,
+    *,
+    chunk_s: float = CHUNK_S,
+    streams: Sequence[StreamIndex] | None = None,
 ) -> tuple[ChunkedVideoDecoder, ...]:
-    """Index the streams and open one decoder each over a shared reader, so one query serves every stream's chunk."""
-    reader: CatalogVideoReader = CatalogVideoReader(
-        dataset, segment_id, read_video_index(dataset, segment_id, entities, timeline), timeline, chunk_s=chunk_s
-    )
+    """Index the streams and open one decoder each over a shared reader, so one query serves every stream's chunk.
+
+    ``streams`` (from :func:`read_video_indexes`, replacing ``entities``) skips the index queries and the reader's schema query: the
+    timeline type is the index times' own.
+    """
+    timeline_type: pa.DataType | None = None
+    if streams is None:
+        streams = read_video_index(dataset, segment_id, entities, timeline)
+    else:
+        timeline_type = pa.from_numpy_dtype(streams[0].times.dtype)
+    reader: CatalogVideoReader = CatalogVideoReader(dataset, segment_id, streams, timeline, chunk_s=chunk_s, timeline_type=timeline_type)
     return tuple(ChunkedVideoDecoder(reader, position, device) for position in range(len(reader.streams)))
 
 
@@ -614,6 +686,7 @@ __all__ = (
     "iter_chunks",
     "open_decoders",
     "read_video_index",
+    "read_video_indexes",
     "relay_video",
     "select_decode_device",
     "time_window",

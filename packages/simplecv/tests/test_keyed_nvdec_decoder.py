@@ -1,4 +1,4 @@
-"""``SegmentNvdecDecoder`` slicing and on-device transform, and ``KeyedNvdecDecoder``'s keys, without a catalog or a GPU."""
+"""``SegmentNvdecDecoder`` slicing and on-device transform, without a catalog or a GPU."""
 
 from types import SimpleNamespace
 
@@ -19,7 +19,7 @@ from rerun.experimental.dataloader import DecodeRequest, FieldBatch  # noqa: E40
 
 import simplecv.rerun_dataloader as rerun_dataloader  # noqa: E402
 from simplecv.catalog_video_reader import ChunkedVideoDecoder  # noqa: E402
-from simplecv.rerun_dataloader import KeyedFrame, KeyedNvdecDecoder, SegmentNvdecDecoder  # noqa: E402
+from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
 
 
 class _StubVideoDecoder(ChunkedVideoDecoder):
@@ -60,11 +60,3 @@ def test_a_long_block_decodes_in_bounded_slices_through_the_transform(monkeypatc
     assert video.calls == [2, 2, 1]
     assert [int(frame[0, 0]) for frame in decoded if frame is not None] == [6, 8, 10, 12, 14]
     assert all(frame is not None and frame.shape == (2, 2) for frame in decoded)
-
-
-def test_keyed_frames_name_their_segment_and_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    _bind(monkeypatch, 10)
-    decoder = KeyedNvdecDecoder(object.__new__(DatasetEntry), "cam/video", "frame_index", torch.device("cpu"))
-    decoded = decoder.decode(BATCH, _requests("episode-7", [0, 9]))
-    assert [(frame.segment_id, frame.index) for frame in decoded if isinstance(frame, KeyedFrame)] == [("episode-7", 0), ("episode-7", 9)]
-    assert int(decoded[1].image[0, 0, 0]) == 9

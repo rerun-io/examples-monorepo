@@ -1,5 +1,4 @@
 """Tyro training entry point: DetNet-F, KeyNet-F or both, trained from one catalog stream."""
-import hashlib
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -7,6 +6,7 @@ from typing import Literal, get_args
 
 import rerun as rr
 import torch
+from rerun.catalog import DatasetEntry
 from rerun.experimental.spans import Curation
 from serde import serde
 from serde.json import from_json, to_json
@@ -14,17 +14,17 @@ from serde.json import from_json, to_json
 from handtrack.data.augment import DetNetAugment
 from handtrack.data.batches import BatchSource
 from handtrack.data.cache import DetNetCache, KeyNetCache
-from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_segments, select_split
+from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_segments, segment_table, select_split
 from handtrack.data.echo import EchoStream, KeyNetProducer, Producer
 from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, HoldoutSource, load_holdout
-from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, rrd_cuts, stream_cuts
+from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, stream_cuts
+from handtrack.data.label_fields import WINDOW_REACH
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
-    build_curation,
-    curated_frames,
+    curation_path,
+    fields_labelled,
+    load_curation,
     nvdec_producer,
-    rerun_producer,
-    rrd_producer,
     sampled_curation,
     source_spec,
     training_finish,
@@ -48,13 +48,9 @@ class DetectorHoldout:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class RerunStreamSettings:
-    """Train DetNet from the Rerun 0.42 dataloader: one streaming producer per dataset into per-dataset echo pools."""
+    """Train DetNet or KeyNet from the Rerun 0.44 dataloader: one streaming producer per dataset into per-dataset echo pools."""
     datasets: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d", "gsi-six-view", "dataforge-gen-humanego-subset")
     """Training datasets; each gets an equal share of every batch."""
-    decode: Literal["nvdec", "cpu"] = "nvdec"
-    """nvdec: decode on the GPU in the training process (simplecv's segment-wide decoder); cpu: the 0.42 CPU decoder in spawn workers."""
-    workers: tuple[int, ...] = (4, 6, 8, 8)
-    """Spawn decode workers per dataset for ``decode=cpu`` (same order as ``datasets``)."""
     pool_capacity: int = 32_768
     """Images per dataset pool on the device (~20 kB each)."""
     min_fill: int = 4_096
@@ -85,18 +81,12 @@ class RerunStreamSettings:
     sample_spans: bool = False
     """Sample ~3 fps per episode with a per-episode cap (``rerun_source.sampled_curation``) instead of every frame (nvdec decode)."""
     fetch_block_size: int = 1024
-    """Samples per dataloader fetch block (nvdec decode); each block's decoded frames stay on the device until it is consumed."""
-    frame_source: Literal["dataloader", "rrd"] = "dataloader"
-    """nvdec decode: frames through the Rerun dataloader, or straight from each segment's base ``.rrd`` (``data.rrd_frames``; needs
-    ``sample_spans``), when the catalog serves video too slowly."""
-    rrd_threads: int = 6
-    """``frame_source=rrd``: segments read and decoded at once per dataset."""
+    """DetNet: samples per dataloader fetch block; each block's decoded net frames stay on the device until it is consumed. KeyNet keeps
+    native-resolution frames, so it takes each dataset's ``keynet_rerun.FETCH_BLOCK_SIZE``."""
     keynet_validation_datasets: tuple[str, ...] | None = None
     """KeyNet: the frozen-holdout datasets validation cuts (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
 
     def __post_init__(self) -> None:
-        if len(self.workers) != len(self.datasets) or min(self.workers) < 1:
-            raise ValueError("rerun.workers needs one positive count per dataset")
         unknown: list[str] = [name for name in self.datasets if name not in DATASET_SPECS]
         if unknown:
             raise ValueError(f"unknown rerun datasets {unknown}; expected some of {sorted(DATASET_SPECS)}")
@@ -150,7 +140,7 @@ class StreamSettings:
     """Turn every camera upright (``catalog.UPRIGHT_TURNS``) in training and validation, frames and labels alike; DetNet only.
     False is the legacy input of repro-1 and the deployed DetNet-F (UmeTrack as the sensors are mounted, Quest 3 turned sideways)."""
     rerun: RerunStreamSettings | None = None
-    """Train DetNet from the Rerun 0.42 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
+    """Train from the Rerun 0.44 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
     gpu_memory_gb: float = 0.0
     """Hard cap on this process's GPU memory (torch's allocator gets the cap minus 0.75 GB for the CUDA context and
     NVDEC); 0 leaves it unbounded. At batch 256 the two nets' fp32 activations alone need 7.5 GB, bf16 3.8 GB."""
@@ -266,24 +256,19 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
     )
 
 
-def training_segments(name: str, holdout: DetectorHoldout, catalog_url: str) -> list[str]:
+def training_segments(dataset: DatasetEntry, name: str, holdout: DetectorHoldout) -> list[str]:
     """Base datasets: the catalog stream's training split; 2D-keypoint datasets: every segment not held out."""
-    import rerun as rr
-
-    dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(name)
     if name in DATASETS:
         return [info.segment_id for info in select_split(list_segments(dataset, name), "train")]
     held: set[str] = set(holdout.segments.get(name, []))
     if not held:
         raise ValueError(f"{name} has no held-out episodes in the holdout file; freeze them before training")
     shards: set[str] = set(holdout.held_shards.get(name, []))
-    if DATASET_SPECS[name][2] != "coco133_mesh" and not shards:
-        return sorted(set(dataset.segment_ids()) - held)
-    table = dataset.segment_table().to_arrow_table()
+    table = segment_table(dataset)
     ids: list[str] = table["rerun_segment_id"].to_pylist()
     segments: set[str] = set(ids)
     if DATASET_SPECS[name][2] == "coco133_mesh":  # mesh labels need the hand_mesh layer (300 Gen-HumanEgo segments lack it)
-        segments &= {s for s, layers in zip(ids, table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
+        segments &= set(dataset.layer("hand_mesh").segment_ids())
     if shards:  # whole held-out scenes, also episodes registered after the freeze
         segments &= set(known_shard_segments(ids, table[HF_SHARD].to_pylist() if HF_SHARD in table.column_names else [None] * len(ids), shards))
     return sorted(segments - held)
@@ -302,50 +287,35 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
     """One endless Rerun-dataloader producer per dataset into an ``EchoStream`` with step-budget epochs: DetNet frames, or KeyNet
     crops (``data.keynet_rerun``; their priors are zeroed at draw time by ``DrawAugment``, so every stored crop keeps its prior)."""
     holdout: DetectorHoldout = from_json(DetectorHoldout, rerun.holdout.read_text())
+    client = rr.catalog.CatalogClient(rerun.catalog_url)
+    entries: dict[str, DatasetEntry] = {name: client.get_dataset(name) for name in rerun.datasets}
+
+    def curation(name: str, segments: list[str], reach: int) -> Curation | None:
+        """The frozen ~3 fps curation (``sample_spans``), or None for every frame."""
+        if not rerun.sample_spans:
+            return None
+        path: Path = curation_path(rerun.manifest_dir, name, segments, settings.seed, reach)
+        return load_curation(entries[name], sampled_curation(entries[name], segments, path, seed=settings.seed, reach=reach))
+
     if nets == "keynet":
         augment: KeyNetAugment = KeyNetAugment(negative_margin=settings.keynet_negative_margin, full_rotation_probability=rerun.keynet_full_rotation,
                                                zero_input_probability=0.0)
         cuts: list[CutStream] = []
         for index, name in enumerate(rerun.datasets):
-            segments = training_segments(name, holdout, rerun.catalog_url)
-            digest = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
-            spans = (sampled_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.spans.parquet",
-                                      seed=settings.seed) if rerun.sample_spans else None)
-            if rerun.frame_source == "rrd":
-                if spans is None:
-                    raise ValueError("stream.rerun.frame_source=rrd needs stream.rerun.sample_spans")
-                frames = curated_frames(Curation.from_parquet(rr.catalog.CatalogClient(rerun.catalog_url).get_dataset(name), spans))
-                cuts.append(rrd_cuts(name, index, segments, frames, catalog_url=rerun.catalog_url, device=device, augments=[augment] * rerun.keynet_cuts,
-                                     seed=settings.seed + index, endless=True, threads=rerun.rrd_threads))
-                continue
-            cuts.append(stream_cuts(name, index, segments, catalog_url=rerun.catalog_url, device=device, augments=[augment] * rerun.keynet_cuts,
-                                    seed=settings.seed + index, endless=True, fetch_block_size=rerun.fetch_block_size if rerun.sample_spans else None,
-                                    curation_path=spans))
+            segments = training_segments(entries[name], name, holdout)
+            reach: int = WINDOW_REACH if fields_labelled(source_spec(name, index)) else 0
+            cuts.append(stream_cuts(name, index, segments, dataset=entries[name], device=device, augments=[augment] * rerun.keynet_cuts,
+                                    seed=settings.seed + index, endless=True, fetch_block_size=None,
+                                    curation=curation(name, segments, reach)))
         crops: list[KeyNetProducer] = [lambda epoch, cut=cut: (samples for samples, _, _ in cut(epoch)) for cut in cuts]
         return EchoStream(crops, batch_size=settings.keynet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                           device=device, seed=settings.seed, finish=keynet_finish(rerun.keynet_draw), epoch_steps=rerun.epoch_steps, min_echo=rerun.min_echo,
                           prefetch=rerun.prefetch, keynet=True)
     producers: list[Producer] = []
-    for index, (name, workers) in enumerate(zip(rerun.datasets, rerun.workers, strict=True)):
-        segments: list[str] = training_segments(name, holdout, rerun.catalog_url)
-        if rerun.decode == "nvdec":
-            digest = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
-            spans: Path | None = (sampled_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.spans.parquet",
-                                                   seed=settings.seed) if rerun.sample_spans else None)
-            if rerun.frame_source == "rrd":
-                if spans is None:
-                    raise ValueError("stream.rerun.frame_source=rrd needs stream.rerun.sample_spans")
-                frames = curated_frames(Curation.from_parquet(rr.catalog.CatalogClient(rerun.catalog_url).get_dataset(name), spans))
-                producers.append(rrd_producer(source_spec(name, index, settings.upright), segments, frames, catalog_url=rerun.catalog_url, device=device,
-                                              endless=True, threads=rerun.rrd_threads))
-                continue
-            producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, catalog_url=rerun.catalog_url, device=device, endless=True,
-                                            fetch_block_size=rerun.fetch_block_size, curation_path=spans))
-            continue
-        digest: str = hashlib.sha256("\n".join(segments).encode()).hexdigest()[:10]
-        curation: Path = build_curation(source_spec(name, index), segments, rerun.catalog_url, rerun.manifest_dir / f"{name}-train-{digest}.curation.parquet")
-        producers.append(rerun_producer(source_spec(name, index, settings.upright), segments, catalog_url=rerun.catalog_url, curation_path=curation, workers=workers,
-                                        device=device, endless=True))
+    for index, name in enumerate(rerun.datasets):
+        segments: list[str] = training_segments(entries[name], name, holdout)
+        producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, dataset=entries[name], device=device, endless=True,
+                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0)))
     return EchoStream(producers, batch_size=settings.detnet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                       device=device, seed=settings.seed, finish=training_finish(settings.detnet_augment), epoch_steps=rerun.epoch_steps,
                       min_echo=rerun.min_echo, prefetch=rerun.prefetch)

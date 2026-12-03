@@ -46,9 +46,18 @@ def test_mesh_rows_that_are_cleared_or_nan_are_not_usable() -> None:
     mesh = [[0.0, 0.0, 1.0]] * 3
     column = pa.array([mesh, None, [[math.nan, 0.0, 1.0]] * 3], type=pa.list_(pa.list_(pa.float32(), 3)))
     table = pa.table({"/world/gt/hands/left/mesh:Mesh3D:vertex_positions": column, "/world/gt/hands/right/mesh:Mesh3D:vertex_positions": column})
-    vertices, ok = mesh_vertices(table)
+    vertices, ok = mesh_vertices(table, 3)
     assert vertices.shape == (3, 2, 3, 3)
     assert ok.tolist() == [[True, True], [False, False], [False, False]]
+
+
+def test_frames_without_any_mesh_keep_the_topology_size_and_are_not_trusted() -> None:
+    # A group of frames where both hands' mesh rows are cleared: the vertex count comes from the topology, not from the rows.
+    column = pa.array([None] * 4, type=pa.list_(pa.list_(pa.float32(), 3)))
+    table = pa.table({"/world/gt/hands/left/mesh:Mesh3D:vertex_positions": column, "/world/gt/hands/right/mesh:Mesh3D:vertex_positions": column})
+    vertices, ok = mesh_vertices(table, 3)
+    assert vertices.shape == (4, 2, 3, 3) and bool(vertices.isnan().all())
+    assert not bool(ok.any())
 
 
 def test_hidden_keypoints_do_not_count_towards_presence() -> None:

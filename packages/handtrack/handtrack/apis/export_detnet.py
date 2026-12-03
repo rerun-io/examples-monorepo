@@ -81,10 +81,13 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
     generator: torch.Generator = torch.Generator().manual_seed(seed)
     pooled: list[ndarray] = []
     labels: list[ndarray] = []
+    import rerun as rr
+
+    client = rr.catalog.CatalogClient(url)
     for index, dataset in enumerate(datasets or defaults.datasets):
         segments: list[str] = eval_segments(dataset, holdout, url, 8, seed)  # a few segments are plenty for an export check
         kept: list[ndarray] = []
-        producer = nvdec_producer(source_spec(dataset, index, upright), segments, catalog_url=url, device=torch.device("cuda"))
+        producer = nvdec_producer(source_spec(dataset, index, upright), segments, dataset=client.get_dataset(dataset), device=torch.device("cuda"))
         for samples in producer(seed):
             kept.append(samples.pooled.cpu().numpy())
             if sum(len(k) for k in kept) >= 8 * per_dataset:

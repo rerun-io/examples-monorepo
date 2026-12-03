@@ -1,30 +1,21 @@
-"""Frames straight from a segment's base-layer ``.rrd`` (``rerun.chunk.RrdReader``), decoded on NVDEC: the training frame source when
-the catalog serves video too slowly.
+"""A segment's camera videos straight from its base-layer ``.rrd`` (``rerun.chunk.RrdReader``), for the tracker scorecard
+(``eval.coco_segment``), which reads whole segments.
 
-2026-12-01: opening one GSI RoboCap-10k segment's six videos through the catalog took 7-50 s (dgx-spark:51234 and a local server
-alike), while reading the same base ``.rrd`` from the NAS took 0.1-0.6 s and NVDEC decoded its ~3 fps samples in ~1-2 s. The
-catalog still answers everything else (segment lists, labels); only the video bytes come from the file the catalog registered.
+Training no longer reads ``.rrd`` files: the dataloader fetches each curated frame's GOP window from the catalog
+(``simplecv.rerun_dataloader.KeyedBatchNvdecDecoder``), as fast as the file on Rerun DB Local once the per-segment index queries are gone
+(benchmark 2026-12-01, catalog-video-benchmark.html#e2).
 """
 
-import itertools
-from collections import deque
-from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
-import torch
 from jaxtyping import Bool, Int64, UInt8
 from numpy import ndarray
 from rerun.chunk import RrdReader
 from simplecv.catalog_video import catalog_codec, packet_views
-from simplecv.catalog_video_codec import CatalogCodecName, wrap_mp4
-from simplecv.catalog_video_reader import MP4_FPS
-from torch import Tensor
-
-DECODE_SLICE: int = 16
-"""Frames per NVDEC call: bounds the RGB and float-luma peak (16 x 1080p: 100 MB + 130 MB) before a transform shrinks it."""
+from simplecv.catalog_video_codec import CatalogCodecName
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,18 +26,6 @@ class CameraVideo:
     samples: list[UInt8[ndarray, "b"]]
     keyframes: Bool[ndarray, "n"]
     codec: CatalogCodecName
-
-
-def base_paths(dataset, layer: str = "base") -> dict[str, str]:
-    """Segment -> local path of its ``layer`` recording, from the catalog's segment table."""
-    table: pa.Table = dataset.segment_table().to_arrow_table()
-    out: dict[str, str] = {}
-    for segment, names, urls in zip(table["rerun_segment_id"].to_pylist(), table["rerun_layer_names"].to_pylist(), table["rerun_storage_urls"].to_pylist(),
-                                    strict=True):
-        for name, url in zip(names, urls, strict=True):
-            if name == layer and url.startswith("file://"):
-                out[segment] = url.removeprefix("file://")
-    return out
 
 
 def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
@@ -83,41 +62,3 @@ def read_videos(path: str, cameras: Sequence[str]) -> list[CameraVideo]:
         out.append(CameraVideo(frames=frames[order], samples=[entry["samples"][i] for i in order],
                                keyframes=np.asarray([int(f) in keyed for f in frames[order]], dtype=bool), codec=codec))
     return out
-
-
-def decode_frames(video: CameraVideo, wanted: Int64[ndarray, "m"], device: torch.device,
-                  transform: Callable[[UInt8[Tensor, "n 3 h w"]], Tensor]) -> tuple[Int64[ndarray, "k"], Tensor]:
-    """The ``wanted`` frame indices this camera holds (from its first keyframe on) and their ``transform``ed decoded images."""
-    from torchcodec.decoders import VideoDecoder
-
-    if not len(video.frames) or not video.keyframes.any():
-        return np.zeros(0, dtype=np.int64), torch.empty(0, device=device)
-    lead: int = int(np.flatnonzero(video.keyframes)[0])
-    positions: Int64[ndarray, "m"] = np.searchsorted(video.frames, wanted)
-    held: Bool[ndarray, "m"] = (positions < len(video.frames)) & (positions >= lead)
-    held[held] &= video.frames[positions[held]] == wanted[held]
-    if not held.any():
-        return np.zeros(0, dtype=np.int64), torch.empty(0, device=device)
-    if device.type == "cuda":
-        from simplecv.video_io import bind_cuda_device
-
-        bind_cuda_device(str(device))
-    decoder = VideoDecoder(wrap_mp4(video.samples[lead:], video.keyframes[lead:].tolist(), MP4_FPS, codec=video.codec), device=str(device), seek_mode="exact",
-                           num_ffmpeg_threads=0)
-    local: list[int] = (positions[held] - lead).tolist()
-    parts: list[Tensor] = [transform(decoder.get_frames_at(local[s : s + DECODE_SLICE]).data) for s in range(0, len(local), DECODE_SLICE)]
-    return wanted[held], torch.cat(parts)
-
-
-def prefetched[T, R](items: Sequence[T], work: Callable[[T], R], threads: int, ahead: int) -> Iterator[R]:
-    """``work(item)`` for every item in order, run on ``threads`` threads with at most ``ahead`` results waiting."""
-    with ThreadPoolExecutor(threads) as pool:
-        pending: deque[Future[R]] = deque()
-        iterator: Iterator[T] = iter(items)
-        for item in itertools.islice(iterator, ahead):
-            pending.append(pool.submit(work, item))
-        while pending:
-            result = pending.popleft().result()
-            for item in itertools.islice(iterator, 1):
-                pending.append(pool.submit(work, item))
-            yield result

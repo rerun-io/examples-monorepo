@@ -67,13 +67,12 @@ def holdout_augments() -> list[KeyNetAugment]:
     return [base, dataclasses.replace(base, max_rotation=math.pi)]
 
 
-def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ...] = HOLDOUT_DATASETS, rrd: bool = False) -> KeyNetHoldout:
+def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ...] = HOLDOUT_DATASETS) -> KeyNetHoldout:
     """Cut the frozen holdout of ``datasets`` from the catalog: decode every (segment, camera)'s ``EVAL_CUTS`` frames once, then replay
     the cuts in their recorded order on the build's generator (CUDA, seed 0), so the random draws (negatives, roll angles) fall as they did.
-    ``rrd``: decode the frames from each segment's base ``.rrd`` file (``data.rrd_frames``, the same samples and the same NVDEC decode)
-    instead of through the catalog's video queries, which take seconds per (segment, camera)."""
+    The video index of every held-out segment and camera comes from one query per camera (``read_video_indexes``)."""
     import rerun as rr
-    from simplecv.catalog_video_reader import open_decoders
+    from simplecv.catalog_video_reader import open_decoders, read_video_indexes
 
     if device.type != "cuda":  # a CPU generator draws another sequence from the same seed: another benchmark
         raise ValueError(f"the frozen KeyNet holdout is cut on CUDA (NVDEC, and the build's CUDA generator), not {device}")
@@ -89,11 +88,11 @@ def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ..
         for cut in EVAL_CUTS[name]:
             wanted.setdefault((segments[cut.segment], cut.camera), []).extend(cut.frames)
         images: dict[tuple[str, int, int], Tensor] = {}
-        if rrd:
-            images = _rrd_images(dataset, name, wanted, device)
-        for (segment, camera), frames in wanted.items() if not rrd else ():  # as SegmentNvdecDecoder.decode: frame_index -> sample, NVDEC_SLICE frames a call
-            entity: str = f"{DATASET_SPECS[name][0][camera]}/pinhole/video".lstrip("/")
-            decoder = open_decoders(dataset, segment, [entity], "frame_index", device)[0]
+        entities: list[str] = [f"{camera}/pinhole/video" for camera in DATASET_SPECS[name][0]]
+        indexes = read_video_indexes(dataset, sorted({segment for segment, _ in wanted}), entities, "frame_index")
+        for (segment, camera), frames in wanted.items():  # as SegmentNvdecDecoder.decode: frame_index -> sample, NVDEC_SLICE frames a call
+            stream = indexes[segment][camera]
+            decoder = open_decoders(dataset, segment, [stream.entity], "frame_index", device, streams=[stream])[0]
             values: list[int] = sorted(set(frames))
             positions: list[int] = (np.searchsorted(decoder.index.times, values, side="right") - 1).tolist()
             for first in range(0, len(values), NVDEC_SLICE):
@@ -109,38 +108,13 @@ def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ..
             segment = segments[cut.segment]
             rows: Int64[Tensor, "m"] = torch.from_numpy(cutter.truth(segment).row_of_frame[list(cut.frames)])
             chunk: UInt8[Tensor, "m h w"] = torch.stack([images[(segment, cut.camera, value)] for value in cut.frames])
-            for samples, camera, variant in cutter.cut(segment, cut.camera, chunk, rows):
+            for samples, camera, variant in cutter.cut(cutter.truth(segment), cut.camera, chunk, rows):
                 parts.append(KeyNetSamples(**{f.name: getattr(samples, f.name).cpu() for f in dataclasses.fields(samples)}))
                 cameras.append(torch.full((sample_count(samples),), camera, dtype=torch.int64))
                 variants.append(torch.full((sample_count(samples),), variant, dtype=torch.int64))
         print(f"holdout {name}: {len(EVAL_CUTS[name])} cuts from {len(segments)} segments", flush=True)
     merged: KeyNetSamples = KeyNetSamples(**{f.name: torch.cat([getattr(p, f.name) for p in parts]) for f in dataclasses.fields(parts[0])})
     return KeyNetHoldout(merged, datasets, torch.cat(cameras), torch.cat(variants))
-
-
-def _rrd_images(dataset, name: str, wanted: dict[tuple[str, int], list[int]], device: torch.device) -> dict[tuple[str, int, int], Tensor]:
-    """``load_holdout``'s decoded luma per (segment, camera, frame_index) from the base ``.rrd`` files, joined exactly on
-    ``frame_index``.
-
-    Raises:
-        ValueError: a cut frame has no sample of its own in the camera's video (no neighbouring image is substituted).
-    """
-    from handtrack.data.rrd_frames import base_paths, decode_frames, read_videos
-
-    paths: dict[str, str] = base_paths(dataset)
-    images: dict[tuple[str, int, int], Tensor] = {}
-    for segment in sorted({segment for segment, _ in wanted}):
-        videos = read_videos(paths[segment], DATASET_SPECS[name][0])
-        for (owner, camera), frames in wanted.items():
-            if owner != segment:
-                continue
-            video = videos[camera]
-            values: Int64[np.ndarray, "m"] = np.asarray(sorted(set(frames)), dtype=np.int64)
-            kept, grey = decode_frames(video, values, device, grey_from_rgb)
-            if len(kept) != len(values):
-                raise ValueError(f"{name} {segment} camera {camera}: frames {sorted(set(values.tolist()) - set(kept.tolist()))} have no decodable sample")
-            images.update({(segment, camera, int(v)): image for v, image in zip(kept.tolist(), grey.cpu(), strict=True)})
-    return images
 
 
 class HoldoutSource:

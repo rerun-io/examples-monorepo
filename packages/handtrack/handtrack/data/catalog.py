@@ -6,6 +6,7 @@ chunk through ``simplecv.catalog_video_reader``. Large Arrow columns are read th
 numpy, never with a per-row ``to_pylist`` loop.
 """
 
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -235,9 +236,27 @@ def segment_infos(dataset: str, table: pa.Table) -> tuple[SegmentInfo, ...]:
     return tuple(sorted(infos, key=lambda info: info.segment_id))
 
 
+SEGMENT_TABLE_COLUMNS: tuple[str, ...] = ("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls", "property:episode:", "property:capture:num_frames",
+                                         "property:capture:fps", "property:gsi_provenance:hf_shard", "property:hand_stats:")
+"""The segment table columns (or column prefixes) we read: ids, layers, storage URLs, the split and phi properties."""
+_SEGMENT_TABLES: dict[str, pa.Table] = {}
+_SEGMENT_TABLES_LOCK: threading.Lock = threading.Lock()
+
+
+def segment_table(dataset: DatasetEntry) -> pa.Table:
+    """The dataset's segment table (``SEGMENT_TABLE_COLUMNS``), read once per process: the 0.44 server rebuilds it from every
+    registered segment's layers on each call (15-60 s on GSI RoboCap's 11,331 segments)."""
+    key: str = str(dataset.id)
+    with _SEGMENT_TABLES_LOCK:
+        if key not in _SEGMENT_TABLES:
+            table: pa.Table = dataset.segment_table().to_arrow_table()
+            _SEGMENT_TABLES[key] = table.select([n for n in table.column_names if n.startswith(SEGMENT_TABLE_COLUMNS)])
+        return _SEGMENT_TABLES[key]
+
+
 def list_segments(dataset: DatasetEntry, name: str) -> tuple[SegmentInfo, ...]:
     """Every usable segment of a catalog dataset, sorted by id."""
-    return segment_infos(name, dataset.segment_table().to_arrow_table())
+    return segment_infos(name, segment_table(dataset))
 
 
 def select_split(segments: Sequence[SegmentInfo], split: SplitName) -> tuple[SegmentInfo, ...]:
@@ -490,10 +509,19 @@ def timeline_columns(layout: DatasetLayout) -> list[str]:
 
 
 def read_timeline_table(dataset: DatasetEntry, info: SegmentInfo) -> pa.Table:
-    """All label columns of a segment on ``video_time``: one query."""
+    """All label columns of a segment on ``video_time``, with each row's ``frame_index``: one query."""
     layout: DatasetLayout = layout_for(info.dataset)
     columns: list[str] = timeline_columns(layout)
-    return dataset.filter_segments(info.segment_id).filter_contents(timeline_entities(layout)).reader(index=TIMELINE).select(TIMELINE, *columns).to_arrow_table()
+    return (dataset.filter_segments(info.segment_id).filter_contents(timeline_entities(layout)).reader(index=TIMELINE)
+            .select(TIMELINE, "frame_index", *columns).to_arrow_table())
+
+
+def timeline_frames(table: pa.Table) -> tuple[Int64[ndarray, "k"], Int64[ndarray, "k"]]:
+    """The ``frame_index`` of each timeline row that has one, and those rows: frames are labelled from the label query itself, never
+    from the video column."""
+    frames: pa.ChunkedArray = table["frame_index"]
+    rows: Int64[ndarray, "k"] = np.flatnonzero(np.asarray(frames.is_valid()))
+    return np.asarray(frames.to_numpy(zero_copy_only=False), dtype=np.float64)[rows].astype(np.int64), rows
 
 
 def hand_timeline(table: pa.Table, statics: pa.Table, info: SegmentInfo) -> HandTimeline:
