@@ -1,0 +1,34 @@
+Headless viewer: draw every step.
+
+What: run_headless_app builds its egui_kittest Harness with `.with_render_every_step(true)`.
+
+Why: `Harness::step()` runs the UI but only draws when asked for a screenshot. A spatial view's GPU pick reserves
+its readback slot while the UI runs (PickingLayerProcessor::new -> GpuReadbackBelt::allocate), but the copy into
+that slot is only recorded when the frame is drawn (ViewBuilder::draw -> end_render_pass). On a frame that is not
+drawn, the slot stays unwritten, and a later pick reads the old bytes of the reused buffer. A click then selects
+the wrong thing: the image under the object (the bytes were the hover popup's image-pixel readback, e.g. grey 25 =
+id 0x1919191919191919) or a neighbouring instance (the bytes were an older pick).
+
+Evidence (2026-12-03, RTX 5090, traced build, one lens case of test_lens_viewer_2d.py -k test_10_): 3,929 readback
+slots reserved, 1,608 copies recorded, 2,429 reads of slots with no copy. Before: 10 wrong clicks in 3 rounds of the
+5-lens click test; after: 0 in 3 rounds (15/15 passed), same run time.
+
+Repro: headless MCP viewer (`rerun-canonical mcp`), hover an object, then click it, with the GPU under load.
+
+Upstream: not reported yet; Pablo decides. Also worth noting there: GpuReadbackBelt hands out a reserved range even
+if nothing was ever copied into it; a debug check for "mapped range with no copy recorded" would have caught this.
+
+diff --git a/crates/top/re_viewer/src/headless.rs b/crates/top/re_viewer/src/headless.rs
+index 991c08c..bd0f80b 100644
+--- a/crates/top/re_viewer/src/headless.rs
++++ b/crates/top/re_viewer/src/headless.rs
+@@ -58,6 +58,9 @@ pub fn run_headless_app(
+             // kittest panics on a missing glyph by default, and the harness has no system font
+             // fallback, so draw tofu instead of crashing on e.g. CJK or emoji text.
+             .allow_missing_glyphs()
++            // Draw every step, like a windowed viewer: a pick reserves its readback slot while the UI runs,
++            // but the GPU copy into it is only recorded when the frame is drawn.
++            .with_render_every_step(true)
+             .wgpu_setup(wgpu_setup)
+             .build_eframe(move |cc| {
+                 let repaint_signal = repaint_signal.clone();
