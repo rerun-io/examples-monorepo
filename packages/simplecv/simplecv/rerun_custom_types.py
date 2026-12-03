@@ -433,11 +433,8 @@ class CameraDistortion(rr.AsComponents):
         model: str,
         coefficients: Float[ndarray, "n"],
         inverse_coefficients: Float[ndarray, "n_inverse"] | None = None,
-        max_half_field_rad: float | None = None,
     ) -> None:
-        """``max_half_field_rad`` is the lens's field limit off the optical axis (``MaxHalfFieldAngleBatch``); None logs none."""
         self.model: str = model
-        self.max_half_field_rad: float | None = max_half_field_rad
         coeffs_arr: Float[ndarray, "n"] = np.asarray(coefficients, dtype=np.float32).reshape(-1)
         self.coefficients: Float[ndarray, "n"] = coeffs_arr
         self.inverse_coefficients: Float[ndarray, "n_inverse"] | None = (
@@ -454,23 +451,28 @@ class CameraDistortion(rr.AsComponents):
         if self.inverse_coefficients is not None:
             inverse_batch: InverseDistortionCoefficientsBatch = InverseDistortionCoefficientsBatch(self.inverse_coefficients)
             batches.append(inverse_batch.described(inverse_batch.component_descriptor()))
-        if self.max_half_field_rad is not None:
-            field_batch: MaxHalfFieldAngleBatch = MaxHalfFieldAngleBatch(self.max_half_field_rad)
-            batches.append(field_batch.described(field_batch.component_descriptor()))
         return batches
 
 
 class PinholeWithDistortion(rr.AsComponents):
-    """Wrap standard Pinhole archetype while appending custom distortion components."""
+    """Wrap standard Pinhole archetype while appending custom distortion components and the lens field limit."""
 
-    def __init__(self, pinhole: rr.archetypes.Pinhole, distortion: CameraDistortion | None) -> None:
+    def __init__(self, pinhole: rr.archetypes.Pinhole, distortion: CameraDistortion | None, max_half_field_rad: float | None = None) -> None:
+        """``max_half_field_rad`` is the camera's field limit (``MaxHalfFieldAngleBatch``), with or without a distortion.
+
+        Raises:
+            ValueError: ``max_half_field_rad`` is not finite radians in (0, pi].
+        """
         self.pinhole = pinhole
         self.distortion = distortion
+        self.max_half_field: MaxHalfFieldAngleBatch | None = None if max_half_field_rad is None else MaxHalfFieldAngleBatch(max_half_field_rad)
 
     def as_component_batches(self) -> list[rr.DescribedComponentBatch]:
         batches: list[rr.DescribedComponentBatch] = list(self.pinhole.as_component_batches())
         if self.distortion is not None:
             batches.extend(self.distortion.as_component_batches())
+        if self.max_half_field is not None:
+            batches.append(self.max_half_field.described(self.max_half_field.component_descriptor()))
         return batches
 
     @classmethod
@@ -533,7 +535,7 @@ class PinholeWithDistortion(rr.AsComponents):
                     dist.tau_y,
                 ]
                 distortion_obj = CameraDistortion(
-                    model="brown_conrady", coefficients=np.array(coeffs, dtype=np.float32), max_half_field_rad=camera.max_half_field_rad
+                    model="brown_conrady", coefficients=np.array(coeffs, dtype=np.float32)
                 )
             elif isinstance(dist, KannalaBrandtDistortion):
                 # Fixed Kannala–Brandt ordering:
@@ -549,15 +551,12 @@ class PinholeWithDistortion(rr.AsComponents):
                     dist.p2,
                 ]
                 distortion_obj = CameraDistortion(
-                    model="kannala_brandt", coefficients=np.array(coeffs, dtype=np.float32), max_half_field_rad=camera.max_half_field_rad
+                    model="kannala_brandt", coefficients=np.array(coeffs, dtype=np.float32)
                 )
             else:
                 distortion_obj = None
-        if camera.max_half_field_rad is not None and distortion_obj is None:
-            # The limit rides with the lens components (readers find it beside DistortionModel), so it needs a model.
-            raise ValueError(f"{camera.name}: max_half_field_rad needs a logged distortion model (include_distortion and a distortion)")
 
-        return cls(pinhole=pinhole, distortion=distortion_obj)
+        return cls(pinhole=pinhole, distortion=distortion_obj, max_half_field_rad=camera.max_half_field_rad)
 
 
 class Points3DWithConfidence(rr.AsComponents):

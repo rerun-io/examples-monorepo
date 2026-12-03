@@ -1,6 +1,8 @@
 """Batched helpers for projecting points through Kannala–Brandt fisheye models."""
 
+import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 from einops import rearrange
@@ -8,7 +10,7 @@ from jaxtyping import Bool, Complex128, Float, Float64
 from numpy import ndarray
 
 from simplecv.camera_parameters import Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, apply_radial_tangential_distortion
-from simplecv.sensors.camera.base_camera import filter_out_of_bounds, pixels_in_image, world_to_cam_batched
+from simplecv.sensors.camera.base_camera import pixels_in_image, world_to_cam_batched
 
 
 def arctan_cam_to_image_batched(
@@ -109,16 +111,16 @@ def project_kannala_brandt_grid(
     Args:
         xyz_stack_world: World-frame coordinates ``[n_frames, n_points, 3]`` to reproject.
         pinholes_per_view: Ordered camera models defining extrinsics/intrinsics (one per view, ``len = n_views``).
-        filter_invalid: When ``True`` (default) mask pixels that fall outside the image bounds or
-            behind the camera. Disable to obtain the raw projection for debugging/comparison.
+        filter_invalid: When ``True`` (default) mask rays outside the lens's field (``lens_field``) and pixels
+            outside the image. Disable to obtain the raw projection for debugging/comparison.
 
     Returns:
         Distorted pixel coordinates ``[n_frames, n_views, n_points, 2]``. When ``filter_invalid`` is
-        ``True`` (default) points falling outside the image bounds or behind the camera are filtered.
+        ``True`` (default) rays outside the field and pixels outside the image are NaN.
 
     Notes:
         * Assumes all cameras share identical image dimensions.
-        * Uses ``filter_out_of_bounds`` to drop invalid pixels when ``filter_invalid`` is enabled.
+        * Applies each view's ``lens_field`` and the image bounds when ``filter_invalid`` is enabled.
         * Intended for the multi-view case where ``n_views`` is small and fixed while ``n_frames`` is large.
           Do **not** pass one pinhole per frame here; that creates an ``n_frames × n_frames`` outer product.
           If you have a per-frame pose list, use ``project_kannala_brandt_diagonal`` instead.
@@ -151,10 +153,13 @@ def project_kannala_brandt_grid(
     assert all((pinhole.intrinsics.height == h and pinhole.intrinsics.width == w) for pinhole in pinholes_per_view), (
         "All pinhole cameras must have the same image size for batched Brown–Conrady projection."
     )
-    uv_filtered: Float[ndarray, "n_frames n_views n_points 2"] = filter_out_of_bounds(
-        uv_batch=uv_stack, xyz_cam_batch=xyz_stack_cam, h=h, w=w
-    )
-    return uv_filtered
+    for view_idx, pinhole in enumerate(pinholes_per_view):
+        view_uv: Float[ndarray, "n_frames n_points 2"] = uv_stack[:, view_idx]
+        kept: Bool[ndarray, "n_frames n_points"] = lens_field(pinhole).contains(xyz_stack_cam[:, view_idx]) & pixels_in_image(
+            view_uv.reshape(-1, 2), w, h
+        ).reshape(view_uv.shape[:2])
+        view_uv[~kept] = np.nan
+    return uv_stack
 
 
 def project_kannala_brandt_diagonal(
@@ -239,10 +244,10 @@ def project_kannala_brandt_diagonal(
 
     h: int = pinholes_per_frame[0].intrinsics.height
     w: int = pinholes_per_frame[0].intrinsics.width
-    uv_filtered: Float[ndarray, "n_frames n_points 2"] = filter_out_of_bounds(
-        uv_batch=uv[:, None, :, :], xyz_cam_batch=xyz_cam[:, None, :, :], h=h, w=w
-    )[:, 0, :, :]
-    return uv_filtered
+    for frame_idx in range(n_frames):
+        kept: Bool[ndarray, "n_points"] = lens_field(pinholes_per_frame[frame_idx]).contains(xyz_cam[frame_idx]) & pixels_in_image(uv[frame_idx], w, h)
+        uv[frame_idx, ~kept] = np.nan
+    return uv
 
 
 def kb_fold_angle(radial: Sequence[float], cap_rad: float) -> float:
@@ -263,25 +268,44 @@ def kb_fold_angle(radial: Sequence[float], cap_rad: float) -> float:
     return min(folds, default=cap_rad)
 
 
-def fisheye62_field(camera: Fisheye62Parameters, lens: KannalaBrandtDistortion) -> tuple[float, float]:
-    """The ray domain of ``camera``: (fold, cap). A ray at ``theta`` off the axis is inside when theta < fold and theta <= cap.
+@dataclass(frozen=True, slots=True)
+class LensField:
+    """The rays a Kannala-Brandt camera images: ``theta < fold_rad`` and ``theta <= cap_rad``, theta off the optical axis."""
 
-    With no ``max_half_field_rad`` the domain is the front hemisphere, cut at the polynomial's first fold (cap = pi/2).
-    With one, the polynomial is followed up to pi and the stated limit is the cap: a 195 degree lens keeps its rim rays.
+    fold_rad: float
+    """The model's own domain, exclusive: its polynomial's first fold, at most pi (KB4) or pi/2 (Fisheye62)."""
+    cap_rad: float
+    """The camera's stated field limit (``max_half_field_rad``), inclusive; pi when none is stated."""
+
+    def contains(self, xyz_cam: Float[ndarray, "*batch 3"]) -> Bool[ndarray, "*batch"]:
+        """Finite camera-frame points other than the origin whose ray lies in the field."""
+        radius: Float[ndarray, "*batch"] = np.hypot(xyz_cam[..., 0], xyz_cam[..., 1])
+        theta: Float[ndarray, "*batch"] = np.arctan2(radius, xyz_cam[..., 2])
+        finite: Bool[ndarray, "*batch"] = np.isfinite(xyz_cam).all(axis=-1)
+        return finite & ((radius > 0) | (xyz_cam[..., 2] > 0)) & (theta < self.fold_rad) & (theta <= self.cap_rad)
+
+
+def lens_field(camera: Fisheye62Parameters) -> LensField:
+    """The field of ``camera``, chosen from its coefficients as the lens viewer chooses it (``lens-viewer`` ``contract.rs``).
+
+    Only k1..k4 nonzero (k5 = k6 = p1 = p2 = 0) is KB4: its domain runs to the polynomial's first fold, at most pi, so a
+    lens wider than 180 degrees keeps its rim. Any other term makes it Fisheye62, whose domain is the front hemisphere
+    (below pi/2), up to the fold. A camera without a distortion is the zero-term KB4. The stated limit only narrows.
     """
-    if camera.max_half_field_rad is None:
-        return kb_fold_angle((lens.k1, lens.k2, lens.k3, lens.k4, lens.k5, lens.k6), float(np.pi / 2)), float(np.pi / 2)
-    return kb_fold_angle((lens.k1, lens.k2, lens.k3, lens.k4, lens.k5, lens.k6), float(np.pi)), camera.max_half_field_rad
+    lens: KannalaBrandtDistortion = camera.distortion or KannalaBrandtDistortion(k1=0.0, k2=0.0, k3=0.0, k4=0.0, k5=0.0, k6=0.0, p1=0.0, p2=0.0)
+    is_kb4: bool = lens.k5 == lens.k6 == lens.p1 == lens.p2 == 0.0
+    ceiling_rad: float = math.pi if is_kb4 else math.pi / 2
+    fold_rad: float = kb_fold_angle((lens.k1, lens.k2, lens.k3, lens.k4, lens.k5, lens.k6), ceiling_rad)
+    cap_rad: float = math.pi if camera.max_half_field_rad is None else camera.max_half_field_rad
+    return LensField(fold_rad=fold_rad, cap_rad=cap_rad)
 
 
 def project_fisheye62(xyz_cam: Float64[ndarray, "n 3"], camera: Fisheye62Parameters) -> Float64[ndarray, "n 2"]:
-    """Project Float64[n,3] camera metres to Float64[n,2] pixels, bounded by the lens's field (``fisheye62_field``).
+    """Project Float64[n,3] camera metres to Float64[n,2] pixels, bounded by the lens's field (``lens_field``).
 
-    The first radial derivative root bounds the monotonic field of view: past it the
-    polynomial folds and a ray can land back inside the image. A camera's
-    ``max_half_field_rad`` cuts the field further, and lets it pass 90 degrees. Call once
-    per camera with all frames flattened, so its bound is computed only once. Invalid
-    inputs, the origin, rays outside the field and pixels outside ``[0, W) x [0, H)`` become NaN.
+    Past the polynomial's first fold a ray can land back inside the image, so the field stops there; a camera's
+    ``max_half_field_rad`` narrows it further. Call once per camera with all frames flattened, so its field is computed
+    only once. Invalid inputs, the origin, rays outside the field and pixels outside ``[0, W) x [0, H)`` become NaN.
 
     Raises:
         ValueError: ``camera`` carries no KannalaBrandt distortion.
@@ -289,10 +313,9 @@ def project_fisheye62(xyz_cam: Float64[ndarray, "n 3"], camera: Fisheye62Paramet
     lens: KannalaBrandtDistortion | None = camera.distortion
     if lens is None:
         raise ValueError(f"{camera.name}: project_fisheye62 needs a KannalaBrandt distortion")
-    fold, cap = fisheye62_field(camera, lens)
+    valid: Bool[ndarray, "n"] = lens_field(camera).contains(xyz_cam)
     radius: Float64[ndarray, "n"] = np.hypot(xyz_cam[:, 0], xyz_cam[:, 1])
     theta: Float64[ndarray, "n"] = np.arctan2(radius, xyz_cam[:, 2])
-    valid: Bool[ndarray, "n"] = np.isfinite(xyz_cam).all(axis=1) & ((radius > 0) | (xyz_cam[:, 2] > 0)) & (theta < fold) & (theta <= cap)
     scale: Float64[ndarray, "n"] = np.divide(theta, radius, out=np.zeros_like(theta), where=radius > 0)
     normalized: Float64[ndarray, "n 2"] = xyz_cam[:, :2] * scale[:, None]
     normalized[~valid] = 0.0
@@ -302,39 +325,3 @@ def project_fisheye62(xyz_cam: Float64[ndarray, "n 3"], camera: Fisheye62Paramet
     valid &= pixels_in_image(pixels, intrinsics.width, intrinsics.height)
     pixels[~valid] = np.nan
     return pixels
-
-
-def unproject_fisheye62(pixels: Float64[ndarray, "n 2"], camera: Fisheye62Parameters, iterations: int = 20) -> Float64[ndarray, "n 3"]:
-    """Back-project Float64[n,2] pixels to unit rays Float64[n,3] in camera RDF, NaN where ``project_fisheye62`` would refuse.
-
-    Undoes the tangential terms by fixed-point iteration, then solves the radial polynomial for the angle by Newton's
-    method inside the lens's field (``fisheye62_field``); a pixel whose angle falls outside it, or outside the image, is NaN.
-
-    Raises:
-        ValueError: ``camera`` carries no KannalaBrandt distortion.
-    """
-    lens: KannalaBrandtDistortion | None = camera.distortion
-    if lens is None:
-        raise ValueError(f"{camera.name}: unproject_fisheye62 needs a KannalaBrandt distortion")
-    fold, cap = fisheye62_field(camera, lens)
-    intrinsics: Intrinsics = camera.intrinsics
-    valid: Bool[ndarray, "n"] = pixels_in_image(pixels, intrinsics.width, intrinsics.height)
-    distorted: Float64[ndarray, "n 2"] = (np.where(valid[:, None], pixels, 0.0) - [intrinsics.cx, intrinsics.cy]) / [intrinsics.fl_x, intrinsics.fl_y]
-    radial_point: Float64[ndarray, "n 2"] = distorted.copy()
-    no_radial: KannalaBrandtDistortion = KannalaBrandtDistortion(k1=0.0, k2=0.0, k3=0.0, k4=0.0, k5=0.0, k6=0.0, p1=lens.p1, p2=lens.p2)
-    for _ in range(iterations):
-        radial_point = distorted - (apply_radial_tangential_distortion(no_radial, radial_point) - radial_point)
-    theta_d: Float64[ndarray, "n"] = np.hypot(radial_point[:, 0], radial_point[:, 1])
-    # theta_d(theta) = theta + k1 theta^3 + ... + k6 theta^13, as a polynomial in theta, and its slope.
-    radial: np.polynomial.Polynomial = np.polynomial.Polynomial([0.0, 1.0, 0.0, lens.k1, 0.0, lens.k2, 0.0, lens.k3, 0.0, lens.k4, 0.0, lens.k5, 0.0, lens.k6])
-    radial_slope: np.polynomial.Polynomial = radial.deriv()
-    below_fold: float = float(np.nextafter(fold, 0.0))  # the slope is zero at the fold itself
-    theta: Float64[ndarray, "n"] = np.clip(theta_d, 0.0, below_fold)
-    for _ in range(iterations):
-        theta = np.clip(theta - (radial(theta) - theta_d) / radial_slope(theta), 0.0, below_fold)
-    residual: Float64[ndarray, "n"] = radial(theta) - theta_d
-    valid &= (np.abs(residual) < 1e-9) & (theta < fold) & (theta <= cap)
-    azimuth: Float64[ndarray, "n"] = np.arctan2(radial_point[:, 1], radial_point[:, 0])
-    rays: Float64[ndarray, "n 3"] = np.stack([np.sin(theta) * np.cos(azimuth), np.sin(theta) * np.sin(azimuth), np.cos(theta)], axis=1)
-    rays[~valid] = np.nan
-    return rays

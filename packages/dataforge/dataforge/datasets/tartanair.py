@@ -156,7 +156,7 @@ CAMERA_SETS: dict[CameraSet, tuple[TartanCamera, ...]] = {
 
 
 def calibration(camera: TartanCamera) -> PinholeWithDistortion:
-    """The camera's ``Pinhole`` with its distortion model and coefficients, as logged on its pinhole entity."""
+    """The camera's ``Pinhole`` with its distortion model, coefficients and field limit, as logged on its pinhole entity."""
     pinhole: rr.Pinhole = rr.Pinhole(
         image_from_camera=[[camera.fx, 0.0, camera.cx], [0.0, camera.fy, camera.cy], [0.0, 0.0, 1.0]],
         width=camera.width,
@@ -164,7 +164,7 @@ def calibration(camera: TartanCamera) -> PinholeWithDistortion:
         camera_xyz=rr.ViewCoordinates.RDF,
         image_plane_distance=0.1,
     )
-    return PinholeWithDistortion(pinhole, CameraDistortion(camera.model, np.array(camera.coefficients), max_half_field_rad=camera.max_half_field_rad))
+    return PinholeWithDistortion(pinhole, CameraDistortion(camera.model, np.array(camera.coefficients)), max_half_field_rad=camera.max_half_field_rad)
 
 
 def rig_poses(poses_ned: Float64[ndarray, "n 7"]) -> tuple[Float64[ndarray, "n 3"], Float64[ndarray, "n 4"]]:

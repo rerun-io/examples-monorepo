@@ -7,8 +7,9 @@ and its ``pinhole`` child a static ``Pinhole`` (``image_from_camera`` plus the
 transposed here — the one place that convention lives on the read side. A camera
 logged with distortion (``PinholeWithDistortion``) also carries the simplecv
 ``DistortionModel`` / ``DistortionCoefficients`` components on its ``pinhole`` child;
-``read_camera_models`` returns them alongside the pinhole, with the lens field limit (``MaxHalfFieldAngle``, or the
-legacy MSD ``distortion_valid_radius`` on the camera node, as ``atan(rpmax)``). ``camera_models_from_static_table`` decodes the static
+``read_camera_models`` returns them alongside the pinhole. Every reader sets the pinhole's lens field limit
+(``PinholeParameters.max_half_field_rad``) from ``MaxHalfFieldAngle`` on the ``pinhole`` child, whatever the model, or
+from the legacy MSD ``distortion_valid_radius`` on the camera node, as ``atan(rpmax)``. ``camera_models_from_static_table`` decodes the static
 columns whatever they come from: the catalog (``read_camera_models``) or a recording file
 (``read_camera_models_from_store``). ``read_lens`` reads MAMMA's Vicon radial lens, which dataforge logs as AnyValues
 cells on the camera node rather than as ``DistortionModel`` components.
@@ -25,16 +26,7 @@ from jaxtyping import Float64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 
-from simplecv.camera_parameters import (
-    MEI_CATALOG_MODELS,
-    Extrinsics,
-    Fisheye62Parameters,
-    Intrinsics,
-    KannalaBrandtDistortion,
-    MeiParameters,
-    PinholeParameters,
-    checked_max_half_field,
-)
+from simplecv.camera_parameters import MEI_CATALOG_MODELS, Extrinsics, Intrinsics, MeiParameters, PinholeParameters, checked_max_half_field
 from simplecv.rerun_custom_types import _DISTORTION_COEFF_COMPONENT as DISTORTION_COEFFICIENTS_COMPONENT
 from simplecv.rerun_custom_types import _DISTORTION_MODEL_COMPONENT as DISTORTION_MODEL_COMPONENT
 from simplecv.rerun_custom_types import _MAX_HALF_FIELD_COMPONENT as MAX_HALF_FIELD_COMPONENT
@@ -50,9 +42,6 @@ class CatalogDistortion:
     """The ``DistortionModel`` name, lower case, e.g. ``brown_conrady`` or ``kannala_brandt``."""
     coefficients: Float64[ndarray, " n"]
     """The ``DistortionCoefficients`` in that model's logged order (``rerun_custom_types.PinholeWithDistortion``)."""
-    max_half_field_rad: float | None = None
-    """The lens field limit off the optical axis, radians in (0, pi]: ``MaxHalfFieldAngle``, else ``atan`` of a positive
-    legacy MSD ``distortion_valid_radius``. None states no limit beyond the model's own, not that the model holds everywhere."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,28 +56,13 @@ class CatalogCameraCalibration:
     """The typed unified-sphere model when the distortion names one (``MEI_CATALOG_MODELS``), either name: read the
     model's focal here, not off ``pinhole``, which a unified-name camera states as the viewer's paraxial pinhole."""
 
-    def fisheye62(self) -> Fisheye62Parameters:
-        """The typed Kannala-Brandt camera, field limit included, for ``sensors.camera.fisheye62`` projection.
-
-        Raises:
-            ValueError: The camera's distortion is not ``kannala_brandt`` (``[k1..k6, p1, p2]``).
-        """
-        if self.distortion is None or self.distortion.model != "kannala_brandt":
-            raise ValueError(f"{self.pinhole.name}: fisheye62 needs a kannala_brandt distortion, got {self.distortion and self.distortion.model}")
-        k1, k2, k3, k4, k5, k6, p1, p2 = (float(value) for value in self.distortion.coefficients[:8])
-        return Fisheye62Parameters(
-            name=self.pinhole.name,
-            extrinsics=self.pinhole.extrinsics,
-            intrinsics=self.pinhole.intrinsics,
-            distortion=KannalaBrandtDistortion(k1=k1, k2=k2, k3=k3, k4=k4, k5=k5, k6=k6, p1=p1, p2=p2),
-            max_half_field_rad=self.distortion.max_half_field_rad,
-        )
 
 
 def read_camera_calibration(dataset: DatasetEntry, segment_id: str, camera_entities: Sequence[str]) -> dict[str, PinholeParameters]:
     """Read the static pinhole calibration of the given camera nodes.
 
-    Needs only the four calibration components: a camera's distortion components, complete or not, are not read.
+    Needs only the four calibration components: a camera's distortion components, complete or not, are not read. The
+    optional lens field limit is read onto ``PinholeParameters.max_half_field_rad``.
 
     Args:
         dataset: Catalog dataset entry.
@@ -99,7 +73,7 @@ def read_camera_calibration(dataset: DatasetEntry, segment_id: str, camera_entit
         Float64 pinhole parameters (RDF, ``cam_T_world``) keyed by camera entity path.
 
     Raises:
-        ValueError: If a camera lacks one of the four calibration components in this segment.
+        ValueError: If a camera lacks one of the four calibration components in this segment, or its field limit is malformed.
     """
     return {entity: model.pinhole for entity, model in _read_cameras(dataset, segment_id, camera_entities, with_distortion=False).items()}
 
@@ -168,6 +142,7 @@ def camera_models_from_static_table(
             name=entity.removeprefix("/world/").replace("/", "_"),
             intrinsics=Intrinsics(camera_conventions="RDF", k_matrix=image_from_camera, width=int(resolution_wh[0]), height=int(resolution_wh[1])),
             extrinsics=Extrinsics(cam_R_world=cam_R_world, cam_t_world=cam_t_world),
+            max_half_field_rad=_max_half_field(table, entity, where),
         )
         model_column: str = f"{entity}/pinhole:{DISTORTION_MODEL_COMPONENT}"
         distortion: CatalogDistortion | None = None
@@ -180,7 +155,6 @@ def camera_models_from_static_table(
                 distortion = CatalogDistortion(
                     model=str(model).lower(),
                     coefficients=static_value(f"{entity}/pinhole:{DISTORTION_COEFFICIENTS_COMPONENT}"),
-                    max_half_field_rad=_max_half_field(table, entity, where),
                 )
         mei: MeiParameters | None = None
         if distortion is not None and distortion.model in MEI_CATALOG_MODELS:
@@ -191,25 +165,52 @@ def camera_models_from_static_table(
     return calibration
 
 
+def _single_float64(table: pa.Table, column: str) -> float | None:
+    """The one float64 of a static component column, or None when the column is absent or holds no batch.
+
+    Raises:
+        ValueError: The column is not float64, or its batch is not exactly one non-null value; the message names it.
+    """
+    if column not in table.column_names:
+        return None
+    chunked: pa.ChunkedArray = table.column(column)
+    value_type: pa.DataType = chunked.type.value_type if pa.types.is_list(chunked.type) or pa.types.is_large_list(chunked.type) else chunked.type
+    if not pa.types.is_float64(value_type):
+        raise ValueError(f"{column}: expected float64, got {value_type}")
+    batches: list[object] = [batch for batch in chunked.to_pylist() if batch is not None]
+    if not batches:
+        return None
+    batch: object = batches[0]
+    values: list[object] = batch if isinstance(batch, list) else [batch]
+    value: object = values[0] if len(values) == 1 else None
+    if not isinstance(value, float):
+        raise ValueError(f"{column}: expected exactly one non-null value, got {values!r}")
+    return value
+
+
 def _max_half_field(table: pa.Table, entity: str, where: str) -> float | None:
     """Camera ``entity``'s field limit: ``MaxHalfFieldAngle`` on its pinhole, else ``atan`` of the legacy MSD radius.
 
-    The legacy ``distortion_valid_radius`` (basalt's ``rpmax``) bounds ``hypot(x, y) / z`` on the front branch, which is
-    ``theta <= atan(rpmax)``; a non-positive one means no limit, as in basalt.
+    The component must be exactly one non-null float64 in (0, pi]. The legacy ``distortion_valid_radius`` (basalt's
+    ``rpmax``) bounds ``hypot(x, y) / z`` on the front branch, which is ``theta <= atan(rpmax)``; it is used only when it
+    is one finite float64 above 0, as the lens viewer does (basalt's non-positive radius means no limit).
 
     Raises:
-        ValueError: The component is not finite radians in (0, pi], naming ``where``.
+        ValueError: The component is malformed or out of range, naming its column and ``where``.
     """
     column: str = f"{entity}/pinhole:{MAX_HALF_FIELD_COMPONENT}"
-    if column in table.column_names:
-        angle: object = first_valid_value(table.column(column), allow_none=True, component_name=column)
-        if angle is not None:
-            return checked_max_half_field(float(np.asarray(angle, dtype=np.float64).reshape(-1)[0]), f"{column} in {where}")
-    legacy: str = f"{entity}:distortion_valid_radius"
-    if legacy in table.column_names:
-        radius: object = first_valid_value(table.column(legacy), allow_none=True, component_name=legacy)
-        if radius is not None and (rpmax := float(np.asarray(radius, dtype=np.float64).reshape(-1)[0])) > 0.0:
-            return math.atan(rpmax)
+    try:
+        angle_rad: float | None = _single_float64(table, column)
+    except ValueError as error:
+        raise ValueError(f"{error} in {where}") from error
+    if angle_rad is not None:
+        return checked_max_half_field(angle_rad, f"{column} in {where}")
+    try:
+        rpmax: float | None = _single_float64(table, f"{entity}:distortion_valid_radius")
+    except ValueError:
+        return None  # a malformed legacy radius states no limit, as in the viewer
+    if rpmax is not None and math.isfinite(rpmax) and rpmax > 0.0:
+        return math.atan(rpmax)
     return None
 
 

@@ -190,16 +190,18 @@ bases written before the unified names keep their meaning; readers go through `M
 `CatalogCameraCalibration.mei`), which takes both.
 
 **Lens field limit.** A camera can carry one more optional component on its `pinhole` entity:
-`simplecv.components.MaxHalfFieldAngle`, one float64 in radians, in (0, π]. A ray (x, y, z) in camera RDF is inside
-the lens's field when `atan2(hypot(x, y), z) <= angle`; a ray outside it has no pixel. The limit does not depend on the
-model. A reader takes the smaller of it and the model's own domain (a polynomial fold, a sphere's edge). Writers and
-readers refuse a value that is not finite or not in (0, π]: such a value is degrees, a full field, or no field at all.
+`simplecv.components.MaxHalfFieldAngle`, exactly one non-null float64 in radians, in (0, π]. A ray (x, y, z) in camera
+RDF is inside the lens's field when `atan2(hypot(x, y), z) <= angle`; a ray outside it has no pixel. The limit belongs to
+the camera, not to its model: a plain pinhole with no distortion components can carry it too. A reader takes the
+smaller of it and the model's own domain (a polynomial fold, a sphere's edge, Fisheye62's front hemisphere); the limit
+only ever narrows the field. Writers and readers refuse a value that is not finite or not in (0, π] (degrees, a full
+field, or no field at all), and readers refuse a batch that is not one non-null float64.
 TartanAir's 195 degree fisheye states 97.5 degrees (π × 97.5 / 180). Because it is an angle, it can state a limit past
 90 degrees.
 - **Absent** means "no extra limit stated", not "the model holds everywhere". A recording written before this
   component existed may still have a limit the writer did not know how to state.
 - **MSD** (`distortion_valid_radius` on `cam_MM`, above) is the legacy form: when the component is absent and the
-  radius is positive, `simplecv.catalog_calibration` reads it as `atan(rpmax)`.
+  radius is finite and positive, `simplecv.catalog_calibration` reads it as `atan(rpmax)`. Otherwise it states no limit.
 - **Mei** (`mei_v3_unified` / `mei_v6_unified`) keeps its `half_field_rad` in the coefficients. Do not repeat it in
   this component.
 - **Aria**'s `valid_radius` is a circle in pixels, a mask on the image, not this cone of rays. Aria's own cone,

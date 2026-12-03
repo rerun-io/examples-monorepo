@@ -1,38 +1,58 @@
-"""The lens field limit (``simplecv.components.MaxHalfFieldAngle``): checked on write, read back typed, applied by projection."""
+"""The lens field limit (``simplecv.components.MaxHalfFieldAngle``): checked when made, read back strictly, applied by projection."""
 
 import math
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pytest
+from jaxtyping import Bool, Float64
+from numpy import ndarray
 
 rr = pytest.importorskip("rerun", reason="rerun-sdk is required by this test module")
 
-from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion  # noqa: E402
-from simplecv.catalog_calibration import CatalogCameraCalibration, read_camera_models_from_store  # noqa: E402
-from simplecv.rerun_custom_types import CameraDistortion, MaxHalfFieldAngleBatch, PinholeWithDistortion  # noqa: E402
-from simplecv.sensors.camera.fisheye62 import project_fisheye62, unproject_fisheye62  # noqa: E402
+from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, PinholeParameters  # noqa: E402
+from simplecv.catalog_calibration import CatalogCameraCalibration, camera_models_from_static_table, read_camera_models_from_store  # noqa: E402
+from simplecv.rerun_custom_types import MaxHalfFieldAngleBatch, PinholeWithDistortion  # noqa: E402
+from simplecv.sensors.camera.fisheye62 import project_fisheye62, project_kannala_brandt_diagonal, project_kannala_brandt_grid  # noqa: E402
 
 HALF_FIELD_RAD: float = 1.7016960206944713
 """97.5 degrees written out: TartanAir's 195 degree image circle."""
 SCALE: float = 1000 / (2 * HALF_FIELD_RAD)
 """Pixels per radian of the 1000 px equidistant fisheye."""
+ENTITY: str = "/world/rig_00/cam_00"
+COLUMN: str = f"{ENTITY}/pinhole:simplecv.components.MaxHalfFieldAngle"
+LEGACY_COLUMN: str = f"{ENTITY}:distortion_valid_radius"
+RPMAX: float = 2.7276372909545898
+"""MSD Reverb G2 cam0's basalt ``rpmax``: atan(rpmax) is about 1.219 rad (69.87 degrees)."""
 
 
-def _fisheye(name: str, max_half_field_rad: float | None) -> Fisheye62Parameters:
-    """TartanAir's zero-coefficient 195 degree equidistant fisheye, with or without its field limit."""
+def _fisheye(name: str, max_half_field_rad: float | None, coefficients: tuple[float, ...] = (0.0,) * 8) -> Fisheye62Parameters:
+    """A 1000 px equidistant fisheye at the origin, TartanAir's by default, with its coefficients ``[k1..k6, p1, p2]``."""
     return Fisheye62Parameters(
         name=name,
         extrinsics=Extrinsics(world_R_cam=np.eye(3), world_t_cam=np.zeros(3)),
         intrinsics=Intrinsics.from_focal_principal_point(camera_conventions="RDF", fl_x=SCALE, fl_y=SCALE, cx=499.5, cy=499.5, width=1000, height=1000),
-        distortion=KannalaBrandtDistortion(k1=0.0, k2=0.0, k3=0.0, k4=0.0, k5=0.0, k6=0.0, p1=0.0, p2=0.0),
+        distortion=KannalaBrandtDistortion(
+            k1=coefficients[0], k2=coefficients[1], k3=coefficients[2], k4=coefficients[3],
+            k5=coefficients[4], k6=coefficients[5], p1=coefficients[6], p2=coefficients[7],
+        ),
+        max_half_field_rad=max_half_field_rad,
+    )  # fmt: skip
+
+
+def _plain_pinhole(name: str, max_half_field_rad: float | None) -> PinholeParameters:
+    """A pinhole with no distortion at all."""
+    return PinholeParameters(
+        name=name,
+        extrinsics=Extrinsics(world_R_cam=np.eye(3), world_t_cam=np.zeros(3)),
+        intrinsics=Intrinsics.from_focal_principal_point(camera_conventions="RDF", fl_x=300.0, fl_y=300.0, cx=319.5, cy=239.5, width=640, height=480),
         max_half_field_rad=max_half_field_rad,
     )
 
 
-def _read_back(tmp_path: Path, cameras: dict[str, Fisheye62Parameters], legacy_radius: dict[str, float]) -> dict[str, CatalogCameraCalibration]:
-    import rerun.chunk as rrc
-
+def _record(tmp_path: Path, cameras: dict[str, Fisheye62Parameters | PinholeParameters], legacy_radius: dict[str, float]) -> Path:
+    """Write each camera's node and pinhole, and the legacy MSD radius on the given nodes, as dataforge does."""
     path: Path = tmp_path / "segment.rrd"
     with rr.RecordingStream("lens-field", recording_id="segment") as recording:
         recording.save(path)
@@ -41,78 +61,148 @@ def _read_back(tmp_path: Path, cameras: dict[str, Fisheye62Parameters], legacy_r
             rr.log(f"{entity}/pinhole", PinholeWithDistortion.from_camera(camera), static=True, recording=recording)
         for entity, radius in legacy_radius.items():
             rr.log(entity, rr.AnyValues(distortion_valid_radius=radius), static=True, recording=recording)
-    return read_camera_models_from_store(rrc.RrdReader(path).store(), list(cameras), str(path))
+    return path
+
+
+def _read(path: Path, entities: list[str]) -> dict[str, CatalogCameraCalibration]:
+    import rerun.chunk as rrc
+
+    return read_camera_models_from_store(rrc.RrdReader(path).store(), entities, str(path))
+
+
+def _static_table(tmp_path: Path) -> pa.Table:
+    """The static table of one camera without a field limit, for tests that set the limit columns by hand."""
+    import rerun.chunk as rrc
+
+    path: Path = _record(tmp_path, {ENTITY: _fisheye("cam_00", None)}, {})
+    return rrc.ChunkStore.from_chunks(list(rrc.RrdReader(path).stream())).reader(index=None).to_arrow_table()
+
+
+def _with_column(table: pa.Table, column: str, batch: list[float | None], value_type: pa.DataType) -> pa.Table:
+    """``table`` with ``column`` holding ``batch`` in its one row."""
+    array: pa.Array = pa.array([batch], type=pa.list_(value_type))
+    if column in table.column_names:
+        return table.set_column(table.column_names.index(column), column, array)
+    return table.append_column(column, array)
 
 
 def _ray(theta_deg: float, azimuth_deg: float) -> list[float]:
-    theta, azimuth = math.radians(theta_deg), math.radians(azimuth_deg)
-    return [math.sin(theta) * math.cos(azimuth), math.sin(theta) * math.sin(azimuth), math.cos(theta)]
+    theta_rad: float = math.radians(theta_deg)
+    azimuth_rad: float = math.radians(azimuth_deg)
+    return [math.sin(theta_rad) * math.cos(azimuth_rad), math.sin(theta_rad) * math.sin(azimuth_rad), math.cos(theta_rad)]
 
 
 def test_two_cameras_in_one_table_keep_their_own_limit_and_an_absent_one_stays_none(tmp_path: Path) -> None:
-    cameras: dict[str, Fisheye62Parameters] = {
+    cameras: dict[str, Fisheye62Parameters | PinholeParameters] = {
         "/world/rig_00/cam_00": _fisheye("cam_00", HALF_FIELD_RAD),
         "/world/rig_00/cam_01": _fisheye("cam_01", 1.2),
         "/world/rig_00/cam_02": _fisheye("cam_02", None),
     }
-    models = _read_back(tmp_path, cameras, {})
-    limits = {entity: model.distortion.max_half_field_rad for entity, model in models.items() if model.distortion is not None}
+    models: dict[str, CatalogCameraCalibration] = _read(_record(tmp_path, cameras, {}), list(cameras))
+    limits: dict[str, float | None] = {entity: model.pinhole.max_half_field_rad for entity, model in models.items()}
     assert limits == {"/world/rig_00/cam_00": HALF_FIELD_RAD, "/world/rig_00/cam_01": 1.2, "/world/rig_00/cam_02": None}  # float64: exact
-    assert models["/world/rig_00/cam_00"].fisheye62().max_half_field_rad == HALF_FIELD_RAD
 
 
-def test_a_legacy_msd_radius_reads_as_its_angle_and_the_component_wins_over_it(tmp_path: Path) -> None:
-    rpmax: float = 2.7276372909545898  # MSD Reverb G2 cam0, basalt's rpmax: about 69.87 degrees
-    cameras = {"/world/rig_00/cam_00": _fisheye("cam_00", None), "/world/rig_00/cam_01": _fisheye("cam_01", 1.0), "/world/rig_00/cam_02": _fisheye("cam_02", None)}
-    models = _read_back(tmp_path, cameras, {"/world/rig_00/cam_00": rpmax, "/world/rig_00/cam_01": rpmax, "/world/rig_00/cam_02": 0.0})
-    legacy = models["/world/rig_00/cam_00"].distortion
-    assert legacy is not None and legacy.max_half_field_rad == pytest.approx(math.atan(rpmax), abs=1e-15)
-    assert math.tan(legacy.max_half_field_rad) == pytest.approx(rpmax, rel=1e-15)
-    explicit = models["/world/rig_00/cam_01"].distortion
-    assert explicit is not None and explicit.max_half_field_rad == 1.0
-    no_limit = models["/world/rig_00/cam_02"].distortion  # basalt: a non-positive rpmax means no limit
-    assert no_limit is not None and no_limit.max_half_field_rad is None
+def test_a_plain_pinhole_without_distortion_carries_its_limit_through_a_recording(tmp_path: Path) -> None:
+    model: CatalogCameraCalibration = _read(_record(tmp_path, {ENTITY: _plain_pinhole("cam_00", 1.2)}, {}), [ENTITY])[ENTITY]
+    assert model.distortion is None
+    assert model.pinhole.max_half_field_rad == 1.2
+
+
+def test_a_legacy_msd_radius_reads_as_its_angle(tmp_path: Path) -> None:
+    model: CatalogCameraCalibration = _read(_record(tmp_path, {ENTITY: _fisheye("cam_00", None)}, {ENTITY: RPMAX}), [ENTITY])[ENTITY]
+    angle_rad: float | None = model.pinhole.max_half_field_rad
+    assert angle_rad is not None
+    assert angle_rad == pytest.approx(math.atan(RPMAX), abs=1e-15)
+    assert math.tan(angle_rad) == pytest.approx(RPMAX, rel=1e-15)
+
+
+def test_the_component_wins_over_a_legacy_msd_radius_even_when_it_is_wider(tmp_path: Path) -> None:
+    # 1.5 rad is wider than atan(RPMAX) ~ 1.219 rad: a reader that took the smaller of the two would return 1.219.
+    model: CatalogCameraCalibration = _read(_record(tmp_path, {ENTITY: _fisheye("cam_00", 1.5)}, {ENTITY: RPMAX}), [ENTITY])[ENTITY]
+    assert model.pinhole.max_half_field_rad == 1.5
+
+
+@pytest.mark.parametrize("rpmax", [math.inf, 0.0, -1.0])
+def test_a_legacy_radius_that_is_not_finite_and_positive_states_no_limit(rpmax: float, tmp_path: Path) -> None:
+    table: pa.Table = _with_column(_static_table(tmp_path), LEGACY_COLUMN, [rpmax], pa.float64())
+    assert camera_models_from_static_table(table, [ENTITY], "test")[ENTITY].pinhole.max_half_field_rad is None
+
+
+@pytest.mark.parametrize(
+    ("batch", "value_type"),
+    [
+        ([97.5], pa.float64()),  # degrees
+        ([2 * math.pi], pa.float64()),
+        ([0.0], pa.float64()),
+        ([-0.1], pa.float64()),
+        ([math.nan], pa.float64()),
+        ([math.inf], pa.float64()),
+        ([1.2], pa.float32()),
+        ([1.2, 99.0], pa.float64()),
+        ([1.2, None], pa.float64()),
+        ([None], pa.float64()),
+        ([], pa.float64()),
+    ],
+)
+def test_a_malformed_component_is_refused_on_read_naming_its_column(batch: list[float | None], value_type: pa.DataType, tmp_path: Path) -> None:
+    table: pa.Table = _with_column(_static_table(tmp_path), COLUMN, batch, value_type)
+    with pytest.raises(ValueError, match="cam_00/pinhole:simplecv.components.MaxHalfFieldAngle"):
+        camera_models_from_static_table(table, [ENTITY], "test")
 
 
 @pytest.mark.parametrize("angle", [97.5, 2 * math.pi, math.radians(195.0), 0.0, -0.1, math.nan, math.inf])
-def test_an_angle_outside_zero_to_pi_is_refused_on_write(angle: float) -> None:
+def test_an_angle_outside_zero_to_pi_is_refused_when_it_is_made(angle: float) -> None:
     with pytest.raises(ValueError, match=r"\(0, pi\]"):
         MaxHalfFieldAngleBatch(angle)
     with pytest.raises(ValueError, match=r"\(0, pi\]"):
-        CameraDistortion("kannala_brandt", np.zeros(8), max_half_field_rad=angle).as_component_batches()
+        PinholeWithDistortion(rr.Pinhole(focal_length=300.0, width=640, height=480), None, max_half_field_rad=angle)
     with pytest.raises(ValueError, match=r"\(0, pi\]"):
         _fisheye("bad", angle)
+    with pytest.raises(ValueError, match=r"\(0, pi\]"):
+        _plain_pinhole("bad", angle)
 
 
 def test_pi_is_the_widest_limit_allowed() -> None:
     assert MaxHalfFieldAngleBatch(math.pi).as_arrow_array().to_pylist() == [math.pi]
 
 
-def test_the_capped_camera_keeps_a_95_degree_ray_and_drops_a_100_degree_diagonal_both_ways(tmp_path: Path) -> None:
-    models = _read_back(tmp_path, {"/world/rig_00/cam_00": _fisheye("cam_00", HALF_FIELD_RAD), "/world/rig_00/cam_01": _fisheye("cam_01", None)}, {})
-    capped: Fisheye62Parameters = models["/world/rig_00/cam_00"].fisheye62()
-    uncapped: Fisheye62Parameters = models["/world/rig_00/cam_01"].fisheye62()
-    rays = np.array([_ray(95.0, 0.0), _ray(100.0, 45.0)])
-
-    pixels = project_fisheye62(rays, capped)
-    np.testing.assert_allclose(pixels[0], [499.5 + SCALE * math.radians(95.0), 499.5], atol=1e-9)  # 487.2 px off centre
-    assert np.isnan(pixels[1]).all()  # 100 deg: past the image circle, though its pixel (~862, ~862) is inside the frame
-
-    diagonal_pixel = 499.5 + SCALE * math.radians(100.0) / math.sqrt(2.0)
-    back = unproject_fisheye62(np.array([pixels[0], [diagonal_pixel, diagonal_pixel]]), capped)
-    np.testing.assert_allclose(back[0], rays[0], atol=1e-12)
-    assert np.isnan(back[1]).all()
-
-    # Without a stated limit the model's own domain (the front hemisphere) holds: neither ray projects.
-    assert np.isnan(project_fisheye62(rays, uncapped)).all()
-    assert np.isnan(unproject_fisheye62(np.array([pixels[0]]), uncapped)).all()
+ZERO_TERMS: tuple[float, ...] = (0.0,) * 8
+TANGENTIAL: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0005, -0.0004)
+TIGHT_FOLD: tuple[float, ...] = (-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+"""theta_d = theta - theta^3 folds at sqrt(1/3) rad, about 33.2 degrees."""
 
 
-def test_unprojection_inverts_projection_inside_the_field_with_distortion() -> None:
-    camera = _fisheye("cam_00", HALF_FIELD_RAD)
-    camera.distortion = KannalaBrandtDistortion(k1=0.02, k2=-0.003, k3=0.0002, k4=0.0, k5=0.0, k6=0.0, p1=0.0005, p2=-0.0004)
-    rays = np.array([_ray(theta, azimuth) for theta in (0.0, 10.0, 60.0, 89.0, 94.0) for azimuth in (45.0, 135.0, 250.0)])
-    pixels = project_fisheye62(rays, camera)
-    assert np.isfinite(pixels).all()  # diagonal azimuths keep the widened 94 deg rays inside the 1000 px frame
-    back = unproject_fisheye62(pixels, camera)
-    np.testing.assert_allclose(back, rays, atol=1e-9)
+@pytest.mark.parametrize(
+    ("coefficients", "max_half_field_rad", "theta_deg", "azimuth_deg", "accepted"),
+    [
+        (ZERO_TERMS, None, 95.0, 0.0, True),  # KB4: its domain runs past 90 degrees
+        (ZERO_TERMS, HALF_FIELD_RAD, 95.0, 0.0, True),
+        (ZERO_TERMS, None, 100.0, 45.0, True),  # pixel ~ (862, 862): inside the frame
+        (ZERO_TERMS, HALF_FIELD_RAD, 100.0, 45.0, False),  # the cap drops it
+        (TANGENTIAL, HALF_FIELD_RAD, 94.0, 0.0, False),  # Fisheye62: front hemisphere only; the wide cap does not widen it
+        (TANGENTIAL, HALF_FIELD_RAD, 89.0, 0.0, True),
+        (TIGHT_FOLD, HALF_FIELD_RAD, 40.0, 0.0, False),  # the fold (33.2 deg) wins over the 97.5 deg cap
+        (TIGHT_FOLD, HALF_FIELD_RAD, 30.0, 0.0, True),
+    ],
+)
+def test_the_field_follows_the_model_and_the_cap_only_narrows_it(
+    coefficients: tuple[float, ...], max_half_field_rad: float | None, theta_deg: float, azimuth_deg: float, accepted: bool
+) -> None:
+    """The expected answers follow the lens viewer's rule (``contract.rs``): KB4 runs to its fold, up to pi; Fisheye62 runs to
+    its fold, below pi/2; the stated limit cuts either. The checked grid and diagonal projections agree with ``project_fisheye62``."""
+    camera: Fisheye62Parameters = _fisheye("cam", max_half_field_rad, coefficients)
+    point: Float64[ndarray, "1 3"] = np.array([_ray(theta_deg, azimuth_deg)])
+    pixels: Float64[ndarray, "1 2"] = project_fisheye62(point, camera)
+    grid: Float64[ndarray, "1 1 1 2"] = project_kannala_brandt_grid(point[None], [camera])
+    diagonal: Float64[ndarray, "1 1 2"] = project_kannala_brandt_diagonal(point[None], [camera])
+    kept: Bool[ndarray, "3"] = np.array([np.isfinite(pixels).all(), np.isfinite(grid).all(), np.isfinite(diagonal).all()])
+    assert kept.tolist() == [accepted] * 3
+    if accepted:
+        np.testing.assert_allclose(grid[0, 0], pixels, atol=1e-9)
+        np.testing.assert_allclose(diagonal[0], pixels, atol=1e-9)
+
+
+def test_a_95_degree_ray_lands_where_the_equidistant_model_puts_it() -> None:
+    pixels: Float64[ndarray, "1 2"] = project_fisheye62(np.array([_ray(95.0, 0.0)]), _fisheye("cam", HALF_FIELD_RAD))
+    np.testing.assert_allclose(pixels[0], [986.6794871794872, 499.5], atol=1e-9)  # 499.5 + 1000 * 95 / 195

@@ -340,7 +340,7 @@ def write_body_mesh(recording: rr.RecordingStream, sequence: Sequence, clock: Cl
 
 def projected(sequence: Sequence, person: PersonTrack, clock: Clock) -> Iterator[tuple[tuple[int, int], Float32[ndarray, "t 133 2"]]]:
     """``person``'s COCO-133 keypoints through every camera's full lens, in stored pixels, one camera at a time.
-
+    The GoPros project through the very lens base logs (``project_fisheye62``: rays outside its field (``lens_field``) and pixels off the image give
     The GoPros project through the very lens base logs (``project_fisheye62``: its fold bound, rear rays and the image edge give
     NaN); only the 17 shipped COCO slots are projected, the rest stay NaN.
     """
