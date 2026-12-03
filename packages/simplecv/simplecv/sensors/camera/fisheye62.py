@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 
 import numpy as np
 from einops import rearrange
@@ -244,9 +244,18 @@ def project_kannala_brandt_diagonal(
 
     h: int = pinholes_per_frame[0].intrinsics.height
     w: int = pinholes_per_frame[0].intrinsics.width
+    # One field per distinct lens: lens_field solves for the polynomial's fold, and the frames usually share one lens.
+    fields: dict[tuple[float, ...], LensField] = {}
+    in_field: Bool[ndarray, "n_frames n_points"] = np.zeros(xyz_cam.shape[:2], dtype=np.bool_)
     for frame_idx in range(n_frames):
-        kept: Bool[ndarray, "n_points"] = lens_field(pinholes_per_frame[frame_idx]).contains(xyz_cam[frame_idx]) & pixels_in_image(uv[frame_idx], w, h)
-        uv[frame_idx, ~kept] = np.nan
+        pinhole: Fisheye62Parameters = pinholes_per_frame[frame_idx]
+        lens: KannalaBrandtDistortion | None = pinhole.distortion
+        key: tuple[float, ...] = (*(() if lens is None else astuple(lens)), -1.0 if pinhole.max_half_field_rad is None else pinhole.max_half_field_rad)
+        if key not in fields:
+            fields[key] = lens_field(pinhole)
+        in_field[frame_idx] = fields[key].contains(xyz_cam[frame_idx])
+    kept: Bool[ndarray, "n_frames n_points"] = in_field & pixels_in_image(uv.reshape(-1, 2), w, h).reshape(in_field.shape)
+    uv[~kept] = np.nan
     return uv
 
 
@@ -316,9 +325,8 @@ def project_fisheye62(xyz_cam: Float64[ndarray, "n 3"], camera: Fisheye62Paramet
     valid: Bool[ndarray, "n"] = lens_field(camera).contains(xyz_cam)
     radius: Float64[ndarray, "n"] = np.hypot(xyz_cam[:, 0], xyz_cam[:, 1])
     theta: Float64[ndarray, "n"] = np.arctan2(radius, xyz_cam[:, 2])
-    scale: Float64[ndarray, "n"] = np.divide(theta, radius, out=np.zeros_like(theta), where=radius > 0)
-    normalized: Float64[ndarray, "n 2"] = xyz_cam[:, :2] * scale[:, None]
-    normalized[~valid] = 0.0
+    scale: Float64[ndarray, "n"] = np.divide(theta, radius, out=np.zeros_like(theta), where=valid & (radius > 0))
+    normalized: Float64[ndarray, "n 2"] = np.where(valid[:, None], xyz_cam[:, :2], 0.0) * scale[:, None]  # no inf * 0 off the field
     distorted: Float64[ndarray, "n 2"] = apply_radial_tangential_distortion(lens, normalized)
     intrinsics: Intrinsics = camera.intrinsics
     pixels: Float64[ndarray, "n 2"] = distorted * [intrinsics.fl_x, intrinsics.fl_y] + [intrinsics.cx, intrinsics.cy]

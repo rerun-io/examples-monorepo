@@ -19,7 +19,7 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 if TYPE_CHECKING:
-    from dataforge.datasets.tartanair import CameraSet
+    from dataforge.datasets.tartanair import CameraSet, TartanCamera
 
 
 def test_download_lands_only_the_trajectory_members_from_the_pinned_zips_and_resumes(
@@ -108,7 +108,7 @@ def test_only_the_fisheye_pinholes_state_the_lens_field_limit(camera_set: Camera
     from dataforge.datasets.tartanair import CAMERA_SETS, calibration
 
     path: Path = tmp_path / "calibration.rrd"
-    cameras = CAMERA_SETS[camera_set]
+    cameras: tuple[TartanCamera, ...] = CAMERA_SETS[camera_set]
     with rr.RecordingStream("tartanair-test", recording_id="t") as recording:
         recording.save(path)
         for index, camera in enumerate(cameras):

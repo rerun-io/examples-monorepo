@@ -1,5 +1,6 @@
 """Camera projection helpers for the Brown–Conrady distortion model."""
 
+import math
 import os
 import warnings
 from collections.abc import Sequence
@@ -7,7 +8,7 @@ from collections.abc import Sequence
 import cv2
 import numpy as np
 from einops import rearrange
-from jaxtyping import Float
+from jaxtyping import Bool, Float
 from numpy import ndarray
 
 from simplecv.camera_parameters import BrownConradyDistortion, PinholeParameters
@@ -358,6 +359,8 @@ def project_brown_conrady_grid(
             h=pinhole.intrinsics.height,
             w=pinhole.intrinsics.width,
         )
+        if pinhole.max_half_field_rad is not None:
+            uv_stack[:, view_idx][outside_field(xyz_stack_cam[:, view_idx], pinhole.max_half_field_rad)] = np.nan
     return uv_stack
 
 
@@ -439,4 +442,18 @@ def project_brown_conrady_diagonal(
     uv_filtered: Float[ndarray, "n_frames n_points 2"] = filter_out_of_bounds(
         uv_batch=uv[:, None, :, :], xyz_cam_batch=xyz_cam[:, None, :, :], h=h, w=w
     )[:, 0, :, :]
+    caps_rad: Float[ndarray, "n_frames 1"] = np.array(
+        [[math.inf if pinholes_per_frame[idx].max_half_field_rad is None else pinholes_per_frame[idx].max_half_field_rad] for idx in range(n_frames)]
+    )
+    uv_filtered[outside_field(xyz_cam, caps_rad)] = np.nan
     return uv_filtered
+
+
+def outside_field(xyz_cam: Float[ndarray, "*batch 3"], max_half_field_rad: float | Float[ndarray, "..."]) -> Bool[ndarray, "*batch"]:
+    """Points whose ray lies past the camera's field limit: atan2(hypot(x, y), z) > max_half_field_rad.
+
+    The limit (``PinholeParameters.max_half_field_rad``) only narrows: the image bounds and the front-of-camera test still
+    apply. ``max_half_field_rad`` broadcasts against the batch shape (inf for a camera without a limit).
+    """
+    theta_rad: Float[ndarray, "*batch"] = np.arctan2(np.hypot(xyz_cam[..., 0], xyz_cam[..., 1]), xyz_cam[..., 2])
+    return theta_rad > max_half_field_rad

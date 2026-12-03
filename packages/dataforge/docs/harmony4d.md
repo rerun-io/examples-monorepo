@@ -102,7 +102,8 @@ glasses were synchronised by the authors.
 - **2D.** No measured COCO 2D is shipped. `projections` holds `coco133_xyz` projected through each full lens model per person,
   `<pinhole>/coco133_uv_projected/person_NN`, with `property:projections:{derived_from,camera_model,calibration_source}`; plus
   the shipped person boxes. The GoPros project through the very Kannala-Brandt lens `base` logs (simplecv `project_fisheye62`:
-  rays behind the camera, past the lens fold or outside the image are NaN); the Aria cameras through each frame's FISHEYE624
+  rays outside the lens's field (`lens_field`: the polynomial's fold, the model's own domain and any stated field limit) or
+  outside the image are NaN); the Aria cameras through each frame's FISHEYE624
   in the upright image, inside projectaria-tools' Gen1 cone (1.0 rad rgb, 1.4 rad slam) and valid radius (scaled to 1408 px).
 - **Fisheye rule.** Both lens models are fisheye (a pinhole is off by up to ~500 px at a GoPro's corners), so camera panes show
   the video, projected keypoints and boxes, and the meshes stay in 3D.

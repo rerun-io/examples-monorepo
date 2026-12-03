@@ -14,6 +14,7 @@ rr = pytest.importorskip("rerun", reason="rerun-sdk is required by this test mod
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, PinholeParameters  # noqa: E402
 from simplecv.catalog_calibration import CatalogCameraCalibration, camera_models_from_static_table, read_camera_models_from_store  # noqa: E402
 from simplecv.rerun_custom_types import MaxHalfFieldAngleBatch, PinholeWithDistortion  # noqa: E402
+from simplecv.sensors.camera.brown_conrady import project_brown_conrady_diagonal, project_brown_conrady_grid  # noqa: E402
 from simplecv.sensors.camera.fisheye62 import project_fisheye62, project_kannala_brandt_diagonal, project_kannala_brandt_grid  # noqa: E402
 
 HALF_FIELD_RAD: float = 1.7016960206944713
@@ -206,3 +207,16 @@ def test_the_field_follows_the_model_and_the_cap_only_narrows_it(
 def test_a_95_degree_ray_lands_where_the_equidistant_model_puts_it() -> None:
     pixels: Float64[ndarray, "1 2"] = project_fisheye62(np.array([_ray(95.0, 0.0)]), _fisheye("cam", HALF_FIELD_RAD))
     np.testing.assert_allclose(pixels[0], [986.6794871794872, 499.5], atol=1e-9)  # 499.5 + 1000 * 95 / 195
+
+
+@pytest.mark.parametrize(("max_half_field_rad", "kept"), [(None, [True, True]), (1.0, [True, False])])
+def test_a_pinhole_limit_cuts_the_brown_conrady_projections_too(max_half_field_rad: float | None, kept: list[bool]) -> None:
+    """A 1.0 rad (57.3 deg) limit keeps a 50 deg ray and drops a 60 deg one, though both land inside the 640 x 480 image."""
+    camera: PinholeParameters = _plain_pinhole("cam", max_half_field_rad)
+    camera.intrinsics = Intrinsics.from_focal_principal_point(camera_conventions="RDF", fl_x=150.0, fl_y=150.0, cx=319.5, cy=239.5, width=640, height=480)
+    camera.compute_projection_matrix()
+    points: Float64[ndarray, "1 2 3"] = np.array([[_ray(50.0, 0.0), _ray(60.0, 0.0)]])
+    grid: Float64[ndarray, "1 1 2 2"] = project_brown_conrady_grid(points, [camera])
+    diagonal: Float64[ndarray, "1 2 2"] = project_brown_conrady_diagonal(points, [camera])
+    assert np.isfinite(grid[0, 0]).all(axis=1).tolist() == kept
+    assert np.isfinite(diagonal[0]).all(axis=1).tolist() == kept
