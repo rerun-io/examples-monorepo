@@ -189,9 +189,10 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
 
 def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
     """A double-click on the image drawn on the lens surface turns the eye to the clicked point and moves it to 1.5 times
-    the image's bounding radius (Rerun's focus rule, which needs the image's 3D bounds). The 180-degree lens at distance 1
-    draws a half sphere: bounds [-1, 1] x [-1, 1] x [0, 1], centre-to-corner 1.5 m, so the eye ends 2.25 m from the
-    clicked point (it starts 7.6 m away)."""
+    the image's bounding radius (Rerun's focus rule, which needs the image's 3D bounds). The zero-term KB4 lens (f = 50,
+    centre 99.5) at distance 1 puts the image's corners 99.5 * sqrt(2) / 50 = 2.814 rad (161 degrees) off the axis, behind
+    the camera: bounds [-1, 1] x [-1, 1] x [cos 2.814, 1], centre-to-corner sqrt(1 + 1 + (1 - cos 2.814)^2 / 4), so the eye
+    ends 1.5 times that, 2.575 m, from the clicked point (it starts 7.6 m away)."""
     import math
 
     from canonical_viewer.pixels import ViewerUi
@@ -227,4 +228,6 @@ def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer
 
     assert any("/world/cam/image" in item for item in selected), f"the double-click did not hit the image: {selected}"
     distance: float = math.dist(eye["position"], eye["look_target"])
-    assert abs(distance - 2.25) < 0.05, f"the eye is {distance:.2f} m from the image, not 1.5 x its bounding radius (2.25 m)"
+    corner: float = math.hypot(99.5, 99.5) / 50.0
+    expected: float = 1.5 * math.sqrt(2.0 + (1.0 - math.cos(corner)) ** 2 / 4.0)
+    assert abs(distance - expected) < 0.05, f"the eye is {distance:.2f} m from the image, not 1.5 x its bounding radius ({expected:.2f} m)"
