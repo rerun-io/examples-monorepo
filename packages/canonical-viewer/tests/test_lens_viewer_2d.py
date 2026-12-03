@@ -412,22 +412,29 @@ def screen_map(shot: UInt8[np.ndarray, "h w 3"], lens: Lens, x_range: tuple[int,
 
 
 class Runs:
-    """One viewer per lens; each pass opens its own recording there and is run once, shared by the tests."""
+    """One viewer at a time, for the lens under test; each pass opens its own recording there and is run once.
+
+    The tests are grouped by lens (``scope="module"`` on the ``lens`` parameter), so a lens's viewer is closed before the
+    next lens's opens: one viewer holds GPU memory at a time, not one per lens.
+    """
 
     def __init__(self, binary: Path, root: Path, stack: contextlib.ExitStack) -> None:
         self.binary: Path = binary
         self.root: Path = root
         self.stack: contextlib.ExitStack = stack
-        self.viewers: dict[str, tuple[ViewerClient, ViewerUi]] = {}
+        self.current: tuple[str, ViewerClient, ViewerUi, contextlib.ExitStack] | None = None
         self.results: dict[tuple[str, str], PassResult] = {}
         self.report: dict[str, Json] = {"binary": str(binary), "calibration": {}}
 
     def viewer(self, lens: Lens) -> tuple[ViewerClient, ViewerUi]:
-        if lens.name not in self.viewers:
-            viewer: ViewerClient = self.stack.enter_context(spawn_viewer(self.binary, self.root / f"state-{lens.name}"))
-            ui: ViewerUi = self.stack.enter_context(ViewerUi(self.binary, viewer))
-            self.viewers[lens.name] = (viewer, ui)
-        return self.viewers[lens.name]
+        if self.current is None or self.current[0] != lens.name:
+            if self.current is not None:
+                self.current[3].close()
+            own: contextlib.ExitStack = self.stack.enter_context(contextlib.ExitStack())
+            viewer: ViewerClient = own.enter_context(spawn_viewer(self.binary, self.root / f"state-{lens.name}"))
+            ui: ViewerUi = own.enter_context(ViewerUi(self.binary, viewer))
+            self.current = (lens.name, viewer, ui, own)
+        return self.current[1], self.current[2]
 
     def scene(self, lens: Lens, pass_name: str) -> Path:
         path: Path = self.root / f"{lens.name}-{pass_name}.rrd"
@@ -604,7 +611,7 @@ def drawn_centre(mask: Bool[np.ndarray, "h w"], screen: ScreenMap) -> Float64[np
     return screen.to_image(pixel_centres(mask).mean(axis=0)[None])[0]
 
 
-@pytest.mark.parametrize("lens", lens_params([*WIDE, "kb4-aniso-rub"]))
+@pytest.mark.parametrize("lens", lens_params([*WIDE, "kb4-aniso-rub"]), scope="module")
 def test_1_points_land_on_the_lens_pixel_and_outside_points_draw_nothing(runs: Runs, lens: Lens) -> None:
     """Case 1 (and 11 for kb4-aniso-rub, 12 for the 600 m point): each point's centroid within 0.5 px of the oracle,
     including 89, 91 and 95 degrees on the wide lenses; the point outside the field draws no pixel anywhere."""
@@ -634,7 +641,7 @@ def test_1_points_land_on_the_lens_pixel_and_outside_points_draw_nothing(runs: R
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_2_line_strips_follow_the_lens_curve_and_stop_at_the_field(runs: Runs, lens: Lens) -> None:
     """Case 2: two-vertex segments (a straight bar, a line receding from 0.1 m to 20 m, a line from 2 m in front to 2 m
     behind the camera). Every oracle sample has a drawn pixel within 1 px and every drawn pixel lies within 2.5 px of the
@@ -667,7 +674,7 @@ def test_2_line_strips_follow_the_lens_curve_and_stop_at_the_field(runs: Runs, l
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_3_boxes_wire_edges_and_solid_silhouettes_match_the_lens(runs: Runs, lens: Lens) -> None:
     """Case 3: the solid boxes' silhouettes (one with a face at the lens's wide angle) within 1 px of the inverse-ray
     reference; the wire box's 12 edges as for lines."""
@@ -691,7 +698,7 @@ def test_3_boxes_wire_edges_and_solid_silhouettes_match_the_lens(runs: Runs, len
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_4_ellipsoid_and_long_capsule_silhouettes_bend_with_the_lens(runs: Runs, lens: Lens) -> None:
     """Case 4: a solid ellipsoid and a long solid capsule (the capsule's sides are lens curves) within 1 px of the
     inverse-ray reference."""
@@ -709,7 +716,7 @@ def test_4_ellipsoid_and_long_capsule_silhouettes_bend_with_the_lens(runs: Runs,
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_5_each_arrow_has_one_head_and_its_tip_on_the_lens_pixel(runs: Runs, lens: Lens) -> None:
     """Case 5: an arrow cut into pieces for the lens keeps exactly one head (one place along the shaft where the drawing
     is wider than the shaft), and its tip is within 1 px of the oracle's end point."""
@@ -752,7 +759,7 @@ def test_5_each_arrow_has_one_head_and_its_tip_on_the_lens_pixel(runs: Runs, len
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 @pytest.mark.xfail(strict=True, reason="large Mesh3D triangles are not refined in lens views: phase 2 (plan section 4)")
 def test_6a_a_big_slanted_triangle_matches_the_lens(runs: Runs, lens: Lens) -> None:
     """Case 6, first half: a big slanted triangle within 1 px of the inverse-ray reference (its edges are lens curves)."""
@@ -766,7 +773,7 @@ def test_6a_a_big_slanted_triangle_matches_the_lens(runs: Runs, lens: Lens) -> N
     )
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_6b_a_triangle_with_a_corner_behind_the_camera_draws_no_shard(runs: Runs, lens: Lens) -> None:
     """Case 6, second half: a triangle with one corner behind the camera draws nothing more than 1.5 px (one
     anti-aliased pixel) outside its true visible region (no shard; missing parts are allowed: a triangle with a corner
@@ -785,7 +792,7 @@ def test_6b_a_triangle_with_a_corner_behind_the_camera_draws_no_shard(runs: Runs
     assert spill <= 1.5, f"{lens.name}: drawn up to {spill:.1f} px outside its visible region (a shard)"
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_7_a_point_in_front_of_a_mesh_shows_and_wins_the_click_a_point_behind_is_hidden(runs: Runs, lens: Lens) -> None:
     """Case 7: real 3D depth. The front point (1.2 m, green) is seen over the 2 m square and a click on it selects it;
     the back point (3 m, red) is hidden by the square."""
@@ -806,7 +813,7 @@ def test_7_a_point_in_front_of_a_mesh_shows_and_wins_the_click_a_point_behind_is
     assert ours == [("/world/occ_points", 0)], f"{lens.name}: clicking the front point selected {click}"
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_8_2d_content_is_not_moved(runs: Runs, lens: Lens) -> None:
     """Case 8: the Points2D control dots fit one affine map (residual 0.3 px), and the image's edges sit where that map
     puts (0, 0) and (W, H), within 1 px: 2D content is drawn as stock draws it, under the 3D content."""
@@ -841,7 +848,7 @@ def label_boxes(
     return out
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_9_labels_of_3d_points_sit_at_the_lens_pixel(runs: Runs, lens: Lens) -> None:
     """Case 9: each Points3D label's text box matches, within 1 px, the box of the same label on a Points2D at the
     oracle pixel (the stock 2D label rule); the label of the point outside the field is not drawn."""
@@ -881,7 +888,7 @@ def outline_change(result: PassResult, label: str, uv: Float64[np.ndarray, "2"])
     return int(changed.sum())
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_10_hover_outlines_and_click_selects_entity_and_instance_for_every_archetype(runs: Runs, lens: Lens) -> None:
     """Case 10: hovering each archetype at its lens pixel outlines it, and a click selects the entity and instance
     (points, arrows, boxes and strips per instance, instance 1 included; Mesh3D the whole entity). A click where a stock
@@ -920,7 +927,7 @@ def test_10_hover_outlines_and_click_selects_entity_and_instance_for_every_arche
     assert not failures, f"{lens.name}:\n" + "\n".join(failures)
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_12_a_point_at_600_m_draws_over_the_image(runs: Runs, lens: Lens) -> None:
     """Case 12: the 600 m point (beyond the stock 2D view's 500 m image plane) is drawn over the image, at its pixel."""
     result: PassResult = runs.run(lens, "points")
@@ -934,7 +941,7 @@ def test_12_a_point_at_600_m_draws_over_the_image(runs: Runs, lens: Lens) -> Non
     assert err <= 0.5, f"{lens.name}: the 600 m point is {err:.2f} px from its lens pixel"
 
 
-@pytest.mark.parametrize("lens", lens_params(WIDE))
+@pytest.mark.parametrize("lens", lens_params(WIDE), scope="module")
 def test_13_hovering_a_point_in_3d_puts_the_2d_hover_marker_at_the_lens_pixel(runs: Runs, lens: Lens) -> None:
     """Case 13: stock draws, in a 2D camera view, a marker (a dot with a "Depth: ..." text under it) where a point hovered
     in a 3D view projects. With a lens the text must appear under the lens pixel, not under the pinhole pixel. The 3D
