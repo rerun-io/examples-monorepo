@@ -102,9 +102,13 @@ impl Lens {
             return Err(ContractError::FieldLimit(angle.to_string()));
         }
         self.max_angle = max_angle;
+        // No limit is the lens as it was: keep its key, so the same calibration shares cache entries.
+        let Some(angle) = max_angle else {
+            return Ok(self);
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.key.hash(&mut hasher);
-        max_angle.map(f64::to_bits).hash(&mut hasher);
+        angle.to_bits().hash(&mut hasher);
         self.key = hasher.finish();
         Ok(self)
     }
@@ -475,7 +479,16 @@ mod tests {
     fn a_field_limit_is_refused_outside_zero_to_pi() {
         let lens = || Lens::new([300.0, 300.0, 639.5, 639.5], "kannala_brandt", &[0.0; 4]).unwrap();
         assert!(lens().with_max_angle(Some(std::f64::consts::PI)).is_ok());
-        assert!(lens().with_max_angle(None).is_ok());
+        assert_eq!(
+            lens().with_max_angle(None).unwrap().key(),
+            lens().key(),
+            "no limit keeps the key"
+        );
+        assert_ne!(
+            lens().with_max_angle(Some(1.0)).unwrap().key(),
+            lens().key(),
+            "a limit changes it"
+        );
         for bad in [
             0.0,
             -0.1,

@@ -684,11 +684,11 @@ fn a_logged_field_limit_only_narrows_the_lens_on_cpu_and_gpu() {
                 "{name}"
             );
         }
+        // Without a GPU adapter only the GPU half is skipped; every CPU case above still runs.
         let packed = lens.gpu([1000.0, 1000.0]).unwrap();
-        let Some(pixels) = gpu_project(&packed, &[r.map(|v| v as f32)]) else {
-            return;
-        };
-        assert_eq!(pixels[0][2] > 0.0, *want, "GPU: {name} {:?}", pixels[0]);
+        if let Some(pixels) = gpu_project(&packed, &[r.map(|v| v as f32)]) {
+            assert_eq!(pixels[0][2] > 0.0, *want, "GPU: {name} {:?}", pixels[0]);
+        }
     }
     // The capped lens's pixel for the 100-degree diagonal (inside the image square, outside the circle) has no ray.
     let corner = uncapped.project(ray(100.0, 45.0)).unwrap();
