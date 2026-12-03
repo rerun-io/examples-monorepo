@@ -1,11 +1,12 @@
 Lens 2D, part 3 of 6: lines.
 
-What: a line batch can carry `LensSubdivision` (`LineBatchBuilder::lens`). Then each segment is cut on the CPU into
-pieces that bend within about 0.1 px of the lens curve, plus the point nearest the optical axis when only that point
-is inside a narrow field limit; the cuts count against the vertex texture limit and are only made while there is room
-(`add_vertices` returns how many vertices it added). The shader moves each vertex through the lens, trims a piece that
-crosses the field's edge (the trimmed end gets its own range), and draws nothing off the image.
-Needs: re_renderer-0.44.0-lens-uniform. Tests: packages/lens-viewer/tests/line_cuts.rs.
+What: a line batch can carry a lens (`LineBatchBuilder::lens`, a `LensLines`). The cutting rule is a small trait,
+`LineCuts`; the lens extension implements it (packages/lens-viewer/src/line_cuts.rs). In a lens batch, each segment is
+cut into short pieces on the CPU so it can bend. The cuts count against the vertex limit and are only made while there
+is room (`add_vertices` returns how many vertices it added). A batch without a lens takes stock's path: no extra pass
+and no extra copy. The shader moves each vertex through the lens, trims a piece that crosses the field's edge (the
+trimmed end gets its own range), and draws nothing off the image.
+Needs: re_renderer-0.44.0-lens-uniform. Tests: packages/lens-viewer/tests/line_cuts.rs and line_limit.rs.
 Drop when: as part 1.
 
 diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
@@ -151,123 +152,43 @@ index 2de188a..4430b5d 100644
  
      if !has_any_flag(in.fragment_flags, STRIP_FLAG_CAP_TRIANGLE) {
 diff --git a/crates/ui_tools/re_renderer/src/lib.rs b/crates/ui_tools/re_renderer/src/lib.rs
-index 2f58afa..14957a0 100644
+index 2f58afa..10efae8 100644
 --- a/crates/ui_tools/re_renderer/src/lib.rs
 +++ b/crates/ui_tools/re_renderer/src/lib.rs
 @@ -112,6 +112,7 @@ pub use transparent_sort::SortOrderCache;
  pub use ecolor::{Color32, Hsva, Rgba};
  pub use gaussian_splat_builder::{GaussianSplatBatchBuilder, GaussianSplatBuilder};
  pub use global_bindings::{GlobalBindings, GpuLens};
-+pub use line_drawable_builder::LensSubdivision;
++pub use line_drawable_builder::{LensLines, LineCuts};
  pub use importer::{CpuModel, CpuModelMeshKey};
  pub use line_drawable_builder::{LineBatchBuilder, LineDrawableBuilder, LineStripBuilder};
  pub use point_cloud_builder::{PointCloudBatchBuilder, PointCloudBuilder};
 diff --git a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
-index 1cb1d58..f3e38c0 100644
+index 1cb1d58..db36c57 100644
 --- a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
 +++ b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
-@@ -14,6 +14,100 @@ use crate::{
+@@ -14,6 +14,20 @@ use crate::{
  ///
  /// TODO(andreas): We could make significant optimizations here by making this builder capable
  /// of writing to a GPU readable memory location for all its data.
-+/// How a batch's straight segments are cut so a 2D view's lens can bend them (`frame.lens`, see `lens_warp.wgsl`).
-+///
-+/// The GPU moves each vertex to its lens position but draws straight pieces between vertices, so long segments are
-+/// cut first, on the CPU, into pieces that each subtend at most `max_piece_angle` at the 2D view's eye.
-+#[derive(Clone, Copy, Debug, PartialEq)]
-+pub struct LensSubdivision {
-+    /// The 2D view's eye in its world space: `(cx, cy, -f)`, `f` the mean focal length in pixels.
-+    pub eye: glam::Vec3,
-+    /// Undoes the 2D view's affine copy of the camera frame: `metric = (p - eye) * metric_scale`.
-+    pub metric_scale: glam::Vec3,
-+    /// Largest angle a piece may subtend at the eye, in radians.
-+    pub max_piece_angle: f32,
-+    /// The logged field limit (`MaxHalfFieldAngle`), radians off the optical axis; `None` when there is none.
-+    pub max_field_angle: Option<f32>,
++/// How a lens batch's straight segments are cut so a 2D view's lens can bend them (`frame.lens`, see
++/// `lens_warp.wgsl`). The GPU moves each vertex to its lens position but draws straight pieces between vertices, so long
++/// segments are cut on the CPU first. The canonical viewer's lens extension implements it.
++pub trait LineCuts: Send + Sync {
++    /// How many cut points `push_cuts(a, b, _)` adds.
++    fn num_cuts(&self, a: glam::Vec3, b: glam::Vec3) -> usize;
++
++    /// Appends the interior cut points of `a -> b` (the view's world space) as fractions in (0, 1), in order.
++    fn push_cuts(&self, a: glam::Vec3, b: glam::Vec3, out: &mut Vec<f32>);
 +}
 +
-+impl LensSubdivision {
-+    /// Most pieces one segment is cut into (a segment through the eye would need infinitely many).
-+    pub const MAX_PIECES: usize = 512;
-+
-+    /// The cut for a lens with focal lengths `fx fy`, principal point `c` and an optional field limit: each piece's
-+    /// chord stays within about 0.1 pixel of the curve (sag ~ f a^2 / 8 for a piece subtending `a`), between 0.2 and
-+    /// 3 degrees.
-+    pub fn for_lens(c: glam::Vec2, fx: f32, fy: f32, max_field_angle: Option<f32>) -> Self {
-+        let f = 0.5 * (fx + fy);
-+        let angle = (8.0 * 0.1 / f.max(1.0)).sqrt();
-+        Self {
-+            eye: c.extend(-f),
-+            metric_scale: glam::vec3(500.0 / fx, 500.0 / fy, 500.0 / f),
-+            max_piece_angle: angle.clamp(0.2_f32.to_radians(), 3.0_f32.to_radians()),
-+            max_field_angle,
-+        }
-+    }
-+
-+    /// How many cut points `cuts(a, b)` gives, without making them.
-+    pub fn num_cuts(&self, a: glam::Vec3, b: glam::Vec3) -> usize {
-+        let (pieces, _) = self.pieces(a, b);
-+        pieces - 1 + usize::from(self.axis_seed(a, b).is_some())
-+    }
-+
-+    /// The interior cut points of `a -> b` (both in the 2D view's world space) as fractions in (0, 1), in order:
-+    /// equal angles apart as seen from the eye, plus the point nearest the optical axis when only that point is inside
-+    /// the logged field (a segment can cross a narrow field between two ends outside it).
-+    pub fn cuts(&self, a: glam::Vec3, b: glam::Vec3) -> impl Iterator<Item = f32> + use<> {
-+        let (pieces, theta) = self.pieces(a, b);
-+        let (da, db) = ((a - self.eye).length(), (b - self.eye).length());
-+        let seed = self.axis_seed(a, b);
-+        let equal = (1..pieces).map(move |k| {
-+            // Law of sines: the point of a -> b seen at angle `alpha` from `a`.
-+            let alpha = theta * k as f32 / pieces as f32;
-+            let (num, rest) = (da * alpha.sin(), db * (theta - alpha).sin());
-+            if num + rest > 0.0 {
-+                num / (num + rest)
-+            } else {
-+                k as f32 / pieces as f32
-+            }
-+        });
-+        let mut all: smallvec::SmallVec<[f32; 8]> = equal.chain(seed).collect();
-+        all.sort_by(f32::total_cmp);
-+        all.into_iter()
-+    }
-+
-+    /// The number of equal-angle pieces of `a -> b`, and the angle it subtends at the eye.
-+    fn pieces(&self, a: glam::Vec3, b: glam::Vec3) -> (usize, f32) {
-+        let (ra, rb) = (a - self.eye, b - self.eye);
-+        let theta = if ra.length() > 0.0 && rb.length() > 0.0 {
-+            ra.angle_between(rb)
-+        } else {
-+            0.0
-+        };
-+        let pieces = if theta.is_finite() {
-+            ((theta / self.max_piece_angle).ceil() as usize).clamp(1, Self::MAX_PIECES)
-+        } else {
-+            1
-+        };
-+        (pieces, theta)
-+    }
-+
-+    /// The fraction of `a -> b` nearest the optical axis, when it is inside the logged field and both ends are not.
-+    fn axis_seed(&self, a: glam::Vec3, b: glam::Vec3) -> Option<f32> {
-+        let limit = self.max_field_angle?;
-+        let off_axis = |p: glam::Vec3| p.truncate().length().atan2(p.z);
-+        let (ma, mb) = ((a - self.eye) * self.metric_scale, (b - self.eye) * self.metric_scale);
-+        if off_axis(ma) <= limit || off_axis(mb) <= limit {
-+            return None;
-+        }
-+        // z / |p| along p(t) = ma + t d has one stationary point: t = (a_z a.d - d_z |a|^2) / (d_z a.d - a_z |d|^2).
-+        let d = mb - ma;
-+        let den = d.z * ma.dot(d) - ma.z * d.length_squared();
-+        let t = (ma.z * ma.dot(d) - d.z * ma.length_squared()) / den;
-+        (t.is_finite() && t > 0.0 && t < 1.0 && off_axis(ma + t * d) <= limit).then_some(t)
-+    }
-+}
++/// A line batch's lens: its segments are cut so they can bend, and the GPU moves its vertices through the lens.
++pub type LensLines = std::sync::Arc<dyn LineCuts>;
 +
  pub struct LineDrawableBuilder<'ctx> {
      pub ctx: &'ctx RenderContext,
  
-@@ -126,15 +220,28 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -126,14 +140,32 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
              .expect("batch should have been added on PointCloudBatchBuilder creation")
      }
  
@@ -283,24 +204,28 @@ index 1cb1d58..f3e38c0 100644
 -        if num_new_vertices == 0 {
 -            return Ok(());
 +    ) -> Result<usize, DataTextureSourceWriteError> {
-+        let given: Vec<glam::Vec3> = points.collect();
-+        if given.is_empty() {
++        let batch = self.batch_mut();
++        let (world_from_obj, lens) = (batch.world_from_obj, batch.lens.clone());
++        let world = |p: glam::Vec3| world_from_obj.transform_point3(p);
++        // Only a lens batch reads the points twice (to count its cuts, then to make them).
++        let mut points = points;
++        let given: Option<Vec<glam::Vec3>> = lens.as_ref().map(|_| points.by_ref().collect());
++        let wanted = match (&lens, &given) {
++            (Some(lens), Some(given)) => {
++                given.len()
++                    + given
++                        .windows(2)
++                        .map(|w| lens.num_cuts(world(w[0]), world(w[1])))
++                        .sum::<usize>()
++            }
++            _ => points.len(),
++        };
++        if wanted == 0 {
 +            return Ok(0);
          }
-+        let batch = self.batch_mut();
-+        let (world_from_obj, lens) = (batch.world_from_obj, batch.lens_subdivision);
-+        let world = |p: glam::Vec3| world_from_obj.transform_point3(p);
-+        let num_cuts: usize = lens.map_or(0, |lens| {
-+            given
-+                .windows(2)
-+                .map(|w| lens.num_cuts(world(w[0]), world(w[1])))
-+                .sum()
-+        });
-+        let wanted = given.len() + num_cuts;
  
          // Sentinel at the beginning and end to facilitate caps.
-         let add_start_sentinel = self.0.vertices_buffer.is_empty();
-@@ -145,18 +252,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -145,18 +177,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          };
  
          // Do a reserve ahead of time including sentinel vertices, in order to check whether we're hitting the data texture limit.
@@ -327,35 +252,38 @@ index 1cb1d58..f3e38c0 100644
  
          if add_start_sentinel {
              self.0.vertices_buffer.push(LineVertex::SENTINEL)?;
-@@ -165,18 +271,32 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -165,18 +196,33 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          // TODO(andreas): It would be nice to pass on the iterator as is so we don't have to do yet another
          // copy of the data and instead write into the buffers directly - if done right this should be the fastest.
          // But it's surprisingly tricky to do this effectively.
 -        let vertices = points
 -            .map(|pos| LineVertex {
-+        let mut vertices: Vec<LineVertex> = Vec::with_capacity(wanted.min(available));
-+        let mut previous: Option<glam::Vec3> = None;
-+        for pos in given {
-+            if let (Some(lens), Some(a)) = (lens, previous) {
-+                // Cut in the view's world space; lerping in object space is the same point (affine map).
-+                for t in lens.cuts(world(a), world(pos)) {
-+                    vertices.push(LineVertex {
-+                        position: a.lerp(pos, t),
-+                        strip_index,
-+                    });
-+                }
-+            }
-+            vertices.push(LineVertex {
-                 position: pos,
-                 strip_index,
+-                position: pos,
+-                strip_index,
 -            })
 -            .take(num_new_vertices)
 -            .collect::<Vec<_>>();
-+            });
-+            previous = Some(pos);
-+            if vertices.len() >= available {
-+                break;
++        let mut vertices: Vec<LineVertex> = Vec::with_capacity(wanted.min(available));
++        let vertex = |position| LineVertex {
++            position,
++            strip_index,
++        };
++        if let (Some(lens), Some(given)) = (lens, given) {
++            let mut cuts: Vec<f32> = Vec::new();
++            for (i, &pos) in given.iter().enumerate() {
++                if let Some(&a) = i.checked_sub(1).and_then(|i| given.get(i)) {
++                    // Cut in the view's world space; lerping in object space is the same point (affine map).
++                    cuts.clear();
++                    lens.push_cuts(world(a), world(pos), &mut cuts);
++                    vertices.extend(cuts.iter().map(|&t| vertex(a.lerp(pos, t))));
++                }
++                vertices.push(vertex(pos));
++                if vertices.len() >= available {
++                    break;
++                }
 +            }
++        } else {
++            vertices.extend(points.take(available).map(vertex));
 +        }
 +        vertices.truncate(available);
          self.0.vertices_buffer.extend_from_slice(&vertices)?;
@@ -368,24 +296,22 @@ index 1cb1d58..f3e38c0 100644
      }
  
      /// `num_vertices_added` excludes start sentinel.
-@@ -243,6 +363,16 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -243,6 +289,14 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          self
      }
  
 +    /// 3D content in a 2D camera view with a lens: the GPU moves the batch's vertices through the view's lens, and
 +    /// segments added from now on are cut so they can bend. `None`: drawn as is.
 +    #[inline]
-+    pub fn lens(mut self, lens: Option<LensSubdivision>) -> Self {
-+        let batch = self.batch_mut();
-+        batch.lens_warp = lens.is_some();
-+        batch.lens_subdivision = lens;
++    pub fn lens(mut self, lens: Option<LensLines>) -> Self {
++        self.batch_mut().lens = lens;
 +        self
 +    }
 +
      /// Sets the depth offset for the entire batch.
      #[inline]
      pub fn depth_offset(mut self, depth_offset: DepthOffset) -> Self {
-@@ -276,10 +406,10 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -276,10 +330,10 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          points: impl ExactSizeIterator<Item = glam::Vec3>,
      ) -> LineStripBuilder<'_, 'ctx> {
          let strip_index = self.0.strips_buffer.len() as u32;
@@ -400,7 +326,7 @@ index 1cb1d58..f3e38c0 100644
  
          self.create_strip_builder(1, num_vertices_added)
      }
-@@ -300,15 +430,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -300,15 +354,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          let old_strip_count = self.0.strips_buffer.len();
  
          let num_strips_added = segments.len();
@@ -421,7 +347,7 @@ index 1cb1d58..f3e38c0 100644
          }
  
          self.create_strip_builder(num_strips_added, num_vertices_added)
-@@ -356,7 +488,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -356,7 +412,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          let mut strip_index = self.0.strips_buffer.len() as u32;
  
          // Bottom plus connection to top.
@@ -431,7 +357,7 @@ index 1cb1d58..f3e38c0 100644
              [
                  // bottom loop
                  corners[0b000],
-@@ -374,7 +507,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -374,7 +431,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
              .into_iter(),
              strip_index,
          )
@@ -441,7 +367,7 @@ index 1cb1d58..f3e38c0 100644
          strip_index += 1;
  
          // remaining side edges.
-@@ -383,13 +517,14 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -383,13 +441,14 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
              [corners[0b010], corners[0b110]],
              [corners[0b011], corners[0b111]],
          ] {
@@ -460,7 +386,7 @@ index 1cb1d58..f3e38c0 100644
              .flags(LineDrawableBuilder::default_shape_flags())
      }
 diff --git a/crates/ui_tools/re_renderer/src/renderer/lines.rs b/crates/ui_tools/re_renderer/src/renderer/lines.rs
-index 16351e9..49a3672 100644
+index 16351e9..302df04 100644
 --- a/crates/ui_tools/re_renderer/src/renderer/lines.rs
 +++ b/crates/ui_tools/re_renderer/src/renderer/lines.rs
 @@ -176,7 +176,8 @@ pub mod gpu_data {
@@ -473,34 +399,31 @@ index 16351e9..49a3672 100644
  
          pub end_padding: [wgpu_buffer_types::PaddingRow; 16 - 6],
      }
-@@ -335,6 +336,12 @@ pub struct LineBatchInfo {
+@@ -335,6 +336,10 @@ pub struct LineBatchInfo {
      /// This controls how wide the triangle/arrow-head is orthogonal to the line's direction.
      /// (defaults to 2.0)
      pub triangle_cap_width_factor: f32,
 +
-+    /// 3D content in a 2D camera view: the strip goes through the view's lens (`frame.lens`).
-+    pub lens_warp: bool,
-+
-+    /// How segments are cut so the lens can bend them; set with `lens_warp`.
-+    pub lens_subdivision: Option<crate::LensSubdivision>,
++    /// 3D content in a 2D camera view: the strips go through the view's lens (`frame.lens`), their segments cut so
++    /// they can bend.
++    pub lens: Option<crate::LensLines>,
  }
  
  impl Default for LineBatchInfo {
-@@ -349,6 +356,8 @@ impl Default for LineBatchInfo {
+@@ -349,6 +354,7 @@ impl Default for LineBatchInfo {
              depth_offset: 0,
              triangle_cap_length_factor: 4.0,
              triangle_cap_width_factor: 2.0,
-+            lens_warp: false,
-+            lens_subdivision: None,
++            lens: None,
          }
      }
  }
-@@ -495,7 +504,7 @@ impl LineDrawData {
+@@ -495,7 +501,7 @@ impl LineDrawData {
                      depth_offset: batch_info.depth_offset as f32,
                      triangle_cap_length_factor: batch_info.triangle_cap_length_factor,
                      triangle_cap_width_factor: batch_info.triangle_cap_width_factor,
 -                    _padding: 0.0,
-+                    flags: u32::from(batch_info.lens_warp),
++                    flags: u32::from(batch_info.lens.is_some()),
                      end_padding: Default::default(),
                  }
              }

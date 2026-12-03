@@ -23,6 +23,7 @@ import rerun.blueprint as rrb
 from jaxtyping import Bool, Float64, Int64, UInt8
 from lens_golden import field_limit, lens_batches
 from PIL import Image
+from rerun.experimental import Selection
 
 from canonical_viewer.pixels import capture, spawn_viewer
 
@@ -41,7 +42,7 @@ WIDE = "/world/wide"
 
 
 def black_png() -> bytes:
-    data = io.BytesIO()
+    data: io.BytesIO = io.BytesIO()
     Image.new("L", (SIZE, SIZE)).save(data, format="PNG")
     return data.getvalue()
 
@@ -65,7 +66,7 @@ def colour_near(pixels: UInt8[np.ndarray, "h w 3"], uv: Float64[np.ndarray, "2"]
     """The brightest colour within ``radius`` view pixels of an image position."""
     x, y = (int(round(c)) for c in to_view(uv, pixels.shape))
     patch: UInt8[np.ndarray, "k 3"] = pixels[max(y - radius, 0) : y + radius + 1, max(x - radius, 0) : x + radius + 1].reshape(-1, 3)
-    brightest = patch[patch.astype(int).sum(axis=1).argmax()]
+    brightest: UInt8[np.ndarray, "3"] = patch[patch.astype(int).sum(axis=1).argmax()]
     return int(brightest[0]), int(brightest[1]), int(brightest[2])
 
 
@@ -79,9 +80,11 @@ def lit_near(pixels: UInt8[np.ndarray, "h w 3"], uv: Float64[np.ndarray, "2"], r
 
 
 def write_scene(path: Path, blueprint: rrb.Blueprint) -> None:
-    rec = rr.RecordingStream("lens-synthetic", recording_id="lens-synthetic")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-synthetic", recording_id="lens-synthetic")
     rec.save(path)
-    pinhole = rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=1.0)
+    pinhole: rr.Pinhole = rr.Pinhole(
+        focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, camera_xyz=rr.ViewCoordinates.RDF, image_plane_distance=1.0
+    )
     # The lens camera, and its image (black: views fit it, and the lens drawings must stay above it).
     rec.log("/world/cam", pinhole, static=True)
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -110,10 +113,12 @@ def write_scene(path: Path, blueprint: rrb.Blueprint) -> None:
 
 def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canonical_viewer: Path, tmp_path: Path) -> None:
     # Stock Points3D: in a lens camera's 2D view the renderer draws it through the lens.
-    lens = rrb.Visualizer("Points3D")
-    bounds = rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)])
-    everything = rrb.VisibleTimeRange("frame", start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.cursor_relative())
-    behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    lens: rrb.Visualizer = rrb.Visualizer("Points3D")
+    bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)])
+    everything: rrb.VisibleTimeRange = rrb.VisibleTimeRange(
+        "frame", start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.cursor_relative()
+    )
+    behind: rrb.EyeControls3D = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
     views: dict[str, rrb.View] = {
         "points": rrb.Spatial2DView(
             origin="/world/cam",
@@ -219,7 +224,7 @@ def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical
         )
         for origin in origins
     ]
-    rec = rr.RecordingStream("lens-owners", recording_id="lens-owners")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-owners", recording_id="lens-owners")
     rec.save(scene)
     for path in ("/world/cam_a", "/world/cam_b"):
         rec.log(path, lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -261,7 +266,7 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     on the frustum (it starts 7.6 m away), outside the camera."""
     from canonical_viewer.pixels import ViewerUi
 
-    view = rrb.Spatial3DView(
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=["/world/cam"],
         background=[0, 0, 0],
@@ -270,7 +275,7 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
         overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
     )
     scene: Path = tmp_path / "focus.rrd"
-    rec = rr.RecordingStream("lens-focus", recording_id="lens-focus")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-focus", recording_id="lens-focus")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
     # Fisheye62 (a tiny tangential term), which stops at 90 degrees: four zero terms alone are KB4, which sees past 90.
@@ -282,7 +287,7 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
         viewer.open(str(scene))
         before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "focus-before.png")
         # The frustum's grey line nearest the window's centre (the headless viewer draws one pixel per point).
-        p = before.astype(int)
+        p: Int64[np.ndarray, "h w 3"] = before.astype(int)
         grey: Bool[np.ndarray, "h w"] = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
         grey[:60] = False
         grey[-40:] = False
@@ -292,7 +297,7 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
         nearest: int = int(np.argmin(((np.stack([xs, ys], axis=1) - centre) ** 2).sum(axis=1)))
         ui.double_click(float(xs[nearest]), float(ys[nearest]))
         capture(viewer, None, tmp_path / "focus-after.png")
-        selection = viewer.get_selection()
+        selection: Selection = viewer.get_selection()
         eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
 
     selected: list[str] = [str(item) for item in selection.items]
@@ -327,7 +332,7 @@ def test_a_plain_pinhole_and_the_legacy_msd_radius_carry_the_field_limit(canonic
         for name in cameras
     }
     scene: Path = tmp_path / "field-limit.rrd"
-    rec = rr.RecordingStream("lens-field-limit", recording_id="lens-field-limit")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-field-limit", recording_id="lens-field-limit")
     rec.save(scene)
     for name in cameras:
         pinhole: str = f"/world/{name}/pinhole"
@@ -392,7 +397,7 @@ def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(ca
     corners: Float64[np.ndarray, "m 3"] = np.concatenate([rays, np.zeros((1, 3))])
     half_diagonal: float = float(np.linalg.norm(corners.max(axis=0) - corners.min(axis=0)) / 2.0)
 
-    view = rrb.Spatial3DView(
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=["/world/cam"],
         background=[0, 0, 0],
@@ -402,7 +407,7 @@ def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(ca
         overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
     )
     scene: Path = tmp_path / "kb4-focus.rrd"
-    rec = rr.RecordingStream("lens-kb4-focus", recording_id="lens-kb4-focus")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-kb4-focus", recording_id="lens-kb4-focus")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -412,7 +417,7 @@ def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(ca
     with spawn_viewer(canonical_viewer, tmp_path / "kb4-focus-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
         viewer.open(str(scene))
         before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "kb4-focus-before.png")
-        p = before.astype(int)
+        p: Int64[np.ndarray, "h w 3"] = before.astype(int)
         grey: Bool[np.ndarray, "h w"] = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
         grey[:60] = False
         grey[-40:] = False
@@ -423,7 +428,7 @@ def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(ca
         far: int = int(np.argmax(((np.stack([xs, ys], axis=1) - centre) ** 2).sum(axis=1)))
         ui.double_click(float(xs[far]), float(ys[far]))
         capture(viewer, None, tmp_path / "kb4-focus-after.png")
-        selection = viewer.get_selection()
+        selection: Selection = viewer.get_selection()
         eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
 
     selected: list[str] = [str(item) for item in selection.items]
@@ -441,14 +446,14 @@ def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer
     through the lens: it must pass the hovered 3D point, far across the view (stock's ray spans most of it)."""
     from canonical_viewer.pixels import ViewerUi
 
-    points = "/world/points"
-    pane = rrb.Spatial2DView(
+    points: str = "/world/points"
+    pane: rrb.Spatial2DView = rrb.Spatial2DView(
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
         overrides={points: rrb.Visualizer("Points3D")},
     )
-    world = rrb.Spatial3DView(
+    world: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=[points, "/world/cam"],
         background=[0, 0, 0],
@@ -457,7 +462,7 @@ def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer
         overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
     )
     scene: Path = tmp_path / "hover.rrd"
-    rec = rr.RecordingStream("lens-hover", recording_id="lens-hover")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-hover", recording_id="lens-hover")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=0.3), static=True)
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -491,14 +496,14 @@ def test_hovering_a_point_in_3d_outlines_it_in_the_lens_pane(canonical_viewer: P
     Points3D draws the hover outline; the lens pane must too)."""
     from canonical_viewer.pixels import ViewerUi
 
-    points = "/world/points"
-    pane = rrb.Spatial2DView(
+    points: str = "/world/points"
+    pane: rrb.Spatial2DView = rrb.Spatial2DView(
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
         overrides={points: rrb.Visualizer("Points3D")},
     )
-    world = rrb.Spatial3DView(
+    world: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=[points],
         background=[0, 0, 0],
@@ -506,7 +511,7 @@ def test_hovering_a_point_in_3d_outlines_it_in_the_lens_pane(canonical_viewer: P
         eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -1.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
     )
     scene: Path = tmp_path / "outline.rrd"
-    rec = rr.RecordingStream("lens-outline", recording_id="lens-outline")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-outline", recording_id="lens-outline")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -545,13 +550,13 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
     angles: list[float] = [0.0, 45.0, 80.0, 100.0]
     marker_colours: list[list[int]] = [[255, 0, 0], [0, 128, 255], [255, 0, 255], [255, 255, 0]]
     directions: Float64[np.ndarray, "n 3"] = np.array([[math.sin(math.radians(a)), 0.0, math.cos(math.radians(a))] for a in angles])
-    pane = rrb.Spatial2DView(
+    pane: rrb.Spatial2DView = rrb.Spatial2DView(
         origin="/world/cam",
         contents=["/world/cam/image", "/world/points"],
         background=[0, 0, 0],
         overrides={"/world/points": rrb.Visualizer("Points3D")},
     )
-    world = rrb.Spatial3DView(
+    world: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=["/world/points", "/world/markers/**", "/world/cam"],
         background=[0, 0, 0],
@@ -561,7 +566,7 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
         overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
     )
     scene: Path = tmp_path / "ray.rrd"
-    rec = rr.RecordingStream("lens-ray", recording_id="lens-ray")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-ray", recording_id="lens-ray")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=0.05), static=True)
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
@@ -615,13 +620,13 @@ KEYPOINTS = "/world/points"
 def keypoint_scene(path: Path, name: str) -> None:
     """Three green keypoints in a row at 1 m, joined by blue annotation connections (0-1, 1-2), drawn through the lens
     in a 2D pane of the lens camera over its black image."""
-    pane = rrb.Spatial2DView(
+    pane: rrb.Spatial2DView = rrb.Spatial2DView(
         origin="/world/cam",
         contents=["/world/cam/image", KEYPOINTS],
         background=[0, 0, 0],
         overrides={KEYPOINTS: rrb.Visualizer("Points3D")},
     )
-    rec = rr.RecordingStream(name, recording_id=name)
+    rec: rr.RecordingStream = rr.RecordingStream(name, recording_id=name)
     rec.save(path)
     rec.log(
         "/",
@@ -714,12 +719,14 @@ def test_a_near_pinhole_lens_camera_looks_like_a_stock_camera(canonical_viewer: 
     camera must draw what stock draws for that pinhole: the same grey frustum (flat, not on a sphere), the same "up"
     triangle, and the same RGB axes at half the image-plane distance. Two scenes, the same eye: stock's camera, and the
     lens camera with LensFrustum and TransformAxes3D (the visualizers a blueprint lists for a lens camera)."""
-    pinhole = rr.Pinhole(focal_length=[795.0, 795.0], principal_point=[640.0, 360.0], width=1280, height=720, image_plane_distance=1.0)
-    eye = rrb.EyeControls3D(position=[1.2, -1.4, -1.6], look_target=[0.0, 0.0, 0.6], eye_up=[0.0, -1.0, 0.0])
+    pinhole: rr.Pinhole = rr.Pinhole(focal_length=[795.0, 795.0], principal_point=[640.0, 360.0], width=1280, height=720, image_plane_distance=1.0)
+    eye: rrb.EyeControls3D = rrb.EyeControls3D(position=[1.2, -1.4, -1.6], look_target=[0.0, 0.0, 0.6], eye_up=[0.0, -1.0, 0.0])
     shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {}
     for name in ("stock", "lens"):
-        overrides = {"/world/cam": [rrb.Visualizer("LensFrustum"), rrb.Visualizer("TransformAxes3D")]} if name == "lens" else None
-        view = rrb.Spatial3DView(
+        overrides: dict[str, list[rrb.Visualizer]] | None = (
+            {"/world/cam": [rrb.Visualizer("LensFrustum"), rrb.Visualizer("TransformAxes3D")]} if name == "lens" else None
+        )
+        view: rrb.Spatial3DView = rrb.Spatial3DView(
             origin="/world",
             contents=["/world/cam"],
             background=[0, 0, 0],
@@ -728,7 +735,7 @@ def test_a_near_pinhole_lens_camera_looks_like_a_stock_camera(canonical_viewer: 
             overrides=overrides,
         )
         scene: Path = tmp_path / f"{name}.rrd"
-        rec = rr.RecordingStream("lens-like-stock", recording_id=name)
+        rec: rr.RecordingStream = rr.RecordingStream("lens-like-stock", recording_id=name)
         rec.save(scene)
         rec.log("/world/cam", pinhole, static=True)
         if name == "lens":
@@ -740,18 +747,18 @@ def test_a_near_pinhole_lens_camera_looks_like_a_stock_camera(canonical_viewer: 
             shots[name] = capture(viewer, view, tmp_path / f"{name}.png")
 
     def grey(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
-        p = pixels.astype(int)
-        lines = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
+        p: Int64[np.ndarray, "h w 3"] = pixels.astype(int)
+        lines: Bool[np.ndarray, "h w"] = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
         lines[:120] = False  # the viewer's start-up notice (grey text, a new port each run) sits in the top strip
         return lines
 
     def red(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
-        p = pixels.astype(int)
+        p: Int64[np.ndarray, "h w 3"] = pixels.astype(int)
         return (p[..., 0] > 150) & (p[..., 1] < 120) & (p[..., 2] < 120)
 
     def near(a: Bool[np.ndarray, "h w"], b: Bool[np.ndarray, "h w"], reach: int = 3) -> float:
         """The share of a's pixels within ``reach`` pixels of one of b's."""
-        grown = b.copy()
+        grown: Bool[np.ndarray, "h w"] = b.copy()
         for dy in range(-reach, reach + 1):
             for dx in range(-reach, reach + 1):
                 grown |= np.roll(np.roll(b, dy, axis=0), dx, axis=1)

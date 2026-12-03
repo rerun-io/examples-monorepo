@@ -6,8 +6,7 @@ continuous image coordinates to continuous window coordinates (the pointer takes
 a coordinate in one place, ``pixel_centres`` (+ 0.5); a coordinate becomes an index by ``floor``. Calibrations (fx fy
 cx cy as logged) put pixel centres at integers, so the f64 oracles add 0.5 to reach Rerun coordinates.
 
-Expected positions come from the oracles only (``Lens`` here, TartanAir's camera in its own file), never from what the
-viewer drew.
+Expected positions come from the oracle only (``Lens``; TartanAir's camera wraps it), never from what the viewer drew.
 """
 
 import io
@@ -168,11 +167,11 @@ class Lens:
     """Image width and height, px."""
     k: tuple[float, float, float, float]
     """fx fy cx cy as logged (calibration convention: pixel centres at integers)."""
-    points: tuple[tuple[float, float, float], ...]
+    points: tuple[tuple[float, float, float], ...] = ()
     """(theta, phi, range) of the in-field points; one more at 600 m is added."""
-    outside: tuple[float, float]
+    outside: tuple[float, float] = (180.0, 0.0)
     """(theta, phi) of a point outside the lens's field (or its image)."""
-    wide: float
+    wide: float = 0.0
     """The widest angle a solid fixture sits at."""
     camera_xyz: Literal["RDF", "RUB"] = "RDF"
     """The pinhole's ``camera_xyz``; the fixtures are logged in this frame."""

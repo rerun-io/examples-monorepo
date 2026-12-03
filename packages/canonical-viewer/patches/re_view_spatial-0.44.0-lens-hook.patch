@@ -10,10 +10,15 @@ Also, for the lens extension's own 3D visualizers: exports stock's `video_player
 the stock video decoder), `axis_length_fallback` (its cameras get stock's axis length), and `Pinhole`,
 `PinholeWrapper`, `CamerasVisualizerOutput`; the 3D-to-2D hover marker reads cameras from every visualizer that
 reports them, so a camera drawn by `LensFrustum` gets it too.
+In 3D views, stock's camera frustum and its flat video and image planes skip a camera that logs a lens the extension
+draws (`set_lens_camera_test`): the extension draws that camera's frustum and its image on the lens surface, so the
+camera is drawn once. Stock's 2D shapes in a lens camera's image (points, lines, boxes, arrows, ellipses) are not
+drawn in 3D either: stock would put them on its flat pinhole plane, off their true rays. 2D views and depth images are
+unchanged.
 Drop when: Rerun has a lens component and draws it itself.
 
 diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
-index 37f8e29..9d48ccb 100644
+index 37f8e29..e766f78 100644
 --- a/crates/views/re_view_spatial/src/contexts/mod.rs
 +++ b/crates/views/re_view_spatial/src/contexts/mod.rs
 @@ -18,6 +18,11 @@ pub struct SpatialSceneVisualizerInstructionContext<'a> {
@@ -24,16 +29,16 @@ index 37f8e29..9d48ccb 100644
 +    /// 3D content drawn into a 2D view whose camera logs a lens: the renderer moves it through that lens
 +    /// (`frame.lens`). Pass it to every line batch (`LineBatchBuilder::lens`), and set the lens flag on every point
 +    /// batch and mesh instance this instruction draws. `None` everywhere else (stock drawing).
-+    pub lens: Option<re_renderer::LensSubdivision>,
++    pub lens: Option<re_renderer::LensLines>,
  }
  
  pub fn register_spatial_contexts(
 diff --git a/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
 new file mode 100644
-index 0000000..be9cd98
+index 0000000..4096a99
 --- /dev/null
 +++ b/crates/views/re_view_spatial/src/lens_hook.rs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,101 @@
 +//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
 +
 +use std::sync::{Arc, OnceLock};
@@ -54,6 +59,8 @@ index 0000000..be9cd98
 +    pub gpu: re_renderer::GpuLens,
 +    /// The same lens on the CPU, for what the view places itself: labels and the hover marker.
 +    pub project: LensProjection,
++    /// How 3D line segments drawn into the view are cut so the lens can bend them.
++    pub lines: re_renderer::LensLines,
 +}
 +
 +impl ViewLens {
@@ -88,7 +95,7 @@ index 0000000..be9cd98
 +    PROVIDER.set(provider).ok();
 +}
 +
-+/// The view's lens, resolved once per egui frame and query: the UI and every 3D visualizer of the view ask for it.
++/// The view's lens: the UI and every 3D visualizer of the view ask for it (the provider caches it per frame).
 +pub(crate) fn lens_for_view(
 +    ctx: &ViewContext<'_>,
 +    query: &LatestAtQuery,
@@ -96,32 +103,27 @@ index 0000000..be9cd98
 +    origin: &EntityPath,
 +) -> Option<ViewLens> {
 +    let provider = PROVIDER.get()?;
-+    let egui = ctx.egui_ctx();
-+    let frame_nr = egui.cumulative_frame_nr();
-+    let id = egui::Id::unique(("lens_for_view", frame, origin.hash()));
-+    let key = (
-+        frame_nr,
-+        query.timeline(),
-+        query.at(),
-+        ctx.recording().generation(),
-+    );
-+    type Cached = (
-+        (
-+            u64,
-+            Option<re_log_types::TimelineName>,
-+            re_log_types::TimeInt,
-+            re_chunk_store::ChunkStoreGeneration,
-+        ),
-+        Option<ViewLens>,
-+    );
-+    if let Some((cached_key, lens)) = egui.data(|data| data.get_temp::<Cached>(id))
-+        && cached_key == key
-+    {
-+        return lens;
-+    }
-+    let lens = provider(ctx, query, frame, origin).filter(|lens| lens.gpu.size_model[2] != 0.0);
-+    egui.data_mut(|data| data.insert_temp::<Cached>(id, (key, lens.clone())));
-+    lens
++    provider(ctx, query, frame, origin).filter(|lens| lens.gpu.size_model[2] != 0.0)
++}
++
++/// Whether the camera whose `Pinhole` defines `frame` (found from `near` up) logs a lens the extension draws.
++pub type LensCameraTest = fn(&ViewContext<'_>, &LatestAtQuery, TransformFrameIdHash, &EntityPath) -> bool;
++
++static LENS_CAMERA: OnceLock<LensCameraTest> = OnceLock::new();
++
++/// Registers the lens-camera test; the first registration wins. In 3D views, stock's camera frustum and its flat
++/// video and image planes then skip a lens camera: the extension draws its frustum and its image on the lens surface.
++pub fn set_lens_camera_test(test: LensCameraTest) {
++    LENS_CAMERA.set(test).ok();
++}
++
++pub(crate) fn drawn_by_lens(
++    ctx: &ViewContext<'_>,
++    query: &LatestAtQuery,
++    frame: TransformFrameIdHash,
++    near: &EntityPath,
++) -> bool {
++    LENS_CAMERA.get().is_some_and(|test| test(ctx, query, frame, near))
 +}
 +
 +static EXTRA_CAMERA_VISUALIZERS: OnceLock<Vec<re_viewer_context::ViewSystemIdentifier>> = OnceLock::new();
@@ -139,7 +141,7 @@ index 0000000..be9cd98
 +        .is_some_and(|extra| extra.contains(&visualizer))
 +}
 diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
-index 648a104..35e7490 100644
+index 648a104..53515b4 100644
 --- a/crates/views/re_view_spatial/src/lib.rs
 +++ b/crates/views/re_view_spatial/src/lib.rs
 @@ -6,6 +6,7 @@ mod caches;
@@ -150,7 +152,7 @@ index 648a104..35e7490 100644
  mod max_image_dimension_subscriber;
  mod mesh_loader;
  mod pickable_textured_rect;
-@@ -26,13 +27,13 @@ mod view_3d;
+@@ -26,13 +27,16 @@ mod view_3d;
  mod visualizers;
  
  pub(crate) use pickable_textured_rect::{PickableRectSourceData, PickableTexturedRect};
@@ -161,11 +163,14 @@ index 648a104..35e7490 100644
  // ---
  use re_viewer_context::{ViewContext, ViewSystemExecutionError};
  use re_viewport_blueprint::ViewProperty;
-+pub use lens_hook::{LensProjection, LensProvider, ViewLens, set_extra_camera_visualizers, set_lens_provider};
++pub use lens_hook::{
++    LensCameraTest, LensProjection, LensProvider, ViewLens, set_extra_camera_visualizers, set_lens_camera_test,
++    set_lens_provider,
++};
  pub use ui::SpatialViewState;
  pub use view_2d::SpatialView2D;
  pub use view_3d::SpatialView3D;
-@@ -41,6 +42,12 @@ pub use view_3d::SpatialView3D;
+@@ -41,6 +45,12 @@ pub use view_3d::SpatialView3D;
  pub use contexts::{EntityDepthOffsets, TransformTreeContext};
  // Canonical viewer: extension visualizers report their scene bounds (framing, double-click focus) like the built-in ones.
  pub use visualizers::SpatialViewVisualizerData;
@@ -331,8 +336,43 @@ index 61fa02c..897b779 100644
                  // User is hovering a 2D point inside a 3D view.
                  let pos_in_ui = ui_from_scene.transform_pos(pos2(pos_2d.x, pos_2d.y));
                  let radius = 4.0;
+diff --git a/crates/views/re_view_spatial/src/visualizers/cameras.rs b/crates/views/re_view_spatial/src/visualizers/cameras.rs
+index 451aaca..18ba1fa 100644
+--- a/crates/views/re_view_spatial/src/visualizers/cameras.rs
++++ b/crates/views/re_view_spatial/src/visualizers/cameras.rs
+@@ -319,6 +319,17 @@ impl VisualizerSystem for CamerasVisualizer {
+             let child_frame = query_results.get_mono_with_fallback::<components::TransformFrameId>(
+                 Pinhole::descriptor_child_frame().component,
+             );
++            // Canonical viewer: a lens camera's 3D frustum is the lens extension's (`lens_hook`).
++            if view_kind == SpaceKind::ThreeD
++                && crate::lens_hook::drawn_by_lens(
++                    ctx,
++                    &time_query,
++                    re_tf::TransformFrameIdHash::new(&child_frame),
++                    &data_result.entity_path,
++                )
++            {
++                continue;
++            }
+             let image_plane_distance = query_results
+                 .get_mono_with_fallback::<components::ImagePlaneDistance>(
+                     Pinhole::descriptor_image_plane_distance().component,
+diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
+index ec411c0..a944492 100644
+--- a/crates/views/re_view_spatial/src/visualizers/mod.rs
++++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
+@@ -22,7 +22,7 @@ mod points3d;
+ mod segmentation_images;
+ mod transform_axes_3d;
+ pub mod utilities;
+-mod video;
++pub(crate) mod video;
+ mod volume_3d;
+ mod voxel_grid_map;
+ 
 diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
-index 94b1705..cd6ded8 100644
+index 94b1705..f818684 100644
 --- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 @@ -5,6 +5,7 @@ use re_viewer_context::{
@@ -343,7 +383,17 @@ index 94b1705..cd6ded8 100644
  use crate::contexts::{
      EntityDepthOffsets, SpatialSceneVisualizerInstructionContext, TransformTreeContext,
  };
-@@ -48,6 +49,18 @@ where
+@@ -14,6 +15,9 @@ use crate::visualizers::utilities::{
+ 
+ // --- Chunk-based APIs ---
+ 
++/// Stock's 2D shape visualizers: the ones a lens camera's 3D view skips (images keep stock's flat drawing).
++const LENS_2D_SHAPES: [&str; 5] = ["Points2D", "Lines2D", "Boxes2D", "Arrows2D", "Ellipses2D"];
++
+ /// Iterates through all entity views for a given archetype.
+ ///
+ /// The callback passed in gets passed along a [`SpatialSceneVisualizerInstructionContext`] which contains
+@@ -48,6 +52,13 @@ where
  
      let system_identifier = V::identifier();
      let archetype_kind = spatial_view_kind_from_affinity(visualizer.affinity());
@@ -353,28 +403,60 @@ index 94b1705..cd6ded8 100644
 +            crate::lens_hook::lens_for_view(ctx, &latest_at, transforms.target_frame(), query.space_origin)
 +        })
 +        .flatten()
-+        .map(|lens| {
-+            let [fx, fy, cx, cy] = lens.gpu.intrinsics;
-+            // p4.w: the logged field limit in radians, -1 when there is none.
-+            let limit = lens.gpu.params[4][3];
-+            re_renderer::LensSubdivision::for_lens(glam::vec2(cx, cy), fx, fy, (limit > 0.0).then_some(limit))
-+        });
++        .map(|lens| lens.lines);
  
      for (data_result, visualizer_instruction) in
          query.iter_visualizer_instruction_for(system_identifier)
-@@ -77,6 +90,7 @@ where
+@@ -65,6 +76,16 @@ where
+             continue;
+         };
+ 
++        // Canonical viewer: in 3D views, 2D shapes in a lens camera's image skip it. Stock would place them on its
++        // flat pinhole plane, off their true rays and away from the lens surface the image is drawn on (`lens_hook`).
++        if view_kind == SpaceKind::ThreeD
++            && archetype_kind == Some(SpaceKind::TwoD)
++            && LENS_2D_SHAPES.contains(&system_identifier.as_str())
++            && crate::lens_hook::drawn_by_lens(ctx, &latest_at, transform_info.tree_root(), entity_path)
++        {
++            continue;
++        }
++
+         let depth_offset_key = (system_identifier, entity_path.hash());
+         let instruction_context = SpatialSceneVisualizerInstructionContext {
+             visualizer_instruction: visualizer_instruction.id,
+@@ -77,6 +98,7 @@ where
              annotations: annotations.find(entity_path),
              highlight: query.highlights.entity_outline_mask(entity_path.hash()),
              view_class_identifier: context_systems.view_class_identifier(),
-+            lens,
++            lens: lens.clone(),
          };
  
          let results = data_result.query_archetype_with_history::<A>(
 diff --git a/crates/views/re_view_spatial/src/visualizers/video/mod.rs b/crates/views/re_view_spatial/src/visualizers/video/mod.rs
-index 3a6c58d..99bbc3d 100644
+index 3a6c58d..246c610 100644
 --- a/crates/views/re_view_spatial/src/visualizers/video/mod.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/video/mod.rs
-@@ -512,6 +512,15 @@ fn video_stream_id(
+@@ -202,6 +202,19 @@ fn execute_video_stream_like(
+         ) else {
+             continue;
+         };
++        // Canonical viewer: a lens camera's image in 3D is drawn on the lens surface by the lens extension
++        // (`lens_hook`), not as stock's flat plane. Depth images keep stock's drawing.
++        if view_kind == SpaceKind::ThreeD
++            && ctx.depth_handler.is_none()
++            && crate::lens_hook::drawn_by_lens(
++                &ctx,
++                &latest_at,
++                transform_info.tree_root(),
++                entity_path,
++            )
++        {
++            continue;
++        }
+ 
+         let world_from_entity = transform_info
+             .single_transform_required_for_entity(entity_path, ctx.archetype_name)
+@@ -512,6 +525,15 @@ fn video_stream_id(
      )
  }
  

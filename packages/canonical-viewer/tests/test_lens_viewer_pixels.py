@@ -160,7 +160,7 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     chunks: list[rrc.Chunk] = slice_chunks()
     ds, keypoints, connections = shipped(chunks)
 
-    bounds = rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])
+    bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])
     views: dict[str, rrb.Spatial2DView] = {
         "control": rrb.Spatial2DView(
             origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
