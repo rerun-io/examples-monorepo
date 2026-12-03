@@ -122,7 +122,8 @@ class LoopSettings:
     """Epochs that use 'mean' before heatmap_reduction applies: 'pixel_sum' from initialisation drives the output ReLU dead."""
     heatmap_warmup_steps: int = 0
     """Global steps that use 'mean' (also while ``heatmap_warmup_epochs`` lasts). The warm-up that worked (probe A5) was one
-    2-segment epoch, about 120 steps; one epoch of a KeyNet cache is ~17 k steps, so cache runs count the warm-up in steps."""
+    2-segment epoch, about 120 steps; a Rerun-stream epoch is a step budget of thousands of steps, so long runs count the warm-up in
+    steps."""
     heatmap_ramp_steps: int = 0
     """Steps after ``heatmap_warmup_steps`` over which the pixel-sum heatmap terms grow geometrically from the 'mean' scale
     (1/324 of the pixel sum) to full weight, instead of jumping 324x in one step at an unchanged learning rate; the jump is
