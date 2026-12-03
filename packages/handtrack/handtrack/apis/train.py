@@ -47,7 +47,7 @@ class DetectorHoldout:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class RerunStreamSettings:
-    """Train DetNet from the Rerun 0.42 dataloader: one streaming producer per dataset into per-dataset echo pools."""
+    """Train DetNet or KeyNet from the Rerun 0.44 dataloader: one streaming producer per dataset into per-dataset echo pools."""
     datasets: tuple[str, ...] = ("dataforge-umetrack", "dataforge-show3d", "gsi-six-view", "dataforge-gen-humanego-subset")
     """Training datasets; each gets an equal share of every batch."""
     pool_capacity: int = 32_768
@@ -139,7 +139,7 @@ class StreamSettings:
     """Turn every camera upright (``catalog.UPRIGHT_TURNS``) in training and validation, frames and labels alike; DetNet only.
     False is the legacy input of repro-1 and the deployed DetNet-F (UmeTrack as the sensors are mounted, Quest 3 turned sideways)."""
     rerun: RerunStreamSettings | None = None
-    """Train DetNet from the Rerun 0.42 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
+    """Train from the Rerun 0.44 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
     gpu_memory_gb: float = 0.0
     """Hard cap on this process's GPU memory (torch's allocator gets the cap minus 0.75 GB for the CUDA context and
     NVDEC); 0 leaves it unbounded. At batch 256 the two nets' fp32 activations alone need 7.5 GB, bf16 3.8 GB."""

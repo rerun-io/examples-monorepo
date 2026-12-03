@@ -1,6 +1,6 @@
-"""KeyNet-F from the Rerun 0.42 catalog: NVDEC decode in the training process, perspective crops cut on the GPU, per-dataset echo pools.
+"""KeyNet-F from the Rerun catalog (0.44 dataloader): NVDEC decode in the training process, perspective crops cut on the GPU, per-dataset echo pools.
 
-Each producer decodes its dataset's cameras with ``simplecv.rerun_dataloader.KeyedNvdecDecoder`` (BlockShuffle over the segments),
+Each producer decodes its dataset's cameras with ``simplecv.rerun_dataloader.KeyedBatchNvdecDecoder`` (BlockShuffle over the segments),
 keeps native-resolution luma on the device and cuts ``stream.perspective_keynet_samples`` crops from it. The truth per segment:
 
 * ``hand_model`` (UmeTrack, SHOW3D, HOT3D): the hand-model timeline (``segment_labels`` and ``keypoint_priors``).
@@ -64,7 +64,7 @@ COCO_XYZ: str = "/world/gt/coco133_xyz"
 SegmentMeshes: TypeAlias = tuple[Int64[ndarray, "m"], Float32[Tensor, "m 2 v 3"], Bool[Tensor, "m 2"]]
 """The rows of a truth table that have a mesh read, both hands' vertices there, and which are finite."""
 NVDEC_SLICE: int = 16
-"""Frames per NVDEC call: the luma transform briefly holds them as float RGB (16 x 1080p = 400 MB)."""
+"""Frames converted to RGB per call (16 x 1080p = 100 MB of uint8); the luma transform takes them ``data.luma.LUMA_CHUNK`` at a time."""
 FETCH_BLOCK_SIZE: dict[str, int] = {"dataforge-show3d": 512, "gsi-six-view": 128, "dataforge-gen-humanego-subset": 128, "dataforge-gsi-robocap": 256,
                                      "dataforge-gen-humanego": 256}
 """Frames per dataloader block (default 1024). The dataloader decodes every camera of a block before yielding it, at native

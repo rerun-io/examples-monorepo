@@ -187,20 +187,7 @@ class KeyedFrame(Generic[DecodedT]):
     index: int
     """The request's index value on an integer timeline (e.g. ``frame_index``)."""
     image: DecodedT
-    """The decoded value: a ``Tensor`` from ``KeyedNvdecDecoder`` (the frame, or its ``transform``, on the decoder's device)."""
-
-
-class KeyedNvdecDecoder(SegmentNvdecDecoder):
-    """``SegmentNvdecDecoder`` whose values also name their segment and integer index, so a consumer can join per-frame labels."""
-
-    # pyrefly: ignore  # bad-override — the base decodes to Tensor; the dataloader only moves the value into the sample dict.
-    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[Tensor] | None]:
-        """Pair each decoded frame with its request's segment and index; slots before the first sample stay None."""
-        frames: Sequence[Tensor | None] = super().decode(batch, requests)
-        return [
-            None if frame is None else KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=frame)
-            for request, frame in zip(requests, frames, strict=True)
-        ]
+    """The decoded value: from ``KeyedBatchNvdecDecoder``, the frame (or its ``transform``) on the decoder's device."""
 
 
 FramesRgb: TypeAlias = UInt8[Tensor, "n 3 h w"]
