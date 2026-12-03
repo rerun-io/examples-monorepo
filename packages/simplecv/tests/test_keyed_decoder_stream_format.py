@@ -2,6 +2,7 @@
 depth with another colour range or matrix (a format probed once per column converted the next stream wrongly or raised)."""
 
 import subprocess
+import sys
 from fractions import Fraction
 from pathlib import Path
 
@@ -83,3 +84,40 @@ def test_a_segment_run_that_opens_on_an_undescribed_gop_takes_the_format_from_it
         keyframes.append(np.frombuffer(bytes(next(iter(Demuxer(str(path)))).data), dtype=np.uint8))
     built = _Decoders("h264", torch.device("cuda")).decoder("genrobot-like", keyframes)
     assert (built.stream.color_space, built.stream.color_range) == ("bt709", "pc")
+
+
+_NVDEC_USE: str = """
+import sys
+from fractions import Fraction
+
+import numpy as np
+import torch
+from torchcodec import _core
+from torchcodec.decoders import Demuxer, VideoCodecParameters, VideoPacketDecoder
+
+from simplecv.rerun_dataloader import _Decoders, decode_window
+
+packets = [np.frombuffer(bytes(p.data), dtype=np.uint8) for p in Demuxer(sys.argv[1])]
+if sys.argv[2] == "decoders":
+    decoder = _Decoders("av1", torch.device("cuda")).decoder("s", packets[:1]).decoder
+else:  # no size or pixel format: torchcodec decodes on the CPU and uploads the frames
+    decoder = VideoPacketDecoder(VideoCodecParameters("av1", time_base=Fraction(1, 1)), "cuda")
+assert decode_window(decoder, packets, keep=set(range(len(packets))))
+del decoder  # a closed NVDEC decoder returns its session to torchcodec's cache
+print(_core._get_nvdec_cache_size(0))
+"""
+
+
+def test_the_decoders_parameters_reach_nvdec_and_omitted_ones_do_not(tmp_path: Path) -> None:
+    # The only signal torchcodec 1.0 gives for a packet decoder: an NVDEC session enters its cache when the decoder closes; a decoder
+    # that fell back to the CPU never opens one. Each case runs in a fresh process, so the cache starts empty.
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device (NVDEC)")
+    path: Path = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-frames:v", "6", "-c:v", "libsvtav1",
+                    "-g", "6", str(path)], check=True)
+    sessions: dict[str, int] = {}
+    for case in ("decoders", "no size"):
+        done = subprocess.run([sys.executable, "-c", _NVDEC_USE, str(path), case], capture_output=True, text=True, check=True)
+        sessions[case] = int(done.stdout.split()[-1])
+    assert sessions == {"decoders": 1, "no size": 0}

@@ -430,8 +430,11 @@ class _Decoders:
         return _StreamDecoder(VideoPacketDecoder(stream.codec_parameters(self.codec), str(self.device)), stream)
 
     def check(self, segment: str, frame: RawFrame, stream: StreamFormat) -> None:
-        """Raise if ``frame`` was decoded on the CPU, or if its bit depth is not the one probed for its stream."""
-        if self.device.type == "cuda" and frame.storage_cuda is None:
-            raise RuntimeError(f"{segment}: torchcodec decoded on the CPU although {self.device} was asked for ({stream})")
+        """Raise if ``frame``'s bit depth is not the one probed for its stream.
+
+        It cannot tell whether NVDEC decoded the frame: torchcodec 1.0's CUDA ``VideoPacketDecoder`` uploads frames it decoded on the CPU
+        (``storage_cuda`` is set either way) and exposes no fallback status for packet decoders. ``StreamFormat.codec_parameters`` gives
+        NVDEC the size and pixel format it needs; ``tests/test_keyed_decoder_stream_format.py`` checks in a fresh process that those
+        parameters reach NVDEC."""
         if frame.bit_depth != stream.bit_depth:
             raise ValueError(f"{segment}: a {frame.bit_depth}-bit frame in a stream probed as {stream.bit_depth}-bit ({stream})")
