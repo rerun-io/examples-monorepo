@@ -367,6 +367,9 @@ struct Args {
     /// Accept a recording with several 3D views (the first view's eye is the timing camera).
     #[arg(long)]
     multi_view: bool,
+    /// Time a recording without splats or 3D views (2D camera views): a fixed placeholder camera stands in.
+    #[arg(long)]
+    no_splats: bool,
 }
 struct ProbeView {
     /// The view's id (Debug text): a stable order across frames, so the timing camera stays the same view.
@@ -502,6 +505,20 @@ fn run(cli: Args) -> anyhow::Result<()> {
             .last_mut()
             .map(|v| std::mem::take(&mut v.lod))
             .unwrap_or_default();
+        if cli.no_splats && cameras.is_empty() {
+            probe.splats_seen = true;
+            cameras.push(ProbeView {
+                view: "2d".to_owned(),
+                camera: gsplat_core::Camera::from_view(
+                    glam::Affine3A::IDENTITY,
+                    1.0,
+                    glam::uvec2(cli.window_size.x as u32, cli.window_size.y as u32),
+                ),
+                msaa_samples: 4,
+                gpu_bytes: [0, 0],
+                lod: Vec::new(),
+            });
+        }
         let Some(view) = cameras.first() else {
             anyhow::ensure!(
                 started.elapsed().as_secs() < 120,
