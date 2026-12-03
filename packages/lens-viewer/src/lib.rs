@@ -50,6 +50,19 @@ fn view_lens(
     lens
 }
 
+/// Whether the camera whose `Pinhole` defines `frame` logs a lens this extension draws in 3D (`LensFrustum`, and the
+/// image on the lens surface). Stock then skips it in 3D views; a camera whose lens data is broken stays stock's.
+fn is_lens_camera(
+    ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
+    query: &re_viewer::external::re_chunk_store::LatestAtQuery,
+    frame: re_sdk_types::TransformFrameIdHash,
+    near: &re_viewer::external::re_log_types::EntityPath,
+) -> bool {
+    camera::pinhole_entity(ctx, query, frame, near)
+        .and_then(|entity| camera::camera(ctx, query, &entity))
+        .is_some_and(|camera| camera.is_ok())
+}
+
 fn compute_view_lens(
     ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
     query: &re_viewer::external::re_chunk_store::LatestAtQuery,
@@ -122,6 +135,7 @@ impl re_byte_size::MemUsageTreeCapture for ViewLensCache {
 
 fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     re_viewer::external::re_view_spatial::set_lens_provider(view_lens);
+    re_viewer::external::re_view_spatial::set_lens_camera_test(is_lens_camera);
     // Stock gives a camera's axes half its image-plane distance only when it draws the camera; LensFrustum's too.
     re_viewer::external::re_view_spatial::set_extra_camera_visualizers(vec![
         <visualizers::LensFrustum as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
