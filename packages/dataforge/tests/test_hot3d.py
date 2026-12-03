@@ -92,7 +92,9 @@ def test_labels_outside_the_census_are_dropped_and_counted(tmp_path: Path, capsy
     (tmp_path / "masks/mask_qa_pass.csv").write_text("timestamp[ns],stream_id,mask\n90,1201-1,True\n110,1201-1,False\n")
     assert read_masks(tmp_path, clock)["qa_pass"]["1201-1"][0].tolist() == [110]
     path = tmp_path / "dynamic_objects.csv"
-    path.write_text("object_uid,timestamp[ns],t_wo_x[m],t_wo_y[m],t_wo_z[m],q_wo_w,q_wo_x,q_wo_y,q_wo_z\nbox,122,1,2,3,1,0,0,0\nbox,133,4,5,6,1,0,0,0\n")
+    path.write_text(
+        "object_uid,timestamp[ns],t_wo_x[m],t_wo_y[m],t_wo_z[m],q_wo_w,q_wo_x,q_wo_y,q_wo_z\nbox,122,1,2,3,1,0,0,0\nbox,133,4,5,6,1,0,0,0\n"
+    )
     assert list(read_poses(path, clock)["box"]) == [122]
     printed = capsys.readouterr().out
     assert "dropped 1 hand rows without a camera frame" in printed
@@ -411,3 +413,22 @@ def test_output_beneath_the_raw_root_is_refused(command: str, tmp_path: Path, mo
 def test_both_devices_default_to_one_hot3d_directory_under_the_raw_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_RAW_ROOT", "/raw")
     assert Hot3dAriaConfig().root == Hot3dQuest3Config().root == Path("/raw/hot3d")
+
+
+def test_the_logged_camera_is_cut_to_the_shipped_valid_cone() -> None:
+    """The base layer logs each camera with its field limit: HOT3D's ``maxSolidAngle``, not the model's own domain.
+
+    The Aria RGB camera ships 1.0 rad; its image circle ends past 60 degrees (measured on three recordings), so a limit
+    of 57.3 degrees keeps the whole picture and cuts the black corners."""
+    import numpy as np
+
+    from dataforge.datasets.hot3d_vrs import CameraModel, CameraStream, CameraTransform
+
+    params = [608.55, 705.8, 704.3, 0.38, -0.38, -0.12, 1.55, -1.99, 0.73, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    model = CameraModel(
+        "camera-rgb", "214-1", 1408, 1408, "CameraModelType.FISHEYE624", params, CameraTransform(np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3)), 1.0
+    )
+    stream = CameraStream(model, np.zeros(1, dtype=np.int64), model.calibration(rotate_cw90=True), 1)
+    logged = stream.logged_camera()
+    assert logged.max_half_field_rad == 1.0
+    assert logged.intrinsics.fl_x == 608.55 and logged.distortion is not None

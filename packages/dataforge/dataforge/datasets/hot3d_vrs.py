@@ -1,6 +1,6 @@
 """HOT3D VRS streams and the calibration supplied alongside ground truth."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +8,7 @@ from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from serde import field, serde
-from simplecv.camera_parameters import Fisheye624Parameters
+from simplecv.camera_parameters import Fisheye62Parameters, Fisheye624Parameters
 from simplecv.se3 import SE3
 from simplecv.sensors.camera import fisheye624
 
@@ -57,7 +57,11 @@ class CameraModel:
     device_T_camera: CameraTransform = field(rename="T_Device_Camera")
     """Camera pose in the GT device frame."""
     max_solid_angle: float = field(rename="maxSolidAngle")
-    """Valid projection cone in radians."""
+    """Valid projection cone: radians off the optical axis. Logged as the camera's field limit (``MaxHalfFieldAngle``).
+
+    It lies inside each camera's image circle, so it also cuts off the black sensor corners. Measured on three Aria
+    recordings (P0001_10a27bf7, P0002_2ea9af5b, P0003_1fa0bb65: the frame average's last lit pixel in 180 directions):
+    RGB 1.0 rad = 57.3 deg, circle edge at least 60.0 deg; SLAM 1.4 rad = 80.2 deg, picture edge 87 to 90 deg."""
 
     def __post_init__(self) -> None:
         if self.projection != "CameraModelType.FISHEYE624" or len(self.params) not in (15, 16):
@@ -97,6 +101,14 @@ class CameraStream:
     """Rotated full lens model for derived projections."""
     source_count: int
     """Full stream count before any preview limit."""
+
+    def logged_camera(self) -> Fisheye62Parameters:
+        """The camera as the base layer logs it: Fisheye62 (thin-prism terms dropped), cut to the shipped valid cone.
+
+        Without the cut, a viewer draws the black sensor corners outside the image circle along rays the calibration
+        does not cover.
+        """
+        return replace(self.calibration.to_fisheye62(), max_half_field_rad=self.model.max_solid_angle)
 
 
 @dataclass(frozen=True, slots=True)
