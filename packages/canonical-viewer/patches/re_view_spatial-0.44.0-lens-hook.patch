@@ -12,7 +12,9 @@ the stock video decoder), `axis_length_fallback` (its cameras get stock's axis l
 reports them, so a camera drawn by `LensFrustum` gets it too.
 In 3D views, stock's camera frustum and its flat video and image planes skip a camera that logs a lens the extension
 draws (`set_lens_camera_test`): the extension draws that camera's frustum and its image on the lens surface, so the
-camera is drawn once. 2D views and depth images are unchanged.
+camera is drawn once. Stock's 2D shapes in a lens camera's image (points, lines, boxes, arrows, ellipses) are not
+drawn in 3D either: stock would put them on its flat pinhole plane, off their true rays. 2D views and depth images are
+unchanged.
 Drop when: Rerun has a lens component and draws it itself.
 
 diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
@@ -380,7 +382,7 @@ index 451aaca..18ba1fa 100644
                  .get_mono_with_fallback::<components::ImagePlaneDistance>(
                      Pinhole::descriptor_image_plane_distance().component,
 diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
-index 94b1705..cd6ded8 100644
+index 94b1705..e30a270 100644
 --- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 @@ -5,6 +5,7 @@ use re_viewer_context::{
@@ -391,7 +393,17 @@ index 94b1705..cd6ded8 100644
  use crate::contexts::{
      EntityDepthOffsets, SpatialSceneVisualizerInstructionContext, TransformTreeContext,
  };
-@@ -48,6 +49,18 @@ where
+@@ -14,6 +15,9 @@ use crate::visualizers::utilities::{
+ 
+ // --- Chunk-based APIs ---
+ 
++/// Stock's 2D shape visualizers: the ones a lens camera's 3D view skips (images keep stock's flat drawing).
++const LENS_2D_SHAPES: [&str; 5] = ["Points2D", "Lines2D", "Boxes2D", "Arrows2D", "Ellipses2D"];
++
+ /// Iterates through all entity views for a given archetype.
+ ///
+ /// The callback passed in gets passed along a [`SpatialSceneVisualizerInstructionContext`] which contains
+@@ -48,6 +52,18 @@ where
  
      let system_identifier = V::identifier();
      let archetype_kind = spatial_view_kind_from_affinity(visualizer.affinity());
@@ -410,7 +422,24 @@ index 94b1705..cd6ded8 100644
  
      for (data_result, visualizer_instruction) in
          query.iter_visualizer_instruction_for(system_identifier)
-@@ -77,6 +90,7 @@ where
+@@ -65,6 +81,16 @@ where
+             continue;
+         };
+ 
++        // Canonical viewer: in 3D views, 2D shapes in a lens camera's image skip it. Stock would place them on its
++        // flat pinhole plane, off their true rays and away from the lens surface the image is drawn on (`lens_hook`).
++        if view_kind == SpaceKind::ThreeD
++            && archetype_kind == Some(SpaceKind::TwoD)
++            && LENS_2D_SHAPES.contains(&system_identifier.as_str())
++            && crate::lens_hook::drawn_by_lens(ctx, &latest_at, transform_info.tree_root(), entity_path)
++        {
++            continue;
++        }
++
+         let depth_offset_key = (system_identifier, entity_path.hash());
+         let instruction_context = SpatialSceneVisualizerInstructionContext {
+             visualizer_instruction: visualizer_instruction.id,
+@@ -77,6 +103,7 @@ where
              annotations: annotations.find(entity_path),
              highlight: query.highlights.entity_outline_mask(entity_path.hash()),
              view_class_identifier: context_systems.view_class_identifier(),
