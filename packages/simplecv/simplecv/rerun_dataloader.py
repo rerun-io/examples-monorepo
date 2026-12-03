@@ -262,6 +262,8 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
     # pyrefly: ignore  # bad-override — the base decodes to the image; the dataloader only moves the value into the sample dict.
     def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[NetImage] | None]:
         """One decode pass per segment run of ``requests`` (they arrive grouped by segment)."""
+        if batch.is_windowed:
+            raise ValueError("KeyedBatchNvdecDecoder decodes one frame per request; its field must not be windowed")
         decoded: list[KeyedFrame[NetImage] | None] = [None] * len(requests)
         for _, run in groupby(range(len(requests)), key=lambda position: requests[position].segment_id):
             group: list[int] = [position for position in run if requests[position].starts_at_keyframe]
@@ -332,7 +334,8 @@ def decode_window(decoder: VideoPacketDecoder, packets: Sequence[EncodedSample],
     for frame in frames:
         if frame.pts is None:
             raise ValueError("the decoder returned a frame without the pts of its packet")
-        kept[frame.pts] = frame
+        if frame.pts in keep:  # a decoder that ignored the discard flag hands out lead-in frames too
+            kept[frame.pts] = frame
     return kept
 
 
@@ -356,18 +359,18 @@ class _FetchedPackets:
         present: Bool[ndarray, " r"] = np.asarray(column.is_valid()) & (np.diff(np.asarray(column.offsets, dtype=np.int64)) > 0)
         kept: list[int] = [row for row, ok in zip(rows, present.tolist(), strict=True) if ok]
         packets: list[EncodedSample] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
-        if len(packets) != len(kept) or not kept or kept[0] not in window_starts:
+        if len(packets) != len(kept) or not kept or kept[0] not in window_starts or not window_starts <= set(kept):
             raise ValueError(
-                f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows and must open on a keyframe"
+                f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows; every window must "
+                "open on a fetched keyframe"
             )
         return _FetchedPackets(kept, packets, window_starts)
 
     def windows(self) -> Iterator[tuple[list[int], list[EncodedSample]]]:
-        """Contiguous runs of rows, each from a window start: where rows were not fetched the next run opens on a keyframe."""
-        breaks: list[int] = [i for i in range(1, len(self.rows)) if self.rows[i] != self.rows[i - 1] + 1]
-        for first, end in zip([0, *breaks], [*breaks, len(self.rows)], strict=True):
-            if self.rows[first] not in self.window_starts:
-                raise ValueError(f"fetched rows resume at row {self.rows[first]}, which opens no window")
+        """The rows from each window start (a keyframe) to the next, so each decodes after a reset: rows of the block where this field
+        has no sample are already gone, and rows of two GOPs can be adjacent where the frames between them were not fetched."""
+        starts: list[int] = [i for i, row in enumerate(self.rows) if row in self.window_starts]
+        for first, end in zip(starts, [*starts[1:], len(self.rows)], strict=True):
             yield self.rows[first:end], self.packets[first:end]
 
     def keyframes(self, limit: int) -> list[EncodedSample]:

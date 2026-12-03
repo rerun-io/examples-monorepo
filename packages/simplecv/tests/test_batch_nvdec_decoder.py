@@ -51,3 +51,24 @@ def test_each_request_decodes_to_its_whole_stream_frame_across_segments_and_over
         assert (value.segment_id, value.index) == (segment, target)
         assert torch.equal(value.image, expected[target, 0])
     assert decoded[5] is None
+
+
+def test_a_row_without_this_cameras_sample_inside_a_gop_is_skipped_not_taken_for_a_new_window() -> None:
+    # All cameras of a block share one fetched table: a row where another camera has a frame and this one has none sits inside this
+    # camera's GOP. Its window still decodes from its keyframe to the frame a whole-stream decode gives.
+    a: list[tuple[bytes, bool]] = encode_h264(20, GOP, seed=3)
+    cells: list[list | None] = [[list(a[f][0])] for f in range(10, 13)] + [None] + [[list(a[f][0])] for f in range(13, 16)]
+    column = pa.array(cells, type=pa.list_(pa.list_(pa.uint8())))
+    request = DecodeRequest(0, "a", np.int64(15), tuple(range(7)), (6,), True)  # frames 10-15 with the empty row 3 inside
+    decoder = KeyedBatchNvdecDecoder("h264", torch.device("cpu"), max_frames_per_call=2, transform=lambda frames: frames[:, 0])
+    (value,) = decoder.decode(FieldBatch(column=column), [request])
+    assert isinstance(value, KeyedFrame)
+    assert torch.equal(value.image, _whole_stream(a)[15, 0])
+
+
+def test_a_windowed_field_batch_is_refused() -> None:
+    a: list[tuple[bytes, bool]] = encode_h264(10, GOP, seed=4)
+    column = pa.array([[list(a[f][0])] for f in range(3)], type=pa.list_(pa.list_(pa.uint8())))
+    decoder = KeyedBatchNvdecDecoder("h264", torch.device("cpu"))
+    with pytest.raises(ValueError, match="windowed"):
+        decoder.decode(FieldBatch(column=column, is_windowed=True), [DecodeRequest(0, "a", np.int64(2), (0, 1, 2), (2,), True)])
