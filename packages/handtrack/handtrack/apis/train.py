@@ -122,7 +122,7 @@ class StreamSettings:
     keynet_crop: Literal["affine", "perspective"] = "affine"
     """KeyNet crops of the streams (training and validation): 'perspective' = UmeTrack's crop cameras on the native frames."""
     keynet_negative_margin: float = 0.0
-    """``KeyNetAugment.negative_margin`` of the streams (validation's negatives)."""
+    """``KeyNetAugment.negative_margin`` of the KeyNet streams (training and validation)."""
     detnet_augment: DetNetAugment = field(default_factory=DetNetAugment)
     """Geometric, 16:9 and photometric augmentation of the Rerun stream's DetNet batches (``handtrack.data.augment``, applied by
     ``rerun_source.training_finish``); off by default."""

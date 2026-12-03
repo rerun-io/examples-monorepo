@@ -13,8 +13,7 @@ from typing import Literal, Protocol, TypeAlias, runtime_checkable
 import torch
 from einops import rearrange
 from jaxtyping import Bool, Float32
-from serde import serde
-from serde import from_dict
+from serde import from_dict, serde
 from serde.json import from_json, to_json
 from torch import Tensor, nn
 from torch.optim import Optimizer

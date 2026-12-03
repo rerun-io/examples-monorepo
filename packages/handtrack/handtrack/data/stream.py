@@ -261,9 +261,6 @@ class KeyNetSamples:
     dataset: Int64[Tensor, "n"]
     crop_from_net: Float32[Tensor, "n 3 3"]
     """The affine the crop was cut with, mirror included (validation metadata)."""
-    other_inside: Bool[Tensor, "n"]
-    """A negative that shows the OTHER hand: OTHER_HAND crops, and any negative with one of the other hand's keypoints within
-    the negative margin of the crop. Presence is then decided by left/right alone; an ablation can drop these rows."""
     visible: Bool[Tensor, "n 21"]
     """Per keypoint of a positive: inside the crop and not behind a hand surface (``labels.visibility``); False for negatives."""
     pinch_contact_mm: Float32[Tensor, "n"]
@@ -296,7 +293,6 @@ def empty_keynet_samples(capacity: int, device: torch.device) -> KeyNetSamples:
         kind=torch.zeros(capacity, dtype=torch.int64, device=device),
         dataset=torch.zeros(capacity, dtype=torch.int64, device=device),
         crop_from_net=torch.zeros((capacity, 3, 3), device=device),
-        other_inside=torch.zeros(capacity, dtype=torch.bool, device=device),
         visible=torch.zeros((capacity, 21), dtype=torch.bool, device=device),
         pinch_contact_mm=torch.full((capacity,), torch.nan, device=device),
     )
@@ -542,10 +538,6 @@ def keynet_samples(
     margin: float = augment.negative_margin * CROP_SIZE
     clear: Bool[Tensor, "n"] = count_inside_crop(truth_xy, truth_front, margin) == 0
     keep: Bool[Tensor, "n"] = torch.where(positive, crop_label == int(HandLabel.PRESENT), clear)
-    other_slot: Int64[Tensor, "n"] = slot + 1 - 2 * (slot % 2)
-    other_xy: Float32[Tensor, "n 21 2"] = apply_affine(affine, truth.net_xy.reshape(-1, 21, 2)[other_slot])
-    other_front: Bool[Tensor, "n 21"] = truth.in_front.reshape(-1, 21)[other_slot] & truth.valid.reshape(-1, 1)[other_slot]
-    other_inside: Bool[Tensor, "n"] = ~positive & (is_kind[CropKind.OTHER_HAND] | (count_inside_crop(torch.nan_to_num(other_xy, nan=-1e6), other_front, margin) > 0))
     # Choose history first. Its own projection defines a negative's reference box.
     source_draw: Float32[Tensor, "n"] = torch.rand(n, generator=generator, device=device)
     zero: Bool[Tensor, "n"] = source_draw < augment.zero_input_probability
@@ -595,7 +587,6 @@ def keynet_samples(
         kind=kind[kept],
         dataset=torch.full_like(kept, dataset),
         crop_from_net=affine[kept],
-        other_inside=other_inside[kept],
         visible=visible_in_crop(kept_xy, (truth.in_front.reshape(-1, 21) & truth.valid.reshape(-1, 1))[slot][kept],
                                 None if truth.hidden is None else truth.hidden.reshape(-1, 21)[slot][kept], kept_positive),
         pinch_contact_mm=_slot_contact(truth, slot[kept], kept_positive),
@@ -733,9 +724,6 @@ def perspective_keynet_samples(
     margin: float = augment.negative_margin * CROP_SIZE
     clear: Bool[Tensor, "n"] = count_inside_crop(truth_uv, own_front, margin) == 0
     keep: Bool[Tensor, "n"] = torch.where(positive, crop_label == int(HandLabel.PRESENT), clear) & torch.isfinite(cut.focal)
-    other_uv, other_depth = to_crop(cut, torch.nan_to_num(truth_cam[other_slot]))
-    other_front: Bool[Tensor, "n 21"] = truth_front[other_slot] & (other_depth > 0)
-    other_inside: Bool[Tensor, "n"] = ~positive & (other_hand | (count_inside_crop(other_uv, other_front, margin) > 0))
     # Keypoint input: as keynet_samples, with crop cameras in place of boxes.
     source_draw: Float32[Tensor, "n"] = torch.rand(n, generator=generator, device=device)
     zero: Bool[Tensor, "n"] = source_draw < augment.zero_input_probability
@@ -783,7 +771,6 @@ def perspective_keynet_samples(
         kind=kind[kept],
         dataset=torch.full_like(kept, dataset),
         crop_from_net=local_crop_from_net(kept_cameras, camera, letterbox),
-        other_inside=other_inside[kept],
         visible=visible_in_crop(kept_uv, own_front[kept], None if truth.hidden is None else truth.hidden.reshape(-1, 21)[slot][kept], kept_positive),
         pinch_contact_mm=_slot_contact(truth, slot[kept], kept_positive),
     )
