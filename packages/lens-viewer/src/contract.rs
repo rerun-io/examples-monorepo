@@ -46,6 +46,9 @@ pub enum ContractError {
         model: String,
         source: InvalidCalibration,
     },
+    /// A field limit (`simplecv.components.MaxHalfFieldAngle`) that is not an angle in `(0, pi]` radians.
+    #[error("field limit {0} is not an angle in (0, pi] radians")]
+    FieldLimit(String),
 }
 
 /// A logged lens, in Rerun image coordinates.
@@ -55,7 +58,7 @@ pub struct Lens {
     /// The `Pinhole`'s `fx fy cx cy`. Mei unified lenses take their focal from gamma instead; the GPU still needs the
     /// pinhole, to undo the 2D view's affine copy of the camera frame.
     pinhole: [f64; 4],
-    /// The logged field limit (`DistortionMaxAngle`): the largest angle off the optical axis that has a pixel, if the
+    /// The logged field limit (`MaxHalfFieldAngle`): the largest angle off the optical axis that has a pixel, if the
     /// writer states one narrower than the model's own domain.
     max_angle: Option<f64>,
     /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
@@ -84,17 +87,26 @@ impl Lens {
         })
     }
 
-    /// The same lens limited to `max_angle` radians off the optical axis (`simplecv.components.DistortionMaxAngle`):
-    /// rays further off have no pixel, and pixels whose ray is further off have no ray. `None` keeps the model's own
-    /// domain.
-    pub fn with_max_angle(mut self, max_angle: Option<f64>) -> Self {
+    /// The same lens limited to `max_angle` radians off the optical axis (`simplecv.components.MaxHalfFieldAngle`):
+    /// rays further off have no pixel, and pixels whose ray is further off have no ray. The limit only narrows the
+    /// model's own domain. `None` keeps that domain.
+    ///
+    /// # Errors
+    /// [`ContractError::FieldLimit`] for a limit outside `(0, pi]` (a value in degrees, a full field angle, zero,
+    /// NaN): the CPU compares the angle and the GPU its cosine, which only agree there.
+    pub fn with_max_angle(mut self, max_angle: Option<f64>) -> Result<Self, ContractError> {
         use std::hash::{Hash as _, Hasher as _};
+        if let Some(angle) = max_angle
+            && !(angle.is_finite() && angle > 0.0 && angle <= std::f64::consts::PI)
+        {
+            return Err(ContractError::FieldLimit(angle.to_string()));
+        }
         self.max_angle = max_angle;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.key.hash(&mut hasher);
         max_angle.map(f64::to_bits).hash(&mut hasher);
         self.key = hasher.finish();
-        self
+        Ok(self)
     }
 
     /// Whether a camera-frame direction lies within the logged field limit.
@@ -132,7 +144,7 @@ impl Lens {
     ///
     /// Mei V3 packs as `d0..d2 = k1..k3`, `d5 = p2`, `d6 = p1` (V6's tangential `a` multiplies `r2 + 2 x^2`, V3's
     /// `p2` does). Unused slots are zero, except `p4.w` for every model: the cosine of the logged field limit
-    /// (`DistortionMaxAngle`), or -2 when none is logged. `None` for a model the shaders do not
+    /// (`MaxHalfFieldAngle`), or -2 when none is logged. `None` for a model the shaders do not
     /// have (plain pinhole, EUCM, equirect: the contract does not produce them).
     pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 7]> {
         let f = |v: f64| v as f32;
@@ -458,6 +470,29 @@ mod tests {
     use glam::DVec3;
 
     use super::{ContractError, Lens, PIXEL_CENTER_OFFSET, camera_model};
+
+    #[test]
+    fn a_field_limit_is_refused_outside_zero_to_pi() {
+        let lens = || Lens::new([300.0, 300.0, 639.5, 639.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        assert!(lens().with_max_angle(Some(std::f64::consts::PI)).is_ok());
+        assert!(lens().with_max_angle(None).is_ok());
+        for bad in [
+            0.0,
+            -0.1,
+            97.5,
+            195_f64.to_radians(),
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                matches!(
+                    lens().with_max_angle(Some(bad)),
+                    Err(ContractError::FieldLimit(_))
+                ),
+                "{bad} must be refused"
+            );
+        }
+    }
 
     /// The four real calibrations of the writer-parity cases (fx fy cx cy, model, coefficients, image size), as logged.
     const GENROBOT: ([f64; 4], &str, &[f64], [f64; 2]) = (

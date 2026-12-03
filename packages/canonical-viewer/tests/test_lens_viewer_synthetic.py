@@ -315,6 +315,74 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     assert np.linalg.norm(position) > 1.0, f"the eye is inside the camera, at {position}"
 
 
+def test_a_plain_pinhole_and_the_legacy_msd_radius_carry_the_field_limit(canonical_viewer: Path, tmp_path: Path) -> None:
+    """The field limit does not need a lens model. Three plain pinholes (no DistortionModel), f = 50 on 200 px, each
+    seeing a point 20 degrees and one 40 degrees off the axis (both inside the image as a pinhole draws them):
+
+    - "cap": MaxHalfFieldAngle 30 degrees on the pinhole: 20 drawn, 40 not;
+    - "legacy": MSD's distortion_valid_radius tan(30 degrees) on the camera node above the pinhole: 20 drawn, 40 not;
+    - "both": the radius tan(30 degrees) above and MaxHalfFieldAngle 45 degrees on the pinhole: the component wins over
+      the legacy radius, so 40 is drawn too."""
+    angle_component: str = "simplecv.components.MaxHalfFieldAngle"
+
+    def field_limit(radians: float) -> list[rr.DescribedComponentBatch]:
+        value = rr.AnyBatchValue(rr.ComponentDescriptor(angle_component, component_type=angle_component), pa.array([radians], type=pa.float64()))
+        return [rr.DescribedComponentBatch(value, value.component_descriptor())]
+
+    near, far = math.radians(20.0), math.radians(40.0)
+    points: Float64[np.ndarray, "2 3"] = np.array([[math.sin(a), 0.0, math.cos(a)] for a in (near, far)])
+    cameras: list[str] = ["cap", "legacy", "both"]
+    views: dict[str, rrb.Spatial2DView] = {
+        name: rrb.Spatial2DView(
+            origin=f"/world/{name}/pinhole",
+            contents=[f"/world/{name}/pinhole/image", "/world/points"],
+            background=[0, 0, 0],
+            visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
+            overrides={"/world/points": rrb.Visualizer("Points3D")},
+        )
+        for name in cameras
+    }
+    scene: Path = tmp_path / "field-limit.rrd"
+    rec = rr.RecordingStream("lens-field-limit", recording_id="lens-field-limit")
+    rec.save(scene)
+    for name in cameras:
+        pinhole: str = f"/world/{name}/pinhole"
+        rec.log(pinhole, rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
+        rec.log(f"{pinhole}/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
+        if name in ("legacy", "both"):
+            rec.log(f"/world/{name}", rr.AnyValues(distortion_valid_radius=math.tan(math.radians(30.0))), static=True)
+    rec.log("/world/cap/pinhole", field_limit(math.radians(30.0)), static=True)
+    rec.log("/world/both/pinhole", field_limit(math.radians(45.0)), static=True)
+    rec.log("/world/points", rr.Points3D(points, colors=[[255, 255, 255]], radii=[-3.0]), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(*views.values()), collapse_panels=True))
+    rec.flush()
+
+    shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {}
+    with spawn_viewer(canonical_viewer, tmp_path / "field-limit-state") as viewer:
+        viewer.open(str(scene))
+        for name, view in views.items():
+            shots[name] = capture(viewer, view, tmp_path / f"field-limit-{name}.png", blank_ok=True)
+
+    # A plain pinhole draws a point at c + 0.5 + f tan(angle).
+    at: dict[str, Float64[np.ndarray, "2"]] = {
+        "20": np.array([C + 0.5 + F * math.tan(near), C + 0.5]),
+        "40": np.array([C + 0.5 + F * math.tan(far), C + 0.5]),
+    }
+    assert at["40"][0] < SIZE - 10, "the 40-degree point must land inside the image, so only the limit hides it"
+    want: dict[str, dict[str, bool]] = {
+        "cap": {"20": True, "40": False},
+        "legacy": {"20": True, "40": False},
+        "both": {"20": True, "40": True},
+    }
+    failures: list[str] = [
+        f"{name}: the {deg}-degree point is {'missing' if drawn else 'drawn'}"
+        for name, expected in want.items()
+        for deg, drawn in expected.items()
+        if (lit_near(shots[name], at[deg], 4) > 0) != drawn
+    ]
+    assert not failures, "\n".join(failures)
+
+
 def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
     """Four zero Kannala-Brandt terms are KB4, whose field runs past 90 degrees (TartanAir's 195-degree fisheye). With
     f = 50 on a 200 px image the image's edges are 114 to 162 degrees off the axis, so the whole frustum outline (the

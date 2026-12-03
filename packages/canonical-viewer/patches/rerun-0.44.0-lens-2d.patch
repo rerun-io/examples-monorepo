@@ -344,10 +344,10 @@ index 6440a63..659797e 100644
          return sphere_quad_coverage(world_position, radius, point_center);
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
 new file mode 100644
-index 0000000..2f6ed87
+index 0000000..a52f7fc
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,196 @@
 +// The lens models: a camera-frame point (x right, y down, z forward) to its Rerun image position.
 +//
 +// Self-contained (no imports, no globals) so the CPU parity test can run it as is. `GpuLens` is packed by the lens
@@ -526,14 +526,13 @@ index 0000000..2f6ed87
 +    if model == LENS_MODEL_BROWN {
 +        return lens_project_brown(lens, p);
 +    }
-+    // The angular models depend only on the ray's direction. Scaling it to a largest component of 1 keeps |P|^2 from
-+    // overflowing f32 (|P| > 1.8e19 m) or underflowing to 0 (|P| < 1e-19 m), where the angle would come out wrong.
-+    let a = abs(p);
-+    let m = max(max(a.x, a.y), a.z);
-+    if !(m > 0.0) {
++    // The angular models depend only on the ray's direction. Scaling it to a largest component of 1 (pm, above) keeps
++    // |P|^2 from overflowing f32 (|P| > 1.8e19 m) or underflowing to 0 (|P| < 1e-19 m), where the angle would come out
++    // wrong.
++    if !(pm > 0.0) {
 +        return vec3f(0.0);
 +    }
-+    let q = p / m;
++    let q = p / pm;
 +    if model == LENS_MODEL_KB {
 +        return lens_project_kb(lens, q);
 +    }

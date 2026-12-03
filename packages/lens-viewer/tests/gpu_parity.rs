@@ -622,35 +622,80 @@ fn the_mesh_shader_translates_to_webgl2() {
 }
 
 #[test]
-fn a_logged_field_limit_stops_the_lens_at_its_angle_on_cpu_and_gpu() {
-    // TartanAir's fisheye: KB4 with zero terms runs past 97.5 degrees; its logged limit (DistortionMaxAngle) stops it.
+fn a_logged_field_limit_only_narrows_the_lens_on_cpu_and_gpu() {
+    // TartanAir's fisheye: KB4 with zero terms runs past 97.5 degrees; its logged limit (MaxHalfFieldAngle) stops it.
     let f = 1000.0 / 195_f64.to_radians();
-    let lens = Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 8])
-        .unwrap()
-        .with_max_angle(Some(97.5_f64.to_radians()));
-    let ray = |deg: f64| [deg.to_radians().sin(), 0.0, deg.to_radians().cos()];
-    assert!(lens.project(ray(97.0)).is_some());
-    assert_eq!(lens.project(ray(98.0)), None);
-    assert_eq!(lens.project(ray(110.0)), None);
-    // A pixel past the limit's circle has no ray either.
-    assert!(
-        lens.unproject([500.0 + f * 98_f64.to_radians(), 500.0])
-            .is_none()
-    );
-    // The GPU agrees.
-    let packed = lens.gpu([1000.0, 1000.0]).unwrap();
-    let rays: Vec<[f32; 3]> = [97.0, 98.0, 110.0]
-        .iter()
-        .map(|&d| ray(d).map(|v| v as f32))
-        .collect();
-    let Some(pixels) = gpu_project(&packed, &rays) else {
-        return;
+    let kb4 = || Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 8]).unwrap();
+    let ray = |deg: f64, azimuth_deg: f64| {
+        let (t, a) = (deg.to_radians(), azimuth_deg.to_radians());
+        [t.sin() * a.cos(), t.sin() * a.sin(), t.cos()]
     };
+    // (lens, ray, expected on both CPU and GPU)
+    let capped = kb4().with_max_angle(Some(97.5_f64.to_radians())).unwrap();
+    let uncapped = kb4();
+    let at_pi = kb4().with_max_angle(Some(std::f64::consts::PI)).unwrap();
+    // A fold tighter than the cap wins: k1 = -1 folds at about 33 degrees.
+    let folding = Lens::new(
+        [f, f, 499.5, 499.5],
+        "kannala_brandt",
+        &[-1.0, 0.0, 0.0, 0.0],
+    )
+    .unwrap()
+    .with_max_angle(Some(97.5_f64.to_radians()))
+    .unwrap();
+    // Tangential terms make it Fisheye62, the front hemisphere: a wide cap does not widen it.
+    let fisheye62 = Lens::new(
+        [f, f, 499.5, 499.5],
+        "kannala_brandt",
+        &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0005, -0.0004],
+    )
+    .unwrap()
+    .with_max_angle(Some(97.5_f64.to_radians()))
+    .unwrap();
+    let cases: [(&str, &Lens, [f64; 3], bool); 10] = [
+        ("capped 95", &capped, ray(95.0, 0.0), true),
+        ("capped 97", &capped, ray(97.0, 0.0), true),
+        ("capped 98", &capped, ray(98.0, 0.0), false),
+        ("capped 100 diagonal", &capped, ray(100.0, 45.0), false),
+        ("uncapped 95", &uncapped, ray(95.0, 0.0), true),
+        ("uncapped 100 diagonal", &uncapped, ray(100.0, 45.0), true),
+        ("cap pi, 100 diagonal", &at_pi, ray(100.0, 45.0), true),
+        ("fold 25 under the cap", &folding, ray(25.0, 0.0), true),
+        ("fold 40 past the fold", &folding, ray(40.0, 0.0), false),
+        (
+            "fisheye62 94 under a wide cap",
+            &fisheye62,
+            ray(94.0, 30.0),
+            false,
+        ),
+    ];
+    for (name, lens, r, want) in &cases {
+        assert_eq!(lens.project(*r).is_some(), *want, "CPU: {name}");
+        if let Some(pixel) = lens.project(*r) {
+            // The pixel has the ray back.
+            let back = lens.unproject(pixel).expect(name);
+            let n = |v: [f64; 3]| {
+                let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                v.map(|c| c / l)
+            };
+            let (a, b) = (n(back), n(*r));
+            assert!(
+                (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs() < 1e-9,
+                "{name}"
+            );
+        }
+        let packed = lens.gpu([1000.0, 1000.0]).unwrap();
+        let Some(pixels) = gpu_project(&packed, &[r.map(|v| v as f32)]) else {
+            return;
+        };
+        assert_eq!(pixels[0][2] > 0.0, *want, "GPU: {name} {:?}", pixels[0]);
+    }
+    // The capped lens's pixel for the 100-degree diagonal (inside the image square, outside the circle) has no ray.
+    let corner = uncapped.project(ray(100.0, 45.0)).unwrap();
     assert!(
-        pixels[0][2] > 0.0,
-        "97 degrees must have a pixel: {:?}",
-        pixels[0]
+        (0.0..1000.0).contains(&corner[0]) && (0.0..1000.0).contains(&corner[1]),
+        "{corner:?}"
     );
-    assert_eq!(pixels[1][2], 0.0, "98 degrees must have none");
-    assert_eq!(pixels[2][2], 0.0, "110 degrees must have none");
+    assert!(capped.unproject(corner).is_none());
+    assert!(uncapped.unproject(corner).is_some());
 }

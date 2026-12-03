@@ -311,6 +311,10 @@ pub(crate) fn image_size(
 }
 
 /// The lens camera logged on `entity` (which logs the `Pinhole`); `None` when it logs no lens.
+///
+/// A camera logs a lens with `DistortionModel` + `DistortionCoefficients`, or with a field limit alone
+/// (`MaxHalfFieldAngle` on a plain pinhole, which the limit does not depend on): that camera is a pinhole cut to its
+/// cone.
 pub(crate) fn camera(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
@@ -339,15 +343,18 @@ pub(crate) fn camera(
             max_angle_id,
         ],
     );
-    let model = results.component_batch_raw(model_id)?;
     let first = |id| results.component_batch_raw(id);
+    let model = first(model_id);
+    // The legacy MSD radius, read once: it gives a plain pinhole a field limit too.
+    let legacy = legacy_max_angle(ctx, query, entity);
+    if model.is_none() && first(max_angle_id).is_none() && legacy.is_none() {
+        return None;
+    }
     Some((|| {
         let k = first(k_id)
             .and_then(|a| PinholeProjection::from_arrow(&a).ok())
             .and_then(|k| k.first().copied())
             .ok_or_else(|| format!("{entity}: the lens has no Pinhole"))?;
-        let coefficients =
-            first(coefficients_id).ok_or_else(|| format!("{entity}: {COEFFICIENTS} missing"))?;
         let focal = k.focal_length_in_pixels();
         let principal = k.principal_point();
         let intrinsics = [
@@ -356,28 +363,40 @@ pub(crate) fn camera(
             f64::from(principal.x),
             f64::from(principal.y),
         ];
-        let inputs = LensInputs::from_arrow(&model, &coefficients)
-            .map_err(|err| format!("{entity}: {err}"))?;
-        let key = inputs.key(intrinsics);
-        let lens = ctx
-            .viewer_ctx
-            .store_context
-            .memoizer(|cache: &mut LensCache| {
-                cache
-                    .lenses
-                    .entry(key)
-                    .or_insert_with(|| inputs.lens(intrinsics).map_err(|err| err.to_string()))
-                    .clone()
-            })
-            .map_err(|err| format!("{entity}: {err}"))?;
+        let lens = match model {
+            Some(model) => {
+                let coefficients = first(coefficients_id)
+                    .ok_or_else(|| format!("{entity}: {COEFFICIENTS} missing"))?;
+                let inputs = LensInputs::from_arrow(&model, &coefficients)
+                    .map_err(|err| format!("{entity}: {err}"))?;
+                let key = inputs.key(intrinsics);
+                ctx.viewer_ctx
+                    .store_context
+                    .memoizer(|cache: &mut LensCache| {
+                        cache
+                            .lenses
+                            .entry(key)
+                            .or_insert_with(|| {
+                                inputs.lens(intrinsics).map_err(|err| err.to_string())
+                            })
+                            .clone()
+                    })
+                    .map_err(|err| format!("{entity}: {err}"))?
+            }
+            // A plain pinhole with a field limit: Brown-Conrady with no distortion is the pinhole.
+            None => Lens::new(intrinsics, "brown_conrady", &[0.0; 4])
+                .map_err(|err| format!("{entity}: {err}"))?,
+        };
         let max_angle = match first(max_angle_id) {
             Some(array) => Some(
                 max_angle_from_arrow(&array)
                     .map_err(|err| format!("{entity}: {MAX_ANGLE}: {err}"))?,
             ),
-            None => legacy_max_angle(ctx, query, entity),
+            None => legacy,
         };
-        let lens = lens.with_max_angle(max_angle);
+        let lens = lens
+            .with_max_angle(max_angle)
+            .map_err(|err| format!("{entity}: {MAX_ANGLE}: {err}"))?;
         let resolution = first(resolution_id)
             .and_then(|a| Resolution::from_arrow(&a).ok())
             .and_then(|r| r.first().copied());
@@ -394,8 +413,8 @@ pub(crate) fn camera(
     })())
 }
 
-/// The logged field limit: one non-null float64, in radians, in `(0, pi]`. Anything else is refused (a value in
-/// degrees, a full field angle, zero, NaN), so the CPU (angle) and the GPU (its cosine) never disagree.
+/// The logged field limit: exactly one non-null float64. Its range, `(0, pi]` radians, is checked by
+/// [`Lens::with_max_angle`].
 pub(crate) fn max_angle_from_arrow(array: &dyn Array) -> Result<f64, &'static str> {
     let values = array
         .as_any()
@@ -404,11 +423,7 @@ pub(crate) fn max_angle_from_arrow(array: &dyn Array) -> Result<f64, &'static st
     if values.len() != 1 || values.null_count() != 0 {
         return Err("not one non-null value");
     }
-    let angle = values.value(0);
-    if !(angle.is_finite() && angle > 0.0 && angle <= std::f64::consts::PI) {
-        return Err("not an angle in (0, pi] radians");
-    }
-    Ok(angle)
+    Ok(values.value(0))
 }
 
 /// The legacy MSD limit on the camera node above `entity` (the pinhole): `atan(rpmax)` for a positive, finite
@@ -439,33 +454,6 @@ pub(crate) fn legacy_max_angle_from_arrow(array: &dyn Array) -> Option<f64> {
 #[cfg(test)]
 mod tests {
 
-    #[test]
-    fn the_field_limit_is_an_angle_in_radians_up_to_pi_and_the_legacy_radius_is_its_tangent() {
-        use super::{legacy_max_angle_from_arrow, max_angle_from_arrow};
-        use arrow::array::Float64Array;
-        let read = |v: f64| max_angle_from_arrow(&Float64Array::from(vec![v]));
-        assert_eq!(read(97.5_f64.to_radians()), Ok(97.5_f64.to_radians()));
-        assert_eq!(read(std::f64::consts::PI), Ok(std::f64::consts::PI));
-        for bad in [
-            0.0,
-            -0.1,
-            97.5,
-            195_f64.to_radians(),
-            f64::NAN,
-            f64::INFINITY,
-        ] {
-            assert!(read(bad).is_err(), "{bad} must be refused");
-        }
-        assert!(
-            max_angle_from_arrow(&Float32Array::from(vec![1.0_f32])).is_err(),
-            "float32 is not the wire type"
-        );
-        // MSD Reverb G2 cam0: rpmax 2.727637... is 69.87 degrees; 0 means "no check" in basalt.
-        let legacy = |v: f64| legacy_max_angle_from_arrow(&Float64Array::from(vec![v]));
-        assert!((legacy(2.727_637_290_954_59).unwrap().to_degrees() - 69.87).abs() < 0.01);
-        assert_eq!(legacy(0.0), None);
-        assert_eq!(legacy(-1.0), None);
-    }
     use std::sync::Arc;
 
     use arrow::array::{Float32Array, ListArray, StringArray};
@@ -474,6 +462,30 @@ mod tests {
 
     use super::{LensError, lens_from_arrow};
     use re_viewer::external::arrow;
+
+    #[test]
+    fn the_field_limit_is_one_float64_and_the_legacy_radius_is_its_tangent() {
+        use arrow::array::Float64Array;
+
+        use super::{legacy_max_angle_from_arrow, max_angle_from_arrow};
+        // Decoding takes exactly one non-null float64; its range is the lens's to check (`Lens::with_max_angle`).
+        let read = |v: Vec<Option<f64>>| max_angle_from_arrow(&Float64Array::from(v));
+        assert_eq!(read(vec![Some(1.2)]), Ok(1.2));
+        assert!(read(vec![]).is_err(), "an empty batch");
+        assert!(read(vec![Some(1.2), Some(99.0)]).is_err(), "two values");
+        assert!(read(vec![None]).is_err(), "a null");
+        assert!(
+            max_angle_from_arrow(&Float32Array::from(vec![1.0_f32])).is_err(),
+            "float32 is not the wire type"
+        );
+        // MSD Reverb G2 cam0: rpmax 2.727637... is 69.87 degrees; 0 or less means "no check" in basalt, and a
+        // non-finite radius is ignored.
+        let legacy = |v: f64| legacy_max_angle_from_arrow(&Float64Array::from(vec![v]));
+        assert!((legacy(2.727_637_290_954_59).unwrap().to_degrees() - 69.87).abs() < 0.01);
+        for ignored in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(legacy(ignored), None, "{ignored}");
+        }
+    }
 
     const K: [f64; 4] = [100.0, 100.0, 50.0, 50.0];
 
