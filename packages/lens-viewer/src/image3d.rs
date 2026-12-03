@@ -41,9 +41,6 @@ use re_viewer::external::re_view::DataResultQuery as _;
 use crate::camera;
 use crate::surface::{Surface, SurfaceCache};
 
-/// The stock video visualizer's player salt (`re_view_spatial` `AT_TIME_CURSOR_SALT`), so both share one decoder.
-/// A copy of a private constant: check it when Rerun is bumped.
-const AT_TIME_CURSOR_SALT: u64 = 0x12356;
 /// The surface's colour while no frame is shown.
 const PLACEHOLDER: Rgba = Rgba::from_rgb(0.35, 0.35, 0.35);
 /// The tint of a frame far behind the requested time (a long seek), as stock video dims under its loading indicator.
@@ -159,14 +156,8 @@ fn frame_texture(
     };
     let frame = {
         let video = video.read();
-        let player = re_video::player::VideoPlayerStreamId(
-            re_viewer::external::re_log_types::hash::Hash64::hash((
-                entity.hash(),
-                sample,
-                AT_TIME_CURSOR_SALT,
-            ))
-            .hash64(),
-        );
+        let player =
+            re_viewer::external::re_view_spatial::video_player_id_at_cursor(entity, sample);
         let store = ctx.viewer_ctx.store_context.recording.storage_engine();
         video.video_renderer.frame_at(
             ctx.viewer_ctx.render_ctx(),
@@ -247,11 +238,24 @@ impl re_viewer_context::Cache for MeshCache {
     fn purge_memory(&mut self) {
         self.meshes.clear();
     }
+
+    /// The meshes' GPU buffers, as stock `SolidCache` reports its meshes.
+    fn vram_usage(&self) -> re_byte_size::MemUsageTree {
+        re_byte_size::MemUsageTree::Bytes(
+            self.meshes
+                .values()
+                .map(|(mesh, _)| mesh.gpu_byte_size())
+                .sum(),
+        )
+    }
 }
 
 impl re_byte_size::MemUsageTreeCapture for MeshCache {
+    /// Host memory: the map's entries (the meshes themselves live on the GPU, see `vram_usage`).
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        re_byte_size::MemUsageTree::Bytes(0)
+        re_byte_size::MemUsageTree::Bytes(
+            (self.meshes.len() * size_of::<(MeshKey, (Arc<GpuMesh>, u64))>()) as u64,
+        )
     }
 }
 
@@ -296,7 +300,7 @@ fn cpu_mesh(
 
 /// Whether a world-space box lies entirely outside last frame's eye frustum (one frame behind, so with a margin): its
 /// frame need not be decoded. Without an eye (first frame, orthographic) nothing is skipped.
-fn off_screen(ctx: &ViewContext<'_>, corners: &[DVec3]) -> bool {
+fn off_screen(ctx: &ViewContext<'_>, corners: &[DVec3; 8]) -> bool {
     let Some(state) = ctx.view_state.as_any().downcast_ref::<SpatialViewState>() else {
         return false;
     };
@@ -305,42 +309,29 @@ fn off_screen(ctx: &ViewContext<'_>, corners: &[DVec3]) -> bool {
     };
     let Some(fov_y) = eye.fov_y else { return false };
     let world_from_view = eye.world_from_rub_view;
-    let origin = world_from_view.translation().as_dvec3();
     let rotation = world_from_view.rotation().as_dquat();
-    let (right, up, forward) = (
-        rotation * DVec3::X,
-        rotation * DVec3::Y,
-        rotation * -DVec3::Z,
-    );
-    // The vertical half angle widened by a quarter (stock `ExtendedEyeFrustum`); the view's aspect ratio is not known
+    // The vertical half angle widened by a quarter (stock `ExtendedEyeFrustum`). The view's aspect ratio is not known
     // here, so nothing is rejected sideways.
     let half_y = (0.5 * f64::from(fov_y) * 1.25).min(std::f64::consts::FRAC_PI_2);
     outside_frustum(
-        origin,
-        (right, up, forward),
-        (std::f64::consts::FRAC_PI_2, half_y),
+        world_from_view.translation().as_dvec3(),
+        (rotation * DVec3::Y, rotation * -DVec3::Z),
+        half_y,
         corners,
     )
 }
 
-/// Whether every corner lies behind the eye, or beyond one side plane of the frustum with these half angles.
+/// Whether every corner lies behind the eye, or every corner lies above (or below) the frustum with vertical half
+/// angle `half_y`.
 fn outside_frustum(
     origin: DVec3,
-    (right, up, forward): (DVec3, DVec3, DVec3),
-    (half_x, half_y): (f64, f64),
-    corners: &[DVec3],
+    (up, forward): (DVec3, DVec3),
+    half_y: f64,
+    corners: &[DVec3; 8],
 ) -> bool {
-    let (sx, cx) = half_x.sin_cos();
     let (sy, cy) = half_y.sin_cos();
     // Inward plane normals through the eye.
-    let planes = [
-        forward,
-        right * -cx + forward * sx,
-        right * cx + forward * sx,
-        up * -cy + forward * sy,
-        up * cy + forward * sy,
-    ];
-    planes
+    [forward, up * -cy + forward * sy, up * cy + forward * sy]
         .iter()
         .any(|n| corners.iter().all(|c| (*c - origin).dot(*n) < 0.0))
 }
@@ -378,14 +369,13 @@ impl LensImage<'_> {
             return;
         };
         // Not under a lens camera: the stock visualizer's business, and no decoding.
-        let camera =
-            match camera::pinhole_entity(ctx, &latest_at, frame, entity).and_then(|pinhole| {
-                camera::camera(ctx, &latest_at, &pinhole, None).map(|c| (pinhole, c))
-            }) {
-                None => return,
-                Some((_, Err(err))) => return report(err),
-                Some((pinhole, Ok(camera))) => (pinhole, camera),
-            };
+        let camera = match camera::pinhole_entity(ctx, &latest_at, frame, entity)
+            .and_then(|pinhole| camera::camera(ctx, &latest_at, &pinhole).map(|c| (pinhole, c)))
+        {
+            None => return,
+            Some((_, Err(err))) => return report(err),
+            Some((pinhole, Ok(camera))) => (pinhole, camera),
+        };
         let (pinhole, camera) = camera;
         // The image must be the camera's whole sensor: one moved or cropped inside the pinhole's 2D space is not drawn.
         let image_frame = self.transforms.transform_frame_id_for(entity.hash());
@@ -446,32 +436,36 @@ impl LensImage<'_> {
         let world_from_rdf = world_from_cam
             * DAffine3::from_mat3(camera.rdf_from_cam.transpose())
             * DAffine3::from_scale(DVec3::splat(distance));
-        // Not decoded while off screen: last frame's eye against the surface's box (the rays at unit distance). Without a
-        // logged resolution the image's extent is not known before decoding: the whole sphere of rays stands in.
+        // With a logged resolution the surface is known before decoding: report its bounds, and skip decoding while
+        // last frame's eye does not see its box. Without one, the image's extent is known only once a frame decodes,
+        // so nothing is skipped.
         let surface = if camera.size_logged {
             if let Err(err) = crate::surface::check_size(camera.size) {
                 return report(format!("{entity}: {err}"));
             }
-            Some(
-                ctx.viewer_ctx
-                    .store_context
-                    .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size)),
-            )
+            let surface = ctx
+                .viewer_ctx
+                .store_context
+                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, camera.size));
+            if surface.triangles.is_empty() {
+                return;
+            }
+            self.bounds.add_bounding_box_3d(
+                entity.hash(),
+                surface.bbox,
+                world_from_rdf.as_affine3a(),
+            );
+            let corners = surface
+                .bbox
+                .corners()
+                .map(|c| world_from_rdf.transform_point3(c.as_dvec3()));
+            if off_screen(ctx, &corners) {
+                return;
+            }
+            Some(surface)
         } else {
             None
         };
-        let bbox = surface.as_ref().map_or_else(
-            || re_math::BoundingBox::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
-            |surface| surface.bbox,
-        );
-        let corners: Vec<DVec3> = bbox
-            .corners()
-            .iter()
-            .map(|c| world_from_rdf.transform_point3(c.as_dvec3()))
-            .collect();
-        if off_screen(ctx, &corners) {
-            return;
-        }
 
         let (texture, state) = decode();
         // The decoder's state is settled first: an image without a logged resolution has no extent until a frame decodes.
@@ -493,18 +487,23 @@ impl LensImage<'_> {
         if let Err(err) = crate::surface::check_size(size) {
             return report(format!("{entity}: {err}"));
         }
-        let surface = match surface {
-            Some(surface) if size == camera.size => surface,
-            _ => ctx
+        let surface = if let Some(surface) = surface {
+            surface
+        } else {
+            let surface = ctx
                 .viewer_ctx
                 .store_context
-                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size)),
+                .memoizer(|cache: &mut SurfaceCache| cache.get(&camera.lens, size));
+            if surface.triangles.is_empty() {
+                return;
+            }
+            self.bounds.add_bounding_box_3d(
+                entity.hash(),
+                surface.bbox,
+                world_from_rdf.as_affine3a(),
+            );
+            surface
         };
-        if surface.triangles.is_empty() {
-            return;
-        }
-        self.bounds
-            .add_bounding_box_3d(entity.hash(), surface.bbox, world_from_rdf.as_affine3a());
         let (texture, look) = match (texture, state) {
             (Some(texture), FrameState::Ready { far, .. }) => {
                 if mesh_can_sample(texture.format()) {
@@ -718,6 +717,8 @@ mod tests {
     };
 
     use super::{Decoded, FrameState, frame_state, outside_frustum};
+    use crate::contract::Lens;
+    use crate::surface::build;
 
     #[test]
     fn a_frame_is_drawn_once_decoded_and_polled_while_stale() {
@@ -819,47 +820,48 @@ mod tests {
         );
     }
 
+    /// The corners of the unit cube around `centre`.
+    fn cube(centre: DVec3) -> [DVec3; 8] {
+        std::array::from_fn(|i| {
+            centre + DVec3::new((i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64) - 0.5
+        })
+    }
+
     #[test]
-    fn a_box_behind_or_beside_the_eye_is_off_screen() {
-        let axes = (DVec3::X, DVec3::Y, -DVec3::Z);
-        let half = (0.6, 0.5);
-        let cube = |centre: DVec3| -> Vec<DVec3> {
-            (0..8)
-                .map(|i| {
-                    centre
-                        + DVec3::new(
-                            f64::from(i & 1),
-                            f64::from((i >> 1) & 1),
-                            f64::from((i >> 2) & 1),
-                        )
-                        - 0.5
-                })
-                .collect()
-        };
-        assert!(!outside_frustum(
-            DVec3::ZERO,
-            axes,
-            half,
-            &cube(DVec3::new(0.0, 0.0, -5.0))
-        ));
-        assert!(outside_frustum(
-            DVec3::ZERO,
-            axes,
-            half,
-            &cube(DVec3::new(0.0, 0.0, 5.0))
-        ));
-        assert!(outside_frustum(
-            DVec3::ZERO,
-            axes,
-            half,
-            &cube(DVec3::new(50.0, 0.0, -5.0))
-        ));
-        // Straddling the eye: drawn.
-        assert!(!outside_frustum(
-            DVec3::ZERO,
-            axes,
-            half,
-            &cube(DVec3::ZERO)
-        ));
+    fn a_box_behind_above_or_below_the_eye_is_off_screen() {
+        // Eye at the origin looking along -z, y up, half the vertical field 0.5 rad.
+        let axes = (DVec3::Y, -DVec3::Z);
+        let off = |centre: DVec3| outside_frustum(DVec3::ZERO, axes, 0.5, &cube(centre));
+        assert!(!off(DVec3::new(0.0, 0.0, -5.0)), "ahead");
+        assert!(off(DVec3::new(0.0, 0.0, 5.0)), "behind");
+        assert!(off(DVec3::new(0.0, 50.0, -5.0)), "above");
+        assert!(off(DVec3::new(0.0, -50.0, -5.0)), "below");
+        // Far to the side is kept: the view's aspect ratio is not known, so nothing is rejected sideways.
+        assert!(!off(DVec3::new(50.0, 0.0, -5.0)), "beside");
+        assert!(!off(DVec3::ZERO), "straddling the eye");
+    }
+
+    #[test]
+    fn an_oblique_view_sees_a_narrow_lens_image_that_the_unit_cube_would_have_hidden() {
+        // A planar narrow lens whose image reaches a ray at atan(2) (63.4 degrees, under the 75-degree planar limit):
+        // at unit distance its surface holds (2, 0, 1). An eye at (1.1, 0, 1) looking along +x sees that point,
+        // while every corner of the unit cube that used to stand in for an image without a logged resolution lies
+        // behind the eye. So without a resolution nothing may be culled before decoding.
+        let lens = Lens::new([100.0, 100.0, 49.5, 49.5], "brown_conrady", &[0.0; 4]).unwrap();
+        let surface = build(&lens, [300.0, 100.0]);
+        assert!(surface.planar);
+        let (eye, axes) = (DVec3::new(1.1, 0.0, 1.0), (-DVec3::Y, DVec3::X));
+        let ray = lens.unproject([250.0, 50.0]).unwrap();
+        assert!((ray[0] / ray[2] - 2.0).abs() < 1e-9, "{ray:?}");
+        assert!(
+            outside_frustum(eye, axes, 0.5, &cube(DVec3::ZERO).map(|c| c * 2.0)),
+            "the old unit-cube stand-in is culled"
+        );
+        let corners = surface.bbox.corners().map(|c| c.as_dvec3());
+        assert!(
+            !outside_frustum(eye, axes, 0.5, &corners),
+            "the real surface is kept: {:?}",
+            surface.bbox
+        );
     }
 }

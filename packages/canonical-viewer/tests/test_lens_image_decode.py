@@ -16,13 +16,14 @@ The surface's centre shows the image's centre texel.
 import io
 import time
 from pathlib import Path
+from typing import TypedDict
 
 import numpy as np
 import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import UInt8
+from jaxtyping import Bool, Int64, UInt8, UInt16
 from PIL import Image
 from rerun.experimental import ViewerClient
 
@@ -35,29 +36,37 @@ MODEL = "simplecv.components.DistortionModel"
 COEFFICIENTS = "simplecv.components.DistortionCoefficients"
 
 
+class EyeControls(TypedDict):
+    """The blueprint's ``EyeControls3D`` fields this file reads."""
+
+    position: list[float]
+    look_target: list[float]
+
+
 def png(colour: tuple[int, int, int]) -> bytes:
-    data = io.BytesIO()
+    data: io.BytesIO = io.BytesIO()
     Image.new("RGB", (SIZE, SIZE), colour).save(data, format="PNG")
     return data.getvalue()
 
 
 def split_png(red_fraction: float) -> bytes:
     """Red on the left ``red_fraction`` of the image, blue on the rest."""
-    data = io.BytesIO()
-    pixels: np.ndarray = np.zeros((SIZE, SIZE, 3), dtype=np.uint8)
+    data: io.BytesIO = io.BytesIO()
+    pixels: UInt8[np.ndarray, "h w 3"] = np.zeros((SIZE, SIZE, 3), dtype=np.uint8)
     pixels[:, : int(SIZE * red_fraction)] = (255, 0, 0)
     pixels[:, int(SIZE * red_fraction) :] = (0, 0, 255)
     Image.fromarray(pixels).save(data, format="PNG")
     return data.getvalue()
 
 
-def red_pixels(pixels: np.ndarray) -> int:
+def red_pixels(pixels: UInt8[np.ndarray, "h w 3"]) -> int:
+    """How many pixels are clearly red."""
     return int(((pixels[..., 0] > 150) & (pixels[..., 1] < 80) & (pixels[..., 2] < 80)).sum())
 
 
 def grey16_png() -> bytes:
-    data = io.BytesIO()
-    ramp: np.ndarray = np.tile(np.linspace(0, 65535, SIZE, dtype=np.uint16), (SIZE, 1))
+    data: io.BytesIO = io.BytesIO()
+    ramp: UInt16[np.ndarray, "h w"] = np.tile(np.linspace(0, 65535, SIZE, dtype=np.uint16), (SIZE, 1))
     Image.fromarray(ramp).save(data, format="PNG")  # uint16: a 16-bit grey PNG
     return data.getvalue()
 
@@ -94,7 +103,7 @@ def reports(viewer: ViewerClient, view: rrb.View, timeout_s: float = 10.0) -> li
 
 
 def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_path: Path) -> None:
-    behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    behind: rrb.EyeControls3D = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
     names: list[str] = ["sequence", "corrupt", "grey16", "moved", "unsized", "cornered", "broken", "near", "far"]
     views: dict[str, rrb.Spatial3DView] = {
         name: rrb.Spatial3DView(
@@ -109,7 +118,7 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     }
     # The camera's frustum in the same view; the far one overrides its distance to 2.
     for name, distance in (("near", None), ("far", 2.0)):
-        frustum = rrb.Visualizer(
+        frustum: rrb.Visualizer = rrb.Visualizer(
             "LensFrustum", overrides=list(rr.Pinhole.from_fields(image_plane_distance=distance).as_component_batches()) if distance else None
         )
         views[name] = rrb.Spatial3DView(
@@ -121,7 +130,7 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
             overrides={f"/{name}/cam/image": rrb.Visualizer("LensEncodedImage"), f"/{name}/cam": frustum},
         )
     scene: Path = tmp_path / "decode.rrd"
-    rec = rr.RecordingStream("lens-decode", recording_id="lens-decode")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-decode", recording_id="lens-decode")
     rec.save(scene)
     for name in names:
         if name == "unsized":
@@ -197,7 +206,7 @@ def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer
 
     from canonical_viewer.pixels import ViewerUi
 
-    view = rrb.Spatial3DView(
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=["/world/cam/image"],
         background=[0, 0, 0],
@@ -206,7 +215,7 @@ def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer
         overrides={"/world/cam/image": rrb.Visualizer("LensEncodedImage")},
     )
     scene: Path = tmp_path / "focus.rrd"
-    rec = rr.RecordingStream("lens-image-focus", recording_id="lens-image-focus")
+    rec: rr.RecordingStream = rr.RecordingStream("lens-image-focus", recording_id="lens-image-focus")
     rec.save(scene)
     camera(rec, "/world/cam")
     rec.log("/world/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
@@ -216,15 +225,16 @@ def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer
     with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
         viewer.open(str(scene))
         before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "focus-before.png")
-        red = (before[..., 0] > 150) & (before[..., 1] < 80) & (before[..., 2] < 80)
+        red: Bool[np.ndarray, "h w"] = (before[..., 0] > 150) & (before[..., 1] < 80) & (before[..., 2] < 80)
         red[:60] = False
-        ys, xs = np.nonzero(red)
+        found: tuple[Int64[np.ndarray, " n"], Int64[np.ndarray, " n"]] = np.nonzero(red)
+        ys, xs = found
         assert len(xs) > 0, "the image is not drawn on the lens surface"
-        middle = int(np.argmin((xs - np.median(xs)) ** 2 + (ys - np.median(ys)) ** 2))
+        middle: int = int(np.argmin((xs - np.median(xs)) ** 2 + (ys - np.median(ys)) ** 2))
         ui.double_click(float(xs[middle]), float(ys[middle]))
         capture(viewer, None, tmp_path / "focus-after.png")
         selected: list[str] = [str(item) for item in viewer.get_selection().items]
-        eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
+        eye: EyeControls = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
 
     assert any("/world/cam/image" in item for item in selected), f"the double-click did not hit the image: {selected}"
     distance: float = math.dist(eye["position"], eye["look_target"])
