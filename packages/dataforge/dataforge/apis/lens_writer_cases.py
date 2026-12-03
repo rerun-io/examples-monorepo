@@ -35,20 +35,6 @@ from dataforge.das_ego.source import CatalogDistortion, DoubleSphere
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
-class SegmentCase:
-    """A straight 3D segment and the curve its writer's model draws of it inside the image."""
-
-    a: list[float]
-    """Start, camera frame, metres."""
-    b: list[float]
-    """End, camera frame, metres."""
-    pixels: list[list[float] | None]
-    """The writer's pixels of ``SEGMENT_SAMPLES`` evenly spaced points of the segment, in order; ``None`` where the
-    point is outside the image or the model has no pixel for it."""
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
 class WriterCase:
     """One logged camera and the pixels its writer's model gives a fan of camera-frame points."""
 
@@ -68,8 +54,6 @@ class WriterCase:
     """Image width, pixels."""
     height: int
     """Image height, pixels."""
-    segments: list[SegmentCase]
-    """The room's grid lines (``room()``) through the writer's model."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,26 +86,6 @@ def fan(max_angle_deg: float) -> Float64[ndarray, "n 3"]:
     return 1.5 * rays.reshape(-1, 3)
 
 
-SEGMENT_SAMPLES = 1001
-
-
-def room() -> list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]]:
-    """Straight lines a lens must bend: a 2 m cube around the camera, each wall gridded at 0.5 m (60 segments)."""
-    grid: Float64[ndarray, "5"] = np.linspace(-1.0, 1.0, 5)
-    segments: list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]] = []
-    for axis in range(3):
-        u, v = [other for other in range(3) if other != axis]
-        for wall in (-1.0, 1.0):
-            for along, across in ((u, v), (v, u)):
-                for value in grid:
-                    a: Float64[ndarray, "3"] = np.zeros(3)
-                    a[axis], a[across], a[along] = wall, value, -1.0
-                    b: Float64[ndarray, "3"] = a.copy()
-                    b[along] = 1.0
-                    segments.append((a, b))
-    return segments
-
-
 def case(
     source: str,
     *,
@@ -131,9 +95,9 @@ def case(
     project: Callable[[Float64[ndarray, "n 3"]], Float64[ndarray, "n 2"]],
     max_angle_deg: float,
 ) -> WriterCase:
-    """A fan of points (``fan(max_angle_deg)``) and the room's lines through the writer's ``project``; points the
-    writer places outside the image are dropped. ``intrinsics`` gives the fx fy cx cy the viewer reads from the
-    ``Pinhole`` and the image size."""
+    """A fan of points (``fan(max_angle_deg)``) through the writer's ``project``; points the writer places outside
+    the image are dropped. ``intrinsics`` gives the fx fy cx cy the viewer reads from the ``Pinhole`` and the image
+    size."""
     width: int = int(intrinsics.width)
     height: int = int(intrinsics.height)
 
@@ -143,15 +107,6 @@ def case(
     points: Float64[ndarray, "n 3"] = fan(max_angle_deg)
     pixels: Float64[ndarray, "n 2"] = project(points)
     placed: Bool[ndarray, " n"] = in_image(pixels)
-    segments: list[SegmentCase] = []
-    for a, b in room():
-        samples: Float64[ndarray, "s 3"] = a + np.linspace(0.0, 1.0, SEGMENT_SAMPLES)[:, None] * (b - a)
-        curve: Float64[ndarray, "s 2"] = project(samples)
-        inside: Bool[ndarray, " s"] = in_image(curve)
-        if inside.sum() >= 2:
-            segments.append(
-                SegmentCase(a=a.tolist(), b=b.tolist(), pixels=[xy.tolist() if ok else None for xy, ok in zip(curve, inside, strict=True)])
-            )
     k: Float64[ndarray, "3 3"] | None = intrinsics.k_matrix
     if k is None:
         raise ValueError(f"{source}: the Pinhole has no K")
@@ -164,7 +119,6 @@ def case(
         pixels=pixels[placed].tolist(),
         width=width,
         height=height,
-        segments=segments,
     )
 
 

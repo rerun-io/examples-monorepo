@@ -155,10 +155,20 @@ impl re_byte_size::MemUsageTreeCapture for LensCache {
 }
 
 /// The entities that log a `Pinhole` at any time (a scan of the recording), for frames no ancestor of the view's
-/// entity defines: cleared whenever the recording changes.
+/// entity defines, and whether any of them logs a temporal `Pinhole:child_frame`: cleared whenever the recording
+/// changes.
 #[derive(Default)]
 pub(crate) struct PinholeIndex {
-    candidates: Option<Vec<EntityPath>>,
+    index: Option<Pinholes>,
+}
+
+#[derive(Clone)]
+struct Pinholes {
+    /// Sorted entity paths.
+    entities: std::sync::Arc<[EntityPath]>,
+    /// Whether some entity logs `Pinhole:child_frame` on a timeline. Without one, a frame's owner never changes over
+    /// time, so the nearest static owner is the answer.
+    any_temporal_child_frame: bool,
 }
 
 impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
@@ -167,7 +177,7 @@ impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
     }
 
     fn purge_memory(&mut self) {
-        self.candidates = None;
+        self.index = None;
     }
 
     fn on_store_events(
@@ -175,16 +185,47 @@ impl re_viewer::external::re_viewer_context::Cache for PinholeIndex {
         _events: &[&re_viewer::external::re_chunk_store::ChunkStoreEvent],
         _entity_db: &re_viewer::external::re_entity_db::EntityDb,
     ) {
-        self.candidates = None;
+        self.index = None;
     }
 }
 
 impl re_byte_size::MemUsageTreeCapture for PinholeIndex {
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
         re_byte_size::MemUsageTree::Bytes(
-            (self.candidates.as_ref().map_or(0, Vec::len) * 64) as u64,
+            (self.index.as_ref().map_or(0, |i| i.entities.len()) * 64) as u64,
         )
     }
+}
+
+fn pinholes(ctx: &ViewContext<'_>) -> Pinholes {
+    ctx.viewer_ctx
+        .store_context
+        .memoizer(|index: &mut PinholeIndex| {
+            index
+                .index
+                .get_or_insert_with(|| {
+                    let engine = ctx.recording().storage_engine();
+                    let store = engine.store();
+                    let [k, child_frame] = [
+                        Pinhole::descriptor_image_from_camera().component,
+                        Pinhole::descriptor_child_frame().component,
+                    ];
+                    let mut entities: Vec<EntityPath> = store
+                        .all_entities()
+                        .into_iter()
+                        .filter(|path| store.entity_has_component(path, k))
+                        .collect();
+                    entities.sort();
+                    let any_temporal_child_frame = entities
+                        .iter()
+                        .any(|path| store.entity_has_temporal_component(path, child_frame));
+                    Pinholes {
+                        entities: entities.into(),
+                        any_temporal_child_frame,
+                    }
+                })
+                .clone()
+        })
 }
 
 /// The frame a `Pinhole` on `entity` defines: its `child_frame`, else the entity's own.
@@ -232,60 +273,34 @@ fn defines(
 
 /// The entity whose `Pinhole` defines `frame` at `query`: among `near` and its ancestors, else among every entity of
 /// the recording that logs a `Pinhole` (a camera reached through an explicit `child_frame` from outside its subtree);
-/// a temporal definition wins over a static one wherever it is, as in Rerun's transform resolver.
+/// a temporal definition wins over a static one wherever it is, as in Rerun's transform resolver. When no entity
+/// logs a temporal `child_frame`, the nearest ancestor that defines `frame` answers without a scan.
 pub(crate) fn pinhole_entity(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
     frame: TransformFrameIdHash,
     near: &EntityPath,
 ) -> Option<EntityPath> {
-    let pick = |paths: Vec<EntityPath>| {
-        let mut best: Option<(bool, EntityPath)> = None;
-        for path in paths {
-            if let Some(temporal) = defines(ctx, query, frame, &path)
-                && best.as_ref().is_none_or(|(b, _)| temporal && !*b)
-            {
-                best = Some((temporal, path));
-            }
+    let pinholes = pinholes(ctx);
+    let mut best: Option<(bool, EntityPath)> = None;
+    let candidates = std::iter::successors(Some(near.clone()), EntityPath::parent)
+        .chain(pinholes.entities.iter().cloned());
+    for path in candidates {
+        let Some(temporal) = defines(ctx, query, frame, &path) else {
+            continue;
+        };
+        if temporal || !pinholes.any_temporal_child_frame {
+            return Some(path);
         }
-        best
-    };
-    let ancestor = pick(std::iter::successors(Some(near.clone()), EntityPath::parent).collect());
-    if let Some((true, path)) = ancestor {
-        return Some(path);
+        best.get_or_insert((temporal, path));
     }
-    // The entities that ever log a Pinhole, from the store (cached until it changes); which of them defines `frame`
-    // is decided at this query's time, as a frame's owner may change over time.
-    let candidates = ctx
-        .viewer_ctx
-        .store_context
-        .memoizer(|index: &mut PinholeIndex| {
-            index
-                .candidates
-                .get_or_insert_with(|| {
-                    let store = ctx.recording().storage_engine();
-                    let component = Pinhole::descriptor_image_from_camera().component;
-                    let mut all: Vec<EntityPath> = store
-                        .store()
-                        .all_entities()
-                        .into_iter()
-                        .filter(|path| store.store().entity_has_component(path, component))
-                        .collect();
-                    all.sort();
-                    all
-                })
-                .clone()
-        });
-    match (ancestor, pick(candidates)) {
-        (_, Some((true, path))) | (Some((_, path)), _) | (None, Some((_, path))) => Some(path),
-        (None, None) => None,
-    }
+    best.map(|(_, path)| path)
 }
 
 /// A lens camera, read from the one entity that logs its `Pinhole`.
 pub(crate) struct Camera {
     pub lens: Lens,
-    /// The image size in pixels: `Pinhole:resolution`, else the texture's size, else twice the principal point.
+    /// The image size in pixels: `Pinhole:resolution`, else twice the principal point.
     pub size: [f64; 2],
     /// Whether `size` is the logged `Pinhole:resolution` (else a decoded image's size should replace it).
     pub size_logged: bool,
@@ -293,18 +308,12 @@ pub(crate) struct Camera {
     pub rdf_from_cam: DMat3,
 }
 
-/// The image size: the logged resolution, else the texture's, else twice the principal point.
-pub(crate) fn image_size(
-    resolution: Option<Resolution>,
-    k: &PinholeProjection,
-    texture: Option<[f64; 2]>,
-) -> [f64; 2] {
+/// The image size: the logged resolution, else twice the principal point.
+fn image_size(resolution: Option<Resolution>, k: &PinholeProjection) -> [f64; 2] {
     resolution.map_or_else(
         || {
-            texture.unwrap_or_else(|| {
-                let c = k.principal_point();
-                [2.0 * f64::from(c.x), 2.0 * f64::from(c.y)]
-            })
+            let c = k.principal_point();
+            [2.0 * f64::from(c.x), 2.0 * f64::from(c.y)]
         },
         |r| [f64::from(r.x()), f64::from(r.y())],
     )
@@ -319,7 +328,6 @@ pub(crate) fn camera(
     ctx: &ViewContext<'_>,
     query: &LatestAtQuery,
     entity: &EntityPath,
-    texture: Option<[f64; 2]>,
 ) -> Option<Result<Camera, String>> {
     let [k_id, resolution_id, xyz_id] = [
         Pinhole::descriptor_image_from_camera().component,
@@ -406,7 +414,7 @@ pub(crate) fn camera(
             .unwrap_or(Pinhole::DEFAULT_CAMERA_XYZ);
         Ok(Camera {
             lens,
-            size: image_size(resolution, &k, texture),
+            size: image_size(resolution, &k),
             size_logged: resolution.is_some(),
             rdf_from_cam: view_coordinates.from_rdf().transpose().as_dmat3(),
         })

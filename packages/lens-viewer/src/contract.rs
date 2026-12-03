@@ -469,11 +469,11 @@ fn sign_changes(p: &[f64]) -> Vec<f64> {
 }
 
 #[cfg(test)]
-#[expect(clippy::unreadable_literal, reason = "calibrations as logged")]
 mod tests {
     use glam::DVec3;
 
     use super::{ContractError, Lens, PIXEL_CENTER_OFFSET, camera_model};
+    use crate::calibrations::REAL;
 
     #[test]
     fn a_field_limit_is_refused_outside_zero_to_pi() {
@@ -527,83 +527,6 @@ mod tests {
                 "{bad} must be refused"
             );
         }
-    }
-
-    /// The four real calibrations of the writer-parity cases (fx fy cx cy, model, coefficients, image size), as logged.
-    const GENROBOT: ([f64; 4], &str, &[f64], [f64; 2]) = (
-        [
-            508.3254130426,
-            509.8772917662,
-            831.3277462404,
-            668.4778376156,
-        ],
-        "double_sphere",
-        &[0.0004869995154, 0.5648301899],
-        [1600.0, 1300.0],
-    );
-    const UMETRACK: ([f64; 4], &str, &[f64], [f64; 2]) = (
-        [
-            237.3129425049,
-            237.5085449219,
-            316.810760498,
-            239.6474456787,
-        ],
-        "kannala_brandt",
-        &[
-            -0.02072750032,
-            0.1058211327,
-            -0.09265342355,
-            0.0331768766,
-            -0.006634352729,
-            0.0006159384502,
-            -0.0007341865567,
-            -0.0005631177919,
-        ],
-        [636.0, 480.0],
-    );
-    const EUROC: ([f64; 4], &str, &[f64], [f64; 2]) = (
-        [458.6539916992, 457.2959899902, 367.2149963379, 248.375],
-        "brown_conrady",
-        &[
-            -0.2834081054,
-            0.07395906746,
-            0.0001935900073,
-            1.761871135e-05,
-        ],
-        [752.0, 480.0],
-    );
-    const INSTA360_X5: ([f64; 4], &str, &[f64], [f64; 2]) = (
-        [
-            1027.9614257812,
-            1028.0457763672,
-            1920.7650146484,
-            1930.7626953125,
-        ],
-        "mei_v6_unified",
-        &[
-            3083.884277,
-            3084.137451,
-            2.0,
-            1.745329261,
-            0.2425984293,
-            1.331837773,
-            0.03402104974,
-            -4.604480743,
-            0.0,
-            -0.0007877600146,
-            -0.001092090039,
-            0.01341256965,
-            0.003418140113,
-            -0.005050660111,
-            0.0007031700225,
-            -0.008312949911,
-            -0.002884649904,
-        ],
-        [3840.0, 3840.0],
-    );
-
-    fn lens((k, model, coefficients, _): ([f64; 4], &str, &[f64], [f64; 2])) -> Lens {
-        Lens::new(k, model, coefficients).unwrap()
     }
 
     fn ray(theta: f64, phi: f64) -> [f64; 3] {
@@ -693,9 +616,9 @@ mod tests {
 
     #[test]
     fn every_real_lens_round_trips_across_its_image() {
-        for case in [GENROBOT, UMETRACK, EUROC, INSTA360_X5] {
-            let lens = lens(case);
-            let [w, h] = case.3;
+        for case in REAL {
+            let lens = Lens::new(case.k, case.model, case.coefficients).unwrap();
+            let [w, h] = case.size;
             let (mut inside, mut worst) = (0, 0.0_f64);
             for j in 0..=64 {
                 for i in 0..=64 {
@@ -708,8 +631,8 @@ mod tests {
                     inside += 1;
                 }
             }
-            assert!(inside > 1000, "{}: {inside} pixels unproject", case.1);
-            assert!(worst < 1e-6, "{}: pixel round trip {worst} px", case.1);
+            assert!(inside > 1000, "{}: {inside} pixels unproject", case.name);
+            assert!(worst < 1e-6, "{}: pixel round trip {worst} px", case.name);
             // And rays to pixels to rays, across the field (rays outside the domain have no pixel).
             for t in 0..=60 {
                 for p in 0..12 {
@@ -720,7 +643,7 @@ mod tests {
                     let back = lens.unproject(pixel).expect("a projected pixel unprojects");
                     let n = back.iter().map(|c| c * c).sum::<f64>().sqrt();
                     let dot = (back[0] * r[0] + back[1] * r[1] + back[2] * r[2]) / n;
-                    assert!(dot > 1.0 - 1e-12, "{}: ray round trip {dot}", case.1);
+                    assert!(dot > 1.0 - 1e-12, "{}: ray round trip {dot}", case.name);
                 }
             }
         }
