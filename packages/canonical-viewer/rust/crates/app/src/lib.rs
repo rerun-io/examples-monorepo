@@ -9,10 +9,40 @@ use canonical_viewer_extension::{Extension, wgpu};
 
 /// Every extension in the canonical viewer. Adding one = its crate in Cargo.toml + one line here.
 pub const EXTENSIONS: &[Extension] = &[
+    CANONICAL_DEFAULTS,
     gsplat_viewer::setup::EXTENSION,
     depth_video_viewer::EXTENSION,
     lens_viewer::EXTENSION,
 ];
+
+/// The canonical viewer's own defaults, which differ from stock Rerun's.
+///
+/// 2D and 3D views default to the dark gradient background instead of a solid colour: a wrong render (an opaque
+/// black surface, a missing image) stands out against it. A blueprint that sets a background still wins.
+pub const CANONICAL_DEFAULTS: Extension = Extension {
+    name: "canonical-defaults",
+    device_needs: None,
+    replaces_fallbacks: &[("2D", "Background:kind"), ("3D", "Background:kind")],
+    register: register_canonical_defaults,
+};
+
+fn register_canonical_defaults(app: &mut re_viewer::App) -> anyhow::Result<()> {
+    use re_viewer::external::re_sdk_types::{
+        self, View as _, blueprint::archetypes::Background, blueprint::components::BackgroundKind,
+    };
+    for view in [
+        re_sdk_types::blueprint::views::Spatial2DView::identifier(),
+        re_sdk_types::blueprint::views::Spatial3DView::identifier(),
+    ] {
+        app.extend_view_class(view, |registrator| {
+            registrator.register_fallback_provider(Background::descriptor_kind().component, |_| {
+                BackgroundKind::GradientDark
+            });
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
 
 /// Point the patched `re_viewer`'s hooks at [`EXTENSIONS`]; call once, before the viewer starts.
 pub fn install_hooks() {

@@ -1278,6 +1278,7 @@ dependencies = [
 name = "canonical-viewer"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "canonical-viewer-extension",
  "depth-video-viewer",
  "gsplat-viewer",

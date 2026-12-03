@@ -13,6 +13,7 @@ name = "rerun-canonical"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 canonical-viewer-extension.workspace = true
 depth-video-viewer.workspace = true
 lens-viewer.workspace = true
