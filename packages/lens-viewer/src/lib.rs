@@ -1,9 +1,11 @@
 //! Canonical-viewer extension for lens (fisheye) cameras.
 //!
-//! Reads the simplecv lens contract ([`contract`]) and draws through the lens ([`visualizers`]): `LensPoints3D` puts
-//! world `Points3D` and their keypoint connections into a camera's 2D view, `LensMesh3D` puts world `Mesh3D` there, `LensFrustum` draws the lens's frustum in
-//! 3D, and `LensVideoStream` / `LensEncodedImage` put the camera's image in 3D on the lens's ray surface. All sit
-//! beside the stock visualizers and draw only for cameras that log a lens.
+//! Reads the simplecv lens contract ([`contract`]) and draws through the lens.
+//!
+//! - In a lens camera's 2D view, every stock 3D visualizer draws through the lens: the extension gives the view its
+//!   lens ([`view_lens`]) and the renderer moves points, lines and meshes there on the GPU.
+//! - In 3D, `LensFrustum` draws the lens's frustum, and `LensVideoStream` / `LensEncodedImage` put the camera's image
+//!   on the lens's ray surface. They draw only for cameras that log a lens, beside the stock visualizers.
 
 use canonical_viewer_extension::Extension;
 use re_viewer::external::re_sdk_types::{self, View as _};
@@ -11,7 +13,6 @@ use re_viewer::external::re_sdk_types::{self, View as _};
 mod camera;
 pub mod contract;
 mod image3d;
-mod mesh2d;
 pub mod segment;
 mod surface;
 mod visualizers;
@@ -50,13 +51,6 @@ fn view_lens(
 
 fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     re_viewer::external::re_view_spatial::set_lens_provider(view_lens);
-    app.extend_view_class(
-        re_sdk_types::blueprint::views::Spatial2DView::identifier(),
-        |registrator| {
-            registrator.register_visualizer::<visualizers::LensPoints3D>()?;
-            registrator.register_visualizer::<mesh2d::LensMesh3D>()
-        },
-    )?;
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
         |registrator| {

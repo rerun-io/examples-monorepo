@@ -39,6 +39,7 @@ SHORT = "/world/short"
 SIZED = "/world/sized"
 OVERRIDDEN = "/world/overridden"
 TRAIL = "/world/trail"
+WIDE = "/world/wide"
 
 
 def lens_batches(model: str, coefficients: list[float]) -> list[rr.DescribedComponentBatch]:
@@ -108,6 +109,8 @@ def write_scene(path: Path, blueprint: rrb.Blueprint) -> None:
     rec.log(SHORT, rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], colors=[RED, BLUE], radii=[-3.0]), static=True)
     rec.log(SIZED, rr.Points3D([[0.0, 0.4, 1.0], [0.0, -0.4, 1.0]], radii=[0.05, -1.0], colors=[WHITE]), static=True)
     rec.log(OVERRIDDEN, rr.Points3D([[0.4, 0.4, 1.0]], colors=[WHITE], radii=[-3.0]), static=True)
+    # 56 degrees off the axis: the lens and a plain pinhole put it 26 px apart.
+    rec.log(WIDE, rr.Points3D([[1.5, 0.0, 1.0]], colors=[WHITE], radii=[-3.0]), static=True)
     for frame, x in enumerate([-0.5, -0.4, -0.3], start=1):
         rec.set_time("frame", sequence=frame)
         rec.log(TRAIL, rr.Points3D([[x, 0.4, 1.0]], colors=[WHITE], radii=[-3.0]))
@@ -116,26 +119,27 @@ def write_scene(path: Path, blueprint: rrb.Blueprint) -> None:
 
 
 def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canonical_viewer: Path, tmp_path: Path) -> None:
-    lens = rrb.Visualizer("LensPoints3D")
+    # Stock Points3D: in a lens camera's 2D view the renderer draws it through the lens.
+    lens = rrb.Visualizer("Points3D")
     bounds = rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)])
     everything = rrb.VisibleTimeRange("frame", start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.cursor_relative())
     behind = rrb.EyeControls3D(position=[0.0, 0.0, -3.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
     views: dict[str, rrb.View] = {
         "points": rrb.Spatial2DView(
-            origin="/world/cam/image",
+            origin="/world/cam",
             contents=["/world/cam/image", SHORT, SIZED, OVERRIDDEN],
             visual_bounds=bounds,
             overrides={
                 SHORT: lens,
                 SIZED: lens,
-                OVERRIDDEN: rrb.Visualizer("LensPoints3D", overrides=list(rr.Points3D.from_fields(colors=[GREEN]).as_component_batches())),
+                OVERRIDDEN: rrb.Visualizer("Points3D", overrides=list(rr.Points3D.from_fields(colors=[GREEN]).as_component_batches())),
             },
         ),
         "trail": rrb.Spatial2DView(
-            origin="/world/cam/image", contents=["/world/cam/image", TRAIL], visual_bounds=bounds, time_ranges=[everything], overrides={TRAIL: lens}
+            origin="/world/cam", contents=["/world/cam/image", TRAIL], visual_bounds=bounds, time_ranges=[everything], overrides={TRAIL: lens}
         ),
         "plain": rrb.Spatial2DView(
-            origin="/world/rig/plain/image", contents=["/world/rig/plain/image", SHORT], visual_bounds=bounds, overrides={SHORT: lens}
+            origin="/world/rig/plain", contents=["/world/rig/plain/image", WIDE], visual_bounds=bounds, overrides={WIDE: lens}
         ),
         "framed": rrb.Spatial2DView(origin="/elsewhere/image", contents=["/elsewhere/image", SHORT], visual_bounds=bounds, overrides={SHORT: lens}),
         "frustum": rrb.Spatial3DView(
@@ -184,8 +188,9 @@ def test_the_lens_extension_follows_rerun_data_rules_and_finds_its_camera(canoni
     if not all(lit_near(trail, pixel((x, 0.4, 1.0)), 5) > 0 for x in (-0.5, -0.4, -0.3)):
         failures.append("the visible time range must draw every frame's point")
 
+    # A camera without a lens draws stock: the 56-degree point at its pinhole pixel, not its lens pixel 26 px inward.
     plain: UInt8[np.ndarray, "h w 3"] = shots["plain"]
-    if sum(lit_near(plain, uv, 5) for uv in (a, b, c)) != 0:
+    if lit_near(plain, pixel((1.5, 0.0, 1.0)), 4) != 0 or lit_near(plain, np.array([C + 0.5 + F * 1.5, C + 0.5]), 4) == 0:
         failures.append("a plain pinhole must not borrow the lens of the entity above it")
 
     framed: UInt8[np.ndarray, "h w 3"] = shots["framed"]
@@ -220,7 +225,7 @@ def test_a_view_follows_the_camera_that_defines_its_frame_at_each_time(canonical
             origin=origin,
             contents=[origin, SHORT],
             visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
-            overrides={SHORT: rrb.Visualizer("LensPoints3D")},
+            overrides={SHORT: rrb.Visualizer("Points3D")},
         )
         for origin in origins
     ]
@@ -278,7 +283,8 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     rec = rr.RecordingStream("lens-focus", recording_id="lens-focus")
     rec.save(scene)
     rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
-    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    # Fisheye62 (a tiny tangential term), which stops at 90 degrees: four zero terms alone are KB4, which sees past 90.
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 6 + [1e-9, 0.0]), static=True)
     rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
     rec.flush()
 
@@ -309,6 +315,74 @@ def test_double_clicking_a_lens_frustum_centres_and_zooms_on_it_from_outside(can
     assert np.linalg.norm(position) > 1.0, f"the eye is inside the camera, at {position}"
 
 
+def test_a_kb4_frustum_reaches_past_90_degrees_and_double_click_focuses_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Four zero Kannala-Brandt terms are KB4, whose field runs past 90 degrees (TartanAir's 195-degree fisheye). With
+    f = 50 on a 200 px image the image's edges are 114 to 162 degrees off the axis, so the whole frustum outline (the
+    image border on the unit sphere, image_plane_distance 1) lies behind the camera, z <= cos(114 deg) = -0.41.
+
+    Seen from behind the camera, a double-click on the outline's outermost pixel must land on that outline (a point on
+    the unit sphere with z < -0.3: a 90-degree outline would have z = 0) and move the eye to 1.5 times the half-diagonal
+    of the outline's bounds plus the camera centre (Rerun's focus rule), computed here from the equidistant lens."""
+    from canonical_viewer.pixels import ViewerUi
+
+    # The expected bounds: the image border through r = f theta (Rerun pixel centre at C + 0.5), plus the camera centre.
+    edge: Float64[np.ndarray, "n"] = np.linspace(0.0, float(SIZE), 401)
+    zeros: Float64[np.ndarray, "n"] = np.zeros_like(edge)
+    full: Float64[np.ndarray, "n"] = np.full_like(edge, float(SIZE))
+    border: Float64[np.ndarray, "m 2"] = np.concatenate(
+        [np.stack(pair, axis=1) for pair in ((edge, zeros), (edge, full), (zeros, edge), (full, edge))]
+    )
+    offset: Float64[np.ndarray, "m 2"] = border - (C + 0.5)
+    radius: Float64[np.ndarray, "m"] = np.linalg.norm(offset, axis=1)
+    theta: Float64[np.ndarray, "m"] = radius / F
+    rays: Float64[np.ndarray, "m 3"] = np.stack([np.sin(theta) * offset[:, 0] / radius, np.sin(theta) * offset[:, 1] / radius, np.cos(theta)], axis=1)
+    assert rays[:, 2].max() < -0.4, "the scene must put the whole outline past 90 degrees"
+    corners: Float64[np.ndarray, "m 3"] = np.concatenate([rays, np.zeros((1, 3))])
+    half_diagonal: float = float(np.linalg.norm(corners.max(axis=0) - corners.min(axis=0)) / 2.0)
+
+    view = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        # Behind the camera, looking along its axis: the outline is a ring around the window's centre.
+        eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -5.0], look_target=[0.0, 0.0, 0.0], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam": rrb.Visualizer("LensFrustum")},
+    )
+    scene: Path = tmp_path / "kb4-focus.rrd"
+    rec = rr.RecordingStream("lens-kb4-focus", recording_id="lens-kb4-focus")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE, image_plane_distance=1.0), static=True)
+    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "kb4-focus-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
+        viewer.open(str(scene))
+        before: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, tmp_path / "kb4-focus-before.png")
+        p = before.astype(int)
+        grey: Bool[np.ndarray, "h w"] = (p.max(axis=2) > 90) & (p.max(axis=2) - p.min(axis=2) < 30)
+        grey[:60] = False
+        grey[-40:] = False
+        ys, xs = np.nonzero(grey)
+        assert len(xs) > 0, "the lens frustum is not drawn"
+        centre: Float64[np.ndarray, "2"] = np.array([before.shape[1] / 2, before.shape[0] / 2])
+        # The outermost drawn pixel lies on the outline (the spokes run inward from it to the camera centre).
+        far: int = int(np.argmax(((np.stack([xs, ys], axis=1) - centre) ** 2).sum(axis=1)))
+        ui.double_click(float(xs[far]), float(ys[far]))
+        capture(viewer, None, tmp_path / "kb4-focus-after.png")
+        selection = viewer.get_selection()
+        eye: dict = next(value["EyeControls3D"] for key, value in viewer.get_blueprint().blueprint.items() if key.endswith("/EyeControls3D"))
+
+    selected: list[str] = [str(item) for item in selection.items]
+    assert any("/world/cam" in item for item in selected), f"the double-click did not hit the frustum: {selected}"
+    target: Float64[np.ndarray, "3"] = np.array(eye["look_target"], dtype=np.float64)
+    position: Float64[np.ndarray, "3"] = np.array(eye["position"], dtype=np.float64)
+    assert target[2] < -0.3 and 0.85 < float(np.linalg.norm(target)) < 1.05, f"the eye looks at {target}, not at the outline past 90 degrees"
+    distance: float = float(np.linalg.norm(position - target))
+    assert abs(distance - 1.5 * half_diagonal) < 0.03, f"the eye is {distance:.3f} m from the outline, not 1.5 x {half_diagonal:.3f} m"
+
+
 def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer: Path, tmp_path: Path) -> None:
     """Hovering a point in a camera's 2D pane highlights that point in the 3D view and, as stock Rerun does for its own
     cameras, draws the ray from the camera through the hovered pixel into the 3D scene. For a lens camera the ray goes
@@ -320,7 +394,7 @@ def test_hovering_a_keypoint_in_a_lens_pane_draws_its_ray_in_3d(canonical_viewer
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("LensPoints3D")},
+        overrides={points: rrb.Visualizer("Points3D")},
     )
     world = rrb.Spatial3DView(
         origin="/world",
@@ -370,7 +444,7 @@ def test_hovering_a_point_in_3d_outlines_it_in_the_lens_pane(canonical_viewer: P
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("LensPoints3D")},
+        overrides={points: rrb.Visualizer("Points3D")},
     )
     world = rrb.Spatial3DView(
         origin="/world",
@@ -422,7 +496,7 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
         origin="/world/cam",
         contents=["/world/cam/image", "/world/points"],
         background=[0, 0, 0],
-        overrides={"/world/points": rrb.Visualizer("LensPoints3D")},
+        overrides={"/world/points": rrb.Visualizer("Points3D")},
     )
     world = rrb.Spatial3DView(
         origin="/world",
@@ -498,7 +572,7 @@ def test_a_mesh_is_drawn_through_the_lens_in_its_2d_view(canonical_viewer: Path,
         contents=["/world/cam/image", mesh],
         background=[0, 0, 0],
         visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(SIZE)], y_range=[0.0, float(SIZE)]),
-        overrides={mesh: rrb.Visualizer("LensMesh3D")},
+        overrides={mesh: rrb.Visualizer("Mesh3D")},
     )
     scene: Path = tmp_path / "mesh.rrd"
     rec = rr.RecordingStream("lens-mesh", recording_id="lens-mesh")
@@ -531,7 +605,7 @@ def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_vie
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("LensPoints3D")},
+        overrides={points: rrb.Visualizer("Points3D")},
     )
     scene: Path = tmp_path / "pick.rrd"
     rec = rr.RecordingStream("lens-pick", recording_id="lens-pick")
@@ -583,7 +657,7 @@ def test_hovering_a_keypoint_connection_highlights_the_whole_entity(canonical_vi
         origin="/world/cam",
         contents=["/world/cam/image", points],
         background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("LensPoints3D")},
+        overrides={points: rrb.Visualizer("Points3D")},
     )
     scene: Path = tmp_path / "line.rrd"
     rec = rr.RecordingStream("lens-line", recording_id="lens-line")
