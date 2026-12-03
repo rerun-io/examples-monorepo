@@ -23,8 +23,7 @@ mod visualizers;
 pub const EXTENSION: Extension = Extension {
     name: "lens",
     device_needs: None,
-    // Stock gives a camera's axes half its image-plane distance only for its own frustum visualizer; ours too.
-    replaces_fallbacks: &[("3D", "TransformAxes3D:axis_length")],
+    replaces_fallbacks: &[],
     register,
 };
 
@@ -123,10 +122,13 @@ impl re_byte_size::MemUsageTreeCapture for ViewLensCache {
 
 fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     re_viewer::external::re_view_spatial::set_lens_provider(view_lens);
+    // Stock gives a camera's axes half its image-plane distance only when it draws the camera; LensFrustum's too.
+    re_viewer::external::re_view_spatial::set_extra_camera_visualizers(vec![
+        <visualizers::LensFrustum as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+    ]);
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
         |registrator| {
-            visualizers::register_axis_length(registrator);
             registrator.register_visualizer::<visualizers::LensFrustum>()?;
             registrator.register_visualizer::<image3d::LensVideoStream>()?;
             registrator.register_visualizer::<image3d::LensEncodedImage>()

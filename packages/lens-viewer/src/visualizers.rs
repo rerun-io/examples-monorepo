@@ -8,7 +8,9 @@
 use glam::{DAffine3, DVec2, DVec3, Vec3};
 use re_renderer::{Color32, LineDrawableBuilder, PickingLayerObjectId, Size};
 use re_sdk_types::archetypes::Pinhole;
-use re_sdk_types::components::{Color, ImagePlaneDistance, PinholeProjection, Radius};
+use re_sdk_types::components::{
+    Color, ImagePlaneDistance, PinholeProjection, Radius, ViewCoordinates,
+};
 use re_view::DataResultQuery as _;
 use re_view_spatial::{SpatialViewState, SpatialViewVisualizerData, TransformTreeContext};
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
@@ -61,6 +63,9 @@ impl VisualizerSystem for LensFrustum {
         // The frustum's 3D bounds, as the stock camera visualizer reports its own: the view frames them and a
         // double-click focuses on them.
         let mut bounds = SpatialViewVisualizerData::default();
+        // Each lens camera, as stock's camera visualizer reports its own: stock places the 3D-to-2D hover marker in
+        // every camera listed here (the 2D view then moves it through the lens).
+        let mut pinhole_cameras = Vec::new();
 
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let frame = camera::pinhole_frame(ctx, &latest_at, &data.entity_path);
@@ -121,6 +126,26 @@ impl VisualizerSystem for LensFrustum {
                 .viewer_ctx
                 .store_context
                 .memoizer(|cache: &mut SurfaceCache| cache.get(&lens, size));
+            if let (Some(k), Some(world_from_camera)) = (
+                resolved.get_mono::<PinholeProjection>(
+                    Pinhole::descriptor_image_from_camera().component,
+                ),
+                re_math::IsoTransform::from_mat4(&world_from_cam.as_affine3a().into()),
+            ) {
+                pinhole_cameras.push(re_view_spatial::PinholeWrapper {
+                    pinhole_child_frame_id: frame,
+                    ent_path: data.entity_path.clone(),
+                    pinhole_view_coordinates: resolved.get_mono_with_fallback::<ViewCoordinates>(
+                        Pinhole::descriptor_camera_xyz().component,
+                    ),
+                    world_from_camera,
+                    pinhole: re_view_spatial::Pinhole {
+                        image_from_camera: k.0.into(),
+                        resolution: glam::vec2(size[0] as f32, size[1] as f32),
+                    },
+                    picture_plane_distance: distance as f32,
+                });
+            }
             let world_from_rdf = world_from_cam * DAffine3::from_mat3(rdf_from_cam.transpose());
             // Flat at z = distance for a narrow lens (as stock), on the sphere of that radius for a wide one.
             let at = |v: u32| surface.point(v) * distance as f32;
@@ -228,7 +253,8 @@ impl VisualizerSystem for LensFrustum {
         }
         Ok(output
             .with_draw_data([lines.into_draw_data()?.into()])
-            .with_visualizer_data(bounds))
+            .with_visualizer_data(bounds)
+            .with_visualizer_data(re_view_spatial::CamerasVisualizerOutput { pinhole_cameras }))
     }
 }
 
@@ -271,63 +297,6 @@ fn hover_range(depth: f32, dir: DVec3, distance: f64, planar: bool) -> f64 {
     } else {
         distance
     }
-}
-
-/// The visualizers that draw a camera in 3D: stock's frustum and the lens frustum.
-const CAMERA_VISUALIZERS: [&str; 2] = ["Cameras", "LensFrustum"];
-
-/// Stock's fallback for `TransformAxes3D:axis_length`, extended to lens cameras: a camera drawn by either frustum
-/// visualizer gets axes half its image-plane distance long; anything else gets 5 % of the scene's size, else 0.3.
-/// (Stock looks only for its own camera visualizer, so a lens camera's axes came out at the scene-size length.)
-///
-/// A copy of stock's provider (`re_view_spatial` `shared_fallbacks.rs`) with one more camera visualizer. TODO: call
-/// `re_view_spatial::axis_length_fallback(ctx, &CAMERA_VISUALIZERS)` once the spatial export patch adds it.
-pub(crate) fn register_axis_length(registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>) {
-    use re_sdk_types::archetypes::TransformAxes3D;
-    use re_sdk_types::components::AxisLength;
-    use re_viewer_context::ViewStateExt as _;
-    registrator.register_fallback_provider(
-        TransformAxes3D::descriptor_axis_length().component,
-        |ctx| {
-            let query_result = ctx.viewer_ctx().lookup_query_result(ctx.view_ctx.view_id);
-            let camera = query_result
-                .tree
-                .lookup_result_by_path(ctx.target_entity_path.hash())
-                .cloned()
-                .and_then(|data_result| {
-                    let instruction = data_result
-                        .visualizer_instructions
-                        .iter()
-                        .find(|i| CAMERA_VISUALIZERS.contains(&i.visualizer_type.as_str()))?
-                        .clone();
-                    Some(
-                        data_result
-                            .latest_at_with_blueprint_resolved_data::<Pinhole>(
-                                ctx.view_ctx,
-                                &ctx.query,
-                                Some(&instruction),
-                            )
-                            .get_mono_with_fallback::<ImagePlaneDistance>(
-                                Pinhole::descriptor_image_plane_distance().component,
-                            ),
-                    )
-                });
-            if let Some(distance) = camera {
-                return AxisLength::from(f32::from(distance) * 0.5);
-            }
-            if let Ok(state) = ctx.view_state().downcast_ref::<SpatialViewState>() {
-                let scene = state
-                    .bounding_boxes
-                    .region_of_interest_smoothed
-                    .size()
-                    .length();
-                if scene.is_finite() && scene > 0.0 {
-                    return AxisLength::from(scene * 0.05);
-                }
-            }
-            AxisLength::from(0.3)
-        },
-    );
 }
 
 #[cfg(test)]

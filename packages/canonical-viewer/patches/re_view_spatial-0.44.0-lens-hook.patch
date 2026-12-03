@@ -5,6 +5,11 @@ projection). A 2D view resolves its lens once per frame and query (cached), pass
 every 3D visualizer through `SpatialSceneVisualizerInstructionContext::lens`, and puts labels of 3D points and the
 3D-to-2D hover marker at the lens pixel.
 Needs: parts 1-4.
+
+Also, for the lens extension's own 3D visualizers: exports stock's `video_player_id_at_cursor` (its images in 3D share
+the stock video decoder), `axis_length_fallback` (its cameras get stock's axis length), and `Pinhole`,
+`PinholeWrapper`, `CamerasVisualizerOutput`; the 3D-to-2D hover marker reads cameras from every visualizer that
+reports them, so a camera drawn by `LensFrustum` gets it too.
 Drop when: Rerun has a lens component and draws it itself.
 
 diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
@@ -25,10 +30,10 @@ index 37f8e29..9d48ccb 100644
  pub fn register_spatial_contexts(
 diff --git a/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
 new file mode 100644
-index 0000000..a0e8b03
+index 0000000..be9cd98
 --- /dev/null
 +++ b/crates/views/re_view_spatial/src/lens_hook.rs
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,104 @@
 +//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
 +
 +use std::sync::{Arc, OnceLock};
@@ -118,8 +123,23 @@ index 0000000..a0e8b03
 +    egui.data_mut(|data| data.insert_temp::<Cached>(id, (key, lens.clone())));
 +    lens
 +}
++
++static EXTRA_CAMERA_VISUALIZERS: OnceLock<Vec<re_viewer_context::ViewSystemIdentifier>> = OnceLock::new();
++
++/// Registers visualizers that draw cameras in 3D besides stock's `Cameras` (the lens extension's `LensFrustum`), so
++/// stock's `TransformAxes3D:axis_length` fallback gives their cameras half the image-plane distance too. The first
++/// registration wins.
++pub fn set_extra_camera_visualizers(visualizers: Vec<re_viewer_context::ViewSystemIdentifier>) {
++    EXTRA_CAMERA_VISUALIZERS.set(visualizers).ok();
++}
++
++pub(crate) fn is_extra_camera_visualizer(visualizer: re_viewer_context::ViewSystemIdentifier) -> bool {
++    EXTRA_CAMERA_VISUALIZERS
++        .get()
++        .is_some_and(|extra| extra.contains(&visualizer))
++}
 diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
-index 648a104..bcc3fa2 100644
+index 648a104..35e7490 100644
 --- a/crates/views/re_view_spatial/src/lib.rs
 +++ b/crates/views/re_view_spatial/src/lib.rs
 @@ -6,6 +6,7 @@ mod caches;
@@ -130,14 +150,77 @@ index 648a104..bcc3fa2 100644
  mod max_image_dimension_subscriber;
  mod mesh_loader;
  mod pickable_textured_rect;
-@@ -33,6 +34,7 @@ use re_sdk_types::components::Color;
+@@ -26,13 +27,13 @@ mod view_3d;
+ mod visualizers;
+ 
+ pub(crate) use pickable_textured_rect::{PickableRectSourceData, PickableTexturedRect};
+-pub(crate) use pinhole::Pinhole;
+ use re_sdk_types::blueprint::archetypes::Background;
+ use re_sdk_types::blueprint::components::BackgroundKind;
+ use re_sdk_types::components::Color;
  // ---
  use re_viewer_context::{ViewContext, ViewSystemExecutionError};
  use re_viewport_blueprint::ViewProperty;
-+pub use lens_hook::{LensProjection, LensProvider, ViewLens, set_lens_provider};
++pub use lens_hook::{LensProjection, LensProvider, ViewLens, set_extra_camera_visualizers, set_lens_provider};
  pub use ui::SpatialViewState;
  pub use view_2d::SpatialView2D;
  pub use view_3d::SpatialView3D;
+@@ -41,6 +42,12 @@ pub use view_3d::SpatialView3D;
+ pub use contexts::{EntityDepthOffsets, TransformTreeContext};
+ // Canonical viewer: extension visualizers report their scene bounds (framing, double-click focus) like the built-in ones.
+ pub use visualizers::SpatialViewVisualizerData;
++// Canonical viewer, for the lens extension: stock's video player id at the time cursor, and the camera output stock
++// reads for the 3D-to-2D hover marker.
++pub use pinhole::Pinhole;
++pub use pinhole_wrapper::PinholeWrapper;
++pub use visualizers::CamerasVisualizerOutput;
++pub use visualizers::video::video_player_id_at_cursor;
+ 
+ /// Whether a space is 2D or 3D.
+ /// Also used for subspaces, e.g. 2D pinhole subspace in 3D.
+diff --git a/crates/views/re_view_spatial/src/picking_ui.rs b/crates/views/re_view_spatial/src/picking_ui.rs
+index ba866e6..68c2c1f 100644
+--- a/crates/views/re_view_spatial/src/picking_ui.rs
++++ b/crates/views/re_view_spatial/src/picking_ui.rs
+@@ -19,7 +19,7 @@ use crate::{
+     picking_ui_pixel::{PickedPixelInfo, depth_value_from_gpu_texture, textured_rect_hover_ui},
+     ui::SpatialViewState,
+     visualizers::{
+-        CamerasVisualizer, CamerasVisualizerOutput, DepthImageVisualizer,
++        CamerasVisualizerOutput, DepthImageVisualizer,
+         DepthImageVisualizerOutput, EncodedDepthImageVisualizer, EncodedDepthImageVisualizerOutput,
+         iter_spatial_data,
+     },
+@@ -232,11 +232,12 @@ pub fn picking(
+             },
+             SpaceKind::ThreeD => {
+                 let hovered_point = picking_result.space_position();
+-                let cameras = system_output.visualizer_data_or_default::<CamerasVisualizerOutput>(
+-                    CamerasVisualizer::identifier(),
+-                )?;
+-
+-                let pinhole_cameras = &cameras.pinhole_cameras;
++                // Canonical viewer: every visualizer that reports cameras (stock `Cameras`, the lens extension's
++                // `LensFrustum`), so a camera drawn by an extension also gets the 3D-to-2D hover marker.
++                let pinhole_cameras: Vec<&crate::pinhole_wrapper::PinholeWrapper> = system_output
++                    .iter_visualizer_data::<CamerasVisualizerOutput>()
++                    .flat_map(|cameras| &cameras.pinhole_cameras)
++                    .collect();
+ 
+                 ItemContext::ThreeD {
+                     space_3d_target_frame: transforms.target_frame(),
+diff --git a/crates/views/re_view_spatial/src/shared_fallbacks.rs b/crates/views/re_view_spatial/src/shared_fallbacks.rs
+index 69256d9..7ae8250 100644
+--- a/crates/views/re_view_spatial/src/shared_fallbacks.rs
++++ b/crates/views/re_view_spatial/src/shared_fallbacks.rs
+@@ -105,6 +105,7 @@ pub fn register_fallbacks(system_registry: &mut re_viewer_context::ViewSystemReg
+                         .find(|instruction| {
+                             instruction.visualizer_type
+                                 == visualizers::CamerasVisualizer::identifier()
++                                || crate::lens_hook::is_extra_camera_visualizer(instruction.visualizer_type)
+                         })
+                     {
+                         let results = data_result
 diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
 index 61fa02c..897b779 100644
 --- a/crates/views/re_view_spatial/src/ui_2d.rs
@@ -287,3 +370,23 @@ index 94b1705..cd6ded8 100644
          };
  
          let results = data_result.query_archetype_with_history::<A>(
+diff --git a/crates/views/re_view_spatial/src/visualizers/video/mod.rs b/crates/views/re_view_spatial/src/visualizers/video/mod.rs
+index 3a6c58d..99bbc3d 100644
+--- a/crates/views/re_view_spatial/src/visualizers/video/mod.rs
++++ b/crates/views/re_view_spatial/src/visualizers/video/mod.rs
+@@ -512,6 +512,15 @@ fn video_stream_id(
+     )
+ }
+ 
++/// The video player stream id stock uses for a video followed at the time cursor (canonical viewer: the lens
++/// extension's images in 3D share the stock decoder state through it).
++pub fn video_player_id_at_cursor(
++    entity_path: &EntityPath,
++    sample_component: re_sdk_types::ComponentIdentifier,
++) -> re_video::player::VideoPlayerStreamId {
++    video_stream_id(entity_path, sample_component, AT_TIME_CURSOR_SALT)
++}
++
+ /// Frame texture with rendering parameters for [`show_video_frame`].
+ struct VideoFrameRenderInfo {
+     texture: re_renderer::video::VideoFrameTexture,

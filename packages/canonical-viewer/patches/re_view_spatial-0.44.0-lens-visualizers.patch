@@ -200,9 +200,18 @@ index f62f3c2..f1924b1 100644
                      }));
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
-index ec411c0..39e5342 100644
+index ec411c0..783280f 100644
 --- a/crates/views/re_view_spatial/src/visualizers/mod.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
+@@ -22,7 +22,7 @@ mod points3d;
+ mod segmentation_images;
+ mod transform_axes_3d;
+ pub mod utilities;
+-mod video;
++pub(crate) mod video;
+ mod volume_3d;
+ mod voxel_grid_map;
+ 
 @@ -241,6 +241,7 @@ pub fn load_keypoint_connections(
      world_from_obj: glam::Affine3A,
      ent_path: &re_entity_db::EntityPath,

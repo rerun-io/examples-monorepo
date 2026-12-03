@@ -156,7 +156,8 @@ fn frame_texture(
     };
     let frame = {
         let video = video.read();
-        let player = video_player_id_at_cursor(entity, sample);
+        let player =
+            re_viewer::external::re_view_spatial::video_player_id_at_cursor(entity, sample);
         let store = ctx.viewer_ctx.store_context.recording.storage_engine();
         video.video_renderer.frame_at(
             ctx.viewer_ctx.render_ctx(),
@@ -185,26 +186,6 @@ fn frame_texture(
     };
     let state = frame_state(frame.error.as_ref(), decoded, has_sample);
     (texture, state)
-}
-
-/// The stock video visualizer's player id for `entity`'s video at the time cursor, so both share one decoder.
-///
-/// A copy of stock's private recipe (`re_view_spatial` `visualizers/video/mod.rs`: `video_stream_id` with
-/// `AT_TIME_CURSOR_SALT`); if it drifts, each lens video gets a second decoder. TODO: call
-/// `re_view_spatial::video_player_id_at_cursor` once the spatial export patch adds it.
-fn video_player_id_at_cursor(
-    entity: &EntityPath,
-    sample: ComponentIdentifier,
-) -> re_video::player::VideoPlayerStreamId {
-    const AT_TIME_CURSOR_SALT: u64 = 0x12356;
-    re_video::player::VideoPlayerStreamId(
-        re_viewer::external::re_log_types::hash::Hash64::hash((
-            entity.hash(),
-            sample,
-            AT_TIME_CURSOR_SALT,
-        ))
-        .hash64(),
-    )
 }
 
 /// Whether a mesh texture can show `format`: the stock mesh material samples a filterable float texture.
