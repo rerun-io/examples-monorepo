@@ -101,12 +101,12 @@ EVAL_MODELS: dict[ModelName, EvalModel] = {
     "egohand-fast-bf16": EvalModel(6, True, banded=True), "detnet": EvalModel(8, False), "detnet-legacy": EvalModel(10, False),
 }
 DETNET_TURNS: dict[str, dict[GtDataset, int]] = {
-    "detnet": {"dataforge-hot3d-quest3": 0, "dataforge-umetrack": 3},
+    "detnet": {},
     "detnet-legacy": {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0},
 }
 """Detector-only DetNet-F entries (no pose stage, detector protocol only): clockwise quarter turns of each subset camera before the
-net; a dataset not listed gets none. ``detnet`` = trained upright (handtrack ``stream.upright``: UmeTrack's front camera is mounted a
-quarter turn); ``detnet-legacy`` = the deployed DetNet-F's input (cameras as stored, Quest 3 portrait frames turned once)."""
+net; a dataset not listed gets none. ``detnet`` = trained on every camera as stored (handtrack since 2026-12-03), so no turns;
+``detnet-legacy`` = a DetNet-F trained on the legacy input (Quest 3 portrait frames turned once, every other camera as stored)."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,7 +134,7 @@ class HandsEvalConfig:
     match_iou: float = 0.3
     """Detector protocol: minimum IoU between a same-side detection and the ground-truth joint box."""
     detnet_onnx: Path | None = None
-    """``detnet``: handtrack's exported ``detnet_full.onnx`` of a model trained upright."""
+    """``detnet``: handtrack's exported ``detnet_full.onnx`` of a model trained on every camera as stored."""
     detnet_legacy_onnx: Path | None = None
     """``detnet-legacy``: ``detnet_full.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
     log_rrd: bool = True

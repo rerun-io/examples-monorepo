@@ -46,7 +46,7 @@ def test_the_hand_model_producers_label_a_segment_from_its_fields(name: str, tmp
     dataset = _dataset(name)
     segment: str = SEGMENTS[name]
     device = torch.device("cuda")
-    detnet = next(nvdec_producer(source_spec(name, 0, upright=True), [segment], dataset=dataset, device=device, fetch_block_size=64, chunk=16)(0))
+    detnet = next(nvdec_producer(source_spec(name, 0), [segment], dataset=dataset, device=device, fetch_block_size=64, chunk=16)(0))
     assert bool(detnet.presence_mask.any()) and bool((detnet.circle_mask & (detnet.presence > 0.5)).any())
     curation = Curation.from_parquet(dataset, sampled_curation(dataset, [segment], tmp_path / "curation.spans.parquet", reach=window_reach(name)))
     crops, _, _ = next(stream_cuts(name, 0, [segment], dataset=dataset, device=device, augments=[KeyNetAugment()], seed=0, fetch_block_size=64, chunk=16,

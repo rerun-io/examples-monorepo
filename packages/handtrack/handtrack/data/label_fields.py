@@ -328,9 +328,10 @@ class HandStatics:
     """The subject's hand model from the segment's ``/world/gt/hands/profile``."""
 
 
-def hand_statics(dataset: DatasetEntry, name: str, segments: Sequence[str], quarter_turns: tuple[int, ...] | None) -> dict[str, HandStatics]:
-    """Every segment's ``HandStatics`` from ``segment_statics`` (which fails on a segment without a static row); letterboxes turned
-    ``quarter_turns`` (``catalog.segment_rig``). A profile is parsed once per subject (30 ms each; one subject's segments share it)."""
+def hand_statics(dataset: DatasetEntry, name: str, segments: Sequence[str], quarter_turns: int | None) -> dict[str, HandStatics]:
+    """Every segment's ``HandStatics`` from ``segment_statics`` (which fails on a segment without a static row); letterboxes with
+    ``quarter_turns`` (``catalog.segment_rig``: 0 keeps every camera as stored for DetNet, None is KeyNet's legacy map). A profile is
+    parsed once per subject (30 ms each; one subject's segments share it)."""
     tables: dict[str, pa.Table] = segment_statics(dataset, segments, hand_static_entities(layout_for(name)))
     models: dict[str, HandModelTorch] = {}
     out: dict[str, HandStatics] = {}

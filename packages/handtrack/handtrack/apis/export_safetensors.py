@@ -6,7 +6,6 @@ precision of the named model, per dataset, both hands.
 """
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import torch
 from serde.json import from_json
@@ -16,7 +15,7 @@ from handtrack.eval.boxes import BoxCounts
 from handtrack.models.detnet import DetNetF
 from handtrack.models.onnx_graphs import read_checked_state
 from handtrack.train.checkpoint import TrainingState, load_checkpoint
-from handtrack.train.safetensors_checkpoint import ModelCard, save_model, save_training_state
+from handtrack.train.safetensors_checkpoint import InputConvention, ModelCard, save_model, save_training_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,8 +26,9 @@ class ExportSafetensorsConfig:
     out_dir: Path
     """Receives ``model.safetensors`` and, with ``checkpoint``, ``training_state.safetensors``."""
     version: str
-    """Release name, e.g. ``mix1-upright``."""
-    input_convention: Literal["upright", "legacy"]
+    """Release name, e.g. ``train-640``."""
+    input_convention: InputConvention
+    """How the weights were trained (``ModelCard.input_convention``); new DetNets see every camera as stored."""
     run_id: str
     checkpoint: Path | None = None
     """The run's ``last.pt``; its DetNet weights must equal ``weights``."""

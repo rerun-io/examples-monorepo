@@ -47,22 +47,20 @@ class ExportDetNetConfig:
     """CPU threads for PyTorch and ONNX Runtime."""
     sample_per_dataset: int = 64
     """Held-out frames drawn per dataset (``sample_heldout``, needs the catalog and a GPU)."""
-    upright: bool = True
-    """Sampled frames are upright (``stream.upright``); False for a model trained on the legacy input."""
     catalog_url: str = ""
     """Catalog for sampling; empty uses handtrack's default."""
     datasets: tuple[str, ...] | None = None
     """Datasets to sample (None: ``detector_eval``'s default list)."""
     holdout: Path | None = None
     """Frozen holdout to sample from (None: ``detector_eval``'s default)."""
-    golden_version: str | None = None
-    """Also write this DetNet's PyTorch outputs on the Rust crate's golden frames, ``golden_dir/detnet/<version>/detnet_out_f32.bin``
-    (f32 [k, 8]: center l.x, l.y, r.x, r.y, radius l, r, presence logit l, r). The frames (``detnet_pooled_u8.bin``) are the same for
-    every version: drawn from these held-out frames only when ``golden_dir`` has none."""
+    write_golden: bool = False
+    """Also write this DetNet's PyTorch outputs on the Rust crate's golden frames, ``golden_dir/detnet_out_f32.bin`` (f32 [k, 8]: center
+    l.x, l.y, r.x, r.y, radius l, r, presence logit l, r), replacing the deployed DetNet's. The frames (``detnet_pooled_u8.bin``) stay
+    fixed: drawn from these held-out frames only when ``golden_dir`` has none."""
     golden_dir: Path = Path(__file__).resolve().parents[3] / "robocap-live/crates/robocap-live/tests/data/nets"
 
 
-def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0, datasets: tuple[str, ...] | None = None,
+def sample_heldout(per_dataset: int, catalog_url: str, seed: int = 0, datasets: tuple[str, ...] | None = None,
                    holdout_path: Path | None = None) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
     """Draw ``per_dataset`` frames from each dataset's evaluation segments (``detector_eval.eval_segments``), decoded, luma'd and
     letterboxed exactly as the training stream does: the pooled frames and their dataset index."""
@@ -87,7 +85,7 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
     for index, dataset in enumerate(datasets or defaults.datasets):
         segments: list[str] = eval_segments(dataset, holdout, url, 8, seed)  # a few segments are plenty for an export check
         kept: list[ndarray] = []
-        producer = nvdec_producer(source_spec(dataset, index, upright), segments, dataset=client.get_dataset(dataset), device=torch.device("cuda"))
+        producer = nvdec_producer(source_spec(dataset, index), segments, dataset=client.get_dataset(dataset), device=torch.device("cuda"))
         for samples in producer(seed):
             kept.append(samples.pooled.cpu().numpy())
             if sum(len(k) for k in kept) >= 8 * per_dataset:
@@ -101,7 +99,7 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
 
 
 def main(config: ExportDetNetConfig) -> DetNetExportReport:
-    return export(config, *sample_heldout(config.sample_per_dataset, config.upright, config.catalog_url, datasets=config.datasets, holdout_path=config.holdout))
+    return export(config, *sample_heldout(config.sample_per_dataset, config.catalog_url, datasets=config.datasets, holdout_path=config.holdout))
 
 
 def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], dataset: Int64[ndarray, "n"]) -> DetNetExportReport:
@@ -119,15 +117,13 @@ def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], data
     model = model.eval()
     references: tuple[Float32[ndarray, "n 2 2"], Float32[ndarray, "n 2"], Float32[ndarray, "n 2"]] = torch_detnet(model, pooled)
     write_arrays(config.out_dir / "detnet_heldout.parquet", {"pooled_u8": pooled, "dataset": dataset, **dict(zip(OUTPUTS, references, strict=True))})
-    if config.golden_version is not None:
+    if config.write_golden:
         frames_path: Path = config.golden_dir / "detnet_pooled_u8.bin"
         if not frames_path.exists():
             config.golden_dir.mkdir(parents=True, exist_ok=True)
             pooled[pick_golden((references[2] > 0).all(axis=1), 4)].tofile(frames_path)
         frames: UInt8[ndarray, "k 120 160"] = np.fromfile(frames_path, dtype=np.uint8).reshape(-1, 120, 160)
-        version_dir: Path = config.golden_dir / "detnet" / config.golden_version
-        version_dir.mkdir(parents=True, exist_ok=True)
-        np.concatenate([part.reshape(len(frames), -1) for part in torch_detnet(model, frames)], axis=1).astype("<f4").tofile(version_dir / "detnet_out_f32.bin")
+        np.concatenate([part.reshape(len(frames), -1) for part in torch_detnet(model, frames)], axis=1).astype("<f4").tofile(config.golden_dir / "detnet_out_f32.bin")
     pooled_feed: Float32[ndarray, "n 1 120 160"] = (pooled.astype(np.float32) / 255.0)[:, None]
     full_feed: Float32[ndarray, "n 1 480 640"] = np.repeat(np.repeat(pooled_feed, 4, axis=2), 4, axis=3)
     graphs: list[GraphRecord] = []

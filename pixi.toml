@@ -3619,10 +3619,11 @@ description = "Regenerate the SymForce residual/Jacobian Rust code"
 # handtrack
 # ═══════════════════════════════════════════════════════════════════════════
 # MEgATrack's hand tracker (DetNet-F, KeyNet-F, the LM pose fit, the tracker), trained on
-# UmeTrack + SHOW3D streamed from the local Rerun catalog. linux-64 only: NVDEC decode
-# through torchcodec, like zipdepth-catalog. Explicit platforms — see AGENTS.md.
+# UmeTrack + SHOW3D streamed from the local Rerun catalog, NVDEC decode through torchcodec
+# like zipdepth-catalog. linux-64, plus linux-aarch64 for training on the Spark (GB10).
+# Explicit platforms — see AGENTS.md.
 [feature.handtrack]
-platforms = ["linux-64"]
+platforms = ["linux-64", "linux-aarch64"]
 
 [feature.handtrack.dependencies]
 python = "3.12.*"

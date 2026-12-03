@@ -1,5 +1,6 @@
 """Tyro training entry point: DetNet-F, KeyNet-F or both, trained from one catalog stream."""
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
@@ -125,9 +126,6 @@ class StreamSettings:
     detnet_augment: DetNetAugment = field(default_factory=DetNetAugment)
     """Geometric, 16:9 and photometric augmentation of the Rerun stream's DetNet batches (``handtrack.data.augment``, applied by
     ``rerun_source.training_finish``); off by default."""
-    upright: bool = False
-    """Turn every camera upright (``catalog.UPRIGHT_TURNS``) in training and validation, frames and labels alike; DetNet only.
-    False is the legacy input of repro-1 and the deployed DetNet-F (UmeTrack as the sensors are mounted, Quest 3 turned sideways)."""
     rerun: RerunStreamSettings | None = None
     """Train from the Rerun 0.44 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
     gpu_memory_gb: float = 0.0
@@ -219,7 +217,6 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
             validation_samples=settings.max_val_batches * max(settings.detnet_batch, settings.keynet_batch),
             keynet_crop=settings.keynet_crop,
             keynet=KeyNetAugment(negative_margin=settings.keynet_negative_margin),
-            upright=settings.upright,
             catalog_url=CATALOG_URL if settings.rerun is None else settings.rerun.catalog_url,  # validation reads the training catalog
         )
     )
@@ -266,6 +263,7 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
         path: Path = curation_path(rerun.manifest_dir, name, segments, settings.seed, reach)
         return load_curation(entries[name], sampled_curation(entries[name], segments, path, seed=settings.seed, reach=reach))
 
+    stop: threading.Event = threading.Event()  # the stream's stop: closing it also ends a producer's retry wait (``retrying_passes``)
     if nets == "keynet":
         augment: KeyNetAugment = KeyNetAugment(negative_margin=settings.keynet_negative_margin, full_rotation_probability=rerun.keynet_full_rotation,
                                                zero_input_probability=0.0)
@@ -275,19 +273,19 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
             reach: int = window_reach(name)
             cuts.append(stream_cuts(name, index, segments, dataset=entries[name], device=device, augments=[augment] * rerun.keynet_cuts,
                                     seed=settings.seed + index, endless=True, fetch_block_size=None,
-                                    curation=curation(name, segments, reach)))
+                                    curation=curation(name, segments, reach), stop=stop))
         crops: list[KeyNetProducer] = [lambda epoch, cut=cut: (samples for samples, _, _ in cut(epoch)) for cut in cuts]
         return EchoStream(crops, batch_size=settings.keynet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                           device=device, seed=settings.seed, finish=keynet_finish(rerun.keynet_draw), epoch_steps=rerun.epoch_steps, min_echo=rerun.min_echo,
-                          prefetch=rerun.prefetch, keynet=True)
+                          prefetch=rerun.prefetch, keynet=True, stop=stop)
     producers: list[Producer] = []
     for index, name in enumerate(rerun.datasets):
         segments: list[str] = training_segments(entries[name], name, holdout)
-        producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, dataset=entries[name], device=device, endless=True,
-                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0)))
+        producers.append(nvdec_producer(source_spec(name, index), segments, dataset=entries[name], device=device, endless=True,
+                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0), stop=stop))
     return EchoStream(producers, batch_size=settings.detnet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                       device=device, seed=settings.seed, finish=training_finish(settings.detnet_augment), epoch_steps=rerun.epoch_steps,
-                      min_echo=rerun.min_echo, prefetch=rerun.prefetch)
+                      min_echo=rerun.min_echo, prefetch=rerun.prefetch, stop=stop)
 
 
 GPU_OVERHEAD_GB: float = 0.75

@@ -94,3 +94,21 @@ def letterbox_for(width: int, height: int, quarter_turns: int | None = None) -> 
     if fit is None:
         raise ValueError(f'Unsupported camera resolution: {width}x{height}')
     return Letterbox(width, height, turns, *fit)
+
+
+def detnet_letterbox(width: int, height: int) -> Letterbox:
+    """DetNet's map of a ``width`` x ``height`` camera into the net frame: the camera as stored, the way the device delivers it, never
+    turned (KeyNet and the tracker keep ``letterbox_for``'s legacy map)."""
+    return letterbox_for(width, height, 0)
+
+
+def as_stored(letterboxes: tuple[Letterbox, ...]) -> tuple[Letterbox, ...]:
+    """DetNet's letterboxes of these cameras (``detnet_letterbox``); equal to ``letterboxes`` unless a legacy map turns a camera."""
+    return tuple(detnet_letterbox(letterbox.source_width, letterbox.source_height) for letterbox in letterboxes)
+
+
+def map_circles(circles: Float32[Tensor, '*b 3'], source: Letterbox, target: Letterbox) -> Float32[Tensor, '*b 3']:
+    """Net-frame circles (cx, cy, r) of one camera from ``source``'s net frame into ``target``'s. Both maps are a quarter-turn,
+    an isotropic scale and a shift of the same camera image, so a circle (an enclosing circle too) maps to a circle exactly."""
+    centre: Float32[Tensor, '*b 2'] = target.to_net(source.from_net(circles[..., :2]))
+    return torch.cat([centre, circles[..., 2:] * (target.scale / source.scale)], dim=-1)

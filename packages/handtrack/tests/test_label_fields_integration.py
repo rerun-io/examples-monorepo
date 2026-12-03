@@ -58,7 +58,7 @@ def test_field_keynet_truth_equals_the_per_segment_read(server, tmp_path: Path) 
     reach: int = window_reach(NAME)
     curation = Curation.from_parquet(dataset, sampled_curation(dataset, SEGMENTS, curation_path(tmp_path, NAME, SEGMENTS, 0, reach), reach=reach))
     wanted = curated_frames(curation)
-    spec = source_spec(NAME, 0, upright=True)
+    spec = source_spec(NAME, 0)
     statics = segment_statics(dataset, SEGMENTS, static_entities(spec))
 
     rest = _generic_model().landmark_rest_positions.float()

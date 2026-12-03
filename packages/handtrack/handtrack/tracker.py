@@ -40,7 +40,7 @@ from handtrack.fit import native
 from handtrack.fit.observations import MAX_VIEWS, HandObservation, ViewObservation
 from handtrack.fit.pose_fit import FitConfig, FitResult, fit_pose
 from handtrack.geometry.camera import CameraRig, in_front, inside_image, project, world_to_cameras
-from handtrack.geometry.letterbox import Letterbox
+from handtrack.geometry.letterbox import Letterbox, as_stored, map_circles
 from handtrack.hand.pose import HandPose, Side, extrapolate, landmarks, mesh_vertices
 from handtrack.labels.circles import enclosing_circles
 from handtrack.labels.crops import apply_affine, crop_boxes, crop_from_net, cut_crops
@@ -438,6 +438,10 @@ class Tracker:
         self._margin: Float32[Tensor, "21"] = flesh_margin(model)
         self._frame: int = 0
         self._rescue: dict[Side, HandObservation] = {}
+        self._detnet_letterboxes: tuple[Letterbox, ...] = as_stored(letterboxes)
+        """A learned DetNet sees each camera as stored; where ``letterboxes`` (the legacy map) turns one, ``_detnet`` letterboxes the
+        frame's native image as stored and maps its detections back."""
+        self._native_images: tuple[UInt8[Tensor, "h w"], ...] = ()
         """``rescue_rejected_view``: this frame's one-view observation of each hand that ``end_on_view_rejection`` is about to end."""
         self._rescuing: bool = False
         self.timings_s: dict[str, float] = {"detnet": 0.0, "keynet": 0.0, "fit": 0.0, "tracker": 0.0}
@@ -500,6 +504,7 @@ class Tracker:
         """Track frame ``frame``: its net-frame images (one per camera, any device) and the headset pose."""
         start: float = time.perf_counter()
         self._frame = frame
+        self._native_images = native_images
         out: _FrameOutput = _FrameOutput.empty(len(self.cameras))
         spent: dict[str, float] = {"detnet": 0.0, "keynet": 0.0, "fit": 0.0}
         if bool(torch.isfinite(world_from_rig).all()):
@@ -521,6 +526,20 @@ class Tracker:
         self.timings_s["tracker"] += time.perf_counter() - start - sum(spent.values())
         return out.result()
 
+    def _detnet(self, images: UInt8[Tensor, "b 480 640"], frame: int, cameras: Int64[Tensor, "b"]) -> Detections:
+        """The detector on ``images`` of ``cameras`` (net frame, ``letterboxes``). A learned DetNet (``DetNetDetector``) sees a camera
+        the legacy map turns as stored: its native image letterboxed by ``detnet_letterbox``, the detections mapped back."""
+        ids: list[int] = cameras.tolist()
+        if not isinstance(self.detector, DetNetDetector) or all(self._detnet_letterboxes[c] == self.letterboxes[c] for c in ids):
+            return self.detector(images, frame, cameras)
+        if len(self._native_images) != len(self.letterboxes):
+            raise ValueError("a learned DetNet on cameras the tracker's letterbox turns needs the frame's native images (step(native_images=))")
+        stored: UInt8[Tensor, "b 480 640"] = torch.stack([self._detnet_letterboxes[c].apply(self._native_images[c]) for c in ids]).to(images.device)
+        found: Detections = self.detector(stored, frame, cameras)
+        circle: Float32[Tensor, "b 2 3"] = torch.stack([map_circles(found.circle[i], self._detnet_letterboxes[c], self.letterboxes[c]) for i, c in enumerate(ids)])
+        box: Float32[Tensor, "b 2 4"] = torch.cat([circle[..., :2] - circle[..., 2:], circle[..., :2] + circle[..., 2:]], dim=-1)
+        return Detections(circle=circle, probability=found.probability, present=found.present, box=box)
+
     def _detect(self, frame: int, images: UInt8[Tensor, "c 480 640"], untracked: list[Side], out: "_FrameOutput") -> list[_View]:
         """DetNet on this frame's round-robin camera; an untracked hand it reports gets an acquisition view (zero keypoint input).
         With ``detnet_all_cameras`` DetNet runs on every camera and the hand gets a view in each camera that reports it (best first, at
@@ -529,7 +548,7 @@ class Tracker:
             return self._detect_all(frame, images, untracked, out)
         camera: int = self.next_detnet_camera
         self.next_detnet_camera = (camera + 1) % len(self.cameras)
-        detections: Detections = self.detector(images[camera : camera + 1], frame, torch.tensor([camera]))
+        detections: Detections = self._detnet(images[camera : camera + 1], frame, torch.tensor([camera]))
         out.detnet_camera = camera
         out.detnet_presence = detections.probability[0].clone()
         views: list[_View] = []
@@ -544,7 +563,7 @@ class Tracker:
 
     def _detect_all(self, frame: int, images: UInt8[Tensor, "c 480 640"], untracked: list[Side], out: "_FrameOutput") -> list[_View]:
         cameras: int = len(self.cameras)
-        detections: Detections = self.detector(images, frame, torch.arange(cameras))
+        detections: Detections = self._detnet(images, frame, torch.arange(cameras))
         out.detnet_camera = cameras  # all of them
         out.detnet_presence = detections.probability.max(dim=0).values.clone()
         views: list[_View] = []
@@ -661,7 +680,7 @@ class Tracker:
         if estimate.uses_detnet_presence:
             begin = time.perf_counter()
             cameras: Int64[Tensor, "k"] = request.camera.unique(sorted=True)
-            detections: Detections = self.detector(images[cameras.to(images.device)], frame, cameras)
+            detections: Detections = self._detnet(images[cameras.to(images.device)], frame, cameras)
             detector_presence = detections.probability[torch.searchsorted(cameras, request.camera), request.side]
             detector_circles = detections.circle[torch.searchsorted(cameras, request.camera), request.side]
             spent["detnet"] += time.perf_counter() - begin

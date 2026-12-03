@@ -40,6 +40,17 @@ def test_identity_first_writer_wins_and_rejects_changed_settings(tmp_path: Path)
     assert json.loads(original)["split"] == "test"
 
 
+def test_a_run_scored_before_detnet_saw_cameras_as_stored_is_not_resumed(tmp_path: Path) -> None:
+    config = RunConfig(output_root=tmp_path, detector="oracle", keypoints="oracle", max_frames=30)
+    run_pipeline.ensure_run_identity(config)
+    path = tmp_path / config.name / "identity.json"
+    record = json.loads(path.read_text())
+    assert record.pop("detnet_input") == "as_stored"
+    path.write_text(json.dumps(record))  # an identity written before the field existed: DetNet saw Quest 3 cameras turned
+    with pytest.raises(ValueError, match="detnet_input"):
+        run_pipeline.ensure_run_identity(config)
+
+
 def test_completion_requires_sidecar_metrics_hash_and_identity(tmp_path: Path) -> None:
     weights = tmp_path / "weights"
     weights.mkdir()
