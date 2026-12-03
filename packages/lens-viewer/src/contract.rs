@@ -6,7 +6,7 @@
 //!
 //! | Name | Coefficients | Focal | Domain |
 //! |---|---|---|---|
-//! | `kannala_brandt` | `k1 k2 k3 k4 k5 k6 p1 p2` (Fisheye62; KB4 leaves k5..p2 zero) | the `Pinhole`'s | front hemisphere, `theta` below the radial fold |
+//! | `kannala_brandt` | `k1 k2 k3 k4 k5 k6 p1 p2` (Fisheye62; KB4 leaves k5..p2 zero) | the `Pinhole`'s | KB4 (k5..p2 all zero): `theta` up to the radial fold, at most pi; Fisheye62: front hemisphere, `theta` below the fold |
 //! | `brown_conrady` | `k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 tau_x tau_y` (OpenCV order; shorter lists end in zeros) | the `Pinhole`'s | `z > 0`, inside the radial fold and [`BROWN_MAX_RADIUS`] |
 //! | `double_sphere` | `xi alpha` (`xi` in `(-1, 1]`) | the `Pinhole`'s | the model's cone `z > -w2 |p|` |
 //! | `mei_v6`, `mei_v3` | `xi half_field_rad` + `d0..d12` (v6) or `k1 k2 k3 p1 p2` (v3) | the `Pinhole`'s | `half_field_rad` |
@@ -61,8 +61,8 @@ pub struct Lens {
     /// The logged field limit (`MaxHalfFieldAngle`): the largest angle off the optical axis that has a pixel, if the
     /// writer states one narrower than the model's own domain.
     max_angle: Option<f64>,
-    /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
-    key: u64,
+    /// A hash of the calibration inputs (model, pinhole, coefficients), without the field limit.
+    base_key: u64,
 }
 
 impl Lens {
@@ -83,7 +83,7 @@ impl Lens {
             calibration,
             pinhole: focal_and_principal_point,
             max_angle: None,
-            key: hasher.finish(),
+            base_key: hasher.finish(),
         })
     }
 
@@ -93,23 +93,14 @@ impl Lens {
     ///
     /// # Errors
     /// [`ContractError::FieldLimit`] for a limit outside `(0, pi]` (a value in degrees, a full field angle, zero,
-    /// NaN): the CPU compares the angle and the GPU its cosine, which only agree there.
+    /// NaN). Setting it again replaces the previous limit; `None` removes it.
     pub fn with_max_angle(mut self, max_angle: Option<f64>) -> Result<Self, ContractError> {
-        use std::hash::{Hash as _, Hasher as _};
         if let Some(angle) = max_angle
             && !(angle.is_finite() && angle > 0.0 && angle <= std::f64::consts::PI)
         {
             return Err(ContractError::FieldLimit(angle.to_string()));
         }
         self.max_angle = max_angle;
-        // No limit is the lens as it was: keep its key, so the same calibration shares cache entries.
-        let Some(angle) = max_angle else {
-            return Ok(self);
-        };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.key.hash(&mut hasher);
-        angle.to_bits().hash(&mut hasher);
-        self.key = hasher.finish();
         Ok(self)
     }
 
@@ -118,9 +109,17 @@ impl Lens {
         self.max_angle.is_none_or(|max| x.hypot(y).atan2(z) <= max)
     }
 
-    /// The same for the same logged lens (inputs bit for bit).
+    /// The same for the same logged lens (calibration and field limit, bit for bit), for caches keyed by lens. Without
+    /// a field limit it is the calibration's own key.
     pub fn key(&self) -> u64 {
-        self.key
+        use std::hash::{Hash as _, Hasher as _};
+        let Some(angle) = self.max_angle else {
+            return self.base_key;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.base_key.hash(&mut hasher);
+        angle.to_bits().hash(&mut hasher);
+        hasher.finish()
     }
 
     /// The Rerun image position of the camera-frame point (x right, y down, z forward); `None` outside the lens's
@@ -147,8 +146,9 @@ impl Lens {
     /// | Mei unified (V6; V3 in V6's slots) | 4 | `cos(half_field)` (domain `z >= |P| cos`) | `xi d0 d1 d2` | `d3 d4 d5 d6` | `d7 d8 d9 d10` | `d11 d12` | `gamma_x gamma_y`: Mei's focal |
     ///
     /// Mei V3 packs as `d0..d2 = k1..k3`, `d5 = p2`, `d6 = p1` (V6's tangential `a` multiplies `r2 + 2 x^2`, V3's
-    /// `p2` does). Unused slots are zero, except `p4.w` for every model: the cosine of the logged field limit
-    /// (`MaxHalfFieldAngle`), or -2 when none is logged. `None` for a model the shaders do not
+    /// `p2` does). Unused slots are zero, except `p4.w` for every model: the logged field limit (`MaxHalfFieldAngle`)
+    /// in radians, or -1 when none is logged. The shader compares the ray's angle off the axis with it (as the CPU
+    /// does), so a narrow limit keeps its precision (a float32 cosine rounds every limit under about 3e-4 rad to 1). `None` for a model the shaders do not
     /// have (plain pinhole, EUCM, equirect: the contract does not produce them).
     pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 7]> {
         let f = |v: f64| v as f32;
@@ -239,12 +239,12 @@ impl Lens {
             v4(p[1]),
             v4(p[2]),
             v4(p[3]),
-            // p4.w: cos of the logged field limit (domain z >= |P| cos), -2 when there is none (always true).
+            // p4.w: the logged field limit in radians, -1 when there is none.
             [
                 f(p[4][0]),
                 f(p[4][1]),
                 f(p[4][2]),
-                f(self.max_angle.map_or(-2.0, f64::cos)),
+                f(self.max_angle.unwrap_or(-1.0)),
             ],
         ])
     }
@@ -489,6 +489,28 @@ mod tests {
             lens().key(),
             "a limit changes it"
         );
+        // The key depends on the final limit only, not on the order the limits were set in.
+        let replaced = lens()
+            .with_max_angle(Some(1.0))
+            .unwrap()
+            .with_max_angle(Some(0.5))
+            .unwrap();
+        assert_eq!(
+            replaced.key(),
+            lens().with_max_angle(Some(0.5)).unwrap().key()
+        );
+        assert_eq!(replaced, lens().with_max_angle(Some(0.5)).unwrap());
+        let cleared = lens()
+            .with_max_angle(Some(1.0))
+            .unwrap()
+            .with_max_angle(None)
+            .unwrap();
+        assert_eq!(
+            cleared.key(),
+            lens().key(),
+            "None restores the calibration's key"
+        );
+        assert_eq!(cleared, lens());
         for bad in [
             0.0,
             -0.1,
@@ -831,5 +853,114 @@ mod tests {
         assert!(fisheye62.project(ray(89.9_f64.to_radians(), 0.0)).is_some());
         assert_eq!(fisheye62.project(ray(90.0_f64.to_radians(), 0.0)), None);
         assert_eq!(fisheye62.project(ray(95.0_f64.to_radians(), 0.0)), None);
+    }
+
+    /// Expected packings are written out from the inputs: `[fx fy cx cy]`, `[w h model domain]`, then the slots.
+    #[test]
+    fn every_model_packs_its_parameters_into_the_documented_gpu_slots() {
+        let size = [640.0, 480.0];
+        let none = -1.0_f32;
+
+        let kb4 = Lens::new(
+            [300.0, 310.0, 320.0, 240.0],
+            "kannala_brandt",
+            &[0.1, 0.2, 0.3, 0.4],
+        )
+        .unwrap();
+        let p = kb4.gpu(size).unwrap();
+        assert_eq!(p[0], [300.0, 310.0, 320.0, 240.0]);
+        assert_eq!(&p[1][..3], &[640.0, 480.0, 1.0]);
+        assert_eq!(p[2], [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(p[5], [0.0; 4], "KB4 is closed at its fold: p3.x = 0");
+        assert_eq!(p[6], [0.0, 0.0, 0.0, none]);
+
+        let f62 = Lens::new(
+            [300.0, 310.0, 320.0, 240.0],
+            "kannala_brandt",
+            &[0.1, 0.2, 0.3, 0.4, 0.05, 0.06, 0.001, 0.002],
+        )
+        .unwrap();
+        let p = f62.gpu(size).unwrap();
+        assert_eq!(&p[1][..3], &[640.0, 480.0, 1.0]);
+        assert_eq!(p[2], [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(p[3], [0.05, 0.06, 0.001, 0.002]);
+        assert_eq!(p[4], [0.0; 4], "no thin-prism terms in the contract");
+        assert_eq!(
+            p[5],
+            [1.0, 0.0, 0.0, 0.0],
+            "Fisheye624 is open at theta_max: p3.x = 1"
+        );
+
+        let tau = [0.01_f64, -0.02];
+        let mut brown = vec![
+            0.1, -0.05, 0.001, 0.002, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        brown.extend(tau);
+        let p = Lens::new([300.0, 310.0, 320.0, 240.0], "brown_conrady", &brown)
+            .unwrap()
+            .gpu(size)
+            .unwrap();
+        assert_eq!(&p[1][..3], &[640.0, 480.0, 2.0]);
+        assert_eq!(p[2], [0.1, -0.05, 0.001, 0.002], "k1 k2 p1 p2");
+        assert_eq!(p[3], [0.01, 0.0, 0.0, 0.0], "k3 k4 k5 k6");
+        assert_eq!(
+            p[5],
+            [
+                tau[0].sin() as f32,
+                tau[0].cos() as f32,
+                tau[1].sin() as f32,
+                tau[1].cos() as f32
+            ]
+        );
+        let plain = Lens::new([300.0, 310.0, 320.0, 240.0], "brown_conrady", &[0.0; 4]).unwrap();
+        assert_eq!(
+            plain.gpu(size).unwrap()[1][3],
+            (super::BROWN_MAX_RADIUS * super::BROWN_MAX_RADIUS) as f32,
+            "no fold: the squared radius cap"
+        );
+
+        let ds = Lens::new([300.0, 310.0, 320.0, 240.0], "double_sphere", &[-0.2, 0.6]).unwrap();
+        let p = ds.gpu(size).unwrap();
+        assert_eq!(&p[1][..3], &[640.0, 480.0, 3.0]);
+        assert_eq!(p[2], [-0.2, 0.6, 0.0, 0.0]);
+
+        let d: Vec<f64> = (0..13).map(|i| f64::from(i) * 0.01).collect();
+        let mut v6 = vec![0.9, 1.6];
+        v6.extend(&d);
+        let p = Lens::new([300.0, 310.0, 320.0, 240.0], "mei_v6", &v6)
+            .unwrap()
+            .gpu(size)
+            .unwrap();
+        assert_eq!(&p[1][..3], &[640.0, 480.0, 4.0]);
+        assert_eq!(p[1][3], 1.6_f64.cos() as f32, "domain: cos(half_field)");
+        assert_eq!(p[2], [0.9, 0.0, 0.01, 0.02]);
+        assert_eq!(p[3], [0.03, 0.04, 0.05, 0.06]);
+        assert_eq!(p[4], [0.07, 0.08, 0.09, 0.1]);
+        assert_eq!(p[5], [0.11, 0.12, 0.0, 0.0]);
+        assert_eq!(
+            p[6],
+            [300.0, 310.0, 0.0, none],
+            "non-unified Mei: gamma is the Pinhole's focal"
+        );
+
+        // V3 goes into V6's slots: d0..d2 = k1..k3, d5 = p2, d6 = p1.
+        let v3 = Lens::new(
+            [300.0, 310.0, 320.0, 240.0],
+            "mei_v3",
+            &[0.9, 1.6, 0.1, 0.2, 0.3, 0.004, 0.005],
+        )
+        .unwrap()
+        .gpu(size)
+        .unwrap();
+        assert_eq!(v3[2], [0.9, 0.1, 0.2, 0.3]);
+        assert_eq!(v3[3], [0.0, 0.0, 0.005, 0.004]);
+
+        // The field limit is packed as the angle itself, so a narrow one keeps its precision on the GPU.
+        let narrow = kb4.with_max_angle(Some(1e-5)).unwrap().gpu(size).unwrap();
+        assert_eq!(narrow[6][3], 1e-5_f32);
+        assert!(
+            (narrow[6][3] - 2e-4_f32.atan2(1.0)).abs() > 1e-4,
+            "a ray 2e-4 rad off stays outside"
+        );
     }
 }

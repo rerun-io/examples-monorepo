@@ -130,6 +130,16 @@ def parse_hub_path(path: str) -> tuple[tuple[str, ...], str]:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogDistortion:
+    """A lens as the catalog logs it beside a ``Pinhole`` (exoego:v2 section 4)."""
+
+    model: str
+    """The ``DistortionModel`` name."""
+    coefficients: Float64[ndarray, " n"]
+    """The ``DistortionCoefficients``, in the model's documented order."""
+
+
+@dataclass(frozen=True, slots=True)
 class DoubleSphere:
     """The double-sphere camera model (Usenko, Demmel, Cremers, 3DV 2018), the source's ``"ds"``.
 
@@ -157,10 +167,10 @@ class DoubleSphere:
         fx, fy, cx, cy, xi, alpha = (float(value) for value in coefficients)
         return cls(fx=fx, fy=fy, cx=cx, cy=cy, xi=xi, alpha=alpha)
 
-    def catalog_distortion(self) -> tuple[str, Float64[ndarray, " 2"]]:
-        """The ``DistortionModel`` name and ``DistortionCoefficients`` this lens is logged with (exoego:v2 section 4):
-        ``double_sphere`` and ``[xi, alpha]``, beside a ``Pinhole`` that holds ``fx fy cx cy``."""
-        return "double_sphere", np.array([self.xi, self.alpha], dtype=np.float64)
+    def catalog_distortion(self) -> CatalogDistortion:
+        """The lens as it is logged (exoego:v2 section 4): ``double_sphere`` and ``[xi, alpha]``, beside a ``Pinhole``
+        that holds ``fx fy cx cy``."""
+        return CatalogDistortion("double_sphere", np.array([self.xi, self.alpha], dtype=np.float64))
 
     def project(self, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
         """Pixels of camera-frame points; NaN where the model has no image of the point (paper eq. 40-45).

@@ -508,8 +508,8 @@ fn a_unified_mei_lens_packs_the_pinhole_as_intrinsics_and_gamma_in_p4() {
     .unwrap();
     let packed = lens.gpu([200.0, 220.0]).unwrap();
     assert_eq!(packed[0], [250.0, 260.0, 100.0, 110.0]);
-    // p4.w = -2: no logged field limit.
-    assert_eq!(packed[6], [500.0, 520.0, 0.0, -2.0]);
+    // p4.w = -1: no logged field limit.
+    assert_eq!(packed[6], [500.0, 520.0, 0.0, -1.0]);
     // And the GPU projects with gamma: u = cx + 0.5 + gamma sin(t) / (cos(t) + xi).
     let t = 0.4_f64;
     let Some(pixels) = gpu_project(&packed, &[[t.sin() as f32, 0.0, t.cos() as f32]]) else {
