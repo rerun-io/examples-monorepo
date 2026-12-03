@@ -277,7 +277,7 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
         wanted: set[int] = {requests[position].output_row_indices[0] for position in group} & set(fetched.rows)
         if not wanted:
             return
-        built: _StreamDecoder = self._decoders.decoder(segment, fetched.packets[0])
+        built: _StreamDecoder = self._decoders.decoder(segment, fetched.keyframes(PROBE_KEYFRAMES))
         decoder: VideoPacketDecoder = built.decoder
         frames: dict[int, RawFrame] = {}
         for rows, packets in fetched.windows():
@@ -370,6 +370,10 @@ class _FetchedPackets:
                 raise ValueError(f"fetched rows resume at row {self.rows[first]}, which opens no window")
             yield self.rows[first:end], self.packets[first:end]
 
+    def keyframes(self, limit: int) -> list[EncodedSample]:
+        """The access units of the first ``limit`` window starts (keyframes), in timeline order."""
+        return [packet for row, packet in zip(self.rows, self.packets, strict=True) if row in self.window_starts][:limit]
+
 
 class _StreamDecoder(NamedTuple):
     """A packet decoder and the format of the stream it was built for."""
@@ -378,6 +382,9 @@ class _StreamDecoder(NamedTuple):
     stream: StreamFormat
 
 
+PROBE_KEYFRAMES: int = 8
+"""Keyframes of a segment run offered to ``probe_stream``: some H.264 encoders describe the colour in some SPS only (GenRobot: every
+other GOP, up to 6 keyframes apart). A described first keyframe still costs one CPU decode."""
 FORMATS_KEPT: int = 65_536
 """Segments whose probed stream format a column keeps: a probe is one CPU decode of a keyframe (24 ms for GSI 1080p HEVC), a format
 a few hundred bytes, so a whole training set stays probed across passes."""
@@ -406,15 +413,16 @@ class _Decoders:
     def __setstate__(self, state: tuple[CatalogCodecName, torch.device]) -> None:
         self.__init__(*state)
 
-    def decoder(self, segment: str, keyframe: EncodedSample) -> _StreamDecoder:
-        """A packet decoder on the device for ``segment``'s stream, which ``keyframe`` opens (probed the first time it is seen)."""
+    def decoder(self, segment: str, keyframes: Sequence[EncodedSample]) -> _StreamDecoder:
+        """A packet decoder on the device for ``segment``'s stream, whose run opens on ``keyframes`` (probed the first time the segment
+        is seen: the first keyframe whose SPS describes the colour gives the format, see ``probe_stream``)."""
         if self.device.type == "cuda":
             from simplecv.video_io import bind_cuda_device
 
             bind_cuda_device(str(self.device))
         stream: StreamFormat | None = self._formats.get(segment)
         if stream is None:
-            stream = probe_stream(self.codec, memoryview(keyframe))
+            stream = probe_stream(self.codec, *(memoryview(keyframe) for keyframe in keyframes))
             self._formats[segment] = stream
             while len(self._formats) > FORMATS_KEPT:
                 self._formats.popitem(last=False)

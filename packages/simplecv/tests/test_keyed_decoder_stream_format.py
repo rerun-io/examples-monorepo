@@ -49,7 +49,7 @@ def test_each_segment_converts_with_its_own_range_and_matrix_in_any_order(tmp_pa
         cpu = VideoPacketDecoder(VideoCodecParameters("av1", time_base=Fraction(1, 1)), "cpu")
         references = {f.pts: f for i, p in enumerate(clips[name]) for f in cpu.decode(Packet.from_bytes(p, pts=i))} | {f.pts: f for f in cpu.drain()}
         own = probe_stream("av1", clips[name][0])
-        built = decoders.decoder(name, np.frombuffer(clips[name][0], dtype=np.uint8))
+        built = decoders.decoder(name, [np.frombuffer(clips[name][0], dtype=np.uint8)])
         assert built.stream == own
         frames = decode_window(built.decoder, [np.frombuffer(p, dtype=np.uint8) for p in clips[name]], keep=set(range(len(clips[name]))))
         assert frames.keys() == references.keys()
@@ -57,3 +57,29 @@ def test_each_segment_converts_with_its_own_range_and_matrix_in_any_order(tmp_pa
         for index, frame in frames.items():
             error: int = int((rgb_from_frame(frame, built.stream).cpu().int() - rgb_from_frame(references[index], own).int()).abs().max())
             assert error <= 2, f"{name} after {order[: order.index(name)]}: frame {index} is {error}/255 off the CPU decode"
+
+
+UNDESCRIBED_GOP: tuple[str, str] = (
+    "scale=out_color_matrix=bt709:out_range=full,format=yuvj420p,setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown",
+    ":colorprim=undef:transfer=undef:colormatrix=undef")
+DESCRIBED_GOP: tuple[str, str] = ("scale=out_color_matrix=bt709:out_range=full,format=yuvj420p", "")
+"""Two 4-frame H.264 GOPs of one BT.709 full-range camera; only the second SPS describes it (as GenRobot's every other GOP)."""
+
+
+def test_a_segment_run_that_opens_on_an_undescribed_gop_takes_the_format_from_its_next_keyframes(tmp_path: Path) -> None:
+    from simplecv.rerun_dataloader import _Decoders
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device (NVDEC)")
+    keyframes: list[np.ndarray] = []
+    for index, (scale, params) in enumerate((UNDESCRIBED_GOP, DESCRIBED_GOP)):
+        path: Path = tmp_path / f"gop{index}.h264"
+        tags: list[str] = ["-colorspace", "bt709", "-color_range", "pc"] if not params else []
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-frames:v", "4", "-vf", scale,
+                        *tags, "-c:v", "libx264", "-bf", "0", "-g", "4", "-x264-params", f"keyint=4{params}", "-bsf:v", "h264_mp4toannexb",
+                        "-f", "h264", str(path)], check=True)
+        from torchcodec.decoders import Demuxer
+
+        keyframes.append(np.frombuffer(bytes(next(iter(Demuxer(str(path)))).data), dtype=np.uint8))
+    built = _Decoders("h264", torch.device("cuda")).decoder("genrobot-like", keyframes)
+    assert (built.stream.color_space, built.stream.color_range) == ("bt709", "pc")
