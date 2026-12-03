@@ -26,7 +26,7 @@ from simplecv.rrd_query_utils import first_valid_value
 from simplecv.sensors.camera.brown_conrady import project_brown_conrady_grid
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge.das_ego.source import DoubleSphere
+from dataforge.das_ego.source import CatalogDistortion, DoubleSphere
 
 
 @serde(deny_unknown_fields=True)
@@ -112,14 +112,21 @@ def logged_lens(path: Path, entity: str) -> CatalogCameraCalibration:
 def genrobot(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     ds: DoubleSphere = DoubleSphere.from_coefficients(first_valid_value(static_table(path, [entity]).column(f"{entity}:ds_coefficients")))
-    contract: tuple[str, Float64[ndarray, " 2"]] = ds.catalog_distortion()
+    contract: CatalogDistortion = ds.catalog_distortion()
     logged: Intrinsics = logged_lens(path, entity).pinhole.intrinsics
     # fx fy cx cy at the lens's full precision; the logged Pinhole holds the same values as float32.
     intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
         camera_conventions="RDF", fl_x=ds.fx, fl_y=ds.fy, cx=ds.cx, cy=ds.cy, width=logged.width, height=logged.height
     )
     points: Float64[ndarray, "n 3"] = fan(100.0)
-    return case(f"{path.name}:{entity}", model=contract[0], coefficients=contract[1], intrinsics=intrinsics, points=points, pixels=ds.project(points))
+    return case(
+        f"{path.name}:{entity}",
+        model=contract.model,
+        coefficients=contract.coefficients,
+        intrinsics=intrinsics,
+        points=points,
+        pixels=ds.project(points),
+    )
 
 
 def umetrack(path: Path) -> WriterCase:
