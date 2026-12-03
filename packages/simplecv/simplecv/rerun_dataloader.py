@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from time import perf_counter
-from typing import Generic, Literal, NamedTuple, TypeAlias, TypeVar
+from typing import Generic, NamedTuple, TypeAlias, TypeVar
 
 import numpy as np
 import pyarrow as pa
@@ -29,7 +29,7 @@ import torch
 from jaxtyping import Bool, Shaped, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, FieldBatch, VideoFrameDecoder, Yuv420Frame
+from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, FieldBatch, VideoFrameDecoder
 from torch import Tensor
 from torchcodec.decoders import Packet, RawFrame, VideoPacketDecoder
 
@@ -187,8 +187,7 @@ class KeyedFrame(Generic[DecodedT]):
     index: int
     """The request's index value on an integer timeline (e.g. ``frame_index``)."""
     image: DecodedT
-    """The decoded value: a ``Tensor`` from ``KeyedNvdecDecoder`` (the frame, or its ``transform``, on the decoder's device), a
-    ``Yuv420Frame`` from ``KeyedVideoFrameDecoder``."""
+    """The decoded value: a ``Tensor`` from ``KeyedNvdecDecoder`` (the frame, or its ``transform``, on the decoder's device)."""
 
 
 class KeyedNvdecDecoder(SegmentNvdecDecoder):
@@ -198,19 +197,6 @@ class KeyedNvdecDecoder(SegmentNvdecDecoder):
     def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[Tensor] | None]:
         """Pair each decoded frame with its request's segment and index; slots before the first sample stay None."""
         frames: Sequence[Tensor | None] = super().decode(batch, requests)
-        return [
-            None if frame is None else KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=frame)
-            for request, frame in zip(requests, frames, strict=True)
-        ]
-
-
-class KeyedVideoFrameDecoder(VideoFrameDecoder[Literal["yuv420p"]]):
-    """The dataloader's CPU ``VideoFrameDecoder`` (``yuv420p``) whose values also name their segment and integer index."""
-
-    # pyrefly: ignore  # bad-override — the base decodes to Yuv420Frame; the dataloader only moves the value into the sample dict.
-    def decode(self, batch: FieldBatch, requests: Sequence[DecodeRequest]) -> list[KeyedFrame[Yuv420Frame] | None]:
-        """Pair each decoded frame with its request's segment and index; samples the decoder cannot answer stay None."""
-        frames: Sequence[Yuv420Frame | None] = super().decode(batch, requests)
         return [
             None if frame is None else KeyedFrame(segment_id=request.segment_id, index=int(request.index_value), image=frame)
             for request, frame in zip(requests, frames, strict=True)
