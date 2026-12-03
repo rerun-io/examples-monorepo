@@ -107,6 +107,12 @@ class Config:
     """Score only the first N held-out samples (0 = all)."""
     single_core_mode: bool = False
     """RKNN's RK3588 single-core build (smaller model, no multi-core); off by default."""
+    keynet_calibration_list: Path | None = None
+    """Existing RKNN batch-one crop/prior dataset.txt to reuse for MMSE, keeping evaluation data out of calibration."""
+    keynet_b4_calibration_list: Path | None = None
+    """Matching batch-four crop/prior dataset.txt for the opt-in keynet_b4_int8_mmse build."""
+    gpu_reference: bool = False
+    """Also save the KeyNet MMSE simulator IR and tensor scales for handtrack.models.rknn_keynet."""
     score_device: Path | None = None
     """Instead of building: score device outputs (``nets_bench --heldout <set dir> --out <this dir>``) against ``device_set``."""
     device_set: EvalSet = "heldout"
@@ -426,7 +432,11 @@ def run_build(config: Config, build: Build) -> BuildRecord:
             raise RuntimeError(f"{build.name}: config/load_onnx failed")
         sources: dict[str, int] = {}
         listing: Path | None = None
-        if build.precision == "int8":
+        archived_list = config.keynet_calibration_list if build.batch == 1 else config.keynet_b4_calibration_list
+        if is_key and build.algorithm == "mmse" and archived_list is not None:
+            listing = archived_list.resolve()
+            sources["keynet_calibration_list"] = len(listing.read_text().splitlines())
+        elif build.precision == "int8":
             listing, sources = calibration(build, work, config.calibration_dir)
         if rknn.build(do_quantization=build.precision == "int8", dataset=None if listing is None else str(listing)) != 0:
             raise RuntimeError(f"{build.name}: build failed")
@@ -436,6 +446,16 @@ def run_build(config: Config, build: Build) -> BuildRecord:
         built: float = time.perf_counter()
         if rknn.init_runtime() != 0:
             raise RuntimeError(f"{build.name}: simulator init failed")
+        if config.gpu_reference and is_key and build.algorithm == "mmse":
+            import onnx
+
+            gpu_ir: Path = artifact.with_suffix(".gpu.onnx")
+            rknn.rknn_base.ir.save_onnx(str(gpu_ir))
+            graph = onnx.load(gpu_ir)
+            table = rknn.rknn_base.simulator.quant_tab
+            quant = {name: {k: entry[k] for k in ("dtype", "scale", "zero_point", "qmode_dtype") if k in entry} for name, entry in table.items()}
+            graph.metadata_props.add(key="rknn.mmse", value=json.dumps(quant, default=lambda a: a.tolist()))
+            onnx.save(graph, gpu_ir)
         scores: dict[str, dict] = {}
         for which in ("heldout", "s66"):
             reference: dict[str, ndarray] | None = load_reference(config, build.net, which)
@@ -501,7 +521,8 @@ def main(config: Config) -> None:
     if config.score_device is not None:
         score_device(config, report_path)
         return
-    chosen: tuple[Build, ...] = tuple(build for build in DEFAULT_BUILDS if not config.builds or build.name in config.builds)
+    available = (*DEFAULT_BUILDS, Build("keynet", 4, "int8", "mmse"))
+    chosen = tuple(build for build in available if build.name in config.builds) if config.builds else DEFAULT_BUILDS
     decoder_error: float | None = None
     if any(build.net == "keynet" for build in chosen):
         decoder_error = check_decoder(config)

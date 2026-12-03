@@ -9,6 +9,7 @@ import pytest
 pytest.importorskip('torch', reason='requires handtrack environment')
 import torch
 
+from handtrack.apis.distill_residuals import objective
 from handtrack.data.batches import DetNetBatch, KeyNetBatch
 from handtrack.models.detnet import DetNetF
 from handtrack.models.keynet import KeyNetLoss, KeyNetOutput
@@ -73,6 +74,23 @@ class InterruptSource(FakeSource):
         batch = super().next_keynet_batch()
         self.trainer.handle_sigterm(signal.SIGTERM, None)
         return batch
+
+
+@pytest.mark.parametrize("net", ["detnet", "keynet"])
+def test_distillation_keeps_ground_truth_when_teacher_disagrees(net: str) -> None:
+    source = FakeSource()
+    if net == "detnet":
+        batch = source.det
+        logits = torch.zeros(2, 2, requires_grad=True)
+        heads = (batch.circle[..., :2], batch.circle[..., 2], logits)
+    else:
+        batch = source.key
+        logits = torch.zeros(2, 1, requires_grad=True)
+        heads = (batch.heatmaps, batch.distance, logits, torch.zeros_like(logits))
+    teacher = tuple(torch.full_like(x, -4.0) if x is logits else x.detach() for x in heads)
+    supervised, distilled = objective(batch, heads, teacher)
+    assert (torch.autograd.grad(supervised, logits)[0] < 0).all()  # GT present
+    assert (torch.autograd.grad(distilled, logits)[0] > 0).all()  # teacher absent
 
 
 @pytest.mark.parametrize('nets,steps', [('detnet', 2), ('keynet', 3), ('both', 5)])
@@ -362,3 +380,14 @@ def test_the_warm_up_grows_the_learning_rate_linearly_before_the_cosine(tmp_path
     trainer.run(FakeSource(4, 0), FakeSource(1, 1))
     assert trainer.state.step == 4
     assert trainer.optimisers['detnet'].param_groups[0]['lr'] == pytest.approx(0.001 * 5 / 10)
+
+
+def test_128_detector_training_receives_the_same_area_means_as_deployment() -> None:
+    import cv2
+
+    from handtrack.apis.distill_residuals import resize_detector
+
+    torch.manual_seed(0)
+    image = torch.rand(2, 1, 120, 160)
+    expected = torch.stack([torch.from_numpy(cv2.resize(frame[0].numpy(), (128, 96), interpolation=cv2.INTER_AREA)) for frame in image])
+    torch.testing.assert_close(resize_detector(image)[:, 0], expected, rtol=0, atol=2e-7)

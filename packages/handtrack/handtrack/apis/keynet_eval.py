@@ -26,6 +26,7 @@ from handtrack.data.stream import KeyNetSamples, select_samples
 from handtrack.eval.metrics import KeypointMetrics, keynet_metrics
 from handtrack.labels.heatmaps import decode_distance, decode_heatmaps
 from handtrack.models.keynet import KeyNetF, keynet_from_state
+from handtrack.models.rknn_keynet import RknnKeyNet
 from handtrack.pipeline import read_state
 
 SHORT: dict[str, str] = {"dataforge-umetrack": "UmeTrack", "dataforge-show3d": "SHOW3D", "dataforge-hot3d-quest3": "HOT3D", "gsi-six-view": "GSI",
@@ -70,7 +71,7 @@ class ScoreReport:
 @dataclass(frozen=True, slots=True)
 class Config:
     weights: tuple[Path, ...]
-    """``*.weights.pt`` files (each with its ``.sha256`` sidecar)."""
+    """Weights checkpoints or RKNN MMSE GPU references (``*.gpu.onnx``)."""
     names: tuple[str, ...]
     """One display name per weights file."""
     out: Path
@@ -84,6 +85,8 @@ class Config:
     """Holdout sets to score (``data.keynet_holdout.EVAL_CUTS``); add ``dataforge-hocap`` for the HO-Cap test set."""
     device: str = "cuda"
     batch: int = 1024
+    compile_reference: bool = False
+    """Fuse the RKNN integer reference on CUDA with TorchInductor. Its first call compiles the graph."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,10 +96,12 @@ class Predictions:
     presence: Float32[Tensor, "n"]
 
 
-def predict(model: KeyNetF, samples: KeyNetSamples, zero_prior: bool, device: torch.device, batch: int) -> Predictions:
+def predict(model: KeyNetF | RknnKeyNet, samples: KeyNetSamples, zero_prior: bool, device: torch.device, batch: int) -> Predictions:
     points: list[Tensor] = []
     distances: list[Tensor] = []
     presence: list[Tensor] = []
+    if isinstance(model, RknnKeyNet):
+        batch = min(batch, 4)  # A deployed frame supplies at most four crops.
     with torch.inference_mode():
         for start in range(0, samples.crops.shape[0], batch):
             crops: Float32[Tensor, "b 1 96 96"] = (samples.crops[start : start + batch].to(device).float() / 255.0)[:, None]
@@ -132,7 +137,10 @@ def main(config: Config) -> None:
     rows: list[ScoreRow] = []
     predictions: dict[tuple[str, str], Predictions] = {}
     for name, path in zip(config.names, config.weights, strict=True):
-        model: KeyNetF = keynet_from_state(read_state(path)[0]).to(device).eval()
+        if path.name.endswith(".gpu.onnx"):
+            model = RknnKeyNet(path, device, compile_batch=min(config.batch, 4) if config.compile_reference else None)
+        else:
+            model = keynet_from_state(read_state(path)[0]).to(device).eval()
         for prior in ("tracked", "zero"):
             predicted: Predictions = predict(model, samples, prior == "zero", device, config.batch)
             predictions[(name, prior)] = predicted

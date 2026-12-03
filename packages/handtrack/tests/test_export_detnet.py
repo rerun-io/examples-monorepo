@@ -2,6 +2,7 @@
 from pathlib import Path
 
 import numpy as np
+import onnx
 import pytest
 
 pytest.importorskip("onnxruntime", reason="needs onnxruntime")
@@ -13,7 +14,8 @@ from handtrack.models.detnet import DetNetF  # noqa: E402
 from handtrack.train.checkpoint import export_weights  # noqa: E402
 
 
-def test_both_graphs_match_pytorch_and_the_references_are_parquet(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fold_heads", [False, True])
+def test_both_graphs_match_pytorch_and_the_references_are_parquet(tmp_path: Path, fold_heads: bool) -> None:
     torch.manual_seed(0)
     export_weights(tmp_path / "detnet.weights.pt", DetNetF())
     rng = np.random.default_rng(0)
@@ -21,8 +23,15 @@ def test_both_graphs_match_pytorch_and_the_references_are_parquet(tmp_path: Path
     golden: Path = tmp_path / "golden"
     golden.mkdir()
     pooled[:2].tofile(golden / "detnet_pooled_u8.bin")  # the crate's fixed golden frames
-    report = export(ExportDetNetConfig(weights=tmp_path / "detnet.weights.pt", out_dir=tmp_path / "models", threads=2, golden_version="v", golden_dir=golden),
+    report = export(ExportDetNetConfig(weights=tmp_path / "detnet.weights.pt", out_dir=tmp_path / "models", threads=2, golden_version="v", golden_dir=golden,
+                                       fold_heads=fold_heads, gpu_reference=fold_heads),
                     pooled, dataset)
+    fp16 = tmp_path / "models" / "detnet_pooled_b1_fp16.onnx"
+    assert fp16.exists() == fold_heads
+    if fp16.exists():
+        graph = onnx.load(fp16).graph
+        assert all(v.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16 for v in [*graph.input, *graph.output])
+        assert all(v.data_type != onnx.TensorProto.FLOAT for v in graph.initializer)
     assert {record.file for record in report.graphs} == {"detnet_pooled_b1.onnx", "detnet_full.onnx"}
     for record in report.graphs:
         assert record.checked_samples == 6
