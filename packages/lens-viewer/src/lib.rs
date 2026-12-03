@@ -24,20 +24,27 @@ pub const EXTENSION: Extension = Extension {
     register,
 };
 
-/// The lens of a 2D view's camera, for the renderer (3D content drawn into the view goes through it).
+/// The lens of a 2D view's camera: for the renderer (3D content drawn into the view goes through it on the GPU), and
+/// on the CPU for the view's labels and hover marker.
 fn view_lens(
     ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
     query: &re_viewer::external::re_chunk_store::LatestAtQuery,
     frame: re_sdk_types::TransformFrameIdHash,
     origin: &re_viewer::external::re_log_types::EntityPath,
-) -> Option<re_viewer::external::re_renderer::GpuLens> {
+) -> Option<re_viewer::external::re_view_spatial::ViewLens> {
     let entity = camera::pinhole_entity(ctx, query, frame, origin)?;
     let camera = camera::camera(ctx, query, &entity, None)?.ok()?;
     let [intrinsics, size_model, p0, p1, p2, p3, p4] = camera.lens.gpu(camera.size)?;
-    Some(re_viewer::external::re_renderer::GpuLens {
-        intrinsics,
-        size_model,
-        params: [p0, p1, p2, p3, p4],
+    let lens = camera.lens;
+    Some(re_viewer::external::re_view_spatial::ViewLens {
+        gpu: re_viewer::external::re_renderer::GpuLens {
+            intrinsics,
+            size_model,
+            params: [p0, p1, p2, p3, p4],
+        },
+        project: std::sync::Arc::new(move |p: glam::DVec3| {
+            lens.project(p.to_array()).map(glam::DVec2::from)
+        }),
     })
 }
 

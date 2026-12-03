@@ -280,17 +280,19 @@ index 6440a63..c1dbb2d 100644
          return sphere_quad_coverage(world_position, radius, point_center);
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
 new file mode 100644
-index 0000000..2ec7c09
+index 0000000..499b990
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,185 @@
 +// The lens models: a camera-frame point (x right, y down, z forward) to its Rerun image position.
 +//
 +// Self-contained (no imports, no globals) so the CPU parity test can run it as is. `GpuLens` is packed by the lens
-+// extension (lens-viewer `Lens::gpu`); the meaning of p0..p4 is per model and documented there.
++// extension (lens-viewer `Lens::gpu`), which documents the meaning of size_model.w and p0..p4 per model and computes
++// every domain limit on the CPU, so the shader only compares. Each model mirrors its kornia-staging-3d reference
++// (`Lens::project`): the same formula, the same domain rule.
 +
 +struct GpuLens {
-+    intrinsics: vec4f,  // fx fy cx cy (calibration pixels, centres at integers)
++    intrinsics: vec4f,  // fx fy cx cy (calibration pixels, centres at integers); Mei: gamma_x gamma_y cx cy
 +    size_model: vec4f,  // width height model domain
 +    // Up to 20 model parameters (separate vec4 fields: WebGL2 reads them with static .xyzw access only).
 +    p0: vec4f,
@@ -301,17 +303,51 @@ index 0000000..2ec7c09
 +};
 +
 +const LENS_MODEL_NONE: f32 = 0.0;
++// Kannala–Brandt family: KB4 (closed branch up to its end, at most pi) and Fisheye62/624 (front hemisphere).
 +const LENS_MODEL_KB: f32 = 1.0;
++// Brown–Conrady, all 14 OpenCV terms (rational radial, tangential, thin prism, tilt), inside the radial fold.
++const LENS_MODEL_BROWN: f32 = 2.0;
++// Double sphere (Usenko et al.), domain z > -w2 |P|.
++const LENS_MODEL_DOUBLE_SPHERE: f32 = 3.0;
++// Mei unified sphere with the Insta360 V6 distortion (V3 packed into V6's slots), domain theta <= half field.
++const LENS_MODEL_MEI: f32 = 4.0;
 +
-+// Rerun image position (calibration + 0.5) of a camera-frame point; z is 1 when the point is in the lens's domain,
-+// else 0 (and xy are meaningless).
-+fn lens_model_project(lens: GpuLens, p: vec3f) -> vec3f {
++// The Brown min depth: kornia's sophus_epsilon_sqrt for f64.
++const LENS_BROWN_MIN_DEPTH: f32 = 1e-5;
++
++// False for NaN and +-inf, read from the bits so a fast-math compiler cannot fold the test away.
++fn lens_finite(v: f32) -> bool {
++    return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
++}
++
++fn lens_finite3(v: vec3f) -> bool {
++    return lens_finite(v.x) && lens_finite(v.y) && lens_finite(v.z);
++}
++
++// Calibration-plane point -> Rerun image position, rejected when not finite.
++fn lens_pixel(lens: GpuLens, u: f32, v: f32) -> vec3f {
++    let i = lens.intrinsics;
++    let x = i.x * u + i.z + 0.5;
++    let y = i.y * v + i.w + 0.5;
++    if !(lens_finite(x) && lens_finite(y)) {
++        return vec3f(0.0);
++    }
++    return vec3f(x, y, 1.0);
++}
++
++// size_model.w = theta_max; p0 = k1..k4, p1 = k5 k6 p_x p_y, p2 = s1..s4, p3.x = 1 for Fisheye624 (open at theta_max,
++// z > 0), 0 for KB4 (closed at theta_max).
++fn lens_project_kb(lens: GpuLens, p: vec3f) -> vec3f {
 +    let r = length(p.xy);
 +    if r == 0.0 && p.z <= 0.0 {
 +        return vec3f(0.0);
 +    }
 +    let theta = atan2(r, p.z);
-+    if !(theta <= lens.size_model.w) {
++    if lens.p3.x > 0.5 {
++        if !(p.z > 0.0 && theta < lens.size_model.w) {
++            return vec3f(0.0);
++        }
++    } else if !(theta <= lens.size_model.w) {
 +        return vec3f(0.0);
 +    }
 +    let t2 = theta * theta;
@@ -332,8 +368,106 @@ index 0000000..2ec7c09
 +    let temp = 2.0 * (a * px + b * py);
 +    let u = a + temp * a + rr * px + s.x * rr + s.y * rr * rr;
 +    let v = b + temp * b + rr * py + s.z * rr + s.w * rr * rr;
-+    let i = lens.intrinsics;
-+    return vec3f(i.x * u + i.z + 0.5, i.y * v + i.w + 0.5, 1.0);
++    return lens_pixel(lens, u, v);
++}
++
++// size_model.w = the squared radial fold in the normalized plane (f32 max when the map never folds);
++// p0 = k1 k2 p1 p2, p1 = k3 k4 k5 k6, p2 = s1 s2 s3 s4, p3 = sin(tau_x) cos(tau_x) sin(tau_y) cos(tau_y).
++fn lens_project_brown(lens: GpuLens, p: vec3f) -> vec3f {
++    if !(p.z >= LENS_BROWN_MIN_DEPTH) {
++        return vec3f(0.0);
++    }
++    let x = p.x / p.z;
++    let y = p.y / p.z;
++    let r = x * x + y * y;
++    if !(r <= lens.size_model.w) {
++        return vec3f(0.0);
++    }
++    let k = lens.p0;
++    let kr = lens.p1;
++    let s = lens.p2;
++    let r4 = r * r;
++    let num = 1.0 + r * (k.x + r * (k.y + r * kr.x));
++    let den = 1.0 + r * (kr.y + r * (kr.z + r * kr.w));
++    let radial = num / den;
++    let p1 = k.z;
++    let p2 = k.w;
++    let dx = 2.0 * p1 * x * y + p2 * (r + 2.0 * x * x);
++    let dy = 2.0 * p2 * x * y + p1 * (r + 2.0 * y * y);
++    let q0 = x * radial + dx + (s.x * r + s.y * r4);
++    let q1 = y * radial + dy + (s.z * r + s.w * r4);
++    // Tilt (OpenCV's tilted sensor); the identity when tau_x = tau_y = 0 (sin 0, cos 1).
++    let t = lens.p3;
++    let a = t.w * q1 - t.z * t.x * q0;
++    let d = t.z * q0 - t.w * t.x * q1 + t.w * t.y;
++    return lens_pixel(lens, t.y * q0 / d, a / d);
++}
++
++// size_model.w = w2 (domain z > -w2 |P|); p0.x = xi, p0.y = alpha.
++fn lens_project_double_sphere(lens: GpuLens, p: vec3f) -> vec3f {
++    let xi = lens.p0.x;
++    let alpha = lens.p0.y;
++    let r2 = p.x * p.x + p.y * p.y;
++    let d1 = sqrt(r2 + p.z * p.z);
++    if !(d1 > 0.0 && p.z > -lens.size_model.w * d1) {
++        return vec3f(0.0);
++    }
++    let k = xi * d1 + p.z;
++    let d2 = sqrt(r2 + k * k);
++    let n = alpha * d2 + (1.0 - alpha) * k;
++    return lens_pixel(lens, p.x / n, p.y / n);
++}
++
++// size_model.w = cos(half field) (domain z >= |P| cos(half field)); p0 = xi d0 d1 d2, p1 = d3 d4 d5 d6,
++// p2 = d7 d8 d9 d10, p3 = d11 d12 (V6: d0..d4 radial, d5..d8 tangential, d9..d12 thin prism).
++fn lens_project_mei(lens: GpuLens, p: vec3f) -> vec3f {
++    let norm = length(p);
++    if !(norm > 0.0 && p.z >= norm * lens.size_model.w) {
++        return vec3f(0.0);
++    }
++    let xi = lens.p0.x;
++    let den = p.z + xi * norm;
++    let mx = p.x / den;
++    let my = p.y / den;
++    let r2 = mx * mx + my * my;
++    let gain = 1.0 + r2 * (lens.p0.y + r2 * (lens.p0.z + r2 * (lens.p0.w + r2 * (lens.p1.x + r2 * lens.p1.y))));
++    let a = lens.p1.z + lens.p2.x * r2;
++    let b = lens.p1.w + lens.p2.y * r2;
++    let xy2 = 2.0 * mx * my;
++    let xd = mx * gain + (r2 + 2.0 * mx * mx) * a + xy2 * b + lens.p2.z * r2 + lens.p3.x * r2 * r2;
++    let yd = my * gain + (r2 + 2.0 * my * my) * b + xy2 * a + lens.p2.w * r2 + lens.p3.y * r2 * r2;
++    return lens_pixel(lens, xd, yd);
++}
++
++// Rerun image position (calibration + 0.5) of a camera-frame point; z is 1 when the point is in the lens's domain
++// (and the pixel is finite), else 0 (and xy are meaningless).
++fn lens_model_project(lens: GpuLens, p: vec3f) -> vec3f {
++    if !lens_finite3(p) {
++        return vec3f(0.0);
++    }
++    let model = lens.size_model.z;
++    // Brown works on x / z and y / z, with an absolute minimum depth: no scaling.
++    if model == LENS_MODEL_BROWN {
++        return lens_project_brown(lens, p);
++    }
++    // The angular models depend only on the ray's direction. Scaling it to a largest component of 1 keeps |P|^2 from
++    // overflowing f32 (|P| > 1.8e19 m) or underflowing to 0 (|P| < 1e-19 m), where the angle would come out wrong.
++    let a = abs(p);
++    let m = max(max(a.x, a.y), a.z);
++    if !(m > 0.0) {
++        return vec3f(0.0);
++    }
++    let q = p / m;
++    if model == LENS_MODEL_KB {
++        return lens_project_kb(lens, q);
++    }
++    if model == LENS_MODEL_DOUBLE_SPHERE {
++        return lens_project_double_sphere(lens, q);
++    }
++    if model == LENS_MODEL_MEI {
++        return lens_project_mei(lens, q);
++    }
++    return vec3f(0.0);
 +}
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
 new file mode 100644
@@ -1262,22 +1396,52 @@ index 37f8e29..9d48ccb 100644
  pub fn register_spatial_contexts(
 diff --git a/b/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
 new file mode 100644
-index 0000000..8af3c45
+index 0000000..3b75ad1
 --- /dev/null
 +++ b/crates/views/re_view_spatial/src/lens_hook.rs
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,61 @@
 +//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
 +
-+use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
 +
 +use re_chunk_store::LatestAtQuery;
 +use re_log_types::EntityPath;
 +use re_sdk_types::TransformFrameIdHash;
 +use re_viewer_context::ViewContext;
 +
++/// A camera-frame point (x right, y down, z forward, metres) to its Rerun image position; `None` outside the lens's
++/// field.
++pub type LensProjection = Arc<dyn Fn(glam::DVec3) -> Option<glam::DVec2> + Send + Sync>;
++
++/// The lens of a 2D view's camera.
++#[derive(Clone)]
++pub struct ViewLens {
++    /// For the renderer: 3D content drawn into the view goes through it on the GPU (`frame.lens`).
++    pub gpu: re_renderer::GpuLens,
++    /// The same lens on the CPU, for what the view places itself: labels and the hover marker.
++    pub project: LensProjection,
++}
++
++impl ViewLens {
++    /// A position in the 2D view's world (the stock affine copy of the camera frame, image plane 500 m away) to the
++    /// metric camera-frame point it stands for.
++    pub fn camera_point(&self, pos_2d: glam::Vec3) -> glam::DVec3 {
++        let [fx, fy, cx, cy] = self.gpu.intrinsics.map(f64::from);
++        let f = 0.5 * (fx + fy);
++        let p = pos_2d.as_dvec3();
++        glam::dvec3((p.x - cx) * 500.0 / fx, (p.y - cy) * 500.0 / fy, (p.z + f) * 500.0 / f)
++    }
++
++    /// Whether a Rerun image position is in the image.
++    pub fn in_image(&self, pixel: glam::DVec2) -> bool {
++        let [w, h, _, _] = self.gpu.size_model.map(f64::from);
++        (0.0..=w).contains(&pixel.x) && (0.0..=h).contains(&pixel.y)
++    }
++}
++
 +/// Returns the lens of the camera whose pinhole defines `frame` (the 2D view's frame), if it logs one.
 +pub type LensProvider =
-+    fn(&ViewContext<'_>, &LatestAtQuery, TransformFrameIdHash, &EntityPath) -> Option<re_renderer::GpuLens>;
++    fn(&ViewContext<'_>, &LatestAtQuery, TransformFrameIdHash, &EntityPath) -> Option<ViewLens>;
 +
 +static PROVIDER: OnceLock<LensProvider> = OnceLock::new();
 +
@@ -1291,14 +1455,14 @@ index 0000000..8af3c45
 +    query: &LatestAtQuery,
 +    frame: TransformFrameIdHash,
 +    origin: &EntityPath,
-+) -> re_renderer::GpuLens {
++) -> Option<ViewLens> {
 +    PROVIDER
 +        .get()
 +        .and_then(|provider| provider(ctx, query, frame, origin))
-+        .unwrap_or_default()
++        .filter(|lens| lens.gpu.size_model[2] != 0.0)
 +}
 diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
-index 648a104..401e5e4 100644
+index 648a104..bcc3fa2 100644
 --- a/crates/views/re_view_spatial/src/lib.rs
 +++ b/crates/views/re_view_spatial/src/lib.rs
 @@ -6,6 +6,7 @@ mod caches;
@@ -1313,7 +1477,7 @@ index 648a104..401e5e4 100644
  // ---
  use re_viewer_context::{ViewContext, ViewSystemExecutionError};
  use re_viewport_blueprint::ViewProperty;
-+pub use lens_hook::{LensProvider, set_lens_provider};
++pub use lens_hook::{LensProjection, LensProvider, ViewLens, set_lens_provider};
  pub use ui::SpatialViewState;
  pub use view_2d::SpatialView2D;
  pub use view_3d::SpatialView3D;
@@ -1447,26 +1611,75 @@ index f7bc419..5f705aa 100644
  fn push_cylinder_solid(mesh_gen: &mut MeshGen, radius: f32, height: f32, subdivisions: usize) {
      let index_offset = mesh_gen.positions.len() as u32;
 diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
-index 61fa02c..dc2d9d8 100644
+index 61fa02c..897b779 100644
 --- a/crates/views/re_view_spatial/src/ui_2d.rs
 +++ b/crates/views/re_view_spatial/src/ui_2d.rs
-@@ -235,6 +235,15 @@ impl SpatialView2D {
-             None
+@@ -199,9 +199,37 @@ impl SpatialView2D {
+             return Ok(Default::default());
          };
-         target_config.picking_config = picking_config;
-+        if state.pinhole_at_origin.is_some() {
+ 
++        // A camera with a lens: 3D content goes through it (renderer), and so do the labels of 3D positions.
++        let view_lens = state.pinhole_at_origin.is_some().then(|| {
 +            let view_ctx = self.view_context(ctx, query.view_id, state, query.space_origin);
-+            target_config.lens = crate::lens_hook::lens_for_view(
++            crate::lens_hook::lens_for_view(
 +                &view_ctx,
 +                &query.latest_at_query(),
 +                view_target_frame,
 +                query.space_origin,
-+            );
++            )
++        });
++        let view_lens = view_lens.flatten();
++        let mut ui_labels = collect_ui_labels(&system_output);
++        if let Some(lens) = &view_lens {
++            ui_labels.retain_mut(|label| {
++                let crate::visualizers::UiLabelTarget::Position3D(pos) = label.target else {
++                    return true;
++                };
++                match (lens.project)(lens.camera_point(pos)).filter(|px| lens.in_image(*px)) {
++                    Some(px) => {
++                        label.target =
++                            crate::visualizers::UiLabelTarget::Point2D(pos2(px.x as f32, px.y as f32));
++                        true
++                    }
++                    None => false,
++                }
++            });
++        }
++
+         // Create labels now since their shapes participate are added to scene.ui for picking.
+         let (label_shapes, label_ui_rects) = create_labels(
+-            &collect_ui_labels(&system_output),
++            &ui_labels,
+             ui_from_scene,
+             ui2d_from_world(&target_config, ui_rect),
+             target_config.view_from_world,
+@@ -235,6 +263,9 @@ impl SpatialView2D {
+             None
+         };
+         target_config.picking_config = picking_config;
++        if let Some(lens) = &view_lens {
++            target_config.lens = lens.gpu;
 +        }
  
          let mut view_builder = ViewBuilder::new(
              ctx.render_ctx(),
-@@ -435,6 +444,7 @@ fn setup_target_config(
+@@ -306,6 +337,7 @@ impl SpatialView2D {
+                 &ui_from_scene,
+                 selected_context,
+                 ui.selection_stroke().color,
++                view_lens.as_ref(),
+             ));
+         }
+         if let Some(hovered_context) = ctx.selection_state().hovered_item_context() {
+@@ -315,6 +347,7 @@ impl SpatialView2D {
+                 &ui_from_scene,
+                 hovered_context,
+                 ui.hover_stroke().color,
++                view_lens.as_ref(),
+             ));
+         }
+ 
+@@ -435,6 +468,7 @@ fn setup_target_config(
              outline_config: any_outlines.then(|| re_view::outline_config(egui_painter.ctx())),
              blend_with_background: re_renderer::BlendWithBackground::No,
              picking_config: None,
@@ -1474,6 +1687,39 @@ index 61fa02c..dc2d9d8 100644
          }
      })
  }
+@@ -470,6 +504,7 @@ fn show_projections_from_3d_space(
+     ui_from_scene: &RectTransform,
+     item_context: &ItemContext,
+     circle_fill_color: egui::Color32,
++    lens: Option<&crate::lens_hook::ViewLens>,
+ ) -> Vec<Shape> {
+     let mut shapes = Vec::new();
+     if let ItemContext::ThreeD {
+@@ -480,6 +515,24 @@ fn show_projections_from_3d_space(
+             if *space_2d_root == target_frame
+                 && let Some(pos_2d) = pos_2d
+             {
++                // The marker comes as the pinhole's projection (pixel and depth); with a lens, recover the camera
++                // point from it (exact for any non-zero depth) and put the marker where the lens shows it.
++                let pos_2d = match lens {
++                    None => *pos_2d,
++                    Some(lens) => {
++                        let [fx, fy, cx, cy] = lens.gpu.intrinsics.map(f64::from);
++                        let z = f64::from(pos_2d.z);
++                        let camera = glam::dvec3(
++                            (f64::from(pos_2d.x) - cx) * z / fx,
++                            (f64::from(pos_2d.y) - cy) * z / fy,
++                            z,
++                        );
++                        match (lens.project)(camera).filter(|px| z != 0.0 && lens.in_image(*px)) {
++                            Some(px) => glam::vec3(px.x as f32, px.y as f32, pos_2d.z),
++                            None => continue,
++                        }
++                    }
++                };
+                 // User is hovering a 2D point inside a 3D view.
+                 let pos_in_ui = ui_from_scene.transform_pos(pos2(pos_2d.x, pos_2d.y));
+                 let radius = 4.0;
 diff --git a/crates/views/re_view_spatial/src/ui_3d.rs b/crates/views/re_view_spatial/src/ui_3d.rs
 index 11ab793..c665689 100644
 --- a/crates/views/re_view_spatial/src/ui_3d.rs
@@ -1621,7 +1867,7 @@ index 2cf678c..ef14268 100644
                  }
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
-index 94b1705..cab14f2 100644
+index 94b1705..2650ce4 100644
 --- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 @@ -5,6 +5,7 @@ use re_viewer_context::{
@@ -1641,9 +1887,9 @@ index 94b1705..cab14f2 100644
 +        .then(|| {
 +            crate::lens_hook::lens_for_view(ctx, &latest_at, transforms.target_frame(), query.space_origin)
 +        })
-+        .filter(|lens| lens.size_model[2] != 0.0)
++        .flatten()
 +        .map(|lens| {
-+            let [fx, fy, cx, cy] = lens.intrinsics;
++            let [fx, fy, cx, cy] = lens.gpu.intrinsics;
 +            re_renderer::LensSubdivision::for_lens(glam::vec2(cx, cy), 0.5 * (fx + fy))
 +        });
  
