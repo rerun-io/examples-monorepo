@@ -12,7 +12,7 @@ five GOPs (cam_05: GOPs 1-5). FFmpeg's CPU decoder keeps the description it read
 ``unknown`` when its window opens on an undescribed one; nvcuvid tags the undescribed GOPs ``smpte170m``/``tv``. Converted as
 tagged, those GOPs come out up to 47/255 off. So ``probe_stream`` takes the first few keyframes of a stream run and returns
 the first described format, and ``rgb_from_frame`` decides the matrix in one place, for both decoders: a frame whose matrix tag
-is not the stream's described matrix converts from its planes with the stream's matrix and range.
+names another matrix than the stream's described one converts from its planes with the stream's matrix and range.
 
 Needs torchcodec >= 1.0 (``VideoPacketDecoder``, ``RawFrame``, ``ColorConverter``).
 """
@@ -86,12 +86,13 @@ def rgb_from_frame(frame: RawFrame, stream: StreamFormat) -> FrameRgb:
     """RGB on the frame's device, with ``stream``'s range and matrix.
 
     An NVDEC frame of a full-range stream that nvcuvid tagged limited (AV1) has its Y, U and V planes rescaled to limited range in
-    place first, so ``ColorConverter`` converts it right (within 2/255 of the CPU decoder). A frame (CPU or NVDEC) whose matrix tag is
-    not the stream's described matrix converts from its planes with the stream's matrix and range (:func:`_rgb_as_stream`): an
+    place first, so ``ColorConverter`` converts it right (within 2/255 of the CPU decoder). A frame (CPU or NVDEC) whose matrix tag names
+    another matrix than the stream's described one converts from its planes with the stream's matrix and range (:func:`_rgb_as_stream`): an
     H.264 stream whose alternate SPS omit the colour description (GenRobot) has the frames of its undescribed GOPs tagged
     ``smpte170m``/``tv`` by nvcuvid, and ``unknown`` by the CPU decoder when its window opens on such a GOP (one that runs on from
     a described GOP keeps ``bt709``/``pc``). A stream whose probed keyframe describes no matrix converts each frame as tagged.
-    Other frames convert as tagged.
+    Two names of one matrix (nvcuvid's ``smpte170m`` for the CPU decoder's ``bt470bg``) are not a mismatch. Other frames convert
+    as tagged.
 
     Args:
         frame: A decoded frame (CPU or NVDEC); modified in place when rescaled.
@@ -101,7 +102,7 @@ def rgb_from_frame(frame: RawFrame, stream: StreamFormat) -> FrameRgb:
         The frame as uint8 RGB, channels first, on the frame's device.
     """
     # The one place the matrix is decided, for both decoders.
-    if stream.color_space not in _UNDESCRIBED and frame.color_space != stream.color_space:
+    if stream.color_space not in _UNDESCRIBED and not _same_matrix(frame.color_space, stream.color_space):
         return _rgb_as_stream(frame, stream)
     if frame.storage_cuda is not None and stream.color_range == "pc" and frame.color_range == "tv":
         _limit_range(frame)
@@ -129,6 +130,12 @@ _MATRIX: dict[str, tuple[float, float]] = {
     "bt2020nc": (0.2627, 0.0593),
 }
 """``(Kr, Kb)`` per FFmpeg matrix name."""
+
+
+def _same_matrix(tagged: str, described: str) -> bool:
+    """Whether two FFmpeg matrix names are one matrix: nvcuvid names BT.601 ``smpte170m`` where the CPU decoder reads ``bt470bg``
+    (OAK's AV1), and converting such a frame from its planes instead of with ``ColorConverter`` moves it by a level for nothing."""
+    return tagged == described or (tagged in _MATRIX and _MATRIX[tagged] == _MATRIX.get(described))
 
 
 def _rgb_as_stream(frame: RawFrame, stream: StreamFormat) -> FrameRgb:

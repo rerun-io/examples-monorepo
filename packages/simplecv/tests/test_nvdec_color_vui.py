@@ -89,3 +89,30 @@ def test_every_gop_converts_with_the_streams_format(device: str, first_described
         assert error <= 3, f"frame {opens_at + frames} ({frame.color_space}/{frame.color_range}) is {error} levels off"
         frames += 1
     assert frames == len(samples) - opens_at
+
+
+@pytest.mark.integration
+def test_a_matrix_nvdec_names_differently_converts_as_tagged() -> None:
+    """nvcuvid names BT.601 ``smpte170m`` where the CPU decoder reads ``bt470bg`` (SelfCap's OAK cameras): one matrix, so the frame
+    must go through ``ColorConverter`` unchanged, not the plane conversion (a level off, enough to move SelfCap's link lags)."""
+    import av
+    from torchcodec.decoders import ColorConverter
+
+    from simplecv.nvdec_color import probe_stream, rgb_from_frame
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device (NVDEC)")
+    codec = av.CodecContext.create("libx264", "w")
+    codec.width, codec.height, codec.pix_fmt = 96, 64, "yuv420p"
+    codec.time_base = Fraction(1, 30)
+    codec.color_range, codec.colorspace, codec.color_primaries, codec.color_trc = 1, 5, 5, 6  # limited, BT.470BG
+    codec.options = {"crf": "0", "bf": "0"}
+    noise: UInt8[ndarray, "64 96 3"] = np.random.default_rng(0).integers(0, 255, (64, 96, 3), dtype=np.uint8)
+    frame = av.VideoFrame.from_ndarray(noise, format="rgb24")
+    frame.pts = 0
+    samples: list[bytes] = [bytes(packet) for packet in [*codec.encode(frame), *codec.encode(None)]]
+    stream = probe_stream("h264", samples[0])
+    assert stream.color_space == "bt470bg"
+    decoded = next(_decode(samples, "cuda", 96, 64))
+    assert decoded.color_space == "smpte170m", "nvcuvid names BT.601 smpte170m"
+    assert torch.equal(rgb_from_frame(decoded, stream), ColorConverter("cuda").convert(decoded).data)
