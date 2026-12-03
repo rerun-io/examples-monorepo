@@ -196,6 +196,49 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     assert not failures, "\n".join(failures)
 
 
+def test_an_oblique_eye_sees_an_image_without_a_resolution_outside_the_unit_cube(canonical_viewer: Path, tmp_path: Path) -> None:
+    """The image must be drawn even when the old stand-in box would have hidden it.
+
+    Setup: a narrow lens (zero-term ``brown_conrady``, f = 100 px, principal point (49.5, 99.5)), no logged resolution,
+    and a 300 x 100 red image. The principal point suggests a 99 x 199 image, but the decoded one is wider. Its rays
+    reach at most 69.6 degrees off the axis (under 75), so the image lies flat on the plane z = 1 m. Columns u > 160 lie
+    at x > 1.1 m, and the right edge is at x = 2.5 m.
+
+    The eye is at (1.1, 0, 0.5) and looks along +x. It sits 0.5 m off that plane, so it does not see the plane edge-on.
+    The oracle puts 2,702 of the 30,000 pixels inside a 55-degree view from there (columns 256 to 300).
+
+    The old code culled an image without a resolution on the box [-1, 1]^3 before decoding. Every corner of that box has
+    x <= 1, so the whole box is behind this eye, and the old code drew nothing. Red pixels must be drawn."""
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam/image"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[1.1, 0.0, 0.5], look_target=[2.5, 0.0, 0.5], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam/image": rrb.Visualizer("LensEncodedImage")},
+    )
+    scene: Path = tmp_path / "oblique.rrd"
+    rec: rr.RecordingStream = rr.RecordingStream("lens-image-oblique", recording_id="lens-image-oblique")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=100.0, principal_point=[49.5, 99.5], image_plane_distance=1.0), static=True)
+    values: list[rr.AnyBatchValue] = [
+        rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array(["brown_conrady"])),
+        rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([[0.0] * 4], type=pa.list_(pa.float32()))),
+    ]
+    rec.log("/world/cam", [rr.DescribedComponentBatch(v, v.component_descriptor()) for v in values], static=True)
+    data: io.BytesIO = io.BytesIO()
+    Image.new("RGB", (300, 100), (255, 0, 0)).save(data, format="PNG")
+    rec.log("/world/cam/image", rr.EncodedImage(contents=data.getvalue(), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "oblique.png", blank_ok=True)
+    red: int = red_pixels(shot)
+    assert red >= 500, f"an image without a resolution, seen by an oblique eye, is not drawn ({red} red px)"
+
+
 def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
     """A double-click on the image drawn on the lens surface turns the eye to the clicked point and moves it to 1.5 times
     the image's bounding radius (Rerun's focus rule, which needs the image's 3D bounds). The zero-term KB4 lens (f = 50,
@@ -288,53 +331,53 @@ def test_a_lens_camera_in_3d_has_no_stock_flat_plane_or_frustum(canonical_viewer
     assert red_pixels(shot2d) >= shot2d.shape[0] * shot2d.shape[1] // 4, "the camera's 2D view lost its image"
 
 
-def test_a_lens_camera_keeps_its_2d_shapes_out_of_3d_and_3d_lines_draw_as_stock(canonical_viewer: Path, tmp_path: Path) -> None:
-    """2D shapes in a lens camera's image are not drawn in 3D, and 3D lines are not changed by a lens.
+def test_a_blueprint_that_picks_encoded_image_for_a_lens_camera_still_gets_the_flat_image(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Stock's flat image steps aside for a lens camera only where a lens image visualizer draws the same entity.
 
-    Setup: ``camera()``, the equidistant lens with f = 50 px and a 200 x 200 sensor. It has a red 2D line in its image
-    from (10, 10) to (60, 10), and a green 3D line strip (a skeleton) in front of it.
+    Setup: ``camera()``, the equidistant lens with f = 50 px and a 200 x 200 red image. Each view looks from (0, 0, -4)
+    along +z, so the lens surface (the unit sphere) stays within 17 degrees of the view's centre, and stock's flat plane
+    at z = 1 m reaches 21.8 degrees.
 
-    Stock draws a 2D line under a pinhole on its flat plane at z = 1 m, with the pinhole's straight rays: here x from
-    -1.79 m to -0.79 m. Through this lens those pixels look along rays 107 to 63 degrees off the axis, so the stock
-    line is up to 44 degrees off where the image shows it (HOT3D's blue fragments). The fix draws no 2D shape of a
-    lens camera in 3D. The eye at (0, 0, -4) sees the stock line about 20 degrees off centre, so no red may appear.
+    - "default": the view's own visualizers: the image is drawn once, on the lens surface (no red outside it).
+    - "stock image": the blueprint picks ``EncodedImage`` alone. Stock's flat red plane must be drawn.
 
-    The green skeleton must draw pixel for pixel the same with and without the lens components."""
-    view: rrb.Spatial3DView = rrb.Spatial3DView(
-        origin="/world",
-        contents=["/world/cam", "/world/cam/marks", "/world/skeleton"],
-        background=[0, 0, 0],
-        line_grid=rrb.LineGrid3D(visible=False),
-        eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -4.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
-    )
-    skeleton: list[list[float]] = [[-0.6, 0.4, 2.0], [-0.2, 0.1, 2.0], [0.2, 0.3, 2.0], [0.5, -0.2, 2.0]]
-    shots: dict[bool, UInt8[np.ndarray, "h w 3"]] = {}
-    for lens in (True, False):
-        scene: Path = tmp_path / f"shapes-{lens}.rrd"
-        rec: rr.RecordingStream = rr.RecordingStream("lens-2d-shapes", recording_id=f"lens-2d-shapes-{lens}")
-        rec.save(scene)
-        if lens:
-            camera(rec, "/world/cam")
-        else:
-            rec.log(
-                "/world/cam",
-                rr.Pinhole(focal_length=50.0, principal_point=[99.5, 99.5], image_plane_distance=1.0, width=SIZE, height=SIZE),
-                static=True,
-            )
-        rec.log("/world/cam/marks", rr.LineStrips2D([[[10.0, 10.0], [60.0, 10.0]]], colors=[255, 0, 0], radii=2.0), static=True)
-        rec.log("/world/skeleton", rr.LineStrips3D([skeleton], colors=[0, 255, 0], radii=0.01), static=True)
-        rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
-        rec.flush()
-        with spawn_viewer(canonical_viewer, tmp_path / f"state-{lens}") as viewer:
-            viewer.open(str(scene))
-            shots[lens] = capture(viewer, view, tmp_path / f"shapes-{lens}.png")
+    Before the fix, stock skipped a lens camera's image whatever the blueprint said, so "stock image" was black."""
+    eye: rrb.EyeControls3D = rrb.EyeControls3D(position=[0.0, 0.0, -4.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    views: dict[str, rrb.Spatial3DView] = {
+        name: rrb.Spatial3DView(
+            name=name,
+            origin="/world",
+            contents=["/world/cam/image"],
+            background=[0, 0, 0],
+            line_grid=rrb.LineGrid3D(visible=False),
+            eye_controls=eye,
+            overrides=overrides,
+        )
+        for name, overrides in (("default", {}), ("stock image", {"/world/cam/image": rrb.Visualizer("EncodedImage")}))
+    }
+    scene: Path = tmp_path / "image-override.rrd"
+    rec: rr.RecordingStream = rr.RecordingStream("lens-image-override", recording_id="lens-image-override")
+    rec.save(scene)
+    camera(rec, "/world/cam")
+    rec.log("/world/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(*views.values()), collapse_panels=True))
+    rec.flush()
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        shots: dict[str, UInt8[np.ndarray, "h w 3"]] = {
+            name: capture(viewer, v, tmp_path / f"{name.replace(' ', '-')}.png") for name, v in views.items()
+        }
 
-    assert red_pixels(shots[False]) >= 50, "the negative control (no lens) must draw stock's 2D line in 3D"
-    assert red_pixels(shots[True]) == 0, f"a lens camera's 2D line is drawn in 3D on stock's flat plane ({red_pixels(shots[True])} red px)"
-    green: dict[bool, Bool[np.ndarray, "h w"]] = {k: (s[..., 1] > 150) & (s[..., 0] < 80) for k, s in shots.items()}
-    assert green[False].sum() >= 200, "the 3D skeleton is not drawn"
-    differ: int = int((green[True] != green[False]).sum())
-    assert differ <= 10, f"the 3D skeleton draws differently next to a lens camera ({differ} px differ)"
+    outside_red: dict[str, int] = {}
+    for name, shot in shots.items():
+        h, w = shot.shape[:2]
+        focal_px: float = (h / 2) / np.tan(np.radians(55.0) / 2)
+        rows: Int64[np.ndarray, "h 1"] = np.arange(h)[:, None]
+        cols: Int64[np.ndarray, "1 w"] = np.arange(w)[None, :]
+        outside: Bool[np.ndarray, "h w"] = np.hypot(rows - (h - 1) / 2, cols - (w - 1) / 2) > focal_px * np.tan(np.radians(17.0))
+        outside_red[name] = int((((shot[..., 0] > 150) & (shot[..., 1] < 80)) & outside).sum())
+    assert red_pixels(shots["default"]) >= 500 and outside_red["default"] <= 20, f"the default view does not draw the image once: {outside_red}"
+    assert outside_red["stock image"] >= 500, f"a blueprint that picks EncodedImage gets no flat image: {outside_red}"
 
 
 # HOT3D's Aria SLAM-left lens (Fisheye62, tangential terms zero): its 480 x 640 sensor reaches 90 degrees at the corners,

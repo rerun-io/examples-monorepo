@@ -17,6 +17,7 @@ mod calibrations;
 mod camera;
 pub mod contract;
 mod image3d;
+pub mod line_cuts;
 mod surface;
 mod visualizers;
 
@@ -50,8 +51,9 @@ fn view_lens(
     lens
 }
 
-/// Whether the camera whose `Pinhole` defines `frame` logs a lens this extension draws in 3D (`LensFrustum`, and the
-/// image on the lens surface). Stock then skips it in 3D views; a camera whose lens data is broken stays stock's.
+/// Whether the camera whose `Pinhole` defines `frame` logs a lens this extension draws in 3D. Stock's frustum and flat
+/// image then step aside where `LensFrustum` or a lens image visualizer runs on the same entity, and stock's 2D shapes
+/// leave the camera unless the blueprint picks them; a camera whose lens data is broken stays stock's.
 fn is_lens_camera(
     ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
     query: &re_viewer::external::re_chunk_store::LatestAtQuery,
@@ -89,6 +91,13 @@ fn compute_view_lens(
         project: std::sync::Arc::new(move |p: glam::DVec3| {
             lens.project(p.to_array()).map(glam::DVec2::from)
         }),
+        lines: std::sync::Arc::new(line_cuts::LensSubdivision::for_lens(
+            glam::vec2(intrinsics[2], intrinsics[3]),
+            intrinsics[0],
+            intrinsics[1],
+            // p4.w: the logged field limit in radians, -1 when there is none.
+            (p4[3] > 0.0).then_some(p4[3]),
+        )),
     })
 }
 
@@ -139,6 +148,11 @@ fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // Stock gives a camera's axes half its image-plane distance only when it draws the camera; LensFrustum's too.
     re_viewer::external::re_view_spatial::set_extra_camera_visualizers(vec![
         <visualizers::LensFrustum as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+    ]);
+    // Stock's flat video and image step aside where one of these draws the same entity on the lens surface.
+    re_viewer::external::re_view_spatial::set_lens_image_visualizers(vec![
+        <image3d::LensVideoStream as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+        <image3d::LensEncodedImage as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
     ]);
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),

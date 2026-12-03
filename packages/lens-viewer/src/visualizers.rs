@@ -1,291 +1,28 @@
-//! `LensPoints3D` (2D views) and `LensFrustum` (3D views).
+//! `LensFrustum` (3D views): a lens camera's frustum, and the ray through a pixel hovered in its 2D view.
 //!
-//! Both take the camera's pose from the stock transform tree, and its pinhole and lens from the one entity that logs
-//! them ([`crate::camera`]). Where a camera has no lens they draw nothing, so the stock visualizers stay in charge.
-//! Beside a lens camera both draw; a blueprint picks one per entity.
-
-use std::collections::HashMap;
+//! It takes the camera's pose from the stock transform tree, and its pinhole and lens from the one entity that logs
+//! them ([`crate::camera`]). Where a camera has no lens it draws nothing, so the stock `Cameras` visualizer stays in
+//! charge. (3D content in a lens camera's 2D view needs no visualizer of ours: the renderer draws it through the
+//! lens, see `lib.rs`.)
 
 use glam::{DAffine3, DVec2, DVec3, Vec3};
-use re_renderer::{
-    Color32, LineDrawableBuilder, PickingLayerInstanceId, PickingLayerObjectId, PointCloudBuilder,
-    Size,
-};
-use re_sdk_types::archetypes::{Pinhole, Points3D};
+use re_renderer::{Color32, LineDrawableBuilder, PickingLayerObjectId, Size};
+use re_sdk_types::archetypes::Pinhole;
 use re_sdk_types::components::{
-    ClassId, Color, ImagePlaneDistance, PinholeProjection, Position3D, Radius,
+    Color, ImagePlaneDistance, PinholeProjection, Radius, ViewCoordinates,
 };
-use re_view::{AnnotationMapCache, DataResultQuery as _, VisualizerInstructionQueryResults};
-use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
+use re_view::DataResultQuery as _;
+use re_view_spatial::{SpatialViewState, SpatialViewVisualizerData, TransformTreeContext};
 use re_viewer::external::{re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context};
 use re_viewer_context::{
-    IdentifiedViewSystem, ViewContext, ViewContextCollection, ViewQuery, ViewSystemExecutionError,
-    ViewSystemIdentifier, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo,
-    VisualizerSystem, typed_fallback_for,
+    IdentifiedViewSystem, ItemContext, ViewContext, ViewContextCollection, ViewQuery,
+    ViewSystemExecutionError, ViewSystemIdentifier, ViewerReportSeverity,
+    VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem,
 };
 
 use crate::camera::{self, Camera};
-use crate::segment::{in_image, project_segment};
+use crate::contract::Lens;
 use crate::surface::SurfaceCache;
-
-const LINE_RADIUS: Size = Size::ONE_UI_POINT;
-const FRUSTUM_COLOR: Color32 = Color32::from_rgb(255, 150, 40);
-
-/// The image radius, in pixels, of a sphere of `radius` metres at `point` (camera frame): how far its pixel moves
-/// when the point moves `radius` across its ray (to either side: one may leave the lens's field at its rim).
-fn pixel_radius(
-    lens: &crate::contract::Lens,
-    point: DVec3,
-    pixel: [f64; 2],
-    radius: f64,
-) -> Option<f32> {
-    let across = point.try_normalize()?.any_orthonormal_vector() * radius;
-    [point + across, point - across]
-        .iter()
-        .find_map(|moved| lens.project(moved.to_array()))
-        .map(|moved| DVec2::from(moved).distance(DVec2::from(pixel)) as f32)
-}
-
-/// World `Points3D`, and their annotation-context keypoint connections, through the lens of the 2D view's camera.
-#[derive(Default)]
-pub struct LensPoints3D;
-
-impl IdentifiedViewSystem for LensPoints3D {
-    fn identifier() -> ViewSystemIdentifier {
-        "LensPoints3D".into()
-    }
-}
-
-impl VisualizerSystem for LensPoints3D {
-    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
-        VisualizerQueryInfo::single_required_component::<Position3D>(
-            &Points3D::descriptor_positions(),
-            &[
-                Points3D::descriptor_positions(),
-                Points3D::descriptor_colors(),
-                Points3D::descriptor_radii(),
-                Points3D::descriptor_class_ids(),
-                Points3D::descriptor_keypoint_ids(),
-            ],
-        )
-    }
-
-    fn execute(
-        &self,
-        ctx: &ViewContext<'_>,
-        query: &ViewQuery<'_>,
-        systems: &ViewContextCollection,
-    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-        re_tracing::profile_function!();
-        let output = VisualizerExecutionOutput::default();
-        let transforms = systems.get::<TransformTreeContext>(&output)?;
-        let latest_at = query.latest_at_query();
-        let (Some(pinhole_frame), Some(_)) = (
-            transforms.target_frame_pinhole_root(),
-            query
-                .iter_visualizer_instruction_for(Self::identifier())
-                .next(),
-        ) else {
-            return Ok(output);
-        };
-        let Some(pose) = transforms.pinhole_tree_root_info(pinhole_frame) else {
-            return Ok(output);
-        };
-        let camera =
-            match camera::pinhole_entity(ctx, &latest_at, pinhole_frame, query.space_origin)
-                .and_then(|entity| camera::camera(ctx, &latest_at, &entity, None))
-            {
-                None => return Ok(output),
-                Some(Ok(camera)) => camera,
-                Some(Err(err)) => {
-                    for (_, instruction) in
-                        query.iter_visualizer_instruction_for(Self::identifier())
-                    {
-                        output.report_unspecified_source(
-                            instruction.id,
-                            ViewerReportSeverity::Error,
-                            err.clone(),
-                        );
-                    }
-                    return Ok(output);
-                }
-            };
-        let rdf_from_world =
-            DAffine3::from_mat3(camera.rdf_from_cam) * pose.parent_root_from_pinhole_root.inverse();
-        // Pixels are in the pinhole's 2D frame; the view's origin may sit below it.
-        let target_from_image = if transforms.target_frame() == pinhole_frame {
-            DAffine3::IDENTITY
-        } else {
-            match transforms
-                .transform_forest()
-                .root_from_frame(transforms.target_frame())
-            {
-                Some(image_from_target) => image_from_target.target_from_source.inverse(),
-                None => return Ok(output),
-            }
-        };
-        // Above the image, as stock 2D points are: one past the largest depth offset in the view.
-        let depth_offset = systems
-            .get::<EntityDepthOffsets>(&output)?
-            .per_entity_and_visualizer
-            .values()
-            .max()
-            .map_or(1, |offset| offset.saturating_add(1));
-        let annotation_map = AnnotationMapCache::for_query(ctx.viewer_ctx, &latest_at);
-
-        let mut points = PointCloudBuilder::new(ctx.viewer_ctx.render_ctx());
-        let mut lines = LineDrawableBuilder::new(ctx.viewer_ctx.render_ctx());
-        for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
-            let frame = transforms.transform_frame_id_for(data.entity_path.hash());
-            let Some(world_from_entity) = transforms.transform_forest().root_from_frame(frame)
-            else {
-                continue;
-            };
-            if world_from_entity.root != pose.parent_tree_root {
-                continue; // Not in the camera's 3D tree.
-            }
-            let rdf_from_entity = rdf_from_world * world_from_entity.target_from_source;
-            let annotations = annotation_map.find(&data.entity_path);
-            let resolved =
-                data.query_archetype_with_history::<Points3D>(ctx, query, instruction, annotations);
-            let results = VisualizerInstructionQueryResults::new(instruction, &resolved, &output);
-            let query_ctx = ctx.query_context(data, latest_at.clone(), instruction.id);
-            let [colors_id, radii_id] = [
-                Points3D::descriptor_colors().component,
-                Points3D::descriptor_radii().component,
-            ];
-            let (all_positions, all_colors, all_radii, all_classes, all_keypoints) = (
-                results.iter_required(Points3D::descriptor_positions().component),
-                results.iter_optional(colors_id),
-                results.iter_optional(radii_id),
-                results.iter_optional(Points3D::descriptor_class_ids().component),
-                results.iter_optional(Points3D::descriptor_keypoint_ids().component),
-            );
-            let picking_object = PickingLayerObjectId(data.entity_path.hash64());
-            let world_from_obj = target_from_image.as_affine3a();
-            // (time, class, keypoint) -> the point in RDF, for the connections below.
-            let mut keypoints: HashMap<(i64, u16, u16), DVec3> = HashMap::new();
-            let mut pixels = Vec::new();
-            let mut pixel_colors = Vec::new();
-            let mut pixel_radii = Vec::new();
-            let mut picking = Vec::new();
-            for ((time, _), positions, colors, radii, classes, keypoint_ids) in
-                re_query::range_zip_1x4(
-                    all_positions.slice::<[f32; 3]>(),
-                    all_colors.slice::<u32>(),
-                    all_radii.slice::<f32>(),
-                    all_classes.slice::<u16>(),
-                    all_keypoints.slice::<u16>(),
-                )
-            {
-                let n = positions.len();
-                let colors: &[Color] = colors.map_or(&[], bytemuck::cast_slice);
-                let classes: &[ClassId] = classes.map_or(&[], bytemuck::cast_slice);
-                let radii: &[Radius] = radii.map_or(&[], bytemuck::cast_slice);
-                let keypoint_ids: &[u16] = keypoint_ids.unwrap_or_default();
-                // Rerun's instance rules: a short batch repeats its last value.
-                let class_of = |i: usize| classes.get(i).or_else(|| classes.last()).copied();
-                let colors = if colors.is_empty() && annotations.is_some() {
-                    (0..n)
-                        .map(|i| {
-                            annotations
-                                .and_then(|a| {
-                                    a.resolved_class_description(class_of(i)).class_description
-                                })
-                                .and_then(|d| d.info.color)
-                                .map_or_else(
-                                    || typed_fallback_for::<Color>(&query_ctx, colors_id).into(),
-                                    Color32::from,
-                                )
-                        })
-                        .collect()
-                } else {
-                    re_view::process_color_slice(&query_ctx, colors_id, n, colors)
-                };
-                let radii: Vec<Radius> = re_view::clamped_or_else(radii, || {
-                    typed_fallback_for::<Radius>(&query_ctx, radii_id)
-                })
-                .take(n)
-                .collect();
-                for (i, position) in positions.iter().enumerate() {
-                    let rdf = rdf_from_entity.transform_point3(Vec3::from(*position).as_dvec3());
-                    if !rdf.is_finite() {
-                        continue;
-                    }
-                    if let (Some(class), Some(keypoint)) = (class_of(i), keypoint_ids.get(i)) {
-                        keypoints.insert((time.as_i64(), class.0.0, *keypoint), rdf);
-                    }
-                    let Some(pixel) = camera.lens.project(rdf.to_array()) else {
-                        continue;
-                    };
-                    if !in_image(pixel, camera.size) {
-                        continue;
-                    }
-                    let radius = *radii[i].0;
-                    // Negative radii are UI points, as in stock; positive ones are metres, scaled through the lens.
-                    let size = if radius < 0.0 {
-                        Some(Size(radius))
-                    } else {
-                        pixel_radius(&camera.lens, rdf, pixel, f64::from(radius)).map(Size)
-                    };
-                    let Some(size) = size else { continue };
-                    pixels.push(Vec3::new(pixel[0] as f32, pixel[1] as f32, 0.0));
-                    pixel_colors.push(colors[i]);
-                    pixel_radii.push(size);
-                    picking.push(PickingLayerInstanceId(i as u64));
-                }
-            }
-            points
-                .batch(data.entity_path.to_string())
-                .world_from_obj(world_from_obj)
-                .depth_offset(depth_offset)
-                .picking_object_id(picking_object)
-                .add_points_2d(&pixels, &pixel_radii, &pixel_colors, &picking);
-
-            let Some(annotations) = annotations else {
-                continue;
-            };
-            let mut batch = lines
-                .batch(format!("{} keypoint connections", data.entity_path))
-                .world_from_obj(world_from_obj)
-                .depth_offset(depth_offset)
-                .picking_object_id(picking_object);
-            let mut groups: Vec<(i64, u16)> = keypoints.keys().map(|&(t, c, _)| (t, c)).collect();
-            groups.sort_unstable();
-            groups.dedup();
-            for (time, class) in groups {
-                let Some(description) = annotations
-                    .resolved_class_description(Some(ClassId::from(class)))
-                    .class_description
-                else {
-                    continue;
-                };
-                let color = description.info.color.map_or(Color32::WHITE, Color32::from);
-                for pair in &description.keypoint_connections {
-                    let (Some(a), Some(b)) = (
-                        keypoints.get(&(time, class, pair.keypoint0.0)),
-                        keypoints.get(&(time, class, pair.keypoint1.0)),
-                    ) else {
-                        continue;
-                    };
-                    // The straight 3D segment is a curve in a lens image, cut where it leaves the image.
-                    for run in
-                        project_segment(&camera.lens, a.to_array(), b.to_array(), camera.size)
-                    {
-                        let points = run
-                            .into_iter()
-                            .map(|[u, v]| Vec3::new(u as f32, v as f32, 0.0));
-                        batch.add_strip(points).color(color).radius(LINE_RADIUS);
-                    }
-                }
-            }
-        }
-        Ok(output.with_draw_data([
-            points.into_draw_data()?.into(),
-            lines.into_draw_data()?.into(),
-        ]))
-    }
-}
 
 /// A camera frustum whose border is the border of the lens's image surface ([`crate::surface`]): the image's edges
 /// where the lens sees them, and the lens's own field edge where it does not, at the image-plane distance from the
@@ -323,6 +60,12 @@ impl VisualizerSystem for LensFrustum {
         let transforms = systems.get::<TransformTreeContext>(&output)?;
         let latest_at = query.latest_at_query();
         let mut lines = LineDrawableBuilder::new(ctx.viewer_ctx.render_ctx());
+        // The frustum's 3D bounds, as the stock camera visualizer reports its own: the view frames them and a
+        // double-click focuses on them.
+        let mut bounds = SpatialViewVisualizerData::default();
+        // Each lens camera, as stock's camera visualizer reports its own: stock places the 3D-to-2D hover marker in
+        // every camera listed here (the 2D view then moves it through the lens).
+        let mut pinhole_cameras = Vec::new();
 
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let frame = camera::pinhole_frame(ctx, &latest_at, &data.entity_path);
@@ -334,7 +77,7 @@ impl VisualizerSystem for LensFrustum {
                 size,
                 rdf_from_cam,
                 ..
-            } = match camera::camera(ctx, &latest_at, &data.entity_path, None) {
+            } = match camera::camera(ctx, &latest_at, &data.entity_path) {
                 None => continue,
                 Some(Ok(camera)) => camera,
                 Some(Err(err)) => {
@@ -357,12 +100,20 @@ impl VisualizerSystem for LensFrustum {
                     Pinhole::descriptor_image_plane_distance().component,
                 ),
             ));
-            let color = resolved
-                .get_mono::<Color>(Pinhole::descriptor_color().component)
-                .map_or(FRUSTUM_COLOR, Color32::from);
-            let radius = resolved
-                .get_mono::<Radius>(Pinhole::descriptor_line_width().component)
-                .map_or(LINE_RADIUS, |r| Size(*r.0));
+            // Colour and line width as the stock camera visualizer resolves them: logged value, blueprint override,
+            // else the stock fallback (grey, thin), so a lens camera looks like any other camera.
+            let color = Color32::from(
+                resolved.get_mono_with_fallback::<Color>(Pinhole::descriptor_color().component),
+            );
+            let radius = Size(
+                *resolved
+                    .get_mono_with_fallback::<Radius>(Pinhole::descriptor_line_width().component)
+                    .0,
+            );
+            let outline = query
+                .highlights
+                .entity_outline_mask(data.entity_path.hash())
+                .overall;
             if let Err(err) = crate::surface::check_size(size) {
                 output.report_unspecified_source(
                     instruction.id,
@@ -375,13 +126,41 @@ impl VisualizerSystem for LensFrustum {
                 .viewer_ctx
                 .store_context
                 .memoizer(|cache: &mut SurfaceCache| cache.get(&lens, size));
+            if let (Some(k), Some(world_from_camera)) = (
+                resolved.get_mono::<PinholeProjection>(
+                    Pinhole::descriptor_image_from_camera().component,
+                ),
+                re_math::IsoTransform::from_mat4(&world_from_cam.as_affine3a().into()),
+            ) {
+                pinhole_cameras.push(re_view_spatial::PinholeWrapper {
+                    pinhole_child_frame_id: frame,
+                    ent_path: data.entity_path.clone(),
+                    pinhole_view_coordinates: resolved.get_mono_with_fallback::<ViewCoordinates>(
+                        Pinhole::descriptor_camera_xyz().component,
+                    ),
+                    world_from_camera,
+                    pinhole: re_view_spatial::Pinhole {
+                        image_from_camera: k.0.into(),
+                        resolution: glam::vec2(size[0] as f32, size[1] as f32),
+                    },
+                    picture_plane_distance: distance as f32,
+                });
+            }
             let world_from_rdf = world_from_cam * DAffine3::from_mat3(rdf_from_cam.transpose());
-            let at = |v: u32| surface.rays[v as usize] * distance as f32;
+            // Flat at z = distance for a narrow lens (as stock), on the sphere of that radius for a wide one.
+            let at = |v: u32| surface.point(v) * distance as f32;
 
             let mut batch = lines
                 .batch(data.entity_path.to_string())
                 .world_from_obj(world_from_rdf.as_affine3a())
+                .outline_mask_ids(outline)
                 .picking_object_id(PickingLayerObjectId(data.entity_path.hash64()));
+            if let Some(marker) = up_marker(&lens, size[0], surface.planar) {
+                batch
+                    .add_strip(marker.into_iter().map(|p| (p * distance).as_vec3()))
+                    .color(color)
+                    .radius(radius);
+            }
             for rim in &surface.rims {
                 let closed: Vec<Vec3> = rim.iter().chain(rim.first()).map(|&v| at(v)).collect();
                 batch
@@ -400,14 +179,123 @@ impl VisualizerSystem for LensFrustum {
                 })
                 .collect();
             spokes.dedup();
-            for v in spokes {
+            // The ray through a pixel hovered or selected in this camera's 2D view, as stock draws it for its own
+            // cameras, but through the lens: a thick line to the hovered depth (or the frustum), then a thin one beyond.
+            let style = ctx.egui_ctx().global_style();
+            let state = ctx.viewer_ctx.selection_state();
+            let pointed = state
+                .hovered_item_context()
+                .map(|c| (c, style.visuals.widgets.active.fg_stroke.color))
+                .into_iter()
+                .chain(
+                    state
+                        .selection_item_contexts()
+                        .map(|c| (c, style.visuals.selection.stroke.color)),
+                );
+            for (context, ray_color) in pointed {
+                let ItemContext::TwoD {
+                    space_2d_target_frame,
+                    pos,
+                } = context
+                else {
+                    continue;
+                };
+                if *space_2d_target_frame != frame {
+                    continue;
+                }
+                let Some(ray) = lens.unproject([f64::from(pos.x), f64::from(pos.y)]) else {
+                    continue;
+                };
+                let dir = DVec3::from_array(ray).normalize();
+                let near = hover_range(pos.z, dir, distance, surface.planar);
+                // As stock: the thin part runs far past the scene (ten times its size), so it reaches what the pixel
+                // shows wherever that is; ten times the image-plane distance stopped short of a hand half a metre away.
+                let scene = ctx
+                    .view_state
+                    .as_any()
+                    .downcast_ref::<SpatialViewState>()
+                    .map_or(0.0, |state| {
+                        f64::from(
+                            state
+                                .bounding_boxes
+                                .region_of_interest_smoothed
+                                .size()
+                                .length(),
+                        )
+                    });
+                let length = if scene.is_finite() {
+                    (scene * 10.0).max(near * 10.0)
+                } else {
+                    near * 10.0
+                };
+                let (end, far) = ((dir * near).as_vec3(), (dir * length).as_vec3());
                 batch
-                    .add_segment(Vec3::ZERO, at(v))
+                    .add_segment(Vec3::ZERO, end)
+                    .color(ray_color)
+                    .radius(Size::new_ui_points(1.0));
+                batch
+                    .add_segment(end, far)
+                    .color(ray_color.gamma_multiply(0.7))
+                    .radius(Size::new_ui_points(0.5));
+            }
+            for v in &spokes {
+                batch
+                    .add_segment(Vec3::ZERO, at(*v))
                     .color(color)
                     .radius(radius);
             }
+            let drawn = surface.rims.iter().flatten().chain(&spokes).map(|&v| at(v));
+            bounds.add_bounding_box_3d(
+                data.entity_path.hash(),
+                re_math::BoundingBox::from_points(drawn.chain([Vec3::ZERO])),
+                world_from_rdf.as_affine3a(),
+            );
         }
-        Ok(output.with_draw_data([lines.into_draw_data()?.into()]))
+        Ok(output
+            .with_draw_data([lines.into_draw_data()?.into()])
+            .with_visualizer_data(bounds)
+            .with_visualizer_data(re_view_spatial::CamerasVisualizerOutput { pinhole_cameras }))
+    }
+}
+
+/// Stock's "up" triangle above the image's top edge, at unit distance, where the lens sees that edge: its base spans
+/// 40 % to 60 % of the width, its tip sits about a tenth of the width above the edge. `None` where the lens does not
+/// see the edge.
+///
+/// On a planar surface it lies on the plane z = 1, as stock draws it. On the sphere (a wide lens, where the top edge
+/// can be at or past 90 degrees and a plane cannot hold it) it lies on the unit sphere, and the tip leaves the base's
+/// middle the way the image's middle column runs upwards there.
+fn up_marker(lens: &Lens, width: f64, planar: bool) -> Option<[DVec3; 3]> {
+    let ray = |u: f64, v: f64| {
+        let r = lens.unproject([u, v])?;
+        DVec3::from(r).try_normalize()
+    };
+    let (a, b) = (ray(0.4 * width, 0.0)?, ray(0.6 * width, 0.0)?);
+    if planar {
+        if a.z <= 1e-6 || b.z <= 1e-6 {
+            return None;
+        }
+        let (a, b) = (a / a.z, b / b.z);
+        return Some([a, (a + b) / 2.0 - DVec3::Y * a.distance(b) / 2.0, b]);
+    }
+    let middle = (a + b).try_normalize()?;
+    let up = (ray(0.5 * width, 0.0)? - ray(0.5 * width, 0.01 * width)?)
+        .reject_from(middle)
+        .try_normalize()?;
+    Some([a, (middle + up * a.distance(b) / 2.0).normalize(), b])
+}
+
+/// How far along the unit ray `dir` the thick part of a hover ray runs. `depth` is the hovered point's depth from
+/// Rerun's 2D hover (`ItemContext::TwoD` `pos.z`): a depth image's value in metres, which Rerun treats as planar z
+/// (its `Pinhole::unproject` scales x and y by it), so the range is `depth / dir.z`. A planar z has no meaning for a
+/// ray at or past 90 degrees: such a ray ends at the frustum's surface, as one without a depth does.
+fn hover_range(depth: f32, dir: DVec3, distance: f64, planar: bool) -> f64 {
+    if depth > 0.0 && depth.is_finite() && dir.z > 1e-6 {
+        f64::from(depth) / dir.z
+    } else if planar && dir.z > 1e-6 {
+        distance / dir.z // ends on the flat surface at z = distance
+    } else {
+        distance
     }
 }
 
@@ -415,24 +303,59 @@ impl VisualizerSystem for LensFrustum {
 mod tests {
     use glam::DVec3;
 
-    use super::pixel_radius;
+    use super::{hover_range, up_marker};
     use crate::contract::Lens;
 
     #[test]
-    fn a_metric_radius_shrinks_with_range_and_survives_the_rim() {
-        // Equidistant, f = 100: a 5 cm ball 45 degrees off axis spans 100 * 0.05 / d pixels at range d.
-        let lens = Lens::new([100.0, 100.0, 99.5, 99.5], "kannala_brandt", &[0.0; 4]).unwrap();
-        let radius_at = |d: f64| {
-            let point = DVec3::new(0.0, 1.0, 1.0).normalize() * d;
-            pixel_radius(&lens, point, lens.project(point.to_array()).unwrap(), 0.05).unwrap()
-        };
-        let (near, far) = (radius_at(1.0), radius_at(2.0));
+    fn the_up_marker_of_a_lens_wider_than_180_degrees_stays_above_its_top_edge() {
+        // TartanAir's fisheye: KB4 with zeros, 195 degrees on 1000 x 1000; the top edge's middle is 99 degrees off
+        // axis (z < 0). Dividing those rays by z flipped the marker to the bottom front.
+        let f = 1000.0 / 195_f64.to_radians();
+        let lens = Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        let [a, tip, b] = up_marker(&lens, 1000.0, false).unwrap();
         assert!(
-            (near - 5.0).abs() < 0.1 && (far - 2.5).abs() < 0.05,
-            "{near} {far}"
+            a.z < 0.0 && b.z < 0.0,
+            "the base is behind the image plane: {a} {b}"
         );
-        // Just inside the 90-degree rim: one side of the ball leaves the field, the other does not.
-        let rim = DVec3::new(1.0, 0.0, 0.001);
-        assert!(pixel_radius(&lens, rim, lens.project(rim.to_array()).unwrap(), 0.01).is_some());
+        assert!(
+            [a, tip, b]
+                .iter()
+                .all(|p| p.is_finite() && (p.length() - 1.0).abs() < 1e-9),
+            "on the unit sphere: {a} {tip} {b}"
+        );
+        assert!(
+            tip.y < 0.0 && tip.z < 0.0,
+            "up and behind, like the base: {tip}"
+        );
+        // Above the top edge in the image, further off axis than the base.
+        let [_, v] = lens.project(tip.to_array()).unwrap();
+        assert!(v < -20.0, "tip at v = {v}");
+        let off_axis = |p: DVec3| p.truncate().length().atan2(p.z);
+        assert!(off_axis(tip) > off_axis((a + b) / 2.0));
+    }
+
+    #[test]
+    fn the_up_marker_of_a_narrow_lens_lies_on_the_plane_as_stock_draws_it() {
+        let lens = Lens::new([500.0, 500.0, 319.5, 239.5], "brown_conrady", &[0.0; 4]).unwrap();
+        let [a, tip, b] = up_marker(&lens, 640.0, true).unwrap();
+        for p in [a, tip, b] {
+            assert!((p.z - 1.0).abs() < 1e-12, "{p}");
+        }
+        // Base on the top edge (y = -240 / 500), tip a tenth of the width (64 px) above it.
+        assert!((a.y + 240.0 / 500.0).abs() < 1e-9, "{a}");
+        assert!((tip.y - a.y + 64.0 / 500.0).abs() < 1e-9, "{tip}");
+    }
+
+    #[test]
+    fn a_hovered_depth_ends_the_ray_only_in_front_of_the_camera() {
+        let ray = |deg: f64| DVec3::new(deg.to_radians().sin(), 0.0, deg.to_radians().cos());
+        // Planar depth 2 m along a ray 60 degrees off axis: 4 m along the ray.
+        assert!((hover_range(2.0, ray(60.0), 0.5, false) - 4.0).abs() < 1e-9);
+        // At or past 90 degrees a planar depth means nothing: the ray ends on the sphere of the frustum.
+        assert_eq!(hover_range(2.0, ray(90.0), 0.5, false), 0.5);
+        assert_eq!(hover_range(2.0, ray(100.0), 0.5, false), 0.5);
+        // No depth (Rerun sends infinity): the frustum's surface, flat or round.
+        assert!((hover_range(f32::INFINITY, ray(60.0), 0.5, true) - 1.0).abs() < 1e-9);
+        assert_eq!(hover_range(f32::INFINITY, ray(60.0), 0.5, false), 0.5);
     }
 }
