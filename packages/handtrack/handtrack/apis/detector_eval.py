@@ -22,7 +22,7 @@ from torch import Tensor
 from handtrack.apis.train import DetectorHoldout
 from handtrack.data.catalog import CATALOG_URL, SplitName, list_segments, select_split
 from handtrack.data.hocap import HOCAP
-from handtrack.data.rerun_source import curated_frames, curation_path, nvdec_producer, sampled_curation, source_spec
+from handtrack.data.rerun_source import curated_frames, curation_path, load_curation, nvdec_producer, sampled_curation, source_spec
 from handtrack.data.stream import DetNetSamples
 from handtrack.eval.boxes import MIN_IOU, NET_SCALE, PRESENCE_THRESHOLD, BoxCounts, box_counts, square_iou
 from handtrack.models.detnet import DetNetF
@@ -192,7 +192,7 @@ def main(config: DetectorEvalConfig) -> DetectorEvalReport:
         spec = source_spec(dataset, index, config.upright)
         # One frozen frame selection (~3 fps, ``sampled_curation``), checked to cover every segment before scoring.
         entry = client.get_dataset(dataset)
-        selection: Curation = Curation.from_parquet(entry, sampled_curation(entry, segments, curation_path(config.out_dir, dataset, segments, config.seed), seed=config.seed))
+        selection: Curation = load_curation(entry, sampled_curation(entry, segments, curation_path(config.out_dir, dataset, segments, config.seed), seed=config.seed))
         uncovered: list[str] = sorted(set(segments) - set(curated_frames(selection)))
         if uncovered:
             raise ValueError(f"{dataset}: {len(uncovered)} of {len(segments)} segments have no frames to score ({uncovered[:4]}...)")

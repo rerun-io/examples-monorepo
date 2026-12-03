@@ -324,6 +324,31 @@ def productive_pass[T](outputs: Iterator[T], name: str, segments: Sequence[str],
                          f"every frame lost its labels or crops): {list(segments)}")
 
 
+def load_curation(dataset: DatasetEntry, path: Path, index: str = "frame_index") -> Curation:
+    """A frozen curation file (``sampled_curation``) as a ``Curation`` of ``dataset``.
+
+    The file names the dataset id it was written for. An OSS catalog that registers the same recordings again (a restored or
+    rebuilt catalog, the gate catalog) gives the dataset a new id, and ``Curation.from_parquet`` then refuses the file. If every
+    segment it selects is in ``dataset`` and it is on ``index``, it is bound to ``dataset`` instead.
+
+    Raises:
+        ValueError: If the file is on another timeline, or selects segments ``dataset`` does not hold (named).
+    """
+    import pyarrow.parquet as pq
+
+    table: pa.Table = pq.read_table(path)
+    metadata: dict[bytes, bytes] = table.schema.metadata or {}
+    if metadata.get(b"dataset_id") == str(dataset.id).encode():
+        return Curation.from_parquet(dataset, path)
+    if metadata.get(b"index_name") != index.encode():
+        raise ValueError(f"{path}: a curation on {metadata.get(b'index_name', b'?').decode()}, not {index}")
+    held: set[str] = set(dataset.segment_ids())
+    if missing := sorted({str(s) for s in table["segment_id"].to_pylist()} - held):
+        raise ValueError(f"{path}: {len(missing)} curated segments are not in {dataset.name}: {missing}")
+    print(f"{dataset.name}: curation {path.name} was written for dataset id {metadata.get(b'dataset_id', b'?').decode()}; bound to {dataset.id}")
+    return Curation.from_arrow(dataset, table.replace_schema_metadata({**metadata, b"dataset_id": str(dataset.id).encode()}))
+
+
 def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
     """Segment -> the frame indices a curation selects."""
     table: pa.Table = curation.to_arrow()

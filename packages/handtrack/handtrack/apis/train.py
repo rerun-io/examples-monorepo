@@ -23,6 +23,7 @@ from handtrack.data.rerun_source import (
     DATASET_SPECS,
     curation_path,
     fields_labelled,
+    load_curation,
     nvdec_producer,
     sampled_curation,
     source_spec,
@@ -294,7 +295,7 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
         if not rerun.sample_spans:
             return None
         path: Path = curation_path(rerun.manifest_dir, name, segments, settings.seed, reach)
-        return Curation.from_parquet(entries[name], sampled_curation(entries[name], segments, path, seed=settings.seed, reach=reach))
+        return load_curation(entries[name], sampled_curation(entries[name], segments, path, seed=settings.seed, reach=reach))
 
     if nets == "keynet":
         augment: KeyNetAugment = KeyNetAugment(negative_margin=settings.keynet_negative_margin, full_rotation_probability=rerun.keynet_full_rotation,
