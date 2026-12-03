@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Bool, Int64, UInt8, UInt16
+from jaxtyping import Bool, Float64, Int64, UInt8, UInt16
 from PIL import Image
 from rerun.experimental import ViewerClient
 
@@ -335,3 +335,111 @@ def test_a_lens_camera_keeps_its_2d_shapes_out_of_3d_and_3d_lines_draw_as_stock(
     assert green[False].sum() >= 200, "the 3D skeleton is not drawn"
     differ: int = int((green[True] != green[False]).sum())
     assert differ <= 10, f"the 3D skeleton draws differently next to a lens camera ({differ} px differ)"
+
+
+# HOT3D's Aria SLAM-left lens (Fisheye62, tangential terms zero): its 480 x 640 sensor reaches 90 degrees at the corners,
+# so its image lies on the sphere, the case HOT3D showed.
+SLAM_F: float = 241.43
+SLAM_C: tuple[float, float] = (241.74, 318.15)
+SLAM_K: list[float] = [-0.02723467, 0.10372880, -0.07506433, 0.01562145, -0.00025763, -0.00013963]
+# Directions of the check points (degrees off the axis, azimuth degrees), all inside the 3D view's 55-degree height.
+CHECK_RAYS: list[tuple[float, float]] = [(0.0, 0.0), (10.0, 0.0), (20.0, 90.0), (20.0, 200.0), (24.0, 315.0), (15.0, 135.0)]
+
+
+def fisheye62_pixel(point: Float64[np.ndarray, "3"], focal_px: float) -> tuple[float, float]:
+    """A camera-frame point (RDF) to its Rerun image position through the Fisheye62 lens (float64, written out here)."""
+    r: float = float(np.hypot(point[0], point[1]))
+    theta: float = float(np.arctan2(r, point[2]))
+    distorted: float = theta * (1.0 + sum(k * theta ** (2 * i + 2) for i, k in enumerate(SLAM_K)))
+    scale: float = distorted / r if r > 0.0 else 0.0
+    return focal_px * point[0] * scale + SLAM_C[0], focal_px * point[1] * scale + SLAM_C[1]
+
+
+def screen_ray(mask: Bool[np.ndarray, "h w"], point: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3"]:
+    """The eye ray (view frame) through the centre of the marked pixels near where the 3D view's pinhole puts ``point``.
+
+    The view is 55 degrees tall, so its focal length in pixels is ``(h / 2) / tan(27.5 deg)``. The pinhole position
+    only picks a 60-pixel window; the ray goes through the centroid of the marked pixels inside it.
+    """
+    h, w = mask.shape
+    focal: float = (h / 2) / np.tan(np.radians(55.0) / 2)
+    centre: Float64[np.ndarray, "2"] = np.array([w / 2, h / 2])
+    expected: Float64[np.ndarray, "2"] = centre + focal * point[:2] / point[2]
+    ys, xs = np.mgrid[0:h, 0:w]
+    hits: Bool[np.ndarray, "h w"] = mask & ((xs - expected[0]) ** 2 + (ys - expected[1]) ** 2 <= 60.0**2)
+    assert hits.sum() >= 20, f"nothing drawn near ({expected[0]:.0f}, {expected[1]:.0f}) for the point {point}"
+    centroid: Float64[np.ndarray, "2"] = np.array([xs[hits].mean(), ys[hits].mean()])
+    return np.append(centroid - centre, focal)
+
+
+def test_the_lens_image_lines_up_with_3d_content_from_the_cameras_own_eye(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Ground truth for the image surface: seen from its camera, each texel lies on the ray of the 3D point it shows.
+
+    The image is black with a red dot at the lens projection of each check point (computed here in float64). The 3D
+    view shows the image surface; a second view, with the same eye, shows the 3D points in green. The eye sits at the
+    camera's centre, so the surface (1 m out) and the points (2 m out) show no parallax: each red dot's centre must
+    be where its green point is, to within 0.25 degrees (about one texel at this focal length).
+
+    A negative control logs the same image under a lens with a 5 % longer focal length. Its surface puts the dots
+    1 to 1.3 degrees off at 20 to 24 degrees; the same check must see that."""
+    w, h = 480, 640
+    points: list[Float64[np.ndarray, "3"]] = []
+    for off_deg, azimuth_deg in CHECK_RAYS:
+        off, azimuth = np.radians(off_deg), np.radians(azimuth_deg)
+        points.append(2.0 * np.array([np.sin(off) * np.cos(azimuth), np.sin(off) * np.sin(azimuth), np.cos(off)]))
+    columns: Float64[np.ndarray, "1 w"] = np.arange(w, dtype=np.float64)[None, :] + 0.5
+    rows: Float64[np.ndarray, "h 1"] = np.arange(h, dtype=np.float64)[:, None] + 0.5
+    pixels: UInt8[np.ndarray, "h w 3"] = np.zeros((h, w, 3), dtype=np.uint8)
+    for point in points:
+        u, v = fisheye62_pixel(point, SLAM_F)
+        pixels[(columns - u) ** 2 + (rows - v) ** 2 <= 16.0] = (255, 0, 0)
+    data: io.BytesIO = io.BytesIO()
+    Image.fromarray(pixels).save(data, format="PNG")
+
+    eye: rrb.EyeControls3D = rrb.EyeControls3D(position=[0.0, 0.0, -1e-4], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0])
+    surface_view: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world", contents=["/world/cam", "/world/cam/image"], background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False), eye_controls=eye
+    )
+    points_view: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world", contents=["/world/points"], background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False), eye_controls=eye
+    )
+    errors_deg: dict[float, Float64[np.ndarray, "n"]] = {}
+    for logged_focal in (SLAM_F, 1.05 * SLAM_F):
+        scene: Path = tmp_path / f"truth-{logged_focal:.2f}.rrd"
+        rec: rr.RecordingStream = rr.RecordingStream("lens-truth", recording_id=f"lens-truth-{logged_focal:.2f}")
+        rec.save(scene)
+        rec.log(
+            "/world/cam",
+            rr.Pinhole(focal_length=logged_focal, principal_point=list(SLAM_C), width=w, height=h, image_plane_distance=1.0),
+            static=True,
+        )
+        values: list[rr.AnyBatchValue] = [
+            rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array(["kannala_brandt"])),
+            rr.AnyBatchValue(
+                rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([[*SLAM_K, 0.0, 0.0]], type=pa.list_(pa.float32()))
+            ),
+        ]
+        rec.log("/world/cam", [rr.DescribedComponentBatch(v, v.component_descriptor()) for v in values], static=True)
+        rec.log("/world/cam/image", rr.EncodedImage(contents=data.getvalue(), media_type="image/png"), static=True)
+        rec.log("/world/points", rr.Points3D(np.array(points), colors=[0, 255, 0], radii=rr.Radius.ui_points(6.0)), static=True)
+        rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(surface_view, points_view), collapse_panels=True))
+        rec.flush()
+        with spawn_viewer(canonical_viewer, tmp_path / f"state-{logged_focal:.2f}") as viewer:
+            viewer.open(str(scene))
+            surface_shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, surface_view, tmp_path / f"truth-surface-{logged_focal:.2f}.png")
+            points_shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, points_view, tmp_path / f"truth-points-{logged_focal:.2f}.png")
+        red: Bool[np.ndarray, "h w"] = (surface_shot[..., 0] > 120) & (surface_shot[..., 1] < 80)
+        green: Bool[np.ndarray, "h w"] = (points_shot[..., 1] > 120) & (points_shot[..., 0] < 80)
+        errors: list[float] = []
+        for point in points:
+            # Each view's own size gives its focal length and centre (the two views can differ by a pixel).
+            red_ray: Float64[np.ndarray, "3"] = screen_ray(red, point)
+            green_ray: Float64[np.ndarray, "3"] = screen_ray(green, point)
+            cosine: float = float(red_ray @ green_ray / (np.linalg.norm(red_ray) * np.linalg.norm(green_ray)))
+            errors.append(float(np.degrees(np.arccos(min(1.0, cosine)))))
+        errors_deg[logged_focal] = np.array(errors)
+
+    right: Float64[np.ndarray, "n"] = errors_deg[SLAM_F]
+    wrong: Float64[np.ndarray, "n"] = errors_deg[1.05 * SLAM_F]
+    assert right.max() <= 0.25, f"the lens image is off its 3D content by up to {right.max():.2f} deg (per point: {np.round(right, 2)})"
+    assert wrong.max() >= 0.8, f"the check cannot see a 5 % wrong focal length (worst {wrong.max():.2f} deg): it proves nothing"
