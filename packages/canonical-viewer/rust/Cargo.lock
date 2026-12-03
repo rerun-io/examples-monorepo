@@ -5056,14 +5056,12 @@ name = "lens-viewer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "canonical-viewer-extension",
  "getrandom 0.4.3",
  "glam 0.33.11",
  "kornia-staging-3d",
  "re_byte_size",
  "re_math",
- "re_query",
  "re_tracing",
  "re_viewer",
 ]

@@ -12,13 +12,16 @@ reader. The pixi task ``lens-viewer-writer-parity`` runs both.
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pyarrow as pa
+import rerun as rr
 import rerun.chunk as rrc
 from insta360_io import InsvReader, MeiCamera
 from jaxtyping import Bool, Float64
 from numpy import ndarray
+from scipy.spatial.transform import Rotation
 from serde import serde
 from serde.json import to_json
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Fisheye62Parameters, Intrinsics, KannalaBrandtDistortion, PinholeParameters
@@ -27,21 +30,7 @@ from simplecv.rrd_query_utils import first_valid_value
 from simplecv.sensors.camera.brown_conrady import project_brown_conrady_grid
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge.das_ego.source import DoubleSphere
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class SegmentCase:
-    """A straight 3D segment and the curve its writer's model draws of it inside the image."""
-
-    a: list[float]
-    """Start, camera frame, metres."""
-    b: list[float]
-    """End, camera frame, metres."""
-    pixels: list[list[float] | None]
-    """The writer's pixels of ``SEGMENT_SAMPLES`` evenly spaced points of the segment, in order; ``None`` where the
-    point is outside the image or the model has no pixel for it."""
+from dataforge.das_ego.source import CatalogDistortion, DoubleSphere
 
 
 @serde(deny_unknown_fields=True)
@@ -65,14 +54,15 @@ class WriterCase:
     """Image width, pixels."""
     height: int
     """Image height, pixels."""
-    segments: list[SegmentCase]
-    """The room's grid lines (``room()``) through the writer's model."""
 
 
 @dataclass(frozen=True, slots=True)
 class Config:
     out: Path
-    """JSON file the cases are written to."""
+    """File written: the writer cases (JSON), or with ``what="assembly101-golden"`` the golden's reference (.rrd)."""
+    what: Literal["writer-cases", "assembly101-golden"] = "writer-cases"
+    """``writer-cases``: lens-viewer's parity cases from four recordings; ``assembly101-golden``: the reference pixels
+    of the canonical viewer's Assembly101 golden, from the Assembly101 layers only."""
     genrobot_base: Path = Path("/mnt/nas/datasets/dataforge-genrobot-rrd/base/genrobot__000e6aac95f54aad8bdcd119606a8fde.rrd")
     """A GenRobot base layer: double sphere (``ds_coefficients`` on the camera node)."""
     umetrack_base: Path = Path("/mnt/nas/datasets/dataforge-umetrack-rrd/base/umetrack__real__hand_hand__testing__user_05__recording_00.rrd")
@@ -81,6 +71,8 @@ class Config:
     """A VSLAM-LAB EuRoC base layer: ``brown_conrady`` (radtan4)."""
     insta360_clip: Path = Path("/mnt/nas/ssd-8tb/datasets/insta360/samples/x5-public/vid_20250416_143628_00_005.insv")
     """A public Insta360 X5 clip: ``mei_v6_unified`` as insta360_io's reader logs it."""
+    assembly101: Path = Path("/mnt/nas/datasets/dataforge-assembly101-rrd")
+    """Assembly101 layers (``base``, ``hand_pose``): the pixel golden's second camera, a Fisheye62 ego camera."""
 
 
 def fan(max_angle_deg: float) -> Float64[ndarray, "n 3"]:
@@ -94,37 +86,18 @@ def fan(max_angle_deg: float) -> Float64[ndarray, "n 3"]:
     return 1.5 * rays.reshape(-1, 3)
 
 
-SEGMENT_SAMPLES = 1001
-
-
-def room() -> list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]]:
-    """Straight lines a lens must bend: a 2 m cube around the camera, each wall gridded at 0.5 m (60 segments)."""
-    grid: Float64[ndarray, "5"] = np.linspace(-1.0, 1.0, 5)
-    segments: list[tuple[Float64[ndarray, "3"], Float64[ndarray, "3"]]] = []
-    for axis in range(3):
-        u, v = [other for other in range(3) if other != axis]
-        for wall in (-1.0, 1.0):
-            for along, across in ((u, v), (v, u)):
-                for value in grid:
-                    a: Float64[ndarray, "3"] = np.zeros(3)
-                    a[axis], a[across], a[along] = wall, value, -1.0
-                    b: Float64[ndarray, "3"] = a.copy()
-                    b[along] = 1.0
-                    segments.append((a, b))
-    return segments
-
-
 def case(
     source: str,
+    *,
     model: str,
     coefficients: Float64[ndarray, " c"],
     intrinsics: Intrinsics,
     project: Callable[[Float64[ndarray, "n 3"]], Float64[ndarray, "n 2"]],
     max_angle_deg: float,
 ) -> WriterCase:
-    """A fan of points (``fan(max_angle_deg)``) and the room's lines through the writer's ``project``; points the
-    writer places outside the image are dropped. ``intrinsics`` gives the fx fy cx cy the viewer reads from the
-    ``Pinhole`` and the image size."""
+    """A fan of points (``fan(max_angle_deg)``) through the writer's ``project``; points the writer places outside
+    the image are dropped. ``intrinsics`` gives the fx fy cx cy the viewer reads from the ``Pinhole`` and the image
+    size."""
     width: int = int(intrinsics.width)
     height: int = int(intrinsics.height)
 
@@ -134,17 +107,9 @@ def case(
     points: Float64[ndarray, "n 3"] = fan(max_angle_deg)
     pixels: Float64[ndarray, "n 2"] = project(points)
     placed: Bool[ndarray, " n"] = in_image(pixels)
-    segments: list[SegmentCase] = []
-    for a, b in room():
-        samples: Float64[ndarray, "s 3"] = a + np.linspace(0.0, 1.0, SEGMENT_SAMPLES)[:, None] * (b - a)
-        curve: Float64[ndarray, "s 2"] = project(samples)
-        inside: Bool[ndarray, " s"] = in_image(curve)
-        if inside.sum() >= 2:
-            segments.append(
-                SegmentCase(a=a.tolist(), b=b.tolist(), pixels=[xy.tolist() if ok else None for xy, ok in zip(curve, inside, strict=True)])
-            )
     k: Float64[ndarray, "3 3"] | None = intrinsics.k_matrix
-    assert k is not None, f"{source}: no K"
+    if k is None:
+        raise ValueError(f"{source}: the Pinhole has no K")
     return WriterCase(
         source=source,
         model=model,
@@ -154,7 +119,6 @@ def case(
         pixels=pixels[placed].tolist(),
         width=width,
         height=height,
-        segments=segments,
     )
 
 
@@ -173,19 +137,27 @@ def logged_lens(path: Path, entity: str) -> CatalogCameraCalibration:
 def genrobot(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     ds: DoubleSphere = DoubleSphere.from_coefficients(first_valid_value(static_table(path, [entity]).column(f"{entity}:ds_coefficients")))
-    contract: tuple[str, Float64[ndarray, " 2"]] = ds.catalog_distortion()
+    contract: CatalogDistortion = ds.catalog_distortion()
     logged: Intrinsics = logged_lens(path, entity).pinhole.intrinsics
     # fx fy cx cy at the lens's full precision; the logged Pinhole holds the same values as float32.
     intrinsics: Intrinsics = Intrinsics.from_focal_principal_point(
         camera_conventions="RDF", fl_x=ds.fx, fl_y=ds.fy, cx=ds.cx, cy=ds.cy, width=logged.width, height=logged.height
     )
-    return case(f"{path.name}:{entity}", contract[0], contract[1], intrinsics, ds.project, 100.0)
+    return case(
+        f"{path.name}:{entity}",
+        model=contract.model,
+        coefficients=contract.coefficients,
+        intrinsics=intrinsics,
+        project=ds.project,
+        max_angle_deg=100.0,
+    )
 
 
 def umetrack(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     lens: CatalogCameraCalibration = logged_lens(path, entity)
-    assert lens.distortion is not None and lens.distortion.model == "kannala_brandt", lens.distortion
+    if lens.distortion is None or lens.distortion.model != "kannala_brandt":
+        raise ValueError(f"{path}:{entity}: expected a kannala_brandt lens, read {lens.distortion}")
     camera: Fisheye62Parameters = Fisheye62Parameters(
         name=entity,
         extrinsics=lens.pinhole.extrinsics,
@@ -194,18 +166,19 @@ def umetrack(path: Path) -> WriterCase:
     )
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: project_fisheye62(points, camera),
-        85.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: project_fisheye62(points, camera),
+        max_angle_deg=85.0,
     )
 
 
 def euroc(path: Path) -> WriterCase:
     entity: str = "/world/rig_00/cam_00"
     lens: CatalogCameraCalibration = logged_lens(path, entity)
-    assert lens.distortion is not None and lens.distortion.model == "brown_conrady", lens.distortion
+    if lens.distortion is None or lens.distortion.model != "brown_conrady":
+        raise ValueError(f"{path}:{entity}: expected a brown_conrady lens, read {lens.distortion}")
     camera: PinholeParameters = PinholeParameters(
         name=entity,
         extrinsics=Extrinsics(cam_R_world=np.eye(3), cam_t_world=np.zeros(3)),
@@ -214,11 +187,11 @@ def euroc(path: Path) -> WriterCase:
     )
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: project_brown_conrady_grid(points[None], [camera])[0, 0],
-        45.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: project_brown_conrady_grid(points[None], [camera])[0, 0],
+        max_angle_deg=45.0,
     )
 
 
@@ -227,19 +200,84 @@ def insta360(path: Path) -> WriterCase:
     entity: str = reader.cam(0)
     table: pa.Table = rrc.ChunkStore.from_chunks(list(reader.static_chunks())).reader(index=None).to_arrow_table()
     lens: CatalogCameraCalibration = camera_models_from_static_table(table, [entity], str(path))[entity]
-    assert lens.distortion is not None and lens.mei is not None, lens.distortion
+    if lens.distortion is None or lens.mei is None:
+        raise ValueError(f"{path}:{entity}: expected a Mei lens, read {lens.distortion}")
     camera: MeiCamera = MeiCamera(lens.mei.model, lens.mei.gamma_x, lens.mei.gamma_y, lens.mei.cx, lens.mei.cy, lens.mei.sphere_coefficients())
     return case(
         f"{path.name}:{entity}",
-        lens.distortion.model,
-        lens.distortion.coefficients,
-        lens.pinhole.intrinsics,
-        lambda points: camera.project(points)[0],
-        95.0,
+        model=lens.distortion.model,
+        coefficients=lens.distortion.coefficients,
+        intrinsics=lens.pinhole.intrinsics,
+        project=lambda points: camera.project(points)[0],
+        # Up to the X5's 100-degree half field, past 90 degrees (rays behind the lens plane).
+        max_angle_deg=99.5,
     )
 
 
+ASSEMBLY101_SEGMENT = "assembly101__nusar-2021_action_both_9011-a01_9011_user_id_2021-02-01_153724"
+ASSEMBLY101_RIG = "/world/rig_08"
+ASSEMBLY101_CAM = f"{ASSEMBLY101_RIG}/cam_00"
+ASSEMBLY101_FRAME = 13180
+"""Ego camera 0's hands near the image edges (median 318 px from the centre of a 636x480 image)."""
+
+
+def assembly101_reference(root: Path, out: Path) -> int:
+    """Frame 13180's world hand keypoints through the logged camera's pose and simplecv's ``project_fisheye62``, written
+    to ``out`` as the static ``Points2D`` ``<pinhole>/writer_projection`` (the writer's convention: pixel centres at
+    integers): the reference of the canonical viewer's Assembly101 pixel golden. Returns how many lie in the image."""
+    base: Path = root / "base" / f"{ASSEMBLY101_SEGMENT}.rrd"
+    pose: Path = root / "hand_pose" / f"{ASSEMBLY101_SEGMENT}.rrd"
+    lens: CatalogCameraCalibration = logged_lens(base, ASSEMBLY101_CAM)
+    if lens.distortion is None or lens.distortion.model != "kannala_brandt":
+        raise ValueError(f"{base}:{ASSEMBLY101_CAM}: expected a kannala_brandt lens, read {lens.distortion}")
+    chunks: list[rrc.Chunk] = rrc.RrdReader(base).stream().filter(content=[ASSEMBLY101_RIG, ASSEMBLY101_CAM]).to_chunks()
+    chunks += rrc.RrdReader(pose).stream().filter(content=["/world/gt/coco133_xyz"]).to_chunks()
+    table: pa.Table = rrc.ChunkStore.from_chunks(chunks).reader(index="frame_index").to_arrow_table()
+    row: int = table.column("frame_index").to_pylist().index(ASSEMBLY101_FRAME)
+
+    def cell(column: str) -> list[float]:
+        value: list[float] | None = table.column(column)[row].as_py()
+        if value is None:
+            raise ValueError(f"{base}: {column} has no value at frame {ASSEMBLY101_FRAME}")
+        return value
+
+    # World from rig (logged parent from child), and the camera's static transform (logged child from parent).
+    world_from_rig: Float64[ndarray, "4 4"] = np.eye(4)
+    world_from_rig[:3, :3] = Rotation.from_quat(
+        np.asarray(cell(f"{ASSEMBLY101_RIG}:Transform3D:quaternion"), dtype=np.float64).reshape(-1)[:4]
+    ).as_matrix()
+    world_from_rig[:3, 3] = np.asarray(cell(f"{ASSEMBLY101_RIG}:Transform3D:translation"), dtype=np.float64).reshape(-1)[:3]
+    cam_from_rig: Float64[ndarray, "4 4"] = np.eye(4)
+    cam_from_rig[:3, :3] = np.asarray(cell(f"{ASSEMBLY101_CAM}:Transform3D:mat3x3"), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
+    cam_from_rig[:3, 3] = np.asarray(cell(f"{ASSEMBLY101_CAM}:Transform3D:translation"), dtype=np.float64).reshape(-1)[:3]
+    world_from_cam: Float64[ndarray, "4 4"] = world_from_rig @ np.linalg.inv(cam_from_rig)
+    xyz: Float64[ndarray, "n 3"] = np.asarray(cell("/world/gt/coco133_xyz:Points3D:positions"), dtype=np.float64).reshape(-1, 3)
+    points_cam: Float64[ndarray, "n 3"] = (np.c_[xyz, np.ones(len(xyz))] @ np.linalg.inv(world_from_cam).T)[:, :3]
+    camera: Fisheye62Parameters = Fisheye62Parameters(
+        name=ASSEMBLY101_CAM,
+        extrinsics=Extrinsics(cam_R_world=np.eye(3), cam_t_world=np.zeros(3)),
+        intrinsics=lens.pinhole.intrinsics,
+        distortion=KannalaBrandtDistortion(*(float(value) for value in lens.distortion.coefficients)),
+    )
+    pixels: Float64[ndarray, "n 2"] = project_fisheye62(points_cam, camera)
+    placed: Float64[ndarray, "m 2"] = pixels[np.isfinite(pixels).all(axis=1)]
+    rec = rr.RecordingStream("lens-viewer-writer-cases", recording_id=ASSEMBLY101_SEGMENT)
+    rec.save(out)
+    rec.log(f"{ASSEMBLY101_CAM}/pinhole/writer_projection", rr.Points2D(placed), static=True)
+    rec.flush()
+    return len(placed)
+
+
 def main(config: Config) -> None:
+    if config.what == "assembly101-golden":
+        layers: list[Path] = [config.assembly101 / layer / f"{ASSEMBLY101_SEGMENT}.rrd" for layer in ("base", "hand_pose")]
+        absent: list[str] = [str(path) for path in layers if not path.is_file()]
+        if absent:
+            raise SystemExit(f"the Assembly101 golden reference needs these recordings (NAS), missing: {', '.join(absent)}")
+        config.out.parent.mkdir(parents=True, exist_ok=True)
+        placed: int = assembly101_reference(config.assembly101, config.out)
+        print(f"assembly101 golden: {placed} keypoints in the image, frame {ASSEMBLY101_FRAME}")
+        return
     sources: list[Path] = [config.genrobot_base, config.umetrack_base, config.euroc_base, config.insta360_clip]
     missing: list[str] = [str(path) for path in sources if not path.is_file()]
     if missing:

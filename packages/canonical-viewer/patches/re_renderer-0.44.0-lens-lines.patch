@@ -1,0 +1,506 @@
+Lens 2D, part 3 of 6: lines.
+
+What: a line batch can carry `LensSubdivision` (`LineBatchBuilder::lens`). Then each segment is cut on the CPU into
+pieces that bend within about 0.1 px of the lens curve, plus the point nearest the optical axis when only that point
+is inside a narrow field limit; the cuts count against the vertex texture limit and are only made while there is room
+(`add_vertices` returns how many vertices it added). The shader moves each vertex through the lens, trims a piece that
+crosses the field's edge (the trimmed end gets its own range), and draws nothing off the image.
+Needs: re_renderer-0.44.0-lens-uniform. Tests: packages/lens-viewer/tests/line_cuts.rs.
+Drop when: as part 1.
+
+diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
+index 2de188a..4430b5d 100644
+--- a/crates/ui_tools/re_renderer/shader/lines.wgsl
++++ b/crates/ui_tools/re_renderer/shader/lines.wgsl
+@@ -6,6 +6,7 @@
+ #import <./utils/size.wgsl>
+ #import <./utils/srgb.wgsl>
+ #import <./utils/depth_offset.wgsl>
++#import <./utils/lens_warp.wgsl>
+ 
+ @group(1) @binding(0)
+ var position_texture: texture_2d<f32>;
+@@ -34,7 +35,11 @@ struct BatchUniformBuffer {
+     depth_offset: f32,
+     triangle_cap_length_factor: f32,
+     triangle_cap_width_factor: f32,
++    flags: u32,
+ };
++
++// Per-batch flags. See lines.rs#gpu_data::BatchUniformBuffer::flags
++const BATCH_FLAG_LENS_WARP: u32 = 1u;
+ @group(2) @binding(0)
+ var<uniform> batch: BatchUniformBuffer;
+ 
+@@ -115,6 +120,11 @@ fn read_strip_data(idx: u32) -> LineStripData {
+ struct PositionData {
+     pos: vec3f,
+     strip_index: u32,
++    lens_ok: bool,
++    lens_range: f32,
++    // The position before the lens moved it (the 2D view's affine copy of the camera frame), for trimming a piece at
++    // the edge of the lens's field.
++    unwarped: vec3f,
+ }
+ 
+ // Read and unpack position data at a given location
+@@ -127,6 +137,16 @@ fn read_position_data(idx: u32) -> PositionData {
+     let pos_4d = batch.world_from_obj * vec4f(raw_data.xyz, 1.0);
+     data.pos = pos_4d.xyz / pos_4d.w;
+     data.strip_index = bitcast<u32>(raw_data.w);
++    data.lens_ok = true;
++    data.lens_range = 0.0;
++    data.unwarped = data.pos;
++    // 3D content in a 2D lens view: the skeleton goes through the lens first; widths and caps are spanned after.
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && data.strip_index != 0xFFFFFFFFu {
++        let warp = lens_warp(data.pos);
++        data.pos = warp.pos;
++        data.lens_ok = warp.ok;
++        data.lens_range = warp.range;
++    }
+     return data;
+ }
+ 
+@@ -167,14 +187,39 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // Let's assume for starters this vertex is part of a regular quad in a line strip.
+     // Fetch position data at the beginning and the end of that quad, as well as the position data before and after this quad.
+     let pos_data_quad_before = read_position_data(pos_data_idx - 1u);
+-    let pos_data_quad_begin = read_position_data(pos_data_idx);
+-    let pos_data_quad_end = read_position_data(pos_data_idx + 1u);
++    var pos_data_quad_begin = read_position_data(pos_data_idx);
++    var pos_data_quad_end = read_position_data(pos_data_idx + 1u);
+     let pos_data_quad_after = read_position_data(pos_data_idx + 2u);
+ 
++    // Through a lens, a piece with one end inside the lens's field and one outside is trimmed at the field's edge
++    // (the trimmed end then ends the strip there), instead of being dropped whole.
++    var trimmed_begin = false;
++    var trimmed_end = false;
++    if pos_data_quad_begin.strip_index == pos_data_quad_end.strip_index && pos_data_quad_begin.lens_ok != pos_data_quad_end.lens_ok {
++        // The trimmed end takes the edge point's own position and range (a metric width is scaled by it).
++        if pos_data_quad_begin.lens_ok {
++            let edge = lens_field_edge(pos_data_quad_begin.unwarped, pos_data_quad_end.unwarped);
++            pos_data_quad_end.pos = edge.pos;
++            pos_data_quad_end.lens_range = edge.range;
++            pos_data_quad_end.lens_ok = true;
++            trimmed_end = true;
++        } else {
++            let edge = lens_field_edge(pos_data_quad_end.unwarped, pos_data_quad_begin.unwarped);
++            pos_data_quad_begin.pos = edge.pos;
++            pos_data_quad_begin.lens_range = edge.range;
++            pos_data_quad_begin.lens_ok = true;
++            trimmed_begin = true;
++        }
++    }
++
+     // If the strip indices don't match up for start/end, then we're in a cap triangle!
+     let is_cap_triangle = pos_data_quad_begin.strip_index != pos_data_quad_end.strip_index;
+-    let is_first_quad_after_cap = !is_cap_triangle && (pos_data_quad_begin.strip_index != pos_data_quad_before.strip_index);
+-    let is_last_quad_before_cap = !is_cap_triangle && (pos_data_quad_end.strip_index != pos_data_quad_after.strip_index);
++    // Through a lens, a neighbour piece outside the lens's field or the image is not drawn: treat it like the strip's
++    // end, so the joint is not extended past the last drawn vertex (out of the image).
++    let is_first_quad_after_cap = !is_cap_triangle && (pos_data_quad_begin.strip_index != pos_data_quad_before.strip_index
++        || !pos_data_quad_before.lens_ok || trimmed_begin);
++    let is_last_quad_before_cap = !is_cap_triangle && (pos_data_quad_end.strip_index != pos_data_quad_after.strip_index
++        || !pos_data_quad_after.lens_ok || trimmed_end);
+ 
+     // Let's determine which one of the two position data is closer to our vertex.
+     // Which tells us things:
+@@ -196,6 +241,21 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // Data valid for the entire strip that this vertex belongs to.
+     let strip_data = read_strip_data(pos_data_current.strip_index);
+ 
++    // A lens view draws a piece only when both of its ends are inside the lens's field and the image.
++    var lens_piece_ok = pos_data_quad_begin.lens_ok && pos_data_quad_end.lens_ok;
++    if is_cap_triangle {
++        if is_right_triangle {
++            lens_piece_ok = pos_data_quad_before.lens_ok && pos_data_quad_begin.lens_ok;
++        } else {
++            lens_piece_ok = pos_data_quad_end.lens_ok && pos_data_quad_after.lens_ok;
++        }
++    }
++    if !lens_piece_ok {
++        var out: VertexOut;
++        out.position = vec4f(0.0, 0.0, 2.0, 1.0);
++        return out;
++    }
++
+     // Compute quad_dir & correct center_position for triangle caps.
+     var quad_dir: vec3f;
+     var is_at_pointy_arrow_end = false;
+@@ -230,6 +290,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     let camera_distance = max(dot(center_position - frame.camera_position, frame.camera_forward), 0.0);
+     let world_scale_factor = average_scale_from_transform(batch.world_from_obj); // TODO(andreas): somewhat costly, should precompute this
+     var strip_radius = unresolved_size_to_world(strip_data.unresolved_radius, camera_distance, world_scale_factor);
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && strip_data.unresolved_radius > 0.0 {
++        // A radius in metres: as wide as at its true range, not at the warped depth.
++        let f = 0.5 * (frame.lens.intrinsics.x + frame.lens.intrinsics.y);
++        strip_radius *= 500.0 * camera_distance / (f * max(pos_data_current.lens_range, 1e-6));
++    }
+ 
+     // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
+     var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
+@@ -344,6 +409,10 @@ fn distance_to_line(pos: vec3f, line_a: vec3f, line_b: vec3f) -> f32 {
+ }
+ 
+ fn compute_coverage(in: VertexOut) -> f32 {
++    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && !lens_in_image(in.position_world) {
++        return 0.0;
++    }
+     var coverage = 1.0;
+ 
+     if !has_any_flag(in.fragment_flags, STRIP_FLAG_CAP_TRIANGLE) {
+diff --git a/crates/ui_tools/re_renderer/src/lib.rs b/crates/ui_tools/re_renderer/src/lib.rs
+index 2f58afa..14957a0 100644
+--- a/crates/ui_tools/re_renderer/src/lib.rs
++++ b/crates/ui_tools/re_renderer/src/lib.rs
+@@ -112,6 +112,7 @@ pub use transparent_sort::SortOrderCache;
+ pub use ecolor::{Color32, Hsva, Rgba};
+ pub use gaussian_splat_builder::{GaussianSplatBatchBuilder, GaussianSplatBuilder};
+ pub use global_bindings::{GlobalBindings, GpuLens};
++pub use line_drawable_builder::LensSubdivision;
+ pub use importer::{CpuModel, CpuModelMeshKey};
+ pub use line_drawable_builder::{LineBatchBuilder, LineDrawableBuilder, LineStripBuilder};
+ pub use point_cloud_builder::{PointCloudBatchBuilder, PointCloudBuilder};
+diff --git a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
+index 1cb1d58..f3e38c0 100644
+--- a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
++++ b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
+@@ -14,6 +14,100 @@ use crate::{
+ ///
+ /// TODO(andreas): We could make significant optimizations here by making this builder capable
+ /// of writing to a GPU readable memory location for all its data.
++/// How a batch's straight segments are cut so a 2D view's lens can bend them (`frame.lens`, see `lens_warp.wgsl`).
++///
++/// The GPU moves each vertex to its lens position but draws straight pieces between vertices, so long segments are
++/// cut first, on the CPU, into pieces that each subtend at most `max_piece_angle` at the 2D view's eye.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct LensSubdivision {
++    /// The 2D view's eye in its world space: `(cx, cy, -f)`, `f` the mean focal length in pixels.
++    pub eye: glam::Vec3,
++    /// Undoes the 2D view's affine copy of the camera frame: `metric = (p - eye) * metric_scale`.
++    pub metric_scale: glam::Vec3,
++    /// Largest angle a piece may subtend at the eye, in radians.
++    pub max_piece_angle: f32,
++    /// The logged field limit (`MaxHalfFieldAngle`), radians off the optical axis; `None` when there is none.
++    pub max_field_angle: Option<f32>,
++}
++
++impl LensSubdivision {
++    /// Most pieces one segment is cut into (a segment through the eye would need infinitely many).
++    pub const MAX_PIECES: usize = 512;
++
++    /// The cut for a lens with focal lengths `fx fy`, principal point `c` and an optional field limit: each piece's
++    /// chord stays within about 0.1 pixel of the curve (sag ~ f a^2 / 8 for a piece subtending `a`), between 0.2 and
++    /// 3 degrees.
++    pub fn for_lens(c: glam::Vec2, fx: f32, fy: f32, max_field_angle: Option<f32>) -> Self {
++        let f = 0.5 * (fx + fy);
++        let angle = (8.0 * 0.1 / f.max(1.0)).sqrt();
++        Self {
++            eye: c.extend(-f),
++            metric_scale: glam::vec3(500.0 / fx, 500.0 / fy, 500.0 / f),
++            max_piece_angle: angle.clamp(0.2_f32.to_radians(), 3.0_f32.to_radians()),
++            max_field_angle,
++        }
++    }
++
++    /// How many cut points `cuts(a, b)` gives, without making them.
++    pub fn num_cuts(&self, a: glam::Vec3, b: glam::Vec3) -> usize {
++        let (pieces, _) = self.pieces(a, b);
++        pieces - 1 + usize::from(self.axis_seed(a, b).is_some())
++    }
++
++    /// The interior cut points of `a -> b` (both in the 2D view's world space) as fractions in (0, 1), in order:
++    /// equal angles apart as seen from the eye, plus the point nearest the optical axis when only that point is inside
++    /// the logged field (a segment can cross a narrow field between two ends outside it).
++    pub fn cuts(&self, a: glam::Vec3, b: glam::Vec3) -> impl Iterator<Item = f32> + use<> {
++        let (pieces, theta) = self.pieces(a, b);
++        let (da, db) = ((a - self.eye).length(), (b - self.eye).length());
++        let seed = self.axis_seed(a, b);
++        let equal = (1..pieces).map(move |k| {
++            // Law of sines: the point of a -> b seen at angle `alpha` from `a`.
++            let alpha = theta * k as f32 / pieces as f32;
++            let (num, rest) = (da * alpha.sin(), db * (theta - alpha).sin());
++            if num + rest > 0.0 {
++                num / (num + rest)
++            } else {
++                k as f32 / pieces as f32
++            }
++        });
++        let mut all: smallvec::SmallVec<[f32; 8]> = equal.chain(seed).collect();
++        all.sort_by(f32::total_cmp);
++        all.into_iter()
++    }
++
++    /// The number of equal-angle pieces of `a -> b`, and the angle it subtends at the eye.
++    fn pieces(&self, a: glam::Vec3, b: glam::Vec3) -> (usize, f32) {
++        let (ra, rb) = (a - self.eye, b - self.eye);
++        let theta = if ra.length() > 0.0 && rb.length() > 0.0 {
++            ra.angle_between(rb)
++        } else {
++            0.0
++        };
++        let pieces = if theta.is_finite() {
++            ((theta / self.max_piece_angle).ceil() as usize).clamp(1, Self::MAX_PIECES)
++        } else {
++            1
++        };
++        (pieces, theta)
++    }
++
++    /// The fraction of `a -> b` nearest the optical axis, when it is inside the logged field and both ends are not.
++    fn axis_seed(&self, a: glam::Vec3, b: glam::Vec3) -> Option<f32> {
++        let limit = self.max_field_angle?;
++        let off_axis = |p: glam::Vec3| p.truncate().length().atan2(p.z);
++        let (ma, mb) = ((a - self.eye) * self.metric_scale, (b - self.eye) * self.metric_scale);
++        if off_axis(ma) <= limit || off_axis(mb) <= limit {
++            return None;
++        }
++        // z / |p| along p(t) = ma + t d has one stationary point: t = (a_z a.d - d_z |a|^2) / (d_z a.d - a_z |d|^2).
++        let d = mb - ma;
++        let den = d.z * ma.dot(d) - ma.z * d.length_squared();
++        let t = (ma.z * ma.dot(d) - d.z * ma.length_squared()) / den;
++        (t.is_finite() && t > 0.0 && t < 1.0 && off_axis(ma + t * d) <= limit).then_some(t)
++    }
++}
++
+ pub struct LineDrawableBuilder<'ctx> {
+     pub ctx: &'ctx RenderContext,
+ 
+@@ -126,15 +220,28 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+             .expect("batch should have been added on PointCloudBatchBuilder creation")
+     }
+ 
++    /// Adds one strip's vertices and returns how many were added. In a lens batch, each segment is first cut into
++    /// pieces (`LensSubdivision`); the cut points count against the same data-texture limit and are only made while
++    /// there is room for them.
+     fn add_vertices(
+         &mut self,
+         points: impl ExactSizeIterator<Item = glam::Vec3>,
+         strip_index: u32,
+-    ) -> Result<(), DataTextureSourceWriteError> {
+-        let num_new_vertices = points.len();
+-        if num_new_vertices == 0 {
+-            return Ok(());
++    ) -> Result<usize, DataTextureSourceWriteError> {
++        let given: Vec<glam::Vec3> = points.collect();
++        if given.is_empty() {
++            return Ok(0);
+         }
++        let batch = self.batch_mut();
++        let (world_from_obj, lens) = (batch.world_from_obj, batch.lens_subdivision);
++        let world = |p: glam::Vec3| world_from_obj.transform_point3(p);
++        let num_cuts: usize = lens.map_or(0, |lens| {
++            given
++                .windows(2)
++                .map(|w| lens.num_cuts(world(w[0]), world(w[1])))
++                .sum()
++        });
++        let wanted = given.len() + num_cuts;
+ 
+         // Sentinel at the beginning and end to facilitate caps.
+         let add_start_sentinel = self.0.vertices_buffer.is_empty();
+@@ -145,18 +252,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         };
+ 
+         // Do a reserve ahead of time including sentinel vertices, in order to check whether we're hitting the data texture limit.
+-        let reserve_count = num_new_vertices + num_sentinels_to_add;
+-        let num_available_points = self.0.vertices_buffer.reserve(reserve_count)?;
+-        let num_new_vertices = if reserve_count > num_available_points {
++        let available = self
++            .0
++            .vertices_buffer
++            .reserve(wanted + num_sentinels_to_add)?
++            .saturating_sub(num_sentinels_to_add);
++        if wanted > available {
+             re_log::error_once!(
+                 "Reached maximum number of vertices for lines strips of {}. Ignoring all excess vertices.",
+-                self.0.vertices_buffer.len() + num_available_points
+-                    - LineVertex::NUM_SENTINEL_VERTICES
++                self.0.vertices_buffer.len() + available
+             );
+-            num_available_points - num_sentinels_to_add
+-        } else {
+-            num_new_vertices
+-        };
++        }
+ 
+         if add_start_sentinel {
+             self.0.vertices_buffer.push(LineVertex::SENTINEL)?;
+@@ -165,18 +271,32 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         // TODO(andreas): It would be nice to pass on the iterator as is so we don't have to do yet another
+         // copy of the data and instead write into the buffers directly - if done right this should be the fastest.
+         // But it's surprisingly tricky to do this effectively.
+-        let vertices = points
+-            .map(|pos| LineVertex {
++        let mut vertices: Vec<LineVertex> = Vec::with_capacity(wanted.min(available));
++        let mut previous: Option<glam::Vec3> = None;
++        for pos in given {
++            if let (Some(lens), Some(a)) = (lens, previous) {
++                // Cut in the view's world space; lerping in object space is the same point (affine map).
++                for t in lens.cuts(world(a), world(pos)) {
++                    vertices.push(LineVertex {
++                        position: a.lerp(pos, t),
++                        strip_index,
++                    });
++                }
++            }
++            vertices.push(LineVertex {
+                 position: pos,
+                 strip_index,
+-            })
+-            .take(num_new_vertices)
+-            .collect::<Vec<_>>();
++            });
++            previous = Some(pos);
++            if vertices.len() >= available {
++                break;
++            }
++        }
++        vertices.truncate(available);
+         self.0.vertices_buffer.extend_from_slice(&vertices)?;
++        self.batch_mut().line_vertex_count += vertices.len() as u32;
+ 
+-        self.batch_mut().line_vertex_count += num_new_vertices as u32;
+-
+-        Ok(())
++        Ok(vertices.len())
+     }
+ 
+     /// `num_vertices_added` excludes start sentinel.
+@@ -243,6 +363,16 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         self
+     }
+ 
++    /// 3D content in a 2D camera view with a lens: the GPU moves the batch's vertices through the view's lens, and
++    /// segments added from now on are cut so they can bend. `None`: drawn as is.
++    #[inline]
++    pub fn lens(mut self, lens: Option<LensSubdivision>) -> Self {
++        let batch = self.batch_mut();
++        batch.lens_warp = lens.is_some();
++        batch.lens_subdivision = lens;
++        self
++    }
++
+     /// Sets the depth offset for the entire batch.
+     #[inline]
+     pub fn depth_offset(mut self, depth_offset: DepthOffset) -> Self {
+@@ -276,10 +406,10 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         points: impl ExactSizeIterator<Item = glam::Vec3>,
+     ) -> LineStripBuilder<'_, 'ctx> {
+         let strip_index = self.0.strips_buffer.len() as u32;
+-        let num_vertices_added = points.len();
+-
+-        self.add_vertices(points, strip_index)
+-            .ok_or_log_error_once();
++        let num_vertices_added = self
++            .add_vertices(points, strip_index)
++            .ok_or_log_error_once()
++            .unwrap_or(0);
+ 
+         self.create_strip_builder(1, num_vertices_added)
+     }
+@@ -300,15 +430,17 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         let old_strip_count = self.0.strips_buffer.len();
+ 
+         let num_strips_added = segments.len();
+-        let num_vertices_added = num_strips_added * 2;
++        let mut num_vertices_added = 0;
+ 
+         // It's tempting to assign the same strip to all vertices, after all they share
+         // color/radius/tag properties.
+         // However, if we don't assign different strip indices, we don't know when a strip (==segment) starts and ends.
+         // TODO(andreas): There's likely some low hanging fruit here to make this faster by collapsing into a single call to `add_vertices`.
+         for (strip_index, (a, b)) in std::iter::zip(old_strip_count as u32.., segments) {
+-            self.add_vertices([a, b].into_iter(), strip_index)
+-                .ok_or_log_error_once();
++            num_vertices_added += self
++                .add_vertices([a, b].into_iter(), strip_index)
++                .ok_or_log_error_once()
++                .unwrap_or(0);
+         }
+ 
+         self.create_strip_builder(num_strips_added, num_vertices_added)
+@@ -356,7 +488,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         let mut strip_index = self.0.strips_buffer.len() as u32;
+ 
+         // Bottom plus connection to top.
+-        self.add_vertices(
++        let mut num_vertices_added = self
++            .add_vertices(
+             [
+                 // bottom loop
+                 corners[0b000],
+@@ -374,7 +507,8 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+             .into_iter(),
+             strip_index,
+         )
+-        .ok_or_log_error_once();
++            .ok_or_log_error_once()
++            .unwrap_or(0);
+         strip_index += 1;
+ 
+         // remaining side edges.
+@@ -383,13 +517,14 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+             [corners[0b010], corners[0b110]],
+             [corners[0b011], corners[0b111]],
+         ] {
+-            self.add_vertices(line.into_iter(), strip_index)
+-                .ok_or_log_error_once();
++            num_vertices_added += self
++                .add_vertices(line.into_iter(), strip_index)
++                .ok_or_log_error_once()
++                .unwrap_or(0);
+             strip_index += 1;
+         }
+ 
+         let num_strips_added = 4;
+-        let num_vertices_added = 10 + 3 * 2;
+         self.create_strip_builder(num_strips_added, num_vertices_added)
+             .flags(LineDrawableBuilder::default_shape_flags())
+     }
+diff --git a/crates/ui_tools/re_renderer/src/renderer/lines.rs b/crates/ui_tools/re_renderer/src/renderer/lines.rs
+index 16351e9..49a3672 100644
+--- a/crates/ui_tools/re_renderer/src/renderer/lines.rs
++++ b/crates/ui_tools/re_renderer/src/renderer/lines.rs
+@@ -176,7 +176,8 @@ pub mod gpu_data {
+         pub depth_offset: f32,
+         pub triangle_cap_length_factor: f32,
+         pub triangle_cap_width_factor: f32,
+-        pub _padding: f32,
++        /// Bit 0: 3D content in a 2D camera view, through the view's lens.
++        pub flags: u32,
+ 
+         pub end_padding: [wgpu_buffer_types::PaddingRow; 16 - 6],
+     }
+@@ -335,6 +336,12 @@ pub struct LineBatchInfo {
+     /// This controls how wide the triangle/arrow-head is orthogonal to the line's direction.
+     /// (defaults to 2.0)
+     pub triangle_cap_width_factor: f32,
++
++    /// 3D content in a 2D camera view: the strip goes through the view's lens (`frame.lens`).
++    pub lens_warp: bool,
++
++    /// How segments are cut so the lens can bend them; set with `lens_warp`.
++    pub lens_subdivision: Option<crate::LensSubdivision>,
+ }
+ 
+ impl Default for LineBatchInfo {
+@@ -349,6 +356,8 @@ impl Default for LineBatchInfo {
+             depth_offset: 0,
+             triangle_cap_length_factor: 4.0,
+             triangle_cap_width_factor: 2.0,
++            lens_warp: false,
++            lens_subdivision: None,
+         }
+     }
+ }
+@@ -495,7 +504,7 @@ impl LineDrawData {
+                     depth_offset: batch_info.depth_offset as f32,
+                     triangle_cap_length_factor: batch_info.triangle_cap_length_factor,
+                     triangle_cap_width_factor: batch_info.triangle_cap_width_factor,
+-                    _padding: 0.0,
++                    flags: u32::from(batch_info.lens_warp),
+                     end_padding: Default::default(),
+                 }
+             }

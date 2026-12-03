@@ -15,7 +15,7 @@ import io
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import numpy as np
 import pyarrow as pa
@@ -24,6 +24,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float64, UInt8
+from lens_golden import lens_batches
 from PIL import Image
 
 from canonical_viewer.pixels import capture, spawn_viewer
@@ -48,6 +49,26 @@ OVERHANG_PX = 6
 """Screen pixels a line or point centred on the image border may reach past it (half its width plus antialiasing)."""
 
 
+class KeypointPair(TypedDict):
+    """One keypoint connection of an ``AnnotationContext`` class."""
+
+    keypoint0: int
+    keypoint1: int
+
+
+class ClassDescription(TypedDict):
+    """The ``class_description`` of an ``AnnotationContext`` entry (only the field read here)."""
+
+    keypoint_connections: list[KeypointPair]
+
+
+class AnnotationClass(TypedDict):
+    """One ``AnnotationContext`` entry, as pyarrow's ``as_py()`` gives it."""
+
+    class_id: int
+    class_description: ClassDescription
+
+
 def slice_chunks() -> list[rrc.Chunk]:
     """Camera 2, the keypoints and their shipped projection, from the published base, pose and projections layers."""
     wanted: dict[str, list[str]] = {"base": ["/", "/world/rig_00", CAM, PINHOLE], "pose": [XYZ], "projections": [UV]}
@@ -62,20 +83,12 @@ def write_scene(
 ) -> None:
     """The slice, camera 2's lens contract (``double_sphere``, ``[xi, alpha]``; fx fy cx cy are already its ``Pinhole``'s)
     and one camera view, in one file."""
-    recording = rr.RecordingStream("dataforge", recording_id=SEGMENT)
+    recording: rr.RecordingStream = rr.RecordingStream("dataforge", recording_id=SEGMENT)
     recording.save(path)
     rr.send_chunks(chunks, recording=recording)
-    model = "simplecv.components.DistortionModel"
-    coefficients = "simplecv.components.DistortionCoefficients"
-    lens: list[rr.AnyBatchValue] = [
-        rr.AnyBatchValue(rr.ComponentDescriptor(model, component_type=model), pa.array(["double_sphere"])),
-        rr.AnyBatchValue(
-            rr.ComponentDescriptor(coefficients, component_type=coefficients), pa.array([ds_coefficients[4:6]], type=pa.list_(pa.float32()))
-        ),
-    ]
-    recording.log(PINHOLE, [rr.DescribedComponentBatch(batch, batch.component_descriptor()) for batch in lens], static=True)
+    recording.log(PINHOLE, lens_batches("double_sphere", ds_coefficients[4:6]), static=True)
     # The camera's image, black: a real pane shows the video here, and the lens drawings must stay above it.
-    black = io.BytesIO()
+    black: io.BytesIO = io.BytesIO()
     Image.new("L", (WIDTH, HEIGHT)).save(black, format="PNG")
     recording.log(IMAGE, rr.EncodedImage(contents=black.getvalue(), media_type="image/png"), static=True)
     if extra is not None:
@@ -88,15 +101,15 @@ def shipped(chunks: list[rrc.Chunk]) -> tuple[list[float], dict[int, Float64[np.
     """Camera 2's ``ds_coefficients``, its shipped keypoint pixels at ``FRAME`` by keypoint id, and the skeleton's
     keypoint connections (the recording's ``AnnotationContext``, class 0)."""
 
-    def static_cell(entity: str, column: str) -> Any:  # pyarrow `as_py()`
+    def static_cell(entity: str, column: str) -> pa.Scalar:
         return next(
-            chunk.to_record_batch().column(column)[0].as_py()
+            chunk.to_record_batch().column(column)[0]
             for chunk in chunks
             if chunk.entity_path == entity and chunk.is_static and column in chunk.to_record_batch().schema.names
         )
 
-    ds: list[float] = static_cell(CAM, "ds_coefficients")[0]
-    classes: list[dict] = static_cell("/", "AnnotationContext:context")[0]
+    ds: list[float] = static_cell(CAM, "ds_coefficients").as_py()[0]
+    classes: list[AnnotationClass] = static_cell("/", "AnnotationContext:context").as_py()[0]
     connections: list[tuple[int, int]] = [
         (pair["keypoint0"], pair["keypoint1"])
         for entry in classes
@@ -109,7 +122,7 @@ def shipped(chunks: list[rrc.Chunk]) -> tuple[list[float], dict[int, Float64[np.
         if FRAME in frames:
             row: int = frames.index(FRAME)
             uv: Float64[np.ndarray, "n 2"] = np.array(batch.column("Points2D:positions")[row].as_py(), dtype=np.float64)
-            ids: list[int] = static_cell(UV, "Points2D:keypoint_ids")
+            ids: list[int] = static_cell(UV, "Points2D:keypoint_ids").as_py()
             return ds, {kp: xy for kp, xy in zip(ids, uv, strict=True) if np.isfinite(xy).all()}, connections
     raise AssertionError(f"{UV} has no frame {FRAME}")
 
@@ -201,3 +214,65 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
         | (rows > corners[1, 1] + OVERHANG_PX)
     )
     assert int((wide & outside)[60:].sum()) == 0, f"{int((wide & outside)[60:].sum())} lens pixels drawn outside the image"
+
+
+A101_LAYERS = Path("/mnt/nas/datasets/dataforge-assembly101-rrd")
+A101_SEGMENT = "assembly101__nusar-2021_action_both_9011-a01_9011_user_id_2021-02-01_153724"
+A101_RIG = "/world/rig_08"
+A101_CAM = f"{A101_RIG}/cam_00"
+A101_FRAME = 13180
+A101_REFERENCE = Path(__file__).resolve().parents[2] / "lens-viewer/target/assembly101_golden.rrd"
+"""Frame 13180's hand keypoints through simplecv's ``project_fisheye62`` (the writer's code), as the static ``Points2D``
+``<pinhole>/writer_projection``: written by the dataforge task ``lens-viewer-golden-reference`` (simplecv is not in this
+environment)."""
+
+
+def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A second dataset and model: Assembly101's ego camera logs a Fisheye62 lens (``kannala_brandt`` with k5 k6 p1 p2).
+    Its 2D keypoints are human annotations, so the reference is the writer's projection of the 3D keypoints."""
+    missing: list[str] = [layer for layer in ("base", "hand_pose") if not (A101_LAYERS / layer / f"{A101_SEGMENT}.rrd").is_file()]
+    if missing:
+        pytest.skip(f"Assembly101 layers {', '.join(missing)} of {A101_SEGMENT} are not under {A101_LAYERS} (NAS)")
+    if not A101_REFERENCE.is_file():
+        pytest.skip(f"{A101_REFERENCE} is missing: run `pixi run -e dataforge lens-viewer-golden-reference` (NAS)")
+    pinhole: str = f"{A101_CAM}/pinhole"
+    writer: list[rrc.Chunk] = rrc.RrdReader(A101_REFERENCE).stream().filter(content=[f"{pinhole}/writer_projection"]).to_chunks()
+    chunks: list[rrc.Chunk] = (
+        rrc.RrdReader(A101_LAYERS / "base" / f"{A101_SEGMENT}.rrd").stream().filter(content=["/", A101_RIG, A101_CAM, pinhole]).to_chunks()
+    )
+    chunks += rrc.RrdReader(A101_LAYERS / "hand_pose" / f"{A101_SEGMENT}.rrd").stream().filter(content=[XYZ]).to_chunks()
+    resolution: list[float] = next(
+        c.to_record_batch().column("Pinhole:resolution")[0].as_py()
+        for c in chunks
+        if c.entity_path == pinhole and c.is_static and "Pinhole:resolution" in c.to_record_batch().schema.names
+    )
+    width, height = (float(v) for v in np.asarray(resolution, dtype=np.float64).reshape(-1)[:2])
+    # The writer's convention puts pixel centres at integers; Rerun draws pixel i over [i, i + 1].
+    reference: Float64[np.ndarray, "n 2"] = np.asarray(writer[0].to_record_batch().column("Points2D:positions")[0].as_py(), dtype=np.float64) + 0.5
+    assert len(reference) >= 15, len(reference)
+
+    black_png: io.BytesIO = io.BytesIO()
+    Image.new("L", (int(width), int(height))).save(black_png, format="PNG")
+    black: str = f"{pinhole}/black"
+    bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, width], y_range=[0.0, height])
+    view: rrb.Spatial2DView = rrb.Spatial2DView(
+        origin=pinhole, contents=[black, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}
+    )
+    path: Path = tmp_path / "a101-lens.rrd"
+    recording: rr.RecordingStream = rr.RecordingStream("dataforge", recording_id=A101_SEGMENT)
+    recording.save(path)
+    rr.send_chunks(chunks, recording=recording)
+    recording.log(black, rr.EncodedImage(contents=black_png.getvalue(), media_type="image/png"), static=True)
+    recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    recording.flush()
+    with spawn_viewer(canonical_viewer, tmp_path / "a101-lens-state") as viewer:
+        viewer.open(str(path))
+        deadline: float = time.monotonic() + 60.0
+        while (state := viewer.get_state()).loading or state.active_recording is None:
+            assert time.monotonic() < deadline, "the scene did not load"
+            time.sleep(0.1)
+        viewer.set_time("frame_index", sequence=A101_FRAME, play_state="paused")
+        # Stock may place no keypoint in the image: a stable blank capture is a result, not an error.
+        lens: Bool[np.ndarray, "h w"] = lit(capture(viewer, view, tmp_path / "a101-lens.png", blank_ok=True))
+    screen: Float64[np.ndarray, "n 2"] = to_screen(reference, lens.shape, size=(width, height))
+    assert hits(lens, screen) >= 0.95

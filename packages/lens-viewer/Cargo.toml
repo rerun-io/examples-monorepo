@@ -10,8 +10,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-# Component slices as typed batches (Color, Radius), as the stock visualizers cast them.
-bytemuck = "1"
 canonical-viewer-extension.workspace = true
 # Rerun 0.44 is on glam 0.33.
 glam = "0.33"
@@ -19,7 +17,6 @@ kornia-staging-3d.workspace = true
 re_byte_size.workspace = true
 # 0.44's math crate (a crates.io release; the Rerun tag does not carry it).
 re_math = "0.33.0"
-re_query.workspace = true
 re_tracing.workspace = true
 re_viewer.workspace = true
 thiserror = "2"

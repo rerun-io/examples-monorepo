@@ -9,34 +9,64 @@
 
 use canonical_viewer_extension::Extension;
 use re_viewer::external::re_sdk_types::{self, View as _};
+use re_viewer::external::re_view_spatial::ViewLens;
 
+#[cfg(test)]
+#[path = "../tests/common/calibrations.rs"]
+mod calibrations;
 mod camera;
 pub mod contract;
-pub mod segment;
 mod surface;
 mod visualizers;
 
 pub const EXTENSION: Extension = Extension {
     name: "lens",
     device_needs: None,
-    // Stock gives a camera's axes half its image-plane distance only for its own frustum visualizer; ours too.
-    replaces_fallbacks: &[("3D", "TransformAxes3D:axis_length")],
+    replaces_fallbacks: &[],
     register,
 };
 
 /// The lens of a 2D view's camera: for the renderer (3D content drawn into the view goes through it on the GPU), and
 /// on the CPU for the view's labels and hover marker.
+///
+/// Rerun asks for it from the view's UI and from each 3D visualizer that draws into the view, so the answer is
+/// computed once per frame for each view frame, origin and query time ([`ViewLensCache`]).
 fn view_lens(
     ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
     query: &re_viewer::external::re_chunk_store::LatestAtQuery,
     frame: re_sdk_types::TransformFrameIdHash,
     origin: &re_viewer::external::re_log_types::EntityPath,
-) -> Option<re_viewer::external::re_view_spatial::ViewLens> {
+) -> Option<ViewLens> {
+    let key = (frame, origin.hash(), query.clone());
+    let store = &ctx.viewer_ctx.store_context;
+    if let Some(Some(lens)) =
+        store.memoizer_read(|cache: &ViewLensCache| cache.0.get(&key).cloned())
+    {
+        return lens;
+    }
+    let lens = compute_view_lens(ctx, query, frame, origin);
+    store.memoizer(|cache: &mut ViewLensCache| cache.0.insert(key, lens.clone()));
+    lens
+}
+
+fn compute_view_lens(
+    ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
+    query: &re_viewer::external::re_chunk_store::LatestAtQuery,
+    frame: re_sdk_types::TransformFrameIdHash,
+    origin: &re_viewer::external::re_log_types::EntityPath,
+) -> Option<ViewLens> {
     let entity = camera::pinhole_entity(ctx, query, frame, origin)?;
-    let camera = camera::camera(ctx, query, &entity, None)?.ok()?;
+    let camera = match camera::camera(ctx, query, &entity)? {
+        Ok(camera) => camera,
+        Err(err) => {
+            // The view then draws as a plain pinhole; say why, once.
+            re_viewer::external::re_log::warn_once!("lens-viewer: {err}");
+            return None;
+        }
+    };
     let [intrinsics, size_model, p0, p1, p2, p3, p4] = camera.lens.gpu(camera.size)?;
     let lens = camera.lens;
-    Some(re_viewer::external::re_view_spatial::ViewLens {
+    Some(ViewLens {
         gpu: re_viewer::external::re_renderer::GpuLens {
             intrinsics,
             size_model,
@@ -48,14 +78,56 @@ fn view_lens(
     })
 }
 
+/// Each 2D view's lens this frame, by view frame, origin and query: cleared every frame and on every store change.
+#[derive(Default)]
+struct ViewLensCache(
+    std::collections::HashMap<
+        (
+            re_sdk_types::TransformFrameIdHash,
+            re_viewer::external::re_log_types::EntityPathHash,
+            re_viewer::external::re_chunk_store::LatestAtQuery,
+        ),
+        Option<ViewLens>,
+    >,
+);
+
+impl re_viewer::external::re_viewer_context::Cache for ViewLensCache {
+    fn name(&self) -> &'static str {
+        "LensViewLensCache"
+    }
+
+    fn begin_frame(&mut self) {
+        self.0.clear();
+    }
+
+    fn purge_memory(&mut self) {
+        self.0.clear();
+    }
+
+    fn on_store_events(
+        &mut self,
+        _events: &[&re_viewer::external::re_chunk_store::ChunkStoreEvent],
+        _entity_db: &re_viewer::external::re_entity_db::EntityDb,
+    ) {
+        self.0.clear();
+    }
+}
+
+impl re_byte_size::MemUsageTreeCapture for ViewLensCache {
+    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
+        re_byte_size::MemUsageTree::Bytes((self.0.len() * size_of::<ViewLens>()) as u64)
+    }
+}
+
 fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     re_viewer::external::re_view_spatial::set_lens_provider(view_lens);
+    // Stock gives a camera's axes half its image-plane distance only when it draws the camera; LensFrustum's too.
+    re_viewer::external::re_view_spatial::set_extra_camera_visualizers(vec![
+        <visualizers::LensFrustum as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+    ]);
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
-        |registrator| {
-            visualizers::register_axis_length(registrator);
-            registrator.register_visualizer::<visualizers::LensFrustum>()
-        },
+        |registrator| registrator.register_visualizer::<visualizers::LensFrustum>(),
     )?;
     Ok(())
 }

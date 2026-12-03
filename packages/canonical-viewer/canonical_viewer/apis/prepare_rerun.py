@@ -38,8 +38,15 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.44.0-proxy-slow-reader.patch",
     # Extension visualizers report their 3D bounds (scene framing, double-click focus), as the built-in ones do.
     "patches/re_view_spatial-0.44.0-export-visualizer-data.patch",
-    # 3D content in a 2D camera view goes through the camera's lens in the point and line shaders (lens extension).
-    "patches/rerun-0.44.0-lens-2d.patch",
+    # The lens extension: 3D content in a 2D camera view goes through the camera's lens on the GPU, in six small
+    # parts (each patch's header says what it does and what it needs): the lens in the frame uniform and its shader
+    # functions, then points, lines and meshes, then the spatial view's hook and the stock 3D visualizers.
+    "patches/re_renderer-0.44.0-lens-uniform.patch",
+    "patches/re_renderer-0.44.0-lens-points.patch",
+    "patches/re_renderer-0.44.0-lens-lines.patch",
+    "patches/re_renderer-0.44.0-lens-meshes.patch",
+    "patches/re_view_spatial-0.44.0-lens-hook.patch",
+    "patches/re_view_spatial-0.44.0-lens-visualizers.patch",
     # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
     "patches/rerun-0.44.0-headless-render-every-step.patch",
 )

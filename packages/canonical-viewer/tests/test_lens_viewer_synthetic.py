@@ -17,11 +17,11 @@ import math
 from pathlib import Path
 
 import numpy as np
-import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 from jaxtyping import Bool, Float64, Int64, UInt8
+from lens_golden import field_limit, lens_batches
 from PIL import Image
 
 from canonical_viewer.pixels import capture, spawn_viewer
@@ -32,22 +32,12 @@ SIZE = 200
 F = 50.0
 C = 99.5
 """Calibration principal point (pixel centres at integers): the image centre, (100, 100) in Rerun coordinates."""
-MODEL = "simplecv.components.DistortionModel"
-COEFFICIENTS = "simplecv.components.DistortionCoefficients"
 RED, BLUE, GREEN, WHITE = (255, 0, 0), (0, 0, 255), (0, 255, 0), (255, 255, 255)
 SHORT = "/world/short"
 SIZED = "/world/sized"
 OVERRIDDEN = "/world/overridden"
 TRAIL = "/world/trail"
 WIDE = "/world/wide"
-
-
-def lens_batches(model: str, coefficients: list[float]) -> list[rr.DescribedComponentBatch]:
-    values: list[rr.AnyBatchValue] = [
-        rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array([model])),
-        rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([coefficients], type=pa.list_(pa.float32()))),
-    ]
-    return [rr.DescribedComponentBatch(value, value.component_descriptor()) for value in values]
 
 
 def black_png() -> bytes:
@@ -323,12 +313,6 @@ def test_a_plain_pinhole_and_the_legacy_msd_radius_carry_the_field_limit(canonic
     - "legacy": MSD's distortion_valid_radius tan(30 degrees) on the camera node above the pinhole: 20 drawn, 40 not;
     - "both": the radius tan(30 degrees) above and MaxHalfFieldAngle 45 degrees on the pinhole: the component wins over
       the legacy radius, so 40 is drawn too."""
-    angle_component: str = "simplecv.components.MaxHalfFieldAngle"
-
-    def field_limit(radians: float) -> list[rr.DescribedComponentBatch]:
-        value = rr.AnyBatchValue(rr.ComponentDescriptor(angle_component, component_type=angle_component), pa.array([radians], type=pa.float64()))
-        return [rr.DescribedComponentBatch(value, value.component_descriptor())]
-
     near, far = math.radians(20.0), math.radians(40.0)
     points: Float64[np.ndarray, "2 3"] = np.array([[math.sin(a), 0.0, math.cos(a)] for a in (near, far)])
     cameras: list[str] = ["cap", "legacy", "both"]
@@ -625,22 +609,20 @@ def test_the_hover_ray_follows_the_lens_ray_through_the_hovered_pixel(canonical_
     assert not misses, "\n".join(misses)
 
 
-def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_viewer: Path, tmp_path: Path) -> None:
-    """Three keypoints in a row, joined by their annotation connections, drawn through the lens. Hovering the middle
-    keypoint must pick that keypoint (instance 1), not the connection line over it, and outline it, as stock does for
-    2D keypoints; a click selects the same keypoint."""
-    from canonical_viewer.pixels import ViewerUi
+KEYPOINTS = "/world/points"
 
-    points = "/world/points"
+
+def keypoint_scene(path: Path, name: str) -> None:
+    """Three green keypoints in a row at 1 m, joined by blue annotation connections (0-1, 1-2), drawn through the lens
+    in a 2D pane of the lens camera over its black image."""
     pane = rrb.Spatial2DView(
         origin="/world/cam",
-        contents=["/world/cam/image", points],
+        contents=["/world/cam/image", KEYPOINTS],
         background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("Points3D")},
+        overrides={KEYPOINTS: rrb.Visualizer("Points3D")},
     )
-    scene: Path = tmp_path / "pick.rrd"
-    rec = rr.RecordingStream("lens-pick", recording_id="lens-pick")
-    rec.save(scene)
+    rec = rr.RecordingStream(name, recording_id=name)
+    rec.save(path)
     rec.log(
         "/",
         rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=0, color=[0, 0, 255]), keypoint_connections=[(0, 1), (1, 2)])]),
@@ -650,30 +632,46 @@ def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_vie
     rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
     rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
     rec.log(
-        points,
+        KEYPOINTS,
         rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], class_ids=[0], keypoint_ids=[0, 1, 2], colors=[[0, 255, 0]], radii=[-4.0]),
         static=True,
     )
     rec.send_blueprint(rrb.Blueprint(pane, collapse_panels=True))
     rec.flush()
 
+
+def green_pixels(pixels: UInt8[np.ndarray, "h w 3"]) -> tuple[Int64[np.ndarray, " n"], Int64[np.ndarray, " n"]]:
+    """(rows, columns) of the green keypoint pixels below the top bar."""
+    green: Bool[np.ndarray, "h w"] = (pixels[..., 1] > 200) & (pixels[..., 0] < 80) & (pixels[..., 2] < 80)
+    green[:70] = False
+    return np.nonzero(green)
+
+
+def test_hovering_a_lens_keypoint_picks_and_outlines_that_keypoint(canonical_viewer: Path, tmp_path: Path) -> None:
+    """Three keypoints in a row, joined by their annotation connections, drawn through the lens. Hovering the middle
+    keypoint must pick that keypoint (instance 1), not the connection line over it, and outline it, as stock does for
+    2D keypoints; a click selects the same keypoint."""
+    from canonical_viewer.pixels import ViewerUi
+
+    scene: Path = tmp_path / "pick.rrd"
+    keypoint_scene(scene, "lens-pick")
     with spawn_viewer(canonical_viewer, tmp_path / "pick-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
         viewer.open(str(scene))
         capture(viewer, None, tmp_path / "pick-0.png")
         away: UInt8[np.ndarray, "h w 3"] = ui.hover(5.0, 600.0, tmp_path / "pick-away.png")
         # The middle keypoint: the green dot nearest the window's centre (the view sits below the top bar).
-        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80) & (away[..., 2] < 80)
-        green[:70] = False
-        gy, gx = np.nonzero(green)
+        gy, gx = green_pixels(away)
         assert len(gx) > 0, "no keypoints drawn"
-        nearest: Bool[np.ndarray, "n"] = np.hypot(gx - np.median(gx), gy - np.median(gy)) < 8
+        nearest: Bool[np.ndarray, " n"] = np.hypot(gx - np.median(gx), gy - np.median(gy)) < 8
         middle: Float64[np.ndarray, "2"] = np.array([gx[nearest].mean(), gy[nearest].mean()])
         on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(middle[0]), float(middle[1]), tmp_path / "pick-on.png")
-        selected: list[str] = ui.click(float(middle[0]), float(middle[1]), viewer, expect="/world/points[1]")
+        selected: list[str] = ui.click(float(middle[0]), float(middle[1]), viewer, expect=f"{KEYPOINTS}[1]")
 
     assert any("instance=1" in item for item in selected), f"the click picked {selected}, not keypoint 1"
-    x, y = (int(round(c)) for c in middle)
-    ring = np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(int) - away[y - 12 : y + 13, x - 12 : x + 13].astype(int)).sum(axis=2) > 40
+    x, y = (round(float(c)) for c in middle)
+    ring: Bool[np.ndarray, "25 25"] = (
+        np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(np.int64) - away[y - 12 : y + 13, x - 12 : x + 13].astype(np.int64)).sum(axis=2) > 40
+    )
     ring[9:16, 9:16] = False  # the pointer itself
     assert ring.sum() > 10, "hovering the keypoint draws no outline around it"
 
@@ -683,56 +681,31 @@ def test_hovering_a_keypoint_connection_highlights_the_whole_entity(canonical_vi
     outline every keypoint, not report keypoint 0 (lines have no instance of their own)."""
     from canonical_viewer.pixels import ViewerUi
 
-    points = "/world/points"
-    pane = rrb.Spatial2DView(
-        origin="/world/cam",
-        contents=["/world/cam/image", points],
-        background=[0, 0, 0],
-        overrides={points: rrb.Visualizer("Points3D")},
-    )
     scene: Path = tmp_path / "line.rrd"
-    rec = rr.RecordingStream("lens-line", recording_id="lens-line")
-    rec.save(scene)
-    rec.log(
-        "/",
-        rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=0, color=[0, 0, 255]), keypoint_connections=[(0, 1), (1, 2)])]),
-        static=True,
-    )
-    rec.log("/world/cam", rr.Pinhole(focal_length=F, principal_point=[C, C], width=SIZE, height=SIZE), static=True)
-    rec.log("/world/cam", lens_batches("kannala_brandt", [0.0] * 4), static=True)
-    rec.log("/world/cam/image", rr.EncodedImage(contents=black_png(), media_type="image/png"), static=True)
-    rec.log(
-        points,
-        rr.Points3D([[-0.3, 0.0, 1.0], [0.0, 0.0, 1.0], [0.3, 0.0, 1.0]], class_ids=[0], keypoint_ids=[0, 1, 2], colors=[[0, 255, 0]], radii=[-4.0]),
-        static=True,
-    )
-    rec.send_blueprint(rrb.Blueprint(pane, collapse_panels=True))
-    rec.flush()
-
+    keypoint_scene(scene, "lens-line")
     with spawn_viewer(canonical_viewer, tmp_path / "line-state") as viewer, ViewerUi(canonical_viewer, viewer) as ui:
         viewer.open(str(scene))
         capture(viewer, None, tmp_path / "line-0.png")
         away: UInt8[np.ndarray, "h w 3"] = ui.hover(5.0, 600.0, tmp_path / "line-away.png")
-        green: Bool[np.ndarray, "h w"] = (away[..., 1] > 200) & (away[..., 0] < 80) & (away[..., 2] < 80)
-        green[:70] = False
-        gy, gx = np.nonzero(green)
+        gy, gx = green_pixels(away)
         # Centres of the three dots, left to right (a dot's first pixel is its top edge, off the line).
         dots: list[Float64[np.ndarray, "2"]] = []
         for i in np.argsort(gx):
             if not dots or abs(gx[i] - dots[-1][0]) > 12:
-                near: Bool[np.ndarray, "n"] = (np.abs(gx - gx[i]) < 12) & (np.abs(gy - gy[i]) < 12)
+                near: Bool[np.ndarray, " n"] = (np.abs(gx - gx[i]) < 12) & (np.abs(gy - gy[i]) < 12)
                 dots.append(np.array([gx[near].mean(), gy[near].mean()], dtype=np.float64))
         assert len(dots) == 3, f"{len(dots)} keypoints drawn, not 3"
         between: Float64[np.ndarray, "2"] = (dots[0] + dots[1]) / 2.0  # on the connection line, away from both keypoints
         on: UInt8[np.ndarray, "h w 3"] = ui.hover(float(between[0]), float(between[1]), tmp_path / "line-on.png")
-        selected: list[str] = ui.click(float(between[0]), float(between[1]), viewer, expect="/world/points")
+        selected: list[str] = ui.click(float(between[0]), float(between[1]), viewer, expect=KEYPOINTS)
 
-    assert any("/world/points" in item and "instance=None" in item for item in selected), (
+    assert any(KEYPOINTS in item and "instance=None" in item for item in selected), (
         f"the click on the line selected {selected}, not the whole keypoint entity"
     )
-    far: Float64[np.ndarray, "2"] = dots[2]
-    x, y = (int(round(c)) for c in far)
-    ring = np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(int) - away[y - 12 : y + 13, x - 12 : x + 13].astype(int)).sum(axis=2) > 40
+    x, y = (round(float(c)) for c in dots[2])
+    ring: Bool[np.ndarray, "25 25"] = (
+        np.abs(on[y - 12 : y + 13, x - 12 : x + 13].astype(np.int64) - away[y - 12 : y + 13, x - 12 : x + 13].astype(np.int64)).sum(axis=2) > 40
+    )
     assert ring.sum() > 10, "hovering the line does not outline the far keypoint (the whole entity)"
 
 
