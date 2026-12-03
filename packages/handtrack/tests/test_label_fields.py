@@ -69,3 +69,63 @@ def test_a_table_without_any_mesh_reads_as_meshless_at_the_topology_size() -> No
     for column in (mesh, absent):
         values, ok = rows.columns[column]
         assert values.shape == (3, 4, 3) and np.isnan(values).all() and not ok.any()
+
+
+def test_keynet_windows_scale_with_the_tracker_step() -> None:
+    from handtrack.data.label_fields import keynet_window, window_reach
+
+    assert keynet_window("dataforge-umetrack") == keynet_window("gsi-six-view") == (-20, -2, -1, 0)
+    assert keynet_window("dataforge-show3d") == (-40, -4, -2, 0)  # SHOW3D runs at 60 Hz: a 30 Hz tracker step is 2 frames
+    assert (window_reach("dataforge-umetrack"), window_reach("dataforge-show3d"), window_reach("gsi-six-view")) == (20, 40, 20)
+
+
+def _show3d_sample(frame: int, rows: dict[int, float | None]) -> dict:
+    """A SHOW3D sample at ``frame`` as the dataloader hands it over: the headset pose at the frame, the hand columns on the window
+    (-40, -4, -2, 0). ``rows``: window frame -> the left wrist's x (None: no row there); the right hand never has a pose."""
+    from handtrack.data.catalog import SHOW3D_LAYOUT, hand_columns
+
+    columns = hand_columns(SHOW3D_LAYOUT)
+    empty = np.zeros(0, dtype=np.float32)
+    window = [frame - 40, frame - 4, frame - 2, frame]
+    left: dict[str, list[np.ndarray]] = {c: [] for c in columns.keynet_windowed()}
+    for at in window:
+        x = rows.get(at)
+        values = (np.ones(1), np.zeros(22), np.array([0.0, 0.0, 0.0, 1.0]), np.array([x if x is not None else 0.0, 0.0, 0.4]))
+        for side in range(2):
+            for column, value in zip((columns.confidence[side], columns.joint_angles[side], columns.wrist_rotation[side], columns.wrist_translation[side]), values, strict=True):
+                left[column].append(value.astype(np.float32) if side == 0 and x is not None else empty)
+    return {columns.rig_rotation: (np.eye(3, dtype=np.float32).reshape(-1),), columns.rig_translation: (np.zeros(3, dtype=np.float32),),
+            **{column: tuple(values) for column, values in left.items()}}
+
+
+def test_show3d_priors_read_the_frames_two_four_and_forty_back_from_the_fetched_rows() -> None:
+    import torch
+
+    from handtrack.data.catalog import SHOW3D_LAYOUT, hand_columns
+    from handtrack.data.keynet_rerun import hand_model_sample_truth
+    from handtrack.data.label_fields import HandStatics
+    from handtrack.geometry.camera import CameraRig
+    from handtrack.geometry.letterbox import letterbox_for
+    from handtrack.hand.pose import generic_hand_model
+
+    rig = CameraRig(names=("/world/rig_01/cam_00",), image_size=torch.tensor([[640.0, 480.0]]), cam_from_rig=torch.eye(4)[None],
+                    focal=torch.tensor([[300.0, 300.0]]), principal=torch.tensor([[320.0, 240.0]]), fisheye62=None)
+    statics = HandStatics(rig, (letterbox_for(640, 480),), (0.0,), generic_hand_model())
+    columns = hand_columns(SHOW3D_LAYOUT)
+
+    def truth(rows: dict[int, float | None], frame: int = 100):
+        return hand_model_sample_truth("dataforge-show3d", columns, statics, [frame], [_show3d_sample(frame, rows)])
+
+    # The wrist moves 1 mm per frame: extrapolating from frames 98 and 96 lands on frame 100 exactly; the stale prior is frame 60.
+    moving = {at: 0.001 * at - 0.1 for at in (60, 96, 98, 100)}
+    full = truth(moving)
+    assert full.priors.extrapolated_valid[0, 0] and full.priors.stale_valid[0, 0] and not full.priors.extrapolated_valid[0, 1]
+    torch.testing.assert_close(full.priors.extrapolated.points_cam[0, :, 0], full.truth.points_cam[0, :, 0], atol=1e-6, rtol=0)
+    sixty = truth({at: 0.001 * 60 - 0.1 for at in (20, 56, 58, 60)}, frame=60)  # frame 60's own projection
+    torch.testing.assert_close(full.priors.stale.points_cam[0, :, 0], sixty.truth.points_cam[0, :, 0], atol=1e-6, rtol=0)
+    # Without frame 96 the prior is frame 98 as it is; without frame 98 there is none; a step of 1 frame would find neither.
+    without_96 = truth(moving | {96: None})
+    assert without_96.priors.extrapolated_valid[0, 0]
+    assert not torch.allclose(without_96.priors.extrapolated.points_cam[0, :, 0], full.truth.points_cam[0, :, 0], atol=1e-4)
+    assert not truth(moving | {98: None}).priors.extrapolated_valid[0, 0]
+    assert not truth(moving | {60: None}).priors.stale_valid[0, 0]

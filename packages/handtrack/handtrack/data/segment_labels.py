@@ -9,6 +9,7 @@ Everything here runs on the device of its inputs; the stream computes it on CPU 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+import numpy as np
 import torch
 from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
@@ -224,17 +225,19 @@ def trusted_poses(timeline: HandRows) -> Bool[Tensor, "f 2"]:
     return timeline.has_pose & (timeline.confidence > SHOW3D_CONFIDENCE_THRESHOLD)
 
 
-def keypoint_priors(timeline: HandRows, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], tracker_step: int) -> KeypointPriors:
-    """The extrapolated and the stale ground-truth priors for the given rows."""
+def keypoint_priors(timeline: HandRows, rig: CameraRig, letterboxes: Sequence[Letterbox], rows: Int64[ndarray, "k"], tracker_step: int,
+                    frames: Int64[ndarray, "f"] | None = None) -> KeypointPriors:
+    """The extrapolated and the stale ground-truth priors for the given rows. ``frames``: each row's ``frame_index`` (strictly
+    increasing, gaps allowed: the dataloader's window rows); None: one row per frame (a whole timeline)."""
     trusted: Bool[Tensor, "f 2"] = trusted_poses(timeline)
-    frames: int = trusted.shape[0]
+    row_frames: Int64[ndarray, "f"] = np.arange(trusted.shape[0], dtype=np.int64) if frames is None else frames
     index: Int64[Tensor, "k"] = torch.from_numpy(rows)
 
     def lookup(offset: int) -> tuple[Int64[Tensor, "k"], Bool[Tensor, "k 2"]]:
-        source: Int64[Tensor, "k"] = index - offset
-        inside: Bool[Tensor, "k"] = (source >= 0) & (source < frames)
-        clamped: Int64[Tensor, "k"] = source.clamp(0, frames - 1)
-        return clamped, trusted[clamped] & inside[:, None]
+        wanted: Int64[ndarray, "k"] = row_frames[rows] - offset
+        found: Int64[ndarray, "k"] = np.minimum(np.searchsorted(row_frames, wanted), len(row_frames) - 1)
+        source: Int64[Tensor, "k"] = torch.from_numpy(found)
+        return source, trusted[source] & torch.from_numpy(row_frames[found] == wanted)[:, None]
 
     previous_rows, previous_valid = lookup(tracker_step)
     before_rows, before_valid = lookup(2 * tracker_step)

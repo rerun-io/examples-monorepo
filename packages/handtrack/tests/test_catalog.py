@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -20,6 +22,7 @@ from handtrack.data.catalog import (
     bool_rows,
     camera_angles,
     column_major_3x3,
+    hand_columns,
     hand_timeline,
     layout_for,
     list_rows,
@@ -28,7 +31,6 @@ from handtrack.data.catalog import (
     rotation_from_quaternion_xyzw,
     segment_infos,
     select_split,
-    timeline_columns,
 )
 from handtrack.hand.pose import GENERIC_HAND_MODEL
 
@@ -153,15 +155,14 @@ def test_read_rig_from_statics() -> None:
         read_rig(_statics(fisheye=True, relation=1), info)
 
 
-@pytest.mark.parametrize("missing_confidence", [False, True])
-def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
-    info: SegmentInfo = SegmentInfo(UMETRACK, "s", "real", "separate_hand", "training", "user_00", 3, 30)
+def _umetrack_timeline_columns() -> dict[str, pa.Array]:
+    """Three UmeTrack label rows: the headset tracked on the first only, the left hand posed with confidence 1, the right absent."""
     frames: int = 3
     quaternion: list[float] = [0.0, 0.0, 0.0, 1.0]
-    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_000_000, 66_000_000], type=pa.duration("ns")), "frame_index": pa.array([0, 1, 2], pa.int64())}
+    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_000_000, 66_000_000], type=pa.duration("ns"))}
     four = pa.list_(pa.list_(pa.float32(), 4))
     three = pa.list_(pa.list_(pa.float32(), 3))
-    names: list[str] = timeline_columns(UMETRACK_LAYOUT)
+    names: list[str] = hand_columns(UMETRACK_LAYOUT).all()
     columns[names[0]] = pa.array([[quaternion], [quaternion], [[np.nan] * 4]], type=four)
     columns[names[1]] = pa.array([[[0.0, 0.0, 0.0]]] * frames, type=three)
     columns[names[2]] = pa.array([[False], [True], [False]], type=pa.list_(pa.bool_()))
@@ -171,6 +172,17 @@ def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
         columns[f"{base}/joint_angles:joint_angles"] = pa.array([[[0.1] * 22] if present else []] * frames, type=pa.list_(pa.list_(pa.float32(), 22)))
         columns[f"{base}/wrist:Transform3D:quaternion"] = pa.array([[quaternion] if present else None] * frames, type=four)
         columns[f"{base}/wrist:Transform3D:translation"] = pa.array([[[0.0, 0.0, 0.3]] if present else None] * frames, type=three)
+    return columns
+
+
+UMETRACK_INFO: SegmentInfo = SegmentInfo(UMETRACK, "s", "real", "separate_hand", "training", "user_00", 3, 30)
+
+
+@pytest.mark.parametrize("missing_confidence", [False, True])
+def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
+    info: SegmentInfo = UMETRACK_INFO
+    frames: int = 3
+    columns: dict[str, pa.Array] = _umetrack_timeline_columns()
     if missing_confidence:
         columns["/world/gt/hands/left/confidence:Scalars:scalars"] = pa.array([None] * frames, type=pa.list_(pa.float64()))
     timeline = hand_timeline(pa.table(columns), _statics(fisheye=True), info)
@@ -186,6 +198,21 @@ def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
         assert torch.isnan(timeline.confidence[:, 0]).all()
         labels = segment_labels(timeline, rig, letterboxes, np.arange(frames, dtype=np.int64), False)
         assert not labels.image_valid.any()
+
+
+@pytest.mark.parametrize("dropped", ["/world/rig_00:untracked", "/world/rig_00:Transform3D:translation", "/world/gt/hands/right/wrist:Transform3D:quaternion"])
+def test_hand_timeline_refuses_a_missing_label_column(dropped: str) -> None:
+    # Only a hand's confidence may be absent: a missing untracked flag would mark every frame tracked, a missing pose every hand absent.
+    with pytest.raises(CatalogDataError, match=dropped):
+        hand_timeline(pa.table(_umetrack_timeline_columns()).drop([dropped]), _statics(fisheye=True), UMETRACK_INFO)
+
+
+def test_hand_timeline_keeps_a_row_without_a_frame_index() -> None:
+    table: pa.Table = pa.table(_umetrack_timeline_columns() | {"frame_index": pa.array([0, None, 2], pa.int64())})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        timeline = hand_timeline(table, _statics(fisheye=True), UMETRACK_INFO)
+    assert len(timeline.video_time_ns) == 3 and timeline.has_pose.tolist() == [[True, False]] * 3
 
 
 @pytest.mark.parametrize('dataset', [UMETRACK, SHOW3D])
@@ -264,9 +291,9 @@ def test_hand_timeline_hot3d_reads_a_quaternion_rig_without_untracked_and_its_qa
     four = pa.list_(pa.list_(pa.float32(), 4))
     three = pa.list_(pa.list_(pa.float32(), 3))
     scalar = pa.list_(pa.float64())
-    names: list[str] = timeline_columns(HOT3D_QUEST3_LAYOUT)
+    names: list[str] = hand_columns(HOT3D_QUEST3_LAYOUT).all()
     assert not any(name.endswith(":untracked") for name in names)
-    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_333_333, 66_666_666], type=pa.duration("ns")), "frame_index": pa.array([0, 1, 2], pa.int64())}
+    columns: dict[str, pa.Array] = {"video_time": pa.array([0, 33_333_333, 66_666_666], type=pa.duration("ns"))}
     columns["/world/rig_00:Transform3D:quaternion"] = pa.array([[quaternion], [quaternion], [[np.nan] * 4]], type=four)
     columns["/world/rig_00:Transform3D:translation"] = pa.array([[[0.0, 0.0, 0.0]]] * frames, type=three)
     for side, present in (("left", True), ("right", False)):
@@ -278,7 +305,7 @@ def test_hand_timeline_hot3d_reads_a_quaternion_rig_without_untracked_and_its_qa
     columns["/world/gt/quality/rig_00/cam_00/qa_pass:Scalars:scalars"] = pa.array([[1.0], [1.0], [0.0]], type=scalar)
     columns["/world/gt/quality/rig_00/cam_01/qa_pass:Scalars:scalars"] = pa.array([[1.0], None, [1.0]], type=scalar)
     table: pa.Table = pa.table(columns)
-    assert sorted(table.column_names[2:]) == sorted(names)
+    assert sorted(table.column_names[1:]) == sorted(names)
     statics: pa.Table = _statics(fisheye=True, layout=HOT3D_QUEST3_LAYOUT, resolution=(1024.0, 1280.0))
     timeline = hand_timeline(table, statics, info)
     assert timeline.headset_valid.tolist() == [True, True, False]

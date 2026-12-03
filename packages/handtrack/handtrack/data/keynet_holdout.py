@@ -8,20 +8,23 @@ angle on the whole circle. Every model is then scored on the same crops, cut ane
 """
 
 import dataclasses
+import functools
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 import torch
-from jaxtyping import Int64, UInt8
+from jaxtyping import Float32, Int64, UInt8
+from rerun.catalog import DatasetEntry
 from torch import Tensor
 
 from handtrack.data.batches import KeyNetBatch
-from handtrack.data.catalog import list_segments, select_split
+from handtrack.data.catalog import SegmentInfo, _generic_model, list_segments, segment_infos, segment_table, select_split
 from handtrack.data.gsi_holdout_cuts import GSI_HOLDOUT_CUTS, GSI_HOLDOUT_SEGMENTS, GSI_ROBOCAP
 from handtrack.data.hocap import HOCAP, HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS
 from handtrack.data.keynet_holdout_cuts import HOLDOUT_CUTS, HOLDOUT_SEGMENTS, HoldoutCut
-from handtrack.data.keynet_rerun import NVDEC_SLICE, KeyNetCutter, keynet_finish
+from handtrack.data.keynet_rerun import NVDEC_SLICE, KeyNetCutter, SegmentTruth, coco3d_truth, hand_model_truth, keynet_finish, palm_coefficients
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rerun_source import DATASET_SPECS
 from handtrack.data.stream import KeyNetAugment, KeyNetSamples, evaluation_augment, sample_count, select_samples
@@ -102,19 +105,36 @@ def load_holdout(catalog_url: str, device: torch.device, datasets: tuple[str, ..
         cut_frames: dict[str, Int64[np.ndarray, "n"]] = {}
         for (segment, _), frames in wanted.items():
             cut_frames[segment] = np.union1d(cut_frames.get(segment, np.zeros(0, dtype=np.int64)), np.asarray(frames, dtype=np.int64))
-        cutter = KeyNetCutter(dataset, name, index, holdout_augments(), device, torch.Generator(device=device).manual_seed(0),
-                              frames=cut_frames if DATASET_SPECS[name][2] == "coco133_mesh" else None)
+        cutter = KeyNetCutter(index, holdout_augments(), device, torch.Generator(device=device).manual_seed(0))
+        truth_of: Callable[[str], SegmentTruth] = segment_truths(dataset, name, cut_frames)
         for cut in EVAL_CUTS[name]:
             segment = segments[cut.segment]
-            rows: Int64[Tensor, "m"] = torch.from_numpy(cutter.truth(segment).row_of_frame[list(cut.frames)])
+            truth: SegmentTruth = truth_of(segment)
+            rows: Int64[Tensor, "m"] = torch.from_numpy(truth.row_of_frame[list(cut.frames)])
             chunk: UInt8[Tensor, "m h w"] = torch.stack([images[(segment, cut.camera, value)] for value in cut.frames])
-            for samples, camera, variant in cutter.cut(cutter.truth(segment), cut.camera, chunk, rows):
+            for samples, camera, variant in cutter.cut(truth, cut.camera, chunk, rows):
                 parts.append(KeyNetSamples(**{f.name: getattr(samples, f.name).cpu() for f in dataclasses.fields(samples)}))
                 cameras.append(torch.full((sample_count(samples),), camera, dtype=torch.int64))
                 variants.append(torch.full((sample_count(samples),), variant, dtype=torch.int64))
         print(f"holdout {name}: {len(EVAL_CUTS[name])} cuts from {len(segments)} segments", flush=True)
     merged: KeyNetSamples = KeyNetSamples(**{f.name: torch.cat([getattr(p, f.name) for p in parts]) for f in dataclasses.fields(parts[0])})
     return KeyNetHoldout(merged, datasets, torch.cat(cameras), torch.cat(variants))
+
+
+def segment_truths(dataset: DatasetEntry, name: str, cut_frames: dict[str, Int64[np.ndarray, "n"]]) -> Callable[[str], SegmentTruth]:
+    """A whole segment's KeyNet truth from its own queries, cached (``hand_model_truth``, ``coco3d_truth``): the last segment's, or the
+    last 16 for mesh labels, whose cuts interleave segments; their meshes are read on ``cut_frames`` only."""
+    labels: str = DATASET_SPECS[name][2]
+    infos: dict[str, SegmentInfo] = {i.segment_id: i for i in segment_infos(name, segment_table(dataset))} if labels == "hand_model" else {}
+    rest: Float32[Tensor, "21 3"] = _generic_model().landmark_rest_positions.float()
+
+    @functools.lru_cache(maxsize=16 if labels == "coco133_mesh" else 1)
+    def truth(segment: str) -> SegmentTruth:
+        if labels == "hand_model":
+            return hand_model_truth(dataset, name, segment, infos)
+        return coco3d_truth(dataset, name, segment, palm_coefficients(rest), rest, cut_frames.get(segment) if labels == "coco133_mesh" else None)
+
+    return truth
 
 
 class HoldoutSource:
