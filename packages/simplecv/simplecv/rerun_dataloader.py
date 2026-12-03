@@ -378,8 +378,9 @@ class _StreamDecoder(NamedTuple):
     stream: StreamFormat
 
 
-FORMATS_KEPT: int = 1024
-"""Segments whose probed stream format a column keeps (a probe is one CPU decode of a keyframe)."""
+FORMATS_KEPT: int = 65_536
+"""Segments whose probed stream format a column keeps: a probe is one CPU decode of a keyframe (24 ms for GSI 1080p HEVC), a format
+a few hundred bytes, so a whole training set stays probed across passes."""
 
 
 class _Decoders:
