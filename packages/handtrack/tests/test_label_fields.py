@@ -55,3 +55,17 @@ def test_a_group_without_any_mesh_reads_as_meshless_from_producer_shaped_samples
     assert rows.values(mesh).shape == (2, 778, 3) and np.isnan(rows.values(mesh)).all()
     assert not rows.has(mesh).any()
     assert rows.has(confidence).all()
+
+
+def test_a_table_without_any_mesh_reads_as_meshless_at_the_topology_size() -> None:
+    # coco133_labels reads a segment's rows with rows_from_table: all-null (Clear) or absent mesh columns must keep the dataset's
+    # vertex count, as rows_from_samples does, not infer 0 vertices from the rows.
+    from handtrack.data.label_fields import rows_from_table
+
+    mesh: str = "/world/gt/hands/left/mesh:Mesh3D:vertex_positions"
+    absent: str = "/world/gt/hands/right/mesh:Mesh3D:vertex_positions"
+    table = pa.table({"frame_index": pa.array([0, 1, 2], pa.int64()), mesh: pa.array([None] * 3, type=pa.list_(pa.list_(pa.float32(), 3)))})
+    rows = rows_from_table(table, [mesh, absent], mesh_vertices=4)
+    for column in (mesh, absent):
+        values, ok = rows.columns[column]
+        assert values.shape == (3, 4, 3) and np.isnan(values).all() and not ok.any()

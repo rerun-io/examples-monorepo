@@ -168,12 +168,13 @@ def coco133_labels(dataset, spec: SourceSpec, segment: str, frames: Int64[ndarra
     columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
     statics: pa.Table = dataset.filter_segments([segment]).filter_contents(static_entities(spec)).reader(index=None).to_arrow_table()
     names: list[str] = columns.all()
-    rows = rows_from_table(frame_rows(dataset, segment, sorted({n.split(":")[0] for n in names}), frames), names)
     faces: Int64[Tensor, "f 3"] | None = None
     if spec.labels == "coco133_mesh":
         from handtrack.data.mesh_views import mesh_faces
 
         faces = mesh_faces(dataset, spec.dataset, segment)
+    rows = rows_from_table(frame_rows(dataset, segment, sorted({n.split(":")[0] for n in names}), frames), names,
+                           mesh_vertices=0 if faces is None else int(faces.max()) + 1)
     labels: FrameLabels = coco133_row_labels(spec, columns, rows, statics, faces)
     out = _empty_labels(int(rows.frames.max()) + 1 if len(rows.frames) else 0, len(spec.cameras))
     at: Tensor = torch.from_numpy(rows.frames)

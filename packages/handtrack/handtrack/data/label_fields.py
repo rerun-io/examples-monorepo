@@ -186,10 +186,9 @@ def _shape(column: str, mesh_vertices: int) -> tuple[int, ...]:
     return next(shape for suffix, shape in SHAPES.items() if column.endswith(suffix))
 
 
-def rows_from_table(table: pa.Table, columns: Sequence[str]) -> LabelRows:
-    """A per-segment reader table (rows on ``frame_index``) as ``LabelRows`` (``dense_rows`` per column; a missing column has no rows)."""
-    mesh_vertices: int = max((int(table[c].combine_chunks().value_lengths().fill_null(0).to_numpy(zero_copy_only=False).max(initial=0))
-                              for c in columns if c.endswith("Mesh3D:vertex_positions") and c in table.column_names), default=0)
+def rows_from_table(table: pa.Table, columns: Sequence[str], mesh_vertices: int = 0) -> LabelRows:
+    """A per-segment reader table (rows on ``frame_index``) as ``LabelRows`` (``dense_rows`` per column; a missing column has no rows).
+    ``mesh_vertices``: the dataset's mesh vertex count (its topology), as for ``rows_from_samples``."""
     frames: Int64[ndarray, "k"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
     out: dict[str, tuple[ndarray, ndarray]] = {}
     for column in columns:
