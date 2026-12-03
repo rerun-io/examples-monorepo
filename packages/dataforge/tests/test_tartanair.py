@@ -97,6 +97,30 @@ def test_camera_sets(
         np.testing.assert_allclose(camera.rig_t_cam, [0.25 * index, 0.0, 0.0])  # the right camera sits 0.25 m to the right
 
 
+@pytest.mark.parametrize(("camera_set", "max_angle_rad"), [("pinhole", None), ("fisheye", math.radians(195.0) / 2), ("equirect", None)])
+def test_only_the_fisheye_pinholes_state_the_lens_field_limit(camera_set: CameraSet, max_angle_rad: float | None, tmp_path: Path) -> None:
+    import rerun as rr
+    from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
+
+    from dataforge import schema
+    from dataforge.datasets.tartanair import CAMERA_SETS, calibration
+
+    path: Path = tmp_path / "calibration.rrd"
+    cameras = CAMERA_SETS[camera_set]
+    with rr.RecordingStream("tartanair-test", recording_id="t") as recording:
+        recording.save(path)
+        for index, camera in enumerate(cameras):
+            rr.log(schema.pinhole_path(0, index), calibration(camera), static=True, recording=recording)
+    store = read_back(path)
+    for index in range(len(cameras)):
+        pinhole: dict[str, object] = static_values(store, schema.pinhole_path(0, index))
+        if max_angle_rad is None:
+            assert "simplecv.components.DistortionMaxAngle" not in pinhole
+        else:
+            # 195 deg image circle: rays more than 97.5 deg off the optical axis have no pixel.
+            assert pinhole["simplecv.components.DistortionMaxAngle"] == pytest.approx(max_angle_rad, rel=1e-7)
+
+
 def test_equirect_image_centre_looks_left_and_front_is_three_quarters_across() -> None:
     from dataforge.datasets.tartanair import CAMERA_SETS
 

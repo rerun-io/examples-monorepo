@@ -365,6 +365,7 @@ class Points2DWithConfidence(rr.AsComponents):
 _DISTORTION_MODEL_COMPONENT: str = "simplecv.components.DistortionModel"
 _DISTORTION_COEFF_COMPONENT: str = "simplecv.components.DistortionCoefficients"
 _INVERSE_DISTORTION_COEFF_COMPONENT: str = "simplecv.components.InverseDistortionCoefficients"
+_DISTORTION_MAX_ANGLE_COMPONENT: str = "simplecv.components.DistortionMaxAngle"
 
 
 def _distortion_component_descriptor(component: str) -> rr.ComponentDescriptor:
@@ -406,6 +407,19 @@ class InverseDistortionCoefficientsBatch(DistortionCoefficientsBatch):
         return _distortion_component_descriptor(_INVERSE_DISTORTION_COEFF_COMPONENT)
 
 
+class DistortionMaxAngleBatch(rr.ComponentBatchMixin):
+    """The largest angle off the optical axis (+z in RDF), radians, at which the lens model holds; rays further off have no pixel."""
+
+    def __init__(self, max_angle_rad: float) -> None:
+        self.max_angle_rad: float = max_angle_rad
+
+    def component_descriptor(self) -> rr.ComponentDescriptor:
+        return _distortion_component_descriptor(_DISTORTION_MAX_ANGLE_COMPONENT)
+
+    def as_arrow_array(self) -> pa.Array:
+        return pa.array([self.max_angle_rad], type=pa.float32())
+
+
 class CameraDistortion(rr.AsComponents):
     """Bundle distortion model + coefficients as custom components."""
 
@@ -414,8 +428,11 @@ class CameraDistortion(rr.AsComponents):
         model: str,
         coefficients: Float[ndarray, "n"],
         inverse_coefficients: Float[ndarray, "n_inverse"] | None = None,
+        max_angle_rad: float | None = None,
     ) -> None:
+        """``max_angle_rad`` is the lens's field limit off the optical axis; None logs no limit beyond the model's own."""
         self.model: str = model
+        self.max_angle_rad: float | None = max_angle_rad
         coeffs_arr: Float[ndarray, "n"] = np.asarray(coefficients, dtype=np.float32).reshape(-1)
         self.coefficients: Float[ndarray, "n"] = coeffs_arr
         self.inverse_coefficients: Float[ndarray, "n_inverse"] | None = (
@@ -432,6 +449,9 @@ class CameraDistortion(rr.AsComponents):
         if self.inverse_coefficients is not None:
             inverse_batch: InverseDistortionCoefficientsBatch = InverseDistortionCoefficientsBatch(self.inverse_coefficients)
             batches.append(inverse_batch.described(inverse_batch.component_descriptor()))
+        if self.max_angle_rad is not None:
+            max_angle_batch: DistortionMaxAngleBatch = DistortionMaxAngleBatch(self.max_angle_rad)
+            batches.append(max_angle_batch.described(max_angle_batch.component_descriptor()))
         return batches
 
 

@@ -188,6 +188,12 @@ half_field_rad, d0 .. d12`) or `mei_v3_unified` (`... k1, k2, k3, p1, p2`), with
 The older names `mei_v6` / `mei_v3` (coefficients without gamma, `gamma` as the `Pinhole` focal) are still read, so
 bases written before the unified names keep their meaning; readers go through `MeiParameters.from_catalog` (or
 `CatalogCameraCalibration.mei`), which takes both.
+A lens whose image ends before its model's own domain does also carries `simplecv.components.DistortionMaxAngle` (one
+float32, radians) on the same entity: the largest angle off the optical axis (+z in RDF) at which the model holds, so
+rays further off have no pixel (TartanAir's 195 degree fisheye: 97.5 degrees). It is optional and independent of the
+model; a reader takes the smaller of it and the model's own limit, and its absence means only the model's limit. It is
+an angle, not a radius in normalized image coordinates, so it can state a limit past 90 degrees; MSD's
+`distortion_valid_radius` on the `cam_MM` node stays as it is.
 
 `image_rotation_cw_deg` is a **clockwise rotation of 90, 180 or 270 degrees that
 the writer already applied to this camera's encoded frames**, for a sensor

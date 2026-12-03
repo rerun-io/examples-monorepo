@@ -7,7 +7,8 @@ per trajectory, one recording for the ``--camera-set`` it is given, so the same 
 
 * ``pinhole``: ``lcam_front`` + ``rcam_front``, 640x640, f = 320 px, 0.25 m baseline (``brown_conrady``, all zero).
 * ``fisheye``: ``lcam_fish`` + ``rcam_fish``, 1000x1000 equidistant over 195 deg: ``kannala_brandt`` with
-  k1..k4 = 0 and fx = fy = W / FOV px per radian (TartanAir's ``LinearSphere``, r = theta * W / FOV).
+  k1..k4 = 0 and fx = fy = W / FOV px per radian (TartanAir's ``LinearSphere``, r = theta * W / FOV), and
+  ``DistortionMaxAngle`` = 97.5 deg: the image circle ends there, so rays further off the axis have no pixel.
 * ``equirect``: ``lcam_equirect``, 2048x1024 full sphere, as ``equirectangular``: longitude = (u - cx) / fx,
   latitude = (v - cy) / fy, bearing (cos lat sin lon, sin lat, cos lat cos lon) in the camera's RDF frame, with
   fx = W / 2pi, fy = H / pi and one coefficient, lon_max = pi. The pixels are stored as the dataset ships them; the
@@ -123,6 +124,8 @@ class TartanCamera:
     """Rotation of the camera in the rig frame."""
     rig_t_cam: Float64[ndarray, "3"] = field(default_factory=lambda: np.zeros(3))
     """Optical centre in the rig frame, metres."""
+    max_angle_rad: float | None = None
+    """``DistortionMaxAngle``: the lens's field limit off the optical axis, radians; None where the model's own limit holds."""
 
 
 def stereo(left: TartanCamera) -> tuple[TartanCamera, TartanCamera]:
@@ -134,7 +137,12 @@ FISHEYE_SCALE: float = 1000 / math.radians(195.0)
 """LinearSphere: r = theta * W / FOV, about 293.8 px per radian."""
 CAMERA_SETS: dict[CameraSet, tuple[TartanCamera, ...]] = {
     "pinhole": stereo(TartanCamera("lcam_front", 640, 640, 320.0, 320.0, 319.5, 319.5, "brown_conrady", (0.0,) * 14, "pinhole", "")),
-    "fisheye": stereo(TartanCamera("lcam_fish", 1000, 1000, FISHEYE_SCALE, FISHEYE_SCALE, 499.5, 499.5, "kannala_brandt", (0.0,) * 8, "kb4", "_image")),
+    "fisheye": stereo(
+        TartanCamera(
+            "lcam_fish", 1000, 1000, FISHEYE_SCALE, FISHEYE_SCALE, 499.5, 499.5, "kannala_brandt", (0.0,) * 8, "kb4", "_image",
+            max_angle_rad=math.radians(195.0) / 2,
+        )
+    ),
     "equirect": (
         TartanCamera(
             "lcam_equirect", 2048, 1024, 1024 / math.pi, 1024 / math.pi, 1023.5, 511.5, "equirectangular", (math.pi,), "equirectangular", "_image",
@@ -143,6 +151,18 @@ CAMERA_SETS: dict[CameraSet, tuple[TartanCamera, ...]] = {
     ),
 }  # fmt: skip
 """Every camera set; the first camera of each is the left one, whose frame the rig shares in position."""
+
+
+def calibration(camera: TartanCamera) -> PinholeWithDistortion:
+    """The camera's ``Pinhole`` with its distortion model and coefficients, as logged on its pinhole entity."""
+    pinhole: rr.Pinhole = rr.Pinhole(
+        image_from_camera=[[camera.fx, 0.0, camera.cx], [0.0, camera.fy, camera.cy], [0.0, 0.0, 1.0]],
+        width=camera.width,
+        height=camera.height,
+        camera_xyz=rr.ViewCoordinates.RDF,
+        image_plane_distance=0.1,
+    )
+    return PinholeWithDistortion(pinhole, CameraDistortion(camera.model, np.array(camera.coefficients), max_angle_rad=camera.max_angle_rad))
 
 
 def rig_poses(poses_ned: Float64[ndarray, "n 7"]) -> tuple[Float64[ndarray, "n 3"], Float64[ndarray, "n 4"]]:
@@ -361,15 +381,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
                     static=True,
                     recording=recording,
                 )
-                pinhole: rr.Pinhole = rr.Pinhole(
-                    image_from_camera=[[camera.fx, 0.0, camera.cx], [0.0, camera.fy, camera.cy], [0.0, 0.0, 1.0]],
-                    width=camera.width,
-                    height=camera.height,
-                    camera_xyz=rr.ViewCoordinates.RDF,
-                    image_plane_distance=0.1,
-                )
-                distortion: CameraDistortion = CameraDistortion(camera.model, np.array(camera.coefficients))
-                rr.log(schema.pinhole_path(RIG, index), PinholeWithDistortion(pinhole, distortion), static=True, recording=recording)
+                rr.log(schema.pinhole_path(RIG, index), calibration(camera), static=True, recording=recording)
                 log_camera_source(
                     recording, RIG, index, name=camera.name, source_width=camera.width, source_height=camera.height, video_codec="av1", cq=VIDEO_CQ, gop=VIDEO_GOP
                 )
