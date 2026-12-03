@@ -386,11 +386,22 @@ class _StreamDecoder(NamedTuple):
 
 
 PROBE_KEYFRAMES: int = 8
-"""Keyframes of a segment run offered to ``probe_stream``: some H.264 encoders describe the colour in some SPS only (GenRobot: every
-other GOP, up to 6 keyframes apart). A described first keyframe still costs one CPU decode."""
+"""Keyframes of a segment probed at most, over all its blocks: some H.264 encoders describe the colour in some SPS only (GenRobot:
+every other GOP, up to 6 keyframes apart). A described first keyframe costs one CPU decode; an undescribed stream costs at most 8."""
 FORMATS_KEPT: int = 65_536
 """Segments whose probed stream format a column keeps: a probe is one CPU decode of a keyframe (24 ms for GSI 1080p HEVC), a format
 a few hundred bytes, so a whole training set stays probed across passes."""
+
+
+UNDESCRIBED: tuple[str, ...] = ("unknown", "unspecified")
+"""FFmpeg's matrix names for a keyframe whose SPS describes no colour (``nvdec_color``)."""
+
+
+class _ProbedFormat(NamedTuple):
+    """A segment's stream format and how many of its keyframes were probed for it."""
+
+    stream: StreamFormat
+    keyframes: int
 
 
 class _Decoders:
@@ -401,14 +412,15 @@ class _Decoders:
     reuses an NVDEC session, from torchcodec's own cache, keyed by the stream's real format (as fast as reuse on GSI).
 
     Each segment is its own stream: one codec does not fix the colour range, matrix or size. Its format comes from
-    ``simplecv.nvdec_color.probe_stream`` on its first keyframe (NVDEC needs the size and pixel format up front; ``rgb_from_frame``
-    needs the range and matrix), kept per segment. Nothing here survives pickling: a copy in another process probes again.
+    ``simplecv.nvdec_color.probe_stream`` on its keyframes (NVDEC needs the size and pixel format up front; ``rgb_from_frame``
+    needs the range and matrix), kept per segment; while none described the colour, later blocks offer theirs, up to
+    ``PROBE_KEYFRAMES`` per segment. Nothing here survives pickling: a copy in another process probes again.
     """
 
     def __init__(self, codec: CatalogCodecName, device: torch.device) -> None:
         self.codec: CatalogCodecName = codec
         self.device: torch.device = device
-        self._formats: OrderedDict[str, StreamFormat] = OrderedDict()
+        self._formats: OrderedDict[str, _ProbedFormat] = OrderedDict()
 
     def __getstate__(self) -> tuple[CatalogCodecName, torch.device]:
         return self.codec, self.device
@@ -423,14 +435,21 @@ class _Decoders:
             from simplecv.video_io import bind_cuda_device
 
             bind_cuda_device(str(self.device))
-        stream: StreamFormat | None = self._formats.get(segment)
-        if stream is None:
-            stream = probe_stream(self.codec, *(memoryview(keyframe) for keyframe in keyframes))
-            self._formats[segment] = stream
-            while len(self._formats) > FORMATS_KEPT:
-                self._formats.popitem(last=False)
+        known: _ProbedFormat | None = self._formats.get(segment)
+        probed: int = 0 if known is None else known.keyframes
+        if known is None or (known.stream.color_space in UNDESCRIBED and probed < PROBE_KEYFRAMES):
+            offered: list[memoryview] = [memoryview(keyframe) for keyframe in keyframes[: PROBE_KEYFRAMES - probed]]
+            if offered:
+                found: StreamFormat = probe_stream(self.codec, *offered)
+                described: bool = known is None or found.color_space not in UNDESCRIBED
+                known = _ProbedFormat(found if described else known.stream, probed + len(offered))
+                self._formats[segment] = known
+                while len(self._formats) > FORMATS_KEPT:
+                    self._formats.popitem(last=False)
+        if known is None:
+            raise ValueError(f"{segment}: a segment run without a keyframe")
         self._formats.move_to_end(segment)
-        return _StreamDecoder(VideoPacketDecoder(stream.codec_parameters(self.codec), str(self.device)), stream)
+        return _StreamDecoder(VideoPacketDecoder(known.stream.codec_parameters(self.codec), str(self.device)), known.stream)
 
     def check(self, segment: str, frame: RawFrame, stream: StreamFormat) -> None:
         """Raise if ``frame``'s bit depth is not the one probed for its stream.

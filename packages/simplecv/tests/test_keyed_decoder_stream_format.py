@@ -67,7 +67,7 @@ DESCRIBED_GOP: tuple[str, str] = ("scale=out_color_matrix=bt709:out_range=full,f
 """Two 4-frame H.264 GOPs of one BT.709 full-range camera; only the second SPS describes it (as GenRobot's every other GOP)."""
 
 
-def test_a_segment_run_that_opens_on_an_undescribed_gop_takes_the_format_from_its_next_keyframes(tmp_path: Path) -> None:
+def test_a_segment_that_opens_on_an_undescribed_gop_takes_the_format_from_its_next_keyframes_in_this_or_a_later_block(tmp_path: Path) -> None:
     from simplecv.rerun_dataloader import _Decoders
 
     if not torch.cuda.is_available():
@@ -84,6 +84,11 @@ def test_a_segment_run_that_opens_on_an_undescribed_gop_takes_the_format_from_it
         keyframes.append(np.frombuffer(bytes(next(iter(Demuxer(str(path)))).data), dtype=np.uint8))
     built = _Decoders("h264", torch.device("cuda")).decoder("genrobot-like", keyframes)
     assert (built.stream.color_space, built.stream.color_range) == ("bt709", "pc")
+    # A segment whose first block holds only undescribed GOPs takes the format from a later block's described keyframe.
+    decoders = _Decoders("h264", torch.device("cuda"))
+    assert decoders.decoder("later", keyframes[:1]).stream.color_space == "unknown"
+    later = decoders.decoder("later", keyframes[1:]).stream
+    assert (later.color_space, later.color_range) == ("bt709", "pc")
 
 
 _NVDEC_USE: str = """
