@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
@@ -7,6 +8,20 @@ from jaxtyping import Float, Float64
 from numpy import ndarray
 
 from simplecv.se3 import SE3
+
+
+def checked_max_half_field(angle_rad: float, where: str) -> float:
+    """``angle_rad`` if it is a valid lens field limit (``simplecv.components.MaxHalfFieldAngle``), else ValueError.
+
+    The limit is a half-angle off the optical axis in radians, so it lies in (0, pi]: a value above pi is a full field
+    or degrees, and zero, a negative, NaN or inf is not a field at all.
+
+    Raises:
+        ValueError: The angle is not finite or not in (0, pi]; the message names ``where``.
+    """
+    if not (math.isfinite(angle_rad) and 0.0 < angle_rad <= math.pi):
+        raise ValueError(f"{where}: max half-field angle must be finite radians in (0, pi], got {angle_rad!r} (degrees or a full field?)")
+    return angle_rad
 
 
 @dataclass
@@ -214,8 +229,12 @@ class PinholeParameters:
     intrinsics: Intrinsics
     projection_matrix: Float[ndarray, "3 4"] = field(init=False)
     distortion: BrownConradyDistortion | None = None
+    max_half_field_rad: float | None = None
+    """Lens field limit off the optical axis, radians in (0, pi]; None states no limit beyond the model's own."""
 
     def __post_init__(self) -> None:
+        if self.max_half_field_rad is not None:
+            checked_max_half_field(self.max_half_field_rad, self.name)
         self.compute_projection_matrix()
 
     def compute_projection_matrix(self) -> None:
@@ -232,8 +251,12 @@ class Fisheye62Parameters:
     intrinsics: Intrinsics
     distortion: KannalaBrandtDistortion | None = None
     projection_matrix: Float[ndarray, "3 4"] = field(init=False)
+    max_half_field_rad: float | None = None
+    """Lens field limit off the optical axis, radians in (0, pi]; None states no limit beyond the model's own."""
 
     def __post_init__(self) -> None:
+        if self.max_half_field_rad is not None:
+            checked_max_half_field(self.max_half_field_rad, self.name)
         self.compute_projection_matrix()
 
     def compute_projection_matrix(self) -> None:

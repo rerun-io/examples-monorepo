@@ -7,12 +7,14 @@ and its ``pinhole`` child a static ``Pinhole`` (``image_from_camera`` plus the
 transposed here — the one place that convention lives on the read side. A camera
 logged with distortion (``PinholeWithDistortion``) also carries the simplecv
 ``DistortionModel`` / ``DistortionCoefficients`` components on its ``pinhole`` child;
-``read_camera_models`` returns them alongside the pinhole. ``camera_models_from_static_table`` decodes the static
+``read_camera_models`` returns them alongside the pinhole, with the lens field limit (``MaxHalfFieldAngle``, or the
+legacy MSD ``distortion_valid_radius`` on the camera node, as ``atan(rpmax)``). ``camera_models_from_static_table`` decodes the static
 columns whatever they come from: the catalog (``read_camera_models``) or a recording file
 (``read_camera_models_from_store``). ``read_lens`` reads MAMMA's Vicon radial lens, which dataforge logs as AnyValues
 cells on the camera node rather than as ``DistortionModel`` components.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -23,9 +25,19 @@ from jaxtyping import Float64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 
-from simplecv.camera_parameters import MEI_CATALOG_MODELS, Extrinsics, Intrinsics, MeiParameters, PinholeParameters
+from simplecv.camera_parameters import (
+    MEI_CATALOG_MODELS,
+    Extrinsics,
+    Fisheye62Parameters,
+    Intrinsics,
+    KannalaBrandtDistortion,
+    MeiParameters,
+    PinholeParameters,
+    checked_max_half_field,
+)
 from simplecv.rerun_custom_types import _DISTORTION_COEFF_COMPONENT as DISTORTION_COEFFICIENTS_COMPONENT
 from simplecv.rerun_custom_types import _DISTORTION_MODEL_COMPONENT as DISTORTION_MODEL_COMPONENT
+from simplecv.rerun_custom_types import _MAX_HALF_FIELD_COMPONENT as MAX_HALF_FIELD_COMPONENT
 from simplecv.rrd_query_utils import first_valid_value
 from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL, ViconRadialLens
 
@@ -38,6 +50,9 @@ class CatalogDistortion:
     """The ``DistortionModel`` name, lower case, e.g. ``brown_conrady`` or ``kannala_brandt``."""
     coefficients: Float64[ndarray, " n"]
     """The ``DistortionCoefficients`` in that model's logged order (``rerun_custom_types.PinholeWithDistortion``)."""
+    max_half_field_rad: float | None = None
+    """The lens field limit off the optical axis, radians in (0, pi]: ``MaxHalfFieldAngle``, else ``atan`` of a positive
+    legacy MSD ``distortion_valid_radius``. None states no limit beyond the model's own, not that the model holds everywhere."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +66,23 @@ class CatalogCameraCalibration:
     mei: MeiParameters | None = None
     """The typed unified-sphere model when the distortion names one (``MEI_CATALOG_MODELS``), either name: read the
     model's focal here, not off ``pinhole``, which a unified-name camera states as the viewer's paraxial pinhole."""
+
+    def fisheye62(self) -> Fisheye62Parameters:
+        """The typed Kannala-Brandt camera, field limit included, for ``sensors.camera.fisheye62`` projection.
+
+        Raises:
+            ValueError: The camera's distortion is not ``kannala_brandt`` (``[k1..k6, p1, p2]``).
+        """
+        if self.distortion is None or self.distortion.model != "kannala_brandt":
+            raise ValueError(f"{self.pinhole.name}: fisheye62 needs a kannala_brandt distortion, got {self.distortion and self.distortion.model}")
+        k1, k2, k3, k4, k5, k6, p1, p2 = (float(value) for value in self.distortion.coefficients[:8])
+        return Fisheye62Parameters(
+            name=self.pinhole.name,
+            extrinsics=self.pinhole.extrinsics,
+            intrinsics=self.pinhole.intrinsics,
+            distortion=KannalaBrandtDistortion(k1=k1, k2=k2, k3=k3, k4=k4, k5=k5, k6=k6, p1=p1, p2=p2),
+            max_half_field_rad=self.distortion.max_half_field_rad,
+        )
 
 
 def read_camera_calibration(dataset: DatasetEntry, segment_id: str, camera_entities: Sequence[str]) -> dict[str, PinholeParameters]:
@@ -146,7 +178,9 @@ def camera_models_from_static_table(
                 model = model[0] if model else None
             if model is not None:
                 distortion = CatalogDistortion(
-                    model=str(model).lower(), coefficients=static_value(f"{entity}/pinhole:{DISTORTION_COEFFICIENTS_COMPONENT}")
+                    model=str(model).lower(),
+                    coefficients=static_value(f"{entity}/pinhole:{DISTORTION_COEFFICIENTS_COMPONENT}"),
+                    max_half_field_rad=_max_half_field(table, entity, where),
                 )
         mei: MeiParameters | None = None
         if distortion is not None and distortion.model in MEI_CATALOG_MODELS:
@@ -155,6 +189,28 @@ def camera_models_from_static_table(
             )
         calibration[entity] = CatalogCameraCalibration(pinhole=pinhole, distortion=distortion, mei=mei)
     return calibration
+
+
+def _max_half_field(table: pa.Table, entity: str, where: str) -> float | None:
+    """Camera ``entity``'s field limit: ``MaxHalfFieldAngle`` on its pinhole, else ``atan`` of the legacy MSD radius.
+
+    The legacy ``distortion_valid_radius`` (basalt's ``rpmax``) bounds ``hypot(x, y) / z`` on the front branch, which is
+    ``theta <= atan(rpmax)``; a non-positive one means no limit, as in basalt.
+
+    Raises:
+        ValueError: The component is not finite radians in (0, pi], naming ``where``.
+    """
+    column: str = f"{entity}/pinhole:{MAX_HALF_FIELD_COMPONENT}"
+    if column in table.column_names:
+        angle: object = first_valid_value(table.column(column), allow_none=True, component_name=column)
+        if angle is not None:
+            return checked_max_half_field(float(np.asarray(angle, dtype=np.float64).reshape(-1)[0]), f"{column} in {where}")
+    legacy: str = f"{entity}:distortion_valid_radius"
+    if legacy in table.column_names:
+        radius: object = first_valid_value(table.column(legacy), allow_none=True, component_name=legacy)
+        if radius is not None and (rpmax := float(np.asarray(radius, dtype=np.float64).reshape(-1)[0])) > 0.0:
+            return math.atan(rpmax)
+    return None
 
 
 def read_lens(table: pa.Table, entity: str) -> ViconRadialLens | None:

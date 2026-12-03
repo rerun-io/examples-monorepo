@@ -171,10 +171,10 @@ the Monado SLAM Datasets.
 (e.g. `"kb4"` / `"pinhole-radtan8"`, basalt's names): this schema fixes no
 vocabulary for it, and a reader that does not recognise a tag falls back to the
 distortion component, which is authoritative. `distortion_valid_radius` is the
-radius in normalized image coordinates past which that model stops holding; a
-writer whose source states a non-positive radius must **omit the key** rather
-than emit it, because the formats that carry one (basalt's `rpmax`, whose
-non-positive value disables the check) mean "no limit" by it, and a reader
+legacy form of the lens field limit (below): basalt's `rpmax`, a radius in
+normalized image coordinates, so `hypot(x, y) / z <= rpmax`. Readers convert it
+with `atan(rpmax)`. A writer whose source states a non-positive radius must
+**omit the key**, because basalt's `rpmax` means "no limit" by it, and a reader
 seeing `0.0` would conclude the model holds nowhere.
 **Camera models on `pinhole`.** The `Pinhole` is what a viewer draws and projects with: a plain pinhole. A camera
 whose model is more than a pinhole also carries `simplecv.components.DistortionModel` (a name) and
@@ -188,12 +188,23 @@ half_field_rad, d0 .. d12`) or `mei_v3_unified` (`... k1, k2, k3, p1, p2`), with
 The older names `mei_v6` / `mei_v3` (coefficients without gamma, `gamma` as the `Pinhole` focal) are still read, so
 bases written before the unified names keep their meaning; readers go through `MeiParameters.from_catalog` (or
 `CatalogCameraCalibration.mei`), which takes both.
-A lens whose image ends before its model's own domain does also carries `simplecv.components.DistortionMaxAngle` (one
-float32, radians) on the same entity: the largest angle off the optical axis (+z in RDF) at which the model holds, so
-rays further off have no pixel (TartanAir's 195 degree fisheye: 97.5 degrees). It is optional and independent of the
-model; a reader takes the smaller of it and the model's own limit, and its absence means only the model's limit. It is
-an angle, not a radius in normalized image coordinates, so it can state a limit past 90 degrees; MSD's
-`distortion_valid_radius` on the `cam_MM` node stays as it is.
+
+**Lens field limit.** A camera can carry one more optional component on its `pinhole` entity:
+`simplecv.components.MaxHalfFieldAngle`, one float64 in radians, in (0, π]. A ray (x, y, z) in camera RDF is inside
+the lens's field when `atan2(hypot(x, y), z) <= angle`; a ray outside it has no pixel. The limit does not depend on the
+model. A reader takes the smaller of it and the model's own domain (a polynomial fold, a sphere's edge). Writers and
+readers refuse a value that is not finite or not in (0, π]: such a value is degrees, a full field, or no field at all.
+TartanAir's 195 degree fisheye states 97.5 degrees (π × 97.5 / 180). Because it is an angle, it can state a limit past
+90 degrees.
+- **Absent** means "no extra limit stated", not "the model holds everywhere". A recording written before this
+  component existed may still have a limit the writer did not know how to state.
+- **MSD** (`distortion_valid_radius` on `cam_MM`, above) is the legacy form: when the component is absent and the
+  radius is positive, `simplecv.catalog_calibration` reads it as `atan(rpmax)`.
+- **Mei** (`mei_v3_unified` / `mei_v6_unified`) keeps its `half_field_rad` in the coefficients. Do not repeat it in
+  this component.
+- **Aria**'s `valid_radius` is a circle in pixels, a mask on the image, not this cone of rays. Aria's own cone,
+  `max_solid_angle`, is the same quantity as this component.
+- **Equirectangular** cameras do not use it: their field is a range of longitude and latitude, not a cone around +z.
 
 `image_rotation_cw_deg` is a **clockwise rotation of 90, 180 or 270 degrees that
 the writer already applied to this camera's encoded frames**, for a sensor
