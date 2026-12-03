@@ -241,3 +241,48 @@ def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer
     corner: float = math.hypot(99.5, 99.5) / 50.0
     expected: float = 1.5 * math.sqrt(2.0 + (1.0 - math.cos(corner)) ** 2 / 4.0)
     assert abs(distance - expected) < 0.05, f"the eye is {distance:.2f} m from the image, not 1.5 x its bounding radius ({expected:.2f} m)"
+
+
+def test_a_lens_camera_in_3d_has_no_stock_flat_plane_or_frustum(canonical_viewer: Path, tmp_path: Path) -> None:
+    """A lens camera is drawn once in 3D: on its lens surface, not also as stock's flat image plane and straight frustum.
+
+    Setup: ``camera()``, the equidistant lens with f = 50 px and a 200 x 200 red image. Its corners are 162 degrees off
+    the axis, so the lens surface lies on the unit sphere (the image plane distance is 1 m). The stock plane at z = 1 m
+    would be 4 m wide, because the pinhole puts the image edges at x = +-2 m. The blueprint has no overrides, so the
+    default visualizers run (as in a dataforge recording).
+
+    The eye is at (0, 0, -4), looking along +z. Every point of the unit sphere is within asin(1/4) = 14.5 degrees of the
+    view's centre. The stock plane reaches 21.8 degrees (2 m at 5 m), and the default view is 55 degrees tall. So
+    anything drawn more than 17 degrees from the centre is the stock plane or the stock frustum. The fix keeps it empty.
+
+    The camera's own 2D view must still show its image (stock draws images in 2D)."""
+    view3d: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world",
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -4.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
+    )
+    view2d: rrb.Spatial2DView = rrb.Spatial2DView(origin="/world/cam", background=[0, 0, 0])
+    scene: Path = tmp_path / "once.rrd"
+    rec: rr.RecordingStream = rr.RecordingStream("lens-camera-once", recording_id="lens-camera-once")
+    rec.save(scene)
+    camera(rec, "/world/cam")
+    rec.log("/world/cam/image", rr.EncodedImage(contents=png((255, 0, 0)), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(rrb.Horizontal(view3d, view2d), collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        shot3d: UInt8[np.ndarray, "h w 3"] = capture(viewer, view3d, tmp_path / "once-3d.png")
+        shot2d: UInt8[np.ndarray, "h w 3"] = capture(viewer, view2d, tmp_path / "once-2d.png")
+
+    h, w = shot3d.shape[:2]
+    focal_px: float = (h / 2) / np.tan(np.radians(55.0) / 2)
+    rows: Int64[np.ndarray, "h 1"] = np.arange(h)[:, None]
+    cols: Int64[np.ndarray, "1 w"] = np.arange(w)[None, :]
+    outside: Bool[np.ndarray, "h w"] = np.hypot(rows - (h - 1) / 2, cols - (w - 1) / 2) > focal_px * np.tan(np.radians(17.0))
+    drawn: Bool[np.ndarray, "h w"] = shot3d.max(axis=2) > 30
+    assert red_pixels(shot3d) >= 500, "the lens surface itself is not drawn"
+    stray: int = int((drawn & outside).sum())
+    assert stray <= 20, f"{stray} pixels drawn outside the lens surface: stock's flat image plane or straight frustum"
+    assert red_pixels(shot2d) >= shot2d.shape[0] * shot2d.shape[1] // 4, "the camera's 2D view lost its image"
