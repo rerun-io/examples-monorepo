@@ -10,7 +10,10 @@ Workers letterbox and pool too, so only 160x120 samples reach the training proce
 
 import dataclasses
 import itertools
+import json
 import os
+import time
+from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from multiprocessing import resource_tracker
@@ -41,7 +44,8 @@ from handtrack.geometry.letterbox import Letterbox, letterbox_for
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
 
-LabelKind = Literal["hand_model", "coco133"]
+LabelKind = Literal["hand_model", "coco133", "coco133_mesh"]
+"""coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility."""
 SHARING_STRATEGY: str = "file_system"
 """Tensors from workers travel as named shared-memory files: the default file-descriptor strategy opens an authenticated socket
 per tensor in the training process, and those handshakes starved the training loop."""
@@ -79,6 +83,9 @@ DATASET_SPECS: dict[str, tuple[tuple[str, ...], Literal["h264", "h265", "av1"], 
     "gsi-six-view": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h265", "coco133", 8, None),
     "dataforge-gen-humanego-subset": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133", 14, 0.8),
     "dataforge-hot3d-quest3": (("/world/rig_00/cam_00", "/world/rig_00/cam_01"), "av1", "hand_model", 6, None),
+    "dataforge-hocap": (tuple(f"/world/rig_0{i}/cam_00" for i in range(8)), "av1", "coco133", 32, None),
+    "dataforge-gsi-robocap": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h265", "coco133", 20, None),
+    "dataforge-gen-humanego": (tuple(f"/world/rig_00/cam_0{i}" for i in range(6)), "h264", "coco133_mesh", 26, 0.8),
 }
 """Datasets the producers read: cameras, codec, label path, first unique camera id, and the coco133 trust score.
 HOT3D is evaluation only (its catalog split has no training segments)."""
@@ -173,35 +180,89 @@ def dense_rows(column: pa.ChunkedArray, length: int, inner: int = 1) -> tuple[Fl
     return out, ok
 
 
-def coco133_labels(dataset, spec: SourceSpec, segment: str) -> FrameLabels:
-    """GSI / Gen-HumanEgo: labels from the stored lens-aware ``coco133_uv_projected`` keypoints and the per-hand trust columns."""
-    statics: pa.Table = dataset.filter_segments([segment]).filter_contents([f"{c}/pinhole" for c in spec.cameras]).reader(index=None).to_arrow_table()
+def frame_rows(dataset, segment: str, entities: Sequence[str], frames: Int64[ndarray, "n"] | None = None) -> pa.Table:
+    """One segment's rows on ``frame_index`` for ``entities``; only the given frames when ``frames`` is set (filtered on the server)."""
+    reader = dataset.filter_segments([segment]).filter_contents(list(entities)).reader(index="frame_index")
+    if frames is not None:
+        import datafusion
+
+        reader = reader.filter(datafusion.functions.in_list(datafusion.col("frame_index"), [datafusion.lit(int(f)) for f in frames]))
+    return reader.to_arrow_table()
+
+
+def coco133_labels(dataset, spec: SourceSpec, segment: str, frames: Int64[ndarray, "n"] | None = None) -> FrameLabels:
+    """GSI / Gen-HumanEgo: labels from the stored lens-aware ``coco133_uv_projected`` keypoints and the per-hand trust columns; with
+    ``coco133_mesh`` also the hand meshes (``data.mesh_views``): a hand is trusted only with a finite mesh and a rig pose, its circle
+    encloses the mesh, and keypoints behind the other hand do not count. ``frames``: label only these (the curated ones)."""
+    if spec.dataset == "dataforge-hocap":  # its own keypoint entity and MANO-fit trust (data.hocap)
+        from handtrack.data.hocap import hocap_labels
+
+        return hocap_labels(dataset, spec, segment)
+    meshed: bool = spec.labels == "coco133_mesh"
+    statics_entities: list[str] = [f"{c}/pinhole" for c in spec.cameras]
     entities: list[str] = [f"{c}/pinhole/coco133_uv_projected" for c in spec.cameras] + [f"{HANDS}/{s}/{p}" for s in SIDES for p in ("confidence", "scores")]
-    table: pa.Table = dataset.filter_segments([segment]).filter_contents(entities).reader(index="frame_index").to_arrow_table()
-    frames: Int64[ndarray, "f"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
-    count: int = int(frames.max()) + 1 if len(frames) else 0
+    if meshed:
+        from handtrack.data.keynet_rerun import COCO_XYZ
+        from handtrack.data.mesh_views import MESH_ENTITIES
+
+        statics_entities += [*spec.cameras, *MESH_ENTITIES]
+        entities += ["/world/rig_00", COCO_XYZ, *MESH_ENTITIES]
+    statics: pa.Table = dataset.filter_segments([segment]).filter_contents(statics_entities).reader(index=None).to_arrow_table()
+    table: pa.Table = frame_rows(dataset, segment, entities, frames)
+    frame_ids: Int64[ndarray, "f"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
+    count: int = int(frame_ids.max()) + 1 if len(frame_ids) else 0
     out = _empty_labels(count, len(spec.cameras))
-    trusted: Bool[ndarray, "f 2"] = np.ones((len(frames), 2), dtype=bool)
+    if not len(frame_ids):
+        return out
+    trusted: Bool[ndarray, "f 2"] = np.ones((len(frame_ids), 2), dtype=bool)
     for side, name in enumerate(SIDES):
         confidence: Float32[ndarray, "f"] = _scalar(table[f"{HANDS}/{name}/confidence:Scalars:scalars"])
         trusted[:, side] &= np.nan_to_num(confidence) > 0
         if spec.min_score is not None:
             trusted[:, side] &= np.nan_to_num(_scalar(table[f"{HANDS}/{name}/scores:pred_score_quality"])) >= spec.min_score
-    at: Tensor = torch.from_numpy(frames)
+    resolutions: list[list[float]] = [statics[f"{camera}/pinhole:Pinhole:resolution"][0].as_py()[0] for camera in spec.cameras]
+    letterboxes: list[Letterbox] = [camera_letterbox(spec, c, int(w), int(h)) for c, (w, h) in enumerate(resolutions)]
+    hidden: Bool[Tensor, "f c 2 21"] | None = None
+    circles: Float32[Tensor, "f c 2 3"] | None = None
+    if meshed:
+        hidden, circles, mesh_trusted = _mesh_labels(dataset, segment, statics, table, spec)
+        trusted &= mesh_trusted.numpy()
+    at: Tensor = torch.from_numpy(frame_ids)
     for c, camera in enumerate(spec.cameras):
-        width, height = (int(v) for v in statics[f"{camera}/pinhole:Pinhole:resolution"][0].as_py()[0])
         uv, has_points = dense_rows(table[f"{camera}/pinhole/coco133_uv_projected:Points2D:positions"], 133, inner=2)
         weight, has_weight = dense_rows(table[f"{camera}/pinhole/coco133_uv_projected:simplecv.KeypointConfidence2D:confidences"], 133)
         usable: Bool[ndarray, "f"] = has_points & has_weight
         uv[~usable] = np.nan
         weight = np.where(usable[:, None], weight, np.float32(0.0))
-        hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(weight), torch.from_numpy(trusted), camera_letterbox(spec, c, width, height))
+        hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(weight), torch.from_numpy(trusted), letterboxes[c],
+                              hidden=None if hidden is None else hidden[:, c])
         out.image_valid[at, c] = hands.image_valid
         out.hand_label[at, c] = hands.hand_label
-        out.circles[at, c] = hands.circles
+        out.circles[at, c] = hands.circles if circles is None else circles[:, c]
         out.net_xy[at, c] = hands.net_xy
         out.in_front[at, c] = hands.in_front
     return out
+
+
+def _mesh_labels(dataset, segment: str, statics: pa.Table, table: pa.Table, spec: SourceSpec) -> tuple[Bool[Tensor, "f c 2 21"], Float32[Tensor, "f c 2 3"], Bool[Tensor, "f 2"]]:
+    """The mesh part of ``coco133_labels``: hidden keypoints, mesh circles in the net frame and per-hand mesh trust (mesh and rig pose)."""
+    from handtrack.data.catalog import _generic_model
+    from handtrack.data.keynet_rerun import COCO_XYZ, _world_from_rig, coco3d_rig, coco_landmarks, palm_coefficients
+    from handtrack.data.mesh_views import hidden_by_other_hand, mesh_circles, mesh_faces, mesh_vertices, to_cameras
+
+    rig, _ = coco3d_rig(statics, spec.cameras, spec.dataset)
+    world_from_rig: Float32[Tensor, "f 4 4"] = torch.from_numpy(_world_from_rig(table))
+    posed: Bool[Tensor, "f"] = torch.isfinite(world_from_rig).all(dim=-1).all(dim=-1)
+    vertices, has_mesh = mesh_vertices(table)
+    xyz, has_xyz = dense_rows(table[f"{COCO_XYZ}:Points3D:positions"], 133, inner=3)
+    weight, has_weight = dense_rows(table[f"{COCO_XYZ}:simplecv.KeypointConfidence3D:confidences"], 133)
+    weight = np.where((has_xyz & has_weight)[:, None], weight, np.float32(0.0))
+    points, _ = coco_landmarks(torch.from_numpy(xyz), torch.from_numpy(weight), palm_coefficients(_generic_model().landmark_rest_positions.float()))
+    vertices_cam: Float32[Tensor, "f c 2 v 3"] = to_cameras(rig, world_from_rig, vertices)
+    hidden: Bool[Tensor, "f c 2 21"] = hidden_by_other_hand(to_cameras(rig, world_from_rig, points), vertices_cam, mesh_faces(dataset, spec.dataset, segment))
+    sizes: list[tuple[int, int]] = [(int(w), int(h)) for w, h in rig.image_size.tolist()]
+    circles: Float32[Tensor, "f c 2 3"] = mesh_circles(rig, vertices_cam, [camera_letterbox(spec, c, w, h) for c, (w, h) in enumerate(sizes)])
+    return hidden, circles, has_mesh & posed[:, None]
 
 
 class LabelledFrames(IterableDataset):
@@ -286,12 +347,67 @@ def build_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str, 
     dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(spec.dataset)
     curation = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index")
     path.parent.mkdir(parents=True, exist_ok=True)
-    partial: Path = path.with_suffix(".partial.parquet")
+    partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
     curation.write_parquet(partial)
     # On the NAS's NFS shares a file created over NFS can refuse later opens until its mode is set explicitly.
     os.chmod(partial, 0o644)
     os.replace(partial, path)
     return path
+
+
+SPAN_FRAMES: int = 6
+SPAN_EVERY: int = 60
+MAX_SPANS: int = 25
+"""``sampled_curation``: runs of 6 frames, one per 60 (3 fps at 30 fps), at most 25 per episode (150 frames)."""
+
+
+def frame_spans(lo: int, hi: int, rng: np.random.Generator) -> list[tuple[int, int]]:
+    """Inclusive runs of ``SPAN_FRAMES`` frames inside [lo, hi], one per ``SPAN_EVERY`` frames (at least one, at most ``MAX_SPANS``),
+    evenly spread from a random offset."""
+    length: int = hi - lo + 1
+    spans: int = min(MAX_SPANS, max(1, length // SPAN_EVERY))
+    stride: float = length / spans
+    offset: float = float(rng.uniform(0.0, max(stride - SPAN_FRAMES, 0.0)))
+    return [(lo + int(k * stride + offset), min(lo + int(k * stride + offset) + SPAN_FRAMES - 1, hi)) for k in range(spans)]
+
+
+def sampled_curation(spec: SourceSpec, segments: Sequence[str], catalog_url: str, path: Path, seed: int = 0) -> Path:
+    """Freeze ~3 fps of every segment as short runs of consecutive frames (one run decodes from one keyframe), evenly spread with a
+    seeded offset and capped per episode, so long episodes do not outweigh short ones. Reused when it already exists."""
+    if path.exists():
+        return path
+    dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(spec.dataset)
+    full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
+    rng: np.random.Generator = np.random.default_rng(seed)
+    ids: list[str] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    for segment, lo, hi in zip(full["segment_id"].to_pylist(), full["start"].cast(pa.int64()).to_pylist(), full["end"].cast(pa.int64()).to_pylist(), strict=True):
+        for first, last in frame_spans(lo, hi, rng):
+            ids.append(segment)
+            starts.append(first)
+            ends.append(last)
+    table: pa.Table = pa.table({"segment_id": pa.array(ids, type=full["segment_id"].type), "start": pa.array(starts, type=pa.int64()).cast(full["start"].type),
+                                "end": pa.array(ends, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial: Path = path.with_suffix(f".{os.getpid()}.partial.parquet")  # two runs may freeze the same file at once
+    Curation.from_arrow(dataset, table).write_parquet(partial)
+    os.chmod(partial, 0o644)
+    os.replace(partial, path)
+    return path
+
+
+def curated_frames(curation: Curation) -> dict[str, Int64[ndarray, "n"]]:
+    """Segment -> the frame indices a curation selects."""
+    table: pa.Table = curation.to_arrow()
+    out: dict[str, list[int]] = {}
+    for segment, lo, hi in zip(table["segment_id"].to_pylist(), table["start"].cast(pa.int64()).to_pylist(), table["end"].cast(pa.int64()).to_pylist(), strict=True):
+        out.setdefault(segment, []).extend(range(lo, hi + 1))
+    return {segment: np.unique(np.asarray(frames, dtype=np.int64)) for segment, frames in out.items()}
+
+
+LABEL_CACHE: int = 16
+"""Segments whose labels a producer keeps: a fetch block of a sparse curation spans several segments."""
 
 
 PASS_STRIDE: int = 1_000_000
@@ -323,12 +439,26 @@ def rerun_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: st
     return produce
 
 
+METRICS_EVERY_S: float = 120.0
+"""Seconds between two dataloader metrics lines of a producer."""
+
+
+def report_metrics(stream: RerunIterableDataset, name: str, last: float) -> float:
+    """Print the dataloader's cumulative fetch / decode metrics (``metrics.summary()``) as one JSON line every ``METRICS_EVERY_S``;
+    returns the time of the last line."""
+    now: float = time.monotonic()
+    if now - last < METRICS_EVERY_S:
+        return last
+    print(json.dumps({"dataloader_metrics": name, **stream.metrics.summary()}), flush=True)
+    return now
+
+
 NVDEC_SLICE: int = 64
 """Frames per NVDEC call: bounds the RGB peak (64 x 1080p = 400 MB) before the luma + letterbox transform shrinks it."""
 
 
 def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: str, device: torch.device, endless: bool = False,
-                   fetch_block_size: int = 1024, chunk: int = 256) -> Producer:
+                   fetch_block_size: int = 1024, chunk: int = 256, curation_path: Path | None = None) -> Producer:
     """A ``Producer`` that decodes on NVDEC in the training process (simplecv's chunked ``KeyedNvdecDecoder``).
 
     The Rerun dataloader still queries the catalog and orders samples (``BlockShuffle``); frames are decoded, turned to luma and
@@ -345,10 +475,13 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: st
         fields = {f"cam{c}": Field(_video_field(camera), decode=KeyedNvdecDecoder(dataset, f"{camera}/pinhole/video".lstrip("/"), "frame_index", device,
                                                                                    max_frames_per_call=NVDEC_SLICE, transform=to_net(c)))
                   for c, camera in enumerate(spec.cameras)}
-        stream = RerunIterableDataset(DataSource(dataset=dataset, segments=list(segments)), index="frame_index", fields=fields,
+        curation: Curation | None = None if curation_path is None else Curation.from_parquet(dataset, curation_path)
+        wanted: dict[str, Int64[ndarray, "n"]] = {} if curation is None else curated_frames(curation)
+        stream = RerunIterableDataset(DataSource(dataset=dataset, segments=list(segments), curation=curation), index="frame_index", fields=fields,
                                       fetch_block_size=fetch_block_size, shuffle_strategy=BlockShuffle(), decode_threads=1)
         infos: dict = {i.segment_id: i for i in list_segments(dataset, spec.dataset)} if spec.labels == "hand_model" else {}
-        cache: dict[str, FrameLabels] = {}
+        cache: OrderedDict[str, FrameLabels] = OrderedDict()
+        reported: float = time.monotonic()
         for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
             stream.set_epoch(seed)
             nets: list[Tensor] = []
@@ -360,10 +493,12 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: st
                         raise TypeError(f"{spec.dataset}: camera {c} decoded to {type(keyed).__name__}, not a KeyedFrame")
                     labels = cache.get(keyed.segment_id)
                     if labels is None:
-                        cache.clear()  # a fetch block stays inside one segment; one segment's labels at a time bounds memory
+                        while len(cache) >= LABEL_CACHE:
+                            cache.popitem(last=False)
                         labels = (hand_model_labels(dataset, spec.dataset, keyed.segment_id, infos, spec.quarter_turns) if spec.labels == "hand_model"
-                                  else coco133_labels(dataset, spec, keyed.segment_id))
+                                  else coco133_labels(dataset, spec, keyed.segment_id, wanted.get(keyed.segment_id)))
                         cache[keyed.segment_id] = labels
+                    cache.move_to_end(keyed.segment_id)
                     if keyed.index >= labels.image_valid.shape[0] or not bool(labels.image_valid[keyed.index, c]):
                         continue
                     nets.append(keyed.image)
@@ -371,6 +506,58 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, catalog_url: st
                 if len(nets) >= chunk:
                     yield _samples(spec, nets, rows, device)
                     nets, rows = [], []
+                    reported = report_metrics(stream, spec.dataset, reported)
+            if nets:
+                yield _samples(spec, nets, rows, device)
+
+    return produce
+
+
+RRD_THREADS: int = 6
+"""Segments read, labelled and decoded at once per ``rrd_producer``."""
+
+
+def rrd_producer(spec: SourceSpec, segments: Sequence[str], frames: dict[str, Int64[ndarray, "n"]], *, catalog_url: str, device: torch.device,
+                 endless: bool = False, chunk: int = 256, threads: int = RRD_THREADS) -> Producer:
+    """A ``Producer`` like ``nvdec_producer`` whose frames come straight from each segment's base ``.rrd`` (``data.rrd_frames``):
+    every pass visits the segments in a seeded order and decodes each one's curated ``frames`` on NVDEC; the catalog still gives
+    the segment files and the labels."""
+    from handtrack.data.rrd_frames import base_paths, decode_frames, prefetched, read_videos
+
+    def segment_nets(dataset, paths: dict[str, str], infos: dict, segment: str) -> list[tuple[FrameLabels, Int64[ndarray, "k"], int, Tensor]]:
+        wanted: Int64[ndarray, "n"] = frames[segment]
+        labels: FrameLabels = (hand_model_labels(dataset, spec.dataset, segment, infos, spec.quarter_turns) if spec.labels == "hand_model"
+                               else coco133_labels(dataset, spec, segment, wanted))
+        out: list[tuple[FrameLabels, Int64[ndarray, "k"], int, Tensor]] = []
+        for c, video in enumerate(read_videos(paths[segment], spec.cameras)):
+            usable: Int64[ndarray, "u"] = wanted[(wanted < labels.image_valid.shape[0])]
+            usable = usable[labels.image_valid[torch.from_numpy(usable), c].numpy()] if len(usable) else usable
+            if not len(usable):
+                continue
+            def to_net(rgb: UInt8[Tensor, "n 3 h w"], c: int = c) -> UInt8[Tensor, "n 480 640"]:
+                return camera_letterbox(spec, c, int(rgb.shape[-1]), int(rgb.shape[-2])).apply(grey_from_rgb(rgb))
+
+            kept, nets = decode_frames(video, usable, device, to_net)
+            if len(kept):
+                out.append((labels, kept, c, nets))
+        return out
+
+    def produce(epoch: int) -> Iterator[DetNetSamples]:
+        dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(spec.dataset)
+        paths: dict[str, str] = base_paths(dataset)
+        listed: list[str] = [s for s in segments if s in paths and s in frames]
+        infos: dict = {i.segment_id: i for i in list_segments(dataset, spec.dataset)} if spec.labels == "hand_model" else {}
+        for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+            order: list[str] = [listed[i] for i in np.random.default_rng(seed).permutation(len(listed))]
+            nets: list[Tensor] = []
+            rows: list[tuple[FrameLabels, int, int]] = []
+            for parts in prefetched(order, lambda segment: segment_nets(dataset, paths, infos, segment), threads, threads + 2):
+                for labels, kept, c, decoded in parts:
+                    nets.extend(decoded.unbind(0))
+                    rows.extend((labels, int(f), c) for f in kept)
+                while len(nets) >= chunk:
+                    yield _samples(spec, nets[:chunk], rows[:chunk], device)
+                    nets, rows = nets[chunk:], rows[chunk:]
             if nets:
                 yield _samples(spec, nets, rows, device)
 

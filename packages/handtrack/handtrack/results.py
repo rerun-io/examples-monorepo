@@ -112,8 +112,8 @@ class SegmentTrack:
             if not isinstance(value, cast(type, item.type)) or value.shape[0] != frames:
                 raise ValueError(f"Invalid {item.name}: expected {item.type} with {frames} frames")
         cameras: int = self.box.shape[1]
-        if cameras not in (2, 4) or any(getattr(self, name).shape[1] != cameras for name in ("box_source", "keypoints_2d", "presence")):
-            raise ValueError("Track camera arrays must agree on two or four cameras")
+        if cameras not in (2, 4, 6) or any(getattr(self, name).shape[1] != cameras for name in ("box_source", "keypoints_2d", "presence")):
+            raise ValueError("Track camera arrays must agree on two, four or six (GSI) cameras")
 
 
 ARRAY_KEYS: tuple[str, ...] = tuple(field.name for field in fields(SegmentTrack) if field.name != "meta")

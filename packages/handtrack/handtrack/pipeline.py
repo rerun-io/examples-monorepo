@@ -34,6 +34,7 @@ from handtrack.data.catalog import (
     read_rig,
     read_statics,
 )
+from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import SegmentLabels, segment_labels
 from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox
@@ -57,8 +58,8 @@ class SegmentData:
     timeline: HandTimeline
     labels: SegmentLabels
     """Ground truth for every timeline row, in row order."""
-    videos: tuple[ChunkedVideoDecoder, ...]
-    """One per camera, in ``rig.names`` order, over one shared reader."""
+    videos: tuple[ChunkedVideoDecoder, ...] | tuple[RrdVideo, ...]
+    """One per camera, in ``rig.names`` order, over one shared reader (or each from the base ``.rrd``: ``eval.coco_segment``)."""
     camera_angles: tuple[float, ...] = ()
     """Native camera roll for UmeTrack perspective crops (``catalog.camera_angles``). SHOW3D and HOT3D: 0 degrees (UmeTrack gets the native image and its own camera model);
     measured 2026-09-29 on 600 frames of show3d__HLU829: -90 -> L 40 / R 128 mm, 0 -> 28 / 46 mm, +90 -> 64 / 46 mm; the hands prefer
@@ -113,8 +114,9 @@ def decoded_frames(data: SegmentData, frames: int, device: torch.device) -> Iter
         position: Int64[ndarray, "f"] = np.clip(np.searchsorted(video.index.t_ns, times), 0, len(video) - 1)
         positions.append(position)
         matched.append(video.index.t_ns[position] == times)
-    for begin in range(0, frames, DECODE_CHUNK):
-        end: int = min(begin + DECODE_CHUNK, frames)
+    rows: int = DECODE_CHUNK if len(data.videos) <= 4 else DECODE_CHUNK // 4  # GSI's six 1080p cameras: 8 rows, ~0.6 GB less GPU memory
+    for begin in range(0, frames, rows):
+        end: int = min(begin + rows, frames)
         per_camera: list[UInt8[Tensor, "m 480 640"]] = []
         native: list[UInt8[Tensor, "m h w"]] = []
         for camera, decoder in enumerate(data.videos):

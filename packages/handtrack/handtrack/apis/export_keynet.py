@@ -22,7 +22,7 @@ from torch import Tensor
 from handtrack.data.array_table import write_arrays
 from handtrack.data.batches import CropKind
 from handtrack.data.catalog import CATALOG_URL
-from handtrack.data.keynet_holdout import KeyNetHoldout, load_holdout
+from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, KeyNetHoldout, load_holdout
 from handtrack.data.stream import KeyNetSamples, select_samples
 from handtrack.models.keynet import KeyNetF, keynet_from_state
 from handtrack.models.onnx_graphs import GraphRecord, KeyNetGraph, check_graph, export_graph, pick_golden, read_checked_state, torch_keynet
@@ -88,6 +88,10 @@ class Config:
     """The catalog the frozen holdout is cut from (``data.keynet_holdout.load_holdout``)."""
     device: str = "cuda"
     """Where the holdout is decoded and cut; the export itself runs on the CPU."""
+    datasets: tuple[str, ...] | None = None
+    """Frozen-holdout datasets to cut the reference crops from (None: all of ``keynet_holdout.HOLDOUT_DATASETS``)."""
+    frames_from_rrd: bool = False
+    """Decode the holdout frames from each segment's base ``.rrd`` (``load_holdout(rrd=True)``)."""
     golden_dir: Path | None = None
     """Also write these weights' PyTorch outputs on the Rust crate's golden crops (``packages/robocap-live/crates/robocap-live/tests/
     data/nets``): ``keynet_out_f32.bin`` (f32 [k, 7184]: heatmaps, distance, presence logit, pinch logit) and
@@ -133,7 +137,7 @@ def dataset_rows(names: tuple[str, ...], arrays: dict[str, ndarray]) -> list[Dat
 
 
 def main(config: Config) -> KeyNetExportReport:
-    return export(config, load_holdout(config.catalog_url, torch.device(config.device)))
+    return export(config, load_holdout(config.catalog_url, torch.device(config.device), config.datasets or HOLDOUT_DATASETS, rrd=config.frames_from_rrd))
 
 
 def export(config: Config, holdout: KeyNetHoldout) -> KeyNetExportReport:

@@ -20,7 +20,7 @@ from torch import Tensor
 
 from handtrack.data.batches import CropKind
 from handtrack.data.catalog import CATALOG_URL
-from handtrack.data.keynet_holdout import VARIANTS, KeyNetHoldout, load_holdout
+from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, VARIANTS, KeyNetHoldout, load_holdout
 from handtrack.data.rerun_source import DATASET_SPECS
 from handtrack.data.stream import KeyNetSamples, select_samples
 from handtrack.eval.metrics import KeypointMetrics, keynet_metrics
@@ -29,7 +29,8 @@ from handtrack.models.keynet import KeyNetF, keynet_from_state
 from handtrack.pipeline import read_state
 
 SHORT: dict[str, str] = {"dataforge-umetrack": "UmeTrack", "dataforge-show3d": "SHOW3D", "dataforge-hot3d-quest3": "HOT3D", "gsi-six-view": "GSI",
-                         "dataforge-gen-humanego-subset": "Gen-HumanEgo"}
+                         "dataforge-gen-humanego-subset": "Gen-HumanEgo", "dataforge-hocap": "HO-Cap", "dataforge-gsi-robocap": "GSI RoboCap",
+                         "dataforge-gen-humanego": "Gen-HumanEgo (mesh labels)"}
 
 
 @serde(deny_unknown_fields=True)
@@ -79,8 +80,12 @@ class Config:
     examples_per_dataset: int = 12
     catalog_url: str = CATALOG_URL
     """The catalog the frozen holdout is cut from (``data.keynet_holdout.load_holdout``)."""
+    datasets: tuple[str, ...] = HOLDOUT_DATASETS
+    """Holdout sets to score (``data.keynet_holdout.EVAL_CUTS``); add ``dataforge-hocap`` for the HO-Cap test set."""
     device: str = "cuda"
     batch: int = 1024
+    frames_from_rrd: bool = False
+    """Decode the holdout frames from each segment's base ``.rrd`` (``load_holdout(rrd=True)``) instead of the catalog's video queries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +129,7 @@ def main(config: Config) -> None:
     if len(config.weights) != len(config.names):
         raise ValueError("one name per weights file")
     device: torch.device = torch.device(config.device)
-    holdout: KeyNetHoldout = load_holdout(config.catalog_url, device)
+    holdout: KeyNetHoldout = load_holdout(config.catalog_url, device, config.datasets, rrd=config.frames_from_rrd)
     samples: KeyNetSamples = holdout.samples
     rows: list[ScoreRow] = []
     predictions: dict[tuple[str, str], Predictions] = {}

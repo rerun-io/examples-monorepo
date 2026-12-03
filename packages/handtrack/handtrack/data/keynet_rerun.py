@@ -15,8 +15,10 @@ import dataclasses
 import functools
 import itertools
 import math
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -43,6 +45,7 @@ from handtrack.data.catalog import (
     static_floats,
     static_number,
 )
+from handtrack.data.hocap import HOCAP, HOCAP_UV, mano_present
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rerun_source import DATASET_SPECS, HANDS, PASS_STRIDE, SIDES, _frame_times, _scalar, _video_field, dense_rows
 from handtrack.data.segment_labels import STALE_TRACKER_STEPS, HandProjection, KeypointPriors, keypoint_priors, project_hands, segment_labels
@@ -118,6 +121,7 @@ def _image_hands(projection: HandProjection, valid: Bool[Tensor, "k 2"], rows: I
                  contact: Float32[Tensor, "k 2"] | None = None) -> ImageHands:
     return ImageHands(net_xy=projection.net_xy[rows, camera].to(device), points_cam=projection.points_cam[rows, camera].to(device),
                       in_front=projection.in_front[rows, camera].to(device), valid=valid[rows].to(device),
+                      hidden=None if projection.hidden is None else projection.hidden[rows, camera].to(device),
                       contact_mm=None if contact is None else contact[rows].to(device))
 
 
@@ -210,41 +214,68 @@ def coco_landmarks(xyz: Float32[Tensor, "k 133 3"], confidence: Float32[Tensor, 
     return points, known
 
 
-def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor, "3"], generic_rest: Float32[Tensor, "21 3"]) -> SegmentTruth:
-    """GSI / Gen-HumanEgo: truth from the world COCO-133 keypoints, the rig poses and the lenses; priors extrapolated from them."""
-    cameras, _, _, _, min_score = DATASET_SPECS[name]
+def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor, "3"], generic_rest: Float32[Tensor, "21 3"],
+                 mesh_frames: Int64[ndarray, "n"] | None = None) -> SegmentTruth:
+    """GSI / Gen-HumanEgo: truth from the world COCO-133 keypoints, the rig poses and the lenses; priors extrapolated from them.
+
+    ``coco133_mesh`` datasets also read the hand meshes (``data.mesh_views``) on ``mesh_frames`` (every frame when None): there a hand is
+    valid only with a finite mesh, and ``truth.hidden`` marks keypoints behind the other hand. Other frames keep their keypoints for
+    the priors and carry no hidden keypoints."""
+    cameras, _, labels, _, min_score = DATASET_SPECS[name]
     statics: pa.Table = dataset.filter_segments([segment]).filter_contents([*cameras, *(f"{c}/pinhole" for c in cameras)]).reader(index=None).to_arrow_table()
     rig, letterboxes = coco3d_rig(statics, cameras, f"{name} {segment}")
-    entities: list[str] = ["/world/rig_00", COCO_XYZ, *(f"{c}/pinhole/coco133_uv_projected" for c in cameras),
-                           *(f"{HANDS}/{s}/{p}" for s in SIDES for p in ("confidence", "scores"))]
+    hocap: bool = name == HOCAP  # data.hocap: fixed cameras posed in the world, its own keypoint entity, MANO-fit trust
+    uv_entity: str = HOCAP_UV if hocap else "coco133_uv_projected"
+    entities: list[str] = [*([] if hocap else ["/world/rig_00"]), COCO_XYZ, *(f"{c}/pinhole/{uv_entity}" for c in cameras),
+                           *(f"{HANDS}/{s}/{p}" for s in SIDES for p in (("mano",) if hocap else ("confidence", "scores")))]
     table: pa.Table = dataset.filter_segments([segment]).filter_contents(entities).reader(index="frame_index").to_arrow_table()
     frames: Int64[ndarray, "k"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
-    world_from_rig: Float32[Tensor, "k 4 4"] = torch.from_numpy(_world_from_rig(table))
+    world_from_rig: Float32[Tensor, "k 4 4"] = (torch.eye(4).expand(len(frames), 4, 4).contiguous() if hocap else torch.from_numpy(_world_from_rig(table)))
     xyz, has_xyz = dense_rows(table[f"{COCO_XYZ}:Points3D:positions"], 133, inner=3)
     weight, has_weight = dense_rows(table[f"{COCO_XYZ}:simplecv.KeypointConfidence3D:confidences"], 133)
     usable: Bool[ndarray, "k"] = has_xyz & has_weight & np.isfinite(world_from_rig.numpy()).all(axis=(1, 2))
     xyz[~usable] = np.nan
     weight = np.where(usable[:, None], weight, np.float32(0.0))
     trusted: Bool[ndarray, "k 2"] = np.repeat(usable[:, None], 2, axis=1)
-    for side, hand in enumerate(SIDES):  # the trust rule of rerun_source.coco133_labels
+    if hocap:
+        trusted &= mano_present(table)
+    for side, hand in enumerate(() if hocap else SIDES):  # the trust rule of rerun_source.coco133_labels
         trusted[:, side] &= np.nan_to_num(_scalar(table[f"{HANDS}/{hand}/confidence:Scalars:scalars"])) > 0
         if min_score is not None:
             trusted[:, side] &= np.nan_to_num(_scalar(table[f"{HANDS}/{hand}/scores:pred_score_quality"])) >= min_score
     points_world, known = coco_landmarks(torch.from_numpy(xyz), torch.from_numpy(weight), coefficients)
+    meshes = _segment_meshes(dataset, segment, mesh_frames, _frame_rows(frames)) if labels == "coco133_mesh" else None
+    if meshes is not None:
+        # Every scored row needs a finite mesh of the hand: all rows without a frame list, the listed rows with one (a listed frame the
+        # mesh query does not return stays untrusted). Unlisted rows only feed the priors and keep their keypoint trust.
+        mesh_ok: Bool[ndarray, "k 2"] = np.ones((len(frames), 2), dtype=bool) if mesh_frames is not None else np.zeros((len(frames), 2), dtype=bool)
+        if mesh_frames is not None:
+            listed: Bool[ndarray, "k"] = np.isin(frames, mesh_frames)
+            mesh_ok[listed] = False
+        mesh_ok[meshes[0]] = meshes[2].numpy()
+        trusted &= mesh_ok
     valid: Bool[Tensor, "k 2"] = torch.from_numpy(trusted) & known.all(dim=-1)
     points_world = torch.where(valid[..., None, None], points_world, torch.full_like(points_world, torch.nan))
     truth: HandProjection = project_hands(rig, letterboxes, world_from_rig, points_world)
+    if meshes is not None:
+        from handtrack.data.mesh_views import hidden_by_other_hand, mesh_faces, to_cameras
+
+        hidden: Bool[Tensor, "k c 2 21"] = torch.zeros(truth.points_cam.shape[:4], dtype=torch.bool)
+        at: Tensor = torch.from_numpy(meshes[0])
+        hidden[at] = hidden_by_other_hand(truth.points_cam[at], to_cameras(rig, world_from_rig[at], meshes[1]), mesh_faces(dataset, name, segment))
+        truth = dataclasses.replace(truth, hidden=hidden)
     # Presence follows labels.coco2d on the stored projections; unlike DetNet's rule (drop the image when either hand is untrusted),
     # an untrusted hand only becomes PARTIAL (no positive, no negative of its own) and the image still trains the trusted hand.
     image_valid: Bool[Tensor, "k c"] = torch.from_numpy(usable & trusted.any(axis=1))[:, None].repeat(1, len(cameras))
     hand_label: Int64[Tensor, "k c 2"] = torch.zeros((len(frames), len(cameras), 2), dtype=torch.int64)
     for c, camera in enumerate(cameras):
-        uv, has_points = dense_rows(table[f"{camera}/pinhole/coco133_uv_projected:Points2D:positions"], 133, inner=2)
-        uv_weight, has_uv_weight = dense_rows(table[f"{camera}/pinhole/coco133_uv_projected:simplecv.KeypointConfidence2D:confidences"], 133)
+        uv, has_points = dense_rows(table[f"{camera}/pinhole/{uv_entity}:Points2D:positions"], 133, inner=2)
+        uv_weight, has_uv_weight = dense_rows(table[f"{camera}/pinhole/{uv_entity}:simplecv.KeypointConfidence2D:confidences"], 133)
         seen: Bool[ndarray, "k"] = has_points & has_uv_weight
         uv[~seen] = np.nan
         hands = coco133_hands(torch.from_numpy(uv), torch.from_numpy(np.where(seen[:, None], uv_weight, np.float32(0.0))), torch.from_numpy(trusted), letterboxes[c])
         hand_label[:, c] = torch.where(torch.from_numpy(trusted), hands.hand_label, torch.full_like(hands.hand_label, int(HandLabel.PARTIAL)))
+        image_valid[:, c] &= torch.from_numpy(seen)  # a camera without keypoint rows on a frame cannot score it (HO-Cap has gaps)
     # A keypoint counts for crop fitting and in-crop counts when it is in front and confidently placed.
     truth = dataclasses.replace(truth, in_front=truth.in_front & known[:, None])
     extrapolated, extrapolated_valid, stale, stale_valid = _point_priors(points_world, valid, frames)
@@ -256,6 +287,20 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
         priors=KeypointPriors(project_hands(rig, letterboxes, world_from_rig, extrapolated), extrapolated_valid,
                               project_hands(rig, letterboxes, world_from_rig, stale), stale_valid),
     )
+
+
+def _segment_meshes(dataset, segment: str, frames: Int64[ndarray, "n"] | None, row_of_frame: Int64[ndarray, "F"]
+                    ) -> tuple[Int64[ndarray, "m"], Float32[Tensor, "m 2 v 3"], Bool[Tensor, "m 2"]]:
+    """The hand meshes on ``frames`` (all when None): the keypoint-table rows they belong to, their vertices and which are finite."""
+    from handtrack.data.mesh_views import MESH_ENTITIES, mesh_vertices
+    from handtrack.data.rerun_source import frame_rows
+
+    table: pa.Table = frame_rows(dataset, segment, MESH_ENTITIES, frames)
+    ids: Int64[ndarray, "m"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
+    rows: Int64[ndarray, "m"] = np.where(ids < len(row_of_frame), row_of_frame[np.clip(ids, 0, max(len(row_of_frame) - 1, 0))], -1)
+    vertices, has_mesh = mesh_vertices(table)
+    keep: Bool[ndarray, "m"] = rows >= 0
+    return rows[keep], vertices[torch.from_numpy(keep)], has_mesh[torch.from_numpy(keep)]
 
 
 def _point_priors(points: Float32[Tensor, "k 2 21 3"], valid: Bool[Tensor, "k 2"], frames: Int64[ndarray, "k"]
@@ -299,16 +344,18 @@ class KeyNetCutter:
     generator, so the order of the calls fixes the random draws (the frozen holdout replays its calls in their order)."""
 
     def __init__(self, dataset: DatasetEntry, name: str, dataset_index: int, augments: Sequence[KeyNetAugment], device: torch.device,
-                 generator: torch.Generator, pinch: bool = False) -> None:
+                 generator: torch.Generator, pinch: bool = False, frames: dict[str, Int64[ndarray, "n"]] | None = None) -> None:
         from handtrack.data.catalog import _generic_model
 
         labels: str = DATASET_SPECS[name][2]
         generic_rest: Float32[Tensor, "21 3"] = _generic_model().landmark_rest_positions.float()
         coefficients: Float32[Tensor, "3"] = palm_coefficients(generic_rest)
         infos: dict = {i.segment_id: i for i in list_segments(dataset, name)} if labels == "hand_model" else {}
-        # BlockShuffle interleaves segments, so only the current one is worth keeping
-        self.truth: Callable[[str], SegmentTruth] = functools.lru_cache(maxsize=1)(
-            lambda segment: hand_model_truth(dataset, name, segment, infos, pinch) if labels == "hand_model" else coco3d_truth(dataset, name, segment, coefficients, generic_rest))
+        # BlockShuffle interleaves segments, so only the current one is worth keeping; a sparse curation's block spans several
+        wanted: dict[str, Int64[ndarray, "n"]] = frames or {}
+        self.truth: Callable[[str], SegmentTruth] = functools.lru_cache(maxsize=1 if frames is None else 16)(
+            lambda segment: hand_model_truth(dataset, name, segment, infos, pinch) if labels == "hand_model"
+            else coco3d_truth(dataset, name, segment, coefficients, generic_rest, wanted.get(segment)))
         self.dataset_index: int = dataset_index
         self.augments: Sequence[KeyNetAugment] = augments
         self.device: torch.device = device
@@ -329,7 +376,8 @@ class KeyNetCutter:
 
 
 def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, catalog_url: str, device: torch.device, augments: Sequence[KeyNetAugment],
-                seed: int, endless: bool = False, fetch_block_size: int | None = None, chunk: int = 32, pinch: bool = False) -> CutStream:
+                seed: int, endless: bool = False, fetch_block_size: int | None = None, chunk: int = 32, pinch: bool = False,
+                curation_path: Path | None = None) -> CutStream:
     """NVDEC decode in this process, luma at native resolution, and per (segment, camera) chunk of ``chunk`` frames one
     ``KeyNetCutter.cut`` (a cut is a cheap grid sample; a decode is not). ``fetch_block_size`` None takes the dataset's
     (``FETCH_BLOCK_SIZE``); ``pinch`` adds the mesh-contact label (hand-model datasets)."""
@@ -345,15 +393,22 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, catal
         fields = {f"cam{c}": Field(_video_field(camera), decode=KeyedNvdecDecoder(dataset, f"{camera}/pinhole/video".lstrip("/"), "frame_index", device,
                                                                                    max_frames_per_call=NVDEC_SLICE, transform=grey_from_rgb))
                   for c, camera in enumerate(cameras)}
-        stream = RerunIterableDataset(DataSource(dataset=dataset, segments=list(segments)), index="frame_index", fields=fields,
+        from rerun.experimental.spans import Curation
+
+        from handtrack.data.rerun_source import curated_frames, report_metrics
+
+        curation: Curation | None = None if curation_path is None else Curation.from_parquet(dataset, curation_path)
+        stream = RerunIterableDataset(DataSource(dataset=dataset, segments=list(segments), curation=curation), index="frame_index", fields=fields,
                                       fetch_block_size=fetch_block_size or FETCH_BLOCK_SIZE.get(name, 1024), shuffle_strategy=BlockShuffle(), decode_threads=1)
-        cutter = KeyNetCutter(dataset, name, dataset_index, augments, device, torch.Generator(device=device).manual_seed(seed * 7919 + epoch), pinch)
+        cutter = KeyNetCutter(dataset, name, dataset_index, augments, device, torch.Generator(device=device).manual_seed(seed * 7919 + epoch), pinch,
+                              None if curation is None else curated_frames(curation))
 
         def cut(segment: str, camera: int, items: list[tuple[Tensor, int]]) -> Iterator[tuple[KeyNetSamples, int, int]]:
             return cutter.cut(segment, camera, torch.stack([image for image, _ in items]), torch.tensor([row for _, row in items], dtype=torch.int64))
 
         current: str | None = None
         pending: dict[int, list[tuple[Tensor, int]]] = {}
+        reported: float = time.monotonic()
         for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
             stream.set_epoch(pass_seed)
             for sample in stream:
@@ -371,9 +426,51 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, catal
                         pending.setdefault(c, []).append((keyed.image, row))
                         if len(pending[c]) >= chunk:
                             yield from cut(current, c, pending.pop(c))
+                            reported = report_metrics(stream, name, reported)
             for camera, items in pending.items():
                 yield from cut(current, camera, items) if current is not None else ()
             pending = {}
+
+    return produce
+
+
+def rrd_cuts(name: str, dataset_index: int, segments: Sequence[str], frames: dict[str, Int64[ndarray, "n"]], *, catalog_url: str, device: torch.device,
+             augments: Sequence[KeyNetAugment], seed: int, endless: bool = False, chunk: int = 32, threads: int = 3) -> CutStream:
+    """``stream_cuts`` whose frames come straight from each segment's base ``.rrd`` (``data.rrd_frames``): every pass visits the
+    segments in a seeded order, decodes each one's curated ``frames`` on NVDEC to native-resolution luma (held on the host until
+    cut) and cuts them per (segment, camera) chunk."""
+    import rerun as rr
+
+    from handtrack.data.rrd_frames import base_paths, decode_frames, prefetched, read_videos
+
+    cameras: tuple[str, ...] = DATASET_SPECS[name][0]
+
+    def produce(epoch: int) -> Iterator[tuple[KeyNetSamples, int, int]]:
+        dataset = rr.catalog.CatalogClient(catalog_url).get_dataset(name)
+        paths: dict[str, str] = base_paths(dataset)
+        listed: list[str] = [s for s in segments if s in paths and s in frames]
+        cutter = KeyNetCutter(dataset, name, dataset_index, augments, device, torch.Generator(device=device).manual_seed(seed * 7919 + epoch), False, frames)
+
+        def prepare(segment: str) -> tuple[str, list[tuple[int, Tensor, Int64[ndarray, "k"]]]]:
+            truth: SegmentTruth = cutter.truth(segment)
+            wanted: Int64[ndarray, "n"] = frames[segment]
+            wanted = wanted[wanted < len(truth.row_of_frame)]
+            out: list[tuple[int, Tensor, Int64[ndarray, "k"]]] = []
+            for c, video in enumerate(read_videos(paths[segment], cameras)):
+                rows: Int64[ndarray, "n"] = truth.row_of_frame[wanted]
+                keep: Bool[ndarray, "n"] = rows >= 0
+                keep[keep] &= truth.image_valid[torch.from_numpy(rows[keep]), c].numpy()
+                kept, grey = decode_frames(video, wanted[keep], device, grey_from_rgb)
+                if len(kept):
+                    out.append((c, grey.cpu(), truth.row_of_frame[kept]))
+            return segment, out
+
+        for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
+            order: list[str] = [listed[i] for i in np.random.default_rng(pass_seed).permutation(len(listed))]
+            for segment, parts in prefetched(order, prepare, threads, 2 * threads):
+                for camera, grey, rows in parts:
+                    for start in range(0, len(rows), chunk):
+                        yield from cutter.cut(segment, camera, grey[start : start + chunk], torch.from_numpy(rows[start : start + chunk]))
 
     return produce
 

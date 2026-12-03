@@ -51,6 +51,10 @@ class ExportDetNetConfig:
     """Sampled frames are upright (``stream.upright``); False for a model trained on the legacy input."""
     catalog_url: str = ""
     """Catalog for sampling; empty uses handtrack's default."""
+    datasets: tuple[str, ...] | None = None
+    """Datasets to sample (None: ``detector_eval``'s default list)."""
+    holdout: Path | None = None
+    """Frozen holdout to sample from (None: ``detector_eval``'s default)."""
     golden_version: str | None = None
     """Also write this DetNet's PyTorch outputs on the Rust crate's golden frames, ``golden_dir/detnet/<version>/detnet_out_f32.bin``
     (f32 [k, 8]: center l.x, l.y, r.x, r.y, radius l, r, presence logit l, r). The frames (``detnet_pooled_u8.bin``) are the same for
@@ -58,7 +62,8 @@ class ExportDetNetConfig:
     golden_dir: Path = Path(__file__).resolve().parents[3] / "robocap-live/crates/robocap-live/tests/data/nets"
 
 
-def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
+def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int = 0, datasets: tuple[str, ...] | None = None,
+                   holdout_path: Path | None = None) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
     """Draw ``per_dataset`` frames from each dataset's evaluation segments (``detector_eval.eval_segments``), decoded, luma'd and
     letterboxed exactly as the training stream does: the pooled frames and their dataset index."""
     import json
@@ -72,14 +77,15 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
 
     defaults: DetectorEvalConfig = DetectorEvalConfig(names=("x",), weights=(Path(),), out_dir=Path())
     url: str = catalog_url or CATALOG_URL
-    holdout: DetectorHoldout = from_json(DetectorHoldout, defaults.holdout.read_text())
+    holdout: DetectorHoldout = from_json(DetectorHoldout, (holdout_path or defaults.holdout).read_text())
     generator: torch.Generator = torch.Generator().manual_seed(seed)
     pooled: list[ndarray] = []
     labels: list[ndarray] = []
-    for index, dataset in enumerate(defaults.datasets):
+    for index, dataset in enumerate(datasets or defaults.datasets):
         segments: list[str] = eval_segments(dataset, holdout, url, 8, seed)  # a few segments are plenty for an export check
         kept: list[ndarray] = []
-        for samples in nvdec_producer(source_spec(dataset, index, upright), segments, catalog_url=url, device=torch.device("cuda"))(seed):
+        producer = nvdec_producer(source_spec(dataset, index, upright), segments, catalog_url=url, device=torch.device("cuda"))
+        for samples in producer(seed):
             kept.append(samples.pooled.cpu().numpy())
             if sum(len(k) for k in kept) >= 8 * per_dataset:
                 break
@@ -92,7 +98,7 @@ def sample_heldout(per_dataset: int, upright: bool, catalog_url: str, seed: int 
 
 
 def main(config: ExportDetNetConfig) -> DetNetExportReport:
-    return export(config, *sample_heldout(config.sample_per_dataset, config.upright, config.catalog_url))
+    return export(config, *sample_heldout(config.sample_per_dataset, config.upright, config.catalog_url, datasets=config.datasets, holdout_path=config.holdout))
 
 
 def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], dataset: Int64[ndarray, "n"]) -> DetNetExportReport:
