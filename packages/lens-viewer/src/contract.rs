@@ -795,6 +795,10 @@ mod tests {
         assert_eq!(&p[1][..3], &[640.0, 480.0, 1.0]);
         assert_eq!(p[2], [0.1, 0.2, 0.3, 0.4]);
         assert_eq!(p[5], [0.0; 4], "KB4 is closed at its fold: p3.x = 0");
+        // Domain: a zero-coefficient KB4 is the equidistant lens, which never folds, so it reaches pi.
+        let equidistant =
+            Lens::new([300.0, 310.0, 320.0, 240.0], "kannala_brandt", &[0.0; 4]).unwrap();
+        assert_eq!(equidistant.gpu(size).unwrap()[1][3], std::f32::consts::PI);
         assert_eq!(p[6], [0.0, 0.0, 0.0, none]);
 
         let f62 = Lens::new(
@@ -813,6 +817,14 @@ mod tests {
             [1.0, 0.0, 0.0, 0.0],
             "Fisheye624 is open at theta_max: p3.x = 1"
         );
+        // Domain: Fisheye62 stays in the front half, so with no radial terms it ends at pi / 2.
+        let front = Lens::new(
+            [300.0, 310.0, 320.0, 240.0],
+            "kannala_brandt",
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.001, 0.0],
+        )
+        .unwrap();
+        assert_eq!(front.gpu(size).unwrap()[1][3], std::f32::consts::FRAC_PI_2);
 
         let tau = [0.01_f64, -0.02];
         let mut brown = vec![
@@ -845,6 +857,15 @@ mod tests {
         let ds = Lens::new([300.0, 310.0, 320.0, 240.0], "double_sphere", &[-0.2, 0.6]).unwrap();
         let p = ds.gpu(size).unwrap();
         assert_eq!(&p[1][..3], &[640.0, 480.0, 3.0]);
+        // Domain w2 (paper eq. 43): w1 = (1 - alpha) / alpha for alpha > 0.5, w2 = (w1 + xi) / sqrt(2 w1 xi + xi^2 + 1).
+        let (xi, alpha) = (-0.2_f64, 0.6_f64);
+        let w1 = (1.0 - alpha) / alpha;
+        let w2 = (w1 + xi) / (2.0 * w1 * xi + xi * xi + 1.0).sqrt();
+        assert!(
+            (f64::from(p[1][3]) - w2).abs() < 1e-6,
+            "{} != {w2}",
+            p[1][3]
+        );
         assert_eq!(p[2], [-0.2, 0.6, 0.0, 0.0]);
 
         let d: Vec<f64> = (0..13).map(|i| f64::from(i) * 0.01).collect();
@@ -865,6 +886,18 @@ mod tests {
             [300.0, 310.0, 0.0, none],
             "non-unified Mei: gamma is the Pinhole's focal"
         );
+
+        // Unified Mei: p0 keeps the Pinhole (gamma / (1 + xi), for the 2D view's copy of the camera frame); p4 holds
+        // gamma, the focal the Mei maths uses.
+        let mut unified = vec![450.0, 470.0];
+        unified.extend(&v6);
+        let p = Lens::new([300.0, 310.0, 320.0, 240.0], "mei_v6_unified", &unified)
+            .unwrap()
+            .gpu(size)
+            .unwrap();
+        assert_eq!(p[0], [300.0, 310.0, 320.0, 240.0]);
+        assert_eq!(p[6], [450.0, 470.0, 0.0, none]);
+        assert_eq!(p[2], [0.9, 0.0, 0.01, 0.02], "xi and d0..d2 as for mei_v6");
 
         // V3 goes into V6's slots: d0..d2 = k1..k3, d5 = p2, d6 = p1.
         let v3 = Lens::new(
