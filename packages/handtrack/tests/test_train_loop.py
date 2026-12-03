@@ -1,4 +1,5 @@
 """Train real networks with one CPU source; checkpoints are the observable seam."""
+import json
 import signal
 from collections.abc import Iterator
 from dataclasses import replace
@@ -266,6 +267,7 @@ def test_resume_next_epoch_skips_the_rest_of_the_interrupted_epoch(tmp_path: Pat
 
 
 def test_resume_records_recipe_changes_and_applies_new_sgd(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from serde import SerdeError
     from serde.json import to_json
 
     from handtrack.apis.train import Config, StreamSettings
@@ -275,7 +277,10 @@ def test_resume_records_recipe_changes_and_applies_new_sgd(tmp_path: Path, capsy
     new = replace(old, keynet=OptimiserSettings(0.025, 0.7, 'cosine'),
                   loop=LoopSettings(heatmap_reduction='mean', heatmap_warmup_epochs=1, presence_weight=2.0), stream=StreamSettings(seed=4))
     trainer = Trainer('keynet', old.detnet, old.keynet, old.loop, tmp_path, 'cpu')
-    save_checkpoint(tmp_path / 'last.pt', trainer.models, trainer.optimisers, TrainingState(step=9, config_json=to_json(old)))
+    # Saved before #931: the stream section still carries the retired cache settings at their defaults.
+    saved = json.loads(to_json(old))
+    saved['stream'] |= {'detnet_cache': None, 'keynet_cache': [], 'keynet_other_hand_negatives': True}
+    save_checkpoint(tmp_path / 'last.pt', trainer.models, trainer.optimisers, TrainingState(step=9, config_json=json.dumps(saved)))
     resumed = Trainer('keynet', new.detnet, new.keynet, new.loop, tmp_path, 'cpu', resume=True, config_json=to_json(new))
     output = capsys.readouterr().out
     for field in ('keynet.lr', 'keynet.momentum', 'keynet.schedule', 'loop.heatmap_reduction', 'loop.heatmap_warmup_epochs', 'loop.presence_weight', 'stream.seed'):
@@ -285,6 +290,13 @@ def test_resume_records_recipe_changes_and_applies_new_sgd(tmp_path: Path, capsy
     assert resumed.state.history[-1].recipe_changes['keynet.lr'] == ('0.004', '0.025')
     save_checkpoint(tmp_path / 'last.pt', resumed.models, resumed.optimisers, resumed.state)
     assert load_checkpoint(tmp_path / 'last.pt', resumed.models, resumed.optimisers).history == resumed.state.history
+    # A run that trained from a retired cache cannot resume on the stream; any other unknown key stays an error.
+    for stream, error in (({'detnet_cache': '/data/detnet-cache'}, 'stream.detnet_cache'), ({'retired_knob': 1}, 'retired_knob')):
+        saved = json.loads(to_json(old))
+        saved['stream'] |= stream
+        save_checkpoint(tmp_path / 'last.pt', trainer.models, trainer.optimisers, TrainingState(step=9, config_json=json.dumps(saved)))
+        with pytest.raises((ValueError, SerdeError), match=error):
+            Trainer('keynet', new.detnet, new.keynet, new.loop, tmp_path, 'cpu', resume=True, config_json=to_json(new))
 
 
 @pytest.mark.parametrize('during_validation', [False, True])

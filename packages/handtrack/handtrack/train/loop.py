@@ -1,4 +1,5 @@
 """Single-process training over shared DetNet/KeyNet producer pools."""
+import json
 import math
 import os
 import signal
@@ -13,6 +14,7 @@ import torch
 from einops import rearrange
 from jaxtyping import Bool, Float32
 from serde import serde
+from serde import from_dict
 from serde.json import from_json, to_json
 from torch import Tensor, nn
 from torch.optim import Optimizer
@@ -177,6 +179,29 @@ class ValidationTotals:
     """KeyNet error sums and presence counts."""
 
 
+RETIRED_STREAM_SETTINGS: dict[str, object] = {"detnet_cache": None, "keynet_cache": [], "keynet_other_hand_negatives": True}
+"""``StreamSettings`` fields of the on-disk caches #931 deleted, with the defaults every checkpoint before it saved."""
+
+
+def checkpoint_config(config_json: str) -> dict:
+    """A checkpoint's saved training config, ready for the strict decoder: the retired cache settings dropped where they hold their
+    defaults (a pre-#931 run that trained from the catalog stream). Every other key stays, so an unknown one still fails the decode.
+
+    Raises:
+        ValueError: If the checkpoint trained from a retired on-disk cache: resuming it would change the data source.
+    """
+    saved: dict = json.loads(config_json)
+    stream: dict = saved.get("stream", {})
+    for name, default in RETIRED_STREAM_SETTINGS.items():
+        if name not in stream:
+            continue
+        if stream[name] != default:
+            raise ValueError(f"the checkpoint trained with stream.{name}={stream[name]!r}, a retired on-disk cache setting (removed in #931); "
+                             "resuming it would change the data source, so start a new run from its weights instead")
+        del stream[name]
+    return saved
+
+
 class Trainer:
     """Own models, SGD, validation, and resumable progress.
 
@@ -232,7 +257,7 @@ class Trainer:
                 # Import at the CLI boundary to avoid a module initialization cycle.
                 from handtrack.apis.train import Config, StreamSettings
 
-                old: Config = from_json(Config, self.state.config_json)
+                old: Config = from_dict(Config, checkpoint_config(self.state.config_json))
                 new: Config = from_json(Config, config_json)
                 changes: dict[str, tuple[str, str]] = {}
                 for section in ('detnet', 'keynet', 'loop', 'stream'):
