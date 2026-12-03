@@ -19,7 +19,7 @@ index 75a1662..7edc59d 100644
  
  @group(0) @binding(0)
 diff --git a/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl b/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
-index 80a8732..8ba7e8b 100644
+index 80a8732..ad5e53b 100644
 --- a/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
 @@ -3,6 +3,7 @@
@@ -30,7 +30,7 @@ index 80a8732..8ba7e8b 100644
  
  @group(1) @binding(0)
  var albedo_texture: texture_2d<f32>;
-@@ -41,6 +42,13 @@ struct VertexOut {
+@@ -41,6 +42,17 @@ struct VertexOut {
  
      @location(5) @interpolate(flat)
      picking_layer_id: vec4u,
@@ -41,10 +41,14 @@ index 80a8732..8ba7e8b 100644
 +    // `linear`/noperspective.)
 +    @location(6)
 +    lens_invalid: f32,
++
++    // The warped 2D-view position, for the lens entry points' image test (`lens_in_image`).
++    @location(7)
++    lens_position: vec3f,
  };
  
  @vertex
-@@ -57,14 +65,21 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
+@@ -57,14 +69,22 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
      );
  
      var out: VertexOut;
@@ -57,6 +61,7 @@ index 80a8732..8ba7e8b 100644
 +        out.lens_invalid = select(1.0, 0.0, warp.ok);
 +    }
 +    out.position = frame.projection_from_world * vec4f(position, 1.0);
++    out.lens_position = position;
      out.color = linear_from_srgb(in_vertex.color.rgb);
      out.texcoord = in_vertex.texcoord;
      out.normal_world_space = world_normal;
@@ -68,7 +73,7 @@ index 80a8732..8ba7e8b 100644
      out.picking_layer_id = in_instance.picking_layer_id;
  
      return out;
-@@ -72,6 +87,11 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
+@@ -72,6 +92,11 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
  
  @fragment
  fn fs_main_shaded(in: VertexOut) -> @location(0) vec4f {
@@ -80,17 +85,17 @@ index 80a8732..8ba7e8b 100644
      let sample = textureSample(albedo_texture, trilinear_sampler_repeat, in.texcoord);
      var texture: vec3f;
      switch material.texture_format {
-@@ -110,3 +130,30 @@ fn fs_main_picking_layer(in: VertexOut) -> @location(0) vec4u {
+@@ -110,3 +135,30 @@ fn fs_main_picking_layer(in: VertexOut) -> @location(0) vec4u {
  fn fs_main_outline_mask(in: VertexOut) -> @location(0) vec2u {
      return in.outline_mask_ids;
  }
 +
 +// The same three passes for instances drawn through a 2D view's lens: a triangle with a corner outside the lens's
-+// field or the image is dropped whole (a separate pipeline, so stock meshes keep fragment shaders without discard).
++// field is dropped whole, and what lies off the image is cut away (a separate pipeline, so stock meshes keep fragment shaders without discard).
 +
 +@fragment
 +fn fs_main_shaded_lens(in: VertexOut) -> @location(0) vec4f {
-+    if in.lens_invalid > 0.0 {
++    if in.lens_invalid > 0.0 || !lens_in_image(in.lens_position) {
 +        discard;
 +    }
 +    return shaded(in);
@@ -98,7 +103,7 @@ index 80a8732..8ba7e8b 100644
 +
 +@fragment
 +fn fs_main_picking_layer_lens(in: VertexOut) -> @location(0) vec4u {
-+    if in.lens_invalid > 0.0 {
++    if in.lens_invalid > 0.0 || !lens_in_image(in.lens_position) {
 +        discard;
 +    }
 +    return in.picking_layer_id;
@@ -106,13 +111,13 @@ index 80a8732..8ba7e8b 100644
 +
 +@fragment
 +fn fs_main_outline_mask_lens(in: VertexOut) -> @location(0) vec2u {
-+    if in.lens_invalid > 0.0 {
++    if in.lens_invalid > 0.0 || !lens_in_image(in.lens_position) {
 +        discard;
 +    }
 +    return in.outline_mask_ids;
 +}
 diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
-index 2de188a..e873cda 100644
+index 2de188a..54ace28 100644
 --- a/crates/ui_tools/re_renderer/shader/lines.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/lines.wgsl
 @@ -6,6 +6,7 @@
@@ -209,6 +214,17 @@ index 2de188a..e873cda 100644
  
      // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
      var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
+@@ -344,6 +384,10 @@ fn distance_to_line(pos: vec3f, line_a: vec3f, line_b: vec3f) -> f32 {
+ }
+ 
+ fn compute_coverage(in: VertexOut) -> f32 {
++    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
++    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && !lens_in_image(in.position_world) {
++        return 0.0;
++    }
+     var coverage = 1.0;
+ 
+     if !has_any_flag(in.fragment_flags, STRIP_FLAG_CAP_TRIANGLE) {
 diff --git a/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl b/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl
 index f654576..d7a2d48 100644
 --- a/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl
@@ -222,7 +238,7 @@ index f654576..d7a2d48 100644
 +    @location(12) outline_mask_ids: vec4u,
  };
 diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
-index 6440a63..c1dbb2d 100644
+index 6440a63..659797e 100644
 --- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 @@ -5,6 +5,7 @@
@@ -285,11 +301,15 @@ index 6440a63..c1dbb2d 100644
  
      // Output, transform to projection space and done.
      var out: VertexOut;
-@@ -152,7 +175,7 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+@@ -152,7 +175,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
  }
  
  fn coverage(world_position: vec3f, radius: f32, point_center: vec3f, quad_offset_from_center: vec3f) -> f32 {
 -    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES) {
++    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
++    if has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active() && !lens_in_image(world_position) {
++        return 0.0;
++    }
 +    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES | FLAG_LENS_WARP) {
          return circle_quad_coverage(quad_offset_from_center, radius);
      } else {
@@ -492,10 +512,10 @@ index 0000000..fb12102
 +}
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
 new file mode 100644
-index 0000000..51e7f61
+index 0000000..b8646c3
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,56 @@
 +#import <../global_bindings.wgsl>
 +
 +// 3D content in a 2D camera view, through the camera's lens (frame.lens).
@@ -517,7 +537,8 @@ index 0000000..51e7f61
 +}
 +
 +// A 2D-view position of 3D content moved to where the lens puts it.
-+// `ok` is false outside the lens's field or outside the image.
++// `ok` is false outside the lens's field (no pixel there). The image's edges are not a reason to drop a vertex: a
++// piece or triangle that crosses them is drawn and cut at the edge per fragment (`lens_in_image`), as a pinhole is.
 +fn lens_warp(pos_2d: vec3f) -> LensWarp {
 +    let lens = frame.lens;
 +    let i = lens.intrinsics;
@@ -525,9 +546,7 @@ index 0000000..51e7f61
 +    let metric = vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f);
 +    var out: LensWarp;
 +    let uv = lens_model_project(lens, metric);
-+    let w = lens.size_model.x;
-+    let h = lens.size_model.y;
-+    out.ok = uv.z > 0.0 && uv.x >= 0.0 && uv.x <= w && uv.y >= 0.0 && uv.y <= h;
++    out.ok = uv.z > 0.0;
 +    // Range -> view depth: increasing, in (0, 499) m, so always between the eye and the image plane.
 +    let range = length(metric);
 +    let depth = f / 500.0 * (499.0 * range / (range + 50.0));
@@ -541,6 +560,17 @@ index 0000000..51e7f61
 +    let i = frame.lens.intrinsics;
 +    let f = 0.5 * (i.x + i.y);
 +    return length(vec3f((pos_2d.x - i.z) * 500.0 / i.x, (pos_2d.y - i.w) * 500.0 / i.y, (pos_2d.z + f) * 500.0 / f));
++}
++
++// Whether a fragment of warped 3D content lies on the image: its 2D-view position seen from the view's eye, in image
++// pixels, inside [0, W] x [0, H]. Outside, the camera sees nothing, so nothing is drawn there.
++fn lens_in_image(pos_2d: vec3f) -> bool {
++    let lens = frame.lens;
++    let i = lens.intrinsics;
++    let f = 0.5 * (i.x + i.y);
++    let c = vec2f(i.z, i.w);
++    let pixel = c + (pos_2d.xy - c) * (f / max(pos_2d.z + f, 1e-20));
++    return pixel.x >= 0.0 && pixel.x <= lens.size_model.x && pixel.y >= 0.0 && pixel.y <= lens.size_model.y;
 +}
 diff --git a/crates/ui_tools/re_renderer/src/global_bindings.rs b/crates/ui_tools/re_renderer/src/global_bindings.rs
 index 1750ddc..1ce1484 100644
