@@ -196,6 +196,49 @@ def test_the_lens_image_shows_each_decode_outcome(canonical_viewer: Path, tmp_pa
     assert not failures, "\n".join(failures)
 
 
+def test_an_oblique_eye_sees_an_image_without_a_resolution_outside_the_unit_cube(canonical_viewer: Path, tmp_path: Path) -> None:
+    """The image must be drawn even when the old stand-in box would have hidden it.
+
+    Setup: a narrow lens (zero-term ``brown_conrady``, f = 100 px, principal point (49.5, 99.5)), no logged resolution,
+    and a 300 x 100 red image. The principal point suggests a 99 x 199 image, but the decoded one is wider. Its rays
+    reach at most 69.6 degrees off the axis (under 75), so the image lies flat on the plane z = 1 m. Columns u > 160 lie
+    at x > 1.1 m, and the right edge is at x = 2.5 m.
+
+    The eye is at (1.1, 0, 0.5) and looks along +x. It sits 0.5 m off that plane, so it does not see the plane edge-on.
+    The oracle puts 2,702 of the 30,000 pixels inside a 55-degree view from there (columns 256 to 300).
+
+    The old code culled an image without a resolution on the box [-1, 1]^3 before decoding. Every corner of that box has
+    x <= 1, so the whole box is behind this eye, and the old code drew nothing. Red pixels must be drawn."""
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam/image"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[1.1, 0.0, 0.5], look_target=[2.5, 0.0, 0.5], eye_up=[0.0, -1.0, 0.0]),
+        overrides={"/world/cam/image": rrb.Visualizer("LensEncodedImage")},
+    )
+    scene: Path = tmp_path / "oblique.rrd"
+    rec: rr.RecordingStream = rr.RecordingStream("lens-image-oblique", recording_id="lens-image-oblique")
+    rec.save(scene)
+    rec.log("/world/cam", rr.Pinhole(focal_length=100.0, principal_point=[49.5, 99.5], image_plane_distance=1.0), static=True)
+    values: list[rr.AnyBatchValue] = [
+        rr.AnyBatchValue(rr.ComponentDescriptor(MODEL, component_type=MODEL), pa.array(["brown_conrady"])),
+        rr.AnyBatchValue(rr.ComponentDescriptor(COEFFICIENTS, component_type=COEFFICIENTS), pa.array([[0.0] * 4], type=pa.list_(pa.float32()))),
+    ]
+    rec.log("/world/cam", [rr.DescribedComponentBatch(v, v.component_descriptor()) for v in values], static=True)
+    data: io.BytesIO = io.BytesIO()
+    Image.new("RGB", (300, 100), (255, 0, 0)).save(data, format="PNG")
+    rec.log("/world/cam/image", rr.EncodedImage(contents=data.getvalue(), media_type="image/png"), static=True)
+    rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    rec.flush()
+
+    with spawn_viewer(canonical_viewer, tmp_path / "state") as viewer:
+        viewer.open(str(scene))
+        shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "oblique.png", blank_ok=True)
+    red: int = red_pixels(shot)
+    assert red >= 500, f"an image without a resolution, seen by an oblique eye, is not drawn ({red} red px)"
+
+
 def test_double_clicking_the_lens_image_centres_and_zooms_on_it(canonical_viewer: Path, tmp_path: Path) -> None:
     """A double-click on the image drawn on the lens surface turns the eye to the clicked point and moves it to 1.5 times
     the image's bounding radius (Rerun's focus rule, which needs the image's 3D bounds). The zero-term KB4 lens (f = 50,

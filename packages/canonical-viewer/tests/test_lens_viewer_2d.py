@@ -41,7 +41,9 @@ from lens_golden import (
     Json,
     Lens,
     PassResult,
+    Reference,
     ScreenMap,
+    Silhouette,
     Solid,
     Target,
     axis_angle,
@@ -51,6 +53,7 @@ from lens_golden import (
     curve_errors,
     deepest_pixel,
     direction,
+    field_limit,
     flat_png,
     hover_label,
     hue_colour,
@@ -147,6 +150,10 @@ LENSES: dict[str, Lens] = {
     ]
 }
 WIDE: list[str] = ["kb4-195", "fisheye62", "double-sphere-205", "mei-196", "brown14"]
+NARROW: Lens = Lens("narrow-4deg", "kannala_brandt", (0.0,) * 4, (800, 800), (5000.0, 5000.0, 399.5, 399.5))
+"""A long lens (f = 5000 px) with a logged field limit of ``NARROW_LIMIT_DEG``: its field edge (349 px from the centre)
+lies inside its 800 x 800 image."""
+NARROW_LIMIT_DEG = 4.0
 
 
 # ------------------------------------------------------------------------------------------------------------- fixtures
@@ -165,6 +172,12 @@ BAR: Segment = (np.array([-1.6, 0.5, 1.0]), np.array([1.6, 0.5, 1.0]))
 RECEDING: Segment = (np.array([0.12, -0.08, 0.1]), np.array([1.5, -1.0, 20.0]))
 THROUGH: Segment = (np.array([-0.35, -0.3, 2.0]), np.array([-0.35, -0.3, -2.0]))
 LINES: list[tuple[str, FlatColour, Segment]] = [("bar", "green", BAR), ("receding", "orange", RECEDING), ("through", "magenta", THROUGH)]
+METRIC_LINE: Segment = (direction(3.65, 0.0) * 5.0, direction(4.33, 0.0) * 0.05)
+"""From 5 m at 3.65 degrees (inside NARROW's field) to 0.05 m at 4.33 degrees (outside): one piece (0.68 degrees, under
+NARROW's 0.72-degree cut), trimmed where it leaves the field. The oracle puts that edge point 0.096 m from the camera,
+about twice the outside end's 0.05 m."""
+METRIC_RADIUS_M = 1e-4
+"""A positive radius: metres, so the drawn width is 2 * radius * f / range, from the range at each end."""
 ARROWS: list[tuple[FlatColour, Float64[np.ndarray, "3"], Float64[np.ndarray, "3"]]] = [
     ("yellow", np.array([-0.5, -0.3, 1.0]), np.array([1.0, 0.0, 0.0])),
     ("cyan", np.array([-0.4, 0.45, 1.2]), np.array([0.9, -0.1, 0.3])),
@@ -261,6 +274,10 @@ def log_pass(rec: rr.RecordingStream, lens: Lens, pass_name: str) -> dict[str, s
             static=True,
         )
         return {"/world/lines": "Lines3D"}
+    if pass_name == "metric_line":
+        rec.log(CAMERA, field_limit(math.radians(NARROW_LIMIT_DEG)), static=True)
+        rec.log("/world/metric_line", rr.LineStrips3D([np.array(METRIC_LINE)], colors=[RGB["green"]], radii=[METRIC_RADIUS_M]), static=True)
+        return {"/world/metric_line": "Lines3D"}
     if pass_name == "boxes":
         boxes: list[Solid] = box_solids(lens)
         solid: list[Solid] = boxes[:2]
@@ -354,7 +371,8 @@ def log_pass(rec: rr.RecordingStream, lens: Lens, pass_name: str) -> dict[str, s
         return {}
     if pass_name == "hover_dot":
         rec.log("/world/hover_point", rr.Points3D([direction(hover_theta(lens), 0.0) * 1.5], colors=[RGB["orange"]], radii=[-8.0]), static=True)
-        return {"/world/hover_point": "Points3D"}
+        # Only the 3D view shows the point: in the 2D view its hover outline would change pixels where the marker goes.
+        return {}
     raise AssertionError(pass_name)
 
 
@@ -450,6 +468,8 @@ class Runs:
                 background=[0, 0, 0],
                 line_grid=rrb.LineGrid3D(visible=False),
                 eye_controls=rrb.EyeControls3D(position=[0.3, -1.2, -1.5], look_target=[0.6, 0.0, 0.6], eye_up=[0.0, -1.0, 0.0]),
+                # The lens frustum replaces stock Cameras, so the 2D hover marker must come from LensFrustum's cameras.
+                overrides={CAMERA: rrb.Visualizer("LensFrustum")},
             )
             layout = rrb.Horizontal(view3d, view2d)
         rec.send_blueprint(rrb.Blueprint(layout, collapse_panels=True))
@@ -654,9 +674,9 @@ def test_3_boxes_wire_edges_and_solid_silhouettes_match_the_lens(runs: Runs, len
     result: PassResult = runs.run(lens, "boxes", box_targets(lens))
     solids: list[Solid] = box_solids(lens)
     failures: list[str] = []
-    ref = reference(lens, solids[:2])
+    ref: Reference | None = reference(lens, solids[:2])
     assert ref is not None and ref.mask.any(), f"{lens.name}: layout: no solid box in the image"
-    row = silhouette(result.shot, result.screen, lens, ref, "green")
+    row: Silhouette = silhouette(result.shot, result.screen, lens, ref, "green")
     if row.max_error_px > 1.0 or row.drawn_px < 0.5 * row.reference_px:
         failures.append(f"box_solid: silhouette off by up to {row.max_error_px} px ({row})")
     corners: Float64[np.ndarray, "8 3"] = box_corners(solids[2])
@@ -679,9 +699,9 @@ def test_4_ellipsoid_and_long_capsule_silhouettes_bend_with_the_lens(runs: Runs,
     rows: dict[str, Json] = {}
     failures: list[str] = []
     for solid in round_solids(lens):
-        ref = reference(lens, [solid])
+        ref: Reference | None = reference(lens, [solid])
         assert ref is not None and ref.mask.any(), f"{lens.name}: layout: {solid.entity} is not in the image"
-        row = silhouette(result.shot, result.screen, lens, ref, solid.colour)
+        row: Silhouette = silhouette(result.shot, result.screen, lens, ref, solid.colour)
         rows[solid.entity] = dataclasses.asdict(row)
         if row.max_error_px > 1.0 or row.drawn_px < 0.5 * row.reference_px:
             failures.append(f"{solid.entity}: silhouette off by up to {row.max_error_px} px ({row})")
@@ -737,9 +757,9 @@ def test_5_each_arrow_has_one_head_and_its_tip_on_the_lens_pixel(runs: Runs, len
 def test_6a_a_big_slanted_triangle_matches_the_lens(runs: Runs, lens: Lens) -> None:
     """Case 6, first half: a big slanted triangle within 1 px of the inverse-ray reference (its edges are lens curves)."""
     big: PassResult = runs.run(lens, "mesh", mesh_targets(lens))
-    ref = reference(lens, [Solid("/world/mesh_big", "triangles", "magenta", triangles=BIG_TRIANGLE)])
+    ref: Reference | None = reference(lens, [Solid("/world/mesh_big", "triangles", "magenta", triangles=BIG_TRIANGLE)])
     assert ref is not None
-    row = silhouette(big.shot, big.screen, lens, ref, "magenta")
+    row: Silhouette = silhouette(big.shot, big.screen, lens, ref, "magenta")
     report(runs, "6a_mesh_big", lens, dataclasses.asdict(row))
     assert row.max_error_px <= 1.0 and row.drawn_px >= 0.5 * row.reference_px, (
         f"{lens.name}: mesh_big silhouette off by up to {row.max_error_px} px ({row})"
@@ -752,7 +772,7 @@ def test_6b_a_triangle_with_a_corner_behind_the_camera_draws_no_shard(runs: Runs
     anti-aliased pixel) outside its true visible region (no shard; missing parts are allowed: a triangle with a corner
     outside the lens's domain may vanish whole)."""
     behind: PassResult = runs.run(lens, "mesh_behind")
-    ref = reference(lens, [Solid("/world/mesh_behind", "triangles", "green", triangles=BEHIND_TRIANGLE)])
+    ref: Reference | None = reference(lens, [Solid("/world/mesh_behind", "triangles", "green", triangles=BEHIND_TRIANGLE)])
     drawn: Float64[np.ndarray, "n 2"] = image_pixels(hue_mask(behind.shot, "green"), behind.screen, lens.size)
     row: dict[str, Json] = {"reference_px": 0, "drawn_px": len(drawn)}
     spill: float = math.inf if len(drawn) else 0.0
@@ -917,7 +937,8 @@ def test_12_a_point_at_600_m_draws_over_the_image(runs: Runs, lens: Lens) -> Non
 @pytest.mark.parametrize("lens", lens_params(WIDE))
 def test_13_hovering_a_point_in_3d_puts_the_2d_hover_marker_at_the_lens_pixel(runs: Runs, lens: Lens) -> None:
     """Case 13: stock draws, in a 2D camera view, a marker (a dot with a "Depth: ..." text under it) where a point hovered
-    in a 3D view projects. With a lens the text must appear under the lens pixel, not under the pinhole pixel."""
+    in a 3D view projects. With a lens the text must appear under the lens pixel, not under the pinhole pixel. The 3D
+    view draws the camera with LensFrustum instead of stock Cameras, so the marker must also work with LensFrustum."""
     result: PassResult = runs.run(lens, "hover_dot")
     _, ui = runs.viewer(lens)
     shot: UInt8[np.ndarray, "h w 3"] = result.shot

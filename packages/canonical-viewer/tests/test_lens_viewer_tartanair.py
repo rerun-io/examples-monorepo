@@ -22,11 +22,9 @@ Pixel errors are measured against (i); the in-field points of (i) and (ii) must 
 What every archetype draws through a lens (lines, solids, labels, picking) is the job of ``test_lens_viewer_2d.py``
 (its ``kb4-195`` lens has these fisheye numbers); this file keeps what needs TartanAir's own data.
 
-Set ``LENS_TARTANAIR_EVIDENCE=<dir>`` to keep the screenshots and a JSON of per-anchor errors there.
+Set ``LENS_TARTANAIR_EVIDENCE=<dir>`` to keep the scenes and screenshots there.
 """
 
-import dataclasses
-import json
 import math
 import os
 import time
@@ -46,7 +44,7 @@ from lens_golden import (
     COEFFICIENTS,
     MODEL,
     Colour,
-    Json,
+    Lens,
     ScreenMap,
     calibrate,
     colour_mask,
@@ -114,7 +112,8 @@ POINT_COLOURS: list[Colour] = [hue_colour(i, len(ANCHORS)) for i in range(len(AN
 
 @dataclass(frozen=True, slots=True)
 class Camera:
-    """One logged camera: oracle (i), from the base layer's own numbers."""
+    """One logged camera: oracle (i), from the base layer's own numbers. KB4 and Brown go through ``lens_golden.Lens``;
+    the equirect law, which ``Lens`` does not have, is written here."""
 
     camera_set: CameraSetName
     """The camera set the camera belongs to."""
@@ -148,54 +147,39 @@ class Camera:
         """The principal point in Rerun image coordinates."""
         return np.array([self.k[2] + 0.5, self.k[3] + 0.5])
 
+    @property
+    def lens(self) -> Lens:
+        """The KB4 or Brown oracle of ``lens_golden`` with this camera's numbers."""
+        assert self.model != "equirectangular"
+        return Lens(self.name, self.model, self.coefficients, self.size, self.k)
+
     def project(self, p_rig: Float64[np.ndarray, "n 3"]) -> tuple[Float64[np.ndarray, "n 2"], Bool[np.ndarray, " n"]]:
-        """``Lens::project``: the Rerun image position and whether the point is in the lens's domain."""
+        """``Lens::project``: the Rerun image position and whether the point is in the lens's domain and field limit."""
         p: Float64[np.ndarray, "n 3"] = (p_rig - self.rig_t_cam) @ self.rig_R_cam
-        fx, fy, cx, cy = self.k
-        x: Float64[np.ndarray, " n"] = p[:, 0]
-        y: Float64[np.ndarray, " n"] = p[:, 1]
-        z: Float64[np.ndarray, " n"] = p[:, 2]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if self.model == "kannala_brandt":
-                assert not any(self.coefficients), "oracle (i) covers KB4 with zero coefficients only (theta_max = pi)"
-                r: Float64[np.ndarray, " n"] = np.hypot(x, y)
-                theta: Float64[np.ndarray, " n"] = np.arctan2(r, z)
-                scale: Float64[np.ndarray, " n"] = np.where(r > 0, theta / np.where(r > 0, r, 1.0), 1.0 / np.maximum(z, 1e-300))
-                uv: Float64[np.ndarray, "n 2"] = np.stack([fx * x * scale + cx, fy * y * scale + cy], axis=1)
-                valid: Bool[np.ndarray, " n"] = theta < math.pi
-                if self.max_angle is not None:
-                    valid = valid & (theta <= self.max_angle)
-            elif self.model == "brown_conrady":
-                assert not any(self.coefficients), "oracle (i) covers zero Brown only"
-                uv = np.stack([fx * x / z + cx, fy * y / z + cy], axis=1)
-                valid = z > 0
-            else:
-                lon: Float64[np.ndarray, " n"] = np.arctan2(x, z)
-                lat: Float64[np.ndarray, " n"] = np.arctan2(y, np.hypot(x, z))
-                uv = np.stack([fx * lon + cx, fy * lat + cy], axis=1)
-                valid = np.ones(len(p), dtype=bool)
-        return uv + 0.5, valid & np.isfinite(uv).all(axis=1)
+        if self.model == "equirectangular":
+            fx, fy, cx, cy = self.k
+            lon: Float64[np.ndarray, " n"] = np.arctan2(p[:, 0], p[:, 2])
+            lat: Float64[np.ndarray, " n"] = np.arctan2(p[:, 1], np.hypot(p[:, 0], p[:, 2]))
+            return np.stack([fx * lon + cx, fy * lat + cy], axis=1) + 0.5, np.ones(len(p), dtype=bool)
+        projected: tuple[Float64[np.ndarray, "n 2"], Bool[np.ndarray, " n"]] = self.lens.project(p)
+        return projected[0], projected[1] & self.within_limit(p)
 
     def unproject(self, uv: Float64[np.ndarray, "n 2"]) -> tuple[Float64[np.ndarray, "n 3"], Bool[np.ndarray, " n"]]:
-        """Rays (rig frame, from ``rig_t_cam``) through Rerun image positions."""
-        fx, fy, cx, cy = self.k
-        mx: Float64[np.ndarray, " n"] = (uv[:, 0] - 0.5 - cx) / fx
-        my: Float64[np.ndarray, " n"] = (uv[:, 1] - 0.5 - cy) / fy
-        if self.model == "kannala_brandt":
-            theta: Float64[np.ndarray, " n"] = np.hypot(mx, my)
-            s: Float64[np.ndarray, " n"] = np.where(theta > 0, np.sin(theta) / np.where(theta > 0, theta, 1.0), 1.0)
-            d: Float64[np.ndarray, "n 3"] = np.stack([s * mx, s * my, np.cos(theta)], axis=1)
-            valid: Bool[np.ndarray, " n"] = theta < math.pi
-            if self.max_angle is not None:
-                valid = valid & (theta <= self.max_angle)
-        elif self.model == "brown_conrady":
-            d = np.stack([mx, my, np.ones_like(mx)], axis=1)
-            d /= np.linalg.norm(d, axis=1, keepdims=True)
-            valid = np.ones(len(uv), dtype=bool)
-        else:
-            d = np.stack([np.cos(my) * np.sin(mx), np.sin(my), np.cos(my) * np.cos(mx)], axis=1)
-            valid = (np.abs(mx) <= math.pi) & (np.abs(my) <= math.pi / 2)
-        return d @ self.rig_R_cam.T, valid
+        """Unit rays (rig frame, from ``rig_t_cam``) through Rerun image positions."""
+        if self.model == "equirectangular":
+            fx, fy, cx, cy = self.k
+            lon: Float64[np.ndarray, " n"] = (uv[:, 0] - 0.5 - cx) / fx
+            lat: Float64[np.ndarray, " n"] = (uv[:, 1] - 0.5 - cy) / fy
+            d: Float64[np.ndarray, "n 3"] = np.stack([np.cos(lat) * np.sin(lon), np.sin(lat), np.cos(lat) * np.cos(lon)], axis=1)
+            return d @ self.rig_R_cam.T, (np.abs(lon) <= math.pi) & (np.abs(lat) <= math.pi / 2)
+        rays: tuple[Float64[np.ndarray, "n 3"], Bool[np.ndarray, " n"]] = self.lens.unproject(uv)
+        return rays[0] @ self.rig_R_cam.T, rays[1] & self.within_limit(rays[0])
+
+    def within_limit(self, p: Float64[np.ndarray, "n 3"]) -> Bool[np.ndarray, " n"]:
+        """Camera-frame points no farther off the axis than the logged field limit (all of them without one)."""
+        if self.max_angle is None:
+            return np.ones(len(p), dtype=bool)
+        return np.arctan2(np.hypot(p[:, 0], p[:, 1]), p[:, 2]) <= self.max_angle
 
 
 def tartanair_project(camera: Camera, p_rig: Float64[np.ndarray, "n 3"]) -> tuple[Float64[np.ndarray, "n 2"], Bool[np.ndarray, " n"]]:
@@ -366,7 +350,6 @@ class Runs:
         self.sets: dict[CameraSetName, CameraSet] = {}
         self.layers: dict[CameraSetName, list[rrc.Chunk]] = {}
         self.rows: dict[tuple[CameraSetName, int], list[PointRow]] = {}
-        self.report: dict[str, Json] = {"binary": str(binary), "calibration": {}}
 
     def camera_set(self, name: CameraSetName) -> CameraSet:
         require(name)
@@ -411,13 +394,6 @@ class Runs:
             viewer.set_time("video_time", duration=T0_NS / 1e9, play_state="paused")
             shot: UInt8[np.ndarray, "h w 3"] = capture(viewer, None, self.root / f"{camera.name}.png")
         screen: ScreenMap = calibrate(shot, control_dots(shot), control_uv(camera), camera.size, camera.name)
-        calibration: Json = self.report["calibration"]
-        assert isinstance(calibration, dict)
-        calibration[camera.name] = {
-            "scale": [screen.sx, screen.sy],
-            "offset": [screen.ox, screen.oy],
-            "control_residual_px": round(screen.residual_px, 3),
-        }
         uv, valid = camera.project(ANCHOR_POINTS)
         field: Bool[np.ndarray, " n"] = in_field(camera, ANCHOR_POINTS)
         rows: list[PointRow] = []
@@ -437,7 +413,6 @@ class Runs:
                 )
             )
         self.rows[key] = rows
-        self.report[f"points/{camera.name}"] = [dataclasses.asdict(row) for row in rows]
         return rows
 
 
@@ -446,9 +421,7 @@ def runs(canonical_viewer: Path, tmp_path_factory: pytest.TempPathFactory) -> It
     evidence: str | None = os.environ.get("LENS_TARTANAIR_EVIDENCE")
     root: Path = Path(evidence) / canonical_viewer.name if evidence else tmp_path_factory.mktemp("tartanair")
     root.mkdir(parents=True, exist_ok=True)
-    state: Runs = Runs(canonical_viewer, root)
-    yield state
-    (root / "errors.json").write_text(json.dumps(state.report, indent=1, default=str))
+    yield Runs(canonical_viewer, root)
 
 
 # --------------------------------------------------------------------------------------------------------------- tests
@@ -466,10 +439,8 @@ def test_the_two_oracles_agree_and_the_layers_hold_tartanairs_cameras(runs: Runs
             uv_ii, field_ii = tartanair_project(camera, ANCHOR_POINTS)
             both: Bool[np.ndarray, " n"] = ok_i & field_ii
             worst: float = float(np.linalg.norm(uv_i[both] - uv_ii[both], axis=1).max())
-            runs.report[f"oracle_agreement_max_px/{camera.name}"] = worst
             if worst > 0.01:
                 failures.append(f"{camera.name}: the oracles differ by {worst:.4f} px on in-field anchors")
-            runs.report[f"outside_tartanair_field_but_in_lens_domain/{camera.name}"] = [ANCHORS[i][0] for i in np.nonzero(ok_i & ~field_ii)[0]]
     fisheye_set: CameraSet = sets["fisheye"]
     for name, cs in sets.items():
         if not (np.allclose(cs.world_R_rig, fisheye_set.world_R_rig, atol=1e-6) and np.allclose(cs.world_t_rig, fisheye_set.world_t_rig, atol=1e-6)):
@@ -503,7 +474,6 @@ def test_the_95_degree_points_are_487_px_from_the_centre(runs: Runs) -> None:
     """The 95-degree anchors (inside the 97.5-degree field) sit at f * rad(95) = 487.2 px from the centre."""
     rows: dict[str, PointRow] = {r.anchor: r for r in runs.points("fisheye")}
     radii: dict[str, float | None] = {name: rows[name].from_centre_px for name in ("95deg_1m", "95deg_3m", "95deg_8m")}
-    runs.report["95deg_from_centre_px"] = radii
     assert all(r is not None and abs(r - 487.2) <= 0.5 for r in radii.values()), f"95 degree points from the centre: {radii} (want 487.2 +- 0.5)"
 
 
@@ -515,7 +485,6 @@ def test_points_outside_the_field_are_not_drawn(runs: Runs, camera_set: CameraSe
     rows: list[PointRow] = runs.points(camera_set)
     uv, valid = camera.project(ANCHOR_POINTS)
     outside: list[PointRow] = [r for i, r in enumerate(rows) if not (r.in_field and valid[i] and inside(uv[i : i + 1], camera.size, -6.0)[0])]
-    runs.report[f"outside_field/{camera.name}"] = [[r.anchor, r.drawn_px_count, r.from_centre_px] for r in outside]
     if camera_set == "fisheye":
         # Layout: without its field limit the lens would put these anchors inside the image, so the limit decides.
         unlimited_uv, unlimited_valid = replace(camera, max_angle=None).project(ANCHOR_POINTS)
@@ -542,7 +511,6 @@ def test_the_fisheye_and_the_pinhole_agree_through_the_rotation_alone(runs: Runs
             uv, valid = pinhole.project(pinhole.rig_t_cam + d)
             if ok[0] and valid[0]:
                 errors[rf.anchor] = round(float(np.linalg.norm(uv[0] - np.array(rp.drawn_px))), 3)
-    runs.report["cross_camera_px"] = errors
     assert len(errors) >= 4, f"too few anchors seen by both cameras: {errors}"
     assert max(errors.values()) <= 1.0, f"fisheye -> pinhole through the rotation: {errors}"
 
@@ -566,5 +534,4 @@ def test_the_left_and_right_fisheyes_triangulate_the_known_point(runs: Runs) -> 
     t: float = (a * e - b * dd) / (a * c - b * b)
     point: Float64[np.ndarray, "3"] = 0.5 * ((o1 + s * d1) + (o2 + t * d2))
     error_mm: float = float(np.linalg.norm(point - ANCHOR_POINTS[index])) * 1000.0
-    runs.report["triangulation_error_mm"] = error_mm
     assert error_mm <= 5.0, f"left/right fisheye triangulation is {error_mm:.1f} mm from the known point at 1.5 m"

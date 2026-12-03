@@ -169,7 +169,7 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     chunks: list[rrc.Chunk] = slice_chunks()
     ds, keypoints, connections = shipped(chunks)
 
-    bounds = rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])
+    bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])
     views: dict[str, rrb.Spatial2DView] = {
         "control": rrb.Spatial2DView(
             origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
@@ -240,7 +240,7 @@ def camera_pose(chunks: list[rrc.Chunk], rig: str = "/world/rig_00", cam: str = 
             row: int | None = 0 if static else None
             if not static:
                 frames: list[int] = batch.column("frame_index").to_pylist()
-                row = frames.index(frame) if frame in frames else None
+                row: int | None = frames.index(frame) if frame in frames else None
             if row is not None:
                 return np.asarray(batch.column(column)[row].as_py(), dtype=np.float64).reshape(-1)
         raise AssertionError(f"{entity}:{column} missing")
@@ -277,10 +277,10 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     ds, keypoints, _ = shipped(chunks)
     world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks)
     markers: Image.Image = Image.new("L", (WIDTH, HEIGHT))
-    draw = ImageDraw.Draw(markers)
+    draw: ImageDraw.ImageDraw = ImageDraw.Draw(markers)
     for u, v in keypoints.values():
         draw.ellipse([u - 6, v - 6, u + 6, v + 6], fill=255)
-    marker_png = io.BytesIO()
+    marker_png: io.BytesIO = io.BytesIO()
     markers.save(marker_png, format="PNG")
     # Look from the camera's centre towards the left hand (keypoints 91..111, about 90 degrees off its axis).
     xyz_world: Float64[np.ndarray, "n 3"] = np.array(
@@ -293,10 +293,10 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     )
     eye: Float64[np.ndarray, "3"] = world_from_cam[:3, 3]
     target: Float64[np.ndarray, "3"] = np.nanmean(xyz_world[91:112], axis=0)
-    look = rrb.EyeControls3D(
+    look: rrb.EyeControls3D = rrb.EyeControls3D(
         kind=rrb.Eye3DKind.FirstPerson, position=eye.tolist(), look_target=target.tolist(), eye_up=(-world_from_cam[:3, 1]).tolist()
     )
-    marker_entity = f"{PINHOLE}/markers"
+    marker_entity: str = f"{PINHOLE}/markers"
 
     def eye_view(contents: str, override: rr.Points3D | rrb.Visualizer) -> rrb.Spatial3DView:
         """A 3D view from the camera's eye, showing ``contents`` with one override."""
@@ -421,15 +421,15 @@ def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_a
     video: str = f"{PINHOLE}/video"
     chunks += rrc.RrdReader(LAYERS / "base" / f"{SEGMENT}.rrd").stream().filter(content=[video]).to_chunks()
     world_from_cam: Float64[np.ndarray, "4 4"] = camera_pose(chunks)
-    rig_pose_at_frame = rr.Transform3D(
+    rig_pose_at_frame: rr.Transform3D = rr.Transform3D(
         translation=rig_cell(chunks, "Transform3D:translation"), quaternion=rr.Quaternion(xyzw=rig_cell(chunks, "Transform3D:quaternion"))
     )
     centre: Float64[np.ndarray, "3"] = world_from_cam[:3, 3]
     forward: Float64[np.ndarray, "3"] = world_from_cam[:3, 2]
-    behind = rrb.EyeControls3D(
+    behind: rrb.EyeControls3D = rrb.EyeControls3D(
         position=(centre - 2.5 * forward).tolist(), look_target=(centre + forward).tolist(), eye_up=(-world_from_cam[:3, 1]).tolist()
     )
-    view = rrb.Spatial3DView(
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
         origin="/world",
         contents=[video],
         eye_controls=behind,
@@ -456,7 +456,7 @@ def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_a
         before_reports: list[str] = [r.summary for v in viewer.get_state().views if v.view_id == view.id for r in v.reports]
         viewer.set_time("frame_index", sequence=FRAME, play_state="paused")
         # The H.265 decoder needs a few seconds for its first frame; until then the placeholder shows.
-        deadline = time.monotonic() + 120.0
+        deadline: float = time.monotonic() + 120.0
         while True:
             after: UInt8[np.ndarray, "h w 3"] = capture(viewer, view, tmp_path / "after.png", timeout_s=120.0)
             if int(((after.max(axis=2).astype(int) - after.min(axis=2).astype(int)) > 30).sum()) > 1000 or time.monotonic() > deadline:
