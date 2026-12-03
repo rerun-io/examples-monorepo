@@ -18,7 +18,7 @@ unchanged.
 Drop when: Rerun has a lens component and draws it itself.
 
 diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
-index 37f8e29..9d48ccb 100644
+index 37f8e29..e766f78 100644
 --- a/crates/views/re_view_spatial/src/contexts/mod.rs
 +++ b/crates/views/re_view_spatial/src/contexts/mod.rs
 @@ -18,6 +18,11 @@ pub struct SpatialSceneVisualizerInstructionContext<'a> {
@@ -29,16 +29,16 @@ index 37f8e29..9d48ccb 100644
 +    /// 3D content drawn into a 2D view whose camera logs a lens: the renderer moves it through that lens
 +    /// (`frame.lens`). Pass it to every line batch (`LineBatchBuilder::lens`), and set the lens flag on every point
 +    /// batch and mesh instance this instruction draws. `None` everywhere else (stock drawing).
-+    pub lens: Option<re_renderer::LensSubdivision>,
++    pub lens: Option<re_renderer::LensLines>,
  }
  
  pub fn register_spatial_contexts(
 diff --git a/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
 new file mode 100644
-index 0000000..ebd59d8
+index 0000000..4096a99
 --- /dev/null
 +++ b/crates/views/re_view_spatial/src/lens_hook.rs
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,101 @@
 +//! The lens of a 2D camera view, from whoever registers a provider (the canonical viewer's lens extension).
 +
 +use std::sync::{Arc, OnceLock};
@@ -59,6 +59,8 @@ index 0000000..ebd59d8
 +    pub gpu: re_renderer::GpuLens,
 +    /// The same lens on the CPU, for what the view places itself: labels and the hover marker.
 +    pub project: LensProjection,
++    /// How 3D line segments drawn into the view are cut so the lens can bend them.
++    pub lines: re_renderer::LensLines,
 +}
 +
 +impl ViewLens {
@@ -93,7 +95,7 @@ index 0000000..ebd59d8
 +    PROVIDER.set(provider).ok();
 +}
 +
-+/// The view's lens, resolved once per egui frame and query: the UI and every 3D visualizer of the view ask for it.
++/// The view's lens: the UI and every 3D visualizer of the view ask for it (the provider caches it per frame).
 +pub(crate) fn lens_for_view(
 +    ctx: &ViewContext<'_>,
 +    query: &LatestAtQuery,
@@ -101,32 +103,7 @@ index 0000000..ebd59d8
 +    origin: &EntityPath,
 +) -> Option<ViewLens> {
 +    let provider = PROVIDER.get()?;
-+    let egui = ctx.egui_ctx();
-+    let frame_nr = egui.cumulative_frame_nr();
-+    let id = egui::Id::unique(("lens_for_view", frame, origin.hash()));
-+    let key = (
-+        frame_nr,
-+        query.timeline(),
-+        query.at(),
-+        ctx.recording().generation(),
-+    );
-+    type Cached = (
-+        (
-+            u64,
-+            Option<re_log_types::TimelineName>,
-+            re_log_types::TimeInt,
-+            re_chunk_store::ChunkStoreGeneration,
-+        ),
-+        Option<ViewLens>,
-+    );
-+    if let Some((cached_key, lens)) = egui.data(|data| data.get_temp::<Cached>(id))
-+        && cached_key == key
-+    {
-+        return lens;
-+    }
-+    let lens = provider(ctx, query, frame, origin).filter(|lens| lens.gpu.size_model[2] != 0.0);
-+    egui.data_mut(|data| data.insert_temp::<Cached>(id, (key, lens.clone())));
-+    lens
++    provider(ctx, query, frame, origin).filter(|lens| lens.gpu.size_model[2] != 0.0)
 +}
 +
 +/// Whether the camera whose `Pinhole` defines `frame` (found from `near` up) logs a lens the extension draws.
@@ -381,8 +358,21 @@ index 451aaca..18ba1fa 100644
              let image_plane_distance = query_results
                  .get_mono_with_fallback::<components::ImagePlaneDistance>(
                      Pinhole::descriptor_image_plane_distance().component,
+diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
+index ec411c0..a944492 100644
+--- a/crates/views/re_view_spatial/src/visualizers/mod.rs
++++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
+@@ -22,7 +22,7 @@ mod points3d;
+ mod segmentation_images;
+ mod transform_axes_3d;
+ pub mod utilities;
+-mod video;
++pub(crate) mod video;
+ mod volume_3d;
+ mod voxel_grid_map;
+ 
 diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
-index 94b1705..e30a270 100644
+index 94b1705..f818684 100644
 --- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
 @@ -5,6 +5,7 @@ use re_viewer_context::{
@@ -403,7 +393,7 @@ index 94b1705..e30a270 100644
  /// Iterates through all entity views for a given archetype.
  ///
  /// The callback passed in gets passed along a [`SpatialSceneVisualizerInstructionContext`] which contains
-@@ -48,6 +52,18 @@ where
+@@ -48,6 +52,13 @@ where
  
      let system_identifier = V::identifier();
      let archetype_kind = spatial_view_kind_from_affinity(visualizer.affinity());
@@ -413,16 +403,11 @@ index 94b1705..e30a270 100644
 +            crate::lens_hook::lens_for_view(ctx, &latest_at, transforms.target_frame(), query.space_origin)
 +        })
 +        .flatten()
-+        .map(|lens| {
-+            let [fx, fy, cx, cy] = lens.gpu.intrinsics;
-+            // p4.w: the logged field limit in radians, -1 when there is none.
-+            let limit = lens.gpu.params[4][3];
-+            re_renderer::LensSubdivision::for_lens(glam::vec2(cx, cy), fx, fy, (limit > 0.0).then_some(limit))
-+        });
++        .map(|lens| lens.lines);
  
      for (data_result, visualizer_instruction) in
          query.iter_visualizer_instruction_for(system_identifier)
-@@ -65,6 +81,16 @@ where
+@@ -65,6 +76,16 @@ where
              continue;
          };
  
@@ -439,11 +424,11 @@ index 94b1705..e30a270 100644
          let depth_offset_key = (system_identifier, entity_path.hash());
          let instruction_context = SpatialSceneVisualizerInstructionContext {
              visualizer_instruction: visualizer_instruction.id,
-@@ -77,6 +103,7 @@ where
+@@ -77,6 +98,7 @@ where
              annotations: annotations.find(entity_path),
              highlight: query.highlights.entity_outline_mask(entity_path.hash()),
              view_class_identifier: context_systems.view_class_identifier(),
-+            lens,
++            lens: lens.clone(),
          };
  
          let results = data_result.query_archetype_with_history::<A>(

@@ -1,6 +1,6 @@
 Lens 2D, part 6 of 6: the stock 3D visualizers pass the lens on.
 
-What: Points3D sets the points flag; Lines3D, Arrows3D and keypoint links pass `LensSubdivision` to their line batch;
+What: Points3D sets the points flag; Lines3D, Arrows3D and keypoint links pass the view's `LensLines` to their line batch;
 Mesh3D, Asset3D and the shape visualizers (boxes, ellipsoids, capsules, cylinders) set `lens_warp` on their mesh
 instances, and solid shapes use a finer mesh in a lens view (the solid-mesh cache is keyed by lens).
 Needs: part 5.
@@ -136,14 +136,14 @@ index f7bc419..5f705aa 100644
  fn push_cylinder_solid(mesh_gen: &mut MeshGen, radius: f32, height: f32, subdivisions: usize) {
      let index_offset = mesh_gen.positions.len() as u32;
 diff --git a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
-index cc6a12a..1b32fe7 100644
+index cc6a12a..9d29172 100644
 --- a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
 @@ -58,6 +58,7 @@ impl Arrows3DVisualizer {
  
              let mut line_batch = line_builder
                  .batch(entity_path.to_string())
-+                .lens(ent_context.lens)
++                .lens(ent_context.lens.clone())
                  .world_from_obj(world_from_obj)
                  .outline_mask_ids(ent_context.highlight.overall)
                  .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
@@ -168,14 +168,14 @@ index 6df9755..07e8c17 100644
                      }));
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/lines3d.rs b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
-index 7c0064d..feaa0d4 100644
+index 7c0064d..90e30a0 100644
 --- a/crates/views/re_view_spatial/src/visualizers/lines3d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
 @@ -60,6 +60,7 @@ impl Lines3DVisualizer {
              let mut line_batch = line_builder
                  .batch(entity_path.to_string())
                  .depth_offset(ent_context.depth_offset)
-+                .lens(ent_context.lens)
++                .lens(ent_context.lens.clone())
                  .world_from_obj(world_from_obj)
                  .outline_mask_ids(ent_context.highlight.overall)
                  .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
@@ -200,23 +200,14 @@ index f62f3c2..f1924b1 100644
                      }));
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
-index ec411c0..783280f 100644
+index a944492..57df4b0 100644
 --- a/crates/views/re_view_spatial/src/visualizers/mod.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
-@@ -22,7 +22,7 @@ mod points3d;
- mod segmentation_images;
- mod transform_axes_3d;
- pub mod utilities;
--mod video;
-+pub(crate) mod video;
- mod volume_3d;
- mod voxel_grid_map;
- 
 @@ -241,6 +241,7 @@ pub fn load_keypoint_connections(
      world_from_obj: glam::Affine3A,
      ent_path: &re_entity_db::EntityPath,
      keypoints: &Keypoints,
-+    lens: Option<re_renderer::LensSubdivision>,
++    lens: Option<re_renderer::LensLines>,
  ) -> Result<(), ViewSystemExecutionError> {
      re_tracing::profile_function!();
  
@@ -241,26 +232,18 @@ index bbba83c..0a5138b 100644
              }
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/points3d.rs b/crates/views/re_view_spatial/src/visualizers/points3d.rs
-index 2cf678c..ef14268 100644
+index 2cf678c..4f4daa7 100644
 --- a/crates/views/re_view_spatial/src/visualizers/points3d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/points3d.rs
-@@ -231,6 +231,7 @@ impl Points3DVisualizer {
-         re_tracing::profile_function!();
-         let entity_path = ctx.target_entity_path;
- 
-+
-         // Opt-in due to the cost of CPU-sorting transparent point clouds every frame.
-         let transparency_enabled = ctx
-             .viewer_ctx()
-@@ -258,6 +259,7 @@ impl Points3DVisualizer {
+@@ -258,6 +258,7 @@ impl Points3DVisualizer {
              // with point clouds: We sent the same point cloud multiple times to the GPU (bad
              // for memory) and render them with multiple draw calls across different batches (bad
              // for performance).
-+            let lens = ent_context.lens;
++            let lens = &ent_context.lens;
              for (transform_index, world_from_obj) in ent_context
                  .transform_info
                  .target_from_instances()
-@@ -277,6 +279,9 @@ impl Points3DVisualizer {
+@@ -277,6 +278,9 @@ impl Points3DVisualizer {
                      .object_space_bounding_box(cpu.robust_bounds.exact)
                      .outline_mask_ids(ent_context.highlight.overall)
                      .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
@@ -270,23 +253,23 @@ index 2cf678c..ef14268 100644
  
                  if alpha_blend {
                      point_batch = point_batch.sort_order(cpu.sort_order_cache(transform_index));
-@@ -320,6 +325,7 @@ impl Points3DVisualizer {
+@@ -320,6 +324,7 @@ impl Points3DVisualizer {
                          world_from_obj,
                          entity_path,
                          &cpu.keypoints,
-+                        lens,
++                        lens.clone(),
                      )?;
                  }
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
-index 9a0310f..07ee3de 100644
+index 9a0310f..dee91ee 100644
 --- a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
 @@ -223,6 +223,7 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
              .line_builder
              .batch(self.line_batch_debug_label.clone())
              .depth_offset(ent_context.depth_offset)
-+            .lens(ent_context.lens)
++            .lens(ent_context.lens.clone())
              .outline_mask_ids(ent_context.highlight.overall)
              .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
  

@@ -17,6 +17,7 @@ mod calibrations;
 mod camera;
 pub mod contract;
 mod image3d;
+pub mod line_cuts;
 mod surface;
 mod visualizers;
 
@@ -89,6 +90,13 @@ fn compute_view_lens(
         project: std::sync::Arc::new(move |p: glam::DVec3| {
             lens.project(p.to_array()).map(glam::DVec2::from)
         }),
+        lines: std::sync::Arc::new(line_cuts::LensSubdivision::for_lens(
+            glam::vec2(intrinsics[2], intrinsics[3]),
+            intrinsics[0],
+            intrinsics[1],
+            // p4.w: the logged field limit in radians, -1 when there is none.
+            (p4[3] > 0.0).then_some(p4[3]),
+        )),
     })
 }
 

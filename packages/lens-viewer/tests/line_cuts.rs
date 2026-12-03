@@ -1,7 +1,14 @@
-//! The CPU line cuts of a lens batch (`re_renderer::LensSubdivision`, in the Rerun lens patch): the cut points a 2D
-//! lens view adds between a segment's ends so the GPU can bend it.
+//! The CPU line cuts of a lens batch (`lens_viewer::line_cuts`, behind the Rerun lens patch's `LineCuts` hook): the cut
+//! points a 2D lens view adds between a segment's ends so the GPU can bend it.
 
-use re_viewer::external::re_renderer::LensSubdivision;
+use lens_viewer::line_cuts::LensSubdivision;
+use re_viewer::external::re_renderer::LineCuts as _;
+
+fn cuts(l: &LensSubdivision, a: glam::Vec3, b: glam::Vec3) -> Vec<f32> {
+    let mut out = Vec::new();
+    l.push_cuts(a, b, &mut out);
+    out
+}
 
 /// A 1000 x 1000 camera with f = 1000 px: the 2D view's world is `x2d = 500 + 2 X`, `z2d = 2 Z - 1000`.
 fn lens(limit_deg: Option<f32>) -> LensSubdivision {
@@ -27,8 +34,8 @@ fn counted_cuts_are_the_cuts_made() {
         (glam::vec3(0.0, 0.0, 1.0), glam::vec3(0.0, 0.0, 1.0)),
     ] {
         let (a, b) = (world(a), world(b));
-        assert_eq!(l.num_cuts(a, b), l.cuts(a, b).count());
-        let cuts: Vec<f32> = l.cuts(a, b).collect();
+        assert_eq!(l.num_cuts(a, b), cuts(&l, a, b).len());
+        let cuts: Vec<f32> = cuts(&l, a, b);
         assert!(
             cuts.windows(2).all(|w| w[0] <= w[1]),
             "cuts in order: {cuts:?}"
@@ -52,7 +59,7 @@ fn a_segment_crossing_a_narrow_field_gets_a_cut_inside_it() {
         0,
         "no field limit: nothing to add"
     );
-    let cuts: Vec<f32> = lens(Some(0.1)).cuts(a, b).collect();
+    let cuts: Vec<f32> = cuts(&lens(Some(0.1)), a, b);
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert!(
         (cuts[0] - 0.5).abs() < 1e-3,
