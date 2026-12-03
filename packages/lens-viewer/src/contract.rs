@@ -7,7 +7,7 @@
 //! | Name | Coefficients | Focal | Domain |
 //! |---|---|---|---|
 //! | `kannala_brandt` | `k1 k2 k3 k4 k5 k6 p1 p2` (Fisheye62; KB4 leaves k5..p2 zero) | the `Pinhole`'s | front hemisphere, `theta` below the radial fold |
-//! | `brown_conrady` | `k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 tau_x tau_y` (OpenCV order; shorter lists end in zeros) | the `Pinhole`'s | `z > 0`, inside the radial fold |
+//! | `brown_conrady` | `k1 k2 p1 p2 k3 k4 k5 k6 s1 s2 s3 s4 tau_x tau_y` (OpenCV order; shorter lists end in zeros) | the `Pinhole`'s | `z > 0`, inside the radial fold and [`BROWN_MAX_RADIUS`] |
 //! | `double_sphere` | `xi alpha` (`xi` in `(-1, 1]`) | the `Pinhole`'s | the model's cone `z > -w2 |p|` |
 //! | `mei_v6`, `mei_v3` | `xi half_field_rad` + `d0..d12` (v6) or `k1 k2 k3 p1 p2` (v3) | the `Pinhole`'s | `half_field_rad` |
 //! | `mei_v6_unified`, `mei_v3_unified` | `gamma_x gamma_y` + as above | `gamma`; the `Pinhole` holds `gamma / (1 + xi)` | as above |
@@ -20,7 +20,8 @@
 //! (calibration + 0.5). [`camera_model`] stays in the calibration's own convention, for comparison with the writers.
 
 use kornia_staging_3d::camera::{
-    BrownConrady, CameraModelKind, DoubleSphere, Fisheye624, InvalidCalibration, Mei, MeiDistortion,
+    BrownConrady, CameraModelKind, DoubleSphere, Fisheye624, InvalidCalibration, KannalaBrandt4,
+    Mei, MeiDistortion,
 };
 
 /// Rerun image coordinate minus calibration coordinate of the same point: pixel centres move from `i` to `i + 0.5`.
@@ -45,12 +46,23 @@ pub enum ContractError {
         model: String,
         source: InvalidCalibration,
     },
+    /// A field limit (`simplecv.components.MaxHalfFieldAngle`) that is not an angle in `(0, pi]` radians.
+    #[error("field limit {0} is not an angle in (0, pi] radians")]
+    FieldLimit(String),
 }
 
 /// A logged lens, in Rerun image coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lens {
     calibration: CameraModelKind<f64>,
+    /// The `Pinhole`'s `fx fy cx cy`. Mei unified lenses take their focal from gamma instead; the GPU still needs the
+    /// pinhole, to undo the 2D view's affine copy of the camera frame.
+    pinhole: [f64; 4],
+    /// The logged field limit (`MaxHalfFieldAngle`): the largest angle off the optical axis that has a pixel, if the
+    /// writer states one narrower than the model's own domain.
+    max_angle: Option<f64>,
+    /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
+    key: u64,
 }
 
 impl Lens {
@@ -60,15 +72,181 @@ impl Lens {
         model: &str,
         coefficients: &[f64],
     ) -> Result<Self, ContractError> {
-        camera_model(focal_and_principal_point, model, coefficients)
-            .map(|calibration| Self { calibration })
+        use std::hash::{Hash as _, Hasher as _};
+        let calibration = camera_model(focal_and_principal_point, model, coefficients)?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        model.hash(&mut hasher);
+        for value in focal_and_principal_point.iter().chain(coefficients) {
+            value.to_bits().hash(&mut hasher);
+        }
+        Ok(Self {
+            calibration,
+            pinhole: focal_and_principal_point,
+            max_angle: None,
+            key: hasher.finish(),
+        })
+    }
+
+    /// The same lens limited to `max_angle` radians off the optical axis (`simplecv.components.MaxHalfFieldAngle`):
+    /// rays further off have no pixel, and pixels whose ray is further off have no ray. The limit only narrows the
+    /// model's own domain. `None` keeps that domain.
+    ///
+    /// # Errors
+    /// [`ContractError::FieldLimit`] for a limit outside `(0, pi]` (a value in degrees, a full field angle, zero,
+    /// NaN): the CPU compares the angle and the GPU its cosine, which only agree there.
+    pub fn with_max_angle(mut self, max_angle: Option<f64>) -> Result<Self, ContractError> {
+        use std::hash::{Hash as _, Hasher as _};
+        if let Some(angle) = max_angle
+            && !(angle.is_finite() && angle > 0.0 && angle <= std::f64::consts::PI)
+        {
+            return Err(ContractError::FieldLimit(angle.to_string()));
+        }
+        self.max_angle = max_angle;
+        // No limit is the lens as it was: keep its key, so the same calibration shares cache entries.
+        let Some(angle) = max_angle else {
+            return Ok(self);
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.key.hash(&mut hasher);
+        angle.to_bits().hash(&mut hasher);
+        self.key = hasher.finish();
+        Ok(self)
+    }
+
+    /// Whether a camera-frame direction lies within the logged field limit.
+    fn within_field(&self, [x, y, z]: [f64; 3]) -> bool {
+        self.max_angle.is_none_or(|max| x.hypot(y).atan2(z) <= max)
+    }
+
+    /// The same for the same logged lens (inputs bit for bit).
+    pub fn key(&self) -> u64 {
+        self.key
     }
 
     /// The Rerun image position of the camera-frame point (x right, y down, z forward); `None` outside the lens's
     /// domain.
     pub fn project(&self, point: [f64; 3]) -> Option<[f64; 2]> {
+        if !self.within_field(point) {
+            return None;
+        }
         let [u, v] = self.calibration.project(point).ok()?;
         Some([u + PIXEL_CENTER_OFFSET, v + PIXEL_CENTER_OFFSET])
+    }
+
+    /// The lens packed for the GPU (`re_renderer::GpuLens`, read by `lens_model_project` in `shader/utils/lens.wgsl`):
+    /// `[intrinsics, size_model, p0, p1, p2, p3, p4]`, with `intrinsics = fx fy cx cy` (calibration pixels) and
+    /// `size_model = width height model domain`. Every domain limit is computed here, so the shader only compares.
+    ///
+    /// `intrinsics` is the `Pinhole`'s for every model.
+    ///
+    /// | Model | Id | `domain` | `p0` | `p1` | `p2` | `p3` | `p4` |
+    /// |---|---|---|---|---|---|---|---|
+    /// | Kannala–Brandt (KB4, Fisheye62/624) | 1 | `theta_max` | `k1 k2 k3 k4` | `k5 k6 p_x p_y` | `s1 s2 s3 s4` | `x` = 1 for Fisheye624 (open at `theta_max`, `z > 0`), 0 for KB4 (closed) | |
+    /// | Brown–Conrady (14 terms) | 2 | `r^2` limit: the squared radial fold or [`BROWN_MAX_RADIUS`] squared | `k1 k2 p1 p2` | `k3 k4 k5 k6` | `s1 s2 s3 s4` | `sin tau_x, cos tau_x, sin tau_y, cos tau_y` | |
+    /// | Double sphere | 3 | `w2` (domain `z > -w2 |P|`) | `xi alpha` | | | | |
+    /// | Mei unified (V6; V3 in V6's slots) | 4 | `cos(half_field)` (domain `z >= |P| cos`) | `xi d0 d1 d2` | `d3 d4 d5 d6` | `d7 d8 d9 d10` | `d11 d12` | `gamma_x gamma_y`: Mei's focal |
+    ///
+    /// Mei V3 packs as `d0..d2 = k1..k3`, `d5 = p2`, `d6 = p1` (V6's tangential `a` multiplies `r2 + 2 x^2`, V3's
+    /// `p2` does). Unused slots are zero, except `p4.w` for every model: the cosine of the logged field limit
+    /// (`MaxHalfFieldAngle`), or -2 when none is logged. `None` for a model the shaders do not
+    /// have (plain pinhole, EUCM, equirect: the contract does not produce them).
+    pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 7]> {
+        let f = |v: f64| v as f32;
+        let v4 = |v: [f64; 4]| v.map(f);
+        let zero = [0.0_f64; 4];
+        let (model, domain, p) = match &self.calibration {
+            CameraModelKind::Kb4(m) => {
+                let q = m.params();
+                let p0 = [q[4], q[5], q[6], q[7]];
+                (1.0, m.max_angle(), [p0, zero, zero, zero, zero])
+            }
+            CameraModelKind::Fisheye624(m) => {
+                let q = m.params();
+                let p = [
+                    [q[4], q[5], q[6], q[7]],
+                    [q[8], q[9], q[10], q[11]],
+                    [q[12], q[13], q[14], q[15]],
+                    [1.0, 0.0, 0.0, 0.0],
+                    zero,
+                ];
+                (1.0, m.max_angle(), p)
+            }
+            CameraModelKind::BrownConrady(m) => {
+                let [
+                    _,
+                    _,
+                    _,
+                    _,
+                    k1,
+                    k2,
+                    p1,
+                    p2,
+                    k3,
+                    k4,
+                    k5,
+                    k6,
+                    s1,
+                    s2,
+                    s3,
+                    s4,
+                    tx,
+                    ty,
+                ] = m.params();
+                let (sx, cx_) = tx.sin_cos();
+                let (sy, cy_) = ty.sin_cos();
+                let fold = m.valid_radius().unwrap_or(BROWN_MAX_RADIUS).powi(2);
+                let p = [
+                    [k1, k2, p1, p2],
+                    [k3, k4, k5, k6],
+                    [s1, s2, s3, s4],
+                    [sx, cx_, sy, cy_],
+                    zero,
+                ];
+                (2.0, fold, p)
+            }
+            CameraModelKind::DoubleSphere(m) => {
+                let [.., xi, alpha] = m.params();
+                let p0 = [xi, alpha, 0.0, 0.0];
+                (3.0, m.domain_bound(), [p0, zero, zero, zero, zero])
+            }
+            CameraModelKind::Mei(m) => {
+                let [gx, gy, _, _, xi] = m.params();
+                let d = match m.distortion() {
+                    MeiDistortion::V6 { d } => d,
+                    MeiDistortion::V3 { k, p: [p1, p2] } => {
+                        let mut d = [0.0; 13];
+                        d[..3].copy_from_slice(&k);
+                        d[5] = p2;
+                        d[6] = p1;
+                        d
+                    }
+                };
+                let p = [
+                    [xi, d[0], d[1], d[2]],
+                    [d[3], d[4], d[5], d[6]],
+                    [d[7], d[8], d[9], d[10]],
+                    [d[11], d[12], 0.0, 0.0],
+                    [gx, gy, 0.0, 0.0],
+                ];
+                (4.0, m.cos_half_field(), p)
+            }
+            _ => return None,
+        };
+        Some([
+            v4(self.pinhole),
+            [f(size[0]), f(size[1]), model, f(domain)],
+            v4(p[0]),
+            v4(p[1]),
+            v4(p[2]),
+            v4(p[3]),
+            // p4.w: cos of the logged field limit (domain z >= |P| cos), -2 when there is none (always true).
+            [
+                f(p[4][0]),
+                f(p[4][1]),
+                f(p[4][2]),
+                f(self.max_angle.map_or(-2.0, f64::cos)),
+            ],
+        ])
     }
 
     /// The camera-frame ray through a Rerun image position; `None` outside the lens's domain.
@@ -80,7 +258,7 @@ impl Lens {
                 pixel[1] - PIXEL_CENTER_OFFSET,
             ])
             .ok()?;
-        ray.iter().all(|c| c.is_finite()).then_some(ray)
+        (ray.iter().all(|c| c.is_finite()) && self.within_field(ray)).then_some(ray)
     }
 }
 
@@ -111,6 +289,13 @@ pub fn camera_model(
             let mut c = [0.0; 8];
             c[..coefficients.len()].copy_from_slice(coefficients);
             let [k1, k2, k3, k4, k5, k6, p1, p2] = c;
+            // Four angular terms only: KB4, whose branch runs to its own end (up to pi), so a lens wider than 180
+            // degrees keeps its outer ring (TartanAir 195, TUM-VI). Fisheye62 stops at 90 degrees.
+            if [k5, k6, p1, p2] == [0.0; 4] {
+                return KannalaBrandt4::new([fx, fy, cx, cy, k1, k2, k3, k4])
+                    .map(CameraModelKind::Kb4)
+                    .map_err(invalid);
+            }
             // Fisheye62's p1 acts on x, as kornia's tangential_x_y.
             Fisheye624::fisheye62([fx, fy, cx, cy], [k1, k2, k3, k4, k5, k6], [p1, p2])
                 .map(CameraModelKind::Fisheye624)
@@ -123,7 +308,10 @@ pub fn camera_model(
             let mut p = [0.0; 18];
             p[..4].copy_from_slice(&[fx, fy, cx, cy]);
             p[4..4 + coefficients.len()].copy_from_slice(coefficients);
-            BrownConrady::new(p, brown_radial_fold(&p))
+            // The domain ends at the radial fold, and never past r = BROWN_MAX_RADIUS (see there).
+            let valid_radius =
+                brown_radial_fold(&p).map_or(BROWN_MAX_RADIUS, |fold| fold.min(BROWN_MAX_RADIUS));
+            BrownConrady::new(p, Some(valid_radius))
                 .map(CameraModelKind::BrownConrady)
                 .map_err(invalid)
         }
@@ -167,6 +355,13 @@ pub fn camera_model(
         _ => Err(ContractError::UnknownModel(model.to_owned())),
     }
 }
+
+/// The largest normalized radius `r = |(x, y)| / z` a Brown-Conrady lens projects, fold or no fold.
+///
+/// 1e5 is 1e-5 rad short of 90 degrees. Rays closer to the image plane land 1e5 focal lengths or more from the centre, far off any image; the
+/// cap keeps every power of `r` the model takes (up to `r^6`) inside f32, so the GPU shader decides the same rays as
+/// this reference instead of overflowing to inf / inf.
+pub const BROWN_MAX_RADIUS: f64 = 1e5;
 
 /// Where Brown-Conrady's radial map `rho(r) = r (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6)`
 /// stops increasing (or its denominator reaches zero), in the normalized undistorted plane; `None` when it increases
@@ -276,7 +471,41 @@ fn sign_changes(p: &[f64]) -> Vec<f64> {
 #[cfg(test)]
 #[expect(clippy::unreadable_literal, reason = "calibrations as logged")]
 mod tests {
+    use glam::DVec3;
+
     use super::{ContractError, Lens, PIXEL_CENTER_OFFSET, camera_model};
+
+    #[test]
+    fn a_field_limit_is_refused_outside_zero_to_pi() {
+        let lens = || Lens::new([300.0, 300.0, 639.5, 639.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        assert!(lens().with_max_angle(Some(std::f64::consts::PI)).is_ok());
+        assert_eq!(
+            lens().with_max_angle(None).unwrap().key(),
+            lens().key(),
+            "no limit keeps the key"
+        );
+        assert_ne!(
+            lens().with_max_angle(Some(1.0)).unwrap().key(),
+            lens().key(),
+            "a limit changes it"
+        );
+        for bad in [
+            0.0,
+            -0.1,
+            97.5,
+            195_f64.to_radians(),
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(
+                matches!(
+                    lens().with_max_angle(Some(bad)),
+                    Err(ContractError::FieldLimit(_))
+                ),
+                "{bad} must be refused"
+            );
+        }
+    }
 
     /// The four real calibrations of the writer-parity cases (fx fy cx cy, model, coefficients, image size), as logged.
     const GENROBOT: ([f64; 4], &str, &[f64], [f64; 2]) = (
@@ -577,15 +806,30 @@ mod tests {
     }
 
     #[test]
-    fn kannala_brandt_is_the_front_hemisphere() {
-        // An equidistant lens with a 190-degree image circle (f = 300 on 1280 px): the writer (simplecv
-        // `project_fisheye62`) rejects rays with z <= 0, so does the contract: no pixel past 90 degrees, no ray beyond
-        // the 90-degree circle (r = f pi / 2 = 471 px).
-        let lens = Lens::new([300.0, 300.0, 639.5, 639.5], "kannala_brandt", &[0.0; 8]).unwrap();
-        assert!(lens.project(ray(89.9_f64.to_radians(), 0.0)).is_some());
-        assert_eq!(lens.project(ray(90.0_f64.to_radians(), 0.0)), None);
-        assert_eq!(lens.project(ray(95.0_f64.to_radians(), 0.0)), None);
-        assert!(lens.unproject([640.0 + 470.0, 640.0]).is_some());
-        assert!(lens.unproject([640.0 + 472.0, 640.0]).is_none());
+    fn kannala_brandt_with_four_terms_sees_past_90_degrees() {
+        // TartanAir's fisheye: equidistant (r = f theta), a 195-degree image circle on 1000 px, logged as
+        // `kannala_brandt` with eight zeros. Four angular terms and nothing else is KB4, whose branch runs past 90
+        // degrees: the 95-degree ray lands 487.2 px from the centre, and that pixel unprojects back to it.
+        let f = 1000.0 / 195_f64.to_radians();
+        let lens = Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 8]).unwrap();
+        let pixel = lens.project(ray(95_f64.to_radians(), 0.0)).unwrap();
+        assert!(
+            (pixel[0] - 500.0 - f * 95_f64.to_radians()).abs() < 1e-9,
+            "{pixel:?}"
+        );
+        assert!((pixel[0] - 500.0 - 487.18).abs() < 0.01, "{pixel:?}");
+        let back = DVec3::from(lens.unproject(pixel).unwrap()).normalize();
+        assert!(back.angle_between(DVec3::from(ray(95_f64.to_radians(), 0.0))) < 1e-9);
+        // With tangential terms it is Fisheye62, as the writers project it (simplecv `project_fisheye62` rejects
+        // z <= 0): no pixel at or past 90 degrees.
+        let fisheye62 = Lens::new(
+            [300.0, 300.0, 639.5, 639.5],
+            "kannala_brandt",
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-4, 0.0],
+        )
+        .unwrap();
+        assert!(fisheye62.project(ray(89.9_f64.to_radians(), 0.0)).is_some());
+        assert_eq!(fisheye62.project(ray(90.0_f64.to_radians(), 0.0)), None);
+        assert_eq!(fisheye62.project(ray(95.0_f64.to_radians(), 0.0)), None);
     }
 }

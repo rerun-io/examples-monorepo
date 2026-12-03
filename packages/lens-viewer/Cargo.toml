@@ -13,6 +13,7 @@ kornia-staging-3d.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+glam = "0.33"
 serde.workspace = true
 serde_json.workspace = true
 
