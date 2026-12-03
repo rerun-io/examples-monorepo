@@ -291,11 +291,11 @@ def test_resume_records_recipe_changes_and_applies_new_sgd(tmp_path: Path, capsy
     save_checkpoint(tmp_path / 'last.pt', resumed.models, resumed.optimisers, resumed.state)
     assert load_checkpoint(tmp_path / 'last.pt', resumed.models, resumed.optimisers).history == resumed.state.history
     # A run that trained from a retired cache cannot resume on the stream; any other unknown key stays an error.
-    for stream, error in (({'detnet_cache': '/data/detnet-cache'}, 'stream.detnet_cache'), ({'retired_knob': 1}, 'retired_knob')):
+    for stream, raised, error in (({'detnet_cache': '/data/detnet-cache'}, ValueError, 'stream.detnet_cache'), ({'retired_knob': 1}, SerdeError, 'retired_knob')):
         saved = json.loads(to_json(old))
         saved['stream'] |= stream
         save_checkpoint(tmp_path / 'last.pt', trainer.models, trainer.optimisers, TrainingState(step=9, config_json=json.dumps(saved)))
-        with pytest.raises((ValueError, SerdeError), match=error):
+        with pytest.raises(raised, match=error):
             Trainer('keynet', new.detnet, new.keynet, new.loop, tmp_path, 'cpu', resume=True, config_json=to_json(new))
 
 

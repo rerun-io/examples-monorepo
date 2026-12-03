@@ -48,12 +48,12 @@ def test_training_finish_drops_extreme_circle_targets_but_keeps_presence() -> No
     from handtrack.data.rerun_source import training_finish
     from handtrack.data.stream import empty_detnet_samples
 
-    samples = empty_detnet_samples(3, torch.device("cpu"))
-    # Present hands (cx, cy, r): a normal circle; one 0.6 image widths wide (a hand at a fisheye lens); one centred 0.7 widths off the image.
-    samples.circle[:, 1] = torch.tensor([[0.5, 0.5, 0.1], [0.5, 0.5, 0.6], [-0.7, 0.5, 0.1]])
+    samples = empty_detnet_samples(4, torch.device("cpu"))
+    # Present hands (cx, cy, r): a normal circle; one 0.6 image widths wide (a hand at a fisheye lens); centres 0.7 widths off either side.
+    samples.circle[:, 1] = torch.tensor([[0.5, 0.5, 0.1], [0.5, 0.5, 0.6], [-0.7, 0.5, 0.1], [1.7, 0.5, 0.1]])
     samples.presence[:, 1] = 1.0
     samples.circle_mask[:, 1] = True
     samples.presence_mask[:] = True
     batch = training_finish(DetNetAugment(enabled=False))(samples, torch.Generator().manual_seed(0))
-    assert batch.circle_mask.tolist() == [[False, True], [False, False], [False, False]]
-    assert batch.presence.tolist() == [[0.0, 1.0]] * 3 and bool(batch.presence_mask.all())
+    assert batch.circle_mask.tolist() == [[False, True]] + [[False, False]] * 3
+    assert batch.presence.tolist() == [[0.0, 1.0]] * 4 and bool(batch.presence_mask.all())
