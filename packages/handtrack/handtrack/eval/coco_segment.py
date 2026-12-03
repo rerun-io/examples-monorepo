@@ -1,5 +1,5 @@
-"""A COCO-133 dataset (GSI RoboCap-10k) as a tracker segment: the same ``SegmentData`` and scorecard ``Truth`` the hand-model datasets
-give, so ``run_pipeline`` and ``eval.scorecard`` run on it unchanged.
+"""A COCO-133 dataset (GSI RoboCap-10k) as a tracker segment: the same ``SegmentData`` the hand-model datasets give, so
+``run_pipeline`` runs on it unchanged.
 
 GSI has no hand model or hand pose: the truth is its world COCO-133 hand keypoints (``data.keynet_rerun.coco_landmarks``, landmark 20
 the palm centre built from the generic hand's palm), on the rig pose of each frame, through the static pinhole cameras
@@ -29,7 +29,6 @@ from handtrack.data.rerun_source import DATASET_SPECS, SIDES
 from handtrack.data.rrd_frames import read_videos
 from handtrack.data.rrd_video import RrdVideo
 from handtrack.data.segment_labels import HandProjection, SegmentLabels, project_hands
-from handtrack.eval.scorecard import Truth
 from handtrack.fit.scale import scaled_hand_model
 from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import Letterbox
@@ -128,12 +127,6 @@ def _truth(entry: DatasetEntry, info: SegmentInfo) -> tuple[CameraRig, tuple[Let
         confidence=valid.float(), has_pose=valid, hand_model=scaled_hand_model(generic, phi), hand_scale=phi,
     )
     return rig, letterboxes, timeline, labels
-
-
-def coco_truth(entry: DatasetEntry, info: SegmentInfo) -> Truth:
-    """``eval.scorecard.read_truth`` for a COCO-133 segment (no video read)."""
-    _, _, timeline, labels = _truth(entry, info)
-    return Truth(timeline=timeline, labels=labels, fps=float(info.fps))
 
 
 def read_coco_segment(entry: DatasetEntry, info: CocoSegmentInfo, device: torch.device) -> SegmentData:
