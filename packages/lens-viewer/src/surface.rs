@@ -810,8 +810,14 @@ mod tests {
 
     #[test]
     fn an_image_circle_inside_the_sensor_is_covered_to_its_rim_and_has_one_round_border() {
-        // Equidistant, f = 100 on 400 x 400: the 90-degree circle (r = 157 px) lies inside the sensor.
-        let lens = Lens::new([100.0, 100.0, 199.5, 199.5], "kannala_brandt", &[0.0; 4]).unwrap();
+        // Equidistant with a tiny tangential term (Fisheye62, which stops at 90 degrees), f = 100 on 400 x 400: the
+        // 90-degree circle (r = 157 px) lies inside the sensor.
+        let lens = Lens::new(
+            [100.0, 100.0, 199.5, 199.5],
+            "kannala_brandt",
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e-9, 0.0],
+        )
+        .unwrap();
         check("circle inside the sensor", &lens, [400.0, 400.0]);
         let surface = build(&lens, [400.0, 400.0]);
         assert_eq!(surface.rims.len(), 1, "{} rims", surface.rims.len());
@@ -823,6 +829,14 @@ mod tests {
                 "rim vertex at r = {r}, circle {radius}"
             );
         }
+    }
+
+    #[test]
+    fn a_lens_wider_than_180_degrees_is_covered_past_90_degrees() {
+        // TartanAir's fisheye: KB4 with zeros, a 195-degree circle on 1000 x 1000 (the corners see 138 degrees).
+        let f = 1000.0 / 195_f64.to_radians();
+        let lens = Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 8]).unwrap();
+        check("TartanAir 195-degree fisheye", &lens, [1000.0, 1000.0]);
     }
 
     #[test]

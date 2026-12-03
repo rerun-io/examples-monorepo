@@ -3,17 +3,17 @@
 A slice of one published GenRobot segment (read only from the NAS): camera 2's pose and ``Pinhole``, the world
 keypoints ``coco133_xyz``, and ``coco133_uv_projected``, the same keypoints that dataforge projected through the camera's
 double-sphere lens in Python. A second file adds the lens contract (``double_sphere``, ``[xi, alpha]`` from the camera's
-shipped ``ds_coefficients``). The camera view is captured three times on a black background, with no video:
+shipped ``ds_coefficients``). The camera view is captured on a black background, with no video:
 
 - control: the shipped 2D keypoints, drawn by stock ``Points2D``: proves the image-to-screen mapping;
-- lens: ``coco133_xyz`` through the extension's ``LensPoints3D``, in a view whose origin is the camera's image entity,
+- lens: ``coco133_xyz`` through stock ``Points3D``, which the lens extension's renderer hook draws through the lens,
   below the pinhole that logs the lens;
 - lens-wide: the lens view with room around the image, where nothing may be drawn;
-- stock: ``coco133_xyz`` through stock ``Points3D`` (a pinhole), which must miss.
 """
 
 import io
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,8 @@ TOLERANCE_PX = 3
 MARGIN = 300.0
 """Image pixels of room around the image in the ``lens-wide`` capture."""
 BONE_TOLERANCE_PX = 5
+OVERHANG_PX = 6
+"""Screen pixels a line or point centred on the image border may reach past it (half its width plus antialiasing)."""
 
 
 def slice_chunks() -> list[rrc.Chunk]:
@@ -55,7 +57,9 @@ def slice_chunks() -> list[rrc.Chunk]:
     return chunks
 
 
-def write_scene(path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float], view: rrb.Spatial2DView) -> None:
+def write_scene(
+    path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float], view: rrb.View, extra: Callable[[rr.RecordingStream], None] | None = None
+) -> None:
     """The slice, camera 2's lens contract (``double_sphere``, ``[xi, alpha]``; fx fy cx cy are already its ``Pinhole``'s)
     and one camera view, in one file."""
     recording = rr.RecordingStream("dataforge", recording_id=SEGMENT)
@@ -74,6 +78,8 @@ def write_scene(path: Path, chunks: list[rrc.Chunk], ds_coefficients: list[float
     black = io.BytesIO()
     Image.new("L", (WIDTH, HEIGHT)).save(black, format="PNG")
     recording.log(IMAGE, rr.EncodedImage(contents=black.getvalue(), media_type="image/png"), static=True)
+    if extra is not None:
+        extra(recording)
     recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
     recording.flush()
 
@@ -113,11 +119,13 @@ def lit(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
     return pixels.max(axis=2) > 40
 
 
-def to_screen(uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...], margin: float = 0.0) -> Float64[np.ndarray, "n 2"]:
-    """Image pixels to view pixels: the view fits the visual bounds (the image plus ``margin`` on every side), centred,
-    aspect kept."""
+def to_screen(
+    uv: Float64[np.ndarray, "n 2"], shape: tuple[int, ...], margin: float = 0.0, size: tuple[float, float] = (WIDTH, HEIGHT)
+) -> Float64[np.ndarray, "n 2"]:
+    """Image pixels to view pixels: the view fits the visual bounds (the image of ``size`` plus ``margin`` on every
+    side), centred, aspect kept."""
     height, width = shape[:2]
-    span_x, span_y = WIDTH + 2.0 * margin, HEIGHT + 2.0 * margin
+    span_x, span_y = size[0] + 2.0 * margin, size[1] + 2.0 * margin
     scale: float = min(width / span_x, height / span_y)
     return (uv + margin) * scale + [(width - span_x * scale) / 2.0, (height - span_y * scale) / 2.0]
 
@@ -144,15 +152,14 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
         "control": rrb.Spatial2DView(
             origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
         ),
-        "lens": rrb.Spatial2DView(origin=IMAGE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("LensPoints3D")}),
+        "lens": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}),
         # The lens view again with room around the image: the camera sees nothing there, so nothing may be drawn there.
         "lens-wide": rrb.Spatial2DView(
-            origin=IMAGE,
+            origin=PINHOLE,
             contents=[IMAGE, XYZ],
             visual_bounds=rrb.VisualBounds2D(x_range=[-MARGIN, WIDTH + MARGIN], y_range=[-MARGIN, HEIGHT + MARGIN]),
-            overrides={XYZ: rrb.Visualizer("LensPoints3D")},
+            overrides={XYZ: rrb.Visualizer("Points3D")},
         ),
-        "stock": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}),
     }
     masks: dict[str, Bool[np.ndarray, "h w"]] = {}
     for name, view in views.items():
@@ -182,14 +189,15 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     assert len(bones) >= 20, len(bones)
     assert hits(masks["lens"], bones, BONE_TOLERANCE_PX) >= 0.95
     # Nothing is drawn outside the image (the long arm bones run past its border): every lit pixel of the wide capture
-    # is inside the image's rectangle (plus 4 px: half a point or line drawn on the border), bar the viewer's start-up
-    # toast in the top rows.
+    # is inside the image's rectangle, plus OVERHANG_PX (half a stock keypoint line, 1.5 points, and its antialiasing,
+    # for a line whose centre runs along the border), bar the viewer's start-up toast in the top rows.
     wide: Bool[np.ndarray, "h w"] = masks["lens-wide"]
     corners: Float64[np.ndarray, "2 2"] = to_screen(np.array([[0.0, 0.0], [WIDTH, HEIGHT]]), wide.shape, MARGIN)
     rows, cols = np.mgrid[: wide.shape[0], : wide.shape[1]]
     outside: Bool[np.ndarray, "h w"] = (
-        (cols < corners[0, 0] - 4) | (cols > corners[1, 0] + 4) | (rows < corners[0, 1] - 4) | (rows > corners[1, 1] + 4)
+        (cols < corners[0, 0] - OVERHANG_PX)
+        | (cols > corners[1, 0] + OVERHANG_PX)
+        | (rows < corners[0, 1] - OVERHANG_PX)
+        | (rows > corners[1, 1] + OVERHANG_PX)
     )
     assert int((wide & outside)[60:].sum()) == 0, f"{int((wide & outside)[60:].sum())} lens pixels drawn outside the image"
-    # The stock pinhole misses most keypoints (6 of 51 land in the image at this frame).
-    assert hits(masks["stock"], points) <= 0.3

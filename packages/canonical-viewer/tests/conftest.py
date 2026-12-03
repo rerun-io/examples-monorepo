@@ -7,9 +7,12 @@ import pytest
 
 @pytest.fixture(scope="session")
 def canonical_viewer() -> Path:
-    """The built rerun-canonical binary; skips when it has not been built."""
+    """The built rerun-canonical binary (``CANONICAL_VIEWER_BIN`` names another build); skips when it is missing."""
+    import os
+
     from canonical_viewer import CANONICAL_VIEWER
 
-    if not CANONICAL_VIEWER.is_file():
-        pytest.skip(f"{CANONICAL_VIEWER} is missing: run `pixi run -e canonical-viewer-dev canonical-viewer-build`")
-    return CANONICAL_VIEWER
+    binary: Path = Path(os.environ.get("CANONICAL_VIEWER_BIN", CANONICAL_VIEWER))
+    if not binary.is_file():
+        pytest.skip(f"{binary} is missing: run `pixi run -e canonical-viewer-dev canonical-viewer-build`")
+    return binary
