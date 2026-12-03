@@ -6,38 +6,44 @@ them exactly. Frames come back as BT.709 luma in channel 0 (``data.luma``): the 
 
 import numpy as np
 import torch
-from jaxtyping import UInt8
-from simplecv.catalog_video_codec import wrap_mp4
-from simplecv.catalog_video_reader import MP4_FPS, StreamIndex
+from jaxtyping import Int64, UInt8
+from simplecv.catalog_video_reader import StreamIndex
 from torch import Tensor
 
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rrd_frames import CameraVideo
 
 DECODE_SLICE: int = 4
-"""Frames per NVDEC call: 4 x 1080p is 25 MB of RGB and 100 MB of float luma."""
+"""Frames converted to luma at a time: 4 x 1080p is 25 MB of RGB and 100 MB of float luma."""
 
 
 class RrdVideo:
-    """Samples from the first keyframe on, decoded by one whole-clip ``VideoDecoder`` (NVDEC on ``cuda``)."""
+    """Samples from the first keyframe on, decoded through ``simplecv.packet_decode.StreamFrames`` (NVDEC on ``cuda``): one span,
+    the clip held whole, so reads in sample order continue one packet window."""
 
     def __init__(self, entity: str, video: CameraVideo, device: torch.device) -> None:
-        from torchcodec.decoders import VideoDecoder
+        from simplecv.packet_decode import StreamFrames
 
         if not video.keyframes.any():
             raise ValueError(f"{entity}: no keyframe in the recording")
         lead: int = int(np.flatnonzero(video.keyframes)[0])
         self.index: StreamIndex = StreamIndex(entity, video.frames[lead:].copy(), video.keyframes[lead:].copy(), video.codec)
-        if device.type == "cuda":
-            from simplecv.video_io import bind_cuda_device
-
-            bind_cuda_device(str(device))
-        self._decoder = VideoDecoder(wrap_mp4(video.samples[lead:], video.keyframes[lead:].tolist(), MP4_FPS, codec=video.codec), device=str(device),
-                                     seek_mode="exact", num_ffmpeg_threads=0)
+        self.device: torch.device = device
+        samples: list[UInt8[np.ndarray, " b"]] = video.samples[lead:]
+        self._frames: StreamFrames = StreamFrames(video.codec, device, self.index.keyframes, lambda _: 0, lambda keyframe: samples[keyframe:], entity)
 
     def __len__(self) -> int:
         return len(self.index.times)
 
     def get_frames_at(self, indices: list[int]) -> UInt8[Tensor, "n 1 h w"]:
-        """``DECODE_SLICE`` frames at a time, so the decoded RGB and its float luma stay small (the GPU is shared)."""
-        return torch.cat([grey_from_rgb(self._decoder.get_frames_at(indices[s : s + DECODE_SLICE]).data) for s in range(0, len(indices), DECODE_SLICE)])[:, None]
+        """In the order asked, repeats allowed. ``DECODE_SLICE`` frames are decoded and go to luma at a time, so at most that
+        many RGB frames and their float luma are held at once (the GPU is shared); the window goes on across slices."""
+        wanted: Int64[np.ndarray, " n"] = np.asarray(indices, dtype=np.int64)
+        unique: Int64[np.ndarray, " u"] = np.unique(wanted)
+        if not unique.size:
+            return torch.empty((0, 1, 0, 0), dtype=torch.uint8, device=self.device)
+        slices: list[UInt8[Tensor, "_ h w"]] = [
+            grey_from_rgb(torch.stack(self._frames.rgb_at(unique[s : s + DECODE_SLICE].tolist()))) for s in range(0, unique.size, DECODE_SLICE)
+        ]
+        grey: UInt8[Tensor, "u 1 h w"] = torch.cat(slices)[:, None]
+        return grey[torch.from_numpy(np.searchsorted(unique, wanted)).to(grey.device)]

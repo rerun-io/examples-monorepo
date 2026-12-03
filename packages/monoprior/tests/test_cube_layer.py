@@ -19,10 +19,9 @@ FACES: tuple[str, ...] = ("cube6_front0", "cube6_left")
 
 
 def test_framesets_decode_on_nvdec_whenever_cuda_is_available(tmp_path: Path) -> None:
-    from simplecv.catalog_video_codec import wrap_mp4
     from simplecv.catalog_video_reader import select_decode_device
+    from simplecv.packet_decode import decode_rgb
     from simplecv.testing import whole_column
-    from torchcodec.decoders import VideoDecoder
 
     from monopriors.cube_faces import CubeFace
     from monopriors.cube_layer import iter_framesets, open_rrd
@@ -49,8 +48,7 @@ def test_framesets_decode_on_nvdec_whenever_cuda_is_available(tmp_path: Path) ->
         videos = whole_column(layer.dataset, layer.segment_id, [f"{face.entity}/pinhole/video" for face in faces], "video_time")
     assert [frameset.t_ns for frameset in framesets] == wanted
     for face, video in zip(faces, videos, strict=True):
-        whole = VideoDecoder(wrap_mp4(video.samples, video.keyframes, 30, codec=video.codec), device=device, seek_mode="exact")
-        reference = whole.get_frames_at([1, 9, 10, 33]).data.permute(0, 2, 3, 1).cpu().numpy()
+        reference = decode_rgb(video.codec, torch.device(device), video.samples, [1, 9, 10, 33]).permute(0, 2, 3, 1).cpu().numpy()
         np.testing.assert_array_equal(np.stack([frameset.rgb_by_face[face.name] for frameset in framesets]), reference)
     if torch.cuda.is_available():
         assert device == "cuda", "the faces decode on NVDEC whenever CUDA is available"

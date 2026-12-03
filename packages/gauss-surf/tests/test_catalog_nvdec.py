@@ -15,7 +15,6 @@ pytest.importorskip("torchcodec", reason="requires the torchcodec dependency in 
 
 from arkitscenes_download.ingest.paths import TIMELINE, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
-from simplecv.catalog_video_codec import wrap_mp4  # noqa: E402
 from simplecv.testing import encode_h264  # noqa: E402
 from torch import Tensor  # noqa: E402
 
@@ -46,10 +45,9 @@ def dataset(tmp_path: Path, samples: list[tuple[bytes, bool]]) -> Iterator[Datas
 
 
 def _whole_stream(samples: list[tuple[bytes, bool]]) -> Tensor:
-    from torchcodec.decoders import VideoDecoder
+    from simplecv.packet_decode import decode_rgb
 
-    mp4: bytes = wrap_mp4([sample for sample, _ in samples], [keyframe for _, keyframe in samples], 30, codec="h264")
-    return VideoDecoder(mp4, device="cuda", seek_mode="exact").get_frames_at(list(range(FRAMES))).data
+    return decode_rgb("h264", torch.device("cuda"), [sample for sample, _ in samples], list(range(FRAMES)))
 
 
 def test_decode_frames_yields_the_requested_frames_on_cuda(dataset: DatasetEntry, samples: list[tuple[bytes, bool]]) -> None:

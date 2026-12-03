@@ -1,7 +1,7 @@
 """People-mask layer: SAM 3 "person" masks for the video streams of Rerun recordings.
 
 Reads the ``VideoStream`` entities of one or more ``.rrd`` files (layers of one recording) through a local
-``rr.server.Server``, decodes the selected frames with NVDEC (torchcodec over the packets muxed into an in-memory MP4,
+``rr.server.Server``, decodes the selected frames with NVDEC (torchcodec packet decoding through ``simplecv.packet_decode``,
 H.264 / H.265 / AV1), runs posekit's batched ``Sam3Segmenter`` with a text prompt, unions the instances (optionally
 also on 2x2 overlapping tiles for small, distant people), dilates, and logs a ``SegmentationImage`` (uint8, 1 = person)
 at ``<parent of the video entity>/people_mask`` on the stream's timeline with the frame's own stamp.

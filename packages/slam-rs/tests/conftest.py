@@ -37,7 +37,7 @@ from numpy import ndarray
 # Package imports (fixture_types imports slam_rs) stay inside the fixtures: pytest-beartype instruments slam_rs only
 # if this file has not imported it.
 if TYPE_CHECKING:
-    from fixture_types import CameraFactory, FrontendFactory, Mp4Factory, PipelineFactory, RigFactory, Rows, RowsReader, TextureFactory
+    from fixture_types import CameraFactory, FrontendFactory, PipelineFactory, RigFactory, Rows, RowsReader, TextureFactory, VideoFactory
 
     from slam_rs import _core
     from slam_rs.catalog_feed import CameraCalib, ImuCalib
@@ -251,27 +251,23 @@ def texture() -> TextureFactory:
 
 
 @pytest.fixture(scope="session")
-def synthetic_mp4() -> Mp4Factory:
-    """One RGB picture, encoded ``frames`` times into an in-memory yuv420p H.264 MP4 (even sides only)."""
-    from io import BytesIO
+def synthetic_video() -> VideoFactory:
+    """One RGB picture, encoded ``frames`` times into lossless yuv420p H.264 access units, the first a keyframe (even sides only)."""
+    from fractions import Fraction
 
     import av
-    from av.container import OutputContainer
-    from av.video.stream import VideoStream
 
-    def build(picture: UInt8[ndarray, "h w 3"], frames: int) -> bytes:
-        buffer: BytesIO = BytesIO()
-        container: OutputContainer
-        with av.open(buffer, mode="w", format="mp4") as container:
-            stream: VideoStream = container.add_stream("libx264", rate=30)
-            stream.width, stream.height, stream.pix_fmt = picture.shape[1], picture.shape[0], "yuv420p"
-            stream.options = {"crf": "0"}
-            for _ in range(frames):
-                for packet in stream.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")):
-                    container.mux(packet)
-            for packet in stream.encode():
-                container.mux(packet)
-        return buffer.getvalue()
+    def build(picture: UInt8[ndarray, "h w 3"], frames: int) -> list[bytes]:
+        codec = av.CodecContext.create("libx264", "w")
+        codec.width, codec.height, codec.pix_fmt = picture.shape[1], picture.shape[0], "yuv420p"
+        codec.time_base = Fraction(1, 30)
+        codec.options = {"crf": "0", "bf": "0"}
+        samples: list[bytes] = []
+        for index in range(frames):
+            frame = av.VideoFrame.from_ndarray(picture, format="rgb24")
+            frame.pts = index
+            samples += [bytes(packet) for packet in codec.encode(frame)]
+        return samples + [bytes(packet) for packet in codec.encode(None)]
 
     return build
 

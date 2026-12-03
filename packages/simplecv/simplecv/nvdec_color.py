@@ -22,7 +22,7 @@ from threading import local
 from typing import NamedTuple, TypeAlias
 
 import torch
-from jaxtyping import UInt8
+from jaxtyping import Float32, UInt8
 from torch import Tensor
 from torchcodec.decoders import ColorConverter, Packet, RawFrame, VideoCodecParameters, VideoPacketDecoder
 
@@ -42,6 +42,12 @@ class StreamFormat(NamedTuple):
     """The matrix, FFmpeg's name: ``bt709``, ``smpte170m`` (BT.601), ...; ``unknown`` converts as BT.601."""
     color_range: str
     """``tv`` (limited) or ``pc`` (full)."""
+
+    @property
+    def described(self) -> bool:
+        """Whether the probed keyframe's SPS described the matrix (``probe_stream`` returns an undescribed format only when no
+        keyframe it was given describes one)."""
+        return self.color_space not in _UNDESCRIBED
 
     def codec_parameters(self, codec: str) -> VideoCodecParameters:
         """Parameters for a ``VideoPacketDecoder`` of this stream: with the size and pixel format NVDEC needs up front."""
@@ -72,7 +78,7 @@ def probe_stream(codec: str, *keyframes: bytes | memoryview) -> StreamFormat:
             raise ValueError(f"a {codec} keyframe decoded to no frame")
         frame: RawFrame = frames[0]
         formats.append(StreamFormat(frame.width, frame.height, frame.pixel_format, frame.bit_depth, frame.color_space, frame.color_range))
-        if formats[-1].color_space not in _UNDESCRIBED:
+        if formats[-1].described:
             return formats[-1]
     return formats[0]
 
@@ -102,7 +108,7 @@ def rgb_from_frame(frame: RawFrame, stream: StreamFormat) -> FrameRgb:
         The frame as uint8 RGB, channels first, on the frame's device.
     """
     # The one place the matrix is decided, for both decoders.
-    if stream.color_space not in _UNDESCRIBED and not _same_matrix(frame.color_space, stream.color_space):
+    if stream.described and not _same_matrix(frame.color_space, stream.color_space):
         return _rgb_as_stream(frame, stream)
     if frame.storage_cuda is not None and stream.color_range == "pc" and frame.color_range == "tv":
         _limit_range(frame)
@@ -117,10 +123,26 @@ def _limit_range(frame: RawFrame) -> None:
     """Rescale a full-range 8-bit frame's Y, U and V planes, in place, to limited range (Y 16-235, chroma 16-240)."""
     if frame.bit_depth != 8:
         raise ValueError(f"no range fix for {frame.bit_depth}-bit frames")
-    planes: tuple[UInt8[Tensor, "rows cols"], ...] = tuple(frame.planes)
-    planes[0].copy_((planes[0].float() * (219.0 / 255.0) + 16.0).round().to(torch.uint8))
-    for chroma in planes[1:]:
-        chroma.copy_(((chroma.float() - 128.0) * (224.0 / 255.0) + 128.0).round().to(torch.uint8))
+    _to_limited(tuple(frame.planes))
+
+
+def _to_limited(planes: tuple[UInt8[Tensor, "_rows _cols"], ...]) -> None:
+    """Rescale 8-bit Y (first) and chroma planes in place from full to limited range, one table lookup per plane: a third of
+    the time of the same arithmetic in float, and the same bytes (1440p AV1, RTX 3060). Planes may be strided (NV12's UV)."""
+    tables: tuple[UInt8[Tensor, "256"], UInt8[Tensor, "256"]] = _limited_tables(planes[0].device)
+    for plane, table in ((planes[0], tables[0]), *((plane, tables[1]) for plane in planes[1:])):
+        plane.copy_(torch.index_select(table, 0, plane.reshape(-1).int()).view_as(plane))
+
+
+def _limited_tables(device: torch.device) -> tuple[UInt8[Tensor, "256"], UInt8[Tensor, "256"]]:
+    """Full to limited range for every 8-bit value, on ``device``: luma (16-235) and chroma (16-240, about 128)."""
+    tables: dict[torch.device, tuple[UInt8[Tensor, "256"], UInt8[Tensor, "256"]]] = _converters.__dict__.setdefault("limited_tables", {})
+    if device not in tables:
+        values: Float32[Tensor, "256"] = torch.arange(256, dtype=torch.float32)
+        luma: UInt8[Tensor, "256"] = (values * (219.0 / 255.0) + 16.0).round().to(torch.uint8)
+        chroma: UInt8[Tensor, "256"] = ((values - 128.0) * (224.0 / 255.0) + 128.0).round().to(torch.uint8)
+        tables[device] = (luma.to(device), chroma.to(device))
+    return tables[device]
 
 
 _MATRIX: dict[str, tuple[float, float]] = {

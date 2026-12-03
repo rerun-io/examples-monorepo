@@ -28,6 +28,7 @@ parent_frame on the Quest rig, so only the Quest pose moves. The file holds no s
 ``/__properties`` chunk would collide with the base's when the catalog merges layers.
 """
 
+import contextlib
 import struct
 import subprocess
 from dataclasses import dataclass
@@ -55,14 +56,13 @@ from dataforge.selfcap_schema import (
 from dataforge.video_encoding import resolve_ffmpeg
 from dataforge.writing import atomic_write
 from datafusion import col, lit
-from jaxtyping import Float32, Float64, Int64
+from jaxtyping import Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry, Schema
 from rerun.chunk import Chunk, LazyChunkStream, LazyStore, OptimizationProfile
 from simplecv.catalog_rig_layout import CatalogRigLayout, catalog_components
 from simplecv.catalog_video import CatalogVideo, packet_views
-from simplecv.catalog_video_codec import wrap_mp4
-from simplecv.catalog_video_reader import StreamIndex, read_video_index
+from simplecv.catalog_video_reader import StreamIndex, read_video_index, select_decode_device
 
 from selfcap_curate.catalog_io import rig_layout, select_layout
 
@@ -74,8 +74,6 @@ APPLICATION_ID: str = "selfcap-preview"
 """Application id of a preview file; the catalog stacks layers by recording id."""
 EXO_PREFERENCE: tuple[int, ...] = (2, 1, 0, 3)
 """Phone rigs in the order the card prefers them."""
-MUX_FPS: int = 30
-"""Nominal rate of the source mp4 handed to ffmpeg; its frames are selected by position, so the value does not matter."""
 
 
 RigChoice: TypeAlias = int | None
@@ -339,7 +337,17 @@ def read_ivf(path: Path) -> list[bytes]:
 def reencode(
     entry: DatasetEntry, segment: str, index: StreamIndex, lo: int, hi: int, work_dir: Path, name: str, fps: float | None
 ) -> tuple[Int64[ndarray, "k"], list[bytes]]:
-    """Low-res AV1 of the [lo, hi) window at about ``fps`` (every k-th source frame); decoding starts at the last keyframe."""
+    """Low-res AV1 of the [lo, hi) window at about ``fps`` (every k-th source frame); decoding starts at the last keyframe.
+
+    The kept frames are decoded by ``simplecv.packet_decode`` (NVDEC when CUDA is available), area-resampled to the preview
+    size on the decode device, and piped to ffmpeg as raw RGB. The stream is probed and its decoder built before ffmpeg starts;
+    ffmpeg's messages go to a file in ``work_dir`` (a pipe nobody reads can fill and stall it), and the child is always reaped.
+    """
+    import torch
+    from simplecv.nvdec_color import StreamFormat, rgb_from_frame
+    from simplecv.ops.gpu_image import area_downscale_uint8
+    from simplecv.packet_decode import PacketWindow, open_stream, probe_run
+
     first: int = int(np.searchsorted(index.t_ns, lo))
     last: int = int(np.searchsorted(index.t_ns, hi))
     if first == last:
@@ -348,25 +356,38 @@ def reencode(
     keyframes: Int64[ndarray, "j"] = np.flatnonzero(index.keyframes[: first + 1])
     if not len(keyframes):
         raise ValueError(f"{name}: no keyframe at or before sample {first}")
-    key: int = int(keyframes[-1])
-    video: CatalogVideo = read_video_samples(entry, segment, index, key, last)
+    start: int = int(keyframes[-1])
+    video: CatalogVideo = read_video_samples(entry, segment, index, start, last)
     if video.codec != "av1":
         raise ValueError(f"{name}: expected AV1 samples, found {video.codec}")
-    source: Path = work_dir / f"{name}-src.mp4"
+    stream: StreamFormat = probe_run(video.codec, [sample for sample, keyframe in zip(video.samples, video.keyframes, strict=True) if keyframe]).stream
     low: Path = work_dir / f"{name}-low.ivf"
-    source.write_bytes(wrap_mp4(video.samples, video.keyframes, MUX_FPS, video.codec))
-    skip: int = first - key
-    encode: subprocess.CompletedProcess[str] = subprocess.run(
-        [str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-c:v", "libdav1d", "-i", str(source),
-         "-vf", f"select=gte(n\\,{skip})*not(mod(n-{skip}\\,{step})),scale={PREVIEW_VIDEO_SIZE[0]}:{PREVIEW_VIDEO_SIZE[1]}:flags=area", "-fps_mode", "passthrough",
-         "-c:v", "libsvtav1", "-preset", "8", "-crf", "40", "-g", "30", "-pix_fmt", "yuv420p",
-         "-svtav1-params", "pred-struct=1:enable-overlays=0:scd=0", "-f", "ivf", str(low)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    width, height = PREVIEW_VIDEO_SIZE
+    command: list[str] = [
+        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+        "-r", "30", "-i", "-", "-fps_mode", "passthrough",
+        "-c:v", "libsvtav1", "-preset", "8", "-crf", "40", "-g", "30", "-pix_fmt", "yuv420p",
+        "-svtav1-params", "pred-struct=1:enable-overlays=0:scd=0", "-f", "ivf", str(low),
+    ]
+    log_path: Path = work_dir / f"{name}-ffmpeg.log"
+    with (
+        PacketWindow(open_stream(video.codec, torch.device(select_decode_device()), stream), video.samples) as window,
+        log_path.open("w+b") as log,
+        # Popen's own exit closes stdin and waits: ffmpeg is reaped whether the decode finishes or raises.
+        subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log) as encode,
+    ):
+        assert encode.stdin is not None
+        try:
+            for _, raw in window.frames(list(range(first - start, len(video.samples), step))):
+                small: UInt8[torch.Tensor, "1 3 ph pw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], (height, width))
+                encode.stdin.write(small[0].permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
+        except BrokenPipeError:
+            pass  # ffmpeg exited early: its exit status and messages, read below, say why
+        finally:
+            with contextlib.suppress(BrokenPipeError):
+                encode.stdin.close()
     if encode.returncode != 0:
-        raise RuntimeError(f"{name}: ffmpeg exited with {encode.returncode}: {encode.stderr.strip()[-400:]}")
+        raise RuntimeError(f"{name}: ffmpeg exited with {encode.returncode}: {log_path.read_text(errors='replace').strip()[-400:]}")
     frames: list[bytes] = read_ivf(low)
     kept: Int64[ndarray, "k"] = index.t_ns[first:last][::step]
     if len(frames) != len(kept):

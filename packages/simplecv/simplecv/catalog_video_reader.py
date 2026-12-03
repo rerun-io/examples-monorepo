@@ -28,9 +28,9 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from importlib.util import find_spec
-from typing import Literal, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import numpy as np
 import pyarrow as pa
@@ -43,7 +43,10 @@ from rerun.catalog import DatasetEntry
 from torch import Tensor
 
 from simplecv.catalog_video import catalog_codec, catalog_keyframes, packet_views
-from simplecv.catalog_video_codec import CatalogCodecName, video_codec, wrap_mp4
+from simplecv.catalog_video_codec import CatalogCodecName, video_codec
+
+if TYPE_CHECKING:
+    from simplecv.packet_decode import StreamFrames
 
 INDEX_WINDOW_S: float = 300.0
 """Seconds of every stream one index query covers. The server reads that window's blobs to answer it: 300 s of six
@@ -52,10 +55,8 @@ CHUNK_S: float = 30.0
 """Seconds of every stream in a chunk: about 90 MB for six RoboCap cameras (1080p fisheye, ~0.5 MB/s each)."""
 CACHE_BYTES: int = 1 << 30
 """Whole chunks, least recently used out."""
-MP4_FPS: int = 30
-"""Frame rate written into a chunk's MP4 wrapper; frames are addressed by index, so it only has to be valid.
-
-Also how a sequence timeline turns ``chunk_s`` and ``window_s`` into index units: it counts frames at this rate."""
+SEQUENCE_FPS: int = 30
+"""How a sequence timeline turns ``chunk_s`` and ``window_s`` into index units: it counts frames at this rate."""
 
 DecodeRequest: TypeAlias = Literal["auto", "cuda", "cpu"]
 DecodeDevice: TypeAlias = Literal["cpu", "cuda"]
@@ -130,13 +131,6 @@ class StreamPackets:
         """Samples before the first keyframe: non-zero only in a stream's first chunk when the stream starts mid-GOP."""
         return next((position for position, key in enumerate(self.keyframes) if key), len(self.keyframes))
 
-    def mp4(self, codec: CatalogCodecName) -> bytes:
-        """An in-memory MP4 (one copy of the chunk's bytes) from the first keyframe: frame ``i`` is sample ``lead + i``.
-
-        Samples before a keyframe cannot be decoded, and an MP4 that opens on one carries no parameter sets to open with.
-        """
-        return wrap_mp4(self.samples[self.lead :], self.keyframes[self.lead :], MP4_FPS, codec=codec)
-
 
 @dataclass(frozen=True, slots=True)
 class VideoChunk:
@@ -161,11 +155,11 @@ def _entity_path(entity: str) -> str:
 
 
 def _units_per_second(timeline: str, timeline_type: pa.DataType) -> float:
-    """Index units in a second: a temporal timeline's own unit, or :data:`MP4_FPS` frames on a sequence timeline."""
+    """Index units in a second: a temporal timeline's own unit, or :data:`SEQUENCE_FPS` frames on a sequence timeline."""
     if pa.types.is_duration(timeline_type) or pa.types.is_timestamp(timeline_type):
         return {"s": 1.0, "ms": 1e3, "us": 1e6, "ns": 1e9}[timeline_type.unit]
     if pa.types.is_integer(timeline_type):
-        return float(MP4_FPS)
+        return float(SEQUENCE_FPS)
     raise ValueError(f"{timeline} is {timeline_type}, neither a temporal nor a sequence timeline")
 
 
@@ -257,12 +251,19 @@ def read_video_indexes(
     def read_stream(batch: list[str], path: str) -> dict[str, StreamIndex]:
         columns: list[str] = [f"{path}:VideoStream:{component}" for component in ("is_keyframe", "codec")]
         table: pa.Table = (
-            dataset.filter_segments(batch).filter_contents([path]).reader(index=timeline).select("rerun_segment_id", timeline, *columns).to_arrow_table()
+            dataset.filter_segments(batch)
+            .filter_contents([path])
+            .reader(index=timeline)
+            .select("rerun_segment_id", timeline, *columns)
+            .to_arrow_table()
         )
         table = table.sort_by([("rerun_segment_id", "ascending"), (timeline, "ascending")])
         ids: ndarray = table["rerun_segment_id"].combine_chunks().to_numpy(zero_copy_only=False)
         bounds: list[int] = [0, *(np.flatnonzero(ids[1:] != ids[:-1]) + 1).tolist(), len(ids)]
-        return {str(ids[lo]): _stream_index(table.slice(lo, hi - lo), path, timeline, str(ids[lo])) for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)}
+        return {
+            str(ids[lo]): _stream_index(table.slice(lo, hi - lo), path, timeline, str(ids[lo]))
+            for lo, hi in zip(bounds[:-1], bounds[1:], strict=True)
+        }
 
     out: dict[str, tuple[StreamIndex, ...]] = {}
     with ThreadPoolExecutor(max_workers=len(paths), thread_name_prefix="video-index") as pool:
@@ -494,49 +495,35 @@ class SharedChunks:
             yield self._take(chunk, stream)
 
 
-@runtime_checkable
-class _FrameBatch(Protocol):
-    """``torchcodec``'s ``FrameBatch``, which is imported lazily."""
-
-    data: Tensor
-
-
-@runtime_checkable
-class _ChunkDecoder(Protocol):
-    """``torchcodec``'s ``VideoDecoder``: a CPU lane that only reads packets has no torchcodec."""
-
-    @property
-    def cpu_fallback(self) -> object:
-        """Truthy once NVDEC has declined the stream and the CPU decodes it."""
-        ...
-
-    def get_frames_at(self, indices: list[int]) -> _FrameBatch: ...
+def _samples_from(reader: CatalogVideoReader, stream: int, keyframe: int) -> list[UInt8[ndarray, " n_bytes"]]:
+    """A stream's samples from ``keyframe`` to the end of its chunk."""
+    packets: StreamPackets = reader.packets(reader.chunk_of(stream, keyframe)).streams[stream]
+    return packets.samples[keyframe - packets.first :]
 
 
 class ChunkedVideoDecoder:
-    """One stream's frames by sample index, decoded from the chunks that hold them.
+    """One stream's frames by sample index, decoded from the chunks that hold them (``packet_decode.StreamFrames``, spans =
+    chunks).
 
-    The same frames as a whole-stream ``VideoDecoder(seek_mode="exact")``, because every chunk starts on a keyframe.
-    ``max_open`` chunk decoders, each holding its chunk's MP4, stay open, so requests in sample order decode each chunk
-    once.
+    The same frames as one decoder over the whole stream, because every chunk starts on a keyframe. One packet window
+    stays open between calls: a request that goes on forward (in sample order, no whole GOP skipped) continues it, so
+    single reads in sample order decode each sample once; any other request opens a window on the keyframe before it.
     """
 
-    def __init__(self, reader: CatalogVideoReader, stream: int, device: torch.device, *, max_open: int = 2) -> None:
+    def __init__(self, reader: CatalogVideoReader, stream: int, device: torch.device) -> None:
         """Nothing is fetched until frames are asked for.
 
         Args:
             reader: Share one between a rig's decoders: one query then serves every stream's chunk.
             stream: Position of the stream in the reader.
-            device: ``cuda`` decodes on NVDEC.
-            max_open: Chunk decoders kept open.
+            device: ``cuda`` decodes on NVDEC (a pixel format NVDEC cannot decode raises).
         """
         self.reader: CatalogVideoReader = reader
         self.stream: int = stream
         self.device: torch.device = device
-        self.max_open: int = max_open
-        self._open: OrderedDict[int, tuple[int, _ChunkDecoder]] = OrderedDict()
-        """Per open chunk: the stream sample index of the decoder's frame 0, and the decoder."""
-        self._fallback_said: bool = False
+        # Quoted: an attribute annotation is evaluated, and the CPU lanes import this module without torchcodec.
+        self._frames: "StreamFrames | None" = None
+        """This decoder reads one stream of one segment, a single run (built on first use)."""
 
     @property
     def index(self) -> StreamIndex:
@@ -546,66 +533,46 @@ class ChunkedVideoDecoder:
     def __len__(self) -> int:
         return len(self.index.times)
 
-    def _decoder(self, chunk: int) -> tuple[int, _ChunkDecoder]:
-        from torchcodec.decoders import VideoDecoder
-
-        if chunk in self._open:
-            self._open.move_to_end(chunk)
-            return self._open[chunk]
-        packets: StreamPackets = self.reader.packets(chunk).streams[self.stream]
-        if packets.lead == len(packets.samples):
-            raise ValueError(f"{self.index.entity}: chunk {chunk} holds only samples before the stream's first keyframe")
-        decoder: _ChunkDecoder = VideoDecoder(
-            packets.mp4(self.reader.streams[self.stream].codec), device=str(self.device), seek_mode="exact", num_ffmpeg_threads=0
-        )
-        self._open[chunk] = (packets.first + packets.lead, decoder)
-        while len(self._open) > self.max_open:
-            self._open.popitem(last=False)
-        return self._open[chunk]
-
     def get_frames_at(self, indices: Sequence[int]) -> UInt8[Tensor, "n 3 h w"]:
         """In the order asked, repeats allowed.
 
         Raises:
             IndexError: If an index is outside the stream.
+            ValueError: If ``device`` is CUDA and NVDEC cannot decode the stream's pixel format.
         """
-        wanted: Int64[ndarray, " n"] = np.asarray(indices, dtype=np.int64)
-        count: int = len(self.reader.streams[self.stream].t_ns)
-        if wanted.size and (wanted.min() < 0 or wanted.max() >= count):
-            raise IndexError(f"{self.reader.streams[self.stream].entity}: sample indices must be in [0, {count})")
-        if self.device.type == "cuda":
-            # NVDEC creates and advances a decoder only on a thread whose CUDA context is current; a fresh worker has none.
-            from simplecv.video_io import bind_cuda_device
+        from simplecv.packet_decode import StreamFrames
 
-            bind_cuda_device(str(self.device))
+        wanted: Int64[ndarray, " n"] = np.asarray(indices, dtype=np.int64)
+        count: int = len(self.index.t_ns)
+        if wanted.size and (wanted.min() < 0 or wanted.max() >= count):
+            raise IndexError(f"{self.index.entity}: sample indices must be in [0, {count})")
+        if self._frames is None:
+            # Bound to the reader and the stream, not to this decoder: a lookup that holds the decoder makes a cycle.
+            self._frames = StreamFrames(
+                self.index.codec,
+                self.device,
+                self.index.keyframes,
+                partial(self.reader.chunk_of, self.stream),
+                partial(_samples_from, self.reader, self.stream),
+                self.index.entity,
+            )
         unique: Int64[ndarray, " u"] = np.unique(wanted)
-        chunk_of: Int64[ndarray, " u"] = np.searchsorted(self.reader.starts[:, self.stream], unique, side="right") - 1
-        parts: list[Tensor] = []
-        for chunk in np.unique(chunk_of).tolist():
-            frame_zero, decoder = self._decoder(int(chunk))
-            local: list[int] = (unique[chunk_of == chunk] - frame_zero).tolist()
-            if local[0] < 0:
-                raise ValueError(f"{self.index.entity}: sample {int(unique[chunk_of == chunk][0])} is before the stream's first keyframe")
-            parts.append(decoder.get_frames_at(local).data)
-            # torchcodec decodes on the CPU by itself when NVDEC cannot (no libnvcuvid, an unsupported stream): never silently.
-            if decoder.cpu_fallback and not self._fallback_said:
-                self._fallback_said = True
-                print(f"simplecv: {self.index.entity} decodes on the CPU although {self.device} was asked for: {decoder.cpu_fallback}", flush=True)
-        if not parts:
+        frames: list[UInt8[Tensor, "3 h w"]] = self._frames.rgb_at(unique.tolist())
+        if not frames:
             return torch.empty((0, 3, 0, 0), dtype=torch.uint8, device=self.device)
-        # colsfm's usual request, sorted within one chunk, needs no copy.
-        frames: Tensor = parts[0] if len(parts) == 1 else torch.cat(parts)
+        stacked: UInt8[Tensor, "u 3 h w"] = torch.stack(frames)
         if np.array_equal(unique, wanted):
-            return frames
-        return frames[torch.from_numpy(np.searchsorted(unique, wanted)).to(frames.device)]
+            return stacked
+        return stacked[torch.from_numpy(np.searchsorted(unique, wanted)).to(stacked.device)]
 
     def get_frame_at(self, index: int) -> UInt8[Tensor, "3 h w"]:
-        """One frame; a run of single reads in sample order decodes each chunk once."""
+        """One frame; a run of single reads in sample order decodes each sample once."""
         return self.get_frames_at([index])[0]
 
     def close(self) -> None:
-        """Release the open chunk decoders and their MP4s."""
-        self._open.clear()
+        """Close the open window and let go of the packet decoder; call it on the thread that decodes."""
+        if self._frames is not None:
+            self._frames.close()
 
 
 def open_decoders(
