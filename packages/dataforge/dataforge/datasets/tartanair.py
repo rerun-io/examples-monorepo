@@ -8,7 +8,7 @@ per trajectory, one recording for the ``--camera-set`` it is given, so the same 
 * ``pinhole``: ``lcam_front`` + ``rcam_front``, 640x640, f = 320 px, 0.25 m baseline (``brown_conrady``, all zero).
 * ``fisheye``: ``lcam_fish`` + ``rcam_fish``, 1000x1000 equidistant over 195 deg: ``kannala_brandt`` with
   k1..k4 = 0 and fx = fy = W / FOV px per radian (TartanAir's ``LinearSphere``, r = theta * W / FOV), and
-  ``DistortionMaxAngle`` = 97.5 deg: the image circle ends there, so rays further off the axis have no pixel.
+  ``MaxHalfFieldAngle`` = 97.5 deg: the image circle ends there, so rays further off the axis have no pixel.
 * ``equirect``: ``lcam_equirect``, 2048x1024 full sphere, as ``equirectangular``: longitude = (u - cx) / fx,
   latitude = (v - cy) / fy, bearing (cos lat sin lon, sin lat, cos lat cos lon) in the camera's RDF frame, with
   fx = W / 2pi, fy = H / pi and one coefficient, lon_max = pi. The pixels are stored as the dataset ships them; the
@@ -124,8 +124,8 @@ class TartanCamera:
     """Rotation of the camera in the rig frame."""
     rig_t_cam: Float64[ndarray, "3"] = field(default_factory=lambda: np.zeros(3))
     """Optical centre in the rig frame, metres."""
-    max_angle_rad: float | None = None
-    """``DistortionMaxAngle``: the lens's field limit off the optical axis, radians; None where the model's own limit holds."""
+    max_half_field_rad: float | None = None
+    """``MaxHalfFieldAngle``: the lens's field limit off the optical axis, radians; None where no extra limit is stated."""
 
 
 def stereo(left: TartanCamera) -> tuple[TartanCamera, TartanCamera]:
@@ -133,14 +133,16 @@ def stereo(left: TartanCamera) -> tuple[TartanCamera, TartanCamera]:
     return left, replace(left, name=left.name.replace("lcam", "rcam"), rig_t_cam=np.array([0.25, 0.0, 0.0]))
 
 
-FISHEYE_SCALE: float = 1000 / math.radians(195.0)
+FISHEYE_FIELD_RAD: float = math.radians(195.0)
+"""The fisheye's full field: a 195 degree image circle across the 1000 px width."""
+FISHEYE_SCALE: float = 1000 / FISHEYE_FIELD_RAD
 """LinearSphere: r = theta * W / FOV, about 293.8 px per radian."""
 CAMERA_SETS: dict[CameraSet, tuple[TartanCamera, ...]] = {
     "pinhole": stereo(TartanCamera("lcam_front", 640, 640, 320.0, 320.0, 319.5, 319.5, "brown_conrady", (0.0,) * 14, "pinhole", "")),
     "fisheye": stereo(
         TartanCamera(
             "lcam_fish", 1000, 1000, FISHEYE_SCALE, FISHEYE_SCALE, 499.5, 499.5, "kannala_brandt", (0.0,) * 8, "kb4", "_image",
-            max_angle_rad=math.radians(195.0) / 2,
+            max_half_field_rad=FISHEYE_FIELD_RAD / 2,
         )
     ),
     "equirect": (
@@ -162,7 +164,7 @@ def calibration(camera: TartanCamera) -> PinholeWithDistortion:
         camera_xyz=rr.ViewCoordinates.RDF,
         image_plane_distance=0.1,
     )
-    return PinholeWithDistortion(pinhole, CameraDistortion(camera.model, np.array(camera.coefficients), max_angle_rad=camera.max_angle_rad))
+    return PinholeWithDistortion(pinhole, CameraDistortion(camera.model, np.array(camera.coefficients), max_half_field_rad=camera.max_half_field_rad))
 
 
 def rig_poses(poses_ned: Float64[ndarray, "n 7"]) -> tuple[Float64[ndarray, "n 3"], Float64[ndarray, "n 4"]]:

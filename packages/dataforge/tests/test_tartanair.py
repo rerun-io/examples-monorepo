@@ -97,9 +97,11 @@ def test_camera_sets(
         np.testing.assert_allclose(camera.rig_t_cam, [0.25 * index, 0.0, 0.0])  # the right camera sits 0.25 m to the right
 
 
-@pytest.mark.parametrize(("camera_set", "max_angle_rad"), [("pinhole", None), ("fisheye", math.radians(195.0) / 2), ("equirect", None)])
-def test_only_the_fisheye_pinholes_state_the_lens_field_limit(camera_set: CameraSet, max_angle_rad: float | None, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("camera_set", "max_half_field_rad"), [("pinhole", None), ("fisheye", 1.7016960206944713), ("equirect", None)])
+def test_only_the_fisheye_pinholes_state_the_lens_field_limit(camera_set: CameraSet, max_half_field_rad: float | None, tmp_path: Path) -> None:
+    import pyarrow as pa
     import rerun as rr
+    import rerun.chunk as rrc
     from conftest import read_back, static_values  # pyrefly: ignore[missing-import]
 
     from dataforge import schema
@@ -111,14 +113,17 @@ def test_only_the_fisheye_pinholes_state_the_lens_field_limit(camera_set: Camera
         recording.save(path)
         for index, camera in enumerate(cameras):
             rr.log(schema.pinhole_path(0, index), calibration(camera), static=True, recording=recording)
-    store = read_back(path)
+    store: rrc.ChunkStore = read_back(path)
     for index in range(len(cameras)):
-        pinhole: dict[str, object] = static_values(store, schema.pinhole_path(0, index))
-        if max_angle_rad is None:
-            assert "simplecv.components.DistortionMaxAngle" not in pinhole
+        entity: str = schema.pinhole_path(0, index)
+        pinhole: dict[str, object] = static_values(store, entity)
+        if max_half_field_rad is None:
+            assert "simplecv.components.MaxHalfFieldAngle" not in pinhole
         else:
-            # 195 deg image circle: rays more than 97.5 deg off the optical axis have no pixel.
-            assert pinhole["simplecv.components.DistortionMaxAngle"] == pytest.approx(max_angle_rad, rel=1e-7)
+            # 97.5 deg written out: half of TartanAir's 195 deg image circle; rays further off the axis have no pixel.
+            assert pinhole["simplecv.components.MaxHalfFieldAngle"] == max_half_field_rad
+            column: pa.ChunkedArray = store.reader(index=None, contents=entity).to_arrow_table()[f"{entity}:simplecv.components.MaxHalfFieldAngle"]
+            assert pa.types.is_float64(column.type.value_type)
 
 
 def test_equirect_image_centre_looks_left_and_front_is_three_quarters_across() -> None:
