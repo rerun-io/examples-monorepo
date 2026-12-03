@@ -36,6 +36,7 @@ from handtrack.data.catalog import (
     SHOW3D,
     UMETRACK,
     HandColumns,
+    component_shape,
     layout_for,
     list_rows,
     rig_pose,
@@ -215,20 +216,12 @@ class LabelRows:
         return self.columns[column][0][:, 0]
 
 
-SHAPES: dict[str, tuple[int, ...]] = {
-    "Points2D:positions": (133, 2), "KeypointConfidence2D:confidences": (133,), "Points3D:positions": (133, 3), "KeypointConfidence3D:confidences": (133,),
-    "Scalars:scalars": (1,), "pred_score_quality": (1,), ":untracked": (1,), "Transform3D:translation": (3,), "Transform3D:quaternion": (4,),
-    "Transform3D:mat3x3": (9,), "mano:translation": (3,), "joint_angles:joint_angles": (22,),
-}
-"""Row shape per label component; mesh vertices have a per-dataset count (``mesh_shape``)."""
 ITEM_COMPONENTS: tuple[str, ...] = ("Transform3D:translation", "Transform3D:quaternion", "Transform3D:mat3x3", "mano:translation", "joint_angles:joint_angles")
 """Components stored as one fixed-size item per row (``list<fixed_size_list>``): a reader table reads them with ``catalog.list_rows``."""
 
 
 def _shape(column: str, mesh_vertices: int) -> tuple[int, ...]:
-    if column.endswith("Mesh3D:vertex_positions"):
-        return (mesh_vertices, 3)
-    return next(shape for suffix, shape in SHAPES.items() if column.endswith(suffix))
+    return (mesh_vertices, 3) if column.endswith("Mesh3D:vertex_positions") else component_shape(column)
 
 
 def rows_from_table(table: pa.Table, columns: Sequence[str], mesh_vertices: int = 0) -> LabelRows:
@@ -300,9 +293,9 @@ def mesh_rows(rows: LabelRows, columns: LabelColumns, at: Int64[ndarray, "m"] | 
     return np.stack(sides, axis=1), np.stack([rows.has(m)[at] & np.isfinite(v).all(axis=(1, 2)) for m, v in zip(columns.meshes, sides, strict=True)], axis=1)
 
 
-def world_from_rig(rows: LabelRows, columns: LabelColumns | HandColumns) -> Float32[ndarray, "k 4 4"]:
+def world_from_rig(rows: LabelRows, columns: LabelColumns) -> Float32[ndarray, "k 4 4"]:
     """The rig pose per frame; NaN where missing. HO-Cap (``columns.mano``, no rig pose): identity, its cameras are posed in the world."""
-    if isinstance(columns, LabelColumns) and columns.mano is not None:
+    if columns.mano is not None:
         return np.broadcast_to(np.eye(4, dtype=np.float32), (len(rows.frames), 4, 4)).copy()
     if columns.rig_rotation is None or columns.rig_translation is None:
         raise ValueError("these label columns hold no rig pose")

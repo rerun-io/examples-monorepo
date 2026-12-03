@@ -32,9 +32,23 @@ from torch import Tensor
 
 from handtrack.data.augment import DetNetAugment, augment_detnet
 from handtrack.data.batches import DetNetBatch
-from handtrack.data.catalog import UPRIGHT_TURNS, HandColumns, hand_columns, hand_rows, layout_for
+from handtrack.data.catalog import UPRIGHT_TURNS, HandColumns, _generic_model, hand_columns, hand_rows, layout_for
 from handtrack.data.echo import Producer
-from handtrack.data.label_fields import HandStatics, LabelColumns, LabelRows
+from handtrack.data.hocap import hocap_hands
+from handtrack.data.label_fields import (
+    HandStatics,
+    LabelColumns,
+    LabelRows,
+    hand_statics,
+    hand_trust,
+    keynet_window,
+    label_columns,
+    label_fields,
+    mesh_rows,
+    rows_from_samples,
+    segment_statics,
+    world_from_rig,
+)
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
@@ -153,8 +167,6 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
     keypoints and the per-hand trust columns; with ``coco133_mesh`` also the hand meshes (``data.mesh_views``): a hand is trusted only
     with a finite mesh and a rig pose, its circle encloses the mesh, and keypoints behind the other hand do not count. ``coco133_mano``
     (HO-Cap): a hand without a MANO fit is PARTIAL (scored neither present nor absent) and the image still scores the other hand."""
-    from handtrack.data.hocap import hocap_hands
-    from handtrack.data.label_fields import hand_trust
 
     count: int = len(rows.frames)
     trusted: Bool[ndarray, "f 2"] = hand_trust(rows, columns, spec.min_score)
@@ -192,9 +204,7 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
 def _mesh_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
                  ) -> tuple[Bool[Tensor, "f c 2 21"], Float32[Tensor, "f c 2 3"], Bool[Tensor, "f 2"]]:
     """The mesh part of ``coco133_row_labels``: hidden keypoints, mesh circles in the net frame and per-hand mesh trust (mesh and rig pose)."""
-    from handtrack.data.catalog import _generic_model
-    from handtrack.data.keynet_rerun import coco3d_rig, coco_landmarks, palm_coefficients
-    from handtrack.data.label_fields import mesh_rows, world_from_rig
+    from handtrack.data.keynet_rerun import coco3d_rig, coco_landmarks, palm_coefficients  # keynet_rerun imports this module
     from handtrack.data.mesh_views import hidden_by_other_hand, mesh_circles, to_cameras
 
     rig, _ = coco3d_rig(statics, spec.cameras, spec.dataset)
@@ -256,9 +266,10 @@ def sampled_curation(dataset: DatasetEntry, segments: Sequence[str], path: Path,
     return path
 
 
-def curation_spans(full: pa.Table, segments: Sequence[str], rng: np.random.Generator, reach: int) -> pa.Table:
-    """``sampled_curation``'s spans from each segment's whole ``frame_index`` range (``full``: segment_id, start, end). A requested
-    segment without a range (no base layer, no frames) fails here instead of silently leaving training."""
+def curation_spans(full: pa.Table, segments: Sequence[str], rng: np.random.Generator | None, reach: int) -> pa.Table:
+    """``sampled_curation``'s spans from each segment's whole ``frame_index`` range (``full``: segment_id, start, end); ``rng`` None:
+    one span from the reach to the segment's end (``window_curation``). A requested segment without a range (no base layer, no frames)
+    fails here instead of silently leaving training."""
     ids: list[str] = full["segment_id"].to_pylist()
     missing: list[str] = sorted(set(segments) - set(ids))
     if missing:
@@ -269,7 +280,7 @@ def curation_spans(full: pa.Table, segments: Sequence[str], rng: np.random.Gener
     for segment, lo, hi in zip(ids, full["start"].cast(pa.int64()).to_pylist(), full["end"].cast(pa.int64()).to_pylist(), strict=True):
         if hi < lo + reach:
             continue
-        for first, last in frame_spans(lo + reach, hi, rng):
+        for first, last in frame_spans(lo + reach, hi, rng) if rng is not None else [(lo + reach, hi)]:
             kept.append(segment)
             starts.append(first)
             ends.append(last)
@@ -356,7 +367,6 @@ def sample_labels(columns: Sequence[str], label: RowLabeller, keys: Sequence[tup
                   mesh_vertices: int = 0) -> list[tuple[FrameLabels, int]]:
     """DetNet labels of dataloader samples from their label ``Field`` values (``label_fields``): per sample its segment's
     ``FrameLabels`` and the sample's row in them. ``keys``: (segment, frame_index) per sample."""
-    from handtrack.data.label_fields import rows_from_samples
 
     by_segment: dict[str, list[int]] = {}
     for position, (segment, _) in enumerate(keys):
@@ -389,12 +399,10 @@ class FieldLabels:
 
 def field_labels(spec: SourceSpec, dataset: DatasetEntry, segments: list[str], keynet: bool) -> FieldLabels:
     """The label columns of ``spec``'s dataset as ``Field``s (KeyNet's with its window) and the statics of ``segments``."""
-    from handtrack.data.label_fields import hand_statics, keynet_window, label_columns, label_fields, segment_statics
-
     window: tuple[int, ...] | None = keynet_window(spec.dataset) if keynet else None
     if spec.labels == "hand_model":
         hand: HandColumns = hand_columns(layout_for(spec.dataset))
-        return FieldLabels(segments, hand, label_fields(hand, window), hand_statics(dataset, spec.dataset, segments, spec.quarter_turns), {}, None)
+        return FieldLabels(segments, hand, label_fields(hand, window), hand_statics(dataset, spec.dataset, segments, None if keynet else spec.quarter_turns), {}, None)
     columns: LabelColumns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet)
     faces: Int64[Tensor, "f 3"] | None = None
     if spec.labels == "coco133_mesh":
@@ -408,13 +416,7 @@ def window_curation(dataset: DatasetEntry, segments: Sequence[str], reach: int) 
     """Every frame of ``segments`` from ``reach`` on: a KeyNet stream without a sampled curation (the dataloader would decode the frames
     whose window reaches before the segment's start, then drop them)."""
     full: pa.Table = Curation.from_source(dataset.filter_segments(list(segments)), index="frame_index").to_arrow()
-    if missing := sorted(set(segments) - set(full["segment_id"].to_pylist())):
-        raise ValueError(f"{len(missing)} requested segments have no frame_index range (no base layer?): {missing}")
-    starts: Int64[ndarray, "s"] = np.asarray(full["start"].cast(pa.int64()).to_numpy(), dtype=np.int64) + reach
-    keep: Bool[ndarray, "s"] = starts <= np.asarray(full["end"].cast(pa.int64()).to_numpy(), dtype=np.int64)
-    table: pa.Table = pa.table({"segment_id": full["segment_id"].filter(keep), "start": pa.array(starts[keep], type=pa.int64()).cast(full["start"].type),
-                                "end": full["end"].filter(keep)})
-    return Curation.from_arrow(dataset, table.replace_schema_metadata(full.schema.metadata))
+    return Curation.from_arrow(dataset, curation_spans(full, segments, None, reach))
 
 
 def curated_segments(name: str, curation: Curation | None, segments: Sequence[str]) -> list[str]:
@@ -445,6 +447,8 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                                 for c, camera in enumerate(spec.cameras)}
     setup: FieldLabels = field_labels(spec, dataset, curated_segments(spec.dataset, curation, segments), keynet=False)
     fields |= setup.fields
+    names: list[str] = setup.columns.all()
+    mesh_vertices: int = 0 if setup.faces is None else int(setup.faces.max()) + 1
 
     def label(segment: str, rows: LabelRows) -> FrameLabels:
         columns: LabelColumns | HandColumns = setup.columns
@@ -472,8 +476,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                     group.append(sample)
                     if len(group) < LABEL_GROUP:
                         continue
-                labels_of = sample_labels(setup.columns.all(), label, [(item["cam0"].segment_id, item["cam0"].index) for item in group], group,
-                                          0 if setup.faces is None else int(setup.faces.max()) + 1)
+                labels_of = sample_labels(names, label, [(item["cam0"].segment_id, item["cam0"].index) for item in group], group, mesh_vertices)
                 for item, (labels, row) in zip(group, labels_of, strict=True):
                     for c in range(len(spec.cameras)):
                         if bool(labels.image_valid[row, c]):

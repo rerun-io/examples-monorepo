@@ -38,6 +38,7 @@ from handtrack.data.batches import CropKind, KeyNetBatch
 from handtrack.data.catalog import (
     HandColumns,
     HandRows,
+    _generic_model,
     camera_angles,
     column_major_3x3,
     hand_rows,
@@ -47,14 +48,40 @@ from handtrack.data.catalog import (
     read_rig,
     read_statics,
     read_timeline_table,
-    rotation_from_quaternion_xyzw,
+    rig_pose,
+    segment_table,
     static_floats,
     static_number,
     timeline_frames,
 )
-from handtrack.data.label_fields import HandStatics, LabelColumns, LabelRows
+from handtrack.data.label_fields import (
+    HandStatics,
+    LabelColumns,
+    LabelRows,
+    hand_trust,
+    keynet_window,
+    label_columns,
+    mesh_rows,
+    rows_from_samples,
+    rows_from_table,
+    segment_phi,
+    window_reach,
+    world_from_rig,
+)
 from handtrack.data.luma import grey_from_rgb
-from handtrack.data.rerun_source import DATASET_SPECS, PASS_STRIDE, _video_field
+from handtrack.data.rerun_source import (
+    DATASET_SPECS,
+    PASS_STRIDE,
+    _video_field,
+    curated_frames,
+    curated_segments,
+    field_labels,
+    frame_rows,
+    productive_pass,
+    report_metrics,
+    source_spec,
+    window_curation,
+)
 from handtrack.data.segment_labels import STALE_TRACKER_STEPS, HandProjection, KeypointPriors, keypoint_priors, project_hands, segment_labels
 from handtrack.data.stream import ImageHands, KeyNetAugment, KeyNetSamples, perspective_keynet_samples, sample_count
 from handtrack.geometry.camera import CameraRig
@@ -158,7 +185,6 @@ def hand_model_sample_truth(name: str, columns: HandColumns, statics: HandStatic
                             pinch: bool = False) -> SegmentTruth:
     """KeyNet truth of dataloader samples of one segment from their label ``Field`` values (``label_fields``, KeyNet windows): the
     window rows feed the priors, ``frames`` (the samples' own) are labelled. See ``hand_row_truth``."""
-    from handtrack.data.label_fields import keynet_window, rows_from_samples
 
     rows: LabelRows = rows_from_samples(frames, samples, columns.all(), dict.fromkeys(columns.keynet_windowed(), keynet_window(name)))
     labelled: Int64[ndarray, "k"] = np.unique(np.asarray(frames, dtype=np.int64))
@@ -209,16 +235,10 @@ def coco3d_rig(statics: pa.Table, cameras: Sequence[str], where: str) -> tuple[C
 
 def _world_from_rig(table: pa.Table, rig: str = "/world/rig_00") -> Float32[ndarray, "k 4 4"]:
     """The rig pose per row (xyzw quaternion or column-major mat3x3, plus translation), as ``catalog.hand_timeline``; NaN where missing."""
-    out: Float32[ndarray, "k 4 4"] = np.zeros((table.num_rows, 4, 4), dtype=np.float32)
-    out[:, 3, 3] = 1.0
     quaternion: str = f"{rig}:Transform3D:quaternion"
     if quaternion in table.column_names and table[quaternion].null_count < table.num_rows:
-        out[:, :3, :3] = rotation_from_quaternion_xyzw(list_rows(table[quaternion], 4))
-    else:
-        out[:, :3, :3] = column_major_3x3(list_rows(table[f"{rig}:Transform3D:mat3x3"], 9))
-    out[:, :3, 3] = list_rows(table[f"{rig}:Transform3D:translation"], 3)
-    out[~np.isfinite(out).all(axis=(1, 2))] = np.nan
-    return out
+        return rig_pose(list_rows(table[quaternion], 4), list_rows(table[f"{rig}:Transform3D:translation"], 3), quaternion=True)
+    return rig_pose(list_rows(table[f"{rig}:Transform3D:mat3x3"], 9), list_rows(table[f"{rig}:Transform3D:translation"], 3), quaternion=False)
 
 
 def coco_landmarks(xyz: Float32[Tensor, "k 133 3"], confidence: Float32[Tensor, "k 133"], coefficients: Float32[Tensor, "3"]) -> tuple[Float32[Tensor, "k 2 21 3"], Bool[Tensor, "k 2 21"]]:
@@ -249,8 +269,6 @@ def coco3d_truth(dataset, name: str, segment: str, coefficients: Float32[Tensor,
     ``hand_stats`` layer; training reads the same columns as dataloader ``Field``s and phi from that layer). See ``coco3d_row_truth``.
 
     ``coco133_mesh`` datasets also read the hand meshes (``data.mesh_views``) on ``mesh_frames`` (every frame when None)."""
-    from handtrack.data.label_fields import label_columns, rows_from_table
-
     cameras, _, labels, _, _ = DATASET_SPECS[name]
     statics: pa.Table = dataset.filter_segments([segment]).filter_contents([*cameras, *(f"{c}/pinhole" for c in cameras)]).reader(index=None).to_arrow_table()
 
@@ -277,8 +295,6 @@ def coco3d_row_truth(name: str, columns: LabelColumns, rows: LabelRows, statics:
     ``meshes`` (``coco133_mesh``): the rows with a mesh read, their vertices and which are finite, on ``mesh_frames`` (every row when
     None): there a hand is valid only with a finite mesh, and ``truth.hidden`` marks keypoints behind the other hand. Other rows keep
     their keypoints for the priors and carry no hidden keypoints. ``phi`` None: the median over these rows (``_coco_phi``)."""
-    from handtrack.data.label_fields import hand_trust, world_from_rig
-
     cameras, _, _, _, min_score = DATASET_SPECS[name]
     rig, letterboxes = coco3d_rig(statics, cameras, name)
     frames: Int64[ndarray, "k"] = rows.frames
@@ -301,8 +317,6 @@ def coco3d_sample_truth(name: str, columns: LabelColumns, statics: pa.Table, coe
     """KeyNet truth of dataloader samples of one segment from their label ``Field`` values (``label_fields``, KeyNet windows): every
     frame the windows read is a row; ``frames`` are the samples' own. ``mesh_frames``: the frames whose mesh trust applies (the
     segment's curated frames), as ``coco3d_truth``."""
-    from handtrack.data.label_fields import keynet_window, mesh_rows, rows_from_samples
-
     rows = rows_from_samples(frames, samples, columns.all(), dict.fromkeys(columns.keynet_windowed(), keynet_window(name)),
                              mesh_vertices=0 if faces is None else int(faces.max()) + 1)
     meshes: SegmentMeshes | None = None
@@ -366,7 +380,6 @@ def _segment_meshes(dataset, segment: str, frames: Int64[ndarray, "n"] | None, r
     """The hand meshes on ``frames`` (all when None): the keypoint-table rows they belong to, their vertices and which are finite.
     ``vertex_count``: the topology's (``mesh_faces``)."""
     from handtrack.data.mesh_views import MESH_ENTITIES, mesh_vertices
-    from handtrack.data.rerun_source import frame_rows
 
     table: pa.Table = frame_rows(dataset, segment, MESH_ENTITIES, frames)
     ids: Int64[ndarray, "m"] = np.asarray(table["frame_index"].to_numpy(zero_copy_only=False), dtype=np.int64)
@@ -448,18 +461,6 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
     ``pinch`` adds the mesh-contact label (hand-model datasets)."""
     from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder, KeyedFrame
-
-    from handtrack.data.catalog import _generic_model, segment_table
-    from handtrack.data.label_fields import segment_phi, window_reach
-    from handtrack.data.rerun_source import (
-        curated_frames,
-        curated_segments,
-        field_labels,
-        productive_pass,
-        report_metrics,
-        source_spec,
-        window_curation,
-    )
 
     spec = source_spec(name, dataset_index)
     fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE,

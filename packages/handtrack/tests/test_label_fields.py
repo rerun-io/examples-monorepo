@@ -123,9 +123,23 @@ def test_show3d_priors_read_the_frames_two_four_and_forty_back_from_the_fetched_
     torch.testing.assert_close(full.priors.extrapolated.points_cam[0, :, 0], full.truth.points_cam[0, :, 0], atol=1e-6, rtol=0)
     sixty = truth({at: 0.001 * 60 - 0.1 for at in (20, 56, 58, 60)}, frame=60)  # frame 60's own projection
     torch.testing.assert_close(full.priors.stale.points_cam[0, :, 0], sixty.truth.points_cam[0, :, 0], atol=1e-6, rtol=0)
-    # Without frame 96 the prior is frame 98 as it is; without frame 98 there is none; a step of 1 frame would find neither.
-    without_96 = truth(moving | {96: None})
-    assert without_96.priors.extrapolated_valid[0, 0]
-    assert not torch.allclose(without_96.priors.extrapolated.points_cam[0, :, 0], full.truth.points_cam[0, :, 0], atol=1e-4)
-    assert not truth(moving | {98: None}).priors.extrapolated_valid[0, 0]
-    assert not truth(moving | {60: None}).priors.stale_valid[0, 0]
+    # Rows the window did not fetch are absent, not NaN: without frame 96 the prior is frame 98 as it is; without 98 or 60 there is none.
+    from handtrack.data.catalog import hand_rows
+    from handtrack.data.segment_labels import keypoint_priors
+
+    def priors(frames: list[int]):
+        k: int = len(frames)
+        values = {columns.rig_rotation: np.tile(np.eye(3, dtype=np.float32).reshape(-1), (k, 1)), columns.rig_translation: np.zeros((k, 3), dtype=np.float32)}
+        for side in range(2):
+            values[columns.confidence[side]] = np.full((k, 1), 1.0 if side == 0 else np.nan, dtype=np.float32)
+            values[columns.joint_angles[side]] = np.full((k, 22), 0.0 if side == 0 else np.nan, dtype=np.float32)
+            values[columns.wrist_rotation[side]] = np.tile(np.array([0.0, 0.0, 0.0, 1.0 if side == 0 else np.nan], dtype=np.float32), (k, 1))
+            values[columns.wrist_translation[side]] = np.array([[0.001 * at - 0.1, 0.0, 0.4] if side == 0 else [np.nan] * 3 for at in frames], dtype=np.float32)
+        hands = hand_rows(values, columns, statics.model)
+        return keypoint_priors(hands, rig, statics.letterboxes, np.array([len(frames) - 1]), 2, np.asarray(frames, dtype=np.int64))
+
+    without_96 = priors([60, 98, 100])
+    assert without_96.extrapolated_valid[0, 0]
+    assert not torch.allclose(without_96.extrapolated.points_cam[0, :, 0], full.truth.points_cam[0, :, 0], atol=1e-4)
+    assert not priors([60, 96, 100]).extrapolated_valid[0, 0]
+    assert not priors([96, 98, 100]).stale_valid[0, 0] and priors([60, 96, 98, 100]).stale_valid[0, 0]

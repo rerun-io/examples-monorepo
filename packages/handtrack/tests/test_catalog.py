@@ -183,8 +183,8 @@ def test_hand_timeline_umetrack_masks(missing_confidence: bool) -> None:
     info: SegmentInfo = UMETRACK_INFO
     frames: int = 3
     columns: dict[str, pa.Array] = _umetrack_timeline_columns()
-    if missing_confidence:
-        columns["/world/gt/hands/left/confidence:Scalars:scalars"] = pa.array([None] * frames, type=pa.list_(pa.float64()))
+    if missing_confidence:  # the only label column a segment may lack
+        del columns["/world/gt/hands/left/confidence:Scalars:scalars"]
     timeline = hand_timeline(pa.table(columns), _statics(fisheye=True), info)
     assert timeline.headset_valid.tolist() == [True, False, False]
     assert torch.isnan(timeline.world_from_rig[1:]).all()

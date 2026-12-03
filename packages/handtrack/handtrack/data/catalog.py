@@ -527,15 +527,10 @@ class HandColumns:
     wrist_rotation: tuple[str, str]
     wrist_translation: tuple[str, str]
 
-    def widths(self) -> dict[str, int]:
-        """Every column and the values of its one item per row: the headset pose, the hands, the quality flags."""
-        hands: dict[str, int] = {column: width for side in range(2) for column, width in
-                                 ((self.confidence[side], 1), (self.joint_angles[side], 22), (self.wrist_rotation[side], 4), (self.wrist_translation[side], 3))}
-        return {self.rig_rotation: 4 if self.rig_rotation.endswith("quaternion") else 9, self.rig_translation: 3, **({self.untracked: 1} if self.untracked else {}),
-                **hands, **{flag: 1 for flags in self.flags for flag in flags}}
-
     def all(self) -> list[str]:
-        return list(self.widths())
+        """Every column: the headset pose, the hands, the quality flags."""
+        return [self.rig_rotation, self.rig_translation, *((self.untracked,) if self.untracked else ()), *self.keynet_windowed(),
+                *(flag for flags in self.flags for flag in flags)]
 
     def keynet_windowed(self) -> tuple[str, ...]:
         """Both hands' columns: the ones KeyNet's priors read on their window (the headset pose is read at the frame)."""
@@ -585,8 +580,20 @@ def rig_pose(rotation: Float32[ndarray, "k r"], translation: Float32[ndarray, "k
     return out
 
 
+COMPONENT_SHAPES: dict[str, tuple[int, ...]] = {
+    "Points2D:positions": (133, 2), "KeypointConfidence2D:confidences": (133,), "Points3D:positions": (133, 3), "KeypointConfidence3D:confidences": (133,),
+    "Scalars:scalars": (1,), "pred_score_quality": (1,), ":untracked": (1,), "Transform3D:translation": (3,), "Transform3D:quaternion": (4,),
+    "Transform3D:mat3x3": (9,), "mano:translation": (3,), "joint_angles:joint_angles": (22,),
+}
+"""Row shape per label component (by column suffix); mesh vertices have a per-dataset count (``label_fields``)."""
+
+
+def component_shape(column: str) -> tuple[int, ...]:
+    return next(shape for suffix, shape in COMPONENT_SHAPES.items() if column.endswith(suffix))
+
+
 def hand_rows(values: Mapping[str, Float32[ndarray, "k w"]], columns: HandColumns, model: HandModelTorch) -> HandRows:
-    """The headset pose and both hands from each column's values per row (``HandColumns.widths``; NaN where a row has none) and the
+    """The headset pose and both hands from each column's values per row (``component_shape``; NaN where a row has none) and the
     segment's hand profile. A hand has a pose where its joint angles and wrist are finite (NaN elsewhere); the headset where its pose is
     finite and, for UmeTrack, not ``untracked``; a camera passes where each of its quality flags is 1 (a missing flag fails)."""
     pose: Float32[ndarray, "k 4 4"] = rig_pose(values[columns.rig_rotation], values[columns.rig_translation], columns.rig_rotation.endswith("quaternion"))
@@ -628,8 +635,8 @@ def hand_timeline(table: pa.Table, statics: pa.Table, info: SegmentInfo) -> Hand
     columns: HandColumns = hand_columns(layout)
     if missing := [column for column in columns.all() if column not in table.column_names and column not in columns.confidence]:
         raise CatalogDataError(f"{where}: label column {missing[0]} is missing")
-    values: dict[str, Float32[ndarray, "f w"]] = {column: list_rows(table[column], width) if column in table.column_names
-                                                  else np.full((len(times), width), np.nan, dtype=np.float32) for column, width in columns.widths().items()}
+    values: dict[str, Float32[ndarray, "f w"]] = {column: list_rows(table[column], component_shape(column)[0]) if column in table.column_names
+                                                  else np.full((len(times), 1), np.nan, dtype=np.float32) for column in columns.all()}
     rows: HandRows = hand_rows(values, columns, hand_model_from_profile(static_text(statics, PROFILE_COLUMN, where)))
     return HandTimeline(video_time_ns=times, world_from_rig=rows.world_from_rig, headset_valid=rows.headset_valid, poses=rows.poses, confidence=rows.confidence,
                         has_pose=rows.has_pose, hand_model=rows.hand_model, hand_scale=rows.hand_scale, camera_valid=rows.camera_valid)

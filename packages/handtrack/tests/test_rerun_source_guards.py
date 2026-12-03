@@ -32,6 +32,9 @@ def test_curation_spans_keep_the_reach_free_and_skip_only_short_segments() -> No
     spans = curation_spans(_ranges([("a", 0, 599), ("short", 0, 10)]), ["a", "short"], np.random.default_rng(0), reach=20)
     assert set(spans["segment_id"].to_pylist()) == {"a"}, "a segment shorter than the reach keeps no frame"
     assert min(spans["start"].to_pylist()) >= 20
+    # Without an rng (window_curation: a KeyNet stream without a sampled curation) each segment is one span from the reach on.
+    whole = curation_spans(_ranges([("a", 0, 599), ("short", 0, 10)]), ["a", "short"], None, reach=20)
+    assert list(zip(whole["segment_id"].to_pylist(), whole["start"].to_pylist(), whole["end"].to_pylist(), strict=True)) == [("a", 20, 599)]
 
 
 def test_a_producer_without_any_segment_left_fails_with_the_dataset_and_the_requested_segments() -> None:
@@ -109,16 +112,17 @@ def test_an_endless_detnet_producer_whose_every_frame_loses_its_labels_raises(mo
 
 
 def test_an_endless_keynet_producer_whose_every_crop_is_rejected_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """UmeTrack frames whose headset has no pose: no image carries labels, so no crop is cut and the producer raises."""
+    """UmeTrack frames with both hands posed in view: every image carries labels and is cut, but the cut keeps no crop (the crop rules
+    reject them all), so the first pass yields nothing and the producer raises."""
     import rerun.experimental.dataloader as dataloader
     import torch
     from rerun.catalog import DatasetEntry
 
+    import handtrack.data.keynet_rerun as keynet_rerun
     import handtrack.data.rerun_source as rerun_source
     from handtrack.data.catalog import UMETRACK_LAYOUT, hand_columns
-    from handtrack.data.keynet_rerun import stream_cuts
     from handtrack.data.label_fields import HandStatics
-    from handtrack.data.stream import KeyNetAugment
+    from handtrack.data.stream import KeyNetAugment, empty_keynet_samples
     from handtrack.geometry.camera import CameraRig
     from handtrack.geometry.letterbox import letterbox_for
     from handtrack.hand.pose import generic_hand_model
@@ -129,14 +133,26 @@ def test_an_endless_keynet_producer_whose_every_crop_is_rejected_raises(monkeypa
                     focal=torch.tensor([[300.0, 300.0]] * cameras), principal=torch.tensor([[320.0, 240.0]] * cameras), fisheye62=None)
     hands = {"s": HandStatics(rig, (letterbox_for(640, 480),) * cameras, (0.0,) * cameras, generic_hand_model())}
     setup = rerun_source.FieldLabels(["s"], columns, {}, hands, {}, None)
-    empty = (np.zeros(0, dtype=np.float32),)
+    pose: dict[str, np.ndarray] = {columns.rig_rotation: np.array([0.0, 0.0, 0.0, 1.0]), columns.rig_translation: np.zeros(3), str(columns.untracked): np.zeros(1)}
+    for side, x in ((0, -0.05), (1, 0.05)):  # both hands 0.4 m in front of every camera, confidence 1: UmeTrack labels the image
+        pose |= {columns.confidence[side]: np.ones(1), columns.joint_angles[side]: np.zeros(22), columns.wrist_rotation[side]: np.array([0.0, 0.0, 0.0, 1.0]),
+                 columns.wrist_translation[side]: np.array([x, 0.0, 0.4])}
     windowed = set(columns.keynet_windowed())
-    _Stream.samples = [_frames(cameras, f, (480, 640)) | {c: empty * (4 if c in windowed else 1) for c in columns.all()} for f in range(20, 23)]
-    monkeypatch.setattr(rerun_source, "field_labels", lambda *args, **kwargs: setup)
-    monkeypatch.setattr(rerun_source, "window_curation", lambda *args, **kwargs: None)
+    values = {c: (v.astype(np.float32),) * (4 if c in windowed else 1) for c, v in pose.items()}
+    _Stream.samples = [_frames(cameras, f, (480, 640)) | values for f in range(20, 23)]
+    cut: list[int] = []
+
+    def no_crops(*args: object, **kwargs: object):
+        cut.append(1)
+        return empty_keynet_samples(0, torch.device("cpu"))
+
+    monkeypatch.setattr(keynet_rerun, "field_labels", lambda *args, **kwargs: setup)
+    monkeypatch.setattr(keynet_rerun, "window_curation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(keynet_rerun, "perspective_keynet_samples", no_crops)
     monkeypatch.setattr(dataloader, "RerunIterableDataset", _Stream)
     monkeypatch.setattr(dataloader, "DataSource", lambda *args, **kwargs: None)
-    cuts = stream_cuts("dataforge-umetrack", 0, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), augments=[KeyNetAugment()], seed=0,
-                       endless=True)
+    cuts = keynet_rerun.stream_cuts("dataforge-umetrack", 0, ["s"], dataset=object.__new__(DatasetEntry), device=torch.device("cpu"), augments=[KeyNetAugment()],
+                                    seed=0, endless=True)
     with pytest.raises(ValueError, match=r"dataforge-umetrack: .*no training sample.*\['s'\]"):
         next(cuts(0))
+    assert len(cut) == cameras  # one pass: every camera of the one group reached the cut
