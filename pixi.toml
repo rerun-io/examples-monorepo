@@ -26,7 +26,7 @@ preview = ["pixi-build"]
 
 [pypi-options.dependency-overrides]
 iopath = ">=0.1.10"
-fsspec = ">=2025.3,<=2026.2.0"
+fsspec = ">=2025.3"
 
 # ─── common feature (shared loose base deps) ───────────────────────────────
 # osx-arm64 lets mac-targeting packages compose `common`; an env solves for
@@ -38,11 +38,10 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
@@ -87,11 +86,10 @@ platforms = ["linux-64", "linux-aarch64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 hf-transfer = "*"
 scipy = "*"
 huggingface_hub = "*"
@@ -200,15 +198,15 @@ LD_LIBRARY_PATH = "$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.torchcodec.dependencies]
-torchcodec = "0.14.*"
+torchcodec = ">=1.0"
 
 [feature.ffmpeg]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 # A constraint: applies only where an environment already pulls ffmpeg.
 [feature.ffmpeg.constraints]
-# torchcodec 0.14 needs ffmpeg < 9.
-ffmpeg = "8.1.*"
+# 9.0, not 9.1: ffmpeg 9.1 builds need libjxl 0.13; libopencv 5.0 and colmap-caspar (on torch 2.12's abseil) hold 0.12.
+ffmpeg = "9.0.*"
 
 # ─── ide feature (standalone dev env for Zed/IDE tooling) ────────────────────
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -573,9 +571,6 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.monoprior-catalog.dependencies]
 # The rerun dataloader extra comes from rerun-prerelease.
 av = ">=18"
-# conda-forge anyio 4.15.0 declares typing_extensions >=4.5 but imports typing_extensions.sentinel (4.16),
-# which the workspace's <4.16 cap excludes; gradio's fastapi then fails at import.
-anyio = "<4.15"
 
 [feature.monoprior-catalog.tasks.monoprior-stereo-catalog]
 cmd = "python tools/apps/stereo_catalog.py"
@@ -615,6 +610,8 @@ onnx = "*"
 
 [feature.prompt-da.activation.env]
 PACKAGE_DIR = "packages/prompt-da"
+# The raw ARKitScenes decoder (torchcodec) runs only in the prompt-da-stream envs, which typecheck it.
+PYREFLY_EXTRA_ARGS = "--project-excludes=src/rerun_prompt_da/apis/prompt_da_arkitscenes_raw.py"
 
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
 [feature.prompt-da-demo]
@@ -671,11 +668,13 @@ imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
+
+# Listed before prompt-da in its environments, so this (empty) value wins and the raw decoder is typechecked here.
+[feature.prompt-da-stream.activation.env]
+PYREFLY_EXTRA_ARGS = ""
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes]
 cmd = "python tools/catalog_promptda.py"
@@ -762,8 +761,6 @@ depth-png = { path = "packages/depth-png" }
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 # torch.cuda.utilization() backend for the IO-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -1051,8 +1048,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.posekit-egohand.dependencies]
 hydra-core = "*"
-python-dateutil = "<3"
-anyio = "<4.15"
 
 [feature.posekit-egohand.pypi-dependencies]
 warp-lang = "==1.11.1"
@@ -1072,15 +1067,6 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.posekit-yolo.pypi-dependencies]
 ultralytics = "==8.4.52"
-
-# NVDEC decode of 8-bit 4:4:4 video (simplecv.nvdec_444 through PyNvVideoCodec): torchcodec's CUDA decoders take
-# 4:2:0 only. Opt-in: composed by environments that decode 4:4:4 (mamma's iPhone videos); without it simplecv's
-# reader keeps the CPU fallback.
-[feature.nvdec444]
-platforms = ["linux-64", "linux-aarch64"]
-
-[feature.nvdec444.pypi-dependencies]
-pynvvideocodec = "==2.2.4"
 
 # Transformers types its wrappers' .to() as a decorated function that pyrefly misbinds as an unbound method,
 # and Sam3Config.vision_config as `dict | PreTrainedConfig | None`; every posekit lane uses this baseline.
@@ -1113,17 +1099,12 @@ warp-lang = "==1.11.*"
 platforms = ["linux-64"]
 
 [feature.posekit-body.dependencies]
-# The posekit-egohand holds: s3fs needs python-dateutil <3, AnyIO <4.15 keeps typing_extensions.
-python-dateutil = "<3"
-anyio = "<4.15"
 # SAM2-streaming (the posekit feature) passes version_base="1.2", which Hydra 1.4 rejects; this solve picked 1.4.0rc1.
 hydra-core = "<1.4"
-tomlkit = "==0.12.0"
 audioop-lts = "*"
 pydub = "*"
 open3d = ">=0.19.0,<0.20"
 h5py = ">=3.11"
-fsspec = ">=2025.3,<=2026.2.0"
 
 [feature.posekit-body.pypi-dependencies]
 monopriors = { path = "packages/monoprior", editable = true }
@@ -1360,7 +1341,7 @@ pytorch-gpu = ">=2.12,<2.13"
 cuda-version = "13.0.*"
 numpy = "*"
 scipy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -1369,10 +1350,14 @@ tyro = ">=0.9.1,<0.10"
 huggingface_hub = "*"
 rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" } # pin-bump: hold
 pandas = ">=2"
+# simplecv's PyPI s3fs -> aiobotocore 3.10 / botocore 1.43 require python-dateutil <3 (conda would take 4.0).
+python-dateutil = "<3"
 
 [feature.selfcap-soma.pypi-dependencies]
 datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+# dataforge imports simplecv (dataforge.writing); editable like every workspace package.
+simplecv = { path = "packages/simplecv", editable = true }
 selfcap-soma = { path = "packages/selfcap-soma", editable = true }
 
 [feature.selfcap-soma.activation.env]
@@ -1552,7 +1537,7 @@ python = "3.12.*"
 cmake = ">=4.0.3,<5"
 open3d = ">=0.19.0,<0.20"
 scikit-learn = ">=1.7.1,<2"
-nodejs = ">=25.7.0,<26"
+nodejs = ">=25.7.0"
 torchmetrics = "*"
 icecream = ">=2.1.3,<2.2"
 einops = ">=0.8.0,<0.9"
@@ -1706,7 +1691,7 @@ depth-png = { path = "packages/depth-png" }
 # The map surface: keyframes re-fused into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
 tsdf-rs = { path = "packages/tsdf-rs" }
 python = "3.12.*"
-ffmpeg = ">=7.1.0"
+ffmpeg = "*"  # simplecv.rerun_log_utils.log_video transcodes through the FFmpeg CLI
 open3d = ">=0.19.0,<0.20"
 # mkl 2026 (forced by cuda13/torch-2.12) breaks faiss's mkl builds (.so.2 vs
 # .so.3 soname clash). Routing BLAS through OpenBLAS drops mkl entirely; GPU
@@ -1875,13 +1860,12 @@ cmake = "*"
 pkg-config = "*"
 numpy = "*"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 av = "*"
 py-opencv = "*"
 huggingface_hub = "*"
 hf-transfer = "*"
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 scipy = "*"
@@ -2216,7 +2200,7 @@ hexels-src = { path = "recipes/hexels-src" }
 hexel-kernel = { path = "recipes/hexels-src" }
 image-gs = { path = "recipes/hexels-src" }
 tyro = ">=0.9.1,<0.10"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
@@ -2466,8 +2450,7 @@ numba = ">=0.60.0"
 plyfile = ">=1.0.3,<1.1"
 tyro = ">=0.9.1,<0.10"
 # The source video is logged once as an H.264 VideoStream (simplecv log_video, FFmpeg re-encode).
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 
 [feature.dpvo.pypi-dependencies]
 dpvo = { path = "packages/dpvo", editable = true }
@@ -2587,7 +2570,7 @@ platforms = ["linux-64", "linux-aarch64"]
 [feature.slam-evals.dependencies]
 python = "3.12.*"
 pyyaml = "*"
-pyarrow = ">=20.0.0,<21"
+pyarrow = "*"
 tqdm = "*"
 pandas = "*"
 
@@ -2927,7 +2910,7 @@ gstreamer = "1.24.*"
 gst-plugins-base = "1.24.*"
 gst-plugins-good = "1.24.*"
 gst-plugins-bad = "1.24.*"
-# Not the shared 8.1 (no `ffmpeg` feature): gst-plugins-bad 1.24 needs libxml2 2.13, which no ffmpeg 8.1 build accepts.
+# Not the shared 9.0 (no `ffmpeg` feature): GStreamer 1.24 needs lame 3.100 and libxml2 2.13; ffmpeg 9 needs lame 4.0.
 ffmpeg = "7.*"
 pkg-config = "*"
 
@@ -3004,11 +2987,10 @@ platforms = ["osx-arm64"]
 av = "*"
 py-opencv = "*"
 numpy = "*"
-pyserde = ">=0.31.2,<0.32"
+pyserde = ">=0.31.2"
 tomli-w = ">=1.2,<2"
 orjson = ">=3.11,<4"
 jaxtyping = "*"
-typing_extensions = ">=4.1.0,<4.16.0"
 scipy = "*"
 tqdm = "*"
 # simplecv declares it, and the conda build spares uv a Rust source build.
@@ -3226,7 +3208,7 @@ platforms = ["linux-64"]
 python = "3.12.*"
 # Depth PNG encode/decode (Up filter, Rust): packages/depth-png.
 depth-png = { path = "packages/depth-png" }
-ffmpeg = ">=8.1"
+ffmpeg = "*"  # ingest/mov.py and the modal jobs run the FFmpeg CLI (av1_nvenc)
 imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
@@ -3304,8 +3286,6 @@ imagecodecs = ">=2024.9.22"
 trimesh = "*"
 pillow = "*"
 av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 einops = "*"
 # gsplat 1.6.0 (upstream v1.6.0 commit c3d59bbb, not on PyPI) prebuilt on the ai-demos channel
 # for cuda 13.0 / torch 2.12 / py312, linux-64 and linux-aarch64: no source build at install,
@@ -3423,8 +3403,7 @@ pytorch = ">=2.8.0"
 7zip = ">=24.09"
 # The AV1 encoder every image-sequence dataset goes through. conda-forge's build
 # carries av1_nvenc, so the default resolve_ffmpeg() works without DATAFORGE_FFMPEG.
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 # libturbojpeg for PyTurboJPEG (pypi), which dlopens it from the env.
 libjpeg-turbo = ">=3.0.0,<4"
 
@@ -3681,8 +3660,6 @@ python = "3.12.*"
 tyro = ">=0.9.1,<0.10"
 einops = ">=0.8.0,<0.9"
 av = ">=18"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside the env's 0.12.
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
 # torch.cuda.utilization() backend for the data-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -4005,8 +3982,7 @@ vipe-src = { path = "recipes/vipe-src" }
 # vipe-src's run dependency (patch 0002: MetricTrail's frozen DINOv3 ViT-S/16); a sibling recipe solves only when listed.
 dinov3-src = { path = "recipes/dinov3-src" }
 tyro = ">=0.9.1,<0.10"
-# ffmpeg <902 links libjxl 0.11 and dlopen-fails beside 0.12 (as in the dpvo feature).
-ffmpeg = { version = ">=8.1", build-number = ">=902" }
+ffmpeg = "*"
 # The default surface: a sparse colour TSDF (Rust, rayon) fused from every tracked frame, marching-cubes mesh.
 tsdf-rs = { path = "packages/tsdf-rs" }
 # Depth persists as millimetre PNG EncodedDepthImages (pass_<k>.rrd, run outputs, catalog layers).
@@ -4139,7 +4115,7 @@ platforms = ["linux-64", "linux-aarch64"]
 
 [feature.colsfm.dependencies]
 python = "3.12.*"
-colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_0", channel = "https://prefix.dev/ai-demos" }
+colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_1", channel = "https://prefix.dev/ai-demos" }
 # COLMAP's ONNX Runtime: the same feedstock build as [feature.cuda]'s Python bindings (ci/tests/test_one_onnxruntime.py).
 onnxruntime-cpp = { version = "==1.30.0", build = "*_201_cuda130" }
 # The RaCo-ALIKED and LightGlue+ torch modules the ONNX export (colsfm-raco-export) reads.
@@ -4587,8 +4563,8 @@ prompt-da-stream = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "prompt-da-stream", no-default-feature = true }
@@ -4596,8 +4572,8 @@ prompt-da-stream-dev = { features = [
     "catalog-common",
     "rerun-prerelease",
     "cuda",
-    "prompt-da",
     "prompt-da-stream",
+    "prompt-da",
     "dev",
     "torchcodec",
     "ffmpeg",
@@ -5108,7 +5084,6 @@ mamma = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "torchcodec",
     "ffmpeg",
 ], solve-group = "mamma", no-default-feature = true }
@@ -5117,7 +5092,6 @@ mamma-dev = { features = [
     "cuda",
     "mamma",
     "posekit-yolo",
-    "nvdec444",
     "dev",
     "torchcodec",
     "ffmpeg",

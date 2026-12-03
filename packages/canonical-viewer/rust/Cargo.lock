@@ -5065,6 +5065,9 @@ dependencies = [
  "re_math",
  "re_tracing",
  "re_viewer",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
 ]
 
 [[package]]
