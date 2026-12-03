@@ -329,3 +329,52 @@ def test_a_lens_camera_in_3d_has_no_stock_flat_plane_or_frustum(canonical_viewer
     stray: int = int((drawn & outside).sum())
     assert stray <= 20, f"{stray} pixels drawn outside the lens surface: stock's flat image plane or straight frustum"
     assert red_pixels(shot2d) >= shot2d.shape[0] * shot2d.shape[1] // 4, "the camera's 2D view lost its image"
+
+
+def test_a_lens_camera_keeps_its_2d_shapes_out_of_3d_and_3d_lines_draw_as_stock(canonical_viewer: Path, tmp_path: Path) -> None:
+    """2D shapes in a lens camera's image are not drawn in 3D, and 3D lines are not changed by a lens.
+
+    Setup: ``camera()``, the equidistant lens with f = 50 px and a 200 x 200 sensor. It has a red 2D line in its image
+    from (10, 10) to (60, 10), and a green 3D line strip (a skeleton) in front of it.
+
+    Stock draws a 2D line under a pinhole on its flat plane at z = 1 m, with the pinhole's straight rays: here x from
+    -1.79 m to -0.79 m. Through this lens those pixels look along rays 107 to 63 degrees off the axis, so the stock
+    line is up to 44 degrees off where the image shows it (HOT3D's blue fragments). The fix draws no 2D shape of a
+    lens camera in 3D. The eye at (0, 0, -4) sees the stock line about 20 degrees off centre, so no red may appear.
+
+    The green skeleton must draw pixel for pixel the same with and without the lens components."""
+    view: rrb.Spatial3DView = rrb.Spatial3DView(
+        origin="/world",
+        contents=["/world/cam", "/world/cam/marks", "/world/skeleton"],
+        background=[0, 0, 0],
+        line_grid=rrb.LineGrid3D(visible=False),
+        eye_controls=rrb.EyeControls3D(position=[0.0, 0.0, -4.0], look_target=[0.0, 0.0, 1.0], eye_up=[0.0, -1.0, 0.0]),
+    )
+    skeleton: list[list[float]] = [[-0.6, 0.4, 2.0], [-0.2, 0.1, 2.0], [0.2, 0.3, 2.0], [0.5, -0.2, 2.0]]
+    shots: dict[bool, UInt8[np.ndarray, "h w 3"]] = {}
+    for lens in (True, False):
+        scene: Path = tmp_path / f"shapes-{lens}.rrd"
+        rec: rr.RecordingStream = rr.RecordingStream("lens-2d-shapes", recording_id=f"lens-2d-shapes-{lens}")
+        rec.save(scene)
+        if lens:
+            camera(rec, "/world/cam")
+        else:
+            rec.log(
+                "/world/cam",
+                rr.Pinhole(focal_length=50.0, principal_point=[99.5, 99.5], image_plane_distance=1.0, width=SIZE, height=SIZE),
+                static=True,
+            )
+        rec.log("/world/cam/marks", rr.LineStrips2D([[[10.0, 10.0], [60.0, 10.0]]], colors=[255, 0, 0], radii=2.0), static=True)
+        rec.log("/world/skeleton", rr.LineStrips3D([skeleton], colors=[0, 255, 0], radii=0.01), static=True)
+        rec.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+        rec.flush()
+        with spawn_viewer(canonical_viewer, tmp_path / f"state-{lens}") as viewer:
+            viewer.open(str(scene))
+            shots[lens] = capture(viewer, view, tmp_path / f"shapes-{lens}.png")
+
+    assert red_pixels(shots[False]) >= 50, "the negative control (no lens) must draw stock's 2D line in 3D"
+    assert red_pixels(shots[True]) == 0, f"a lens camera's 2D line is drawn in 3D on stock's flat plane ({red_pixels(shots[True])} red px)"
+    green: dict[bool, Bool[np.ndarray, "h w"]] = {k: (s[..., 1] > 150) & (s[..., 0] < 80) for k, s in shots.items()}
+    assert green[False].sum() >= 200, "the 3D skeleton is not drawn"
+    differ: int = int((green[True] != green[False]).sum())
+    assert differ <= 10, f"the 3D skeleton draws differently next to a lens camera ({differ} px differ)"
