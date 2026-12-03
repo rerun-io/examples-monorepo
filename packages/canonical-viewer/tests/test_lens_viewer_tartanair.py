@@ -46,7 +46,7 @@ pytestmark = pytest.mark.golden
 
 ROOT = Path("/mnt/nas/ssd-8tb/datasets/dataforge/tartanair")
 FISHEYE_ROOT = Path("/mnt/nas/ssd-8tb/scratch/canonical-fisheye/tartanair-fixture")
-"""The fisheye set converted by the writer that logs its 195-degree field (`DistortionMaxAngle`), until the published
+"""The fisheye set converted by the writer that logs its 195-degree field (`MaxHalfFieldAngle`), until the published
 dataset is converted again; same layout as ``ROOT``."""
 TRAJECTORY = "ArchVizTinyHouseDay_easy_P006"
 T0_NS = 4_000_000_000
@@ -54,7 +54,7 @@ T0_NS = 4_000_000_000
 LAYER = "/world/lens_review"
 MODEL = "simplecv.components.DistortionModel"
 COEFFICIENTS = "simplecv.components.DistortionCoefficients"
-MAX_ANGLE = "simplecv.components.DistortionMaxAngle"
+MAX_ANGLE = "simplecv.components.MaxHalfFieldAngle"
 FISHEYE_F = 1000.0 / math.radians(195.0)
 HALF_FIELD = math.radians(97.5)
 """TartanAir's fisheye renders 195 degrees: nothing exists past 97.5 degrees off the axis."""
@@ -186,7 +186,7 @@ class Camera:
     """fx fy cx cy as logged (OpenCV pixel centres at integers)."""
     coefficients: tuple[float, ...]
     max_angle: float | None
-    """The logged field limit (``DistortionMaxAngle``, radians off the axis), if any."""
+    """The logged field limit (``MaxHalfFieldAngle``, radians off the axis), if any."""
     rig_R_cam: Float64[np.ndarray, "3 3"]
     rig_t_cam: Float64[np.ndarray, "3"]
 
@@ -252,6 +252,8 @@ class Camera:
             s = np.where(r > 0, np.sin(theta) / np.where(r > 0, r, 1.0), 1.0)
             d = np.stack([s * mx, s * my, np.cos(theta)], axis=1)
             valid = theta < math.pi
+            if self.max_angle is not None:
+                valid = valid & (theta <= self.max_angle)
         elif self.model == "brown_conrady":
             d = np.stack([mx, my, np.ones_like(mx)], axis=1)
             d /= np.linalg.norm(d, axis=1, keepdims=True)
@@ -776,16 +778,19 @@ class Runs:
                         ex, ey = screen.to_screen(np.array([[4.0, 4.0]]))[0]
                         ui.hover(float(ex), float(ey), self.root / f"{camera.name}-{pass_name}-away.png")
                         ui.hover(float(x), float(y), self.root / f"{camera.name}-{pass_name}-hover-{target.label}.png")
-                        # A headless click can land before the pick under the pointer is known and leave the last
-                        # selection: clear it first (Escape), and click again (up to 3 times) while it stays empty.
+                        # The viewer reads what is under the pointer a frame or more late (more on a busy machine),
+                        # so a click can still report the previous target's pick. Click until two clicks in a row
+                        # agree (at most 5): a late pick does not repeat, a wrong one does and is reported.
                         got: list[tuple[str, int | None]] = []
-                        for _ in range(3):
+                        previous: list[tuple[str, int | None]] | None = None
+                        for _ in range(5):
                             ui.tool("ui_press_key", {"key": "Escape"})
                             ui.tool("ui_wait_for", {"min_steps": 5, "timeout_secs": 30})
                             ui.click(float(x), float(y), viewer)
                             got = [(str(item.entity_path), item.instance) for item in viewer.get_selection().items if hasattr(item, "entity_path")]
-                            if got:
+                            if got == previous:
                                 break
+                            previous = got
                         clicks[target.label] = got
         result = PassResult(camera, shot, screen, clicks)
         self.results[key] = result
@@ -1035,6 +1040,32 @@ def silhouette(result: PassResult, solid: Solid) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------------------------------------------- tests
 
 LENS_SETS = ["pinhole", "fisheye", pytest.param("equirect", marks=pytest.mark.xfail(strict=True, reason="equirect is phase 2"))]
+
+
+def test_the_logged_field_limit_holds_both_ways_on_the_fisheye() -> None:
+    """With the logged 97.5-degree limit, a 95-degree ray has a pixel (487.2 px from the centre) and that pixel has the
+    ray back; a 100-degree diagonal ray has none, and its pixel (inside the 1000 px square, outside the image circle)
+    has no ray. Without the limit, both directions accept the 100-degree diagonal."""
+    require("fisheye")
+    camera: Camera = read_set("fisheye").cameras[0]
+    assert camera.max_angle is not None and abs(camera.max_angle - math.radians(97.5)) < 1e-9, camera.max_angle
+
+    def ray(theta_deg: float, phi_deg: float) -> Float64[np.ndarray, "1 3"]:
+        t, p = math.radians(theta_deg), math.radians(phi_deg)
+        cam = np.array([[math.sin(t) * math.cos(p), math.sin(t) * math.sin(p), math.cos(t)]])
+        return cam @ camera.rig_R_cam.T + camera.rig_t_cam
+
+    unlimited: Camera = replace(camera, max_angle=None)
+    for cam, want_100 in ((camera, False), (unlimited, True)):
+        uv95, ok95 = cam.project(ray(95.0, 0.0))
+        assert ok95[0] and abs(float(np.hypot(*(uv95[0] - camera.centre))) - camera.k[0] * math.radians(95.0)) < 1e-6
+        back95, back_ok95 = cam.unproject(uv95)
+        assert back_ok95[0]
+        uv100, ok100 = cam.project(ray(100.0, 45.0))
+        assert bool(ok100[0]) == want_100
+        assert camera.inside(unlimited.project(ray(100.0, 45.0))[0], 0.0)[0], "the 100-degree diagonal lands in the image square"
+        _, back_ok100 = cam.unproject(unlimited.project(ray(100.0, 45.0))[0])
+        assert bool(back_ok100[0]) == want_100
 
 
 def test_the_two_oracles_agree_and_the_layers_hold_tartanairs_cameras(runs: Runs) -> None:

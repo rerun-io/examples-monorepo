@@ -165,12 +165,20 @@ class ViewerUi:
         """Rest the pointer on (x, y); return the window once the hover has been drawn (the first forced frame picks,
         the next one shows what the pick highlights)."""
         self.tool("ui_hover", {"pos": {"x": x, "y": y}})
-        self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
-        self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
-        self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
-        self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
-        with Image.open(path) as screenshot:
-            return np.asarray(screenshot.convert("RGB"), dtype=np.uint8)
+        # The pick under the pointer comes back from the GPU some frames later (more on a busy machine), and its
+        # highlight is drawn the frame after that: wait until two screenshots in a row agree (at most 10 rounds).
+        previous: UInt8[np.ndarray, "h w 3"] | None = None
+        pixels: UInt8[np.ndarray, "h w 3"] | None = None
+        for _ in range(10):
+            self.tool("ui_wait_for", {"min_steps": 15, "timeout_secs": 30})
+            self.tool("viewer_save_screenshot", {"file_path": str(path), "max_size": 0})
+            with Image.open(path) as screenshot:
+                pixels = np.asarray(screenshot.convert("RGB"), dtype=np.uint8)
+            if previous is not None and np.array_equal(previous, pixels):
+                break
+            previous = pixels
+        assert pixels is not None
+        return pixels
 
     def click(self, x: float, y: float, viewer: ViewerClient, *, tries: int = 3) -> list[str]:
         """Click (x, y) and return the selection. A headless viewer reads GPU picking a frame late, so a click can land

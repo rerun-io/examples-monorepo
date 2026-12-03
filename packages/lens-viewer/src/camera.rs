@@ -4,7 +4,7 @@
 //! never pairs one camera's K with another's distortion. The camera of a transform frame is the entity whose
 //! `Pinhole` defines that frame (`Pinhole:child_frame`, else the entity's own frame).
 
-use arrow::array::{Array, Float32Array, ListArray, StringArray};
+use arrow::array::{Array, Float32Array, Float64Array, ListArray, StringArray};
 use glam::DMat3;
 use re_sdk_types::archetypes::Pinhole;
 use re_sdk_types::components::{PinholeProjection, Resolution, TransformFrameId, ViewCoordinates};
@@ -18,8 +18,12 @@ use crate::contract::{ContractError, Lens};
 
 pub(crate) const MODEL: &str = "simplecv.components.DistortionModel";
 pub(crate) const COEFFICIENTS: &str = "simplecv.components.DistortionCoefficients";
-/// Optional: the largest angle off the optical axis, in radians, at which the lens has pixels (one float32).
-pub(crate) const MAX_ANGLE: &str = "simplecv.components.DistortionMaxAngle";
+/// Optional lens field limit (exoego:v2): the largest angle off the optical axis, in radians in `(0, pi]`, at which the
+/// lens has pixels (one float64). Readers take the smaller of it and the model's own domain.
+pub(crate) const MAX_ANGLE: &str = "simplecv.components.MaxHalfFieldAngle";
+/// The legacy form of the field limit, written for the Monado SLAM Datasets: `rpmax`, a radius in normalized image
+/// coordinates (`|xy| / z <= rpmax`), an `AnyValue` on the camera node above the pinhole. Its angle is `atan(rpmax)`.
+const LEGACY_VALID_RADIUS: &str = "distortion_valid_radius";
 /// The longest coefficient list of the contract (`mei_v6_unified`: gamma 2, xi, field, 13 terms).
 const MAX_COEFFICIENTS: usize = 17;
 
@@ -366,10 +370,13 @@ pub(crate) fn camera(
                     .clone()
             })
             .map_err(|err| format!("{entity}: {err}"))?;
-        let max_angle = first(max_angle_id)
-            .map(|array| max_angle_from_arrow(&array))
-            .transpose()
-            .map_err(|err| format!("{entity}: {MAX_ANGLE}: {err}"))?;
+        let max_angle = match first(max_angle_id) {
+            Some(array) => Some(
+                max_angle_from_arrow(&array)
+                    .map_err(|err| format!("{entity}: {MAX_ANGLE}: {err}"))?,
+            ),
+            None => legacy_max_angle(ctx, query, entity),
+        };
         let lens = lens.with_max_angle(max_angle);
         let resolution = first(resolution_id)
             .and_then(|a| Resolution::from_arrow(&a).ok())
@@ -387,24 +394,78 @@ pub(crate) fn camera(
     })())
 }
 
-/// The logged field limit: one non-null, finite, positive float32, in radians.
-fn max_angle_from_arrow(array: &dyn Array) -> Result<f64, &'static str> {
+/// The logged field limit: one non-null float64, in radians, in `(0, pi]`. Anything else is refused (a value in
+/// degrees, a full field angle, zero, NaN), so the CPU (angle) and the GPU (its cosine) never disagree.
+pub(crate) fn max_angle_from_arrow(array: &dyn Array) -> Result<f64, &'static str> {
     let values = array
         .as_any()
-        .downcast_ref::<Float32Array>()
-        .ok_or("not float32")?;
+        .downcast_ref::<Float64Array>()
+        .ok_or("not float64")?;
     if values.len() != 1 || values.null_count() != 0 {
         return Err("not one non-null value");
     }
-    let angle = f64::from(values.value(0));
-    if !(angle.is_finite() && angle > 0.0) {
-        return Err("not a positive angle");
+    let angle = values.value(0);
+    if !(angle.is_finite() && angle > 0.0 && angle <= std::f64::consts::PI) {
+        return Err("not an angle in (0, pi] radians");
     }
     Ok(angle)
 }
 
+/// The legacy MSD limit on the camera node above `entity` (the pinhole): `atan(rpmax)` for a positive, finite
+/// `rpmax`; `None` when it is absent or non-positive (basalt's "no check").
+fn legacy_max_angle(
+    ctx: &ViewContext<'_>,
+    query: &LatestAtQuery,
+    entity: &EntityPath,
+) -> Option<f64> {
+    let node = entity.parent()?;
+    let component = ComponentIdentifier::from(LEGACY_VALID_RADIUS);
+    let array = ctx
+        .recording()
+        .latest_at(query, &node, [component])
+        .component_batch_raw(component)?;
+    legacy_max_angle_from_arrow(&array)
+}
+
+pub(crate) fn legacy_max_angle_from_arrow(array: &dyn Array) -> Option<f64> {
+    let values = array.as_any().downcast_ref::<Float64Array>()?;
+    if values.len() != 1 || values.null_count() != 0 {
+        return None;
+    }
+    let rpmax = values.value(0);
+    (rpmax.is_finite() && rpmax > 0.0).then(|| rpmax.atan())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_field_limit_is_an_angle_in_radians_up_to_pi_and_the_legacy_radius_is_its_tangent() {
+        use super::{legacy_max_angle_from_arrow, max_angle_from_arrow};
+        use arrow::array::Float64Array;
+        let read = |v: f64| max_angle_from_arrow(&Float64Array::from(vec![v]));
+        assert_eq!(read(97.5_f64.to_radians()), Ok(97.5_f64.to_radians()));
+        assert_eq!(read(std::f64::consts::PI), Ok(std::f64::consts::PI));
+        for bad in [
+            0.0,
+            -0.1,
+            97.5,
+            195_f64.to_radians(),
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert!(read(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(
+            max_angle_from_arrow(&Float32Array::from(vec![1.0_f32])).is_err(),
+            "float32 is not the wire type"
+        );
+        // MSD Reverb G2 cam0: rpmax 2.727637... is 69.87 degrees; 0 means "no check" in basalt.
+        let legacy = |v: f64| legacy_max_angle_from_arrow(&Float64Array::from(vec![v]));
+        assert!((legacy(2.727_637_290_954_59).unwrap().to_degrees() - 69.87).abs() < 0.01);
+        assert_eq!(legacy(0.0), None);
+        assert_eq!(legacy(-1.0), None);
+    }
     use std::sync::Arc;
 
     use arrow::array::{Float32Array, ListArray, StringArray};

@@ -117,7 +117,7 @@ index 80a8732..ad5e53b 100644
 +    return in.outline_mask_ids;
 +}
 diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
-index 2de188a..54ace28 100644
+index 2de188a..52ff96f 100644
 --- a/crates/ui_tools/re_renderer/shader/lines.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/lines.wgsl
 @@ -6,6 +6,7 @@
@@ -140,21 +140,25 @@ index 2de188a..54ace28 100644
  @group(2) @binding(0)
  var<uniform> batch: BatchUniformBuffer;
  
-@@ -115,6 +120,8 @@ fn read_strip_data(idx: u32) -> LineStripData {
+@@ -115,6 +120,11 @@ fn read_strip_data(idx: u32) -> LineStripData {
  struct PositionData {
      pos: vec3f,
      strip_index: u32,
 +    lens_ok: bool,
 +    lens_range: f32,
++    // The position before the lens moved it (the 2D view's affine copy of the camera frame), for trimming a piece at
++    // the edge of the lens's field.
++    unwarped: vec3f,
  }
  
  // Read and unpack position data at a given location
-@@ -127,6 +134,15 @@ fn read_position_data(idx: u32) -> PositionData {
+@@ -127,6 +137,16 @@ fn read_position_data(idx: u32) -> PositionData {
      let pos_4d = batch.world_from_obj * vec4f(raw_data.xyz, 1.0);
      data.pos = pos_4d.xyz / pos_4d.w;
      data.strip_index = bitcast<u32>(raw_data.w);
 +    data.lens_ok = true;
 +    data.lens_range = 0.0;
++    data.unwarped = data.pos;
 +    // 3D content in a 2D lens view: the skeleton goes through the lens first; widths and caps are spanned after.
 +    if has_any_flag(batch.flags, BATCH_FLAG_LENS_WARP) && lens_active() && data.strip_index != 0xFFFFFFFFu {
 +        data.lens_range = lens_range(data.pos);
@@ -165,8 +169,32 @@ index 2de188a..54ace28 100644
      return data;
  }
  
-@@ -173,8 +189,12 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+@@ -167,14 +187,34 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+     // Let's assume for starters this vertex is part of a regular quad in a line strip.
+     // Fetch position data at the beginning and the end of that quad, as well as the position data before and after this quad.
+     let pos_data_quad_before = read_position_data(pos_data_idx - 1u);
+-    let pos_data_quad_begin = read_position_data(pos_data_idx);
+-    let pos_data_quad_end = read_position_data(pos_data_idx + 1u);
++    var pos_data_quad_begin = read_position_data(pos_data_idx);
++    var pos_data_quad_end = read_position_data(pos_data_idx + 1u);
+     let pos_data_quad_after = read_position_data(pos_data_idx + 2u);
  
++    // Through a lens, a piece with one end inside the lens's field and one outside is trimmed at the field's edge
++    // (the trimmed end then ends the strip there), instead of being dropped whole.
++    var trimmed_begin = false;
++    var trimmed_end = false;
++    if pos_data_quad_begin.strip_index == pos_data_quad_end.strip_index && pos_data_quad_begin.lens_ok != pos_data_quad_end.lens_ok {
++        if pos_data_quad_begin.lens_ok {
++            pos_data_quad_end.pos = lens_field_edge(pos_data_quad_begin.unwarped, pos_data_quad_end.unwarped);
++            pos_data_quad_end.lens_ok = true;
++            trimmed_end = true;
++        } else {
++            pos_data_quad_begin.pos = lens_field_edge(pos_data_quad_end.unwarped, pos_data_quad_begin.unwarped);
++            pos_data_quad_begin.lens_ok = true;
++            trimmed_begin = true;
++        }
++    }
++
      // If the strip indices don't match up for start/end, then we're in a cap triangle!
      let is_cap_triangle = pos_data_quad_begin.strip_index != pos_data_quad_end.strip_index;
 -    let is_first_quad_after_cap = !is_cap_triangle && (pos_data_quad_begin.strip_index != pos_data_quad_before.strip_index);
@@ -174,13 +202,13 @@ index 2de188a..54ace28 100644
 +    // Through a lens, a neighbour piece outside the lens's field or the image is not drawn: treat it like the strip's
 +    // end, so the joint is not extended past the last drawn vertex (out of the image).
 +    let is_first_quad_after_cap = !is_cap_triangle && (pos_data_quad_begin.strip_index != pos_data_quad_before.strip_index
-+        || !pos_data_quad_before.lens_ok);
++        || !pos_data_quad_before.lens_ok || trimmed_begin);
 +    let is_last_quad_before_cap = !is_cap_triangle && (pos_data_quad_end.strip_index != pos_data_quad_after.strip_index
-+        || !pos_data_quad_after.lens_ok);
++        || !pos_data_quad_after.lens_ok || trimmed_end);
  
      // Let's determine which one of the two position data is closer to our vertex.
      // Which tells us things:
-@@ -196,6 +216,21 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+@@ -196,6 +236,21 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
      // Data valid for the entire strip that this vertex belongs to.
      let strip_data = read_strip_data(pos_data_current.strip_index);
  
@@ -202,7 +230,7 @@ index 2de188a..54ace28 100644
      // Compute quad_dir & correct center_position for triangle caps.
      var quad_dir: vec3f;
      var is_at_pointy_arrow_end = false;
-@@ -230,6 +265,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+@@ -230,6 +285,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
      let camera_distance = max(dot(center_position - frame.camera_position, frame.camera_forward), 0.0);
      let world_scale_factor = average_scale_from_transform(batch.world_from_obj); // TODO(andreas): somewhat costly, should precompute this
      var strip_radius = unresolved_size_to_world(strip_data.unresolved_radius, camera_distance, world_scale_factor);
@@ -214,7 +242,7 @@ index 2de188a..54ace28 100644
  
      // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
      var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
-@@ -344,6 +384,10 @@ fn distance_to_line(pos: vec3f, line_a: vec3f, line_b: vec3f) -> f32 {
+@@ -344,6 +404,10 @@ fn distance_to_line(pos: vec3f, line_a: vec3f, line_b: vec3f) -> f32 {
  }
  
  fn compute_coverage(in: VertexOut) -> f32 {
@@ -519,10 +547,10 @@ index 0000000..2f6ed87
 +}
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
 new file mode 100644
-index 0000000..b8646c3
+index 0000000..42596ea
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens_warp.wgsl
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,73 @@
 +#import <../global_bindings.wgsl>
 +
 +// 3D content in a 2D camera view, through the camera's lens (frame.lens).
@@ -578,6 +606,23 @@ index 0000000..b8646c3
 +    let c = vec2f(i.z, i.w);
 +    let pixel = c + (pos_2d.xy - c) * (f / max(pos_2d.z + f, 1e-20));
 +    return pixel.x >= 0.0 && pixel.x <= lens.size_model.x && pixel.y >= 0.0 && pixel.y <= lens.size_model.y;
++}
++
++// The lens position of the last point inside the lens's field on the way from `inside` to `outside` (2D-view
++// positions before the lens moved them), found by halving the step 16 times: a piece crossing the field's edge ends on
++// the edge, to within 1/65536 of its length.
++fn lens_field_edge(inside: vec3f, outside: vec3f) -> vec3f {
++    var lo = 0.0;
++    var hi = 1.0;
++    for (var i = 0; i < 16; i++) {
++        let mid = 0.5 * (lo + hi);
++        if lens_warp(mix(inside, outside, mid)).ok {
++            lo = mid;
++        } else {
++            hi = mid;
++        }
++    }
++    return lens_warp(mix(inside, outside, lo)).pos;
 +}
 diff --git a/crates/ui_tools/re_renderer/src/global_bindings.rs b/crates/ui_tools/re_renderer/src/global_bindings.rs
 index 1750ddc..1ce1484 100644
