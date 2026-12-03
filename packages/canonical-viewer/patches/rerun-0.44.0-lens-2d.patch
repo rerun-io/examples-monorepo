@@ -316,10 +316,10 @@ index 6440a63..659797e 100644
          return sphere_quad_coverage(world_position, radius, point_center);
 diff --git a/b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
 new file mode 100644
-index 0000000..fb12102
+index 0000000..2f6ed87
 --- /dev/null
 +++ b/crates/ui_tools/re_renderer/shader/utils/lens.wgsl
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,197 @@
 +// The lens models: a camera-frame point (x right, y down, z forward) to its Rerun image position.
 +//
 +// Self-contained (no imports, no globals) so the CPU parity test can run it as is. `GpuLens` is packed by the lens
@@ -487,6 +487,13 @@ index 0000000..fb12102
 +        return vec3f(0.0);
 +    }
 +    let model = lens.size_model.z;
++    // The logged field limit (every model): rays further than its angle off the axis have no pixel. p4.w is its
++    // cosine, -2 when none is logged. Compared on the direction scaled to a largest component of 1.
++    let pa = abs(p);
++    let pm = max(max(pa.x, pa.y), pa.z);
++    if pm > 0.0 && (p.z / pm) < length(p / pm) * lens.p4.w {
++        return vec3f(0.0);
++    }
 +    // Brown works on x / z and y / z, with an absolute minimum depth: no scaling.
 +    if model == LENS_MODEL_BROWN {
 +        return lens_project_brown(lens, p);

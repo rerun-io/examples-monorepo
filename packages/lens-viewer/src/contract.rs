@@ -55,6 +55,9 @@ pub struct Lens {
     /// The `Pinhole`'s `fx fy cx cy`. Mei unified lenses take their focal from gamma instead; the GPU still needs the
     /// pinhole, to undo the 2D view's affine copy of the camera frame.
     pinhole: [f64; 4],
+    /// The logged field limit (`DistortionMaxAngle`): the largest angle off the optical axis that has a pixel, if the
+    /// writer states one narrower than the model's own domain.
+    max_angle: Option<f64>,
     /// A hash of the inputs: the same logged lens gives the same key, for caches keyed by calibration.
     key: u64,
 }
@@ -76,8 +79,27 @@ impl Lens {
         Ok(Self {
             calibration,
             pinhole: focal_and_principal_point,
+            max_angle: None,
             key: hasher.finish(),
         })
+    }
+
+    /// The same lens limited to `max_angle` radians off the optical axis (`simplecv.components.DistortionMaxAngle`):
+    /// rays further off have no pixel, and pixels whose ray is further off have no ray. `None` keeps the model's own
+    /// domain.
+    pub fn with_max_angle(mut self, max_angle: Option<f64>) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        self.max_angle = max_angle;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.key.hash(&mut hasher);
+        max_angle.map(f64::to_bits).hash(&mut hasher);
+        self.key = hasher.finish();
+        self
+    }
+
+    /// Whether a camera-frame direction lies within the logged field limit.
+    fn within_field(&self, [x, y, z]: [f64; 3]) -> bool {
+        self.max_angle.is_none_or(|max| x.hypot(y).atan2(z) <= max)
     }
 
     /// The same for the same logged lens (inputs bit for bit).
@@ -88,6 +110,9 @@ impl Lens {
     /// The Rerun image position of the camera-frame point (x right, y down, z forward); `None` outside the lens's
     /// domain.
     pub fn project(&self, point: [f64; 3]) -> Option<[f64; 2]> {
+        if !self.within_field(point) {
+            return None;
+        }
         let [u, v] = self.calibration.project(point).ok()?;
         Some([u + PIXEL_CENTER_OFFSET, v + PIXEL_CENTER_OFFSET])
     }
@@ -106,7 +131,8 @@ impl Lens {
     /// | Mei unified (V6; V3 in V6's slots) | 4 | `cos(half_field)` (domain `z >= |P| cos`) | `xi d0 d1 d2` | `d3 d4 d5 d6` | `d7 d8 d9 d10` | `d11 d12` | `gamma_x gamma_y`: Mei's focal |
     ///
     /// Mei V3 packs as `d0..d2 = k1..k3`, `d5 = p2`, `d6 = p1` (V6's tangential `a` multiplies `r2 + 2 x^2`, V3's
-    /// `p2` does). Unused slots are zero. `None` for a model the shaders do not
+    /// `p2` does). Unused slots are zero, except `p4.w` for every model: the cosine of the logged field limit
+    /// (`DistortionMaxAngle`), or -2 when none is logged. `None` for a model the shaders do not
     /// have (plain pinhole, EUCM, equirect: the contract does not produce them).
     pub fn gpu(&self, size: [f64; 2]) -> Option<[[f32; 4]; 7]> {
         let f = |v: f64| v as f32;
@@ -197,7 +223,13 @@ impl Lens {
             v4(p[1]),
             v4(p[2]),
             v4(p[3]),
-            v4(p[4]),
+            // p4.w: cos of the logged field limit (domain z >= |P| cos), -2 when there is none (always true).
+            [
+                f(p[4][0]),
+                f(p[4][1]),
+                f(p[4][2]),
+                f(self.max_angle.map_or(-2.0, f64::cos)),
+            ],
         ])
     }
 
@@ -210,7 +242,7 @@ impl Lens {
                 pixel[1] - PIXEL_CENTER_OFFSET,
             ])
             .ok()?;
-        ray.iter().all(|c| c.is_finite()).then_some(ray)
+        (ray.iter().all(|c| c.is_finite()) && self.within_field(ray)).then_some(ray)
     }
 }
 

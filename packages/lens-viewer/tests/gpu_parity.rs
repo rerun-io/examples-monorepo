@@ -508,7 +508,8 @@ fn a_unified_mei_lens_packs_the_pinhole_as_intrinsics_and_gamma_in_p4() {
     .unwrap();
     let packed = lens.gpu([200.0, 220.0]).unwrap();
     assert_eq!(packed[0], [250.0, 260.0, 100.0, 110.0]);
-    assert_eq!(packed[6], [500.0, 520.0, 0.0, 0.0]);
+    // p4.w = -2: no logged field limit.
+    assert_eq!(packed[6], [500.0, 520.0, 0.0, -2.0]);
     // And the GPU projects with gamma: u = cx + 0.5 + gamma sin(t) / (cos(t) + xi).
     let t = 0.4_f64;
     let Some(pixels) = gpu_project(&packed, &[[t.sin() as f32, 0.0, t.cos() as f32]]) else {
@@ -618,4 +619,38 @@ fn the_mesh_shader_translates_to_webgl2() {
         return;
     };
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+fn a_logged_field_limit_stops_the_lens_at_its_angle_on_cpu_and_gpu() {
+    // TartanAir's fisheye: KB4 with zero terms runs past 97.5 degrees; its logged limit (DistortionMaxAngle) stops it.
+    let f = 1000.0 / 195_f64.to_radians();
+    let lens = Lens::new([f, f, 499.5, 499.5], "kannala_brandt", &[0.0; 8])
+        .unwrap()
+        .with_max_angle(Some(97.5_f64.to_radians()));
+    let ray = |deg: f64| [deg.to_radians().sin(), 0.0, deg.to_radians().cos()];
+    assert!(lens.project(ray(97.0)).is_some());
+    assert_eq!(lens.project(ray(98.0)), None);
+    assert_eq!(lens.project(ray(110.0)), None);
+    // A pixel past the limit's circle has no ray either.
+    assert!(
+        lens.unproject([500.0 + f * 98_f64.to_radians(), 500.0])
+            .is_none()
+    );
+    // The GPU agrees.
+    let packed = lens.gpu([1000.0, 1000.0]).unwrap();
+    let rays: Vec<[f32; 3]> = [97.0, 98.0, 110.0]
+        .iter()
+        .map(|&d| ray(d).map(|v| v as f32))
+        .collect();
+    let Some(pixels) = gpu_project(&packed, &rays) else {
+        return;
+    };
+    assert!(
+        pixels[0][2] > 0.0,
+        "97 degrees must have a pixel: {:?}",
+        pixels[0]
+    );
+    assert_eq!(pixels[1][2], 0.0, "98 degrees must have none");
+    assert_eq!(pixels[2][2], 0.0, "110 degrees must have none");
 }

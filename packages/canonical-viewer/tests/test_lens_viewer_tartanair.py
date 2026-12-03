@@ -27,7 +27,7 @@ import json
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -45,12 +45,16 @@ from canonical_viewer.pixels import ViewerUi, capture, spawn_viewer
 pytestmark = pytest.mark.golden
 
 ROOT = Path("/mnt/nas/ssd-8tb/datasets/dataforge/tartanair")
+FISHEYE_ROOT = Path("/mnt/nas/ssd-8tb/scratch/canonical-fisheye/tartanair-fixture")
+"""The fisheye set converted by the writer that logs its 195-degree field (`DistortionMaxAngle`), until the published
+dataset is converted again; same layout as ``ROOT``."""
 TRAJECTORY = "ArchVizTinyHouseDay_easy_P006"
 T0_NS = 4_000_000_000
 """The gt sample whose rig pose places the fixtures (frame 40)."""
 LAYER = "/world/lens_review"
 MODEL = "simplecv.components.DistortionModel"
 COEFFICIENTS = "simplecv.components.DistortionCoefficients"
+MAX_ANGLE = "simplecv.components.DistortionMaxAngle"
 FISHEYE_F = 1000.0 / math.radians(195.0)
 HALF_FIELD = math.radians(97.5)
 """TartanAir's fisheye renders 195 degrees: nothing exists past 97.5 degrees off the axis."""
@@ -181,6 +185,8 @@ class Camera:
     k: tuple[float, float, float, float]
     """fx fy cx cy as logged (OpenCV pixel centres at integers)."""
     coefficients: tuple[float, ...]
+    max_angle: float | None
+    """The logged field limit (``DistortionMaxAngle``, radians off the axis), if any."""
     rig_R_cam: Float64[np.ndarray, "3 3"]
     rig_t_cam: Float64[np.ndarray, "3"]
 
@@ -212,6 +218,8 @@ class Camera:
                 scale: Float64[np.ndarray, " n"] = np.where(r > 0, theta / np.where(r > 0, r, 1.0), 1.0 / np.maximum(z, 1e-300))
                 uv = np.stack([fx * x * scale + cx, fy * y * scale + cy], axis=1)
                 valid = theta < math.pi
+                if self.max_angle is not None:
+                    valid = valid & (theta <= self.max_angle)
             elif self.model == "brown_conrady":
                 assert not any(self.coefficients), "oracle (i) covers zero Brown only"
                 uv = np.stack([fx * x / z + cx, fy * y / z + cy], axis=1)
@@ -283,7 +291,8 @@ def tartanair_project(camera: Camera, p_rig: Float64[np.ndarray, "n 3"]) -> tupl
 
 
 def files(camera_set: str) -> list[Path]:
-    return [ROOT / layer / f"tartanair-{camera_set}__{TRAJECTORY}.rrd" for layer in ("base", "gt")]
+    root: Path = FISHEYE_ROOT if camera_set == "fisheye" else ROOT
+    return [root / layer / f"tartanair-{camera_set}__{TRAJECTORY}.rrd" for layer in ("base", "gt")]
 
 
 def require(camera_set: str) -> None:
@@ -299,6 +308,14 @@ def static_cell(chunks: list[rrc.Chunk], entity: str, column: str) -> Any:  # py
             if column in batch.schema.names:
                 return batch.column(column)[0].as_py()
     raise AssertionError(f"{entity} has no static {column}")
+
+
+def optional_static_cell(chunks: list[rrc.Chunk], entity: str, column: str) -> Any:  # pyarrow `as_py()`
+    """The static value of ``column`` on ``entity``, or ``None`` when it was not logged (an optional component)."""
+    try:
+        return static_cell(chunks, entity, column)
+    except AssertionError:
+        return None
 
 
 @dataclass
@@ -350,6 +367,9 @@ def read_set(camera_set: str) -> CameraSet:
                 size=(int(size[0]), int(size[1])),
                 k=(float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])),
                 coefficients=tuple(float(c) for c in static_cell(chunks, f"{node}/pinhole", COEFFICIENTS)[0]),
+                max_angle=None
+                if (limit := optional_static_cell(chunks, f"{node}/pinhole", MAX_ANGLE)) is None
+                else float(np.asarray(limit).reshape(-1)[0]),
                 rig_R_cam=cam_R_rig.T,
                 rig_t_cam=-cam_R_rig.T @ cam_t_rig,
             )
@@ -949,8 +969,8 @@ def curve_errors(drawn: Float64[np.ndarray, "n 2"], curve: Float64[np.ndarray, "
 def sample_segment(
     camera: Camera, a: Float64[np.ndarray, "3"], b: Float64[np.ndarray, "3"], margin: float, upto: float = 1.0
 ) -> Float64[np.ndarray, "n 2"]:
-    """The segment's image through oracle (i) (the logged lens's domain; the TartanAir field is judged by the points
-    test only), densely sampled and thinned to about 0.25 px spacing, inside the image."""
+    """The segment's image through oracle (i) (the logged lens's domain, its logged field limit included), densely
+    sampled and thinned to about 0.25 px spacing, inside the image."""
     t = np.linspace(0.0, upto, 40001)
     uv, valid = camera.project(a[None] + t[:, None] * (b - a)[None])
     keep = valid & camera.inside(uv, margin)
@@ -1076,14 +1096,7 @@ def test_the_600_m_point_is_drawn(runs: Runs, camera_set: str) -> None:
     assert row.get("error_px", math.inf) <= 0.5, f"{camera_set}: the 600 m point: {row}"
 
 
-FIELD_LIMIT_NOT_LOGGED = pytest.mark.xfail(
-    strict=True,
-    reason="phase 2 (plan v2, writer fixes): TartanAir's fisheye writer logs KB4 with zero terms and no field limit, so the"
-    " logged lens sees past 97.5 degrees; the 195-degree field is only in the dataset's metadata",
-)
-
-
-@pytest.mark.parametrize("camera_set", ["pinhole", pytest.param("fisheye", marks=FIELD_LIMIT_NOT_LOGGED)])
+@pytest.mark.parametrize("camera_set", ["pinhole", "fisheye"])
 def test_points_outside_the_field_are_not_drawn(runs: Runs, camera_set: str) -> None:
     """Outside: behind a pinhole or outside its image; past 97.5 degrees on the 195 degree fisheye (98 and 110 degrees),
     placed where oracle (i) (KB4 to pi) would still land them inside the image rectangle."""
@@ -1095,8 +1108,16 @@ def test_points_outside_the_field_are_not_drawn(runs: Runs, camera_set: str) -> 
     outside = [r for i, r in enumerate(rows) if not (r["in_field"] and valid[i] and camera.inside(uv[i : i + 1], -6.0)[0])]
     runs.report.setdefault("outside_field", {})[camera.name] = [(r["anchor"], r["drawn_px_count"], r.get("from_centre_px")) for r in outside]
     if camera_set == "fisheye":
-        lens_inside = [r["anchor"] for i, r in enumerate(rows) if not r["in_field"] and valid[i] and camera.inside(uv[i : i + 1], 6.0)[0]]
+        # Layout: without its field limit the lens would put these anchors inside the image, so the limit decides.
+        unlimited_uv, unlimited_valid = replace(camera, max_angle=None).project(p)
+        lens_inside = [
+            r["anchor"] for i, r in enumerate(rows) if not r["in_field"] and unlimited_valid[i] and camera.inside(unlimited_uv[i : i + 1], 6.0)[0]
+        ]
         assert {"98deg_1m", "98deg_3m", "98deg_8m", "110deg_3m"} <= set(lens_inside), f"layout: {lens_inside} must hold the 98/110 degree anchors"
+        # The writer logs the field limit beside the lens; without it the logged lens (KB4, zero terms) sees past it.
+        base: list[rrc.Chunk] = rrc.RrdReader(files("fisheye")[0]).stream().to_chunks()
+        limit = optional_static_cell(base, camera.pinhole, MAX_ANGLE)
+        assert limit is not None and abs(float(np.asarray(limit).reshape(-1)[0]) - HALF_FIELD) < 1e-6, f"logged field limit: {limit}"
     drawn = [f"{r['anchor']} ({r['drawn_px_count']} px, {r.get('from_centre_px')} px from the centre)" for r in outside if r["drawn_px_count"] > 3]
     assert not drawn, (
         f"{camera.name}: points outside the camera's field are drawn (TartanAir renders 195 degrees; the logged lens, KB4 with"

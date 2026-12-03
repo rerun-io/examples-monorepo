@@ -18,6 +18,8 @@ use crate::contract::{ContractError, Lens};
 
 pub(crate) const MODEL: &str = "simplecv.components.DistortionModel";
 pub(crate) const COEFFICIENTS: &str = "simplecv.components.DistortionCoefficients";
+/// Optional: the largest angle off the optical axis, in radians, at which the lens has pixels (one float32).
+pub(crate) const MAX_ANGLE: &str = "simplecv.components.DistortionMaxAngle";
 /// The longest coefficient list of the contract (`mei_v6_unified`: gamma 2, xi, field, 13 terms).
 const MAX_COEFFICIENTS: usize = 17;
 
@@ -316,14 +318,22 @@ pub(crate) fn camera(
         Pinhole::descriptor_resolution().component,
         Pinhole::descriptor_camera_xyz().component,
     ];
-    let (model_id, coefficients_id) = (
+    let (model_id, coefficients_id, max_angle_id) = (
         ComponentIdentifier::from(MODEL),
         ComponentIdentifier::from(COEFFICIENTS),
+        ComponentIdentifier::from(MAX_ANGLE),
     );
     let results = ctx.recording().latest_at(
         query,
         entity,
-        [k_id, resolution_id, xyz_id, model_id, coefficients_id],
+        [
+            k_id,
+            resolution_id,
+            xyz_id,
+            model_id,
+            coefficients_id,
+            max_angle_id,
+        ],
     );
     let model = results.component_batch_raw(model_id)?;
     let first = |id| results.component_batch_raw(id);
@@ -356,6 +366,11 @@ pub(crate) fn camera(
                     .clone()
             })
             .map_err(|err| format!("{entity}: {err}"))?;
+        let max_angle = first(max_angle_id)
+            .map(|array| max_angle_from_arrow(&array))
+            .transpose()
+            .map_err(|err| format!("{entity}: {MAX_ANGLE}: {err}"))?;
+        let lens = lens.with_max_angle(max_angle);
         let resolution = first(resolution_id)
             .and_then(|a| Resolution::from_arrow(&a).ok())
             .and_then(|r| r.first().copied());
@@ -370,6 +385,22 @@ pub(crate) fn camera(
             rdf_from_cam: view_coordinates.from_rdf().transpose().as_dmat3(),
         })
     })())
+}
+
+/// The logged field limit: one non-null, finite, positive float32, in radians.
+fn max_angle_from_arrow(array: &dyn Array) -> Result<f64, &'static str> {
+    let values = array
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or("not float32")?;
+    if values.len() != 1 || values.null_count() != 0 {
+        return Err("not one non-null value");
+    }
+    let angle = f64::from(values.value(0));
+    if !(angle.is_finite() && angle > 0.0) {
+        return Err("not a positive angle");
+    }
+    Ok(angle)
 }
 
 #[cfg(test)]
