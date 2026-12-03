@@ -57,9 +57,9 @@ class CameraModel:
     device_T_camera: CameraTransform = field(rename="T_Device_Camera")
     """Camera pose in the GT device frame."""
     max_solid_angle: float = field(rename="maxSolidAngle")
-    """Valid projection cone: radians off the optical axis. Logged as the camera's field limit (``MaxHalfFieldAngle``).
+    """Valid projection cone: radians off the optical axis. An Aria camera logs it as its field limit (``MaxHalfFieldAngle``).
 
-    It lies inside each camera's image circle, so it also cuts off the black sensor corners. Measured on three Aria
+    On Aria it lies just inside the image circle, so it also cuts off the black sensor corners. Measured on three Aria
     recordings (P0001_10a27bf7, P0002_2ea9af5b, P0003_1fa0bb65: the frame average's last lit pixel in 180 directions):
     RGB 1.0 rad = 57.3 deg, circle edge at least 60.0 deg; SLAM 1.4 rad = 80.2 deg, picture edge 87 to 90 deg."""
 
@@ -102,13 +102,15 @@ class CameraStream:
     source_count: int
     """Full stream count before any preview limit."""
 
-    def logged_camera(self) -> Fisheye62Parameters:
-        """The camera as the base layer logs it: Fisheye62 (thin-prism terms dropped), cut to the shipped valid cone.
+    def logged_camera(self, device: Device) -> Fisheye62Parameters:
+        """The camera as the base layer logs it: Fisheye62 (thin-prism terms dropped), with its field limit on Aria.
 
-        Without the cut, a viewer draws the black sensor corners outside the image circle along rays the calibration
-        does not cover.
+        Aria's sensors are larger than the lens's image circle. Without a limit, a viewer draws the black corners along
+        rays the calibration does not cover, so Aria cameras are cut to HOT3D's valid cone. Quest 3's picture fills its
+        sensor, and its shipped cones (36 and 116 degrees on P0002_1464cbdc) do not match it, so it logs no limit.
         """
-        return replace(self.calibration.to_fisheye62(), max_half_field_rad=self.model.max_solid_angle)
+        logged: Fisheye62Parameters = self.calibration.to_fisheye62()
+        return replace(logged, max_half_field_rad=self.model.max_solid_angle) if device == "aria" else logged
 
 
 @dataclass(frozen=True, slots=True)

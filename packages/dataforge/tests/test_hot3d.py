@@ -415,20 +415,20 @@ def test_both_devices_default_to_one_hot3d_directory_under_the_raw_root(monkeypa
     assert Hot3dAriaConfig().root == Hot3dQuest3Config().root == Path("/raw/hot3d")
 
 
-def test_the_logged_camera_is_cut_to_the_shipped_valid_cone() -> None:
-    """The base layer logs each camera with its field limit: HOT3D's ``maxSolidAngle``, not the model's own domain.
+def test_an_aria_camera_is_cut_to_the_shipped_valid_cone_and_a_quest_camera_is_not() -> None:
+    """The base layer logs each Aria camera with its field limit, HOT3D's ``maxSolidAngle``; Quest 3 logs none.
 
-    The Aria RGB camera ships 1.0 rad; its image circle ends past 60 degrees (measured on three recordings), so a limit
-    of 57.3 degrees keeps the whole picture and cuts the black corners."""
+    The Aria RGB camera ships 1.0 rad, and its image circle ends past 60 degrees (measured on three recordings). So a
+    limit of 57.3 degrees keeps the whole picture and cuts the black corners. A Quest 3 picture fills its sensor."""
     import numpy as np
 
     from dataforge.datasets.hot3d_vrs import CameraModel, CameraStream, CameraTransform
 
     params = [608.55, 705.8, 704.3, 0.38, -0.38, -0.12, 1.55, -1.99, 0.73, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    model = CameraModel(
-        "camera-rgb", "214-1", 1408, 1408, "CameraModelType.FISHEYE624", params, CameraTransform(np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3)), 1.0
-    )
+    pose = CameraTransform(np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3))
+    model = CameraModel("camera-rgb", "214-1", 1408, 1408, "CameraModelType.FISHEYE624", params, pose, 1.0)
     stream = CameraStream(model, np.zeros(1, dtype=np.int64), model.calibration(rotate_cw90=True), 1)
-    logged = stream.logged_camera()
-    assert logged.max_half_field_rad == 1.0
-    assert logged.intrinsics.fl_x == 608.55 and logged.distortion is not None
+    aria = stream.logged_camera("aria")
+    assert aria.max_half_field_rad == 1.0
+    assert aria.intrinsics.fl_x == 608.55 and aria.distortion is not None
+    assert stream.logged_camera("quest3").max_half_field_rad is None

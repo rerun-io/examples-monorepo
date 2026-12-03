@@ -77,7 +77,7 @@ def write_base(recording: rr.RecordingStream, scene: Scene, identity: SequenceId
                     recording,
                     0,
                     index,
-                    camera.logged_camera(),
+                    camera.logged_camera(scene.device),
                     name=model.label,
                     kind="rgb" if model.stream_id == "214-1" else "grayscale",
                     image_plane_distance=0.05,
