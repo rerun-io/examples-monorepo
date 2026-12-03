@@ -15,7 +15,7 @@ import io
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import numpy as np
 import pyarrow as pa
@@ -24,6 +24,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float64, UInt8
+from lens_golden import lens_batches, matrix_from_xyzw
 from PIL import Image, ImageDraw
 
 from canonical_viewer.pixels import capture, spawn_viewer
@@ -48,6 +49,26 @@ OVERHANG_PX = 6
 """Screen pixels a line or point centred on the image border may reach past it (half its width plus antialiasing)."""
 
 
+class KeypointPair(TypedDict):
+    """One keypoint connection of an ``AnnotationContext`` class."""
+
+    keypoint0: int
+    keypoint1: int
+
+
+class ClassDescription(TypedDict):
+    """The ``class_description`` of an ``AnnotationContext`` entry (only the field read here)."""
+
+    keypoint_connections: list[KeypointPair]
+
+
+class AnnotationClass(TypedDict):
+    """One ``AnnotationContext`` entry, as pyarrow's ``as_py()`` gives it."""
+
+    class_id: int
+    class_description: ClassDescription
+
+
 def slice_chunks() -> list[rrc.Chunk]:
     """Camera 2, the keypoints and their shipped projection, from the published base, pose and projections layers."""
     wanted: dict[str, list[str]] = {"base": ["/", "/world/rig_00", CAM, PINHOLE], "pose": [XYZ], "projections": [UV]}
@@ -62,20 +83,12 @@ def write_scene(
 ) -> None:
     """The slice, camera 2's lens contract (``double_sphere``, ``[xi, alpha]``; fx fy cx cy are already its ``Pinhole``'s)
     and one camera view, in one file."""
-    recording = rr.RecordingStream("dataforge", recording_id=SEGMENT)
+    recording: rr.RecordingStream = rr.RecordingStream("dataforge", recording_id=SEGMENT)
     recording.save(path)
     rr.send_chunks(chunks, recording=recording)
-    model = "simplecv.components.DistortionModel"
-    coefficients = "simplecv.components.DistortionCoefficients"
-    lens: list[rr.AnyBatchValue] = [
-        rr.AnyBatchValue(rr.ComponentDescriptor(model, component_type=model), pa.array(["double_sphere"])),
-        rr.AnyBatchValue(
-            rr.ComponentDescriptor(coefficients, component_type=coefficients), pa.array([ds_coefficients[4:6]], type=pa.list_(pa.float32()))
-        ),
-    ]
-    recording.log(PINHOLE, [rr.DescribedComponentBatch(batch, batch.component_descriptor()) for batch in lens], static=True)
+    recording.log(PINHOLE, lens_batches("double_sphere", ds_coefficients[4:6]), static=True)
     # The camera's image, black: a real pane shows the video here, and the lens drawings must stay above it.
-    black = io.BytesIO()
+    black: io.BytesIO = io.BytesIO()
     Image.new("L", (WIDTH, HEIGHT)).save(black, format="PNG")
     recording.log(IMAGE, rr.EncodedImage(contents=black.getvalue(), media_type="image/png"), static=True)
     if extra is not None:
@@ -88,15 +101,15 @@ def shipped(chunks: list[rrc.Chunk]) -> tuple[list[float], dict[int, Float64[np.
     """Camera 2's ``ds_coefficients``, its shipped keypoint pixels at ``FRAME`` by keypoint id, and the skeleton's
     keypoint connections (the recording's ``AnnotationContext``, class 0)."""
 
-    def static_cell(entity: str, column: str) -> Any:  # pyarrow `as_py()`
+    def static_cell(entity: str, column: str) -> pa.Scalar:
         return next(
-            chunk.to_record_batch().column(column)[0].as_py()
+            chunk.to_record_batch().column(column)[0]
             for chunk in chunks
             if chunk.entity_path == entity and chunk.is_static and column in chunk.to_record_batch().schema.names
         )
 
-    ds: list[float] = static_cell(CAM, "ds_coefficients")[0]
-    classes: list[dict] = static_cell("/", "AnnotationContext:context")[0]
+    ds: list[float] = static_cell(CAM, "ds_coefficients").as_py()[0]
+    classes: list[AnnotationClass] = static_cell("/", "AnnotationContext:context").as_py()[0]
     connections: list[tuple[int, int]] = [
         (pair["keypoint0"], pair["keypoint1"])
         for entry in classes
@@ -109,7 +122,7 @@ def shipped(chunks: list[rrc.Chunk]) -> tuple[list[float], dict[int, Float64[np.
         if FRAME in frames:
             row: int = frames.index(FRAME)
             uv: Float64[np.ndarray, "n 2"] = np.array(batch.column("Points2D:positions")[row].as_py(), dtype=np.float64)
-            ids: list[int] = static_cell(UV, "Points2D:keypoint_ids")
+            ids: list[int] = static_cell(UV, "Points2D:keypoint_ids").as_py()
             return ds, {kp: xy for kp, xy in zip(ids, uv, strict=True) if np.isfinite(xy).all()}, connections
     raise AssertionError(f"{UV} has no frame {FRAME}")
 
@@ -216,35 +229,29 @@ def camera_pose(chunks: list[rrc.Chunk], rig: str = "/world/rig_00", cam: str = 
     """``world_from_cam`` of ``cam`` at ``frame``: the rig's pose (parent from child) after the camera's static
     ``Transform3D`` (logged child from parent)."""
 
-    def cell(entity: str, column: str, static: bool) -> Any:
+    def cell(entity: str, column: str, static: bool) -> Float64[np.ndarray, " k"]:
+        """``column`` of ``entity`` (static, or at ``frame``), flat."""
         for chunk in chunks:
             if chunk.entity_path != entity or chunk.is_static != static:
                 continue
             batch: pa.RecordBatch = chunk.to_record_batch()
             if column not in batch.schema.names:
                 continue
-            if static:
-                return batch.column(column)[0].as_py()
-            frames: list[int] = batch.column("frame_index").to_pylist()
-            if frame in frames:
-                return batch.column(column)[frames.index(frame)].as_py()
+            row: int | None = 0 if static else None
+            if not static:
+                frames: list[int] = batch.column("frame_index").to_pylist()
+                row = frames.index(frame) if frame in frames else None
+            if row is not None:
+                return np.asarray(batch.column(column)[row].as_py(), dtype=np.float64).reshape(-1)
         raise AssertionError(f"{entity}:{column} missing")
 
-    x, y, z, w = np.asarray(cell(rig, "Transform3D:quaternion", False), dtype=np.float64).reshape(-1)[:4]
-    rig_rotation: Float64[np.ndarray, "3 3"] = np.array(
-        [
-            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
-        ]
-    )
     world_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
-    world_from_rig[:3, :3] = rig_rotation
-    world_from_rig[:3, 3] = np.asarray(cell(rig, "Transform3D:translation", False), dtype=np.float64).reshape(-1)[:3]
+    world_from_rig[:3, :3] = matrix_from_xyzw(cell(rig, "Transform3D:quaternion", False)[:4])
+    world_from_rig[:3, 3] = cell(rig, "Transform3D:translation", False)[:3]
     cam_from_rig: Float64[np.ndarray, "4 4"] = np.eye(4)
-    cam_from_rig[:3, :3] = np.asarray(cell(cam, "Transform3D:mat3x3", True), dtype=np.float64).reshape(-1)[:9].reshape(3, 3).T
-    cam_from_rig[:3, 3] = np.asarray(cell(cam, "Transform3D:translation", True), dtype=np.float64).reshape(-1)[:3]
-    assert cell(cam, "Transform3D:relation", True) == [2], "camera transform is not child-from-parent"
+    cam_from_rig[:3, :3] = cell(cam, "Transform3D:mat3x3", True)[:9].reshape(3, 3).T
+    cam_from_rig[:3, 3] = cell(cam, "Transform3D:translation", True)[:3]
+    assert cell(cam, "Transform3D:relation", True).tolist() == [2.0], "camera transform is not child-from-parent"
     return world_from_rig @ np.linalg.inv(cam_from_rig)
 
 
@@ -291,14 +298,22 @@ def test_lens_image_in_3d_shows_each_point_from_the_cameras_own_eye(canonical_vi
     )
     marker_entity = f"{PINHOLE}/markers"
 
-    common: dict[str, Any] = dict(origin="/world", eye_controls=look, background=[0, 0, 0], line_grid=rrb.LineGrid3D(visible=False))
+    def eye_view(contents: str, override: rr.Points3D | rrb.Visualizer) -> rrb.Spatial3DView:
+        """A 3D view from the camera's eye, showing ``contents`` with one override."""
+        return rrb.Spatial3DView(
+            origin="/world",
+            contents=[contents],
+            overrides={contents: override},
+            eye_controls=look,
+            background=[0, 0, 0],
+            line_grid=rrb.LineGrid3D(visible=False),
+        )
+
     # The points alone: class 103 ("face") has no keypoint connections, so no skeleton lines are drawn with them.
     views: dict[str, rrb.Spatial3DView] = {
-        "points": rrb.Spatial3DView(
-            contents=[XYZ], overrides={XYZ: rr.Points3D.from_fields(radii=[-3.0], colors=[[255, 255, 255]], class_ids=[103])}, **common
-        ),
-        "lens": rrb.Spatial3DView(contents=[marker_entity], overrides={marker_entity: rrb.Visualizer("LensEncodedImage")}, **common),
-        "flat": rrb.Spatial3DView(contents=[marker_entity], overrides={marker_entity: rrb.Visualizer("EncodedImage")}, **common),
+        "points": eye_view(XYZ, rr.Points3D.from_fields(radii=[-3.0], colors=[[255, 255, 255]], class_ids=[103])),
+        "lens": eye_view(marker_entity, rrb.Visualizer("LensEncodedImage")),
+        "flat": eye_view(marker_entity, rrb.Visualizer("EncodedImage")),
     }
     masks: dict[str, Bool[np.ndarray, "h w"]] = {}
 
@@ -367,31 +382,31 @@ def test_lens_points_land_on_the_writers_fisheye62_projection_in_assembly101(can
     reference: Float64[np.ndarray, "n 2"] = np.asarray(writer[0].to_record_batch().column("Points2D:positions")[0].as_py(), dtype=np.float64) + 0.5
     assert len(reference) >= 15, len(reference)
 
-    black_png = io.BytesIO()
+    black_png: io.BytesIO = io.BytesIO()
     Image.new("L", (int(width), int(height))).save(black_png, format="PNG")
     black: str = f"{pinhole}/black"
-    bounds = rrb.VisualBounds2D(x_range=[0.0, width], y_range=[0.0, height])
-    masks: dict[str, Bool[np.ndarray, "h w"]] = {}
-    for name in ("lens",):
-        view = rrb.Spatial2DView(origin=pinhole, contents=[black, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")})
-        path: Path = tmp_path / f"a101-{name}.rrd"
-        recording = rr.RecordingStream("dataforge", recording_id=A101_SEGMENT)
-        recording.save(path)
-        rr.send_chunks(chunks, recording=recording)
-        recording.log(black, rr.EncodedImage(contents=black_png.getvalue(), media_type="image/png"), static=True)
-        recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
-        recording.flush()
-        with spawn_viewer(canonical_viewer, tmp_path / f"a101-{name}-state") as viewer:
-            viewer.open(str(path))
-            deadline: float = time.monotonic() + 60.0
-            while (state := viewer.get_state()).loading or state.active_recording is None:
-                assert time.monotonic() < deadline, f"{name}: the scene did not load"
-                time.sleep(0.1)
-            viewer.set_time("frame_index", sequence=A101_FRAME, play_state="paused")
-            # Stock may place no keypoint in the image: a stable blank capture is a result, not an error.
-            masks[name] = lit(capture(viewer, view, tmp_path / f"a101-{name}.png", blank_ok=True))
-    screen: Float64[np.ndarray, "n 2"] = to_screen(reference, masks["lens"].shape, size=(width, height))
-    assert hits(masks["lens"], screen) >= 0.95
+    bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, width], y_range=[0.0, height])
+    view: rrb.Spatial2DView = rrb.Spatial2DView(
+        origin=pinhole, contents=[black, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}
+    )
+    path: Path = tmp_path / "a101-lens.rrd"
+    recording: rr.RecordingStream = rr.RecordingStream("dataforge", recording_id=A101_SEGMENT)
+    recording.save(path)
+    rr.send_chunks(chunks, recording=recording)
+    recording.log(black, rr.EncodedImage(contents=black_png.getvalue(), media_type="image/png"), static=True)
+    recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    recording.flush()
+    with spawn_viewer(canonical_viewer, tmp_path / "a101-lens-state") as viewer:
+        viewer.open(str(path))
+        deadline: float = time.monotonic() + 60.0
+        while (state := viewer.get_state()).loading or state.active_recording is None:
+            assert time.monotonic() < deadline, "the scene did not load"
+            time.sleep(0.1)
+        viewer.set_time("frame_index", sequence=A101_FRAME, play_state="paused")
+        # Stock may place no keypoint in the image: a stable blank capture is a result, not an error.
+        lens: Bool[np.ndarray, "h w"] = lit(capture(viewer, view, tmp_path / "a101-lens.png", blank_ok=True))
+    screen: Float64[np.ndarray, "n 2"] = to_screen(reference, lens.shape, size=(width, height))
+    assert hits(lens, screen) >= 0.95
 
 
 def test_lens_video_shows_the_placeholder_before_its_first_frame_and_the_frame_after_a_seek(canonical_viewer: Path, tmp_path: Path) -> None:
