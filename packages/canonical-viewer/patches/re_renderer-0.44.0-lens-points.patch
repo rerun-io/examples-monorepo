@@ -7,7 +7,7 @@ Needs: re_renderer-0.44.0-lens-uniform.
 Drop when: as part 1.
 
 diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
-index 6440a63..42c4c37 100644
+index 6440a63..b3d6bf3 100644
 --- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 +++ b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 @@ -5,6 +5,7 @@
@@ -70,19 +70,28 @@ index 6440a63..42c4c37 100644
  
      // Output, transform to projection space and done.
      var out: VertexOut;
-@@ -152,7 +175,11 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
+@@ -152,11 +175,18 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32) -> VertexOut {
  }
  
  fn coverage(world_position: vec3f, radius: f32, point_center: vec3f, quad_offset_from_center: vec3f) -> f32 {
 -    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES) {
-+    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
-+    if has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active() && !lens_in_image(world_position) {
-+        return 0.0;
-+    }
+-        return circle_quad_coverage(quad_offset_from_center, radius);
++    var coverage = 0.0;
 +    if is_camera_orthographic() || has_any_flag(batch.flags, FLAG_DRAW_AS_CIRCLES | FLAG_LENS_WARP) {
-         return circle_quad_coverage(quad_offset_from_center, radius);
++        coverage = circle_quad_coverage(quad_offset_from_center, radius);
      } else {
-         return sphere_quad_coverage(world_position, radius, point_center);
+-        return sphere_quad_coverage(world_position, radius, point_center);
++        coverage = sphere_quad_coverage(world_position, radius, point_center);
++    }
++    // Through a lens, nothing is drawn off the image (zero coverage: no extra discard, so other views keep early-Z).
++    // Applied after the coverage maths: WebGPU allows its derivatives only in uniform control flow.
++    if has_any_flag(batch.flags, FLAG_LENS_WARP) && lens_active() && !lens_in_image(world_position) {
++        coverage = 0.0;
+     }
++    return coverage;
+ }
+ 
+ @fragment
 diff --git a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
 index 4483e2b..75d6a6d 100644
 --- a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
