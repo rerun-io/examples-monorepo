@@ -370,11 +370,47 @@ UNDESCRIBED: tuple[str, ...] = ("unknown", "unspecified")
 """FFmpeg's matrix names for a keyframe whose SPS describes no colour (``nvdec_color``)."""
 
 
-class _ProbedFormat(NamedTuple):
-    """A segment's stream format and how many of its keyframes were probed for it."""
+class RunFormat(NamedTuple):
+    """The format of one stream run (a stream of one segment) and how many of its keyframes were probed for it. Mirrors
+    ``simplecv.packet_decode.RunFormat`` on the packet-decode-everywhere branch, which replaces this code."""
 
     stream: StreamFormat
-    keyframes: int
+    probed: int
+
+    @property
+    def settled(self) -> bool:
+        """Described, or ``PROBE_KEYFRAMES`` keyframes probed without a description: probing further is pointless."""
+        return self.stream.color_space not in UNDESCRIBED or self.probed >= PROBE_KEYFRAMES
+
+
+def probe_run(codec: CatalogCodecName, keyframes: Sequence[EncodedSample | bytes | memoryview], previous: RunFormat | None = None) -> RunFormat:
+    """The run's format, probing keyframes not probed before until one describes its colour or ``PROBE_KEYFRAMES`` are spent.
+
+    A run whose first keyframes describe no colour (GenRobot, Gen-HumanEgo cams 4/5) is not frozen as ``unknown``: the next call,
+    with a later block's keyframes, probes again. A described run costs one CPU decode in all.
+
+    Raises:
+        ValueError: If neither ``keyframes`` nor ``previous`` gives anything to go on.
+    """
+    if previous is not None and previous.settled:
+        return previous
+    fresh: Sequence[EncodedSample | bytes | memoryview] = keyframes[: PROBE_KEYFRAMES - (previous.probed if previous is not None else 0)]
+    if not fresh:
+        if previous is None:
+            raise ValueError("a stream run needs a keyframe to probe")
+        return previous
+    found: StreamFormat = probe_stream(codec, *[memoryview(sample) for sample in fresh])
+    probed: int = len(fresh) + (previous.probed if previous is not None else 0)
+    return RunFormat(found if previous is None or found.color_space not in UNDESCRIBED else previous.stream, probed)
+
+
+NVDEC_PIXEL_FORMATS: dict[CatalogCodecName, frozenset[str]] = {
+    "h264": frozenset({"yuv420p", "yuvj420p"}),
+    "hevc": frozenset({"yuv420p", "yuvj420p", "yuv420p10le"}),
+    "av1": frozenset({"yuv420p", "yuvj420p", "yuv420p10le"}),
+}
+"""What ``_Decoders`` lets NVDEC decode. torchcodec 1.0 decodes anything else on the CPU without saying so and hands the frames out
+on CUDA (``storage_cuda`` set), so a frame cannot tell; the format is checked before the decoder is built instead."""
 
 
 class _Decoders:
@@ -393,7 +429,7 @@ class _Decoders:
     def __init__(self, codec: CatalogCodecName, device: torch.device) -> None:
         self.codec: CatalogCodecName = codec
         self.device: torch.device = device
-        self._formats: OrderedDict[str, _ProbedFormat] = OrderedDict()
+        self._formats: OrderedDict[str, RunFormat] = OrderedDict()
 
     def __getstate__(self) -> tuple[CatalogCodecName, torch.device]:
         return self.codec, self.device
@@ -402,34 +438,31 @@ class _Decoders:
         self.__init__(*state)
 
     def decoder(self, segment: str, keyframes: Sequence[EncodedSample]) -> _StreamDecoder:
-        """A packet decoder on the device for ``segment``'s stream, whose run opens on ``keyframes`` (probed the first time the segment
-        is seen: the first keyframe whose SPS describes the colour gives the format, see ``probe_stream``)."""
+        """A packet decoder on the device for ``segment``'s stream (``probe_run`` over ``keyframes``, the block's window starts, until
+        a keyframe describes the colour), with the size and pixel format NVDEC needs up front.
+
+        Raises:
+            ValueError: If the device is CUDA and NVDEC cannot decode the stream's pixel format (``NVDEC_PIXEL_FORMATS``).
+        """
         if self.device.type == "cuda":
             from simplecv.video_io import bind_cuda_device
 
             bind_cuda_device(str(self.device))
-        known: _ProbedFormat | None = self._formats.get(segment)
-        probed: int = 0 if known is None else known.keyframes
-        if known is None or (known.stream.color_space in UNDESCRIBED and probed < PROBE_KEYFRAMES):
-            offered: list[memoryview] = [memoryview(keyframe) for keyframe in keyframes[: PROBE_KEYFRAMES - probed]]
-            if offered:
-                found: StreamFormat = probe_stream(self.codec, *offered)
-                described: bool = known is None or found.color_space not in UNDESCRIBED
-                known = _ProbedFormat(found if described else known.stream, probed + len(offered))
-                self._formats[segment] = known
-                while len(self._formats) > FORMATS_KEPT:
-                    self._formats.popitem(last=False)
-        if known is None:
-            raise ValueError(f"{segment}: a segment run without a keyframe")
+        run: RunFormat = probe_run(self.codec, keyframes, self._formats.get(segment))
+        self._formats[segment] = run
         self._formats.move_to_end(segment)
-        return _StreamDecoder(VideoPacketDecoder(known.stream.codec_parameters(self.codec), str(self.device)), known.stream)
+        while len(self._formats) > FORMATS_KEPT:
+            self._formats.popitem(last=False)
+        if self.device.type == "cuda" and run.stream.pixel_format not in NVDEC_PIXEL_FORMATS[self.codec]:
+            raise ValueError(f"NVDEC cannot decode {self.codec} {run.stream.pixel_format}; decode {segment} on the cpu device")
+        return _StreamDecoder(VideoPacketDecoder(run.stream.codec_parameters(self.codec), str(self.device)), run.stream)
 
     def check(self, segment: str, frame: RawFrame, stream: StreamFormat) -> None:
         """Raise if ``frame``'s bit depth is not the one probed for its stream.
 
         It cannot tell whether NVDEC decoded the frame: torchcodec 1.0's CUDA ``VideoPacketDecoder`` uploads frames it decoded on the CPU
         (``storage_cuda`` is set either way) and exposes no fallback status for packet decoders. ``StreamFormat.codec_parameters`` gives
-        NVDEC the size and pixel format it needs; ``tests/test_keyed_decoder_stream_format.py`` checks in a fresh process that those
-        parameters reach NVDEC."""
+        NVDEC the size and pixel format it needs, ``decoder`` refuses pixel formats NVDEC cannot decode, and
+        ``tests/test_keyed_decoder_stream_format.py`` counts host-to-device copies to prove the frames never pass through the host."""
         if frame.bit_depth != stream.bit_depth:
             raise ValueError(f"{segment}: a {frame.bit_depth}-bit frame in a stream probed as {stream.bit_depth}-bit ({stream})")

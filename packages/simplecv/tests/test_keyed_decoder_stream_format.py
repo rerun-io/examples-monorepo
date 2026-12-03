@@ -2,7 +2,6 @@
 depth with another colour range or matrix (a format probed once per column converted the next stream wrongly or raised)."""
 
 import subprocess
-import sys
 from fractions import Fraction
 from pathlib import Path
 
@@ -60,69 +59,91 @@ def test_each_segment_converts_with_its_own_range_and_matrix_in_any_order(tmp_pa
             assert error <= 2, f"{name} after {order[: order.index(name)]}: frame {index} is {error}/255 off the CPU decode"
 
 
-UNDESCRIBED_GOP: tuple[str, str] = (
-    "scale=out_color_matrix=bt709:out_range=full,format=yuvj420p,setparams=colorspace=unknown:color_primaries=unknown:color_trc=unknown:range=unknown",
-    ":colorprim=undef:transfer=undef:colormatrix=undef")
-DESCRIBED_GOP: tuple[str, str] = ("scale=out_color_matrix=bt709:out_range=full,format=yuvj420p", "")
-"""Two 4-frame H.264 GOPs of one BT.709 full-range camera; only the second SPS describes it (as GenRobot's every other GOP)."""
+def _picture(height: int = 64, width: int = 96) -> np.ndarray:
+    """Four flat patches from dark to bright (as ``simplecv.packet_decode``'s tests on the packet-decode-everywhere branch)."""
+    picture: np.ndarray = np.zeros((height, width, 3), dtype=np.uint8)
+    for column, colour in enumerate([(20, 30, 40), (200, 60, 30), (40, 180, 220), (230, 230, 220)]):
+        picture[:, column * width // 4 : (column + 1) * width // 4] = colour
+    return picture
 
 
-def test_a_segment_that_opens_on_an_undescribed_gop_takes_the_format_from_its_next_keyframes_in_this_or_a_later_block(tmp_path: Path) -> None:
+def _encode_h264(picture: np.ndarray, full_range: bool | None, frames: int = 4, pix_fmt: str = "yuv420p") -> list[bytes]:
+    """Lossless H.264 access units of ``picture`` as BT.709 YUV; the SPS describes full or limited range, or (None) nothing."""
+    import av
+
+    codec = av.CodecContext.create("libx264", "w")
+    codec.width, codec.height, codec.pix_fmt = picture.shape[1], picture.shape[0], pix_fmt
+    codec.time_base = Fraction(1, 30)
+    if full_range is not None:
+        codec.color_range = 2 if full_range else 1
+        codec.colorspace = codec.color_primaries = codec.color_trc = 1  # BT.709
+    codec.options = {"crf": "0", "bf": "0"}
+    yuv = av.VideoFrame.from_ndarray(picture, format="rgb24").reformat(format=pix_fmt, dst_colorspace=1, dst_color_range=1 if full_range is False else 2)
+    samples: list[bytes] = []
+    for index in range(frames):
+        frame = av.VideoFrame.from_ndarray(yuv.to_ndarray(), format=pix_fmt)
+        frame.pts = index
+        samples += [bytes(packet) for packet in codec.encode(frame)]
+    return samples + [bytes(packet) for packet in codec.encode(None)]
+
+
+def test_a_run_probes_on_past_undescribed_keyframes_until_one_describes_its_colour() -> None:
+    """A segment whose first keyframes describe no colour is not frozen as ``unknown``: later keyframes are probed, up to the cap
+    (the semantics of ``simplecv.packet_decode.probe_run``, which replaces this code)."""
+    from simplecv.rerun_dataloader import PROBE_KEYFRAMES, probe_run
+
+    picture: np.ndarray = _picture()
+    undescribed: bytes = _encode_h264(picture, full_range=None)[0]
+    described: bytes = _encode_h264(picture, full_range=True)[0]
+    first = probe_run("h264", [undescribed, undescribed])
+    assert (first.stream.color_space, first.probed, first.settled) == ("unknown", 2, False)
+    later = probe_run("h264", [undescribed, described], first)
+    assert (later.stream.color_space, later.stream.color_range, later.probed, later.settled) == ("bt709", "pc", 4, True)
+    assert probe_run("h264", [undescribed], later) is later, "a settled run probes nothing more"
+    spent = probe_run("h264", [undescribed] * PROBE_KEYFRAMES, first)
+    assert (spent.stream.color_space, spent.probed, spent.settled) == ("unknown", PROBE_KEYFRAMES, True)
+    assert probe_run("h264", [described], spent) is spent, "an undescribed run stops probing at the cap"
+
+
+def test_nvdec_decodes_without_copying_a_frame_from_the_host_and_the_count_catches_a_cpu_fallback() -> None:
+    """torchcodec 1.0 hands CPU-decoded frames out on CUDA (``storage_cuda`` set), so only the copies tell: a fallback uploads every
+    frame, NVDEC uploads none."""
+    from torchcodec.decoders import Packet, VideoCodecParameters, VideoPacketDecoder
+
+    from simplecv.gpu_residency import CopyCounter
+    from simplecv.nvdec_color import rgb_from_frame
+    from simplecv.rerun_dataloader import _Decoders, decode_window
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA device (NVDEC)")
+    samples: list[np.ndarray] = [np.frombuffer(s, dtype=np.uint8) for s in _encode_h264(_picture(480, 640), full_range=True, frames=12)]
+    frame_bytes: int = 640 * 480 * 3 // 2
+    decoders = _Decoders("h264", torch.device("cuda"))
+
+    def decode() -> list[torch.Tensor]:
+        built = decoders.decoder("s", samples[:1])
+        return [rgb_from_frame(frame, built.stream) for frame in decode_window(built.decoder, samples, keep=set(range(len(samples)))).values()]
+
+    decode()  # warm up: the converter's tables, the CUDA context
+    with CopyCounter() as nvdec:
+        rgb = decode()
+        torch.cuda.synchronize()
+    assert len(rgb) == 12 and all(image.is_cuda for image in rgb) and nvdec.count("HtoD", min_bytes=frame_bytes // 4) == 0, nvdec.summary()
+    fallback = VideoPacketDecoder(VideoCodecParameters("h264", time_base=Fraction(1, 1)), "cuda")  # no size or pixel format up front
+    with CopyCounter() as cpu:
+        frames = [frame for index, sample in enumerate(samples) for frame in fallback.decode(Packet.from_bytes(memoryview(sample), pts=index))]
+        frames += fallback.drain()
+        torch.cuda.synchronize()
+    assert all(frame.storage_cuda is not None for frame in frames), "the fallback frames look like NVDEC's"
+    assert cpu.count("HtoD", min_bytes=frame_bytes // 4) >= len(frames), cpu.summary()
+
+
+def test_nvdec_refuses_a_pixel_format_it_would_decode_on_the_cpu() -> None:
+    """H.264 4:4:4 is beyond NVDEC: torchcodec would decode it on the CPU and upload it; the decoder refuses it up front."""
     from simplecv.rerun_dataloader import _Decoders
 
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device (NVDEC)")
-    keyframes: list[np.ndarray] = []
-    for index, (scale, params) in enumerate((UNDESCRIBED_GOP, DESCRIBED_GOP)):
-        path: Path = tmp_path / f"gop{index}.h264"
-        tags: list[str] = ["-colorspace", "bt709", "-color_range", "pc"] if not params else []
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-frames:v", "4", "-vf", scale,
-                        *tags, "-c:v", "libx264", "-bf", "0", "-g", "4", "-x264-params", f"keyint=4{params}", "-bsf:v", "h264_mp4toannexb",
-                        "-f", "h264", str(path)], check=True)
-        from torchcodec.decoders import Demuxer
-
-        keyframes.append(np.frombuffer(bytes(next(iter(Demuxer(str(path)))).data), dtype=np.uint8))
-    built = _Decoders("h264", torch.device("cuda")).decoder("genrobot-like", keyframes)
-    assert (built.stream.color_space, built.stream.color_range) == ("bt709", "pc")
-    # A segment whose first block holds only undescribed GOPs takes the format from a later block's described keyframe.
-    decoders = _Decoders("h264", torch.device("cuda"))
-    assert decoders.decoder("later", keyframes[:1]).stream.color_space == "unknown"
-    later = decoders.decoder("later", keyframes[1:]).stream
-    assert (later.color_space, later.color_range) == ("bt709", "pc")
-
-
-_NVDEC_USE: str = """
-import sys
-from fractions import Fraction
-
-import numpy as np
-import torch
-from torchcodec import _core
-from torchcodec.decoders import Demuxer, VideoCodecParameters, VideoPacketDecoder
-
-from simplecv.rerun_dataloader import _Decoders, decode_window
-
-packets = [np.frombuffer(bytes(p.data), dtype=np.uint8) for p in Demuxer(sys.argv[1])]
-if sys.argv[2] == "decoders":
-    decoder = _Decoders("av1", torch.device("cuda")).decoder("s", packets[:1]).decoder
-else:  # no size or pixel format: torchcodec decodes on the CPU and uploads the frames
-    decoder = VideoPacketDecoder(VideoCodecParameters("av1", time_base=Fraction(1, 1)), "cuda")
-assert decode_window(decoder, packets, keep=set(range(len(packets))))
-del decoder  # a closed NVDEC decoder returns its session to torchcodec's cache
-print(_core._get_nvdec_cache_size(0))
-"""
-
-
-def test_the_decoders_parameters_reach_nvdec_and_omitted_ones_do_not(tmp_path: Path) -> None:
-    # The only signal torchcodec 1.0 gives for a packet decoder: an NVDEC session enters its cache when the decoder closes; a decoder
-    # that fell back to the CPU never opens one. Each case runs in a fresh process, so the cache starts empty.
-    if not torch.cuda.is_available():
-        pytest.skip("needs a CUDA device (NVDEC)")
-    path: Path = tmp_path / "clip.mp4"
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-frames:v", "6", "-c:v", "libsvtav1",
-                    "-g", "6", str(path)], check=True)
-    sessions: dict[str, int] = {}
-    for case in ("decoders", "no size"):
-        done = subprocess.run([sys.executable, "-c", _NVDEC_USE, str(path), case], capture_output=True, text=True, check=True)
-        sessions[case] = int(done.stdout.split()[-1])
-    assert sessions == {"decoders": 1, "no size": 0}
+    samples: list[np.ndarray] = [np.frombuffer(s, dtype=np.uint8) for s in _encode_h264(_picture(480, 640), full_range=False, pix_fmt="yuv444p")]
+    with pytest.raises(ValueError, match="NVDEC cannot decode h264 yuv444p"):
+        _Decoders("h264", torch.device("cuda")).decoder("s", samples[:1])
