@@ -476,7 +476,7 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
     fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE,
                                                                                                      transform=grey_from_rgb))
                                 for c, camera in enumerate(spec.cameras)}
-    listed: list[str] = curated_segments(curation, segments)
+    listed: list[str] = curated_segments(name, curation, segments)
     wanted: dict[str, Int64[ndarray, "n"]] = {} if curation is None else curated_frames(curation)
     labelled: bool = fields_labelled(spec)
     if labelled:

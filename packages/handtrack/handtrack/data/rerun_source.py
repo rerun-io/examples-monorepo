@@ -387,8 +387,12 @@ def coco133_sample_labels(spec: SourceSpec, columns: LabelColumns, statics: dict
     return [found[p] for p in range(len(keys))]
 
 
-def curated_segments(curation: Curation | None, segments: Sequence[str]) -> list[str]:
-    return sorted(set(curation.to_arrow()["segment_id"].to_pylist())) if curation is not None else list(segments)
+def curated_segments(name: str, curation: Curation | None, segments: Sequence[str]) -> list[str]:
+    """The segments a producer reads: the curation's (it drops segments shorter than its reach), else ``segments``. None left raises."""
+    listed: list[str] = sorted(set(curation.to_arrow()["segment_id"].to_pylist())) if curation is not None else list(segments)
+    if not listed:
+        raise ValueError(f"{name}: no segment to read: the curation kept none of the {len(segments)} requested segments {list(segments)}")
+    return listed
 
 
 def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: DatasetEntry, device: torch.device, curation: Curation | None = None,
@@ -412,7 +416,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
 
     fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_net(c)))
                                 for c, camera in enumerate(spec.cameras)}
-    listed: list[str] = curated_segments(curation, segments)
+    listed: list[str] = curated_segments(spec.dataset, curation, segments)
     labelled: bool = fields_labelled(spec)
     if labelled:
         columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
