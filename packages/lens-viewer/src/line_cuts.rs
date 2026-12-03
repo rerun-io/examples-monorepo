@@ -56,7 +56,10 @@ impl LensSubdivision {
     fn axis_seed(&self, a: glam::Vec3, b: glam::Vec3) -> Option<f32> {
         let limit = self.max_field_angle?;
         let off_axis = |p: glam::Vec3| p.truncate().length().atan2(p.z);
-        let (ma, mb) = ((a - self.eye) * self.metric_scale, (b - self.eye) * self.metric_scale);
+        let (ma, mb) = (
+            (a - self.eye) * self.metric_scale,
+            (b - self.eye) * self.metric_scale,
+        );
         if off_axis(ma) <= limit || off_axis(mb) <= limit {
             return None;
         }

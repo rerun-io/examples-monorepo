@@ -127,6 +127,10 @@ def shipped(chunks: list[rrc.Chunk]) -> tuple[list[float], dict[int, Float64[np.
     raise AssertionError(f"{UV} has no frame {FRAME}")
 
 
+BACKGROUND: list[int] = [14, 14, 14]
+"""A flat dark background: the canonical default (a gradient) has pixels as bright as the drawings this test counts."""
+
+
 def lit(pixels: UInt8[np.ndarray, "h w 3"]) -> Bool[np.ndarray, "h w"]:
     """Drawn: brighter than the black image (0) and the view background (14)."""
     return pixels.max(axis=2) > 40
@@ -172,14 +176,21 @@ def test_lens_points_and_skeleton_land_on_the_shipped_projection(canonical_viewe
     bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])
     views: dict[str, rrb.Spatial2DView] = {
         "control": rrb.Spatial2DView(
-            origin=PINHOLE, contents=[IMAGE, UV], visual_bounds=bounds, overrides={UV: rr.Points2D.from_fields(radii=[-3.0])}
+            origin=PINHOLE,
+            contents=[IMAGE, UV],
+            visual_bounds=bounds,
+            background=BACKGROUND,
+            overrides={UV: rr.Points2D.from_fields(radii=[-3.0])},
         ),
-        "lens": rrb.Spatial2DView(origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, overrides={XYZ: rrb.Visualizer("Points3D")}),
+        "lens": rrb.Spatial2DView(
+            origin=PINHOLE, contents=[IMAGE, XYZ], visual_bounds=bounds, background=BACKGROUND, overrides={XYZ: rrb.Visualizer("Points3D")}
+        ),
         # The lens view again with room around the image: the camera sees nothing there, so nothing may be drawn there.
         "lens-wide": rrb.Spatial2DView(
             origin=PINHOLE,
             contents=[IMAGE, XYZ],
             visual_bounds=rrb.VisualBounds2D(x_range=[-MARGIN, WIDTH + MARGIN], y_range=[-MARGIN, HEIGHT + MARGIN]),
+            background=BACKGROUND,
             overrides={XYZ: rrb.Visualizer("Points3D")},
         ),
     }

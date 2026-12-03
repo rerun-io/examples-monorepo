@@ -7,7 +7,7 @@ Needs: part 5.
 Drop when: as part 5.
 
 diff --git a/crates/views/re_view_spatial/src/proc_mesh.rs b/crates/views/re_view_spatial/src/proc_mesh.rs
-index f7bc419..5f705aa 100644
+index f7bc419..c0101f9 100644
 --- a/crates/views/re_view_spatial/src/proc_mesh.rs
 +++ b/crates/views/re_view_spatial/src/proc_mesh.rs
 @@ -462,18 +462,25 @@ fn capsule_wireframe_lines(length: f32, subdiv: usize, axes_only: bool) -> Vec<V
@@ -40,7 +40,7 @@ index f7bc419..5f705aa 100644
                      Ok(mesh) => Some(mesh),
                      Err(err) => {
                          re_log::warn!(
-@@ -503,9 +510,9 @@ impl Cache for SolidCache {
+@@ -503,9 +510,12 @@ impl Cache for SolidCache {
          let mut items: Vec<_> = self
              .0
              .iter()
@@ -48,11 +48,14 @@ index f7bc419..5f705aa 100644
 +            .map(|((key, lens), mesh)| {
                  let bytes_gpu = mesh.as_ref().map_or(0, |m| m.gpu_mesh.gpu_byte_size());
 -                (format!("{key:?}"), bytes_gpu)
-+                (format!("{key:?}{}", if *lens { " (lens)" } else { "" }), bytes_gpu)
++                (
++                    format!("{key:?}{}", if *lens { " (lens)" } else { "" }),
++                    bytes_gpu,
++                )
              })
              .collect();
          items.sort_by(|a, b| a.0.cmp(&b.0));
-@@ -525,7 +532,11 @@ impl re_byte_size::MemUsageTreeCapture for SolidCache {
+@@ -525,7 +535,11 @@ impl re_byte_size::MemUsageTreeCapture for SolidCache {
  }
  
  /// Generate a solid triangle mesh without caching.
@@ -65,7 +68,7 @@ index f7bc419..5f705aa 100644
      re_tracing::profile_function!();
  
      let bbox = key.simple_bounding_box();
-@@ -619,6 +630,15 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+@@ -619,6 +633,15 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
          }
      };
  
@@ -81,7 +84,7 @@ index f7bc419..5f705aa 100644
      mesh.sanity_check()?;
  
      Ok(SolidMesh {
-@@ -627,6 +647,53 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+@@ -627,6 +650,53 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
      })
  }
  
@@ -232,7 +235,7 @@ index bbba83c..0a5138b 100644
              }
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/points3d.rs b/crates/views/re_view_spatial/src/visualizers/points3d.rs
-index 2cf678c..4f4daa7 100644
+index 2cf678c..25f1042 100644
 --- a/crates/views/re_view_spatial/src/visualizers/points3d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/points3d.rs
 @@ -258,6 +258,7 @@ impl Points3DVisualizer {
@@ -243,17 +246,18 @@ index 2cf678c..4f4daa7 100644
              for (transform_index, world_from_obj) in ent_context
                  .transform_info
                  .target_from_instances()
-@@ -277,6 +278,9 @@ impl Points3DVisualizer {
+@@ -277,6 +278,10 @@ impl Points3DVisualizer {
                      .object_space_bounding_box(cpu.robust_bounds.exact)
                      .outline_mask_ids(ent_context.highlight.overall)
                      .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
 +                if lens.is_some() {
-+                    point_batch = point_batch.flags(re_renderer::renderer::PointCloudBatchFlags::FLAG_LENS_WARP);
++                    point_batch = point_batch
++                        .flags(re_renderer::renderer::PointCloudBatchFlags::FLAG_LENS_WARP);
 +                }
  
                  if alpha_blend {
                      point_batch = point_batch.sort_order(cpu.sort_order_cache(transform_index));
-@@ -320,6 +324,7 @@ impl Points3DVisualizer {
+@@ -320,6 +325,7 @@ impl Points3DVisualizer {
                          world_from_obj,
                          entity_path,
                          &cpu.keypoints,

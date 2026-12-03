@@ -51,8 +51,9 @@ fn view_lens(
     lens
 }
 
-/// Whether the camera whose `Pinhole` defines `frame` logs a lens this extension draws in 3D (`LensFrustum`, and the
-/// image on the lens surface). Stock then skips it in 3D views; a camera whose lens data is broken stays stock's.
+/// Whether the camera whose `Pinhole` defines `frame` logs a lens this extension draws in 3D. Stock's frustum and flat
+/// image then step aside where `LensFrustum` or a lens image visualizer runs on the same entity, and stock's 2D shapes
+/// leave the camera unless the blueprint picks them; a camera whose lens data is broken stays stock's.
 fn is_lens_camera(
     ctx: &re_viewer::external::re_viewer_context::ViewContext<'_>,
     query: &re_viewer::external::re_chunk_store::LatestAtQuery,
@@ -147,6 +148,11 @@ fn register(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // Stock gives a camera's axes half its image-plane distance only when it draws the camera; LensFrustum's too.
     re_viewer::external::re_view_spatial::set_extra_camera_visualizers(vec![
         <visualizers::LensFrustum as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+    ]);
+    // Stock's flat video and image step aside where one of these draws the same entity on the lens surface.
+    re_viewer::external::re_view_spatial::set_lens_image_visualizers(vec![
+        <image3d::LensVideoStream as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
+        <image3d::LensEncodedImage as re_viewer::external::re_viewer_context::IdentifiedViewSystem>::identifier(),
     ]);
     app.extend_view_class(
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
