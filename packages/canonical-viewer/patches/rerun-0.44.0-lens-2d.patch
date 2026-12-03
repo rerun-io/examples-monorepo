@@ -18,6 +18,98 @@ index 75a1662..7edc59d 100644
  };
  
  @group(0) @binding(0)
+diff --git a/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl b/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
+index 80a8732..1e2be8a 100644
+--- a/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
++++ b/crates/ui_tools/re_renderer/shader/instanced_mesh.wgsl
+@@ -3,6 +3,7 @@
+ #import <./mesh_vertex.wgsl>
+ #import <./utils/srgb.wgsl>
+ #import <./utils/lighting.wgsl>
++#import <./utils/lens_warp.wgsl>
+ 
+ @group(1) @binding(0)
+ var albedo_texture: texture_2d<f32>;
+@@ -41,6 +42,12 @@ struct VertexOut {
+ 
+     @location(5) @interpolate(flat)
+     picking_layer_id: vec4u,
++
++    // 3D content through a 2D view's lens: 0 at a corner inside the lens's field and the image, 1 outside. Linear
++    // (screen-space) interpolation keeps it exactly 0 only on triangles whose three corners are all inside, so the
++    // lens fragment entry points drop every other triangle whole.
++    @location(6) @interpolate(linear)
++    lens_invalid: f32,
+ };
+ 
+ @vertex
+@@ -57,14 +64,21 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
+     );
+ 
+     var out: VertexOut;
+-    out.position = frame.projection_from_world * vec4f(world_position, 1.0);
++    var position = world_position;
++    out.lens_invalid = 0.0;
++    if in_instance.outline_mask_ids.z == 1u && lens_active() {
++        let warp = lens_warp(world_position);
++        position = warp.pos;
++        out.lens_invalid = select(1.0, 0.0, warp.ok);
++    }
++    out.position = frame.projection_from_world * vec4f(position, 1.0);
+     out.color = linear_from_srgb(in_vertex.color.rgb);
+     out.texcoord = in_vertex.texcoord;
+     out.normal_world_space = world_normal;
+     // Instance encoded is with pre-multiplied alpha in sRGB.
+     out.additive_tint_rgba = vec4f(linear_from_srgb(in_instance.additive_tint_srgba.rgb / in_instance.additive_tint_srgba.a),
+                                     in_instance.additive_tint_srgba.a);
+-    out.outline_mask_ids = in_instance.outline_mask_ids;
++    out.outline_mask_ids = in_instance.outline_mask_ids.xy;
+     out.picking_layer_id = in_instance.picking_layer_id;
+ 
+     return out;
+@@ -72,6 +86,11 @@ fn vs_main(in_vertex: VertexIn, in_instance: InstanceIn) -> VertexOut {
+ 
+ @fragment
+ fn fs_main_shaded(in: VertexOut) -> @location(0) vec4f {
++    return shaded(in);
++}
++
++// The shaded colour; shared by `fs_main_shaded` and `fs_main_shaded_lens` (an entry point cannot call another).
++fn shaded(in: VertexOut) -> vec4f {
+     let sample = textureSample(albedo_texture, trilinear_sampler_repeat, in.texcoord);
+     var texture: vec3f;
+     switch material.texture_format {
+@@ -110,3 +129,30 @@ fn fs_main_picking_layer(in: VertexOut) -> @location(0) vec4u {
+ fn fs_main_outline_mask(in: VertexOut) -> @location(0) vec2u {
+     return in.outline_mask_ids;
+ }
++
++// The same three passes for instances drawn through a 2D view's lens: a triangle with a corner outside the lens's
++// field or the image is dropped whole (a separate pipeline, so stock meshes keep fragment shaders without discard).
++
++@fragment
++fn fs_main_shaded_lens(in: VertexOut) -> @location(0) vec4f {
++    if in.lens_invalid > 0.0 {
++        discard;
++    }
++    return shaded(in);
++}
++
++@fragment
++fn fs_main_picking_layer_lens(in: VertexOut) -> @location(0) vec4u {
++    if in.lens_invalid > 0.0 {
++        discard;
++    }
++    return in.picking_layer_id;
++}
++
++@fragment
++fn fs_main_outline_mask_lens(in: VertexOut) -> @location(0) vec2u {
++    if in.lens_invalid > 0.0 {
++        discard;
++    }
++    return in.outline_mask_ids;
++}
 diff --git a/crates/ui_tools/re_renderer/shader/lines.wgsl b/crates/ui_tools/re_renderer/shader/lines.wgsl
 index 2de188a..638f09c 100644
 --- a/crates/ui_tools/re_renderer/shader/lines.wgsl
@@ -101,6 +193,18 @@ index 2de188a..638f09c 100644
  
      // If the triangle cap is longer than the quad would be otherwise, we need to stunt it, otherwise we'd get artifacts.
      var triangle_cap_length = batch.triangle_cap_length_factor * strip_radius;
+diff --git a/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl b/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl
+index f654576..d7a2d48 100644
+--- a/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl
++++ b/crates/ui_tools/re_renderer/shader/mesh_vertex.wgsl
+@@ -18,5 +18,6 @@ struct InstanceIn {
+     @location(9) world_from_mesh_normal_row_2: vec3f,
+     @location(10) additive_tint_srgba: vec4f,
+     @location(11) picking_layer_id: vec4u,
+-    @location(12) outline_mask_ids: vec2u,
++    // xy: outline mask ids; z: 1 for 3D content drawn through a 2D view's lens (see lens_warp.wgsl).
++    @location(12) outline_mask_ids: vec4u,
+ };
 diff --git a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl b/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
 index 6440a63..c1dbb2d 100644
 --- a/crates/ui_tools/re_renderer/shader/point_cloud.wgsl
@@ -321,31 +425,187 @@ index 1750ddc..1ce1484 100644
  /// Global bindings which are always available on bind group 0 for all [`crate::renderer::Renderer`].
  pub struct GlobalBindings {
      pub layout: GpuBindGroupLayoutHandle,
+diff --git a/crates/ui_tools/re_renderer/src/importer/cpu_model.rs b/crates/ui_tools/re_renderer/src/importer/cpu_model.rs
+index 9b01395..c3afcd6 100644
+--- a/crates/ui_tools/re_renderer/src/importer/cpu_model.rs
++++ b/crates/ui_tools/re_renderer/src/importer/cpu_model.rs
+@@ -112,6 +112,7 @@ impl CpuModel {
+                     outline_mask_ids: Default::default(),
+                     picking_layer_id: Default::default(),
+                     cull_mode: Default::default(),
++                    lens_warp: false,
+                 })
+             })
+             .collect())
 diff --git a/crates/ui_tools/re_renderer/src/lib.rs b/crates/ui_tools/re_renderer/src/lib.rs
-index 7d8ce9e..2f58afa 100644
+index 7d8ce9e..14957a0 100644
 --- a/crates/ui_tools/re_renderer/src/lib.rs
 +++ b/crates/ui_tools/re_renderer/src/lib.rs
-@@ -111,7 +111,7 @@ pub use transparent_sort::SortOrderCache;
+@@ -111,7 +111,8 @@ pub use transparent_sort::SortOrderCache;
  // Re-export used color types directly.
  pub use ecolor::{Color32, Hsva, Rgba};
  pub use gaussian_splat_builder::{GaussianSplatBatchBuilder, GaussianSplatBuilder};
 -pub use global_bindings::GlobalBindings;
 +pub use global_bindings::{GlobalBindings, GpuLens};
++pub use line_drawable_builder::LensSubdivision;
  pub use importer::{CpuModel, CpuModelMeshKey};
  pub use line_drawable_builder::{LineBatchBuilder, LineDrawableBuilder, LineStripBuilder};
  pub use point_cloud_builder::{PointCloudBatchBuilder, PointCloudBuilder};
 diff --git a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
-index 1cb1d58..e50d001 100644
+index 1cb1d58..a435cfb 100644
 --- a/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
 +++ b/crates/ui_tools/re_renderer/src/line_drawable_builder.rs
-@@ -243,6 +243,13 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+@@ -14,6 +14,60 @@ use crate::{
+ ///
+ /// TODO(andreas): We could make significant optimizations here by making this builder capable
+ /// of writing to a GPU readable memory location for all its data.
++/// How a batch's straight segments are cut so a 2D view's lens can bend them (`frame.lens`, see `lens_warp.wgsl`).
++///
++/// The GPU moves each vertex to its lens position but draws straight pieces between vertices, so long segments are
++/// cut first, on the CPU, into pieces that each subtend at most `max_piece_angle` at the 2D view's eye.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct LensSubdivision {
++    /// The 2D view's eye in its world space: `(cx, cy, -f)`, `f` the mean focal length in pixels.
++    pub eye: glam::Vec3,
++    /// Largest angle a piece may subtend at the eye, in radians.
++    pub max_piece_angle: f32,
++}
++
++impl LensSubdivision {
++    /// Most pieces one segment is cut into (a segment through the eye would need infinitely many).
++    pub const MAX_PIECES: usize = 512;
++
++    /// The cut for a lens with mean focal length `f` pixels and principal point `c`: each piece's chord stays within
++    /// about 0.1 pixel of the curve (sag ~ f a^2 / 8 for a piece subtending `a`), between 0.2 and 3 degrees.
++    pub fn for_lens(c: glam::Vec2, f: f32) -> Self {
++        let angle = (8.0 * 0.1 / f.max(1.0)).sqrt();
++        Self {
++            eye: c.extend(-f),
++            max_piece_angle: angle.clamp(0.2_f32.to_radians(), 3.0_f32.to_radians()),
++        }
++    }
++
++    /// The interior cut points of `a -> b` (both in the 2D view's world space) as fractions in (0, 1), equal angles
++    /// apart as seen from the eye.
++    pub fn cuts(&self, a: glam::Vec3, b: glam::Vec3) -> impl Iterator<Item = f32> + use<> {
++        let (ra, rb) = (a - self.eye, b - self.eye);
++        let (da, db) = (ra.length(), rb.length());
++        let theta = if da > 0.0 && db > 0.0 {
++            ra.angle_between(rb)
++        } else {
++            0.0
++        };
++        let pieces = if theta.is_finite() {
++            ((theta / self.max_piece_angle).ceil() as usize).clamp(1, Self::MAX_PIECES)
++        } else {
++            1
++        };
++        (1..pieces).map(move |k| {
++            // Law of sines: the point of a -> b seen at angle `alpha` from `a`.
++            let alpha = theta * k as f32 / pieces as f32;
++            let (num, rest) = (da * alpha.sin(), db * (theta - alpha).sin());
++            if num + rest > 0.0 {
++                num / (num + rest)
++            } else {
++                k as f32 / pieces as f32
++            }
++        })
++    }
++}
++
+ pub struct LineDrawableBuilder<'ctx> {
+     pub ctx: &'ctx RenderContext,
+ 
+@@ -21,6 +75,9 @@ pub struct LineDrawableBuilder<'ctx> {
+     pub(crate) batches: Vec<LineBatchInfo>,
+     pub(crate) strips_buffer: DataTextureSource<'ctx, LineStripInfo>,
+ 
++    /// Vertices the current `add_*` call has added (more than given when the batch cuts segments for a lens).
++    pub(crate) added_vertices: usize,
++
+     /// Buffer for picking instance id - every strip gets its own instance id.
+     /// Therefore, there need to be always as many picking instance ids as there are strips.
+     pub(crate) picking_instance_ids_buffer: DataTextureSource<'ctx, PickingLayerInstanceId>,
+@@ -37,6 +94,7 @@ impl<'ctx> LineDrawableBuilder<'ctx> {
+             vertices_buffer: DataTextureSource::new(ctx),
+             strips_buffer: DataTextureSource::new(ctx),
+             batches: Vec::with_capacity(16),
++            added_vertices: 0,
+             picking_instance_ids_buffer: DataTextureSource::new(ctx),
+             radius_boost_in_ui_points_for_outlines: 0.0,
+             alpha_blending: false,
+@@ -165,16 +223,42 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+         // TODO(andreas): It would be nice to pass on the iterator as is so we don't have to do yet another
+         // copy of the data and instead write into the buffers directly - if done right this should be the fastest.
+         // But it's surprisingly tricky to do this effectively.
+-        let vertices = points
+-            .map(|pos| LineVertex {
++        let batch = self.batch_mut();
++        let (world_from_obj, lens) = (batch.world_from_obj, batch.lens_subdivision);
++        let mut vertices: Vec<LineVertex> = Vec::with_capacity(num_new_vertices);
++        let mut previous: Option<glam::Vec3> = None;
++        for pos in points.take(num_new_vertices) {
++            if let (Some(lens), Some(a)) = (lens, previous) {
++                // Cut in the view's world space; lerping in object space is the same point (affine map).
++                let cuts = lens.cuts(
++                    world_from_obj.transform_point3(a),
++                    world_from_obj.transform_point3(pos),
++                );
++                vertices.extend(cuts.map(|t| LineVertex {
++                    position: a.lerp(pos, t),
++                    strip_index,
++                }));
++            }
++            vertices.push(LineVertex {
+                 position: pos,
+                 strip_index,
+-            })
+-            .take(num_new_vertices)
+-            .collect::<Vec<_>>();
++            });
++            previous = Some(pos);
++        }
++        // The cut pieces count against the same data-texture limit.
++        let available = if vertices.len() > num_new_vertices {
++            self.0.vertices_buffer.reserve(vertices.len() + num_sentinels_to_add)? - num_sentinels_to_add
++        } else {
++            num_available_points - num_sentinels_to_add
++        };
++        if vertices.len() > available {
++            re_log::error_once!("Reached maximum number of vertices for lines strips. Ignoring all excess vertices.");
++            vertices.truncate(available);
++        }
+         self.0.vertices_buffer.extend_from_slice(&vertices)?;
+ 
+-        self.batch_mut().line_vertex_count += num_new_vertices as u32;
++        self.0.added_vertices += vertices.len();
++        self.batch_mut().line_vertex_count += vertices.len() as u32;
+ 
+         Ok(())
+     }
+@@ -183,8 +267,10 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
+     fn create_strip_builder(
+         &mut self,
+         mut num_strips_added: usize,
+-        num_vertices_added: usize,
++        _num_vertices_given: usize,
+     ) -> LineStripBuilder<'_, 'ctx> {
++        // Count what was actually added: a lens batch adds cut points between the given ones.
++        let num_vertices_added = std::mem::take(&mut self.0.added_vertices);
+         // Reserve space ahead of time to figure out whether we're hitting the data texture limit.
+         let Some(num_available_strips) = self
+             .0
+@@ -243,6 +329,16 @@ impl<'ctx> LineBatchBuilder<'_, 'ctx> {
          self
      }
  
-+    /// 3D content in a 2D camera view: draw the batch through the view's lens.
++    /// 3D content in a 2D camera view with a lens: the GPU moves the batch's vertices through the view's lens, and
++    /// segments added from now on are cut so they can bend. `None`: drawn as is.
 +    #[inline]
-+    pub fn lens_warp(mut self, lens_warp: bool) -> Self {
-+        self.batch_mut().lens_warp = lens_warp;
++    pub fn lens(mut self, lens: Option<LensSubdivision>) -> Self {
++        let batch = self.batch_mut();
++        batch.lens_warp = lens.is_some();
++        batch.lens_subdivision = lens;
 +        self
 +    }
 +
@@ -353,7 +613,7 @@ index 1cb1d58..e50d001 100644
      #[inline]
      pub fn depth_offset(mut self, depth_offset: DepthOffset) -> Self {
 diff --git a/crates/ui_tools/re_renderer/src/renderer/lines.rs b/crates/ui_tools/re_renderer/src/renderer/lines.rs
-index 16351e9..884ea58 100644
+index 16351e9..9cc8f09 100644
 --- a/crates/ui_tools/re_renderer/src/renderer/lines.rs
 +++ b/crates/ui_tools/re_renderer/src/renderer/lines.rs
 @@ -176,7 +176,8 @@ pub mod gpu_data {
@@ -366,25 +626,37 @@ index 16351e9..884ea58 100644
  
          pub end_padding: [wgpu_buffer_types::PaddingRow; 16 - 6],
      }
-@@ -335,6 +336,9 @@ pub struct LineBatchInfo {
+@@ -335,6 +336,12 @@ pub struct LineBatchInfo {
      /// This controls how wide the triangle/arrow-head is orthogonal to the line's direction.
      /// (defaults to 2.0)
      pub triangle_cap_width_factor: f32,
 +
 +    /// 3D content in a 2D camera view: the strip goes through the view's lens (`frame.lens`).
 +    pub lens_warp: bool,
++
++    /// How segments are cut so the lens can bend them; set with `lens_warp`.
++    pub lens_subdivision: Option<crate::LensSubdivision>,
  }
  
  impl Default for LineBatchInfo {
-@@ -349,6 +353,7 @@ impl Default for LineBatchInfo {
+@@ -349,6 +356,8 @@ impl Default for LineBatchInfo {
              depth_offset: 0,
              triangle_cap_length_factor: 4.0,
              triangle_cap_width_factor: 2.0,
 +            lens_warp: false,
++            lens_subdivision: None,
          }
      }
  }
-@@ -495,7 +500,7 @@ impl LineDrawData {
+@@ -387,6 +396,7 @@ impl LineDrawData {
+             picking_instance_ids_buffer,
+             radius_boost_in_ui_points_for_outlines,
+             alpha_blending,
++            added_vertices: _,
+         } = line_builder;
+ 
+         let line_renderer = ctx.renderer::<LineRenderer>()?;
+@@ -495,7 +505,7 @@ impl LineDrawData {
                      depth_offset: batch_info.depth_offset as f32,
                      triangle_cap_length_factor: batch_info.triangle_cap_length_factor,
                      triangle_cap_width_factor: batch_info.triangle_cap_width_factor,
@@ -393,6 +665,505 @@ index 16351e9..884ea58 100644
                      end_padding: Default::default(),
                  }
              }
+diff --git a/crates/ui_tools/re_renderer/src/renderer/mesh_renderer.rs b/crates/ui_tools/re_renderer/src/renderer/mesh_renderer.rs
+index 54002e7..259d46b 100644
+--- a/crates/ui_tools/re_renderer/src/renderer/mesh_renderer.rs
++++ b/crates/ui_tools/re_renderer/src/renderer/mesh_renderer.rs
+@@ -80,7 +80,8 @@ mod gpu_data {
+                         wgpu::VertexFormat::Uint32x4,
+                         // Outline mask.
+                         // This adds a tiny bit of overhead to all instances during non-outline pass, but the alternative is having yet another vertex buffer.
+-                        wgpu::VertexFormat::Uint8x2,
++                        // Byte 2: 1 when the instance goes through the 2D view's lens.
++                        wgpu::VertexFormat::Uint8x4,
+                     ]
+                     .into_iter(),
+                 ),
+@@ -110,6 +111,9 @@ struct MeshBatch {
+ 
+     /// Position of the batch in world space, used for distance sorting.
+     position: glam::Vec3A,
++
++    /// Drawn through the 2D view's lens (the lens pipelines).
++    lens_warp: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -159,6 +163,10 @@ pub struct GpuMeshInstance {
+     /// Controls face culling for this instance.
+     /// `None` means no culling (show both faces), matching `wgpu::PrimitiveState::cull_mode`.
+     pub cull_mode: Option<wgpu::Face>,
++
++    /// 3D content in a 2D camera view: the vertices go through the view's lens (`frame.lens`), and a triangle with a
++    /// corner outside the lens's field or the image is not drawn.
++    pub lens_warp: bool,
+ }
+ 
+ impl GpuMeshInstance {
+@@ -171,6 +179,7 @@ impl GpuMeshInstance {
+             outline_mask_ids: OutlineMaskPreference::NONE,
+             picking_layer_id: PickingLayerId::default(),
+             cull_mode: None,
++            lens_warp: false,
+         }
+     }
+ }
+@@ -181,6 +190,7 @@ impl GpuMeshInstance {
+ struct BatchKey {
+     mesh_ptr: *const GpuMesh,
+     cull_mode: Option<wgpu::Face>,
++    lens_warp: bool,
+ }
+ 
+ impl PartialOrd for BatchKey {
+@@ -194,6 +204,7 @@ impl Ord for BatchKey {
+         let Self {
+             mesh_ptr,
+             cull_mode,
++            lens_warp,
+         } = self;
+ 
+         fn face_to_u32(face: Option<wgpu::Face>) -> u32 {
+@@ -209,6 +220,7 @@ impl Ord for BatchKey {
+         mesh_ptr
+             .cmp(&other.mesh_ptr)
+             .then_with(|| face_to_u32(*cull_mode).cmp(&face_to_u32(other.cull_mode)))
++            .then_with(|| lens_warp.cmp(&other.lens_warp))
+     }
+ }
+ 
+@@ -262,6 +274,7 @@ impl MeshDrawData {
+                 .entry(BatchKey {
+                     mesh_ptr: Arc::as_ptr(&instance.gpu_mesh),
+                     cull_mode: instance.cull_mode,
++                    lens_warp: instance.lens_warp,
+                 })
+                 .or_insert_with(|| Vec::with_capacity(instances.len()))
+                 .push((instance, EnumSet::<DrawPhase>::new())); // Draw phase is filled out later.
+@@ -337,10 +350,10 @@ impl MeshDrawData {
+                         world_from_mesh_normal_row_1: world_from_mesh_normal.row(1).to_array(),
+                         world_from_mesh_normal_row_2: world_from_mesh_normal.row(2).to_array(),
+                         additive_tint: instance.additive_tint,
+-                        outline_mask_ids: instance
+-                            .outline_mask_ids
+-                            .0
+-                            .map_or([0, 0, 0, 0], |mask| [mask[0], mask[1], 0, 0]),
++                        outline_mask_ids: {
++                            let [a, b] = instance.outline_mask_ids.0.unwrap_or([0, 0]);
++                            [a, b, u8::from(instance.lens_warp), 0]
++                        },
+                         picking_layer_id: instance.picking_layer_id.into(),
+                     })?;
+ 
+@@ -353,6 +366,7 @@ impl MeshDrawData {
+                             draw_phase: DrawPhase::Transparent,
+                             has_transparent_tint: !instance.additive_tint.is_opaque(),
+                             cull_mode: batch_key.cull_mode,
++                            lens_warp: batch_key.lens_warp,
+                             position: instance.world_from_mesh.transform_point3a(mesh_center),
+                         });
+                     }
+@@ -375,6 +389,7 @@ impl MeshDrawData {
+                                 draw_phase: phase,
+                                 has_transparent_tint: false,
+                                 cull_mode: batch_key.cull_mode,
++                            lens_warp: batch_key.lens_warp,
+                                 // Ordering isn't super important, so for many instances just pick the first as representative.
+                                 position: chunk[0].0.world_from_mesh.transform_point3a(mesh_center),
+                             });
+@@ -395,6 +410,7 @@ impl MeshDrawData {
+                     draw_phase: DrawPhase::PickingLayer,
+                     has_transparent_tint: false,
+                     cull_mode: batch_key.cull_mode,
++                            lens_warp: batch_key.lens_warp,
+                     // Ordering isn't super important, so for many instances just pick the first as representative.
+                     position: first_instance
+                         .world_from_mesh
+@@ -418,7 +434,8 @@ impl MeshDrawData {
+     }
+ }
+ 
+-pub struct MeshRenderer {
++/// The pipelines of one kind of mesh drawing: stock, or through a 2D view's lens.
++struct MeshPipelines {
+     rp_shaded: GpuRenderPipelineHandle,
+     rp_shaded_cull_back: GpuRenderPipelineHandle,
+     rp_shaded_cull_front: GpuRenderPipelineHandle,
+@@ -433,6 +450,13 @@ pub struct MeshRenderer {
+     rp_outline_mask: GpuRenderPipelineHandle,
+     rp_outline_mask_cull_back: GpuRenderPipelineHandle,
+     rp_outline_mask_cull_front: GpuRenderPipelineHandle,
++}
++
++pub struct MeshRenderer {
++    plain: MeshPipelines,
++    /// For instances drawn through a 2D view's lens: their fragment entry points drop triangles with a corner outside
++    /// the lens's field or the image. A separate set, so stock meshes keep fragment shaders without `discard`.
++    lens: MeshPipelines,
+ 
+     pub bind_group_layout: GpuBindGroupLayoutHandle,
+ }
+@@ -504,146 +528,157 @@ impl Renderer for MeshRenderer {
+         )
+         .collect();
+ 
+-        let rp_shaded_desc = RenderPipelineDesc {
+-            label: "MeshRenderer::rp_shaded".into(),
+-            pipeline_layout,
+-            vertex_entrypoint: "vs_main".into(),
+-            vertex_handle: shader_module,
+-            fragment_entrypoint: "fs_main_shaded".into(),
+-            fragment_handle: shader_module,
+-            vertex_buffers,
+-            render_targets: smallvec![Some(ViewBuilder::MAIN_TARGET_COLOR_FORMAT.into())],
+-            primitive,
+-            depth_stencil: Some(ViewBuilder::MAIN_TARGET_DEFAULT_DEPTH_STATE),
+-            multisample: ViewBuilder::main_target_default_msaa_state(ctx.render_config(), false),
+-        };
+-        let rp_shaded = render_pipelines.get_or_create(ctx, &rp_shaded_desc);
+-        let rp_shaded_cull_back = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_shaded_cull_back".into(),
++        let pipelines = |fs_shaded: &'static str, fs_picking: &'static str, fs_outline: &'static str| {
++            let rp_shaded_desc = RenderPipelineDesc {
++                label: "MeshRenderer::rp_shaded".into(),
++                pipeline_layout,
++                vertex_entrypoint: "vs_main".into(),
++                vertex_handle: shader_module,
++                fragment_entrypoint: fs_shaded.into(),
++                fragment_handle: shader_module,
++                vertex_buffers: vertex_buffers.clone(),
++                render_targets: smallvec![Some(ViewBuilder::MAIN_TARGET_COLOR_FORMAT.into())],
++                primitive,
++                depth_stencil: Some(ViewBuilder::MAIN_TARGET_DEFAULT_DEPTH_STATE),
++                multisample: ViewBuilder::main_target_default_msaa_state(ctx.render_config(), false),
++            };
++            let rp_shaded = render_pipelines.get_or_create(ctx, &rp_shaded_desc);
++            let rp_shaded_cull_back = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_shaded_cull_back".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Back),
++                        ..primitive
++                    },
++                    ..rp_shaded_desc.clone()
++                },
++            );
++            let rp_shaded_cull_front = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_shaded_cull_front".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Front),
++                        ..primitive
++                    },
++                    ..rp_shaded_desc.clone()
++                },
++            );
++
++            let rp_shaded_alpha_blended_cull_back_desc = RenderPipelineDesc {
++                label: "MeshRenderer::rp_shaded_alpha_blended_front".into(),
++                render_targets: smallvec![Some(wgpu::ColorTargetState {
++                    format: ViewBuilder::MAIN_TARGET_COLOR_FORMAT,
++                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
++                    write_mask: wgpu::ColorWrites::ALL,
++                })],
++                depth_stencil: Some(ViewBuilder::MAIN_TARGET_DEFAULT_DEPTH_STATE_NO_WRITE),
+                 primitive: wgpu::PrimitiveState {
+                     cull_mode: Some(wgpu::Face::Back),
+                     ..primitive
+                 },
+                 ..rp_shaded_desc.clone()
+-            },
+-        );
+-        let rp_shaded_cull_front = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_shaded_cull_front".into(),
++            };
++            let rp_shaded_alpha_blended_cull_front_desc = RenderPipelineDesc {
++                label: "MeshRenderer::rp_shaded_alpha_blended_back".into(),
+                 primitive: wgpu::PrimitiveState {
+                     cull_mode: Some(wgpu::Face::Front),
+                     ..primitive
+                 },
++                ..rp_shaded_alpha_blended_cull_back_desc.clone()
++            };
++            let rp_shaded_alpha_blended_cull_back =
++                render_pipelines.get_or_create(ctx, &rp_shaded_alpha_blended_cull_back_desc);
++            let rp_shaded_alpha_blended_cull_front =
++                render_pipelines.get_or_create(ctx, &rp_shaded_alpha_blended_cull_front_desc);
++
++            let rp_picking_layer_desc = RenderPipelineDesc {
++                label: "MeshRenderer::rp_picking_layer".into(),
++                fragment_entrypoint: fs_picking.into(),
++                render_targets: smallvec![Some(PickingLayerProcessor::PICKING_LAYER_FORMAT.into())],
++                depth_stencil: PickingLayerProcessor::PICKING_LAYER_DEPTH_STATE,
++                multisample: PickingLayerProcessor::PICKING_LAYER_MSAA_STATE,
+                 ..rp_shaded_desc.clone()
+-            },
+-        );
+-
+-        let rp_shaded_alpha_blended_cull_back_desc = RenderPipelineDesc {
+-            label: "MeshRenderer::rp_shaded_alpha_blended_front".into(),
+-            render_targets: smallvec![Some(wgpu::ColorTargetState {
+-                format: ViewBuilder::MAIN_TARGET_COLOR_FORMAT,
+-                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+-                write_mask: wgpu::ColorWrites::ALL,
+-            })],
+-            depth_stencil: Some(ViewBuilder::MAIN_TARGET_DEFAULT_DEPTH_STATE_NO_WRITE),
+-            primitive: wgpu::PrimitiveState {
+-                cull_mode: Some(wgpu::Face::Back),
+-                ..primitive
+-            },
+-            ..rp_shaded_desc.clone()
+-        };
+-        let rp_shaded_alpha_blended_cull_front_desc = RenderPipelineDesc {
+-            label: "MeshRenderer::rp_shaded_alpha_blended_back".into(),
+-            primitive: wgpu::PrimitiveState {
+-                cull_mode: Some(wgpu::Face::Front),
+-                ..primitive
+-            },
+-            ..rp_shaded_alpha_blended_cull_back_desc.clone()
+-        };
+-        let rp_shaded_alpha_blended_cull_back =
+-            render_pipelines.get_or_create(ctx, &rp_shaded_alpha_blended_cull_back_desc);
+-        let rp_shaded_alpha_blended_cull_front =
+-            render_pipelines.get_or_create(ctx, &rp_shaded_alpha_blended_cull_front_desc);
+-
+-        let rp_picking_layer_desc = RenderPipelineDesc {
+-            label: "MeshRenderer::rp_picking_layer".into(),
+-            fragment_entrypoint: "fs_main_picking_layer".into(),
+-            render_targets: smallvec![Some(PickingLayerProcessor::PICKING_LAYER_FORMAT.into())],
+-            depth_stencil: PickingLayerProcessor::PICKING_LAYER_DEPTH_STATE,
+-            multisample: PickingLayerProcessor::PICKING_LAYER_MSAA_STATE,
+-            ..rp_shaded_desc.clone()
+-        };
+-        let rp_picking_layer = render_pipelines.get_or_create(ctx, &rp_picking_layer_desc);
+-        let rp_picking_layer_cull_back = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_picking_layer_cull_back".into(),
+-                primitive: wgpu::PrimitiveState {
+-                    cull_mode: Some(wgpu::Face::Back),
+-                    ..primitive
++            };
++            let rp_picking_layer = render_pipelines.get_or_create(ctx, &rp_picking_layer_desc);
++            let rp_picking_layer_cull_back = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_picking_layer_cull_back".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Back),
++                        ..primitive
++                    },
++                    ..rp_picking_layer_desc.clone()
+                 },
+-                ..rp_picking_layer_desc.clone()
+-            },
+-        );
+-        let rp_picking_layer_cull_front = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_picking_layer_cull_front".into(),
+-                primitive: wgpu::PrimitiveState {
+-                    cull_mode: Some(wgpu::Face::Front),
+-                    ..primitive
++            );
++            let rp_picking_layer_cull_front = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_picking_layer_cull_front".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Front),
++                        ..primitive
++                    },
++                    ..rp_picking_layer_desc
+                 },
+-                ..rp_picking_layer_desc
+-            },
+-        );
++            );
+ 
+-        let rp_outline_mask_desc = RenderPipelineDesc {
+-            label: "MeshRenderer::rp_outline_mask".into(),
+-            fragment_entrypoint: "fs_main_outline_mask".into(),
+-            render_targets: smallvec![Some(OutlineMaskProcessor::MASK_FORMAT.into())],
+-            depth_stencil: OutlineMaskProcessor::MASK_DEPTH_STATE,
+-            multisample: OutlineMaskProcessor::mask_default_msaa_state(ctx.device_caps().tier),
+-            ..rp_shaded_desc
+-        };
+-        let rp_outline_mask = render_pipelines.get_or_create(ctx, &rp_outline_mask_desc);
+-        let rp_outline_mask_cull_back = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_outline_mask_cull_back".into(),
+-                primitive: wgpu::PrimitiveState {
+-                    cull_mode: Some(wgpu::Face::Back),
+-                    ..primitive
++            let rp_outline_mask_desc = RenderPipelineDesc {
++                label: "MeshRenderer::rp_outline_mask".into(),
++                fragment_entrypoint: fs_outline.into(),
++                render_targets: smallvec![Some(OutlineMaskProcessor::MASK_FORMAT.into())],
++                depth_stencil: OutlineMaskProcessor::MASK_DEPTH_STATE,
++                multisample: OutlineMaskProcessor::mask_default_msaa_state(ctx.device_caps().tier),
++                ..rp_shaded_desc
++            };
++            let rp_outline_mask = render_pipelines.get_or_create(ctx, &rp_outline_mask_desc);
++            let rp_outline_mask_cull_back = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_outline_mask_cull_back".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Back),
++                        ..primitive
++                    },
++                    ..rp_outline_mask_desc.clone()
+                 },
+-                ..rp_outline_mask_desc.clone()
+-            },
+-        );
+-        let rp_outline_mask_cull_front = render_pipelines.get_or_create(
+-            ctx,
+-            &RenderPipelineDesc {
+-                label: "MeshRenderer::rp_outline_mask_cull_front".into(),
+-                primitive: wgpu::PrimitiveState {
+-                    cull_mode: Some(wgpu::Face::Front),
+-                    ..primitive
++            );
++            let rp_outline_mask_cull_front = render_pipelines.get_or_create(
++                ctx,
++                &RenderPipelineDesc {
++                    label: "MeshRenderer::rp_outline_mask_cull_front".into(),
++                    primitive: wgpu::PrimitiveState {
++                        cull_mode: Some(wgpu::Face::Front),
++                        ..primitive
++                    },
++                    ..rp_outline_mask_desc
+                 },
+-                ..rp_outline_mask_desc
+-            },
+-        );
++            );
++
++            MeshPipelines {
++                rp_shaded,
++                rp_shaded_cull_back,
++                rp_shaded_cull_front,
++                rp_shaded_alpha_blended_cull_back,
++                rp_shaded_alpha_blended_cull_front,
++                rp_picking_layer,
++                rp_picking_layer_cull_back,
++                rp_picking_layer_cull_front,
++                rp_outline_mask,
++                rp_outline_mask_cull_back,
++                rp_outline_mask_cull_front,
++            }
++        };
+ 
+         Self {
+-            rp_shaded,
+-            rp_shaded_cull_back,
+-            rp_shaded_cull_front,
+-            rp_shaded_alpha_blended_cull_back,
+-            rp_shaded_alpha_blended_cull_front,
+-            rp_picking_layer,
+-            rp_picking_layer_cull_back,
+-            rp_picking_layer_cull_front,
+-            rp_outline_mask,
+-            rp_outline_mask_cull_back,
+-            rp_outline_mask_cull_front,
++            plain: pipelines("fs_main_shaded", "fs_main_picking_layer", "fs_main_outline_mask"),
++            lens: pipelines(
++                "fs_main_shaded_lens",
++                "fs_main_picking_layer_lens",
++                "fs_main_outline_mask_lens",
++            ),
+             bind_group_layout,
+         }
+     }
+@@ -706,26 +741,32 @@ impl Renderer for MeshRenderer {
+                     wgpu::IndexFormat::Uint32,
+                 );
+ 
++                let pipelines = if mesh_batch.lens_warp {
++                    &self.lens
++                } else {
++                    &self.plain
++                };
++
+                 // Set per-batch pipeline based on cull mode.
+                 // For the transparent phase this is done per-material below.
+                 if phase != DrawPhase::Transparent {
+                     let pipeline = match (phase, mesh_batch.cull_mode) {
+-                        (DrawPhase::Opaque, None) => self.rp_shaded,
+-                        (DrawPhase::Opaque, Some(wgpu::Face::Back)) => self.rp_shaded_cull_back,
+-                        (DrawPhase::Opaque, Some(wgpu::Face::Front)) => self.rp_shaded_cull_front,
+-                        (DrawPhase::PickingLayer, None) => self.rp_picking_layer,
++                        (DrawPhase::Opaque, None) => pipelines.rp_shaded,
++                        (DrawPhase::Opaque, Some(wgpu::Face::Back)) => pipelines.rp_shaded_cull_back,
++                        (DrawPhase::Opaque, Some(wgpu::Face::Front)) => pipelines.rp_shaded_cull_front,
++                        (DrawPhase::PickingLayer, None) => pipelines.rp_picking_layer,
+                         (DrawPhase::PickingLayer, Some(wgpu::Face::Back)) => {
+-                            self.rp_picking_layer_cull_back
++                            pipelines.rp_picking_layer_cull_back
+                         }
+                         (DrawPhase::PickingLayer, Some(wgpu::Face::Front)) => {
+-                            self.rp_picking_layer_cull_front
++                            pipelines.rp_picking_layer_cull_front
+                         }
+-                        (DrawPhase::OutlineMask, None) => self.rp_outline_mask,
++                        (DrawPhase::OutlineMask, None) => pipelines.rp_outline_mask,
+                         (DrawPhase::OutlineMask, Some(wgpu::Face::Back)) => {
+-                            self.rp_outline_mask_cull_back
++                            pipelines.rp_outline_mask_cull_back
+                         }
+                         (DrawPhase::OutlineMask, Some(wgpu::Face::Front)) => {
+-                            self.rp_outline_mask_cull_front
++                            pipelines.rp_outline_mask_cull_front
+                         }
+                         _ => unreachable!(),
+                     };
+@@ -755,25 +796,25 @@ impl Renderer for MeshRenderer {
+                                 // Default two-pass: first cull front faces, then cull back faces.
+                                 pass.set_pipeline(
+                                     render_pipelines
+-                                        .get(self.rp_shaded_alpha_blended_cull_front)?,
++                                        .get(pipelines.rp_shaded_alpha_blended_cull_front)?,
+                                 );
+                                 pass.draw_indexed(indices.clone(), 0, instances.clone());
+ 
+                                 pass.set_pipeline(
+-                                    render_pipelines.get(self.rp_shaded_alpha_blended_cull_back)?,
++                                    render_pipelines.get(pipelines.rp_shaded_alpha_blended_cull_back)?,
+                                 );
+                                 pass.draw_indexed(indices, 0, instances);
+                             }
+                             Some(wgpu::Face::Back) => {
+                                 pass.set_pipeline(
+-                                    render_pipelines.get(self.rp_shaded_alpha_blended_cull_back)?,
++                                    render_pipelines.get(pipelines.rp_shaded_alpha_blended_cull_back)?,
+                                 );
+                                 pass.draw_indexed(indices, 0, instances);
+                             }
+                             Some(wgpu::Face::Front) => {
+                                 pass.set_pipeline(
+                                     render_pipelines
+-                                        .get(self.rp_shaded_alpha_blended_cull_front)?,
++                                        .get(pipelines.rp_shaded_alpha_blended_cull_front)?,
+                                 );
+                                 pass.draw_indexed(indices, 0, instances);
+                             }
+@@ -893,6 +934,7 @@ mod tests {
+             outline_mask_ids: OutlineMaskPreference::NONE,
+             picking_layer_id: PickingLayerId::default(),
+             cull_mode: None,
++            lens_warp: false,
+         }
+     }
+ 
 diff --git a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs b/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
 index 4483e2b..75d6a6d 100644
 --- a/crates/ui_tools/re_renderer/src/renderer/point_cloud.rs
@@ -473,6 +1244,22 @@ index b3738a5..89accf2 100644
          },
          view_id,
      )
+diff --git a/crates/views/re_view_spatial/src/contexts/mod.rs b/crates/views/re_view_spatial/src/contexts/mod.rs
+index 37f8e29..9d48ccb 100644
+--- a/crates/views/re_view_spatial/src/contexts/mod.rs
++++ b/crates/views/re_view_spatial/src/contexts/mod.rs
+@@ -18,6 +18,11 @@ pub struct SpatialSceneVisualizerInstructionContext<'a> {
+ 
+     pub highlight: &'a re_viewer_context::ViewOutlineMasks, // Not part of the context, but convenient to have here.
+     pub view_class_identifier: ViewClassIdentifier,
++
++    /// 3D content drawn into a 2D view whose camera logs a lens: the renderer moves it through that lens
++    /// (`frame.lens`). Pass it to every line batch (`LineBatchBuilder::lens`), and set the lens flag on every point
++    /// batch and mesh instance this instruction draws. `None` everywhere else (stock drawing).
++    pub lens: Option<re_renderer::LensSubdivision>,
+ }
+ 
+ pub fn register_spatial_contexts(
 diff --git a/b/crates/views/re_view_spatial/src/lens_hook.rs b/crates/views/re_view_spatial/src/lens_hook.rs
 new file mode 100644
 index 0000000..8af3c45
@@ -530,6 +1317,135 @@ index 648a104..401e5e4 100644
  pub use ui::SpatialViewState;
  pub use view_2d::SpatialView2D;
  pub use view_3d::SpatialView3D;
+diff --git a/crates/views/re_view_spatial/src/proc_mesh.rs b/crates/views/re_view_spatial/src/proc_mesh.rs
+index f7bc419..5f705aa 100644
+--- a/crates/views/re_view_spatial/src/proc_mesh.rs
++++ b/crates/views/re_view_spatial/src/proc_mesh.rs
+@@ -462,18 +462,25 @@ fn capsule_wireframe_lines(length: f32, subdiv: usize, axes_only: bool) -> Vec<V
+ /// Cache for the computation of triangle meshes from [`ProcMeshKey`]s that depict the
+ /// shape as a solid object.
+ #[derive(Default)]
+-pub struct SolidCache(ahash::HashMap<ProcMeshKey, Option<SolidMesh>>);
++pub struct SolidCache(ahash::HashMap<(ProcMeshKey, bool), Option<SolidMesh>>);
+ 
+ impl SolidCache {
+-    pub fn entry(&mut self, key: ProcMeshKey, render_ctx: &RenderContext) -> Option<SolidMesh> {
++    /// The solid mesh of `key`; with `lens`, a finer one for a 2D view's lens to bend (its triangles' edges are drawn
++    /// straight between the corners the lens moves).
++    pub fn entry(
++        &mut self,
++        key: ProcMeshKey,
++        lens: bool,
++        render_ctx: &RenderContext,
++    ) -> Option<SolidMesh> {
+         self.0
+-            .entry(key)
++            .entry((key, lens))
+             .or_insert_with(|| {
+                 re_tracing::profile_scope!("proc_mesh::SolidCache(miss)", format!("{key:?}"));
+ 
+                 re_log::trace!("Generating solid mesh {key:?}…");
+ 
+-                match generate_solid(&key, render_ctx) {
++                match generate_solid(&key, lens, render_ctx) {
+                     Ok(mesh) => Some(mesh),
+                     Err(err) => {
+                         re_log::warn!(
+@@ -503,9 +510,9 @@ impl Cache for SolidCache {
+         let mut items: Vec<_> = self
+             .0
+             .iter()
+-            .map(|(key, mesh)| {
++            .map(|((key, lens), mesh)| {
+                 let bytes_gpu = mesh.as_ref().map_or(0, |m| m.gpu_mesh.gpu_byte_size());
+-                (format!("{key:?}"), bytes_gpu)
++                (format!("{key:?}{}", if *lens { " (lens)" } else { "" }), bytes_gpu)
+             })
+             .collect();
+         items.sort_by(|a, b| a.0.cmp(&b.0));
+@@ -525,7 +532,11 @@ impl re_byte_size::MemUsageTreeCapture for SolidCache {
+ }
+ 
+ /// Generate a solid triangle mesh without caching.
+-fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<SolidMesh, GenError> {
++fn generate_solid(
++    key: &ProcMeshKey,
++    lens: bool,
++    render_ctx: &RenderContext,
++) -> Result<SolidMesh, GenError> {
+     re_tracing::profile_function!();
+ 
+     let bbox = key.simple_bounding_box();
+@@ -619,6 +630,15 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+         }
+     };
+ 
++    let mesh = if lens {
++        // At most a tenth of the shape's size per edge: bent by the lens, a face then stays within a fraction of a
++        // pixel of its true outline for shapes up to a few hundred pixels across.
++        let mut mesh = subdivide(mesh, 0.1 * bbox.size().max_element());
++        mesh.materials = materials_for_uncolored_mesh(render_ctx, mesh.triangle_indices.len());
++        mesh
++    } else {
++        mesh
++    };
+     mesh.sanity_check()?;
+ 
+     Ok(SolidMesh {
+@@ -627,6 +647,53 @@ fn generate_solid(key: &ProcMeshKey, render_ctx: &RenderContext) -> Result<Solid
+     })
+ }
+ 
++/// Splits every triangle in four (edge midpoints) until no edge is longer than `max_edge`. Positions, normals, colors
++/// and texture coordinates are interpolated linearly; the surface keeps its shape.
++fn subdivide(mut mesh: mesh::CpuMesh, max_edge: f32) -> mesh::CpuMesh {
++    const MAX_TRIANGLES: usize = 1 << 16;
++    let longest = |mesh: &mesh::CpuMesh| {
++        mesh.triangle_indices
++            .iter()
++            .flat_map(|t| [(t.x, t.y), (t.y, t.z), (t.z, t.x)])
++            .map(|(a, b)| {
++                mesh.vertex_positions[a as usize].distance(mesh.vertex_positions[b as usize])
++            })
++            .fold(0.0_f32, f32::max)
++    };
++    while longest(&mesh) > max_edge && mesh.triangle_indices.len() * 4 <= MAX_TRIANGLES {
++        let mut midpoints: ahash::HashMap<(u32, u32), u32> = ahash::HashMap::default();
++        let mut midpoint = |mesh: &mut mesh::CpuMesh, a: u32, b: u32| {
++            *midpoints.entry((a.min(b), a.max(b))).or_insert_with(|| {
++                let (a, b) = (a as usize, b as usize);
++                let p = 0.5 * (mesh.vertex_positions[a] + mesh.vertex_positions[b]);
++                let n = 0.5 * (mesh.vertex_normals[a] + mesh.vertex_normals[b]);
++                let t = 0.5 * (mesh.vertex_texcoords[a] + mesh.vertex_texcoords[b]);
++                let c = mesh.vertex_colors[a];
++                mesh.vertex_positions.push(p);
++                mesh.vertex_normals.push(n.normalize_or_zero());
++                mesh.vertex_texcoords.push(t);
++                mesh.vertex_colors.push(c);
++                (mesh.vertex_positions.len() - 1) as u32
++            })
++        };
++        let triangles = std::mem::take(&mut mesh.triangle_indices);
++        for t in triangles {
++            let (ab, bc, ca) = (
++                midpoint(&mut mesh, t.x, t.y),
++                midpoint(&mut mesh, t.y, t.z),
++                midpoint(&mut mesh, t.z, t.x),
++            );
++            mesh.triangle_indices.extend([
++                uvec3(t.x, ab, ca),
++                uvec3(ab, t.y, bc),
++                uvec3(ca, bc, t.z),
++                uvec3(ab, bc, ca),
++            ]);
++        }
++    }
++    mesh
++}
++
+ /// Creates a cylinder aligned along the Y axis, centered vertically.
+ fn push_cylinder_solid(mesh_gen: &mut MeshGen, radius: f32, height: f32, subdivisions: usize) {
+     let index_offset = mesh_gen.positions.len() as u32;
 diff --git a/crates/views/re_view_spatial/src/ui_2d.rs b/crates/views/re_view_spatial/src/ui_2d.rs
 index 61fa02c..dc2d9d8 100644
 --- a/crates/views/re_view_spatial/src/ui_2d.rs
@@ -570,31 +1486,79 @@ index 11ab793..c665689 100644
              picking_config,
          };
  
-diff --git a/crates/views/re_view_spatial/src/visualizers/lines3d.rs b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
-index 7c0064d..03bec41 100644
---- a/crates/views/re_view_spatial/src/visualizers/lines3d.rs
-+++ b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
-@@ -60,6 +60,11 @@ impl Lines3DVisualizer {
+diff --git a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
+index cc6a12a..1b32fe7 100644
+--- a/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/arrows3d.rs
+@@ -58,6 +58,7 @@ impl Arrows3DVisualizer {
+ 
              let mut line_batch = line_builder
                  .batch(entity_path.to_string())
-                 .depth_offset(ent_context.depth_offset)
-+                .lens_warp(
-+                    crate::visualizers::utilities::spatial_view_kind_from_view_class(
-+                        ctx.view_ctx.view_class_identifier,
-+                    ) == crate::SpaceKind::TwoD,
-+                )
++                .lens(ent_context.lens)
                  .world_from_obj(world_from_obj)
                  .outline_mask_ids(ent_context.highlight.overall)
                  .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+diff --git a/crates/views/re_view_spatial/src/visualizers/assets3d.rs b/crates/views/re_view_spatial/src/visualizers/assets3d.rs
+index 6df9755..07e8c17 100644
+--- a/crates/views/re_view_spatial/src/visualizers/assets3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/assets3d.rs
+@@ -43,6 +43,7 @@ impl Asset3DVisualizer {
+         for asset in asset_data {
+             let primary_row_id = asset.index.1;
+             let picking_instance_hash = re_entity_db::InstancePathHash::entity_all(entity_path);
++            let lens_warp = ent_context.lens.is_some();
+             let outline_mask_ids = ent_context.highlight.index_outline_mask(Instance::ALL);
+ 
+             // TODO(#5974): this is subtly wrong, the key should actually be a hash of everything that got
+@@ -89,6 +90,7 @@ impl Asset3DVisualizer {
+                             additive_tint: re_renderer::Color32::BLACK,
+                             // TODO(andreas): honor the culling settings from the mesh file if any.
+                             cull_mode: Default::default(),
++                            lens_warp,
+                         }
+                     }));
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/lines3d.rs b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+index 7c0064d..feaa0d4 100644
+--- a/crates/views/re_view_spatial/src/visualizers/lines3d.rs
++++ b/crates/views/re_view_spatial/src/visualizers/lines3d.rs
+@@ -60,6 +60,7 @@ impl Lines3DVisualizer {
+             let mut line_batch = line_builder
+                 .batch(entity_path.to_string())
+                 .depth_offset(ent_context.depth_offset)
++                .lens(ent_context.lens)
+                 .world_from_obj(world_from_obj)
+                 .outline_mask_ids(ent_context.highlight.overall)
+                 .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+diff --git a/crates/views/re_view_spatial/src/visualizers/meshes.rs b/crates/views/re_view_spatial/src/visualizers/meshes.rs
+index f62f3c2..f1924b1 100644
+--- a/crates/views/re_view_spatial/src/visualizers/meshes.rs
++++ b/crates/views/re_view_spatial/src/visualizers/meshes.rs
+@@ -45,6 +45,7 @@ impl Mesh3DVisualizer {
+         for mesh_entry in mesh_data {
+             let primary_row_id = mesh_entry.index.1;
+             let picking_instance_hash = re_entity_db::InstancePathHash::entity_all(entity_path);
++            let lens_warp = ent_context.lens.is_some();
+             let outline_mask_ids = ent_context.highlight.index_outline_mask(Instance::ALL);
+ 
+             // Skip over empty meshes.
+@@ -90,6 +91,7 @@ impl Mesh3DVisualizer {
+                             ),
+                             additive_tint: re_renderer::Color32::BLACK,
+                             cull_mode: mesh_entry.cull_mode,
++                            lens_warp,
+                         }
+                     }));
+ 
 diff --git a/crates/views/re_view_spatial/src/visualizers/mod.rs b/crates/views/re_view_spatial/src/visualizers/mod.rs
-index ec411c0..bfef70c 100644
+index ec411c0..39e5342 100644
 --- a/crates/views/re_view_spatial/src/visualizers/mod.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/mod.rs
 @@ -241,6 +241,7 @@ pub fn load_keypoint_connections(
      world_from_obj: glam::Affine3A,
      ent_path: &re_entity_db::EntityPath,
      keypoints: &Keypoints,
-+    lens_warp: bool,
++    lens: Option<re_renderer::LensSubdivision>,
  ) -> Result<(), ViewSystemExecutionError> {
      re_tracing::profile_function!();
  
@@ -602,52 +1566,149 @@ index ec411c0..bfef70c 100644
      // and should have warned already if there are multiple transforms.
      let mut line_batch = line_builder
          .batch("keypoint connections")
-+        .lens_warp(lens_warp)
++        .lens(lens)
          .world_from_obj(world_from_obj)
          .picking_object_id(re_renderer::PickingLayerObjectId(ent_path.hash64()));
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/points2d.rs b/crates/views/re_view_spatial/src/visualizers/points2d.rs
-index bbba83c..8125191 100644
+index bbba83c..0a5138b 100644
 --- a/crates/views/re_view_spatial/src/visualizers/points2d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/points2d.rs
 @@ -139,6 +139,7 @@ impl Points2DVisualizer {
                      world_from_obj,
                      entity_path,
                      &keypoints,
-+                    false,
++                    None,
                  )?;
              }
  
 diff --git a/crates/views/re_view_spatial/src/visualizers/points3d.rs b/crates/views/re_view_spatial/src/visualizers/points3d.rs
-index 2cf678c..f6cdb92 100644
+index 2cf678c..ef14268 100644
 --- a/crates/views/re_view_spatial/src/visualizers/points3d.rs
 +++ b/crates/views/re_view_spatial/src/visualizers/points3d.rs
-@@ -230,6 +230,10 @@ impl Points3DVisualizer {
-     ) -> Result<(), ViewSystemExecutionError> {
+@@ -231,6 +231,7 @@ impl Points3DVisualizer {
          re_tracing::profile_function!();
          let entity_path = ctx.target_entity_path;
-+        // 3D content in a 2D view goes through the view's lens (a no-op when the view has none).
-+        let lens_warp = crate::visualizers::utilities::spatial_view_kind_from_view_class(
-+            ctx.view_ctx.view_class_identifier,
-+        ) == SpaceKind::TwoD;
  
++
          // Opt-in due to the cost of CPU-sorting transparent point clouds every frame.
          let transparency_enabled = ctx
-@@ -277,6 +281,9 @@ impl Points3DVisualizer {
+             .viewer_ctx()
+@@ -258,6 +259,7 @@ impl Points3DVisualizer {
+             // with point clouds: We sent the same point cloud multiple times to the GPU (bad
+             // for memory) and render them with multiple draw calls across different batches (bad
+             // for performance).
++            let lens = ent_context.lens;
+             for (transform_index, world_from_obj) in ent_context
+                 .transform_info
+                 .target_from_instances()
+@@ -277,6 +279,9 @@ impl Points3DVisualizer {
                      .object_space_bounding_box(cpu.robust_bounds.exact)
                      .outline_mask_ids(ent_context.highlight.overall)
                      .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
-+                if lens_warp {
++                if lens.is_some() {
 +                    point_batch = point_batch.flags(re_renderer::renderer::PointCloudBatchFlags::FLAG_LENS_WARP);
 +                }
  
                  if alpha_blend {
                      point_batch = point_batch.sort_order(cpu.sort_order_cache(transform_index));
-@@ -320,6 +327,7 @@ impl Points3DVisualizer {
+@@ -320,6 +325,7 @@ impl Points3DVisualizer {
                          world_from_obj,
                          entity_path,
                          &cpu.keypoints,
-+                        lens_warp,
++                        lens,
                      )?;
                  }
+ 
+diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
+index 94b1705..cab14f2 100644
+--- a/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
++++ b/crates/views/re_view_spatial/src/visualizers/utilities/entity_iterator.rs
+@@ -5,6 +5,7 @@ use re_viewer_context::{
+     ViewSystemExecutionError, VisualizerExecutionOutput, VisualizerSystem,
+ };
+ 
++use crate::SpaceKind;
+ use crate::contexts::{
+     EntityDepthOffsets, SpatialSceneVisualizerInstructionContext, TransformTreeContext,
+ };
+@@ -48,6 +49,16 @@ where
+ 
+     let system_identifier = V::identifier();
+     let archetype_kind = spatial_view_kind_from_affinity(visualizer.affinity());
++    // 3D content in a 2D view goes through the view's camera lens, when the camera logs one.
++    let lens = (view_kind == SpaceKind::TwoD && archetype_kind == Some(SpaceKind::ThreeD))
++        .then(|| {
++            crate::lens_hook::lens_for_view(ctx, &latest_at, transforms.target_frame(), query.space_origin)
++        })
++        .filter(|lens| lens.size_model[2] != 0.0)
++        .map(|lens| {
++            let [fx, fy, cx, cy] = lens.intrinsics;
++            re_renderer::LensSubdivision::for_lens(glam::vec2(cx, cy), 0.5 * (fx + fy))
++        });
+ 
+     for (data_result, visualizer_instruction) in
+         query.iter_visualizer_instruction_for(system_identifier)
+@@ -77,6 +88,7 @@ where
+             annotations: annotations.find(entity_path),
+             highlight: query.highlights.entity_outline_mask(entity_path.hash()),
+             view_class_identifier: context_systems.view_class_identifier(),
++            lens,
+         };
+ 
+         let results = data_result.query_archetype_with_history::<A>(
+diff --git a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
+index 9a0310f..07ee3de 100644
+--- a/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
++++ b/crates/views/re_view_spatial/src/visualizers/utilities/proc_mesh_vis.rs
+@@ -223,6 +223,7 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+             .line_builder
+             .batch(self.line_batch_debug_label.clone())
+             .depth_offset(ent_context.depth_offset)
++            .lens(ent_context.lens)
+             .outline_mask_ids(ent_context.highlight.overall)
+             .picking_object_id(re_renderer::PickingLayerObjectId(entity_path.hash64()));
+ 
+@@ -303,8 +304,9 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+ 
+             if draw_solid {
+                 let store_ctx = query_context.store_ctx();
++                let lens = ent_context.lens.is_some();
+                 let Some(solid_mesh) = store_ctx.memoizer(|c: &mut proc_mesh::SolidCache| {
+-                    c.entry(proc_mesh_key, self.render_ctx)
++                    c.entry(proc_mesh_key, lens, self.render_ctx)
+                 }) else {
+                     return Err(ViewSystemExecutionError::DrawDataCreationError(Arc::new(
+                         std::io::Error::other("Failed to allocate solid mesh"),
+@@ -337,6 +339,7 @@ impl<'ctx> ProcMeshDrawableBuilder<'ctx> {
+                     } else {
+                         None
+                     },
++                    lens_warp: ent_context.lens.is_some(),
+                 });
+             }
+         }
+diff --git a/crates/views/re_view_time_series/src/error_bands.rs b/crates/views/re_view_time_series/src/error_bands.rs
+index 7418127..2d63049 100644
+--- a/crates/views/re_view_time_series/src/error_bands.rs
++++ b/crates/views/re_view_time_series/src/error_bands.rs
+@@ -104,6 +104,7 @@ pub(crate) fn build_band_draw_data(
+             outline_mask_ids: re_renderer::OutlineMaskPreference::NONE,
+             picking_layer_id: re_renderer::PickingLayerId::default(),
+             cull_mode: None,
++            lens_warp: false,
+         });
+     }
+ 
+diff --git a/crates/views/re_view_time_series/src/markers.rs b/crates/views/re_view_time_series/src/markers.rs
+index 7c118cf..d08eedd 100644
+--- a/crates/views/re_view_time_series/src/markers.rs
++++ b/crates/views/re_view_time_series/src/markers.rs
+@@ -161,6 +161,7 @@ pub fn marker_instance(
+         outline_mask_ids: OutlineMaskPreference::NONE,
+         picking_layer_id: PickingLayerId::default(),
+         cull_mode: None,
++        lens_warp: false,
+     }
+ }
  
