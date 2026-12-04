@@ -28,7 +28,7 @@ WIDE_HEIGHT: float = 360.0
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class DetNetAugment:
-    """Augmentation of cached DetNet batches; off by default (the paper applies intensity scaling only)."""
+    """Augmentation of the Rerun stream's DetNet batches; off by default (the paper applies intensity scaling only)."""
 
     enabled: bool = False
     geometric_probability: float = 0.7
@@ -67,7 +67,7 @@ def _uniform(generator: torch.Generator, shape: tuple[int, ...], low: float, hig
 
 def augment_detnet(batch: DetNetBatch, points: Float32[Tensor, "b 2 21 2"], in_front: Bool[Tensor, "b 2 21"],
                    settings: DetNetAugment, generator: torch.Generator) -> DetNetBatch:
-    """Apply ``settings`` to one batch; ``points``/``in_front`` are the batch's net-frame keypoints (the cache stores them)."""
+    """Apply ``settings`` to one batch; ``points``/``in_front`` are the batch's net-frame keypoints."""
     device: torch.device = batch.pooled.device
     b: int = batch.pooled.shape[0]
     centre: Float32[Tensor, "2"] = torch.tensor([NET_WIDTH / 2, NET_HEIGHT / 2], device=device)

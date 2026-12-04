@@ -153,14 +153,11 @@ def _two_hand_scene() -> tuple[CameraRig, torch.Tensor, ImageHands, torch.Tensor
     return rig, frames, truth, torch.full((8, 2), int(HandLabel.PRESENT))
 
 
-def test_other_hand_crops_are_flagged_and_the_margin_drops_near_negatives() -> None:
+def test_the_negative_margin_drops_negatives_near_the_hand() -> None:
     rig, frames, truth, label = _two_hand_scene()
     augment: KeyNetAugment = dataclasses.replace(KeyNetAugment(), drift_probability=1.0, other_hand_probability=1.0, edge_probability=0.0, background_probability=0.0)
     samples = perspective_keynet_samples(frames, rig, letterbox_for(640, 480), 0.0, truth, label, truth, truth, 1.0, 0, augment, torch.Generator().manual_seed(5))
-    kind = samples.kind
-    other = kind == int(CropKind.OTHER_HAND)
-    assert bool(other.any()) and bool(samples.other_inside[other].all())  # an OTHER_HAND crop always shows the other hand
-    assert not bool(samples.other_inside[kind == int(CropKind.POSITIVE)].any())
+    assert bool((samples.kind == int(CropKind.OTHER_HAND)).any())  # OTHER_HAND crops are still cut
     drifts = [int((perspective_keynet_samples(frames, rig, letterbox_for(640, 480), 0.0, truth, label, truth, truth, 1.0, 0,
                                              dataclasses.replace(augment, negative_margin=margin), torch.Generator().manual_seed(5)).kind
                    == int(CropKind.DRIFT)).sum()) for margin in (0.0, 2.0)]

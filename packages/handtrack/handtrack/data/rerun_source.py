@@ -32,7 +32,6 @@ from torch import Tensor
 
 from handtrack.data.augment import DetNetAugment, augment_detnet
 from handtrack.data.batches import DetNetBatch
-from handtrack.data.cache import CENTRE_MARGIN, MAX_CIRCLE_RADIUS
 from handtrack.data.catalog import (
     UPRIGHT_TURNS,
     hand_timeline,
@@ -76,6 +75,13 @@ class SourceSpec:
     """coco133 only: a hand is trusted when its ``scores:pred_score_quality`` reaches this (None: the dataset has no score)."""
     quarter_turns: tuple[int, ...] | None = None
     """Clockwise quarter turns per camera before the letterbox (``catalog.UPRIGHT_TURNS``); None: the legacy letterbox."""
+
+
+MAX_CIRCLE_RADIUS: float = 0.5
+"""Largest usable target radius, in image widths. A few SHOW3D hands right at a fisheye lens project to circles tens of image
+widths wide (radius up to 33); in the squared circle loss one of them outweighs millions of ordinary targets."""
+CENTRE_MARGIN: float = 0.5
+"""How far outside the image, in image widths/heights, a target centre may lie."""
 
 
 DATASET_SPECS: dict[str, tuple[tuple[str, ...], CatalogCodecName, LabelKind, int, float | None]] = {
@@ -524,7 +530,7 @@ def _samples(spec: SourceSpec, nets: list[Tensor], rows: list[tuple[FrameLabels,
 
 
 def training_finish(augment: DetNetAugment, intensity_range: tuple[float, float] = (0.6, 1.4)):
-    """``EchoStream`` finish for training: circle sanity, intensity scaling and the GPU augmentation, as the cache path did."""
+    """``EchoStream`` finish for training: circle sanity, intensity scaling and the GPU augmentation."""
 
     def finish(samples: DetNetSamples, generator: torch.Generator) -> DetNetBatch:
         centre: Float32[Tensor, "b 2 2"] = samples.circle[..., :2]
