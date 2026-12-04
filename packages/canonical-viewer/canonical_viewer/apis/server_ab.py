@@ -79,6 +79,10 @@ class Battery:
     def __post_init__(self) -> None:
         if len(self.window) != 2 or self.window[0] > self.window[1]:
             raise ValueError(f"window must be [start, end] with start <= end, got {self.window}")
+        if not self.latest_at or not self.contents or not self.fetch_include:
+            raise ValueError("latest_at, contents and fetch_include must not be empty")
+        if self.sample_step < 1 or self.sample_size < 1:
+            raise ValueError(f"sample_step and sample_size must be 1 or more, got {self.sample_step} and {self.sample_size}")
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
@@ -89,6 +93,10 @@ class Layer:
     name: str
     files: list[Path]
     """.rrd files, one per segment."""
+
+    def __post_init__(self) -> None:
+        if not self.files:
+            raise ValueError(f"layer {self.name} has no files")
 
 
 @serde(type_check=coerce, deny_unknown_fields=True)
@@ -108,6 +116,11 @@ class Inputs:
     """What the A/B registers and queries (a hand-written TOML file, or `write_synthetic`)."""
 
     datasets: list[Dataset]
+
+    def __post_init__(self) -> None:
+        names: list[str] = [dataset.name for dataset in self.datasets]
+        if not names or len(set(names)) != len(names) or any(not dataset.layers for dataset in self.datasets):
+            raise ValueError(f"inputs need one or more datasets with unique names, each with layers: {names}")
 
 
 @serde(deny_unknown_fields=True)
@@ -148,8 +161,11 @@ class Report:
     """The A/B's JSON output."""
 
     runs: list[Run]
-    differences: list[str]
-    """`<run>: <query>` for every query that differs from the first A run; empty when the A/B passes."""
+    stock_differences: list[str]
+    """`<run>: <query>` for each query of a later A run that differs from the first A run: the battery is not
+    deterministic, and the A/B proves nothing."""
+    patched_differences: list[str]
+    """`<run>: <query>` for each query of a B run that differs from the first A run: the patches change a result."""
     summary: list[str]
     """Markdown table: metric, A and B as median [min..max], change of the medians."""
 
@@ -213,16 +229,20 @@ def start_server(binary: Path, log: Path) -> Server:
     url: str = f"rerun+http://127.0.0.1:{port}"
     with log.open("wb") as out:
         process = subprocess.Popen([binary, "server", "--host", "127.0.0.1", "--port", str(port)], stdout=out, stderr=out)
+    server = Server(process=process, url=url)
     deadline: float = time.monotonic() + 60.0
-    while True:
-        try:
-            CatalogClient(url).datasets()
-            return Server(process=process, url=url)
-        except ConnectionError as error:
-            if process.poll() is not None or time.monotonic() > deadline:
-                stop_server(Server(process=process, url=url))
-                raise RuntimeError(f"{binary} server did not answer:\n{log.read_text()[-2000:]}") from error
-            time.sleep(0.2)
+    try:
+        while True:
+            try:
+                CatalogClient(url).datasets()
+                return server
+            except ConnectionError as error:
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"{binary} server did not answer:\n{log.read_text()[-2000:]}") from error
+                time.sleep(0.2)
+    except BaseException:  # also Ctrl-C: the caller never gets the server, so stop it here
+        stop_server(server)
+        raise
 
 
 def stop_server(server: Server) -> None:
@@ -265,15 +285,23 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _field_repr(field: pa.Field) -> str:
+    """Name, type, nullability and metadata (as sorted pairs: Rust hash maps order it per process), nested fields too."""
+    children: list[str] = [_field_repr(field.type.field(i)) for i in range(field.type.num_fields)]
+    return repr((field.name, str(field.type), field.nullable, sorted((field.metadata or {}).items()), children))
+
+
 def _schema_digest(schema: pa.Schema) -> str:
-    """Field order, names, types, nullability; metadata as sorted pairs (Rust hash maps order it per process)."""
-    fields: list[str] = [repr((f.name, str(f.type), f.nullable, sorted((f.metadata or {}).items()))) for f in schema]
-    return _sha256(repr((fields, sorted((schema.metadata or {}).items()))))
+    """Every field in order, and the schema metadata as sorted pairs."""
+    return _sha256(repr(([_field_repr(f) for f in schema], sorted((schema.metadata or {}).items()))))
 
 
 def _row_hashes(table: pa.Table) -> list[str]:
-    """One hash per row, from its Python values in column order (float repr is exact), in server order."""
-    return [_sha256(repr(list(row.values()))) for batch in table.to_batches(max_chunksize=4096) for row in batch.to_pylist()]
+    """One hash per row, from its Python values by column position (float repr is exact), in server order."""
+    hashes: list[str] = []
+    for batch in table.to_batches(max_chunksize=4096):
+        hashes.extend(_sha256(repr(row)) for row in zip(*(column.to_pylist() for column in batch.columns), strict=True))
+    return hashes
 
 
 def _set_result(table: pa.Table) -> QueryResult:
@@ -467,9 +495,9 @@ def summarize(runs: list[Run]) -> list[str]:
     for metric in per_side["A"][0]:
         a: list[float] = [m[metric] for m in per_side["A"]]
         b: list[float] = [m[metric] for m in per_side["B"]]
-        change: float = (statistics.median(b) / statistics.median(a) - 1.0) * 100.0
+        change: str = f"{(statistics.median(b) / statistics.median(a) - 1.0) * 100.0:+.1f} %" if statistics.median(a) else "n/a"
         lines.append(
-            f"| {metric} | {statistics.median(a):,.2f} [{min(a):,.2f}..{max(a):,.2f}] | {statistics.median(b):,.2f} [{min(b):,.2f}..{max(b):,.2f}] | {change:+.1f} % |"
+            f"| {metric} | {statistics.median(a):,.2f} [{min(a):,.2f}..{max(a):,.2f}] | {statistics.median(b):,.2f} [{min(b):,.2f}..{max(b):,.2f}] | {change} |"
         )
     return lines
 
@@ -507,13 +535,15 @@ def main(config: Config) -> None:
         for side, binary in (("A", config.stock), ("B", config.patched)):
             print(f"run {side}{i}: {binary}", flush=True)
             runs.append(measure(side, binary, inputs, config.out_dir / f"server-{side}{i}.log"))
-    differences: list[str] = [
-        f"{run.side}{i // 2}: {name}" for i, run in enumerate(runs[1:], start=1) for name in compare(runs[0].queries, run.queries)
-    ]
-    report = Report(runs=runs, differences=differences, summary=summarize(runs))
+    labelled: list[tuple[str, Run]] = [(f"{run.side}{i // 2}", run) for i, run in enumerate(runs)]
+    stock: list[str] = [f"{label}: {name}" for label, run in labelled[1:] if run.side == "A" for name in compare(runs[0].queries, run.queries)]
+    patched: list[str] = [f"{label}: {name}" for label, run in labelled if run.side == "B" for name in compare(runs[0].queries, run.queries)]
+    report = Report(runs=runs, stock_differences=stock, patched_differences=patched, summary=summarize(runs))
     (config.out_dir / "report.json").write_text(to_json(report) + "\n")
     (config.out_dir / "summary.md").write_text("\n".join(report.summary) + "\n")
     print("\n".join(report.summary))
-    print(f"{len(runs[0].queries)} queries per run, {len(runs)} runs, {len(differences)} differences" + "".join(f"\n  {d}" for d in differences))
-    if differences:
+    print(f"{len(runs[0].queries)} queries per run, {len(runs)} runs")
+    print(f"stock against stock: {len(stock)} differences" + "".join(f"\n  {d}" for d in stock))
+    print(f"patched against stock: {len(patched)} differences" + "".join(f"\n  {d}" for d in patched))
+    if stock or patched:
         raise SystemExit(1)

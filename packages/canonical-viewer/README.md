@@ -213,7 +213,7 @@ server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the s
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
 registration by 56 % (1,350 files: 1,289 to 562 MB), with identical query results. Registration takes 7-12 % more CPU
 (0.1-0.2 ms per file) on four of the five measured layers. On the A/B's default synthetic input (200 files x 1,000
-chunks), the heap per chunk is 3,240 B on stock and 1,424 B on `rerun-canonical server`.
+chunks), the heap per chunk is 3,240 B on stock and about 1,425 B on `rerun-canonical server`.
 
 **TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
 carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
