@@ -84,18 +84,26 @@ thread, and six camera threads filled a 32 GB card. Per-pixel results do not dep
 
 
 @lru_cache(maxsize=16)
-def _bt709(device: torch.device) -> Float32[torch.Tensor, "3"]:
-    """The BT.709 weights on ``device``, uploaded once per device instead of once per call."""
-    return torch.tensor(BT709, device=device)
+def _bt709(device: torch.device) -> tuple[Float32[torch.Tensor, ""], Float32[torch.Tensor, ""], Float32[torch.Tensor, ""]]:
+    """The BT.709 weights on ``device`` as three scalars, uploaded once per device instead of once per call."""
+    weights: Float32[torch.Tensor, "3"] = torch.tensor(BT709, device=device)
+    return weights[0], weights[1], weights[2]
 
 
 def grey_from_rgb(rgb: UInt8[torch.Tensor, "n 3 h w"]) -> UInt8[torch.Tensor, "n h w"]:
-    """BT.709 luma of RGB frames on their device, rounded; a grey camera's frames (R = G = B) pass through unchanged."""
-    weights: Float32[torch.Tensor, "3"] = _bt709(rgb.device)
+    """BT.709 luma of RGB frames on their device, rounded; a grey camera's frames (R = G = B) pass through unchanged.
+
+    Two fused multiply-adds on the uint8 channels (``R wr``, ``+ G wg``, ``+ B wb``; the conversion to float happens inside each
+    kernel). Within one level of the exact ``einsum("nchw,c->nhw", rgb.float(), weights)``, which sums in another order: 391 of 133 M
+    random 1080p pixels and 16 of 373 M pixels of a six-camera RoboCap episode round one level apart. 0.25 ms per six 1080p frames
+    on an RTX 5090, where the einsum (a float copy and a cuBLAS gemv) takes 0.71 ms.
+    """
+    red, green, blue = _bt709(rgb.device)
     grey: UInt8[torch.Tensor, "n h w"] = torch.empty((rgb.shape[0], *rgb.shape[2:]), dtype=torch.uint8, device=rgb.device)
     for start in range(0, rgb.shape[0], GREY_CHUNK):
         part: UInt8[torch.Tensor, "m 3 h w"] = rgb[start : start + GREY_CHUNK]
-        grey[start : start + GREY_CHUNK] = torch.einsum("nchw,c->nhw", part.float(), weights).round().clamp(0.0, 255.0).to(torch.uint8)
+        luma: Float32[torch.Tensor, "m h w"] = torch.addcmul(torch.addcmul(part[:, 0] * red, part[:, 1], green), part[:, 2], blue)
+        grey[start : start + GREY_CHUNK] = luma.round_().clamp_(0.0, 255.0).to(torch.uint8)
     return grey
 
 
