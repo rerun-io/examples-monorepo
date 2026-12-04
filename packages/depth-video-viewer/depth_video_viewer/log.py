@@ -8,10 +8,11 @@ recording works in both viewers. Out-of-tree scaffolding: a generated SDK archet
 
 from dataclasses import dataclass
 
-import numpy as np
 import rerun as rr
 from jaxtyping import Int64
 from numpy import ndarray
+
+from depth_video_viewer.encode import LinearCodes, LogCodes
 
 ARCHETYPE = "rerun.archetypes.DepthVideoStream"
 
@@ -25,21 +26,29 @@ def _described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedCompone
 class DepthVideoProperties:
     """The static part of a `DepthVideoStream`: how decoded codes map to depth and color."""
 
-    meter: float
-    """Decoded codes per meter. For codes in units of `u` millimetres this is `1000 / u`."""
+    codes: LinearCodes | LogCodes
+    """How codes map to depth: `meter` for linear codes; `use_log`, `depth_min`, `depth_max` (metres) for log codes."""
     colormap: rr.components.Colormap | None = None
     """The viewer uses Rerun's depth colormap without it."""
     depth_range: tuple[float, float] | None = None
-    """Visible range in codes; the viewer uses [0, 2^bit_depth - 1] without it."""
+    """Visible range in decoded units: codes for linear codes (default [0, 2^bit_depth - 1]), metres for log codes
+    (default [depth_min, depth_max])."""
     point_fill_ratio: float | None = None
 
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
     """Codec (AV1) and the depth properties, to log once with `static=True`."""
-    batches = [
-        _described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
-        _described(rr.components.DepthMeterBatch([props.meter]), "meter"),
-    ]
+    batches = [_described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec")]
+    match props.codes:
+        case LinearCodes(meter=meter):
+            batches.append(_described(rr.components.DepthMeterBatch([meter]), "meter"))
+        case LogCodes(depth_min=depth_min, depth_max=depth_max):
+            # Scalar is float64, so the viewer decodes with exactly the range the encoder used.
+            batches += [
+                _described(rr.components.BoolBatch([True]), "use_log"),
+                _described(rr.components.ScalarBatch([depth_min]), "depth_min"),
+                _described(rr.components.ScalarBatch([depth_max]), "depth_max"),
+            ]
     if props.colormap is not None:
         batches.append(_described(rr.components.ColormapBatch([props.colormap]), "colormap"))
     if props.depth_range is not None:
@@ -63,10 +72,12 @@ def log_depth_video(
     """
     if len(samples) != len(times_ns):
         raise ValueError(f"{len(samples)} samples for {len(times_ns)} timestamps")
-    if (np.diff(times_ns) < 0).any():
+    if (times_ns[1:] < times_ns[:-1]).any():
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
-    if not props.meter > 0:
-        raise ValueError(f"meter must be positive, got {props.meter}")
+    if any(len(s) == 0 for s in samples):
+        raise ValueError("a zero-byte sample: the viewer cannot decode it (an empty batch, not an empty sample, clears)")
+    if isinstance(props.codes, LinearCodes) and not props.codes.meter > 0:
+        raise ValueError(f"meter must be positive, got {props.codes.meter}")
     rr.log(entity, static_components(props), static=True, recording=recording)
     sample = _described(rr.components.VideoSampleBatch(samples), "sample")
     rr.send_columns(

@@ -8,9 +8,12 @@
 //! as for `VideoStream`:
 //! - `codec` (required): only AV1 decodes at full bit depth here;
 //! - `sample`: one AV1 temporal unit per frame, no B-frames;
-//! - `meter`: decoded units per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
+//! - `meter`: linear codes per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
+//! - `use_log` (`Bool`): the codes are log codes (`crate::codes`) over `depth_min` to `depth_max` (`Scalar`, metres);
+//!   `meter` is then unused. Without it the codes are linear, as in older recordings;
 //! - `colormap` (default: Rerun's depth colormap);
-//! - `depth_range`: visible range in decoded units (default `[0, 2^bit_depth - 1]`);
+//! - `depth_range`: visible range in decoded units: codes for linear codes (default `[0, 2^bit_depth - 1]`), metres
+//!   for log codes (default `[depth_min, depth_max]`);
 //! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size.
 
 use re_viewer::external::re_sdk_types::{
@@ -26,16 +29,22 @@ pub enum Field {
     Codec,
     Sample,
     Meter,
+    UseLog,
+    DepthMin,
+    DepthMax,
     Colormap,
     DepthRange,
     PointFillRatio,
 }
 
 impl Field {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Codec,
         Self::Sample,
         Self::Meter,
+        Self::UseLog,
+        Self::DepthMin,
+        Self::DepthMax,
         Self::Colormap,
         Self::DepthRange,
         Self::PointFillRatio,
@@ -47,6 +56,9 @@ impl Field {
             Self::Codec => ("codec", components::VideoCodec::name()),
             Self::Sample => ("sample", components::VideoSample::name()),
             Self::Meter => ("meter", components::DepthMeter::name()),
+            Self::UseLog => ("use_log", components::Bool::name()),
+            Self::DepthMin => ("depth_min", components::Scalar::name()),
+            Self::DepthMax => ("depth_max", components::Scalar::name()),
             Self::Colormap => ("colormap", components::Colormap::name()),
             Self::DepthRange => ("depth_range", components::ValueRange::name()),
             Self::PointFillRatio => ("point_fill_ratio", components::FillRatio::name()),

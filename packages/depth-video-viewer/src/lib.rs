@@ -4,6 +4,7 @@
 //! The archetype, decoder and visualizer are out-of-tree scaffolding for checking depth as video end to end;
 //! they are deleted once `DepthVideoStream` ships in Rerun.
 mod archetype;
+mod codes;
 mod decoder;
 mod visualizer;
 
@@ -77,7 +78,10 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect();
             assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
-            assert!(ids.len() > 10, "built-in spatial visualizers remain");
+            assert!(
+                ids.contains(&"DepthImage".into()),
+                "the stock depth visualizer remains"
+            );
         }
     }
 }

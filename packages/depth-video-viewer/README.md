@@ -17,26 +17,31 @@ and the evidence stay here.
 
 Stock Rerun keeps only 8 bits of 10-bit AV1 luma: rav1d decodes 10-bit streams in every build, and `re_video` then
 right-shifts the samples to 8 bits (`decode/av1.rs:295-297`, TODO #7594). This extension decodes with the same crate
-(`re_rav1d`) and copies the Y plane as is, so every 10-bit code comes back exact. The codes then go through the same public upload
+(`re_rav1d`) and copies the Y plane as is, so every 10-bit code comes back exact. Linear codes then go through the same public upload
 as `DepthImage` (`gpu_bridge::image_to_gpu`, an `R16Uint` texture), so the pixels equal those of a PNG
-`EncodedDepthImage` of the same codes.
+`EncodedDepthImage` of the same codes; log codes become metres first and upload as an `F32` depth image.
 
 ## Use
 
 `rerun-canonical` draws `DepthVideoStream` (`pixi run -e canonical-viewer --frozen rerun-canonical -- recording.rrd`).
 `tests/test_viewer_pixels.py` (`pixi run -e depth-video-viewer-dev --frozen tests-golden`) checks that it draws the
-video pixel-identical to a PNG `EncodedDepthImage` of the same codes, in 2D, as a 3D cloud and beside gsplat splats.
+video pixel-identical to stock Rerun drawing the same depths, in 2D, as a 3D cloud and beside gsplat splats, for linear
+codes (against a PNG `EncodedDepthImage` of the codes) and log codes (against an `F32` `DepthImage` of their float64
+decode).
 
 Log from Python with the stock rerun-sdk (`depth_video_viewer/log.py`, `encode.py`):
 
 ```python
-from depth_video_viewer.encode import encode_av1, to_codes
+from depth_video_viewer.encode import LinearCodes, encode_av1, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 codes, unit_mm = to_codes(depth_mm)  # (n, h, w) uint16 mm -> linear 10-bit codes and their unit
 samples = encode_av1(codes, gop=10)  # one AV1 temporal unit per frame
-log_depth_video("world/cam/pinhole/depth_video", samples, times_ns, DepthVideoProperties(meter=1000.0 / unit_mm))
+log_depth_video("world/cam/pinhole/depth_video", samples, times_ns, DepthVideoProperties(LinearCodes(1000.0 / unit_mm)))
 ```
+
+Log codes instead: `log = LogCodes(depth_min=..., depth_max=...)` (metres), `codes = to_log_codes(depth_m, log)` and
+`DepthVideoProperties(log)`.
 
 `tools/make_comparison_rrd.py` builds a test recording from a published millimetre depth layer: raw uint16 mm
 (`DepthImage`), the PNG layer as published and the `DepthVideoStream`, with a per-pixel error map |video - raw| in mm
@@ -47,9 +52,11 @@ as 16-bit PNG (`depth_codes_png`), which the viewer must draw pixel-identical to
 ## The archetype
 
 `DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 only), `sample`
-(`VideoSample`, one temporal unit per frame), `meter` (`DepthMeter`, codes per meter; default 1000), `colormap`
-(default: Rerun's depth colormap), `depth_range` (`ValueRange` in codes; default `[0, 2^bit_depth - 1]`) and `point_fill_ratio`
-(`FillRatio`). The descriptors are those of the in-tree prototype, `rerun.archetypes.DepthVideoStream` /
+(`VideoSample`, one temporal unit per frame), `meter` (`DepthMeter`, codes per meter; default 1000), `use_log`
+(`Bool`) with `depth_min` and `depth_max` (`Scalar`, metres) for log codes, `colormap` (default: Rerun's depth
+colormap), `depth_range` (`ValueRange` in decoded units: codes for linear codes, default `[0, 2^bit_depth - 1]`;
+metres for log codes, default `[depth_min, depth_max]`) and `point_fill_ratio` (`FillRatio`). A recording without
+`use_log` is read as linear codes. The descriptors are those of the in-tree prototype, `rerun.archetypes.DepthVideoStream` /
 `DepthVideoStream:<field>`, so one recording works in both viewers.
 
 Encoding (`encode.py`): libaom with `lossless=1`, so every code comes back exact; a fast `realtime` preset
@@ -57,6 +64,13 @@ Encoding (`encode.py`): libaom with `lossless=1`, so every code comes back exact
 `-keyint_min`, default 10), so a seek decodes at most that many samples; `gray10le` input in full range, so no
 limited-range scaling touches the codes. Codes are linear in depth with a per-recording unit, `meter = 1000 / unit_mm`;
 code 0 means no depth, so depths below half a unit are rejected (`to_codes`).
+
+Log codes (`LogCodes`, an option) follow LeRobot's depth quantizer (`lerobot.datasets.depth_utils`, shift 0) at 10
+bits, with code 0 kept for no depth: with `a = ln(depth_min)` and `b = ln(depth_max)`, depth `d` gets code
+`1 + rint(1022 (ln d - a) / (b - a))`, so the step is a fixed fraction of depth. The viewer decodes them on the CPU
+through a table of the 1024 depths computed in float64 and rounded once to `f32` (`src/codes.rs`; its test checks
+values printed by the Python reference): Rerun's depth shaders only scale samples linearly, and WGSL's `exp` is not
+exact.
 
 ## Decoding and seeking
 
@@ -114,17 +128,45 @@ Decode time per frame, steady state:
 
 Every web run decoded exact codes.
 
+### Log against linear codes
+
+2026-11-30, lossless libaom, 10 bits, the same frames each way; error against the source, p99 / RMS mm, and kB per
+frame. Data: ARKitScenes 47115416 `arkit_depth` (1,499 frames, 256x192, 1.4-6.1 m p1-p99), HO-Cap subject_5
+20231027_112303 one camera (300 frames, 640x480, 0.5-2.0 m), `lerobot/outdoor-depth` (181 frames, 1280x720, 1.2-14 m),
+and 600 frames of `CarolinePascal/depth_dataset_video_20260628_201813` (640x480, 0.26-1.6 m; its LeRobot 12-bit log
+HEVC decoded to metres with its `info.json` parameters, then re-encoded). Rows and scripts: NAS scratch
+`depth-video-log/results/`.
+
+| Data | linear (unit = max / 1023) | log, the clip's own min-max | log, fixed 0.1-20 m |
+|---|--:|--:|--:|
+| ARKitScenes | **4.7 / 2.7**, 11.7 kB | 4.6 / 1.9, 13.2 kB | 10.0 / 4.1, 10.5 kB |
+| HO-Cap | **1.0 / 0.6**, 33.7 kB | 1.5 / 0.6, 33.5 kB | 4.8 / 1.9, 26.1 kB |
+| LeRobot outdoor | **15.7 / 9.3**, 247 kB | 17.1 / 5.3, 320 kB | 28 / 24, 307 kB |
+| LeRobot table-top | 4.8 / 2.7, **33.2 kB** | **2.0 / 0.8**, 67.8 kB | 3.2 / 1.0, 65.1 kB |
+
+Log codes over the clip's own range halve the error near the camera (HO-Cap below 1 m: 0.4-0.8 mm against 1.0 mm;
+table-top below 0.5 m: 1.0 against 4.9 mm) and raise it far away (up to 1.9x), and they cost size on noisy sensors (2x on the
+table-top data). They do not beat linear codes overall, so linear stays the default and log codes are an option for
+near-range work. A fixed range has a larger error than the clip's own on every dataset (and LeRobot's own 10 m end clamps 4.6 %
+of the outdoor pixels).
+
+NVENC and NVDEC (RTX 5090, driver 580): `av1_nvenc` has no lossless mode (the driver rejects `-tune lossless` and
+QP 0); at QP 1 it changes 4-15 % of the codes, by up to 19, and turns holes into small codes, which become false points
+at the camera. NVDEC (`av1_cuvid`) decodes libaom streams to exactly the encoded codes, as rav1d does. For speed, libaom
+lossless encodes HO-Cap's 8 cameras of 640x480 at 683 frames/s together on 32 cores, 2.8x realtime.
+
 ## TODO: 12-bit and log codes (LeRobot depth)
 
 LeRobot (v0.6.0+) stores depth as lossless 12-bit gray video (`gray12le`, HEVC by default, AV1 optional) with log
 codes: `log(d + 3.5 m)` over 0.01-10 m, parameters in `meta/info.json`. Reading it needs:
 
 - [ ] Prove `re_rav1d` decodes 12-bit gray AV1 (profile 2) with exact codes, native and wasm.
-- [ ] Add a code mode to the archetype: linear (`meter`, today) or log (`min`, `max`, `shift`), decoded in the shader.
+- [x] Add a code mode to the archetype: linear (`meter`) or log (`depth_min`, `depth_max`), decoded on the CPU. Add
+      `shift` with the LeRobot reader.
 - [ ] A LeRobot reader: `videos/observation.images.*_depth` + `info.json` to `DepthVideoStream`. HEVC is transcoded
       at ingest to AV1 12-bit lossless with the same codes (no exact HEVC decode on the web).
-- [ ] Measure 10-bit linear, 12-bit linear and 12-bit log on the same frames (size, error in mm, decode time; native
-      and iPad), then choose the default for our own encodes. `encode.py` already uses libaom, which writes 12-bit.
+- [x] Measure 10-bit linear and log on the same frames and choose the default: linear (above).
+- [ ] 12-bit linear and log, and decode time of log codes on iPad (the `F32` upload doubles the texture bytes).
 
 Test data: [`CarolinePascal/depth_dataset_video_20260628_201813`](https://huggingface.co/datasets/CarolinePascal/depth_dataset_video_20260628_201813)
 (LeRobot's default format, 640x480, 3,191 frames) and [`lerobot/outdoor-depth`](https://huggingface.co/datasets/lerobot/outdoor-depth)
