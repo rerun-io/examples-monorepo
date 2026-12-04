@@ -56,19 +56,20 @@ def frames() -> UInt8[Tensor, "n 1080 1920 3"]:
     return torch.stack(images).contiguous()
 
 
-def _exact_grey(frames: UInt8[Tensor, "n h w 3"]) -> Float32[Tensor, "n h w"]:
-    """The exact BT.709 grey (one einsum, rounded), 12 frames at a time to stay small on a 12 GB card."""
+def _exact_grey(frames: UInt8[Tensor, "n h w 3"]) -> UInt8[Tensor, "n h w"]:
+    """The exact BT.709 grey (one einsum, rounded), 12 frames at a time and kept in uint8 to stay small on a 12 GB card."""
     from simplecv.ops.gpu_image import BT709
 
     weights: Tensor = torch.tensor(BT709, device=frames.device)
     rgb: Tensor = frames.permute(0, 3, 1, 2)
-    return torch.cat([torch.einsum("nchw,c->nhw", rgb[s : s + 12].float(), weights).round().clamp(0.0, 255.0) for s in range(0, len(rgb), 12)])
+    return torch.cat([torch.einsum("nchw,c->nhw", rgb[s : s + 12].float(), weights).round().clamp(0.0, 255.0).to(torch.uint8)
+                      for s in range(0, len(rgb), 12)])
 
 
 def _two_step_input(frames: UInt8[Tensor, "n 1080 1920 3"]) -> Float32[Tensor, "n 1 120 160"]:
     """The input DetNet was trained and measured on before: the exact BT.709 grey, antialiased bilinear to 640 x 360 rounded to uint8, the bars,
     then the rounded 4 x 4 mean."""
-    grey: Tensor = _exact_grey(frames)[:, None]
+    grey: Tensor = _exact_grey(frames)[:, None].float()
     resized: Tensor = F.interpolate(grey, size=(360, 640), mode="bilinear", antialias=True, align_corners=False).round()
     return (F.avg_pool2d(F.pad(resized, (0, 0, 60, 60)), 4).round() / 255.0).contiguous()
 
@@ -80,12 +81,13 @@ def test_the_pooled_input_is_within_the_measured_levels_of_the_two_step_input(fr
     from posekit.models.detnet import detnet_input, fit_for
 
     # The grey is BT.709 within one level of the exact einsum (16 of 373 M pixels on this episode).
-    grey_difference: Tensor = (grey_from_rgb(frames.permute(0, 3, 1, 2)).float() - _exact_grey(frames)).abs()
+    grey_difference: Tensor = (grey_from_rgb(frames.permute(0, 3, 1, 2)).int() - _exact_grey(frames).int()).abs()
     assert float(grey_difference.max()) <= 1.0 and int((grey_difference > 0).sum()) <= 1e-6 * grey_difference.numel()
     difference: Tensor = (detnet_input(frames, fit_for(1920, 1080, 0)) - _two_step_input(frames)).abs() * 255.0
     assert float(difference.max()) <= 7.0 + 1e-3
     assert float(torch.quantile(difference.flatten()[::7], 0.99)) <= 2.0 + 1e-3
     assert float(difference.mean()) <= 0.25
+    torch.cuda.empty_cache()  # the TensorRT tests allocate outside torch's cache on a 12 GB card
 
 
 def test_the_boxes_on_the_pooled_input_match_the_boxes_on_the_two_step_input(frames: Tensor) -> None:
