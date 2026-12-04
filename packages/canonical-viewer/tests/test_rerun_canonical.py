@@ -14,6 +14,6 @@ def test_version_is_the_sdk_release(canonical_viewer: Path) -> None:
     assert version.split()[1] == rr.__version__, version
 
 
-@pytest.mark.parametrize("command", [["mcp", "--help"], ["rrd", "--help"], ["--help"]])
+@pytest.mark.parametrize("command", [["mcp", "--help"], ["rrd", "--help"], ["server", "--help"], ["--help"]])
 def test_stock_subcommands_exist(canonical_viewer: Path, command: list[str]) -> None:
     subprocess.run([canonical_viewer, *command], check=True, capture_output=True, timeout=60)
