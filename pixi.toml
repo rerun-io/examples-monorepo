@@ -914,7 +914,7 @@ PACKAGE_DIR = "packages/mv-api"
 [feature.mv-api-catalog.tasks.mv-api-catalog-prediction-layer]
 cmd = "python tools/apps/catalog_prediction_layer.py"
 cwd = "packages/mv-api"
-description = "Generate and register the catalog-native MVAPI COCO133 prediction layer (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 assembly101)"
+description = "Generate and register the catalog-native MVAPI COCO133 prediction layer (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 --catalog-name assembly101 assembly101)"
 
 [feature.mv-api-catalog.tasks.mv-api-catalog-tests]
 cmd = "python -m pytest -q tests/test_catalog_prediction_layer.py"
@@ -951,7 +951,7 @@ PACKAGE_DIR = "packages/mv-api"
 [feature.mv-api-catalog-register-mac.tasks.mv-api-catalog-register]
 cmd = "python tools/apps/register_catalog_with_predictions.py"
 cwd = "packages/mv-api"
-description = "Register existing prediction RRD layers into a running catalog on macOS (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 assembly101)"
+description = "Register existing prediction RRD layers into a running catalog on macOS (needs a running catalog: simplecv-catalog-serve + dataforge-register --catalog-url rerun+http://127.0.0.1:9988 --catalog-name assembly101 assembly101)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # sam3-rerun

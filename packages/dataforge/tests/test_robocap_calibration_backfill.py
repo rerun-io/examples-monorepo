@@ -93,7 +93,7 @@ def test_registration_restores_saved_sensor_metadata_after_a_catalog_restart(tmp
     with rr.server.Server() as server:
         register(RegisterConfig(catalog_url=server.url()))
         client: CatalogClient = server.client()
-        entry: DatasetEntry = client.get_dataset("robocap")
+        entry: DatasetEntry = client.get_dataset("dataforge-robocap")
         table = entry.filter_contents(["/world/rig_00/imu_00"]).reader(index=None).to_arrow_table()
         assert table["/world/rig_00/imu_00:applied_time_shift_ns"].to_pylist() == [[-14_902_432]]
 

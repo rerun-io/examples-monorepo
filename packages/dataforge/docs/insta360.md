@@ -9,7 +9,7 @@
 
 - Local device captures from Insta360 dual-fisheye cameras (the X4 Air and the X5 have device profiles). There is
   no upstream release and no download: copy the camera's `.insv` clips into `--root`.
-- Catalog name `insta360`. Each `.insv` clip directly in `--root` is one sequence, named by its file stem. A two-file
+- Catalog name `dataforge-insta360`. Each `.insv` clip directly in `--root` is one sequence, named by its file stem. A two-file
   clip (lens 0 in `…_00_…`, lens 1 in `…_10_…`) is one sequence, named by its `_00_` file.
 - The base is the chunk stream of `insta360_io.InsvReader` (`packages/insta360-io`): the cameras, the exposure and the
   IMU as the reader gives them. dataforge re-encodes each lens to AV1 at most 1920 pixels wide

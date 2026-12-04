@@ -76,7 +76,7 @@ class TumViConfig(AslConfig):
     """TUM-VI: hardware-synchronized fisheye stereo, a 200 Hz IMU and motion-capture ground truth (raw ASL tree)."""
 
     command: ClassVar[str] = "tum-vi"
-    """Registry key, CLI subcommand and catalog dataset."""
+    """Registry key and CLI subcommand."""
     layout: ClassVar[AslLayout] = TUMVI
     """TUM-VI's calibration, ground truth and world."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "tum-vi")

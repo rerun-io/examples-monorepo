@@ -62,7 +62,7 @@ pixi run -e dataforge --frozen dataforge-convert  wildcap --corpus <corpus> --ro
 pixi run -e dataforge --frozen dataforge-register wildcap --corpus <corpus> --root data/raw/wildcap-<corpus>
 ```
 
-That registers dataset `wildcap-<corpus>`. `.mov` is skipped with a warning
+That registers dataset `dataforge-wildcap-<corpus>`. `.mov` is skipped with a warning
 (remux: `ffmpeg -i in.mov -c copy out.mp4`).
 
 ### Monado SLAM Datasets (msd)
@@ -104,9 +104,9 @@ blueprint and the three headsets have different camera counts:
 
 | `--device` | catalog dataset | cameras | magnetometer |
 | --- | --- | --- | --- |
-| `index` | `msd-index` | 2 × 960×960 @ ~54 fps, `kb4` fisheye | no |
-| `g2` | `msd-g2` | 4 × 640×480 @ ~30 fps, `pinhole-radtan8`, all four mounted rolled a quarter turn | yes |
-| `odyssey` | `msd-odyssey` | 2 × 640×480, `pinhole-radtan8` | yes |
+| `index` | `dataforge-msd-index` | 2 × 960×960 @ ~54 fps, `kb4` fisheye | no |
+| `g2` | `dataforge-msd-g2` | 4 × 640×480 @ ~30 fps, `pinhole-radtan8`, all four mounted rolled a quarter turn | yes |
+| `odyssey` | `dataforge-msd-odyssey` | 2 × 640×480, `pinhole-radtan8` | yes |
 
 Every device keeps upstream's default calibration — `kb4` on the Index, the
 `pinhole-radtan8` rational model on the G2 and Odyssey+ — so each camera node
@@ -726,8 +726,9 @@ is a nominal-rate fiction for such a file.
 | `vslam-lab` | one VSLAM-LAB benchmark sequence, read from a local VSLAM-LAB tree | up to **three** rrds: `base` with one AV1 video per camera, depth as the sensor's 16-bit PNGs (`EncodedDepthImage`) where the benchmark has it, the IMU where it has one; `gt` with world_T_body, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model |
 | `insta360` | one Insta360 dual-fisheye `.insv` clip in `--root` | `base` with both lenses as AV1 `VideoStream`s at most 1920 wide, each lens a `mei_v6` camera with its readout and exposure, the IMU as the rig reference; on a body with a device profile `sensor_metadata`, the IMU noise model and time shift; with `--panorama` also `panorama`, the RGB AV1 equirectangular panorama at twice the lens width (3840x1920 at 1920), flow seam on CUDA, on the frame times |
 
-A config's `command` is its CLI subcommand; its `name` is the catalog dataset
-and the prefix of every recording id. They are equal for robocap, selfcap and
+A config's `command` is its CLI subcommand; its `name` is the prefix of every
+recording id, and `dataforge-register` names the catalog dataset `dataforge-<name>`
+(`--catalog-name` overrides). `command` and `name` are equal for robocap, selfcap and
 lamaria; wildcap derives `wildcap-<corpus>`, msd `msd-<device>` and mamma `mamma-<family>`.
 
 **Verbs**, each a thin `tools/apps/*.py` shim over `dataforge/apis/`.
@@ -747,7 +748,7 @@ For a bounded replacement without `REPLACE`, supply one layer and explicit
 files named `<recording_id>.rrd`:
 
 ```bash
-pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name selfcap --layer calib --files /stage/<recording_id>.rrd
+pixi run -e dataforge --frozen dataforge-swap-layer --catalog-url <url> --catalog-name dataforge-selfcap --layer calib --files /stage/<recording_id>.rrd
 ```
 
 Before any mutation, every file must contain exactly one recording whose ID

@@ -8,7 +8,7 @@ frustums in 3D (left), the four fisheye views (right).*
 ## Source
 
 - Source: `https://github.com/facebookresearch/UmeTrack_data` at commit `950bda2ab602d0ca5591476e04c993ec6f3cac4f` (2023-05-03, the repository's only commit and still `main`), raw stacked videos and labels. Source revision property: `github.com/facebookresearch/UmeTrack_data@950bda2ab602d0ca5591476e04c993ec6f3cac4f`. The earlier local mirror is byte-identical to this commit (checked on `real/hand_hand/training/user_03/recording_05`).
-- One catalog dataset, `umetrack`; sample registration name `umetrack-sample`. Identity: `umetrack__<domain>__<interaction>__<split>__<user>__<recording>`. Episode properties: `domain`, `interaction`, `split`, `user`. Capture properties include source revision, source resolution (`cam_0k:<W>x<H>` per tile), source/full frame counts, fps, and clock source. Each camera node carries the shared camera-source keys: tile `source_width`/`source_height`, `video_codec`, `cq`, `gop`.
+- One catalog dataset, `dataforge-umetrack`; sample registration name `umetrack-sample`. Identity: `umetrack__<domain>__<interaction>__<split>__<user>__<recording>`. Episode properties: `domain`, `interaction`, `split`, `user`. Capture properties include source revision, source resolution (`cam_0k:<W>x<H>` per tile), source/full frame counts, fps, and clock source. Each camera node carries the shared camera-source keys: tile `source_width`/`source_height`, `video_codec`, `cq`, `gop`.
 - Real source frames are 2544×480 (four 636×480 tiles); synthetic frames are 2560×480 (four 640×480 tiles). Cameras are `cam_00`–`cam_03` in label/tile order. Their kind is `grayscale`.
 
 ## Get the raw data

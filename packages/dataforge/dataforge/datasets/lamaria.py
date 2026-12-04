@@ -361,7 +361,7 @@ class LamariaConfig(DataforgeDatasetConfig):
     """LaMAria: Aria Gen1 egocentric SLAM sequences, fetched from ETH CVG on demand."""
 
     command: ClassVar[str] = "lamaria"
-    """Registry key, catalog dataset name, and identity ``dataset`` part."""
+    """Registry key and identity ``dataset`` part."""
 
     _target: type = field(default_factory=lambda: LamariaDataset)
     """Dataset class instantiated by ``setup()``."""

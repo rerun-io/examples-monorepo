@@ -11,8 +11,8 @@ left), the front stereo pair (right), gyroscope and accelerometer (bottom).*
   revision `0d2d145e` (the revision that COLMAP's TartanAir V2 benchmark pins). No login is necessary.
 - Each environment ships one zip per camera and data type, `<Env>/Data_{easy,hard}/<archive>.zip`. Each zip holds every
   trajectory of that environment and difficulty.
-- One trajectory converts three ways, one catalog dataset per `--camera-set`: `tartanair-pinhole` (`lcam_front` +
-  `rcam_front`), `tartanair-fisheye` (`lcam_fish` + `rcam_fish`) and `tartanair-equirect` (`lcam_equirect`). The same
+- One trajectory converts three ways, one catalog dataset per `--camera-set`: `dataforge-tartanair-pinhole` (`lcam_front` +
+  `rcam_front`), `dataforge-tartanair-fisheye` (`lcam_fish` + `rcam_fish`) and `dataforge-tartanair-equirect` (`lcam_equirect`). The same
   motion thus runs through each camera model. The recording identity is `<Env>_<easy|hard>_P<NNN>`.
 - The default subset has five trajectories: `ArchVizTinyHouseDay/easy/P006`, `ArchVizTinyHouseDay/hard/P003`,
   `ArchVizTinyHouseDay/easy/P003`, `OldTownSummer/easy/P000` and `OldTownFall/hard/P001`.

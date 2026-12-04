@@ -16,7 +16,7 @@ class GenrobotConfig(DasEgoConfig):
     """Gen-HumanWholeBody episodes, fetched from the Hub one at a time."""
 
     command: ClassVar[str] = "genrobot"
-    """Registry key and catalog dataset."""
+    """Registry key."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "genrobot")
     """Local scratch: the manifest and the MCAPs being converted. Never the NAS."""
     _target: type = field(default_factory=lambda: GenrobotDataset)
