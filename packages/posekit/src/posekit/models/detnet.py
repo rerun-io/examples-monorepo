@@ -7,25 +7,38 @@ for a camera mounted on its side, then the letterbox into 640 x 480 (largest fit
 ``letterbox_pool_uint8`` call (a 1920 x 1080 camera is one 12 x 12 area mean). Each present slot's circle maps back to a square box in
 the source frame on the GPU; one small copy to the host then gives the box count and sides. One box per side, so no identity tracking
 is needed. Train-time parity: the fit equals handtrack's ``detnet_letterbox`` for 1920 x 1080 (RoboCap, GSI) and 640 x 480 frames.
+
+With ``int8_calibration`` (handtrack's ``detnet_calibration.rrd``: each Conv's input range over training frames, keyed to the graph's
+bytes) every convolution runs in INT8 through trtkit (``int8_conv_plan`` + ``quantize_qdq``), built once per graph and record into the
+engine cache.
 """
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import onnx
 import torch
 from jaxtyping import Bool, Float32, UInt8
 from simplecv.ops.gpu_image import grey_from_rgb, letterbox_pool_uint8
 from torch import Tensor
+from trtkit import TensorRtBackendConfig
+from trtkit.artifacts import build_once
+from trtkit.calibration_rrd import CalibrationRecording, read_calibration_rrd
+from trtkit.onnx_qdq import int8_conv_plan, quantize_qdq, save_with_external_data
+from trtkit.trt_builder import onnx_content_hash
 
 from posekit.models.base import HandDetector
 from posekit.predictions import BoxDetections, HandDetections, HandSide, validate_frames_rgb
-from posekit.runtimes import AutoBackendConfig, OnnxOrTrtBackendConfig, TensorRuntime, create_runtime_from_onnx, run_chunked
+from posekit.runtimes import AutoBackendConfig, OnnxOrTrtBackendConfig, TensorRuntime, create_runtime_from_onnx, resolve_backend, run_chunked
 
 NET_WIDTH: int = 640
 NET_HEIGHT: int = 480
 POOL: int = 4
 """DetNet sees the net frame averaged 4 x 4: 160 x 120."""
 SLOT_SIDES: tuple[HandSide, HandSide] = ("left", "right")
+CALIBRATION_MODEL: str = "detnet-f"
+"""Model name in handtrack's calibration record (``handtrack.apis.export_detnet.CALIBRATION_MODEL``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +106,26 @@ def detnet_boxes(center: Float32[Tensor, "b 2 2"], radius: Float32[Tensor, "b 2"
     return HandDetections(BoxDetections(xyxy[rows], probability.flatten()[rows], torch.div(rows, 2, rounding_mode="floor")), sides)
 
 
+def int8_detnet_path(source: Path, calibration: Path, cache_dir: Path) -> Path:
+    """The INT8 Q/DQ graph of ``source`` from its calibration record, built once into ``cache_dir`` by graph and record bytes.
+
+    Raises:
+        ValueError: If the record was measured on another graph.
+    """
+    record: CalibrationRecording = read_calibration_rrd(calibration, CALIBRATION_MODEL)
+    source_hash: str = onnx_content_hash(source, cache_dir=cache_dir)
+    if record.properties.get("source_sha256") != source_hash:
+        raise ValueError(f"{calibration}: measured on another graph than {source}")
+    digest: str = hashlib.sha256(calibration.read_bytes()).hexdigest()[:16]
+    output: Path = cache_dir / f"{source.stem}-{source_hash[:16]}-int8-{digest}.onnx"
+
+    def build() -> None:
+        model: onnx.ModelProto = onnx.load(str(source))
+        save_with_external_data(quantize_qdq(model, int8_conv_plan(model, record.ranges("input_amax"))), output)
+
+    return build_once(output, build)
+
+
 @dataclass
 class DetNetHandDetectorConfig:
     """handtrack's DetNet-F hand detector (exported ``detnet_pooled.onnx``)."""
@@ -106,6 +139,8 @@ class DetNetHandDetectorConfig:
     portrait camera on a legacy-input DetNet."""
     backend: OnnxOrTrtBackendConfig = field(default_factory=AutoBackendConfig)
     """ONNX Runtime reference or a cached TensorRT engine, dynamic batch (``use_cuda_graph`` replays the engine launch)."""
+    int8_calibration: Path | None = None
+    """handtrack's ``detnet_calibration.rrd`` for ``weights``: run every convolution in INT8 (TensorRT only)."""
 
     def setup(self) -> "DetNetHandDetector":
         return DetNetHandDetector(self)
@@ -116,7 +151,13 @@ class DetNetHandDetector(HandDetector):
 
     def __init__(self, config: DetNetHandDetectorConfig) -> None:
         self.config: DetNetHandDetectorConfig = config
-        self.runtime: TensorRuntime = create_runtime_from_onnx(config.weights, config.backend)
+        weights: Path = config.weights
+        backend = resolve_backend(config.backend)
+        if config.int8_calibration is not None:
+            if not isinstance(backend, TensorRtBackendConfig):
+                raise ValueError("The INT8 DetNet needs a TensorRT backend.")
+            weights = int8_detnet_path(weights, config.int8_calibration, backend.cache_dir)
+        self.runtime: TensorRuntime = create_runtime_from_onnx(weights, backend)
 
     def __call__(self, frames_rgb: UInt8[Tensor, "b h w 3"]) -> HandDetections:
         validate_frames_rgb(frames_rgb)

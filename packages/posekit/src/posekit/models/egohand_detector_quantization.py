@@ -11,11 +11,10 @@ from pathlib import Path
 import onnx
 from onnx import TensorProto
 from trtkit.artifacts import build_once
+from trtkit.calibration_rrd import CalibrationRecording, read_calibration_rrd
 from trtkit.onnx_precision import fp16_conv_trunk
 from trtkit.onnx_qdq import Fp8Conv, KeepPrecision, QdqPlan, quantize_qdq, save_with_external_data
 from trtkit.trt_builder import onnx_content_hash
-
-from posekit.models.calibration_rrd import CalibrationRecording, read_calibration_rrd
 
 DETECTOR_CALIBRATION_MODEL: str = "egohand-detector"
 """Recording model identifier for detector activation ranges."""
