@@ -90,10 +90,11 @@ rerun-canonical recording.rrd                     # native viewer
 rerun-canonical --headless recording.rrd          # headless (screenshots, MCP, viewer-probe)
 rerun-canonical mcp                               # MCP server for agents
 rerun-canonical rrd stats recording.rrd           # the stock rrd tools
+rerun-canonical server --port <port>              # OSS catalog server, with the server patches
 ```
 
-It leaves out analytics, the OSS server (`rerun server`: the installed catalog server stays on stock `rerun`;
-`canonical-viewer-server-build` builds a patched one) and `--serve-web`.
+It leaves out analytics and `--serve-web`. Stock `rerun` stays the SDK's CLI and the fallback catalog server; a catalog
+that needs the server patches runs `rerun-canonical server`.
 
 - **Install**: the fleet installs the conda package `rerun-canonical` beside stock `rerun`.
 - **Python**: `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`.
@@ -107,8 +108,6 @@ From the repository root:
 ```bash
 pixi run -e canonical-viewer --frozen canonical-viewer-build                 # patched Rerun checkout, then cargo
 pixi run -e canonical-viewer --frozen rerun-canonical -- recording.rrd       # any `rerun` arguments follow
-# Patched catalog server: build, then run packages/canonical-viewer/target/server/release/rerun server --port <port>
-pixi run -e canonical-viewer --frozen canonical-viewer-server-build
 # Web viewer in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock 0.44.0 web viewer):
 pixi run -e canonical-viewer-web --frozen canonical-viewer-web-build <stock-0.44.0-dir> <out-dir>
 ```
@@ -186,7 +185,7 @@ shader lookup breaks.
 
 ## Rerun patches
 
-Eight patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to the Rerun tag's checkout.
+The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to the Rerun tag's checkout.
 
 <details>
 <summary>Patch list, with when to drop each</summary>
@@ -198,18 +197,16 @@ Eight patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to
 | `re_renderer-0.44.0-webkit-webgpu.patch` | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | Rerun enables WebGPU on WebKit (rerun-io/rerun#12788) |
 | `rerun-0.44.0-av1-arm64.patch` | native AV1 decoding on Linux arm64 (rerun-io/rerun#7755): `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
 | `rerun-0.44.0-proxy-slow-reader.patch` | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting; 199 lines, over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | upstream stops blocking on a stalled broadcast receiver |
-| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | see the TODO below |
-| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it | see the TODO below |
-| `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | see the TODO below |
+| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
+| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it | an equivalent change lands in rerun-io/rerun |
+| `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | an equivalent change lands in rerun-io/rerun |
 
-The three catalog index memory patches cut the heap of `rerun server` (`canonical-viewer-server-build`) after
+The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
 registration by 56 % (1,350 files: 1,289 to 562 MB), with identical query results. Registration takes 7-12 % more CPU
 (0.1-0.2 ms per file) on four of the five measured layers.
 
-**TODO:** remove the three catalog index memory patches when an equivalent change lands in rerun-io/rerun. Each one is
-over the 100-line rule. We carry them as a fork, like the viewer patches, and there is no expected date for the
-upstream change. The time index patch can become unnecessary on the server before that, if Rerun removes the
-`ChunkStore` from `LazyStore`.
+**TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
+carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
 
 `tools/prepare_rerun.py` also applies `re_rav1d-0.1.4-wasm-libc.patch` to the AV1 patch's `re_rav1d` revision
 (`PATCHED_GIT_CRATES`): `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a
@@ -239,7 +236,7 @@ web build through agent-fleet's shared viewer.
 <details>
 <summary>Build, publish and release</summary>
 
-The recipe is `recipe/recipe.yaml`; stock `rerun` stays the catalog server and the SDK's own CLI. The SDK warns when the
+The recipe is `recipe/recipe.yaml`; stock `rerun` stays the SDK's own CLI and the fallback catalog server. The SDK warns when the
 viewer's release differs from its own.
 
 Build the package from the repo root on each platform (linux-64, linux-aarch64, osx-arm64). brush-src builds first:
@@ -274,7 +271,7 @@ For pages, run `canonical-viewer-web-build`, then agent-fleet
 - `tests/test_prepare_rerun.py`: patches apply in order; the checkout is reused until the commit or a patch changes; every
   patch names the release or crate version it applies to.
 - `tests/test_build_web.py`: the npm module factory and its `deinit`.
-- `tests/test_rerun_canonical.py` (integration): `--version` is the SDK's release; `mcp`, `rrd` and `--help` exist.
+- `tests/test_rerun_canonical.py` (integration): `--version` is the SDK's release; `mcp`, `rrd`, `server` and `--help` exist.
 - `tests/test_catalog.py` (integration): a loopback `rerun server` serves the gsplat SOG fixture as a dataset; `rerun-canonical`
   decodes both SOG layers from the catalog segment and draws more than twice the stock viewer's splat pixels.
   `canonical_viewer.pixels.spawn_viewer` gives every viewer its own state (XDG directories; on macOS also `HOME`, where

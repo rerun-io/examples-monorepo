@@ -10337,6 +10337,7 @@ dependencies = [
  "re_rerun_mcp",
  "re_sdk",
  "re_sdk_types",
+ "re_server",
  "re_sorbet",
  "re_span",
  "re_tracing",

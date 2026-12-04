@@ -118,6 +118,7 @@ tests:
   - script:
       - rerun-canonical --version
       - rerun-canonical mcp --help
+      - rerun-canonical server --help
 
 about:
   summary: The canonical Rerun viewer, rerun-canonical (the stock rerun command line with every viewer extension)

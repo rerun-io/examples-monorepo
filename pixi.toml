@@ -2139,12 +2139,6 @@ depends-on = ["canonical-viewer-build"]
 cwd = "packages/canonical-viewer"
 description = "Run rerun-canonical; any `rerun` arguments follow (an .rrd path, --headless, mcp, ...)"
 
-# rerun-canonical leaves out the OSS catalog server; this builds `rerun server` from the same patched checkout.
-[feature.canonical-viewer.tasks.canonical-viewer-server-build]
-cmd = "python tools/prepare_rerun.py && cd target/patch/rerun-0.44.0 && cargo build --release --locked --target-dir ../../server -p rerun-cli --no-default-features --features oss_server"
-cwd = "packages/canonical-viewer"
-description = "Build the patched `rerun server` (OSS catalog server, release) into target/server/release/rerun"
-
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.canonical-viewer.tasks.canonical-viewer-rust-check]
 cmd = "cargo-fmt --manifest-path rust/Cargo.toml -p canonical-viewer -p canonical-viewer-extension -p viewer-probe -- --check && cargo-clippy clippy --locked --manifest-path rust/Cargo.toml --target-dir target --all-targets -- -D warnings && cargo test --locked --manifest-path rust/Cargo.toml --target-dir target"
