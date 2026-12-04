@@ -5,6 +5,7 @@ Held-out frames come from ``sample_heldout``: the detector's frozen holdout epis
 decodes them (seeded, so every export draws the same frames). The PyTorch references go out beside the graphs as
 ``detnet_heldout.parquet``, which ``robocap-live/tools/rknn_convert.py`` scores the RKNN builds against (``data.array_table``).
 """
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -64,6 +65,9 @@ class ExportDetNetConfig:
     scales, read by posekit's DetNet detector through trtkit); 0 writes no record."""
     calibration_datasets: tuple[str, ...] = ("dataforge-gsi-robocap", "dataforge-gen-humanego")
     """Datasets the calibration frames come from: their training segments, never the holdout."""
+    calibration_segments: Path | None = None
+    """JSON ``{dataset: [segment ids]}``: calibrate on these training segments (each checked against the holdout) instead of 12 drawn
+    at random, e.g. for a catalog that holds only part of a dataset."""
     calibration_percentile: float = 99.99
     """Percentile of ``|input|`` that sets each Conv's INT8 input scale."""
 
@@ -76,10 +80,10 @@ def sample_heldout(per_dataset: int, catalog_url: str, seed: int = 0, datasets: 
 
 
 def sample_frames(per_dataset: int, catalog_url: str, split: Literal["heldout", "train"], seed: int = 0, datasets: tuple[str, ...] | None = None,
-                  holdout_path: Path | None = None) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
+                  holdout_path: Path | None = None, chosen: dict[str, list[str]] | None = None) -> tuple[UInt8[ndarray, "n 120 160"], Int64[ndarray, "n"]]:
     """``per_dataset`` pooled DetNet inputs from each dataset's held-out (``detector_eval.eval_segments``) or training
-    (``train.training_segments``) segments, through the NVDEC producer (``detnet_pooled``), with their dataset index."""
-    import json
+    (``train.training_segments``; ``chosen`` ones, if given, which must be training segments) segments, through the NVDEC producer
+    (``detnet_pooled``), with their dataset index."""
     import random
 
     import rerun as rr
@@ -100,10 +104,17 @@ def sample_frames(per_dataset: int, catalog_url: str, split: Literal["heldout", 
     for index, dataset in enumerate(datasets or defaults.datasets):
         entry = client.get_dataset(dataset)
         # A few segments are plenty for an export check; calibration spreads over a dozen training segments.
-        segments: list[str] = (eval_segments(dataset, holdout, url, 8, seed) if split == "heldout"
-                               else sorted(random.Random(seed + index).sample(training_segments(entry, dataset, holdout), 12)))
+        segments: list[str]
+        if split == "heldout":
+            segments = eval_segments(dataset, holdout, url, 8, seed)
+        else:
+            training: list[str] = training_segments(entry, dataset, holdout)
+            segments = sorted(chosen[dataset]) if chosen is not None else sorted(random.Random(seed + index).sample(training, 12))
+            if not set(segments) <= set(training):
+                raise ValueError(f"{dataset}: calibration segments outside its training split: {sorted(set(segments) - set(training))[:3]}")
         kept: list[ndarray] = []
-        producer = nvdec_producer(source_spec(dataset, index), segments, dataset=entry, device=torch.device("cuda"))
+        # 256-sample fetch blocks: six camera threads decoding 1024-sample blocks of 1080p frames filled a 32 GB card.
+        producer = nvdec_producer(source_spec(dataset, index), segments, dataset=entry, device=torch.device("cuda"), fetch_block_size=256)
         stream = producer(seed)
         for samples in stream:
             kept.append(samples.pooled.cpu().numpy())
@@ -121,8 +132,9 @@ def sample_frames(per_dataset: int, catalog_url: str, split: Literal["heldout", 
 def main(config: ExportDetNetConfig) -> DetNetExportReport:
     calibration: UInt8[ndarray, "c 120 160"] | None = None
     if config.calibration_per_dataset:
+        chosen: dict[str, list[str]] | None = None if config.calibration_segments is None else json.loads(config.calibration_segments.read_text())
         calibration = sample_frames(config.calibration_per_dataset, config.catalog_url, "train", datasets=config.calibration_datasets,
-                                    holdout_path=config.holdout)[0]
+                                    holdout_path=config.holdout, chosen=chosen)[0]
     return export(config, *sample_heldout(config.sample_per_dataset, config.catalog_url, datasets=config.datasets, holdout_path=config.holdout),
                   calibration=calibration)
 

@@ -2,7 +2,10 @@
 and the host traffic of one detector call.
 
 Assets: ``POSEKIT_DETNET_SEGMENT``, a GSI RoboCap-10k episode ``.rrd`` (six 1920 x 1080 HEVC cameras under
-``/world/rig_00/cam_0<k>/pinhole/video``), and ``POSEKIT_DETNET_ONNX``, handtrack's exported ``detnet_pooled.onnx``.
+``/world/rig_00/cam_0<k>/pinhole/video``), and ``POSEKIT_DETNET_ONNX``, handtrack's exported ``detnet_pooled.onnx``. The INT8 test
+also needs ``POSEKIT_DETNET_INT8_CALIBRATION`` (that export's ``detnet_calibration.rrd``) and ``POSEKIT_DETNET_ORT_INT8_ONNX``, the
+same graph quantized by ONNX Runtime's static quantizer (percentile 99.99, symmetric, per-channel weights): the INT8 engine the
+campaign measured before trtkit could build one.
 """
 
 import os
@@ -88,6 +91,36 @@ def test_the_pooled_input_is_within_the_measured_levels_of_the_two_step_input(fr
     assert float(torch.quantile(difference.flatten()[::7], 0.99)) <= 2.0 + 1e-3
     assert float(difference.mean()) <= 0.25
     torch.cuda.empty_cache()  # the TensorRT tests allocate outside torch's cache on a 12 GB card
+
+
+def _iou_agreement(ours, theirs) -> tuple[int, int, Tensor]:
+    """Hand decisions (frame, side) both make, all decisions either makes, and the box IoU of each shared decision."""
+    rows = {k: i for i, k in enumerate(zip(ours.boxes.frame_indices.tolist(), ours.sides, strict=True))}
+    others = {k: i for i, k in enumerate(zip(theirs.boxes.frame_indices.tolist(), theirs.sides, strict=True))}
+    same = sorted(set(rows) & set(others))
+    a, b = ours.boxes.xyxy[[rows[k] for k in same]], theirs.boxes.xyxy[[others[k] for k in same]]
+    lo, hi = torch.maximum(a[:, :2], b[:, :2]), torch.minimum(a[:, 2:], b[:, 2:])
+    inter = (hi - lo).clamp_min(0).prod(-1)
+    return len(same), len(set(rows) | set(others)), inter / ((a[:, 2:] - a[:, :2]).prod(-1) + (b[:, 2:] - b[:, :2]).prod(-1) - inter)
+
+
+def test_the_trtkit_int8_engine_stays_as_close_to_float_as_the_onnx_runtime_quantized_one(frames: Tensor) -> None:
+    # Measured on the demo episode (mix-2 300k): trtkit INT8 237 of 245 decisions agree with FP32, IoU median 0.897; the ONNX Runtime
+    # INT8 engine 235 of 250, IoU median 0.854.
+    from trtkit import TensorRtBackendConfig
+
+    from posekit.models.detnet import DetNetHandDetectorConfig
+
+    backend = TensorRtBackendConfig(use_cuda_graph=True)
+    graph: Path = _asset("POSEKIT_DETNET_ONNX")
+    reference = DetNetHandDetectorConfig(weights=graph, backend=backend).setup()(frames)
+    trtkit_int8 = DetNetHandDetectorConfig(weights=graph, backend=backend, int8_calibration=_asset("POSEKIT_DETNET_INT8_CALIBRATION")).setup()(frames)
+    ort_int8 = DetNetHandDetectorConfig(weights=_asset("POSEKIT_DETNET_ORT_INT8_ONNX"), backend=backend).setup()(frames)
+    ours, theirs = _iou_agreement(trtkit_int8, reference), _iou_agreement(ort_int8, reference)
+    print(f"vs FP32: trtkit INT8 {ours[0]}/{ours[1]}, IoU median {float(ours[2].median()):.4f}; "
+          f"ONNX Runtime INT8 {theirs[0]}/{theirs[1]}, IoU median {float(theirs[2].median()):.4f}")
+    assert ours[0] / ours[1] >= 0.95 and ours[0] / ours[1] >= theirs[0] / theirs[1] - 0.01
+    assert float(ours[2].median()) >= 0.85 and float(ours[2].median()) >= float(theirs[2].median()) - 0.01
 
 
 def test_the_boxes_on_the_pooled_input_match_the_boxes_on_the_two_step_input(frames: Tensor) -> None:
