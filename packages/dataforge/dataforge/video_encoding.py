@@ -303,9 +303,17 @@ def nvenc_slot(count: int = 1) -> Iterator[tuple[int, ...]]:
         yield fds
 
 
+NVENC_CONTEXT: str = "cuCtxCreate(&ctx->cu_context_internal"
+"""libavcodec's NVENC creating its own CUDA context (``nvenc.c``). On ``CUDA_ERROR_OUT_OF_MEMORY`` the GPU is full of other jobs (a GB10
+shared with training, 2026-12-03) and the encode passes once they finish. The decoder's context (``hwcontext_cuda``, ``&hwctx->``)
+failing the same way is not this: that keeps the CPU-decode fallback."""
+
+
 def nvenc_session_failure(stderr: str) -> bool:
-    """Driver session-limit messages that need an encode retry, never a decode fallback."""
-    return any(message in stderr for message in ("OpenEncodeSessionEx failed", "incompatible client key"))
+    """Driver session-limit messages, and NVENC's own CUDA context out of memory (one line names both), need an encode retry, never a
+    decode fallback."""
+    return any(message in stderr for message in ("OpenEncodeSessionEx failed", "incompatible client key")) or any(
+        NVENC_CONTEXT in line and "CUDA_ERROR_OUT_OF_MEMORY" in line for line in stderr.splitlines())
 
 
 def run_nvenc(run: Callable[[tuple[int, ...]], subprocess.CompletedProcess[str]], *, slots: int = 1) -> subprocess.CompletedProcess[str]:

@@ -2156,6 +2156,21 @@ cmd = "python tools/build_web.py --stock-dir {{ stock_dir }} --out-dir {{ out_di
 cwd = "packages/canonical-viewer"
 description = "Build the canonical viewer for the web (wasm32) into a copy of a stock Rerun 0.44.0 web viewer directory"
 
+# The catalog server A/B (canonical_viewer.apis.server_ab, tests/test_server_parity.py), in canonical-viewer-dev only:
+# rerun-sdk's `catalog` extra spelled out (pandas; datafusion from PyPI, see [feature.common.pypi-dependencies]) and
+# pyserde for the A/B's TOML input and JSON report.
+[feature.canonical-viewer-server-ab]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.canonical-viewer-server-ab.dependencies]
+pandas = ">=2"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+
+[feature.canonical-viewer-server-ab.pypi-dependencies]
+datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
+
 [feature.canonical-viewer.tasks.gate]
 depends-on = ["lint", "typecheck", "deadcode", "tests", "canonical-viewer-rust-check", "canonical-viewer-build", "tests-integration"]
 description = "Run Python and Rust author checks (integration needs the release build)"
@@ -3619,10 +3634,11 @@ description = "Regenerate the SymForce residual/Jacobian Rust code"
 # handtrack
 # ═══════════════════════════════════════════════════════════════════════════
 # MEgATrack's hand tracker (DetNet-F, KeyNet-F, the LM pose fit, the tracker), trained on
-# UmeTrack + SHOW3D streamed from the local Rerun catalog. linux-64 only: NVDEC decode
-# through torchcodec, like zipdepth-catalog. Explicit platforms — see AGENTS.md.
+# UmeTrack + SHOW3D streamed from the local Rerun catalog, NVDEC decode through torchcodec
+# like zipdepth-catalog. linux-64, plus linux-aarch64 for training on the Spark (GB10).
+# Explicit platforms — see AGENTS.md.
 [feature.handtrack]
-platforms = ["linux-64"]
+platforms = ["linux-64", "linux-aarch64"]
 
 [feature.handtrack.dependencies]
 python = "3.12.*"
@@ -3635,6 +3651,8 @@ nvidia-ml-py = "*"
 [feature.handtrack.pypi-dependencies]
 handtrack = { path = "packages/handtrack", editable = true }
 dataforge = { path = "packages/dataforge", editable = true }
+# export_detnet writes DetNet's INT8 calibration record (trtkit.calibration_rrd, trtkit.onnx_calibration)
+trtkit = { path = "packages/trtkit", editable = true }
 
 [feature.handtrack.activation.env]
 PACKAGE_DIR = "packages/handtrack"
@@ -4814,6 +4832,7 @@ canonical-viewer = { features = [
 ], solve-group = "canonical-viewer", no-default-feature = true }
 canonical-viewer-dev = { features = [
     "canonical-viewer",
+    "canonical-viewer-server-ab",
     "dev",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }

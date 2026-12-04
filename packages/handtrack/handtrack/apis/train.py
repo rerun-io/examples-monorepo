@@ -1,5 +1,6 @@
 """Tyro training entry point: DetNet-F, KeyNet-F or both, trained from one catalog stream."""
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
@@ -13,16 +14,14 @@ from serde.json import from_json, to_json
 
 from handtrack.data.augment import DetNetAugment
 from handtrack.data.batches import BatchSource
-from handtrack.data.cache import DetNetCache, KeyNetCache
 from handtrack.data.catalog import CATALOG_URL, DatasetName, SplitName, list_segments, segment_table, select_split
 from handtrack.data.echo import EchoStream, KeyNetProducer, Producer
 from handtrack.data.keynet_holdout import HOLDOUT_DATASETS, HoldoutSource, load_holdout
 from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, stream_cuts
-from handtrack.data.label_fields import WINDOW_REACH
+from handtrack.data.label_fields import window_reach
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
     curation_path,
-    fields_labelled,
     load_curation,
     nvdec_producer,
     sampled_curation,
@@ -120,25 +119,13 @@ class StreamSettings:
     """DetNet shuffle pool on the GPU (uint8 pooled frames: 19.6 kB each, 1.29 GB at the default)."""
     keynet_buffer: int = 65_536
     """KeyNet shuffle pool on the GPU (uint8 crops: 9.8 kB each, 0.64 GB at the default)."""
-    detnet_cache: Path | None = None
-    """A decoded DetNet cache (``tools/build_detnet_cache.py``) to train from instead of the catalog stream; DetNet only.
-    Validation still decodes its fixed evaluation set from the catalog."""
     keynet_crop: Literal["affine", "perspective"] = "affine"
-    """KeyNet crops of the streams (training and validation): 'perspective' = UmeTrack's crop cameras on the native frames.
-    A KeyNet cache records its own crop type; it must match."""
+    """KeyNet crops of the streams (training and validation): 'perspective' = UmeTrack's crop cameras on the native frames."""
     keynet_negative_margin: float = 0.0
-    """``KeyNetAugment.negative_margin`` of the streams (validation's negatives); a KeyNet cache records its own and must match."""
-    keynet_other_hand_negatives: bool = True
-    """False: drop every cached negative that shows the other hand (``KeyNetSamples.other_inside``), the ablation of the
-    left/right presence task. Validation keeps them, so both variants are scored on the same set."""
-    keynet_cache: tuple[Path, ...] = ()
-    """KeyNet cache passes (``tools/build_detnet_cache.py --net keynet``) to train from instead of the catalog stream; KeyNet only.
-    Epoch e reads pass e mod len(passes). Validation still decodes its fixed evaluation set from the catalog."""
+    """``KeyNetAugment.negative_margin`` of the KeyNet streams (training and validation)."""
     detnet_augment: DetNetAugment = field(default_factory=DetNetAugment)
-    """Geometric, 16:9 and photometric augmentation of cached DetNet batches (``handtrack.data.augment``); off by default."""
-    upright: bool = False
-    """Turn every camera upright (``catalog.UPRIGHT_TURNS``) in training and validation, frames and labels alike; DetNet only.
-    False is the legacy input of repro-1 and the deployed DetNet-F (UmeTrack as the sensors are mounted, Quest 3 turned sideways)."""
+    """Geometric, 16:9 and photometric augmentation of the Rerun stream's DetNet batches (``handtrack.data.augment``, applied by
+    ``rerun_source.training_finish``); off by default."""
     rerun: RerunStreamSettings | None = None
     """Train from the Rerun 0.44 dataloader (``handtrack.data.echo``); validation keeps ``datasets`` on the catalog stream."""
     gpu_memory_gb: float = 0.0
@@ -211,26 +198,6 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
             raise ValueError(f"the KeyNet holdout has {rows} rows but validation reads at most {settings.max_val_batches} x {settings.keynet_batch}; "
                              "raise stream.max_val_batches so every model is scored on the whole holdout")
         return holdout_source
-    if settings.detnet_cache is not None and not evaluation:
-        if nets != "detnet":
-            raise ValueError("stream.detnet_cache holds DetNet samples only; train with nets=detnet")
-        cache: DetNetCache = DetNetCache(settings.detnet_cache, settings.detnet_batch, device, seed=settings.seed, augment=settings.detnet_augment)
-        if cache.dataset_names != tuple(settings.datasets):
-            raise ValueError(f"{settings.detnet_cache} holds {cache.dataset_names}, the run asks for {settings.datasets}")
-        return cache
-    if settings.keynet_cache and not evaluation:
-        if nets != "keynet":
-            raise ValueError("stream.keynet_cache holds KeyNet samples only; train with nets=keynet")
-        crops: KeyNetCache = KeyNetCache(settings.keynet_cache, settings.keynet_batch, device, seed=settings.seed,
-                                         other_hand_negatives=settings.keynet_other_hand_negatives)
-        if {manifest.negative_margin for manifest in crops.manifests} != {settings.keynet_negative_margin}:
-            raise ValueError(f"{settings.keynet_cache} were built with negative margins {sorted({m.negative_margin for m in crops.manifests})}, "
-                             f"the run validates with {settings.keynet_negative_margin}")
-        if {manifest.keynet_crop for manifest in crops.manifests} != {settings.keynet_crop}:
-            raise ValueError(f"{settings.keynet_cache} hold {sorted({m.keynet_crop for m in crops.manifests})} crops; the run validates on {settings.keynet_crop!r}")
-        if crops.dataset_names != tuple(settings.datasets):
-            raise ValueError(f"{settings.keynet_cache} hold {crops.dataset_names}, the run asks for {settings.datasets}")
-        return crops
     return CatalogStream(
         StreamConfig(
             device=device,
@@ -250,7 +217,6 @@ def build_source(settings: StreamSettings, split: str, nets: Nets, device: str =
             validation_samples=settings.max_val_batches * max(settings.detnet_batch, settings.keynet_batch),
             keynet_crop=settings.keynet_crop,
             keynet=KeyNetAugment(negative_margin=settings.keynet_negative_margin),
-            upright=settings.upright,
             catalog_url=CATALOG_URL if settings.rerun is None else settings.rerun.catalog_url,  # validation reads the training catalog
         )
     )
@@ -297,28 +263,29 @@ def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: t
         path: Path = curation_path(rerun.manifest_dir, name, segments, settings.seed, reach)
         return load_curation(entries[name], sampled_curation(entries[name], segments, path, seed=settings.seed, reach=reach))
 
+    stop: threading.Event = threading.Event()  # the stream's stop: closing it also ends a producer's retry wait (``retrying_passes``)
     if nets == "keynet":
         augment: KeyNetAugment = KeyNetAugment(negative_margin=settings.keynet_negative_margin, full_rotation_probability=rerun.keynet_full_rotation,
                                                zero_input_probability=0.0)
         cuts: list[CutStream] = []
         for index, name in enumerate(rerun.datasets):
             segments = training_segments(entries[name], name, holdout)
-            reach: int = WINDOW_REACH if fields_labelled(source_spec(name, index)) else 0
+            reach: int = window_reach(name)
             cuts.append(stream_cuts(name, index, segments, dataset=entries[name], device=device, augments=[augment] * rerun.keynet_cuts,
                                     seed=settings.seed + index, endless=True, fetch_block_size=None,
-                                    curation=curation(name, segments, reach)))
+                                    curation=curation(name, segments, reach), stop=stop))
         crops: list[KeyNetProducer] = [lambda epoch, cut=cut: (samples for samples, _, _ in cut(epoch)) for cut in cuts]
         return EchoStream(crops, batch_size=settings.keynet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                           device=device, seed=settings.seed, finish=keynet_finish(rerun.keynet_draw), epoch_steps=rerun.epoch_steps, min_echo=rerun.min_echo,
-                          prefetch=rerun.prefetch, keynet=True)
+                          prefetch=rerun.prefetch, keynet=True, stop=stop)
     producers: list[Producer] = []
     for index, name in enumerate(rerun.datasets):
         segments: list[str] = training_segments(entries[name], name, holdout)
-        producers.append(nvdec_producer(source_spec(name, index, settings.upright), segments, dataset=entries[name], device=device, endless=True,
-                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0)))
+        producers.append(nvdec_producer(source_spec(name, index), segments, dataset=entries[name], device=device, endless=True,
+                                        fetch_block_size=rerun.fetch_block_size, curation=curation(name, segments, 0), stop=stop))
     return EchoStream(producers, batch_size=settings.detnet_batch, pool_capacity=rerun.pool_capacity, min_fill=rerun.min_fill, max_echo=rerun.max_echo,
                       device=device, seed=settings.seed, finish=training_finish(settings.detnet_augment), epoch_steps=rerun.epoch_steps,
-                      min_echo=rerun.min_echo, prefetch=rerun.prefetch)
+                      min_echo=rerun.min_echo, prefetch=rerun.prefetch, stop=stop)
 
 
 GPU_OVERHEAD_GB: float = 0.75

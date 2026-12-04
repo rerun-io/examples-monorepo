@@ -27,8 +27,9 @@ re_build_info.workspace = true
 re_error.workspace = true
 re_log = { workspace = true, features = ["setup"] }
 re_memory.workspace = true
-# The stock `rerun` binary's features (rerun-cli `base`), without analytics, perf_telemetry and the OSS server (the
-# catalog server stays on stock rerun). `nasm` turns on dav1d's assembly for AV1 on x86-64; other targets ignore it.
+# The stock `rerun` binary's features (rerun-cli `base`) with the OSS server (`rerun-canonical server`, which carries the
+# server patches), without analytics, lance and perf_telemetry. `nasm` turns on dav1d's assembly for AV1 on x86-64;
+# other targets ignore it.
 rerun = { workspace = true, features = [
   "audio",
   "glam",
@@ -38,6 +39,7 @@ rerun = { workspace = true, features = [
   "map_view",
   "native_viewer",
   "nasm",
+  "oss_server",
   "run",
   "server",
   "video",

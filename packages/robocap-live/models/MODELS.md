@@ -1,35 +1,28 @@
 # robocap-live hand-net models
 
-2026-11-09. Weights: DetNet-F **mix-1** `robocap-mix-1/detnet/last.weights.pt` (sha256 `cc4ee7d8…`; UmeTrack + SHOW3D + GSI +
-Gen-HumanEgo, 25 % each, 468,750 steps; report https://pablos-4800gt.ilish-ruler.ts.net:8768/hand-detector/), KeyNet-F
+2026-12-03. Weights: DetNet-F **0929** `detnet-demo-0929.weights.pt` (sha256 `edda4177…`; every camera as stored), KeyNet-F
 `keynet-strong-pinch/best.weights.pt` (sha256 `067cf7f6…`, with the pinch head, no visibility head), unchanged since 2026-10-01.
+The 2026-11 DetNet-F mix-1 (`robocap-mix-1/detnet/last.weights.pt`, sha256 `cc4ee7d8…`) was trained on cameras 2-3 turned 180
+degrees and is no longer loaded.
 
-**DetNet versions.** Each DetNet version has its own folder, `models/detnet/<version>/`, with the same three file names
-(`detnet_full.onnx`, `detnet_pooled_b1.onnx`, `detnet_b1_fp16.rknn`). KeyNet stays in `models/`. One setting picks the version:
-`--detnet-version` (Rust CLI), `detnet_version` (Python `HandsLayer` / `hands_layer.Config`), `DetNetVersion` (library). The camera
-turn follows the version's input convention (`DetNetInput::from(version)`):
+**DetNet.** The runtime loads DetNet from the models directory itself (`models/detnet_full.onnx`, `models/detnet_b1_fp16.rknn`),
+beside KeyNet, and feeds every camera exactly as it is stored (recordings) or as the device delivers it (live): no camera is turned
+for the nets. (Until 2026-12-03 a `--detnet-version` setting picked `models/detnet/<version>/` and turned cameras 2 and 3 by 180
+degrees for the mix-1 weights; RoboCap's cameras 2 and 3 are not upside down, so that turn and the setting are gone.)
 
-| Version | Weights | Input convention |
-|---|---|---|
-| `mix1-upright` (default) | mix-1, above | upright: RoboCap's cameras 2 and 3 (mounted upside down in their calibration frame) are turned 180 degrees before DetNet and its circles are turned back after it |
-| `0929` | `detnet-demo-0929.weights.pt` (sha256 `edda4177…`; the weights of the Python s66 runs) | legacy: every camera as calibrated |
-
-A models directory without a `detnet/<version>/` folder is read flat (`models/detnet_full.onnx`), as before this layout.
-
-The sample bundle (`robocap-live-download-sample`, Hugging Face `pablovela5620/robocap-live-sample`) holds both versions side by side
-since revision `246ba3a2de6015e8c86b892fd1acbd5ea8d8c210`, and their PyTorch weights as safetensors (`model.safetensors`; mix1-upright
-also `training_state.safetensors` for an exact resume; handtrack `export_safetensors`) since `09824d17b75d1e0b851dc59bcdfeaa187c442b77`,
-the revision the download task pins. Its root `models/detnet_full.onnx`
-stays the 0929 file, for checkouts that read the flat layout. Earlier revisions: `4827d09d3eb8c8f99644b8ded05202f7dfacf285` (mix-1
-flat) and `9887c348de494dda9bbdb86f1381157bc1934895` (0929 flat). The ONNX golden holds each version's PyTorch outputs on the same
-four pooled frames (`tests/data/nets/detnet/<version>/detnet_out_f32.bin`).
+The sample bundle (`robocap-live-download-sample`, Hugging Face `pablovela5620/robocap-live-sample`) at the revision the download
+task pins, `09824d17b75d1e0b851dc59bcdfeaa187c442b77`, holds the 0929 DetNet (`detnet-demo-0929.weights.pt`, sha256 `edda4177…`)
+at its root, and both older per-version folders (`detnet/mix1-upright/`, `detnet/0929/`, with PyTorch weights as safetensors) that
+the runtime no longer reads. Earlier revisions: `4827d09d3eb8c8f99644b8ded05202f7dfacf285` (mix-1 flat) and
+`9887c348de494dda9bbdb86f1381157bc1934895` (0929 flat). The ONNX golden holds the PyTorch outputs of the root (0929) DetNet on four
+pooled frames (`tests/data/nets/detnet_out_f32.bin`, flat beside the KeyNet golden files).
 
 ## Which files the runtime loads
 
-| Backend | Call | DetNet (in `detnet/<version>/`) | KeyNet |
+| Backend | Call | DetNet | KeyNet |
 |---|---|---|---|
-| RK3588 NPU (cap) | `RknnNets::open(models_dir, version)` | `detnet_b1_fp16.rknn`, 3 contexts (cores 0, 1, 2) | `keynet_b1_int8_mmse.rknn`, 2 contexts (cores 1, 2) |
-| ONNX Runtime (hosts) | `OrtNets::new(models_dir, version, &OrtConfig)` | `detnet_full.onnx` | `keynet.onnx` |
+| RK3588 NPU (cap) | `RknnNets::open(models_dir)` | `detnet_b1_fp16.rknn`, 3 contexts (cores 0, 1, 2) | `keynet_b1_int8_mmse.rknn`, 2 contexts (cores 1, 2) |
+| ONNX Runtime (hosts) | `OrtNets::new(models_dir, &OrtConfig)` | `detnet_full.onnx` | `keynet.onnx` |
 
 The NPU pair is **FP16 DetNet + INT8 KeyNet**:
 
@@ -41,11 +34,13 @@ The NPU pair is **FP16 DetNet + INT8 KeyNet**:
 
 ## Files
 
-mix-1's DetNet files come from `pixi run -e handtrack python packages/handtrack/tools/export_detnet.py --weights <pt> --out-dir <dir>`
+DetNet files come from `pixi run -e handtrack python packages/handtrack/tools/export_detnet.py --weights <pt> --out-dir <dir>`
 (held-out frames decoded from the catalog) and `rknn_convert.py --builds detnet_b1_fp16`. The KeyNet `*.onnx` come from `pixi run -e handtrack
 python packages/handtrack/tools/export_keynet.py --weights <pt> --out-dir <dir>` (the frozen KeyNet holdout, cut from the catalog; opset 17,
-TorchScript exporter; the 0929 DetNet's files came from the retired combined exporter, the same graphs). `--golden-version <name>` /
-`--golden-dir <dir>` add a net's PyTorch outputs to the Rust crate's golden data (`tests/data/nets`, fixed inputs).
+TorchScript exporter; the 0929 DetNet's files came from the retired combined exporter, the same graphs). `export_detnet.py --write-golden
+[--golden-dir <golden dir>]` writes the DetNet's PyTorch outputs on the golden's fixed pooled frames to `<golden dir>/detnet_out_f32.bin`, and
+`export_keynet.py --golden-dir <golden dir>` writes `keynet_out_f32.bin`; the Rust crate's golden dir is
+`packages/robocap-live/crates/robocap-live/tests/data/nets` (one flat file per net, no per-version folders).
 `*.rknn` come from `pixi run --manifest-path <rknn-toolkit2 project>/pixi.toml python packages/robocap-live/tools/rknn_convert.py
 --work-dir <dir> --calibration-dir <dir>` (rknn-toolkit2 2.3.2, target rk3588; that env is its own pixi
 project, not an env of the root pixi.toml: the tool's docstring lists what it holds). The runtime on both caps is librknnrt 2.3.2 (429f97ae6b) with RKNPU driver 0.9.8.
@@ -54,13 +49,13 @@ project, not an env of the root pixi.toml: the tool's docstring lists what it ho
 |---|---|---|---|
 | `detnet/mix1-upright/detnet_full.onnx` | `7409ebb67ad4c906a81a278007e32b16975defe8d3815cfde76fb24aafe4a1d2` | 5,781,667 | DetNet mix-1, full frame with the 4x4 pool inside, dynamic batch (ort) |
 | `detnet/mix1-upright/detnet_pooled_b1.onnx` | `fc7fab95f10525a95062f21d30d35fd168e3f78cea76ef1001f8cf249b677aed` | 5,775,633 | DetNet mix-1, pooled input, batch 1 (RKNN source) |
-| **`detnet/mix1-upright/detnet_b1_fp16.rknn`** | `887200de38a9afb47061409dc95656f89a35bbe8aeb3d354b26195264d2b95b8` | 3,371,706 | DetNet mix-1 FP16 (**loaded**); simulator vs PyTorch: centres 0.17 px mean, 1.05 px max; presence agreement 1.000 |
-| `detnet/0929/detnet_full.onnx` | `f3bc8c78cda4e1aab7c2fd05e1c340e7b1fe29f18c0863324dbb9747b613eea9` | 5,781,667 | DetNet 0929, full frame (ort; `--detnet-version 0929`) |
+| `detnet/mix1-upright/detnet_b1_fp16.rknn` | `887200de38a9afb47061409dc95656f89a35bbe8aeb3d354b26195264d2b95b8` | 3,371,706 | DetNet mix-1 FP16 (not loaded since 2026-12-03); simulator vs PyTorch: centres 0.17 px mean, 1.05 px max; presence agreement 1.000 |
+| `detnet/0929/detnet_full.onnx` | `f3bc8c78cda4e1aab7c2fd05e1c340e7b1fe29f18c0863324dbb9747b613eea9` | 5,781,667 | DetNet 0929, full frame (ort; the bundle's root `detnet_full.onnx`) |
 | `detnet/0929/detnet_pooled_b1.onnx` | `6ed900049d198f9cffda30d9887c16613ca99e6ffb32fdfdbc6cf10c3d03b532` | 5,775,633 | DetNet 0929, pooled input, batch 1 (RKNN source) |
 | `keynet.onnx` | `71dc07cde470f5aa8547328d7995eb74ee6a8b18cf6cceb47a1d83b0019df1c4` | 7,773,501 | KeyNet + pinch head, dynamic batch (ort) |
 | `keynet_b1.onnx` | `4974b4403f46cd9ec7898f78c51a592100521751db5549774f2efbc3b4d56bb5` | 7,773,495 | KeyNet, batch 1 (RKNN source) |
 | `keynet_b4.onnx` | `aeb1c4baa852718d34b186dd1ae5abe9be6f24ccbb4aa28b5e046d259c02db6e` | 7,773,495 | KeyNet, batch 4 (RKNN source) |
-| `detnet/0929/detnet_b1_fp16.rknn` | `c1a0ffe41d57975f71ef3bb0597802f367620da5699bb8843daced1d2dbf19a9` | 3,371,706 | DetNet 0929 FP16 (`--detnet-version 0929`) |
+| **`detnet/0929/detnet_b1_fp16.rknn`** | `c1a0ffe41d57975f71ef3bb0597802f367620da5699bb8843daced1d2dbf19a9` | 3,371,706 | DetNet 0929 FP16 (**loaded** from the models root as `detnet_b1_fp16.rknn`; `scripts/deploy.sh` copies only root `*.rknn`) |
 | `detnet/0929/detnet_b1_int8.rknn` (not in the bundle) | `306f037be04266252c35b91c87a09bd2e928521e21d8f1e2cd493943645cc6b5` | 2,017,454 | DetNet 0929 INT8 (rejected: see accuracy) |
 | **`keynet_b1_int8_mmse.rknn`** | `60df340a6ecaa23c685377dafac085a83d1583ad3b303dab1ff86d5a4263058d` | 2,651,547 | KeyNet INT8, mmse calibration (**loaded**) |
 | `keynet_b1_int8.rknn` | `39b625698f7f4967724cd3a90e50dfcd7581708078c842bae49c4725f108e4d6` | 2,651,547 | KeyNet INT8, normal calibration |

@@ -20,8 +20,7 @@ CAMERAS: tuple[str, ...] = ("rig_00", "rig_01")
 def test_exo_streams_decode_every_camera_on_cuda_from_one_reader(tmp_path: Path) -> None:
     if not torch.cuda.is_available():
         pytest.skip("no CUDA device: the NVDEC path cannot be checked here")
-    from simplecv.catalog_video_codec import wrap_mp4
-    from torchcodec.decoders import VideoDecoder
+    from simplecv.packet_decode import decode_rgb
 
     from exo_calib.layer_io import TIMELINE
     from exo_calib.video_io import ExoVideoStreams, open_exo_streams
@@ -48,8 +47,7 @@ def test_exo_streams_decode_every_camera_on_cuda_from_one_reader(tmp_path: Path)
     for cam, name in enumerate(CAMERAS):
         np.testing.assert_array_equal(streams.times_ns[cam], times)
         samples = encoded[name]
-        mp4: bytes = wrap_mp4([sample for sample, _ in samples], [keyframe for _, keyframe in samples], 30, codec="h264")
-        whole = VideoDecoder(mp4, device="cuda", seek_mode="exact").get_frames_at([0, 5, 13, 23]).data
+        whole = decode_rgb("h264", torch.device("cuda"), [sample for sample, _ in samples], [0, 5, 13, 23])
         assert frames[cam].device.type == "cuda"
         assert torch.equal(frames[cam], whole[[0, 2, 3]])
         if cam == 1:

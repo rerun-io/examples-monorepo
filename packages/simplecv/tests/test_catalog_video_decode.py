@@ -11,7 +11,6 @@ import torch
 pytest.importorskip("rerun.catalog", reason="rerun.catalog is required by this test module")
 pytest.importorskip("torchcodec", reason="torchcodec is required by this test module")
 
-from simplecv.catalog_video_codec import wrap_mp4  # noqa: E402
 from simplecv.catalog_video_decode import PrefetchedChunks  # noqa: E402
 from simplecv.catalog_video_reader import CatalogVideoReader, VideoChunk, read_video_index, select_decode_device  # noqa: E402
 from simplecv.testing import encode_h264, whole_column  # noqa: E402
@@ -49,14 +48,14 @@ def _reader(server: rr.server.Server) -> CatalogVideoReader:
 
 @pytest.fixture(scope="module")
 def reference(server: rr.server.Server) -> list[torch.Tensor]:
-    """Every frame NHWC from one decoder over the whole column (the path these classes replace), on the device the tests
-    decode on: NVDEC's colour conversion differs from the CPU's by a level."""
-    from torchcodec.decoders import VideoDecoder
+    """Every frame NHWC from one packet window over the whole column, on the device the tests decode on: NVDEC's colour
+    conversion differs from the CPU's by a level."""
+    from simplecv.packet_decode import decode_rgb
 
     frames: list[torch.Tensor] = []
     for video in whole_column(server.client().get_dataset("test"), "segment", list(CAMERAS), "video_time"):
-        decoder = VideoDecoder(wrap_mp4(video.samples, video.keyframes, 30, codec=video.codec), device=select_decode_device(), seek_mode="exact")
-        frames.append(decoder.get_frames_at(list(range(len(video.samples)))).data.permute(0, 2, 3, 1).cpu())
+        everything: list[int] = list(range(len(video.samples)))
+        frames.append(decode_rgb(video.codec, torch.device(select_decode_device()), video.samples, everything).permute(0, 2, 3, 1).cpu())
     return frames
 
 

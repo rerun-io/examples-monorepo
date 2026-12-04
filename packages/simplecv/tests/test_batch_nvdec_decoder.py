@@ -10,7 +10,6 @@ pytest.importorskip("torchcodec", reason="torchcodec is required by this test mo
 
 from rerun.experimental.dataloader import DecodeRequest, FieldBatch  # noqa: E402
 
-from simplecv.catalog_video_codec import wrap_mp4  # noqa: E402
 from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder, KeyedFrame  # noqa: E402
 from simplecv.testing import encode_h264  # noqa: E402
 
@@ -18,10 +17,10 @@ GOP: int = 10
 
 
 def _whole_stream(samples: list[tuple[bytes, bool]]) -> torch.Tensor:
-    from torchcodec.decoders import VideoDecoder
+    """Every frame from one packet window over the whole stream on the CPU, independent of the fetched windows under test."""
+    from simplecv.packet_decode import decode_rgb
 
-    mp4: bytes = wrap_mp4([s for s, _ in samples], [k for _, k in samples], 30, codec="h264")
-    return VideoDecoder(mp4, device="cpu", seek_mode="exact").get_frames_at(list(range(len(samples)))).data
+    return decode_rgb("h264", torch.device("cpu"), [s for s, _ in samples], list(range(len(samples))))
 
 
 def test_each_request_decodes_to_its_whole_stream_frame_across_segments_and_overlapping_windows() -> None:

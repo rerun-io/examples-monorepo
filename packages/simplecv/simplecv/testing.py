@@ -36,6 +36,34 @@ def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height
     return samples
 
 
+def patch_picture(height: int = 64, width: int = 96) -> UInt8[ndarray, "h w 3"]:
+    """Four flat patches from dark to bright: a range or matrix read wrong moves every one of them by 10 levels or more."""
+    picture: UInt8[ndarray, "h w 3"] = np.zeros((height, width, 3), dtype=np.uint8)
+    for column, colour in enumerate([(20, 30, 40), (200, 60, 30), (40, 180, 220), (230, 230, 220)]):
+        picture[:, column * width // 4 : (column + 1) * width // 4] = colour
+    return picture
+
+
+def encode_picture_h264(picture: UInt8[ndarray, "h w 3"], full_range: bool | None, frames: int = 4, pix_fmt: str = "yuv420p") -> list[bytes]:
+    """Lossless H.264 access units of ``picture`` as BT.709 YUV; the SPS describes full or limited range, or (None) nothing."""
+    codec = av.CodecContext.create("libx264", "w")
+    codec.width, codec.height, codec.pix_fmt = picture.shape[1], picture.shape[0], pix_fmt
+    codec.time_base = Fraction(1, 30)
+    if full_range is not None:
+        codec.color_range = 2 if full_range else 1
+        codec.colorspace = codec.color_primaries = codec.color_trc = 1  # BT.709
+    codec.options = {"crf": "0", "bf": "0"}
+    yuv = av.VideoFrame.from_ndarray(picture, format="rgb24").reformat(
+        format=pix_fmt, dst_colorspace=1, dst_color_range=1 if full_range is False else 2
+    )
+    samples: list[bytes] = []
+    for index in range(frames):
+        frame = av.VideoFrame.from_ndarray(yuv.to_ndarray(), format=pix_fmt)
+        frame.pts = index
+        samples += [bytes(packet) for packet in codec.encode(frame)]
+    return samples + [bytes(packet) for packet in codec.encode(None)]
+
+
 def whole_column(dataset: DatasetEntry, segment: str, entities: Sequence[str], timeline: str) -> tuple[CatalogVideo, ...]:
     """Every stream's whole column in one query: the reference, independent of the reader under test."""
     paths: list[str] = [f"/{entity.strip('/')}" for entity in entities]

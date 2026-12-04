@@ -50,7 +50,12 @@ def test_slots_bound_concurrent_holders(tmp_path: Path, monkeypatch: pytest.Monk
         future.result(timeout=2)
 
 
-@pytest.mark.parametrize("error", ["OpenEncodeSessionEx failed", "incompatible client key", "No capable devices found", "bad input"])
+ENCODER_CONTEXT_OOM: str = "dl_fn->cuda_dl->cuCtxCreate(&ctx->cu_context_internal, 0, cu_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory"
+DECODER_CONTEXT_OOM: str = "cu->cuCtxCreate(&hwctx->cuda_ctx, desired_flags, hwctx->internal->cuda_device) failed -> CUDA_ERROR_OUT_OF_MEMORY: out of memory"
+PERMANENT: tuple[str, ...] = ("No capable devices found", "bad input", DECODER_CONTEXT_OOM, "cuCtxCreate(&ctx->cu_context_internal ok\nCUDA_ERROR_OUT_OF_MEMORY later")
+
+
+@pytest.mark.parametrize("error", ["OpenEncodeSessionEx failed", "incompatible client key", ENCODER_CONTEXT_OOM, *PERMANENT])
 def test_session_retry_only(error: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
     waits = []
@@ -64,8 +69,8 @@ def test_session_retry_only(error: str, monkeypatch: pytest.MonkeyPatch, tmp_pat
 
     result = video.run_nvenc(run)
     assert result.stderr == error
-    assert len(calls) == (1 if error in ("bad input", "No capable devices found") else 6)
-    assert waits == ([] if error in ("bad input", "No capable devices found") else [2, 4, 8, 16, 32])
+    assert len(calls) == (1 if error in PERMANENT else 6)
+    assert waits == ([] if error in PERMANENT else [2, 4, 8, 16, 32])
 
 
 @pytest.mark.parametrize("decode", ["cpu", "cuda"])
@@ -160,7 +165,8 @@ def test_keep_selects_source_frames_before_any_other_filter(decode: Literal["cpu
     assert command[command.index("-frames:v") + 1] == "4"
 
 
-def test_nvdec_failure_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("stderr", ["decoder failed", DECODER_CONTEXT_OOM])  # the decoder's CUDA context out of memory falls back too
+def test_nvdec_failure_falls_back(stderr: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
     monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
@@ -168,14 +174,14 @@ def test_nvdec_failure_falls_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         commands.append(command)
-        return subprocess.CompletedProcess(command, int("-hwaccel" in command), "", "decoder failed")
+        return subprocess.CompletedProcess(command, int("-hwaccel" in command), "", stderr)
 
     monkeypatch.setattr(video.subprocess, "run", run)
     video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=60, frames=4, gray=True, decode="cuda")
     assert len(commands) == 2
     assert "-hwaccel" in commands[0] and commands[0][commands[0].index("-vf") + 1] == "scale_cuda=format=nv12"
     assert "-hwaccel" not in commands[1] and "format=gray" in commands[1][commands[1].index("-vf") + 1]
-    assert "NVDEC path failed (decoder failed); CPU decode" in capsys.readouterr().out
+    assert f"NVDEC path failed ({stderr}); CPU decode" in capsys.readouterr().out
 
 
 def test_encoder_check_cached(monkeypatch: pytest.MonkeyPatch) -> None:

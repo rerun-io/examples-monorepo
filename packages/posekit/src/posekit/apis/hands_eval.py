@@ -101,12 +101,12 @@ EVAL_MODELS: dict[ModelName, EvalModel] = {
     "egohand-fast-bf16": EvalModel(6, True, banded=True), "detnet": EvalModel(8, False), "detnet-legacy": EvalModel(10, False),
 }
 DETNET_TURNS: dict[str, dict[GtDataset, int]] = {
-    "detnet": {"dataforge-hot3d-quest3": 0, "dataforge-umetrack": 3},
+    "detnet": {},
     "detnet-legacy": {"dataforge-hot3d-quest3": 1, "dataforge-umetrack": 0},
 }
 """Detector-only DetNet-F entries (no pose stage, detector protocol only): clockwise quarter turns of each subset camera before the
-net; a dataset not listed gets none. ``detnet`` = trained upright (handtrack ``stream.upright``: UmeTrack's front camera is mounted a
-quarter turn); ``detnet-legacy`` = the deployed DetNet-F's input (cameras as stored, Quest 3 portrait frames turned once)."""
+net; a dataset not listed gets none. ``detnet`` = trained on every camera as stored (handtrack since 2026-12-03), so no turns;
+``detnet-legacy`` = a DetNet-F trained on the legacy input (Quest 3 portrait frames turned once, every other camera as stored)."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,9 +134,11 @@ class HandsEvalConfig:
     match_iou: float = 0.3
     """Detector protocol: minimum IoU between a same-side detection and the ground-truth joint box."""
     detnet_onnx: Path | None = None
-    """``detnet``: handtrack's exported ``detnet_full.onnx`` of a model trained upright."""
+    """``detnet``: handtrack's exported ``detnet_pooled.onnx`` of a model trained on every camera as stored."""
+    detnet_int8_calibration: Path | None = None
+    """``detnet``: its ``detnet_calibration.rrd``; every convolution then runs in INT8 (trtkit)."""
     detnet_legacy_onnx: Path | None = None
-    """``detnet-legacy``: ``detnet_full.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
+    """``detnet-legacy``: ``detnet_pooled.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
     log_rrd: bool = True
     """Write hands_eval.rrd beside results.json."""
     timing: bool = False
@@ -330,7 +332,9 @@ def detnet_detector(name: ModelName, dataset: GtDataset, config: HandsEvalConfig
     weights: Path | None = config.detnet_onnx if name == "detnet" else config.detnet_legacy_onnx
     if weights is None:
         raise ValueError(f"{name} needs --{name}-onnx")
-    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig()).setup()
+    calibration: Path | None = config.detnet_int8_calibration if name == "detnet" else None
+    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig(use_cuda_graph=True),
+                                    int8_calibration=calibration).setup()
 
 
 def decode_samples(segment: HandGtSegment) -> UInt8[Tensor, "f h w 3"]:

@@ -7,7 +7,7 @@ numpy, never with a per-row ``to_pylist`` loop.
 """
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from typing import Literal, TypeAlias
@@ -23,7 +23,7 @@ from torch import Tensor
 
 from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import Letterbox, letterbox_for
-from handtrack.hand.pose import HandPose, Side, generic_hand_model, hand_model_from_profile
+from handtrack.hand.pose import HandPose, generic_hand_model, hand_model_from_profile
 from handtrack.labels.keypoint_input import hand_scale
 
 CATALOG_URL: str = "rerun+http://127.0.0.1:51235"
@@ -109,24 +109,6 @@ HOT3D_QUEST3_LAYOUT: DatasetLayout = DatasetLayout(
 (1024x1280 portrait, the calibration turned with them). Its hand confidence is 1 exactly where a pose exists and 0 elsewhere, so it
 says nothing beyond ``has_pose``; a missing pose is a gap in the mocap labels, not an absent hand, hence SHOW3D's gating. An image
 also needs HOT3D's own ``qa_pass`` for that camera and frame."""
-
-
-UPRIGHT_TURNS: dict[str, tuple[int, ...]] = {
-    "dataforge-umetrack": (0, 3, 3, 2),
-    "dataforge-show3d": (0, 0),
-    "dataforge-hot3d-quest3": (0, 0),
-    "gsi-six-view": (0, 0, 2, 2, 0, 0),
-    "dataforge-gen-humanego-subset": (0, 0, 0, 0, 0, 0),
-    "dataforge-hocap": (0, 0, 0, 0, 0, 0, 0, 0),
-    "dataforge-gsi-robocap": (0, 0, 2, 2, 0, 0),
-    "dataforge-gen-humanego": (0, 0, 0, 0, 0, 0),
-}
-"""Clockwise quarter turns that make each stored camera image upright (image up = world up), per streamed camera in order.
-Measured 2026-11-08 from calibration alone (world up from the dataset's ViewCoordinates, confirmed as the axis most stable in the
-rig frame; up_cam = R_cam_rig R_rig_world up, over 4 segments; /tmp/hand-detector-scratch/orientation_table.py). UmeTrack ships
-raw sensor orientation; its release's source_camera_angle_deg (0, 90, 90, 180) agrees (cameras 0 and 3 sit ~40 degrees off any
-quarter turn). SHOW3D and HOT3D are stored upright portrait (the legacy letterbox turned them sideways). GSI's cameras 2-3 look
-down and are stored upside down; 4-5 lean about 33 degrees. Gen-HumanEgo is upright. GSI RoboCap-10k has the six-view rig: cameras 2-3 upside down (checked on a frame, 2026-12-01)."""
 
 
 def is_show3d(dataset: str) -> bool:
@@ -359,11 +341,15 @@ def column_major_3x3(values: Float32[ndarray, "*b 9"]) -> Float32[ndarray, "*b 3
 
 
 def camera_angles(statics: pa.Table, info: SegmentInfo) -> tuple[float, ...]:
+    return segment_camera_angles(statics, info.dataset, info.segment_id)
+
+
+def segment_camera_angles(statics: pa.Table, dataset: str, segment: str) -> tuple[float, ...]:
     """Each camera's mounting roll in degrees for perspective crops: UmeTrack's ``source_camera_angle_deg``, else 0."""
-    layout: DatasetLayout = layout_for(info.dataset)
+    layout: DatasetLayout = layout_for(dataset)
     if not layout.camera_roll:
         return (0.0,) * len(layout.cameras)
-    return tuple(static_number(statics, f"{camera}/pinhole:source_camera_angle_deg", f"{info.dataset} {info.segment_id}") for camera in layout.cameras)
+    return tuple(static_number(statics, f"{camera}/pinhole:source_camera_angle_deg", f"{dataset} {segment}") for camera in layout.cameras)
 
 
 def static_entities(layout: DatasetLayout) -> list[str]:
@@ -406,11 +392,15 @@ def static_text(statics: pa.Table, column: str, where: str) -> str:
     return value
 
 
-def read_rig(statics: pa.Table, info: SegmentInfo, quarter_turns: tuple[int, ...] | None = None) -> tuple[CameraRig, tuple[Letterbox, ...]]:
-    """The headset cameras (cam_from_rig, K, Fisheye62 or pinhole) and each camera's letterbox into the net frame, turned
-    ``quarter_turns[c]`` times clockwise (None: the legacy letterbox)."""
-    layout: DatasetLayout = layout_for(info.dataset)
-    where: str = f"{info.dataset} {info.segment_id}"
+def read_rig(statics: pa.Table, info: SegmentInfo, quarter_turns: int | None = None) -> tuple[CameraRig, tuple[Letterbox, ...]]:
+    return segment_rig(statics, info.dataset, info.segment_id, quarter_turns)
+
+
+def segment_rig(statics: pa.Table, dataset: str, segment: str, quarter_turns: int | None = None) -> tuple[CameraRig, tuple[Letterbox, ...]]:
+    """The headset cameras (cam_from_rig, K, Fisheye62 or pinhole) and each camera's letterbox into the net frame: 0 keeps every
+    camera as stored (DetNet); None is the legacy letterbox (Quest 3 portrait frames turned sideways; KeyNet and the tracker)."""
+    layout: DatasetLayout = layout_for(dataset)
+    where: str = f"{dataset} {segment}"
     sizes: list[list[float]] = []
     cam_from_rig: list[Float32[ndarray, "4 4"]] = []
     focal: list[list[float]] = []
@@ -446,10 +436,8 @@ def read_rig(statics: pa.Table, info: SegmentInfo, quarter_turns: tuple[int, ...
         principal=torch.tensor(principal, dtype=torch.float32),
         fisheye62=None if distortion[0] is None else torch.tensor(distortion, dtype=torch.float32),
     )
-    if quarter_turns is not None and len(quarter_turns) != len(sizes):
-        raise ValueError(f"{where}: {len(quarter_turns)} turn counts for {len(sizes)} cameras")
-    letterboxes: tuple[Letterbox, ...] = tuple(letterbox_for(int(width), int(height), None if quarter_turns is None else quarter_turns[c])
-                                               for c, (width, height) in enumerate(sizes))
+    letterboxes: tuple[Letterbox, ...] = tuple(letterbox_for(int(width), int(height), quarter_turns)
+                                               for width, height in sizes)
     return rig, letterboxes
 
 
@@ -461,11 +449,10 @@ def _generic_model() -> HandModelTorch:
 # --- the hand timeline -----------------------------------------------------------------------------------------
 
 
-@dataclass(frozen=True, slots=True)
-class HandTimeline:
-    """A segment's per-frame headset pose and ground-truth hands, on CPU, one row per ``video_time`` value."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandRows:
+    """Rows of one segment's per-frame headset pose and ground-truth hands, on CPU: what the labels (``data.segment_labels``) read."""
 
-    video_time_ns: Int64[ndarray, "f"]
     world_from_rig: Float32[Tensor, "f 4 4"]
     """NaN where the headset pose is missing or invalid."""
     headset_valid: Bool[Tensor, "f"]
@@ -484,6 +471,13 @@ class HandTimeline:
     """Each camera passed the dataset's ``DatasetLayout.quality_flags`` (a missing flag fails); None when the dataset has none."""
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HandTimeline(HandRows):
+    """A whole segment's ``HandRows``, one row per ``video_time`` value."""
+
+    video_time_ns: Int64[ndarray, "f"]
+
+
 def quality_flag_entity(layout: DatasetLayout, camera: str, flag: str) -> str:
     """``/world/gt/quality/rig_NN/cam_MM/<flag>`` for a layout camera ``/world/rig_NN/cam_MM``."""
     return f"/world/gt/quality/{camera.removeprefix('/world/')}/{flag}"
@@ -496,22 +490,54 @@ def timeline_entities(layout: DatasetLayout) -> list[str]:
     return [layout.rig, *hands, *flags]
 
 
-def timeline_columns(layout: DatasetLayout) -> list[str]:
-    rotation: list[str] = [f"{layout.rig}:Transform3D:{layout.rig_rotation}", f"{layout.rig}:Transform3D:translation"]
-    untracked: list[str] = [f"{layout.rig}:untracked"] if layout.untracked_flag else []
-    hand_columns: list[str] = [
-        f"{HAND_ROOT}/{side}/{component}"
-        for side in SIDE_NAMES
-        for component in ("confidence:Scalars:scalars", "joint_angles:joint_angles", "wrist:Transform3D:quaternion", "wrist:Transform3D:translation")
-    ]
-    flags: list[str] = [f"{quality_flag_entity(layout, camera, flag)}:Scalars:scalars" for camera in layout.cameras for flag in layout.quality_flags]
-    return rotation + untracked + hand_columns + flags
+@dataclass(frozen=True, slots=True)
+class HandColumns:
+    """The hand-model label columns of one dataset (UmeTrack, SHOW3D, HOT3D): the headset pose, both hands' pose and confidence."""
+
+    rig_rotation: str
+    """``Transform3D:quaternion`` (xyzw) or ``Transform3D:mat3x3`` (column-major), as ``DatasetLayout.rig_rotation``."""
+    rig_translation: str
+    untracked: str | None
+    """UmeTrack's ``untracked`` flag (True drops the headset pose); None where the dataset has none."""
+    flags: tuple[tuple[str, ...], ...]
+    """Per camera the quality-flag scalars its image must pass (1); empty where the dataset has none."""
+    confidence: tuple[str, str]
+    """The only columns a segment may lack (its confidence is then unknown, never an absence label)."""
+    joint_angles: tuple[str, str]
+    wrist_rotation: tuple[str, str]
+    wrist_translation: tuple[str, str]
+
+    def all(self) -> list[str]:
+        """Every column: the headset pose, the hands, the quality flags."""
+        return [self.rig_rotation, self.rig_translation, *((self.untracked,) if self.untracked else ()), *self.keynet_windowed(),
+                *(flag for flags in self.flags for flag in flags)]
+
+    def keynet_windowed(self) -> tuple[str, ...]:
+        """Both hands' columns: the ones KeyNet's priors read on their window (the headset pose is read at the frame)."""
+        return tuple(c for side in range(2) for c in (self.confidence[side], self.joint_angles[side], self.wrist_rotation[side], self.wrist_translation[side]))
+
+
+def hand_columns(layout: DatasetLayout) -> HandColumns:
+    def per_side(component: str) -> tuple[str, str]:
+        return (f"{HAND_ROOT}/{SIDE_NAMES[0]}/{component}", f"{HAND_ROOT}/{SIDE_NAMES[1]}/{component}")
+
+    return HandColumns(
+        rig_rotation=f"{layout.rig}:Transform3D:{layout.rig_rotation}",
+        rig_translation=f"{layout.rig}:Transform3D:translation",
+        untracked=f"{layout.rig}:untracked" if layout.untracked_flag else None,
+        flags=tuple(tuple(f"{quality_flag_entity(layout, camera, flag)}:Scalars:scalars" for flag in layout.quality_flags) for camera in layout.cameras)
+        if layout.quality_flags else (),
+        confidence=per_side("confidence:Scalars:scalars"),
+        joint_angles=per_side("joint_angles:joint_angles"),
+        wrist_rotation=per_side("wrist:Transform3D:quaternion"),
+        wrist_translation=per_side("wrist:Transform3D:translation"),
+    )
 
 
 def read_timeline_table(dataset: DatasetEntry, info: SegmentInfo) -> pa.Table:
     """All label columns of a segment on ``video_time``, with each row's ``frame_index``: one query."""
     layout: DatasetLayout = layout_for(info.dataset)
-    columns: list[str] = timeline_columns(layout)
+    columns: list[str] = hand_columns(layout).all()
     return (dataset.filter_segments(info.segment_id).filter_contents(timeline_entities(layout)).reader(index=TIMELINE)
             .select(TIMELINE, "frame_index", *columns).to_arrow_table())
 
@@ -524,62 +550,76 @@ def timeline_frames(table: pa.Table) -> tuple[Int64[ndarray, "k"], Int64[ndarray
     return np.asarray(frames.to_numpy(zero_copy_only=False), dtype=np.float64)[rows].astype(np.int64), rows
 
 
-def hand_timeline(table: pa.Table, statics: pa.Table, info: SegmentInfo) -> HandTimeline:
-    """Parse the timeline query (rows in ``video_time`` order) and the profile into a ``HandTimeline``."""
-    layout: DatasetLayout = layout_for(info.dataset)
-    where: str = f"{info.dataset} {info.segment_id}"
-    times: Int64[ndarray, "f"] = np.asarray(table[TIMELINE].combine_chunks().to_numpy(zero_copy_only=False)).view(np.int64)
-    if len(times) == 0 or not np.all(np.diff(times) > 0):
-        raise CatalogDataError(f"{where}: expected label rows with strictly increasing {TIMELINE}")
-    frames: int = len(times)
-    world_from_rig: Float32[ndarray, "f 4 4"] = np.zeros((frames, 4, 4), dtype=np.float32)
-    world_from_rig[:, 3, 3] = 1.0
-    if layout.rig_rotation == "mat3x3":
-        world_from_rig[:, :3, :3] = column_major_3x3(list_rows(table[f"{layout.rig}:Transform3D:mat3x3"], 9))
-    else:
-        world_from_rig[:, :3, :3] = rotation_from_quaternion_xyzw(list_rows(table[f"{layout.rig}:Transform3D:quaternion"], 4))
-    world_from_rig[:, :3, 3] = list_rows(table[f"{layout.rig}:Transform3D:translation"], 3)
-    headset_valid: Bool[ndarray, "f"] = np.isfinite(world_from_rig).all(axis=(1, 2))
-    if layout.untracked_flag:
-        untracked: Bool[ndarray, "f"] = bool_rows(table[f"{layout.rig}:untracked"])[0]
-        headset_valid &= ~untracked
-    world_from_rig[~headset_valid] = np.nan
-    camera_valid: Bool[ndarray, "f c"] | None = None
-    if layout.quality_flags:
-        camera_valid = np.ones((frames, len(layout.cameras)), dtype=bool)
-        for index, camera in enumerate(layout.cameras):
-            for flag in layout.quality_flags:
-                column: str = f"{quality_flag_entity(layout, camera, flag)}:Scalars:scalars"
-                if column not in table.column_names:
-                    raise CatalogDataError(f"{where}: quality flag column {column} is missing")
-                camera_valid[:, index] &= list_rows(table[column], 1)[:, 0] == 1.0
+def rig_pose(rotation: Float32[ndarray, "k r"], translation: Float32[ndarray, "k 3"], quaternion: bool) -> Float32[ndarray, "k 4 4"]:
+    """world_from_rig per row from an xyzw quaternion or a column-major 3x3; NaN where any value is missing."""
+    out: Float32[ndarray, "k 4 4"] = np.zeros((len(rotation), 4, 4), dtype=np.float32)
+    out[:, 3, 3] = 1.0
+    out[:, :3, :3] = rotation_from_quaternion_xyzw(rotation) if quaternion else column_major_3x3(rotation)
+    out[:, :3, 3] = translation
+    out[~np.isfinite(out).all(axis=(1, 2))] = np.nan
+    return out
+
+
+COMPONENT_SHAPES: dict[str, tuple[int, ...]] = {
+    "Points2D:positions": (133, 2), "KeypointConfidence2D:confidences": (133,), "Points3D:positions": (133, 3), "KeypointConfidence3D:confidences": (133,),
+    "Scalars:scalars": (1,), "pred_score_quality": (1,), ":untracked": (1,), "Transform3D:translation": (3,), "Transform3D:quaternion": (4,),
+    "Transform3D:mat3x3": (9,), "mano:translation": (3,), "joint_angles:joint_angles": (22,),
+}
+"""Row shape per label component (by column suffix); mesh vertices have a per-dataset count (``label_fields``)."""
+
+
+def component_shape(column: str) -> tuple[int, ...]:
+    return next(shape for suffix, shape in COMPONENT_SHAPES.items() if column.endswith(suffix))
+
+
+def hand_rows(values: Mapping[str, Float32[ndarray, "k w"]], columns: HandColumns, model: HandModelTorch) -> HandRows:
+    """The headset pose and both hands from each column's values per row (``component_shape``; NaN where a row has none) and the
+    segment's hand profile. A hand has a pose where its joint angles and wrist are finite (NaN elsewhere); the headset where its pose is
+    finite and, for UmeTrack, not ``untracked``; a camera passes where each of its quality flags is 1 (a missing flag fails)."""
+    pose: Float32[ndarray, "k 4 4"] = rig_pose(values[columns.rig_rotation], values[columns.rig_translation], columns.rig_rotation.endswith("quaternion"))
+    headset_valid: Bool[ndarray, "k"] = np.isfinite(pose).all(axis=(1, 2))
+    if columns.untracked is not None:
+        headset_valid &= values[columns.untracked][:, 0] != 1.0
+    pose[~headset_valid] = np.nan
+    camera_valid: Bool[ndarray, "k c"] | None = None
+    if columns.flags:
+        camera_valid = np.stack([np.all([values[flag][:, 0] == 1.0 for flag in flags], axis=0) for flags in columns.flags], axis=1)
     poses: list[HandPose] = []
-    confidence: Float32[ndarray, "f 2"] = np.zeros((frames, 2), dtype=np.float32)
-    has_pose: Bool[ndarray, "f 2"] = np.zeros((frames, 2), dtype=bool)
-    for side in Side:
-        prefix: str = f"{HAND_ROOT}/{SIDE_NAMES[side]}"
-        confidence[:, side] = list_rows(table[f"{prefix}/confidence:Scalars:scalars"], 1)[:, 0] if f"{prefix}/confidence:Scalars:scalars" in table.column_names else np.nan
-        joint_angles: Float32[ndarray, "f 22"] = list_rows(table[f"{prefix}/joint_angles:joint_angles"], 22)
-        rotation: Float32[ndarray, "f 3 3"] = rotation_from_quaternion_xyzw(list_rows(table[f"{prefix}/wrist:Transform3D:quaternion"], 4))
-        translation: Float32[ndarray, "f 3"] = list_rows(table[f"{prefix}/wrist:Transform3D:translation"], 3)
-        present: Bool[ndarray, "f"] = np.isfinite(joint_angles).all(axis=1) & np.isfinite(rotation).all(axis=(1, 2)) & np.isfinite(translation).all(axis=1)
+    has_pose: Bool[ndarray, "k 2"] = np.zeros((len(pose), 2), dtype=bool)
+    for side in range(2):
+        joint_angles: Float32[ndarray, "k 22"] = values[columns.joint_angles[side]].copy()
+        rotation: Float32[ndarray, "k 3 3"] = rotation_from_quaternion_xyzw(values[columns.wrist_rotation[side]])
+        translation: Float32[ndarray, "k 3"] = values[columns.wrist_translation[side]].copy()
+        present: Bool[ndarray, "k"] = np.isfinite(joint_angles).all(axis=1) & np.isfinite(rotation).all(axis=(1, 2)) & np.isfinite(translation).all(axis=1)
         has_pose[:, side] = present
         rotation[~present] = np.nan
         translation[~present] = np.nan
         joint_angles[~present] = np.nan
         poses.append(HandPose(rotation=torch.from_numpy(rotation), translation=torch.from_numpy(translation), joint_angles=torch.from_numpy(joint_angles)))
-    model: HandModelTorch = hand_model_from_profile(static_text(statics, PROFILE_COLUMN, where))
-    return HandTimeline(
-        video_time_ns=times,
-        world_from_rig=torch.from_numpy(world_from_rig),
-        headset_valid=torch.from_numpy(headset_valid),
-        poses=(poses[0], poses[1]),
-        confidence=torch.from_numpy(confidence),
-        has_pose=torch.from_numpy(has_pose),
-        hand_model=model,
-        hand_scale=hand_scale(model, _generic_model()),
+    confidence: Float32[ndarray, "k 2"] = np.stack([values[columns.confidence[side]][:, 0] for side in range(2)], axis=1)
+    return HandRows(
+        world_from_rig=torch.from_numpy(pose), headset_valid=torch.from_numpy(headset_valid), poses=(poses[0], poses[1]), confidence=torch.from_numpy(confidence),
+        has_pose=torch.from_numpy(has_pose), hand_model=model, hand_scale=hand_scale(model, _generic_model()),
         camera_valid=None if camera_valid is None else torch.from_numpy(camera_valid),
     )
+
+
+def hand_timeline(table: pa.Table, statics: pa.Table, info: SegmentInfo) -> HandTimeline:
+    """Parse the timeline query (rows in ``video_time`` order, a row without a ``frame_index`` included) and the profile into a
+    ``HandTimeline``. Every label column must be in the table, except a hand's confidence."""
+    layout: DatasetLayout = layout_for(info.dataset)
+    where: str = f"{info.dataset} {info.segment_id}"
+    times: Int64[ndarray, "f"] = np.asarray(table[TIMELINE].combine_chunks().to_numpy(zero_copy_only=False)).view(np.int64)
+    if len(times) == 0 or not np.all(np.diff(times) > 0):
+        raise CatalogDataError(f"{where}: expected label rows with strictly increasing {TIMELINE}")
+    columns: HandColumns = hand_columns(layout)
+    if missing := [column for column in columns.all() if column not in table.column_names and column not in columns.confidence]:
+        raise CatalogDataError(f"{where}: label column {missing[0]} is missing")
+    values: dict[str, Float32[ndarray, "f w"]] = {column: list_rows(table[column], component_shape(column)[0]) if column in table.column_names
+                                                  else np.full((len(times), 1), np.nan, dtype=np.float32) for column in columns.all()}
+    rows: HandRows = hand_rows(values, columns, hand_model_from_profile(static_text(statics, PROFILE_COLUMN, where)))
+    return HandTimeline(video_time_ns=times, world_from_rig=rows.world_from_rig, headset_valid=rows.headset_valid, poses=rows.poses, confidence=rows.confidence,
+                        has_pose=rows.has_pose, hand_model=rows.hand_model, hand_scale=rows.hand_scale, camera_valid=rows.camera_valid)
 
 
 def read_hand_timeline(dataset: DatasetEntry, info: SegmentInfo, statics: pa.Table) -> HandTimeline:

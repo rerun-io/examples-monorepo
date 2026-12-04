@@ -1,6 +1,6 @@
 """Q/DQ precision rewrites of BF16 ONNX exports for strongly typed TensorRT builds.
 
-A :class:`QdqPlan` names the precision of each module: NVFP4 or FP8 linears, FP8
+A :class:`QdqPlan` names the precision of each module: NVFP4 or FP8 linears, FP8 or INT8
 convolutions, FP8 inputs of native Attention ops, or unchanged source precision.
 Quantized entries carry the activation maximum that sets their input scale. :func:`quantize_qdq`
 rewrites the graph from that plan, :func:`quantize_softmax_attention` adds FP8 operands to
@@ -9,6 +9,7 @@ the result. Tensor names and their order are part of the exported bytes, which
 key the TensorRT engine caches.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,8 @@ from torch import Tensor
 
 from trtkit.nvfp4 import BLOCK, bf16_round_up, quant_nvfp4_mse
 
+INT8_MAX: float = 127.0
+"""Largest symmetric INT8 code magnitude (TensorRT's INT8 Q/DQ is symmetric: zero point 0)."""
 FP8_MAX: float = 448.0
 """Largest finite float8_e4m3fn magnitude."""
 FP4_MAX: float = 6.0
@@ -38,9 +41,11 @@ SOFTMAX_AMAX: float = 1.0
 """Range of softmax probabilities: a fixed static FP8 scale, not a calibrated one."""
 
 
-ScaleDtype: TypeAlias = Literal["bfloat16", "float16"]
-"""Dtype of FP8 Q/DQ scales; it must match the activation dtype of the graph being quantized."""
-_SCALE_TYPES: dict[str, tuple[torch.dtype, int]] = {"bfloat16": (torch.bfloat16, TensorProto.BFLOAT16), "float16": (torch.float16, TensorProto.FLOAT16)}
+ScaleDtype: TypeAlias = Literal["bfloat16", "float16", "float32"]
+"""Dtype of Q/DQ scales; it must match the activation dtype of the graph being quantized (``float32`` for INT8 on an FP32 graph)."""
+_SCALE_TYPES: dict[str, tuple[torch.dtype, int]] = {
+    "bfloat16": (torch.bfloat16, TensorProto.BFLOAT16), "float16": (torch.float16, TensorProto.FLOAT16), "float32": (torch.float32, TensorProto.FLOAT),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +78,17 @@ class Fp8Conv:
     """Input magnitude the static FP8 input scale covers."""
 
 
-ModulePrecision: TypeAlias = Nvfp4Linear | Fp8Linear | Fp8Conv
+@dataclass(frozen=True, slots=True)
+class Int8Conv:
+    """Symmetric INT8 convolution weights with per-output-channel scales; statically scaled symmetric INT8 inputs. Needs
+    ``scale_dtype="float32"`` (TensorRT's INT8 scales are FP32)."""
+
+    input_amax: float
+    """Input magnitude the static INT8 input scale covers (a calibrated percentile of ``|input|``, see
+    :func:`trtkit.onnx_calibration.conv_input_amax`)."""
+
+
+ModulePrecision: TypeAlias = Nvfp4Linear | Fp8Linear | Fp8Conv | Int8Conv
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +136,7 @@ class QdqPlan:
 
 def _bf16_scalar(name: str, value: float, dtype: ScaleDtype = "bfloat16") -> TensorProto:
     torch_dtype, proto_dtype = _SCALE_TYPES[dtype]
-    bits: Tensor = torch.tensor([value], dtype=torch_dtype).view(torch.uint16)
+    bits: Tensor = torch.tensor([value], dtype=torch_dtype).view(torch.uint8)
     return helper.make_tensor(name, proto_dtype, [], vals=bits.numpy().tobytes(), raw=True)
 
 
@@ -166,6 +181,31 @@ def _fp8_weight(module: str, weight: Float[Tensor, "out *rest"], scale_dtype: Sc
         _raw_tensor(f"{module}.w_s8", proto_dtype, [int(weight.shape[0])], scales),
     ]
     return initializers, helper.make_node("DequantizeLinear", [f"{module}.w_fp8", f"{module}.w_s8"], [f"{module}.w_dq"], axis=0)
+
+
+def _int8_weight(module: str, weight: Float[Tensor, "out *rest"]) -> tuple[list[TensorProto], onnx.NodeProto]:
+    """Symmetric INT8 weights with FP32 per-output-channel scales; the node writes ``{module}.w_dq``."""
+    scales: Tensor = (weight.abs().flatten(1).amax(1) / INT8_MAX).clamp_min(1e-12).float()
+    codes: Tensor = (weight / scales.reshape(-1, *[1] * (weight.ndim - 1))).round().clamp(-INT8_MAX, INT8_MAX).to(torch.int8)
+    initializers: list[TensorProto] = [
+        _raw_tensor(f"{module}.w_i8", TensorProto.INT8, list(weight.shape), codes),
+        _raw_tensor(f"{module}.w_s", TensorProto.FLOAT, [int(weight.shape[0])], scales),
+    ]
+    return initializers, helper.make_node("DequantizeLinear", [f"{module}.w_i8", f"{module}.w_s"], [f"{module}.w_dq"], axis=0)
+
+
+def _int8_input(tensor: str, prefix: str, amax: float) -> tuple[list[TensorProto], list[onnx.NodeProto], str]:
+    """Static symmetric INT8 quantize/dequantize of ``tensor``; returns new initializers, nodes and the dequantized name."""
+    scale, zero_point, quantized, dequantized = f"{prefix}.a_s", f"{prefix}.a_zp", f"{prefix}.a_q", f"{prefix}.a_dq"
+    initializers: list[TensorProto] = [
+        _bf16_scalar(scale, amax / INT8_MAX, "float32"),
+        _raw_tensor(zero_point, TensorProto.INT8, [], torch.zeros((), dtype=torch.int8)),
+    ]
+    nodes: list[onnx.NodeProto] = [
+        helper.make_node("QuantizeLinear", [tensor, scale, zero_point], [quantized]),
+        helper.make_node("DequantizeLinear", [quantized, scale, zero_point], [dequantized]),
+    ]
+    return initializers, nodes, dequantized
 
 
 def _nvfp4_weight(module: str, weight: Float[Tensor, "out k"]) -> tuple[list[TensorProto], list[onnx.NodeProto]]:
@@ -224,8 +264,17 @@ def _rewrite_module(
     """Quantize one weight MatMul or Conv and its input; ``chain`` names the producers between the node and its weight."""
     if isinstance(precision, Nvfp4Linear) and scale_dtype != "bfloat16":
         raise ValueError(f"NVFP4 linear {module} requires bfloat16 scales, got {scale_dtype}.")
-    if (node.op_type == "Conv") != isinstance(precision, Fp8Conv):
+    if (node.op_type == "Conv") != isinstance(precision, Fp8Conv | Int8Conv):
         raise ValueError(f"{type(precision).__name__} does not apply to {node.op_type} {module}.")
+    if isinstance(precision, Int8Conv):
+        if scale_dtype != "float32":
+            raise ValueError(f"INT8 conv {module} requires float32 scales, got {scale_dtype}.")
+        weight_initializers, weight_node = _int8_weight(module, weight)
+        input_initializers, input_nodes, dequantized_input = _int8_input(node.input[0], module, precision.input_amax)
+        edits.initializers.extend([*weight_initializers, *input_initializers])
+        edits.inserted[index] = [weight_node, *input_nodes]
+        node.input[0], node.input[1] = dequantized_input, f"{module}.w_dq"
+        return
     if isinstance(precision, Fp8Conv):
         weight_initializers, weight_node = _fp8_weight(module, weight, scale_dtype)
         input_initializers, input_nodes, dequantized_input = _fp8_input(node.input[0], module, precision.input_amax, f"{module}.a_zp", scale_dtype)
@@ -418,6 +467,37 @@ def quantize_qdq(model: onnx.ModelProto, plan: QdqPlan) -> onnx.ModelProto:
     if not any(opset.domain == "trt.plugins" for opset in model.opset_import):
         model.opset_import.append(helper.make_opsetid("trt.plugins", 1))
     return model
+
+
+def int8_conv_plan(model: onnx.ModelProto, input_amax: Mapping[str, float]) -> QdqPlan:
+    """An INT8 plan for every Conv of ``model`` named in ``input_amax`` (keyed by Conv node name, as
+    :func:`trtkit.onnx_calibration.conv_input_amax` reports them).
+
+    An exporter that folds batch normalization writes each Conv weight as an unnamed initializer (``onnx::Conv_123``), which a
+    plan cannot address; each planned Conv gets its own copy named ``{node}.weight`` first (``model`` is modified in place).
+
+    Raises:
+        ValueError: If a range names no Conv node of the graph, or a range is not a positive finite number.
+    """
+    weights: dict[str, TensorProto] = {tensor.name: tensor for tensor in model.graph.initializer}
+    modules: dict[str, ModulePrecision | KeepPrecision] = {}
+    for node in model.graph.node:
+        if node.op_type != "Conv" or node.name not in input_amax:
+            continue
+        amax: float = float(input_amax[node.name])
+        if not math.isfinite(amax) or amax <= 0.0:
+            raise ValueError(f"Conv {node.name}: invalid input range {amax}.")
+        module: str = node.name
+        named: TensorProto = TensorProto()
+        named.CopyFrom(weights[node.input[1]])
+        named.name = f"{module}.weight"
+        model.graph.initializer.append(named)
+        node.input[1] = named.name
+        modules[module] = Int8Conv(amax)
+    missing: set[str] = set(input_amax) - set(modules)
+    if missing:
+        raise ValueError(f"Ranges name no Conv node of the graph: {sorted(missing)[:4]}.")
+    return QdqPlan(modules, (), scale_dtype="float32")
 
 
 def save_with_external_data(model: onnx.ModelProto, output_path: Path) -> None:

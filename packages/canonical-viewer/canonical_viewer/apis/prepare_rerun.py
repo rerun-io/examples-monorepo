@@ -36,10 +36,24 @@ RERUN_PATCHES: tuple[str, ...] = (
     # live-proxy reader that no longer blocks the logger and every other viewer.
     "patches/rerun-0.44.0-av1-arm64.patch",
     "patches/rerun-0.44.0-proxy-slow-reader.patch",
+    # Catalog index memory, upstream proposals (README "Rerun patches"); each applies on top of the ones before it:
+    # the time index keeps a time's single chunk id inline instead of in a 192 B B-tree node,
+    "patches/re_chunk_store-0.44.0-time-index-inline-ids.patch",
+    # the parsed footer manifest owns compact copies of its columns and the raw one stays LZ4-compressed,
+    "patches/rerun-0.44.0-footer-manifest-compact.patch",
+    # and files with equal schemas share the schemas' Arrow fields.
+    "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
     # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
     "patches/rerun-0.44.0-headless-render-every-step.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
+APPROVED_LARGE_PATCHES: tuple[str, ...] = (
+    "patches/rerun-0.44.0-proxy-slow-reader.patch",
+    "patches/re_chunk_store-0.44.0-time-index-inline-ids.patch",
+    "patches/rerun-0.44.0-footer-manifest-compact.patch",
+    "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
+)
+"""Patches Pablo approved over the 100-line rule (README "Kinds of viewer change"); any other patch adds 100 lines or fewer."""
 FINGERPRINT_FILE: str = ".prepared-sha256"
 
 

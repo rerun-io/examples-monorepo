@@ -1,8 +1,6 @@
-"""Labels read as dataloader ``Field``s equal the per-segment reads they replace, on real GSI RoboCap-10k segments.
-
-DetNet: ``coco133_sample_labels`` against ``coco133_labels``; KeyNet: ``coco3d_sample_truth`` (the window rows, phi given) against
-``coco3d_truth`` (every row of the segment). Both through a ``RerunIterableDataset`` over a curation that keeps ``WINDOW_REACH`` frames
-free at each segment start, as training builds it.
+"""KeyNet truth read as dataloader ``Field``s equals the per-segment read the holdout and the ``hand_stats`` layer use, on real GSI
+RoboCap-10k segments: ``coco3d_sample_truth`` (the window rows, phi given) against ``coco3d_truth`` (every row of the segment), through
+a ``RerunIterableDataset`` over a curation that keeps ``window_reach`` frames free at each segment start, as training builds it.
 """
 
 from pathlib import Path
@@ -48,41 +46,26 @@ def _samples(dataset, fields: dict, curation) -> list[tuple[tuple[str, int], dic
     return [(sample["key"], sample) for sample in stream]
 
 
-def test_field_labels_equal_the_per_segment_reads(server, tmp_path: Path) -> None:
+def test_field_keynet_truth_equals_the_per_segment_read(server, tmp_path: Path) -> None:
     from rerun.experimental.spans import Curation
 
     from handtrack.data.catalog import _generic_model
     from handtrack.data.keynet_rerun import coco3d_sample_truth, coco3d_truth, palm_coefficients
-    from handtrack.data.label_fields import WINDOW_REACH, label_columns, label_fields, segment_statics
-    from handtrack.data.rerun_source import (
-        coco133_labels,
-        coco133_sample_labels,
-        curated_frames,
-        curation_path,
-        sampled_curation,
-        source_spec,
-        static_entities,
-    )
+    from handtrack.data.label_fields import keynet_window, label_columns, label_fields, segment_statics, window_reach
+    from handtrack.data.rerun_source import curated_frames, curation_path, sampled_curation, source_spec, static_entities
 
     dataset = server.client().get_dataset(NAME)
-    curation = Curation.from_parquet(dataset, sampled_curation(dataset, SEGMENTS, curation_path(tmp_path, NAME, SEGMENTS, 0, WINDOW_REACH), reach=WINDOW_REACH))
+    reach: int = window_reach(NAME)
+    curation = Curation.from_parquet(dataset, sampled_curation(dataset, SEGMENTS, curation_path(tmp_path, NAME, SEGMENTS, 0, reach), reach=reach))
     wanted = curated_frames(curation)
-    spec = source_spec(NAME, 0, upright=True)
+    spec = source_spec(NAME, 0)
     statics = segment_statics(dataset, SEGMENTS, static_entities(spec))
-
-    columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=False)
-    samples = _samples(dataset, label_fields(columns, keynet=False), curation)
-    assert sorted(key for key, _ in samples) == sorted((s, int(f)) for s in SEGMENTS for f in wanted[s])
-    per_segment = {s: coco133_labels(dataset, spec, s, wanted[s]) for s in SEGMENTS}
-    for ((segment, frame), _), (labels, row) in zip(samples, coco133_sample_labels(spec, columns, statics, None, [k for k, _ in samples], [v for _, v in samples]), strict=True):
-        reference = per_segment[segment]
-        for name in ("image_valid", "hand_label", "circles", "net_xy", "in_front"):
-            torch.testing.assert_close(getattr(labels, name)[row], getattr(reference, name)[frame], rtol=0, atol=0, equal_nan=True)
 
     rest = _generic_model().landmark_rest_positions.float()
     coefficients = palm_coefficients(rest)
     columns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet=True)
-    samples = _samples(dataset, label_fields(columns, keynet=True), curation)
+    samples = _samples(dataset, label_fields(columns, keynet_window(NAME)), curation)
+    assert sorted(key for key, _ in samples) == sorted((s, int(f)) for s in SEGMENTS for f in wanted[s])
     for segment in SEGMENTS:
         reference = coco3d_truth(dataset, NAME, segment, coefficients, rest)
         mine = [(frame, values) for (owner, frame), values in samples if owner == segment]
