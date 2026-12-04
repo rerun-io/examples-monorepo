@@ -125,12 +125,14 @@ class EchoStream:
         min_echo: int = 1,
         prefetch: int = 0,
         keynet: bool = False,
+        stop: threading.Event | None = None,
     ) -> None:
         """``epoch_steps`` set: an epoch is that many batches, and later epochs keep the running producers and their pools
         (producers then loop over their data themselves). None: an epoch ends when a dataset runs out, and each epoch restarts.
         ``min_echo``: draws an image must get before its producer may replace it. ``prefetch`` > 0: a thread assembles that many
         batches ahead, so drawing, merging and augmentation overlap the training step. ``keynet``: the pools hold ``KeyNetSamples`` and
-        the stream serves ``next_keynet_batch`` instead of ``next_detnet_batch``."""
+        the stream serves ``next_keynet_batch`` instead of ``next_detnet_batch``. ``stop``: the event ``close`` sets; producers that
+        wait between passes (``rerun_source.retrying_passes``) take the same one, so closing the stream ends their wait."""
         if not 1 <= min_echo <= max_echo:
             raise ValueError("need 1 <= min_echo <= max_echo")
         if batch_size % len(producers):
@@ -152,7 +154,7 @@ class EchoStream:
         self.ready: queue.Queue[DetNetBatch | KeyNetBatch | BaseException | None] = queue.Queue(maxsize=max(prefetch, 1))
         self.assembler: threading.Thread | None = None
         self.threads: list[threading.Thread] = []
-        self.stop: threading.Event = threading.Event()
+        self.stop: threading.Event = stop if stop is not None else threading.Event()
         self.error: BaseException | None = None
         self.started: bool = False
         self.epoch_steps: int | None = epoch_steps

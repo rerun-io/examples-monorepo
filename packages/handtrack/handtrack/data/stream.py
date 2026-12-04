@@ -47,7 +47,6 @@ from handtrack.data.batches import CropKind, DetNetBatch, KeyNetBatch
 from handtrack.data.catalog import (
     CATALOG_URL,
     TIMELINE,
-    UPRIGHT_TURNS,
     CatalogDataError,
     DatasetLayout,
     DatasetName,
@@ -64,7 +63,7 @@ from handtrack.data.catalog import (
 )
 from handtrack.data.segment_labels import HandProjection, KeypointPriors, SegmentLabels, keypoint_priors, segment_labels
 from handtrack.geometry.camera import CameraRig, project
-from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox
+from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox, detnet_letterbox, map_circles
 from handtrack.labels.crops import (
     BOX_ENLARGE,
     CROP_SIZE,
@@ -187,9 +186,6 @@ class StreamConfig:
     seed: int = 0
     device: str = "cuda"
     catalog_url: str = CATALOG_URL
-    upright: bool = False
-    """Turn each camera upright before the letterbox (``catalog.UPRIGHT_TURNS``), frames and labels alike; DetNet only (KeyNet's
-    perspective crops undo the camera roll themselves). False keeps the legacy letterbox repro-1 and the deployed DetNet-F used."""
     queue_chunks: int = 64
     """Bound on chunks waiting between producers and the main thread."""
     validation: bool = False
@@ -204,10 +200,6 @@ class StreamConfig:
     keynet_crop: Literal["affine", "perspective"] = "affine"
     """KeyNet crops: 'affine' cuts the letterboxed net frame; 'perspective' samples the native frame through a crop camera
     aimed at the hand (``labels.perspective``, UmeTrack's crops), which works at any camera's resolution and lens."""
-
-    def __post_init__(self) -> None:
-        if self.upright and self.nets != "detnet":
-            raise ValueError("upright frames are for DetNet only (nets='detnet')")
 
 
 # --- samples and pools -----------------------------------------------------------------------------------------
@@ -1337,7 +1329,7 @@ class CatalogStream:
         entry: DatasetEntry = entries[info.dataset]
         layout: DatasetLayout = layout_for(info.dataset)
         statics: pa.Table = read_statics(entry, info)
-        rig_letterboxes: tuple[CameraRig, tuple[Letterbox, ...]] = read_rig(statics, info, UPRIGHT_TURNS[info.dataset] if self.config.upright else None)
+        rig_letterboxes: tuple[CameraRig, tuple[Letterbox, ...]] = read_rig(statics, info, 0 if self.config.nets == "detnet" else None)  # DetNet: cameras as stored; KeyNet: legacy letterbox
         timeline: HandTimeline = read_hand_timeline(entry, info, statics)
         videos: tuple[ChunkedVideoDecoder, ...] = open_decoders(entry, info.segment_id, [f"{camera}/pinhole/video" for camera in layout.cameras], TIMELINE, self.device)
         angles: tuple[float, ...] = camera_angles(statics, info)
@@ -1532,7 +1524,10 @@ class CatalogStream:
         has_pose: Bool[Tensor, "k 2"],
         generator: torch.Generator,
     ) -> None:
-        """Decode one camera's kept images in chunks and queue their DetNet and KeyNet samples."""
+        """Decode one camera's kept images in chunks and queue their DetNet and KeyNet samples. DetNet sees the camera as stored: where
+        the segment's (KeyNet's) legacy letterbox turns it (Quest 3 portrait), DetNet letterboxes the same frame as stored and its
+        labels are mapped into that net frame."""
+        detnet_box: Letterbox = detnet_letterbox(work.letterboxes[camera].source_width, work.letterboxes[camera].source_height)
         layout: DatasetLayout = layout_for(work.info.dataset)
         letterbox: Letterbox = work.letterboxes[camera]
         chunk: int = max(1, DECODE_CHUNK_PIXELS // (letterbox.source_width * letterbox.source_height))
@@ -1556,8 +1551,12 @@ class CatalogStream:
             if labels.contact_mm is not None:
                 truth = dataclasses.replace(truth, contact_mm=labels.contact_mm[index])
             detnet: DetNetSamples | None = None
-            if self._detnet_on:
+            if self._detnet_on and detnet_box == letterbox:
                 detnet = detnet_samples(net, hand_label, circles, truth, dataset=work.dataset_index, camera=layout.camera_offset + camera)
+            elif self._detnet_on:  # visibility and hand labels come from camera pixels; only the net-frame geometry moves
+                stored: ImageHands = dataclasses.replace(truth, net_xy=detnet_box.to_net(letterbox.from_net(truth.net_xy)))
+                detnet = detnet_samples(detnet_box.apply(frames), hand_label, map_circles(circles, letterbox, detnet_box), stored,
+                                        dataset=work.dataset_index, camera=layout.camera_offset + camera)
             keynet: KeyNetSamples | None = None
             if priors is not None and self.config.keynet_crop == "perspective":
                 keynet = perspective_keynet_samples(

@@ -1,4 +1,4 @@
-"""DetNet producers on the Rerun 0.44 dataloader: catalog -> NVDEC luma + letterbox on the GPU, labels fetched with the frames.
+"""DetNet producers on the Rerun 0.44 dataloader: catalog -> NVDEC grey + letterbox on the GPU, labels fetched with the frames.
 
 One ``RerunIterableDataset`` per training dataset samples a frozen ``Curation`` (``sampled_curation``) with a seeded ``BlockShuffle``,
 so each pass's order is reproducible. ``KeyedBatchNvdecDecoder`` decodes each fetched GOP window and names the (segment, frame) it
@@ -12,8 +12,10 @@ import hashlib
 import itertools
 import json
 import os
+import sys
+import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -32,7 +34,7 @@ from torch import Tensor
 
 from handtrack.data.augment import DetNetAugment, augment_detnet
 from handtrack.data.batches import DetNetBatch
-from handtrack.data.catalog import UPRIGHT_TURNS, HandColumns, _generic_model, hand_columns, hand_rows, layout_for
+from handtrack.data.catalog import HandColumns, _generic_model, hand_columns, hand_rows, layout_for
 from handtrack.data.echo import Producer
 from handtrack.data.hocap import hocap_hands
 from handtrack.data.label_fields import (
@@ -52,7 +54,7 @@ from handtrack.data.label_fields import (
 from handtrack.data.luma import grey_from_rgb
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
-from handtrack.geometry.letterbox import Letterbox, letterbox_for
+from handtrack.geometry.letterbox import Letterbox, detnet_letterbox
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
 
@@ -79,8 +81,6 @@ class SourceSpec:
     """First camera id of this dataset in ids unique across datasets."""
     min_score: float | None = None
     """coco133 only: a hand is trusted when its ``scores:pred_score_quality`` reaches this (None: the dataset has no score)."""
-    quarter_turns: tuple[int, ...] | None = None
-    """Clockwise quarter turns per camera before the letterbox (``catalog.UPRIGHT_TURNS``); None: the legacy letterbox."""
 
 
 MAX_CIRCLE_RADIUS: float = 0.5
@@ -104,14 +104,10 @@ DATASET_SPECS: dict[str, tuple[tuple[str, ...], CatalogCodecName, LabelKind, int
 HOT3D is evaluation only (its catalog split has no training segments)."""
 
 
-def source_spec(dataset: str, dataset_index: int, upright: bool = False) -> SourceSpec:
-    """``upright``: turn every camera upright (``UPRIGHT_TURNS``), frames and labels alike."""
+def source_spec(dataset: str, dataset_index: int) -> SourceSpec:
+    """DetNet's view of ``dataset``: every camera as stored."""
     cameras, codec, labels, camera_offset, min_score = DATASET_SPECS[dataset]
-    return SourceSpec(dataset, dataset_index, cameras, codec, labels, camera_offset, min_score, UPRIGHT_TURNS[dataset] if upright else None)
-
-
-def camera_letterbox(spec: SourceSpec, camera: int, width: int, height: int) -> Letterbox:
-    return letterbox_for(width, height, None if spec.quarter_turns is None else spec.quarter_turns[camera])
+    return SourceSpec(dataset, dataset_index, cameras, codec, labels, camera_offset, min_score)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +123,16 @@ class FrameLabels:
 
 def _video_field(camera: str) -> str:
     return f"{camera}/pinhole/video:VideoStream:sample"
+
+
+def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
+    """Camera ``camera``'s DetNet image ``Field``: the source stream converted to RGB, grey and letterboxed as stored."""
+    from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
+
+    def to_net(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 480 640"]:
+        return detnet_letterbox(int(frames.shape[-1]), int(frames.shape[-2])).apply(grey_from_rgb(frames))
+
+    return Field(_video_field(spec.cameras[camera]), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_net))
 
 
 def hand_row_labels(spec: SourceSpec, columns: HandColumns, rows: LabelRows, statics: HandStatics) -> FrameLabels:
@@ -171,7 +177,7 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
     count: int = len(rows.frames)
     trusted: Bool[ndarray, "f 2"] = hand_trust(rows, columns, spec.min_score)
     resolutions: list[list[float]] = [statics[f"{camera}/pinhole:Pinhole:resolution"][0].as_py()[0] for camera in spec.cameras]
-    letterboxes: list[Letterbox] = [camera_letterbox(spec, c, int(w), int(h)) for c, (w, h) in enumerate(resolutions)]
+    letterboxes: list[Letterbox] = [detnet_letterbox(int(w), int(h)) for w, h in resolutions]
     out = _empty_labels(count, len(spec.cameras))
     if not count:
         return out
@@ -219,7 +225,7 @@ def _mesh_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, stati
     vertices_cam: Float32[Tensor, "f c 2 v 3"] = to_cameras(rig, pose, vertices)
     hidden: Bool[Tensor, "f c 2 21"] = hidden_by_other_hand(to_cameras(rig, pose, points), vertices_cam, faces)
     sizes: list[tuple[int, int]] = [(int(w), int(h)) for w, h in rig.image_size.tolist()]
-    circles: Float32[Tensor, "f c 2 3"] = mesh_circles(rig, vertices_cam, [camera_letterbox(spec, c, w, h) for c, (w, h) in enumerate(sizes)])
+    circles: Float32[Tensor, "f c 2 3"] = mesh_circles(rig, vertices_cam, [detnet_letterbox(w, h) for w, h in sizes])
     return hidden, circles, has_mesh & posed[:, None]
 
 
@@ -299,6 +305,39 @@ def productive_pass[T](outputs: Iterator[T], name: str, segments: Sequence[str],
     if endless and count == 0:
         raise ValueError(f"{name}: a dataloader pass over {len(segments)} segments yielded no training sample (no frame decoded, or "
                          f"every frame lost its labels or crops): {list(segments)}")
+
+
+BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
+TRANSIENT_FETCH: tuple[str, ...] = ("h2 protocol error", "error reading a body from connection", "transport error", "tcp connect error")
+"""Catalog fetch failures of a live server: a dropped stream or connection. A restarted OSS catalog gives its datasets new ids, so
+a producer cannot outlive a restart; these are the failures a later pass survives."""
+FETCH_BACKOFF_S: tuple[float, ...] = (5.0, 15.0, 45.0, 120.0)
+
+
+def retrying_passes[T](passes: Callable[[int], Iterator[T]], seeds: Iterable[int], name: str,
+                       backoff: Sequence[float] = FETCH_BACKOFF_S, stop: threading.Event | None = None) -> Iterator[T]:
+    """Each seed's pass in turn; a pass that fails on a transient catalog fetch (``TRANSIENT_FETCH``) is logged and given up, and after
+    ``backoff[n]`` seconds the next seed's pass starts (an iterator cannot resume after it raises). Only a pass that completes resets
+    the count: ``len(backoff)`` retries in a row, and the next transient failure raises; any other error raises at once. ``stop`` set
+    (a closing stream): return instead of waiting or starting another pass."""
+    wait: threading.Event = stop if stop is not None else threading.Event()
+    failures: int = 0
+    for seed in seeds:
+        if wait.is_set():
+            return
+        try:
+            yield from passes(seed)
+            failures = 0
+        except BeartypeException:
+            raise
+        except Exception as error:
+            if failures >= len(backoff) or not any(message in str(error) for message in TRANSIENT_FETCH):
+                raise
+            print(f"{name}: catalog fetch failed in pass {seed} ({str(error).splitlines()[0][:160]}); next pass in {backoff[failures]:.0f} s "
+                  f"(retry {failures + 1}/{len(backoff)})", flush=True)
+            if wait.wait(backoff[failures]):
+                return
+            failures += 1
 
 
 def load_curation(dataset: DatasetEntry, path: Path, index: str = "frame_index") -> Curation:
@@ -402,7 +441,7 @@ def field_labels(spec: SourceSpec, dataset: DatasetEntry, segments: list[str], k
     window: tuple[int, ...] | None = keynet_window(spec.dataset) if keynet else None
     if spec.labels == "hand_model":
         hand: HandColumns = hand_columns(layout_for(spec.dataset))
-        return FieldLabels(segments, hand, label_fields(hand, window), hand_statics(dataset, spec.dataset, segments, None if keynet else spec.quarter_turns), {}, None)
+        return FieldLabels(segments, hand, label_fields(hand, window), hand_statics(dataset, spec.dataset, segments, None if keynet else 0), {}, None)
     columns: LabelColumns = label_columns(dataset, spec.cameras, spec.labels, spec.min_score, keynet)
     faces: Int64[Tensor, "f 3"] | None = None
     if spec.labels == "coco133_mesh":
@@ -428,23 +467,14 @@ def curated_segments(name: str, curation: Curation | None, segments: Sequence[st
 
 
 def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: DatasetEntry, device: torch.device, curation: Curation | None = None,
-                   endless: bool = False, fetch_block_size: int = 1024, chunk: int = 256) -> Producer:
+                   endless: bool = False, fetch_block_size: int = 1024, chunk: int = 256, stop: threading.Event | None = None) -> Producer:
     """A ``Producer`` that decodes on NVDEC in the training process.
 
     One ``RerunIterableDataset`` (built once, ``set_epoch`` per pass) fetches each sample's GOP window and its label columns
     (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows, turns them to luma and letterboxes
     them on the device. ``curation`` given: its segments, ``segments`` ignored.
     """
-    from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
-
-    def to_net(camera: int):
-        def transform(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 480 640"]:
-            return camera_letterbox(spec, camera, int(frames.shape[-1]), int(frames.shape[-2])).apply(grey_from_rgb(frames))
-
-        return transform
-
-    fields: dict[str, Field] = {f"cam{c}": Field(_video_field(camera), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_net(c)))
-                                for c, camera in enumerate(spec.cameras)}
+    fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device) for c in range(len(spec.cameras))}
     setup: FieldLabels = field_labels(spec, dataset, curated_segments(spec.dataset, curation, segments), keynet=False)
     fields |= setup.fields
     names: list[str] = setup.columns.all()
@@ -488,8 +518,11 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                     nets, rows = nets[chunk:], rows[chunk:]
                     reported = report_metrics(stream, spec.dataset, reported)
 
-        for seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
-            yield from productive_pass(one_pass(seed), spec.dataset, setup.segments, endless)
+        if not endless:
+            yield from productive_pass(one_pass(epoch), spec.dataset, setup.segments, endless)
+            return
+        yield from retrying_passes(lambda seed: productive_pass(one_pass(seed), spec.dataset, setup.segments, endless),
+                                   itertools.count(epoch * PASS_STRIDE), spec.dataset, stop=stop)
 
     return produce
 

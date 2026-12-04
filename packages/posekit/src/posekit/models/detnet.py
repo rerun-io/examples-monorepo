@@ -89,7 +89,8 @@ class DetNetHandDetectorConfig:
     threshold: float = 0.5
     """Presence probability above which a slot is a hand."""
     quarter_turns: int = 0
-    """Clockwise quarter turns that make this camera upright (the model is trained on upright frames; RoboCap cams 2-3: 2)."""
+    """Clockwise quarter turns before the net: 0 for a DetNet trained on cameras as stored (handtrack since 2026-12-03); 1 for a Quest 3
+    portrait camera on a legacy-input DetNet."""
     backend: OnnxOrTrtBackendConfig = field(default_factory=AutoBackendConfig)
     """ONNX Runtime reference or a cached TensorRT engine, dynamic batch."""
 

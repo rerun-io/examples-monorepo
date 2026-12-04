@@ -156,3 +156,61 @@ def test_an_endless_keynet_producer_whose_every_crop_is_rejected_raises(monkeypa
     with pytest.raises(ValueError, match=r"dataforge-umetrack: .*no training sample.*\['s'\]"):
         next(cuts(0))
     assert len(cut) == cameras  # one pass: every camera of the one group reached the cut
+
+
+def _passes(failures: list[str | None], yields_before_failing: int = 0):
+    """Pass ``seed`` yields ``seed`` once; while ``failures`` holds a message it first yields ``yields_before_failing`` items, then raises
+    it (``None`` in ``failures``: that pass completes)."""
+    def one_pass(seed: int):
+        message: str | None = failures.pop(0) if failures else None
+        if message is None:
+            yield seed
+            return
+        for _ in range(yields_before_failing):
+            yield -1
+        raise RuntimeError(message)
+    return one_pass
+
+
+DROPPED: str = "DataFusion error: h2 protocol error: error reading a body from connection"
+
+
+def test_retrying_passes_survives_a_dropped_stream_and_starts_the_next_pass() -> None:
+    from handtrack.data.rerun_source import retrying_passes
+
+    assert list(retrying_passes(_passes([DROPPED]), range(3), "d", backoff=(0.0, 0.0))) == [1, 2]
+
+
+def test_retrying_passes_raises_other_errors_and_one_failure_past_the_backoff() -> None:
+    from handtrack.data.rerun_source import retrying_passes
+
+    with pytest.raises(RuntimeError, match="no such dataset"):
+        list(retrying_passes(_passes(["no such dataset"]), range(3), "d", backoff=(0.0,)))
+    with pytest.raises(RuntimeError, match="transport error"):  # two retries, then the third failure in a row raises
+        list(retrying_passes(_passes(["transport error"] * 3), range(5), "d", backoff=(0.0, 0.0)))
+    assert list(retrying_passes(_passes(["transport error"] * 2), range(3), "d", backoff=(0.0, 0.0))) == [2]
+
+
+def test_only_a_complete_pass_resets_the_retry_count() -> None:
+    from handtrack.data.rerun_source import retrying_passes
+
+    # Passes that yield and then fail still count: a block that always fails after one good chunk cannot retry forever.
+    with pytest.raises(RuntimeError, match="transport error"):
+        list(retrying_passes(_passes(["transport error"] * 3, yields_before_failing=1), range(9), "d", backoff=(0.0, 0.0)))
+    # A complete pass between failures starts the count again.
+    out = list(retrying_passes(_passes(["transport error", "transport error", None, "transport error", "transport error"]), range(6), "d",
+                               backoff=(0.0, 0.0)))
+    assert out == [2, 5]
+
+
+def test_closing_the_stream_ends_a_retry_wait() -> None:
+    import threading
+    import time
+
+    from handtrack.data.rerun_source import retrying_passes
+
+    stop = threading.Event()
+    threading.Timer(0.2, stop.set).start()
+    start = time.monotonic()
+    assert list(retrying_passes(_passes([DROPPED]), range(3), "d", backoff=(60.0,), stop=stop)) == []
+    assert time.monotonic() - start < 5.0, "the 60 s wait ended when the stream closed"

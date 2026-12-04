@@ -22,7 +22,7 @@ use ::ort::session::builder::GraphOptimizationLevel;
 use ::ort::value::TensorRef;
 
 use super::{
-    CROP_LEN, DETNET_HEIGHT, DETNET_WIDTH, DISTANCE_LEN, DetNetRaw, DetNetVersion, HEATMAP_LEN, HandNets, KEYNET_CROP, KeyNetRaw, NUM_LANDMARKS, NetFrame, NetsError,
+    CROP_LEN, DETNET_HEIGHT, DETNET_WIDTH, DISTANCE_LEN, DetNetRaw, HEATMAP_LEN, HandNets, KEYNET_CROP, KeyNetRaw, NUM_LANDMARKS, NetFrame, NetsError,
 };
 
 /// DetNet graph inside a models directory.
@@ -88,14 +88,11 @@ fn session(path: &Path, providers: &[ExecutionProviderDispatch], threads: usize)
 }
 
 impl OrtNets {
-    /// Loads ONNX Runtime and the two graphs: [`DETNET_ONNX`] of `detnet` ([`DetNetVersion::dir`]) and [`KEYNET_ONNX`] from
-    /// `models_dir`.
+    /// Loads ONNX Runtime and the two graphs, [`DETNET_ONNX`] and [`KEYNET_ONNX`], from `models_dir`.
     ///
     /// # Arguments
     ///
-    /// * `models_dir` - the directory holding `keynet.onnx` and the DetNet versions (`detnet/<version>/detnet_full.onnx`, or a
-    ///   flat `detnet_full.onnx`).
-    /// * `version` - the DetNet version to load.
+    /// * `models_dir` - the directory holding `detnet_full.onnx` and `keynet.onnx`.
     /// * `options` - device, library path and threads.
     ///
     /// # Returns
@@ -106,7 +103,7 @@ impl OrtNets {
     ///
     /// [`NetsError::Load`] when no library path is given or it cannot be loaded, when a graph cannot be read, or when
     /// [`OrtDevice::Cuda`] was asked for and the CUDA execution provider does not register or cannot run the graphs.
-    pub fn new(models_dir: impl AsRef<Path>, version: DetNetVersion, options: &OrtConfig) -> Result<Self, NetsError> {
+    pub fn new(models_dir: impl AsRef<Path>, options: &OrtConfig) -> Result<Self, NetsError> {
         let dylib: PathBuf = match &options.dylib {
             Some(path) => path.clone(),
             None => std::env::var_os("ORT_DYLIB_PATH")
@@ -119,9 +116,9 @@ impl OrtNets {
         let dir: &Path = models_dir.as_ref();
         let cuda = |device: i32| CUDA::default().with_device_id(device).with_tf32(false).build().error_on_failure();
         let build = |providers: &[ExecutionProviderDispatch], device: String| -> Result<Self, NetsError> {
-            let detnet: Session = session(&version.dir(dir).join(DETNET_ONNX), providers, options.intra_threads)?;
+            let detnet: Session = session(&dir.join(DETNET_ONNX), providers, options.intra_threads)?;
             let keynet: Session = session(&dir.join(KEYNET_ONNX), providers, options.intra_threads)?;
-            let description: String = format!("ort {device} fp32 ({DETNET_ONNX} {}, {KEYNET_ONNX}; {})", version.name(), dylib.display());
+            let description: String = format!("ort {device} fp32 ({DETNET_ONNX}, {KEYNET_ONNX}; {})", dylib.display());
             Ok(Self { detnet, keynet, description, frames: Vec::new() })
         };
         // The provider registering is not enough: conda-forge's CUDA 13 build registers on the GB10 (sm_121) but has no
@@ -141,7 +138,7 @@ impl OrtNets {
     /// One zero-input call through each net.
     fn probe(&mut self) -> Result<(), NetsError> {
         let pixels: Vec<u8> = vec![0; FRAME_LEN];
-        self.detnet(&[NetFrame { pixels: &pixels, top: 0, half_turn: false }])?;
+        self.detnet(&[NetFrame { pixels: &pixels, top: 0 }])?;
         self.keynet(&[&[0.0; CROP_LEN]], &[[0.0; 3 * NUM_LANDMARKS]])?;
         Ok(())
     }

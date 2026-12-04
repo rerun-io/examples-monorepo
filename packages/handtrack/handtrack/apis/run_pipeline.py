@@ -516,6 +516,9 @@ class RunRecord:
     """Pretrained pose weights (digest in keynet_sha256 for output compatibility)."""
     umetrack_calibration_json: str = ""
     """Exact frozen calibration used, so edits cannot silently reuse a run."""
+    detnet_input: str = "legacy"
+    """How DetNet saw Quest 3 portrait cameras: ``as_stored`` since 2026-12-03 (``geometry.letterbox.as_stored``); an identity written
+    before records none and reads as ``legacy`` (turned sideways), so resuming such a run asks for a new run directory."""
 
     @staticmethod
     def from_config(config: RunConfig, networks: Networks) -> "RunRecord":
@@ -551,6 +554,7 @@ class RunRecord:
             umetrack_shim=str(umetrack.shim) if umetrack is not None else "",
             umetrack_weights=str(umetrack.weights) if umetrack is not None else "",
             umetrack_calibration_json=to_json(read_umetrack_calibration(umetrack.calibration)) if umetrack is not None else "",
+            detnet_input="as_stored",
         )
 
 

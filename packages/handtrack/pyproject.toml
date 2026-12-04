@@ -38,6 +38,7 @@ ignore = ["E501", "F722", "F821", "UP037", "UP040"]
 [tool.vulture]
 paths = ["handtrack", "tests"]
 ignore_names = [
+    "detnet_input",  # apis.run_pipeline.RunRecord field, serialised into identity.json
     "weights_sha256",  # DetNetExportReport field, serialised
     "fill_latest_at",  # data.label_fields.RowValues: read by the Rerun dataloader
     "_release_cuda_cache",  # tests/test_detector_eval_integration.py: an autouse pytest fixture

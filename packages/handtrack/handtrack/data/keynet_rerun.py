@@ -17,6 +17,7 @@ layer read a whole segment with its own queries (``hand_model_truth``, ``coco3d_
 import dataclasses
 import itertools
 import math
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -79,6 +80,7 @@ from handtrack.data.rerun_source import (
     frame_rows,
     productive_pass,
     report_metrics,
+    retrying_passes,
     source_spec,
     window_curation,
 )
@@ -450,7 +452,7 @@ class KeyNetCutter:
 
 def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, dataset: DatasetEntry, device: torch.device, augments: Sequence[KeyNetAugment],
                 seed: int, endless: bool = False, fetch_block_size: int | None = None, chunk: int = 32, pinch: bool = False,
-                curation: Curation | None = None) -> CutStream:
+                curation: Curation | None = None, stop: threading.Event | None = None) -> CutStream:
     """NVDEC decode in this process (``KeyedBatchNvdecDecoder`` on the fetched GOP windows), luma at native resolution, and per run of
     up to ``chunk`` samples of one segment and per camera one ``KeyNetCutter.cut`` (a cut is a cheap grid sample; a decode is not).
 
@@ -516,8 +518,11 @@ def stream_cuts(name: str, dataset_index: int, segments: Sequence[str], *, datas
             if group:
                 yield from cut(group)
 
-        for pass_seed in itertools.count(epoch * PASS_STRIDE) if endless else (epoch,):
-            yield from productive_pass(one_pass(pass_seed), name, labels.segments, endless)
+        if not endless:
+            yield from productive_pass(one_pass(epoch), name, labels.segments, endless)
+            return
+        yield from retrying_passes(lambda seed: productive_pass(one_pass(seed), name, labels.segments, endless), itertools.count(epoch * PASS_STRIDE),
+                                   name, stop=stop)
 
     return produce
 

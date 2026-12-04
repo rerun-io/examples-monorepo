@@ -38,7 +38,7 @@ def _detnet_labels(spec: SourceSpec) -> FrameLabels:
 
 
 def test_detnet_labels_score_the_fitted_right_hand_and_leave_the_left_partial() -> None:
-    labels = _detnet_labels(source_spec(HOCAP, 0, upright=True))
+    labels = _detnet_labels(source_spec(HOCAP, 0))
     assert labels.image_valid.shape == (1284, 8)
     assert bool(labels.image_valid.all())
     assert bool((labels.hand_label[..., 0] == int(HandLabel.PARTIAL)).all())

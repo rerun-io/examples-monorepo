@@ -50,9 +50,6 @@ class DetectorEvalConfig:
     seed: int = 0
     misses_per_dataset: int = 48
     """Examples of each kind (missed hand, false alarm) kept for misses.rrd."""
-    upright: bool = False
-    """Score on upright frames (``catalog.UPRIGHT_TURNS``); False is the legacy input of repro-1 and the deployed DetNet-F. Each
-    model is scored in the convention it was trained with, so a run compares models of one convention."""
     catalog_url: str = CATALOG_URL
     device: str = "cuda:0"
 
@@ -189,7 +186,7 @@ def main(config: DetectorEvalConfig) -> DetectorEvalReport:
         totals: dict[str, SideCounts] = {name: SideCounts() for name in config.names}
         found: Examples = Examples()
         images: int = 0
-        spec = source_spec(dataset, index, config.upright)
+        spec = source_spec(dataset, index)
         # One frozen frame selection (~3 fps, ``sampled_curation``), checked to cover every segment before scoring.
         entry = client.get_dataset(dataset)
         selection: Curation = load_curation(entry, sampled_curation(entry, segments, curation_path(config.out_dir, dataset, segments, config.seed), seed=config.seed))
