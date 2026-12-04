@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -43,6 +44,10 @@ class Config:
     the GIL, where threaded ``jobs`` stall (GSI RoboCap-10k: 8 threads gave 1.55x); exclusive with ``jobs``."""
     max_sequences: int | None = None
     """Convert only the first N sequences of the dataset's selection (timing runs)."""
+    keep_raw: bool = False
+    """Keep the raw files a converted sequence leaves behind; by default each one goes once no other selected sequence needs it
+    (``DataforgeDataset.raw_files``; datasets whose raw data stays name none). SHOW3D, Ego-Exo4D, Gen-HumanWholeBody and
+    Gen-HumanEgo still fetch and delete inside their own convert; their ``<dataset> --keep-raw`` keeps those files."""
 
     def __post_init__(self) -> None:
         if self.jobs < 1 or self.processes < 1 or (self.max_sequences is not None and self.max_sequences < 1):
@@ -140,6 +145,30 @@ def convert_in_worker(identity: SequenceIdentity, source: object, force: bool, v
     return convert_one(WORKER_DATASET[0], identity, source, force=force, version=version)
 
 
+class RawCleanup:
+    """Deletes each converted sequence's raw files, a file shared by several selected sequences after the last of them."""
+
+    def __init__(self, dataset: DataforgeDataset, selected: list[tuple[SequenceIdentity, object]], *, keep: bool) -> None:
+        self.files: dict[str, set[Path]] = {} if keep else {identity.recording_id: set(dataset.raw_files(identity, source)) for identity, source in selected}
+        self.users: Counter[Path] = Counter(path for files in self.files.values() for path in files)
+        self.root: Path | None = dataset.raw_root if self.users else None
+        for path in self.users:  # refused before anything converts
+            if self.root is None or not path.resolve().is_relative_to(self.root.resolve()):
+                raise ValueError(f"raw file {path} is outside the raw root {self.root}")
+        self.keep: bool = keep
+        self.deleted: int = 0
+
+    def converted(self, record: ConvertRecord) -> None:
+        """Release a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one."""
+        if record.error is not None or self.keep or self.root is None:
+            return
+        for path in self.files[record.recording_id]:
+            self.users[path] -= 1
+            if self.users[path] == 0:
+                paths.remove_raw(path, root=self.root)
+                self.deleted += 1
+
+
 def main(config: Config) -> None:
     """Convert every selected sequence serially, surviving individual failures.
 
@@ -153,6 +182,7 @@ def main(config: Config) -> None:
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw)
     print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")
     failed: list[str] = []
     source_version: str = converter_version()
@@ -185,9 +215,11 @@ def main(config: Config) -> None:
             for future in as_completed(futures):
                 record: ConvertRecord = future.result()
                 append_record(root / "timing/convert.jsonl", record)
+                cleanup.converted(record)
                 if record.error is not None:
                     print(f"FAILED {futures[future].sequence_key}: {record.error}")
                     failed.append(futures[future].sequence_key)
+        print(f"deleted {cleanup.deleted} raw file(s) of the converted sequences" + (" (--keep-raw)" if config.keep_raw else ""))
         if failed:
             raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")
         return
@@ -207,8 +239,10 @@ def main(config: Config) -> None:
             prefetched = upcoming
             prefetch_timer = upcoming_timer
             append_record(root / "timing/convert.jsonl", record)
+            cleanup.converted(record)
             if record.error is not None:
                 print(f"FAILED {identity.sequence_key}: {record.error}")
                 failed.append(identity.sequence_key)
+    print(f"deleted {cleanup.deleted} raw file(s) of the converted sequences" + (" (--keep-raw)" if config.keep_raw else ""))
     if failed:
         raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")

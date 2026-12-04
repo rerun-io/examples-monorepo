@@ -64,6 +64,11 @@ class Assembly101Config(FrameLimitedConfig):
         """annotations_root, falling back to root/official/annotations (where download() puts them)."""
         return self.annotations_root or self.root / "official/annotations"
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.12 GB) and median (1.48 GB) of the 354 sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311", "nusar-2021_action_both_9082-c07b_9082_user_id_2021-02-16_133255")
+
 
 @dataclass(frozen=True, slots=True)
 class Assembly101Source:
@@ -129,8 +134,8 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
     def download(self) -> None:
         """Fetch the selected sequences and the shared files at the pinned revisions; resumable, never deletes."""
         for root in (self.config.root, self.config.annotations):
-            if root.resolve().is_relative_to(paths.NAS_ROOT):
-                raise ValueError(f"Assembly101 downloads go to local disk, never the NAS: {root}")
+            if any(root.resolve().is_relative_to(share) for share in paths.NAS_RAW_ROOTS):
+                raise ValueError(f"Assembly101 downloads go to local disk or the NAS SSD tier, never an HDD share: {root}")
         if self.config.annotations.name != "annotations":
             raise ValueError(f"annotations_root must end in annotations/ (the official repo's layout): {self.config.annotations}")
         report: FetchReport = FetchReport()
@@ -167,6 +172,11 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         report.fetched += zip_report.fetched
         report.fetched_bytes += zip_report.fetched_bytes
         print(f"assembly101: {len(keys)} sequence(s); {report.summary()}" + ("" if annotations else "; no annotations"))
+
+    def raw_files(self, identity: SequenceIdentity, source: Assembly101Source) -> tuple[Path, ...]:
+        """The sequence's 12 videos and pose members; the shared files stay (calibration matches every sequence against them)."""
+        videos: list[Path] = [camera.path for camera in camera_sources(self.config.root, source.sequence)]
+        return (*videos, *(pose_path(self.config.root, member, source.sequence) for member in POSE_MEMBERS if source.has_poses))
 
     def convert(self, identity: SequenceIdentity, source: Assembly101Source, *, force: bool) -> Path:
         """Publish only available layers, atomically, sharing the recording identity."""

@@ -24,7 +24,7 @@ from scipy.spatial.transform import Rotation
 
 from dataforge import transports
 from dataforge.datasets import msd
-from dataforge.datasets.msd import MSD_DEVICES, REPO_ID, MsdConfig, MsdDevice, MsdDeviceChoice
+from dataforge.datasets.msd import MSD_DEVICES, REPO_ID, MsdConfig, MsdDataset, MsdDevice, MsdDeviceChoice
 
 REVISION_SHA: str = "0123456789abcdef0123456789abcdef01234567"
 """Pinned fake repository revision for the synthetic Hub."""
@@ -143,7 +143,7 @@ class FakeHub:
     remote: Path
     """The repo's files on disk, as the store serves them."""
     root: Path
-    """``MsdConfig.root``: where the fake fetch copies archives to."""
+    """``MsdConfig.root``: where ``download`` puts the listing, the calibration and the archives."""
     config: MsdConfig
     """Config already pointed at ``root`` for this device."""
     clocks: StreamClocks
@@ -170,11 +170,14 @@ def build_hub(
     *,
     device: MsdDeviceChoice = "index",
     num_frames: int = 6,
-    archive_bytes: int | None = None,
-    raw_budget_gb: float = 50.0,
-    keep_raw: bool = False,
+    download: bool = True,
 ) -> FakeHub:
-    """Build one synthetic sequence and serve it from a fake Hub pinned at ``REVISION_SHA``."""
+    """Build one synthetic sequence and serve it from a fake Hub pinned at ``REVISION_SHA``.
+
+    With ``download`` (the default) ``dataforge-download``'s verb has already run: the listing, the calibration and the
+    archive are under ``root``, the store's call log is empty, and every later Hub request raises, so a test that
+    converts proves ``convert`` never reaches the network.
+    """
     profile: MsdDevice = MSD_DEVICES[device]
     collection: str = profile.collections[0]
     collection_path: str = f"M_monado_datasets/{profile.hf_dir}/{collection}"
@@ -202,12 +205,14 @@ def build_hub(
     store: HubStore = HubStore({REPO_ID: REVISION_SHA})
     store.add_tree(REPO_ID, remote)
     store.add(REPO_ID, f"{collection_path}/README.md", b"# collection\n")
-    if archive_bytes is not None:
-        store.sizes[REPO_ID, f"{collection_path}/{SEQUENCE}.zip"] = archive_bytes
     store.install(monkeypatch, msd, transports)
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "rrd"))
 
-    config: MsdConfig = MsdConfig(device=device, root=root, revision=REVISION_SHA, raw_budget_gb=raw_budget_gb, keep_raw=keep_raw)
+    config: MsdConfig = MsdConfig(device=device, root=root, revision=REVISION_SHA)
+    if download:
+        MsdDataset(config).download()
+        store.calls.clear()
+        store.refused[REPO_ID] = AssertionError("reached the Hub after download")
     return FakeHub(
         remote=remote,
         root=root,

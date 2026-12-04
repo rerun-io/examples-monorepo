@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import ClassVar, Literal, TypeAlias
+from typing import ClassVar, Literal, Self, TypeAlias
 from zipfile import ZipInfo
 
 import httpx
@@ -91,6 +91,9 @@ DEFAULT_TRAJECTORIES: tuple[str, ...] = (
     "OldTownFall/hard/P001",
 )
 """The subset: two ArchViz smoke trajectories, a 15 s ArchViz one for VIO start-up, two long outdoor ones."""
+
+SMOKE_TRAJECTORY: str = "ArchVizTinyHouseDay/hard/P000"
+"""``dataforge-smoke``'s trajectory (``TartanAirConfig.smoke_sequences``)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +251,16 @@ class TartanAirConfig(FrameLimitedConfig):
     def name(self) -> str:
         """Catalog dataset and identity ``dataset`` part: one per camera set, since one dataset holds one layout."""
         return f"{self.command}-{self.camera_set}"
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The trajectory ``smoke`` fetches: the smallest of the default environment's 14 (374 MB of zip members over the six
+        archives ``download`` reads, 2026-11-30), converted once per camera set."""
+        return (SMOKE_TRAJECTORY.replace("/", "_"),)
+
+    def smoke(self) -> Self:
+        """Download and convert only the smoke trajectory."""
+        return replace(self, trajectories=(SMOKE_TRAJECTORY,), sequences=self.smoke_sequences)
 
 
 def log_imu_metadata(recording: rr.RecordingStream) -> None:

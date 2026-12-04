@@ -32,7 +32,7 @@ Store the keys as AWS profile `egoexo4d` with `aws configure --profile egoexo4d`
 ```bash
 pixi run -e dataforge dataforge-download egoexo4d --sequences cmu_bike02_4   # models, takes.json/captures.json, one fit
 pixi run -e dataforge dataforge-download egoexo4d                            # every fit (~48.5 GB)
-pixi run -e dataforge dataforge-download --list-remote egoexo4d              # JSON lines: take, bytes, take files
+pixi run -e dataforge dataforge-download --list-remote egoexo4d              # JSON lines: take, bytes, take files (after a download: reads takes.json)
 pixi run -e dataforge dataforge-convert egoexo4d --sequences cmu_bike02_4
 ```
 

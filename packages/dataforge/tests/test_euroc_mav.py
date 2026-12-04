@@ -239,12 +239,12 @@ def test_discover_finds_complete_sequences_by_their_own_name(tmp_path: Path) -> 
     assert found[1][1] == tmp_path / "V2_03_difficult"
 
 
-def test_a_selection_names_sequences_by_their_own_name_and_download_cannot_select(tmp_path: Path) -> None:
+def test_a_selection_names_sequences_by_their_own_name_and_download_selects_too(tmp_path: Path) -> None:
     euroc_sequence(tmp_path, "V2_03_difficult")
     euroc_sequence(tmp_path, "MH_01_easy")
     built = replace(EurocConfig(), root=tmp_path, sequences=("V2_03_difficult",)).setup()
     assert [identity.recording_id for identity in built.sequences()] == ["euroc__V2_03_difficult"]
-    assert not built.download_selects, "the raw tree is fetched by hand; dataforge-download only verifies all of it"
+    assert built.download_selects, "dataforge-download fetches the room archives holding the selection"
 
 
 def test_gt_is_the_state_estimate_as_world_t_imu_on_the_dataset_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
