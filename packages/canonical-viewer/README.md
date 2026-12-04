@@ -205,15 +205,17 @@ server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the s
 | `rerun-0.44.0-av1-arm64.patch` | viewer | native AV1 decoding on Linux arm64: `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | rerun-io/rerun#7755 | AV1 decode on a DGX Spark (the GIF above) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
 | `rerun-0.44.0-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
 | `re_chunk_store-0.44.0-time-index-inline-ids.patch` | both | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | none filed: an upstream proposal | `tests/test_server_parity.py`, `tests/test_stock_parity.py`; `tools/server_ab.py` (below) | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
-| `rerun-0.44.0-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
+| `rerun-0.44.0-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
 | `re_log_encoding-0.44.0-shared-schema-fields.patch` | both | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
 | `wgpu-30.0.0-webgpu-subgroups.patch` (`PATCHED_CRATES`) | viewer | maps `Features::SUBGROUP` to WebGPU "subgroups" (web backend only), so the splat kernels use subgroups in browsers | none | the web build in GPU Chrome: gsplat's compute renderer ("Web build") | wgpu maps the feature on its web backend |
 | `re_rav1d-0.1.4-wasm-libc.patch` (`PATCHED_GIT_CRATES`) | viewer | the AV1 patch's `re_rav1d` builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there | none | the web viewer decodes depth video to the native codes (#847) | rav1d builds for wasm32 upstream |
 
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
-registration by 56 % (1,350 files: 1,289 to 562 MB), with identical query results. Registration takes 7-12 % more CPU
-(0.1-0.2 ms per file) on four of the five measured layers. On the A/B's default synthetic input (200 files x 1,000
-chunks), the heap per chunk is 3,240 B on stock and about 1,425 B on `rerun-canonical server`.
+registration by 58 % (1,350 files: 6,461 to 2,729 B per chunk), with identical query results. Costs, measured on the same
+files: GetRrdManifest +3 % (3.01 to 3.10 ms, ranges overlap), registration +8 % (3.50 to 3.79 s). FetchChunks: no cost in
+a paired test (both servers at once, patched/stock 1.00 per segment); the A/B's sequential row read +30 % on
+`rerun-canonical server` and is an open item (#942). On the A/B's default synthetic input (200 files x 1,000 chunks),
+the heap per chunk is 3,240 B on stock and about 1,425 B on `rerun-canonical server`.
 
 **TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
 carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
