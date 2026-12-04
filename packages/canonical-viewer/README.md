@@ -92,7 +92,8 @@ rerun-canonical mcp                               # MCP server for agents
 rerun-canonical rrd stats recording.rrd           # the stock rrd tools
 ```
 
-It leaves out analytics, the OSS server (`rerun server`: the catalog server stays on stock `rerun`) and `--serve-web`.
+It leaves out analytics, the OSS server (`rerun server`: the installed catalog server stays on stock `rerun`;
+`canonical-viewer-server-build` builds a patched one) and `--serve-web`.
 
 - **Install**: the fleet installs the conda package `rerun-canonical` beside stock `rerun`.
 - **Python**: `RerunTyroConfig` (simplecv) spawns `rerun-canonical` when it is on PATH, else `rerun`.
@@ -202,12 +203,13 @@ Eight patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to
 | `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | see the TODO below |
 
 The three catalog index memory patches cut the heap of `rerun server` (`canonical-viewer-server-build`) after
-registration by 56 % (1,350 files: 6,462 to 2,793 B per chunk), with identical query results. Registration takes 7-12 %
-more CPU on layers with small chunks.
+registration by 56 % (1,350 files: 1,289 to 562 MB), with identical query results. Registration takes 7-12 % more CPU
+(0.1-0.2 ms per file) on four of the five measured layers.
 
-**TODO:** remove the three catalog index memory patches when the equivalent change lands in rerun-io/rerun. They are
-upstream proposals: each one is over the 100-line rule, and Pablo keeps them here until upstream decides. The time
-index patch can become unnecessary on the server sooner, if Rerun removes the `ChunkStore` from `LazyStore`.
+**TODO:** remove the three catalog index memory patches when an equivalent change lands in rerun-io/rerun. Each one is
+over the 100-line rule. We carry them as a fork, like the viewer patches, and there is no expected date for the
+upstream change. The time index patch can become unnecessary on the server before that, if Rerun removes the
+`ChunkStore` from `LazyStore`.
 
 `tools/prepare_rerun.py` also applies `re_rav1d-0.1.4-wasm-libc.patch` to the AV1 patch's `re_rav1d` revision
 (`PATCHED_GIT_CRATES`): `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a
