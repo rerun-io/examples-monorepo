@@ -97,12 +97,13 @@ def test_the_boxes_on_the_pooled_input_match_the_boxes_on_the_two_step_input(fra
     lo, hi = torch.maximum(a[:, :2], b[:, :2]), torch.minimum(a[:, 2:], b[:, 2:])
     inter = (hi - lo).clamp_min(0).prod(-1)
     iou = inter / ((a[:, 2:] - a[:, :2]).prod(-1) + (b[:, 2:] - b[:, :2]).prod(-1) - inter)
+    print(f"decisions: {len(same)} of {len(either)} agree; IoU median {float(iou.median()):.4f}, min {float(iou.min()):.4f}")
     assert float(iou.median()) >= 0.95 and float(iou.min()) >= 0.7
 
 
 def test_one_rig_frame_uploads_nothing_and_copies_one_result_to_the_host(frames: Tensor) -> None:
-    # Six cameras per call, after warm-up (engine, CUDA graph, cached weights). The single device-to-host copy is the kept-slot
-    # flags that size the result; it is also the call's only synchronisation.
+    # Six cameras per call, after warm-up (engine, CUDA graph, cached weights). The single device-to-host copy per call is the kept-slot
+    # flags that size the result, and its stream synchronisation is the call's only one.
     from torch.profiler import ProfilerActivity, profile
     from trtkit import TensorRtBackendConfig
 
@@ -117,8 +118,11 @@ def test_one_rig_frame_uploads_nothing_and_copies_one_result_to_the_host(frames:
         for step in range(3):
             detector(rig[step])
         torch.cuda.synchronize()
-    gpu: list[str] = [event.name for event in trace.events() if event.device_type == torch.autograd.DeviceType.CUDA]
-    cpu: list[str] = [event.name for event in trace.events() if event.device_type == torch.autograd.DeviceType.CPU]
+    events = trace.events()
+    assert events is not None
+    gpu: list[str] = [event.name for event in events if event.device_type == torch.autograd.DeviceType.CUDA]
+    cpu: list[str] = [event.name for event in events if event.device_type == torch.autograd.DeviceType.CPU]
     assert sum("HtoD" in name for name in gpu) == 0
     assert sum("DtoH" in name for name in gpu) == 3
-    assert sum(name in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize") for name in cpu) <= 3 + 1
+    assert cpu.count("cudaStreamSynchronize") == 3 and cpu.count("cudaEventSynchronize") == 0
+    assert cpu.count("cudaDeviceSynchronize") <= 2  # the test's own synchronize and the profiler's
