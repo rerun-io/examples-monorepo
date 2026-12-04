@@ -3636,6 +3636,8 @@ nvidia-ml-py = "*"
 [feature.handtrack.pypi-dependencies]
 handtrack = { path = "packages/handtrack", editable = true }
 dataforge = { path = "packages/dataforge", editable = true }
+# export_detnet writes DetNet's INT8 calibration record (trtkit.calibration_rrd, trtkit.onnx_calibration)
+trtkit = { path = "packages/trtkit", editable = true }
 
 [feature.handtrack.activation.env]
 PACKAGE_DIR = "packages/handtrack"

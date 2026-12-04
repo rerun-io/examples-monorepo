@@ -63,6 +63,8 @@ class HandsBenchConfig:
     """Stacks to time."""
     detnet_onnx: Path | None = None
     """``detnet``: handtrack's exported ``detnet_pooled.onnx``."""
+    detnet_int8_calibration: Path | None = None
+    """``detnet``: its ``detnet_calibration.rrd``, to time the INT8 engine trtkit builds from it."""
     wilor_pose_batch: int = 4
     """Static crop batch of the WiLoR TensorRT pose engine in this benchmark (more hands run in chunks)."""
     warmup: int = 10
@@ -177,7 +179,8 @@ def main(config: HandsBenchConfig) -> list[BenchResult]:
             elif model == "detnet":
                 if config.detnet_onnx is None:
                     raise ValueError("detnet needs --detnet-onnx")
-                detnet = DetNetHandDetectorConfig(weights=config.detnet_onnx, backend=TensorRtBackendConfig(use_cuda_graph=True)).setup()
+                detnet = DetNetHandDetectorConfig(weights=config.detnet_onnx, backend=TensorRtBackendConfig(use_cuda_graph=True),
+                                                  int8_calibration=config.detnet_int8_calibration).setup()
                 times, hands = bench_detector(frames, detnet, config.warmup, config.repeats)
             else:
                 backend = TensorRtBackendConfig() if model == "wilor-tensorrt" else TorchBackendConfig(autocast="fp16")

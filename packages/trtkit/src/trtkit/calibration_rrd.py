@@ -1,4 +1,6 @@
-"""Activation calibration records stored as static Rerun recordings.
+"""Activation calibration records stored as static Rerun recordings: the activation ranges a Q/DQ rewrite
+(:mod:`trtkit.onnx_qdq`) reads, written by whoever owns the calibration frames (a model package's export) and read by whoever
+builds the engine. Model-free: the record names modules, not models.
 
 Layout, one .rrd per model, application_id ``posekit-calibration``, recording_id the model
 name. Every chunk is static and holds one row; there is no timeline.
@@ -22,7 +24,7 @@ import rerun as rr
 from rerun.chunk import Chunk, LazyChunkStream, RrdReader
 
 APPLICATION_ID: str = "posekit-calibration"
-"""Application id shared by every posekit calibration recording."""
+"""Application id shared by every calibration recording; the name predates the move from posekit, and published records carry it."""
 PROPERTY: str = "calibration"
 """Recording property holding the model name and the record's scalar fields."""
 COLUMN_TYPES: dict[str, pa.DataType] = {

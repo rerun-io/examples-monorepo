@@ -13,9 +13,7 @@ from jaxtyping import UInt8
 from serde import SerdeError, from_dict, serde
 from serde.json import from_json, to_json
 from torch import Tensor
-from trtkit.onnx_qdq import Fp8Attention, Fp8Linear, KeepPrecision, ModulePrecision, Nvfp4Linear, QdqPlan
-
-from posekit.models.calibration_rrd import (
+from trtkit.calibration_rrd import (
     CalibrationColumn,
     CalibrationRecording,
     CalibrationScalar,
@@ -23,6 +21,8 @@ from posekit.models.calibration_rrd import (
     read_calibration_rrd,
     write_calibration_rrd,
 )
+from trtkit.onnx_qdq import Fp8Attention, Fp8Linear, KeepPrecision, ModulePrecision, Nvfp4Linear, QdqPlan
+
 from posekit.models.dinov3_calibration import CALIBRATED_ATTENTION_INPUTS, CALIBRATED_LINEARS, DINO_BLOCKS
 from posekit.models.egohand_onnx import backbone_qdq_plan
 from posekit.models.sam3d_body import Sam3dBodyConfig
@@ -143,7 +143,7 @@ class CalibrationSample:
 
 
 def load_body_calibration(path: Path | None = None) -> BodyCalibration:
-    """Load the committed split, or validate an explicit calibration .rrd (layout: ``posekit.models.calibration_rrd``)."""
+    """Load the committed split, or validate an explicit calibration .rrd (layout: ``trtkit.calibration_rrd``)."""
     source: Path = path if path is not None else Path(__file__).parents[1] / "assets" / "sam3d_body_wide.rrd"
     recording: CalibrationRecording = read_calibration_rrd(source, BODY_CALIBRATION_MODEL)
     tables: dict[str, dict[str, CalibrationColumn]] = recording.tables

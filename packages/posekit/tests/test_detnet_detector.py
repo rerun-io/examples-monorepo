@@ -61,3 +61,34 @@ def test_a_turned_camera_turns_its_boxes_back() -> None:
 def test_no_present_slot_gives_an_empty_result() -> None:
     center, radius = net_circle(320, 240, 30)
     assert detnet_boxes(center, radius, torch.tensor([[-3.0, -3.0]]), fit_for(1920, 1080, 0), threshold=0.5).num_detections == 0
+
+
+def test_the_int8_graph_is_built_from_its_own_record_and_refuses_another_graphs(tmp_path) -> None:
+    import numpy as np
+    import onnx
+    import pytest
+    from onnx import TensorProto, helper, numpy_helper
+    from trtkit.calibration_rrd import CalibrationColumn, CalibrationRecording, CalibrationScalar, write_calibration_rrd
+    from trtkit.trt_builder import onnx_content_hash
+
+    from posekit.models.detnet import int8_detnet_path
+
+    def graph(scale: float) -> onnx.ModelProto:
+        weight = numpy_helper.from_array(np.full((4, 1, 3, 3), scale, dtype=np.float32), "onnx::Conv_3")
+        node = helper.make_node("Conv", ["image", "onnx::Conv_3"], ["center"], name="/model/backbone/Conv", pads=[1, 1, 1, 1])
+        body = helper.make_graph([node], "g", [helper.make_tensor_value_info("image", TensorProto.FLOAT, ["b", 1, 8, 8])],
+                                 [helper.make_tensor_value_info("center", TensorProto.FLOAT, ["b", 4, 8, 8])], [weight])
+        return helper.make_model(body, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+
+    onnx.save(graph(0.5), tmp_path / "detnet_pooled.onnx")
+    onnx.save(graph(0.25), tmp_path / "other.onnx")
+    record = tmp_path / "detnet_calibration.rrd"
+    ranges: dict[str, CalibrationColumn] = {"module": ["/model/backbone/Conv"], "amax": [1.0]}
+    properties: dict[str, CalibrationScalar] = {"model": "detnet-f", "source_sha256": onnx_content_hash(tmp_path / "detnet_pooled.onnx")}
+    write_calibration_rrd(record, CalibrationRecording(properties, {"/ranges/input_amax": ranges}))
+    built = int8_detnet_path(tmp_path / "detnet_pooled.onnx", record, tmp_path / "cache")
+    types = {tensor.name: tensor.data_type for tensor in onnx.load(str(built)).graph.initializer}
+    assert types["/model/backbone/Conv.w_i8"] == TensorProto.INT8 and "onnx::Conv_3" not in types
+    assert int8_detnet_path(tmp_path / "detnet_pooled.onnx", record, tmp_path / "cache") == built  # built once
+    with pytest.raises(ValueError, match="another graph"):
+        int8_detnet_path(tmp_path / "other.onnx", record, tmp_path / "cache")

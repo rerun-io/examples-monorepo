@@ -155,7 +155,8 @@ ZOO: dict[str, ZooModel] = {
             "handtrack's export_detnet: detnet_pooled.onnx", (160, 120), None, "implemented",
             "DetNetHandDetectorConfig: MEgATrack's two-slot DetNet-F trained in handtrack; at most one left and one right box per frame. "
             "Input built with handtrack's simplecv ops (BT.709 grey, letterbox + 4 x 4 mean in one call); TensorRT engine as a CUDA graph, "
-            "box decode on the GPU. Select detnet in the hand-detector CLI or hands_bench (--detnet-onnx).",
+            "box decode on the GPU. INT8 with handtrack's detnet_calibration.rrd (int8_calibration; trtkit Q/DQ). "
+            "Select detnet in the hand-detector CLI or hands_bench (--detnet-onnx, --detnet-int8-calibration).",
         ),
         ZooModel(
             "egohand-v1-fast", "hand-pose3d", "top-down", "huggingface",
