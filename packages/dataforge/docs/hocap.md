@@ -185,7 +185,7 @@ The 5 mm band applies to left `hand_mesh` only; shipped keypoints are unaffected
 
 ## Parity with simplecv
 
-Measured 2026-09-25 on pablo-dl-server. simplecv ran `tools/batch_raw_to_rrd.py hocap` from `main`
+Measured 2026-09-25. simplecv ran `tools/batch_raw_to_rrd.py hocap` from `main`
 @ 34ee7f4c in its prod env. Its input was the two sequences extracted from local zip copies into its
 flat layout: color, labels, poses, meta; no depth, which it reads only with `--log-depths`. dataforge
 ran `dataforge-convert hocap` @ 027b71b5 in its prod env on the same zips. simplecv row i is matched
@@ -215,10 +215,7 @@ The audit's 230-of-741 truncation does not occur on the original release: every 
 `num_frames` frames. dataforge writes all 741 rows of `subject_1/20231025_170650` (sample below).
 
 Pixel evidence (dataforge sample files, headless 0.38.1 viewer, default blueprint, all five layers):
-[subject_1/20231025_170650 f270](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s1-170650-f270-default-blueprint.png)
-([3D zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s1-170650-f270-3d-zoom.png)),
-[subject_8/20231024_180111 f392](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s8-180111-f392-default-blueprint.png)
-([exo zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hocap-sample-s8-180111-f392-exo-zoom.png)).
+`subject_1/20231025_170650` frame 270 (and a 3D zoom), `subject_8/20231024_180111` frame 392 (and an exo zoom).
 
 ## Timing
 
@@ -231,7 +228,7 @@ selected frames / `FRAME_RATE`.
 Earlier runs of this branch measured 30.6 and 27.0 s per capture-minute with one encode at a time
 (`1+c3f603cb2209`). Three parallel encodes (the review fixes) brought the rate down to the figures below.
 
-**Baseline vs dataforge**, 2026-09-25, pablo-dl-server (RTX 5090 NVENC), prod envs, one process per
+**Baseline vs dataforge**, 2026-09-25, RTX 5090 NVENC, prod envs, one process per
 sequence, inputs on local NVMe. simplecv time = its batch timer ("Total time taken"). That covers the
 JPEG→h264_nvenc preprocessing of all nine cameras (the first run on the extracted tree, so every
 `output.mp4` was encoded) and the conversion. dataforge time = `convert.jsonl` `total_s`, all five

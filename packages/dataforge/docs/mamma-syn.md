@@ -12,8 +12,8 @@ the eight rendered cameras with the projected keypoints (bottom).*
   the raw root (`mamma/MammaSyn`) at commit `01ecdc88` and read in place. The MPI capture collections are in
   [mamma.md](mamma.md).
 - **The raw copy is deleted** (2026-10-26, Pablo's call): the rrds hold everything the converter reads, and the Hub gives the
-  release back byte for byte at the pinned commit (the file list and LFS hashes of all 8,610 files are in
-  `~/exoego-data/mammasyn-deletion/manifest-before-delete.json` on the dl-server). What went with it, and comes back only from the
+  release back byte for byte at the pinned commit (a manifest of the file list and LFS hashes of all 8,610 files was kept
+  before the delete). What went with it, and comes back only from the
   Hub: the lossless RGBA renders (the rrds keep AV1 4:2:0), the full-size masks (the rrds keep a quarter), the float32 signed
   distances (the rrds keep float16), and the fields the inventory marks "not ingested". A re-conversion fetches the release again
   first (see Get the raw data).
@@ -39,7 +39,7 @@ the eight rendered cameras with the projected keypoints (bottom).*
   one's shards are copied to local disk in order, 4 spans of 256 MB at a time (`work/mamma-syn-stage/<pid>/<recording>`, about
   340 MB/s; each span must copy its full length); its header walk (0.1 s) and member reads come from that copy, which is removed
   once the cameras are read. Each run stages under its own process id, and a run removes the directories of runs that died. The page
-  cache cannot stand in for the copy: on dl-server kswapd reclaimed a read-ahead within seconds while the encoders ran, with
+  cache cannot stand in for the copy: on the conversion host kswapd reclaimed a read-ahead within seconds while the encoders ran, with
   70 GB free. The index (each sample's member offsets) is cached as JSON under `--index-root` (local disk), keyed by each shard's
   size and mtime, which the copies keep. BEDLAM's discovery walks every batch's headers over NFS (4 batches at once) on its
   first run; while one clip converts, the next clip's members are read into memory in shard order, members less than 1 MB apart
@@ -157,7 +157,7 @@ another camera has.
 
 ## Timing
 
-pablo-dl-server (Ryzen 9 9950X3D, RTX 5090, prod env), 2026-10-11; the release read in place from the NAS over NFSv3.
+Ryzen 9 9950X3D, RTX 5090, prod env, 2026-10-11; the release read in place from the NAS over NFSv3.
 
 - **Renders** (2,112 sequences, 781,366 samples, 4.5 h of capture at 6 fps): 5.68 TB of shards became 58.8 GB of rrds (97x).
   The NAS sets the pace: the next sequence's local copy runs at about 310 MB/s (4 sequential streams; the NAS peaks near
