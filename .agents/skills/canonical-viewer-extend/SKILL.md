@@ -1,6 +1,6 @@
 ---
 name: canonical-viewer-extend
-description: "Canonical Rerun viewer (rerun-canonical) changes: a new archetype or format, a visualizer or view class, an extension crate, a Rerun patch, a Rerun bump, a new platform, WebKit (iPad, iPhone) rendering, a consumer (Gradio app, page, Space), a release, a rollback, retiring a format. Use before you edit packages/canonical-viewer, an extension crate, or ai-demos' canonical recipes."
+description: "Canonical Rerun viewer (rerun-canonical) changes: a new archetype or format, a visualizer or view class, an extension crate, a Rerun patch (a catalog server patch too), a Rerun bump, a new platform, WebKit (iPad, iPhone) rendering, a consumer (Gradio app, page, Space), a release, a rollback, retiring a format. Use before you edit packages/canonical-viewer, an extension crate, or ai-demos' canonical recipes."
 ---
 
 Native, headless, web and every Gradio app open one build, `rerun-canonical`. Its layout, extensions, patches and

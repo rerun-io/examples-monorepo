@@ -307,6 +307,8 @@ exporting `pub const EXTENSION`, listed in `canonical_viewer::EXTENSIONS`. Build
 viewer stays inside packages/canonical-viewer (`rerun-canonical`, `viewer-probe`, the web entry), so every run carries
 every extension and every Rerun patch. Where each kind of change goes: "Kinds of viewer change" in
 `packages/canonical-viewer/README.md`. `ci/tests/test_one_rerun_viewer.py` enforces the rule.
+Catalog server changes are Rerun patches too, with surface `server` or `both` in that README's patch registry;
+`rerun-canonical server` carries them.
 Before you change the viewer (a format, visualizer, view class, patch, bump, platform, WebKit, consumer, release or
 rollback), read the repo skill `canonical-viewer-extend` (`.agents/skills/canonical-viewer-extend/SKILL.md`).
 

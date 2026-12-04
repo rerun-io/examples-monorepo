@@ -186,10 +186,13 @@ def load_inputs(path: Path) -> Inputs:
         raise ValueError(f"{path}: {error}") from error
 
 
-def write_synthetic(directory: Path, files: int = 200, chunks_per_file: int = 1000, rows_per_chunk: int = 10) -> Inputs:
+def write_synthetic(directory: Path, files: int = 200, chunks_per_file: int = 1000, rows_per_chunk: int = 10, variety: bool = False) -> Inputs:
     """Write `files` recordings of scalar chunks (4 entities, 2 timelines) and return their inputs.
 
     Each `send_columns` call is one chunk, so the heap per chunk dominates the server's memory, as on a large catalog.
+    With `variety` (the parity test; needs 3 files or more), file 0 gets two more chunks at times that already have one
+    (more than one chunk id per time in the index), file 1 an entity with another archetype (a different schema), and
+    file 2 a static entity.
     """
     directory.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
@@ -205,6 +208,18 @@ def write_synthetic(directory: Path, files: int = 200, chunks_per_file: int = 10
                 indexes=[rr.TimeColumn("frame", sequence=frames), rr.TimeColumn("time", duration=frames * 0.01)],
                 columns=rr.Scalars.columns(scalars=values),
             )
+        if variety and i == 0:
+            for _ in range(2):
+                rec.send_columns(
+                    "/sensor_0",
+                    indexes=[rr.TimeColumn("frame", sequence=np.arange(rows_per_chunk))],
+                    columns=rr.Scalars.columns(scalars=np.ones(rows_per_chunk)),
+                )
+        if variety and i == 1:
+            rec.set_time("frame", sequence=0)
+            rec.log("/extra", rr.Points3D(np.zeros((3, 3), dtype=np.float32)))
+        if variety and i == 2:
+            rec.log("/info", rr.TextDocument("static"), static=True)
         rec.flush()
         rec.disconnect()
         paths.append(path)
@@ -506,12 +521,12 @@ def summarize(runs: list[Run]) -> list[str]:
 class Config:
     """Stock against patched `rerun server` on the same files."""
 
-    stock: Path
-    """A: the stock `rerun` executable (for this environment's conda rerun-sdk: `canonical_viewer.apis.server_ab.STOCK_SERVER`)."""
     patched: Path
-    """B: the patched executable, e.g. packages/canonical-viewer/target/release/rerun-canonical."""
+    """B: the patched executable, e.g. target/release/rerun-canonical."""
     out_dir: Path
     """Gets report.json, summary.md and the server logs (and the synthetic recordings without --inputs)."""
+    stock: Path = STOCK_SERVER
+    """A: the stock `rerun` executable; by default this environment's (conda rerun-sdk)."""
     inputs: Path | None = None
     """Inputs TOML (`Inputs`); default: synthetic recordings written to out_dir/synthetic."""
     repeats: int = 2

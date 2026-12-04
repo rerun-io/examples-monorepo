@@ -152,7 +152,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 | Kind | Where | Rule |
 |---|---|---|
 | Extension: views, visualizers, renderers, loaders, archetypes, device needs | a library crate beside its domain package, exporting `pub const EXTENSION: Extension` (`rust/crates/extension`) | no `main`, no `App::new`, no Rerun patch; one line in `EXTENSIONS` (`rust/crates/app/src/lib.rs`) + one golden screenshot |
-| Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch over about 100 lines is logic and becomes an upstream proposal instead |
+| Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch that adds more than 100 lines is logic: an upstream proposal, kept only as an approved exception (`APPROVED_LARGE_PATCHES`) with its proof in the patch registry |
 | Default | here (native + web) | one place per surface |
 
 Design notes: `canonical-viewer/DESIGN.md` in the shared scratch area, outside this repository.
@@ -218,17 +218,18 @@ chunks), the heap per chunk is 3,240 B on stock and about 1,425 B on `rerun-cano
 **TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
 carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
 
-Server A/B, before a release or after a server patch changes (canonical-viewer-dev; Linux, it reads `smaps_rollup`):
+Server A/B, before a release or after a server patch changes (canonical-viewer-dev; Linux, it reads `smaps_rollup`),
+from `packages/canonical-viewer`:
 
 ```bash
-nice -n 19 pixi run -e canonical-viewer-dev --frozen python tools/server_ab.py --stock <stock rerun executable> \
-  --patched target/release/rerun-canonical --out-dir <dir>        # optional: --inputs <inputs.toml> (server_ab.Inputs)
+nice -n 19 pixi run -e canonical-viewer-dev --frozen python tools/server_ab.py --patched target/release/rerun-canonical \
+  --out-dir <dir>        # optional: --inputs <inputs.toml> (server_ab.Inputs), --stock <another stock rerun executable>
 ```
 
 It alternates stock and patched servers (A B A B), requires every query to match the first stock run (stock against
-stock first, then each patched run), and writes `report.json` and `summary.md` (median [min..max] per metric). Use the
-real `rerun` executable (`canonical_viewer.apis.server_ab.STOCK_SERVER` for this environment), not the `bin/rerun` Python
-wrapper. Without `--inputs` it writes and registers synthetic recordings.
+stock first, then each patched run), and writes `report.json` and `summary.md` (median [min..max] per metric). The stock
+server defaults to this environment's real `rerun` executable (`server_ab.STOCK_SERVER`); another `--stock` must also be
+the executable, not a `bin/rerun` Python wrapper. Without `--inputs` it writes and registers synthetic recordings.
 
 The AV1 and stalled-proxy-reader patches come byte-identical from ai-demos `.github/rerun-source-build/` (main
 `acaa65f`), which builds the same fixes into its `rerun-sdk` wheels.

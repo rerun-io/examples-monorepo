@@ -3,7 +3,8 @@
 The server twin of `test_stock_parity.py`: the gate's proof for Rerun patches whose surface is `server` or `both`
 (README "Rerun patches"). Both servers register the same synthetic recordings and run the A/B battery of
 `canonical_viewer.apis.server_ab` (segments, schema, manifests, latest-at, range, filters, statics, GetRrdManifest and
-FetchChunks per segment). Memory and speed are not gated here: run `tools/server_ab.py`.
+FetchChunks per segment). The recordings include several chunks at one time, a file with another schema and a static
+entity (`write_synthetic(variety=True)`). Memory and speed are not gated here: run `tools/server_ab.py`.
 """
 
 from pathlib import Path
@@ -26,7 +27,7 @@ def test_server_results_match_stock(canonical_viewer: Path, tmp_path: Path) -> N
         write_synthetic,
     )
 
-    inputs: Inputs = write_synthetic(tmp_path / "rrd", files=10, chunks_per_file=50)
+    inputs: Inputs = write_synthetic(tmp_path / "rrd", files=10, chunks_per_file=50, variety=True)
     results: dict[str, dict[str, QueryResult]] = {}
     for side, binary in (("stock", STOCK_SERVER), ("canonical", canonical_viewer)):
         server = start_server(binary, tmp_path / f"{side}.log")
