@@ -3,8 +3,10 @@
 `gradio-rerun-canonical` requires `rerun-sdk ==<version>` and `common` pins both exactly, so the SDK pin cannot
 move first, and merging the source before its packages exist deadlocks. Pablo agrees to this order once:
 
-1. Push a bump branch, so its commit `B` is public. Do AGENTS.md "To bump" (under "Testing Rerun builds") with every
-   patch re-exported and renamed for the tag ([patch.md](patch.md)). Its step 2 stops at the `recipes/gradio-rerun-src`
+1. Push a bump branch, so its commit `B` is public. First read each README "Rerun patches" row's "Drop when" against
+   the new tag: delete each patch whose condition holds, with its row. Then do AGENTS.md "To bump" (under "Testing
+   Rerun builds") with every remaining patch re-exported and renamed for the tag ([patch.md](patch.md)), and run
+   each row's proof again. Its step 2 stops at the `recipes/gradio-rerun-src`
    edits: building and publishing the wheel there is the retired release-asset flow, replaced by steps 2-4 here.
    Every gate is green except the Gradio solve.
 2. The candidate package proof ([../release.md](../release.md)) at `B`.

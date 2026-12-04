@@ -2156,6 +2156,21 @@ cmd = "python tools/build_web.py --stock-dir {{ stock_dir }} --out-dir {{ out_di
 cwd = "packages/canonical-viewer"
 description = "Build the canonical viewer for the web (wasm32) into a copy of a stock Rerun 0.44.0 web viewer directory"
 
+# The catalog server A/B (canonical_viewer.apis.server_ab, tests/test_server_parity.py), in canonical-viewer-dev only:
+# rerun-sdk's `catalog` extra spelled out (pandas; datafusion from PyPI, see [feature.common.pypi-dependencies]) and
+# pyserde for the A/B's TOML input and JSON report.
+[feature.canonical-viewer-server-ab]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.canonical-viewer-server-ab.dependencies]
+pandas = ">=2"
+pyserde = ">=0.31.2"
+tomli-w = ">=1.2,<2"
+orjson = ">=3.11,<4"
+
+[feature.canonical-viewer-server-ab.pypi-dependencies]
+datafusion = "==54.0.0"  # rerun-sdk[catalog]; PyPI, see [feature.common.pypi-dependencies]
+
 [feature.canonical-viewer.tasks.gate]
 depends-on = ["lint", "typecheck", "deadcode", "tests", "canonical-viewer-rust-check", "canonical-viewer-build", "tests-integration"]
 description = "Run Python and Rust author checks (integration needs the release build)"
@@ -4817,6 +4832,7 @@ canonical-viewer = { features = [
 ], solve-group = "canonical-viewer", no-default-feature = true }
 canonical-viewer-dev = { features = [
     "canonical-viewer",
+    "canonical-viewer-server-ab",
     "dev",
     "ffmpeg",
 ], solve-group = "canonical-viewer", no-default-feature = true }
