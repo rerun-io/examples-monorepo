@@ -9,17 +9,20 @@ drawn, the slot stays unwritten, and a later pick reads the old bytes of the reu
 the wrong thing: the image under the object (the bytes were the hover popup's image-pixel readback, e.g. grey 25 =
 id 0x1919191919191919) or a neighbouring instance (the bytes were an older pick).
 
-Evidence (2026-12-03, RTX 5090, traced build, one lens case of test_lens_viewer_2d.py -k test_10_): 3,929 readback
-slots reserved, 1,608 copies recorded, 2,429 reads of slots with no copy. Before: 10 wrong clicks in 3 rounds of the
-5-lens click test; after: 0 in 3 rounds (15/15 passed), same run time.
+Evidence (RTX 5090): through the headless MCP viewer, hover then click on 12 one-point Points2D entities, 40 clicks
+per run. Stock 0.44.0 and 0.45.0: 40 of 40 wrong on a fresh viewer (nothing picked), 35 of 40 on one that had run a
+while (another point). With this patch: 0 of 40, both. A traced 2D click run: 3,929 readback slots reserved, 1,608
+copies recorded, 2,429 reads of slots with no copy.
 
-Repro: headless MCP viewer (`rerun-canonical mcp`), hover an object, then click it, with the GPU under load.
+Repro: headless MCP viewer (`rerun-canonical mcp`): `ui_hover` on a point, wait a few steps, `ui_click` on it, then
+`viewer_get_selection`.
 
 Upstream: a fix is in review (the headless harness renders every step). GpuReadbackBelt also hands out a reserved
 range that nothing was copied into; a check for "mapped range with no copy recorded" would turn the wrong pick into
 no pick.
 
-Proof: tests/test_headless_picking.py (hover, then click, each of 12 points through `rerun-canonical mcp`).
+Proof: the measured repro above (40 of 40 wrong without the patch, 0 of 40 with it); the upstream fix carries a
+regression test.
 
 diff --git a/crates/top/re_viewer/src/headless.rs b/crates/top/re_viewer/src/headless.rs
 index 991c08c..bd0f80b 100644
