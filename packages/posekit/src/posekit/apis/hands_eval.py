@@ -134,9 +134,9 @@ class HandsEvalConfig:
     match_iou: float = 0.3
     """Detector protocol: minimum IoU between a same-side detection and the ground-truth joint box."""
     detnet_onnx: Path | None = None
-    """``detnet``: handtrack's exported ``detnet_full.onnx`` of a model trained on every camera as stored."""
+    """``detnet``: handtrack's exported ``detnet_pooled.onnx`` of a model trained on every camera as stored."""
     detnet_legacy_onnx: Path | None = None
-    """``detnet-legacy``: ``detnet_full.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
+    """``detnet-legacy``: ``detnet_pooled.onnx`` of a model trained on the legacy input (the deployed DetNet-F)."""
     log_rrd: bool = True
     """Write hands_eval.rrd beside results.json."""
     timing: bool = False
@@ -330,7 +330,7 @@ def detnet_detector(name: ModelName, dataset: GtDataset, config: HandsEvalConfig
     weights: Path | None = config.detnet_onnx if name == "detnet" else config.detnet_legacy_onnx
     if weights is None:
         raise ValueError(f"{name} needs --{name}-onnx")
-    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig()).setup()
+    return DetNetHandDetectorConfig(weights=weights, quarter_turns=DETNET_TURNS[name].get(dataset, 0), backend=TensorRtBackendConfig(use_cuda_graph=True)).setup()
 
 
 def decode_samples(segment: HandGtSegment) -> UInt8[Tensor, "f h w 3"]:

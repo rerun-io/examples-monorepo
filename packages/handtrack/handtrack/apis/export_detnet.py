@@ -1,5 +1,5 @@
-"""Export DetNet-F alone to ONNX (full frame, dynamic batch; pooled input, batch 1 for the RKNN converter) and check both graphs
-against PyTorch on held-out frames.
+"""Export DetNet-F alone to ONNX (full frame, dynamic batch, for robocap-live's ONNX Runtime; pooled input, batch 1, for the RKNN
+converter; pooled input, dynamic batch, for posekit's DetNet hand detector) and check every graph against PyTorch on held-out frames.
 
 Held-out frames come from ``sample_heldout``: the detector's frozen holdout episodes, decoded from the catalog as the training stream
 decodes them (seeded, so every export draws the same frames). The PyTorch references go out beside the graphs as
@@ -41,7 +41,7 @@ class ExportDetNetConfig:
 
     weights: Path
     out_dir: Path
-    """Receives the two ``.onnx`` graphs, ``detnet_heldout.parquet`` and ``export_report.json``."""
+    """Receives the three ``.onnx`` graphs, ``detnet_heldout.parquet`` and ``export_report.json``."""
     opset: int = 17
     threads: int = 8
     """CPU threads for PyTorch and ONNX Runtime."""
@@ -103,7 +103,7 @@ def main(config: ExportDetNetConfig) -> DetNetExportReport:
 
 
 def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], dataset: Int64[ndarray, "n"]) -> DetNetExportReport:
-    """Export both graphs on ``pooled`` held-out frames, write the PyTorch references and the report."""
+    """Export the graphs on ``pooled`` held-out frames, write the PyTorch references and the report."""
     torch.set_num_threads(config.threads)
     config.out_dir.mkdir(parents=True, exist_ok=True)
     model: DetNetF = DetNetF()
@@ -130,6 +130,9 @@ def export(config: ExportDetNetConfig, pooled: UInt8[ndarray, "n 120 160"], data
     path: Path = config.out_dir / "detnet_pooled_b1.onnx"
     export_graph(DetNetGraph(model, pooled=True), (torch.from_numpy(pooled_feed[:1]),), path, ["image"], OUTPUTS, False, config.opset)
     graphs.append(check_graph(path, [pooled_feed], list(references), 1, OUTPUTS, config.threads))
+    path = config.out_dir / "detnet_pooled.onnx"
+    export_graph(DetNetGraph(model, pooled=True), (torch.from_numpy(pooled_feed[:2]),), path, ["image"], OUTPUTS, True, config.opset)
+    graphs.append(check_graph(path, [pooled_feed], list(references), None, OUTPUTS, config.threads))
     path = config.out_dir / "detnet_full.onnx"
     export_graph(DetNetGraph(model, pooled=False), (torch.from_numpy(full_feed[:2]),), path, ["image"], OUTPUTS, True, config.opset)
     graphs.append(check_graph(path, [full_feed], list(references), None, OUTPUTS, config.threads))

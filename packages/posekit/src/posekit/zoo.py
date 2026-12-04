@@ -151,6 +151,13 @@ ZOO: dict[str, ZooModel] = {
             "(egohand-fast) or an FP16 trunk (egohand-fast-bf16). Select the stack name in the hand-detector CLI.",
         ),
         ZooModel(
+            "detnet-f", "hand-detector", "detector", "local",
+            "handtrack's export_detnet: detnet_pooled.onnx", (160, 120), None, "implemented",
+            "DetNetHandDetectorConfig: MEgATrack's two-slot DetNet-F trained in handtrack; at most one left and one right box per frame. "
+            "Input built with handtrack's simplecv ops (BT.709 grey, letterbox + 4 x 4 mean in one call); TensorRT engine as a CUDA graph, "
+            "box decode on the GPU. Select detnet in the hand-detector CLI or hands_bench (--detnet-onnx).",
+        ),
+        ZooModel(
             "egohand-v1-fast", "hand-pose3d", "top-down", "huggingface",
             "nvidia/EgoHand-v1", (256, 256), "soma_hand_25", "implemented",
             "EgoHandFastConfig: calibrated NVFP4 DINOv3 (first 8 blocks NVFP4, last 24 FP8, five-dataset calibration), FP8 attention, "

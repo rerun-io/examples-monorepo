@@ -10,7 +10,7 @@ pytestmark = pytest.mark.integration
 
 def test_rgb_to_grey_of_a_producer_slice_stays_small_on_the_gpu_and_equals_the_whole_batch_conversion() -> None:
     # Six camera threads each convert a 64-frame 1080p slice at once: a float copy of the whole slice (1.5 GiB each) filled the card.
-    from handtrack.data.luma import BT709, grey_from_rgb
+    from simplecv.ops.gpu_image import BT709, grey_from_rgb
 
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA device")

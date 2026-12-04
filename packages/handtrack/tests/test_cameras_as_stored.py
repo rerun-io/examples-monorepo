@@ -20,16 +20,16 @@ def test_detnet_input_keeps_the_camera_as_stored(dataset: str, camera: int, widt
     assert isinstance(field.decode, KeyedBatchNvdecDecoder) and field.decode.transform is not None
     rgb = torch.zeros((1, 3, height, width), dtype=torch.uint8)
     rgb[..., : height // 2, : width // 2] = 200  # a bright top-left quarter stays top-left unless the input is turned
-    image = field.decode.transform(rgb)[0]
+    image = field.decode.transform(rgb)[0]  # DetNet's pooled input: the net frame averaged 4 x 4
     box = detnet_letterbox(width, height)
-    left, top = int(box.pad_x), int(box.pad_y)
-    right, bottom = left + round(width * box.scale), top + round(height * box.scale)
-    assert box.quarter_turns == 0 and image.shape == (480, 640)
+    left, top = int(box.pad_x) // 4, int(box.pad_y) // 4
+    right, bottom = (int(box.pad_x) + round(width * box.scale)) // 4, (int(box.pad_y) + round(height * box.scale)) // 4
+    assert box.quarter_turns == 0 and image.shape == (120, 160)
     if height > width:
         assert left > 0 and box.pad_y == 0  # portrait stays portrait: bars left and right
     mid_x, mid_y = (left + right) // 2, (top + bottom) // 2
-    assert image[top + 4 : mid_y - 4, left + 4 : mid_x - 4].float().mean() > 150.0
-    assert image[mid_y + 4 : bottom - 4, mid_x + 4 : right - 4].float().mean() < 1.0
+    assert image[top + 1 : mid_y - 1, left + 1 : mid_x - 1].float().mean() > 150.0
+    assert image[mid_y + 1 : bottom - 1, mid_x + 1 : right - 1].float().mean() < 1.0
 
 
 PORTRAIT: tuple[int, int] = (1024, 1280)  # SHOW3D's Quest 3 camera, which the legacy letterbox turns sideways

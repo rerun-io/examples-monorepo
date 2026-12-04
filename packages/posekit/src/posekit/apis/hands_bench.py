@@ -10,7 +10,8 @@ detector, GPU perspective crops, TensorRT bf16 DINOv3 backbone, PyTorch head, fu
 ``stage_ms``: detection (wall), crops (GPU remap), batch assembly, backbone, head and SOMA (CUDA
 events), and ``other`` = total minus those (forward glue, the right-hand
 mirror, device-to-host copies, upstream result dicts and the adapter's output conversion).
-WiLoR is timed as detection + pose on both backends; its TensorRT engines are built for
+``detnet`` times handtrack's DetNet-F alone (a detector, no pose model): GPU grey and pooled input, the TensorRT engine replayed as a
+CUDA graph, box decode on the GPU. WiLoR is timed as detection + pose on both backends; its TensorRT engines are built for
 batch 1 (detector) and ``wilor_pose_batch`` crops here, since the default static batches
 (110 frames, 224 crops) are sized for offline throughput and would pad every single frame.
 """
@@ -35,7 +36,7 @@ from posekit.models.egohand_fast import EgoHandConfigs, FastEgoHandPredictor, fa
 from posekit.predictions import HandDetections, HandPoses3d
 
 EXAMPLES: Path = Path(__file__).resolve().parents[3] / "assets" / "examples"
-BenchModel: TypeAlias = Literal["egohand", "egohand-fast", "wilor-tensorrt", "wilor-torch"]
+BenchModel: TypeAlias = Literal["egohand", "egohand-fast", "wilor-tensorrt", "wilor-torch", "detnet"]
 
 
 @serde(deny_unknown_fields=True)
@@ -60,6 +61,8 @@ class HandsBenchConfig:
     """Its CalibratedCamera."""
     models: tuple[BenchModel, ...] = ("egohand", "wilor-tensorrt", "wilor-torch")
     """Stacks to time."""
+    detnet_onnx: Path | None = None
+    """``detnet``: handtrack's exported ``detnet_pooled.onnx``."""
     wilor_pose_batch: int = 4
     """Static crop batch of the WiLoR TensorRT pose engine in this benchmark (more hands run in chunks)."""
     warmup: int = 10
@@ -134,6 +137,22 @@ def bench_pipeline(frames: UInt8[Tensor, "n h w 3"], detector: HandDetector, pos
     return times, float(np.mean(hands))
 
 
+def bench_detector(frames: UInt8[Tensor, "n h w 3"], detector: HandDetector, warmup: int, repeats: int) -> tuple[StageTimes, float]:
+    """A detector alone, one frame at a time."""
+    times = StageTimes()
+    hands: list[int] = []
+    order: list[int] = list(range(len(frames))) * repeats
+    for step, index in enumerate(list(range(min(warmup, len(frames)))) + order):
+        torch.cuda.synchronize()
+        started: float = time.perf_counter()
+        detections: HandDetections = detector(frames[index : index + 1])
+        detection_ms: float = _synced_ms(started)
+        if step >= min(warmup, len(frames)):
+            hands.append(detections.num_detections)
+            times.add("detection", detection_ms)
+    return times, float(np.mean(hands))
+
+
 def main(config: HandsBenchConfig) -> list[BenchResult]:
     """Time every configured stack and write the results JSON.
 
@@ -143,6 +162,7 @@ def main(config: HandsBenchConfig) -> list[BenchResult]:
     from torchcodec.decoders import VideoDecoder
     from trtkit import TensorRtBackendConfig, TorchBackendConfig
 
+    from posekit.models.detnet import DetNetHandDetectorConfig
     from posekit.models.wilor import WilorHandDetectorConfig, WilorHandPoseConfig
 
     egohand_stacks: dict[BenchModel, EgoHandConfigs] = {"egohand": selfcap_egohand_configs(None), "egohand-fast": fast_egohand_configs(None)}
@@ -154,6 +174,11 @@ def main(config: HandsBenchConfig) -> list[BenchResult]:
         with torch.inference_mode():
             if model in egohand_stacks:
                 times, hands = bench_egohand(frames, camera, config.warmup, config.repeats, egohand_stacks[model])
+            elif model == "detnet":
+                if config.detnet_onnx is None:
+                    raise ValueError("detnet needs --detnet-onnx")
+                detnet = DetNetHandDetectorConfig(weights=config.detnet_onnx, backend=TensorRtBackendConfig(use_cuda_graph=True)).setup()
+                times, hands = bench_detector(frames, detnet, config.warmup, config.repeats)
             else:
                 backend = TensorRtBackendConfig() if model == "wilor-tensorrt" else TorchBackendConfig(autocast="fp16")
                 detector = WilorHandDetectorConfig(backend=backend, static_batch_size=1).setup()

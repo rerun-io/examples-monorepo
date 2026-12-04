@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from jaxtyping import Float32, UInt8
 
 
-def area_downscale_uint8(frames: UInt8[torch.Tensor, "b 3 h w"], size_hw: tuple[int, int]) -> UInt8[torch.Tensor, "b 3 hh ww"]:
+def area_downscale_uint8(frames: UInt8[torch.Tensor, "b c h w"], size_hw: tuple[int, int]) -> UInt8[torch.Tensor, "b c hh ww"]:
     """Area (box-filter) resize of uint8 frames, as ``interpolate(mode="area")``, rounded back to uint8.
 
     For an integer factor (3840x2160 -> 1280x720 is exactly 3x) area interpolation is the mean of each
@@ -76,4 +76,55 @@ def opencv_area_downscale_uint8(
     return out
 
 
-__all__ = ("area_downscale_uint8", "opencv_area_downscale_uint8", "pil_resize")
+BT709: tuple[float, float, float] = (0.2126, 0.7152, 0.0722)
+"""Luma weights of R, G, B (BT.709)."""
+GREY_CHUNK: int = 4
+"""Frames converted at once by :func:`grey_from_rgb`. A whole 64-frame 1080p decode slice in float took 3.5 GiB per producer
+thread, and six camera threads filled a 32 GB card. Per-pixel results do not depend on it."""
+
+
+@lru_cache(maxsize=16)
+def _bt709(device: torch.device) -> Float32[torch.Tensor, "3"]:
+    """The BT.709 weights on ``device``, uploaded once per device instead of once per call."""
+    return torch.tensor(BT709, device=device)
+
+
+def grey_from_rgb(rgb: UInt8[torch.Tensor, "n 3 h w"]) -> UInt8[torch.Tensor, "n h w"]:
+    """BT.709 luma of RGB frames on their device, rounded; a grey camera's frames (R = G = B) pass through unchanged."""
+    weights: Float32[torch.Tensor, "3"] = _bt709(rgb.device)
+    grey: UInt8[torch.Tensor, "n h w"] = torch.empty((rgb.shape[0], *rgb.shape[2:]), dtype=torch.uint8, device=rgb.device)
+    for start in range(0, rgb.shape[0], GREY_CHUNK):
+        part: UInt8[torch.Tensor, "m 3 h w"] = rgb[start : start + GREY_CHUNK]
+        grey[start : start + GREY_CHUNK] = torch.einsum("nchw,c->nhw", part.float(), weights).round().clamp(0.0, 255.0).to(torch.uint8)
+    return grey
+
+
+def letterbox_pool_uint8(
+    images: UInt8[torch.Tensor, "n h w"], scale: float, pad_xy: tuple[int, int], size_hw: tuple[int, int], pool: int
+) -> UInt8[torch.Tensor, "n hh ww"]:
+    """A letterbox (scale by ``scale``, place at ``pad_xy`` on a zero ``size_hw`` canvas) followed by a rounded ``pool`` x ``pool``
+    mean, on the images' device.
+
+    When the source block of one output pixel is a whole number of source pixels (``pool / scale`` an integer that divides the
+    image, both pads multiples of ``pool``) the two steps are one area mean of that block (:func:`area_downscale_uint8`), written into
+    the canvas: 1920 x 1080 with scale 1/3 into 480 x 640, pooled 4, is one 12 x 12 mean. That path rounds once where the two-step one
+    rounds twice: on real 1080p camera frames it is within 7 levels of it (99th percentile 2, mean 0.18). Other geometries take the
+    two steps: antialiased bilinear resize, rounded to uint8, zero padding, then the rounded mean.
+    """
+    height, width = int(images.shape[-2]), int(images.shape[-1])
+    pad_x, pad_y = pad_xy
+    factor: float = pool / scale
+    block: int = round(factor)
+    if abs(factor - block) < 1e-9 and height % block == 0 and width % block == 0 and pad_x % pool == 0 and pad_y % pool == 0:
+        out: UInt8[torch.Tensor, "n hh ww"] = torch.zeros((images.shape[0], size_hw[0] // pool, size_hw[1] // pool), dtype=torch.uint8, device=images.device)
+        top, left = pad_y // pool, pad_x // pool
+        out[:, top : top + height // block, left : left + width // block] = area_downscale_uint8(images[:, None], (height // block, width // block))[:, 0]
+        return out
+    resized: torch.Tensor = images[:, None].float()
+    if scale != 1.0:
+        resized = F.interpolate(resized, size=(round(height * scale), round(width * scale)), mode="bilinear", antialias=True, align_corners=False).round()
+    canvas: torch.Tensor = F.pad(resized, (pad_x, size_hw[1] - resized.shape[-1] - pad_x, pad_y, size_hw[0] - resized.shape[-2] - pad_y))
+    return F.avg_pool2d(canvas, pool)[:, 0].round().to(torch.uint8)
+
+
+__all__ = ("BT709", "area_downscale_uint8", "grey_from_rgb", "letterbox_pool_uint8", "opencv_area_downscale_uint8", "pil_resize")
