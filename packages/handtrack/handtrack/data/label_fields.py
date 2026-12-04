@@ -1,17 +1,23 @@
 """Hand labels through the Rerun dataloader: the label columns are ``Field``s beside the video, fetched with it for each curated frame.
 
-The 2D-keypoint datasets (GSI RoboCap-10k, Gen-HumanEgo) label every frame from columns on ``frame_index``: per camera the projected
-COCO-133 keypoints, per hand the trust scalars, and for KeyNet (and mesh labels) the world keypoints and the rig pose. Declared as
-``Field``s on the same curation as the video, they arrive in the same fetch block as the frames: no per-segment label queries.
+Every dataset labels a frame from columns on ``frame_index``, declared as ``Field``s on the same curation as the video, so they arrive
+in the same fetch block as the frames: no per-segment label queries.
 
-KeyNet's keypoint input needs the pose 1, 2 and 20 tracker steps before the frame: those columns carry the window
-``KEYNET_WINDOW``. A window offset without a row (before the segment's first frame) makes the dataloader skip the whole sample, so
-KeyNet curations keep their frames ``WINDOW_REACH`` frames inside each segment (``rerun_source.sampled_curation``).
+* The 2D-keypoint datasets (GSI RoboCap-10k, Gen-HumanEgo, HO-Cap): per camera the projected COCO-133 keypoints, per hand the trust
+  columns, and for KeyNet (and mesh labels) the world keypoints and the rig pose (``LabelColumns``).
+* The hand-model datasets (UmeTrack, SHOW3D, HOT3D): the headset pose and per hand the confidence, joint angles and wrist
+  (``catalog.HandColumns``); the labels are their forward kinematics with the segment's hand profile (``catalog.hand_rows``,
+  ``data.segment_labels``).
 
-Each segment's camera calibration is static: one query per dataset reads every segment's (``segment_statics``). The subject's hand
-size phi comes from the ``hand_stats`` layer (``apis.hand_stats_layer``), a property in the segment table.
+KeyNet's keypoint input needs the pose 1, 2 and 20 tracker steps before the frame: those columns carry the window ``keynet_window``.
+A window offset without a row (before the segment's first frame) makes the dataloader skip the whole sample, so KeyNet curations keep
+their frames ``window_reach`` frames inside each segment (``rerun_source.sampled_curation``).
+
+Each segment's camera calibration (and hand profile) is static: one query per dataset reads every segment's (``segment_statics``). The
+2D-keypoint datasets' hand size phi comes from the ``hand_stats`` layer (``apis.hand_stats_layer``), a property in the segment table.
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -21,20 +27,51 @@ from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, Field, FieldBatch
+from simplecv.umetrack_temp.generic_hand_model_torch import HandModelTorch
 from torch import Tensor
 
-from handtrack.data.catalog import column_major_3x3, list_rows, rotation_from_quaternion_xyzw
+from handtrack.data.catalog import (
+    HOT3D_QUEST3,
+    PROFILE_COLUMN,
+    SHOW3D,
+    UMETRACK,
+    HandColumns,
+    component_shape,
+    layout_for,
+    list_rows,
+    rig_pose,
+    segment_camera_angles,
+    segment_rig,
+    static_text,
+)
+from handtrack.data.catalog import static_entities as hand_static_entities
 from handtrack.data.segment_labels import STALE_TRACKER_STEPS
+from handtrack.geometry.camera import CameraRig
+from handtrack.geometry.letterbox import Letterbox
+from handtrack.hand.pose import hand_model_from_profile
 
 HANDS: str = "/world/gt/hands"
 COCO_XYZ: str = "/world/gt/coco133_xyz"
 RIG: str = "/world/rig_00"
 MESH_ENTITIES: tuple[str, str] = (f"{HANDS}/left/mesh", f"{HANDS}/right/mesh")
-KEYNET_WINDOW: tuple[int, ...] = (-STALE_TRACKER_STEPS, -2, -1, 0)
-"""Offsets (frames) of the KeyNet label columns: the stale prior, the two extrapolation rows, the frame itself."""
-WINDOW_REACH: int = STALE_TRACKER_STEPS
-"""Frames before a KeyNet frame its window reads. TODO(rerun#upstream): a window offset without a row skips the whole sample in
-rerun 0.44; once it can come back empty, the reach (and the frames it keeps out of KeyNet curations) can go."""
+
+
+def tracker_step(dataset: str) -> int:
+    """Frames per 30 Hz tracker step: the hand-model layout's (SHOW3D runs at 60 Hz), else 1."""
+    return layout_for(dataset).tracker_step if dataset in (UMETRACK, SHOW3D, HOT3D_QUEST3) else 1
+
+
+def keynet_window(dataset: str) -> tuple[int, ...]:
+    """Offsets (frames) of a dataset's KeyNet label columns: the stale prior, the two extrapolation rows, the frame itself."""
+    step: int = tracker_step(dataset)
+    return (-STALE_TRACKER_STEPS * step, -2 * step, -step, 0)
+
+
+def window_reach(dataset: str) -> int:
+    """Frames before a KeyNet frame its window reads. TODO(rerun#upstream): a window offset without a row skips the whole sample in
+    rerun 0.44; once it can come back empty, the reach (and the frames it keeps out of KeyNet curations) can go."""
+    return -keynet_window(dataset)[0]
+
 PHI_COLUMN: str = "property:hand_stats:phi"
 """The segment table column of the ``hand_stats`` layer's phi."""
 
@@ -96,8 +133,10 @@ class LabelColumns:
 
     uv: tuple[str, ...]
     uv_weight: tuple[str, ...]
-    confidence: tuple[str, str]
+    confidence: tuple[str, str] | None
     score: tuple[str, str] | None
+    mano: tuple[str, str] | None
+    """``coco133_mano`` (HO-Cap): each hand's MANO fit (``mano:translation``), which replaces the confidence as its trust."""
     xyz: str | None
     xyz_weight: str | None
     rig_translation: str | None
@@ -118,38 +157,42 @@ class LabelColumns:
     def keynet_windowed(self) -> tuple[str, ...]:
         """The columns KeyNet reads on its whole window: trust, world and meshes (a prior row's mesh trust applies when that frame is
         a curated frame itself, ``keynet_rerun.coco3d_row_truth``); the rest only at the frame."""
-        return tuple(c for c in (*self.confidence, *(self.score or ()), self.xyz, self.xyz_weight, self.rig_translation, self.rig_rotation, *(self.meshes or ()))
+        return tuple(c for c in (*(self.confidence or ()), *(self.score or ()), *(self.mano or ()), self.xyz, self.xyz_weight, self.rig_translation, self.rig_rotation, *(self.meshes or ()))
                      if c)
 
 
 def label_columns(dataset: DatasetEntry, cameras: Sequence[str], labels: str, min_score: float | None, keynet: bool) -> LabelColumns:
-    """The columns a dataset's labels need (``rerun_source.SourceSpec``'s ``cameras``, ``labels`` kind and ``min_score``); the rig rotation
-    component comes from the dataset schema (one call per dataset)."""
+    """The columns a dataset's 2D-keypoint labels need (``rerun_source.SourceSpec``'s ``cameras``, ``labels`` kind and ``min_score``); the
+    rig rotation component comes from the dataset schema (one call per dataset). ``coco133_mano`` (HO-Cap) keeps its keypoints per camera
+    in ``coco133_uv`` and has no rig pose: its fixed cameras are posed in the world."""
     meshed: bool = labels == "coco133_mesh"
+    mano: bool = labels == "coco133_mano"
     world: bool = keynet or meshed
+    uv: str = "coco133_uv" if mano else "coco133_uv_projected"
     rotation: str | None = None
-    if world:
+    if world and not mano:
         names: set[str] = set(dataset.filter_contents([RIG]).reader(index="frame_index").schema().names)
         rotation = next((c for c in (f"{RIG}:Transform3D:quaternion", f"{RIG}:Transform3D:mat3x3") if c in names), None)
         if rotation is None:
             raise ValueError(f"{dataset.name}: {RIG} logs neither Transform3D:quaternion nor Transform3D:mat3x3")
     return LabelColumns(
-        uv=tuple(f"{c}/pinhole/coco133_uv_projected:Points2D:positions" for c in cameras),
-        uv_weight=tuple(f"{c}/pinhole/coco133_uv_projected:simplecv.KeypointConfidence2D:confidences" for c in cameras),
-        confidence=(f"{HANDS}/left/confidence:Scalars:scalars", f"{HANDS}/right/confidence:Scalars:scalars"),
+        uv=tuple(f"{c}/pinhole/{uv}:Points2D:positions" for c in cameras),
+        uv_weight=tuple(f"{c}/pinhole/{uv}:simplecv.KeypointConfidence2D:confidences" for c in cameras),
+        confidence=None if mano else (f"{HANDS}/left/confidence:Scalars:scalars", f"{HANDS}/right/confidence:Scalars:scalars"),
         score=None if min_score is None else (f"{HANDS}/left/scores:pred_score_quality", f"{HANDS}/right/scores:pred_score_quality"),
+        mano=(f"{HANDS}/left/mano:translation", f"{HANDS}/right/mano:translation") if mano else None,
         xyz=f"{COCO_XYZ}:Points3D:positions" if world else None,
         xyz_weight=f"{COCO_XYZ}:simplecv.KeypointConfidence3D:confidences" if world else None,
-        rig_translation=f"{RIG}:Transform3D:translation" if world else None,
+        rig_translation=f"{RIG}:Transform3D:translation" if world and not mano else None,
         rig_rotation=rotation,
         meshes=(f"{MESH_ENTITIES[0]}:Mesh3D:vertex_positions", f"{MESH_ENTITIES[1]}:Mesh3D:vertex_positions") if meshed else None,
     )
 
 
-def label_fields(columns: LabelColumns, keynet: bool) -> dict[str, Field]:
-    """One ``Field`` per label column, keyed by the column name; KeyNet's world, trust and mesh columns carry ``KEYNET_WINDOW``."""
-    windowed: set[str] = set(columns.keynet_windowed()) if keynet else set()
-    return {name: Field(name, decode=RowValues(), window=KEYNET_WINDOW if name in windowed else None) for name in columns.all()}
+def label_fields(columns: LabelColumns | HandColumns, window: tuple[int, ...] | None) -> dict[str, Field]:
+    """One ``Field`` per label column, keyed by the column name; with a KeyNet ``window`` its windowed columns carry it."""
+    windowed: set[str] = set(columns.keynet_windowed()) if window else set()
+    return {name: Field(name, decode=RowValues(), window=window if name in windowed else None) for name in columns.all()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,17 +216,12 @@ class LabelRows:
         return self.columns[column][0][:, 0]
 
 
-SHAPES: dict[str, tuple[int, ...]] = {
-    "Points2D:positions": (133, 2), "KeypointConfidence2D:confidences": (133,), "Points3D:positions": (133, 3), "KeypointConfidence3D:confidences": (133,),
-    "Scalars:scalars": (1,), "pred_score_quality": (1,), "Transform3D:translation": (3,), "Transform3D:quaternion": (4,), "Transform3D:mat3x3": (9,),
-}
-"""Row shape per label component; mesh vertices have a per-dataset count (``mesh_shape``)."""
+ITEM_COMPONENTS: tuple[str, ...] = ("Transform3D:translation", "Transform3D:quaternion", "Transform3D:mat3x3", "mano:translation", "joint_angles:joint_angles")
+"""Components stored as one fixed-size item per row (``list<fixed_size_list>``): a reader table reads them with ``catalog.list_rows``."""
 
 
 def _shape(column: str, mesh_vertices: int) -> tuple[int, ...]:
-    if column.endswith("Mesh3D:vertex_positions"):
-        return (mesh_vertices, 3)
-    return next(shape for suffix, shape in SHAPES.items() if column.endswith(suffix))
+    return (mesh_vertices, 3) if column.endswith("Mesh3D:vertex_positions") else component_shape(column)
 
 
 def rows_from_table(table: pa.Table, columns: Sequence[str], mesh_vertices: int = 0) -> LabelRows:
@@ -195,12 +233,12 @@ def rows_from_table(table: pa.Table, columns: Sequence[str], mesh_vertices: int 
         shape: tuple[int, ...] = _shape(column, mesh_vertices)
         if column not in table.column_names:
             out[column] = (np.full((len(frames), *shape), np.nan, dtype=np.float32), np.zeros(len(frames), dtype=bool))
-        elif ":Transform3D:" in column:  # one fixed-size item per row (``keynet_rerun._world_from_rig`` reads them so)
+        elif column.endswith(ITEM_COMPONENTS):
             values = list_rows(table[column], shape[0])
             out[column] = (values, np.isfinite(values).all(axis=1))
-        elif shape == (1,):  # scalars: ``_scalar`` (first value, NaN where null or empty)
-            values: Float32[ndarray, "k"] = _scalar(table[column])
-            out[column] = (values[:, None], ~np.isnan(values))
+        elif shape == (1,):  # scalars: the first value of each row (NaN where null or empty)
+            values = list_rows(table[column], 1)
+            out[column] = (values, ~np.isnan(values[:, 0]))
         else:
             dense, ok = dense_rows(table[column], shape[0], inner=shape[1] if len(shape) > 1 else 1)
             out[column] = (dense, ok)
@@ -232,7 +270,13 @@ def rows_from_samples(frames: Sequence[int], samples: Sequence[Mapping[str, obje
 
 
 def hand_trust(rows: LabelRows, columns: LabelColumns, min_score: float | None) -> Bool[ndarray, "k 2"]:
-    """Per frame and hand: the stored confidence is positive and, where the dataset scores its fits, the score reaches ``min_score``."""
+    """Per frame and hand: the stored confidence is positive and, where the dataset scores its fits, the score reaches ``min_score``;
+    HO-Cap (``columns.mano``): the frame has a MANO fit of the hand (a finite ``mano:translation``; ``mano:present`` is a static
+    per-segment flag, so it cannot say which frames are fitted)."""
+    if columns.mano is not None:
+        return np.stack([rows.has(column) & np.isfinite(rows.values(column)).all(axis=1) for column in columns.mano], axis=1)
+    if columns.confidence is None:
+        raise ValueError("these label columns hold no hand confidence")
     trusted: Bool[ndarray, "k 2"] = np.ones((len(rows.frames), 2), dtype=bool)
     for side in range(2):
         trusted[:, side] &= np.nan_to_num(rows.scalar(columns.confidence[side])) > 0
@@ -250,16 +294,12 @@ def mesh_rows(rows: LabelRows, columns: LabelColumns, at: Int64[ndarray, "m"] | 
 
 
 def world_from_rig(rows: LabelRows, columns: LabelColumns) -> Float32[ndarray, "k 4 4"]:
-    """The rig pose per frame, as ``keynet_rerun._world_from_rig``; NaN where missing."""
+    """The rig pose per frame; NaN where missing. HO-Cap (``columns.mano``, no rig pose): identity, its cameras are posed in the world."""
+    if columns.mano is not None:
+        return np.broadcast_to(np.eye(4, dtype=np.float32), (len(rows.frames), 4, 4)).copy()
     if columns.rig_rotation is None or columns.rig_translation is None:
         raise ValueError("these label columns hold no rig pose")
-    out: Float32[ndarray, "k 4 4"] = np.zeros((len(rows.frames), 4, 4), dtype=np.float32)
-    out[:, 3, 3] = 1.0
-    rotation: Float32[ndarray, "k r"] = rows.values(columns.rig_rotation)
-    out[:, :3, :3] = rotation_from_quaternion_xyzw(rotation) if columns.rig_rotation.endswith("quaternion") else column_major_3x3(rotation)
-    out[:, :3, 3] = rows.values(columns.rig_translation)
-    out[~np.isfinite(out).all(axis=(1, 2))] = np.nan
-    return out
+    return rig_pose(rows.values(columns.rig_rotation), rows.values(columns.rig_translation), columns.rig_rotation.endswith("quaternion"))
 
 
 def segment_statics(dataset: DatasetEntry, segments: Sequence[str], entities: Sequence[str]) -> dict[str, pa.Table]:
@@ -273,6 +313,34 @@ def segment_statics(dataset: DatasetEntry, segments: Sequence[str], entities: Se
             out[segment] = table.slice(row, 1)
     if missing := sorted(set(segments) - set(out)):
         raise ValueError(f"{len(missing)} segments have no static row, e.g. {missing[:3]}")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class HandStatics:
+    """A hand-model segment's static label inputs: its headset cameras with their letterboxes and crop rolls, and the subject's hand."""
+
+    rig: CameraRig
+    letterboxes: tuple[Letterbox, ...]
+    rolls_rad: tuple[float, ...]
+    """Each camera's mounting roll for perspective crops (``catalog.camera_angles``)."""
+    model: HandModelTorch
+    """The subject's hand model from the segment's ``/world/gt/hands/profile``."""
+
+
+def hand_statics(dataset: DatasetEntry, name: str, segments: Sequence[str], quarter_turns: tuple[int, ...] | None) -> dict[str, HandStatics]:
+    """Every segment's ``HandStatics`` from ``segment_statics`` (which fails on a segment without a static row); letterboxes turned
+    ``quarter_turns`` (``catalog.segment_rig``). A profile is parsed once per subject (30 ms each; one subject's segments share it)."""
+    tables: dict[str, pa.Table] = segment_statics(dataset, segments, hand_static_entities(layout_for(name)))
+    models: dict[str, HandModelTorch] = {}
+    out: dict[str, HandStatics] = {}
+    for segment in segments:
+        table: pa.Table = tables[segment]
+        text: str = static_text(table, PROFILE_COLUMN, f"{name} {segment}")
+        if text not in models:
+            models[text] = hand_model_from_profile(text)
+        rig, letterboxes = segment_rig(table, name, segment, quarter_turns)
+        out[segment] = HandStatics(rig, letterboxes, tuple(math.radians(a) for a in segment_camera_angles(table, name, segment)), models[text])
     return out
 
 
@@ -291,5 +359,6 @@ def segment_phi(segment_table: pa.Table, segments: Sequence[str]) -> dict[str, f
     return {s: float(values[s]) for s in segments}  # pyrefly: ignore[bad-argument-type]
 
 
-__all__ = ("HANDS", "KEYNET_WINDOW", "WINDOW_REACH", "LabelColumns", "LabelRows", "RowValues", "hand_trust", "label_columns", "label_fields", "mesh_rows",
-           "rows_from_samples", "rows_from_table", "segment_phi", "segment_statics", "dense_rows", "world_from_rig")
+__all__ = ("HANDS", "LabelColumns", "LabelRows", "RowValues", "dense_rows", "HandStatics", "hand_statics", "hand_trust", "keynet_window",
+           "label_columns", "label_fields", "mesh_rows", "rows_from_samples", "rows_from_table", "segment_phi", "segment_statics", "window_reach",
+           "world_from_rig")

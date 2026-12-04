@@ -25,7 +25,7 @@ class Config:
     """Compute phi for every segment of a 2D-keypoint dataset (GSI, Gen-HumanEgo, HO-Cap) and register the layer."""
 
     dataset: str
-    """Catalog dataset name (a ``rerun_source.DATASET_SPECS`` entry with ``coco133`` or ``coco133_mesh`` labels)."""
+    """Catalog dataset name (a ``rerun_source.DATASET_SPECS`` entry with 2D-keypoint labels: ``coco133``, ``coco133_mesh``, ``coco133_mano``)."""
     output_dir: Path
     """Directory of the ``<segment>.rrd`` layer files (never a file the catalog already registered: they are replaced atomically)."""
     catalog_url: str = CATALOG_URL
@@ -35,7 +35,7 @@ class Config:
 
 
 def main(config: Config) -> None:
-    if DATASET_SPECS[config.dataset][2] not in ("coco133", "coco133_mesh"):
+    if DATASET_SPECS[config.dataset][2] == "hand_model":
         raise ValueError(f"{config.dataset}: phi of hand-model datasets comes from their hand profile; no layer needed")
     entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.dataset)
     segments: list[str] = writing.select_segments(entry, config.segments)
