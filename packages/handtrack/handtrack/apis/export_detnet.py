@@ -6,6 +6,7 @@ decodes them (seeded, so every export draws the same frames). The PyTorch refere
 ``detnet_heldout.parquet``, which ``robocap-live/tools/rknn_convert.py`` scores the RKNN builds against (``data.array_table``).
 """
 import json
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -120,7 +121,8 @@ def sample_frames(per_dataset: int, catalog_url: str, split: Literal["heldout", 
             kept.append(samples.pooled.cpu().numpy())
             if sum(len(k) for k in kept) >= 8 * per_dataset:
                 break
-        stream.close()  # frees the producer's decoded blocks before the next dataset
+        if isinstance(stream, Generator):
+            stream.close()  # frees the producer's decoded blocks before the next dataset
         frames: UInt8[ndarray, "m 120 160"] = np.concatenate(kept)
         picked: ndarray = torch.randperm(len(frames), generator=generator)[:per_dataset].numpy()
         pooled.append(frames[np.sort(picked)])

@@ -68,7 +68,7 @@ def test_the_int8_graph_is_built_from_its_own_record_and_refuses_another_graphs(
     import onnx
     import pytest
     from onnx import TensorProto, helper, numpy_helper
-    from trtkit.calibration_rrd import CalibrationRecording, write_calibration_rrd
+    from trtkit.calibration_rrd import CalibrationColumn, CalibrationRecording, CalibrationScalar, write_calibration_rrd
     from trtkit.trt_builder import onnx_content_hash
 
     from posekit.models.detnet import int8_detnet_path
@@ -83,8 +83,8 @@ def test_the_int8_graph_is_built_from_its_own_record_and_refuses_another_graphs(
     onnx.save(graph(0.5), tmp_path / "detnet_pooled.onnx")
     onnx.save(graph(0.25), tmp_path / "other.onnx")
     record = tmp_path / "detnet_calibration.rrd"
-    ranges = {"module": ["/model/backbone/Conv"], "amax": [1.0]}
-    properties = {"model": "detnet-f", "source_sha256": onnx_content_hash(tmp_path / "detnet_pooled.onnx")}
+    ranges: dict[str, CalibrationColumn] = {"module": ["/model/backbone/Conv"], "amax": [1.0]}
+    properties: dict[str, CalibrationScalar] = {"model": "detnet-f", "source_sha256": onnx_content_hash(tmp_path / "detnet_pooled.onnx")}
     write_calibration_rrd(record, CalibrationRecording(properties, {"/ranges/input_amax": ranges}))
     built = int8_detnet_path(tmp_path / "detnet_pooled.onnx", record, tmp_path / "cache")
     types = {tensor.name: tensor.data_type for tensor in onnx.load(str(built)).graph.initializer}
