@@ -1,0 +1,185 @@
+diff --git a/crates/store/re_chunk_store/src/store.rs b/crates/store/re_chunk_store/src/store.rs
+index c6c6b90..0dc1239 100644
+--- a/crates/store/re_chunk_store/src/store.rs
++++ b/crates/store/re_chunk_store/src/store.rs
+@@ -273,7 +273,139 @@ fn chunk_store_config() {
+ 
+ // ---
+ 
+-pub type ChunkIdSet = BTreeSet<ChunkId>;
++/// The [`ChunkId`]s that share one time in a [`ChunkIdSetPerTime`] index: sorted and unique.
++///
++/// Nearly every time in an index holds a single id (chunks rarely share a start or end time), so
++/// that id is stored inline: a `BTreeSet<ChunkId>` would allocate a 192 B node for it. More ids go
++/// to a boxed `BTreeSet`, which keeps insertion and removal logarithmic. On 64-bit targets it is the
++/// size of a `BTreeSet<ChunkId>` (24 B); iterates in ascending order, like it.
++#[derive(Debug, Default, Clone, PartialEq, Eq)]
++pub enum ChunkIdSet {
++    #[default]
++    Empty,
++    One(ChunkId),
++    // Boxed, the enum is 24 B on 64-bit targets: the size of the `BTreeSet` it replaces.
++    #[expect(clippy::box_collection)]
++    Many(Box<BTreeSet<ChunkId>>),
++}
++
++#[cfg(target_pointer_width = "64")]
++const _: () =
++    assert!(std::mem::size_of::<ChunkIdSet>() == std::mem::size_of::<BTreeSet<ChunkId>>());
++
++type SetIter<'a> = itertools::Either<
++    std::option::IntoIter<&'a ChunkId>,
++    std::collections::btree_set::Iter<'a, ChunkId>,
++>;
++
++impl ChunkIdSet {
++    /// Adds `id`; returns whether it was not already present.
++    #[inline]
++    pub fn insert(&mut self, id: ChunkId) -> bool {
++        match self {
++            Self::Empty => {
++                *self = Self::One(id);
++                true
++            }
++            Self::One(existing) => {
++                if *existing == id {
++                    return false;
++                }
++                let existing = *existing;
++                *self = Self::Many(Box::new([existing, id].into_iter().collect()));
++                true
++            }
++            Self::Many(set) => set.insert(id),
++        }
++    }
++
++    /// Removes `id`; returns whether it was present.
++    #[inline]
++    pub fn remove(&mut self, id: &ChunkId) -> bool {
++        match self {
++            Self::Empty => false,
++            Self::One(existing) => {
++                if existing == id {
++                    *self = Self::Empty;
++                    true
++                } else {
++                    false
++                }
++            }
++            Self::Many(set) => set.remove(id),
++        }
++    }
++
++    #[inline]
++    pub fn contains(&self, id: &ChunkId) -> bool {
++        match self {
++            Self::Empty => false,
++            Self::One(existing) => existing == id,
++            Self::Many(set) => set.contains(id),
++        }
++    }
++
++    #[inline]
++    pub fn len(&self) -> usize {
++        match self {
++            Self::Empty => 0,
++            Self::One(_) => 1,
++            Self::Many(set) => set.len(),
++        }
++    }
++
++    #[inline]
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    /// The ids in ascending order.
++    #[inline]
++    pub fn iter(&self) -> SetIter<'_> {
++        match self {
++            Self::Empty => itertools::Either::Left(None.into_iter()),
++            Self::One(id) => itertools::Either::Left(Some(id).into_iter()),
++            Self::Many(set) => itertools::Either::Right(set.iter()),
++        }
++    }
++}
++
++impl<'a> IntoIterator for &'a ChunkIdSet {
++    type Item = &'a ChunkId;
++    type IntoIter = SetIter<'a>;
++
++    #[inline]
++    fn into_iter(self) -> Self::IntoIter {
++        self.iter()
++    }
++}
++
++impl IntoIterator for ChunkIdSet {
++    type Item = ChunkId;
++    type IntoIter = itertools::Either<
++        std::option::IntoIter<ChunkId>,
++        std::collections::btree_set::IntoIter<ChunkId>,
++    >;
++
++    #[inline]
++    fn into_iter(self) -> Self::IntoIter {
++        match self {
++            Self::Empty => itertools::Either::Left(None.into_iter()),
++            Self::One(id) => itertools::Either::Left(Some(id).into_iter()),
++            Self::Many(set) => itertools::Either::Right(set.into_iter()),
++        }
++    }
++}
++
++impl re_byte_size::SizeBytes for ChunkIdSet {
++    #[inline]
++    fn heap_size_bytes(&self) -> u64 {
++        match self {
++            Self::Empty | Self::One(_) => 0,
++            Self::Many(set) => 24 + set.heap_size_bytes(),
++        }
++    }
++}
+ 
+ #[derive(Debug, Default, Clone, re_byte_size::SizeBytes)]
+ pub struct ChunkIdSetPerTime {
+@@ -1299,3 +1431,39 @@ impl ChunkStore {
+             .collect())
+     }
+ }
++
++#[cfg(test)]
++mod chunk_id_set_tests {
++    use super::{ChunkId, ChunkIdSet};
++
++    /// The ids at one time come out ascending and unique, whatever the insertion order, and
++    /// `insert`/`remove` report whether the set changed. Queries rely on this order (also in
++    /// reverse ranges, which reverse only the outer per-time map).
++    #[test]
++    fn ascending_unique_and_reports_changes() {
++        let ids: Vec<ChunkId> = (0..5).map(|_| ChunkId::new()).collect(); // ChunkIds grow
++        let mut set = ChunkIdSet::default();
++        assert!(set.is_empty());
++        for &i in &[3, 0, 4, 1, 2] {
++            assert!(set.insert(ids[i]));
++        }
++        assert!(!set.insert(ids[1]), "a duplicate is not inserted");
++        assert_eq!(set.len(), 5);
++        assert_eq!(set.iter().copied().collect::<Vec<_>>(), ids);
++        assert_eq!(
++            (&set).into_iter().rev().copied().collect::<Vec<_>>(),
++            ids.iter().rev().copied().collect::<Vec<_>>()
++        );
++        assert!(set.remove(&ids[2]));
++        assert!(!set.remove(&ids[2]), "already removed");
++        assert!(!set.contains(&ids[2]));
++        assert_eq!(
++            set.iter().copied().collect::<Vec<_>>(),
++            [ids[0], ids[1], ids[3], ids[4]]
++        );
++        for id in [ids[0], ids[1], ids[3], ids[4]] {
++            assert!(set.remove(&id));
++        }
++        assert!(set.is_empty());
++    }
++}

@@ -106,6 +106,8 @@ From the repository root:
 ```bash
 pixi run -e canonical-viewer --frozen canonical-viewer-build                 # patched Rerun checkout, then cargo
 pixi run -e canonical-viewer --frozen rerun-canonical -- recording.rrd       # any `rerun` arguments follow
+# Patched catalog server: build, then run packages/canonical-viewer/target/server/release/rerun server --port <port>
+pixi run -e canonical-viewer --frozen canonical-viewer-server-build
 # Web viewer in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock 0.44.0 web viewer):
 pixi run -e canonical-viewer-web --frozen canonical-viewer-web-build <stock-0.44.0-dir> <out-dir>
 ```
@@ -183,7 +185,7 @@ shader lookup breaks.
 
 ## Rerun patches
 
-Five patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to the Rerun tag's checkout.
+Eight patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to the Rerun tag's checkout.
 
 <details>
 <summary>Patch list, with when to drop each</summary>
@@ -195,6 +197,17 @@ Five patches, applied in order by `tools/prepare_rerun.py` (`RERUN_PATCHES`) to 
 | `re_renderer-0.44.0-webkit-webgpu.patch` | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | Rerun enables WebGPU on WebKit (rerun-io/rerun#12788) |
 | `rerun-0.44.0-av1-arm64.patch` | native AV1 decoding on Linux arm64 (rerun-io/rerun#7755): `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
 | `rerun-0.44.0-proxy-slow-reader.patch` | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting; 199 lines, over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | upstream stops blocking on a stalled broadcast receiver |
+| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | see the TODO below |
+| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it | see the TODO below |
+| `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | see the TODO below |
+
+The three catalog index memory patches cut the heap of `rerun server` (`canonical-viewer-server-build`) after
+registration by 56 % (1,350 files: 6,462 to 2,793 B per chunk), with identical query results. Registration takes 7-12 %
+more CPU on layers with small chunks.
+
+**TODO:** remove the three catalog index memory patches when the equivalent change lands in rerun-io/rerun. They are
+upstream proposals: each one is over the 100-line rule, and Pablo keeps them here until upstream decides. The time
+index patch can become unnecessary on the server sooner, if Rerun removes the `ChunkStore` from `LazyStore`.
 
 `tools/prepare_rerun.py` also applies `re_rav1d-0.1.4-wasm-libc.patch` to the AV1 patch's `re_rav1d` revision
 (`PATCHED_GIT_CRATES`): `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a

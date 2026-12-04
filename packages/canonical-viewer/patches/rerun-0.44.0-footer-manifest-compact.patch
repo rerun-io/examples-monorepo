@@ -1,0 +1,461 @@
+diff --git a/crates/data_flow/re_redap_client/src/segment_chunk_provider.rs b/crates/data_flow/re_redap_client/src/segment_chunk_provider.rs
+index 6b40152..bb3e45b 100644
+--- a/crates/data_flow/re_redap_client/src/segment_chunk_provider.rs
++++ b/crates/data_flow/re_redap_client/src/segment_chunk_provider.rs
+@@ -151,8 +151,8 @@ impl ChunkProvider for SegmentChunkProvider {
+         &self.manifest
+     }
+ 
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest> {
+-        &self.raw_manifest
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError> {
++        Ok(Arc::clone(&self.raw_manifest))
+     }
+ 
+     fn source(&self) -> String {
+diff --git a/crates/store/re_chunk_index/src/chunk_provider/in_memory.rs b/crates/store/re_chunk_index/src/chunk_provider/in_memory.rs
+index c33c1f8..4e17ce7 100644
+--- a/crates/store/re_chunk_index/src/chunk_provider/in_memory.rs
++++ b/crates/store/re_chunk_index/src/chunk_provider/in_memory.rs
+@@ -55,8 +55,8 @@ impl ChunkProvider for InMemoryChunkProvider {
+         &self.manifest
+     }
+ 
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest> {
+-        &self.raw_manifest
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError> {
++        Ok(Arc::clone(&self.raw_manifest))
+     }
+ 
+     fn source(&self) -> String {
+diff --git a/crates/store/re_chunk_index/src/chunk_provider/mod.rs b/crates/store/re_chunk_index/src/chunk_provider/mod.rs
+index 6025a14..c861448 100644
+--- a/crates/store/re_chunk_index/src/chunk_provider/mod.rs
++++ b/crates/store/re_chunk_index/src/chunk_provider/mod.rs
+@@ -28,9 +28,9 @@ pub trait ChunkProvider: Send + Sync {
+     /// assets it references, describes all of them in this one manifest.
+     fn manifest(&self) -> &Arc<RrdManifest>;
+ 
+-    /// The raw, as-parsed manifest. Kept around so consumers (e.g. the server's `GetRrdManifest`
+-    /// handler) can re-serialize without re-validating.
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest>;
++    /// The raw, as-parsed manifest, so consumers (e.g. the server's `GetRrdManifest` handler) can
++    /// re-serialize it without re-validating. A provider may keep it encoded and decode it here.
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError>;
+ 
+     /// Human-readable identifier for this provider's backing source, used in diagnostic messages
+     /// (e.g. an RRD path or a segment id). Not parsed; format is purely for display.
+diff --git a/crates/store/re_chunk_index/src/rrd_manifest.rs b/crates/store/re_chunk_index/src/rrd_manifest.rs
+index 11e2665..eaf20ca 100644
+--- a/crates/store/re_chunk_index/src/rrd_manifest.rs
++++ b/crates/store/re_chunk_index/src/rrd_manifest.rs
+@@ -251,6 +251,61 @@ impl RrdManifest {
+         Self::COLUMN_CHUNK_PARTITION_ID.name,
+         Self::COLUMN_RERUN_PARTITION_LAYER.name,
+     ];
++
++    /// The columns of a [`RawRrdManifest`] that [`Self::try_new`] keeps: the fetcher columns and
++    /// the typed columns.
++    const KEPT_COLUMNS: &[&str] = &[
++        Self::COLUMN_CHUNK_ID.name,
++        Self::COLUMN_CHUNK_KEY.name,
++        Self::COLUMN_CHUNK_IS_STATIC.name,
++        Self::COLUMN_CHUNK_BYTE_OFFSET.name,
++        Self::COLUMN_CHUNK_PARTITION_ID.name,
++        Self::COLUMN_RERUN_PARTITION_LAYER.name,
++        RawRrdManifest::COLUMN_CHUNK_ENTITY_PATH.name,
++        RawRrdManifest::COLUMN_CHUNK_NUM_ROWS.name,
++        RawRrdManifest::COLUMN_CHUNK_BYTE_SIZE.name,
++        RawRrdManifest::COLUMN_CHUNK_BYTE_SIZE_UNCOMPRESSED.name,
++    ];
++}
++
++/// `manifest` with only the `columns` of its data, in that data's order, copied into buffers of
++/// their own.
++fn compact_copy(manifest: &RawRrdManifest, columns: &[&str]) -> ChunkIndexResult<RawRrdManifest> {
++    let indices: Vec<usize> = manifest
++        .data
++        .schema_ref()
++        .fields()
++        .iter()
++        .enumerate()
++        .filter(|(_, field)| columns.contains(&field.name().as_str()))
++        .map(|(index, _)| index)
++        .collect();
++    let projected = manifest
++        .data
++        .project(&indices)
++        .map_err(ChunkIndexError::ArrowDeserialization)?;
++    let copies = projected
++        .columns()
++        .iter()
++        .map(|column| {
++            let data = column.to_data();
++            let mut copy = arrow::array::MutableArrayData::new(vec![&data], false, data.len());
++            copy.extend(0, 0, data.len());
++            arrow::array::make_array(copy.freeze())
++        })
++        .collect();
++    let data = RecordBatch::try_new_with_options(
++        projected.schema(),
++        copies,
++        &arrow::array::RecordBatchOptions::new().with_row_count(Some(projected.num_rows())),
++    )
++    .map_err(ChunkIndexError::ArrowDeserialization)?;
++    Ok(RawRrdManifest {
++        store_id: manifest.store_id.clone(),
++        sorbet_schema: manifest.sorbet_schema.clone(),
++        sorbet_schema_sha256: manifest.sorbet_schema_sha256,
++        data,
++    })
+ }
+ 
+ impl RrdManifest {
+@@ -268,6 +323,14 @@ impl RrdManifest {
+             manifest.sanity_check_heavy()?;
+         }
+ 
++        let static_data_map = manifest.calc_static_map()?;
++        let temporal_data_map = manifest.calc_temporal_map()?;
++
++        // What this manifest keeps comes from copies of the few columns it needs: zero-copy
++        // slices of `manifest.data` would keep every buffer of it alive (for a manifest read
++        // from an LZ4 footer, the one decompressed buffer that holds all of its columns).
++        let manifest = &compact_copy(manifest, Self::KEPT_COLUMNS)?;
++
+         let chunk_ids = manifest.col_chunk_id()?;
+         let chunk_entity_paths = manifest.col_chunk_entity_path()?;
+         let chunk_is_static = manifest.col_chunk_is_static()?;
+@@ -287,9 +350,6 @@ impl RrdManifest {
+             .then(|| manifest.col_chunk_key())
+             .transpose()?;
+ 
+-        let static_data_map = manifest.calc_static_map()?;
+-        let temporal_data_map = manifest.calc_temporal_map()?;
+-
+         let mut recording_schema =
+             SorbetSchema::try_from_raw_arrow_schema(Arc::new(manifest.sorbet_schema.clone()))?;
+         // Sort columns so that PartialEq is stable across protobuf round-trips,
+@@ -853,6 +913,81 @@ mod tests {
+ 
+     use super::*;
+ 
++    /// Byte ranges of every buffer of `data`, its children and its null masks.
++    fn buffer_ranges(data: &arrow::array::ArrayData, out: &mut Vec<std::ops::Range<usize>>) {
++        for buffer in data.buffers() {
++            let start = buffer.as_ptr() as usize;
++            out.push(start..start + buffer.len());
++        }
++        if let Some(nulls) = data.nulls() {
++            let start = nulls.buffer().as_ptr() as usize;
++            out.push(start..start + nulls.buffer().len());
++        }
++        for child in data.child_data() {
++            buffer_ranges(child, out);
++        }
++    }
++
++    /// The parsed manifest owns what it keeps: none of its columns alias the raw manifest's
++    /// buffers, so the raw manifest (with LZ4, one decompressed buffer for all of its columns)
++    /// is freed when it is dropped.
++    #[test]
++    fn parsed_manifest_does_not_alias_raw_buffers() {
++        let entity_path = EntityPath::from("points");
++        let timeline = Timeline::new_sequence("frame");
++        let chunks: Vec<Chunk> = (0..4)
++            .map(|frame| {
++                Chunk::builder(entity_path.clone())
++                    .with_component_batches(
++                        RowId::new(),
++                        TimePoint::from_iter([(timeline, frame)]),
++                        [(
++                            MyPoints::descriptor_points(),
++                            &[MyPoint::new(1.0, 1.0)] as _,
++                        )],
++                    )
++                    .build()
++                    .unwrap()
++            })
++            .collect();
++        let store_id = StoreId::new(StoreKind::Recording, "app", "segment");
++        let raw = RawRrdManifest::build_in_memory_from_chunks(store_id, chunks.iter()).unwrap();
++        let parsed = RrdManifest::try_new(&raw).unwrap();
++
++        let mut raw_ranges = Vec::new();
++        for column in raw.data.columns() {
++            buffer_ranges(&column.to_data(), &mut raw_ranges);
++        }
++        let aliases = |start: usize| raw_ranges.iter().any(|range| range.contains(&start));
++
++        let mut kept = Vec::new();
++        for column in parsed.chunk_fetcher_rb().columns() {
++            buffer_ranges(&column.to_data(), &mut kept);
++        }
++        buffer_ranges(
++            &parsed.col_chunk_entity_path().as_arrow().to_data(),
++            &mut kept,
++        );
++        buffer_ranges(
++            &parsed.col_chunk_is_static().as_arrow().to_data(),
++            &mut kept,
++        );
++        let slices = [
++            parsed.col_chunk_ids().as_ptr() as usize,
++            parsed.col_chunk_num_rows().as_ptr() as usize,
++            parsed.col_chunk_byte_offset().as_ptr() as usize,
++            parsed.col_chunk_byte_size().as_ptr() as usize,
++            parsed.col_chunk_byte_size_uncompressed().as_ptr() as usize,
++        ];
++        assert!(!kept.is_empty());
++        for start in kept.iter().map(|range| range.start).chain(slices) {
++            assert!(
++                !aliases(start),
++                "the parsed manifest keeps a slice of the raw manifest's buffers"
++            );
++        }
++    }
++
+     /// A manifest of the given chunks, with segment id and layer columns naming `segment_layer`
+     /// on every row, or without those columns for `None`.
+     fn manifest_of_layer(segment_layer: Option<(&str, &str)>, chunks: &[Chunk]) -> RrdManifest {
+diff --git a/crates/store/re_chunk_optimizer/src/error.rs b/crates/store/re_chunk_optimizer/src/error.rs
+index 9f9b4af..27bf6cc 100644
+--- a/crates/store/re_chunk_optimizer/src/error.rs
++++ b/crates/store/re_chunk_optimizer/src/error.rs
+@@ -11,6 +11,9 @@ use crate::plan::{codec_column, sample_column};
+ /// (store id, file path) is the caller's to add — it owns the input.
+ #[derive(thiserror::Error, Debug)]
+ pub enum Error {
++    #[error("Failed to get the provider's raw chunk index: {source}")]
++    RawManifest { source: ChunkProviderError },
++
+     #[error("Failed to read chunk index column {column:?}: {source}")]
+     ReadColumn {
+         column: &'static str,
+diff --git a/crates/store/re_chunk_optimizer/src/optimize.rs b/crates/store/re_chunk_optimizer/src/optimize.rs
+index 61b14fd..d4da865 100644
+--- a/crates/store/re_chunk_optimizer/src/optimize.rs
++++ b/crates/store/re_chunk_optimizer/src/optimize.rs
+@@ -12,7 +12,10 @@ pub fn optimize(
+     provider: Arc<dyn ChunkProvider>,
+     settings: &OptimizationSettings,
+ ) -> Result<impl Stream<Item = Result<Arc<Chunk>, Error>> + use<>, Error> {
+-    let view = crate::view::ChunkIndexView::try_from_raw(provider.raw_manifest())?;
++    let raw = provider
++        .raw_manifest()
++        .map_err(|source| Error::RawManifest { source })?;
++    let view = crate::view::ChunkIndexView::try_from_raw(&raw)?;
+     let units = crate::plan::plan(&view, settings);
+     let executor = crate::executor::Executor::new(provider, view, units);
+ 
+diff --git a/crates/store/re_chunk_optimizer/src/row_merge.rs b/crates/store/re_chunk_optimizer/src/row_merge.rs
+index 7fdb81a..ee4b095 100644
+--- a/crates/store/re_chunk_optimizer/src/row_merge.rs
++++ b/crates/store/re_chunk_optimizer/src/row_merge.rs
+@@ -266,7 +266,7 @@ mod tests {
+         let store_id = StoreId::new(StoreKind::Recording, "test_app", "test_recording");
+         let provider =
+             InMemoryChunkProvider::new(&store_id, [Arc::clone(&a), Arc::clone(&b)]).unwrap();
+-        let view = ChunkIndexView::try_from_raw(provider.raw_manifest()).unwrap();
++        let view = ChunkIndexView::try_from_raw(&provider.raw_manifest().unwrap()).unwrap();
+         let input = |chunk: &Arc<Chunk>, start: i64| MergeInput {
+             slice: ChunkSlice::all(
+                 view.chunks()
+diff --git a/crates/store/re_chunk_optimizer/tests/integration/optimize/end_to_end.rs b/crates/store/re_chunk_optimizer/tests/integration/optimize/end_to_end.rs
+index 61f91fe..c7d7e0b 100644
+--- a/crates/store/re_chunk_optimizer/tests/integration/optimize/end_to_end.rs
++++ b/crates/store/re_chunk_optimizer/tests/integration/optimize/end_to_end.rs
+@@ -80,7 +80,7 @@ impl ChunkProvider for CountingProvider {
+         self.inner.manifest()
+     }
+ 
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest> {
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError> {
+         self.inner.raw_manifest()
+     }
+ 
+@@ -165,6 +165,7 @@ fn tiny_chunks_file() {
+     // unmerged measurements (a buffer-of-chunks running sum).
+     let charged: Vec<u64> = provider
+         .raw_manifest()
++        .unwrap()
+         .col_chunk_byte_size_uncompressed()
+         .unwrap()
+         .to_vec();
+diff --git a/crates/store/re_chunk_optimizer/tests/integration/optimize/merge.rs b/crates/store/re_chunk_optimizer/tests/integration/optimize/merge.rs
+index df8b4a0..a34c124 100644
+--- a/crates/store/re_chunk_optimizer/tests/integration/optimize/merge.rs
++++ b/crates/store/re_chunk_optimizer/tests/integration/optimize/merge.rs
+@@ -32,7 +32,7 @@ fn exact_fill_packs() {
+     }
+     let target = 3 * size;
+ 
+-    let assessment = analyze_chunk_index(provider.raw_manifest(), target).unwrap();
++    let assessment = analyze_chunk_index(&provider.raw_manifest().unwrap(), target).unwrap();
+     let outputs = collect(optimize(provider, &settings(target, 0)).unwrap());
+ 
+     assert_eq!(outputs.len(), 2);
+diff --git a/crates/store/re_chunk_store/src/lazy_store.rs b/crates/store/re_chunk_store/src/lazy_store.rs
+index 5c4e505..f175005 100644
+--- a/crates/store/re_chunk_store/src/lazy_store.rs
++++ b/crates/store/re_chunk_store/src/lazy_store.rs
+@@ -266,7 +266,7 @@ impl ChunkProvider for LazyStore {
+         self.provider.manifest()
+     }
+ 
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest> {
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError> {
+         self.provider.raw_manifest()
+     }
+ 
+diff --git a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
+index 9c5c7ec..13fa4a8 100644
+--- a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
++++ b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
+@@ -10,7 +10,7 @@ use crate::CodecResult;
+ pub struct RrdChunkProvider<R: AsyncReadAt> {
+     reader: R,
+     manifest: Arc<RrdManifest>,
+-    raw_manifest: Arc<RawRrdManifest>,
++    raw_manifest: CompressedRawManifest,
+ 
+     /// Human-readable source identifier for diagnostics.
+     source: String,
+@@ -20,6 +20,7 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+     /// Build a chunk provider from an already-open reader.
+     ///
+     /// The reader's cursor position is irrelevant; chunk reads seek to absolute manifest offsets.
++    #[expect(clippy::needless_pass_by_value)] // The provider keeps an encoded copy, not `raw_manifest`.
+     pub fn from_reader(
+         reader: R,
+         source: impl Into<String>,
+@@ -29,20 +30,54 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+         Ok(Self {
+             reader,
+             manifest,
+-            raw_manifest,
++            raw_manifest: CompressedRawManifest::new(&raw_manifest),
+             source: source.into(),
+         })
+     }
+ }
+ 
++/// A [`RawRrdManifest`] whose data is kept as LZ4-compressed Arrow IPC.
++///
++/// Decoded, the data of a footer manifest is several times larger than compressed (one column per
++/// timeline and component), and only `GetRrdManifest` and the optimizer read it: they decode it
++/// on demand.
++struct CompressedRawManifest {
++    store_id: re_log_types::StoreId,
++    sorbet_schema: arrow::datatypes::Schema,
++    sorbet_schema_sha256: re_sorbet::SchemaId,
++    data: re_protos::common::v1alpha1::DataframePart,
++}
++
++impl CompressedRawManifest {
++    fn new(raw: &RawRrdManifest) -> Self {
++        Self {
++            store_id: raw.store_id.clone(),
++            sorbet_schema: raw.sorbet_schema.clone(),
++            sorbet_schema_sha256: raw.sorbet_schema_sha256,
++            data: (&raw.data).into(),
++        }
++    }
++
++    fn decode(&self) -> Result<RawRrdManifest, ChunkProviderError> {
++        let data = arrow::array::RecordBatch::try_from(&self.data)
++            .map_err(|err| ChunkProviderError(Box::new(err)))?;
++        Ok(RawRrdManifest {
++            store_id: self.store_id.clone(),
++            sorbet_schema: self.sorbet_schema.clone(),
++            sorbet_schema_sha256: self.sorbet_schema_sha256,
++            data,
++        })
++    }
++}
++
+ #[async_trait::async_trait]
+ impl<R: AsyncReadAt> ChunkProvider for RrdChunkProvider<R> {
+     fn manifest(&self) -> &Arc<RrdManifest> {
+         &self.manifest
+     }
+ 
+-    fn raw_manifest(&self) -> &Arc<RawRrdManifest> {
+-        &self.raw_manifest
++    fn raw_manifest(&self) -> Result<Arc<RawRrdManifest>, ChunkProviderError> {
++        self.raw_manifest.decode().map(Arc::new)
+     }
+ 
+     fn source(&self) -> String {
+@@ -135,6 +170,39 @@ mod tests {
+         (store_id, chunks)
+     }
+ 
++    /// The provider hands back the raw manifest it was built from: equal, and with a
++    /// byte-identical transport encoding (what `GetRrdManifest` sends).
++    #[test]
++    fn test_raw_manifest_is_returned_unchanged() {
++        use crate::ToTransport as _;
++        use re_protos::external::prost::Message as _;
++
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("test.rrd");
++        let (store_id, _chunks) = write_test_rrd(&path, 5);
++
++        let footer_file = std::fs::File::open(&path).unwrap();
++        let footer = futures::executor::block_on(crate::read_rrd_footer(&footer_file))
++            .unwrap()
++            .unwrap();
++        let raw = footer.manifests[&store_id].clone();
++        let expected_bytes = raw.to_transport(()).unwrap().encode_to_vec();
++
++        let provider = RrdChunkProvider::from_reader(
++            std::fs::File::open(&path).unwrap(),
++            path.display().to_string(),
++            Arc::new(raw.clone()),
++        )
++        .unwrap();
++        let returned = provider.raw_manifest().unwrap();
++
++        assert_eq!(*returned, raw);
++        assert_eq!(
++            returned.to_transport(()).unwrap().encode_to_vec(),
++            expected_bytes
++        );
++    }
++
+     #[test]
+     fn test_rrd_chunk_provider_round_trip() {
+         let dir = tempfile::tempdir().unwrap();
+diff --git a/crates/store_app/re_server/src/store/source.rs b/crates/store_app/re_server/src/store/source.rs
+index af5e3e9..195d940 100644
+--- a/crates/store_app/re_server/src/store/source.rs
++++ b/crates/store_app/re_server/src/store/source.rs
+@@ -167,7 +167,10 @@ impl Source {
+         &self,
+         lazy: &Arc<re_chunk_store::LazyStore>,
+     ) -> Result<RawRrdManifest, super::Error> {
+-        let mut manifest = (**lazy.raw_manifest()).clone();
++        let mut manifest = (*lazy
++            .raw_manifest()
++            .map_err(|err| super::Error::RrdLoadingError(err.into()))?)
++        .clone();
+ 
+         let chunk_keys: Vec<_> = manifest
+             .col_chunk_id_iter()
+diff --git a/rerun_py/src/chunk_stream/lazy_store.rs b/rerun_py/src/chunk_stream/lazy_store.rs
+index 8a96a07..ceac7fe 100644
+--- a/rerun_py/src/chunk_stream/lazy_store.rs
++++ b/rerun_py/src/chunk_stream/lazy_store.rs
+@@ -132,7 +132,10 @@ impl PyLazyStoreInternal {
+     /// The store's chunk index (its raw RRD manifest), as `(store_id, RecordBatch)`.
+     //TODO(RR-5531): make this API public when it stabilizes.
+     fn _chunk_index(&self, py: Python<'_>) -> PyResult<(String, Py<PyAny>)> {
+-        let raw = self.inner.raw_manifest();
++        let raw = self
++            .inner
++            .raw_manifest()
++            .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
+         Ok((raw.store_id.to_string(), raw.data.to_pyarrow(py)?.unbind()))
+     }
+ 
