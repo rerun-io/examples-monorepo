@@ -27,7 +27,6 @@ import threading
 import time
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
-from io import BytesIO
 
 import av
 import numpy as np
@@ -37,7 +36,7 @@ from jaxtyping import Bool, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from scipy.spatial.transform import Rotation
-from simplecv.catalog_video_codec import CatalogCodecName
+from simplecv.catalog_video_codec import CatalogCodecName, decode_on_cpu
 from simplecv.catalog_video_reader import CatalogVideoReader, StreamIndex, StreamPackets, iter_chunks, read_video_index
 from simplecv.rrd_query_utils import first_valid_value
 
@@ -216,8 +215,8 @@ def _list_rows(column: pa.ChunkedArray, width: int) -> Float64[ndarray, "r w"]:
 
 
 def y_planes(chunks: Iterator[StreamPackets], codec: CatalogCodecName, threads: int) -> Iterator[UInt8[ndarray, "h w"]]:
-    """The camera's frames in order, a chunk of whole GOPs at a time, as the decoder's Y plane (libavcodec on the CPU, no
-    range conversion).
+    """The camera's frames in order, a chunk of whole GOPs at a time, as the decoder's Y plane (libavcodec on the CPU through
+    ``decode_on_cpu``, no container, no range conversion).
 
     The CPU on purpose: NVDEC (torchcodec) hands out RGB only, so its luma would be a colour conversion of the raw Y plane
     this layer must equal (see the module docstring).
@@ -234,17 +233,12 @@ def y_planes(chunks: Iterator[StreamPackets], codec: CatalogCodecName, threads: 
         if packets.lead:
             # Frames are consumed by position: a frame before the first keyframe, which cannot decode, would shift them all.
             raise ValueError(f"the stream starts mid-GOP: its first {packets.lead} samples precede its first keyframe")
-        container: av.container.InputContainer = av.open(BytesIO(packets.mp4(codec)), mode="r")
-        with container:
-            stream: av.video.stream.VideoStream = container.streams.video[0]
-            stream.thread_type = "AUTO"
-            stream.thread_count = threads
-            for frame in container.decode(stream):
-                if frame.format.name not in ("yuv420p", "yuvj420p", "nv12", "gray"):
-                    raise ValueError(f"decoded pixel format {frame.format.name}: no plain Y plane")
-                plane: av.video.plane.VideoPlane = frame.planes[0]
-                padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(frame.height, plane.line_size)
-                yield padded[:, : frame.width]
+        for frame in decode_on_cpu(packets.samples, codec, threads):
+            if frame.format.name not in ("yuv420p", "yuvj420p", "nv12", "gray"):
+                raise ValueError(f"decoded pixel format {frame.format.name}: no plain Y plane")
+            plane: av.video.plane.VideoPlane = frame.planes[0]
+            padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(frame.height, plane.line_size)
+            yield padded[:, : frame.width]
 
 
 @dataclass(frozen=True, slots=True)

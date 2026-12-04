@@ -1,6 +1,6 @@
 """The catalog-to-estimator mapping rules, on synthetic statics, plus one real smoke segment."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -536,15 +536,17 @@ def _gop_chunk(first: int, size: int, gop: int, lead: int = 0) -> StreamPackets:
     )
 
 
-def _stub_feed(monkeypatch: pytest.MonkeyPatch, chunks: list[StreamPackets]) -> SegmentFeed:
-    """A feed whose decoder turns each chunk's samples from its first keyframe on into 1x1 frames of their stream index."""
+def _stub_feed(monkeypatch: pytest.MonkeyPatch) -> SegmentFeed:
+    """A feed whose decoder turns the samples it is handed into 1x1 frames of their stream index."""
     feed: SegmentFeed = object.__new__(SegmentFeed)
     object.__setattr__(feed, "segment_id", "synthetic")
-    opened: list[StreamPackets] = [packets for packets in chunks if packets.samples]
 
-    def open_decoder(_: SegmentFeed, __: bytes, ___: CameraCalib) -> Iterator[tuple[UInt8[ndarray, "h w"], None]]:
-        packets: StreamPackets = opened.pop(0)
-        return iter((sample.reshape(1, 1), None) for sample in packets.samples[packets.lead :])
+    def open_decoder(_: SegmentFeed, __: str, ___: CameraCalib) -> Callable[[Sequence[UInt8[ndarray, " n"]], Sequence[bool]], Iterator[tuple[UInt8[ndarray, "h w"], None]]]:
+        def decode(samples: Sequence[UInt8[ndarray, " n"]], _keyframes: Sequence[bool]) -> Iterator[tuple[UInt8[ndarray, "h w"], None]]:
+            assert samples, "a decoder is never handed an empty chunk (the CUDA probe raises on one)"
+            return iter((sample.reshape(1, 1), None) for sample in samples)
+
+        return decode
 
     monkeypatch.setattr(SegmentFeed, "_open_decoder", open_decoder)
     return feed
@@ -561,13 +563,15 @@ def _stub_feed(monkeypatch: pytest.MonkeyPatch, chunks: list[StreamPackets]) -> 
         ([_gop_chunk(0, 60, 15, lead=7), _gop_chunk(60, 60, 15), _gop_chunk(120, 30, 15)], 75),
         # A chunk with no keyframe in its span is empty and skipped.
         ([_gop_chunk(0, 60, 15), _gop_chunk(60, 0, 15), _gop_chunk(60, 30, 15)], 0),
+        # A first chunk that is all lead (the stream's first keyframe is in the next chunk) is skipped, not decoded empty.
+        ([_gop_chunk(0, 7, 15, lead=7), _gop_chunk(7, 60, 15), _gop_chunk(67, 30, 15)], 7),
     ],
 )
 def test_a_camera_reads_every_frame_in_order_across_chunk_boundaries(
     camera: CameraFactory, monkeypatch: pytest.MonkeyPatch, chunks: list[StreamPackets], first_frame: int
 ) -> None:
     """Every chunk after a stream's first starts on a keyframe past ``first_frame``: none of them is mid-GOP."""
-    feed: SegmentFeed = _stub_feed(monkeypatch, chunks)
+    feed: SegmentFeed = _stub_feed(monkeypatch)
     decoded: list[int] = [int(image[0, 0]) for image, _ in feed._camera_frames(iter(chunks), "h264", camera(0, 0.0), first_frame)]
     assert decoded == list(range(first_frame, chunks[-1].first + len(chunks[-1].samples)))
 
@@ -575,6 +579,6 @@ def test_a_camera_reads_every_frame_in_order_across_chunk_boundaries(
 def test_a_camera_that_starts_before_its_streams_first_keyframe_is_refused(camera: CameraFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     """Skipping the undecodable lead would hand every later frame the wrong index."""
     chunks: list[StreamPackets] = [_gop_chunk(0, 60, 15, lead=7), _gop_chunk(60, 60, 15)]
-    feed: SegmentFeed = _stub_feed(monkeypatch, chunks)
+    feed: SegmentFeed = _stub_feed(monkeypatch)
     with pytest.raises(ValueError, match="camera 0 starts mid-GOP: frame 3 precedes its first keyframe"):
         list(feed._camera_frames(iter(chunks), "h264", camera(0, 0.0), 3))

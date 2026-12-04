@@ -5,8 +5,8 @@ Import this module explicitly: it needs ``rerun-sdk``'s ``dataloader`` extra, wh
 it must never be re-exported from ``simplecv/__init__.py``.
 
 Upstream's video decoder (rerun-io/reality PR #2893) wraps each sample's keyframe window into its own in-memory MP4
-and is slower than dav1d, with no decode-session reuse across calls. ``SegmentNvdecDecoder`` instead decodes from
-GOP-aligned chunks of the segment on one GPU decoder per chunk.
+and is slower than dav1d, with no decode-session reuse across calls. ``SegmentNvdecDecoder`` instead decodes packet windows of
+GOP-aligned chunks of the segment (``ChunkedVideoDecoder``). Both NVDEC decoders decode through :mod:`simplecv.packet_decode`.
 
 ``KeyedBatchNvdecDecoder`` instead decodes the GOP windows the dataloader fetched (it declares the ``is_keyframe`` sibling, as
 ``VideoFrameDecoder`` does): no per-segment index queries, no ``DatasetEntry``, so it pickles. Prefer it for curated training.
@@ -31,12 +31,13 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.dataloader import ColumnDecoder, DecodeRequest, FieldBatch, VideoFrameDecoder
 from torch import Tensor
-from torchcodec.decoders import Packet, RawFrame, VideoPacketDecoder
+from torchcodec.decoders import RawFrame, VideoPacketDecoder
 
 from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_codec import CatalogCodecName
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
-from simplecv.nvdec_color import StreamFormat, probe_stream, rgb_from_frame
+from simplecv.nvdec_color import StreamFormat, rgb_from_frame
+from simplecv.packet_decode import PROBE_KEYFRAMES, EncodedSample, RunFormat, decode_window, open_stream, probe_run
 
 TimedeltaNs: TypeAlias = Shaped[ndarray, " n_samples"]
 """Catalog index values in timeline order, preserving the timeline dtype."""
@@ -258,8 +259,6 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
         for rows, packets in fetched.windows():
             window: dict[int, RawFrame] = decode_window(decoder, packets, keep={i for i, row in enumerate(rows) if row in wanted})
             frames.update((rows[i], frame) for i, frame in window.items())
-        if missing := wanted - frames.keys():
-            raise ValueError(f"{segment}: the decoder returned no frame for {len(missing)} wanted samples")
         self._decoders.check(segment, next(iter(frames.values())), built.stream)
         images: dict[int, NetImage] = self._to_images(frames, built.stream)
         for position in group:
@@ -280,36 +279,8 @@ class KeyedBatchNvdecDecoder(ColumnDecoder[NetImage]):
         return images
 
 
-EncodedSample: TypeAlias = UInt8[ndarray, " b"]
+ArrowSample: TypeAlias = UInt8[ndarray, " b"]
 """One access unit of the video column, viewed in its Arrow buffer."""
-_DISCARD: int = 4
-"""FFmpeg's ``AV_PKT_FLAG_DISCARD``: torchcodec decodes the packet (later frames reference it) but never maps or copies its frame.
-Without it every lead-in frame is copied out of the NVDEC surface: GSI DetNet loads 19 % fewer images per second (2026-12-02)."""
-
-
-def decode_window(decoder: VideoPacketDecoder, packets: Sequence[EncodedSample], keep: set[int]) -> dict[int, RawFrame]:
-    """Decode one window from its keyframe, as after a seek: every packet, then drain and reset.
-
-    Args:
-        decoder: A packet decoder of the window's stream; left reset for the next window.
-        packets: The window's access units in decode order, the first a keyframe.
-        keep: Indices into ``packets`` whose frames are wanted; the others are decoded (later frames reference them) but discarded.
-
-    Returns:
-        The kept frames, keyed by their packet's index.
-    """
-    frames: list[RawFrame] = []
-    for index, sample in enumerate(packets):
-        frames += decoder.decode(Packet.from_bytes(memoryview(sample), pts=index, flags=0 if index in keep else _DISCARD))
-    frames += decoder.drain()
-    decoder.reset()
-    kept: dict[int, RawFrame] = {}
-    for frame in frames:
-        if frame.pts is None:
-            raise ValueError("the decoder returned a frame without the pts of its packet")
-        if frame.pts in keep:  # a decoder that ignored the discard flag hands out lead-in frames too
-            kept[frame.pts] = frame
-    return kept
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +289,7 @@ class _FetchedPackets:
 
     rows: list[int]
     """Batch rows, ascending."""
-    packets: list[EncodedSample]
+    packets: list[ArrowSample]
     """The access unit of each row."""
     window_starts: set[int]
     """Rows where a request's window opens (on a keyframe)."""
@@ -331,7 +302,7 @@ class _FetchedPackets:
         # Rows another field of the block needed carry no sample of this one.
         present: Bool[ndarray, " r"] = np.asarray(column.is_valid()) & (np.diff(np.asarray(column.offsets, dtype=np.int64)) > 0)
         kept: list[int] = [row for row, ok in zip(rows, present.tolist(), strict=True) if ok]
-        packets: list[EncodedSample] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
+        packets: list[ArrowSample] = packet_views(pa.chunked_array([column.filter(pa.array(present))]))
         if len(packets) != len(kept) or not kept or kept[0] not in window_starts or not window_starts <= set(kept):
             raise ValueError(
                 f"{requests[group[0]].segment_id}: the fetched windows hold {len(packets)} samples for {len(kept)} rows; every window must "
@@ -339,14 +310,14 @@ class _FetchedPackets:
             )
         return _FetchedPackets(kept, packets, window_starts)
 
-    def windows(self) -> Iterator[tuple[list[int], list[EncodedSample]]]:
+    def windows(self) -> Iterator[tuple[list[int], list[ArrowSample]]]:
         """The rows from each window start (a keyframe) to the next, so each decodes after a reset: rows of the block where this field
         has no sample are already gone, and rows of two GOPs can be adjacent where the frames between them were not fetched."""
         starts: list[int] = [i for i, row in enumerate(self.rows) if row in self.window_starts]
         for first, end in zip(starts, [*starts[1:], len(self.rows)], strict=True):
             yield self.rows[first:end], self.packets[first:end]
 
-    def keyframes(self, limit: int) -> list[EncodedSample]:
+    def keyframes(self, limit: int) -> list[ArrowSample]:
         """The access units of the first ``limit`` window starts (keyframes), in timeline order."""
         return [packet for row, packet in zip(self.rows, self.packets, strict=True) if row in self.window_starts][:limit]
 
@@ -358,59 +329,9 @@ class _StreamDecoder(NamedTuple):
     stream: StreamFormat
 
 
-PROBE_KEYFRAMES: int = 8
-"""Keyframes of a segment probed at most, over all its blocks: some H.264 encoders describe the colour in some SPS only (GenRobot:
-every other GOP, up to 6 keyframes apart). A described first keyframe costs one CPU decode; an undescribed stream costs at most 8."""
 FORMATS_KEPT: int = 65_536
 """Segments whose probed stream format a column keeps: a probe is one CPU decode of a keyframe (24 ms for GSI 1080p HEVC), a format
 a few hundred bytes, so a whole training set stays probed across passes."""
-
-
-UNDESCRIBED: tuple[str, ...] = ("unknown", "unspecified")
-"""FFmpeg's matrix names for a keyframe whose SPS describes no colour (``nvdec_color``)."""
-
-
-class RunFormat(NamedTuple):
-    """The format of one stream run (a stream of one segment) and how many of its keyframes were probed for it. Mirrors
-    ``simplecv.packet_decode.RunFormat`` on the packet-decode-everywhere branch, which replaces this code."""
-
-    stream: StreamFormat
-    probed: int
-
-    @property
-    def settled(self) -> bool:
-        """Described, or ``PROBE_KEYFRAMES`` keyframes probed without a description: probing further is pointless."""
-        return self.stream.color_space not in UNDESCRIBED or self.probed >= PROBE_KEYFRAMES
-
-
-def probe_run(codec: CatalogCodecName, keyframes: Sequence[EncodedSample | bytes | memoryview], previous: RunFormat | None = None) -> RunFormat:
-    """The run's format, probing keyframes not probed before until one describes its colour or ``PROBE_KEYFRAMES`` are spent.
-
-    A run whose first keyframes describe no colour (GenRobot, Gen-HumanEgo cams 4/5) is not frozen as ``unknown``: the next call,
-    with a later block's keyframes, probes again. A described run costs one CPU decode in all.
-
-    Raises:
-        ValueError: If neither ``keyframes`` nor ``previous`` gives anything to go on.
-    """
-    if previous is not None and previous.settled:
-        return previous
-    fresh: Sequence[EncodedSample | bytes | memoryview] = keyframes[: PROBE_KEYFRAMES - (previous.probed if previous is not None else 0)]
-    if not fresh:
-        if previous is None:
-            raise ValueError("a stream run needs a keyframe to probe")
-        return previous
-    found: StreamFormat = probe_stream(codec, *[memoryview(sample) for sample in fresh])
-    probed: int = len(fresh) + (previous.probed if previous is not None else 0)
-    return RunFormat(found if previous is None or found.color_space not in UNDESCRIBED else previous.stream, probed)
-
-
-NVDEC_PIXEL_FORMATS: dict[CatalogCodecName, frozenset[str]] = {
-    "h264": frozenset({"yuv420p", "yuvj420p"}),
-    "hevc": frozenset({"yuv420p", "yuvj420p", "yuv420p10le"}),
-    "av1": frozenset({"yuv420p", "yuvj420p", "yuv420p10le"}),
-}
-"""What ``_Decoders`` lets NVDEC decode. torchcodec 1.0 decodes anything else on the CPU without saying so and hands the frames out
-on CUDA (``storage_cuda`` set), so a frame cannot tell; the format is checked before the decoder is built instead."""
 
 
 class _Decoders:
@@ -442,27 +363,21 @@ class _Decoders:
         a keyframe describes the colour), with the size and pixel format NVDEC needs up front.
 
         Raises:
-            ValueError: If the device is CUDA and NVDEC cannot decode the stream's pixel format (``NVDEC_PIXEL_FORMATS``).
+            ValueError: If the device is CUDA and NVDEC cannot decode the stream's pixel format (``packet_decode.open_stream``).
         """
-        if self.device.type == "cuda":
-            from simplecv.video_io import bind_cuda_device
-
-            bind_cuda_device(str(self.device))
         run: RunFormat = probe_run(self.codec, keyframes, self._formats.get(segment))
         self._formats[segment] = run
         self._formats.move_to_end(segment)
         while len(self._formats) > FORMATS_KEPT:
             self._formats.popitem(last=False)
-        if self.device.type == "cuda" and run.stream.pixel_format not in NVDEC_PIXEL_FORMATS[self.codec]:
-            raise ValueError(f"NVDEC cannot decode {self.codec} {run.stream.pixel_format}; decode {segment} on the cpu device")
-        return _StreamDecoder(VideoPacketDecoder(run.stream.codec_parameters(self.codec), str(self.device)), run.stream)
+        return _StreamDecoder(open_stream(self.codec, self.device, run.stream), run.stream)
 
     def check(self, segment: str, frame: RawFrame, stream: StreamFormat) -> None:
         """Raise if ``frame``'s bit depth is not the one probed for its stream.
 
         It cannot tell whether NVDEC decoded the frame: torchcodec 1.0's CUDA ``VideoPacketDecoder`` uploads frames it decoded on the CPU
         (``storage_cuda`` is set either way) and exposes no fallback status for packet decoders. ``StreamFormat.codec_parameters`` gives
-        NVDEC the size and pixel format it needs, ``decoder`` refuses pixel formats NVDEC cannot decode, and
-        ``tests/test_keyed_decoder_stream_format.py`` counts host-to-device copies to prove the frames never pass through the host."""
+        NVDEC the size and pixel format it needs, ``decoder`` refuses pixel formats NVDEC cannot decode (``packet_decode.open_stream``), and
+        ``tests/test_packet_decode.py`` counts host-to-device copies to prove the frames never pass through the host."""
         if frame.bit_depth != stream.bit_depth:
             raise ValueError(f"{segment}: a {frame.bit_depth}-bit frame in a stream probed as {stream.bit_depth}-bit ({stream})")

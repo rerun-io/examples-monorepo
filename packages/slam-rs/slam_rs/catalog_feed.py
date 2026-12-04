@@ -6,7 +6,7 @@ the Rust core CPU grayscale images with integer-nanosecond timestamps.
 
 Five decisions matter here because each one can change the numbers:
 
-* **Pixels.** The default CPU path muxes samples without re-encoding and decodes AV1 by
+* **Pixels.** The default CPU path hands the samples to PyAV as packets (no container) and decodes AV1 by
   single-threaded dav1d to ``gray8``. The MSD streams are limited-range
   ``yuv420p`` with flat chroma, so the ``gray8`` reformat (limited to full
   expansion) is what recovers the original grayscale; the raw Y plane is off by
@@ -45,17 +45,15 @@ Five decisions matter here because each one can change the numbers:
 """
 
 import hashlib
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Buffer, Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from io import BytesIO
 from os import PathLike
 from pathlib import Path
 from typing import Literal, TypeAlias
 from urllib.parse import ParseResult, unquote, urlparse
 
-import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
@@ -63,7 +61,7 @@ from datafusion import DataFrame
 from jaxtyping import Bool, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
-from simplecv.catalog_video_codec import CatalogCodecName
+from simplecv.catalog_video_codec import CatalogCodecName, decode_on_cpu
 from simplecv.catalog_video_reader import CatalogVideoReader, SharedChunks, StreamIndex, StreamPackets, read_video_index, time_window
 from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 
@@ -385,6 +383,8 @@ def read_camera_statics(statics: pa.Table, entity: str) -> CameraStatics:
 
 ColorCopy: TypeAlias = Callable[[], UInt8[ndarray, "ch cw 3"]]
 """A decoded frame's small RGB copy, made when called: a feed converts only the frames of the framesets it yields."""
+ChunkDecoder: TypeAlias = Callable[[Sequence[UInt8[ndarray, " n_bytes"]], Sequence[bool]], Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]]
+"""One camera's decoder: a chunk's samples and keyframe flags (from a keyframe) to its frames, paired with RGB copies or None."""
 
 
 def blanked(images: list[UInt8[ndarray, "h w"]], cameras: tuple[int, ...]) -> list[UInt8[ndarray, "h w"]]:
@@ -404,9 +404,10 @@ def color_copy_size(width: int, height: int, color_downscale: int) -> tuple[int,
 
 
 def decode_gray(
-    mp4_bytes: bytes, downscale: int = 1, threads: int = 1, color_downscale: int | None = None
+    samples: Sequence[Buffer], codec: CatalogCodecName, downscale: int = 1, threads: int = 1, color_downscale: int | None = None
 ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
-    """Decode an in-memory MP4 to C-contiguous ``gray8`` frames, one decoder thread unless ``threads`` asks for more.
+    """Decode a window of samples (from a keyframe) to C-contiguous ``gray8`` frames on the CPU, one decoder thread unless
+    ``threads`` asks for more (``simplecv.catalog_video_codec.decode_on_cpu``: PyAV, no container, no torchcodec).
 
     ``reformat(format="gray8")`` performs the limited-to-full range expansion the
     MSD streams need; reading the raw Y plane instead is a systematic photometric
@@ -426,7 +427,8 @@ def decode_gray(
     afterwards is a second, different filter and a different trajectory.
 
     Args:
-        mp4_bytes: MP4 produced by ``StreamPackets.mp4`` (``simplecv.catalog_video_codec.wrap_mp4``).
+        samples: Access units in decode order, the first a keyframe.
+        codec: Codec of the samples.
         downscale: Integer factor to shrink each frame by.
         threads: Decoder threads; above one PyAV decodes with frame threading (same pixels, more latency).
         color_downscale: Also pair each frame with an RGB copy at :func:`color_copy_size` of the gray frame (a second
@@ -441,29 +443,24 @@ def decode_gray(
     """
     if downscale < 1:
         raise ValueError(f"downscale must be at least 1; got {downscale}")
-    container: av.container.InputContainer = av.open(BytesIO(mp4_bytes), mode="r")
-    with container:
-        stream = container.streams.video[0]
-        stream.thread_count = threads
-        stream.thread_type = "NONE" if threads == 1 else "FRAME"
-        for frame in container.decode(stream):
-            gray = (
-                frame.reformat(format="gray8")
-                if downscale == 1
-                else frame.reformat(
-                    width=max(frame.width // downscale, 1),
-                    height=max(frame.height // downscale, 1),
-                    format="gray8",
-                    interpolation="AREA",
-                )
+    for frame in decode_on_cpu(samples, codec, threads):
+        gray = (
+            frame.reformat(format="gray8")
+            if downscale == 1
+            else frame.reformat(
+                width=max(frame.width // downscale, 1),
+                height=max(frame.height // downscale, 1),
+                format="gray8",
+                interpolation="AREA",
             )
-            plane = gray.planes[0]
-            padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(gray.height, plane.line_size)
-            color: ColorCopy | None = None
-            if color_downscale is not None:
-                color_w, color_h = color_copy_size(gray.width, gray.height, color_downscale)
-                color = partial(frame.to_ndarray, width=color_w, height=color_h, format="rgb24", interpolation="AREA")
-            yield padded[:, : gray.width].copy(), color
+        )
+        plane = gray.planes[0]
+        padded: UInt8[ndarray, "h stride"] = np.frombuffer(plane, dtype=np.uint8).reshape(gray.height, plane.line_size)
+        color: ColorCopy | None = None
+        if color_downscale is not None:
+            color_w, color_h = color_copy_size(gray.width, gray.height, color_downscale)
+            color = partial(frame.to_ndarray, width=color_w, height=color_h, format="rgb24", interpolation="AREA")
+        yield padded[:, : gray.width].copy(), color
 
 
 @dataclass(slots=True, frozen=True)
@@ -534,7 +531,7 @@ class SegmentFeed:
     video: CatalogVideoReader
     """In feed order."""
     decode_device: Literal["cpu", "cuda"] = "cpu"
-    """Pixel decoder; CUDA uses the shared TorchCodec reader with GPU resize."""
+    """Pixel decoder; CUDA decodes on NVDEC through simplecv's packet decoder, with GPU resize."""
     masks: FrameMasks | None = None
     """The fed cameras' segmentation masks; None feeds every frame unmasked."""
     color_downscale: int | None = None
@@ -749,28 +746,31 @@ class SegmentFeed:
                     colors=colors,
                 )
 
-    def _open_decoder(self, payload: bytes, camera: CameraCalib) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
-        """Keep the reference pixel conversion distinct from NVDEC; with :attr:`color_downscale`, pair each frame with its RGB copy."""
+    def _open_decoder(self, codec: CatalogCodecName, camera: CameraCalib) -> ChunkDecoder:
+        """One camera's decoder, called once per chunk with the chunk's samples and keyframe flags (from a keyframe). Keeps the
+        reference pixel conversion distinct from NVDEC; with :attr:`color_downscale`, pairs each frame with its RGB copy."""
         if self.decode_device == "cuda":
-            from slam_rs.cuda_decode import decode_gray_cuda
+            from slam_rs.cuda_decode import CudaGrayDecoder
 
-            return decode_gray_cuda(payload, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
-        return decode_gray(payload, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
+            return CudaGrayDecoder(codec, (camera.height, camera.width), self.profile.downscale, self.color_downscale)
+        return lambda samples, _keyframes: decode_gray(samples, codec, self.profile.downscale, self.profile.decode_threads, self.color_downscale)
 
     def _camera_frames(
         self, chunks: Iterator[StreamPackets], codec: CatalogCodecName, camera: CameraCalib, first_frame: int
     ) -> Iterator[tuple[UInt8[ndarray, "h w"], ColorCopy | None]]:
-        """One fed camera's frames from ``first_frame`` on, a decoder per chunk; each chunk starts on a keyframe, so
-        chunk after chunk gives the frames of one decoder over the whole stream."""
+        """One fed camera's frames from ``first_frame`` on, one decoder call per chunk; each chunk starts on a keyframe, so
+        chunk after chunk gives the frames of one decoder over the whole stream (the CUDA decoder carries the stream's format
+        from chunk to chunk)."""
+        decode: ChunkDecoder = self._open_decoder(codec, camera)
         for packets in chunks:
-            if not packets.samples:
-                continue
             # A frame before the stream's first keyframe cannot be decoded; skipping it would misalign every later frame.
             # Only the stream's first chunk has a lead; a later chunk starting past first_frame is the normal case.
             if packets.first <= first_frame < packets.first + packets.lead:
                 raise ValueError(f"{self.segment_id}: camera {camera.index} starts mid-GOP: frame {first_frame} precedes its first keyframe")
+            if packets.lead == len(packets.samples):  # empty, or all lead before the stream's first keyframe
+                continue
             frame: int = packets.first + packets.lead
-            for pair in self._open_decoder(packets.mp4(codec), camera):
+            for pair in decode(packets.samples[packets.lead :], packets.keyframes[packets.lead :]):
                 if frame >= first_frame:
                     yield pair
                 frame += 1
