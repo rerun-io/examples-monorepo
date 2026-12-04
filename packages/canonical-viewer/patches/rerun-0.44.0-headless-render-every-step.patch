@@ -15,8 +15,11 @@ slots reserved, 1,608 copies recorded, 2,429 reads of slots with no copy. Before
 
 Repro: headless MCP viewer (`rerun-canonical mcp`), hover an object, then click it, with the GPU under load.
 
-Upstream: not reported yet; Pablo decides. Also worth noting there: GpuReadbackBelt hands out a reserved range even
-if nothing was ever copied into it; a debug check for "mapped range with no copy recorded" would have caught this.
+Upstream: a fix is in review (the headless harness renders every step). GpuReadbackBelt also hands out a reserved
+range that nothing was copied into; a check for "mapped range with no copy recorded" would turn the wrong pick into
+no pick.
+
+Proof: tests/test_headless_picking.py (hover, then click, each of 12 points through `rerun-canonical mcp`).
 
 diff --git a/crates/top/re_viewer/src/headless.rs b/crates/top/re_viewer/src/headless.rs
 index 991c08c..bd0f80b 100644
