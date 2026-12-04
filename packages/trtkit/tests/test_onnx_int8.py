@@ -28,7 +28,9 @@ def folded_graph(rng: np.random.Generator) -> onnx.ModelProto:
 
 def run(model: onnx.ModelProto, image: np.ndarray) -> np.ndarray:
     session = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
-    return session.run(["out"], {"image": image})[0]
+    out = session.run(["out"], {"image": image})[0]
+    assert isinstance(out, np.ndarray)
+    return out
 
 
 def test_the_calibrated_range_ignores_rare_outliers_and_reaches_the_bulk(tmp_path: Path) -> None:

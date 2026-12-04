@@ -18,6 +18,16 @@ HISTOGRAM_BINS: int = 2048
 """Bins of the ``|input|`` histogram a percentile is read from (ONNX Runtime's percentile calibrator uses the same count)."""
 
 
+def _dense_outputs(session: ort.InferenceSession, names: list[str], feeds: dict[str, ndarray]) -> list[ndarray]:
+    """The named outputs as dense arrays; a sparse or sequence output would not be an activation to calibrate."""
+    outputs: list[ndarray] = []
+    for name, value in zip(names, session.run(names, feeds), strict=True):
+        if not isinstance(value, ndarray):
+            raise TypeError(f"Conv input {name} came back as {type(value).__name__}, not a dense array")
+        outputs.append(value)
+    return outputs
+
+
 def conv_input_amax(onnx_path: Path, batches: Sequence[dict[str, ndarray]], percentile: float = 99.99, threads: int = 4) -> dict[str, float]:
     """The ``percentile`` of ``|input|`` of every Conv node over ``batches``, keyed by Conv node name, in graph order.
 
@@ -41,14 +51,14 @@ def conv_input_amax(onnx_path: Path, batches: Sequence[dict[str, ndarray]], perc
     session = ort.InferenceSession(model.SerializeToString(), options, providers=["CPUExecutionProvider"])
     peak: dict[str, float] = dict.fromkeys(tensors, 0.0)
     for batch in batches:
-        for tensor, value in zip(tensors, session.run(tensors, batch), strict=True):
+        for tensor, value in zip(tensors, _dense_outputs(session, tensors, batch), strict=True):
             peak[tensor] = max(peak[tensor], float(np.abs(value).max()))
     zero: list[str] = [tensor for tensor, value in peak.items() if value <= 0.0]
     if zero:
         raise ValueError(f"{onnx_path}: Conv inputs are zero on every calibration batch: {zero[:4]}")
     counts: dict[str, ndarray] = {tensor: np.zeros(HISTOGRAM_BINS, dtype=np.int64) for tensor in tensors}
     for batch in batches:
-        for tensor, value in zip(tensors, session.run(tensors, batch), strict=True):
+        for tensor, value in zip(tensors, _dense_outputs(session, tensors, batch), strict=True):
             counts[tensor] += np.histogram(np.abs(value), bins=HISTOGRAM_BINS, range=(0.0, peak[tensor]))[0]
     ranges: dict[str, float] = {}
     for tensor in tensors:
