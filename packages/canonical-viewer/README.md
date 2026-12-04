@@ -198,12 +198,12 @@ The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to 
 | `rerun-0.44.0-av1-arm64.patch` | native AV1 decoding on Linux arm64 (rerun-io/rerun#7755): `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
 | `rerun-0.44.0-proxy-slow-reader.patch` | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting; 199 lines, over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | upstream stops blocking on a stalled broadcast receiver |
 | `re_chunk_store-0.44.0-time-index-inline-ids.patch` | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
-| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it | an equivalent change lands in rerun-io/rerun |
+| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | an equivalent change lands in rerun-io/rerun |
 | `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | an equivalent change lands in rerun-io/rerun |
 
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
-registration by 56 % (1,350 files: 1,289 to 562 MB), with identical query results. Registration takes 7-12 % more CPU
-(0.1-0.2 ms per file) on four of the five measured layers.
+registration by 58 % (1,350 files: 6,461 to 2,729 B per chunk), with identical query results. Costs, measured on the same
+files: GetRrdManifest +3 % (3.01 to 3.10 ms, ranges overlap), registration +8 % (3.50 to 3.79 s).
 
 **TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
 carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
