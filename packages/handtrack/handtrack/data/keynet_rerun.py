@@ -32,6 +32,7 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.experimental.spans import Curation
 from serde import serde
+from simplecv.ops.gpu_image import grey_from_rgb
 from simplecv.umetrack_temp.generic_hand_model_torch import LANDMARK
 from torch import Tensor
 
@@ -69,7 +70,6 @@ from handtrack.data.label_fields import (
     window_reach,
     world_from_rig,
 )
-from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
     PASS_STRIDE,
@@ -97,7 +97,7 @@ COCO_XYZ: str = "/world/gt/coco133_xyz"
 SegmentMeshes: TypeAlias = tuple[Int64[ndarray, "m"], Float32[Tensor, "m 2 v 3"], Bool[Tensor, "m 2"]]
 """The rows of a truth table that have a mesh read, both hands' vertices there, and which are finite."""
 NVDEC_SLICE: int = 16
-"""Frames converted to RGB per call (16 x 1080p = 100 MB of uint8); the luma transform takes them ``data.luma.LUMA_CHUNK`` at a time."""
+"""Frames converted to RGB per call (16 x 1080p = 100 MB of uint8); the luma transform takes them ``simplecv.ops.gpu_image.GREY_CHUNK`` at a time."""
 FETCH_BLOCK_SIZE: dict[str, int] = {"dataforge-show3d": 512, "gsi-six-view": 128, "dataforge-gen-humanego-subset": 128, "dataforge-gsi-robocap": 256,
                                      "dataforge-gen-humanego": 256}
 """Frames per dataloader block (default 1024). The dataloader decodes every camera of a block before yielding it, at native

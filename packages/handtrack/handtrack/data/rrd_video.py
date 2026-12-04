@@ -1,16 +1,16 @@
 """One camera's video from a segment's base ``.rrd`` behind the ``ChunkedVideoDecoder`` calls ``pipeline.decoded_frames`` makes.
 
 The sample times are the ``frame_index`` values (``index.t_ns``), so a timeline whose ``video_time_ns`` holds frame indices matches
-them exactly. Frames come back as BT.709 luma in channel 0 (``data.luma``): the catalog streams the tracker reads elsewhere are grey.
+them exactly. Frames come back as BT.709 luma in channel 0 (``simplecv.ops.gpu_image.grey_from_rgb``): the catalog streams the tracker reads elsewhere are grey.
 """
 
 import numpy as np
 import torch
 from jaxtyping import Int64, UInt8
 from simplecv.catalog_video_reader import StreamIndex
+from simplecv.ops.gpu_image import grey_from_rgb
 from torch import Tensor
 
-from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rrd_frames import CameraVideo
 
 DECODE_SLICE: int = 4

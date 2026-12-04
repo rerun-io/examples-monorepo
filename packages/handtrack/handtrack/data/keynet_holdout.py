@@ -17,6 +17,7 @@ import numpy as np
 import torch
 from jaxtyping import Float32, Int64, UInt8
 from rerun.catalog import DatasetEntry
+from simplecv.ops.gpu_image import grey_from_rgb
 from torch import Tensor
 
 from handtrack.data.batches import KeyNetBatch
@@ -25,7 +26,6 @@ from handtrack.data.gsi_holdout_cuts import GSI_HOLDOUT_CUTS, GSI_HOLDOUT_SEGMEN
 from handtrack.data.hocap import HOCAP, HOCAP_HOLDOUT_CUTS, HOCAP_HOLDOUT_SEGMENTS
 from handtrack.data.keynet_holdout_cuts import HOLDOUT_CUTS, HOLDOUT_SEGMENTS, HoldoutCut
 from handtrack.data.keynet_rerun import NVDEC_SLICE, KeyNetCutter, SegmentTruth, coco3d_truth, hand_model_truth, keynet_finish, palm_coefficients
-from handtrack.data.luma import grey_from_rgb
 from handtrack.data.rerun_source import DATASET_SPECS
 from handtrack.data.stream import KeyNetAugment, KeyNetSamples, evaluation_augment, sample_count, select_samples
 from handtrack.train.source import KeyNetValidation

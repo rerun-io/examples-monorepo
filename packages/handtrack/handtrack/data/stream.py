@@ -63,7 +63,7 @@ from handtrack.data.catalog import (
 )
 from handtrack.data.segment_labels import HandProjection, KeypointPriors, SegmentLabels, keypoint_priors, segment_labels
 from handtrack.geometry.camera import CameraRig, project
-from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox, detnet_letterbox, map_circles
+from handtrack.geometry.letterbox import NET_HEIGHT, NET_WIDTH, Letterbox, detnet_letterbox, detnet_pooled, map_circles
 from handtrack.labels.crops import (
     BOX_ENLARGE,
     CROP_SIZE,
@@ -210,7 +210,8 @@ class DetNetSamples:
     """Stored DetNet samples: pooled net frames and per-hand targets (slot 0 = left)."""
 
     pooled: UInt8[Tensor, "n 120 160"]
-    """The rounded 4x4 mean of the net frame (0-255), not yet augmented; uint8 halves fp16's memory for an error of at most 0.5/255."""
+    """DetNet's input (``detnet_pooled``: the rounded 4x4 mean of the net frame, 0-255), not yet augmented; uint8 halves fp16's memory
+    for an error of at most 0.5/255."""
     circle: Float32[Tensor, "n 2 3"]
     """(cx / 640, cy / 480, r / 640); zero where the hand is not present."""
     presence: Float32[Tensor, "n 2"]
@@ -352,17 +353,16 @@ class SamplePool[SampleT: (DetNetSamples, KeyNetSamples)]:
 
 
 def detnet_samples(
-    net: UInt8[Tensor, "m 480 640"],
+    pooled: UInt8[Tensor, "m 120 160"],
     hand_label: Int64[Tensor, "m 2"],
     circles: Float32[Tensor, "m 2 3"],
     truth: "ImageHands",
     dataset: int,
     camera: int,
 ) -> DetNetSamples:
-    """Pool 4x4 and attach DetNet's targets: circle and presence for present hands, no loss at all for partial ones."""
-    pooled: UInt8[Tensor, "m 120 160"] = F.avg_pool2d(net[:, None].float(), 4)[:, 0].round().to(torch.uint8)
+    """DetNet's pooled inputs (``detnet_pooled``) with their targets: circle and presence for present hands, no loss at all for partial ones."""
     present: Bool[Tensor, "m 2"] = hand_label == int(HandLabel.PRESENT)
-    scale: Float32[Tensor, "3"] = torch.tensor([NET_WIDTH, NET_HEIGHT, NET_WIDTH], dtype=torch.float32, device=net.device)
+    scale: Float32[Tensor, "3"] = torch.tensor([NET_WIDTH, NET_HEIGHT, NET_WIDTH], dtype=torch.float32, device=pooled.device)
     circle: Float32[Tensor, "m 2 3"] = torch.where(present[..., None], circles / scale, torch.zeros_like(circles))
     return DetNetSamples(
         pooled=pooled,
@@ -370,10 +370,10 @@ def detnet_samples(
         presence=present.float(),
         circle_mask=present,
         presence_mask=hand_label != int(HandLabel.PARTIAL),
-        dataset=torch.full((net.shape[0],), dataset, dtype=torch.int64, device=net.device),
+        dataset=torch.full((pooled.shape[0],), dataset, dtype=torch.int64, device=pooled.device),
         points=torch.nan_to_num(truth.net_xy, nan=0.0),
         in_front=truth.in_front & (hand_label != int(HandLabel.ABSENT))[..., None],
-        camera=torch.full((net.shape[0],), camera, dtype=torch.int64, device=net.device),
+        camera=torch.full((pooled.shape[0],), camera, dtype=torch.int64, device=pooled.device),
     )
 
 
@@ -1552,10 +1552,10 @@ class CatalogStream:
                 truth = dataclasses.replace(truth, contact_mm=labels.contact_mm[index])
             detnet: DetNetSamples | None = None
             if self._detnet_on and detnet_box == letterbox:
-                detnet = detnet_samples(net, hand_label, circles, truth, dataset=work.dataset_index, camera=layout.camera_offset + camera)
+                detnet = detnet_samples(detnet_pooled(frames), hand_label, circles, truth, dataset=work.dataset_index, camera=layout.camera_offset + camera)
             elif self._detnet_on:  # visibility and hand labels come from camera pixels; only the net-frame geometry moves
                 stored: ImageHands = dataclasses.replace(truth, net_xy=detnet_box.to_net(letterbox.from_net(truth.net_xy)))
-                detnet = detnet_samples(detnet_box.apply(frames), hand_label, map_circles(circles, letterbox, detnet_box), stored,
+                detnet = detnet_samples(detnet_pooled(frames), hand_label, map_circles(circles, letterbox, detnet_box), stored,
                                         dataset=work.dataset_index, camera=layout.camera_offset + camera)
             keynet: KeyNetSamples | None = None
             if priors is not None and self.config.keynet_crop == "perspective":

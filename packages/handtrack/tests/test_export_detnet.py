@@ -1,4 +1,4 @@
-"""DetNet-F alone to ONNX: both graphs match PyTorch on held-out frames, and the references go out as Parquet, not npz."""
+"""DetNet-F alone to ONNX: every graph matches PyTorch on held-out frames, and the references go out as Parquet, not npz."""
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +13,7 @@ from handtrack.models.detnet import DetNetF  # noqa: E402
 from handtrack.train.checkpoint import export_weights  # noqa: E402
 
 
-def test_both_graphs_match_pytorch_and_the_references_are_parquet(tmp_path: Path) -> None:
+def test_every_graph_matches_pytorch_and_the_references_are_parquet(tmp_path: Path) -> None:
     torch.manual_seed(0)
     export_weights(tmp_path / "detnet.weights.pt", DetNetF())
     rng = np.random.default_rng(0)
@@ -23,7 +23,7 @@ def test_both_graphs_match_pytorch_and_the_references_are_parquet(tmp_path: Path
     pooled[:2].tofile(golden / "detnet_pooled_u8.bin")  # the crate's fixed golden frames
     report = export(ExportDetNetConfig(weights=tmp_path / "detnet.weights.pt", out_dir=tmp_path / "models", threads=2, write_golden=True, golden_dir=golden),
                     pooled, dataset)
-    assert {record.file for record in report.graphs} == {"detnet_pooled_b1.onnx", "detnet_full.onnx"}
+    assert {record.file for record in report.graphs} == {"detnet_pooled_b1.onnx", "detnet_pooled.onnx", "detnet_full.onnx"}
     for record in report.graphs:
         assert record.checked_samples == 6
         assert all(check.max_abs_diff < 1e-4 for check in record.checks)

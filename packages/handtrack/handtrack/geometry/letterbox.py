@@ -6,10 +6,13 @@ from math import isfinite
 import torch
 import torch.nn.functional as F
 from jaxtyping import Float32, UInt8
+from simplecv.ops.gpu_image import letterbox_pool_uint8
 from torch import Tensor
 
 NET_WIDTH: int = 640
 NET_HEIGHT: int = 480
+DETNET_POOL: int = 4
+"""DetNet sees the net frame averaged 4 x 4: 160 x 120."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +103,16 @@ def detnet_letterbox(width: int, height: int) -> Letterbox:
     """DetNet's map of a ``width`` x ``height`` camera into the net frame: the camera as stored, the way the device delivers it, never
     turned (KeyNet and the tracker keep ``letterbox_for``'s legacy map)."""
     return letterbox_for(width, height, 0)
+
+
+def detnet_pooled(images: UInt8[Tensor, '*b h w']) -> UInt8[Tensor, '*b 120 160']:
+    """DetNet's input of grey camera images as stored: ``detnet_letterbox`` and the 4 x 4 mean in one ``letterbox_pool_uint8``
+    call (a 1920 x 1080 camera is one 12 x 12 area mean). Training, evaluation and export build DetNet's input here, and posekit's
+    DetNet detector calls the same simplecv op, so the trained net and the deployed one see the same pixels."""
+    box: Letterbox = detnet_letterbox(int(images.shape[-1]), int(images.shape[-2]))
+    flat: UInt8[Tensor, 'n h w'] = images.reshape(-1, *images.shape[-2:])
+    pooled: UInt8[Tensor, 'n 120 160'] = letterbox_pool_uint8(flat, box.scale, (int(box.pad_x), int(box.pad_y)), (NET_HEIGHT, NET_WIDTH), DETNET_POOL)
+    return pooled.reshape(*images.shape[:-2], NET_HEIGHT // DETNET_POOL, NET_WIDTH // DETNET_POOL)
 
 
 def as_stored(letterboxes: tuple[Letterbox, ...]) -> tuple[Letterbox, ...]:

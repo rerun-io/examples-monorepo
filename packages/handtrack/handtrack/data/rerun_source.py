@@ -51,10 +51,9 @@ from handtrack.data.label_fields import (
     segment_statics,
     world_from_rig,
 )
-from handtrack.data.luma import grey_from_rgb
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
-from handtrack.geometry.letterbox import Letterbox, detnet_letterbox
+from handtrack.geometry.letterbox import Letterbox, detnet_letterbox, detnet_pooled
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
 
@@ -126,13 +125,14 @@ def _video_field(camera: str) -> str:
 
 
 def camera_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
-    """Camera ``camera``'s DetNet image ``Field``: the source stream converted to RGB, grey and letterboxed as stored."""
+    """Camera ``camera``'s DetNet image ``Field``: the source stream converted to RGB, grey, and DetNet's pooled input (``detnet_pooled``)."""
+    from simplecv.ops.gpu_image import grey_from_rgb
     from simplecv.rerun_dataloader import KeyedBatchNvdecDecoder
 
-    def to_net(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 480 640"]:
-        return detnet_letterbox(int(frames.shape[-1]), int(frames.shape[-2])).apply(grey_from_rgb(frames))
+    def to_pooled(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 120 160"]:
+        return detnet_pooled(grey_from_rgb(frames))
 
-    return Field(_video_field(spec.cameras[camera]), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_net))
+    return Field(_video_field(spec.cameras[camera]), decode=KeyedBatchNvdecDecoder(spec.codec, device, max_frames_per_call=NVDEC_SLICE, transform=to_pooled))
 
 
 def hand_row_labels(spec: SourceSpec, columns: HandColumns, rows: LabelRows, statics: HandStatics) -> FrameLabels:
@@ -393,7 +393,7 @@ def report_metrics(stream: RerunIterableDataset, name: str, last: float) -> floa
 
 
 NVDEC_SLICE: int = 64
-"""Frames per NVDEC call: bounds the RGB peak (64 x 1080p = 400 MB) before the luma + letterbox transform shrinks it."""
+"""Frames per NVDEC call: bounds the RGB peak (64 x 1080p = 400 MB) before the grey + pooled-input transform shrinks it."""
 LABEL_GROUP: int = 64
 """Samples labelled together from their ``Field`` values (one row-label call per segment in the group)."""
 
@@ -471,8 +471,8 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
     """A ``Producer`` that decodes on NVDEC in the training process.
 
     One ``RerunIterableDataset`` (built once, ``set_epoch`` per pass) fetches each sample's GOP window and its label columns
-    (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows, turns them to luma and letterboxes
-    them on the device. ``curation`` given: its segments, ``segments`` ignored.
+    (``data.label_fields``) in the same block; ``KeyedBatchNvdecDecoder`` decodes the fetched windows and turns them into DetNet's pooled
+    input on the device (``detnet_pooled``). ``curation`` given: its segments, ``segments`` ignored.
     """
     fields: dict[str, Field] = {f"cam{c}": camera_field(spec, c, device) for c in range(len(spec.cameras))}
     setup: FieldLabels = field_labels(spec, dataset, curated_segments(spec.dataset, curation, segments), keynet=False)
@@ -495,7 +495,7 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
         def one_pass(seed: int) -> Iterator[DetNetSamples]:
             nonlocal reported
             stream.set_epoch(seed)
-            nets: list[Tensor] = []
+            pooled: list[Tensor] = []
             rows: list[tuple[FrameLabels, int, int]] = []
             group: list[dict] = []
             for sample in itertools.chain(stream, [None]):
@@ -510,12 +510,12 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
                 for item, (labels, row) in zip(group, labels_of, strict=True):
                     for c in range(len(spec.cameras)):
                         if bool(labels.image_valid[row, c]):
-                            nets.append(item[f"cam{c}"].image)
+                            pooled.append(item[f"cam{c}"].image)
                             rows.append((labels, row, c))
                 group = []
-                while len(nets) >= chunk or (sample is None and nets):
-                    yield _samples(spec, nets[:chunk], rows[:chunk], device)
-                    nets, rows = nets[chunk:], rows[chunk:]
+                while len(pooled) >= chunk or (sample is None and pooled):
+                    yield _samples(spec, pooled[:chunk], rows[:chunk], device)
+                    pooled, rows = pooled[chunk:], rows[chunk:]
                     reported = report_metrics(stream, spec.dataset, reported)
 
         if not endless:
@@ -527,15 +527,15 @@ def nvdec_producer(spec: SourceSpec, segments: Sequence[str], *, dataset: Datase
     return produce
 
 
-def _samples(spec: SourceSpec, nets: list[Tensor], rows: list[tuple[FrameLabels, int, int]], device: torch.device) -> DetNetSamples:
-    """One chunk of device-side net frames with their labels (``FrameLabels``, row, camera) gathered on the host and moved once."""
+def _samples(spec: SourceSpec, pooled: list[Tensor], rows: list[tuple[FrameLabels, int, int]], device: torch.device) -> DetNetSamples:
+    """One chunk of device-side pooled DetNet inputs with their labels (``FrameLabels``, row, camera) gathered on the host and moved once."""
     hand_label: Int64[Tensor, "m 2"] = torch.stack([labels.hand_label[f, c] for labels, f, c in rows]).to(device)
     circles: Float32[Tensor, "m 2 3"] = torch.stack([labels.circles[f, c] for labels, f, c in rows]).to(device)
     net_xy: Float32[Tensor, "m 2 21 2"] = torch.stack([labels.net_xy[f, c] for labels, f, c in rows]).to(device)
     in_front: Bool[Tensor, "m 2 21"] = torch.stack([labels.in_front[f, c] for labels, f, c in rows]).to(device)
     truth = ImageHands(net_xy=net_xy, points_cam=torch.zeros((*net_xy.shape[:-1], 3), device=device), in_front=in_front,
                        valid=torch.ones(hand_label.shape, dtype=torch.bool, device=device))
-    samples: DetNetSamples = detnet_samples(torch.stack(nets), hand_label, circles, truth, spec.dataset_index, 0)
+    samples: DetNetSamples = detnet_samples(torch.stack(pooled), hand_label, circles, truth, spec.dataset_index, 0)
     camera: Int64[Tensor, "m"] = torch.tensor([spec.camera_offset + c for _, _, c in rows], device=device)
     return dataclasses.replace(samples, camera=camera)
 

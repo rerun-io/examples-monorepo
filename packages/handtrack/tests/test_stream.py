@@ -57,14 +57,14 @@ def test_pool_draws_without_replacement_and_rejects_overflow() -> None:
 
 
 def test_detnet_samples_targets_and_masks() -> None:
-    net: torch.Tensor = torch.full((2, 480, 640), 255, dtype=torch.uint8)
-    net[1] = 0
+    pooled: torch.Tensor = torch.full((2, 120, 160), 255, dtype=torch.uint8)
+    pooled[1] = 0
     label: torch.Tensor = torch.tensor([[HandLabel.PRESENT, HandLabel.PARTIAL], [HandLabel.ABSENT, HandLabel.PRESENT]])
     circles: torch.Tensor = torch.tensor([[[320.0, 240.0, 64.0], [10.0, 10.0, 5.0]], [[float("nan")] * 3, [100.0, 120.0, 32.0]]])
     truth: ImageHands = ImageHands(
         net_xy=torch.zeros(2, 2, 21, 2), points_cam=torch.ones(2, 2, 21, 3), in_front=torch.ones(2, 2, 21, dtype=torch.bool), valid=torch.ones(2, 2, dtype=torch.bool)
     )
-    samples: DetNetSamples = detnet_samples(net, label, circles, truth, dataset=1, camera=5)
+    samples: DetNetSamples = detnet_samples(pooled, label, circles, truth, dataset=1, camera=5)
     assert samples.pooled.dtype == torch.uint8 and samples.pooled[0].eq(255).all() and samples.pooled[1].eq(0).all()
     assert samples.presence.tolist() == [[1.0, 0.0], [0.0, 1.0]]
     assert samples.circle_mask.tolist() == [[True, False], [False, True]]
