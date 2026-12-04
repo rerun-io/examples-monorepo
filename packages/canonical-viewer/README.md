@@ -152,7 +152,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 | Kind | Where | Rule |
 |---|---|---|
 | Extension: views, visualizers, renderers, loaders, archetypes, device needs | a library crate beside its domain package, exporting `pub const EXTENSION: Extension` (`rust/crates/extension`) | no `main`, no `App::new`, no Rerun patch; one line in `EXTENSIONS` (`rust/crates/app/src/lib.rs`) + one golden screenshot |
-| Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch over about 100 lines is logic and becomes an upstream proposal instead |
+| Patch to a Rerun crate | `patches/`, listed in `RERUN_PATCHES` (`canonical_viewer/apis/prepare_rerun.py`) | only hooks, build fixes and dependency swaps; a patch that adds more than 100 lines is logic: an upstream proposal, kept only as an approved exception (`APPROVED_LARGE_PATCHES`) with its proof in the patch registry |
 | Default | here (native + web) | one place per surface |
 
 Design notes: `canonical-viewer/DESIGN.md` in the shared scratch area, outside this repository.
@@ -185,32 +185,52 @@ shader lookup breaks.
 
 ## Rerun patches
 
-The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to the Rerun tag's checkout.
+The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to the Rerun tag's checkout, and the
+patches of `PATCHED_CRATES` and `PATCHED_GIT_CRATES`. This table is their registry: `tests/test_prepare_rerun.py` checks
+that each patch file has exactly one row, and enforces the size rule of "Kinds of viewer change". Owner: Pablo.
 
 <details>
-<summary>Patch list, with when to drop each</summary>
+<summary>Patch registry: surface, upstream, proof, when to drop each</summary>
 
-| Patch | What | Drop when |
-|---|---|---|
-| `re_viewer-0.44.0-extension-hooks.patch` | the device and `App::new` hooks (native, headless, web), the declared-fallback hook, and a public `wgpu_options()` for `viewer-probe` | upstream has extension hooks (Pablo wants no upstream PRs, issues or proposal drafts) |
-| `re_renderer-0.44.0-remapped-shader-path.patch` | embedded shaders resolve when the compiler remaps a dependency's root to `/proc/self/cwd` in `file!()` (kache does this for crates outside the workspace; the web build crashed on its first shader) | Rerun's `include_file!` strips a remapped root |
-| `re_renderer-0.44.0-webkit-webgpu.patch` | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | Rerun enables WebGPU on WebKit (rerun-io/rerun#12788) |
-| `rerun-0.44.0-av1-arm64.patch` | native AV1 decoding on Linux arm64 (rerun-io/rerun#7755): `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
-| `rerun-0.44.0-proxy-slow-reader.patch` | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting; 199 lines, over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | upstream stops blocking on a stalled broadcast receiver |
-| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
-| `rerun-0.44.0-footer-manifest-compact.patch` | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | an equivalent change lands in rerun-io/rerun |
-| `re_log_encoding-0.44.0-shared-schema-fields.patch` | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | an equivalent change lands in rerun-io/rerun |
+Surface is what the patch changes at run time: `viewer` (drawing, decoding, the live proxy), `server` (the catalog
+server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the stock-parity golden and its own test, a
+`server` patch by `tests/test_server_parity.py` and `tools/server_ab.py`, a `both` patch by all of them.
+
+| Patch | Surface | What | Upstream | Proof | Drop when |
+|---|---|---|---|---|---|
+| `re_viewer-0.44.0-extension-hooks.patch` | viewer | the device and `App::new` hooks (native, headless, web), the declared-fallback hook, and a public `wgpu_options()` for `viewer-probe` | none: Pablo wants no upstream PRs, issues or proposal drafts | `canonical-viewer-rust-check`; the extension goldens ("Extensions") | upstream has extension hooks |
+| `re_renderer-0.44.0-remapped-shader-path.patch` | viewer | embedded shaders resolve when the compiler remaps a dependency's root to `/proc/self/cwd` in `file!()` (kache does this for crates outside the workspace; the web build crashed on its first shader) | none | `tests/test_shader_paths.py` | Rerun's `include_file!` strips a remapped root |
+| `re_renderer-0.44.0-webkit-webgpu.patch` | viewer | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | rerun-io/rerun#12788 | `tests/test_webkit_backend.py`; iPad screenshots (#876) | Rerun enables WebGPU on WebKit |
+| `rerun-0.44.0-av1-arm64.patch` | viewer | native AV1 decoding on Linux arm64: `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | rerun-io/rerun#7755 | AV1 decode on a DGX Spark (the GIF above) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
+| `rerun-0.44.0-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
+| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | both | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | none filed: an upstream proposal | `tests/test_server_parity.py`, `tests/test_stock_parity.py`; `tools/server_ab.py` (below) | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
+| `rerun-0.44.0-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
+| `re_log_encoding-0.44.0-shared-schema-fields.patch` | both | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
+| `wgpu-30.0.0-webgpu-subgroups.patch` (`PATCHED_CRATES`) | viewer | maps `Features::SUBGROUP` to WebGPU "subgroups" (web backend only), so the splat kernels use subgroups in browsers | none | the web build in GPU Chrome: gsplat's compute renderer ("Web build") | wgpu maps the feature on its web backend |
+| `re_rav1d-0.1.4-wasm-libc.patch` (`PATCHED_GIT_CRATES`) | viewer | the AV1 patch's `re_rav1d` builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there | none | the web viewer decodes depth video to the native codes (#847) | rav1d builds for wasm32 upstream |
 
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
 registration by 58 % (1,350 files: 6,461 to 2,729 B per chunk), with identical query results. Costs, measured on the same
-files: GetRrdManifest +3 % (3.01 to 3.10 ms, ranges overlap), registration +8 % (3.50 to 3.79 s).
+files: GetRrdManifest +3 % (3.01 to 3.10 ms, ranges overlap), registration +8 % (3.50 to 3.79 s). FetchChunks: no cost in
+a paired test (both servers at once, patched/stock 1.00 per segment); the A/B's sequential row read +30 % on
+`rerun-canonical server` and is an open item (#942). On the A/B's default synthetic input (200 files x 1,000 chunks),
+the heap per chunk is 3,240 B on stock and about 1,425 B on `rerun-canonical server`.
 
 **TODO:** remove each catalog index memory patch when its "Drop when" holds. Each one is over the 100-line rule. We
 carry them as a fork, like the viewer patches, and there is no expected date for the upstream change.
 
-`tools/prepare_rerun.py` also applies `re_rav1d-0.1.4-wasm-libc.patch` to the AV1 patch's `re_rav1d` revision
-(`PATCHED_GIT_CRATES`): `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a
-15-line shim crate stands in for it there. Drop it when rav1d builds for wasm32 upstream.
+Server A/B, before a release or after a server patch changes (canonical-viewer-dev; Linux, it reads `smaps_rollup`),
+from `packages/canonical-viewer`:
+
+```bash
+nice -n 19 pixi run -e canonical-viewer-dev --frozen python tools/server_ab.py --patched target/release/rerun-canonical \
+  --out-dir <dir>        # optional: --inputs <inputs.toml> (server_ab.Inputs), --stock <another stock rerun executable>
+```
+
+It alternates stock and patched servers (A B A B), requires every query to match the first stock run (stock against
+stock first, then each patched run), and writes `report.json` and `summary.md` (median [min..max] per metric). The stock
+server defaults to this environment's real `rerun` executable (`server_ab.STOCK_SERVER`); another `--stock` must also be
+the executable, not a `bin/rerun` Python wrapper. Without `--inputs` it writes and registers synthetic recordings.
 
 The AV1 and stalled-proxy-reader patches come byte-identical from ai-demos `.github/rerun-source-build/` (main
 `acaa65f`), which builds the same fixes into its `rerun-sdk` wheels.
@@ -269,7 +289,8 @@ For pages, run `canonical-viewer-web-build`, then agent-fleet
 - Rust unit tests (`canonical-viewer-rust-check`): the device-needs merge (features and limits only), unique extension
   names, one owner per replaced fallback.
 - `tests/test_prepare_rerun.py`: patches apply in order; the checkout is reused until the commit or a patch changes; every
-  patch names the release or crate version it applies to.
+  patch names the release or crate version it applies to, has one row in the patch registry, and adds 100 lines or
+  fewer unless it is an approved exception.
 - `tests/test_build_web.py`: the npm module factory and its `deinit`.
 - `tests/test_rerun_canonical.py` (integration): `--version` is the SDK's release; `mcp`, `rrd`, `server` and `--help` exist.
 - `tests/test_catalog.py` (integration): a loopback `rerun server` serves the gsplat SOG fixture as a dataset; `rerun-canonical`
@@ -278,6 +299,8 @@ For pages, run `canonical-viewer-web-build`, then agent-fleet
   eframe keeps it), so a saved blueprint or source never leaks in.
 - `tests/test_shader_paths.py` (integration): the patched `include_file!` finds an embedded shader with and without a
   crate root remapped to `/proc/self/cwd`.
+- `tests/test_server_parity.py` (integration): stock `rerun server` and `rerun-canonical server` register the same
+  synthetic recordings and give identical results for every query of the server A/B's battery (`server_ab`).
 - `tests/test_stock_parity.py` (golden): a 2D + 3D recording with no extension data renders pixel-identical in
   `rerun-canonical` and this environment's stock `rerun`.
 </details>

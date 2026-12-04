@@ -45,6 +45,13 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
+APPROVED_LARGE_PATCHES: tuple[str, ...] = (
+    "patches/rerun-0.44.0-proxy-slow-reader.patch",
+    "patches/re_chunk_store-0.44.0-time-index-inline-ids.patch",
+    "patches/rerun-0.44.0-footer-manifest-compact.patch",
+    "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
+)
+"""Patches Pablo approved over the 100-line rule (README "Kinds of viewer change"); any other patch adds 100 lines or fewer."""
 FINGERPRINT_FILE: str = ".prepared-sha256"
 
 
