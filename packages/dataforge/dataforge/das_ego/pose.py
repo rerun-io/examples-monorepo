@@ -469,14 +469,14 @@ def write_hand_mesh_layer(recording: rr.RecordingStream, track: PoseTrack, check
         faces: UInt32[ndarray, "t 3"] = np.asarray(MANOLayerNP(side=side, betas=np.zeros(10, dtype=np.float32), use_pca=False).f, dtype=np.uint32)
         present: Bool[ndarray, "f"] = track.mano_present[:, side_index]
         path: str = schema.hand_mesh_path(side)
-        meshes.log_mesh_static(recording, path, albedo_factor=hands.HAND_ALBEDO[side])
+        meshes.log_mesh_topology(recording, path, topology=faces, albedo_factor=hands.HAND_ALBEDO[side])
         for start in range(0, present.size, MANO_BATCH):
             batch: slice = slice(start, start + MANO_BATCH)
             rows: Int64[ndarray, "n"] = start + np.flatnonzero(present[batch])
-            meshes.log_mesh_batch(
+            meshes.log_mesh_frames(
                 recording, path, times_ns=track.times_ns[batch], frame_indices=track.frame_indices[batch],
                 vertices=skin(track, side_index, rows, mirror_root=checks[side_index].mirror_root)[0],
-                trusted=present[batch].tolist(), topology=faces,
+                trusted=present[batch].tolist(),
             )  # fmt: skip
     recording.send_property(
         paths.HAND_MESH_LAYER,

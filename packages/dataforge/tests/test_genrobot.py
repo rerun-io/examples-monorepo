@@ -7,19 +7,24 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import pytest
+import rerun as rr
+import rerun.chunk as rrc
 import simplecv
 from conftest import raw_asset
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 
+from dataforge import schema
 from dataforge.das_ego import pose as das_ego_pose
 from dataforge.das_ego.pose import (
+    ManoCheck,
     PoseTrack,
     check_mano,
     fixed_lists,
     list_presence,
     read_pose_track,
     skin,
+    write_hand_mesh_layer,
 )
 from dataforge.das_ego.source import (
     DoubleSphere,
@@ -199,6 +204,25 @@ def test_each_frame_is_skinned_with_its_own_shipped_shape() -> None:
     alone: Float32[ndarray, "1 778 3"] = skin(synthetic_track(1, betas=shapes[1:], mano=True), 1, np.array([0], dtype=np.int64))[0]
     np.testing.assert_allclose(vertices[1], alone[0], atol=1e-6)
     assert np.abs(vertices[1] - vertices[0]).max() > 1e-3, "the two shapes give two hands"
+
+
+@pytest.mark.integration
+def test_hand_mesh_triangles_are_static_so_any_streamed_chunk_renders(tmp_path: Path) -> None:
+    """With the triangle list on each chunk's first row, the 0.44 viewer warned ``num_positions % 3`` on every catalog load (5 of 5)."""
+    raw_asset("MANO right-hand model", Path(simplecv.__file__).parent / "data" / "MANO_RIGHT.pkl")
+    track: PoseTrack = synthetic_track(3, betas=np.zeros((3, 10)), mano=True)
+    track.mano_present[1, 1] = False
+    recording = rr.RecordingStream("dataforge", recording_id="gen-humanego__test", send_properties=False)
+    recording.save(str(tmp_path / "hand_mesh.rrd"))
+    passed: ManoCheck = ManoCheck(median_m=0.0, passed=True)
+    write_hand_mesh_layer(recording, track, (ManoCheck(median_m=float("nan"), passed=False), passed))
+    recording.flush()
+    triangles: dict[bool, int] = {True: 0, False: 0}
+    for chunk in rrc.RrdReader(tmp_path / "hand_mesh.rrd").stream().filter(content=schema.hand_mesh_path("right")).to_chunks():
+        batch = chunk.to_record_batch()
+        column: str | None = next((name for name in batch.schema.names if name.endswith("triangle_indices")), None)
+        triangles[chunk.is_static] += 0 if column is None else batch.num_rows - batch.column(column).null_count
+    assert triangles == {True: 1, False: 0}, "the triangle list is logged once, statically, and on no temporal row"
 
 
 def test_a_track_without_hands_or_body_gets_no_pose_or_hand_mesh_layer() -> None:
