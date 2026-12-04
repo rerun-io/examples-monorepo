@@ -187,8 +187,7 @@ shader lookup breaks.
 
 The patches in `RERUN_PATCHES`, applied in order by `tools/prepare_rerun.py` to the Rerun tag's checkout, and the
 patches of `PATCHED_CRATES` and `PATCHED_GIT_CRATES`. This table is their registry: `tests/test_prepare_rerun.py` checks
-that each patch file has exactly one row, and that each patch that adds more than 100 lines is an approved exception
-(`APPROVED_LARGE_PATCHES` in `prepare_rerun.py`). Owner: Pablo.
+that each patch file has exactly one row, and enforces the size rule of "Kinds of viewer change". Owner: Pablo.
 
 <details>
 <summary>Patch registry: surface, upstream, proof, when to drop each</summary>

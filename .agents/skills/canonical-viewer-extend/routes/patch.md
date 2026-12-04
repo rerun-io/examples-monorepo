@@ -18,5 +18,6 @@
    `rerun-sdk` wheels. Keep both copies byte-identical.
 6. Add the README "Rerun patches" row: surface, what, upstream, proof and "Drop when".
 
-Done: the test is red without the patch and green with it, on the target platform; stock parity passes; the README
-row exists.
+Done: the test is red without the patch and green with it, on the target platform; the README row exists. Surface
+`viewer` or `both`: stock parity passes. Surface `server` or `both`: `tests/test_server_parity.py` passes, the
+`tools/server_ab.py` numbers are in the row, and the run of the patch's own Rust tests is recorded in the PR.
