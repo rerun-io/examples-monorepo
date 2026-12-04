@@ -1,8 +1,8 @@
 diff --git a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
-index 13fa4a8..f3255f6 100644
+index c506190..e86452d 100644
 --- a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
 +++ b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
-@@ -20,12 +20,13 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+@@ -20,12 +20,19 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
      /// Build a chunk provider from an already-open reader.
      ///
      /// The reader's cursor position is irrelevant; chunk reads seek to absolute manifest offsets.
@@ -14,10 +14,16 @@ index 13fa4a8..f3255f6 100644
      ) -> CodecResult<Self> {
 +        let mut raw_manifest = Arc::unwrap_or_clone(raw_manifest);
 +        raw_manifest.sorbet_schema = intern_schema_fields(&raw_manifest.sorbet_schema);
++        // The manifest's own columns too: the provider keeps that schema decoded.
++        let data_schema = intern_schema_fields(&raw_manifest.data.schema());
++        raw_manifest.data = raw_manifest
++            .data
++            .with_schema(Arc::new(data_schema))
++            .map_err(crate::CodecError::ArrowDeserialization)?;
          let manifest = Arc::new(RrdManifest::try_new(&raw_manifest)?);
          Ok(Self {
              reader,
-@@ -36,6 +37,62 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+@@ -36,6 +43,62 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
      }
  }
  
@@ -77,10 +83,10 @@ index 13fa4a8..f3255f6 100644
 +    arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())
 +}
 +
- /// A [`RawRrdManifest`] whose data is kept as LZ4-compressed Arrow IPC.
+ /// A [`RawRrdManifest`] whose data is kept as an LZ4-compressed Arrow IPC record batch.
  ///
  /// Decoded, the data of a footer manifest is several times larger than compressed (one column per
-@@ -203,6 +260,49 @@ mod tests {
+@@ -244,6 +307,49 @@ mod tests {
          );
      }
  

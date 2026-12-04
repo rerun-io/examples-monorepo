@@ -308,7 +308,7 @@ index 5c4e505..f175005 100644
      }
  
 diff --git a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
-index 9c5c7ec..13fa4a8 100644
+index 9c5c7ec..c506190 100644
 --- a/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
 +++ b/crates/store/re_log_encoding/src/rrd/rrd_chunk_provider.rs
 @@ -10,7 +10,7 @@ use crate::CodecResult;
@@ -328,42 +328,83 @@ index 9c5c7ec..13fa4a8 100644
      pub fn from_reader(
          reader: R,
          source: impl Into<String>,
-@@ -29,20 +30,54 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
+@@ -29,20 +30,95 @@ impl<R: AsyncReadAt> RrdChunkProvider<R> {
          Ok(Self {
              reader,
              manifest,
 -            raw_manifest,
-+            raw_manifest: CompressedRawManifest::new(&raw_manifest),
++            raw_manifest: CompressedRawManifest::new(&raw_manifest)?,
              source: source.into(),
          })
      }
  }
  
-+/// A [`RawRrdManifest`] whose data is kept as LZ4-compressed Arrow IPC.
++/// A [`RawRrdManifest`] whose data is kept as an LZ4-compressed Arrow IPC record batch.
 +///
 +/// Decoded, the data of a footer manifest is several times larger than compressed (one column per
 +/// timeline and component), and only `GetRrdManifest` and the optimizer read it: they decode it
-+/// on demand.
++/// on demand. Its schema stays decoded: parsing it would be most of each decode, and files with
++/// the same columns can share its fields.
 +struct CompressedRawManifest {
 +    store_id: re_log_types::StoreId,
 +    sorbet_schema: arrow::datatypes::Schema,
 +    sorbet_schema_sha256: re_sorbet::SchemaId,
-+    data: re_protos::common::v1alpha1::DataframePart,
++    schema: arrow::datatypes::SchemaRef,
++
++    /// The record batch's IPC message (its flatbuffer header) and body, each LZ4-compressed.
++    message: Vec<u8>,
++    body: Vec<u8>,
 +}
 +
 +impl CompressedRawManifest {
-+    fn new(raw: &RawRrdManifest) -> Self {
-+        Self {
++    fn new(raw: &RawRrdManifest) -> CodecResult<Self> {
++        let (dictionaries, batch) = arrow::ipc::writer::IpcDataGenerator::default()
++            .encode(
++                &raw.data,
++                &mut arrow::ipc::writer::DictionaryTracker::new(false),
++                &arrow::ipc::writer::IpcWriteOptions::default(),
++                &mut arrow::ipc::writer::CompressionContext::default(),
++            )
++            .map_err(crate::CodecError::ArrowSerialization)?;
++        if !dictionaries.is_empty() {
++            return Err(crate::CodecError::ArrowSerialization(
++                arrow::error::ArrowError::NotYetImplemented(
++                    "an RRD manifest with dictionary-encoded columns".to_owned(),
++                ),
++            ));
++        }
++        Ok(Self {
 +            store_id: raw.store_id.clone(),
 +            sorbet_schema: raw.sorbet_schema.clone(),
 +            sorbet_schema_sha256: raw.sorbet_schema_sha256,
-+            data: (&raw.data).into(),
-+        }
++            schema: raw.data.schema(),
++            message: lz4_flex::block::compress_prepend_size(&batch.ipc_message),
++            body: lz4_flex::block::compress_prepend_size(&batch.arrow_data),
++        })
 +    }
 +
 +    fn decode(&self) -> Result<RawRrdManifest, ChunkProviderError> {
-+        let data = arrow::array::RecordBatch::try_from(&self.data)
-+            .map_err(|err| ChunkProviderError(Box::new(err)))?;
++        fn error(err: impl std::error::Error + Send + Sync + 'static) -> ChunkProviderError {
++            ChunkProviderError(Box::new(err))
++        }
++        let message = lz4_flex::block::decompress_size_prepended(&self.message).map_err(error)?;
++        let message = arrow::ipc::root_as_message(&message)
++            .map_err(|err| error(arrow::error::ArrowError::IpcError(err.to_string())))?;
++        let batch = message.header_as_record_batch().ok_or_else(|| {
++            error(arrow::error::ArrowError::IpcError(
++                "the manifest's IPC message is not a record batch".to_owned(),
++            ))
++        })?;
++        let body = lz4_flex::block::decompress_size_prepended(&self.body).map_err(error)?;
++        let data = arrow::ipc::reader::read_record_batch(
++            &arrow::buffer::Buffer::from(body),
++            batch,
++            Arc::clone(&self.schema),
++            &Default::default(),
++            None,
++            &message.version(),
++        )
++        .map_err(error)?;
 +        Ok(RawRrdManifest {
 +            store_id: self.store_id.clone(),
 +            sorbet_schema: self.sorbet_schema.clone(),
@@ -386,7 +427,7 @@ index 9c5c7ec..13fa4a8 100644
      }
  
      fn source(&self) -> String {
-@@ -135,6 +170,39 @@ mod tests {
+@@ -135,6 +211,39 @@ mod tests {
          (store_id, chunks)
      }
  
