@@ -46,23 +46,17 @@ index 6025a14..c861448 100644
      /// Human-readable identifier for this provider's backing source, used in diagnostic messages
      /// (e.g. an RRD path or a segment id). Not parsed; format is purely for display.
 diff --git a/crates/store/re_chunk_index/src/rrd_manifest.rs b/crates/store/re_chunk_index/src/rrd_manifest.rs
-index 11e2665..eaf20ca 100644
+index 11e2665..a04d534 100644
 --- a/crates/store/re_chunk_index/src/rrd_manifest.rs
 +++ b/crates/store/re_chunk_index/src/rrd_manifest.rs
-@@ -251,6 +251,61 @@ impl RrdManifest {
+@@ -251,6 +251,60 @@ impl RrdManifest {
          Self::COLUMN_CHUNK_PARTITION_ID.name,
          Self::COLUMN_RERUN_PARTITION_LAYER.name,
      ];
 +
-+    /// The columns of a [`RawRrdManifest`] that [`Self::try_new`] keeps: the fetcher columns and
-+    /// the typed columns.
-+    const KEPT_COLUMNS: &[&str] = &[
-+        Self::COLUMN_CHUNK_ID.name,
-+        Self::COLUMN_CHUNK_KEY.name,
-+        Self::COLUMN_CHUNK_IS_STATIC.name,
-+        Self::COLUMN_CHUNK_BYTE_OFFSET.name,
-+        Self::COLUMN_CHUNK_PARTITION_ID.name,
-+        Self::COLUMN_RERUN_PARTITION_LAYER.name,
++    /// The columns of a [`RawRrdManifest`] that [`Self::try_new`] keeps besides
++    /// [`Self::CHUNK_FETCHER_COLUMNS`]: the typed columns.
++    const TYPED_COLUMNS: &[&str] = &[
 +        RawRrdManifest::COLUMN_CHUNK_ENTITY_PATH.name,
 +        RawRrdManifest::COLUMN_CHUNK_NUM_ROWS.name,
 +        RawRrdManifest::COLUMN_CHUNK_BYTE_SIZE.name,
@@ -70,16 +64,20 @@ index 11e2665..eaf20ca 100644
 +    ];
 +}
 +
-+/// `manifest` with only the `columns` of its data, in that data's order, copied into buffers of
-+/// their own.
-+fn compact_copy(manifest: &RawRrdManifest, columns: &[&str]) -> ChunkIndexResult<RawRrdManifest> {
++/// `manifest` with only the columns of its data that [`RrdManifest::try_new`] keeps, in that data's
++/// order, copied into buffers of their own.
++fn compact_copy(manifest: &RawRrdManifest) -> ChunkIndexResult<RawRrdManifest> {
 +    let indices: Vec<usize> = manifest
 +        .data
 +        .schema_ref()
 +        .fields()
 +        .iter()
 +        .enumerate()
-+        .filter(|(_, field)| columns.contains(&field.name().as_str()))
++        .filter(|(_, field)| {
++            let name = field.name().as_str();
++            RrdManifest::CHUNK_FETCHER_COLUMNS.contains(&name)
++                || RrdManifest::TYPED_COLUMNS.contains(&name)
++        })
 +        .map(|(index, _)| index)
 +        .collect();
 +    let projected = manifest
@@ -90,10 +88,11 @@ index 11e2665..eaf20ca 100644
 +        .columns()
 +        .iter()
 +        .map(|column| {
-+            let data = column.to_data();
-+            let mut copy = arrow::array::MutableArrayData::new(vec![&data], false, data.len());
-+            copy.extend(0, 0, data.len());
-+            arrow::array::make_array(copy.freeze())
++            let span = re_span::Span {
++                start: 0,
++                len: column.len(),
++            };
++            re_arrow_util::deep_slice_array_erased(column.as_ref(), span)
 +        })
 +        .collect();
 +    let data = RecordBatch::try_new_with_options(
@@ -111,7 +110,7 @@ index 11e2665..eaf20ca 100644
  }
  
  impl RrdManifest {
-@@ -268,6 +323,14 @@ impl RrdManifest {
+@@ -268,6 +322,14 @@ impl RrdManifest {
              manifest.sanity_check_heavy()?;
          }
  
@@ -121,12 +120,12 @@ index 11e2665..eaf20ca 100644
 +        // What this manifest keeps comes from copies of the few columns it needs: zero-copy
 +        // slices of `manifest.data` would keep every buffer of it alive (for a manifest read
 +        // from an LZ4 footer, the one decompressed buffer that holds all of its columns).
-+        let manifest = &compact_copy(manifest, Self::KEPT_COLUMNS)?;
++        let manifest = &compact_copy(manifest)?;
 +
          let chunk_ids = manifest.col_chunk_id()?;
          let chunk_entity_paths = manifest.col_chunk_entity_path()?;
          let chunk_is_static = manifest.col_chunk_is_static()?;
-@@ -287,9 +350,6 @@ impl RrdManifest {
+@@ -287,9 +349,6 @@ impl RrdManifest {
              .then(|| manifest.col_chunk_key())
              .transpose()?;
  
@@ -136,7 +135,7 @@ index 11e2665..eaf20ca 100644
          let mut recording_schema =
              SorbetSchema::try_from_raw_arrow_schema(Arc::new(manifest.sorbet_schema.clone()))?;
          // Sort columns so that PartialEq is stable across protobuf round-trips,
-@@ -853,6 +913,81 @@ mod tests {
+@@ -853,6 +912,81 @@ mod tests {
  
      use super::*;
  

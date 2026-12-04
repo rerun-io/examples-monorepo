@@ -1,8 +1,8 @@
 diff --git a/crates/store/re_chunk_store/src/store.rs b/crates/store/re_chunk_store/src/store.rs
-index c6c6b90..0dc1239 100644
+index c6c6b90..71e1ca9 100644
 --- a/crates/store/re_chunk_store/src/store.rs
 +++ b/crates/store/re_chunk_store/src/store.rs
-@@ -273,7 +273,139 @@ fn chunk_store_config() {
+@@ -273,7 +273,148 @@ fn chunk_store_config() {
  
  // ---
  
@@ -13,6 +13,9 @@ index c6c6b90..0dc1239 100644
 +/// that id is stored inline: a `BTreeSet<ChunkId>` would allocate a 192 B node for it. More ids go
 +/// to a boxed `BTreeSet`, which keeps insertion and removal logarithmic. On 64-bit targets it is the
 +/// size of a `BTreeSet<ChunkId>` (24 B); iterates in ascending order, like it.
++///
++/// `Many` always holds two or more ids, so each set has one representation and the derived `PartialEq`
++/// compares members.
 +#[derive(Debug, Default, Clone, PartialEq, Eq)]
 +pub enum ChunkIdSet {
 +    #[default]
@@ -66,7 +69,13 @@ index c6c6b90..0dc1239 100644
 +                    false
 +                }
 +            }
-+            Self::Many(set) => set.remove(id),
++            Self::Many(set) => {
++                let removed = set.remove(id);
++                if set.len() == 1 {
++                    *self = set.first().copied().map_or(Self::Empty, Self::One);
++                }
++                removed
++            }
 +        }
 +    }
 +
@@ -136,14 +145,14 @@ index c6c6b90..0dc1239 100644
 +    fn heap_size_bytes(&self) -> u64 {
 +        match self {
 +            Self::Empty | Self::One(_) => 0,
-+            Self::Many(set) => 24 + set.heap_size_bytes(),
++            Self::Many(set) => set.heap_size_bytes(), // the box: the set's header and its nodes
 +        }
 +    }
 +}
  
  #[derive(Debug, Default, Clone, re_byte_size::SizeBytes)]
  pub struct ChunkIdSetPerTime {
-@@ -1299,3 +1431,39 @@ impl ChunkStore {
+@@ -1299,3 +1440,45 @@ impl ChunkStore {
              .collect())
      }
  }
@@ -177,9 +186,15 @@ index c6c6b90..0dc1239 100644
 +            set.iter().copied().collect::<Vec<_>>(),
 +            [ids[0], ids[1], ids[3], ids[4]]
 +        );
-+        for id in [ids[0], ids[1], ids[3], ids[4]] {
++        for id in [ids[0], ids[1], ids[3]] {
 +            assert!(set.remove(&id));
 +        }
++        assert_eq!(
++            set,
++            ChunkIdSet::One(ids[4]),
++            "one id left is stored inline again"
++        );
++        assert!(set.remove(&ids[4]));
 +        assert!(set.is_empty());
 +    }
 +}
