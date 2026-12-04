@@ -191,7 +191,7 @@ class ViewerUi:
     def __enter__(self) -> ViewerUi:
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, *_: object) -> None:
         self.process.kill()
         self.process.wait()
 
