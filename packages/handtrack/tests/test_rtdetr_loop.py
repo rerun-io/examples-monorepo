@@ -147,3 +147,36 @@ def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
     state = make_trainer(run_dir, 100).run(stopping(), lambda: validation)
     assert state.step == 3  # the third batch was in hand when the signal arrived: it trains, then the loop stops
     assert make_trainer(run_dir, 100, resume=True).state.step == 3
+
+
+def test_sigterm_reaches_a_trainer_waiting_on_a_stalled_source(tmp_path: Path) -> None:
+    """A producer that never yields must not hold the trainer: SIGTERM cancels the wait, last.pt is saved and the threads end."""
+    import threading
+    import time
+
+    from handtrack.data.rtdetr_batches import RtdetrBatches
+
+    release = threading.Event()
+
+    def stalled():
+        release.wait(60)
+        yield from ()
+
+    batches = RtdetrBatches([stalled()], batch_size=2, pool=2)
+    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
+    threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    started = time.monotonic()
+    try:
+        state = make_trainer(tmp_path / "run", 100).run(batches, lambda: validation, cancel=batches.stop)
+    finally:
+        release.set()
+        batches.close()
+    assert time.monotonic() - started < 20 and state.step == 0 and (tmp_path / "run" / "last.pt").exists()
+    assert not any(thread.is_alive() for thread in batches.threads)
+
+
+def test_a_fresh_run_refuses_a_used_run_dir(tmp_path: Path) -> None:
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "train.jsonl").write_text("{}\n")
+    with pytest.raises(ValueError, match="resume"):
+        make_trainer(tmp_path / "run", 4)

@@ -12,7 +12,7 @@ import dataclasses
 import itertools
 import queue
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,6 +32,7 @@ from handtrack.data.rerun_source import (
     SourceSpec,
     curated_segments,
     field_labels,
+    productive_pass,
     retrying_passes,
     source_spec,
 )
@@ -117,10 +118,11 @@ def segment_targets(labels: BoxLabels, config: DetectorLabelConfig) -> Float32[T
 
 
 def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetEntry, device: torch.device, config: DetectorLabelConfig,
-                      endless: bool = False, epoch: int = 0, fetch_block_size: int = 1024, chunk: int = 64) -> Iterator[DetectorImages]:
+                      endless: bool = False, epoch: int = 0, fetch_block_size: int = 1024, chunk: int = 64,
+                      stop: threading.Event | None = None) -> Generator[DetectorImages]:
     """Labelled detector images of ``curation``'s frames, every valid camera of each frame, ``chunk`` at a time. ``endless``: pass after
-    pass with seeds ``epoch * PASS_STRIDE + p`` (each pass a fresh ``BlockShuffle`` order), surviving transient catalog failures;
-    otherwise one pass with seed ``epoch``."""
+    pass with seeds ``epoch * PASS_STRIDE + p`` (each pass a fresh ``BlockShuffle`` order), surviving transient catalog failures, a
+    pass that yields nothing raises (``productive_pass``) and ``stop`` ends it between passes; otherwise one pass with seed ``epoch``."""
     fields: dict[str, Field] = {f"cam{c}": image_field(spec, c, device) for c in range(len(spec.cameras))}
     setup = field_labels(spec, dataset, curated_segments(spec.dataset, curation, []), keynet=False)
     fields |= setup.fields
@@ -177,7 +179,8 @@ def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetE
     if not endless:
         yield from one_pass(epoch)
         return
-    yield from retrying_passes(one_pass, itertools.count(epoch * PASS_STRIDE), spec.dataset)
+    yield from retrying_passes(lambda seed: productive_pass(one_pass(seed), spec.dataset, setup.segments, endless=True),
+                               itertools.count(epoch * PASS_STRIDE), spec.dataset, stop=stop)
 
 
 def to_batch(images: DetectorImages) -> DetectorBatch:
@@ -201,19 +204,19 @@ def select_images(images: DetectorImages, index: Int64[Tensor, "k"]) -> Detector
                           [images.keys[k] for k in index.tolist()])
 
 
-def training_producers(client: CatalogClient, segments: dict[str, list[str]], curation_dir: Path, *, device: torch.device, seed: int = 0,
-                       epoch: int = 0, fetch_block_size: int = 1024) -> list[Iterator[DetectorImages]]:
+def training_producers(client: CatalogClient, segments: dict[str, list[str]], curation_dir: Path, *, device: torch.device, stop: threading.Event,
+                       seed: int = 0, epoch: int = 0, fetch_block_size: int = 1024) -> list[Generator[DetectorImages]]:
     """One endless producer per dataset over its training episodes (``segments``, from ``apis.train.training_segments``) of GSI
     RoboCap-10k and Gen-HumanEgo, from each dataset's frozen ``sampled_curation`` (mix-2's runs of 6 frames every 60, at most 25 per
     episode)."""
     from handtrack.data.rerun_source import curation_path, load_curation, sampled_curation
 
-    producers: list[Iterator[DetectorImages]] = []
+    producers: list[Generator[DetectorImages]] = []
     for index, name in enumerate(DETECTOR_LABELS):
         dataset: DatasetEntry = client.get_dataset(name=name)
         path: Path = sampled_curation(dataset, segments[name], curation_path(curation_dir, name, segments[name], seed), seed=seed)
         producers.append(detector_producer(detector_spec(name, index), load_curation(dataset, path), dataset=dataset, device=device,
-                                           config=DETECTOR_CONFIGS[name], endless=True, epoch=epoch, fetch_block_size=fetch_block_size))
+                                           config=DETECTOR_CONFIGS[name], endless=True, epoch=epoch, fetch_block_size=fetch_block_size, stop=stop))
     return producers
 
 
@@ -234,16 +237,18 @@ class RtdetrBatches:
     """Training batches mixed equally from several producers: each runs on its own thread into a bounded queue; each batch takes its
     share of images from producer i's GPU shuffle pool (``pool`` images, refilled before each draw).
 
-    Iterate for batches; ``close()`` stops the threads. ``data_wait_s`` accumulates the time ``__next__`` waited on producers.
+    Iterate for batches. ``stop`` (shared with the producers' ``retrying_passes`` and the trainer's SIGTERM) cancels every wait: puts,
+    gets and the next pass; ``close()`` sets it and joins the threads. ``data_wait_s`` accumulates the time ``__next__`` waited.
     """
 
-    def __init__(self, producers: Sequence[Iterator[DetectorImages]], batch_size: int, pool: int = 1024, seed: int = 0) -> None:
-        counts: list[int] = [batch_size // len(producers)] * len(producers)
-        counts[-1] = batch_size - sum(counts[:-1])
-        self.counts: list[int] = counts
-        self.pool_size: int = max(pool, max(counts))
+    def __init__(self, producers: Sequence[Generator[DetectorImages]], batch_size: int, pool: int = 1024, seed: int = 0,
+                 stop: threading.Event | None = None) -> None:
+        if batch_size % len(producers):
+            raise ValueError(f"batch size {batch_size} does not split evenly over {len(producers)} producers")
+        self.counts: list[int] = [batch_size // len(producers)] * len(producers)
+        self.pool_size: int = max(pool, max(self.counts))
         self.generator: torch.Generator = torch.Generator().manual_seed(seed)
-        self.stop: threading.Event = threading.Event()
+        self.stop: threading.Event = stop if stop is not None else threading.Event()
         self.queues: list[queue.Queue] = [queue.Queue(maxsize=8) for _ in producers]
         self.pools: list[DetectorImages | None] = [None] * len(producers)
         self.data_wait_s: float = 0.0
@@ -252,21 +257,35 @@ class RtdetrBatches:
         for thread in self.threads:
             thread.start()
 
-    def _run(self, producer: Iterator[DetectorImages], out: queue.Queue) -> None:
+    def _put(self, out: queue.Queue, item: object) -> bool:
+        """Put ``item`` unless the stream stops first."""
+        while not self.stop.is_set():
+            try:
+                out.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self, producer: Generator[DetectorImages], out: queue.Queue) -> None:
         try:
             for images in producer:
-                while not self.stop.is_set():
-                    try:
-                        out.put(images, timeout=1.0)
-                        break
-                    except queue.Full:
-                        continue
-                if self.stop.is_set():
-                    producer.close()  # type: ignore[attr-defined]  (a generator: releases its decoder and dataloader now)
+                if not self._put(out, images):
                     return
-            out.put(StopIteration())
+            self._put(out, StopIteration())
         except BaseException as error:  # noqa: BLE001 — handed to the consumer, which re-raises it (beartype violations included)
-            out.put(error)
+            self._put(out, error)
+        finally:
+            producer.close()  # releases its decoder and dataloader now
+
+    def _get(self, index: int) -> DetectorImages | BaseException:
+        """The next item of producer ``index``; StopIteration once the stream stops."""
+        while True:
+            try:
+                return self.queues[index].get(timeout=0.2)
+            except queue.Empty:
+                if self.stop.is_set():
+                    raise StopIteration from None
 
     def _take(self, index: int) -> DetectorImages:
         """``counts[index]`` random images of producer ``index``'s pool, refilled to ``pool_size`` first (blocking)."""
@@ -274,7 +293,7 @@ class RtdetrBatches:
 
         while (self.pools[index].images.shape[0] if self.pools[index] is not None else 0) < self.pool_size:  # pyrefly: ignore[missing-attribute]
             began: float = time.perf_counter()
-            item = self.queues[index].get()
+            item = self._get(index)
             self.data_wait_s += time.perf_counter() - began
             if isinstance(item, StopIteration):
                 if self.pools[index] is None or self.pools[index].images.shape[0] < self.counts[index]:  # pyrefly: ignore[missing-attribute]
@@ -297,8 +316,11 @@ class RtdetrBatches:
     def __next__(self) -> DetectorBatch:
         return to_batch(concat_images([self._take(i) for i in range(len(self.queues)) if self.counts[i] > 0]))
 
-    def close(self) -> None:
+    def close(self, timeout: float = 10.0) -> None:
+        """Stop the producers and wait up to ``timeout`` seconds for each thread (a catalog fetch in flight may outlive it)."""
         self.stop.set()
+        for thread in self.threads:
+            thread.join(timeout)
 
 
 __all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorImages", "RtdetrBatches", "concat_images", "detector_producer",

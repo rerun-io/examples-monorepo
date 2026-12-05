@@ -9,6 +9,7 @@ import copy
 import math
 import os
 import signal
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
@@ -34,7 +35,7 @@ from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detection
 class TrainSettings:
     """Optimiser, schedule, EMA and cadence of one run."""
 
-    max_steps: int = 20_000
+    max_steps: int = 70_000
     lr: float = 1e-4
     """Peak AdamW rate of the encoder, decoder and heads (RT-DETR default)."""
     backbone_lr_scale: float = 0.1
@@ -55,7 +56,7 @@ class TrainSettings:
     Off under pytest (PIXI_DEV_MODE=1)."""
     summary_every: int = 200
     """Steps per summary line; each summary costs one CUDA sync."""
-    validate_every: int = 2000
+    validate_every: int = 5000
     seed: int = 0
     strong_augment_until: float = 0.9
     """Fraction of max_steps after which zoom and photometric jitter stop (flip stays): RT-DETRv2's no-augmentation final epochs."""
@@ -183,11 +184,14 @@ class RTDetrTrainer:
             self.model.model.encoder.compile()
         self.optimizer: torch.optim.AdamW = torch.optim.AdamW(param_groups(self.model, settings), lr=settings.lr, betas=(0.9, 0.999),  # pyrefly: ignore[bad-argument-type]
                                                               fused=self.device.type == "cuda")
+        if not resume and ((run_dir / "train.jsonl").exists() or (run_dir / "last.pt").exists()):
+            raise ValueError(f"{run_dir} holds a run already: resume it or pick a fresh run dir")
         self.generator: torch.Generator = torch.Generator(device=self.device).manual_seed(settings.seed)
         self.state: TrainingState = TrainingState(config_json=config_json)
         if resume:
             self.load(run_dir / "last.pt")
         self.stopping: bool = False
+        self.cancel: threading.Event = threading.Event()
 
     # -- checkpoints -------------------------------------------------------------------------------------------------------------
     def save(self, path: Path) -> None:
@@ -282,10 +286,15 @@ class RTDetrTrainer:
     def handle_sigterm(self, signum: int, frame: FrameType | None) -> None:
         del signum, frame
         self.stopping = True
+        self.cancel.set()  # wakes a batch iterator that waits on its producers
 
-    def run(self, batches: Iterator[DetectorBatch], validation: Callable[[], Iterable[DetectorBatch]]) -> TrainingState:
+    def run(self, batches: Iterator[DetectorBatch], validation: Callable[[], Iterable[DetectorBatch]], cancel: threading.Event | None = None
+            ) -> TrainingState:
         """Train from ``state.step`` to ``max_steps`` (or until the iterator ends or SIGTERM), validating on cadence and at the end.
-        Batches arrive on the trainer's device."""
+        Batches arrive on the trainer's device. SIGTERM also sets ``cancel`` (e.g. ``RtdetrBatches.stop``), so an iterator blocked on its
+        producers ends and last.pt is saved."""
+        if cancel is not None:
+            self.cancel = cancel
         self.run_dir.mkdir(parents=True, exist_ok=True)
         previous = signal.signal(signal.SIGTERM, self.handle_sigterm)
         launched: list[_Launched] = []
