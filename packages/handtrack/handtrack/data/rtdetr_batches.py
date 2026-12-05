@@ -32,7 +32,16 @@ from torch import Tensor
 
 from handtrack.data.detector_boxes import BoxLabels, DetectorLabelConfig, box_row_labels, box_targets
 from handtrack.data.label_fields import LabelColumns, LabelRows, rows_from_samples
-from handtrack.data.rerun_source import PASS_STRIDE, SourceSpec, curated_segments, field_labels, retrying_passes, source_spec
+from handtrack.data.rerun_source import (
+    HF_SHARD,
+    PASS_STRIDE,
+    SourceSpec,
+    curated_segments,
+    field_labels,
+    known_shard_segments,
+    retrying_passes,
+    source_spec,
+)
 from handtrack.models.egohand_rtdetr import INPUT_SIZE
 from handtrack.train.rtdetr_augment import LEFT, RIGHT, DetectorBatch
 
@@ -95,20 +104,16 @@ def frames_curation(dataset: DatasetEntry, frames: dict[str, list[int]]) -> Cura
 
 
 def train_segments(segment_table: pa.Table, dataset: str, holdout: DetectorHoldout) -> list[str]:
-    """Training episodes of ``dataset`` from its segment table (``rerun_segment_id``, ``rerun_layer_names`` and, for GSI,
-    ``property:gsi_provenance:hf_shard``): not held out (GSI: no held shard either), and with the ``hand_mesh`` layer where the labels
-    read meshes."""
-    held: set[str] = set(holdout.segments.get(dataset, []))
-    shards: set[str] = set(holdout.held_shards)
-    meshed: bool = DETECTOR_LABELS[dataset] == "coco133_mesh"
-    shard_column: str = "property:gsi_provenance:hf_shard"
-    out: list[str] = []
-    for row in segment_table.to_pylist():
-        shard = row.get(shard_column)
-        if row["rerun_segment_id"] in held or (shard and shard[0] in shards) or (meshed and "hand_mesh" not in row["rerun_layer_names"]):
-            continue
-        out.append(row["rerun_segment_id"])
-    return sorted(out)
+    """Training episodes of ``dataset`` from its segment table (``rerun_segment_id``, ``rerun_layer_names`` and, for GSI, ``HF_SHARD``): not
+    held out, GSI only from a known shard that is not held out (``known_shard_segments``, fails closed), and with the ``hand_mesh`` layer
+    where the labels read meshes."""
+    ids: list[str] = segment_table["rerun_segment_id"].to_pylist()
+    kept: set[str] = set(ids) - set(holdout.segments.get(dataset, []))
+    if HF_SHARD in segment_table.column_names:
+        kept &= set(known_shard_segments(ids, segment_table[HF_SHARD].to_pylist(), set(holdout.held_shards)))
+    if DETECTOR_LABELS[dataset] == "coco133_mesh":
+        kept &= {s for s, layers in zip(ids, segment_table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
+    return sorted(kept)
 
 
 def to_input(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 3 640 640"]:
@@ -281,7 +286,7 @@ def training_producers(client: CatalogClient, holdout: DetectorHoldout, curation
     shares: list[float] = []
     for index, name in enumerate(DETECTOR_LABELS):
         dataset: DatasetEntry = client.get_dataset(name=name)
-        columns: list[str] = ["rerun_segment_id", "rerun_layer_names", *(["property:gsi_provenance:hf_shard"] if name == "dataforge-gsi-robocap" else [])]
+        columns: list[str] = ["rerun_segment_id", "rerun_layer_names", *([HF_SHARD] if name == "dataforge-gsi-robocap" else [])]
         segments: list[str] = train_segments(dataset.segment_table().select(*columns).to_arrow_table(), name, holdout)
         path: Path = sampled_curation(dataset, segments, curation_path(curation_dir, name, segments, seed), seed=seed)
         spec: SourceSpec = detector_spec(name, index)

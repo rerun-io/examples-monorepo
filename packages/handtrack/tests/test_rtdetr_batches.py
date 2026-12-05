@@ -64,8 +64,8 @@ def test_train_segments_drop_held_episodes_shards_and_meshless_where_labels_need
 
     holdout = DetectorHoldout(note="", segments={"dataforge-gsi-robocap": ["g1"], "dataforge-gen-humanego": ["h1"]}, held_shards=["shard-9"],
                               held_sessions=[], validation={})
-    gsi = pa.table({"rerun_segment_id": ["g1", "g2", "g3"], "rerun_layer_names": [["base"]] * 3,
-                    "property:gsi_provenance:hf_shard": [["shard-1"], ["shard-9"], ["shard-2"]]})
-    assert train_segments(gsi, "dataforge-gsi-robocap", holdout) == ["g3"]
+    gsi = pa.table({"rerun_segment_id": ["g1", "g2", "g3", "g4"], "rerun_layer_names": [["base"]] * 4,
+                    "property:gsi_provenance:hf_shard": [["shard-1"], ["shard-9"], ["shard-2"], None]})
+    assert train_segments(gsi, "dataforge-gsi-robocap", holdout) == ["g3"]  # g4: no shard provenance, could be a held-out scene
     ghe = pa.table({"rerun_segment_id": ["h1", "h2", "h3"], "rerun_layer_names": [["base", "hand_mesh"], ["base"], ["base", "hand_mesh"]]})
     assert train_segments(ghe, "dataforge-gen-humanego", holdout) == ["h3"]

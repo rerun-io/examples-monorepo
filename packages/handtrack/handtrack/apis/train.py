@@ -21,7 +21,9 @@ from handtrack.data.keynet_rerun import CutStream, DrawAugment, keynet_finish, s
 from handtrack.data.label_fields import window_reach
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
+    HF_SHARD,
     curation_path,
+    known_shard_segments,
     load_curation,
     nvdec_producer,
     sampled_curation,
@@ -238,15 +240,6 @@ def training_segments(dataset: DatasetEntry, name: str, holdout: DetectorHoldout
     if shards:  # whole held-out scenes, also episodes registered after the freeze
         segments &= set(known_shard_segments(ids, table[HF_SHARD].to_pylist() if HF_SHARD in table.column_names else [None] * len(ids), shards))
     return sorted(segments - held)
-
-
-HF_SHARD: str = "property:gsi_provenance:hf_shard"
-
-
-def known_shard_segments(ids: list[str], shards: list[list[str] | None], held_shards: set[str]) -> list[str]:
-    """The segments with exactly one known shard that is not held out. Fails closed: a segment without shard provenance (null,
-    empty, several values) could belong to a held-out scene, so it is left out."""
-    return [s for s, shard in zip(ids, shards, strict=True) if shard is not None and len(shard) == 1 and shard[0] and shard[0] not in held_shards]
 
 
 def rerun_source(settings: StreamSettings, rerun: RerunStreamSettings, device: torch.device, nets: Nets = "detnet") -> EchoStream:

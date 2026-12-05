@@ -552,3 +552,12 @@ def training_finish(augment: DetNetAugment, intensity_range: tuple[float, float]
         return augment_detnet(batch, samples.points, samples.in_front, augment, generator) if augment.enabled else batch
 
     return finish
+
+
+HF_SHARD: str = "property:gsi_provenance:hf_shard"
+
+
+def known_shard_segments(ids: list[str], shards: list[list[str] | None], held_shards: set[str]) -> list[str]:
+    """The segments with exactly one known shard that is not held out. Fails closed: a segment without shard provenance (null,
+    empty, several values) could belong to a held-out scene, so it is left out."""
+    return [s for s, shard in zip(ids, shards, strict=True) if shard is not None and len(shard) == 1 and shard[0] and shard[0] not in held_shards]
