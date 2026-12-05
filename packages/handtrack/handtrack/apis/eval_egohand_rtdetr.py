@@ -49,7 +49,7 @@ class Config:
     """Smoke runs: only the first episodes of each dataset."""
     threshold: float = 0.5
     """posekit ``EgoHandDetectorConfig.threshold``."""
-    batch_size: int = 16
+    batch_size: int = 8
     visuals: bool = False
     """Also write the Rerun recording and the gallery (needs two models: the first is the baseline)."""
     media_dir: Path = Path("/tmp/fleet-artifacts/egohand-rtdetr-ft/media")
@@ -84,8 +84,9 @@ def sha256(path: Path) -> str:
 def onnx_session(path: Path):
     import onnxruntime as ort
 
-    return ort.InferenceSession(str(path), providers=[("CUDAExecutionProvider", {"device_id": 0, "arena_extend_strategy": "kSameAsRequested"}),
-                                                      "CPUExecutionProvider"])
+    # A capped arena: the eval shares the GPU with a training run (batch 8 needs ~1.5 GB).
+    cuda: dict[str, object] = {"device_id": 0, "arena_extend_strategy": "kSameAsRequested", "gpu_mem_limit": 3 * 1024**3}
+    return ort.InferenceSession(str(path), providers=[("CUDAExecutionProvider", cuda), "CPUExecutionProvider"])
 
 
 def run_models(sessions: dict[str, object], pixels: Float32[ndarray, "b 3 640 640"], batch_size: int) -> dict[str, list[Detections]]:
