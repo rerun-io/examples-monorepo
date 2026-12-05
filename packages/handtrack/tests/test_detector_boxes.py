@@ -4,19 +4,34 @@ import math
 
 import torch
 
+LEFT_HAND_COCO: list[int] = [91, *range(93, 112)]
+"""COCO-WholeBody left-hand keypoints (wrist 91, thumb 93-95 ... pinky 108-111; 92 is not a hand point), written out so the test does not
+reuse the code's slot map; the right hand is the same + 21 (112, 114-132)."""
+
 
 def _coco(points_left: list[tuple[float, float]], points_right: list[tuple[float, float]]) -> tuple[torch.Tensor, torch.Tensor]:
-    """A one-image COCO-133 array with the given left / right hand keypoints in slots 91.. / 112.. and confidence 1 there."""
-    from handtrack.labels.coco2d import COCO_SLOTS, RIGHT_HAND_SLOT_OFFSET
+    """A one-image COCO-133 array with the given left / right hand keypoints and confidence 1 there."""
+    uv = torch.full((1, 133, 2), torch.nan)
+    confidence = torch.zeros((1, 133))
+    for offset, points in ((0, points_left), (21, points_right)):
+        for index, point in zip(LEFT_HAND_COCO, points, strict=False):
+            uv[0, index + offset] = torch.tensor(point)
+            confidence[0, index + offset] = 1.0
+    return uv, confidence
+
+
+def test_coco_wholebody_hand_points_land_in_the_right_slot() -> None:
+    """A point on the left wrist (91) and one on the right index tip (112 + 8 = 120 in the 21-point hand order) land in their own slot."""
+    from handtrack.labels.coco2d import hand_keypoints
 
     uv = torch.full((1, 133, 2), torch.nan)
     confidence = torch.zeros((1, 133))
-    slots = list(COCO_SLOTS)
-    for offset, points in ((0, points_left), (RIGHT_HAND_SLOT_OFFSET, points_right)):
-        for slot, point in zip(slots, points, strict=False):
-            uv[0, slot + offset] = torch.tensor(point)
-            confidence[0, slot + offset] = 1.0
-    return uv, confidence
+    uv[0, 91], uv[0, 120] = torch.tensor([10.0, 20.0]), torch.tensor([30.0, 40.0])
+    confidence[0, 91] = confidence[0, 120] = 1.0
+    points, usable = hand_keypoints(uv, confidence)
+    assert usable[0, 0].sum() == 1 and usable[0, 1].sum() == 1
+    torch.testing.assert_close(points[0, 0][usable[0, 0]], torch.tensor([[10.0, 20.0]]))
+    torch.testing.assert_close(points[0, 1][usable[0, 1]], torch.tensor([[30.0, 40.0]]))
 
 
 def test_keypoint_box_is_clipped_extent_and_visible_counts_inside_points() -> None:

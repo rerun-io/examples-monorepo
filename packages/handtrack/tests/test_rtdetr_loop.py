@@ -58,16 +58,17 @@ def test_strong_augmentation_stops_near_the_end() -> None:
     assert late.zoom_p == 0.0 and late.photometric_p == 0.0 and late.flip_p == 0.5
 
 
-def test_param_groups_backbone_scale_and_no_decay_on_norms() -> None:
+def test_param_groups_backbone_scale_and_no_decay_on_norms_and_biases() -> None:
     from handtrack.train.rtdetr_loop import TrainSettings, param_groups
 
-    model = random_rtdetr_r18()
+    model = torch.nn.Module()
+    model.backbone = torch.nn.Sequential(torch.nn.Conv2d(3, 4, 3), torch.nn.BatchNorm2d(4))
+    model.head = torch.nn.Linear(4, 2)
     groups = {group["name"]: group for group in param_groups(model, TrainSettings(backbone_lr_scale=0.1, weight_decay=1e-4))}
+    sizes = {name: sorted(p.numel() for p in group["params"]) for name, group in groups.items()}  # pyrefly: ignore[not-iterable]
+    assert sizes == {"backbone/decay": [108], "backbone/no_decay": [4, 4, 4], "rest/decay": [8], "rest/no_decay": [2]}
     assert groups["backbone/decay"]["lr_scale"] == 0.1 and groups["rest/decay"]["lr_scale"] == 1.0
     assert groups["rest/no_decay"]["weight_decay"] == 0.0 and groups["rest/decay"]["weight_decay"] == 1e-4
-    assert all(p.ndim <= 1 for p in groups["rest/no_decay"]["params"])  # pyrefly: ignore[not-iterable]
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    assert sum(p.numel() for g in groups.values() for p in g["params"]) == trainable  # pyrefly: ignore[not-iterable]
 
 
 def test_ema_ramps_towards_the_model() -> None:
@@ -98,12 +99,14 @@ def test_ema_moves_a_parameter_shared_by_two_names_once() -> None:
     torch.testing.assert_close(ema.module.head.weight, before + 0.431091)  # once; twice would be + 0.676
 
 
-def make_trainer(run_dir: Path, steps: int, resume: bool = False):
+def make_trainer(run_dir: Path, steps: int, resume: bool = False, augment: bool = True):
     from handtrack.train.rtdetr_augment import AugmentSettings
     from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
 
+    torch.manual_seed(0)  # the same random model every time (the api seeds before building the model too)
     settings = TrainSettings(max_steps=steps, warmup_steps=2, bf16=False, summary_every=2, validate_every=3, ema_warmup_steps=2)
-    return RTDetrTrainer(random_rtdetr_r18(), settings, AugmentSettings(), run_dir, "cpu", resume=resume)
+    augment_settings = AugmentSettings() if augment else AugmentSettings(flip_p=0.0, zoom_p=0.0, photometric_p=0.0)
+    return RTDetrTrainer(random_rtdetr_r18(), settings, augment_settings, run_dir, "cpu", resume=resume)
 
 
 def batches(seed: int, size: int = 128):
@@ -200,3 +203,18 @@ def test_a_failed_best_publication_leaves_the_previous_best_and_score(tmp_path: 
         trainer.validate([])
     assert json.loads((trainer.run_dir / "best_ema" / "best.json").read_text())["metrics"]["ap50"] == 0.5
     assert make_trainer(tmp_path / "run", 10, resume=True).state.best == {"ap50": 0.5}
+
+
+def test_a_resumed_run_ends_where_an_uninterrupted_one_does(tmp_path: Path) -> None:
+    """Model, EMA, AdamW and the global RNG (the denoising queries draw from it) survive save_checkpoint / load_checkpoint."""
+    data = [synthetic_batch(2, 128, torch.Generator().manual_seed(seed)) for seed in (1, 2)]
+    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
+    straight = make_trainer(tmp_path / "straight", 2, augment=False)
+    straight.run(iter(data), lambda: validation)
+    make_trainer(tmp_path / "split", 1, augment=False).run(iter(data[:1]), lambda: validation)
+    resumed = make_trainer(tmp_path / "split", 2, resume=True, augment=False)
+    resumed.run(iter(data[1:]), lambda: validation)
+    for (name, a), b in zip(straight.ema.module.state_dict().items(), resumed.ema.module.state_dict().values(), strict=True):
+        torch.testing.assert_close(a, b, msg=name)
+    for a, b in zip(straight.model.parameters(), resumed.model.parameters(), strict=True):
+        torch.testing.assert_close(a, b)

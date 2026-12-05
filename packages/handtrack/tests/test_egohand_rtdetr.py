@@ -37,6 +37,7 @@ def test_frozen_batch_norm_statistics_ignore_the_batch_but_train_the_affine() ->
     out: Float32[Tensor, "8 4 5 5"] = model(x)
     # running stats (0, 1) untouched, so the norm is the identity at init: output == conv output
     torch.testing.assert_close(out, model[0](x) / torch.sqrt(torch.tensor(1.0 + norm.eps)))
+    assert norm(torch.randn(2, 4, 3, 3, dtype=torch.bfloat16)).dtype == torch.bfloat16  # autocast hands it BF16
     assert norm.running_mean is not None and torch.equal(norm.running_mean, torch.zeros(4))
     out.sum().backward()
     assert norm.weight.grad is not None and norm.bias.grad is not None
@@ -69,7 +70,7 @@ def _assert_same_detections(ours: dict[str, ndarray], stock: dict[str, ndarray],
         assert np.abs(ours["boxes"][frame, :k] - stock["boxes"][frame, :k]).max() < box_tol_px
 
 
-@pytest.mark.integration
+@pytest.mark.golden
 def test_torch_model_matches_the_stock_onnx_on_real_frames() -> None:
     from handtrack.models.egohand_rtdetr import build_egohand_rtdetr, stock_detector_onnx
 
