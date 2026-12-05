@@ -29,7 +29,7 @@ from slam_rs.catalog_feed import (
     open_segment,
 )
 from slam_rs.catalog_layer import LayerDetail, LayerRun, track_layer
-from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text
+from slam_rs.config import SlamConfig, load_slam_config, overlay_config_text, segment_dataset
 from slam_rs.reference import SMOKE_SEGMENTS, Benchmarks, ReferenceSegment, load_benchmarks, resolved_flow_config
 from slam_rs.tracking import SegmentRun
 from slam_rs.trajectory import Trajectory, ate, coverage
@@ -117,7 +117,7 @@ def main(config: Config) -> None:
     settings: SlamConfig = load_slam_config()
     benchmarks: Benchmarks = load_benchmarks(settings)
     listed: ReferenceSegment | None = next((s for s in benchmarks.segments if s.segment_id == config.segment), None)
-    dataset_name: str = listed.dataset_name if listed is not None else config.segment.split("__")[0]
+    dataset_name: str = listed.dataset_name if listed is not None else segment_dataset(config.segment)
     # RoboCap is slam.toml's [robocap] section, not a [[dataset]]: its own VIO config and rig, as the catalog layer reads them.
     is_robocap: bool = dataset_name == "robocap" and listed is None
     vio_config: _core.VioConfig

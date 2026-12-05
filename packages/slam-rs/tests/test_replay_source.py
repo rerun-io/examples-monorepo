@@ -67,7 +67,7 @@ def test_an_unlisted_catalog_segment_opens_without_a_benchmark_entry(monkeypatch
     seen: list[SegmentSource] = _capture_source(monkeypatch)
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED, catalog=CATALOG))
-    assert seen == [CatalogSegment(url=CATALOG, dataset_name="msd-g2", segment_id=UNLISTED)]
+    assert seen == [CatalogSegment(url=CATALOG, dataset_name="dataforge-msd-g2", segment_id=UNLISTED)]
 
 
 def test_an_unlisted_segment_uses_the_default_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,13 +75,13 @@ def test_an_unlisted_segment_uses_the_default_catalog(monkeypatch: pytest.Monkey
     seen: list[SegmentSource] = _capture_source(monkeypatch)
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=UNLISTED))
-    assert seen == [CatalogSegment(CATALOG, "msd-g2", UNLISTED)]
+    assert seen == [CatalogSegment(CATALOG, "dataforge-msd-g2", UNLISTED)]
 
 
 def test_a_catalog_segment_of_an_unknown_dataset_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """A dataset the settings has no VIO config for cannot be replayed, catalog or not."""
     seen: list[SegmentSource] = _capture_source(monkeypatch)
-    with pytest.raises(ValueError, match="'msd-nowhere' has no runtime settings"):
+    with pytest.raises(ValueError, match="'dataforge-msd-nowhere' has no runtime settings"):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment="msd-nowhere__X__Y", catalog=CATALOG))
     assert seen == []
 
@@ -101,7 +101,7 @@ def test_unlisted_odyssey_opens_without_a_segment_row(settings: SlamConfig, monk
     identifier: str = "msd-odyssey__MOO_others__MOO15_seated_screen"
     with pytest.raises(_Opened):
         main(Config(rr_config=RerunTyroConfig(headless=True), segment=identifier))
-    assert seen == [CatalogSegment(settings.catalog_url, "msd-odyssey", identifier)]
+    assert seen == [CatalogSegment(settings.catalog_url, "dataforge-msd-odyssey", identifier)]
 
 
 def test_a_robocap_segment_replays_with_the_robocap_rig(monkeypatch: pytest.MonkeyPatch) -> None:

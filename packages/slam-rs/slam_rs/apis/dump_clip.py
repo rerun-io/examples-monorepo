@@ -32,7 +32,7 @@ from slam_rs.reference import Benchmarks, DecodePath, ReferenceSegment, load_ben
 FIXTURES: Path = Path(__file__).resolve().parents[2] / "crates/slam-rs/tests/fixtures"
 """Directory holding MSD calibration JSON files."""
 
-DEVICE_CALIBRATION: dict[str, str] = {"msd-index": "msdmi_calib.json", "msd-g2": "msdmg_calib.json"}
+DEVICE_CALIBRATION: dict[str, str] = {"dataforge-msd-index": "msdmi_calib.json", "dataforge-msd-g2": "msdmg_calib.json"}
 """Catalog dataset to its calibration JSON with double-precision values."""
 
 

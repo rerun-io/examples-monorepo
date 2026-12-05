@@ -114,6 +114,13 @@ CATALOG_URL_ENV: str = "SLAM_RS_CATALOG_URL"
 """
 
 
+def segment_dataset(segment_id: str) -> str:
+    """The catalog dataset of a segment: ``dataforge-<prefix>``, the name ``dataforge-register`` gives it; RoboCap's
+    ``robocap`` is the shared catalog's own, read through slam.toml's ``[robocap]`` section."""
+    prefix: str = segment_id.split("__", 1)[0]
+    return prefix if prefix == "robocap" else f"dataforge-{prefix}"
+
+
 def load_slam_config(path: Path = SLAM_CONFIG_PATH) -> SlamConfig:
     """Read runtime settings without opening benchmark definitions."""
     try:
