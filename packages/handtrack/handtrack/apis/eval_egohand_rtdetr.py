@@ -1,7 +1,7 @@
 """Tyro entry point: score EgoHand RT-DETR hand detectors (stock vs fine-tuned) on the frozen RT-DETR hold-out, per dataset.
 
 Each model is an ONNX graph with the stock I/O, run through ONNX Runtime CUDA with one shared postprocess (``eval.rtdetr_eval``);
-a directory model is a ``save_pretrained`` checkpoint (the trainer's ``best_ema/``) and is exported first with ``export_egohand_onnx``.
+a directory model is a ``save_pretrained`` checkpoint (the trainer's ``best_ema/``) and is exported first by ``apis.export_egohand_rtdetr``.
 The frames are decoded once and every model scores the same images. Writes ``<out_dir>/<model>.json`` (``ModelReport``) and
 ``<out_dir>/comparison.md``; with ``visuals`` also the Rerun recording and the gallery (``eval.rtdetr_visuals``).
 """
@@ -60,18 +60,21 @@ class Config:
 
 
 def model_onnx(name: str, path: Path, out_dir: Path) -> Path:
-    """The ONNX of ``path``: itself, the stock download, or a ``save_pretrained`` checkpoint exported to ``out_dir/onnx/<name>.onnx``."""
-    from handtrack.models.egohand_rtdetr import build_egohand_rtdetr, export_egohand_onnx, stock_detector_onnx
+    """The ONNX of ``path``: itself, the stock download, or a ``save_pretrained`` checkpoint exported to ``out_dir/onnx/<name>.onnx`` by
+    ``apis.export_egohand_rtdetr`` (the artifact posekit loads; it checks the graph against torch)."""
+    from handtrack.models.egohand_rtdetr import stock_detector_onnx
 
     if str(path) == "stock":
         return stock_detector_onnx()
     if path.suffix == ".onnx":
         return path
-    from transformers import RTDetrV2ForObjectDetection
+    from handtrack.apis.export_egohand_rtdetr import Config as ExportConfig
+    from handtrack.apis.export_egohand_rtdetr import main as export_main
 
-    model = build_egohand_rtdetr(init="egohand")  # stock graph anchors and frozen-statistics BatchNorm; the weights come next
-    model.load_state_dict(RTDetrV2ForObjectDetection.from_pretrained(path).state_dict())
-    return export_egohand_onnx(model.eval(), out_dir / "onnx" / f"{name}.onnx")
+    output: Path = out_dir / "onnx" / f"{name}.onnx"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    export_main(ExportConfig(checkpoint=path, output=output))
+    return output
 
 
 def sha256(path: Path) -> str:

@@ -117,12 +117,14 @@ def display_image(result: ImageResult) -> UInt8[ndarray, "h w 3"]:
     return cv2.resize(image, DISPLAY_SIZE[result.dataset], interpolation=cv2.INTER_AREA)
 
 
-def draw(image: UInt8[ndarray, "h w 3"], boxes: Float32[Tensor, "n 4"], tags: list[str], color_rgb: tuple[int, int, int], thickness: int, above: bool) -> None:
+def draw(image: UInt8[ndarray, "h w 3"], boxes: Float32[Tensor, "n 4"], tags: list[str], color_rgb: tuple[int, int, int], thickness: int,
+         place: Literal["above", "below", "inside"]) -> None:
+    """Boxes (normalised xyxy) with a tag above, below or inside the top edge of each."""
     height, width = image.shape[:2]
     color_bgr: tuple[int, int, int] = (color_rgb[2], color_rgb[1], color_rgb[0])
     for box, tag in zip((boxes * torch.tensor([width, height, width, height])).round().int().tolist(), tags, strict=True):
         cv2.rectangle(image, (box[0], box[1]), (box[2], box[3]), color_bgr, thickness)
-        y: int = box[1] - 6 if above else box[3] + 18
+        y: int = {"above": box[1] - 6, "below": box[3] + 18, "inside": box[1] + 18}[place]
         cv2.putText(image, tag, (box[0] + 2, min(max(y, 14), height - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_bgr, 2, cv2.LINE_AA)
 
 
@@ -184,10 +186,10 @@ def write_gallery(results: Sequence[ImageResult], baseline: str, candidate: str,
             result, found = results[i], outcomes[i]
             image: UInt8[ndarray, "h w 3"] = display_image(result)
             draw(image, result.truth_boxes, [f"{side_tag(int(label))} v{int(v)}" for label, v in zip(result.truth_labels, result.visible, strict=True)],
-                 COLORS_RGB["truth"], 2, above=False)
-            for role, model, thickness in (("baseline", baseline, 3), ("candidate", candidate, 2)):
+                 COLORS_RGB["truth"], 2, place="below")
+            for role, model, thickness, place in (("baseline", baseline, 3, "above"), ("candidate", candidate, 2, "inside")):
                 boxes, tags = confident(result.detections[model], threshold)
-                draw(image, boxes, [f"{model[:5]} {t}" for t in tags], COLORS_RGB[role], thickness, above=True)
+                draw(image, boxes, tags, COLORS_RGB[role], thickness, place)
             text: str = caption(result, found, baseline, candidate)
             name: str = f"{group}-{rank:02d}.jpg"
             cv2.imwrite(str(out_dir / name), image, [cv2.IMWRITE_JPEG_QUALITY, 85])

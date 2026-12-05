@@ -1,5 +1,8 @@
 """Unit tests of the RT-DETR held-out evaluation: ONNX row decoding, frame sampling, whole-hand scoring, visual grouping."""
+from pathlib import Path
+
 import numpy as np
+import pytest
 import torch
 
 from handtrack.eval.rtdetr_eval import Detections, ImageResult, count_histogram, drop_matched, eval_frames, onnx_detections, score
@@ -80,3 +83,24 @@ def test_pick_cycles_episodes_and_splits_datasets() -> None:
     assert len(chosen) == 6
     assert sorted({results[i].segment for i in chosen if results[i].dataset == "d1"}) == ["s0", "s1", "s2"]
     assert sum(results[i].dataset == "d2" for i in chosen) == 3
+
+
+@pytest.mark.integration
+def test_eval_main_scores_stock_on_one_episode_per_dataset(tmp_path: Path) -> None:
+    """End to end on the catalog: decode, ONNX Runtime, reports, recording and gallery (stock against itself)."""
+    import socket
+
+    from handtrack.apis.eval_egohand_rtdetr import WORK, Config, main
+
+    if not (WORK / "holdout.json").exists():
+        pytest.skip(f"needs the RT-DETR hold-out {WORK / 'holdout.json'}")
+    try:
+        socket.create_connection(("127.0.0.1", 51235), timeout=2).close()
+    except OSError:
+        pytest.skip("needs the catalog server rerun+http://127.0.0.1:51235")
+    results = main(Config(names=("stock", "again"), models=(Path("stock"), Path("stock")), out_dir=tmp_path / "eval", max_episodes=1,
+                          visuals=True, media_dir=tmp_path / "media"))
+    assert {r.dataset for r in results} == {"dataforge-gsi-robocap", "dataforge-gen-humanego"}
+    assert (tmp_path / "eval" / "stock.json").exists() and (tmp_path / "eval" / "comparison.md").exists()
+    assert (tmp_path / "media" / "rerun" / "egohand-rtdetr-heldout.rrd").stat().st_size > 0
+    assert list((tmp_path / "media" / "gallery").glob("*.jpg"))
