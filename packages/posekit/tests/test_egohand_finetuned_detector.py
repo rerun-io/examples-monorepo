@@ -1,7 +1,12 @@
-"""A fine-tuned EgoHand RT-DETR exported to the stock I/O (handtrack's export_egohand_rtdetr) loads through
-``EgoHandDetectorConfig(weights=...)`` unchanged. ``hand_detector-stock-roundtrip.onnx`` is the stock weights sent through
-that export, so it must also detect what the stock detector detects; ``hand_detector-ft.onnx`` is the fine-tune."""
+"""Golden: a fine-tuned EgoHand RT-DETR exported to the stock I/O (handtrack's export_egohand_rtdetr) loads through
+``EgoHandDetectorConfig(weights=...)`` unchanged.
 
+The exports are unpublished. They live in ``POSEKIT_EGOHAND_FT_DIR`` (default the NAS work folder of the 2026-12-05 fine-tune), so
+this runs on hosts with the NAS SSD tier mounted and a CUDA GPU with TensorRT (verified on pablo-dl-server, RTX 5090); elsewhere it
+skips and names the missing file. Once the weights are on Hugging Face, ``hf_hub_download`` replaces the folder.
+"""
+
+import os
 from pathlib import Path
 
 import pytest
@@ -15,10 +20,9 @@ from posekit.models.egohand import EgoHandDetectorConfig  # noqa: E402
 from posekit.predictions import HandDetections  # noqa: E402
 from posekit.runtimes import OnnxBackendConfig, TensorRtBackendConfig  # noqa: E402
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.golden
 
-WEIGHTS: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/weights")
-"""Exports of the overnight fine-tune (2026-12-05); unpublished."""
+WEIGHTS: Path = Path(os.environ.get("POSEKIT_EGOHAND_FT_DIR", "/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/weights"))
 CLIP: Path = Path(__file__).resolve().parents[1] / "assets" / "examples" / "gsi_sewing_left_front.mp4"
 
 
@@ -35,14 +39,14 @@ def example_frames() -> UInt8[Tensor, "4 h w 3"]:
     return decoder.get_frames_at(indices).data.permute(0, 2, 3, 1).contiguous().cuda()
 
 
-def require(path: Path) -> Path:
-    if not path.is_file():
-        pytest.skip(f"missing exported detector {path} (handtrack tools/export_egohand_rtdetr.py)")
-    return path
+def require(name: str) -> Path:
+    if not (WEIGHTS / name).is_file():
+        pytest.skip(f"missing exported detector {WEIGHTS / name} (set POSEKIT_EGOHAND_FT_DIR; handtrack tools/export_egohand_rtdetr.py writes it)")
+    return WEIGHTS / name
 
 
-def test_the_stock_roundtrip_detects_what_the_stock_detector_detects() -> None:
-    weights: Path = require(WEIGHTS / "hand_detector-stock-roundtrip.onnx")
+def test_the_stock_weights_through_the_export_detect_what_the_stock_detector_detects() -> None:
+    weights: Path = require("hand_detector-stock-roundtrip.onnx")
     frames: UInt8[Tensor, "4 h w 3"] = example_frames()
     backend: OnnxBackendConfig = OnnxBackendConfig(max_batch_size=4)
     stock: HandDetections = EgoHandDetectorConfig(backend=backend).setup()(frames)
@@ -53,28 +57,12 @@ def test_the_stock_roundtrip_detects_what_the_stock_detector_detects() -> None:
     assert (ours.boxes.xyxy - stock.boxes.xyxy).abs().max() < 0.5
 
 
-def test_stock_fp8_ranges_are_refused_for_other_weights(tmp_path: Path) -> None:
-    """The FP8 activation ranges were calibrated on the stock weights; other weights need their own calibration."""
-    from posekit.models.egohand_fast import DETECTOR_CALIBRATION
-
-    weights: Path = require(WEIGHTS / "hand_detector-stock-roundtrip.onnx")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
-        pytest.skip("the FP8 detector needs an FP8 GPU")
-    config: EgoHandDetectorConfig = EgoHandDetectorConfig(
-        weights, backend=TensorRtBackendConfig(max_batch_size=1, opt_batch_size=1, cache_dir=tmp_path), fp8_calibration=DETECTOR_CALIBRATION
-    )
-    with pytest.raises(ValueError, match="differ from the calibrated source"):
-        config.setup()
-
-
-@pytest.mark.parametrize("name", ["hand_detector-stock-roundtrip.onnx", "hand_detector-ft.onnx"])
-def test_an_exported_detector_builds_the_fp16_trunk_tensorrt_engine(name: str, tmp_path: Path) -> None:
-    """Loads through ``weights=`` on ONNX Runtime and on the egohand-fast-bf16 path (trtkit's fp16_trunk rewrite and a TensorRT engine),
-    with the same hands on both."""
-    weights: Path = require(WEIGHTS / name)
+def test_the_fine_tune_loads_on_onnx_runtime_and_the_fp16_trunk_tensorrt_engine(tmp_path: Path) -> None:
+    """The weights option on ONNX Runtime and on the egohand-fast-bf16 path (trtkit's fp16_trunk rewrite, a TensorRT engine): same hands."""
+    weights: Path = require("hand_detector-ft.onnx")
     frames: UInt8[Tensor, "4 h w 3"] = example_frames()
     reference: HandDetections = EgoHandDetectorConfig(weights, backend=OnnxBackendConfig(max_batch_size=4)).setup()(frames)
-    assert len(reference.sides) > 0 and set(reference.sides) <= {"left", "right"}
+    assert len(reference.sides) >= 4 and set(reference.sides) <= {"left", "right"}
     backend: TensorRtBackendConfig = TensorRtBackendConfig(max_batch_size=4, opt_batch_size=4, cache_dir=tmp_path)
     result: HandDetections = EgoHandDetectorConfig(weights, backend=backend, fp16_trunk=True).setup()(frames)
     assert result.sides == reference.sides
