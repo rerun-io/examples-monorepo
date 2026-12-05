@@ -162,7 +162,7 @@ def save_checkpoint(path: Path, models: dict[str, nn.Module], optimisers: dict[s
 
 
 def load_checkpoint(path: Path, models: dict[str, nn.Module], optimisers: dict[str, Optimizer]) -> TrainingState:
-    """Verify disk bytes before safe deserialization and restore RNG and SGD state."""
+    """Verify disk bytes before safe deserialization and restore RNG and optimiser state (a model may have no optimiser)."""
     try:
         payload: bytes = verified_payload(path)
     except (OSError, ValueError) as error:
@@ -184,7 +184,8 @@ def load_checkpoint(path: Path, models: dict[str, nn.Module], optimisers: dict[s
         raise ValueError('Checkpoint network selection differs from this run')
     for name, model in models.items():
         model.load_state_dict(archive['models'][name])
-        optimisers[name].load_state_dict(archive['optimisers'][name])
+    for name, optimiser in optimisers.items():
+        optimiser.load_state_dict(archive['optimisers'][name])
     torch.set_rng_state(archive['rng'])
     if archive['cuda_rng'] and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(archive['cuda_rng'])

@@ -2,11 +2,10 @@
 
 AdamW with a 0.1x backbone rate and no weight decay on norms and biases, linear warmup, flat, then 10x lower, grad clip, an EMA
 of the weights that validation and export use, BF16 autocast. Checkpoints reuse ``handtrack.train.checkpoint``'s checksummed
-archive and ``TrainingState``; SIGTERM saves ``last.pt`` and returns. ``train.jsonl`` holds a summary every ``summary_every``
+archive (``save_checkpoint``) and ``TrainingState``; SIGTERM saves ``last.pt`` and returns. ``train.jsonl`` holds a summary every ``summary_every``
 steps (images/s, data wait, CUDA compute share, loss) and the validations.
 """
 import copy
-import io
 import math
 import os
 import signal
@@ -19,13 +18,13 @@ from typing import Literal, cast
 
 import torch
 from serde import serde
-from serde.json import from_json, to_json
+from serde.json import to_json
 from torch import Tensor, nn
 from torchvision.ops import box_convert
 from transformers import RTDetrV2ForObjectDetection
 
 from handtrack.models.egohand_rtdetr import detection_loss
-from handtrack.train.checkpoint import MetricRecord, TrainingState, save_archive, verified_payload
+from handtrack.train.checkpoint import MetricRecord, TrainingState, load_checkpoint, save_checkpoint
 from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
 from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detections
 
@@ -191,31 +190,16 @@ class RTDetrTrainer:
 
     # -- checkpoints -------------------------------------------------------------------------------------------------------------
     def save(self, path: Path) -> None:
-        """Model, EMA, AdamW, progress and RNG states as one checksummed archive (``checkpoint.save_archive``)."""
-        buffer: io.BytesIO = io.BytesIO()
-        torch.save({"model": self.model.state_dict(), "ema": self.ema.module.state_dict(), "ema_updates": self.ema.updates,
-                    "optimizer": self.optimizer.state_dict(), "metadata": to_json(self.state), "rng": torch.get_rng_state(),
-                    "generator": self.generator.get_state(),
-                    "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else []}, buffer)
-        save_archive(path, buffer.getvalue())
+        """Model, EMA, AdamW, progress and RNG states as one checksummed archive (``checkpoint.save_checkpoint``)."""
+        save_checkpoint(path, {"model": self.model, "ema": self.ema.module}, {"model": self.optimizer}, self.state)
 
     def load(self, path: Path) -> None:
-        """Restore ``save``'s archive (``<path>.prev`` when ``path`` fails verification); keeps this run's config_json."""
-        try:
-            payload: bytes = verified_payload(path)
-        except (OSError, ValueError) as error:
-            print(f"Checkpoint {path} failed verification: {error}; trying {path}.prev", flush=True)
-            payload = verified_payload(Path(f"{path}.prev"))
-        archive = torch.load(io.BytesIO(payload), map_location="cpu", weights_only=True)
-        self.model.load_state_dict(archive["model"])
-        self.ema.module.load_state_dict(archive["ema"])
-        self.ema.updates = int(archive["ema_updates"])
-        self.optimizer.load_state_dict(archive["optimizer"])
-        self.state = replace(from_json(TrainingState, archive["metadata"]), config_json=self.state.config_json)
-        torch.set_rng_state(archive["rng"])
-        self.generator.set_state(archive["generator"])
-        if archive["cuda_rng"] and torch.cuda.is_available():
-            torch.cuda.set_rng_state_all(archive["cuda_rng"])
+        """Restore ``save``'s archive (``<path>.prev`` when ``path`` fails verification); keeps this run's config_json. The EMA made one
+        update per step, and the augmentation generator restarts from seed + step."""
+        self.state = replace(load_checkpoint(path, {"model": self.model, "ema": self.ema.module}, {"model": self.optimizer}),
+                             config_json=self.state.config_json)
+        self.ema.updates = self.state.step
+        self.generator.manual_seed(self.settings.seed + self.state.step)
         print(f"Resumed {path} at step {self.state.step}", flush=True)
 
     def export_best(self, metrics: dict[str, float | None]) -> None:

@@ -81,8 +81,7 @@ def test_ema_ramps_towards_the_model() -> None:
         model.weight.add_(1.0)
     before = ema.module.weight.clone()
     ema.update()
-    decay = 0.9 * (1 - torch.exp(torch.tensor(-1.0)))
-    torch.testing.assert_close(ema.module.weight, before + (1 - decay) * 1.0)
+    torch.testing.assert_close(ema.module.weight, before + 0.431091)  # decay 0.9 x (1 - e^-1) = 0.568909 after one update
 
 
 def make_trainer(run_dir: Path, steps: int, resume: bool = False):
