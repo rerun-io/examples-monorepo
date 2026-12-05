@@ -3,6 +3,7 @@
 ``--model`` picks the network (``egohand``: the stock EgoHand weights; ``coco``: COCO RT-DETRv2-R18 with a fresh 3-class head; ``random-r18``:
 random init, for tests). ``--data`` picks the batches (``synthetic``: coloured boxes on noise, for the loop's end-to-end test).
 """
+import itertools
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +34,9 @@ class Config:
     image_size: int = 640
     val_batches: int = 8
     """Synthetic data: batches in the fixed validation set."""
+    synthetic_pool: int = 8
+    """Synthetic data: training batches made once and cycled (augmentation still varies them), so data costs nothing and the step
+    ceiling shows."""
     device: str = "cuda:0"
     resume: bool = False
     """Continue ``run_root/run_name/last.pt`` (model, EMA, AdamW, step, history)."""
@@ -88,13 +92,9 @@ def build_data(config: Config, device: torch.device) -> tuple[Iterator[DetectorB
             validation_generator: torch.Generator = torch.Generator(device=device).manual_seed(12345)
             validation: list[DetectorBatch] = [synthetic_batch(config.batch_size, config.image_size, device, validation_generator)
                                                for _ in range(config.val_batches)]
-            generator: torch.Generator = torch.Generator(device=device).manual_seed(config.train.seed + 1 + config.resume)
-
-            def endless() -> Iterator[DetectorBatch]:
-                while True:
-                    yield synthetic_batch(config.batch_size, config.image_size, device, generator)
-
-            return endless(), validation
+            generator: torch.Generator = torch.Generator(device=device).manual_seed(config.train.seed + 1)
+            pool: list[DetectorBatch] = [synthetic_batch(config.batch_size, config.image_size, device, generator) for _ in range(config.synthetic_pool)]
+            return itertools.cycle(pool), validation
 
 
 def main(config: Config) -> None:
