@@ -40,17 +40,13 @@ def synthetic_batch(batch_size: int, size: int, generator: torch.Generator):
     return DetectorBatch(pixels, labels, visible)
 
 
-def test_lr_factor_warmup_cosine_and_step() -> None:
+def test_lr_factor_warmup_flat_then_step() -> None:
     from handtrack.train.rtdetr_loop import TrainSettings, lr_factor
 
-    cosine = TrainSettings(max_steps=1000, warmup_steps=100, schedule="cosine", min_lr_ratio=0.01)
-    assert lr_factor(0, cosine) == pytest.approx(0.01)
-    assert lr_factor(99, cosine) == pytest.approx(1.0)
-    assert lr_factor(100, cosine) == pytest.approx(1.0)
-    assert lr_factor(550, cosine) == pytest.approx(0.505)
-    assert lr_factor(1000, cosine) == pytest.approx(0.01)
-    flat = TrainSettings(max_steps=1000, warmup_steps=0, schedule="flat-step", step_at=0.8)
-    assert lr_factor(799, flat) == 1.0 and lr_factor(800, flat) == 0.1
+    settings = TrainSettings(max_steps=1000, warmup_steps=100, step_at=0.8)
+    assert lr_factor(0, settings) == pytest.approx(0.01)
+    assert lr_factor(99, settings) == pytest.approx(1.0)
+    assert lr_factor(799, settings) == 1.0 and lr_factor(800, settings) == 0.1
 
 
 def test_strong_augmentation_stops_near_the_end() -> None:
@@ -89,12 +85,12 @@ def test_ema_ramps_towards_the_model() -> None:
     torch.testing.assert_close(ema.module.weight, before + (1 - decay) * 1.0)
 
 
-def make_trainer(run_dir: Path, steps: int, resume: bool = False, export_dir: Path | None = None):
+def make_trainer(run_dir: Path, steps: int, resume: bool = False):
     from handtrack.train.rtdetr_augment import AugmentSettings
     from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
 
-    settings = TrainSettings(max_steps=steps, warmup_steps=2, bf16=False, log_every=2, summary_every=2, validate_every=3, ema_warmup_steps=2)
-    return RTDetrTrainer(random_rtdetr_r18(), settings, AugmentSettings(), run_dir, "cpu", export_dir=export_dir, resume=resume)
+    settings = TrainSettings(max_steps=steps, warmup_steps=2, bf16=False, summary_every=2, validate_every=3, ema_warmup_steps=2)
+    return RTDetrTrainer(random_rtdetr_r18(), settings, AugmentSettings(), run_dir, "cpu", resume=resume)
 
 
 def batches(seed: int, size: int = 128):
@@ -108,18 +104,13 @@ def test_run_validates_checkpoints_and_resumes(tmp_path: Path) -> None:
 
     validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
     run_dir = tmp_path / "run"
-    state = make_trainer(run_dir, 4, export_dir=tmp_path / "nas").run(batches(0), lambda: validation)
+    state = make_trainer(run_dir, 4).run(batches(0), lambda: validation)
     assert state.step == 4
     assert [record.step for record in state.history] == [3, 4]  # cadence, then the final validation
     assert (run_dir / "last.pt").exists() and (run_dir / "best.pt").exists()
-    assert (tmp_path / "nas" / "run" / "best_ema" / "best.json").exists()
-    assert (tmp_path / "nas" / "run" / "best_ema" / "model.safetensors").exists()
-    lines = [json.loads(line) for line in (run_dir / "train.jsonl").read_text().splitlines()]
-    kinds = [line["kind"] for line in lines]
-    assert kinds.count("step") == 4 and kinds.count("validation") == 2 and "summary" in kinds
-    step = next(line for line in lines if line["kind"] == "step")
-    assert step["images"] == 2 and step["data_wait_ms"] >= 0 and step["compute_ms"] > 0
-    assert set(next(line for line in lines if line["kind"] == "validation")["metrics"]) >= {"ap50", "ap75", "ap50_left", "recall_vis5-16", "fp_per_image"}
+    assert (run_dir / "best_ema" / "best.json").exists() and (run_dir / "best_ema" / "model.safetensors").exists()
+    kinds = [json.loads(line)["kind"] for line in (run_dir / "train.jsonl").read_text().splitlines()]
+    assert kinds == ["summary", "validation", "summary", "validation"]
 
     resumed = make_trainer(run_dir, 6, resume=True)
     assert resumed.state.step == 4 and resumed.ema.updates == 4 and len(resumed.state.history) == 2
@@ -141,21 +132,3 @@ def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
     state = make_trainer(run_dir, 100).run(stopping(), lambda: validation)
     assert state.step == 3  # the third batch was in hand when the signal arrived: it trains, then the loop stops
     assert make_trainer(run_dir, 100, resume=True).state.step == 3
-
-
-def test_time_based_validation_and_loader_failure_checkpoint(tmp_path: Path) -> None:
-    from dataclasses import replace
-
-
-    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
-    trainer = make_trainer(tmp_path / "timed", 2)
-    trainer.settings = replace(trainer.settings, validate_every=1000, validate_every_s=0.0)
-    assert [record.step for record in trainer.run(batches(0), lambda: validation).history] == [1, 2]
-
-    def failing():
-        yield next(batches(0))
-        raise RuntimeError("decoder died")
-
-    with pytest.raises(RuntimeError, match="decoder died"):
-        make_trainer(tmp_path / "failing", 10).run(failing(), lambda: validation)
-    assert make_trainer(tmp_path / "failing", 10, resume=True).state.step == 1

@@ -30,8 +30,6 @@ class Config:
 
     run_name: str = "smoke"
     run_root: Path = field(default_factory=lambda: Path.home() / "egohand-rtdetr-runs")
-    export_dir: Path | None = None
-    """When set, the best EMA weights are copied to ``export_dir/run_name/best_ema`` (e.g. the NAS checkpoints folder)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     holdout: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/holdout.json")
     """Frozen ``DetectorHoldout``: held-out episodes and the fixed validation frames."""
@@ -52,7 +50,7 @@ def main(config: Config) -> None:
     torch.backends.cudnn.benchmark = True
     torch.set_float32_matmul_precision("high")
     run_dir: Path = config.run_root / config.run_name
-    trainer: RTDetrTrainer = RTDetrTrainer(build_egohand_rtdetr(), config.train, config.augment, run_dir, config.device, export_dir=config.export_dir,
+    trainer: RTDetrTrainer = RTDetrTrainer(build_egohand_rtdetr(), config.train, config.augment, run_dir, config.device,
                                            config_json=to_json(config), resume=config.resume)
     client: CatalogClient = CatalogClient(config.catalog_url)
     holdout: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())

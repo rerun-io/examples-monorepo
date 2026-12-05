@@ -1,21 +1,18 @@
 """Fine-tuning loop for the EgoHand RT-DETR (a transformers ``RTDetrV2ForObjectDetection``) on the shared batch contract.
 
-AdamW with a 0.1x backbone rate and no weight decay on norms and biases, linear warmup then cosine (or flat-then-step) decay, grad
-clip, an EMA of the weights that validation and export use, BF16 autocast. Checkpoints reuse ``handtrack.train.checkpoint``'s
-checksummed archive and ``TrainingState``; SIGTERM saves ``last.pt`` and returns. ``train.jsonl`` holds one line per step (data
-wait, CUDA compute time, images/s, loss), a summary every ``summary_every`` steps, background NVML GPU samples and validations.
+AdamW with a 0.1x backbone rate and no weight decay on norms and biases, linear warmup, flat, then 10x lower, grad clip, an EMA
+of the weights that validation and export use, BF16 autocast. Checkpoints reuse ``handtrack.train.checkpoint``'s checksummed
+archive and ``TrainingState``; SIGTERM saves ``last.pt`` and returns. ``train.jsonl`` holds a summary every ``summary_every``
+steps (images/s, data wait, CUDA compute share, loss) and the validations.
 """
 import copy
 import io
 import math
 import os
-import shutil
 import signal
-import sys
-import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import Literal, cast
@@ -31,8 +28,6 @@ from handtrack.train.checkpoint import MetricRecord, TrainingState, save_archive
 from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
 from handtrack.train.rtdetr_metrics import DetectionAccumulator, cxcywh_to_xyxy, query_detections
 
-BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
-
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
@@ -47,45 +42,34 @@ class TrainSettings:
     weight_decay: float = 1e-4
     """Applied to weights with two or more dimensions; norms and biases get none."""
     warmup_steps: int = 1000
-    schedule: Literal["cosine", "flat-step"] = "flat-step"
-    min_lr_ratio: float = 0.01
-    """cosine: the rate at max_steps as a fraction of the peak."""
     step_at: float = 0.85
-    """flat-step: fraction of max_steps after which the rate drops 10x."""
+    """Fraction of max_steps after which the rate drops 10x."""
     clip_norm: float = 0.1
     """Global grad-norm clip (RT-DETR default)."""
     ema_decay: float = 0.9999
     ema_warmup_steps: int = 2000
     """EMA decay ramps as decay * (1 - exp(-updates / ema_warmup_steps)) (RT-DETR's ModelEMA)."""
     bf16: bool = True
-    channels_last: bool = True
     compile: bool = True
     """torch.compile the backbone and encoder in place (RECIPE.md: +18 %); the decoder's denoising query count varies per batch.
     Off under pytest (PIXI_DEV_MODE=1)."""
-    log_every: int = 50
-    """Steps between flushes of per-step lines (one CUDA sync each)."""
     summary_every: int = 200
+    """Steps per summary line; each summary costs one CUDA sync."""
     validate_every: int = 2000
-    validate_every_s: float = 3600.0
-    """Also validate when this many seconds passed since the last validation."""
-    gpu_sample_s: float = 2.0
     seed: int = 0
     strong_augment_until: float = 0.9
     """Fraction of max_steps after which zoom and photometric jitter stop (flip stays): RT-DETRv2's no-augmentation final epochs."""
 
     def __post_init__(self) -> None:
-        if self.max_steps < 1 or self.log_every < 1 or self.summary_every < 1 or self.validate_every < 1:
-            raise ValueError("max_steps, log_every, summary_every and validate_every must be positive")
+        if self.max_steps < 1 or self.summary_every < 1 or self.validate_every < 1:
+            raise ValueError("max_steps, summary_every and validate_every must be positive")
 
 
 def lr_factor(step: int, settings: TrainSettings) -> float:
     """Multiplier of the peak rate for the optimiser step that follows ``step`` completed steps."""
     if step < settings.warmup_steps:
         return (step + 1) / settings.warmup_steps
-    if settings.schedule == "flat-step":
-        return 1.0 if step < settings.step_at * settings.max_steps else 0.1
-    progress: float = min(1.0, (step - settings.warmup_steps) / max(1, settings.max_steps - settings.warmup_steps))
-    return settings.min_lr_ratio + (1.0 - settings.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+    return 1.0 if step < settings.step_at * settings.max_steps else 0.1
 
 
 def augment_for_step(step: int, settings: TrainSettings, augment_settings: AugmentSettings) -> AugmentSettings:
@@ -141,27 +125,8 @@ class BestCheckpoint:
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
-class StepLog:
-    """One ``train.jsonl`` line per training step."""
-
-    kind: Literal["step"]
-    step: int
-    loss: float
-    grad_norm: float
-    lr: float
-    images: int
-    data_wait_ms: float
-    """Time blocked on the batch iterator."""
-    compute_ms: float
-    """CUDA-event time of augmentation, forward, backward, optimiser and EMA update."""
-    wall_ms: float
-    """Wall time from asking for the batch to the step's last launch."""
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
 class SummaryLog:
-    """One ``train.jsonl`` line per ``summary_every`` steps: throughput, data wait and GPU use over the interval."""
+    """One ``train.jsonl`` line per ``summary_every`` steps: throughput, data wait and GPU compute share over the interval."""
 
     kind: Literal["summary"]
     step: int
@@ -170,22 +135,8 @@ class SummaryLog:
     compute_fraction: float
     """Sum of CUDA compute time / wall time over the interval: near 1 means GPU-bound."""
     mean_loss: float
-    gpu_util_mean: float | None
-    gpu_util_min: float | None
     gpu_memory_peak_mib: float
     lr: float
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class GpuSample:
-    """One background NVML sample in ``train.jsonl``."""
-
-    kind: Literal["gpu"]
-    time: float
-    """Unix seconds."""
-    util_percent: float
-    memory_used_mib: float
 
 
 @serde(deny_unknown_fields=True)
@@ -200,77 +151,29 @@ class ValidationLog:
     metrics: dict[str, float | None]
 
 
-class GpuSampler:
-    """NVML utilisation and memory every ``period`` seconds on a daemon thread; ``drain`` hands over the samples so far."""
+@dataclass(frozen=True, slots=True)
+class _Launched:
+    """A launched step whose loss and CUDA time are read at the next summary."""
 
-    def __init__(self, device_index: int, period: float) -> None:
-        import pynvml
-
-        pynvml.nvmlInit()
-        self._nvml = pynvml
-        self._handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
-        self._period: float = period
-        self._samples: list[GpuSample] = []
-        self._lock: threading.Lock = threading.Lock()
-        self._stop: threading.Event = threading.Event()
-        self._thread: threading.Thread = threading.Thread(target=self._run, daemon=True, name="nvml-sampler")
-        self._thread.start()
-
-    def _run(self) -> None:
-        while not self._stop.wait(self._period):
-            utilisation = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
-            memory = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
-            with self._lock:
-                self._samples.append(GpuSample("gpu", time.time(), float(utilisation.gpu), float(memory.used) / 2**20))
-
-    def drain(self) -> list[GpuSample]:
-        """The samples taken since the last drain."""
-        with self._lock:
-            samples, self._samples = self._samples, []
-        return samples
-
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join()
-
-
-@dataclass(slots=True)
-class _Pending:
-    """A launched step whose GPU numbers are read at the next flush (one sync per ``log_every`` steps)."""
-
-    step: int
     images: int
     wait_s: float
     wall_s: float
-    lr: float
     loss: Tensor
-    grad_norm: Tensor
     events: tuple[torch.cuda.Event, torch.cuda.Event] | None
 
 
-@dataclass(slots=True)
-class _Interval:
-    images: int = 0
-    wait_s: float = 0.0
-    wall_s: float = 0.0
-    compute_s: float = 0.0
-    losses: list[float] = field(default_factory=list)
-
-
 class RTDetrTrainer:
-    """Own the model, its EMA, AdamW and resumable progress in ``run_dir``; the best EMA weights are mirrored to ``export_dir``."""
+    """Own the model, its EMA, AdamW and resumable progress in ``run_dir``."""
 
     def __init__(self, model: RTDetrV2ForObjectDetection, settings: TrainSettings, augment_settings: AugmentSettings, run_dir: Path, device: str, *,
-                 export_dir: Path | None = None, config_json: str = "{}", resume: bool = False) -> None:
+                 config_json: str = "{}", resume: bool = False) -> None:
         self.settings: TrainSettings = settings
         self.augment_settings: AugmentSettings = augment_settings
         self.run_dir: Path = run_dir
-        self.export_dir: Path | None = export_dir
         self.device: torch.device = torch.device(device)
         torch.manual_seed(settings.seed)
         self.model: RTDetrV2ForObjectDetection = model.to(self.device)  # pyrefly: ignore[bad-assignment]
-        if settings.channels_last:
-            self.model.to(memory_format=torch.channels_last)  # pyrefly: ignore[no-matching-overload]  (the stubs omit memory_format)
+        self.model.to(memory_format=torch.channels_last)  # pyrefly: ignore[no-matching-overload]  (the stubs omit memory_format)
         self.model.train()
         self.ema: ModelEMA = ModelEMA(self.model, settings.ema_decay, settings.ema_warmup_steps)  # eager copy: validation and export
         if settings.compile and os.environ.get("PIXI_DEV_MODE") != "1":
@@ -284,7 +187,6 @@ class RTDetrTrainer:
         if resume:
             self.load(run_dir / "last.pt")
         self.stopping: bool = False
-        self.sampler: GpuSampler | None = None
 
     # -- checkpoints -------------------------------------------------------------------------------------------------------------
     def save(self, path: Path) -> None:
@@ -316,97 +218,61 @@ class RTDetrTrainer:
         print(f"Resumed {path} at step {self.state.step}", flush=True)
 
     def export_best(self, metrics: dict[str, float | None]) -> None:
-        """best.pt (full checkpoint) plus ``best_ema/`` (save_pretrained of the EMA model) and ``best.json``; mirrored to export_dir."""
+        """best.pt (full checkpoint) plus ``best_ema/`` (save_pretrained of the EMA model) and ``best.json``."""
         self.save(self.run_dir / "best.pt")
         best_dir: Path = self.run_dir / "best_ema"
         cast(RTDetrV2ForObjectDetection, self.ema.module).save_pretrained(best_dir)
         (best_dir / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics)))
-        if self.export_dir is not None:
-            target: Path = self.export_dir / self.run_dir.name / "best_ema"
-            shutil.copytree(best_dir, target, dirs_exist_ok=True)
-            for path in (target.parent, target):
-                path.chmod(0o775)
-            for path in target.iterdir():
-                path.chmod(0o644)
 
     # -- logging -----------------------------------------------------------------------------------------------------------------
-    def write(self, *records: StepLog | SummaryLog | GpuSample | ValidationLog) -> None:
-        """Append ``records`` to ``train.jsonl``."""
+    def write(self, record: SummaryLog | ValidationLog) -> None:
+        """Append ``record`` to ``train.jsonl``."""
         with (self.run_dir / "train.jsonl").open("a") as stream:
-            for record in records:
-                stream.write(to_json(record) + "\n")
+            stream.write(to_json(record) + "\n")
 
-    def flush(self, pending: list[_Pending], interval: _Interval) -> None:
-        """One sync: turn launched steps into StepLog lines and add them to the summary interval."""
-        if not pending:
-            return
+    def summarise(self, steps: list[_Launched]) -> None:
+        """One sync: write and print the SummaryLog of the launched ``steps``, then clear them."""
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        losses: list[float] = torch.stack([p.loss for p in pending]).float().cpu().tolist()
-        norms: list[float] = torch.stack([p.grad_norm for p in pending]).float().cpu().tolist()
-        records: list[StepLog] = []
-        for item, loss, norm in zip(pending, losses, norms, strict=True):
-            if not math.isfinite(loss):
-                raise ValueError(f"non-finite training loss at step {item.step}")
-            compute_ms: float = item.events[0].elapsed_time(item.events[1]) if item.events is not None else item.wall_s * 1e3
-            records.append(StepLog("step", item.step, loss, norm, item.lr, item.images, item.wait_s * 1e3, compute_ms, item.wall_s * 1e3))
-            interval.images += item.images
-            interval.wait_s += item.wait_s
-            interval.wall_s += item.wall_s
-            interval.compute_s += compute_ms / 1e3
-            interval.losses.append(loss)
-        self.write(*records)
-        pending.clear()
-
-    def summarise(self, interval: _Interval) -> None:
-        """Write and print the SummaryLog of ``interval`` (with the GPU samples since the last one), then reset it."""
-        samples: list[GpuSample] = self.sampler.drain() if self.sampler is not None else []
-        utilisation: list[float] = [s.util_percent for s in samples]
+        losses: list[float] = torch.stack([s.loss for s in steps]).float().cpu().tolist()
+        if not all(math.isfinite(loss) for loss in losses):
+            raise ValueError(f"non-finite training loss before step {self.state.step}")
+        wall: float = max(sum(s.wall_s for s in steps), 1e-9)
+        compute: float = sum(s.events[0].elapsed_time(s.events[1]) / 1e3 if s.events is not None else s.wall_s for s in steps)
         record: SummaryLog = SummaryLog(
-            "summary", self.state.step, interval.images / max(interval.wall_s, 1e-9), interval.wait_s / max(interval.wall_s, 1e-9),
-            interval.compute_s / max(interval.wall_s, 1e-9), sum(interval.losses) / max(1, len(interval.losses)),
-            sum(utilisation) / len(utilisation) if utilisation else None, min(utilisation) if utilisation else None,
-            torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0.0,
+            "summary", self.state.step, sum(s.images for s in steps) / wall, sum(s.wait_s for s in steps) / wall, compute / wall,
+            sum(losses) / len(losses), torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0.0,
             self.settings.lr * lr_factor(self.state.step, self.settings))
-        self.write(*samples, record)
-        gpu: str = f" gpu={record.gpu_util_mean:.0f}% (min {record.gpu_util_min:.0f})" if record.gpu_util_mean is not None else ""
+        self.write(record)
         print(f"step={record.step} loss={record.mean_loss:.4f} images/s={record.images_per_s:.1f} wait={record.data_wait_fraction:.3f} "
-              f"compute={record.compute_fraction:.3f}{gpu} mem={record.gpu_memory_peak_mib:.0f}MiB lr={record.lr:.2e}", flush=True)
-        interval.images, interval.wait_s, interval.wall_s, interval.compute_s, interval.losses = 0, 0.0, 0.0, 0.0, []
+              f"compute={record.compute_fraction:.3f} mem={record.gpu_memory_peak_mib:.0f}MiB lr={record.lr:.2e}", flush=True)
+        steps.clear()
 
     # -- train / validate --------------------------------------------------------------------------------------------------------
-    def to_device(self, batch: DetectorBatch) -> DetectorBatch:
-        """``batch``'s pixels and labels on the training device (non-blocking)."""
-        labels: list[dict[str, Tensor]] = [{k: v.to(self.device, non_blocking=True) for k, v in target.items()} for target in batch.labels]
-        return DetectorBatch(batch.pixel_values.to(self.device, non_blocking=True), labels, batch.visible)
-
-    def step(self, batch: DetectorBatch) -> tuple[Tensor, Tensor, float]:
-        """Augment, forward with the HF RT-DETR loss, clip, AdamW step and EMA update; returns (loss, grad norm, lr) unsynced."""
+    def step(self, batch: DetectorBatch) -> Tensor:
+        """Augment, forward with the HF RT-DETR loss, clip, AdamW step and EMA update; returns the loss unsynced."""
         factor: float = lr_factor(self.state.step, self.settings)
         for group in self.optimizer.param_groups:
             group["lr"] = self.settings.lr * group["lr_scale"] * factor
-        batch = augment(self.to_device(batch), augment_for_step(self.state.step, self.settings, self.augment_settings), self.generator)
-        pixels: Tensor = batch.pixel_values
-        if self.settings.channels_last:
-            pixels = pixels.contiguous(memory_format=torch.channels_last)
+        batch = augment(batch, augment_for_step(self.state.step, self.settings, self.augment_settings), self.generator)
+        pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
             loss, _ = detection_loss(self.model, pixels, batch.labels)  # not model(...).loss: transformers 5.17 matches denoising queries
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        grad_norm: Tensor = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.settings.clip_norm)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.settings.clip_norm)
         self.optimizer.step()
         self.ema.update()
         self.state = replace(self.state, step=self.state.step + 1)
-        return loss.detach(), grad_norm.detach(), self.settings.lr * factor
+        return loss.detach()
 
     @torch.no_grad()
     def validate(self, batches: Iterable[DetectorBatch]) -> dict[str, float | None]:
         """EMA model on the fixed validation iterable; logs, records in history, saves last.pt and (on a better ap50) the best."""
         start: float = time.perf_counter()
         accumulator: DetectionAccumulator = DetectionAccumulator()
-        for raw in batches:
-            batch: DetectorBatch = self.to_device(raw)
-            pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last) if self.settings.channels_last else batch.pixel_values
+        for batch in batches:
+            pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last)
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
                 output = self.ema.module(pixel_values=pixels)
             scores, labels, boxes = query_detections(output.logits, output.pred_boxes)
@@ -432,29 +298,16 @@ class RTDetrTrainer:
         self.stopping = True
 
     def run(self, batches: Iterator[DetectorBatch], validation: Callable[[], Iterable[DetectorBatch]]) -> TrainingState:
-        """Train from ``state.step`` to ``max_steps`` (or until the iterator ends or SIGTERM), validating on cadence and at the end."""
+        """Train from ``state.step`` to ``max_steps`` (or until the iterator ends or SIGTERM), validating on cadence and at the end.
+        Batches arrive on the trainer's device."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         previous = signal.signal(signal.SIGTERM, self.handle_sigterm)
-        if self.device.type == "cuda":
-            try:
-                self.sampler = GpuSampler(self.device.index or 0, self.settings.gpu_sample_s)
-            except BeartypeException:
-                raise
-            except Exception as error:  # noqa: BLE001  (NVML is optional instrumentation; the run goes on without it)
-                print(f"NVML sampling off: {error}", flush=True)
-        pending: list[_Pending] = []
-        interval: _Interval = _Interval()
-        last_validation: float = time.monotonic()
+        launched: list[_Launched] = []
         validated_at: int = -1
         try:
             while self.state.step < self.settings.max_steps and not self.stopping:
                 started: float = time.perf_counter()
-                try:
-                    batch: DetectorBatch | None = next(batches, None)
-                except BaseException:
-                    print(f"batch iterator failed at step {self.state.step}: saving last.pt", flush=True)
-                    self.save(self.run_dir / "last.pt")  # the model is between steps, so the state is consistent
-                    raise
+                batch: DetectorBatch | None = next(batches, None)
                 waited: float = time.perf_counter() - started
                 if batch is None:
                     print(f"batch iterator ended at step {self.state.step}", flush=True)
@@ -463,24 +316,17 @@ class RTDetrTrainer:
                 if self.device.type == "cuda":
                     events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
                     events[0].record()
-                loss, grad_norm, lr = self.step(batch)
+                loss: Tensor = self.step(batch)
                 if events is not None:
                     events[1].record()
-                pending.append(_Pending(self.state.step, batch.pixel_values.shape[0], waited, time.perf_counter() - started, lr, loss, grad_norm, events))
-                if self.state.step % self.settings.log_every == 0:
-                    self.flush(pending, interval)
+                launched.append(_Launched(batch.pixel_values.shape[0], waited, time.perf_counter() - started, loss, events))
                 if self.state.step % self.settings.summary_every == 0:
-                    self.flush(pending, interval)
-                    self.summarise(interval)
-                due: bool = self.state.step % self.settings.validate_every == 0 or time.monotonic() - last_validation >= self.settings.validate_every_s
-                if due and not self.stopping:
-                    self.flush(pending, interval)
+                    self.summarise(launched)
+                if self.state.step % self.settings.validate_every == 0 and not self.stopping:
                     self.validate(validation())
-                    self.model.train()
-                    last_validation, validated_at = time.monotonic(), self.state.step
-            self.flush(pending, interval)
-            if interval.images:
-                self.summarise(interval)
+                    validated_at = self.state.step
+            if launched:
+                self.summarise(launched)
             if self.stopping:
                 print(f"SIGTERM: saving last.pt at step {self.state.step}", flush=True)
                 self.save(self.run_dir / "last.pt")
@@ -489,6 +335,3 @@ class RTDetrTrainer:
             return self.state
         finally:
             signal.signal(signal.SIGTERM, previous)
-            if self.sampler is not None:
-                self.sampler.close()
-                self.sampler = None
