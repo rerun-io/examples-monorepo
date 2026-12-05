@@ -23,6 +23,17 @@ def test_lr_factor_warmup_cosine_and_step() -> None:
     assert lr_factor(799, flat) == 1.0 and lr_factor(800, flat) == 0.1
 
 
+def test_strong_augmentation_stops_near_the_end() -> None:
+    from handtrack.train.rtdetr_augment import AugmentSettings
+    from handtrack.train.rtdetr_loop import TrainSettings, augment_for_step
+
+    settings = TrainSettings(max_steps=100, strong_augment_until=0.9)
+    base = AugmentSettings(zoom_p=0.5, photometric_p=0.5, flip_p=0.5)
+    assert augment_for_step(89, settings, base) == base
+    late = augment_for_step(90, settings, base)
+    assert late.zoom_p == 0.0 and late.photometric_p == 0.0 and late.flip_p == 0.5
+
+
 def test_param_groups_backbone_scale_and_no_decay_on_norms() -> None:
     from handtrack.apis.train_egohand_rtdetr import random_rtdetr_r18
     from handtrack.train.rtdetr_loop import TrainSettings, param_groups

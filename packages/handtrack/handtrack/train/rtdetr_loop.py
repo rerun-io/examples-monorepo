@@ -65,6 +65,8 @@ class TrainSettings:
     """Also validate when this many seconds passed since the last validation."""
     gpu_sample_s: float = 2.0
     seed: int = 0
+    strong_augment_until: float = 0.9
+    """Fraction of max_steps after which zoom and photometric jitter stop (flip stays): RT-DETRv2's no-augmentation final epochs."""
 
     def __post_init__(self) -> None:
         if self.max_steps < 1 or self.log_every < 1 or self.summary_every < 1 or self.validate_every < 1:
@@ -79,6 +81,13 @@ def lr_factor(step: int, settings: TrainSettings) -> float:
         return 1.0 if step < settings.step_at * settings.max_steps else 0.1
     progress: float = min(1.0, (step - settings.warmup_steps) / max(1, settings.max_steps - settings.warmup_steps))
     return settings.min_lr_ratio + (1.0 - settings.min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def augment_for_step(step: int, settings: TrainSettings, augment_settings: AugmentSettings) -> AugmentSettings:
+    """The augmentation of the step after ``step``: zoom and photometric jitter off once strong_augment_until is passed."""
+    if step < settings.strong_augment_until * settings.max_steps:
+        return augment_settings
+    return replace(augment_settings, zoom_p=0.0, photometric_p=0.0)
 
 
 def param_groups(model: nn.Module, settings: TrainSettings) -> list[dict[str, object]]:
@@ -348,7 +357,7 @@ class RTDetrTrainer:
         factor: float = lr_factor(self.state.step, self.settings)
         for group in self.optimizer.param_groups:
             group["lr"] = self.settings.lr * group["lr_scale"] * factor
-        batch = augment(self.to_device(batch), self.augment_settings, self.generator)
+        batch = augment(self.to_device(batch), augment_for_step(self.state.step, self.settings, self.augment_settings), self.generator)
         pixels: Tensor = batch.pixel_values
         if self.settings.channels_last:
             pixels = pixels.contiguous(memory_format=torch.channels_last)
