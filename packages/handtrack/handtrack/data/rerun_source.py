@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 import pyarrow as pa
@@ -53,12 +53,10 @@ from handtrack.data.label_fields import (
 )
 from handtrack.data.segment_labels import segment_labels
 from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
+from handtrack.geometry.camera import CameraRig
 from handtrack.geometry.letterbox import Letterbox, detnet_letterbox, detnet_pooled
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
-
-if TYPE_CHECKING:
-    from handtrack.geometry.camera import CameraRig
 
 LabelKind = Literal["hand_model", "coco133", "coco133_mesh", "coco133_mano"]
 """coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility.
@@ -211,7 +209,7 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
 
 
 def mesh_in_cameras(cameras: tuple[str, ...], where: str, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
-                    ) -> tuple["CameraRig", Float32[Tensor, "f c 2 v 3"], Bool[Tensor, "f c 2 21"], Bool[Tensor, "f 2"]]:
+                    ) -> tuple[CameraRig, Float32[Tensor, "f c 2 v 3"], Bool[Tensor, "f c 2 21"], Bool[Tensor, "f 2"]]:
     """Both hand meshes in every camera of the rig, the keypoints hidden by the other hand's mesh, and per-hand mesh trust (a whole finite
     mesh and a rig pose): the shared start of the DetNet circles (``_mesh_labels``) and the detector's mesh boxes."""
     from handtrack.data.keynet_rerun import coco3d_rig, coco_landmarks, palm_coefficients  # keynet_rerun imports this module
