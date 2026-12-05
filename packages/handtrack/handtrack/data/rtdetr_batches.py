@@ -22,7 +22,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pyarrow as pa
-import pyarrow.compute  # noqa: F401 — pa.compute
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from rerun.catalog import DatasetEntry
@@ -157,15 +156,19 @@ def rotate_half_turn(images: DetectorImages, rows: Bool[Tensor, "m"]) -> Detecto
                           camera=images.camera, keys=images.keys)
 
 
-def image_labels(labels: BoxLabels, row: int, camera: int, config: DetectorLabelConfig) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """One image's (targets, visible, keypoint boxes, mesh boxes) from its segment's ``BoxLabels`` (normalised, see ``DetectorImages``)."""
-    width, height = (int(v) for v in labels.image_size[camera].tolist())
-    boxes: Float32[Tensor, "1 2 4"] = labels.boxes(config.box_source)[row, camera][None]
-    visible: Int64[Tensor, "1 2"] = labels.visible[row, camera][None]
-    targets, _ = box_targets(boxes, visible, width, height, config)
-    scale: Float32[Tensor, "4"] = torch.tensor([float(width), float(height), float(width), float(height)])
-    mesh: Tensor = labels.mesh_boxes[row, camera] / scale if labels.mesh_boxes is not None else torch.full((2, 4), torch.nan)
-    return targets[0], visible[0], labels.keypoint_boxes[row, camera] / scale, mesh
+def segment_targets(labels: BoxLabels, config: DetectorLabelConfig) -> tuple[Float32[Tensor, "k c 2 4"], Float32[Tensor, "k c 2 4"], Float32[Tensor, "k c 2 4"]]:
+    """Every image's targets, keypoint boxes and mesh boxes of one segment's ``BoxLabels``, normalised (see ``DetectorImages``), at once:
+    the producer shares the training process's interpreter lock, so no per-image tensor work."""
+    targets: list[Tensor] = []
+    keypoint: list[Tensor] = []
+    mesh: list[Tensor] = []
+    boxes: Float32[Tensor, "k c 2 4"] = labels.boxes(config.box_source)
+    for camera, (width, height) in enumerate(labels.image_size.tolist()):
+        targets.append(box_targets(boxes[:, camera], labels.visible[:, camera], int(width), int(height), config)[0])
+        scale: Float32[Tensor, "4"] = torch.tensor([float(width), float(height), float(width), float(height)])
+        keypoint.append(labels.keypoint_boxes[:, camera] / scale)
+        mesh.append(labels.mesh_boxes[:, camera] / scale if labels.mesh_boxes is not None else torch.full_like(labels.keypoint_boxes[:, camera], torch.nan))
+    return torch.stack(targets, dim=1), torch.stack(keypoint, dim=1), torch.stack(mesh, dim=1)
 
 
 def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetEntry, device: torch.device, config: DetectorLabelConfig,
@@ -185,7 +188,10 @@ def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetE
 
     def one_pass(seed: int) -> Iterator[DetectorImages]:
         stream.set_epoch(seed)
-        pending: list[tuple[Tensor, tuple[Tensor, Tensor, Tensor, Tensor], int, tuple[str, int]]] = []
+        images: list[Tensor] = []
+        # per labelled segment: targets, visible, keypoint boxes, mesh boxes and cameras of its kept images, in ``images`` order
+        blocks: list[tuple[Tensor, Tensor, Tensor, Tensor, Tensor]] = []
+        keys: list[tuple[str, int]] = []
         group: list[dict] = []
         for sample in itertools.chain(stream, [None]):
             if sample is not None:
@@ -193,29 +199,38 @@ def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetE
                 if len(group) < LABEL_GROUP:
                     continue
             by_segment: dict[str, list[int]] = {}
-            keys: list[tuple[str, int] | None] = [next(((v.segment_id, int(v.index)) for c in range(len(spec.cameras)) if (v := item[f"cam{c}"]) is not None), None)
-                                                  for item in group]
-            for position, key in enumerate(keys):
+            sample_keys: list[tuple[str, int] | None] = [
+                next(((v.segment_id, int(v.index)) for c in range(len(spec.cameras)) if (v := item[f"cam{c}"]) is not None), None) for item in group]
+            for position, key in enumerate(sample_keys):
                 if key is not None:
                     by_segment.setdefault(key[0], []).append(position)
             for segment, positions in by_segment.items():
-                frames: list[int] = [keys[p][1] for p in positions]  # pyrefly: ignore[unsupported-operation]
+                frames: list[int] = [sample_keys[p][1] for p in positions]  # pyrefly: ignore[unsupported-operation]
                 rows: LabelRows = rows_from_samples(frames, [group[p] for p in positions], names, {}, mesh_vertices=mesh_vertices)
                 labels: BoxLabels = box_row_labels(spec.cameras, columns, rows, setup.statics[segment], setup.faces, spec.min_score)
                 row_of: dict[int, int] = {int(f): r for r, f in enumerate(rows.frames.tolist())}
+                valid: list[list[bool]] = labels.image_valid.tolist()
+                kept: list[tuple[int, int]] = []
                 for p, frame in zip(positions, frames, strict=True):
                     for c in range(len(spec.cameras)):
                         frame_image = group[p][f"cam{c}"]
-                        if frame_image is not None and bool(labels.image_valid[row_of[frame], c]):
-                            pending.append((frame_image.image, image_labels(labels, row_of[frame], c, config), c, (segment, frame)))
+                        if frame_image is not None and valid[row_of[frame]][c]:
+                            images.append(frame_image.image)
+                            kept.append((row_of[frame], c))
+                            keys.append((segment, frame))
+                if kept:
+                    at: Int64[Tensor, "m 2"] = torch.tensor(kept)
+                    targets, keypoint, mesh = segment_targets(labels, config)
+                    blocks.append((targets[at[:, 0], at[:, 1]], labels.visible[at[:, 0], at[:, 1]], keypoint[at[:, 0], at[:, 1]], mesh[at[:, 0], at[:, 1]], at[:, 1]))
             group = []
-            while len(pending) >= chunk or (sample is None and pending):
-                part, pending = pending[:chunk], pending[chunk:]
-                yield DetectorImages(images=torch.stack([p[0] for p in part]), targets=torch.stack([p[1][0] for p in part]).to(device),
-                                        visible=torch.stack([p[1][1] for p in part]).to(device), keypoint_boxes=torch.stack([p[1][2] for p in part]).to(device),
-                                        mesh_boxes=torch.stack([p[1][3] for p in part]).to(device),
-                                        dataset=torch.full((len(part),), spec.dataset_index, device=device),
-                                        camera=torch.tensor([p[2] for p in part], device=device), keys=[p[3] for p in part])
+            while len(images) >= chunk or (sample is None and images):
+                merged: list[Tensor] = [torch.cat(column) for column in zip(*blocks, strict=True)]
+                count: int = min(chunk, len(images))
+                yield DetectorImages(images=torch.stack(images[:count]), targets=merged[0][:count].to(device), visible=merged[1][:count].to(device),
+                                     keypoint_boxes=merged[2][:count].to(device), mesh_boxes=merged[3][:count].to(device),
+                                     dataset=torch.full((count,), spec.dataset_index, device=device), camera=merged[4][:count].to(device), keys=keys[:count])
+                images, keys = images[count:], keys[count:]
+                blocks = [tuple(column[count:] for column in merged)] if images else []  # pyrefly: ignore[bad-assignment]
 
     if not endless:
         yield from one_pass(epoch)
@@ -262,8 +277,8 @@ def split_curation(dataset: DatasetEntry, curation: Curation, parts: int) -> lis
     segments: list[str] = sorted(set(table["segment_id"].to_pylist()))
     out: list[Curation] = []
     for part in range(parts):
-        mine: pa.Array = pa.array(segments[part::parts], type=table["segment_id"].type)
-        out.append(Curation.from_arrow(dataset, table.filter(pa.compute.is_in(table["segment_id"], value_set=mine))))
+        mine: set[str] = set(segments[part::parts])
+        out.append(Curation.from_arrow(dataset, table.filter(pa.array([s in mine for s in table["segment_id"].to_pylist()]))))
     return out
 
 
