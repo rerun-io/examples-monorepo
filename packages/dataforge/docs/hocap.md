@@ -17,7 +17,8 @@ Capture properties retain `source_revision`, per-camera
 
 No login and no URL file: the mirror is public. `download` fetches the archives
 at the pinned commit into `HocapConfig.root` (default `paths.raw_root() / "hocap"`;
-`DATAFORGE_RAW_ROOT` or `--root` override it). It never extracts or deletes anything.
+`DATAFORGE_RAW_ROOT` or `--root` override it). It never extracts or deletes anything; `convert` deletes a subject archive after its last selected sequence and the
+shared archives after the selection's last (`--keep-raw` keeps them).
 
 ```bash
 # every sequence: 4 shared archives (1.65 GB) + 9 subject archives, 109 GB in total

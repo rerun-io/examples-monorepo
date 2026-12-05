@@ -169,8 +169,9 @@ def hf_fetch_files(
 STAGING_DIR: str = ".dataforge-staging"
 """Subdirectory of ``local_dir`` where ``hf_fetch_verified`` lands and checks a file before publishing it."""
 
-DigestAlgorithm = Literal["sha256", "sha1", "git-sha1"]
-"""How a source hashes its files: plain sha256 (LFS objects), plain sha1 (HOT3D's CDN) or git's blob sha1 (files stored in git)."""
+DigestAlgorithm = Literal["sha256", "sha1", "git-sha1", "md5"]
+"""How a source hashes its files: plain sha256 (LFS objects), plain sha1 (HOT3D's CDN), git's blob sha1 (files stored in git) or
+md5 (the ETH research collection, TUM's servers)."""
 
 
 class IntegrityError(ValueError):
@@ -211,6 +212,8 @@ def new_hasher(algorithm: DigestAlgorithm, size_bytes: int) -> Hasher:
             return hashlib.sha1()
         case "git-sha1":
             return hashlib.sha1(f"blob {size_bytes}\0".encode())
+        case "md5":
+            return hashlib.md5(usedforsecurity=False)
 
 
 def feed(hasher: Hasher, path: Path, start: int, stop: int) -> None:

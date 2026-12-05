@@ -90,6 +90,12 @@ class Harmony4dConfig(FrameLimitedConfig):
         """Whether ``sequences`` names this archive or sequence key, or one that contains it."""
         return self.sequences is None or any(key == wanted or key.startswith(wanted + "/") or wanted.startswith(key + "/") for wanted in self.sequences)
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The one sequence of each of the two smallest zips, ``test/01_hugging`` (1.7 GB) and ``test/15_mma4`` (2.3 GB; the median zip,
+        13.3 GB, exceeds 5 GB with the smallest), by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("test/01_hugging/002_hugging", "test/15_mma4/016_mma4")
+
 
 def archive_key(path: str) -> str:
     """``test/01_hugging.zip`` -> ``test/01_hugging``."""
@@ -151,6 +157,10 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
             if missing:
                 raise ValueError(f"harmony4d: {missing} not under {self.config.root}; download the archive first")
         return found
+
+    def raw_files(self, identity: SequenceIdentity, source: Harmony4dSequence) -> tuple[Path, ...]:
+        """The scene's zip, shared by its sequences; the SMPL model stays (a model, not a sequence's data)."""
+        return (source.archive,)
 
     def sequence_files(self, source: Harmony4dSequence) -> ZipSequenceFiles:
         """``source``'s files, from the zip already open when the last sequence came from the same one."""

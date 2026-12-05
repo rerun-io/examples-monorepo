@@ -263,6 +263,12 @@ class VslamLabConfig(DataforgeDatasetConfig):
         """Catalog dataset and identity ``dataset`` part: one per benchmark."""
         return f"{self.command}-{self.benchmark}"
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """RGB-D TUM's smallest (194 MB) and median (735 MB) of the 47 sequences VSLAM-LAB lists without ``_validation``,
+        by the size of TUM's ``.tgz`` (2026-11-30); the other benchmarks have none yet."""
+        return ("rgbd_dataset_freiburg3_nostructure_notexture_far", "rgbd_dataset_freiburg1_floor") if self.benchmark == "rgbdtum" else ()
+
 
 def camera_parameters(camera: CameraEntry) -> PinholeParameters:
     """One calibration.yaml camera as simplecv parameters; ``T_BS`` is the pose in the rig (body) frame."""

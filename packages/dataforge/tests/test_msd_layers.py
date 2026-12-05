@@ -2,7 +2,7 @@
 
 Every assertion reads a converted rrd back through the public reader, so it is
 what a consumer sees rather than what the writer intended. The verbs that drive
-these writers — discover, download, the skip and rebuild rules, the budget — are
+these writers — discover, download, the skip and rebuild rules — are
 next door in ``test_msd``; the sequence they all convert is ``msd_hub``'s.
 """
 
@@ -34,6 +34,7 @@ from scipy.spatial.transform import Rotation
 
 from dataforge import paths, schema
 from dataforge.basalt import BasaltPose, CalibratedCamera, load_calibration, rotate_camera_cw, upright_quarter_turns
+from dataforge.datasets import msd
 from dataforge.datasets.msd import MSD_DEVICES, MsdDataset, MsdDeviceChoice
 from dataforge.euroc import TimestampedSamples, gt_trajectory
 from dataforge.logging_toolkit import TRAIL_RADIUS_UI_POINTS, GtTrajectory, ImuChannel
@@ -285,10 +286,11 @@ def test_the_g2_writes_frames_whose_dimensions_the_quarter_turn_swapped(
 ) -> None:
     """The turn reaches the encoder, not only the metadata: the mp4 itself comes out H x W.
 
-    ``--keep-raw`` leaves the per-camera clips behind, which is the only place the
-    encoded frame size is readable without decoding an rrd's video samples.
+    The per-camera clips are the only place the encoded frame size is readable
+    without decoding an rrd's video samples, so the scratch cleanup is stubbed out.
     """
-    hub: FakeHub = build_hub(tmp_path, monkeypatch, device="g2", keep_raw=True)
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, device="g2")
+    monkeypatch.setattr(msd, "remove_tree", lambda _path: None)
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
     dataset.convert(identity, source, force=False)

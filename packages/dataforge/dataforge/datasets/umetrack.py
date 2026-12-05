@@ -33,6 +33,11 @@ class UmetrackConfig(FrameLimitedConfig):
     """Convert only these layers, e.g. ``base projections`` to apply the upright turn: hand_pose and hand_mesh are world-space and
     do not change with it. None converts every layer."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (6.6 MB) and median (76 MB) of the 2,410 recordings by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("synthetic/hand_hand/training/user_08/recording_01", "real/separate_hand/training/user_26/recording_18")
+
 
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""
@@ -52,6 +57,13 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
         if unknown:
             raise ValueError(f"umetrack has no layers {sorted(unknown)}; it writes {sorted(targets)}")
         return {layer: path for layer, path in targets.items() if layer in self.config.only_layers}
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The recording's label JSON and video, and the shared index ``download`` wrote; none when ``only_layers`` leaves
+        other layers to write from them."""
+        if self.config.only_layers is not None:
+            return ()
+        return (source, source.with_suffix(".mp4"), *self.config.root.glob("umetrack_index_*.json"))
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every recording whose label and video are both present; a selected key must be."""

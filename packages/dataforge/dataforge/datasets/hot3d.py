@@ -61,6 +61,11 @@ class Hot3dAriaConfig(Hot3dConfig):
     device: ClassVar[Device] = "aria"
     """Source device."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.55 GB) and median (1.72 GB) of the 198 Aria sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("P0015_179e1b84", "P0010_573b2de6")
+
 
 @dataclass
 class Hot3dQuest3Config(Hot3dConfig):
@@ -70,6 +75,11 @@ class Hot3dQuest3Config(Hot3dConfig):
     """CLI and catalog name."""
     device: ClassVar[Device] = "quest3"
     """Source device."""
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.20 GB) and median (1.73 GB) of the 226 Quest 3 sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("P0003_cae067da", "P0017_dca3ec2e")
 
 
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):

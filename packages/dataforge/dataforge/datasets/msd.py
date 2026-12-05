@@ -1,4 +1,4 @@
-"""Monado SLAM Datasets (MSD): download-on-demand VR headset captures → a base, a gt and a sensor_metadata rrd per sequence.
+"""Monado SLAM Datasets (MSD): VR headset captures → a base, a gt and a sensor_metadata rrd per sequence.
 
 Upstream is the HuggingFace dataset ``collabora/monado-slam-datasets`` (CC-BY 4.0),
 a tree of per-sequence zip archives::
@@ -15,11 +15,11 @@ ships ``data.raw.csv`` / ``data.extra.csv`` siblings, the converter reads only
 Five invariants hold across everything below, and every one of them is a thing
 this converter would break silently rather than loudly:
 
-* **Raw is never kept.** The corpus is ~350 GB of PNG sequences, so ``discover``
-  enumerates the *remote* tree and ``convert`` fetches exactly one sequence,
-  streams its PNGs through the AV1 encoder, and deletes the archive again.
-  ``enforce_raw_budget`` caps the raw directory so a batch run cannot fill
-  the disk with leftovers from failed sequences.
+* **Raw is not kept.** The corpus is ~350 GB of PNG sequences. ``download``
+  fetches the selected sequences' archives and writes the device's listing, which
+  ``discover`` reads offline; ``convert`` reads only those local files, streams
+  each sequence's PNGs through the AV1 encoder, and names the archives as
+  ``raw_files``, so ``dataforge-convert`` deletes them once the sequence converts.
 * **One clock, no resampling.** Every csv timestamp is nanoseconds on one
   monotonic device clock (values around 1e13, not a Unix epoch). ``video_time``
   is that clock minus ``start_time_ns``, the earliest sample of any stream
@@ -53,7 +53,6 @@ layers; ``dataforge.world_up`` measures the axis its claims rest on.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,12 +60,14 @@ from typing import ClassVar
 
 import numpy as np
 import rerun.blueprint as rrb
+import serde
+import serde.json
 from huggingface_hub import HfApi, RepoFile
 from jaxtyping import Float64
 from numpy import ndarray
 from simplecv.imu_calibration import ImuCalibration
 
-from dataforge import blueprints, paths, schema, transports, writing
+from dataforge import blueprints, paths, records, schema, transports, writing
 from dataforge.archives import group_archives, open_member_reader, remove_tree, resolve_seven_zip
 from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, parse_calibration, parse_imu_noise
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
@@ -174,9 +175,14 @@ with the rest.
 """
 
 
+SMOKE_SEQUENCES: dict[MsdDeviceChoice, str] = {"index": "MIO09_short_1_updown", "g2": "MGO09_short_1_updown", "odyssey": "MOO09_short_1_updown"}
+"""Each headset's smoke sequence (``MsdConfig.smoke_sequences``)."""
+
+
+@serde.serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class MsdSource:
-    """One remote sequence as discovery found it; ``convert`` needs nothing else."""
+    """One sequence as the Hub listing names it; ``convert`` needs nothing else."""
 
     collection: str
     """Leaf name of the collection the archive sits in, e.g. ``MIO_others``; also the identity's first part."""
@@ -186,6 +192,18 @@ class MsdSource:
     """Repo-relative archive files, ``.z01``… first and the closing ``.zip`` last."""
     archive_bytes: int
     """Total download size of ``archive_paths``, from the repo listing."""
+
+
+@serde.serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class MsdListing:
+    """``<root>/M_monado_datasets/<device_dir>/sequences.json``: the device's sequences at ``revision``, as ``download`` listed
+    them on the Hub; ``discover`` reads it, so it needs no network."""
+
+    revision: str
+    """Hub commit the listing (and every archive fetched beside it) comes from."""
+    sequences: list[MsdSource]
+    """Every sequence of the device, in ``discover`` order, whether or not its archives were fetched."""
 
 
 @dataclass
@@ -200,13 +218,9 @@ class MsdConfig(DataforgeDatasetConfig):
     device: MsdDeviceChoice = "index"
     """Headset to work on; also the catalog dataset (``msd-<device>``)."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "msd")
-    """Per-sequence scratch for archives, extractions and temp mp4s, on fast storage with room for one sequence's
-    archives; every byte written here is deleted again after the sequence unless ``keep_raw``."""
-    keep_raw: bool = False
-    """Keep the fetched archive and the encoded mp4s instead of deleting them."""
-    raw_budget_gb: float = 50.0
-    """Cap on what ``root`` may hold. A sequence whose archives alone exceed it is
-    processed anyway with a warning; leftovers that would breach it are an error."""
+    """Raw tree: the listing, the calibration and the selected sequences' archives that ``download`` fetched, plus each
+    sequence's extractions and temp mp4s under ``work/`` while it converts. ``dataforge-convert`` deletes a converted
+    sequence's archives unless ``--keep-raw``."""
     revision: str = REVISION
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
@@ -218,6 +232,12 @@ class MsdConfig(DataforgeDatasetConfig):
     def name(self) -> str:
         """Catalog dataset and identity ``dataset`` part: one per device layout."""
         return f"{self.command}-{self.device}"
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """One sequence of the chosen headset: its smallest archive (Index 100 MB, G2 78 MB, Odyssey+ 50 MB by the Hub listing
+        ``discover`` reads, 2026-11-30)."""
+        return (SMOKE_SEQUENCES[self.device],)
 
 
 def list_collection_files(repo_id: str, collection_path: str, revision: str) -> list[tuple[str, int]]:
@@ -291,7 +311,7 @@ class SequencePaths:
     archives: tuple[Path, ...]
     """Local archive volume paths, parts first and the closing ``.zip`` last."""
     work_dir: Path
-    """Scratch directory for the encoded mp4s and any extraction; deleted unless ``--keep-raw``."""
+    """Scratch directory for the encoded mp4s and any extraction; deleted after the sequence, converted or not."""
     target: Path
     """Final base-layer rrd path."""
     gt_target: Path
@@ -310,30 +330,56 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         super().__init__(config)
         self.device: MsdDevice = MSD_DEVICES[config.device]
 
-    def discover(self) -> list[tuple[SequenceIdentity, MsdSource]]:
-        """Enumerate the **remote** tree: raw archives never stay on disk to walk.
+    download_selects = True
+    """``download()`` fetches the archives of the selected sequences, every sequence of the device when unset."""
+
+    @property
+    def listing_path(self) -> Path:
+        """Where ``download`` writes the device's ``MsdListing``."""
+        return self.config.root / REPO_ROOT / self.device.hf_dir / "sequences.json"
+
+    def identity(self, source: MsdSource) -> SequenceIdentity:
+        """The sequence's identity: ``<collection leaf>/<sequence>`` within the device's dataset."""
+        return SequenceIdentity(dataset=self.config.name, parts=(source.collection, source.sequence))
+
+    def list_hub(self) -> list[MsdSource]:
+        """Enumerate the device's sequences on the Hub at the pinned revision.
 
         Collections are listed in the device's declared order and sequences
         sorted within each, so the same repo revision always yields the same list.
         """
-        pairs: list[tuple[SequenceIdentity, MsdSource]] = []
+        sources: list[MsdSource] = []
         for collection in self.device.collections:
             collection_path: str = f"{REPO_ROOT}/{self.device.hf_dir}/{collection}"
             entries: list[tuple[str, int]] = list_collection_files(REPO_ID, collection_path, revision=self.config.revision)
             leaf: str = collection.rsplit("/", 1)[-1]
             for stem, volumes in group_archives(entries).items():
-                pairs.append(
-                    (
-                        SequenceIdentity(dataset=self.config.name, parts=(leaf, stem)),
-                        MsdSource(
-                            collection=leaf,
-                            sequence=stem,
-                            archive_paths=tuple(path for path, _ in volumes),
-                            archive_bytes=sum(size for _, size in volumes),
-                        ),
+                sources.append(
+                    MsdSource(
+                        collection=leaf,
+                        sequence=stem,
+                        archive_paths=tuple(path for path, _ in volumes),
+                        archive_bytes=sum(size for _, size in volumes),
                     )
                 )
-        return pairs
+        return sources
+
+    def discover(self) -> list[tuple[SequenceIdentity, MsdSource]]:
+        """Every sequence of the device, read from the listing ``download`` wrote: no network.
+
+        A listing of another revision is refused: the archives beside it are that revision's, and the rrd would record
+        the wrong tree.
+        """
+        path: Path = self.listing_path
+        if not path.is_file():
+            raise FileNotFoundError(f"no sequence listing at {path}: run `dataforge-download msd --device {self.config.device}` first")
+        listing: MsdListing = records.read_json(path, MsdListing)
+        if listing.revision != self.config.revision:
+            raise ValueError(
+                f"{path} lists revision {listing.revision}, not {self.config.revision}: "
+                f"run `dataforge-download msd --device {self.config.device} --revision {self.config.revision}` again"
+            )
+        return [(self.identity(source), source) for source in listing.sequences]
 
     def default_blueprint(self) -> rrb.Blueprint:
         """Device-wide layout: every sequence of one headset has the same sensors."""
@@ -348,45 +394,38 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         """Repo-relative path of the device's basalt calibration."""
         return f"{REPO_ROOT}/{self.device.hf_dir}/extras/calibration.json"
 
-    def fetch_calibration(self) -> Path:
-        """Fetch the device's ``calibration.json`` into ``root`` and return where it landed.
-
-        The one place the calibration is pulled from the hub: ``download`` calls
-        it to have the file up front, and ``calibration_file()`` calls it when a
-        ``convert`` runs against a scratch dir that ``download`` never touched.
-        """
-        transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
-        return self.config.root / self.calibration_path
-
-    def calibration_file(self) -> Path:
-        """The device's ``calibration.json`` under ``root``, fetched first if ``download`` was skipped."""
+    def calibration_file(self, identity: SequenceIdentity) -> Path:
+        """The device's ``calibration.json`` under ``root``, which ``download`` fetched; refused, naming that download, if missing."""
         local_path: Path = self.config.root / self.calibration_path
-        return local_path if local_path.is_file() else self.fetch_calibration()
+        if not local_path.is_file():
+            raise FileNotFoundError(f"no calibration at {local_path}: run {self.download_command(identity)} first")
+        return local_path
+
+    def download_command(self, identity: SequenceIdentity) -> str:
+        """The ``dataforge-download`` call that fetches this sequence's raw files and the device's calibration."""
+        return f"`dataforge-download msd --device {self.config.device} --sequences {identity.sequence_key}`"
 
     def imu_noise(self, path: Path, data: bytes) -> ImuCalibration:
         """The headset IMU's noise model from ``data``, the bytes of its ``calibration.json`` at ``path``."""
         return parse_imu_noise(data, origin=str(path), label=f"MSD {self.config.device}: basalt {self.calibration_path}")
 
     def download(self) -> None:
-        """Fetch the calibration, prove the machine can encode, and print the plan.
+        """List the device on the Hub, write that listing, then fetch the calibration and the selected sequences' archives.
 
-        Deliberately **not** a bulk fetch: the corpus is hundreds of gigabytes of
-        PNG archives and ``convert`` pulls one sequence at a time, so the only
-        thing worth having up front is the few-kilobyte calibration. The NVENC
-        check is here because a machine that cannot encode AV1 should find out
-        now rather than after the first multi-gigabyte download.
+        No selection fetches every sequence of the device. The listing always names every sequence, so ``discover``
+        (and with it ``convert``) runs offline from ``root``. A volume set already complete on disk (by the listed size)
+        is not fetched again; the Hub fetch checks what it transfers.
         """
-        local_calibration: Path = self.fetch_calibration()
-        require_av1_nvenc(resolve_ffmpeg())
-        discovered: list[tuple[SequenceIdentity, MsdSource]] = self.discover()
-        per_collection: dict[str, list[MsdSource]] = {}
-        for _, source in discovered:
-            per_collection.setdefault(source.collection, []).append(source)
-        total_bytes: int = sum(source.archive_bytes for _, source in discovered)
-        print(f"{self.config.name}: {len(discovered)} sequence(s), {total_bytes / 1e9:.1f} GB of archives to stream through convert")
-        for collection, sources in per_collection.items():
-            print(f"  {collection}: {len(sources)} sequence(s), {sum(source.archive_bytes for source in sources) / 1e9:.1f} GB")
-        print(f"  calibration → {local_calibration}; archives are fetched and deleted one sequence at a time")
+        listed: list[tuple[SequenceIdentity, MsdSource]] = [(self.identity(source), source) for source in self.list_hub()]
+        selected: list[tuple[SequenceIdentity, MsdSource]] = self.select(listed)
+        with writing.atomic_write(self.listing_path) as staged:
+            staged.write_text(serde.json.to_json(MsdListing(revision=self.config.revision, sequences=[source for _, source in listed])))
+        transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
+        total_bytes: int = sum(source.archive_bytes for _, source in selected)
+        print(f"{self.config.name}: {len(selected)} of {len(listed)} sequence(s), {total_bytes / 1e9:.1f} GB of archives → {self.config.root}")
+        for identity, source in selected:
+            self.fetch_archives(source, self.sequence_paths(identity, source).archives)
+        print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
 
     def sequence_paths(self, identity: SequenceIdentity, source: MsdSource) -> SequencePaths:
         """Everywhere this sequence's conversion touches disk, worked out in one place."""
@@ -400,118 +439,32 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
         )
 
-    def prefetch_next(self, identity: SequenceIdentity, source: MsdSource, *, current_source: MsdSource, force: bool) -> None:
-        """Fetch pending base archives only when scratch space permits, reserving both sequences' archives."""
-        locations: SequencePaths = self.sequence_paths(identity, source)
-        if writing.should_skip(locations.target, force=force) or source.archive_bytes <= 0:
-            return
-        own: set[Path] = set(locations.archives)
-        current: set[Path] = {self.config.root / name for name in current_source.archive_paths}
-        occupied: int = 0
-        current_bytes: int = 0
-        for directory, subdirectories, names in os.walk(self.config.root):
-            here: Path = Path(directory)
-            if here in (self.config.root / ".cache", self.config.root / "work"):
-                subdirectories.clear()
-                continue
-            for name in names:
-                path: Path = here / name
-                try:
-                    size: int = path.stat().st_size
-                except FileNotFoundError:  # The current conversion owns deletion.
-                    continue
-                if path in current:
-                    current_bytes += size
-                elif path not in own:
-                    occupied += size
-        reserved: int = max(current_bytes, current_source.archive_bytes)
-        if occupied + reserved + source.archive_bytes > int(self.config.raw_budget_gb * 1e9):
-            return
-        self.fetch_archives(source, locations.archives)
+    def raw_files(self, identity: SequenceIdentity, source: MsdSource) -> tuple[Path, ...]:
+        """The sequence's archive volumes. The calibration stays: the sensor_metadata layer rebuilds from it."""
+        return self.sequence_paths(identity, source).archives
 
     def fetch_archives(self, source: MsdSource, archives: Sequence[Path]) -> None:
-        """Reuse complete archives; the Hub still resumes incomplete volumes."""
+        """Fetch one sequence's volumes unless all are on disk at the listed size; the Hub resumes incomplete ones."""
         if all(path.is_file() for path in archives) and sum(path.stat().st_size for path in archives) == source.archive_bytes:
             return
         transports.hf_fetch(REPO_ID, allow_patterns=list(source.archive_paths), local_dir=self.config.root, revision=self.config.revision)
 
-    def enforce_raw_budget(self, source: MsdSource, archives: Sequence[Path]) -> None:
-        """Refuse to fetch when ``root`` plus this sequence would breach the budget.
-
-        The cap covers this sequence's archives **plus** whatever else is already
-        in ``root``. Two things ride on top of it and are not counted: the active
-        cameras' extracted PNGs (split archives only, bounded by DATAFORGE_NVENC_SLOTS) and the temp mp4s, both of
-        which live in ``work/`` for the length of one sequence.
-
-        A sequence whose archives *alone* exceed the budget (the Index and G2 long
-        sessions) is an accepted exception and only warns — there is no smaller
-        unit to convert — but its leftovers are still tallied, because leftovers
-        that breach the cap on their own are an error whatever is being fetched.
-        HuggingFace's own bookkeeping under ``root/.cache`` (including resumable
-        ``.incomplete`` blobs) is excluded: it is not a leftover anyone should delete.
-
-        Args:
-            source: Sequence about to be fetched.
-            archives: Its local volume paths, excluded from the on-disk tally so
-                a retry of an already-downloaded sequence is not double-counted.
-
-        Raises:
-            RuntimeError: What is in ``root`` would push the fetch over the budget.
-        """
-        budget_bytes: int = int(self.config.raw_budget_gb * 1e9)
-        oversized: bool = source.archive_bytes > budget_bytes
-        if oversized:
-            print(
-                f"  warning: {source.sequence} needs {source.archive_bytes / 1e9:.1f} GB of archives, above the "
-                f"{self.config.raw_budget_gb:g} GB raw budget; converting it anyway as an accepted exception"
-            )
-        if not self.config.root.is_dir():
-            return
-
-        # One walk, one stat per file: this runs before every fetch, and a scratch
-        # dir mid-batch holds a whole sequence's PNGs.
-        cache_dir: Path = self.config.root / ".cache"
-        own: set[Path] = set(archives)
-        leftovers: list[tuple[Path, int]] = []
-        for directory, subdirectories, names in os.walk(self.config.root):
-            here: Path = Path(directory)
-            if here == cache_dir:
-                subdirectories.clear()
-                continue
-            for name in names:
-                path: Path = here / name
-                if path not in own:
-                    leftovers.append((path, os.stat(path).st_size))
-        occupied: int = sum(size for _, size in leftovers)
-        # An oversized sequence has already been waved through, so only its
-        # leftovers are still weighed against the cap.
-        needed: int = 0 if oversized else source.archive_bytes
-        if occupied + needed <= budget_bytes:
-            return
-        biggest: list[tuple[Path, int]] = sorted(leftovers, key=lambda entry: entry[1], reverse=True)[:3]
-        named: str = ", ".join(f"{path.relative_to(self.config.root)} ({size / 1e9:.2f} GB)" for path, size in biggest)
-        raise RuntimeError(
-            f"{self.config.root} already holds {occupied / 1e9:.2f} GB of leftovers and {source.sequence} needs "
-            f"{source.archive_bytes / 1e9:.2f} GB more, over the {self.config.raw_budget_gb:g} GB raw budget. "
-            f"Delete the leftovers of an earlier failed sequence first: {named}"
-        )
-
     def convert(self, identity: SequenceIdentity, source: MsdSource, *, force: bool) -> Path:
-        """Write whichever of the three layers is missing, fetching the archive only if base needs it.
+        """Write whichever of the three layers is missing, reading the downloaded archive only if base needs it.
 
-        Per README#the-layer-rule the **base** layer is the only step that needs
-        the archive: it is a faithful conversion of the raw sequence, and once it
-        is published the multi-gigabyte source is deleted. What the **gt** layer
-        needs then is a ~1 kHz csv, so that one member is kept verbatim as a
-        sidecar and gt is rebuilt from it plus the base rrd — no network, no
-        encode, seconds instead of an hour. The **sensor_metadata** layer (the IMU
-        noise model and its zero time shift) needs only the device's few-kilobyte
-        ``calibration.json``. Three cases follow:
+        Nothing is fetched here: every input is a local file ``download`` left in ``root``. Per README#the-layer-rule
+        the **base** layer is the only step that needs the archive: it is a faithful conversion of the raw sequence,
+        and once it is published ``dataforge-convert`` deletes the multi-gigabyte source (``raw_files``). What the
+        **gt** layer needs then is a ~1 kHz csv, so that one member is kept verbatim as a sidecar and gt is rebuilt
+        from it plus the base rrd — no archive, no encode, seconds instead of an hour. The **sensor_metadata** layer
+        (the IMU noise model and its zero time shift) needs only the device's few-kilobyte ``calibration.json``.
+        Three cases follow:
 
         * all three rrds exist → nothing to do.
         * base exists, and gt exists or its sidecar does → rebuild whichever of gt
           and sensor_metadata is missing, with no archive.
-        * anything else → fetch, encode, and stage all four files.
+        * anything else → read the archive, encode, and stage all four files; a
+          missing archive is refused with the ``dataforge-download`` to run.
 
         A full conversion stages base, gt, the sidecar and sensor_metadata in temp
         files and publishes them back to back, so a corpus never holds a base rrd
@@ -519,9 +472,9 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         server may hold the current file open. ``--force`` bypasses the skip
         checks and nothing else.
 
-        Failure keeps the archive (a retry then skips the multi-gigabyte
-        download) but removes the mp4s and any extraction directory, so the next
-        attempt starts from a clean scratch dir. Nothing outside ``root`` is ever
+        The mp4s and any extraction directory are removed whether the base is
+        written or not, so the next attempt starts from a clean scratch dir; the
+        archive itself is never deleted here. Nothing outside ``root`` is ever
         deleted.
 
         Returns:
@@ -547,31 +500,27 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                 )
             if not metadata_done:
                 with writing.atomic_write(locations.metadata_target) as staged_metadata:
-                    calibration: Path = self.calibration_file()
+                    calibration: Path = self.calibration_file(identity)
                     write_sensor_metadata_layer(identity, staged_metadata, self.imu_noise(calibration, calibration.read_bytes()))
                 print(f"rebuilt sensor_metadata {identity.sequence_key} → {locations.metadata_target} (from the calibration, no archive)")
             return locations.target
         if base_done:
-            print(f"  {locations.target} exists but {locations.sidecar} does not, so gt cannot be rebuilt from it; fetching the archive again")
+            print(f"  {locations.target} exists but {locations.sidecar} does not, so gt cannot be rebuilt from it; reading the archive again")
 
         # A machine that cannot encode AV1, or cannot unpack a volume set, should
-        # find out in a second rather than after a multi-gigabyte download.
+        # find out in a second rather than after an hour of extraction.
         require_av1_nvenc(resolve_ffmpeg())
         if len(locations.archives) > 1:
             resolve_seven_zip()
-        self.enforce_raw_budget(source, locations.archives)
-        # One read of the calibration for the cameras and the IMU; an invalid block fails here, not after an hour of fetch and encode.
-        calibration: Path = self.calibration_file()
+        missing: list[Path] = [archive for archive in locations.archives if not archive.is_file()]
+        if missing:
+            raise FileNotFoundError(f"{', '.join(map(str, missing))} not on disk: run {self.download_command(identity)} first")
+        # One read of the calibration for the cameras and the IMU; an invalid block fails here, not after an hour of encode.
+        calibration: Path = self.calibration_file(identity)
         calibration_bytes: bytes = calibration.read_bytes()
         cameras: tuple[CalibratedCamera, ...] = parse_calibration(calibration_bytes.decode(), origin=str(calibration), expected_cameras=self.device.num_cameras)
         noise: ImuCalibration = self.imu_noise(calibration, calibration_bytes)
         self.warn_on_follow_frame(cameras)
-
-        on_disk: int = sum(1 for archive in locations.archives if archive.is_file())
-        if on_disk:
-            print(f"  {on_disk}/{len(locations.archives)} archive volume(s) already in {self.config.root}; the fetch only verifies them")
-        with self.timer.stage("fetch"):
-            self.fetch_archives(source, locations.archives)
 
         locations.work_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -610,17 +559,10 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                 write_sensor_metadata_layer(identity, staged_metadata, noise)
         except BaseException:
             remove_tree(locations.work_dir)
-            retained: int = sum(archive.stat().st_size for archive in locations.archives if archive.is_file())
-            print(f"  kept {retained / 1e9:.2f} GB of archives in {self.config.root} so a retry skips the download")
+            print(f"  kept the archive volume(s) in {self.config.root} for a retry")
             raise
         self.warn_on_world_up(source, written.measured)
-
-        if self.config.keep_raw:
-            print(f"  keeping raw: {len(locations.archives)} archive volume(s) and the mp4s in {locations.work_dir}")
-        else:
-            remove_tree(locations.work_dir)
-            for archive in locations.archives:
-                archive.unlink(missing_ok=True)
+        remove_tree(locations.work_dir)
         print(
             f"done {identity.sequence_key} → {locations.target} + {locations.gt_target} + {locations.metadata_target} + {locations.sidecar} "
             f"({self.device.num_cameras} cameras, {streams.num_frames} frames, {written.num_poses} gt poses, "
@@ -635,7 +577,7 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         follow eye, so a calibration disagreeing is news rather than a reason to
         re-aim one rrd. Split from the world-up check because the two rest on
         different inputs — this one needs only the calibration, so it runs before
-        the fetch, while the measurement needs a written base layer.
+        the archive is read, while the measurement needs a written base layer.
         See ``MSD_DEVICES``.
         """
         # The declared axes are rounded to three decimals and so are a hair short of
