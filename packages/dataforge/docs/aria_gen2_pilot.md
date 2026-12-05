@@ -237,19 +237,13 @@ Pixel evidence (headless viewer 0.38.1, the three layer files of one sample
 recording streamed into one recording, prod-env output at 6f45e78e). The hand
 projections sit on the hands in the RGB and SLAM panes:
 
-- play_0, t = 5197.662 s, default layout: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-default.png
-- play_0 camera-rgb pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-camera-rgb.png
-- play_0 slam-front-left pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-play_0-sample-slam-front-left.png
-- eat_2, t = 2815.018 s, default layout: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-default.png
-- eat_2 camera-rgb pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-camera-rgb.png
-- eat_2 slam-front-left pane: https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-eat_2-sample-slam-front-left.png
-- clean_0 before MPS starts (1200.2 s) and after the last pose (1530.12 s), rig hidden:
-  https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-clean_0-fix2-before-tracking.png,
-  https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/aria_gen2_pilot-clean_0-fix2-after-tracking.png
+- play_0, t = 5197.662 s: the default layout, the camera-rgb pane and the slam-front-left pane.
+- eat_2, t = 2815.018 s: the same three views.
+- clean_0 before MPS starts (1200.2 s) and after the last pose (1530.12 s), rig hidden.
 
 ## Timing
 
-Baseline, 2026-09-25 on pablo-dl-server. Both sides ran in their prod envs on
+Baseline, 2026-09-25. Both sides ran in their prod envs on
 local copies of the same raw files, one at a time under the shared GPU lock.
 simplecv = `preprocess_aria_gen2_pilot.py` (VRS → AV1 mp4) + `batch_raw_to_rrd.py
 aria-gen2`, wall time including two pixi start-ups. dataforge = the convert
@@ -292,7 +286,7 @@ Sample conversions (prod env, same converter, GPU lock):
 
 Every layer file reads back (one recording per file, chunks and rows > 0).
 
-### Projections after the SDK replacement (2026-09-26, pablo-dl-server, prod env)
+### Projections after the SDK replacement (2026-09-26, prod env)
 
 `project_to_calibration` now calls simplecv's `fisheye624.project` instead of
 projectaria-tools' per-point `project` (bit-identical output). Re-timed on the parity

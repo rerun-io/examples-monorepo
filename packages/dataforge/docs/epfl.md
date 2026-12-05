@@ -116,7 +116,7 @@ Parity of the written rrds against the simplecv reference on both iteration sess
 
 ## Timing
 
-Iteration sessions, prod environments, pablo-dl-server, 2026-09-25, both converters run under the GPU lock on the same local inputs (pose CSVs copied to local disk, the local AV1 mirror). Times are each converter's own in-process total (`timing/convert.jsonl` for dataforge, simplecv's "Total time taken"); with process start-up the walls are 50.9/55.6 s (dataforge) and 34.3/33.5 s (simplecv).
+Iteration sessions, prod environments, 2026-09-25, both converters run under the GPU lock on the same local inputs (pose CSVs copied to local disk, the local AV1 mirror). Times are each converter's own in-process total (`timing/convert.jsonl` for dataforge, simplecv's "Total time taken"); with process start-up the walls are 50.9/55.6 s (dataforge) and 34.3/33.5 s (simplecv).
 
 | session | capture | dataforge total | dataforge s / capture-min | dataforge without body_mesh | simplecv total | simplecv s / capture-min |
 |---|---|---|---|---|---|---|

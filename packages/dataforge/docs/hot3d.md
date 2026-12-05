@@ -48,7 +48,7 @@ Raw gyro/accel values are retained without rectification.
 ## Get the raw data
 
 The release is fetched from Meta's CDN with the signed URL files you
-download (after accepting the licence) from
+download from
 <https://www.projectaria.com/datasets/hot3D/>: `Hot3DAria_download_urls*.json`,
 `Hot3DQuest_download_urls*.json` and `Hot3DAssets_download_urls*.json`. The links
 expire about three weeks after issue; `download()` stops with that message before
@@ -69,7 +69,7 @@ pixi run -e dataforge dataforge-download hot3d-aria --url-file $U/Hot3DAria_down
 
 Per sequence, `download()` fetches only what the converter reads: `main_vrs`
 (saved as `recording.vrs`), `ground_truth.zip` and `hand_data.zip`. It extracts
-the members the converter reads (not `box2d_*.csv` or `license.txt`) and then
+the members the converter reads (not `box2d_*.csv`) and then
 removes the zip. The preview mp4 and every MPS archive are skipped. Once, for both
 devices, it fetches `assets.zip` and extracts the 33 GLBs, then `instance.json`
 last, so `instance.json` marks a finished extraction. A lock on `assets/.lock`
@@ -315,18 +315,14 @@ tests on the staged captures (`dataforge-dev gate`).
 
 Pixel evidence (headless Rerun 0.38.1, all six layers, default blueprint), from the local sample files:
 
-- Aria `P0001_550ea2ac` frame 2093: [full](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-default-blueprint.png),
-  [RGB pane zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-rgb-projections-zoom.png),
-  [SLAM-left zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-aria-sample-P0001_550ea2ac-f2093-slam-left-zoom.png).
-- Quest 3 `P0002_273c2819` frame 1722: [full](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-default-blueprint.png),
-  [left pane zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-left-projections-zoom.png),
-  [3D zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/hot3d-quest3-sample-P0002_273c2819-f1722-3d-zoom.png).
+- Aria `P0001_550ea2ac` frame 2093: the full window, the RGB pane and the SLAM-left pane.
+- Quest 3 `P0002_273c2819` frame 1722: the full window, the left pane and the 3D view.
 
 In every camera pane `coco133_uv_projected` sits on both hands.
 
 ## Parity with simplecv
 
-Measured 2026-09-25 on pablo-dl-server: simplecv `main` @ 34ee7f4c against this converter
+Measured 2026-09-25: simplecv `main` @ 34ee7f4c against this converter
 (`1+fb2576abcf9d`, prod env) on Aria `P0001_4bf4e21a` and Quest 3 `P0002_5a9cfa51`. The reference is
 simplecv's own rrds; a fresh simplecv run on local copies reproduces them (identical stamps and
 NaN pattern, keypoints within 2.4e-7 m). Full report and scripts:
@@ -352,7 +348,7 @@ appends `<output_root>/timing/convert.jsonl`. Registration uses
 `<output_root>/timing/register.jsonl`. Read with `load_records` and `ConvertRecord` /
 `RegisterRecord`.
 
-### Baseline against simplecv (2026-09-25, pablo-dl-server, AV1 NVENC)
+### Baseline against simplecv (2026-09-25, AV1 NVENC)
 
 Both run in their prod envs on local copies of the same raw files, one at a time under the shared
 GPU lock. simplecv = `preprocess_hot3d.py` (VRS → AV1 mp4) + `batch_raw_to_rrd.py hot3d`, wall
@@ -365,7 +361,7 @@ dataforge = the convert record's `total_s` for all six layers.
 | hot3d-quest3__P0002_5a9cfa51 | 121.6 | 12.1 | 6.0 | 7.3 | 3.6 | 4.3 | 140 / 191 MB |
 
 **Soft gate: met** after the TurboJPEG decode path (dataforge rows above; all six layers,
-prod env, pablo-dl-server, 2026-09-25). Before it, dataforge took 17.9 s (17.7 s/capture-min,
+prod env, 2026-09-25). Before it, dataforge took 17.9 s (17.7 s/capture-min,
 transcode 12.9 s) on Aria and 17.4 s (8.6, transcode 14.3 s) on Quest 3: every JPEG went through
 projectaria-tools to an RGB/gray array (Aria RGB alone: 7.3 s for 1827 frames; one Quest camera:
 5.5 s for 3650 frames) before ffmpeg rotated it. Now the raw JPEG blocks come straight from the
@@ -374,7 +370,7 @@ frames/s; Quest camera 630 → 4,700 frames/s, CPU only). ffmpeg still rotates: 
 NumPy measured slower (0.21 vs 0.17 s per 100 RGB frames). dataforge also writes more than simplecv:
 hand meshes (0.7–1.5 s), projections (1.0–2.1 s), IMU, objects.
 
-### Projections after the SDK replacement (2026-09-26, pablo-dl-server, prod env)
+### Projections after the SDK replacement (2026-09-26, prod env)
 
 `project_to_calibration` now calls simplecv's `fisheye624.project` instead of
 projectaria-tools' `project` (bit-identical output). `write:projections` on the parity

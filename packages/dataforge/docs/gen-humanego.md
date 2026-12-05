@@ -208,7 +208,7 @@ for i in 0 1 2 3 4 5 6 7; do              # one transient user unit per shard, e
   pixi run -e dataforge --frozen dataforge-convert gen-humanego \
     --budget-tb 1.0 --shard-index $i --num-shards 8
 done
-pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://dgx-spark:51235 --catalog-name dataforge-gen-humanego-subset gen-humanego
+pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog-url> --catalog-name dataforge-gen-humanego-subset gen-humanego
 ```
 
 - Each worker fetches one MCAP (the next in the background) into the scratch root with `local_dir`, so the
@@ -220,11 +220,11 @@ pixi run -e dataforge --frozen dataforge-register --catalog-url rerun+http://dgx
 
 ## Timing and size
 
-Smoke, pablo-dl-server, prod environment, idle host: 0.25 s of conversion per second of capture; depth decoding
+Smoke, prod environment, idle host: 0.25 s of conversion per second of capture; depth decoding
 is 60 % of it. A 179 s episode (1.59 GB MCAP) writes base 559 MB, depth 1.70 GB, hand_mesh 102 MB, pose 15 MB,
 projections 12 MB and a 0.1 GB sidecar in 45 s.
 
-The subset run, 2026-11-07, 8 workers on pablo-dl-server shared with other jobs (BLAS limited to 2 threads per
+The subset run, 2026-11-07, 8 workers on a host shared with other jobs (BLAS limited to 2 threads per
 worker; without that limit the MANO check ran 20 times slower):
 
 | | |

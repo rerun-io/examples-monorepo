@@ -154,7 +154,7 @@ template-variant, marker and mask tests above).
 
 ## Timing
 
-Full run (2026-10-11, pablo-dl-server, RTX 5090, prod env, `d46e20e3`, the release read in place from the NAS, rrds written to
+Full run (2026-10-11, RTX 5090, prod env, `d46e20e3`, the release read in place from the NAS, rrds written to
 local disk and shipped afterwards): all 251 sequences, 0 failed, 108 min of capture in 154 min of conversion; 220 GB of release
 files became 77 GB of rrds (2.9×). Each sequence's total is its in-process time in `timing/convert.jsonl`.
 

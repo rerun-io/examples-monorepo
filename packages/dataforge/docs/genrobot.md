@@ -194,7 +194,7 @@ Not applicable (see above). Pixel evidence for the conventions is in the PR.
 ## Timing
 
 Read `<output_root>/timing/convert.jsonl` with `load_records(path, ConvertRecord)`.
-On pablo-dl-server, prod environment, 2026-10-23:
+Prod environment, 2026-10-23:
 
 | Episode | Capture | MCAP | Fetch | Convert (all layers) | Output |
 | --- | --- | --- | --- | --- | --- |

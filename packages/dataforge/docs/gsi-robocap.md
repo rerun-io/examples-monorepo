@@ -123,7 +123,7 @@ the rotations at the mid level of detail; the mesh is posed again at XLO (134 ve
 - `joint_error_mm`: mean distance of SOMA-X's joints at MANO's 21 to GSI's `keypoints3d`, after removing each joint's
   constant offset in its bone's frame: the rigs place the wrist and knuckles 10-25 mm apart on every frame of a good
   fit. A frame over 5 mm is counted as flagged; it does not gate the mesh.
-- Ten random episodes (pablo-dl-server, RTX 5090): fit error 1.0-2.1 mm median per hand, worst frame 2.7 mm, every
+- Ten random episodes (RTX 5090): fit error 1.0-2.1 mm median per hand, worst frame 2.7 mm, every
   frame trusted; joint error 0.2-0.7 mm median per hand, worst 1.5 mm, none flagged; XLO vertices 0.6 mm from the MANO
   surface (median per frame).
 
@@ -156,7 +156,7 @@ Not applicable.
 
 ## Timing
 
-pablo-dl-server (32 cores, RTX 5090, 10 GbE to the NAS SSD over NFS, a shared host), 100 random episodes (9.52 GB, 45.5
+One host (32 cores, RTX 5090, 10 GbE to the NAS SSD over NFS, a shared host), 100 random episodes (9.52 GB, 45.5
 min of video), wall time per command including its ~3 s of imports:
 
 | Step | Before | After | What changed | Limit now |

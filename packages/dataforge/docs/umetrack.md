@@ -97,7 +97,7 @@ Pinholes use shipped fx/fy/cx/cy over the distorted source image. The canonical 
 
 Camera panes show only their video and derived lens-model projections. They exclude 3D hands and meshes because Rerun 0.38.1’s distortion-free Pinhole would misplace that content on the fisheye image. Each camera uses its own full FishEye62 calibration. The default blueprint retains the 3D orbital view and four ego panes; table cards use the same pane contents for cam0 beside the hands.
 
-Real and synthetic projections were checked against the video pixels: real `hand_hand/training/user_01/recording_14` frame 225 ([cam01 zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/umetrack-sample-real-u01r14-f225-cam01-projections-zoom.png)) and synthetic `hand_hand/training/user_03/recording_11` frame 168 ([cam02 zoom](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/umetrack-sample-synthetic-u03r11-f168-cam02-projections-zoom.png)). The projections layer has converted bit-identically since. Synthetic projections use `k5 = k6 = 0`, as explained above.
+Real and synthetic projections were checked against the video pixels: real `hand_hand/training/user_01/recording_14` frame 225 (cam01) and synthetic `hand_hand/training/user_03/recording_11` frame 168 (cam02). The projections layer has converted bit-identically since. Synthetic projections use `k5 = k6 = 0`, as explained above.
 
 ## Differences from simplecv
 
@@ -132,7 +132,7 @@ Intrinsics and all eight lens coefficients are equal. The static camera extrinsi
 
 ## Timing
 
-Measured on pablo-dl-server (RTX 5090, NVENC) on 2026-09-25, in the prod environments, from local copies. The numbers are seconds of processing per minute of capture.
+Measured on an RTX 5090 host (NVENC) on 2026-09-25, in the prod environments, from local copies. The numbers are seconds of processing per minute of capture.
 
 | Recording | Capture | dataforge `convert` | simplecv split + convert | dataforge s/min | simplecv s/min |
 | --- | --- | --- | --- | --- | --- |

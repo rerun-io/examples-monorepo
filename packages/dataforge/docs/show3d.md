@@ -236,7 +236,7 @@ hold a slot but do not retry. Slots are released on success and failure.
 
 ## Timing
 
-Measured 2026-09-26 on pablo-dl-server (RTX 5090), prod environment,
+Measured 2026-09-26 on an RTX 5090 host, prod environment,
 `exoego/show3d-v2`: 12 scenes (10 train, including 5 object scenes, and 2 test),
 30–40 s captures, 10 cameras. Mean conversion time was 10.3 s/scene, down from
 about 40 s (about 24 s sequential fetch and 11–14 s CPU-decode transcode).
@@ -424,8 +424,8 @@ altering source poses.
 
 Pixel evidence from Rerun 0.37.0, headless Vulkan llvmpipe, with all seven layers merged:
 
-- [Birdhouse, frame 801](https://pablos-4800gt.ilish-ruler.ts.net:8768/show3d/pr4/birdhouse-all-layers-f4.png)
-- [Keyboard, frame 117](https://pablos-4800gt.ilish-ruler.ts.net:8768/show3d/pr4/keyboard-all-layers-f1.png)
+- Birdhouse, frame 801.
+- Keyboard, frame 117.
 
 These snapshots show the camera images, projected skeletons, translucent hand
 meshes, object meshes, and instruction pane together.
@@ -458,7 +458,7 @@ A mapped alias without object poses also produces no mesh layer.
 
 Rerun rejects glTF files that require `KHR_texture_transform`; see
 [`strip_texture_transform`](../dataforge/objects.py) for the version and dated
-verification evidence, and the [driver pixels](https://pablos-4800gt.ilish-ruler.ts.net:8768/exoego-migration/evidence/foundation-glb-texture-transform-0381.png).
+verification evidence.
 Download therefore strips `KHR_texture_transform` from
 `extensionsUsed`/`extensionsRequired` and from material texture infos once,
 writing `stripped/obj_XXXXXX.glb` atomically and deleting the raw GLB.
