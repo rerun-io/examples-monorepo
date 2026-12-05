@@ -24,7 +24,7 @@ from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from torch import Tensor
 
-from handtrack.data.label_fields import LabelColumns, LabelRows, hand_trust, mesh_rows, world_from_rig
+from handtrack.data.label_fields import LabelColumns, LabelRows, hand_trust
 from handtrack.labels.coco2d import counted_keypoints, hand_keypoints
 
 BoxSource: TypeAlias = Literal["keypoints", "mesh"]
@@ -126,26 +126,16 @@ def box_row_labels(cameras: tuple[str, ...], columns: LabelColumns, rows: LabelR
 def mesh_box_labels(cameras: tuple[str, ...], columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
                     ) -> tuple[Bool[Tensor, "k c 2 21"], Float32[Tensor, "k c 2 4"], Bool[Tensor, "k 2"]]:
     """Keypoints hidden by the other hand's mesh, mesh boxes (vertices in front of the camera, clipped to its image) and per-hand mesh
-    trust (a whole finite mesh and a rig pose), as ``rerun_source._mesh_labels`` with boxes for circles."""
-    from handtrack.data.catalog import _generic_model
-    from handtrack.data.keynet_rerun import coco3d_rig, coco_landmarks, palm_coefficients
-    from handtrack.data.mesh_views import hidden_by_other_hand, to_cameras
+    trust (``rerun_source.mesh_in_cameras``)."""
+    from handtrack.data.rerun_source import mesh_in_cameras
     from handtrack.geometry.camera import in_front, project
 
-    rig, _ = coco3d_rig(statics, cameras, "detector boxes")
-    pose: Float32[Tensor, "k 4 4"] = torch.from_numpy(world_from_rig(rows, columns))
-    posed: Bool[Tensor, "k"] = torch.isfinite(pose).all(dim=-1).all(dim=-1)
-    stacked, finite = mesh_rows(rows, columns)
-    vertices_cam: Float32[Tensor, "k c 2 v 3"] = to_cameras(rig, pose, torch.from_numpy(stacked))
-    xyz, xyz_weight = columns.world()
-    weight: Float32[ndarray, "k 133"] = np.where((rows.has(xyz) & rows.has(xyz_weight))[:, None], rows.values(xyz_weight), np.float32(0.0))
-    points, _ = coco_landmarks(torch.from_numpy(rows.values(xyz)), torch.from_numpy(weight), palm_coefficients(_generic_model().landmark_rest_positions.float()))
-    hidden: Bool[Tensor, "k c 2 21"] = hidden_by_other_hand(to_cameras(rig, pose, points), vertices_cam, faces)
+    rig, vertices_cam, hidden, trusted = mesh_in_cameras(cameras, "detector boxes", columns, rows, statics, faces)
     frames, count, _, vertex_count, _ = vertices_cam.shape
     pixels: Float32[Tensor, "k c 2 v 2"] = project(rig, vertices_cam.reshape(frames, count, 2 * vertex_count, 3)).reshape(frames, count, 2, vertex_count, 2)
     front: Bool[Tensor, "k c 2 v"] = in_front(vertices_cam) & torch.isfinite(pixels).all(dim=-1)
     boxes: Float32[Tensor, "k c 2 4"] = torch.stack([point_boxes(pixels[:, c], front[:, c], int(w), int(h)) for c, (w, h) in enumerate(rig.image_size.tolist())], dim=1)
-    return hidden, boxes, torch.from_numpy(finite) & posed[:, None]
+    return hidden, boxes, trusted
 
 
 __all__ = ("BoxLabels", "BoxSource", "DetectorLabelConfig", "box_row_labels", "box_targets", "mesh_box_labels", "point_boxes", "scale_boxes")

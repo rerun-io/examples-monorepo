@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pyarrow as pa
@@ -56,6 +56,9 @@ from handtrack.data.stream import DetNetSamples, ImageHands, detnet_samples
 from handtrack.geometry.letterbox import Letterbox, detnet_letterbox, detnet_pooled
 from handtrack.labels.coco2d import coco133_hands
 from handtrack.labels.crops import scale_intensity
+
+if TYPE_CHECKING:
+    from handtrack.geometry.camera import CameraRig
 
 LabelKind = Literal["hand_model", "coco133", "coco133_mesh", "coco133_mano"]
 """coco133_mesh: coco133 plus the hand meshes (``data.mesh_views``): mesh trust, mesh circles and hand-on-hand visibility.
@@ -207,26 +210,33 @@ def coco133_row_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows,
     return out
 
 
-def _mesh_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
-                 ) -> tuple[Bool[Tensor, "f c 2 21"], Float32[Tensor, "f c 2 3"], Bool[Tensor, "f 2"]]:
-    """The mesh part of ``coco133_row_labels``: hidden keypoints, mesh circles in the net frame and per-hand mesh trust (mesh and rig pose)."""
+def mesh_in_cameras(cameras: tuple[str, ...], where: str, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
+                    ) -> tuple["CameraRig", Float32[Tensor, "f c 2 v 3"], Bool[Tensor, "f c 2 21"], Bool[Tensor, "f 2"]]:
+    """Both hand meshes in every camera of the rig, the keypoints hidden by the other hand's mesh, and per-hand mesh trust (a whole finite
+    mesh and a rig pose): the shared start of the DetNet circles (``_mesh_labels``) and the detector's mesh boxes."""
     from handtrack.data.keynet_rerun import coco3d_rig, coco_landmarks, palm_coefficients  # keynet_rerun imports this module
-    from handtrack.data.mesh_views import hidden_by_other_hand, mesh_circles, to_cameras
+    from handtrack.data.mesh_views import hidden_by_other_hand, to_cameras
 
-    rig, _ = coco3d_rig(statics, spec.cameras, spec.dataset)
+    rig, _ = coco3d_rig(statics, cameras, where)
     pose: Float32[Tensor, "f 4 4"] = torch.from_numpy(world_from_rig(rows, columns))
     posed: Bool[Tensor, "f"] = torch.isfinite(pose).all(dim=-1).all(dim=-1)
     stacked, finite = mesh_rows(rows, columns)
-    vertices: Float32[Tensor, "f 2 v 3"] = torch.from_numpy(stacked)
-    has_mesh: Bool[Tensor, "f 2"] = torch.from_numpy(finite)
     xyz, xyz_weight = columns.world()
     weight: Float32[ndarray, "f 133"] = np.where((rows.has(xyz) & rows.has(xyz_weight))[:, None], rows.values(xyz_weight), np.float32(0.0))
     points, _ = coco_landmarks(torch.from_numpy(rows.values(xyz)), torch.from_numpy(weight), palm_coefficients(_generic_model().landmark_rest_positions.float()))
-    vertices_cam: Float32[Tensor, "f c 2 v 3"] = to_cameras(rig, pose, vertices)
+    vertices_cam: Float32[Tensor, "f c 2 v 3"] = to_cameras(rig, pose, torch.from_numpy(stacked))
     hidden: Bool[Tensor, "f c 2 21"] = hidden_by_other_hand(to_cameras(rig, pose, points), vertices_cam, faces)
-    sizes: list[tuple[int, int]] = [(int(w), int(h)) for w, h in rig.image_size.tolist()]
-    circles: Float32[Tensor, "f c 2 3"] = mesh_circles(rig, vertices_cam, [detnet_letterbox(w, h) for w, h in sizes])
-    return hidden, circles, has_mesh & posed[:, None]
+    return rig, vertices_cam, hidden, torch.from_numpy(finite) & posed[:, None]
+
+
+def _mesh_labels(spec: SourceSpec, columns: LabelColumns, rows: LabelRows, statics: pa.Table, faces: Int64[Tensor, "f 3"]
+                 ) -> tuple[Bool[Tensor, "f c 2 21"], Float32[Tensor, "f c 2 3"], Bool[Tensor, "f 2"]]:
+    """The mesh part of ``coco133_row_labels``: hidden keypoints, mesh circles in the net frame and per-hand mesh trust (mesh and rig pose)."""
+    from handtrack.data.mesh_views import mesh_circles
+
+    rig, vertices_cam, hidden, trusted = mesh_in_cameras(spec.cameras, spec.dataset, columns, rows, statics, faces)
+    circles: Float32[Tensor, "f c 2 3"] = mesh_circles(rig, vertices_cam, [detnet_letterbox(int(w), int(h)) for w, h in rig.image_size.tolist()])
+    return hidden, circles, trusted
 
 
 SPAN_FRAMES: int = 6
