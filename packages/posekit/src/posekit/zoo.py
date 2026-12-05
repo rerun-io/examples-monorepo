@@ -32,6 +32,11 @@ ZooSource = Literal["openmmlab-onnx", "transformers", "huggingface", "ultralytic
 ZooStatus = Literal["implemented", "planned"]
 
 
+RTDETR_HAND_FT_REPO_ID: str = "pablovela5620/RT-DETR-Hand-Detector-v1-ego-ft"
+"""Hugging Face repo (private) of the fine-tuned EgoHand hand detector, laid out like the stock one (``hand_detector.onnx``)."""
+RTDETR_HAND_FT_REVISION: str = "ff80a3fc105770185206f08e43d7ab30bfa3c372"
+"""Pinned commit of that repo; its hand_detector.onnx is the long-70k export (sha256 1429721b...ce0d0)."""
+
 @dataclass(frozen=True, slots=True)
 class ZooModel:
     """One model checkpoint the abstraction knows about."""
@@ -139,11 +144,12 @@ ZOO: dict[str, ZooModel] = {
             "EgoHandDetectorConfig: ONNX Runtime or TensorRT; sequence-level left/right identity assignment.",
         ),
         ZooModel(
-            "rtdetr-hand-v1-ft", "hand-detector", "query-based", "local",
-            "handtrack's export_egohand_rtdetr: hand_detector-ft.onnx", (640, 640), None, "implemented",
+            "rtdetr-hand-v1-ft", "hand-detector", "query-based", "huggingface",
+            f"{RTDETR_HAND_FT_REPO_ID}@{RTDETR_HAND_FT_REVISION[:8]} hand_detector.onnx", (640, 640), None, "implemented",
             "rtdetr-hand-v1 fine-tuned in handtrack on GSI RoboCap-10k + Gen-HumanEgo, with boxes for hands that show at least 5 "
-            "keypoints (partial hands). Stock I/O: EgoHandDetectorConfig(weights=...). ONNX Runtime, TensorRT and fp16_trunk; "
-            "not FP8 until recalibrated (the stock ranges are refused). Unpublished.",
+            "keypoints (partial hands). Stock I/O: EgoHandDetectorConfig(hf_detector_repo_id=RTDETR_HAND_FT_REPO_ID, "
+            "hf_detector_revision=RTDETR_HAND_FT_REVISION); private repo, needs an HF token that can read it. ONNX Runtime, TensorRT "
+            "and fp16_trunk; not FP8 until recalibrated (the stock ranges are refused).",
         ),
         ZooModel(
             "egohand-v1", "hand-pose3d", "top-down", "huggingface",

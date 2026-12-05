@@ -1,12 +1,10 @@
-"""Golden: a fine-tuned EgoHand RT-DETR exported to the stock I/O (handtrack's export_egohand_rtdetr) loads through
-``EgoHandDetectorConfig(weights=...)`` unchanged.
+"""The fine-tuned EgoHand RT-DETR from Hugging Face (``zoo.RTDETR_HAND_FT_REPO_ID`` at the pinned ``RTDETR_HAND_FT_REVISION``) loads
+through ``EgoHandDetectorConfig``'s repo and revision fields, exactly as the stock detector does, on ONNX Runtime and on the
+egohand-fast-bf16 path (trtkit's fp16_trunk rewrite and a TensorRT engine).
 
-The exports are unpublished. They live in ``POSEKIT_EGOHAND_FT_DIR`` (default the NAS work folder of the 2026-12-05 fine-tune), so
-this runs on hosts with the NAS SSD tier mounted and a CUDA GPU with TensorRT (verified on pablo-dl-server, RTX 5090); elsewhere it
-skips and names the missing file. Once the weights are on Hugging Face, ``hf_hub_download`` replaces the folder.
-"""
+The repo is private: without a Hugging Face token that can read it (``HF_TOKEN`` or ``hf auth login``) the test skips and says so.
+It also needs a CUDA GPU with TensorRT."""
 
-import os
 from pathlib import Path
 
 import pytest
@@ -19,11 +17,26 @@ pytest.importorskip("warp", reason="EgoHand needs the posekit-hands Pixi environ
 from posekit.models.egohand import EgoHandDetectorConfig  # noqa: E402
 from posekit.predictions import HandDetections  # noqa: E402
 from posekit.runtimes import OnnxBackendConfig, TensorRtBackendConfig  # noqa: E402
+from posekit.zoo import RTDETR_HAND_FT_REPO_ID, RTDETR_HAND_FT_REVISION, ZOO  # noqa: E402
 
-pytestmark = pytest.mark.golden
+pytestmark = pytest.mark.integration
 
-WEIGHTS: Path = Path(os.environ.get("POSEKIT_EGOHAND_FT_DIR", "/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/weights"))
 CLIP: Path = Path(__file__).resolve().parents[1] / "assets" / "examples" / "gsi_sewing_left_front.mp4"
+
+
+def finetuned(backend: OnnxBackendConfig | TensorRtBackendConfig, fp16_trunk: bool = False) -> EgoHandDetectorConfig:
+    """The fine-tuned detector's config, its hand_detector.onnx downloaded first; skips when the private repo cannot be read."""
+    from huggingface_hub.errors import LocalEntryNotFoundError, RepositoryNotFoundError
+
+    config: EgoHandDetectorConfig = EgoHandDetectorConfig(backend=backend, fp16_trunk=fp16_trunk, hf_detector_repo_id=RTDETR_HAND_FT_REPO_ID,
+                                                          hf_detector_revision=RTDETR_HAND_FT_REVISION)
+    try:
+        config.weights_path()
+    except RepositoryNotFoundError:  # what the Hub answers a token (or no token) that cannot see a private repo
+        pytest.skip(f"no Hugging Face token can read the private repo {RTDETR_HAND_FT_REPO_ID} (set HF_TOKEN or run hf auth login)")
+    except LocalEntryNotFoundError:
+        pytest.skip(f"Hugging Face is unreachable and {RTDETR_HAND_FT_REPO_ID}@{RTDETR_HAND_FT_REVISION[:8]} is not in the local cache")
+    return config
 
 
 def example_frames() -> UInt8[Tensor, "4 h w 3"]:
@@ -39,32 +52,17 @@ def example_frames() -> UInt8[Tensor, "4 h w 3"]:
     return decoder.get_frames_at(indices).data.permute(0, 2, 3, 1).contiguous().cuda()
 
 
-def require(name: str) -> Path:
-    if not (WEIGHTS / name).is_file():
-        pytest.skip(f"missing exported detector {WEIGHTS / name} (set POSEKIT_EGOHAND_FT_DIR; handtrack tools/export_egohand_rtdetr.py writes it)")
-    return WEIGHTS / name
+def test_the_zoo_entry_names_the_pinned_repo() -> None:
+    assert ZOO["rtdetr-hand-v1-ft"].source == "huggingface"
+    assert ZOO["rtdetr-hand-v1-ft"].location.startswith(f"{RTDETR_HAND_FT_REPO_ID}@{RTDETR_HAND_FT_REVISION[:8]} ")
 
 
-def test_the_stock_weights_through_the_export_detect_what_the_stock_detector_detects() -> None:
-    weights: Path = require("hand_detector-stock-roundtrip.onnx")
+def test_the_fine_tune_from_hugging_face_loads_on_onnx_runtime_and_the_fp16_trunk_tensorrt_engine(tmp_path: Path) -> None:
     frames: UInt8[Tensor, "4 h w 3"] = example_frames()
-    backend: OnnxBackendConfig = OnnxBackendConfig(max_batch_size=4)
-    stock: HandDetections = EgoHandDetectorConfig(backend=backend).setup()(frames)
-    ours: HandDetections = EgoHandDetectorConfig(weights, backend=backend).setup()(frames)
-    assert len(stock.sides) >= 4, "the clip should show hands"
-    assert ours.sides == stock.sides
-    assert torch.equal(ours.boxes.frame_indices, stock.boxes.frame_indices)
-    assert (ours.boxes.xyxy - stock.boxes.xyxy).abs().max() < 0.5
-
-
-def test_the_fine_tune_loads_on_onnx_runtime_and_the_fp16_trunk_tensorrt_engine(tmp_path: Path) -> None:
-    """The weights option on ONNX Runtime and on the egohand-fast-bf16 path (trtkit's fp16_trunk rewrite, a TensorRT engine): same hands."""
-    weights: Path = require("hand_detector-ft.onnx")
-    frames: UInt8[Tensor, "4 h w 3"] = example_frames()
-    reference: HandDetections = EgoHandDetectorConfig(weights, backend=OnnxBackendConfig(max_batch_size=4)).setup()(frames)
+    reference: HandDetections = finetuned(backend=OnnxBackendConfig(max_batch_size=4)).setup()(frames)
     assert len(reference.sides) >= 4 and set(reference.sides) <= {"left", "right"}
     backend: TensorRtBackendConfig = TensorRtBackendConfig(max_batch_size=4, opt_batch_size=4, cache_dir=tmp_path)
-    result: HandDetections = EgoHandDetectorConfig(weights, backend=backend, fp16_trunk=True).setup()(frames)
+    result: HandDetections = finetuned(backend=backend, fp16_trunk=True).setup()(frames)
     assert result.sides == reference.sides
     assert torch.equal(result.boxes.frame_indices, reference.boxes.frame_indices)
     assert (result.boxes.xyxy - reference.boxes.xyxy).abs().max() < 2.0
