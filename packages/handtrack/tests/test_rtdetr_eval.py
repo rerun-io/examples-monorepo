@@ -1,11 +1,10 @@
-"""Unit tests of the RT-DETR held-out evaluation: ONNX row decoding, frame sampling, recording picks."""
+"""Unit tests of the RT-DETR held-out evaluation: frame sampling, recording picks."""
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 
-from handtrack.eval.rtdetr_eval import Detections, ImageResult, eval_frames, onnx_detections
+from handtrack.eval.rtdetr_eval import Detections, ImageResult, eval_frames
 from handtrack.eval.rtdetr_visuals import outcome, pick
 
 
@@ -17,18 +16,6 @@ def detections(boxes: list[list[float]], scores: list[float], labels: list[int])
 def image(truth: list[list[float]], visible: list[int], models: dict[str, Detections], segment: str = "s0", dataset: str = "d") -> ImageResult:
     return ImageResult(dataset=dataset, segment=segment, frame=0, camera=0, truth_boxes=torch.tensor(truth, dtype=torch.float32).reshape(-1, 4),
                        truth_labels=torch.tensor([1, 2][: len(truth)], dtype=torch.int64), visible=torch.tensor(visible, dtype=torch.int64), detections=models)
-
-
-def test_onnx_detections_keeps_one_hand_row_per_query() -> None:
-    # rows score-sorted as the graph emits them: query A as right then left, a class-0 row, query B as left
-    box_a, box_b = [64.0, 64.0, 128.0, 128.0], [320.0, 0.0, 640.0, 320.0]
-    labels = np.array([2, 0, 1, 1], dtype=np.int64)
-    boxes = np.array([box_a, box_b, box_a, box_b], dtype=np.float32)
-    scores = np.array([0.9, 0.8, 0.3, 0.2], dtype=np.float32)
-    out: Detections = onnx_detections(labels, boxes, scores, 640)
-    assert out.labels.tolist() == [2, 1]
-    assert out.scores.tolist() == [np.float32(0.9), np.float32(0.2)]
-    assert torch.allclose(out.boxes[0], torch.tensor([0.1, 0.1, 0.2, 0.2]))
 
 
 def test_eval_frames_spreads_runs_and_avoids_validation_frames() -> None:
@@ -62,19 +49,25 @@ def test_pick_cycles_episodes_and_splits_datasets() -> None:
 
 @pytest.mark.integration
 def test_eval_main_scores_stock_on_one_episode_per_dataset(tmp_path: Path) -> None:
-    """End to end on the catalog: decode, ONNX Runtime, reports and recording (stock against itself)."""
+    """End to end on the catalog (``RTDETR_CATALOG_URL``, default the standing :51235): decode, score, reports and the recording."""
+    import os
     import socket
+    from urllib.parse import urlparse
 
-    from handtrack.apis.eval_egohand_rtdetr import WORK, Config, main
+    from serde.json import from_json
 
-    if not (WORK / "holdout.json").exists():
-        pytest.skip(f"needs the RT-DETR hold-out {WORK / 'holdout.json'}")
+    from handtrack.apis.eval_egohand_rtdetr import Config, main
+    from handtrack.eval.rtdetr_eval import ModelReport
+
+    url: str = os.environ.get("RTDETR_CATALOG_URL", "rerun+http://127.0.0.1:51235")
     try:
-        socket.create_connection(("127.0.0.1", 51235), timeout=2).close()
+        socket.create_connection((urlparse(url).hostname, urlparse(url).port), timeout=2).close()
     except OSError:
-        pytest.skip("needs the catalog server rerun+http://127.0.0.1:51235")
-    results = main(Config(names=("stock", "again"), models=(Path("stock"), Path("stock")), out_dir=tmp_path / "eval", max_episodes=1,
-                          visuals=True, media_dir=tmp_path / "media"))
+        pytest.skip(f"needs the catalog server {url}")
+    results = main(Config(names=("stock", "again"), models=(Path("stock"), Path("stock")), catalog_url=url, out_dir=tmp_path, max_episodes=1, visuals=True))
     assert {r.dataset for r in results} == {"dataforge-gsi-robocap", "dataforge-gen-humanego"}
-    assert (tmp_path / "eval" / "stock.json").exists() and (tmp_path / "eval" / "comparison.md").exists()
-    assert (tmp_path / "media" / "rerun" / "egohand-rtdetr-heldout.rrd").stat().st_size > 0
+    report: ModelReport = from_json(ModelReport, (tmp_path / "stock.json").read_text())
+    for dataset in report.datasets:
+        assert dataset.truth_vis5_16 + dataset.truth_vis17_21 > 0 and dataset.metrics.ap50 is not None and dataset.metrics.ap50 > 0.5
+    assert "torch" in report.runtime and (tmp_path / "comparison.md").exists()
+    assert (tmp_path / "rerun" / "egohand-rtdetr-heldout.rrd").stat().st_size > 0

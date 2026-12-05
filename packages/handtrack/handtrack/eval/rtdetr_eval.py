@@ -1,25 +1,21 @@
-"""Held-out evaluation of EgoHand RT-DETR hand detectors (stock vs fine-tuned) through ONNX Runtime.
+"""Held-out evaluation of EgoHand RT-DETR hand detectors (stock vs fine-tuned): frame sampling, per-image results and reports.
 
-Every model runs as an ONNX graph with the stock I/O (``images`` Float32[b, 3, 640, 640] in [0, 1] and ``orig_target_sizes`` ->
-``labels``, ``boxes``, ``scores``: top-300 over queries x classes). ``onnx_detections`` turns those rows into one detection per query
-(its best hand side), the top 100, as the training validation's ``train.rtdetr_metrics.query_detections`` does, and the metrics are that
-module's ``DetectionAccumulator`` (no second AP implementation). Every hand with >= 5 visible keypoints is a target (the fine-tune's
-label rule); recall is split into 5-16 and 17-21 visible keypoints.
+Detections come from the training validation's decoder (``train.rtdetr_metrics.query_detections``: one per query, top 100) and the
+metrics from its ``DetectionAccumulator`` (no second AP implementation). Every hand with >= 5 visible keypoints is a target (the
+fine-tune's label rule); recall is split into 5-16 and 17-21 visible keypoints.
 """
 from dataclasses import dataclass
 
 import numpy as np
 import torch
-from jaxtyping import Bool, Float32, Int64
+from jaxtyping import Float32, Int64
 from numpy import ndarray
 from serde import serde
 from torch import Tensor
 
 from handtrack.labels.validity import MIN_VISIBLE_KEYPOINTS
-from handtrack.models.egohand_rtdetr import LEFT, RIGHT
 from handtrack.train.rtdetr_metrics import DetectionAccumulator, DetectionMetrics
 
-TOP_K: int = 100
 WHOLE_HAND_VISIBLE: int = MIN_VISIBLE_KEYPOINTS
 """The KeyNet/DetNet hand-label rule (17 visible keypoints): hands below it are partial."""
 
@@ -73,21 +69,6 @@ def eval_frames(bounds: dict[str, tuple[int, int]], exclude: dict[str, list[int]
     return out
 
 
-def onnx_detections(labels: Int64[ndarray, "q"], boxes: Float32[ndarray, "q 4"], scores: Float32[ndarray, "q"], size: int, top_k: int = TOP_K) -> Detections:
-    """The stock graph's rows of one image (boxes in pixels of an ``size`` x ``size`` original) as one detection per query.
-
-    The graph ranks queries x classes, so a query can appear once per class with the same box: keep its best hand class (class 0 is
-    unused), i.e. the first row of each distinct box among the hand rows, which are score-sorted.
-    """
-    hand: Bool[ndarray, "q"] = (labels == LEFT) | (labels == RIGHT)
-    order: Int64[ndarray, "h"] = np.flatnonzero(hand)
-    order = order[np.argsort(-scores[order], kind="stable")]
-    _, first = np.unique(boxes[order], axis=0, return_index=True)
-    kept: Int64[ndarray, "k"] = order[np.sort(first)][:top_k]
-    return Detections(boxes=torch.from_numpy(boxes[kept] / size).float(), scores=torch.from_numpy(scores[kept]).float(),
-                      labels=torch.from_numpy(labels[kept]).long())
-
-
 def score(results: list[ImageResult], model: str, threshold: float) -> DetectionMetrics:
     """``model``'s metrics over ``results``."""
     accumulator: DetectionAccumulator = DetectionAccumulator(score_threshold=threshold)
@@ -127,10 +108,10 @@ class ModelReport:
     """One model's held-out report (``eval/<model>.json``)."""
 
     model: str
-    onnx: str
-    onnx_sha256: str
+    source: str
+    """``stock`` or the ``best_ema/`` directory the weights came from."""
     runtime: str
-    """How the graph ran, e.g. ``onnxruntime 1.30.0 CUDAExecutionProvider``."""
+    """How the model ran, e.g. ``torch 2.12.0 on NVIDIA GeForce RTX 5090, FP32 (TF32 off)``."""
     threshold: float
     """Operating point of recall, false positives and detection counts (posekit ``EgoHandDetectorConfig.threshold``)."""
     holdout: str
@@ -139,4 +120,4 @@ class ModelReport:
     datasets: list[DatasetReport]
 
 
-__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "dataset_report", "onnx_detections", "score")
+__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "dataset_report", "score")
