@@ -162,18 +162,16 @@ def comparison_markdown(reports: list[ModelReport]) -> str:
                      f"{first.truth_vis5_16} with 5-16 visible keypoints, {first.truth_vis17_21} with 17-21.\n")
         lines.append("| metric | " + " | ".join(r.model for r in reports) + " |")
         lines.append("|---|" + "---|" * len(reports))
-        rows: list[tuple[str, str, str, bool]] = [
-            ("AP50 (all hands >= 5 visible)", "all_hands", "ap50", True), ("AP75 (all hands)", "all_hands", "ap75", True),
-            ("AP50 left / right", "all_hands", "ap50_side", True), ("AP75 left / right", "all_hands", "ap75_side", True),
-            ("recall @0.5, 5-16 visible", "all_hands", "recall_vis5_16", True), ("recall @0.5, 17-21 visible", "all_hands", "recall_vis17_21", True),
-            ("false positives / image @0.5", "all_hands", "fp_per_image", False), ("side accuracy of matched", "all_hands", "side_accuracy", True),
-            ("AP50 (whole hands >= 17, 5-16 ignored)", "whole_hands", "ap50", True), ("AP75 (whole hands)", "whole_hands", "ap75", True),
-            ("false positives / image (whole hands)", "whole_hands", "fp_per_image", False),
+        rows: list[tuple[str, str, bool]] = [
+            ("AP50 (hands >= 5 visible)", "ap50", True), ("AP75", "ap75", True), ("AP50 left / right", "ap50_side", True),
+            ("AP75 left / right", "ap75_side", True), ("recall @0.5, 5-16 visible", "recall_vis5_16", True),
+            ("recall @0.5, 17-21 visible", "recall_vis17_21", True), ("false positives / image @0.5", "fp_per_image", False),
+            ("side accuracy of matched", "side_accuracy", True),
         ]
-        for title, group, key, percent in rows:
+        for title, key, percent in rows:
             cells: list[str] = []
             for report in reports:
-                metrics = getattr(report.datasets[d], group)
+                metrics = report.datasets[d].metrics
                 if key.endswith("_side"):
                     tag: str = key.removesuffix("_side")
                     cells.append(f"{fmt(getattr(metrics, tag + '_left'))} / {fmt(getattr(metrics, tag + '_right'))}")

@@ -91,7 +91,7 @@ def test_ema_moves_a_parameter_shared_by_two_names_once() -> None:
     layer = torch.nn.Linear(2, 2)
     model = torch.nn.Module()
     model.head = layer
-    model.decoder_head = layer
+    model.add_module("decoder_head", layer)
     ema = ModelEMA(model, decay=0.9, warmup_steps=1)
     with torch.no_grad():
         layer.weight.add_(1.0)

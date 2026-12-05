@@ -1,11 +1,11 @@
-"""Unit tests of the RT-DETR held-out evaluation: ONNX row decoding, frame sampling, whole-hand scoring, recording picks."""
+"""Unit tests of the RT-DETR held-out evaluation: ONNX row decoding, frame sampling, recording picks."""
 from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 
-from handtrack.eval.rtdetr_eval import Detections, ImageResult, eval_frames, onnx_detections, score
+from handtrack.eval.rtdetr_eval import Detections, ImageResult, eval_frames, onnx_detections
 from handtrack.eval.rtdetr_visuals import outcome, pick
 
 
@@ -38,16 +38,6 @@ def test_eval_frames_spreads_runs_and_avoids_validation_frames() -> None:
     assert min(frames["a"][5:]) >= 50  # the second run lies in the second half
     assert "b" not in frames  # 4 frames: no room for a run of 5 in either half
     assert frames == eval_frames({"a": (0, 99), "b": (0, 3)}, {"a": [10, 11, 12]}, runs=2, run_length=5, seed=1)
-
-
-def test_whole_hands_ignores_partial_hands_instead_of_counting_false_positives() -> None:
-    partial, whole = [0.0, 0.0, 0.2, 0.2], [0.5, 0.5, 0.7, 0.7]
-    result: ImageResult = image([partial, whole], [8, 20], {"m": detections([partial, whole], [0.9, 0.8], [1, 2])})
-    all_hands = score([result], "m", 0.5, whole_hands=False)
-    whole_hands = score([result], "m", 0.5, whole_hands=True)
-    assert all_hands.recall_vis5_16 == 1.0 and all_hands.fp_per_image == 0.0
-    assert whole_hands.truth_boxes == 1 and whole_hands.fp_per_image == 0.0 and whole_hands.ap50 == 1.0
-    assert whole_hands.recall_vis5_16 is None
 
 
 def test_outcome_groups() -> None:
