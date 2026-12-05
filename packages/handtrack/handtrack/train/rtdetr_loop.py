@@ -98,8 +98,9 @@ class ModelEMA:
         self.decay: float = decay
         self.warmup_steps: int = warmup_steps
         self.updates: int = 0
-        mine: dict[str, Tensor] = self.module.state_dict()
-        source: dict[str, Tensor] = model.state_dict()
+        # named_parameters / named_buffers list a tensor shared by two names once (the tied RT-DETR heads); state_dict lists it per name.
+        mine: dict[str, Tensor] = {**dict(self.module.named_parameters()), **dict(self.module.named_buffers())}
+        source: dict[str, Tensor] = {**dict(model.named_parameters()), **dict(model.named_buffers())}
         self.floats: tuple[list[Tensor], list[Tensor]] = ([mine[k] for k in mine if mine[k].is_floating_point()],
                                                           [source[k] for k in mine if mine[k].is_floating_point()])
         self.others: list[tuple[Tensor, Tensor]] = [(mine[k], source[k]) for k in mine if not mine[k].is_floating_point()]

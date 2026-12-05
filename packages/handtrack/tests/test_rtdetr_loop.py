@@ -84,6 +84,22 @@ def test_ema_ramps_towards_the_model() -> None:
     torch.testing.assert_close(ema.module.weight, before + 0.431091)  # decay 0.9 x (1 - e^-1) = 0.568909 after one update
 
 
+def test_ema_moves_a_parameter_shared_by_two_names_once() -> None:
+    """The RT-DETR heads are tied (top-level class_embed is the decoder's): one interpolation per tensor, not one per name."""
+    from handtrack.train.rtdetr_loop import ModelEMA
+
+    layer = torch.nn.Linear(2, 2)
+    model = torch.nn.Module()
+    model.head = layer
+    model.decoder_head = layer
+    ema = ModelEMA(model, decay=0.9, warmup_steps=1)
+    with torch.no_grad():
+        layer.weight.add_(1.0)
+    before = ema.module.head.weight.clone()
+    ema.update()
+    torch.testing.assert_close(ema.module.head.weight, before + 0.431091)  # once; twice would be + 0.676
+
+
 def make_trainer(run_dir: Path, steps: int, resume: bool = False):
     from handtrack.train.rtdetr_augment import AugmentSettings
     from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
