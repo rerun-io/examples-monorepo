@@ -143,6 +143,11 @@ class DetectorImages:
     keys: list[tuple[str, int]] = field(default_factory=list)
     """(segment, frame_index) per image."""
 
+    def to(self, device: torch.device) -> "DetectorImages":
+        return DetectorImages(images=self.images.to(device), targets=self.targets.to(device), visible=self.visible.to(device),
+                              keypoint_boxes=self.keypoint_boxes.to(device), mesh_boxes=self.mesh_boxes.to(device), dataset=self.dataset.to(device),
+                              camera=self.camera.to(device), keys=self.keys)
+
 
 def rotate_half_turn(images: DetectorImages, rows: Bool[Tensor, "m"]) -> DetectorImages:
     """Turn the images of ``rows`` by 180 degrees and their boxes with them (anatomical classes do not change)."""
@@ -305,6 +310,20 @@ def training_producers(client, holdout: DetectorHoldout, curation_dir: Path, *, 
     return producers, shares
 
 
+def validation_images(client, holdout: DetectorHoldout, *, device: torch.device, configs: dict[str, DetectorLabelConfig] | None = None
+                      ) -> dict[str, DetectorImages]:
+    """The fixed validation subset (``holdout.validation``) of each dataset, decoded once and kept on the host (GSI ~3.7k, Gen-HumanEgo
+    ~2.7k images, 7.8 GB uint8). Batch it with ``to_batch(select_images(images, index).to(device))``."""
+    out: dict[str, DetectorImages] = {}
+    for index, name in enumerate(DETECTOR_LABELS):
+        dataset: DatasetEntry = client.get_dataset(name=name)
+        chunks: list[DetectorImages] = [chunk.to(torch.device("cpu")) for chunk in detector_producer(
+            detector_spec(name, index), frames_curation(dataset, holdout.validation[name]), dataset=dataset, device=device,
+            config=(configs or DETECTOR_CONFIGS)[name], fetch_block_size=256)]
+        out[name] = concat_images(chunks)
+    return out
+
+
 class RtdetrBatches:
     """Training batches mixed from several producers: each runs on its own thread into a bounded queue; each batch takes
     ``shares[i]`` of its images from producer i's GPU shuffle pool (``pool`` images, refilled before each draw).
@@ -379,4 +398,4 @@ class RtdetrBatches:
 
 
 __all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorHoldout", "DetectorImages", "RtdetrBatch", "RtdetrBatches", "concat_images", "detector_producer",
-           "detector_spec", "frames_curation", "image_field", "rotate_half_turn", "select_images", "split_curation", "to_batch", "to_input", "train_segments", "training_producers")
+           "detector_spec", "frames_curation", "image_field", "rotate_half_turn", "select_images", "split_curation", "to_batch", "to_input", "train_segments", "training_producers", "validation_images")
