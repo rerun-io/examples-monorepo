@@ -83,8 +83,11 @@ ignore_names = [
     "side_effect",
     # pytest's module-level skip marker.
     "pytestmark",
-    # train.rtdetr_loop: train.jsonl record fields written through serde.
-    "data_wait_ms", "wall_ms", "memory_used_mib",
+    # EgoHand RT-DETR: serde record fields read by the results page (train.jsonl, holdout.json, eval reports, gallery index.json).
+    "data_wait_ms", "wall_ms", "memory_used_mib", "held_sessions", "ap75", "ap50_left", "ap50_right", "ap75_left", "ap75_right",
+    "recall_vis17_21", "group_sizes",
+    # data.rtdetr_batches.RtdetrBatches.data_wait_s: read by the loader profiling scripts; models.egohand_rtdetr swaps a BatchNorm's class.
+    "data_wait_s", "__class__",
 ]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*"]
 sort_by_size = true

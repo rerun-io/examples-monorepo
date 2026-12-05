@@ -173,6 +173,7 @@ class DatasetReport:
 
 
 def side_accuracy_by_camera(results: list[ImageResult], model: str, threshold: float) -> dict[str, float | None]:
+    """``DatasetReport.side_accuracy_by_camera`` of ``model`` over ``results``."""
     counts: dict[int, list[int]] = {}
     for result in results:
         detections: Detections = result.detections[model]
@@ -186,6 +187,7 @@ def side_accuracy_by_camera(results: list[ImageResult], model: str, threshold: f
 
 
 def dataset_report(results: list[ImageResult], dataset: str, model: str, threshold: float) -> DatasetReport:
+    """``model``'s report on the ``results`` of ``dataset``."""
     mine: list[ImageResult] = [r for r in results if r.dataset == dataset]
     visible: Int64[Tensor, " n"] = torch.cat([r.visible for r in mine]) if mine else torch.zeros(0, dtype=torch.int64)
     return DatasetReport(dataset=dataset, episodes=len({r.segment for r in mine}), frames=len({(r.segment, r.frame) for r in mine}), images=len(mine),

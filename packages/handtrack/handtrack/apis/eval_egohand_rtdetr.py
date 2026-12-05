@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
@@ -19,6 +20,9 @@ from serde.json import from_json, to_json
 from torch import Tensor
 
 from handtrack.eval.rtdetr_eval import Detections, ImageResult, ModelReport, dataset_report, eval_frames, onnx_detections
+from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE
+from handtrack.train.rtdetr_augment import LEFT, RIGHT
+from handtrack.train.rtdetr_metrics import cxcywh_to_xyxy
 
 WORK: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft")
 
@@ -77,31 +81,27 @@ def model_onnx(name: str, path: Path, out_dir: Path) -> Path:
     return output
 
 
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def onnx_session(path: Path):
-    import onnxruntime as ort
-
+def onnx_session(path: Path) -> ort.InferenceSession:
+    """ONNX Runtime CUDA session of ``path`` (CPU fallback)."""
     # A capped arena: the eval shares the GPU with a training run (batch 8 needs ~1.5 GB).
     cuda: dict[str, object] = {"device_id": 0, "arena_extend_strategy": "kSameAsRequested", "gpu_mem_limit": 3 * 1024**3}
     return ort.InferenceSession(str(path), providers=[("CUDAExecutionProvider", cuda), "CPUExecutionProvider"])
 
 
-def run_models(sessions: dict[str, object], pixels: Float32[ndarray, "b 3 640 640"], batch_size: int) -> dict[str, list[Detections]]:
+def run_models(sessions: dict[str, ort.InferenceSession], pixels: Float32[ndarray, "b 3 640 640"], batch_size: int) -> dict[str, list[Detections]]:
     """Every model's detections of ``pixels``, ``batch_size`` images per ONNX call."""
     out: dict[str, list[Detections]] = {name: [] for name in sessions}
     for start in range(0, pixels.shape[0], batch_size):
         chunk: Float32[ndarray, "c 3 640 640"] = np.ascontiguousarray(pixels[start:start + batch_size])
-        sizes: Int64[ndarray, "c 2"] = np.full((chunk.shape[0], 2), 640, dtype=np.int64)
+        sizes: Int64[ndarray, "c 2"] = np.full((chunk.shape[0], 2), INPUT_SIZE, dtype=np.int64)
         for name, session in sessions.items():
-            labels, boxes, scores = session.run(["labels", "boxes", "scores"], {"images": chunk, "orig_target_sizes": sizes})  # pyrefly: ignore[missing-attribute]
-            out[name].extend(onnx_detections(labels[i].astype(np.int64), boxes[i].astype(np.float32), scores[i].astype(np.float32), 640) for i in range(chunk.shape[0]))
+            labels, boxes, scores = (np.asarray(value) for value in session.run(list(EGOHAND_OUTPUT_NAMES), {"images": chunk, "orig_target_sizes": sizes}))
+            out[name].extend(onnx_detections(labels[i].astype(np.int64), boxes[i].astype(np.float32), scores[i].astype(np.float32), INPUT_SIZE)
+                             for i in range(chunk.shape[0]))
     return out
 
 
-def evaluate(config: Config, sessions: dict[str, object]) -> list[ImageResult]:
+def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[ImageResult]:
     """Decode the held-out sample once per dataset and run every model on it."""
     from rerun.catalog import CatalogClient
 
@@ -130,7 +130,7 @@ def evaluate(config: Config, sessions: dict[str, object]) -> list[ImageResult]:
             detections: dict[str, list[Detections]] = run_models(sessions, pixels, config.batch_size)
             target: Bool[Tensor, "m 2"] = torch.isfinite(images.targets).all(-1).cpu()
             targets: Float32[Tensor, "m 2 4"] = images.targets.cpu()
-            xyxy: Float32[Tensor, "m 2 4"] = torch.cat([targets[..., :2] - targets[..., 2:] / 2, targets[..., :2] + targets[..., 2:] / 2], dim=-1)
+            xyxy: Float32[Tensor, "m 2 4"] = cxcywh_to_xyxy(targets.reshape(-1, 4)).reshape(targets.shape)
             visible: Int64[Tensor, "m 2"] = images.visible.cpu()
             hwc: UInt8[ndarray, "m 640 640 3"] | None = images.images.permute(0, 2, 3, 1).cpu().numpy() if config.visuals else None
             for i, (segment, frame) in enumerate(images.keys):
@@ -138,13 +138,14 @@ def evaluate(config: Config, sessions: dict[str, object]) -> list[ImageResult]:
                 if hwc is not None:
                     jpeg = cv2.imencode(".jpg", cv2.cvtColor(hwc[i], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
                 results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=int(images.camera[i]), truth_boxes=xyxy[i][target[i]],
-                                           truth_labels=torch.tensor([1, 2])[target[i]], visible=visible[i][target[i]],
+                                           truth_labels=torch.tensor([LEFT, RIGHT])[target[i]], visible=visible[i][target[i]],
                                            detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
         print(f"{name}: {len(frames)} episodes, {sum(map(len, frames.values()))} frames, {len(results) - count} images in {time.perf_counter() - began:.0f} s", flush=True)
     return results
 
 
 def fmt(value: float | None, percent: bool = True) -> str:
+    """A table cell: percent with one decimal (or a plain 3-decimal number), "-" for None."""
     if value is None:
         return "-"
     return f"{100 * value:.1f}" if percent else f"{value:.3f}"
@@ -186,19 +187,18 @@ def comparison_markdown(reports: list[ModelReport]) -> str:
 
 
 def main(config: Config) -> list[ImageResult]:
-    import onnxruntime as ort
-
+    """Score every model on the held-out sample; write the reports, ``comparison.md`` and (``visuals``) the recording and gallery."""
     config.out_dir.mkdir(parents=True, exist_ok=True)
     began: float = time.perf_counter()
     paths: dict[str, Path] = {name: model_onnx(name, path, config.out_dir) for name, path in zip(config.names, config.models, strict=True)}
-    sessions: dict[str, object] = {name: onnx_session(path) for name, path in paths.items()}
+    sessions: dict[str, ort.InferenceSession] = {name: onnx_session(path) for name, path in paths.items()}
     results: list[ImageResult] = evaluate(config, sessions)
     rules: str = "; ".join(f"{name}: {rule.runs} runs of {rule.run_length} consecutive frames per held-out episode" for name, rule in config.sample.items())
     sample: str = (f"Sample: {rules}, one run in each equal stretch of the episode at a seeded offset (seed {config.seed}), never on a training-validation "
                    "frame; every camera the training uses; Gen-HumanEgo episodes with the hand_mesh layer.")
     reports: list[ModelReport] = []
     for name, path in paths.items():
-        report: ModelReport = ModelReport(model=name, onnx=str(path), onnx_sha256=sha256(path), runtime=f"onnxruntime {ort.__version__} CUDAExecutionProvider",
+        report: ModelReport = ModelReport(model=name, onnx=str(path), onnx_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), runtime=f"onnxruntime {ort.__version__} CUDAExecutionProvider",
                                           threshold=config.threshold, holdout=str(config.holdout), sample=sample,
                                           datasets=[dataset_report(results, dataset, name, config.threshold) for dataset in config.sample])
         (config.out_dir / f"{name}.json").write_text(to_json(report))

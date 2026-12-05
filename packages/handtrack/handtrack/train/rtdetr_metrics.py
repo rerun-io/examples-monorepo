@@ -27,6 +27,7 @@ def box_iou(a: Float32[Tensor, "n 4"], b: Float32[Tensor, "m 4"]) -> Float32[Ten
 
 
 def cxcywh_to_xyxy(boxes: Float32[Tensor, "n 4"]) -> Float32[Tensor, "n 4"]:
+    """Centre-size boxes as corner boxes, in the same units."""
     return torch.cat([boxes[:, :2] - boxes[:, 2:] / 2, boxes[:, :2] + boxes[:, 2:] / 2], dim=1)
 
 

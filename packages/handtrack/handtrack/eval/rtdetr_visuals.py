@@ -61,6 +61,7 @@ def operating_hits(detections: Detections, truth: Float32[Tensor, "g 4"], thresh
 
 
 def outcome(result: ImageResult, baseline: str, candidate: str, threshold: float) -> Outcome:
+    """Which group ``result`` falls in when ``candidate`` is compared with ``baseline`` (module docstring)."""
     base_found, base_false = operating_hits(result.detections[baseline], result.truth_boxes, threshold)
     cand_found, cand_false = operating_hits(result.detections[candidate], result.truth_boxes, threshold)
     base_hits, cand_hits, truth = int(base_found.sum()), int(cand_found.sum()), result.truth_boxes.shape[0]
@@ -100,10 +101,12 @@ def pick(indices: Sequence[int], results: Sequence[ImageResult], count: int, see
 
 
 def side_tag(label: int) -> str:
+    """"L" or "R" for an EgoHand class id."""
     return "L" if label == LEFT else "R"
 
 
 def caption(result: ImageResult, found: Outcome, baseline: str, candidate: str) -> str:
+    """One line naming the image, its target hands and both models' hits and false positives."""
     visible: str = ",".join(str(v) for v in result.visible.tolist()) or "none"
     return (f"{DATASET_TAGS[result.dataset]} {result.segment.split('__')[-1][:14]} f{result.frame} cam{result.camera} | visible kp {visible} | "
             f"{baseline} {found.baseline_hits}/{found.truth} (+{found.baseline_false} FP), {candidate} {found.candidate_hits}/{found.truth} "
@@ -129,6 +132,7 @@ def draw(image: UInt8[ndarray, "h w 3"], boxes: Float32[Tensor, "n 4"], tags: li
 
 
 def confident(detections: Detections, threshold: float) -> tuple[Float32[Tensor, "c 4"], list[str]]:
+    """The boxes at score >= ``threshold`` and their "<side> <score>" tags."""
     keep: Bool[Tensor, " p"] = detections.scores >= threshold
     return detections.boxes[keep], [f"{side_tag(int(label))} {float(s):.2f}" for label, s in zip(detections.labels[keep], detections.scores[keep], strict=True)]
 
@@ -136,6 +140,8 @@ def confident(detections: Detections, threshold: float) -> tuple[Float32[Tensor,
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class GalleryItem:
+    """One gallery still in ``index.json``."""
+
     file: str
     group: str
     dataset: str
