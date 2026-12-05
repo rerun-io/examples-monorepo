@@ -15,9 +15,6 @@ pytest.importorskip("onnxruntime", reason="the stock comparison needs onnxruntim
 
 from handtrack.models.egohand_rtdetr import FrozenStatisticsBatchNorm2d, freeze_batch_norm_statistics, postprocess  # noqa: E402
 
-EXAMPLES: Path = Path(__file__).resolve().parents[2] / "posekit" / "assets" / "examples"
-CLIPS: tuple[str, ...] = ("gsi_sewing_left_front.mp4", "gsi_workbench_left_front.mp4", "genhumanego_kettle.mp4", "genhumanego_garlic.mp4")
-
 
 def test_postprocess_ranks_queries_times_classes_and_scales_boxes() -> None:
     logits: Float32[Tensor, "1 2 3"] = torch.tensor([[[-9.0, 2.0, -1.0], [-9.0, -3.0, 4.0]]])
@@ -47,20 +44,12 @@ def test_frozen_batch_norm_statistics_ignore_the_batch_but_train_the_affine() ->
 
 def _real_frames() -> tuple[Float32[ndarray, "32 3 640 640"], Int64[ndarray, "32 2"]]:
     """8 frames from each of four posekit example clips (2 GSI, 2 Gen-HumanEgo), resized like posekit's EgoHandDetector."""
-    from PIL import Image
-    from torchcodec.decoders import VideoDecoder
+    from handtrack.apis.export_egohand_rtdetr import CHECK_CLIPS, check_frames
 
-    frames: list[ndarray] = []
-    sizes: list[tuple[int, int]] = []
-    for clip in CLIPS:
-        if not (EXAMPLES / clip).exists():
-            pytest.skip(f"posekit example clip {clip} is missing")
-        decoder = VideoDecoder(str(EXAMPLES / clip))
-        for index in np.linspace(0, len(decoder) - 1, 8).astype(int).tolist():
-            frame: ndarray = decoder[index].permute(1, 2, 0).numpy()
-            sizes.append((frame.shape[1], frame.shape[0]))
-            frames.append(np.asarray(Image.fromarray(frame).resize((640, 640), Image.Resampling.BILINEAR)))
-    return np.stack(frames).transpose(0, 3, 1, 2).astype(np.float32) / 255.0, np.array(sizes, dtype=np.int64)
+    missing: list[Path] = [clip for clip in CHECK_CLIPS if not clip.exists()]
+    if missing:
+        pytest.skip(f"posekit example clips are missing: {missing}")
+    return check_frames(CHECK_CLIPS, 8)
 
 
 def _run_onnx(path: Path, images: Float32[ndarray, "b 3 640 640"], sizes: Int64[ndarray, "b 2"]) -> dict[str, ndarray]:

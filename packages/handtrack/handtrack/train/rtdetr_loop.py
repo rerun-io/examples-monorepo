@@ -7,7 +7,6 @@ wait, CUDA compute time, images/s, loss), a summary every ``summary_every`` step
 """
 import copy
 import io
-import json
 import math
 import os
 import shutil
@@ -19,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FrameType
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 from serde import serde
@@ -123,6 +122,7 @@ class ModelEMA:
 
     @torch.no_grad()
     def update(self) -> None:
+        """One EMA step towards the source model's current state."""
         self.updates += 1
         decay: float = self.decay * (1.0 - math.exp(-self.updates / max(1, self.warmup_steps)))
         torch._foreach_lerp_(self.floats[0], self.floats[1], 1.0 - decay)
@@ -132,7 +132,18 @@ class ModelEMA:
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
+class BestCheckpoint:
+    """``best_ema/best.json``: the step and validation metrics of the best EMA weights beside it."""
+
+    step: int
+    metrics: dict[str, float | None]
+
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
 class StepLog:
+    """One ``train.jsonl`` line per training step."""
+
     kind: Literal["step"]
     step: int
     loss: float
@@ -150,6 +161,8 @@ class StepLog:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class SummaryLog:
+    """One ``train.jsonl`` line per ``summary_every`` steps: throughput, data wait and GPU use over the interval."""
+
     kind: Literal["summary"]
     step: int
     images_per_s: float
@@ -166,6 +179,8 @@ class SummaryLog:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class GpuSample:
+    """One background NVML sample in ``train.jsonl``."""
+
     kind: Literal["gpu"]
     time: float
     """Unix seconds."""
@@ -176,6 +191,8 @@ class GpuSample:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class ValidationLog:
+    """One ``train.jsonl`` line per validation of the EMA model."""
+
     kind: Literal["validation"]
     step: int
     seconds: float
@@ -207,6 +224,7 @@ class GpuSampler:
                 self._samples.append(GpuSample("gpu", time.time(), float(utilisation.gpu), float(memory.used) / 2**20))
 
     def drain(self) -> list[GpuSample]:
+        """The samples taken since the last drain."""
         with self._lock:
             samples, self._samples = self._samples, []
         return samples
@@ -270,6 +288,7 @@ class RTDetrTrainer:
 
     # -- checkpoints -------------------------------------------------------------------------------------------------------------
     def save(self, path: Path) -> None:
+        """Model, EMA, AdamW, progress and RNG states as one checksummed archive (``checkpoint.save_archive``)."""
         buffer: io.BytesIO = io.BytesIO()
         torch.save({"model": self.model.state_dict(), "ema": self.ema.module.state_dict(), "ema_updates": self.ema.updates,
                     "optimizer": self.optimizer.state_dict(), "metadata": to_json(self.state), "rng": torch.get_rng_state(),
@@ -278,6 +297,7 @@ class RTDetrTrainer:
         save_archive(path, buffer.getvalue())
 
     def load(self, path: Path) -> None:
+        """Restore ``save``'s archive (``<path>.prev`` when ``path`` fails verification); keeps this run's config_json."""
         try:
             payload: bytes = verified_payload(path)
         except (OSError, ValueError) as error:
@@ -299,13 +319,8 @@ class RTDetrTrainer:
         """best.pt (full checkpoint) plus ``best_ema/`` (save_pretrained of the EMA model) and ``best.json``; mirrored to export_dir."""
         self.save(self.run_dir / "best.pt")
         best_dir: Path = self.run_dir / "best_ema"
-        save_pretrained: Callable[..., object] | None = getattr(self.ema.module, "save_pretrained", None)
-        if save_pretrained is not None:
-            save_pretrained(best_dir)
-        else:
-            best_dir.mkdir(parents=True, exist_ok=True)
-            torch.save(self.ema.module.state_dict(), best_dir / "ema_state_dict.pt")
-        (best_dir / "best.json").write_text(json.dumps({"step": self.state.step, "metrics": metrics}, indent=2))
+        cast(RTDetrV2ForObjectDetection, self.ema.module).save_pretrained(best_dir)
+        (best_dir / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics)))
         if self.export_dir is not None:
             target: Path = self.export_dir / self.run_dir.name / "best_ema"
             shutil.copytree(best_dir, target, dirs_exist_ok=True)
@@ -316,6 +331,7 @@ class RTDetrTrainer:
 
     # -- logging -----------------------------------------------------------------------------------------------------------------
     def write(self, *records: StepLog | SummaryLog | GpuSample | ValidationLog) -> None:
+        """Append ``records`` to ``train.jsonl``."""
         with (self.run_dir / "train.jsonl").open("a") as stream:
             for record in records:
                 stream.write(to_json(record) + "\n")
@@ -343,6 +359,7 @@ class RTDetrTrainer:
         pending.clear()
 
     def summarise(self, interval: _Interval) -> None:
+        """Write and print the SummaryLog of ``interval`` (with the GPU samples since the last one), then reset it."""
         samples: list[GpuSample] = self.sampler.drain() if self.sampler is not None else []
         utilisation: list[float] = [s.util_percent for s in samples]
         record: SummaryLog = SummaryLog(
@@ -359,6 +376,7 @@ class RTDetrTrainer:
 
     # -- train / validate --------------------------------------------------------------------------------------------------------
     def to_device(self, batch: DetectorBatch) -> DetectorBatch:
+        """``batch``'s pixels and labels on the training device (non-blocking)."""
         labels: list[dict[str, Tensor]] = [{k: v.to(self.device, non_blocking=True) for k, v in target.items()} for target in batch.labels]
         return DetectorBatch(batch.pixel_values.to(self.device, non_blocking=True), labels, batch.visible)
 

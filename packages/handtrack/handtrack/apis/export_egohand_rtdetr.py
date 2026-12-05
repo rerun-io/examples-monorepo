@@ -7,17 +7,15 @@ the same module the trainer validated), ``export_egohand_onnx`` writes the stock
 is checked against the torch model on real frames (posekit's example clips, resized as ``EgoHandDetector`` does). Beside the
 ONNX go ``<name>.onnx.sha256`` and ``<name>.json`` (``EgoHandDetectorExport``).
 
-The encoder's sine position embedding is baked in as a constant first (``bake_position_embedding``), as the stock graph has it:
-transformers computes it from the feature map's shape, and that float subgraph inside the convolutional trunk breaks
-trtkit's ``fp16_trunk`` rewrite (posekit ``fp16_trunk=True``, the ``egohand-fast-bf16`` stack: TensorRT refuses a Half + Float
-Add in the AIFI attention).
+``export_egohand_onnx`` bakes the encoder's sine position embedding in as a constant, as the stock graph has it, so the export
+also builds through posekit's ``fp16_trunk`` TensorRT path (``egohand-fast-bf16``).
 
 Use it with ``EgoHandDetectorConfig(weights=<out>)``. Leave ``fp8_calibration`` unset: the stock activation ranges are tied to
 the stock weights' hash and posekit refuses them for other weights.
 """
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,23 +25,18 @@ from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from serde import serde
 from serde.json import from_json, to_json
-from torch import Tensor, nn
+from torch import Tensor
 from transformers import RTDetrV2ForObjectDetection
 
 from handtrack.data.detector_boxes import DetectorLabelConfig
-from handtrack.models.egohand_rtdetr import INPUT_SIZE, build_egohand_rtdetr, export_egohand_onnx, postprocess
+from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE, build_egohand_rtdetr, export_egohand_onnx, postprocess
+from handtrack.train.rtdetr_loop import BestCheckpoint
 
 EXAMPLES: Path = Path(__file__).resolve().parents[3] / "posekit" / "assets" / "examples"
+CHECK_CLIPS: tuple[Path, ...] = tuple(
+    EXAMPLES / name for name in ("gsi_sewing_left_front.mp4", "gsi_workbench_left_front.mp4", "genhumanego_kettle.mp4", "genhumanego_garlic.mp4")
+)
 """posekit's example clips: two GSI and two Gen-HumanEgo ego clips with hands."""
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class BestCheckpoint:
-    """``best_ema/best.json`` as ``RTDetrTrainer.export_best`` writes it."""
-
-    step: int
-    metrics: dict[str, float | None]
 
 
 @serde(deny_unknown_fields=True)
@@ -80,8 +73,7 @@ class Config:
     """The ONNX to write, e.g. ``.../hand_detector-ft.onnx``; ``.onnx.sha256`` and ``.json`` go beside it."""
     min_visible_keypoints: int = DetectorLabelConfig().min_visible_keypoints
     """Label rule the checkpoint was trained with (recorded, not used)."""
-    clips: tuple[Path, ...] = field(default_factory=lambda: tuple(EXAMPLES / name for name in (
-        "gsi_sewing_left_front.mp4", "gsi_workbench_left_front.mp4", "genhumanego_kettle.mp4", "genhumanego_garlic.mp4")))
+    clips: tuple[Path, ...] = CHECK_CLIPS
     """Videos the check frames come from."""
     frames_per_clip: int = 4
     opset: int = 16
@@ -103,30 +95,8 @@ def check_frames(clips: tuple[Path, ...], frames_per_clip: int) -> tuple[Float32
         for index in np.linspace(0, len(decoder) - 1, frames_per_clip).astype(int).tolist():
             frame: ndarray = decoder[index].permute(1, 2, 0).numpy()
             sizes.append((frame.shape[1], frame.shape[0]))
-            frames.append(np.asarray(Image.fromarray(frame).resize((640, 640), Image.Resampling.BILINEAR)))
+            frames.append(np.asarray(Image.fromarray(frame).resize((INPUT_SIZE, INPUT_SIZE), Image.Resampling.BILINEAR)))
     return np.stack(frames).transpose(0, 3, 1, 2).astype(np.float32) / 255.0, np.array(sizes, dtype=np.int64)
-
-
-class FixedPositionEmbedding(nn.Module):
-    """The AIFI sine position embedding for one fixed feature map, stored as a buffer (an initializer once exported)."""
-
-    def __init__(self, table: Float32[Tensor, "1 hw c"]) -> None:
-        super().__init__()
-        self.table: Tensor
-        self.register_buffer("table", table)
-
-    def forward(self, width: int | Tensor, height: int | Tensor, device: torch.device, dtype: torch.dtype) -> Tensor:
-        """The table in ``dtype``; ``width`` and ``height`` arrive as tensors under ONNX tracing."""
-        del width, height, device  # fixed by construction: the 640 x 640 input's feature map
-        return self.table.to(dtype)
-
-
-def bake_position_embedding(model: RTDetrV2ForObjectDetection) -> None:
-    """Replace each AIFI layer's computed position embedding by its table for the 640 x 640 input (in place, same values)."""
-    for level, aifi in zip(model.config.encode_proj_layers, model.model.encoder.aifi, strict=True):
-        side: int = INPUT_SIZE // model.config.feat_strides[level]
-        table: Float32[Tensor, "1 hw c"] = aifi.position_embedding(width=side, height=side, device=torch.device("cpu"), dtype=torch.float32)
-        aifi.position_embedding = FixedPositionEmbedding(table)
 
 
 def load_checkpoint(checkpoint: Path) -> RTDetrV2ForObjectDetection:
@@ -138,10 +108,10 @@ def load_checkpoint(checkpoint: Path) -> RTDetrV2ForObjectDetection:
 
 
 def main(config: Config) -> EgoHandDetectorExport:
+    """Export ``config.checkpoint`` to ``config.output``, refuse it unless ONNX matches torch on the check frames, write the sidecars."""
     best_json: Path = config.checkpoint / "best.json"
     best: BestCheckpoint | None = from_json(BestCheckpoint, best_json.read_text()) if best_json.exists() else None
     model: RTDetrV2ForObjectDetection = load_checkpoint(config.checkpoint)
-    bake_position_embedding(model)
     export_egohand_onnx(model, config.output, opset=config.opset)
 
     frames: tuple[Float32[ndarray, "n 3 640 640"], Int64[ndarray, "n 2"]] = check_frames(config.clips, config.frames_per_clip)
@@ -152,7 +122,7 @@ def main(config: Config) -> EgoHandDetectorExport:
         reference: tuple[Int64[Tensor, "n q"], Float32[Tensor, "n q 4"], Float32[Tensor, "n q"]] = postprocess(
             output.logits, output.pred_boxes, torch.from_numpy(sizes))
     session: ort.InferenceSession = ort.InferenceSession(str(config.output), providers=["CPUExecutionProvider"])
-    onnx_outputs: list[ndarray] = [np.asarray(value) for value in session.run(["labels", "boxes", "scores"], {"images": images, "orig_target_sizes": sizes})]
+    onnx_outputs: list[ndarray] = [np.asarray(value) for value in session.run(list(EGOHAND_OUTPUT_NAMES), {"images": images, "orig_target_sizes": sizes})]
     torch_scores: Float32[ndarray, "n q"] = reference[2].numpy()
     confident: Bool[ndarray, "n q"] = torch_scores > 0.05
     if not np.array_equal(onnx_outputs[0][confident], reference[0].numpy()[confident]):

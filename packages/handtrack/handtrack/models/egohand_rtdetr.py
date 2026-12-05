@@ -19,6 +19,7 @@ How the ONNX weights land in the module (the export folded what training needs b
   ``class_embed.2``.
 """
 
+import copy
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -278,14 +279,42 @@ class EgoHandDetectorGraph(nn.Module):
         return postprocess(output.logits, output.pred_boxes, orig_target_sizes)
 
 
+class FixedPositionEmbedding(nn.Module):
+    """The AIFI sine position embedding for one fixed feature map, stored as a buffer (an initializer once exported)."""
+
+    def __init__(self, table: Float32[Tensor, "1 hw c"]) -> None:
+        super().__init__()
+        self.table: Tensor
+        self.register_buffer("table", table)
+
+    def forward(self, width: int | Tensor, height: int | Tensor, device: torch.device, dtype: torch.dtype) -> Tensor:
+        """The table in ``dtype``; ``width`` and ``height`` arrive as tensors under ONNX tracing."""
+        del width, height, device  # fixed by construction: the 640 x 640 input's feature map
+        return self.table.to(dtype)
+
+
+def bake_position_embedding(model: RTDetrV2ForObjectDetection) -> None:
+    """Replace each AIFI layer's computed position embedding by its table for the 640 x 640 input (in place, same values).
+
+    transformers computes the embedding from the feature map's shape; exported, that float subgraph sits inside the convolutional
+    trunk and breaks trtkit's ``fp16_trunk`` rewrite (posekit ``fp16_trunk=True``, the ``egohand-fast-bf16`` stack: TensorRT refuses a
+    Half + Float Add in the AIFI attention). The stock graph has it baked as a constant too.
+    """
+    for level, aifi in zip(model.config.encode_proj_layers, model.model.encoder.aifi, strict=True):
+        side: int = INPUT_SIZE // model.config.feat_strides[level]
+        table: Float32[Tensor, "1 hw c"] = aifi.position_embedding(width=side, height=side, device=torch.device("cpu"), dtype=torch.float32)
+        aifi.position_embedding = FixedPositionEmbedding(table)
+
+
 def export_egohand_onnx(model: RTDetrV2ForObjectDetection, path: Path, opset: int = 16) -> Path:
     """Write ``model`` as an ONNX with the stock detector's I/O names, dtypes and dynamic batch, on the CPU in FP32.
 
-    The model is copied, so the caller's (training) module keeps its device and mode.
+    The model is copied, so the caller's (training) module keeps its device, mode and computed position embedding; the copy gets
+    ``bake_position_embedding``, so every export also builds through posekit's ``fp16_trunk`` TensorRT path.
     """
-    import copy
-
-    graph: EgoHandDetectorGraph = EgoHandDetectorGraph(copy.deepcopy(model).float().cpu().eval()).eval()
+    exported: RTDetrV2ForObjectDetection = copy.deepcopy(model).float().cpu().eval()
+    bake_position_embedding(exported)
+    graph: EgoHandDetectorGraph = EgoHandDetectorGraph(exported).eval()
     images: Float32[Tensor, "2 3 640 640"] = torch.rand(2, 3, INPUT_SIZE, INPUT_SIZE)
     sizes: Int64[Tensor, "2 2"] = torch.tensor([[1280, 720], [640, 480]], dtype=torch.int64)
     path.parent.mkdir(parents=True, exist_ok=True)
