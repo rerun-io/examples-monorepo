@@ -13,7 +13,8 @@ import torch
 from jaxtyping import Float32, Int64
 from serde import serde
 from serde.json import to_json
-from torch import Tensor, nn
+from torch import Tensor
+from transformers import RTDetrV2ForObjectDetection
 
 from handtrack.train.rtdetr_augment import LEFT, RIGHT, AugmentSettings, DetectorBatch
 from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
@@ -44,9 +45,9 @@ class Config:
     augment: AugmentSettings = field(default_factory=AugmentSettings)
 
 
-def random_rtdetr_r18() -> nn.Module:
+def random_rtdetr_r18() -> RTDetrV2ForObjectDetection:
     """RT-DETRv2 with the r18vd layout (basic blocks, 3 decoder layers) and random weights: a stand-in for tests."""
-    from transformers import RTDetrResNetConfig, RTDetrV2Config, RTDetrV2ForObjectDetection
+    from transformers import RTDetrResNetConfig, RTDetrV2Config
 
     # out_features is a BackboneConfigMixin kwarg the stubs do not see.
     backbone: RTDetrResNetConfig = RTDetrResNetConfig(depths=[2, 2, 2, 2], hidden_sizes=[64, 128, 256, 512], layer_type="basic",
@@ -75,7 +76,7 @@ def synthetic_batch(batch_size: int, size: int, device: torch.device, generator:
     return DetectorBatch(pixels, labels, visible)
 
 
-def build_model(config: Config) -> nn.Module:
+def build_model(config: Config) -> RTDetrV2ForObjectDetection:
     """The network named by ``config.model``."""
     match config.model:
         case "random-r18":

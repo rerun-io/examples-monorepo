@@ -9,6 +9,7 @@ import copy
 import io
 import json
 import math
+import os
 import shutil
 import signal
 import sys
@@ -24,7 +25,9 @@ import torch
 from serde import serde
 from serde.json import from_json, to_json
 from torch import Tensor, nn
+from transformers import RTDetrV2ForObjectDetection
 
+from handtrack.models.egohand_rtdetr import detection_loss
 from handtrack.train.checkpoint import MetricRecord, TrainingState, save_archive, verified_payload
 from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
 from handtrack.train.rtdetr_metrics import DetectionAccumulator, cxcywh_to_xyxy, postprocess
@@ -44,11 +47,11 @@ class TrainSettings:
     """Backbone rate = lr x this."""
     weight_decay: float = 1e-4
     """Applied to weights with two or more dimensions; norms and biases get none."""
-    warmup_steps: int = 500
-    schedule: Literal["cosine", "flat-step"] = "cosine"
+    warmup_steps: int = 1000
+    schedule: Literal["cosine", "flat-step"] = "flat-step"
     min_lr_ratio: float = 0.01
     """cosine: the rate at max_steps as a fraction of the peak."""
-    step_at: float = 0.8
+    step_at: float = 0.85
     """flat-step: fraction of max_steps after which the rate drops 10x."""
     clip_norm: float = 0.1
     """Global grad-norm clip (RT-DETR default)."""
@@ -56,7 +59,10 @@ class TrainSettings:
     ema_warmup_steps: int = 2000
     """EMA decay ramps as decay * (1 - exp(-updates / ema_warmup_steps)) (RT-DETR's ModelEMA)."""
     bf16: bool = True
-    channels_last: bool = False
+    channels_last: bool = True
+    compile: bool = True
+    """torch.compile the backbone and encoder in place (RECIPE.md: +18 %); the decoder's denoising query count varies per batch.
+    Off under pytest (PIXI_DEV_MODE=1)."""
     log_every: int = 50
     """Steps between flushes of per-step lines (one CUDA sync each)."""
     summary_every: int = 200
@@ -236,7 +242,7 @@ class _Interval:
 class RTDetrTrainer:
     """Own the model, its EMA, AdamW and resumable progress in ``run_dir``; the best EMA weights are mirrored to ``export_dir``."""
 
-    def __init__(self, model: nn.Module, settings: TrainSettings, augment_settings: AugmentSettings, run_dir: Path, device: str, *,
+    def __init__(self, model: RTDetrV2ForObjectDetection, settings: TrainSettings, augment_settings: AugmentSettings, run_dir: Path, device: str, *,
                  export_dir: Path | None = None, config_json: str = "{}", resume: bool = False) -> None:
         self.settings: TrainSettings = settings
         self.augment_settings: AugmentSettings = augment_settings
@@ -244,11 +250,15 @@ class RTDetrTrainer:
         self.export_dir: Path | None = export_dir
         self.device: torch.device = torch.device(device)
         torch.manual_seed(settings.seed)
-        self.model: nn.Module = model.to(self.device)
+        self.model: RTDetrV2ForObjectDetection = model.to(self.device)  # pyrefly: ignore[bad-assignment]
         if settings.channels_last:
             self.model.to(memory_format=torch.channels_last)  # pyrefly: ignore[no-matching-overload]  (the stubs omit memory_format)
         self.model.train()
-        self.ema: ModelEMA = ModelEMA(self.model, settings.ema_decay, settings.ema_warmup_steps)
+        self.ema: ModelEMA = ModelEMA(self.model, settings.ema_decay, settings.ema_warmup_steps)  # eager copy: validation and export
+        if settings.compile and os.environ.get("PIXI_DEV_MODE") != "1":
+            # In place (nn.Module.compile): state_dict keys, checkpoints and save_pretrained stay unchanged.
+            self.model.model.backbone.compile()
+            self.model.model.encoder.compile()
         self.optimizer: torch.optim.AdamW = torch.optim.AdamW(param_groups(self.model, settings), lr=settings.lr, betas=(0.9, 0.999),  # pyrefly: ignore[bad-argument-type]
                                                               fused=self.device.type == "cuda")
         self.generator: torch.Generator = torch.Generator(device=self.device).manual_seed(settings.seed)
@@ -362,8 +372,7 @@ class RTDetrTrainer:
         if self.settings.channels_last:
             pixels = pixels.contiguous(memory_format=torch.channels_last)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
-            output = self.model(pixel_values=pixels, labels=batch.labels)
-        loss: Tensor = output.loss
+            loss, _ = detection_loss(self.model, pixels, batch.labels)  # not model(...).loss: transformers 5.17 matches denoising queries
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm: Tensor = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.settings.clip_norm)

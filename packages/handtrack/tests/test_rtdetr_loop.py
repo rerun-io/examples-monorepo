@@ -13,7 +13,7 @@ pytest.importorskip("transformers", reason="the RT-DETR loop needs transformers 
 def test_lr_factor_warmup_cosine_and_step() -> None:
     from handtrack.train.rtdetr_loop import TrainSettings, lr_factor
 
-    cosine = TrainSettings(max_steps=1000, warmup_steps=100, min_lr_ratio=0.01)
+    cosine = TrainSettings(max_steps=1000, warmup_steps=100, schedule="cosine", min_lr_ratio=0.01)
     assert lr_factor(0, cosine) == pytest.approx(0.01)
     assert lr_factor(99, cosine) == pytest.approx(1.0)
     assert lr_factor(100, cosine) == pytest.approx(1.0)

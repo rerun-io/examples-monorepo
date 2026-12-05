@@ -41,18 +41,21 @@ class AugmentSettings:
     flip_p: float = 0.5
     """Mirror the image; left and right swap classes."""
     zoom_p: float = 0.5
-    """Apply a random isotropic zoom (out: the frame shrinks onto a grey canvas; in: a crop)."""
-    zoom_min: float = 0.6
-    """Smallest zoom factor (zoom-out)."""
-    zoom_max: float = 1.6
-    """Largest zoom factor (zoom-in crop)."""
+    """Apply a random isotropic zoom (in: a crop resized back; out: the frame shrinks onto a grey canvas)."""
+    zoom_min: float = 1.0
+    """Smallest zoom factor; below 1 zooms out. RECIPE.md: no zoom-out, egocentric hands at the frame edge are the target."""
+    zoom_max: float = 1 / 0.6
+    """Largest zoom factor: a crop of 0.6 of each side (RECIPE.md)."""
     min_box_px: float = 4.0
     """Boxes narrower or shorter than this many input pixels after the zoom are dropped."""
+    min_area_kept: float = 0.25
+    """Boxes with less than this share of their area inside the zoomed frame are dropped."""
     photometric_p: float = 0.5
-    brightness: float = 0.15
-    contrast: float = 0.15
-    saturation: float = 0.15
-    hue: float = 0.02
+    brightness: float = 0.125
+    """Factor range 1 +- this (upstream RandomPhotometricDistort, as are the three below)."""
+    contrast: float = 0.5
+    saturation: float = 0.5
+    hue: float = 0.05
     """Hue rotation as a fraction of a full turn."""
 
     def __post_init__(self) -> None:
@@ -76,12 +79,12 @@ def hflip(batch: DetectorBatch, mask: Bool[Tensor, " b"]) -> DetectorBatch:
     return DetectorBatch(flipped, labels, batch.visible)
 
 
-def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Tensor, "b 2"], min_box_px: float) -> DetectorBatch:
+def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Tensor, "b 2"], min_box_px: float, min_area_kept: float = 0.0) -> DetectorBatch:
     """Isotropic zoom by ``scale`` about a corner offset: output point o shows input point ``o / scale + offset``.
 
     ``offset`` is in normalized input coordinates; scale > 1 crops (offset in [0, 1 - 1/scale]), scale < 1 shrinks the frame onto a
     0.5-grey canvas (offset in [1 - 1/scale, 0]). Boxes follow, are clipped to the frame, and are dropped (with their visible
-    counts) when either side falls under ``min_box_px`` input pixels.
+    counts) when either side falls under ``min_box_px`` input pixels or less than ``min_area_kept`` of the box stays inside.
     """
     height: int = batch.pixel_values.shape[-2]
     width: int = batch.pixel_values.shape[-1]
@@ -98,9 +101,11 @@ def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Ten
     for index, target in enumerate(batch.labels):
         boxes: Float32[Tensor, "n 4"] = target["boxes"]
         xyxy: Float32[Tensor, "n 4"] = torch.cat([boxes[:, :2] - boxes[:, 2:] / 2, boxes[:, :2] + boxes[:, 2:] / 2], dim=1)
-        moved: Float32[Tensor, "n 4"] = ((xyxy.view(-1, 2, 2) - offset[index]) * scale[index]).clamp(0.0, 1.0).view(-1, 4)
+        unclipped: Float32[Tensor, "n 4"] = ((xyxy.view(-1, 2, 2) - offset[index]) * scale[index]).view(-1, 4)
+        moved: Float32[Tensor, "n 4"] = unclipped.clamp(0.0, 1.0)
         size: Float32[Tensor, "n 2"] = moved[:, 2:] - moved[:, :2]
-        keep: Bool[Tensor, " n"] = (size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px)
+        full: Float32[Tensor, " n"] = (unclipped[:, 2:] - unclipped[:, :2]).prod(-1).clamp(min=1e-12)
+        keep: Bool[Tensor, " n"] = (size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
         kept: Float32[Tensor, "k 4"] = moved[keep]
         labels.append({"class_labels": target["class_labels"][keep],
                        "boxes": torch.cat([(kept[:, :2] + kept[:, 2:]) / 2, kept[:, 2:] - kept[:, :2]], dim=1)})
@@ -148,6 +153,6 @@ def augment(batch: DetectorBatch, settings: AugmentSettings, generator: torch.Ge
     scale: Float32[Tensor, " b"] = torch.where(zoomed, torch.exp(log_scale), torch.ones_like(log_scale))
     offset: Float32[Tensor, "b 2"] = torch.rand(count, 2, generator=generator, device=device) * (1.0 - 1.0 / scale)[:, None]
     if bool(zoomed.any()):
-        batch = zoom(batch, scale, offset, settings.min_box_px)
+        batch = zoom(batch, scale, offset, settings.min_box_px, settings.min_area_kept)
     batch = hflip(batch, torch.rand(count, generator=generator, device=device) < settings.flip_p)
     return DetectorBatch(photometric(batch.pixel_values, settings, generator), batch.labels, batch.visible)

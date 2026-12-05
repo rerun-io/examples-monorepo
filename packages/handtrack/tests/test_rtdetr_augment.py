@@ -70,13 +70,22 @@ def test_zoom_drops_boxes_below_min_size() -> None:
     assert out.visible[0].numel() == 0
 
 
+def test_zoom_drops_boxes_mostly_outside() -> None:
+    from handtrack.train.rtdetr_augment import zoom
+
+    # Crop [0.25, 0.75]: the first box keeps 50 % of its width inside, the second 10 %.
+    batch = make_batch([[0.75, 0.5, 0.25, 0.2], [0.85, 0.5, 0.25, 0.2]], [1, 2])
+    out = zoom(batch, torch.tensor([2.0]), torch.tensor([[0.25, 0.25]]), min_box_px=2.0, min_area_kept=0.25)
+    assert out.labels[0]["class_labels"].tolist() == [1]
+
+
 def test_augment_keeps_the_contract() -> None:
     from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
 
     generator = torch.Generator().manual_seed(0)
     pixels = torch.rand(8, 3, 64, 64)
     labels = [{"class_labels": torch.tensor([1, 2]), "boxes": torch.tensor([[0.3, 0.5, 0.2, 0.3], [0.7, 0.5, 0.2, 0.3]])} for _ in range(8)]
-    out = augment(DetectorBatch(pixels, labels, [torch.tensor([5, 21])] * 8), AugmentSettings(zoom_p=1.0), generator)
+    out = augment(DetectorBatch(pixels, labels, [torch.tensor([5, 21])] * 8), AugmentSettings(zoom_p=1.0, zoom_min=0.6), generator)
     assert out.pixel_values.shape == pixels.shape and out.pixel_values.dtype == torch.float32
     assert float(out.pixel_values.min()) >= 0.0 and float(out.pixel_values.max()) <= 1.0
     for target, visible in zip(out.labels, out.visible, strict=True):
