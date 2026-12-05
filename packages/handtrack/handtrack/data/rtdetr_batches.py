@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import torch
-from jaxtyping import Float32, Int64, UInt8
+from jaxtyping import Bool, Float32, Int64, UInt8
 from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
@@ -227,10 +227,10 @@ def validation_images(client: CatalogClient, frames: dict[str, dict[str, list[in
 
 class RtdetrBatches:
     """Training batches mixed equally from several producers: each runs on its own thread into a bounded queue; each batch takes its
-    share of images from producer i's GPU shuffle pool (``pool`` images, refilled before each draw).
+    share of images from producer i's GPU shuffle pool (``pool`` images, drawn rows replaced by fresh ones).
 
     Iterate for batches. ``stop`` (shared with the producers' ``retrying_passes`` and the trainer's SIGTERM) cancels every wait: puts,
-    gets and the next pass; ``close()`` sets it and joins the threads. ``data_wait_s`` accumulates the time ``__next__`` waited.
+    gets and the next pass; ``close()`` sets it and joins the threads.
     """
 
     def __init__(self, producers: Sequence[Generator[DetectorImages]], batch_size: int, pool: int = 1024, seed: int = 0,
@@ -243,7 +243,8 @@ class RtdetrBatches:
         self.stop: threading.Event = stop if stop is not None else threading.Event()
         self.queues: list[queue.Queue] = [queue.Queue(maxsize=8) for _ in producers]
         self.pools: list[DetectorImages | None] = [None] * len(producers)
-        self.data_wait_s: float = 0.0
+        self.spare: list[DetectorImages | None] = [None] * len(producers)
+        self.ended: list[bool] = [False] * len(producers)
         self.threads: list[threading.Thread] = [threading.Thread(target=self._run, args=(p, q), daemon=True, name=f"rtdetr-producer-{i}")
                                                 for i, (p, q) in enumerate(zip(producers, self.queues, strict=True))]
         for thread in self.threads:
@@ -279,28 +280,50 @@ class RtdetrBatches:
                 if self.stop.is_set():
                     raise StopIteration from None
 
-    def _take(self, index: int) -> DetectorImages:
-        """``counts[index]`` random images of producer ``index``'s pool, refilled to ``pool_size`` first (blocking)."""
-        import time
-
-        while (self.pools[index].images.shape[0] if self.pools[index] is not None else 0) < self.pool_size:  # pyrefly: ignore[missing-attribute]
-            began: float = time.perf_counter()
-            item = self._get(index)
-            self.data_wait_s += time.perf_counter() - began
+    def _rows(self, index: int, count: int) -> DetectorImages | None:
+        """Up to ``count`` fresh images of producer ``index`` (fewer once its stream ended, None when nothing is left)."""
+        parts: list[DetectorImages] = [] if self.spare[index] is None else [self.spare[index]]  # pyrefly: ignore[bad-assignment]
+        have: int = sum(part.images.shape[0] for part in parts)
+        while have < count and not self.ended[index]:
+            item: DetectorImages | BaseException = self._get(index)
             if isinstance(item, StopIteration):
-                if self.pools[index] is None or self.pools[index].images.shape[0] < self.counts[index]:  # pyrefly: ignore[missing-attribute]
-                    raise StopIteration
-                self.queues[index].put(item)
-                break
-            if isinstance(item, BaseException):
+                self.ended[index] = True
+            elif isinstance(item, BaseException):
                 raise item
-            current = self.pools[index]
-            self.pools[index] = item if current is None else concat_images([current, item])
-        pool: DetectorImages = self.pools[index]  # pyrefly: ignore[bad-assignment]
-        order: Tensor = torch.randperm(pool.images.shape[0], generator=self.generator).to(pool.images.device)
+            else:
+                parts.append(item)
+                have += item.images.shape[0]
+        if not parts:
+            return None
+        rows: DetectorImages = concat_images(parts) if len(parts) > 1 else parts[0]
+        self.spare[index] = select_images(rows, torch.arange(count, have)) if have > count else None
+        return select_images(rows, torch.arange(count)) if have > count else rows
+
+    def _take(self, index: int) -> DetectorImages:
+        """``counts[index]`` random images of producer ``index``'s pool. The pool fills to ``pool_size`` once; each draw gathers only the
+        drawn rows and overwrites them with fresh ones, so the rest of the pool is never copied. At the end of a finite stream the pool
+        drains; StopIteration once it holds fewer than one draw."""
         count: int = self.counts[index]
-        self.pools[index] = select_images(pool, order[count:])
-        return select_images(pool, order[:count])
+        pool: DetectorImages | None = self.pools[index]
+        if pool is None:
+            pool = self._rows(index, self.pool_size)
+        if pool is None or pool.images.shape[0] < count:
+            raise StopIteration
+        drawn: Int64[Tensor, " k"] = torch.randperm(pool.images.shape[0], generator=self.generator)[:count]
+        batch: DetectorImages = select_images(pool, drawn)
+        fresh: DetectorImages | None = self._rows(index, count)
+        if fresh is not None and fresh.images.shape[0] == count:
+            for name in ("images", "targets", "visible", "camera"):
+                getattr(pool, name)[drawn.to(pool.images.device)] = getattr(fresh, name)
+            for row, key in zip(drawn.tolist(), fresh.keys, strict=True):
+                pool.keys[row] = key
+        else:  # the stream ended: drop the drawn rows and keep the last fresh ones
+            kept: Bool[Tensor, " n"] = torch.ones(pool.images.shape[0], dtype=torch.bool)
+            kept[drawn] = False
+            pool = select_images(pool, kept.nonzero()[:, 0])
+            pool = pool if fresh is None else concat_images([pool, fresh])
+        self.pools[index] = pool
+        return batch
 
     def __iter__(self) -> "RtdetrBatches":
         return self
