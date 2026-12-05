@@ -1,5 +1,5 @@
-"""Visuals of a held-out comparison of two hand detectors (``eval.rtdetr_eval.ImageResult``s): a Rerun recording with the two models
-side by side over the same frames, and a gallery of JPEG stills with a pyserde index for the results page.
+"""A Rerun recording of a held-out comparison of two hand detectors (``eval.rtdetr_eval.ImageResult``s): the two models side by side
+over the same frames.
 
 Each image falls in one group at the operating point (score >= threshold, IoU 0.5, class-agnostic): ``candidate_wins`` (the candidate
 finds more target hands than the baseline), ``candidate_loses`` (fewer), ``false_positives`` (same hands found, a detection matching no
@@ -19,8 +19,6 @@ import numpy as np
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
 from numpy import ndarray
-from serde import serde
-from serde.json import to_json
 from torch import Tensor
 
 from handtrack.eval.rtdetr_eval import WHOLE_HAND_VISIBLE, Detections, ImageResult
@@ -120,96 +118,13 @@ def display_image(result: ImageResult) -> UInt8[ndarray, "h w 3"]:
     return cv2.resize(image, DISPLAY_SIZE[result.dataset], interpolation=cv2.INTER_AREA)
 
 
-def draw(image: UInt8[ndarray, "h w 3"], boxes: Float32[Tensor, "n 4"], tags: list[str], color_rgb: tuple[int, int, int], thickness: int,
-         place: Literal["above", "below", "inside"]) -> None:
-    """Boxes (normalised xyxy) with a tag above, below or inside the top edge of each."""
-    height, width = image.shape[:2]
-    color_bgr: tuple[int, int, int] = (color_rgb[2], color_rgb[1], color_rgb[0])
-    for box, tag in zip((boxes * torch.tensor([width, height, width, height])).round().int().tolist(), tags, strict=True):
-        cv2.rectangle(image, (box[0], box[1]), (box[2], box[3]), color_bgr, thickness)
-        y: int = {"above": box[1] - 6, "below": box[3] + 18, "inside": box[1] + 18}[place]
-        cv2.putText(image, tag, (box[0] + 2, min(max(y, 14), height - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_bgr, 2, cv2.LINE_AA)
-
-
 def confident(detections: Detections, threshold: float) -> tuple[Float32[Tensor, "c 4"], list[str]]:
     """The boxes at score >= ``threshold`` and their "<side> <score>" tags."""
     keep: Bool[Tensor, " p"] = detections.scores >= threshold
     return detections.boxes[keep], [f"{side_tag(int(label))} {float(s):.2f}" for label, s in zip(detections.labels[keep], detections.scores[keep], strict=True)]
 
 
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class GalleryItem:
-    """One gallery still in ``index.json``."""
-
-    file: str
-    group: str
-    dataset: str
-    segment: str
-    frame: int
-    camera: int
-    visible: list[int]
-    """Visible keypoints of each target hand."""
-    truth: int
-    baseline_hits: int
-    candidate_hits: int
-    baseline_false: int
-    candidate_false: int
-    caption: str
-
-
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class GalleryIndex:
-    """``index.json`` of the gallery: what the page builder shows, group by group."""
-
-    baseline: str
-    candidate: str
-    threshold: float
-    colors: dict[str, str]
-    """Role -> hex colour of its boxes: truth, baseline, candidate."""
-    groups: dict[str, str]
-    """Group key -> title, in page order."""
-    group_sizes: dict[str, int]
-    """Images per group over the whole held-out sample."""
-    items: list[GalleryItem]
-
-
-GALLERY_GROUPS: dict[Group, int] = {"candidate_wins": 12, "both_right": 6, "candidate_loses": 8, "false_positives": 8}
 RECORDING_GROUPS: dict[Group, int] = {"candidate_wins": 90, "candidate_loses": 60, "false_positives": 60, "both_right": 50, "both_miss": 20}
-
-
-def write_gallery(results: Sequence[ImageResult], baseline: str, candidate: str, threshold: float, out_dir: Path, seed: int = 0) -> GalleryIndex:
-    """JPEG stills (truth green, baseline orange, candidate blue; side and score per box) and ``index.json``, in ``out_dir``."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for old in out_dir.glob("*.jpg"):
-        old.unlink()
-    outcomes: list[Outcome] = [outcome(r, baseline, candidate, threshold) for r in results]
-    items: list[GalleryItem] = []
-    for group, count in GALLERY_GROUPS.items():
-        members: list[int] = [i for i, o in enumerate(outcomes) if o.group == group]
-        for rank, i in enumerate(pick(members, results, count, seed)):
-            result, found = results[i], outcomes[i]
-            image: UInt8[ndarray, "h w 3"] = display_image(result)
-            draw(image, result.truth_boxes, [f"{side_tag(int(label))} v{int(v)}" for label, v in zip(result.truth_labels, result.visible, strict=True)],
-                 COLORS_RGB["truth"], 2, place="below")
-            for role, model, thickness, place in (("baseline", baseline, 3, "above"), ("candidate", candidate, 2, "inside")):
-                boxes, tags = confident(result.detections[model], threshold)
-                draw(image, boxes, tags, COLORS_RGB[role], thickness, place)
-            text: str = caption(result, found, baseline, candidate)
-            name: str = f"{group}-{rank:02d}.jpg"
-            cv2.imwrite(str(out_dir / name), image, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            items.append(GalleryItem(file=name, group=group, dataset=result.dataset, segment=result.segment, frame=result.frame, camera=result.camera,
-                                     visible=result.visible.tolist(), truth=found.truth, baseline_hits=found.baseline_hits,
-                                     candidate_hits=found.candidate_hits, baseline_false=found.baseline_false, candidate_false=found.candidate_false,
-                                     caption=text))
-    sizes: dict[str, int] = {group: sum(o.group == group for o in outcomes) for group in GROUP_TITLES}
-    index: GalleryIndex = GalleryIndex(baseline=baseline, candidate=candidate, threshold=threshold,
-                                       colors={role: "#{:02x}{:02x}{:02x}".format(*rgb) for role, rgb in COLORS_RGB.items()},
-                                       groups={g: GROUP_TITLES[g] for g in GALLERY_GROUPS}, group_sizes=sizes, items=items)
-    (out_dir / "index.json").write_text(to_json(index))
-    print(f"gallery: {len(items)} stills in {out_dir}; group sizes {sizes}", flush=True)
-    return index
 
 
 def write_recording(results: Sequence[ImageResult], baseline: str, candidate: str, threshold: float, path: Path, seed: int = 0) -> Path:
@@ -222,7 +137,8 @@ def write_recording(results: Sequence[ImageResult], baseline: str, candidate: st
     chosen: list[int] = []
     for group, count in RECORDING_GROUPS.items():
         chosen += pick([i for i, o in enumerate(outcomes) if o.group == group], results, count, seed)
-    partial: list[int] = [i for i, o in enumerate(outcomes) if o.partial and i not in set(chosen)]
+    taken: set[int] = set(chosen)
+    partial: list[int] = [i for i, o in enumerate(outcomes) if o.partial and i not in taken]
     chosen += pick(partial, results, 40, seed)
     blueprint = rrb.Blueprint(
         rrb.Vertical(
@@ -263,4 +179,4 @@ def write_recording(results: Sequence[ImageResult], baseline: str, candidate: st
     return path
 
 
-__all__ = ("GalleryIndex", "GalleryItem", "Outcome", "outcome", "pick", "write_gallery", "write_recording")
+__all__ = ("Outcome", "outcome", "pick", "write_recording")

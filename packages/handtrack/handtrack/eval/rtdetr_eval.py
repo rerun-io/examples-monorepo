@@ -9,7 +9,7 @@ Two scorings per dataset: ``all_hands`` (every hand with >= 5 visible keypoints 
 ``whole_hands`` (only hands with >= 17 visible keypoints, the old rule; detections that match a 5-16 hand at IoU 0.5 are dropped
 first, so they count neither as hits nor as false positives).
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import numpy as np
 import torch
@@ -51,7 +51,7 @@ class ImageResult:
     visible: Int64[Tensor, " g"]
     detections: dict[str, Detections]
     jpeg: bytes | None = None
-    """The 640x640 detector input as JPEG, kept for the visuals."""
+    """The 640x640 detector input as JPEG, kept for the recording."""
 
 
 def eval_frames(bounds: dict[str, tuple[int, int]], exclude: dict[str, list[int]], runs: int, run_length: int, seed: int) -> dict[str, list[int]]:
@@ -135,18 +135,7 @@ def score(results: list[ImageResult], model: str, threshold: float, whole_hands:
         boxes += int(keep.sum())
         accumulator.add(detections.boxes, detections.scores, detections.labels, result.truth_boxes[keep], result.truth_labels[keep], result.visible[keep])
     summary: dict[str, float | None] = accumulator.summary()
-    return ScoredMetrics(images=len(results), truth_boxes=boxes, ap50=summary.get("ap50"), ap75=summary.get("ap75"), ap50_left=summary.get("ap50_left"),
-                         ap50_right=summary.get("ap50_right"), ap75_left=summary.get("ap75_left"), ap75_right=summary.get("ap75_right"),
-                         recall_vis5_16=summary.get("recall_vis5-16"), recall_vis17_21=summary.get("recall_vis17-21"),
-                         fp_per_image=summary.get("fp_per_image"), side_accuracy=summary.get("side_accuracy"))
-
-
-def count_histogram(counts: list[int]) -> dict[str, int]:
-    """Images per count: "0", "1", "2", "3+"."""
-    out: dict[str, int] = {"0": 0, "1": 0, "2": 0, "3+": 0}
-    for count in counts:
-        out[str(count) if count < 3 else "3+"] += 1
-    return out
+    return ScoredMetrics(len(results), boxes, **{f.name: summary.get(f.name) for f in fields(ScoredMetrics)[2:]})
 
 
 @serde(deny_unknown_fields=True)
@@ -164,27 +153,6 @@ class DatasetReport:
     """Targets = hands with >= 5 visible keypoints (the fine-tune's label rule)."""
     whole_hands: ScoredMetrics
     """Targets = hands with >= 17 visible keypoints (the old rule); detections on 5-16 hands ignored."""
-    detections_per_image: dict[str, int]
-    """Images per number of detections at score >= threshold."""
-    truth_per_image: dict[str, int]
-    """Images per number of target hands."""
-    side_accuracy_by_camera: dict[str, float | None]
-    """Camera index -> share of matched detections (score >= threshold, IoU 0.5) with the right side: a camera near 0 means a side
-    convention flip there, near 0.5 a side head that guesses."""
-
-
-def side_accuracy_by_camera(results: list[ImageResult], model: str, threshold: float) -> dict[str, float | None]:
-    """``DatasetReport.side_accuracy_by_camera`` of ``model`` over ``results``."""
-    counts: dict[int, list[int]] = {}
-    for result in results:
-        detections: Detections = result.detections[model]
-        confident: Bool[Tensor, " p"] = detections.scores >= threshold
-        matched: Int64[Tensor, " c"] = greedy_match(detections.boxes[confident], detections.scores[confident], result.truth_boxes, 0.5)
-        hit: Bool[Tensor, " c"] = matched >= 0
-        tally: list[int] = counts.setdefault(result.camera, [0, 0])
-        tally[0] += int((detections.labels[confident][hit] == result.truth_labels[matched[hit]]).sum())
-        tally[1] += int(hit.sum())
-    return {str(camera): (right / total if total else None) for camera, (right, total) in sorted(counts.items())}
 
 
 def dataset_report(results: list[ImageResult], dataset: str, model: str, threshold: float) -> DatasetReport:
@@ -193,10 +161,7 @@ def dataset_report(results: list[ImageResult], dataset: str, model: str, thresho
     visible: Int64[Tensor, " n"] = torch.cat([r.visible for r in mine]) if mine else torch.zeros(0, dtype=torch.int64)
     return DatasetReport(dataset=dataset, episodes=len({r.segment for r in mine}), frames=len({(r.segment, r.frame) for r in mine}), images=len(mine),
                          truth_vis5_16=int((visible < WHOLE_HAND_VISIBLE).sum()), truth_vis17_21=int((visible >= WHOLE_HAND_VISIBLE).sum()),
-                         all_hands=score(mine, model, threshold, whole_hands=False), whole_hands=score(mine, model, threshold, whole_hands=True),
-                         detections_per_image=count_histogram([int((r.detections[model].scores >= threshold).sum()) for r in mine]),
-                         truth_per_image=count_histogram([int(r.visible.numel()) for r in mine]),
-                         side_accuracy_by_camera=side_accuracy_by_camera(mine, model, threshold))
+                         all_hands=score(mine, model, threshold, whole_hands=False), whole_hands=score(mine, model, threshold, whole_hands=True))
 
 
 @serde(deny_unknown_fields=True)
@@ -217,5 +182,4 @@ class ModelReport:
     datasets: list[DatasetReport]
 
 
-__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "ScoredMetrics", "count_histogram", "dataset_report", "drop_matched",
-           "onnx_detections", "score")
+__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "ScoredMetrics", "dataset_report", "drop_matched", "onnx_detections", "score")

@@ -3,7 +3,7 @@
 Each model is an ONNX graph with the stock I/O, run through ONNX Runtime CUDA with one shared postprocess (``eval.rtdetr_eval``);
 a directory model is a ``save_pretrained`` checkpoint (the trainer's ``best_ema/``) and is exported first by ``apis.export_egohand_rtdetr``.
 The frames are decoded once and every model scores the same images. Writes ``<out_dir>/<model>.json`` (``ModelReport``) and
-``<out_dir>/comparison.md``; with ``visuals`` also the Rerun recording and the gallery (``eval.rtdetr_visuals``).
+``<out_dir>/comparison.md``; with ``visuals`` also the Rerun recording (``eval.rtdetr_visuals``).
 """
 import hashlib
 import time
@@ -14,14 +14,12 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 import torch
-from jaxtyping import Bool, Float32, Int64, UInt8
+from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from serde.json import from_json, to_json
-from torch import Tensor
 
 from handtrack.eval.rtdetr_eval import Detections, ImageResult, ModelReport, dataset_report, eval_frames, onnx_detections
 from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE
-from handtrack.train.rtdetr_augment import LEFT, RIGHT
 from handtrack.train.rtdetr_metrics import cxcywh_to_xyxy
 
 WORK: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft")
@@ -55,7 +53,7 @@ class Config:
     """posekit ``EgoHandDetectorConfig.threshold``."""
     batch_size: int = 8
     visuals: bool = False
-    """Also write the Rerun recording and the gallery (needs two models: the first is the baseline)."""
+    """Also write the Rerun recording (needs two models: the first is the baseline)."""
     media_dir: Path = Path("/tmp/fleet-artifacts/egohand-rtdetr-ft/media")
 
     def __post_init__(self) -> None:
@@ -82,10 +80,10 @@ def model_onnx(name: str, path: Path, out_dir: Path) -> Path:
 
 
 def onnx_session(path: Path) -> ort.InferenceSession:
-    """ONNX Runtime CUDA session of ``path`` (CPU fallback)."""
-    # A capped arena: the eval shares the GPU with a training run (batch 8 needs ~1.5 GB).
+    """ONNX Runtime CUDA session of ``path``; no CPU fallback, so the report's runtime is the one that ran."""
+    # A capped arena: the eval can share the GPU with a training run (batch 8 needs ~1.5 GB).
     cuda: dict[str, object] = {"device_id": 0, "arena_extend_strategy": "kSameAsRequested", "gpu_mem_limit": 3 * 1024**3}
-    return ort.InferenceSession(str(path), providers=[("CUDAExecutionProvider", cuda), "CPUExecutionProvider"])
+    return ort.InferenceSession(str(path), providers=[("CUDAExecutionProvider", cuda)])
 
 
 def run_models(sessions: dict[str, ort.InferenceSession], pixels: Float32[ndarray, "b 3 640 640"], batch_size: int) -> dict[str, list[Detections]]:
@@ -105,7 +103,15 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
     """Decode the held-out sample once per dataset and run every model on it."""
     from rerun.catalog import CatalogClient
 
-    from handtrack.data.rtdetr_batches import DETECTOR_CONFIGS, DETECTOR_LABELS, DetectorHoldout, detector_producer, detector_spec, frames_curation
+    from handtrack.data.rtdetr_batches import (
+        DETECTOR_CONFIGS,
+        DETECTOR_LABELS,
+        DetectorHoldout,
+        detector_producer,
+        detector_spec,
+        frames_curation,
+        to_batch,
+    )
 
     holdout: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())
     client = CatalogClient(config.catalog_url)
@@ -126,19 +132,16 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
         count: int = len(results)
         for images in detector_producer(detector_spec(name, index), frames_curation(dataset, frames), dataset=dataset, device=device,
                                         config=DETECTOR_CONFIGS[name], fetch_block_size=256, chunk=64):
-            pixels: Float32[ndarray, "m 3 640 640"] = images.images.float().div_(255.0).cpu().numpy()
-            detections: dict[str, list[Detections]] = run_models(sessions, pixels, config.batch_size)
-            target: Bool[Tensor, "m 2"] = torch.isfinite(images.targets).all(-1).cpu()
-            targets: Float32[Tensor, "m 2 4"] = images.targets.cpu()
-            xyxy: Float32[Tensor, "m 2 4"] = cxcywh_to_xyxy(targets.reshape(-1, 4)).reshape(targets.shape)
-            visible: Int64[Tensor, "m 2"] = images.visible.cpu()
-            hwc: UInt8[ndarray, "m 640 640 3"] | None = images.images.permute(0, 2, 3, 1).cpu().numpy() if config.visuals else None
-            for i, (segment, frame) in enumerate(images.keys):
+            host = images.to(torch.device("cpu"))
+            batch = to_batch(host)
+            detections: dict[str, list[Detections]] = run_models(sessions, batch.pixel_values.numpy(), config.batch_size)
+            hwc: UInt8[ndarray, "m 640 640 3"] = host.images.permute(0, 2, 3, 1).numpy()
+            for i, ((segment, frame), camera) in enumerate(zip(host.keys, host.camera.tolist(), strict=True)):
                 jpeg: bytes | None = None
-                if hwc is not None:
+                if config.visuals:
                     jpeg = cv2.imencode(".jpg", cv2.cvtColor(hwc[i], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
-                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=int(images.camera[i]), truth_boxes=xyxy[i][target[i]],
-                                           truth_labels=torch.tensor([LEFT, RIGHT])[target[i]], visible=visible[i][target[i]],
+                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera, truth_boxes=cxcywh_to_xyxy(batch.labels[i]["boxes"]),
+                                           truth_labels=batch.labels[i]["class_labels"], visible=batch.visible[i],
                                            detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
         print(f"{name}: {len(frames)} episodes, {sum(map(len, frames.values()))} frames, {len(results) - count} images in {time.perf_counter() - began:.0f} s", flush=True)
     return results
@@ -178,16 +181,13 @@ def comparison_markdown(reports: list[ModelReport]) -> str:
                 else:
                     cells.append(fmt(getattr(metrics, key), percent))
             lines.append(f"| {title} | " + " | ".join(cells) + " |")
-        lines.append("| detections / image @0.5 (0/1/2/3+) | " + " | ".join("/".join(str(v) for v in r.datasets[d].detections_per_image.values()) for r in reports) + " |")
-        lines.append("| side accuracy by camera | " + " | ".join(", ".join(f"cam{c} {fmt(v)}" for c, v in r.datasets[d].side_accuracy_by_camera.items()) for r in reports) + " |")
-        lines.append(f"| target hands / image (0/1/2/3+) | {'/'.join(str(v) for v in first.truth_per_image.values())} |" + " |" * (len(reports) - 1))
         lines.append("")
     lines.append("AP and recall in percent. AP: COCO 101-point, class-agnostic unless a side is named, one detection per query (top 100).")
     return "\n".join(lines) + "\n"
 
 
 def main(config: Config) -> list[ImageResult]:
-    """Score every model on the held-out sample; write the reports, ``comparison.md`` and (``visuals``) the recording and gallery."""
+    """Score every model on the held-out sample; write the reports, ``comparison.md`` and (``visuals``) the recording."""
     config.out_dir.mkdir(parents=True, exist_ok=True)
     began: float = time.perf_counter()
     paths: dict[str, Path] = {name: model_onnx(name, path, config.out_dir) for name, path in zip(config.names, config.models, strict=True)}
@@ -204,14 +204,11 @@ def main(config: Config) -> list[ImageResult]:
         (config.out_dir / f"{name}.json").write_text(to_json(report))
         reports.append(report)
     (config.out_dir / "comparison.md").write_text(comparison_markdown(reports))
-    for path in [config.out_dir / f"{name}.json" for name in paths] + [config.out_dir / "comparison.md"]:
-        path.chmod(0o644)
     print(comparison_markdown(reports), flush=True)
     if config.visuals and len(paths) >= 2:
-        from handtrack.eval.rtdetr_visuals import write_gallery, write_recording
+        from handtrack.eval.rtdetr_visuals import write_recording
 
         baseline, candidate = list(paths)[:2]
         write_recording(results, baseline, candidate, config.threshold, config.media_dir / "rerun" / "egohand-rtdetr-heldout.rrd")
-        write_gallery(results, baseline, candidate, config.threshold, config.media_dir / "gallery")
     print(f"done in {time.perf_counter() - began:.0f} s", flush=True)
     return results

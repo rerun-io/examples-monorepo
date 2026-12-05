@@ -12,7 +12,7 @@ from torch import Tensor
 
 from handtrack.train.rtdetr_augment import LEFT, RIGHT
 
-VISIBLE_SPLITS: dict[str, tuple[int, int]] = {"5-16": (5, 16), "17-21": (17, 21)}
+VISIBLE_SPLITS: dict[str, tuple[int, int]] = {"5_16": (5, 16), "17_21": (17, 21)}
 """Visible-keypoint ranges (inclusive) for the recall split: partial hands vs (nearly) whole hands."""
 
 

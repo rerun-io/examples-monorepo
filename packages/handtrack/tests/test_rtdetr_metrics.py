@@ -25,7 +25,7 @@ def test_accumulator_perfect_and_wrong_side() -> None:
     assert out["ap50"] == 1.0 and out["ap75"] == 1.0
     assert out["ap50_left"] == 1.0
     assert out["ap50_right"] == 0.0  # the only right prediction overlaps no right hand
-    assert out["recall_vis5-16"] == 1.0 and out["recall_vis17-21"] == 1.0
+    assert out["recall_vis5_16"] == 1.0 and out["recall_vis17_21"] == 1.0
     assert out["fp_per_image"] == 1.0
     assert out["side_accuracy"] == 0.5
 
@@ -40,7 +40,7 @@ def test_recall_split_and_iou_threshold() -> None:
     acc.add(torch.zeros(0, 4), torch.zeros(0), torch.zeros(0, dtype=torch.int64), torch.zeros(0, 4), torch.zeros(0, dtype=torch.int64),
             torch.zeros(0, dtype=torch.int64))
     out = acc.summary()
-    assert out["recall_vis5-16"] == 1.0 and out["recall_vis17-21"] == 0.0
+    assert out["recall_vis5_16"] == 1.0 and out["recall_vis17_21"] == 0.0
     assert abs(out["ap50"] - 51 / 101) < 1e-6
     assert abs(out["ap75"] - 51 / 101) < 1e-6
     assert out["fp_per_image"] == 0.0

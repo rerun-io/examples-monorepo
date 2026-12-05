@@ -83,9 +83,8 @@ ignore_names = [
     "side_effect",
     # pytest's module-level skip marker.
     "pytestmark",
-    # EgoHand RT-DETR: serde record fields read by the results page (train.jsonl, holdout.json, eval reports, gallery index.json).
-    "held_sessions", "ap75", "ap50_left", "ap50_right", "ap75_left", "ap75_right",
-    "recall_vis17_21", "group_sizes",
+    # EgoHand RT-DETR: serde record fields read by the results page (holdout.json, eval reports).
+    "held_sessions", "ap75", "ap50_left", "ap50_right", "ap75_left", "ap75_right", "recall_vis17_21",
     # data.rtdetr_batches.RtdetrBatches.data_wait_s: read by the loader profiling scripts; models.egohand_rtdetr swaps a BatchNorm's class.
     "data_wait_s", "__class__",
 ]
