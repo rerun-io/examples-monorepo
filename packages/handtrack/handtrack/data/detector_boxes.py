@@ -15,7 +15,7 @@ untrusted hand may be in the image without a box.
 """
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 import numpy as np
 import pyarrow as pa
@@ -27,7 +27,7 @@ from torch import Tensor
 from handtrack.data.label_fields import LabelColumns, LabelRows, hand_trust, mesh_rows, world_from_rig
 from handtrack.labels.coco2d import COCO_SLOTS, RIGHT_HAND_SLOT_OFFSET
 
-BoxSource = Literal["keypoints", "mesh"]
+BoxSource: TypeAlias = Literal["keypoints", "mesh"]
 
 
 @dataclass(frozen=True, slots=True)

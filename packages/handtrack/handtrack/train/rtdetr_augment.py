@@ -5,6 +5,7 @@ labels dict ``{"class_labels": Int64[n] (1 left, 2 right), "boxes": Float32[n, 4
 count of each box. Every transform works on the whole batch on the device, so the step stays GPU-bound.
 """
 from dataclasses import dataclass
+from typing import TypeAlias
 
 import torch
 import torch.nn.functional as F
@@ -16,7 +17,7 @@ LEFT: int = 1
 RIGHT: int = 2
 """EgoHand class ids, anatomical to the wearer."""
 
-Labels = dict[str, Tensor]
+Labels: TypeAlias = dict[str, Tensor]
 """One image's HF RT-DETR target: ``class_labels`` Int64[n], ``boxes`` Float32[n, 4] normalized cxcywh."""
 
 

@@ -24,7 +24,7 @@ from pathlib import Path
 import pyarrow as pa
 import torch
 from jaxtyping import Bool, Float32, Int64, UInt8
-from rerun.catalog import DatasetEntry
+from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
 from serde import serde
@@ -279,7 +279,7 @@ def split_curation(dataset: DatasetEntry, curation: Curation, parts: int) -> lis
     return out
 
 
-def training_producers(client, holdout: DetectorHoldout, curation_dir: Path, *, device: torch.device, configs: dict[str, DetectorLabelConfig] | None = None,
+def training_producers(client: CatalogClient, holdout: DetectorHoldout, curation_dir: Path, *, device: torch.device, configs: dict[str, DetectorLabelConfig] | None = None,
                        producers_per_dataset: int = 1, seed: int = 0, epoch: int = 0, fetch_block_size: int = 1024,
                        stop: threading.Event | None = None) -> tuple[list[Iterator[DetectorImages]], list[float]]:
     """Endless producers over the training episodes (``train_segments``) of GSI RoboCap-10k and Gen-HumanEgo, each dataset's frozen
@@ -302,7 +302,7 @@ def training_producers(client, holdout: DetectorHoldout, curation_dir: Path, *, 
     return producers, shares
 
 
-def validation_images(client, holdout: DetectorHoldout, *, device: torch.device, configs: dict[str, DetectorLabelConfig] | None = None
+def validation_images(client: CatalogClient, holdout: DetectorHoldout, *, device: torch.device, configs: dict[str, DetectorLabelConfig] | None = None
                       ) -> dict[str, DetectorImages]:
     """The fixed validation subset (``holdout.validation``) of each dataset, decoded once and kept on the host (GSI ~3.7k, Gen-HumanEgo
     ~2.7k images, 7.8 GB uint8). Batch it with ``to_batch(select_images(images, index).to(device))``."""
