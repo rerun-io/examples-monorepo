@@ -5,7 +5,7 @@ into ``build_egohand_rtdetr`` (frozen BatchNorm statistics and the stock graph's
 the same module the trainer validated), ``export_egohand_onnx`` writes the stock I/O (``images`` Float32[b, 3, 640, 640] in
 [0, 1], ``orig_target_sizes`` Int64[b, 2] as (w, h) -> ``labels``, ``boxes`` xyxy original pixels, ``scores``), and the graph
 is checked against the torch model on real frames (posekit's example clips, resized as ``EgoHandDetector`` does). Beside the
-ONNX go ``<name>.onnx.sha256`` and ``<name>.json`` (``EgoHandDetectorExport``).
+ONNX goes ``<name>.json`` (``EgoHandDetectorExport``).
 
 ``export_egohand_onnx`` bakes the encoder's sine position embedding in as a constant, as the stock graph has it, so the export
 also builds through posekit's ``fp16_trunk`` TensorRT path (``egohand-fast-bf16``).
@@ -28,7 +28,6 @@ from serde.json import from_json, to_json
 from torch import Tensor
 from transformers import RTDetrV2ForObjectDetection
 
-from handtrack.data.detector_boxes import DetectorLabelConfig
 from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE, build_egohand_rtdetr, export_egohand_onnx, postprocess
 from handtrack.train.rtdetr_loop import BestCheckpoint
 
@@ -51,8 +50,6 @@ class EgoHandDetectorExport:
     """Training step of that checkpoint (``best.json``); None without one."""
     val_metrics: dict[str, float | None]
     """Validation metrics of that checkpoint (``best.json``); empty without one."""
-    min_visible_keypoints: int
-    """Label rule of the training boxes: a hand got a box with at least this many visible keypoints."""
     opset: int
     frames_checked: int
     max_score_diff: float
@@ -70,9 +67,7 @@ class Config:
     checkpoint: Path
     """``best_ema/`` directory: ``config.json`` + ``model.safetensors`` (+ ``best.json``)."""
     output: Path
-    """The ONNX to write, e.g. ``.../hand_detector-ft.onnx``; ``.onnx.sha256`` and ``.json`` go beside it."""
-    min_visible_keypoints: int = DetectorLabelConfig().min_visible_keypoints
-    """Label rule the checkpoint was trained with (recorded, not used)."""
+    """The ONNX to write, e.g. ``.../hand_detector-ft.onnx``; ``.json`` goes beside it."""
     clips: tuple[Path, ...] = CHECK_CLIPS
     """Videos the check frames come from."""
     frames_per_clip: int = 4
@@ -114,9 +109,7 @@ def main(config: Config) -> EgoHandDetectorExport:
     model: RTDetrV2ForObjectDetection = load_checkpoint(config.checkpoint)
     export_egohand_onnx(model, config.output, opset=config.opset)
 
-    frames: tuple[Float32[ndarray, "n 3 640 640"], Int64[ndarray, "n 2"]] = check_frames(config.clips, config.frames_per_clip)
-    images: Float32[ndarray, "n 3 640 640"] = frames[0]
-    sizes: Int64[ndarray, "n 2"] = frames[1]
+    images, sizes = check_frames(config.clips, config.frames_per_clip)
     with torch.no_grad():
         output = model(pixel_values=torch.from_numpy(images))
         reference: tuple[Int64[Tensor, "n q"], Float32[Tensor, "n q 4"], Float32[Tensor, "n q"]] = postprocess(
@@ -133,10 +126,9 @@ def main(config: Config) -> EgoHandDetectorExport:
         raise ValueError(f"{config.output}: ONNX differs from torch (score {score_diff:.2e}, box {box_diff:.3f} px)")
 
     digest: str = hashlib.sha256(config.output.read_bytes()).hexdigest()
-    Path(f"{config.output}.sha256").write_text(digest + "\n")
     report: EgoHandDetectorExport = EgoHandDetectorExport(
         onnx_sha256=digest, source_checkpoint=str(config.checkpoint.resolve()), source_step=best.step if best else None,
-        val_metrics=best.metrics if best else {}, min_visible_keypoints=config.min_visible_keypoints, opset=config.opset,
+        val_metrics=best.metrics if best else {}, opset=config.opset,
         frames_checked=len(images), max_score_diff=score_diff, max_box_diff_px=box_diff, torch_version=torch.__version__,
         onnxruntime_version=ort.__version__,
     )

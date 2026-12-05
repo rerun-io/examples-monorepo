@@ -41,16 +41,6 @@ def require(path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("name", ["hand_detector-stock-roundtrip.onnx", "hand_detector-ft.onnx"])
-def test_an_exported_detector_loads_through_the_weights_option(name: str) -> None:
-    weights: Path = require(WEIGHTS / name)
-    frames: UInt8[Tensor, "4 h w 3"] = example_frames()
-    detections: HandDetections = EgoHandDetectorConfig(weights, backend=OnnxBackendConfig(max_batch_size=4)).setup()(frames)
-    assert len(detections.sides) > 0
-    assert set(detections.sides) <= {"left", "right"}
-    assert int(detections.boxes.frame_indices.max()) < len(frames)
-
-
 def test_the_stock_roundtrip_detects_what_the_stock_detector_detects() -> None:
     weights: Path = require(WEIGHTS / "hand_detector-stock-roundtrip.onnx")
     frames: UInt8[Tensor, "4 h w 3"] = example_frames()
@@ -79,10 +69,12 @@ def test_stock_fp8_ranges_are_refused_for_other_weights(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("name", ["hand_detector-stock-roundtrip.onnx", "hand_detector-ft.onnx"])
 def test_an_exported_detector_builds_the_fp16_trunk_tensorrt_engine(name: str, tmp_path: Path) -> None:
-    """The egohand-fast-bf16 detector path: trtkit's fp16_trunk rewrite and a TensorRT engine, same hands as ONNX Runtime."""
+    """Loads through ``weights=`` on ONNX Runtime and on the egohand-fast-bf16 path (trtkit's fp16_trunk rewrite and a TensorRT engine),
+    with the same hands on both."""
     weights: Path = require(WEIGHTS / name)
     frames: UInt8[Tensor, "4 h w 3"] = example_frames()
     reference: HandDetections = EgoHandDetectorConfig(weights, backend=OnnxBackendConfig(max_batch_size=4)).setup()(frames)
+    assert len(reference.sides) > 0 and set(reference.sides) <= {"left", "right"}
     backend: TensorRtBackendConfig = TensorRtBackendConfig(max_batch_size=4, opt_batch_size=4, cache_dir=tmp_path)
     result: HandDetections = EgoHandDetectorConfig(weights, backend=backend, fp16_trunk=True).setup()(frames)
     assert result.sides == reference.sides

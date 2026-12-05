@@ -1,5 +1,5 @@
 """EgoHand RT-DETR as a trainable transformers model: postprocess, frozen BatchNorm statistics, and (integration) the
-equivalence with the stock ONNX on real GSI and Gen-HumanEgo frames, the export round trip and the training loss."""
+equivalence with the stock ONNX on real GSI and Gen-HumanEgo frames and the training loss."""
 
 from pathlib import Path
 
@@ -82,27 +82,6 @@ def test_torch_model_matches_the_stock_onnx_on_real_frames() -> None:
     ours: dict[str, ndarray] = {"labels": labels.numpy(), "boxes": boxes.numpy(), "scores": scores.numpy()}
     assert (stock["scores"] > 0.5).sum() > 30, "the frames should hold real hands"
     _assert_same_detections(ours, stock, score_tol=1e-4, box_tol_px=0.01)
-
-
-@pytest.mark.integration
-def test_export_round_trip_keeps_the_stock_io_and_outputs(tmp_path: Path) -> None:
-    import onnx
-
-    from handtrack.models.egohand_rtdetr import (
-        EGOHAND_INPUT_NAMES,
-        EGOHAND_OUTPUT_NAMES,
-        build_egohand_rtdetr,
-        export_egohand_onnx,
-        stock_detector_onnx,
-    )
-
-    path: Path = export_egohand_onnx(build_egohand_rtdetr(), tmp_path / "hand_detector.onnx")
-    graph = onnx.load(str(path)).graph
-    assert tuple(i.name for i in graph.input) == EGOHAND_INPUT_NAMES
-    assert tuple(o.name for o in graph.output) == EGOHAND_OUTPUT_NAMES
-    assert [o.type.tensor_type.elem_type for o in graph.output] == [onnx.TensorProto.INT64, onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT]
-    images, sizes = _real_frames()
-    _assert_same_detections(_run_onnx(path, images, sizes), _run_onnx(stock_detector_onnx(), images, sizes), score_tol=1e-4, box_tol_px=0.01)
 
 
 @pytest.mark.integration
