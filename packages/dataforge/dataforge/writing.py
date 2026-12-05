@@ -118,10 +118,7 @@ def unknown_table_columns(published: PublishedColumns, columns: Sequence[str]) -
 
 def episode_table_fields(*names: str) -> TableFields:
     """Cards and table both show ``property:episode:<name>`` for each of ``names``, then the frame count."""
-    fields: tuple[TableField, ...] = (
-        *(TableField(f"property:episode:{name}", name) for name in names),
-        TableField("property:capture:num_frames", "frames"),
-    )
+    fields: tuple[TableField, ...] = (*(TableField(f"property:episode:{name}", name) for name in names), TableField("property:capture:num_frames", "frames"))
     return TableFields(cards=fields, table=fields)
 
 
@@ -164,12 +161,9 @@ def save_table_blueprint(
         The columns the blueprint names, for a check against the table after publication (``unknown_table_columns``).
     """
     target.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        atomic_write(target) as temp_path,
-        RecordingStream._from_native(
-            bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
-        ) as stream,
-    ):
+    with atomic_write(target) as temp_path, RecordingStream._from_native(
+        bindings.new_blueprint(application_id=APPLICATION_ID, make_default=False, make_thread_default=False, default_enabled=True)
+    ) as stream:
         stream.save(str(temp_path))
         stream.set_time("blueprint", sequence=0)
         blueprint._log_to_stream(stream)
@@ -194,19 +188,14 @@ def save_table_blueprint(
         )
         if published.sort_by is not None:
             stream.log("/table", rrb.experimental.TableBlueprint(sort_by=rrb.table.SortBy(published.sort_by, direction="Ascending")))
-        stream.log(
-            "/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)])
-        )
+        stream.log("/table/layouts/table", rrb.experimental.TableLayout(column_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.table_shown)]))
         stream.log(
             "/table/layouts/cards",
             rrb.experimental.CardLayout(
-                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)],
-                title="property:RecordingInfo:name",
-                link=SEGMENT_LINK_COLUMN,
+                field_order=[SEGMENT_LINK_COLUMN, *(f.column for f in published.cards_shown)], title="property:RecordingInfo:name", link=SEGMENT_LINK_COLUMN
             ),
         )
     return published
-
 
 APPLICATION_ID: str = "dataforge"
 """Rerun application id of every recording this package writes; one package, one app."""

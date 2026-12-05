@@ -104,13 +104,8 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         ``--sequences subject_<n>`` downloads and converts it, and deleting ``files`` frees its archive.
         """
         tree = HfApi().list_repo_tree(SOURCE_REPO, repo_type="dataset", revision=SOURCE_REVISION)
-        subjects: list[RepoFile] = [
-            info for info in tree if isinstance(info, RepoFile) and info.path.startswith("subject_") and info.path.endswith(".zip")
-        ]
-        return [
-            RemoteSequence(info.path.removesuffix(".zip"), info.size, (info.path,))
-            for info in sorted(subjects, key=lambda info: int(info.path[8:-4]))
-        ]
+        subjects: list[RepoFile] = [info for info in tree if isinstance(info, RepoFile) and info.path.startswith("subject_") and info.path.endswith(".zip")]
+        return [RemoteSequence(info.path.removesuffix(".zip"), info.size, (info.path,)) for info in sorted(subjects, key=lambda info: int(info.path[8:-4]))]
 
     def sequence_keys(self) -> list[str]:
         """Sorted ``subject/sequence`` keys of poses.zip, narrowed to ``config.sequences`` (keys or subjects) when set."""
@@ -120,9 +115,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             return keys
         missing: list[str] = [sel for sel in selected if not any(key == sel or key.startswith(f"{sel}/") for key in keys)]
         if missing:
-            raise ValueError(
-                f"{self.config.command}: unknown sequence(s) {sorted(missing)}; see `dataforge-download {self.config.command} --list-remote`"
-            )
+            raise ValueError(f"{self.config.command}: unknown sequence(s) {sorted(missing)}; see `dataforge-download {self.config.command} --list-remote`")
         return [key for key in keys if key in selected or key.split("/")[0] in selected]
 
     def discover(self) -> list[tuple[SequenceIdentity, str]]:

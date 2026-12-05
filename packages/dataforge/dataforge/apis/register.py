@@ -109,7 +109,9 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
     blueprint_entries: DatasetEntry | None = entry.blueprint_dataset()  # None while the dataset has no blueprints
     retiring: dict[str, Path] = {}
     if blueprint_entries is not None:
-        listed: list[dict[str, Any]] = blueprint_entries.segment_table().select("rerun_segment_id", "rerun_storage_urls").to_arrow_table().to_pylist()
+        listed: list[dict[str, Any]] = (
+            blueprint_entries.segment_table().select("rerun_segment_id", "rerun_storage_urls").to_arrow_table().to_pylist()
+        )
         retiring = {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_urls"][0]).path)) for row in listed}
     stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # microseconds: back-to-back runs never share a file name
     blueprint_path: Path = paths.blueprint_path(output_root, catalog_name, stamp=stamp).resolve()
@@ -140,9 +142,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         blueprint_entries.unregister(segments_to_drop=list(retiring), layers_to_drop=[]).wait()
         # Only this dataset's own .rbl files in its blueprint directory (both resolved) are deleted: an entry can point anywhere.
         ours: list[Path] = [
-            path
-            for path in retiring.values()
-            if path.parent == blueprint_path.parent and path.suffix == ".rbl" and path.name.startswith(catalog_name)
+            path for path in retiring.values() if path.parent == blueprint_path.parent and path.suffix == ".rbl" and path.name.startswith(catalog_name)
         ]
         for path in ours:
             path.unlink(missing_ok=True)

@@ -37,7 +37,7 @@ from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
 from simplecv.catalog_video_reader import select_decode_device
 
 from dataforge import schema
-from dataforge.video_encoding import nvenc_av1_options, resolve_ffmpeg, run_nvenc
+from dataforge.video_encoding import resolve_ffmpeg, run_nvenc
 from dataforge.writing import APPLICATION_ID, blueprint_views
 
 PREVIEW_LAYER: str = "preview"
@@ -457,11 +457,10 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     padding: tuple[int, int, int, int] = (left, width - image.fitted[0] - left, top, height - image.fitted[1] - top)
     low: Path = work_dir / "preview.ivf"
     log_path: Path = work_dir / "ffmpeg.log"
-    options: dict[str, int] = nvenc_av1_options(gop=GOP, cq=CQ)
     command: list[str] = [
         str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
         "-r", "30", "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-fps_mode", "passthrough",
-        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(options["cq"]), "-bf", "0", "-g", str(options["g"]), "-f", "ivf", str(low),
+        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf", str(low),
     ]  # fmt: skip
 
     def encode(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:

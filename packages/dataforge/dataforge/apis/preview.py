@@ -34,7 +34,7 @@ class Config:
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Catalog that holds the segments; only read."""
     catalog_name: str | None = None
-    """Catalog dataset name, if not the dataset's registry key."""
+    """Catalog dataset name; defaults to dataforge-<name>, as dataforge-register names it."""
     force: bool = False
     """Replace existing preview files (re-register with ``dataforge-register --replace``)."""
     workers: int = 16
@@ -51,7 +51,7 @@ def main(config: Config) -> None:
         raise ValueError("workers must be at least 1")
     dataset_config: DataforgeDatasetConfig = config.dataset
     dataset: DataforgeDataset = dataset_config.setup()
-    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or dataset_config.name)
+    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or f"dataforge-{dataset_config.name}")
     card: rrb.Blueprint | rrb.table.TableBlueprint = dataset.catalog_blueprints(entry)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
@@ -71,7 +71,7 @@ def main(config: Config) -> None:
             return True
         target.unlink(missing_ok=True)
         try:
-            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, dataset.preview_camera)
+            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card)
         except BeartypeException:
             raise
         except Exception as error:

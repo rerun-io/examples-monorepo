@@ -306,20 +306,8 @@ def swap(run: Run, layer: str, files: list[Path]) -> None:
         return
     log_path: Path = run.logs / f"swap-{layer}.log"
     code: int = run_command(
-        task(
-            "dataforge",
-            "dataforge-swap-layer",
-            "--layer",
-            layer,
-            "--files",
-            *map(str, present),
-            "--catalog-url",
-            config.catalog_url,
-            "--catalog-name",
-            config.dataset,
-        ),
-        {},
-        log_path,
+        task("dataforge", "dataforge-swap-layer", "--layer", layer, "--files", *map(str, present), "--catalog-url", config.catalog_url, "--catalog-name", config.dataset),
+        {}, log_path,
     )
     if code != 0:
         run.stop(f"swap {layer} FAILED: {last_meaningful_line(log_path)}")
@@ -375,10 +363,7 @@ def ingest(run: Run) -> list[str]:
     env: dict[str, str] = {"DATAFORGE_RAW_ROOT": str(config.raw_root), "DATAFORGE_OUTPUT_ROOT": str(root)}
     if config.segment_ids:
         step: SegmentStep = SegmentStep(
-            "ingest",
-            lambda only: task("dataforge", "dataforge-convert", REGISTRY_NAME, "--sequences", *only),
-            lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment),
-            env=env,
+            "ingest", lambda only: task("dataforge", "dataforge-convert", REGISTRY_NAME, "--sequences", *only), lambda segment: as_cut_file(config.run_root, paths.BASE_LAYER, segment), env=env,
         )
         return run_segments(run, step, list(config.segment_ids))
     log_path: Path = run.logs / "ingest.log"
@@ -446,11 +431,8 @@ def main(config: Config) -> None:
         raise ValueError(f"dataset {config.dataset} already exists on {config.catalog_url}")
     config = replace(
         config,
-        run_root=config.run_root.resolve(),
-        oak_egohand_assets=resolved(config.oak_egohand_assets),
-        soma_assets=resolved(config.soma_assets),
-        raw_root=resolved(config.raw_root),
-        base_dir=resolved(config.base_dir),
+        run_root=config.run_root.resolve(), oak_egohand_assets=resolved(config.oak_egohand_assets), soma_assets=resolved(config.soma_assets),
+        raw_root=resolved(config.raw_root), base_dir=resolved(config.base_dir),
         segment_ids=segment_ids,
     )
     config.run_root.mkdir(parents=True)
@@ -487,24 +469,14 @@ def main(config: Config) -> None:
         return root / "preview" / f"{segment}.rrd"
 
     segments: list[str] = ingest(run) if config.base_dir is None else link_bases(run, config.base_dir)
-    catalog_step(
-        run, "register", segments, task("dataforge", "dataforge-register", *catalog, REGISTRY_NAME), {"DATAFORGE_OUTPUT_ROOT": str(root / "rrd")}
-    )
+    catalog_step(run, "register", segments, task("dataforge", "dataforge-register", *catalog, REGISTRY_NAME), {"DATAFORGE_OUTPUT_ROOT": str(root / "rrd")})
 
     segments = run_segments(
         run,
         SegmentStep(
             "align",
             lambda only: task(
-                "selfcap-curate",
-                "selfcap-align",
-                "--base-dir",
-                str(root / "rrd" / paths.BASE_LAYER),
-                "--output-dir",
-                str(aligned(only[0]).parent),
-                *source,
-                "--segment-ids",
-                *only,
+                "selfcap-curate", "selfcap-align", "--base-dir", str(root / "rrd" / paths.BASE_LAYER), "--output-dir", str(aligned(only[0]).parent), *source, "--segment-ids", *only,
             ),
             aligned,
             layers={
@@ -523,17 +495,8 @@ def main(config: Config) -> None:
         SegmentStep(
             "calib",
             lambda only: task(
-                "selfcap-curate",
-                "selfcap-calibrate",
-                "--output-dir",
-                str(calibrated(only[0]).parent),
-                "--segment-ids",
-                *only,
-                *source,
-                "--exo-method",
-                config.exo_method,
-                *optional_flag("--oak-egohand-assets", config.oak_egohand_assets),
-                *optional_flag("--donor-catalog-url", config.donor_catalog_url),
+                "selfcap-curate", "selfcap-calibrate", "--output-dir", str(calibrated(only[0]).parent), "--segment-ids", *only, *source,
+                "--exo-method", config.exo_method, *optional_flag("--oak-egohand-assets", config.oak_egohand_assets), *optional_flag("--donor-catalog-url", config.donor_catalog_url),
             ),
             calibrated,
             layers={"egohand": lambda segment: root / "calib" / segment / "egohand" / f"{segment}.rrd"},
@@ -547,15 +510,8 @@ def main(config: Config) -> None:
         SegmentStep(
             "keypoints",
             lambda only: task(
-                "selfcap-curate",
-                "selfcap-keypoints",
-                "--calib-dir",
-                str(calibrated(only[0]).parent),
-                "--output-dir",
-                str(keypoints_file(only[0]).parent),
-                "--segment-ids",
-                *only,
-                *source,
+                "selfcap-curate", "selfcap-keypoints", "--calib-dir", str(calibrated(only[0]).parent), "--output-dir", str(keypoints_file(only[0]).parent),
+                "--segment-ids", *only, *source,
             ),
             keypoints_file,
             layers={"calib": keypoints_file},
@@ -571,17 +527,8 @@ def main(config: Config) -> None:
         SegmentStep(
             "soma",
             lambda only: task(
-                "selfcap-soma",
-                "soma-batch",
-                "--dataset",
-                config.dataset,
-                "--segment",
-                *only,
-                "--catalog-url",
-                config.catalog_url,
-                "--output",
-                str(root / "soma"),
-                *optional_flag("--assets", config.soma_assets),
+                "selfcap-soma", "soma-batch", "--dataset", config.dataset, "--segment", *only, "--catalog-url", config.catalog_url,
+                "--output", str(root / "soma"), *optional_flag("--assets", config.soma_assets),
             ),
             soma_file,
             layers={"soma": soma_file},
@@ -595,17 +542,8 @@ def main(config: Config) -> None:
         SegmentStep(
             "soma_xlo",
             lambda selected: task(
-                "selfcap-soma",
-                "soma-xlo",
-                "--soma-dir",
-                str(root / "soma"),
-                "--dataset",
-                config.dataset,
-                *optional_flag("--assets", config.soma_assets),
-                "--output-dir",
-                str(root / "soma_xlo"),
-                "--segment",
-                *selected,
+                "selfcap-soma", "soma-xlo", "--soma-dir", str(root / "soma"), "--dataset", config.dataset, *optional_flag("--assets", config.soma_assets),
+                "--output-dir", str(root / "soma_xlo"), "--segment", *selected,
             ),
             soma_xlo_file,
             layers={"soma_xlo": soma_xlo_file},
