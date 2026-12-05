@@ -22,19 +22,16 @@ from jaxtyping import Bool, Float32, Int64, UInt8
 from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
-from serde import serde
 from torch import Tensor
 
 from handtrack.data.detector_boxes import BoxLabels, DetectorLabelConfig, box_row_labels, box_targets
 from handtrack.data.label_fields import LabelColumns, LabelRows, rows_from_samples
 from handtrack.data.rerun_source import (
-    HF_SHARD,
     LABEL_GROUP,
     PASS_STRIDE,
     SourceSpec,
     curated_segments,
     field_labels,
-    known_shard_segments,
     retrying_passes,
     source_spec,
 )
@@ -68,43 +65,14 @@ def detector_spec(dataset: str, dataset_index: int) -> SourceSpec:
     return dataclasses.replace(spec, cameras=tuple(spec.cameras[c] for c in DETECTOR_CAMERAS[dataset]), labels=DETECTOR_LABELS[dataset])  # pyrefly: ignore[bad-argument-type]
 
 
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class DetectorHoldout:
-    """The frozen hold-out of the RT-DETR fine-tune (``holdout.json``): episodes never trained on, and the fixed validation frames."""
-
-    note: str
-    segments: dict[str, list[str]]
-    """Dataset -> held-out episodes. Training drops these (GSI: every episode of ``held_shards``, also ones registered later)."""
-    held_shards: list[str]
-    """GSI ``hf_shard``s held out whole (mix-2's 17)."""
-    held_sessions: list[str]
-    """Gen-HumanEgo sessions held out whole, as ``<episode:sst>@<UTC day>``."""
-    validation: dict[str, dict[str, list[int]]]
-    """Dataset -> episode -> the fixed ``frame_index`` values of the hourly validation subset (all cameras of each frame)."""
-
-
 def frames_curation(dataset: DatasetEntry, frames: dict[str, list[int]]) -> Curation:
-    """A curation of exactly the given frames (one-frame spans), e.g. ``DetectorHoldout.validation[dataset]``."""
+    """A curation of exactly the given frames (one-frame spans), e.g. ``apis.train.DetectorHoldout.validation[dataset]``."""
     full: pa.Table = Curation.from_source(dataset.filter_segments(sorted(frames)), index="frame_index").to_arrow()
     segments: list[str] = [s for s in sorted(frames) for _ in frames[s]]
     values: list[int] = [f for s in sorted(frames) for f in frames[s]]
     table: pa.Table = pa.table({"segment_id": pa.array(segments, type=full["segment_id"].type), "start": pa.array(values, type=pa.int64()).cast(full["start"].type),
                                 "end": pa.array(values, type=pa.int64()).cast(full["end"].type)}).replace_schema_metadata(full.schema.metadata)
     return Curation.from_arrow(dataset, table)
-
-
-def train_segments(segment_table: pa.Table, dataset: str, holdout: DetectorHoldout) -> list[str]:
-    """Training episodes of ``dataset`` from its segment table (``rerun_segment_id``, ``rerun_layer_names`` and, for GSI, ``HF_SHARD``): not
-    held out, GSI only from a known shard that is not held out (``known_shard_segments``, fails closed), and with the ``hand_mesh`` layer
-    where the labels read meshes."""
-    ids: list[str] = segment_table["rerun_segment_id"].to_pylist()
-    kept: set[str] = set(ids) - set(holdout.segments.get(dataset, []))
-    if HF_SHARD in segment_table.column_names:
-        kept &= set(known_shard_segments(ids, segment_table[HF_SHARD].to_pylist(), set(holdout.held_shards)))
-    if DETECTOR_LABELS[dataset] == "coco133_mesh":
-        kept &= {s for s, layers in zip(ids, segment_table["rerun_layer_names"].to_pylist(), strict=True) if "hand_mesh" in layers}
-    return sorted(kept)
 
 
 def to_input(frames: UInt8[Tensor, "n 3 h w"]) -> UInt8[Tensor, "n 3 640 640"]:
@@ -233,31 +201,30 @@ def select_images(images: DetectorImages, index: Int64[Tensor, "k"]) -> Detector
                           [images.keys[k] for k in index.tolist()])
 
 
-def training_producers(client: CatalogClient, holdout: DetectorHoldout, curation_dir: Path, *, device: torch.device, seed: int = 0, epoch: int = 0,
-                       fetch_block_size: int = 1024) -> list[Iterator[DetectorImages]]:
-    """One endless producer per dataset over its training episodes (``train_segments``) of GSI RoboCap-10k and Gen-HumanEgo, from each
-    dataset's frozen ``sampled_curation`` (mix-2's runs of 6 frames every 60, at most 25 per episode)."""
+def training_producers(client: CatalogClient, segments: dict[str, list[str]], curation_dir: Path, *, device: torch.device, seed: int = 0,
+                       epoch: int = 0, fetch_block_size: int = 1024) -> list[Iterator[DetectorImages]]:
+    """One endless producer per dataset over its training episodes (``segments``, from ``apis.train.training_segments``) of GSI
+    RoboCap-10k and Gen-HumanEgo, from each dataset's frozen ``sampled_curation`` (mix-2's runs of 6 frames every 60, at most 25 per
+    episode)."""
     from handtrack.data.rerun_source import curation_path, load_curation, sampled_curation
 
     producers: list[Iterator[DetectorImages]] = []
     for index, name in enumerate(DETECTOR_LABELS):
         dataset: DatasetEntry = client.get_dataset(name=name)
-        columns: list[str] = ["rerun_segment_id", "rerun_layer_names", *([HF_SHARD] if name == "dataforge-gsi-robocap" else [])]
-        segments: list[str] = train_segments(dataset.segment_table().select(*columns).to_arrow_table(), name, holdout)
-        path: Path = sampled_curation(dataset, segments, curation_path(curation_dir, name, segments, seed), seed=seed)
+        path: Path = sampled_curation(dataset, segments[name], curation_path(curation_dir, name, segments[name], seed), seed=seed)
         producers.append(detector_producer(detector_spec(name, index), load_curation(dataset, path), dataset=dataset, device=device,
                                            config=DETECTOR_CONFIGS[name], endless=True, epoch=epoch, fetch_block_size=fetch_block_size))
     return producers
 
 
-def validation_images(client: CatalogClient, holdout: DetectorHoldout, *, device: torch.device) -> dict[str, DetectorImages]:
-    """The fixed validation subset (``holdout.validation``) of each dataset, decoded once and kept on the host (GSI ~3.7k, Gen-HumanEgo
+def validation_images(client: CatalogClient, frames: dict[str, dict[str, list[int]]], *, device: torch.device) -> dict[str, DetectorImages]:
+    """The fixed validation subset (``frames``: ``DetectorHoldout.validation``) of each dataset, decoded once and kept on the host (GSI ~3.7k, Gen-HumanEgo
     ~2.7k images, 7.8 GB uint8). Batch it with ``to_batch(select_images(images, index).to(device))``."""
     out: dict[str, DetectorImages] = {}
     for index, name in enumerate(DETECTOR_LABELS):
         dataset: DatasetEntry = client.get_dataset(name=name)
         chunks: list[DetectorImages] = [chunk.to(torch.device("cpu")) for chunk in detector_producer(
-            detector_spec(name, index), frames_curation(dataset, holdout.validation[name]), dataset=dataset, device=device,
+            detector_spec(name, index), frames_curation(dataset, frames[name]), dataset=dataset, device=device,
             config=DETECTOR_CONFIGS[name], fetch_block_size=256)]
         out[name] = concat_images(chunks)
     return out
@@ -334,5 +301,5 @@ class RtdetrBatches:
         self.stop.set()
 
 
-__all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorHoldout", "DetectorImages", "RtdetrBatches", "concat_images", "detector_producer",
-           "detector_spec", "frames_curation", "image_field", "select_images", "to_batch", "to_input", "train_segments", "training_producers", "validation_images")
+__all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorImages", "RtdetrBatches", "concat_images", "detector_producer",
+           "detector_spec", "frames_curation", "image_field", "select_images", "to_batch", "to_input", "training_producers", "validation_images")

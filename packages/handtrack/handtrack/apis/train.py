@@ -22,7 +22,9 @@ from handtrack.data.label_fields import window_reach
 from handtrack.data.rerun_source import (
     DATASET_SPECS,
     HF_SHARD,
+    SESSION_COLUMNS,
     curation_path,
+    known_session_segments,
     known_shard_segments,
     load_curation,
     nvdec_producer,
@@ -44,6 +46,17 @@ class DetectorHoldout:
     held_shards: dict[str, list[str]] = field(default_factory=dict)
     """Catalog dataset name -> held-out GSI ``hf_shard``s (one scene each): training drops every episode of them, also ones
     registered after the freeze."""
+    held_sessions: dict[str, list[str]] = field(default_factory=dict)
+    """Catalog dataset name -> held-out sessions (``rerun_source.session_key``): training drops every episode of them, also ones
+    registered after the freeze."""
+    validation: dict[str, dict[str, list[int]]] = field(default_factory=dict)
+    """Catalog dataset name -> held-out episode -> the fixed ``frame_index`` values of the RT-DETR fine-tune's validation subset."""
+
+    def __post_init__(self) -> None:
+        for name, episodes in self.validation.items():
+            stray: set[str] = set(episodes) - set(self.segments.get(name, []))
+            if stray:
+                raise ValueError(f"{name}: validation episodes not held out: {sorted(stray)[:3]}")
 
 
 @serde(deny_unknown_fields=True)
@@ -239,6 +252,10 @@ def training_segments(dataset: DatasetEntry, name: str, holdout: DetectorHoldout
         segments &= set(dataset.layer("hand_mesh").segment_ids())
     if shards:  # whole held-out scenes, also episodes registered after the freeze
         segments &= set(known_shard_segments(ids, table[HF_SHARD].to_pylist() if HF_SHARD in table.column_names else [None] * len(ids), shards))
+    sessions: set[str] = set(holdout.held_sessions.get(name, []))
+    if sessions:  # whole held-out sessions, also episodes registered after the freeze
+        columns: list[list | None] = [table[c].to_pylist() if c in table.column_names else [None] * len(ids) for c in SESSION_COLUMNS]
+        segments &= set(known_session_segments(ids, columns[0], columns[1], sessions))
     return sorted(segments - held)
 
 

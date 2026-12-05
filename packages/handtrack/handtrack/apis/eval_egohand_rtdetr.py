@@ -41,7 +41,7 @@ class Config:
     """Model names (report file names and table columns); the first is the baseline of the visuals."""
     models: tuple[Path, ...] = (Path("stock"),)
     """Per name: an ONNX file or a ``save_pretrained`` directory; ``stock`` means the pinned stock ``hand_detector.onnx``."""
-    holdout: Path = WORK / "holdout.json"
+    holdout: Path = Path("configs/detector_holdout_rtdetr.json")
     out_dir: Path = WORK / "eval"
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     sample: dict[str, SampleRule] = field(default_factory=lambda: {"dataforge-gsi-robocap": SampleRule(2, 2), "dataforge-gen-humanego": SampleRule(2, 5)})
@@ -103,10 +103,10 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
     """Decode the held-out sample once per dataset and run every model on it."""
     from rerun.catalog import CatalogClient
 
+    from handtrack.apis.train import DetectorHoldout
     from handtrack.data.rtdetr_batches import (
         DETECTOR_CONFIGS,
         DETECTOR_LABELS,
-        DetectorHoldout,
         detector_producer,
         detector_spec,
         frames_curation,

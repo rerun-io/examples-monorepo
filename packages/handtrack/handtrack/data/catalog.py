@@ -219,7 +219,8 @@ def segment_infos(dataset: str, table: pa.Table) -> tuple[SegmentInfo, ...]:
 
 
 SEGMENT_TABLE_COLUMNS: tuple[str, ...] = ("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls", "property:episode:", "property:capture:num_frames",
-                                         "property:capture:fps", "property:gsi_provenance:hf_shard", "property:hand_stats:")
+                                         "property:capture:fps", "property:gsi_provenance:hf_shard", "property:hand_stats:",
+                                         "property:RecordingInfo:start_time")
 """The segment table columns (or column prefixes) we read: ids, layers, storage URLs, the split and phi properties."""
 _SEGMENT_TABLES: dict[str, pa.Table] = {}
 _SEGMENT_TABLES_LOCK: threading.Lock = threading.Lock()

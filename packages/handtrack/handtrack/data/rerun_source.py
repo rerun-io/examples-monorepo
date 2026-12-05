@@ -8,6 +8,7 @@ poses (``data.segment_labels``).
 """
 
 import dataclasses
+import datetime
 import hashlib
 import itertools
 import json
@@ -569,3 +570,19 @@ def known_shard_segments(ids: list[str], shards: list[list[str] | None], held_sh
     """The segments with exactly one known shard that is not held out. Fails closed: a segment without shard provenance (null,
     empty, several values) could belong to a held-out scene, so it is left out."""
     return [s for s, shard in zip(ids, shards, strict=True) if shard is not None and len(shard) == 1 and shard[0] and shard[0] not in held_shards]
+
+
+SESSION_COLUMNS: tuple[str, str] = ("property:episode:sst", "property:RecordingInfo:start_time")
+"""Segment-table columns of a recording session: scene type and start time (ns)."""
+
+
+def session_key(sst: str, start_time_ns: int) -> str:
+    """A session as ``<episode:sst>@<UTC day of RecordingInfo:start_time>`` (Gen-HumanEgo episodes of one scene and day)."""
+    return f"{sst}@{datetime.datetime.fromtimestamp(start_time_ns / 1e9, datetime.UTC).date()}"
+
+
+def known_session_segments(ids: list[str], ssts: list | None, starts: list | None, held_sessions: set[str]) -> list[str]:
+    """The segments with a known session that is not held out. Fails closed, as ``known_shard_segments``: a segment without a scene
+    type or start time could belong to a held-out session."""
+    return [s for s, sst, start in zip(ids, ssts or [None] * len(ids), starts or [None] * len(ids), strict=True)
+            if sst and start and sst[0] and session_key(sst[0], int(start[0])) not in held_sessions]

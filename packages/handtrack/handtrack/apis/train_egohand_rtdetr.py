@@ -9,8 +9,9 @@ from rerun.catalog import CatalogClient
 from serde import serde
 from serde.json import from_json, to_json
 
+from handtrack.apis.train import DetectorHoldout, training_segments
 from handtrack.data.rtdetr_batches import (
-    DetectorHoldout,
+    DETECTOR_LABELS,
     DetectorImages,
     RtdetrBatches,
     select_images,
@@ -31,8 +32,8 @@ class Config:
     run_name: str = "smoke"
     run_root: Path = field(default_factory=lambda: Path.home() / "egohand-rtdetr-runs")
     catalog_url: str = "rerun+http://127.0.0.1:51235"
-    holdout: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/holdout.json")
-    """Frozen ``DetectorHoldout``: held-out episodes and the fixed validation frames."""
+    holdout: Path = Path("configs/detector_holdout_rtdetr.json")
+    """Frozen ``apis.train.DetectorHoldout``: held-out episodes, GSI shards, Gen-HumanEgo sessions and the fixed validation frames."""
     curation_dir: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/curations")
     """Frozen per-dataset frame samples (written on first use)."""
     epoch: int = 0
@@ -54,14 +55,15 @@ def main(config: Config) -> None:
                                            config_json=to_json(config), resume=config.resume)
     client: CatalogClient = CatalogClient(config.catalog_url)
     holdout: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())
-    held: list[DetectorImages] = list(validation_images(client, holdout, device=device).values())  # uint8 on the host
+    segments: dict[str, list[str]] = {name: training_segments(client.get_dataset(name=name), name, holdout) for name in DETECTOR_LABELS}
+    held: list[DetectorImages] = list(validation_images(client, holdout.validation, device=device).values())  # uint8 on the host
 
     def validation_batches() -> Iterator[DetectorBatch]:
         for images in held:
             for start in range(0, len(images.keys), config.batch_size):
                 yield to_batch(select_images(images, torch.arange(start, min(start + config.batch_size, len(images.keys)))).to(device))
 
-    producers = training_producers(client, holdout, config.curation_dir, device=device, fetch_block_size=256, epoch=config.epoch)
+    producers = training_producers(client, segments, config.curation_dir, device=device, fetch_block_size=256, epoch=config.epoch)
     batches: RtdetrBatches = RtdetrBatches(producers, batch_size=config.batch_size, pool=512, seed=config.train.seed + config.epoch)
     state = trainer.run(batches, validation_batches)
     print(f"done at step {state.step}; best {state.best}; run dir {run_dir}", flush=True)
