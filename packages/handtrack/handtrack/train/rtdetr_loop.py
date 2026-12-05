@@ -413,7 +413,12 @@ class RTDetrTrainer:
         try:
             while self.state.step < self.settings.max_steps and not self.stopping:
                 started: float = time.perf_counter()
-                batch: DetectorBatch | None = next(batches, None)
+                try:
+                    batch: DetectorBatch | None = next(batches, None)
+                except BaseException:
+                    print(f"batch iterator failed at step {self.state.step}: saving last.pt", flush=True)
+                    self.save(self.run_dir / "last.pt")  # the model is between steps, so the state is consistent
+                    raise
                 waited: float = time.perf_counter() - started
                 if batch is None:
                     print(f"batch iterator ended at step {self.state.step}", flush=True)

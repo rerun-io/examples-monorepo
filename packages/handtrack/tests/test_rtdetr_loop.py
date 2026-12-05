@@ -105,3 +105,22 @@ def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
     state = make_trainer(run_dir, 100).run(stopping(), lambda: validation)
     assert state.step == 3  # the third batch was in hand when the signal arrived: it trains, then the loop stops
     assert make_trainer(run_dir, 100, resume=True).state.step == 3
+
+
+def test_time_based_validation_and_loader_failure_checkpoint(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from handtrack.apis.train_egohand_rtdetr import synthetic_batch
+
+    validation = [synthetic_batch(2, 128, torch.device("cpu"), torch.Generator().manual_seed(7))]
+    trainer = make_trainer(tmp_path / "timed", 2)
+    trainer.settings = replace(trainer.settings, validate_every=1000, validate_every_s=0.0)
+    assert [record.step for record in trainer.run(batches(0), lambda: validation).history] == [1, 2]
+
+    def failing():
+        yield next(batches(0))
+        raise RuntimeError("decoder died")
+
+    with pytest.raises(RuntimeError, match="decoder died"):
+        make_trainer(tmp_path / "failing", 10).run(failing(), lambda: validation)
+    assert make_trainer(tmp_path / "failing", 10, resume=True).state.step == 1
