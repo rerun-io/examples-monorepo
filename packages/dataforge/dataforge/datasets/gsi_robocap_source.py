@@ -1,7 +1,7 @@
-"""GSI RoboCap-10k, reading side: the public manifest, and what an episode ships beyond the six-view layout.
+"""GSI RoboCap-10k, reading side: the public manifest, and what an episode ships beyond its cameras, SLAM and hands.
 
-A RoboCap-10k episode is one rrd that holds what GSI's partner release split into ``hands.rrd`` and ``slam.rrd`` (the
-six-view reader reads it twice, ``dataforge.gsi.source.read_episode``), minus the hand vertices, plus timed captions, a
+A RoboCap-10k episode is one rrd that holds what GSI's partner release split into ``hands.rrd`` and ``slam.rrd`` (read by
+``dataforge.gsi.source.read_episode``), minus the hand vertices, plus timed captions, a
 dense-caption record, a per-frame yield index, provenance and calibration JSON, and a SLAM clip report. This module
 types those extras at the door and checks the ones dataforge drops against what it keeps. See docs/gsi-robocap.md.
 """
@@ -190,7 +190,7 @@ class CalibrationSixView:
 
 @dataclass(frozen=True, slots=True)
 class Extras:
-    """What a RoboCap-10k episode ships beyond the six-view layout, typed and checked."""
+    """What a RoboCap-10k episode ships beyond its cameras, SLAM and hands, typed and checked."""
 
     captions: DenseCaptions
     """The dense-caption record; its units are the shipped ``/captions`` rows (checked)."""

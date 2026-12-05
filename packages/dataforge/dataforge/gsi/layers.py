@@ -1,7 +1,7 @@
-"""GSI Egocentric Six-View, derived layers: ``pose``, ``hand_mesh`` and ``projections`` from one ``Episode``, and the trail overrides.
+"""GSI RoboCap-10k, derived layers: ``base``, ``pose`` and ``projections`` from one ``Episode``, and the trail overrides.
 
 The hands live in GSI's rig frame; the world-frame layers move them by each frame's SLAM pose (NaN on a dropout), and
-the projections go through each view's shipped pinhole, which needs no SLAM. See docs/gsi-six-view.md.
+the projections go through each view's shipped pinhole, which needs no SLAM. See docs/gsi-robocap.md.
 """
 
 from collections.abc import Iterator
@@ -18,7 +18,7 @@ from rerun.encodings import EntityPathLike
 from simplecv.rerun_walk_path import path_indices
 from simplecv.sensors.camera.base_camera import pixels_in_image
 
-from dataforge import blueprints, hands, meshes, paths, schema, writing
+from dataforge import blueprints, hands, schema, writing
 from dataforge.gsi.source import (
     CALIBRATION_IN_ENTITIES,
     FLU_R_RDF,
@@ -43,8 +43,6 @@ from dataforge.logging_toolkit import (
     time_column,
 )
 
-MESH_BATCH: int = 256
-"""Frames per hand-mesh chunk."""
 POSE_LAYER: str = "pose"
 """Hand keypoints, wrists, confidence and MANO records; the name DAS-Ego's pose layer uses."""
 
@@ -104,27 +102,6 @@ def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     )
 
 
-def write_hand_mesh_layer(recording: rr.RecordingStream, episode: Episode) -> None:
-    """The ``hand_mesh`` layer: GSI's skinned MANO meshes, moved to the world frame, on the frames GSI marks usable."""
-    if episode.rig_vertices is None or episode.faces is None:
-        raise ValueError("the hand_mesh layer needs GSI's shipped vertices")
-    posed: Bool[ndarray, "f"] = episode.posed
-    for side_index, side in enumerate(SIDES):
-        path: str = schema.hand_mesh_path(side)
-        meshes.log_mesh_static(recording, path, albedo_factor=hands.HAND_ALBEDO[side])
-        for start in range(0, len(episode.frames), MESH_BATCH):
-            batch: slice = slice(start, start + MESH_BATCH)
-            trusted: Bool[ndarray, "n"] = episode.usable[batch, side_index] & posed[batch]
-            world_vertices: Float32[ndarray, "n 778 3"] = to_world(episode.world_T_rig[batch], episode.rig_vertices[batch, side_index])
-            meshes.log_mesh_batch(
-                recording, path, times_ns=episode.times_ns[batch], frame_indices=episode.frames[batch],
-                vertices=world_vertices[trusted], trusted=trusted.tolist(), topology=episode.faces[side_index],
-            )  # fmt: skip
-    recording.send_property(
-        paths.HAND_MESH_LAYER, rr.AnyValues(model="MANO vertices as GSI skinned them, moved from its rig frame to the world by the SLAM pose; none on a SLAM dropout")
-    )
-
-
 def write_projections_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     """The ``projections`` layer: the COCO-133 hand keypoints through each view's shipped pinhole (GSI's videos are undistorted)."""
     rig_coco: Float32[ndarray, "f 133 3"] = coco133(episode.rig_keypoints)
@@ -151,8 +128,7 @@ def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStr
 def write_base_layer(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
-    hands_rrd: Path,
-    slam_rrd: Path,
+    rrd: Path,
     track: Episode,
     *,
     rig_name: str,
@@ -164,13 +140,12 @@ def write_base_layer(
     Args:
         recording: The base layer's recording.
         identity: The segment.
-        hands_rrd: The shipped rrd with the cameras, calibration and episode properties.
-        slam_rrd: The shipped rrd with the SLAM path (RoboCap-10k: the same file).
+        rrd: The shipped episode rrd: cameras, calibration, episode properties and the SLAM index.
         track: The episode read column-wise (``read_episode``).
         rig_name: The rig node's name.
         capture: The release's own ``property:capture:*`` fields, beside the ones every GSI release states.
     """
-    shipped: rrc.ChunkStore = rrc.RrdReader(hands_rrd).stream().filter(content=["/meta/calibration", "/__properties/episode"]).collect()
+    shipped: rrc.ChunkStore = rrc.RrdReader(rrd).stream().filter(content=["/meta/calibration", "/__properties/episode"]).collect()
     start_ns: int = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
     frames: int = int(static_value(shipped, "/__properties/episode", "n_frames")[0])
     calibration: pa.Table = shipped.reader(index=None, contents="/meta/calibration").to_arrow_table()
@@ -188,7 +163,7 @@ def write_base_layer(
         resolutions.append(
             log_camera_source(recording, RIG, cam, name=view, source_width=SOURCE_SIZE[0], source_height=SOURCE_SIZE[1], video_codec="h265", source_num_frames=frames)
         )
-    recording.send_chunks(base_stream(hands_rrd, slam_rrd, start_ns))  # streamed: no copy of the six videos in memory
+    recording.send_chunks(base_stream(rrd, start_ns))  # streamed: no copy of the six videos in memory
     # world_T_rig of the RDF rig frame (GSI's pose · FLU_R_RDF), dense: a SLAM dropout is a NaN row, which hides the rig.
     rdf_turn: Float64[ndarray, "4 4"] = np.eye(4)
     rdf_turn[:3, :3] = FLU_R_RDF
@@ -209,7 +184,7 @@ def write_base_layer(
     )
     log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=pose_times, translations_xyz=translations, frame_times_ns=track.times_ns)
     recording.send_chunks(shipped.stream().filter(content="/__properties/episode"))
-    recording.send_chunks(rrc.RrdReader(hands_rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
+    recording.send_chunks(rrc.RrdReader(rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
     recording.send_property("gsi_calibration", rr.AnyValues(**extras))
     writing.send_capture_properties(
         recording,
