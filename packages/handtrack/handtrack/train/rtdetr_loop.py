@@ -3,7 +3,8 @@
 AdamW with a 0.1x backbone rate and no weight decay on norms and biases, linear warmup, flat, then 10x lower, grad clip, an EMA
 of the weights that validation and export use, BF16 autocast. Checkpoints reuse ``handtrack.train.checkpoint``'s checksummed
 archive (``save_checkpoint``) and ``TrainingState``; SIGTERM saves ``last.pt`` and returns. ``train.jsonl`` holds a summary every ``summary_every``
-steps (images/s, data wait, CUDA compute share, loss) and the validations.
+steps (images/s and the share of time waiting for batches over a synchronised interval, mean loss, peak memory) and the validations.
+Deeper profiles (CUDA events, NVML, py-spy) belong to a profiling run, not to the trainer.
 """
 import copy
 import math
@@ -129,14 +130,13 @@ class BestCheckpoint:
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class SummaryLog:
-    """One ``train.jsonl`` line per ``summary_every`` steps: throughput, data wait and GPU compute share over the interval."""
+    """One ``train.jsonl`` line per ``summary_every`` steps, over the interval since the previous one (validation time excluded)."""
 
     kind: Literal["summary"]
     step: int
     images_per_s: float
     data_wait_fraction: float
-    compute_fraction: float
-    """Sum of CUDA compute time / wall time over the interval: near 1 means GPU-bound."""
+    """Share of the interval spent waiting for the batch iterator."""
     mean_loss: float
     gpu_memory_peak_mib: float
     lr: float
@@ -152,17 +152,6 @@ class ValidationLog:
     seconds: float
     images: int
     metrics: dict[str, float | None]
-
-
-@dataclass(frozen=True, slots=True)
-class _Launched:
-    """A launched step whose loss and CUDA time are read at the next summary."""
-
-    images: int
-    wait_s: float
-    wall_s: float
-    loss: Tensor
-    events: tuple[torch.cuda.Event, torch.cuda.Event] | None
 
 
 class RTDetrTrainer:
@@ -229,23 +218,19 @@ class RTDetrTrainer:
         with (self.run_dir / "train.jsonl").open("a") as stream:
             stream.write(to_json(record) + "\n")
 
-    def summarise(self, steps: list[_Launched]) -> None:
-        """One sync: write and print the SummaryLog of the launched ``steps``, then clear them."""
+    def summarise(self, losses: list[Tensor], images: int, waited: float, seconds: float) -> None:
+        """One sync: write and print the SummaryLog of an interval of ``seconds`` with these steps' losses."""
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        losses: list[float] = torch.stack([s.loss for s in steps]).float().cpu().tolist()
-        if not all(math.isfinite(loss) for loss in losses):
+        values: list[float] = torch.stack(losses).float().cpu().tolist()
+        if not all(math.isfinite(value) for value in values):
             raise ValueError(f"non-finite training loss before step {self.state.step}")
-        wall: float = max(sum(s.wall_s for s in steps), 1e-9)
-        compute: float = sum(s.events[0].elapsed_time(s.events[1]) / 1e3 if s.events is not None else s.wall_s for s in steps)
         record: SummaryLog = SummaryLog(
-            "summary", self.state.step, sum(s.images for s in steps) / wall, sum(s.wait_s for s in steps) / wall, compute / wall,
-            sum(losses) / len(losses), torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0.0,
-            self.settings.lr * lr_factor(self.state.step, self.settings))
+            "summary", self.state.step, images / max(seconds, 1e-9), waited / max(seconds, 1e-9), sum(values) / len(values),
+            torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0.0, self.settings.lr * lr_factor(self.state.step, self.settings))
         self.write(record)
         print(f"step={record.step} loss={record.mean_loss:.4f} images/s={record.images_per_s:.1f} wait={record.data_wait_fraction:.3f} "
-              f"compute={record.compute_fraction:.3f} mem={record.gpu_memory_peak_mib:.0f}MiB lr={record.lr:.2e}", flush=True)
-        steps.clear()
+              f"mem={record.gpu_memory_peak_mib:.0f}MiB lr={record.lr:.2e}", flush=True)
 
     # -- train / validate --------------------------------------------------------------------------------------------------------
     def step(self, batch: DetectorImages) -> Tensor:
@@ -306,31 +291,29 @@ class RTDetrTrainer:
             self.cancel = cancel
         self.run_dir.mkdir(parents=True, exist_ok=True)
         previous = signal.signal(signal.SIGTERM, self.handle_sigterm)
-        launched: list[_Launched] = []
+        losses: list[Tensor] = []
+        images, waited, since = 0, 0.0, time.perf_counter()
         validated_at: int = -1
         try:
             while self.state.step < self.settings.max_steps and not self.stopping:
                 started: float = time.perf_counter()
                 batch: DetectorImages | None = next(batches, None)
-                waited: float = time.perf_counter() - started
+                waited += time.perf_counter() - started
                 if batch is None:
                     print(f"batch iterator ended at step {self.state.step}", flush=True)
                     break
-                events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
-                if self.device.type == "cuda":
-                    events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-                    events[0].record()
-                loss: Tensor = self.step(batch)
-                if events is not None:
-                    events[1].record()
-                launched.append(_Launched(batch.images.shape[0], waited, time.perf_counter() - started, loss, events))
+                losses.append(self.step(batch))
+                images += batch.images.shape[0]
                 if self.state.step % self.settings.summary_every == 0:
-                    self.summarise(launched)
+                    self.summarise(losses, images, waited, time.perf_counter() - since)
+                    losses, images, waited, since = [], 0, 0.0, time.perf_counter()
                 if self.state.step % self.settings.validate_every == 0 and not self.stopping:
+                    began: float = time.perf_counter()
                     self.validate(validation())
+                    since += time.perf_counter() - began  # validation is not training time
                     validated_at = self.state.step
-            if launched:
-                self.summarise(launched)
+            if losses:
+                self.summarise(losses, images, waited, time.perf_counter() - since)
             if self.stopping:
                 print(f"SIGTERM: saving last.pt at step {self.state.step}", flush=True)
                 self.save(self.run_dir / "last.pt")
