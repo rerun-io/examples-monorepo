@@ -6,7 +6,7 @@ Per camera image and hand (slot 0 = the wearer's left hand, 1 = right; RT-DETR c
   axis-aligned box clipped to the image;
 * the mesh box (``coco133_mesh`` labels): the projected hand-mesh vertices in front of the camera, clipped to the image;
 * the visible count: keypoints that are finite, confident, inside the image and (with meshes) not behind the other hand's mesh, the
-  counting rule of ``labels.coco2d.coco133_hands`` (20 COCO keypoints per hand, no palm centre).
+  counting rule of ``labels.coco2d.coco133_hands`` (``coco2d.counted_keypoints``: 20 COCO keypoints per hand, no palm centre).
 
 A hand gets a box when its visible count reaches ``DetectorLabelConfig.min_visible_keypoints`` (default 5, so mostly hidden hands are
 boxed too); this threshold is the detector's own and leaves ``labels.validity.MIN_VISIBLE_KEYPOINTS`` (17, KeyNet and DetNet) alone.
@@ -25,7 +25,7 @@ from numpy import ndarray
 from torch import Tensor
 
 from handtrack.data.label_fields import LabelColumns, LabelRows, hand_trust, mesh_rows, world_from_rig
-from handtrack.labels.coco2d import COCO_SLOTS, RIGHT_HAND_SLOT_OFFSET
+from handtrack.labels.coco2d import counted_keypoints, hand_keypoints
 
 BoxSource: TypeAlias = Literal["keypoints", "mesh"]
 
@@ -41,27 +41,6 @@ class DetectorLabelConfig:
     """Width and height factor about the box centre before clipping to the image (matches the stock detector's box convention)."""
     min_box_px: float = 4.0
     """Boxes narrower or shorter than this (source pixels, after clipping) are dropped."""
-
-
-def hand_keypoints(uv: Float32[Tensor, "n 133 2"], confidence: Float32[Tensor, "n 133"]) -> tuple[Float32[Tensor, "n 2 21 2"], Bool[Tensor, "n 2 21"]]:
-    """Both hands' COCO-133 keypoints in our landmark order (``COCO_SLOTS``; landmark 20, the palm centre, is NaN) and which are finite
-    and confident."""
-    slots: Int64[Tensor, "20"] = torch.tensor(list(COCO_SLOTS))
-    landmarks: Int64[Tensor, "20"] = torch.tensor(list(COCO_SLOTS.values()))
-    points: Float32[Tensor, "n 2 21 2"] = torch.full((uv.shape[0], 2, 21, 2), torch.nan)
-    weight: Float32[Tensor, "n 2 21"] = torch.zeros((uv.shape[0], 2, 21))
-    for side in (0, 1):
-        points[:, side, landmarks] = uv[:, slots + side * RIGHT_HAND_SLOT_OFFSET].float()
-        weight[:, side, landmarks] = confidence[:, slots + side * RIGHT_HAND_SLOT_OFFSET].float()
-    return points, points.isfinite().all(dim=-1) & (weight > 0)
-
-
-def visible_keypoints(points: Float32[Tensor, "n 2 21 2"], usable: Bool[Tensor, "n 2 21"], width: int, height: int,
-                      hidden: Bool[Tensor, "n 2 21"] | None) -> Int64[Tensor, "n 2"]:
-    """Usable keypoints inside the image (pixel centres at integers, as ``coco133_hands``) and not ``hidden``."""
-    inside: Bool[Tensor, "n 2 21"] = (points[..., 0] >= -0.5) & (points[..., 0] < width - 0.5) & (points[..., 1] >= -0.5) & (points[..., 1] < height - 0.5)
-    counted: Bool[Tensor, "n 2 21"] = usable & inside if hidden is None else usable & inside & ~hidden
-    return counted.sum(dim=-1)
 
 
 def point_boxes(points: Float32[Tensor, "*b p 2"], usable: Bool[Tensor, "*b p"], width: int, height: int) -> Float32[Tensor, "*b 4"]:
@@ -138,7 +117,7 @@ def box_row_labels(cameras: tuple[str, ...], columns: LabelColumns, rows: LabelR
         uv: Float32[ndarray, "k 133 2"] = np.where(usable_row[:, None, None], rows.values(columns.uv[c]), np.float32(np.nan))
         weight: Float32[ndarray, "k 133"] = np.where(usable_row[:, None], rows.values(columns.uv_weight[c]), np.float32(0.0))
         points, usable = hand_keypoints(torch.from_numpy(uv), torch.from_numpy(weight))
-        visible[:, c] = visible_keypoints(points, usable, width, height, None if hidden is None else hidden[:, c])
+        visible[:, c] = counted_keypoints(points, usable, width, height, None if hidden is None else hidden[:, c]).sum(dim=-1)
         boxes[:, c] = point_boxes(points, usable, width, height)
         image_valid[:, c] = torch.from_numpy(trusted.all(axis=1) & usable_row)
     return BoxLabels(image_valid=image_valid, keypoint_boxes=boxes, mesh_boxes=mesh_boxes, visible=visible, image_size=torch.tensor(sizes, dtype=torch.int64))
@@ -169,5 +148,4 @@ def mesh_box_labels(cameras: tuple[str, ...], columns: LabelColumns, rows: Label
     return hidden, boxes, torch.from_numpy(finite) & posed[:, None]
 
 
-__all__ = ("BoxLabels", "BoxSource", "DetectorLabelConfig", "box_row_labels", "box_targets", "hand_keypoints", "mesh_box_labels", "point_boxes",
-           "scale_boxes", "visible_keypoints")
+__all__ = ("BoxLabels", "BoxSource", "DetectorLabelConfig", "box_row_labels", "box_targets", "mesh_box_labels", "point_boxes", "scale_boxes")

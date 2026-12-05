@@ -20,7 +20,8 @@ def _coco(points_left: list[tuple[float, float]], points_right: list[tuple[float
 
 
 def test_keypoint_box_is_clipped_extent_and_visible_counts_inside_points() -> None:
-    from handtrack.data.detector_boxes import hand_keypoints, point_boxes, visible_keypoints
+    from handtrack.data.detector_boxes import point_boxes
+    from handtrack.labels.coco2d import counted_keypoints, hand_keypoints
 
     left = [(10.0 + i, 20.0 + 2 * i) for i in range(20)]  # all inside a 100x80 image
     right = [(90.0 + 2 * i, 40.0) for i in range(20)]  # x 90..128: five inside (90, 92, 94, 96, 98)
@@ -29,11 +30,10 @@ def test_keypoint_box_is_clipped_extent_and_visible_counts_inside_points() -> No
     boxes = point_boxes(points, usable, 100, 80)
     assert torch.allclose(boxes[0, 0], torch.tensor([10.0, 20.0, 29.0, 58.0]))
     assert torch.allclose(boxes[0, 1], torch.tensor([90.0, 40.0, 100.0, 40.0]))  # clipped at the right edge
-    visible = visible_keypoints(points, usable, 100, 80, None)
-    assert visible.tolist() == [[20, 5]]
+    assert counted_keypoints(points, usable, 100, 80).sum(-1).tolist() == [[20, 5]]
     hidden = torch.zeros((1, 2, 21), dtype=torch.bool)
     hidden[0, 0, :3] = True
-    assert visible_keypoints(points, usable, 100, 80, hidden).tolist() == [[17, 5]]
+    assert counted_keypoints(points, usable, 100, 80, hidden).sum(-1).tolist() == [[17, 5]]
 
 
 def test_point_boxes_nan_without_points_or_wholly_outside() -> None:
