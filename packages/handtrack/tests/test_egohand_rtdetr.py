@@ -67,7 +67,7 @@ def _run_onnx(path: Path, images: Float32[ndarray, "b 3 640 640"], sizes: Int64[
     import onnxruntime as ort
 
     session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    values: list = session.run(None, {"images": images, "orig_target_sizes": sizes})
+    values = session.run(None, {"images": images, "orig_target_sizes": sizes})
     return {output.name: np.asarray(value) for output, value in zip(session.get_outputs(), values, strict=True)}
 
 
