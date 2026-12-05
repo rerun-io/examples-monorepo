@@ -142,9 +142,8 @@ ZOO: dict[str, ZooModel] = {
             "rtdetr-hand-v1-ft", "hand-detector", "query-based", "local",
             "handtrack's export_egohand_rtdetr: hand_detector-ft.onnx", (640, 640), None, "implemented",
             "rtdetr-hand-v1 fine-tuned in handtrack on GSI RoboCap-10k + Gen-HumanEgo, with boxes for hands that show at least 5 "
-            "keypoints (partial hands). Stock I/O: EgoHandDetectorConfig(weights=...), on the CLI detector:egohand --detector.weights. "
-            "ONNX Runtime, TensorRT and fp16_trunk (egohand-fast-bf16); not FP8 until recalibrated (the stock ranges are refused). "
-            "Unpublished; once uploaded as hand_detector.onnx, pin hf_detector_repo_id and hf_detector_revision.",
+            "keypoints (partial hands). Stock I/O: EgoHandDetectorConfig(weights=...). ONNX Runtime, TensorRT and fp16_trunk; "
+            "not FP8 until recalibrated (the stock ranges are refused). Unpublished.",
         ),
         ZooModel(
             "egohand-v1", "hand-pose3d", "top-down", "huggingface",

@@ -83,7 +83,7 @@ ignore_names = [
     "side_effect",
     # pytest's module-level skip marker.
     "pytestmark",
-    # EgoHand RT-DETR: serde record fields read by the results page (holdout.json, eval reports).
+    # EgoHand RT-DETR: DetectionMetrics fields read by name (eval report rows, getattr) and by the results page.
     "ap75", "ap50_left", "ap50_right", "ap75_left", "ap75_right", "recall_vis5_16", "recall_vis17_21", "fp_per_image",
     # models.egohand_rtdetr swaps a BatchNorm's class; apis.eval_egohand_rtdetr sets torch.backends flags.
     "__class__", "allow_tf32",
