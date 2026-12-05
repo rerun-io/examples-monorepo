@@ -94,7 +94,11 @@ class FakeEntry:
     def segment_table(self) -> SimpleNamespace:
         """Just enough of the segment-table DataFrame: its column names, and the rows a blueprint dataset lists."""
         rows: pa.Table = pa.table(
-            {"rerun_segment_id": list(self.blueprint_rows), "rerun_storage_urls": [[uri] for uri in self.blueprint_rows.values()]}
+            {
+                "rerun_segment_id": list(self.blueprint_rows),
+                "rerun_storage_urls": [[uri] for uri in self.blueprint_rows.values()],
+                "rerun_layer_names": [list(self.registered)] * len(self.blueprint_rows),
+            }
         )
         return SimpleNamespace(
             schema=lambda: SimpleNamespace(names=["rerun_segment_id", "property:RecordingInfo:name"]),

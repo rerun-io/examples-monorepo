@@ -1444,11 +1444,6 @@ cwd = "packages/selfcap-curate"
 env = { OMP_NUM_THREADS = "1" }
 description = "Align explicit fresh-base episodes of one session into local copies (no catalog writes)"
 
-[feature.selfcap-curate.tasks.selfcap-preview]
-cmd = "python tools/apps/preview.py"
-cwd = "packages/selfcap-curate"
-description = "Write one preview layer rrd per segment from a catalog (no shipping, no registration)"
-
 [feature.selfcap-curate.tasks.selfcap-run]
 cmd = "python tools/apps/run.py"
 cwd = "packages/selfcap-curate"
@@ -3454,6 +3449,12 @@ description = "Join an Insta360 segment's lens_mask layer into its cube faces an
 cmd = "python tools/apps/convert.py"
 cwd = "packages/dataforge"
 description = "Convert discovered sequences into their layer rrds (<dataset> --sequences <key> ..., --force)"
+
+[feature.dataforge.tasks.dataforge-preview]
+cmd = "python tools/apps/preview.py"
+cwd = "packages/dataforge"
+env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...)"
 
 [feature.dataforge.tasks.dataforge-register]
 cmd = "python tools/apps/register.py"
