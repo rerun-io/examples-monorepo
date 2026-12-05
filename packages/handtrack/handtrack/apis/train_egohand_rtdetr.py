@@ -4,7 +4,7 @@
 random init, for tests). ``--data`` picks the batches (``synthetic``: coloured boxes on noise, for the loop's end-to-end test).
 """
 import itertools
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -30,7 +30,15 @@ class Config:
     export_dir: Path | None = None
     """When set, the best EMA weights are copied to ``export_dir/run_name/best_ema`` (e.g. the NAS checkpoints folder)."""
     model: Literal["egohand", "coco", "random-r18"] = "egohand"
-    data: Literal["synthetic"] = "synthetic"
+    data: Literal["synthetic", "catalog"] = "synthetic"
+    """``catalog``: GSI RoboCap-10k + Gen-HumanEgo from the catalog (``handtrack.data.rtdetr_batches``), 50/50 per batch."""
+    catalog_url: str = "rerun+http://127.0.0.1:51235"
+    holdout: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/holdout.json")
+    """Frozen ``DetectorHoldout``: held-out episodes and the fixed validation frames."""
+    curation_dir: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft/curations")
+    """Frozen per-dataset frame samples (written on first use)."""
+    epoch: int = 0
+    """Shuffle epoch of the catalog producers; pass a new one on resume so the order differs."""
     batch_size: int = 16
     image_size: int = 640
     val_batches: int = 8
@@ -87,8 +95,8 @@ def build_model(config: Config) -> RTDetrV2ForObjectDetection:
             return build_egohand_rtdetr(init=config.model)
 
 
-def build_data(config: Config, device: torch.device) -> tuple[Iterator[DetectorBatch], list[DetectorBatch]]:
-    """(endless training batches, fixed validation batches) named by ``config.data``."""
+def build_data(config: Config, device: torch.device) -> tuple[Iterator[DetectorBatch], Callable[[], Iterable[DetectorBatch]]]:
+    """(endless training batches, a callable returning a fresh pass over the fixed validation batches) named by ``config.data``."""
     match config.data:
         case "synthetic":
             validation_generator: torch.Generator = torch.Generator(device=device).manual_seed(12345)
@@ -96,7 +104,35 @@ def build_data(config: Config, device: torch.device) -> tuple[Iterator[DetectorB
                                                for _ in range(config.val_batches)]
             generator: torch.Generator = torch.Generator(device=device).manual_seed(config.train.seed + 1)
             pool: list[DetectorBatch] = [synthetic_batch(config.batch_size, config.image_size, device, generator) for _ in range(config.synthetic_pool)]
-            return itertools.cycle(pool), validation
+            return itertools.cycle(pool), lambda: validation
+        case "catalog":
+            from rerun.catalog import CatalogClient
+            from serde.json import from_json
+
+            from handtrack.data.rtdetr_batches import (
+                DetectorHoldout,
+                DetectorImages,
+                RtdetrBatches,
+                select_images,
+                to_batch,
+                training_producers,
+                validation_images,
+            )
+
+            client: CatalogClient = CatalogClient(config.catalog_url)
+            holdout: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())
+            held: list[DetectorImages] = list(validation_images(client, holdout, device=device).values())  # uint8 on the host
+
+            def validation_batches() -> Iterator[DetectorBatch]:
+                for images in held:
+                    for start in range(0, len(images.keys), config.batch_size):
+                        part = to_batch(select_images(images, torch.arange(start, min(start + config.batch_size, len(images.keys)))).to(device))
+                        yield DetectorBatch(part.pixel_values, part.labels, part.visible)
+
+            producers, shares = training_producers(client, holdout, config.curation_dir, device=device, producers_per_dataset=1,
+                                                   fetch_block_size=256, epoch=config.epoch)
+            stream: RtdetrBatches = RtdetrBatches(producers, batch_size=config.batch_size, shares=shares, pool=512, seed=config.train.seed + config.epoch)
+            return (DetectorBatch(b.pixel_values, b.labels, b.visible) for b in stream), validation_batches
 
 
 def main(config: Config) -> None:
@@ -107,6 +143,5 @@ def main(config: Config) -> None:
     trainer: RTDetrTrainer = RTDetrTrainer(build_model(config), config.train, config.augment, run_dir, config.device, export_dir=config.export_dir,
                                            config_json=to_json(config), resume=config.resume)
     batches, validation = build_data(config, device)
-    validation_set: Iterable[DetectorBatch] = validation
-    state = trainer.run(batches, lambda: validation_set)
+    state = trainer.run(batches, validation)
     print(f"done at step {state.step}; best {state.best}; run dir {run_dir}", flush=True)
