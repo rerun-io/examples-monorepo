@@ -4,8 +4,8 @@ The checkpoint is the trainer's ``best_ema/`` directory (``save_pretrained`` of 
 into ``build_egohand_rtdetr`` (frozen BatchNorm statistics and the stock graph's eval anchors, which are not in the state dict:
 the same module the trainer validated), ``export_egohand_onnx`` writes the stock I/O (``images`` Float32[b, 3, 640, 640] in
 [0, 1], ``orig_target_sizes`` Int64[b, 2] as (w, h) -> ``labels``, ``boxes`` xyxy original pixels, ``scores``), and the graph
-is checked against the torch model on real frames (posekit's example clips, resized as ``EgoHandDetector`` does). Beside the
-ONNX goes ``<name>.json`` (``EgoHandDetectorExport``).
+is checked against the torch model on real frames (posekit's example clips, resized as ``EgoHandDetector`` does). The provenance
+(``EgoHandDetectorExport``) travels inside the ONNX, as JSON in its ``metadata_props`` under ``egohand_export``.
 
 ``export_egohand_onnx`` bakes the encoder's sine position embedding in as a constant, as the stock graph has it, so the export
 also builds through posekit's ``fp16_trunk`` TensorRT path (``egohand-fast-bf16``).
@@ -14,13 +14,13 @@ Use it with ``EgoHandDetectorConfig(weights=<out>)``. Leave ``fp8_calibration`` 
 the stock weights' hash and posekit refuses them for other weights.
 """
 
-import hashlib
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime as ort
 import torch
 from jaxtyping import Bool, Float32, Int64
@@ -43,11 +43,10 @@ CHECK_CLIPS: tuple[Path, ...] = tuple(
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class EgoHandDetectorExport:
-    """Provenance of an exported detector, written beside it as ``<name>.json``."""
+    """Provenance of an exported detector, stored in the ONNX (``metadata_props["egohand_export"]``)."""
 
-    onnx_sha256: str
-    source_checkpoint: str
-    """The ``best_ema/`` directory the weights came from."""
+    source_run: str
+    """Name of the run directory whose ``best_ema/`` the weights came from."""
     source_step: int | None
     """Training step of that checkpoint (``best.json``); None without one."""
     val_metrics: dict[str, float | None]
@@ -69,7 +68,7 @@ class Config:
     checkpoint: Path
     """``best_ema/`` directory: ``config.json`` + ``model.safetensors`` (+ ``best.json``)."""
     output: Path
-    """The ONNX to write, e.g. ``.../hand_detector-ft.onnx``; ``.json`` goes beside it."""
+    """The ONNX to write, e.g. ``.../hand_detector-ft.onnx``."""
     clips: tuple[Path, ...] = CHECK_CLIPS
     """Videos the check frames come from."""
     frames_per_clip: int = 4
@@ -132,15 +131,15 @@ def main(config: Config) -> EgoHandDetectorExport:
         box_diff: float = float(np.abs(onnx_outputs[1][confident] - reference[1].numpy()[confident]).max(initial=0.0))
         if score_diff > config.max_score_diff or box_diff > config.max_box_diff_px:
             raise ValueError(f"{config.checkpoint}: ONNX differs from torch (score {score_diff:.2e}, box {box_diff:.3f} px); {config.output} left as it was")
-        digest: str = hashlib.sha256(staged.read_bytes()).hexdigest()
         report: EgoHandDetectorExport = EgoHandDetectorExport(
-            onnx_sha256=digest, source_checkpoint=str(config.checkpoint.resolve()), source_step=best.step if best else None,
+            source_run=config.checkpoint.resolve().parent.name, source_step=best.step if best else None,
             val_metrics=best.metrics if best else {}, opset=config.opset,
             frames_checked=len(images), max_score_diff=score_diff, max_box_diff_px=box_diff, torch_version=torch.__version__,
             onnxruntime_version=ort.__version__,
         )
-        staged.with_suffix(".json").write_text(to_json(report) + "\n")
+        graph: onnx.ModelProto = onnx.load(str(staged))
+        onnx.helper.set_model_props(graph, {"egohand_export": to_json(report)})
+        onnx.save(graph, str(staged))
         os.replace(staged, config.output)
-        os.replace(staged.with_suffix(".json"), config.output.with_suffix(".json"))
-    print(f"{config.output} from {report.source_checkpoint} (step {report.source_step}): sha256 {digest[:16]}; {len(images)} frames, max score diff {score_diff:.2e}, max box diff {box_diff:.4f} px")
+    print(f"{config.output} from {report.source_run} (step {report.source_step}): {len(images)} frames, max score diff {score_diff:.2e}, max box diff {box_diff:.4f} px")
     return report
