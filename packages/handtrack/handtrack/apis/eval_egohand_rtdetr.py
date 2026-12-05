@@ -132,17 +132,16 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
         count: int = len(results)
         for images in detector_producer(detector_spec(name, index), frames_curation(dataset, frames), dataset=dataset, device=device,
                                         config=DETECTOR_CONFIGS[name], fetch_block_size=256, chunk=64):
-            host = images.to(torch.device("cpu"))
-            batch = to_batch(host)
-            detections: dict[str, list[Detections]] = run_models(sessions, batch.pixel_values.numpy(), config.batch_size)
-            hwc: UInt8[ndarray, "m 640 640 3"] = host.images.permute(0, 2, 3, 1).numpy()
-            for i, ((segment, frame), camera) in enumerate(zip(host.keys, host.camera.tolist(), strict=True)):
+            batch = to_batch(images)  # on the device, so the pixels are bit-identical to training validation's (CUDA's / 255 is not the CPU's)
+            detections: dict[str, list[Detections]] = run_models(sessions, batch.pixel_values.cpu().numpy(), config.batch_size)
+            hwc: UInt8[ndarray, "m 640 640 3"] = images.images.permute(0, 2, 3, 1).cpu().numpy()
+            for i, ((segment, frame), camera) in enumerate(zip(images.keys, images.camera.tolist(), strict=True)):
                 jpeg: bytes | None = None
                 if config.visuals:
                     jpeg = cv2.imencode(".jpg", cv2.cvtColor(hwc[i], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
-                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera, truth_boxes=box_convert(batch.labels[i]["boxes"], "cxcywh", "xyxy"),
-                                           truth_labels=batch.labels[i]["class_labels"], visible=batch.visible[i],
-                                           detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
+                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera,
+                                           truth_boxes=box_convert(batch.labels[i]["boxes"], "cxcywh", "xyxy").cpu(), truth_labels=batch.labels[i]["class_labels"].cpu(),
+                                           visible=batch.visible[i].cpu(), detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
         print(f"{name}: {len(frames)} episodes, {sum(map(len, frames.values()))} frames, {len(results) - count} images in {time.perf_counter() - began:.0f} s", flush=True)
     return results
 
