@@ -3454,7 +3454,7 @@ description = "Convert discovered sequences into their layer rrds (<dataset> --s
 cmd = "python tools/apps/preview.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...)"
+description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...; decodes on NVDEC in env dataforge-cuda, on the CPU in dataforge)"
 
 [feature.dataforge.tasks.dataforge-register]
 cmd = "python tools/apps/register.py"

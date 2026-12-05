@@ -15,6 +15,7 @@ WINDOW_S, else its middle WINDOW_S; video samples are fetched from the keyframe 
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
 
+import contextlib
 import copy
 import re
 import subprocess
@@ -27,13 +28,13 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Float32, Float64, Int64
+from jaxtyping import Float32, Float64, Int64, UInt8
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
 from simplecv.catalog_layers import atomic_write
 from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
-from simplecv.catalog_video_codec import wrap_mp4
+from simplecv.catalog_video_reader import select_decode_device
 
 from dataforge import schema
 from dataforge.video_encoding import nvenc_av1_options, resolve_ffmpeg, run_nvenc
@@ -60,8 +61,6 @@ GOP: int = 30
 CQ: int = 42
 """NVENC constant quality; a card shows the video at about this size, so lossy is fine (about 0.5 MB per 15 s window)."""
 
-MUX_FPS: int = 30
-"""Nominal rate of the source mp4 handed to ffmpeg; frames are selected by position, so the value does not matter."""
 FRAME_COMPONENTS: tuple[str, ...] = ("Transform3D:parent_frame", "Transform3D:child_frame", "CoordinateFrame:frame")
 """String components that name transform frames, renamed with their entities."""
 
@@ -424,13 +423,22 @@ def read_ivf(path: Path) -> list[bytes]:
 
 
 def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap, work_dir: Path) -> tuple[Int64[ndarray, "k"], list[bytes]]:
-    """The [lo, hi) window as PREVIEW_SIZE AV1: decoded on NVDEC, scaled on the GPU (two bilinear halvings, close to an area
-    filter), padded (``image``), encoded on NVENC, one frame per sample; decoding starts at the keyframe before it.
+    """The [lo, hi) window as PREVIEW_SIZE AV1, one frame per sample; decoding starts at the keyframe before it.
+
+    The frames are decoded by ``simplecv.packet_decode`` (NVDEC when CUDA is available), area-resampled and padded
+    (``image``) on the decode device, and piped to ffmpeg as raw RGB, which converts them to BT.709 limited-range YUV
+    (tagged so) and encodes them on NVENC. The stream is probed before ffmpeg starts; ffmpeg's messages go to a file in
+    ``work_dir`` (a pipe nobody reads can fill and stall it), and the child is always reaped.
 
     Raises:
         ValueError: If the window holds no sample or no keyframe precedes it.
         RuntimeError: If ffmpeg fails or returns another number of frames.
     """
+    import torch
+    from simplecv.nvdec_color import StreamFormat, rgb_from_frame
+    from simplecv.ops.gpu_image import area_downscale_uint8
+    from simplecv.packet_decode import PacketWindow, open_stream, probe_run
+
     t_ns: Int64[ndarray, "n"] = source_video.t_ns
     first: int = int(np.searchsorted(t_ns, lo))
     last: int = int(np.searchsorted(t_ns, hi))
@@ -440,18 +448,44 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     if not len(keyframes):
         raise ValueError(f"{entity}: no keyframe at or before sample {first}")
     key: int = int(keyframes[-1])
-    source: Path = work_dir / "source.mp4"
+    samples: list[UInt8[ndarray, "b"]] = source_video.samples[key:last]
+    stream: StreamFormat = probe_run(source_video.codec, [s for s, k in zip(samples, source_video.keyframes[key:last], strict=True) if k]).stream
+    device: torch.device = torch.device(select_decode_device())
+    width, height = PREVIEW_SIZE
+    left, top = image.offset
+    fitted_hw: tuple[int, int] = (image.fitted[1], image.fitted[0])
+    padding: tuple[int, int, int, int] = (left, width - image.fitted[0] - left, top, height - image.fitted[1] - top)
     low: Path = work_dir / "preview.ivf"
-    source.write_bytes(wrap_mp4(source_video.samples[key:last], source_video.keyframes[key:last], MUX_FPS, source_video.codec))
+    log_path: Path = work_dir / "ffmpeg.log"
     options: dict[str, int] = nvenc_av1_options(gop=GOP, cq=CQ)
     command: list[str] = [
-        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", str(source),
-        "-vf", f"select=gte(n\\,{first - key}),scale_cuda={2 * image.fitted[0]}:{2 * image.fitted[1]}:interp_algo=bilinear,scale_cuda={image.fitted[0]}:{image.fitted[1]}:interp_algo=bilinear,hwdownload,format=nv12,pad={PREVIEW_SIZE[0]}:{PREVIEW_SIZE[1]}:{image.offset[0]}:{image.offset[1]}", "-fps_mode", "passthrough",
-        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(options["cq"]), "-bf", "0", "-g", str(options["g"]), "-pix_fmt", "yuv420p", "-f", "ivf", str(low),
+        str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+        "-r", "30", "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-fps_mode", "passthrough",
+        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(options["cq"]), "-bf", "0", "-g", str(options["g"]), "-f", "ivf", str(low),
     ]  # fmt: skip
-    result: subprocess.CompletedProcess[str] = run_nvenc(
-        lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False)
-    )
+
+    def encode(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+        """One encode attempt in the NVENC slot ``fds``: a fresh decode of the window piped into a fresh ffmpeg."""
+        with (
+            PacketWindow(open_stream(source_video.codec, device, stream), samples) as window,
+            log_path.open("w+b") as log,
+            # Popen's own exit closes stdin and waits: ffmpeg is reaped whether the decode finishes or raises.
+            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, pass_fds=fds) as ffmpeg,
+        ):
+            assert ffmpeg.stdin is not None
+            try:
+                for _, raw in window.frames(list(range(first - key, len(samples)))):
+                    fitted: UInt8[torch.Tensor, "1 3 fh fw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], fitted_hw)
+                    framed: UInt8[torch.Tensor, "3 ph pw"] = torch.nn.functional.pad(fitted[0], padding)
+                    ffmpeg.stdin.write(framed.permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
+            except BrokenPipeError:
+                pass  # ffmpeg exited early: its exit status and messages, read below, say why
+            finally:
+                with contextlib.suppress(BrokenPipeError):
+                    ffmpeg.stdin.close()
+        return subprocess.CompletedProcess(command, ffmpeg.returncode, stderr=log_path.read_text(errors="replace"))
+
+    result: subprocess.CompletedProcess[str] = run_nvenc(encode)
     if result.returncode != 0:
         raise RuntimeError(f"{entity}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
     frames: list[bytes] = read_ivf(low)
