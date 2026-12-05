@@ -1,4 +1,4 @@
-"""The RT-DETR batch contract: half-turned cameras, the contract batch and the per-dataset mix (no catalog, no GPU)."""
+"""The RT-DETR batch contract: the contract batch and the per-dataset mix (no catalog, no GPU)."""
 
 import math
 
@@ -27,20 +27,6 @@ def test_to_batch_keeps_target_hands_with_classes_and_negatives() -> None:
     assert batch.labels[0]["class_labels"].tolist() == [2] and torch.allclose(batch.labels[0]["boxes"], targets[0, 1:])
     assert batch.labels[1]["class_labels"].numel() == 0 and batch.labels[1]["boxes"].shape == (0, 4)  # a negative image
     assert batch.visible[0].tolist() == [7]
-
-
-def test_rotate_half_turn_moves_pixels_and_boxes() -> None:
-    from handtrack.data.rtdetr_batches import rotate_half_turn
-
-    targets = torch.full((2, 2, 4), math.nan)
-    targets[:, 0] = torch.tensor([0.2, 0.3, 0.1, 0.1])
-    images = _images(2, 0, targets)
-    images.keypoint_boxes[:, 0] = torch.tensor([0.1, 0.2, 0.3, 0.4])
-    turned = rotate_half_turn(images, torch.tensor([True, False]))
-    assert torch.equal(turned.images[0], images.images[0].flip(-1, -2)) and torch.equal(turned.images[1], images.images[1])
-    assert torch.allclose(turned.targets[0, 0], torch.tensor([0.8, 0.7, 0.1, 0.1])) and torch.allclose(turned.targets[1, 0], targets[1, 0])
-    assert torch.allclose(turned.keypoint_boxes[0, 0], torch.tensor([0.7, 0.6, 0.9, 0.8]))
-    assert torch.isnan(turned.targets[0, 1]).all()
 
 
 def test_batches_mix_datasets_by_share_and_stop_when_a_source_ends() -> None:

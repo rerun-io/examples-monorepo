@@ -33,8 +33,9 @@ from torch import Tensor
 from handtrack.data.detector_boxes import BoxLabels, DetectorLabelConfig, box_row_labels, box_targets
 from handtrack.data.label_fields import LabelColumns, LabelRows, rows_from_samples
 from handtrack.data.rerun_source import PASS_STRIDE, SourceSpec, curated_segments, field_labels, retrying_passes, source_spec
+from handtrack.models.egohand_rtdetr import INPUT_SIZE
+from handtrack.train.rtdetr_augment import LEFT, RIGHT
 
-INPUT_SIZE: int = 640
 NVDEC_SLICE: int = 32
 """Frames converted to RGB and resized at once (32 x 1080p RGB = 200 MB before the 640x640 resize)."""
 LABEL_GROUP: int = 64
@@ -144,21 +145,10 @@ class DetectorImages:
     """(segment, frame_index) per image."""
 
     def to(self, device: torch.device) -> "DetectorImages":
+        """The same images and labels on ``device``."""
         return DetectorImages(images=self.images.to(device), targets=self.targets.to(device), visible=self.visible.to(device),
                               keypoint_boxes=self.keypoint_boxes.to(device), mesh_boxes=self.mesh_boxes.to(device), dataset=self.dataset.to(device),
                               camera=self.camera.to(device), keys=self.keys)
-
-
-def rotate_half_turn(images: DetectorImages, rows: Bool[Tensor, "m"]) -> DetectorImages:
-    """Turn the images of ``rows`` by 180 degrees and their boxes with them (anatomical classes do not change)."""
-    def boxes_xyxy(b: Float32[Tensor, "m 2 4"]) -> Float32[Tensor, "m 2 4"]:
-        return torch.where(rows[:, None, None], 1.0 - b[..., [2, 3, 0, 1]], b)
-
-    turned: Float32[Tensor, "m 2 4"] = torch.cat([1.0 - images.targets[..., :2], images.targets[..., 2:]], dim=-1)
-    return DetectorImages(images=torch.where(rows[:, None, None, None], images.images.flip(-1, -2), images.images),
-                          targets=torch.where(rows[:, None, None], turned, images.targets), visible=images.visible,
-                          keypoint_boxes=boxes_xyxy(images.keypoint_boxes), mesh_boxes=boxes_xyxy(images.mesh_boxes), dataset=images.dataset,
-                          camera=images.camera, keys=images.keys)
 
 
 def segment_targets(labels: BoxLabels, config: DetectorLabelConfig) -> tuple[Float32[Tensor, "k c 2 4"], Float32[Tensor, "k c 2 4"], Float32[Tensor, "k c 2 4"]]:
@@ -256,13 +246,14 @@ class RtdetrBatch:
 def to_batch(images: DetectorImages) -> RtdetrBatch:
     """``DetectorImages`` as the contract batch: one dict per image with its target hands (class = slot + 1)."""
     target: Bool[Tensor, "b 2"] = torch.isfinite(images.targets).all(-1)
-    classes: Int64[Tensor, "2"] = torch.tensor([1, 2], device=images.targets.device)
+    classes: Int64[Tensor, "2"] = torch.tensor([LEFT, RIGHT], device=images.targets.device)
     labels: list[dict[str, Tensor]] = [{"class_labels": classes[target[i]], "boxes": images.targets[i][target[i]]} for i in range(target.shape[0])]
     visible: list[Tensor] = [images.visible[i][target[i]] for i in range(target.shape[0])]
     return RtdetrBatch(pixel_values=images.images.float().div_(255.0), labels=labels, visible=visible, dataset=images.dataset)
 
 
 def concat_images(parts: Sequence[DetectorImages]) -> DetectorImages:
+    """``parts`` as one ``DetectorImages``, in order."""
     return DetectorImages(images=torch.cat([p.images for p in parts]), targets=torch.cat([p.targets for p in parts]),
                           visible=torch.cat([p.visible for p in parts]), keypoint_boxes=torch.cat([p.keypoint_boxes for p in parts]),
                           mesh_boxes=torch.cat([p.mesh_boxes for p in parts]), dataset=torch.cat([p.dataset for p in parts]),
@@ -270,6 +261,7 @@ def concat_images(parts: Sequence[DetectorImages]) -> DetectorImages:
 
 
 def select_images(images: DetectorImages, index: Int64[Tensor, "k"]) -> DetectorImages:
+    """The images at ``index``, in that order."""
     keys: list[int] = index.tolist()
     return DetectorImages(images=images.images[index], targets=images.targets[index], visible=images.visible[index],
                           keypoint_boxes=images.keypoint_boxes[index], mesh_boxes=images.mesh_boxes[index], dataset=images.dataset[index],
@@ -398,4 +390,4 @@ class RtdetrBatches:
 
 
 __all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorHoldout", "DetectorImages", "RtdetrBatch", "RtdetrBatches", "concat_images", "detector_producer",
-           "detector_spec", "frames_curation", "image_field", "rotate_half_turn", "select_images", "split_curation", "to_batch", "to_input", "train_segments", "training_producers", "validation_images")
+           "detector_spec", "frames_curation", "image_field", "select_images", "split_curation", "to_batch", "to_input", "train_segments", "training_producers", "validation_images")
