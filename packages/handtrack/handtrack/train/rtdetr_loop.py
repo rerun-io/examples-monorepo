@@ -8,6 +8,7 @@ steps (images/s, data wait, CUDA compute share, loss) and the validations.
 import copy
 import math
 import os
+import shutil
 import signal
 import threading
 import time
@@ -208,11 +209,19 @@ class RTDetrTrainer:
         print(f"Resumed {path} at step {self.state.step}", flush=True)
 
     def export_best(self, metrics: dict[str, float | None]) -> None:
-        """best.pt (full checkpoint) plus ``best_ema/`` (save_pretrained of the EMA model) and ``best.json``."""
-        self.save(self.run_dir / "best.pt")
+        """``best_ema/`` (save_pretrained of the EMA model plus ``best.json``), staged beside it and swapped in whole, so the directory
+        always holds one step's weights and metrics."""
         best_dir: Path = self.run_dir / "best_ema"
-        cast(RTDetrV2ForObjectDetection, self.ema.module).save_pretrained(best_dir)
-        (best_dir / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics)))
+        staged: Path = self.run_dir / "best_ema.staging"
+        previous: Path = self.run_dir / "best_ema.previous"
+        for leftover in (staged, previous):
+            shutil.rmtree(leftover, ignore_errors=True)
+        cast(RTDetrV2ForObjectDetection, self.ema.module).save_pretrained(staged)
+        (staged / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics)))
+        if best_dir.exists():
+            best_dir.rename(previous)
+        staged.rename(best_dir)
+        shutil.rmtree(previous, ignore_errors=True)
 
     # -- logging -----------------------------------------------------------------------------------------------------------------
     def write(self, record: SummaryLog | ValidationLog) -> None:
@@ -258,7 +267,8 @@ class RTDetrTrainer:
 
     @torch.no_grad()
     def validate(self, batches: Iterable[DetectorBatch]) -> dict[str, float | None]:
-        """EMA model on the fixed validation iterable; logs, records in history, saves last.pt and (on a better ap50) the best."""
+        """EMA model on the fixed validation iterable; logs, publishes ``best_ema/`` on a better ap50, then records history and best in
+        last.pt."""
         start: float = time.perf_counter()
         accumulator: DetectionAccumulator = DetectionAccumulator()
         for batch in batches:
@@ -276,11 +286,11 @@ class RTDetrTrainer:
               + " ".join(f"{k}={v:.4f}" for k, v in metrics.items() if v is not None), flush=True)
         ap50: float | None = metrics.get("ap50")
         improved: bool = ap50 is not None and ap50 > self.state.best.get("ap50", -1.0)
+        if improved:
+            self.export_best(metrics)  # weights first: last.pt records the best score only once they are published
         best: dict[str, float] = {**self.state.best, "ap50": ap50} if improved and ap50 is not None else self.state.best
         self.state = replace(self.state, history=[*self.state.history, MetricRecord(self.state.step, 0, metrics)], best=best)
         self.save(self.run_dir / "last.pt")
-        if improved:
-            self.export_best(metrics)
         return metrics
 
     def handle_sigterm(self, signum: int, frame: FrameType | None) -> None:

@@ -122,7 +122,7 @@ def test_run_validates_checkpoints_and_resumes(tmp_path: Path) -> None:
     state = make_trainer(run_dir, 4).run(batches(0), lambda: validation)
     assert state.step == 4
     assert [record.step for record in state.history] == [3, 4]  # cadence, then the final validation
-    assert (run_dir / "last.pt").exists() and (run_dir / "best.pt").exists()
+    assert (run_dir / "last.pt").exists() and not (run_dir / "best.pt").exists()
     assert (run_dir / "best_ema" / "best.json").exists() and (run_dir / "best_ema" / "model.safetensors").exists()
     kinds = [json.loads(line)["kind"] for line in (run_dir / "train.jsonl").read_text().splitlines()]
     assert kinds == ["summary", "validation", "summary", "validation"]
@@ -180,3 +180,26 @@ def test_a_fresh_run_refuses_a_used_run_dir(tmp_path: Path) -> None:
     (tmp_path / "run" / "train.jsonl").write_text("{}\n")
     with pytest.raises(ValueError, match="resume"):
         make_trainer(tmp_path / "run", 4)
+
+
+def test_a_failed_best_publication_leaves_the_previous_best_and_score(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The best score is recorded only after its weights are published: a disk failure mid-publication keeps the previous pair."""
+    from transformers import RTDetrV2ForObjectDetection
+
+    from handtrack.train import rtdetr_loop
+
+    trainer = make_trainer(tmp_path / "run", 10)
+    trainer.run_dir.mkdir(parents=True)
+    scores = iter([0.5, 0.6])
+    monkeypatch.setattr(rtdetr_loop.DetectionAccumulator, "summary", lambda self: {"ap50": next(scores)})
+    trainer.validate([])
+    assert sorted(p.name for p in trainer.run_dir.iterdir() if not p.name.startswith("last.pt")) == ["best_ema", "train.jsonl"]  # no best.pt
+
+    def full_disk(self, *args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(RTDetrV2ForObjectDetection, "save_pretrained", full_disk)
+    with pytest.raises(OSError):
+        trainer.validate([])
+    assert json.loads((trainer.run_dir / "best_ema" / "best.json").read_text())["metrics"] == {"ap50": 0.5}
+    assert make_trainer(tmp_path / "run", 10, resume=True).state.best == {"ap50": 0.5}
