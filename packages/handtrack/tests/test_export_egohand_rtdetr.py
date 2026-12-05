@@ -33,3 +33,27 @@ def test_a_stock_checkpoint_exports_to_the_stock_detector(tmp_path: Path) -> Non
     graph = onnx.load(str(config.output)).graph
     assert tuple(i.name for i in graph.input) == EGOHAND_INPUT_NAMES and tuple(o.name for o in graph.output) == EGOHAND_OUTPUT_NAMES
     assert [o.type.tensor_type.elem_type for o in graph.output] == [onnx.TensorProto.INT64, onnx.TensorProto.FLOAT, onnx.TensorProto.FLOAT]
+
+
+@pytest.mark.integration
+def test_a_refused_export_leaves_the_previous_one_untouched(tmp_path: Path) -> None:
+    """A checkpoint whose outputs are NaN must be refused (NaN slips past a > tolerance check) without touching the published file."""
+    import torch
+
+    from handtrack.apis.export_egohand_rtdetr import Config, main
+    from handtrack.models.egohand_rtdetr import build_egohand_rtdetr
+
+    config: Config = Config(checkpoint=tmp_path / "best_ema", output=tmp_path / "weights" / "hand_detector-ft.onnx", frames_per_clip=1)
+    if missing := [clip for clip in config.clips if not clip.exists()]:
+        pytest.skip(f"posekit example clips are missing: {missing}")
+    model = build_egohand_rtdetr()
+    with torch.no_grad():
+        model.model.decoder.class_embed[2].bias.fill_(float("nan"))
+    model.save_pretrained(config.checkpoint)
+    config.output.parent.mkdir(parents=True)
+    config.output.write_bytes(b"previous export")
+
+    with pytest.raises(ValueError, match="non-finite"):
+        main(config)
+    assert config.output.read_bytes() == b"previous export"
+    assert sorted(p.name for p in config.output.parent.iterdir()) == ["hand_detector-ft.onnx"]  # no staging left behind

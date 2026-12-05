@@ -15,6 +15,8 @@ the stock weights' hash and posekit refuses them for other weights.
 """
 
 import hashlib
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -103,35 +105,42 @@ def load_checkpoint(checkpoint: Path) -> RTDetrV2ForObjectDetection:
 
 
 def main(config: Config) -> EgoHandDetectorExport:
-    """Export ``config.checkpoint`` to ``config.output``, refuse it unless ONNX matches torch on the check frames, write the sidecars."""
+    """Export ``config.checkpoint`` to ``config.output``: the graph is written into a staging directory beside it, refused unless its
+    outputs and torch's are finite and match on the check frames, and only then moved into place, so a refused export leaves the
+    previous one untouched."""
     best_json: Path = config.checkpoint / "best.json"
     best: BestCheckpoint | None = from_json(BestCheckpoint, best_json.read_text()) if best_json.exists() else None
     model: RTDetrV2ForObjectDetection = load_checkpoint(config.checkpoint)
-    export_egohand_onnx(model, config.output, opset=config.opset)
-
     images, sizes = check_frames(config.clips, config.frames_per_clip)
     with torch.no_grad():
         output = model(pixel_values=torch.from_numpy(images))
         reference: tuple[Int64[Tensor, "n q"], Float32[Tensor, "n q 4"], Float32[Tensor, "n q"]] = postprocess(
             output.logits, output.pred_boxes, torch.from_numpy(sizes))
-    session: ort.InferenceSession = ort.InferenceSession(str(config.output), providers=["CPUExecutionProvider"])
-    onnx_outputs: list[ndarray] = [np.asarray(value) for value in session.run(list(EGOHAND_OUTPUT_NAMES), {"images": images, "orig_target_sizes": sizes})]
-    torch_scores: Float32[ndarray, "n q"] = reference[2].numpy()
-    confident: Bool[ndarray, "n q"] = torch_scores > 0.05
-    if not np.array_equal(onnx_outputs[0][confident], reference[0].numpy()[confident]):
-        raise ValueError(f"{config.output}: ONNX labels differ from torch on the confident detections")
-    score_diff: float = float(np.abs(onnx_outputs[2] - torch_scores).max())
-    box_diff: float = float(np.abs(onnx_outputs[1][confident] - reference[1].numpy()[confident]).max(initial=0.0))
-    if score_diff > config.max_score_diff or box_diff > config.max_box_diff_px:
-        raise ValueError(f"{config.output}: ONNX differs from torch (score {score_diff:.2e}, box {box_diff:.3f} px)")
-
-    digest: str = hashlib.sha256(config.output.read_bytes()).hexdigest()
-    report: EgoHandDetectorExport = EgoHandDetectorExport(
-        onnx_sha256=digest, source_checkpoint=str(config.checkpoint.resolve()), source_step=best.step if best else None,
-        val_metrics=best.metrics if best else {}, opset=config.opset,
-        frames_checked=len(images), max_score_diff=score_diff, max_box_diff_px=box_diff, torch_version=torch.__version__,
-        onnxruntime_version=ort.__version__,
-    )
-    config.output.with_suffix(".json").write_text(to_json(report) + "\n")
+    config.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=config.output.parent, prefix=f".{config.output.name}.") as staging:
+        staged: Path = Path(staging) / config.output.name
+        export_egohand_onnx(model, staged, opset=config.opset)
+        session: ort.InferenceSession = ort.InferenceSession(str(staged), providers=["CPUExecutionProvider"])
+        onnx_outputs: list[ndarray] = [np.asarray(value) for value in session.run(list(EGOHAND_OUTPUT_NAMES), {"images": images, "orig_target_sizes": sizes})]
+        torch_scores: Float32[ndarray, "n q"] = reference[2].numpy()
+        if not all(np.isfinite(values).all() for values in (torch_scores, reference[1].numpy(), onnx_outputs[1], onnx_outputs[2])):
+            raise ValueError(f"{config.checkpoint}: non-finite scores or boxes (torch or ONNX); {config.output} left as it was")
+        confident: Bool[ndarray, "n q"] = torch_scores > 0.05
+        if not np.array_equal(onnx_outputs[0][confident], reference[0].numpy()[confident]):
+            raise ValueError(f"{config.checkpoint}: ONNX labels differ from torch on the confident detections; {config.output} left as it was")
+        score_diff: float = float(np.abs(onnx_outputs[2] - torch_scores).max())
+        box_diff: float = float(np.abs(onnx_outputs[1][confident] - reference[1].numpy()[confident]).max(initial=0.0))
+        if score_diff > config.max_score_diff or box_diff > config.max_box_diff_px:
+            raise ValueError(f"{config.checkpoint}: ONNX differs from torch (score {score_diff:.2e}, box {box_diff:.3f} px); {config.output} left as it was")
+        digest: str = hashlib.sha256(staged.read_bytes()).hexdigest()
+        report: EgoHandDetectorExport = EgoHandDetectorExport(
+            onnx_sha256=digest, source_checkpoint=str(config.checkpoint.resolve()), source_step=best.step if best else None,
+            val_metrics=best.metrics if best else {}, opset=config.opset,
+            frames_checked=len(images), max_score_diff=score_diff, max_box_diff_px=box_diff, torch_version=torch.__version__,
+            onnxruntime_version=ort.__version__,
+        )
+        staged.with_suffix(".json").write_text(to_json(report) + "\n")
+        os.replace(staged, config.output)
+        os.replace(staged.with_suffix(".json"), config.output.with_suffix(".json"))
     print(f"{config.output} from {report.source_checkpoint} (step {report.source_step}): sha256 {digest[:16]}; {len(images)} frames, max score diff {score_diff:.2e}, max box diff {box_diff:.4f} px")
     return report
