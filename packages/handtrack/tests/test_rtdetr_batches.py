@@ -8,11 +8,9 @@ import torch
 def _images(count: int, dataset: int, targets: torch.Tensor | None = None):
     from handtrack.data.rtdetr_batches import DetectorImages
 
-    nan = torch.full((count, 2, 4), math.nan)
     return DetectorImages(images=torch.full((count, 3, 640, 640), dataset, dtype=torch.uint8),
-                          targets=nan.clone() if targets is None else targets, visible=torch.zeros((count, 2), dtype=torch.int64),
-                          keypoint_boxes=nan.clone(), mesh_boxes=nan.clone(), dataset=torch.full((count,), dataset), camera=torch.zeros(count, dtype=torch.int64),
-                          keys=[("s", i) for i in range(count)])
+                          targets=torch.full((count, 2, 4), math.nan) if targets is None else targets, visible=torch.zeros((count, 2), dtype=torch.int64),
+                          camera=torch.zeros(count, dtype=torch.int64), keys=[("s", i) for i in range(count)])
 
 
 def test_to_batch_keeps_target_hands_with_classes_and_negatives() -> None:

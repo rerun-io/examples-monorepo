@@ -61,7 +61,7 @@ def main(config: Config) -> None:
             for start in range(0, len(images.keys), config.batch_size):
                 yield to_batch(select_images(images, torch.arange(start, min(start + config.batch_size, len(images.keys)))).to(device))
 
-    producers, shares = training_producers(client, holdout, config.curation_dir, device=device, fetch_block_size=256, epoch=config.epoch)
-    batches: RtdetrBatches = RtdetrBatches(producers, batch_size=config.batch_size, shares=shares, pool=512, seed=config.train.seed + config.epoch)
+    producers = training_producers(client, holdout, config.curation_dir, device=device, fetch_block_size=256, epoch=config.epoch)
+    batches: RtdetrBatches = RtdetrBatches(producers, batch_size=config.batch_size, pool=512, seed=config.train.seed + config.epoch)
     state = trainer.run(batches, validation_batches)
     print(f"done at step {state.step}; best {state.best}; run dir {run_dir}", flush=True)
