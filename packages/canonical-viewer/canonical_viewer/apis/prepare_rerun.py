@@ -43,6 +43,8 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.44.0-footer-manifest-compact.patch",
     # and files with equal schemas share the schemas' Arrow fields.
     "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
+    # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
+    "patches/rerun-0.44.0-headless-render-every-step.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (
