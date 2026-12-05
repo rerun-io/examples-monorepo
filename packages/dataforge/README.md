@@ -800,7 +800,7 @@ as in the entity tree.
 **Trails: the blueprint limits them, never the data.** A moving rig shows its recent motion as a trail.
 The layer that carries `world_T_rig` logs it once, one two-point segment per pose
 (`logging_toolkit.log_trail_segments` at `schema.trail_path(source)`), and every 3D view that shows it
-overrides that entity with `blueprints.trail_window_range()`: the last `TRAIL_WINDOW_S` (10 s) before the cursor
+overrides that entity with `blueprints.trail_style(TRAIL_WINDOW_S)`: the last `TRAIL_WINDOW_S` (10 s) before the cursor
 on `video_time`. Do not ship a rolling window precomputed on every row (each row of GSI's `/slam/trail` holds the last 29
 segments, so every position is stored 29 times), and do not show the trail without the window (it is then the
 whole path again). The whole path
