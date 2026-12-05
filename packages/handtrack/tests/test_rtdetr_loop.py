@@ -22,22 +22,20 @@ def random_rtdetr_r18():
 
 
 def synthetic_batch(batch_size: int, size: int, generator: torch.Generator):
-    """Noise images with one to three solid boxes: red-ish = left (1), green-ish = right (2)."""
-    from handtrack.train.rtdetr_augment import DetectorBatch
+    """Noise images with up to two solid boxes in their hand slots: red-ish = left (slot 0), green-ish = right (slot 1)."""
+    from handtrack.data.rtdetr_batches import DetectorImages
 
     pixels = torch.rand(batch_size, 3, size, size, generator=generator) * 0.3 + 0.35
-    labels, visible = [], []
-    for index in range(batch_size):
-        count = int(torch.randint(1, 4, (1,), generator=generator))
-        sizes = torch.rand(count, 2, generator=generator) * 0.3 + 0.08
-        centres = sizes / 2 + torch.rand(count, 2, generator=generator) * (1 - sizes)
-        classes = torch.randint(1, 3, (count,), generator=generator)
-        for (cx, cy), (w, h), side in zip(centres.tolist(), sizes.tolist(), classes.tolist(), strict=True):
-            pixels[index, :, int((cy - h / 2) * size):int((cy + h / 2) * size), int((cx - w / 2) * size):int((cx + w / 2) * size)] = (
-                torch.tensor([0.9, 0.1, 0.1] if side == 1 else [0.1, 0.9, 0.1])[:, None, None])
-        labels.append({"class_labels": classes, "boxes": torch.cat([centres, sizes], dim=1)})
-        visible.append(torch.randint(5, 22, (count,), generator=generator))
-    return DetectorBatch(pixels, labels, visible)
+    present = torch.rand(batch_size, 2, generator=generator) < 0.7
+    sizes = torch.rand(batch_size, 2, 2, generator=generator) * 0.3 + 0.08
+    centres = sizes / 2 + torch.rand(batch_size, 2, 2, generator=generator) * (1 - sizes)
+    for index, slot in present.nonzero().tolist():
+        (cx, cy), (w, h) = centres[index, slot].tolist(), sizes[index, slot].tolist()
+        pixels[index, :, int((cy - h / 2) * size):int((cy + h / 2) * size), int((cx - w / 2) * size):int((cx + w / 2) * size)] = (
+            torch.tensor([0.9, 0.1, 0.1] if slot == 0 else [0.1, 0.9, 0.1])[:, None, None])
+    targets = torch.where(present[..., None], torch.cat([centres, sizes], dim=-1), torch.nan)
+    return DetectorImages((pixels * 255).round().to(torch.uint8), targets, torch.randint(5, 22, (batch_size, 2), generator=generator),
+                          torch.zeros(batch_size, dtype=torch.int64), [("synthetic", index) for index in range(batch_size)])
 
 
 def test_lr_factor_warmup_flat_then_step() -> None:
@@ -134,15 +132,13 @@ def test_run_validates_checkpoints_and_resumes(tmp_path: Path) -> None:
 
 
 def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
-    from handtrack.train.rtdetr_augment import DetectorBatch
-
     def stopping():
         for index, batch in enumerate(batches(0)):
             if index == 2:
                 os.kill(os.getpid(), signal.SIGTERM)
             yield batch
 
-    validation: list[DetectorBatch] = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
+    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
     run_dir = tmp_path / "run"
     state = make_trainer(run_dir, 100).run(stopping(), lambda: validation)
     assert state.step == 3  # the third batch was in hand when the signal arrived: it trains, then the loop stops

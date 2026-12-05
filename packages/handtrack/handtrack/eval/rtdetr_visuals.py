@@ -22,7 +22,7 @@ from numpy import ndarray
 from torch import Tensor
 
 from handtrack.eval.rtdetr_eval import WHOLE_HAND_VISIBLE, Detections, ImageResult
-from handtrack.train.rtdetr_augment import LEFT
+from handtrack.models.egohand_rtdetr import LEFT
 from handtrack.train.rtdetr_metrics import greedy_match
 
 Group: TypeAlias = Literal["candidate_wins", "candidate_loses", "false_positives", "both_right", "both_miss"]

@@ -1,4 +1,4 @@
-"""GPU batches (``train.rtdetr_augment.DetectorBatch``) for the EgoHand RT-DETR hand detector from the catalog: GSI RoboCap-10k and
+"""GPU batches (``DetectorImages``: uint8 images and two fixed hand slots) for the EgoHand RT-DETR hand detector from the catalog: GSI RoboCap-10k and
 Gen-HumanEgo, NVDEC-decoded, a Pillow-style bilinear resize of the whole frame to 640x640 on the GPU (no letterbox, as posekit's
 ``EgoHandDetector`` feeds the stock model), with box labels from ``data.detector_boxes``.
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import torch
-from jaxtyping import Bool, Float32, Int64, UInt8
+from jaxtyping import Float32, Int64, UInt8
 from rerun.catalog import CatalogClient, DatasetEntry
 from rerun.experimental.dataloader import BlockShuffle, DataSource, Field, RerunIterableDataset
 from rerun.experimental.spans import Curation
@@ -37,7 +37,6 @@ from handtrack.data.rerun_source import (
     source_spec,
 )
 from handtrack.models.egohand_rtdetr import INPUT_SIZE
-from handtrack.train.rtdetr_augment import LEFT, RIGHT, DetectorBatch
 
 NVDEC_SLICE: int = 32
 """Frames converted to RGB and resized at once (32 x 1080p RGB = 200 MB before the 640x640 resize)."""
@@ -95,9 +94,11 @@ def image_field(spec: SourceSpec, camera: int, device: torch.device) -> Field:
 class DetectorImages:
     """Labelled detector inputs of m camera images (hand slot 0 = left, 1 = right), on the device."""
 
-    images: UInt8[Tensor, "m 3 640 640"]
+    images: UInt8[Tensor, "m 3 h w"]
+    """The detector input (640 x 640), kept 8-bit; the trainer divides by 255 on the device."""
     targets: Float32[Tensor, "m 2 4"]
-    """Normalised cxcywh target per hand slot; NaN where the hand is not a target."""
+    """Normalised cxcywh box per hand slot (slot 0 = the wearer's left hand, class 1; slot 1 = right, class 2); NaN where the hand is not
+    a target. Augmentation and the loss read these fixed slots; ``models.egohand_rtdetr.detection_loss`` makes transformers' labels."""
     visible: Int64[Tensor, "m 2"]
     camera: Int64[Tensor, "m"]
     """Camera index within the producer's ``SourceSpec.cameras``."""
@@ -183,15 +184,6 @@ def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetE
                                itertools.count(epoch * PASS_STRIDE), spec.dataset, stop=stop)
 
 
-def to_batch(images: DetectorImages) -> DetectorBatch:
-    """``DetectorImages`` as the contract batch: one dict per image with its target hands (class = slot + 1)."""
-    target: Bool[Tensor, "b 2"] = torch.isfinite(images.targets).all(-1)
-    classes: Int64[Tensor, "2"] = torch.tensor([LEFT, RIGHT], device=images.targets.device)
-    labels: list[dict[str, Tensor]] = [{"class_labels": classes[target[i]], "boxes": images.targets[i][target[i]]} for i in range(target.shape[0])]
-    visible: list[Tensor] = [images.visible[i][target[i]] for i in range(target.shape[0])]
-    return DetectorBatch(images.images.float().div_(255.0), labels, visible)
-
-
 def concat_images(parts: Sequence[DetectorImages]) -> DetectorImages:
     """``parts`` as one ``DetectorImages``, in order."""
     return DetectorImages(torch.cat([p.images for p in parts]), torch.cat([p.targets for p in parts]), torch.cat([p.visible for p in parts]),
@@ -222,7 +214,7 @@ def training_producers(client: CatalogClient, segments: dict[str, list[str]], cu
 
 def validation_images(client: CatalogClient, frames: dict[str, dict[str, list[int]]], *, device: torch.device) -> dict[str, DetectorImages]:
     """The fixed validation subset (``frames``: ``DetectorHoldout.validation``) of each dataset, decoded once and kept on the host (GSI ~3.7k, Gen-HumanEgo
-    ~2.7k images, 7.8 GB uint8). Batch it with ``to_batch(select_images(images, index).to(device))``."""
+    ~2.7k images, 7.8 GB uint8). Batch it with ``select_images(images, index).to(device)``."""
     out: dict[str, DetectorImages] = {}
     for index, name in enumerate(DETECTOR_LABELS):
         dataset: DatasetEntry = client.get_dataset(name=name)
@@ -313,8 +305,8 @@ class RtdetrBatches:
     def __iter__(self) -> "RtdetrBatches":
         return self
 
-    def __next__(self) -> DetectorBatch:
-        return to_batch(concat_images([self._take(i) for i in range(len(self.queues)) if self.counts[i] > 0]))
+    def __next__(self) -> DetectorImages:
+        return concat_images([self._take(i) for i in range(len(self.queues))])
 
     def close(self, timeout: float = 10.0) -> None:
         """Stop the producers and wait up to ``timeout`` seconds for each thread (a catalog fetch in flight may outlive it)."""
@@ -324,4 +316,4 @@ class RtdetrBatches:
 
 
 __all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorImages", "RtdetrBatches", "concat_images", "detector_producer",
-           "detector_spec", "frames_curation", "image_field", "select_images", "to_batch", "to_input", "training_producers", "validation_images")
+           "detector_spec", "frames_curation", "image_field", "select_images", "to_input", "training_producers", "validation_images")

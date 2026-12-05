@@ -16,12 +16,11 @@ from handtrack.data.rtdetr_batches import (
     DetectorImages,
     RtdetrBatches,
     select_images,
-    to_batch,
     training_producers,
     validation_images,
 )
 from handtrack.models.egohand_rtdetr import build_egohand_rtdetr
-from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch
+from handtrack.train.rtdetr_augment import AugmentSettings
 from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
 
 
@@ -58,10 +57,10 @@ def main(config: Config) -> None:
     segments: dict[str, list[str]] = {name: training_segments(client.get_dataset(name=name), name, holdout) for name in DETECTOR_LABELS}
     held: list[DetectorImages] = list(validation_images(client, holdout.validation, device=device).values())  # uint8 on the host
 
-    def validation_batches() -> Iterator[DetectorBatch]:
+    def validation_batches() -> Iterator[DetectorImages]:
         for images in held:
             for start in range(0, len(images.keys), config.batch_size):
-                yield to_batch(select_images(images, torch.arange(start, min(start + config.batch_size, len(images.keys)))).to(device))
+                yield select_images(images, torch.arange(start, min(start + config.batch_size, len(images.keys)))).to(device)
 
     stop: threading.Event = threading.Event()
     epoch: int = trainer.state.step  # a resumed run starts fresh producer passes instead of replaying the first ones

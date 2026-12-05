@@ -27,7 +27,7 @@ import numpy as np
 import onnx
 import torch
 from huggingface_hub import hf_hub_download
-from jaxtyping import Float32, Int64
+from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from onnx import numpy_helper
 from torch import Tensor, nn
@@ -41,8 +41,10 @@ COCO_REPO_ID: str = "PekingU/rtdetr_v2_r18vd"
 """transformers port of upstream RT-DETRv2 R18-vd: the architecture config."""
 COCO_REVISION: str = "5650961749fa93567c0d46fc7f43ea4f9e914107"
 """Pinned commit of that repo."""
-ID2LABEL: dict[int, str] = {0: "unused", 1: "left_hand", 2: "right_hand"}
-"""The stock class ids; 1 and 2 are the wearer's anatomical left and right hand."""
+LEFT: int = 1
+RIGHT: int = 2
+"""The stock class ids of the wearer's anatomical left and right hand (class 0 is unused); a hand slot's class is slot + 1."""
+ID2LABEL: dict[int, str] = {0: "unused", LEFT: "left_hand", RIGHT: "right_hand"}
 INPUT_SIZE: int = 640
 """Square network input; frames are resized bilinearly to it without a letterbox."""
 EGOHAND_INPUT_NAMES: tuple[str, str] = ("images", "orig_target_sizes")
@@ -317,7 +319,7 @@ def export_egohand_onnx(model: RTDetrV2ForObjectDetection, path: Path, opset: in
 
 
 def detection_loss(
-    model: RTDetrV2ForObjectDetection, pixel_values: Float32[Tensor, "b 3 h w"], labels: list[dict[str, Tensor]]
+    model: RTDetrV2ForObjectDetection, pixel_values: Float32[Tensor, "b 3 h w"], targets: Float32[Tensor, "b 2 4"]
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """RT-DETRv2's training loss (VFL + L1 + GIoU, auxiliary decoder and encoder losses, denoising losses), as upstream.
 
@@ -325,8 +327,12 @@ def detection_loss(
     to the loss *with* the denoising queries in front (``logits`` is ``[b, num_denoising + num_queries, c]`` in training),
     so its main Hungarian match and VFL run over the noised ground-truth queries too. Upstream RT-DETR splits them off
     first; so does this function: it runs the same model and loss and slices the last ``num_queries`` queries.
-    ``labels``: per image ``class_labels`` Int64[n] and ``boxes`` Float32[n, 4] normalised cxcywh.
+    ``targets``: per image the normalised cxcywh box of each hand slot (class = slot + 1), NaN where the hand is not a target; they
+    become transformers' per-image label dicts here, the one place those exist.
     """
+    present: Bool[Tensor, "b 2"] = torch.isfinite(targets).all(-1)
+    classes: Int64[Tensor, "2"] = torch.tensor([LEFT, RIGHT], device=targets.device)
+    labels: list[dict[str, Tensor]] = [{"class_labels": classes[mask], "boxes": boxes[mask]} for boxes, mask in zip(targets, present, strict=True)]
     outputs = model.model(pixel_values=pixel_values, labels=labels)
     outputs_class: Tensor = outputs.intermediate_logits
     outputs_coord: Tensor = outputs.intermediate_reference_points

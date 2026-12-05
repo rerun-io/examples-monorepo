@@ -22,13 +22,13 @@ import torch
 from serde import serde
 from serde.json import to_json
 from torch import Tensor, nn
-from torchvision.ops import box_convert
 from transformers import RTDetrV2ForObjectDetection
 
+from handtrack.data.rtdetr_batches import DetectorImages
 from handtrack.models.egohand_rtdetr import detection_loss
 from handtrack.train.checkpoint import MetricRecord, TrainingState, load_checkpoint, save_checkpoint
-from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
-from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detections
+from handtrack.train.rtdetr_augment import AugmentSettings, augment
+from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detections, slot_truth
 
 
 @serde(deny_unknown_fields=True)
@@ -248,15 +248,15 @@ class RTDetrTrainer:
         steps.clear()
 
     # -- train / validate --------------------------------------------------------------------------------------------------------
-    def step(self, batch: DetectorBatch) -> Tensor:
+    def step(self, batch: DetectorImages) -> Tensor:
         """Augment, forward with the HF RT-DETR loss, clip, AdamW step and EMA update; returns the loss unsynced."""
         factor: float = lr_factor(self.state.step, self.settings)
         for group in self.optimizer.param_groups:
             group["lr"] = self.settings.lr * group["lr_scale"] * factor
-        batch = augment(batch, augment_for_step(self.state.step, self.settings, self.augment_settings), self.generator)
-        pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last)
+        pixels, targets, _ = augment(batch.images.float().div_(255.0), batch.targets, batch.visible,
+                                     augment_for_step(self.state.step, self.settings, self.augment_settings), self.generator)
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
-            loss, _ = detection_loss(self.model, pixels, batch.labels)  # not model(...).loss: transformers 5.17 matches denoising queries
+            loss, _ = detection_loss(self.model, pixels.contiguous(memory_format=torch.channels_last), targets)  # not model(...).loss: transformers 5.17 matches denoising queries
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.settings.clip_norm)
@@ -266,19 +266,18 @@ class RTDetrTrainer:
         return loss.detach()
 
     @torch.no_grad()
-    def validate(self, batches: Iterable[DetectorBatch]) -> dict[str, float | None]:
+    def validate(self, batches: Iterable[DetectorImages]) -> dict[str, float | None]:
         """EMA model on the fixed validation iterable; logs, publishes ``best_ema/`` on a better ap50, then records history and best in
         last.pt."""
         start: float = time.perf_counter()
         accumulator: DetectionAccumulator = DetectionAccumulator()
         for batch in batches:
-            pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last)
+            pixels: Tensor = batch.images.float().div_(255.0).contiguous(memory_format=torch.channels_last)
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
                 output = self.ema.module(pixel_values=pixels)
             scores, labels, boxes = query_detections(output.logits, output.pred_boxes)
-            for index, target in enumerate(batch.labels):
-                accumulator.add(boxes[index], scores[index], labels[index], box_convert(target["boxes"].float(), "cxcywh", "xyxy"), target["class_labels"],
-                                batch.visible[index])
+            for index in range(batch.images.shape[0]):
+                accumulator.add(boxes[index], scores[index], labels[index], *slot_truth(batch.targets[index], batch.visible[index]))
         metrics: dict[str, float | None] = accumulator.summary()
         seconds: float = time.perf_counter() - start
         self.write(ValidationLog("validation", self.state.step, seconds, accumulator.images, metrics))
@@ -298,7 +297,7 @@ class RTDetrTrainer:
         self.stopping = True
         self.cancel.set()  # wakes a batch iterator that waits on its producers
 
-    def run(self, batches: Iterator[DetectorBatch], validation: Callable[[], Iterable[DetectorBatch]], cancel: threading.Event | None = None
+    def run(self, batches: Iterator[DetectorImages], validation: Callable[[], Iterable[DetectorImages]], cancel: threading.Event | None = None
             ) -> TrainingState:
         """Train from ``state.step`` to ``max_steps`` (or until the iterator ends or SIGTERM), validating on cadence and at the end.
         Batches arrive on the trainer's device. SIGTERM also sets ``cancel`` (e.g. ``RtdetrBatches.stop``), so an iterator blocked on its
@@ -312,7 +311,7 @@ class RTDetrTrainer:
         try:
             while self.state.step < self.settings.max_steps and not self.stopping:
                 started: float = time.perf_counter()
-                batch: DetectorBatch | None = next(batches, None)
+                batch: DetectorImages | None = next(batches, None)
                 waited: float = time.perf_counter() - started
                 if batch is None:
                     print(f"batch iterator ended at step {self.state.step}", flush=True)
@@ -324,7 +323,7 @@ class RTDetrTrainer:
                 loss: Tensor = self.step(batch)
                 if events is not None:
                     events[1].record()
-                launched.append(_Launched(batch.pixel_values.shape[0], waited, time.perf_counter() - started, loss, events))
+                launched.append(_Launched(batch.images.shape[0], waited, time.perf_counter() - started, loss, events))
                 if self.state.step % self.settings.summary_every == 0:
                     self.summarise(launched)
                 if self.state.step % self.settings.validate_every == 0 and not self.stopping:

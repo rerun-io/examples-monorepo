@@ -1,12 +1,12 @@
-"""GPU batch augmentation for the EgoHand RT-DETR fine-tune, on the shared batch contract.
+"""GPU batch augmentation for the EgoHand RT-DETR fine-tune, on fixed hand slots.
 
-The contract: ``pixel_values`` Float32[b, 3, 640, 640] RGB in [0, 1] (the whole frame resized, no letterbox); per image a
-labels dict ``{"class_labels": Int64[n] (1 left, 2 right), "boxes": Float32[n, 4] normalized cxcywh}`` and the visible-keypoint
-count of each box. Every transform works on the whole batch on the device, so the step stays GPU-bound.
+A batch is ``pixels`` Float32[b, 3, h, w] RGB in [0, 1] (the whole frame resized, no letterbox), ``targets`` Float32[b, 2, 4] (per image
+the normalised cxcywh box of slot 0, the wearer's left hand, and slot 1, the right hand; NaN where the hand is not a target) and
+``visible`` Int64[b, 2] (``data.rtdetr_batches.DetectorImages``). Every transform works on the whole batch on the device, without a
+host round trip.
 """
 import math
 from dataclasses import dataclass
-from typing import TypeAlias
 
 import torch
 import torch.nn.functional as F
@@ -15,25 +15,6 @@ from serde import serde
 from torch import Tensor
 from torchvision.ops import box_convert
 
-LEFT: int = 1
-RIGHT: int = 2
-"""EgoHand class ids, anatomical to the wearer."""
-
-Labels: TypeAlias = dict[str, Tensor]
-"""One image's HF RT-DETR target: ``class_labels`` Int64[n], ``boxes`` Float32[n, 4] normalized cxcywh."""
-
-
-@dataclass(frozen=True, slots=True)
-class DetectorBatch:
-    """One training or validation batch in the shared contract."""
-
-    pixel_values: Float32[Tensor, "b 3 h w"]
-    """RGB in [0, 1], the full frame resized bilinearly to the net input."""
-    labels: list[Labels]
-    """Per image: ``class_labels`` (1 left, 2 right) and normalized cxcywh ``boxes``."""
-    visible: list[Int64[Tensor, " n"]]
-    """Per image: visible-keypoint count of each box (eval splits)."""
-
 
 @serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
@@ -41,17 +22,15 @@ class AugmentSettings:
     """Cheap batch augmentation; probabilities are per image."""
 
     flip_p: float = 0.5
-    """Mirror the image; left and right swap classes."""
+    """Mirror the image; the hand slots swap (a mirrored left hand looks like a right hand)."""
     zoom_p: float = 0.5
-    """Apply a random isotropic zoom (in: a crop resized back; out: the frame shrinks onto a grey canvas)."""
-    zoom_min: float = 1.0
-    """Smallest zoom factor; below 1 zooms out. RECIPE.md: no zoom-out, egocentric hands at the frame edge are the target."""
+    """Apply a random isotropic crop-in zoom (a crop resized back to the input). RECIPE.md: no zoom-out, edge hands are the target."""
     zoom_max: float = 1 / 0.6
     """Largest zoom factor: a crop of 0.6 of each side (RECIPE.md)."""
     min_box_px: float = 4.0
-    """Boxes narrower or shorter than this many input pixels after the zoom are dropped."""
+    """In a cropped image, boxes narrower or shorter than this many input pixels stop being targets."""
     min_area_kept: float = 0.25
-    """Boxes with less than this share of their area inside the zoomed frame are dropped."""
+    """In a cropped image, boxes with less than this share of their area inside the crop stop being targets."""
     photometric_p: float = 0.5
     brightness: float = 0.125
     """Factor range 1 +- this (upstream RandomPhotometricDistort, as are the three below)."""
@@ -61,59 +40,42 @@ class AugmentSettings:
     """Hue rotation as a fraction of a full turn."""
 
     def __post_init__(self) -> None:
-        if not 0.0 < self.zoom_min <= 1.0 <= self.zoom_max:
-            raise ValueError(f"zoom range must contain 1: [{self.zoom_min}, {self.zoom_max}]")
+        if self.zoom_max < 1.0:
+            raise ValueError(f"zoom_max {self.zoom_max} < 1: only crop-in zooms are supported")
 
 
-def hflip(batch: DetectorBatch, mask: Bool[Tensor, " b"]) -> DetectorBatch:
-    """Mirror the selected images: x -> 1 - x for the pixels and the box centres, and class 1 <-> 2 (the hand side flips)."""
-    flipped: Float32[Tensor, "b 3 h w"] = torch.where(mask[:, None, None, None], batch.pixel_values.flip(-1), batch.pixel_values)
-    labels: list[Labels] = []
-    for target, flip in zip(batch.labels, mask.tolist(), strict=True):
-        if not flip:
-            labels.append(target)
-            continue
-        boxes: Float32[Tensor, "n 4"] = target["boxes"].clone()
-        boxes[:, 0] = 1.0 - boxes[:, 0]
-        classes: Int64[Tensor, " n"] = target["class_labels"]
-        swapped: Int64[Tensor, " n"] = torch.where(classes == LEFT, RIGHT, torch.where(classes == RIGHT, LEFT, classes))
-        labels.append({"class_labels": swapped, "boxes": boxes})
-    return DetectorBatch(flipped, labels, batch.visible)
+def hflip(pixels: Float32[Tensor, "b 3 h w"], targets: Float32[Tensor, "b 2 4"], visible: Int64[Tensor, "b 2"], mask: Bool[Tensor, " b"]
+          ) -> tuple[Float32[Tensor, "b 3 h w"], Float32[Tensor, "b 2 4"], Int64[Tensor, "b 2"]]:
+    """Mirror the selected images: x -> 1 - x for the pixels and the box centres, and the two hand slots swap."""
+    mirrored: Float32[Tensor, "b 2 4"] = targets.flip(1)
+    mirrored = torch.cat([1.0 - mirrored[..., :1], mirrored[..., 1:]], dim=-1)
+    return (torch.where(mask[:, None, None, None], pixels.flip(-1), pixels), torch.where(mask[:, None, None], mirrored, targets),
+            torch.where(mask[:, None], visible.flip(1), visible))
 
 
-def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Tensor, "b 2"], min_box_px: float, min_area_kept: float = 0.0) -> DetectorBatch:
-    """Isotropic zoom by ``scale`` about a corner offset: output point o shows input point ``o / scale + offset``.
-
-    ``offset`` is in normalized input coordinates; scale > 1 crops (offset in [0, 1 - 1/scale]), scale < 1 shrinks the frame onto a
-    0.5-grey canvas (offset in [1 - 1/scale, 0]). Boxes follow, are clipped to the frame, and are dropped (with their visible
-    counts) when either side falls under ``min_box_px`` input pixels or less than ``min_area_kept`` of the box stays inside. Images with
-    scale 1 are not cropped and keep every box, whatever the rest of the batch drew.
-    """
-    height: int = batch.pixel_values.shape[-2]
-    width: int = batch.pixel_values.shape[-1]
+def zoom(pixels: Float32[Tensor, "b 3 h w"], targets: Float32[Tensor, "b 2 4"], scale: Float32[Tensor, " b"], offset: Float32[Tensor, "b 2"],
+         min_box_px: float, min_area_kept: float = 0.0) -> tuple[Float32[Tensor, "b 3 h w"], Float32[Tensor, "b 2 4"]]:
+    """Isotropic crop-in by ``scale`` >= 1 about a corner offset: output point o shows input point ``o / scale + offset`` (``offset`` in
+    normalised input coordinates, in [0, 1 - 1/scale]). Boxes follow and are clipped to the frame; in a cropped image a box stops being
+    a target (NaN) when either side falls under ``min_box_px`` input pixels or less than ``min_area_kept`` of it stays inside. Images
+    with scale 1 are not cropped and keep every box, whatever the rest of the batch drew."""
+    height, width = pixels.shape[-2:]
     span: Float32[Tensor, " b"] = 1.0 / scale
     # affine_grid maps output [-1, 1] to input [-1, 1]: x_in = span * x_out + (span - 1 + 2 * offset).
     theta: Float32[Tensor, "b 2 3"] = torch.zeros(scale.shape[0], 2, 3, device=scale.device, dtype=torch.float32)
     theta[:, 0, 0] = span
     theta[:, 1, 1] = span
     theta[:, :, 2] = span[:, None] - 1.0 + 2.0 * offset
-    grid: Float32[Tensor, "b h w 2"] = F.affine_grid(theta, list(batch.pixel_values.shape), align_corners=False)
-    pixels: Float32[Tensor, "b 3 h w"] = F.grid_sample(batch.pixel_values - 0.5, grid, mode="bilinear", padding_mode="zeros", align_corners=False) + 0.5
-    labels: list[Labels] = []
-    visible: list[Int64[Tensor, " n"]] = []
-    for index, target in enumerate(batch.labels):
-        boxes: Float32[Tensor, "n 4"] = target["boxes"]
-        xyxy: Float32[Tensor, "n 4"] = box_convert(boxes, "cxcywh", "xyxy")
-        unclipped: Float32[Tensor, "n 4"] = ((xyxy.view(-1, 2, 2) - offset[index]) * scale[index]).view(-1, 4)
-        moved: Float32[Tensor, "n 4"] = unclipped.clamp(0.0, 1.0)
-        size: Float32[Tensor, "n 2"] = moved[:, 2:] - moved[:, :2]
-        full: Float32[Tensor, " n"] = (unclipped[:, 2:] - unclipped[:, :2]).prod(-1).clamp(min=1e-12)
-        keep: Bool[Tensor, " n"] = ((size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
-                                    | (scale[index] == 1.0))
-        kept: Float32[Tensor, "k 4"] = moved[keep]
-        labels.append({"class_labels": target["class_labels"][keep], "boxes": box_convert(kept, "xyxy", "cxcywh")})
-        visible.append(batch.visible[index][keep])
-    return DetectorBatch(pixels, labels, visible)
+    grid: Float32[Tensor, "b h w 2"] = F.affine_grid(theta, list(pixels.shape), align_corners=False)
+    cropped: Float32[Tensor, "b 3 h w"] = F.grid_sample(pixels - 0.5, grid, mode="bilinear", padding_mode="zeros", align_corners=False) + 0.5
+    corners: Float32[Tensor, "b 2 2 2"] = (box_convert(targets, "cxcywh", "xyxy").unflatten(-1, (2, 2)) - offset[:, None, None]) * scale[:, None, None, None]
+    unclipped: Float32[Tensor, "b 2 4"] = corners.flatten(-2)
+    moved: Float32[Tensor, "b 2 4"] = unclipped.clamp(0.0, 1.0)
+    size: Float32[Tensor, "b 2 2"] = moved[..., 2:] - moved[..., :2]
+    full: Float32[Tensor, "b 2"] = (unclipped[..., 2:] - unclipped[..., :2]).prod(-1).clamp(min=1e-12)
+    keep: Bool[Tensor, "b 2"] = ((size[..., 0] * width >= min_box_px) & (size[..., 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
+                                 | (scale == 1.0)[:, None])
+    return cropped, torch.where(keep[..., None], box_convert(moved, "xyxy", "cxcywh"), torch.nan)
 
 
 def photometric(pixels: Float32[Tensor, "b 3 h w"], settings: AugmentSettings, generator: torch.Generator) -> Float32[Tensor, "b 3 h w"]:
@@ -144,15 +106,18 @@ def photometric(pixels: Float32[Tensor, "b 3 h w"], settings: AugmentSettings, g
     return out.clamp(0.0, 1.0)
 
 
-def augment(batch: DetectorBatch, settings: AugmentSettings, generator: torch.Generator) -> DetectorBatch:
-    """Zoom, flip and photometric jitter with per-image random draws from ``generator`` (on the batch's device)."""
-    count: int = batch.pixel_values.shape[0]
-    device: torch.device = batch.pixel_values.device
-    zoomed: Bool[Tensor, " b"] = torch.rand(count, generator=generator, device=device) < settings.zoom_p
-    log_scale: Float32[Tensor, " b"] = torch.rand(count, generator=generator, device=device) * math.log(settings.zoom_max / settings.zoom_min) + math.log(settings.zoom_min)
-    scale: Float32[Tensor, " b"] = torch.where(zoomed, torch.exp(log_scale), torch.ones_like(log_scale))
-    offset: Float32[Tensor, "b 2"] = torch.rand(count, 2, generator=generator, device=device) * (1.0 - 1.0 / scale)[:, None]
-    if bool(zoomed.any()):
-        batch = zoom(batch, scale, offset, settings.min_box_px, settings.min_area_kept)
-    batch = hflip(batch, torch.rand(count, generator=generator, device=device) < settings.flip_p)
-    return DetectorBatch(photometric(batch.pixel_values, settings, generator), batch.labels, batch.visible)
+def augment(pixels: Float32[Tensor, "b 3 h w"], targets: Float32[Tensor, "b 2 4"], visible: Int64[Tensor, "b 2"], settings: AugmentSettings,
+            generator: torch.Generator) -> tuple[Float32[Tensor, "b 3 h w"], Float32[Tensor, "b 2 4"], Int64[Tensor, "b 2"]]:
+    """Zoom, flip and photometric jitter with per-image random draws from ``generator`` (on the batch's device); a transform whose
+    probability is 0 (the no-augmentation tail) does no work."""
+    count: int = pixels.shape[0]
+    device: torch.device = pixels.device
+    if settings.zoom_p > 0.0:
+        zoomed: Bool[Tensor, " b"] = torch.rand(count, generator=generator, device=device) < settings.zoom_p
+        scale: Float32[Tensor, " b"] = torch.where(zoomed, torch.exp(torch.rand(count, generator=generator, device=device) * math.log(settings.zoom_max)), 1.0)
+        offset: Float32[Tensor, "b 2"] = torch.rand(count, 2, generator=generator, device=device) * (1.0 - 1.0 / scale)[:, None]
+        pixels, targets = zoom(pixels, targets, scale, offset, settings.min_box_px, settings.min_area_kept)
+    pixels, targets, visible = hflip(pixels, targets, visible, torch.rand(count, generator=generator, device=device) < settings.flip_p)
+    if settings.photometric_p > 0.0:
+        pixels = photometric(pixels, settings, generator)
+    return pixels, targets, visible

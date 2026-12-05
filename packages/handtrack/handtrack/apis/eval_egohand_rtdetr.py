@@ -17,10 +17,10 @@ import torch
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from serde.json import from_json, to_json
-from torchvision.ops import box_convert
 
 from handtrack.eval.rtdetr_eval import Detections, ImageResult, ModelReport, dataset_report, eval_frames, onnx_detections
 from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE
+from handtrack.train.rtdetr_metrics import slot_truth
 
 WORK: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft")
 
@@ -110,7 +110,6 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
         detector_producer,
         detector_spec,
         frames_curation,
-        to_batch,
     )
 
     holdout: DetectorHoldout = from_json(DetectorHoldout, config.holdout.read_text())
@@ -132,16 +131,17 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
         count: int = len(results)
         for images in detector_producer(detector_spec(name, index), frames_curation(dataset, frames), dataset=dataset, device=device,
                                         config=DETECTOR_CONFIGS[name], fetch_block_size=256, chunk=64):
-            batch = to_batch(images)  # on the device, so the pixels are bit-identical to training validation's (CUDA's / 255 is not the CPU's)
-            detections: dict[str, list[Detections]] = run_models(sessions, batch.pixel_values.cpu().numpy(), config.batch_size)
+            pixels: Float32[ndarray, "m 3 640 640"] = images.images.float().div_(255.0).cpu().numpy()  # divided on the device, as in training
+            detections: dict[str, list[Detections]] = run_models(sessions, pixels, config.batch_size)
+            targets, visible = images.targets.cpu(), images.visible.cpu()
             hwc: UInt8[ndarray, "m 640 640 3"] = images.images.permute(0, 2, 3, 1).cpu().numpy()
             for i, ((segment, frame), camera) in enumerate(zip(images.keys, images.camera.tolist(), strict=True)):
                 jpeg: bytes | None = None
                 if config.visuals:
                     jpeg = cv2.imencode(".jpg", cv2.cvtColor(hwc[i], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
-                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera,
-                                           truth_boxes=box_convert(batch.labels[i]["boxes"], "cxcywh", "xyxy").cpu(), truth_labels=batch.labels[i]["class_labels"].cpu(),
-                                           visible=batch.visible[i].cpu(), detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
+                truth_boxes, truth_labels, truth_visible = slot_truth(targets[i], visible[i])
+                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera, truth_boxes=truth_boxes, truth_labels=truth_labels,
+                                           visible=truth_visible, detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
         print(f"{name}: {len(frames)} episodes, {sum(map(len, frames.values()))} frames, {len(results) - count} images in {time.perf_counter() - began:.0f} s", flush=True)
     return results
 

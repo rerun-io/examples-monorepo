@@ -84,19 +84,30 @@ def test_torch_model_matches_the_stock_onnx_on_real_frames() -> None:
     _assert_same_detections(ours, stock, score_tol=1e-4, box_tol_px=0.01)
 
 
-@pytest.mark.integration
-def test_detection_loss_drops_denoising_queries_from_the_main_loss() -> None:
-    from handtrack.models.egohand_rtdetr import build_egohand_rtdetr, detection_loss
+def test_the_main_loss_sees_only_the_matching_queries_in_training(monkeypatch: pytest.MonkeyPatch) -> None:
+    """transformers 5.17 passes the main loss its logits with the denoising queries in front; detection_loss must hand it only the last
+    num_queries (and keep the denoising rows for the denoising terms). Fails if the slice is removed."""
+    from transformers import RTDetrResNetConfig, RTDetrV2Config, RTDetrV2ForObjectDetection
+
+    from handtrack.models.egohand_rtdetr import detection_loss
 
     torch.manual_seed(0)
-    model = build_egohand_rtdetr()
-    labels: list[dict[str, Tensor]] = [{"class_labels": torch.tensor([1, 2]), "boxes": torch.tensor([[0.3, 0.6, 0.2, 0.3], [0.7, 0.6, 0.2, 0.3]])}]
-    images: Float32[Tensor, "1 3 640 640"] = torch.rand(1, 3, 640, 640)
-    with torch.no_grad():  # eval: no denoising queries, so it is transformers' own loss
-        ours, _ = detection_loss(model, images, labels)
-        theirs = model(pixel_values=images, labels=labels).loss
-    torch.testing.assert_close(ours, theirs)
-    model.train()
-    loss, terms = detection_loss(model, images, labels)
-    assert {"loss_vfl", "loss_bbox", "loss_giou", "loss_vfl_dn_0", "loss_vfl_aux_0"} <= set(terms)
+    backbone = RTDetrResNetConfig(depths=[1, 1, 1, 1], hidden_sizes=[16, 32, 64, 128], embedding_size=16, layer_type="basic",
+                                  out_features=["stage2", "stage3", "stage4"])  # pyrefly: ignore[unexpected-keyword]
+    config = RTDetrV2Config(backbone_config=backbone, encoder_in_channels=[32, 64, 128], d_model=32, encoder_hidden_dim=32, decoder_in_channels=[32, 32, 32], decoder_layers=2,
+                            num_queries=20, num_denoising=10, id2label={0: "unused", 1: "left_hand", 2: "right_hand"}, anchor_image_size=[64, 64])
+    model = RTDetrV2ForObjectDetection(config).train()
+    seen: dict[str, tuple[int, ...]] = {}
+    loss_function = model.loss_function
+
+    def spy(logits, labels, device, pred_boxes, config, outputs_class, outputs_coord, **kwargs):
+        seen.update(logits=tuple(logits.shape), boxes=tuple(pred_boxes.shape), aux=tuple(outputs_class.shape))
+        return loss_function(logits, labels, device, pred_boxes, config, outputs_class, outputs_coord, **kwargs)
+
+    monkeypatch.setattr(model, "loss_function", spy)
+    targets = torch.tensor([[[0.3, 0.6, 0.2, 0.3], [0.7, 0.6, 0.2, 0.3]], [[0.5, 0.5, 0.1, 0.1], [float("nan")] * 4]])
+    loss, terms = detection_loss(model, torch.rand(2, 3, 64, 64), targets)
+    assert seen["logits"] == (2, 20, 3) and seen["boxes"] == (2, 20, 4)  # the matching queries only
+    assert seen["aux"][2] > 20  # the decoder outputs still carry the denoising rows for their own terms
+    assert {"loss_vfl", "loss_bbox", "loss_giou", "loss_vfl_dn_0", "loss_vfl_aux_0"} <= set(terms) and torch.isfinite(loss)
     loss.backward()

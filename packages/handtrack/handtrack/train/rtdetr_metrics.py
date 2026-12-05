@@ -11,7 +11,7 @@ from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
 from torchvision.ops import box_convert, box_iou
 
-from handtrack.train.rtdetr_augment import LEFT, RIGHT
+from handtrack.models.egohand_rtdetr import LEFT, RIGHT
 
 VISIBLE_SPLITS: dict[str, tuple[int, int]] = {"5_16": (5, 16), "17_21": (17, 21)}
 """Visible-keypoint ranges (inclusive) for the recall split: partial hands vs (nearly) whole hands."""
@@ -122,3 +122,9 @@ def query_detections(logits: Float32[Tensor, "b q c"], pred_boxes: Float32[Tenso
     labels: Int64[Tensor, "b k"] = torch.gather(side, 1, query) + LEFT
     boxes: Float32[Tensor, "b k 4"] = torch.gather(pred_boxes.float(), 1, query[..., None].expand(-1, -1, 4))
     return scores, labels, box_convert(boxes, "cxcywh", "xyxy")
+
+
+def slot_truth(targets: Float32[Tensor, "2 4"], visible: Int64[Tensor, "2"]) -> tuple[Float32[Tensor, "g 4"], Int64[Tensor, " g"], Int64[Tensor, " g"]]:
+    """One image's hand slots as ground truth: xyxy boxes, classes (slot + 1) and visible counts of the slots that are targets."""
+    present: Bool[Tensor, "2"] = torch.isfinite(targets).all(-1)
+    return box_convert(targets[present], "cxcywh", "xyxy"), (torch.arange(2, device=targets.device) + LEFT)[present], visible[present]

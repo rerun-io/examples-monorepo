@@ -16,7 +16,7 @@ from serde import serde
 from torch import Tensor
 
 from handtrack.labels.validity import MIN_VISIBLE_KEYPOINTS
-from handtrack.train.rtdetr_augment import LEFT, RIGHT
+from handtrack.models.egohand_rtdetr import LEFT, RIGHT
 from handtrack.train.rtdetr_metrics import DetectionAccumulator
 
 TOP_K: int = 100
