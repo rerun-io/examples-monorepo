@@ -64,6 +64,20 @@ def test_smoke_runs_each_verb_on_the_sample_in_order(monkeypatch: pytest.MonkeyP
     assert calls == [("download", sample), ("convert", sample), ("register", "rerun+http://127.0.0.1:51240")]
 
 
+def test_keep_raw_also_keeps_a_dataset_that_deletes_its_own_raw_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SHOW3D deletes its raw files by its own ``keep_raw``: ``dataforge-smoke --keep-raw`` sets it too."""
+    from dataforge.apis import convert, download, register, smoke
+    from dataforge.datasets.show3d import Show3dConfig
+
+    calls: list[tuple[object, bool]] = []
+    monkeypatch.setattr(download, "main", lambda config: None)
+    monkeypatch.setattr(convert, "main", lambda config: calls.append((config.dataset.keep_raw, config.keep_raw)))
+    monkeypatch.setattr(register, "main", lambda config: None)
+    smoke.main(smoke.Config(catalog_url="rerun+http://127.0.0.1:51240", dataset=Show3dConfig(), keep_raw=True))
+    smoke.main(smoke.Config(catalog_url="rerun+http://127.0.0.1:51240", dataset=Show3dConfig()))
+    assert calls == [(True, True), (False, False)]
+
+
 def test_a_download_that_cannot_select_gets_the_sample_without_its_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
     """TartanAir's download takes the smoke trajectory, not ``--sequences`` (it refuses a selection); convert takes both."""
     from dataforge.apis import convert, download, register, smoke

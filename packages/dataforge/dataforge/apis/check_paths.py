@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dataforge.path_check import Violation, check_segment, segment_layers
@@ -14,7 +14,7 @@ from dataforge.paths import output_root
 class Config:
     """Check entity paths of converted layer files, reading only the files (no catalog)."""
 
-    root: Path = output_root()
+    root: Path = field(default_factory=output_root)
     """One dataset's output root; defaults to ``DATAFORGE_OUTPUT_ROOT``."""
     segments: tuple[str, ...] = ()
     """Segments to check; all segments under ``root`` when empty."""

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from time import perf_counter
 
 from dataforge.apis import convert, download, register
@@ -35,9 +35,12 @@ def main(config: Config) -> None:
     # A download that cannot select (it verifies or lists the whole corpus, or takes its own selection) gets no --sequences.
     dataset: DataforgeDataset = sample.setup()
     fetched: DataforgeDatasetConfig = sample if dataset.download_selects else replace(sample, sequences=None)
+    # SHOW3D and Gen-HumanEgo delete their raw files by their own keep_raw, not convert's.
+    own_raw: bool = config.keep_raw and any(f.name == "keep_raw" for f in fields(sample))
+    converted: DataforgeDatasetConfig = replace(sample, keep_raw=True) if own_raw else sample  # pyrefly: ignore[unexpected-keyword]
     steps: list[tuple[str, Callable[[], object]]] = [
         ("download", lambda: download.main(download.Config(dataset=fetched))),
-        ("convert", lambda: convert.main(convert.Config(dataset=sample, keep_raw=config.keep_raw))),
+        ("convert", lambda: convert.main(convert.Config(dataset=converted, keep_raw=config.keep_raw))),
     ]
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
         command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", sample.name, "--sequences", *sample.smoke_sequences]
