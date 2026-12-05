@@ -41,8 +41,6 @@ from dataforge.writing import APPLICATION_ID, blueprint_views, view_rules
 
 PREVIEW_LAYER: str = "preview"
 """Layer name; ``dataforge-register`` publishes the preview card once any segment holds it."""
-PREVIEW_TIMELINE: str = schema.PREVIEW_TIMELINE
-"""Timeline of the layer: same values as ``video_time``, only inside the window."""
 PREFIX: str = "/preview"
 """Root of every entity of the layer."""
 CAMERA: str = f"{PREFIX}/camera"
@@ -264,9 +262,7 @@ def without_preview(layout: rrb.Blueprint) -> rrb.Blueprint:
     second, static rig at the origin (dataforge-msd-odyssey, 2026-12-02). Edits ``layout`` in place, like ``preview_card``.
     """
     for view in blueprint_views(layout):
-        raw: object = view.contents
-        rules: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
-        view.contents = [*rules, f"- {PREFIX}/**"]
+        view.contents = [*view_rules(view), f"- {PREFIX}/**"]
     return layout
 
 
@@ -384,12 +380,14 @@ def copy_window(
             [batch.column(i) for i in data], schema=pa.schema([batch.schema.field(i) for i in data], meta)
         )
         return Chunk.from_record_batch(out, index=None, entity_path=path)
-    time_field: pa.Field = pa.field(PREVIEW_TIMELINE, pa.duration("ns"), metadata={"rerun:kind": "index", "rerun:index_name": PREVIEW_TIMELINE})
+    time_field: pa.Field = pa.field(
+        schema.PREVIEW_TIMELINE, pa.duration("ns"), metadata={"rerun:kind": "index", "rerun:index_name": schema.PREVIEW_TIMELINE}
+    )
     times: pa.Array = pa.array(np.maximum(batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy(), lo)).cast(pa.duration("ns"))
     out = pa.RecordBatch.from_arrays(
         [times, *(batch.column(i) for i in data)], schema=pa.schema([time_field, *(batch.schema.field(i) for i in data)], meta)
     )
-    return Chunk.from_record_batch(out, index=PREVIEW_TIMELINE, entity_path=path)
+    return Chunk.from_record_batch(out, index=schema.PREVIEW_TIMELINE, entity_path=path)
 
 
 def seed_key(chunk: Chunk) -> tuple[str, tuple[str, ...]]:
@@ -611,7 +609,7 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
         chunks.append(
             Chunk.from_columns(
                 VIDEO,
-                indexes=[rr.TimeColumn(PREVIEW_TIMELINE, duration=times.astype("timedelta64[ns]"))],
+                indexes=[rr.TimeColumn(schema.PREVIEW_TIMELINE, duration=times.astype("timedelta64[ns]"))],
                 columns=rr.VideoStream.columns(sample=[np.frombuffer(frame, np.uint8) for frame in frames]),
             )
         )

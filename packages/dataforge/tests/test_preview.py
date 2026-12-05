@@ -98,7 +98,7 @@ def test_a_chase_card_tracks_the_preview_trail_and_keeps_a_valid_eye() -> None:
     window = next(o for o in cast("list[object]", scene.visualizer_overrides[preview.preview_path(schema.trail_path("gt"))]) if isinstance(o, rrb.VisibleTimeRanges))
     assert window.ranges is not None
     ranges = {r["timeline"]: r["range"] for r in window.ranges.as_arrow_array().to_pylist()}
-    assert ranges[preview.PREVIEW_TIMELINE] == {"start": -4_000_000_000, "end": 0}, "the copy has no video_time: its window holds on preview_time"
+    assert ranges[schema.PREVIEW_TIMELINE] == {"start": -4_000_000_000, "end": 0}, "the copy has no video_time: its window holds on preview_time"
 
 
 def batch_of(chunks: list[Chunk]) -> pa.RecordBatch:
@@ -109,7 +109,7 @@ def batch_of(chunks: list[Chunk]) -> pa.RecordBatch:
 def test_the_window_rows_move_to_preview_time_and_frames_follow_their_entities() -> None:
     points: Chunk = Chunk.from_columns("/world/hands", indexes=[times(20)], columns=rr.Points3D.columns(positions=np.zeros((20, 3), np.float32)))
     kept: pa.RecordBatch = batch_of(preview.copy_window(points, "/preview/world/hands", 5 * FRAME_NS, 15 * FRAME_NS))
-    assert kept.column(preview.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist() == [i * FRAME_NS for i in range(5, 15)], "every row of the window"
+    assert kept.column(schema.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist() == [i * FRAME_NS for i in range(5, 15)], "every row of the window"
     assert schema.TIMELINE not in kept.schema.names
     pose: Chunk = Chunk.from_columns(
         "/world/rig_01", indexes=[times(20)], columns=rr.Transform3D.columns(translation=np.zeros((20, 3)), parent_frame=["tf#/world/rig_00"] * 20)
@@ -117,7 +117,7 @@ def test_the_window_rows_move_to_preview_time_and_frames_follow_their_entities()
     moved: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 0, 20 * FRAME_NS))
     assert set(moved.column("Transform3D:parent_frame").flatten().to_pylist()) == {"tf#/preview/world/rig_00"}
     seeded: pa.RecordBatch = batch_of(preview.copy_window(pose, "/preview/world/rig_01", 5 * FRAME_NS, 15 * FRAME_NS, seed=2 * FRAME_NS))
-    assert seeded.column(preview.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist()[:2] == [5 * FRAME_NS, 5 * FRAME_NS], (
+    assert seeded.column(schema.PREVIEW_TIMELINE).cast(pa.int64()).to_pylist()[:2] == [5 * FRAME_NS, 5 * FRAME_NS], (
         "the latest row before the window starts it"
     )
     assert preview.window_seeds([pose], 5 * FRAME_NS) == {preview.seed_key(pose): 4 * FRAME_NS}
@@ -189,7 +189,7 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     paths: set[str] = {str(chunk.entity_path) for chunk in chunks}
     assert all(path.startswith("/preview") or path == "/__properties/preview" for path in paths)
     assert {preview.VIDEO, f"{preview.PINHOLE}/keypoints", "/preview/world/rig_01", "/preview/world/hands"} <= paths
-    assert {name for chunk in chunks for name in chunk.timeline_names} == {preview.PREVIEW_TIMELINE}, "only the window, on its own timeline"
+    assert {name for chunk in chunks for name in chunk.timeline_names} == {schema.PREVIEW_TIMELINE}, "only the window, on its own timeline"
     pinhole: pa.RecordBatch = next(
         c.to_record_batch() for c in chunks if str(c.entity_path) == preview.PINHOLE and "Pinhole:resolution" in c.to_record_batch().schema.names
     )

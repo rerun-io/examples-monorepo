@@ -20,10 +20,9 @@ import rerun as rr
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
-from simplecv.rerun_walk_path import path_indices
 
 from dataforge import schema, writing
-from dataforge.logging_toolkit import TRAJECTORY_COLOR, TRAJECTORY_RADIUS_UI_POINTS, gt_span_bounds, log_trail_spans
+from dataforge.logging_toolkit import gt_span_bounds, log_path_spans, log_trail_spans
 
 TRAIL_LAYER: str = "trail"
 """Layer name of the derived trails."""
@@ -90,21 +89,12 @@ def derive_trail(files: Sequence[Path], segment: str, target: Path, rigs: Sequen
     written: list[RigTrail] = []
     with writing.atomic_recording(target, recording_id=segment, send_properties=False) as recording:
         for rig, (times_ns, xyz) in sorted(tracks.items()):
-            source: str = f"rig_{rig:02d}"
+            source: str = schema.rig_source(rig)
             spans: list[tuple[int, int]] = gt_span_bounds(times_ns)
             log_trail_spans(recording, schema.trail_path(source), times_ns=times_ns, translations_xyz=xyz, spans=spans, frame_times_ns=None)
             span_m: float = float(np.linalg.norm(np.ptp(xyz, axis=0)))
             if span_m > WALK_SPAN_M:
-                rr.log(
-                    schema.trajectory_path(source),
-                    rr.LineStrips3D(
-                        [xyz[start:stop][path_indices(times_ns[start:stop], None)] for start, stop in spans],
-                        colors=TRAJECTORY_COLOR,
-                        radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS),
-                    ),
-                    static=True,
-                    recording=recording,
-                )
+                log_path_spans(recording, schema.trajectory_path(source), times_ns=times_ns, translations_xyz=xyz, spans=spans, frame_times_ns=None)
             written.append(RigTrail(rig=rig, num_poses=int(times_ns.size), span_m=span_m, num_spans=len(spans)))
         recording.send_property(
             TRAIL_LAYER,

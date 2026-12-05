@@ -114,6 +114,26 @@ def test_the_guard_sees_a_registered_file_through_a_relative_output_root(tmp_pat
         paths.rebuild_target(Path("preview"), "ds__seg", force=False, stamp="s1", registered={tmp_path / "preview/ds__seg.rrd"})
 
 
+def test_layer_files_takes_each_segments_current_version_in_one_listing(tmp_path: Path) -> None:
+    """Several versions, a tombstone beside a rebuild in its own run, a later rebuild after a drop, a flat-only segment."""
+    for relative in (
+        "ds__flat.rrd",
+        "ds__new.rrd", "v1/ds__new.rrd", "v3/ds__new.rrd", "v2/ds__new.rrd",
+        "ds__dropped.rrd", "v1/ds__dropped.rrd", "v2/ds__dropped.rrd", "v2/ds__dropped.dropped",
+        "ds__revived.rrd", "v1/ds__revived.dropped", "v2/ds__revived.rrd",
+        "v1/ds__versioned_only.rrd",
+        "v1/ds__tombstone_only.dropped",
+        "other__x.rrd", "v9/other__x.rrd",
+    ):  # fmt: skip
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).touch()
+    expected: list[Path] = [tmp_path / p for p in ("ds__flat.rrd", "v3/ds__new.rrd", "v2/ds__revived.rrd", "v1/ds__versioned_only.rrd")]
+    assert paths.layer_files(tmp_path, "ds") == expected
+    stems: list[str] = ["dropped", "flat", "new", "revived", "tombstone_only", "versioned_only"]
+    current: list[Path] = [paths.current_version(tmp_path / f"ds__{stem}.rrd") for stem in stems]
+    assert [path for path in current if path.suffix == ".rrd"] == expected, "the same answer as current_version per segment"
+
+
 def test_a_dropped_layer_is_a_tombstone_registration_skips(tmp_path: Path) -> None:
     """A rebuild that no longer has a layer cannot delete the registered file: it marks the layer dropped in its version."""
     first: Path = tmp_path / "ds__a.rrd"

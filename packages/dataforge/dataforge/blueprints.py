@@ -231,6 +231,38 @@ def exoego_table_blueprint(scene: rrb.Spatial3DView, pane: rrb.Spatial2DView) ->
     return rrb.Blueprint(rrb.Horizontal(scene, pane), time_panel(), collapse_panels=True)
 
 
+def now_view(
+    chase: ChaseEye,
+    run_source: str,
+    sources: Sequence[str],
+    *,
+    window_s: float,
+    colors: Mapping[str, tuple[int, int, int]],
+    exclude: Sequence[str] = (),
+    overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
+) -> rrb.Spatial3DView:
+    """The chase view a segment layout and a table card share: rooted at the world over its ground grid, the eye tracking
+    ``run_source``'s trail (``chase_eye_controls``), each source's trail through the last ``window_s``, no whole path.
+
+    Args:
+        chase: World up and distance of the chase eye.
+        run_source: Source whose trail the eye tracks.
+        sources: Every run source; each gets its trail style and loses its whole path.
+        window_s: Seconds of trail before the cursor.
+        colors: Run source -> trail colour, overriding the layer's own.
+        exclude: Further content rules (``- <path>/**``), before the whole-path ones.
+        overrides: Further per-entity overrides; they win over the trail styles.
+    """
+    return rrb.Spatial3DView(
+        name="Now",
+        origin="/",
+        contents=["$origin/**", *exclude, *(f"- {schema.trajectory_path(source)}/**" for source in sources)],
+        line_grid=ground_grid(chase),
+        overrides={**{schema.trail_path(source): trail_style(window_s, colors.get(source)) for source in sources}, **(overrides or {})},
+        eye_controls=chase_eye_controls(chase, run_source),
+    )
+
+
 def rig_blueprint(
     camera_panes: Sequence[rrb.Spatial2DView],
     *,
@@ -302,17 +334,14 @@ def rig_blueprint(
                             **(overview_overrides or {}),
                         },
                     ),
-                    rrb.Spatial3DView(
-                        name="Now",
-                        origin="/",
-                        contents=[
-                            "$origin/**",
-                            *(f"- {schema.trajectory_path(source)}/**" for source in sources),
-                            *(f"- {path}/**" for path in now_exclude),
-                        ],
-                        line_grid=ground_grid(chase),
-                        overrides={**{schema.trail_path(source): trail_style(NOW_TRAIL_S, colors.get(source)) for source in sources}, **(now_overrides or {})},
-                        eye_controls=chase_eye_controls(chase, run_source),
+                    now_view(
+                        chase,
+                        run_source,
+                        sources,
+                        window_s=NOW_TRAIL_S,
+                        colors=colors,
+                        exclude=[f"- {path}/**" for path in now_exclude],
+                        overrides=now_overrides,
                     ),
                 ),
                 rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras"),
@@ -410,22 +439,17 @@ def table_blueprint(
     colors: Mapping[str, tuple[int, int, int]] = path_colors or {}
     return rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial3DView(
-                name="Now",
-                origin="/",
-                contents=[
-                    "$origin/**",
+            now_view(
+                chase,
+                run_source,
+                sources,
+                window_s=CARD_TRAIL_S,
+                colors=colors,
+                exclude=[
                     *video_exclusions((rig, index) for index in range(num_cameras)),
                     *(f"- {schema.depth_path(rig, index)}/**" for index in depth_cameras),
                     *(f"- {path}/**" for path in exclude),
-                    *(f"- {schema.trajectory_path(source)}/**" for source in sources),
                 ],
-                line_grid=ground_grid(chase),
-                overrides={
-                    schema.trail_path(source): trail_style(CARD_TRAIL_S, colors.get(source))
-                    for source in sources
-                },
-                eye_controls=chase_eye_controls(chase, run_source),
             ),
             front_pane,
             column_shares=list(RIG_COLUMN_SHARES),
@@ -446,7 +470,7 @@ def with_head_trails(layout: rrb.Blueprint, rigs: Sequence[int], window_s: float
     # In place, never via copy.deepcopy: a deep copy turns the eye's arrow fields nullable and the 0.44 viewer then rejects
     # the whole blueprint ("unexpected encodings"), falling back to its heuristic layout. Callers pass a freshly built layout.
     # A view without contents keeps the viewer's default ($origin/**) under its added rules.
-    sources: list[str] = [f"rig_{rig:02d}" for rig in rigs]
+    sources: list[str] = [schema.rig_source(rig) for rig in rigs]
     added: dict[EntityPathLike, ViewOverride] = {schema.trail_path(source): trail_style(window_s) for source in sources}
     if whole_path:
         dim: rr.LineStrips3D = rr.LineStrips3D.from_fields(colors=DIM_TRAJECTORY_COLOR, radii=rr.Radius.ui_points(DIM_TRAJECTORY_RADIUS_UI_POINTS))

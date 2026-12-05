@@ -269,9 +269,9 @@ def select_segments(entry: DatasetEntry, requested: Sequence[str]) -> list[str]:
 
 
 def registered_paths(entry: DatasetEntry) -> set[Path]:
-    """Every file the catalog dataset has registered, any layer (one segment-table query)."""
+    """Every file the catalog dataset has registered, any layer, resolved (one segment-table query)."""
     table = entry.segment_table().select("rerun_storage_urls").to_arrow_table()
-    return {Path(unquote(urlparse(url).path)) for urls in table.column("rerun_storage_urls").to_pylist() for url in urls or []}
+    return {Path(unquote(urlparse(url).path)).resolve() for urls in table.column("rerun_storage_urls").to_pylist() for url in urls or []}
 
 
 def write_segment_layer(
@@ -301,7 +301,7 @@ def write_segment_layer(
     registered: set[Path] = registered_paths(entry) if register else set()
     written: list[Path] = []
     for segment in segments:
-        output: Path | None = paths.rebuild_target(output_dir.resolve(), segment, force=replace, stamp=paths.RUN_STAMP, registered=registered)
+        output: Path | None = paths.rebuild_target(output_dir.resolve(), segment, force=replace, registered=registered)
         if output is None:
             raise FileExistsError(f"{output_dir / segment}.rrd exists; replace=False never writes another version")
         with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False, exclusive=True) as recording:

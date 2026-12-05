@@ -46,7 +46,8 @@ def main(config: Config) -> None:
     # The file name is the recording id, and the sibling layers are that same
     # name under another layer directory.
     selected: Path = candidates[0]
-    found: list[Path] = [path for path in (paths.current_version(output_root / layer / selected.name) for layer in dataset.layers) if path.is_file()]
+    versions: list[Path] = [paths.current_version(output_root / layer / selected.name) for layer in dataset.layers]
+    found: list[Path] = [path for path in versions if path.suffix == ".rrd" and path.is_file()]  # a dropped layer's is its tombstone
     print(f"viewing {', '.join(str(path) for path in found)}")
     for layer_path in found:
         rr.log_file_from_path(layer_path)

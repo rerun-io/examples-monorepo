@@ -437,15 +437,15 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
 
     def sequence_paths(self, identity: SequenceIdentity, source: MsdSource, *, force: bool = False) -> SequencePaths:
-        """Everywhere this sequence's conversion touches disk, worked out in one place; layer files by ``paths.write_target``."""
-        output_root: Path = paths.output_root()
+        """Everywhere this sequence's conversion touches disk, worked out in one place; layer files by ``self.targets``."""
+        targets: dict[str, Path] = self.targets(identity, force=force)
         return SequencePaths(
             archives=self.archives(source),
             work_dir=self.config.root / "work" / source.sequence,
-            target=paths.write_target(paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity), force=force),
-            gt_target=paths.write_target(paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity), force=force),
-            metadata_target=paths.write_target(paths.rrd_path(output_root, layer=paths.SENSOR_METADATA_LAYER, identity=identity), force=force),
-            sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
+            target=targets[paths.BASE_LAYER],
+            gt_target=targets[paths.GT_LAYER],
+            metadata_target=targets[paths.SENSOR_METADATA_LAYER],
+            sidecar=paths.sidecar_path(paths.output_root(), identity, GT_SIDECAR_NAME),
         )
 
     def archives(self, source: MsdSource) -> tuple[Path, ...]:

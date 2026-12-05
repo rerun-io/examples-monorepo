@@ -846,6 +846,30 @@ def log_trail_spans(
         log_trail_segments(recording, entity_path, times_ns=times_ns[start:stop], translations_xyz=translations_xyz[start:stop], frame_times_ns=frames)
 
 
+def log_path_spans(
+    recording: rr.RecordingStream,
+    entity_path: str,
+    *,
+    times_ns: Int64[ndarray, "n_poses"],
+    translations_xyz: Float64[ndarray, "n_poses 3"],
+    spans: Sequence[tuple[int, int]],
+    frame_times_ns: Int64[ndarray, "n_frames"] | None,
+    radius_m: float | None = None,
+) -> None:
+    """The static whole path: one strip per span (``gt_span_bounds``), so no chord crosses a gap, a pose per frame
+    (``path_indices``); ``radius_m`` a metric stroke, ``None`` ``TRAJECTORY_RADIUS_UI_POINTS`` on screen."""
+    rr.log(
+        entity_path,
+        rr.LineStrips3D(
+            [translations_xyz[start:stop][path_indices(times_ns[start:stop], frame_times_ns)] for start, stop in spans],
+            colors=TRAJECTORY_COLOR,
+            radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m,
+        ),
+        static=True,
+        recording=recording,
+    )
+
+
 def log_gt_path(
     recording: rr.RecordingStream,
     rig: int,
@@ -879,15 +903,14 @@ def log_gt_path(
     translations_xyz: Float64[ndarray, "n_poses 3"] = trajectory.translations_xyz
     spans: list[tuple[int, int]] = gt_span_bounds(times_ns)
     log_pose_track(recording, schema.rig_path(rig), times_ns=times_ns, translations_xyz=translations_xyz, quaternions_xyzw=trajectory.quaternions_xyzw)
-    rr.log(
+    log_path_spans(
+        recording,
         schema.trajectory_path(schema.GT_RUN_SOURCE),
-        rr.LineStrips3D(
-            [translations_xyz[start:stop][path_indices(times_ns[start:stop], frame_times_ns)] for start, stop in spans],
-            colors=TRAJECTORY_COLOR,
-            radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m,
-        ),
-        static=True,
-        recording=recording,
+        times_ns=times_ns,
+        translations_xyz=translations_xyz,
+        spans=spans,
+        frame_times_ns=frame_times_ns,
+        radius_m=radius_m,
     )
     log_trail_spans(recording, schema.trail_path(schema.GT_RUN_SOURCE), times_ns=times_ns, translations_xyz=translations_xyz, spans=spans, frame_times_ns=frame_times_ns)
 

@@ -133,7 +133,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
     segment_layout, table_layout = published_layouts(entry, dataset)
     timeline: str = schema.TIMELINE
     if isinstance(table_layout, rrb.Blueprint) and preview.has_preview(entry):  # one built segment is enough to turn the cards on
-        table_layout, timeline = preview.preview_card(table_layout), preview.PREVIEW_TIMELINE
+        table_layout, timeline = preview.preview_card(table_layout), schema.PREVIEW_TIMELINE
     with writing.atomic_write(blueprint_path) as temp_path:
         segment_layout.save(catalog_name, str(temp_path))
     register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
@@ -146,7 +146,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         published = writing.published_columns(dataset.table_fields(), columns)
     else:
         published = writing.save_table_blueprint(
-            table_layout, table_path, timeline=timeline, loop=timeline == preview.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
+            table_layout, table_path, timeline=timeline, loop=timeline == schema.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
         )
     register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
     # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.

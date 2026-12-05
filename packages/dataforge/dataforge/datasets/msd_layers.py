@@ -396,8 +396,6 @@ def write_base_layer(
         default_blueprint: Layout embedded in the file.
     """
     with writing.recording_to(staged_base, recording_id=identity.recording_id, default_blueprint=default_blueprint) as recording:
-        # Deliberately NO ViewCoordinates at "/": the gt layer owns the root
-        # ViewCoordinates, because it is what establishes a world frame at all.
         # The device's declared axis, not one sequence's measurement (the gt layer warns on a disagreement); base owns root statics.
         rr.log("/", WORLD_UP_VIEW_COORDINATES[profile.world_up], static=True, recording=recording)
         log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=profile.num_cameras, name=profile.label, kind="ego")

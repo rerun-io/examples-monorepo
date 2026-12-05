@@ -55,6 +55,16 @@ def test_every_layer_of_the_selected_recording_is_opened(opened: list[Path]) -> 
     assert opened == [base_target, gt_target]
 
 
+def test_a_dropped_layer_is_not_opened(opened: list[Path]) -> None:
+    """``drop_layer`` leaves a tombstone as the layer's current version; the viewer gets the live layers only."""
+    base_target: Path = write_layer(paths.BASE_LAYER)
+    paths.drop_layer(write_layer(paths.GT_LAYER), stamp="20260101-000000")
+
+    view_index()
+
+    assert opened == [base_target]
+
+
 def test_a_recording_with_no_derived_layer_opens_its_base_alone(opened: list[Path]) -> None:
     base_target: Path = write_layer(paths.BASE_LAYER)
 

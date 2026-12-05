@@ -28,8 +28,6 @@ from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
-"""Where the rig looks, in the IMU frame: ``basalt.follow_frame`` of the cameras (identical in all 11 sequences). The
-cameras look along IMU +z with image-up along IMU +x, so no camera needs a quarter turn."""
 
 
 @serde(type_check=coerce)

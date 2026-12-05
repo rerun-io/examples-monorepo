@@ -9,7 +9,6 @@ build then reads those files from disk, so the catalog serves no per-segment que
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from urllib.parse import unquote, urlparse
@@ -18,7 +17,7 @@ import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
-from dataforge import paths, preview, writing
+from dataforge import paths, preview
 from dataforge.apis.register import published_layouts
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
@@ -66,19 +65,17 @@ def main(config: Config) -> None:
     files: dict[str, list[Path]] = {
         segment: [path for name, path in found if name != preview.PREVIEW_LAYER] for segment, found in layer_files.items()
     }
-    registered: set[Path] = writing.registered_paths(entry)
+    registered: set[Path] = {path.resolve() for found in layer_files.values() for _, path in found}
     segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(files)], dataset_config.name, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
     camera: preview.PreviewCamera | None = preview.pane_camera(card)
-    stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
     def build(segment: str) -> bool:
         started: float = perf_counter()
-        target: Path | None = paths.rebuild_target(output, segment, registered=registered, force=config.force, stamp=stamp)
+        target: Path | None = paths.rebuild_target(output, segment, registered=registered, force=config.force)
         if target is None:
             print(f"preview skip {segment}: built already (--force builds a new version)", flush=True)
             return True
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
             result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, camera)
         except BeartypeException:

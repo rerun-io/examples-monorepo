@@ -137,9 +137,9 @@ class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
 
         ``discover`` and ``convert`` record each source; a sequence neither has seen gets every layer.
         """
+        targets: dict[str, Path] = super().targets(identity, force=force)
         source: Hot3dSource | None = self.sources.get(identity)
-        layers: tuple[str, ...] = self.layers if source is None or source.metadata.have_hand_object_pose_gt else (paths.BASE_LAYER,)
-        return {layer: paths.write_target(target, force=force) for layer, target in paths.layer_targets(identity, layers, frame_limit=self.config.frame_limit).items()}
+        return targets if source is None or source.metadata.have_hand_object_pose_gt else {paths.BASE_LAYER: targets[paths.BASE_LAYER]}
 
     def convert(self, identity: SequenceIdentity, source: Hot3dSource, *, force: bool) -> Path:
         """Publish all layers atomically, without touching the raw tree."""

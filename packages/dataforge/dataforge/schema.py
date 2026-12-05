@@ -165,6 +165,11 @@ def run_path(source: str) -> str:
     return f"/world/runs/{source}"
 
 
+def rig_source(rig: int) -> str:
+    """``rig_NN`` — the run source of a rig's derived head trail (``dataforge.trail``), which the layouts style by it."""
+    return f"rig_{_index(rig, 'rig')}"
+
+
 def trajectory_path(source: str) -> str:
     """``.../runs/<source>/trajectory`` — the source's full rig trajectory."""
     return f"{run_path(source)}/trajectory"

@@ -538,6 +538,11 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
                 parent, name = entity.rsplit("/", 1)
                 panes.append(rrb.Spatial2DView(name=f"{prediction.source}: {name}", origin=parent, contents=[entity]))
         plots: list[rrb.TimeSeriesView] = blueprints.imu_plots(RIG, 0) if self.benchmark.has_imu else []
+        # A 3D view back-projects every depth image into a point cloud: both 3D views drop them.
+        depth_entities: list[str] = [
+            *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
+            *(entity for prediction in predictions for entity in prediction.depth),
+        ]
         return blueprints.rig_blueprint(
             panes,
             rig=RIG,
@@ -545,15 +550,8 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
             chase=blueprints.ChaseEye(self.benchmark.world_up, 3.0),
             plots=plots,
             extra_run_sources=tuple(prediction.source for prediction in predictions),
-            overview_exclude=[
-                *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
-                *(entity for prediction in predictions for entity in prediction.depth),
-            ],
-            # A 3D view back-projects every depth image into a point cloud: Now drops them too.
-            now_exclude=[
-                *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
-                *(entity for prediction in predictions for entity in prediction.depth),
-            ],
+            overview_exclude=depth_entities,
+            now_exclude=depth_entities,
             path_colors=prediction_colors(predictions) if path_colors is None else path_colors,
         )
 

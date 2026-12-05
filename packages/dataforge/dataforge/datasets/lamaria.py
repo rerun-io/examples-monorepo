@@ -813,8 +813,9 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         deletes the VRS afterwards (``raw_files``). Nothing outside the sequence's
         own directory is touched.
         """
-        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
-        gt_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity), force=force)
+        targets: dict[str, Path] = self.targets(identity, force=force)
+        target: Path = targets[paths.BASE_LAYER]
+        gt_target: Path = targets[paths.GT_LAYER]
         if writing.should_skip(target, force=force):
             print(f"skip base {identity.sequence_key} → {target}")
         else:
@@ -899,9 +900,7 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         with writing.atomic_recording(
             target, recording_id=identity.recording_id, default_blueprint=build_blueprint()
         ) as recording:
-            # Deliberately NO ViewCoordinates at "/" and no transform on the rig node:
-            # the gt layer establishes the world frame, so it owns both (a static
-            # transform here would permanently shadow its temporal world_T_rig).
+            # No transform on the rig node: the gt layer owns world_T_rig (a static transform here would shadow it).
             rr.log("/", WORLD_UP_VIEW_COORDINATES[WORLD_UP], static=True, recording=recording)  # every LaMAria world is Z-up
             log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=len(streams.cameras), name="aria", kind="ego")
             for index, (stream, clip) in enumerate(zip(streams.cameras, clips, strict=True)):

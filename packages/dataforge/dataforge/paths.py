@@ -140,7 +140,8 @@ def write_target(target: Path, *, force: bool, stamp: str = RUN_STAMP) -> Path:
 def drop_layer(target: Path, *, stamp: str = RUN_STAMP) -> None:
     """Mark the layer file ``target`` dropped by this run, if it has a written version: a tombstone in ``v<stamp>/``, so
     registration stops taking it. The registered file stays; the catalog keeps serving it until the layer is removed there."""
-    if current_version(target).suffix == ".rrd" and current_version(target).exists():
+    current: Path = current_version(target)
+    if current.suffix == ".rrd" and current.exists():
         tombstone: Path = target.parent / f"v{stamp}" / f"{target.stem}{DROPPED}"
         tombstone.parent.mkdir(parents=True, exist_ok=True)
         tombstone.touch()
@@ -153,14 +154,20 @@ def layer_files(layer_dir: Path, name: str) -> list[Path]:
     handle), so a rebuild writes ``<layer_dir>/v<stamp>/<segment>.rrd`` beside it; the newest version wins, and a newer
     tombstone (``drop_layer``) leaves the segment out.
     """
-    stems: set[str] = {path.stem for pattern in (f"{name}__*.rrd", f"v*/{name}__*.rrd", f"v*/{name}__*{DROPPED}") for path in layer_dir.glob(pattern)}
-    newest: list[Path] = [current_version(layer_dir / f"{stem}.rrd") for stem in sorted(stems)]
-    return [path for path in newest if path.suffix == ".rrd"]
+    # One listing for the whole directory, not one per segment (``current_version``): a large layer has thousands of files.
+    # A version beats the plain file; within one version directory the tombstone, listed last, beats the rrd.
+    newest: dict[str, tuple[str, Path]] = {path.stem: ("", path) for path in layer_dir.glob(f"{name}__*.rrd")}
+    for pattern in (f"v*/{name}__*.rrd", f"v*/{name}__*{DROPPED}"):
+        for path in layer_dir.glob(pattern):
+            if path.stem not in newest or path.parent.name >= newest[path.stem][0]:
+                newest[path.stem] = (path.parent.name, path)
+    return [path for _, (_, path) in sorted(newest.items()) if path.suffix == ".rrd"]
 
 
-def rebuild_target(layer_dir: Path, segment: str, *, force: bool, stamp: str, registered: Set[Path] = frozenset()) -> Path | None:
+def rebuild_target(layer_dir: Path, segment: str, *, force: bool, stamp: str = RUN_STAMP, registered: Set[Path] = frozenset()) -> Path | None:
     """Where a derived layer's file for ``segment`` goes: the plain ``<layer_dir>/<segment>.rrd`` the first time, ``None``
     once one exists, and with ``force`` a new version ``<layer_dir>/v<stamp>/<segment>.rrd`` (``layer_files`` takes it).
+    ``registered`` holds resolved paths (``writing.registered_paths``).
 
     Raises:
         ValueError: If that path is one a catalog has registered (``registered``; a registered file deleted by hand, say).
@@ -168,7 +175,7 @@ def rebuild_target(layer_dir: Path, segment: str, *, force: bool, stamp: str, re
     target: Path = write_target(layer_dir / f"{segment}.rrd", force=force, stamp=stamp)
     if target.exists():
         return None
-    if target.resolve() in {path.resolve() for path in registered}:
+    if target.resolve() in registered:
         raise ValueError(f"refusing to write {target}: a catalog has registered it, and a registered rrd is never rewritten")
     return target
 

@@ -125,8 +125,6 @@ TUMVI: AslLayout = AslLayout(
     gt_source="mocap0 (motion capture, world_T_imu0; start and end only outside the room)",
     # Measured on room1: gravity read through the mocap0 rotation points +z at 0.997 of |g|.
     world_up="+z",
-    # basalt.follow_frame of camchain.yaml (identical in all 20 sequences). The cameras look along IMU -y with image-up
-    # along IMU +z, so no camera needs a quarter turn.
     chase_distance_m=3.0,
     # The stereo baseline is ~10 cm.
     image_plane_distance=0.1,
