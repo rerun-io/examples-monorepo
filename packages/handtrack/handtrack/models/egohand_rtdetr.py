@@ -3,8 +3,7 @@
 NVIDIA ships the detector only as ``hand_detector.onnx`` (nvidia/RT-DETR-Hand-Detector-v1): RT-DETRv2 R18-vd, 640 x 640,
 3 classes (0 unused, 1 left hand, 2 right hand, anatomical to the wearer), 300 queries, 3 decoder layers, postprocess baked
 in (sigmoid, top-300 over queries x classes, boxes scaled to the original size). ``build_egohand_rtdetr`` reads those
-weights into the transformers architecture of ``PekingU/rtdetr_v2_r18vd``; ``init="coco"`` starts from that COCO
-checkpoint with a fresh 3-class head instead.
+weights into the transformers architecture of ``PekingU/rtdetr_v2_r18vd``.
 
 How the ONNX weights land in the module (the export folded what training needs back out):
 - Every BatchNorm was folded into its convolution. The folded kernel goes into the conv, the folded bias into the
@@ -23,7 +22,6 @@ import copy
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import onnx
@@ -40,7 +38,7 @@ STOCK_REPO_ID: str = "nvidia/RT-DETR-Hand-Detector-v1"
 STOCK_REVISION: str = "55572ddc93a5916c3e486811dc6e62bb2b7bdb9d"
 """Pinned commit of that repo, the same one posekit pins."""
 COCO_REPO_ID: str = "PekingU/rtdetr_v2_r18vd"
-"""transformers port of upstream RT-DETRv2 R18-vd: the architecture config, and the COCO weights of ``init="coco"``."""
+"""transformers port of upstream RT-DETRv2 R18-vd: the architecture config."""
 COCO_REVISION: str = "5650961749fa93567c0d46fc7f43ea4f9e914107"
 """Pinned commit of that repo."""
 ID2LABEL: dict[int, str] = {0: "unused", 1: "left_hand", 2: "right_hand"}
@@ -216,36 +214,28 @@ def freeze_batch_norm_statistics(model: nn.Module) -> None:
             module.__class__ = FrozenStatisticsBatchNorm2d
 
 
-def build_egohand_rtdetr(init: Literal["egohand", "coco"] = "egohand", onnx_path: Path | None = None) -> RTDetrV2ForObjectDetection:
-    """RT-DETRv2 R18-vd with 3 classes, in eval mode, BatchNorm statistics frozen (``freeze_batch_norm_statistics``).
-
-    ``init="egohand"`` loads the stock EgoHand detector from ``onnx_path`` (default: the pinned download);
-    ``init="coco"`` loads the COCO checkpoint of ``PekingU/rtdetr_v2_r18vd`` with freshly initialised 3-class heads.
-    """
+def build_egohand_rtdetr(onnx_path: Path | None = None) -> RTDetrV2ForObjectDetection:
+    """The stock EgoHand detector from ``onnx_path`` (default: the pinned download) as RT-DETRv2 R18-vd with 3 classes, in eval
+    mode, BatchNorm statistics frozen (``freeze_batch_norm_statistics``)."""
     config: RTDetrV2Config = egohand_rtdetr_config()
-    if init == "coco":
-        model: RTDetrV2ForObjectDetection = RTDetrV2ForObjectDetection.from_pretrained(
-            COCO_REPO_ID, revision=COCO_REVISION, config=config, ignore_mismatched_sizes=True
-        )
-    else:
-        weights: OnnxWeights = read_onnx_weights(onnx_path if onnx_path is not None else stock_detector_onnx(), eps=config.batch_norm_eps)
-        model = RTDetrV2ForObjectDetection(config)
-        state: dict[str, Tensor] = dict(weights.state)
-        for layer in range(config.decoder_layers):
-            state[f"model.decoder.layers.{layer}.encoder_attn.n_points_scale"] = torch.from_numpy(weights.n_points_scale.copy())
-        for aux in (0, 1):  # auxiliary heads, absent from the inference graph
-            state[f"model.decoder.class_embed.{aux}.weight"] = state["model.decoder.class_embed.2.weight"].clone()
-            state[f"model.decoder.class_embed.{aux}.bias"] = state["model.decoder.class_embed.2.bias"].clone()
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        uncovered: set[str] = {key for key in missing if not key.endswith("num_batches_tracked")} - {"model.denoising_class_embed.weight"}
-        # The heads are tied: the top-level class_embed / bbox_embed are the decoder's modules under a second name.
-        uncovered = {key for key in uncovered if not re.match(r"(class_embed|bbox_embed)\.", key)}
-        if uncovered or unexpected:
-            raise ValueError(f"stock weights do not cover the model: missing {sorted(uncovered)}, unexpected {sorted(unexpected)}")
-        # Eval-mode anchors (training regenerates them): the graph's baked values, which differ from transformers' by up to
-        # 7e-4 in logit space near the image border, enough to move final logits by 6e-3.
-        valid: Tensor = model.model.valid_mask
-        model.model.anchors = torch.where(valid, torch.from_numpy(weights.anchors.copy()), torch.finfo(torch.float32).max)
+    weights: OnnxWeights = read_onnx_weights(onnx_path if onnx_path is not None else stock_detector_onnx(), eps=config.batch_norm_eps)
+    model: RTDetrV2ForObjectDetection = RTDetrV2ForObjectDetection(config)
+    state: dict[str, Tensor] = dict(weights.state)
+    for layer in range(config.decoder_layers):
+        state[f"model.decoder.layers.{layer}.encoder_attn.n_points_scale"] = torch.from_numpy(weights.n_points_scale.copy())
+    for aux in (0, 1):  # auxiliary heads, absent from the inference graph
+        state[f"model.decoder.class_embed.{aux}.weight"] = state["model.decoder.class_embed.2.weight"].clone()
+        state[f"model.decoder.class_embed.{aux}.bias"] = state["model.decoder.class_embed.2.bias"].clone()
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    uncovered: set[str] = {key for key in missing if not key.endswith("num_batches_tracked")} - {"model.denoising_class_embed.weight"}
+    # The heads are tied: the top-level class_embed / bbox_embed are the decoder's modules under a second name.
+    uncovered = {key for key in uncovered if not re.match(r"(class_embed|bbox_embed)\.", key)}
+    if uncovered or unexpected:
+        raise ValueError(f"stock weights do not cover the model: missing {sorted(uncovered)}, unexpected {sorted(unexpected)}")
+    # Eval-mode anchors (training regenerates them): the graph's baked values, which differ from transformers' by up to
+    # 7e-4 in logit space near the image border, enough to move final logits by 6e-3.
+    valid: Tensor = model.model.valid_mask
+    model.model.anchors = torch.where(valid, torch.from_numpy(weights.anchors.copy()), torch.finfo(torch.float32).max)
     freeze_batch_norm_statistics(model)
     return model.eval()
 

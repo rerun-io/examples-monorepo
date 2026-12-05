@@ -34,7 +34,7 @@ from handtrack.data.detector_boxes import BoxLabels, DetectorLabelConfig, box_ro
 from handtrack.data.label_fields import LabelColumns, LabelRows, rows_from_samples
 from handtrack.data.rerun_source import PASS_STRIDE, SourceSpec, curated_segments, field_labels, retrying_passes, source_spec
 from handtrack.models.egohand_rtdetr import INPUT_SIZE
-from handtrack.train.rtdetr_augment import LEFT, RIGHT
+from handtrack.train.rtdetr_augment import LEFT, RIGHT, DetectorBatch
 
 NVDEC_SLICE: int = 32
 """Frames converted to RGB and resized at once (32 x 1080p RGB = 200 MB before the 640x640 resize)."""
@@ -233,23 +233,13 @@ def detector_producer(spec: SourceSpec, curation: Curation, *, dataset: DatasetE
     yield from retrying_passes(one_pass, itertools.count(epoch * PASS_STRIDE), spec.dataset, stop=stop)
 
 
-@dataclass(frozen=True, slots=True)
-class RtdetrBatch:
-    """One training batch in the contract (module docstring)."""
-
-    pixel_values: Float32[Tensor, "b 3 640 640"]
-    labels: list[dict[str, Tensor]]
-    visible: list[Int64[Tensor, "n"]]
-    dataset: Int64[Tensor, "b"]
-
-
-def to_batch(images: DetectorImages) -> RtdetrBatch:
+def to_batch(images: DetectorImages) -> DetectorBatch:
     """``DetectorImages`` as the contract batch: one dict per image with its target hands (class = slot + 1)."""
     target: Bool[Tensor, "b 2"] = torch.isfinite(images.targets).all(-1)
     classes: Int64[Tensor, "2"] = torch.tensor([LEFT, RIGHT], device=images.targets.device)
     labels: list[dict[str, Tensor]] = [{"class_labels": classes[target[i]], "boxes": images.targets[i][target[i]]} for i in range(target.shape[0])]
     visible: list[Tensor] = [images.visible[i][target[i]] for i in range(target.shape[0])]
-    return RtdetrBatch(pixel_values=images.images.float().div_(255.0), labels=labels, visible=visible, dataset=images.dataset)
+    return DetectorBatch(images.images.float().div_(255.0), labels, visible)
 
 
 def concat_images(parts: Sequence[DetectorImages]) -> DetectorImages:
@@ -382,12 +372,12 @@ class RtdetrBatches:
     def __iter__(self) -> "RtdetrBatches":
         return self
 
-    def __next__(self) -> RtdetrBatch:
+    def __next__(self) -> DetectorBatch:
         return to_batch(concat_images([self._take(i) for i in range(len(self.queues)) if self.counts[i] > 0]))
 
     def close(self) -> None:
         self.stop.set()
 
 
-__all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorHoldout", "DetectorImages", "RtdetrBatch", "RtdetrBatches", "concat_images", "detector_producer",
+__all__ = ("DETECTOR_CAMERAS", "DETECTOR_CONFIGS", "DETECTOR_LABELS", "DetectorHoldout", "DetectorImages", "RtdetrBatches", "concat_images", "detector_producer",
            "detector_spec", "frames_curation", "image_field", "select_images", "split_curation", "to_batch", "to_input", "train_segments", "training_producers", "validation_images")

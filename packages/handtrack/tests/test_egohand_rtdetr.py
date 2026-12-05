@@ -1,5 +1,5 @@
 """EgoHand RT-DETR as a trainable transformers model: postprocess, frozen BatchNorm statistics, and (integration) the
-equivalence with the stock ONNX on real GSI and Gen-HumanEgo frames, the export round trip and the COCO fallback."""
+equivalence with the stock ONNX on real GSI and Gen-HumanEgo frames, the export round trip and the training loss."""
 
 from pathlib import Path
 
@@ -106,26 +106,11 @@ def test_export_round_trip_keeps_the_stock_io_and_outputs(tmp_path: Path) -> Non
 
 
 @pytest.mark.integration
-def test_coco_fallback_builds_a_three_class_model_with_a_training_loss() -> None:
-    from handtrack.models.egohand_rtdetr import build_egohand_rtdetr
-
-    model = build_egohand_rtdetr(init="coco").train()
-    labels: list[dict[str, Tensor]] = [
-        {"class_labels": torch.tensor([1, 2]), "boxes": torch.tensor([[0.3, 0.6, 0.2, 0.3], [0.7, 0.6, 0.2, 0.3]])},
-        {"class_labels": torch.tensor([2]), "boxes": torch.tensor([[0.5, 0.5, 0.1, 0.1]])},
-    ]
-    output = model(pixel_values=torch.rand(2, 3, 640, 640), labels=labels)
-    assert output.logits.shape[2] == 3  # training logits also carry the denoising queries (300 + 2 x 100 here)
-    assert torch.isfinite(output.loss)
-    output.loss.backward()
-
-
-@pytest.mark.integration
 def test_detection_loss_drops_denoising_queries_from_the_main_loss() -> None:
     from handtrack.models.egohand_rtdetr import build_egohand_rtdetr, detection_loss
 
     torch.manual_seed(0)
-    model = build_egohand_rtdetr(init="coco")
+    model = build_egohand_rtdetr()
     labels: list[dict[str, Tensor]] = [{"class_labels": torch.tensor([1, 2]), "boxes": torch.tensor([[0.3, 0.6, 0.2, 0.3], [0.7, 0.6, 0.2, 0.3]])}]
     images: Float32[Tensor, "1 3 640 640"] = torch.rand(1, 3, 640, 640)
     with torch.no_grad():  # eval: no denoising queries, so it is transformers' own loss

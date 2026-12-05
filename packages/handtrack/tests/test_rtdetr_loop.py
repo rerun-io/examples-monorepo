@@ -10,6 +10,36 @@ import torch
 pytest.importorskip("transformers", reason="the RT-DETR loop needs transformers (handtrack-dev)")
 
 
+def random_rtdetr_r18():
+    """RT-DETRv2 with the r18vd layout (basic blocks, 3 decoder layers) and random weights: a CPU stand-in for the stock model."""
+    from transformers import RTDetrResNetConfig, RTDetrV2Config, RTDetrV2ForObjectDetection
+
+    backbone = RTDetrResNetConfig(depths=[2, 2, 2, 2], hidden_sizes=[64, 128, 256, 512], layer_type="basic", downsample_in_bottleneck=True,
+                                  out_features=["stage2", "stage3", "stage4"])  # pyrefly: ignore[unexpected-keyword]
+    config = RTDetrV2Config(backbone_config=backbone, encoder_in_channels=[128, 256, 512], hidden_expansion=0.5, decoder_layers=3,
+                            id2label={0: "unused", 1: "left_hand", 2: "right_hand"})
+    return RTDetrV2ForObjectDetection(config)
+
+
+def synthetic_batch(batch_size: int, size: int, generator: torch.Generator):
+    """Noise images with one to three solid boxes: red-ish = left (1), green-ish = right (2)."""
+    from handtrack.train.rtdetr_augment import DetectorBatch
+
+    pixels = torch.rand(batch_size, 3, size, size, generator=generator) * 0.3 + 0.35
+    labels, visible = [], []
+    for index in range(batch_size):
+        count = int(torch.randint(1, 4, (1,), generator=generator))
+        sizes = torch.rand(count, 2, generator=generator) * 0.3 + 0.08
+        centres = sizes / 2 + torch.rand(count, 2, generator=generator) * (1 - sizes)
+        classes = torch.randint(1, 3, (count,), generator=generator)
+        for (cx, cy), (w, h), side in zip(centres.tolist(), sizes.tolist(), classes.tolist(), strict=True):
+            pixels[index, :, int((cy - h / 2) * size):int((cy + h / 2) * size), int((cx - w / 2) * size):int((cx + w / 2) * size)] = (
+                torch.tensor([0.9, 0.1, 0.1] if side == 1 else [0.1, 0.9, 0.1])[:, None, None])
+        labels.append({"class_labels": classes, "boxes": torch.cat([centres, sizes], dim=1)})
+        visible.append(torch.randint(5, 22, (count,), generator=generator))
+    return DetectorBatch(pixels, labels, visible)
+
+
 def test_lr_factor_warmup_cosine_and_step() -> None:
     from handtrack.train.rtdetr_loop import TrainSettings, lr_factor
 
@@ -35,7 +65,6 @@ def test_strong_augmentation_stops_near_the_end() -> None:
 
 
 def test_param_groups_backbone_scale_and_no_decay_on_norms() -> None:
-    from handtrack.apis.train_egohand_rtdetr import random_rtdetr_r18
     from handtrack.train.rtdetr_loop import TrainSettings, param_groups
 
     model = random_rtdetr_r18()
@@ -61,7 +90,6 @@ def test_ema_ramps_towards_the_model() -> None:
 
 
 def make_trainer(run_dir: Path, steps: int, resume: bool = False, export_dir: Path | None = None):
-    from handtrack.apis.train_egohand_rtdetr import random_rtdetr_r18
     from handtrack.train.rtdetr_augment import AugmentSettings
     from handtrack.train.rtdetr_loop import RTDetrTrainer, TrainSettings
 
@@ -70,17 +98,15 @@ def make_trainer(run_dir: Path, steps: int, resume: bool = False, export_dir: Pa
 
 
 def batches(seed: int, size: int = 128):
-    from handtrack.apis.train_egohand_rtdetr import synthetic_batch
 
     generator = torch.Generator().manual_seed(seed)
     while True:
-        yield synthetic_batch(2, size, torch.device("cpu"), generator)
+        yield synthetic_batch(2, size, generator)
 
 
 def test_run_validates_checkpoints_and_resumes(tmp_path: Path) -> None:
-    from handtrack.apis.train_egohand_rtdetr import synthetic_batch
 
-    validation = [synthetic_batch(2, 128, torch.device("cpu"), torch.Generator().manual_seed(7))]
+    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
     run_dir = tmp_path / "run"
     state = make_trainer(run_dir, 4, export_dir=tmp_path / "nas").run(batches(0), lambda: validation)
     assert state.step == 4
@@ -102,7 +128,6 @@ def test_run_validates_checkpoints_and_resumes(tmp_path: Path) -> None:
 
 
 def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
-    from handtrack.apis.train_egohand_rtdetr import synthetic_batch
     from handtrack.train.rtdetr_augment import DetectorBatch
 
     def stopping():
@@ -111,7 +136,7 @@ def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
                 os.kill(os.getpid(), signal.SIGTERM)
             yield batch
 
-    validation: list[DetectorBatch] = [synthetic_batch(2, 128, torch.device("cpu"), torch.Generator().manual_seed(7))]
+    validation: list[DetectorBatch] = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
     run_dir = tmp_path / "run"
     state = make_trainer(run_dir, 100).run(stopping(), lambda: validation)
     assert state.step == 3  # the third batch was in hand when the signal arrived: it trains, then the loop stops
@@ -121,9 +146,8 @@ def test_sigterm_saves_last_and_returns(tmp_path: Path) -> None:
 def test_time_based_validation_and_loader_failure_checkpoint(tmp_path: Path) -> None:
     from dataclasses import replace
 
-    from handtrack.apis.train_egohand_rtdetr import synthetic_batch
 
-    validation = [synthetic_batch(2, 128, torch.device("cpu"), torch.Generator().manual_seed(7))]
+    validation = [synthetic_batch(2, 128, torch.Generator().manual_seed(7))]
     trainer = make_trainer(tmp_path / "timed", 2)
     trainer.settings = replace(trainer.settings, validate_every=1000, validate_every_s=0.0)
     assert [record.step for record in trainer.run(batches(0), lambda: validation).history] == [1, 2]
