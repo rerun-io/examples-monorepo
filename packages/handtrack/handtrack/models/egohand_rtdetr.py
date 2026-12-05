@@ -32,7 +32,6 @@ from jaxtyping import Float32, Int64
 from numpy import ndarray
 from onnx import numpy_helper
 from torch import Tensor, nn
-from torch.nn import functional as F
 from transformers import RTDetrV2Config, RTDetrV2ForObjectDetection
 
 STOCK_REPO_ID: str = "nvidia/RT-DETR-Hand-Detector-v1"
@@ -198,7 +197,11 @@ class FrozenStatisticsBatchNorm2d(nn.BatchNorm2d):
     """A BatchNorm2d that normalises with its running statistics in train mode too; weight and bias stay trainable."""
 
     def forward(self, input: Float32[Tensor, "b c h w"]) -> Float32[Tensor, "b c h w"]:
-        return F.batch_norm(input, self.running_mean, self.running_var, self.weight, self.bias, False, 0.0, self.eps)
+        # An affine map, not F.batch_norm(training=False): same math, but its backward is two elementwise kernels instead of
+        # native_batch_norm_backward (18 ms of a 153 ms batch-32 BF16 step on the 5090).
+        scale: Tensor = self.weight * torch.rsqrt(self.running_var + self.eps)  # type: ignore[operator]
+        shift: Tensor = self.bias - self.running_mean * scale  # type: ignore[operator]
+        return input * scale[None, :, None, None].to(input.dtype) + shift[None, :, None, None].to(input.dtype)
 
 
 def freeze_batch_norm_statistics(model: nn.Module) -> None:
