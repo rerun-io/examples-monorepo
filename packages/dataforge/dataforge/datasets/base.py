@@ -84,7 +84,7 @@ class DataforgeDatasetConfig:
 
     @property
     def name(self) -> str:
-        """Catalog dataset name and the ``dataset`` part of every ``SequenceIdentity``.
+        """The ``dataset`` part of every ``SequenceIdentity``; ``dataforge-register`` names the catalog dataset ``dataforge-<name>``.
 
         The command itself for a fixed dataset; a dataset that serves many
         corpora from one command (wildcap) derives a per-instance name.

@@ -235,7 +235,7 @@ class EurocConfig(AslConfig):
     """EuRoC MAV: hardware-synchronized radtan stereo, a 200 Hz IMU and Vicon / Leica ground truth (raw ASL tree)."""
 
     command: ClassVar[str] = "euroc"
-    """Registry key, CLI subcommand and catalog dataset."""
+    """Registry key and CLI subcommand."""
     layout: ClassVar[AslLayout] = EUROC
     """EuRoC's calibration, ground truth and world."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "euroc")

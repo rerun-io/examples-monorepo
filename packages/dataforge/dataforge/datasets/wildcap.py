@@ -98,7 +98,7 @@ class WildcapConfig(DataforgeDatasetConfig):
 
     @property
     def name(self) -> str:
-        """Catalog dataset name and identity ``dataset`` part: ``wildcap-<corpus>``."""
+        """Identity ``dataset`` part, ``wildcap-<corpus>``; the catalog dataset is ``dataforge-wildcap-<corpus>``."""
         return f"{self.command}-{self.corpus}"
 
 

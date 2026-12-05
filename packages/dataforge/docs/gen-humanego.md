@@ -21,7 +21,7 @@ the IMU mounting, the H.264 pass-through and the MANO check.
   `Sewing_kit_assembly`); the shared path pattern accepts both.
 - Besides `data/`: `README.md`, `assets/banner.jpg` and `egov4_urdf.zip` (the DAS-Ego link structure;
   not ingested: the shipped `T_b_c` already places every camera).
-- Catalog name `gen-humanego`; the subset registers as `dataforge-gen-humanego-subset`. The recording id is
+- Catalog name `dataforge-gen-humanego`; the subset registers as `dataforge-gen-humanego-subset`. The recording id is
   `gen-humanego__<uuid>`. Properties are the whole-body ones (`property:capture:*`, `property:episode:*`).
 
 ## What differs from Gen-HumanWholeBody
