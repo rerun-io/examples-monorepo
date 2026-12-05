@@ -53,9 +53,9 @@ def test_one_gpu_graph_crops_turns_and_names_every_camera() -> None:
     assert gpu_tile_graph(crops, [0, 3, 3, 2]) == (
         "[0:v]hwdownload,format=nv12,split=4[tile0][tile1][tile2][tile3];"
         "[tile0]crop=636:480:0:0,hwupload_cuda[cam0];"
-        "[tile1]crop=636:480:636:0,transpose=dir=cclock,hwupload_cuda[cam1];"
-        "[tile2]crop=636:480:1272:0,transpose=dir=cclock,hwupload_cuda[cam2];"
-        "[tile3]crop=636:480:1908:0,hflip,vflip,hwupload_cuda[cam3]"
+        "[tile1]crop=636:480:636:0,transpose=2,hwupload_cuda[cam1];"
+        "[tile2]crop=636:480:1272:0,transpose=2,hwupload_cuda[cam2];"
+        "[tile3]crop=636:480:1908:0,transpose=1,transpose=1,hwupload_cuda[cam3]"
     )
 
 

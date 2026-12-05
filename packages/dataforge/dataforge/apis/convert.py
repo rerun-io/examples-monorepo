@@ -155,12 +155,11 @@ class RawCleanup:
         for path in self.users:  # refused before anything converts
             if self.root is None or not path.resolve().is_relative_to(self.root.resolve()):
                 raise ValueError(f"raw file {path} is outside the raw root {self.root}")
-        self.keep: bool = keep
         self.deleted: int = 0
 
     def converted(self, record: ConvertRecord) -> None:
         """Release a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one."""
-        if record.error is not None or self.keep or self.root is None:
+        if record.error is not None or self.root is None:
             return
         for path in self.files[record.recording_id]:
             self.users[path] -= 1

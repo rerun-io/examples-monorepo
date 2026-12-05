@@ -432,22 +432,19 @@ def transcode_mp4(
     return written
 
 
-CPU_TURN: tuple[str, ...] = ("", "transpose=dir=clock", "hflip,vflip", "transpose=dir=cclock")
-"""CPU filters for 0-3 clockwise quarter turns. Not ``transpose_cuda``: the workspace's conda-forge ffmpeg (8.1.2 build 906) lacks it."""
-
-
 def gpu_tile_graph(crops: list[tuple[int, int, int, int]], turns: list[int]) -> str:
     """One filter graph from NVDEC frames to one CUDA frame per tile, each turned upright.
 
     The decoded frame comes down once, each tile is cropped and turned on the CPU and goes back up for its encode. Cropping the
     CUDA frame in place does not work with this FFmpeg: ``scale_cuda`` ignores the crop that ``crop`` sets on a CUDA frame and
     passes the whole mosaic on (checked 2026-11-09 on UmeTrack; the CPU crop matches ``np.rot90`` of the decoded crop at 37-38 dB).
+    The turn uses the CPU ``transpose`` filters, not ``transpose_cuda``: the workspace's conda-forge ffmpeg (8.1.2 build 906) lacks it.
     """
     if len(crops) != len(turns) or any(turn not in (0, 1, 2, 3) for turn in turns):
         raise ValueError("one turn count in 0-3 per crop required")
     chains: list[str] = ["[0:v]hwdownload,format=nv12," + f"split={len(crops)}" + "".join(f"[tile{i}]" for i in range(len(crops)))]
     for index, (crop, turn) in enumerate(zip(crops, turns, strict=True)):
-        stages: list[str] = ["crop=" + ":".join(str(value) for value in crop), *([CPU_TURN[turn]] if turn else []), "hwupload_cuda"]
+        stages: list[str] = ["crop=" + ":".join(str(value) for value in crop), *TRANSPOSE_FILTERS[turn], "hwupload_cuda"]
         chains.append(f"[tile{index}]" + ",".join(stages) + f"[cam{index}]")
     return ";".join(chains)
 

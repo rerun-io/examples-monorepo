@@ -423,15 +423,15 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
         total_bytes: int = sum(source.archive_bytes for _, source in selected)
         print(f"{self.config.name}: {len(selected)} of {len(listed)} sequence(s), {total_bytes / 1e9:.1f} GB of archives → {self.config.root}")
-        for identity, source in selected:
-            self.fetch_archives(source, self.sequence_paths(identity, source).archives)
+        for _, source in selected:
+            self.fetch_archives(source)
         print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
 
     def sequence_paths(self, identity: SequenceIdentity, source: MsdSource) -> SequencePaths:
         """Everywhere this sequence's conversion touches disk, worked out in one place."""
         output_root: Path = paths.output_root()
         return SequencePaths(
-            archives=tuple(self.config.root / archive_path for archive_path in source.archive_paths),
+            archives=self.archives(source),
             work_dir=self.config.root / "work" / source.sequence,
             target=paths.rrd_path(output_root, layer=paths.BASE_LAYER, identity=identity),
             gt_target=paths.rrd_path(output_root, layer=paths.GT_LAYER, identity=identity),
@@ -439,12 +439,17 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
             sidecar=paths.sidecar_path(output_root, identity, GT_SIDECAR_NAME),
         )
 
+    def archives(self, source: MsdSource) -> tuple[Path, ...]:
+        """Local archive volume paths of one sequence, parts first and the closing ``.zip`` last."""
+        return tuple(self.config.root / archive_path for archive_path in source.archive_paths)
+
     def raw_files(self, identity: SequenceIdentity, source: MsdSource) -> tuple[Path, ...]:
         """The sequence's archive volumes. The calibration stays: the sensor_metadata layer rebuilds from it."""
-        return self.sequence_paths(identity, source).archives
+        return self.archives(source)
 
-    def fetch_archives(self, source: MsdSource, archives: Sequence[Path]) -> None:
+    def fetch_archives(self, source: MsdSource) -> None:
         """Fetch one sequence's volumes unless all are on disk at the listed size; the Hub resumes incomplete ones."""
+        archives: tuple[Path, ...] = self.archives(source)
         if all(path.is_file() for path in archives) and sum(path.stat().st_size for path in archives) == source.archive_bytes:
             return
         transports.hf_fetch(REPO_ID, allow_patterns=list(source.archive_paths), local_dir=self.config.root, revision=self.config.revision)
