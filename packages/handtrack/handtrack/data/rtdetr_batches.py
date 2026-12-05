@@ -1,12 +1,6 @@
-"""GPU batches for the EgoHand RT-DETR hand detector from the catalog: GSI RoboCap-10k and Gen-HumanEgo, NVDEC-decoded, resized to
-640x640 on the GPU, with box labels from ``data.detector_boxes``.
-
-Batch contract (the train lane's input):
-
-* ``pixel_values``: Float32[b, 3, 640, 640] RGB in [0, 1] on the device, a bilinear (Pillow-style, antialiased) resize of the whole
-  frame, no letterbox, as posekit's ``EgoHandDetector`` feeds the stock model;
-* ``labels``: b dicts {"class_labels": Int64[n] (1 = the wearer's left hand, 2 = right), "boxes": Float32[n, 4] normalised cxcywh};
-* ``visible``: b Int64[n] visible-keypoint counts per box.
+"""GPU batches (``train.rtdetr_augment.DetectorBatch``) for the EgoHand RT-DETR hand detector from the catalog: GSI RoboCap-10k and
+Gen-HumanEgo, NVDEC-decoded, a Pillow-style bilinear resize of the whole frame to 640x640 on the GPU (no letterbox, as posekit's
+``EgoHandDetector`` feeds the stock model), with box labels from ``data.detector_boxes``.
 
 One producer per dataset (``detector_producer``) reads a frozen ``Curation`` with the Rerun dataloader: the video and the label columns
 of each curated frame arrive in one fetch block (``label_fields``), ``KeyedBatchNvdecDecoder`` decodes each fetched GOP window on NVDEC
