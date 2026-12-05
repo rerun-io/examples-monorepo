@@ -46,12 +46,12 @@ def test_recall_split_and_iou_threshold() -> None:
     assert out["fp_per_image"] == 0.0
 
 
-def test_postprocess_one_box_per_query() -> None:
-    from handtrack.train.rtdetr_metrics import postprocess
+def test_query_detections_one_box_per_query() -> None:
+    from handtrack.train.rtdetr_metrics import query_detections
 
     logits = torch.tensor([[[5.0, -5.0, 2.0], [0.0, 3.0, -3.0], [9.0, -9.0, -9.0]]])  # class 0 is ignored
     boxes = torch.tensor([[[0.5, 0.5, 0.2, 0.2], [0.25, 0.25, 0.1, 0.1], [0.1, 0.1, 0.1, 0.1]]])
-    scores, labels, xyxy = postprocess(logits, boxes, top_k=2)
+    scores, labels, xyxy = query_detections(logits, boxes, top_k=2)
     assert labels.tolist() == [[1, 2]]
     torch.testing.assert_close(scores, torch.sigmoid(torch.tensor([[3.0, 2.0]])))
     torch.testing.assert_close(xyxy[0, 1], torch.tensor([0.4, 0.4, 0.6, 0.6]))

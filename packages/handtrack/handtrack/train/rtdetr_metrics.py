@@ -125,7 +125,7 @@ class DetectionAccumulator:
         return out
 
 
-def postprocess(logits: Float32[Tensor, "b q c"], pred_boxes: Float32[Tensor, "b q 4"], top_k: int = 100
+def query_detections(logits: Float32[Tensor, "b q c"], pred_boxes: Float32[Tensor, "b q 4"], top_k: int = 100
                 ) -> tuple[Float32[Tensor, "b k"], Int64[Tensor, "b k"], Float32[Tensor, "b k 4"]]:
     """RT-DETR focal decoding over the hand classes only (class 0 is unused): one detection per query (its best side), the top-k
     queries by sigmoid score, as (scores, labels, xyxy boxes). One box per query keeps class-agnostic AP and false positives honest."""

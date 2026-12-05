@@ -2,7 +2,7 @@
 
 Every model runs as an ONNX graph with the stock I/O (``images`` Float32[b, 3, 640, 640] in [0, 1] and ``orig_target_sizes`` ->
 ``labels``, ``boxes``, ``scores``: top-300 over queries x classes). ``onnx_detections`` turns those rows into one detection per query
-(its best hand side), the top 100, as the training validation's ``train.rtdetr_metrics.postprocess`` does, and the metrics are that
+(its best hand side), the top 100, as the training validation's ``train.rtdetr_metrics.query_detections`` does, and the metrics are that
 module's ``DetectionAccumulator`` (no second AP implementation).
 
 Two scorings per dataset: ``all_hands`` (every hand with >= 5 visible keypoints is a target, the fine-tune's label rule) and
@@ -18,12 +18,13 @@ from numpy import ndarray
 from serde import serde
 from torch import Tensor
 
+from handtrack.labels.validity import MIN_VISIBLE_KEYPOINTS
 from handtrack.train.rtdetr_augment import LEFT, RIGHT
 from handtrack.train.rtdetr_metrics import DetectionAccumulator, greedy_match
 
 TOP_K: int = 100
-WHOLE_HAND_VISIBLE: int = 17
-"""The old hand-label rule (``labels.validity.MIN_VISIBLE_KEYPOINTS``): the ``whole_hands`` scoring keeps only these hands."""
+WHOLE_HAND_VISIBLE: int = MIN_VISIBLE_KEYPOINTS
+"""The KeyNet/DetNet hand-label rule (17 visible keypoints): the ``whole_hands`` scoring keeps only these hands."""
 
 
 @dataclass(frozen=True, slots=True)

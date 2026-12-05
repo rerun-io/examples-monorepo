@@ -29,7 +29,7 @@ from transformers import RTDetrV2ForObjectDetection
 from handtrack.models.egohand_rtdetr import detection_loss
 from handtrack.train.checkpoint import MetricRecord, TrainingState, save_archive, verified_payload
 from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
-from handtrack.train.rtdetr_metrics import DetectionAccumulator, cxcywh_to_xyxy, postprocess
+from handtrack.train.rtdetr_metrics import DetectionAccumulator, cxcywh_to_xyxy, query_detections
 
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
@@ -409,7 +409,7 @@ class RTDetrTrainer:
             pixels: Tensor = batch.pixel_values.contiguous(memory_format=torch.channels_last) if self.settings.channels_last else batch.pixel_values
             with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.settings.bf16):
                 output = self.ema.module(pixel_values=pixels)
-            scores, labels, boxes = postprocess(output.logits, output.pred_boxes)
+            scores, labels, boxes = query_detections(output.logits, output.pred_boxes)
             for index, target in enumerate(batch.labels):
                 accumulator.add(boxes[index], scores[index], labels[index], cxcywh_to_xyxy(target["boxes"].float()), target["class_labels"],
                                 batch.visible[index])
