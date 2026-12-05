@@ -4,10 +4,11 @@ AP follows COCO: per image, detections sorted by score greedily take the unmatch
 threshold; the precision envelope is sampled at 101 recall points. Class-agnostic AP ignores the side; per-side AP matches only
 within one class. Recall and false positives use the operating point ``score >= 0.5`` and IoU 0.5, class-agnostic.
 """
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import torch
 from jaxtyping import Bool, Float32, Int64
+from serde import serde
 from torch import Tensor
 from torchvision.ops import box_convert, box_iou
 
@@ -97,18 +98,49 @@ class DetectionAccumulator:
             counts[0] += int((hit_truth & in_split).sum())
             counts[1] += int(in_split.sum())
 
-    def summary(self) -> dict[str, float | None]:
-        """ap50, ap75 (class-agnostic), ap50/ap75 per side, recall@0.5 per visible split, false positives per image, side accuracy."""
-        out: dict[str, float | None] = {}
-        for key, parts in self.pooled.items():
-            scores: Float32[Tensor, " d"] = torch.cat([part[0] for part in parts]) if parts else torch.zeros(0)
-            hits: Bool[Tensor, " d"] = torch.cat([part[1] for part in parts]) if parts else torch.zeros(0, dtype=torch.bool)
-            out[key] = average_precision(scores, hits, self.positives[key])
-        for split, (hit, total) in self.recalled.items():
-            out[f"recall_vis{split}"] = hit / total if total else None
-        out["fp_per_image"] = self.false_positives / self.images if self.images else None
-        out["side_accuracy"] = self.side_correct[0] / self.side_correct[1] if self.side_correct[1] else None
-        return out
+    def summary(self) -> "DetectionMetrics":
+        """Every metric of the pooled images (``DetectionMetrics``)."""
+        def ap(key: str) -> float | None:
+            parts: list[tuple[Tensor, Tensor]] = self.pooled.get(key, [])
+            if not parts:
+                return None
+            return average_precision(torch.cat([part[0] for part in parts]), torch.cat([part[1] for part in parts]), self.positives[key])
+
+        def recall(split: str) -> float | None:
+            hit, total = self.recalled.get(split, [0, 0])
+            return hit / total if total else None
+
+        return DetectionMetrics(images=self.images, ap50=ap("ap50"), ap75=ap("ap75"), ap50_left=ap("ap50_left"), ap50_right=ap("ap50_right"),
+                                ap75_left=ap("ap75_left"), ap75_right=ap("ap75_right"), recall_vis5_16=recall("5_16"), recall_vis17_21=recall("17_21"),
+                                fp_per_image=self.false_positives / self.images if self.images else None,
+                                side_accuracy=self.side_correct[0] / self.side_correct[1] if self.side_correct[1] else None)
+
+
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class DetectionMetrics:
+    """One scoring pass (training validation or held-out eval); None where nothing was scored."""
+
+    images: int
+    ap50: float | None
+    """Class-agnostic COCO AP at IoU 0.5 (101 points)."""
+    ap75: float | None
+    ap50_left: float | None
+    """Per-side AP: predictions and targets of that side only."""
+    ap50_right: float | None
+    ap75_left: float | None
+    ap75_right: float | None
+    recall_vis5_16: float | None
+    """Recall at score >= threshold, IoU 0.5, of hands with 5-16 visible keypoints."""
+    recall_vis17_21: float | None
+    fp_per_image: float | None
+    """Detections at score >= threshold that match no target, per image."""
+    side_accuracy: float | None
+    """Share of matched detections (score >= threshold) whose side is right."""
+
+    def rates(self) -> dict[str, float | None]:
+        """Every metric but the image count, as ``MetricRecord`` and ``best.json`` hold them."""
+        return {name: value for name, value in asdict(self).items() if name != "images"}
 
 
 def query_detections(logits: Float32[Tensor, "b q c"], pred_boxes: Float32[Tensor, "b q 4"], top_k: int = 100

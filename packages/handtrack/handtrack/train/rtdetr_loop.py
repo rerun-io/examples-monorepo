@@ -29,7 +29,7 @@ from handtrack.data.rtdetr_batches import DetectorImages
 from handtrack.models.egohand_rtdetr import detection_loss
 from handtrack.train.checkpoint import MetricRecord, TrainingState, load_checkpoint, save_checkpoint
 from handtrack.train.rtdetr_augment import AugmentSettings, augment
-from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detections, slot_truth
+from handtrack.train.rtdetr_metrics import DetectionAccumulator, DetectionMetrics, query_detections, slot_truth
 
 
 @serde(deny_unknown_fields=True)
@@ -150,8 +150,7 @@ class ValidationLog:
     kind: Literal["validation"]
     step: int
     seconds: float
-    images: int
-    metrics: dict[str, float | None]
+    metrics: DetectionMetrics
 
 
 class RTDetrTrainer:
@@ -197,7 +196,7 @@ class RTDetrTrainer:
         self.generator.manual_seed(self.settings.seed + self.state.step)
         print(f"Resumed {path} at step {self.state.step}", flush=True)
 
-    def export_best(self, metrics: dict[str, float | None]) -> None:
+    def export_best(self, metrics: DetectionMetrics) -> None:
         """``best_ema/`` (save_pretrained of the EMA model plus ``best.json``), staged beside it and swapped in whole, so the directory
         always holds one step's weights and metrics."""
         best_dir: Path = self.run_dir / "best_ema"
@@ -206,7 +205,7 @@ class RTDetrTrainer:
         for leftover in (staged, previous):
             shutil.rmtree(leftover, ignore_errors=True)
         cast(RTDetrV2ForObjectDetection, self.ema.module).save_pretrained(staged)
-        (staged / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics)))
+        (staged / "best.json").write_text(to_json(BestCheckpoint(step=self.state.step, metrics=metrics.rates())))
         if best_dir.exists():
             best_dir.rename(previous)
         staged.rename(best_dir)
@@ -251,7 +250,7 @@ class RTDetrTrainer:
         return loss.detach()
 
     @torch.no_grad()
-    def validate(self, batches: Iterable[DetectorImages]) -> dict[str, float | None]:
+    def validate(self, batches: Iterable[DetectorImages]) -> DetectionMetrics:
         """EMA model on the fixed validation iterable; logs, publishes ``best_ema/`` on a better ap50, then records history and best in
         last.pt."""
         start: float = time.perf_counter()
@@ -263,17 +262,17 @@ class RTDetrTrainer:
             scores, labels, boxes = query_detections(output.logits, output.pred_boxes)
             for index in range(batch.images.shape[0]):
                 accumulator.add(boxes[index], scores[index], labels[index], *slot_truth(batch.targets[index], batch.visible[index]))
-        metrics: dict[str, float | None] = accumulator.summary()
+        metrics: DetectionMetrics = accumulator.summary()
         seconds: float = time.perf_counter() - start
-        self.write(ValidationLog("validation", self.state.step, seconds, accumulator.images, metrics))
+        self.write(ValidationLog("validation", self.state.step, seconds, metrics))
         print(f"validation step={self.state.step} images={accumulator.images} {seconds:.1f}s "
-              + " ".join(f"{k}={v:.4f}" for k, v in metrics.items() if v is not None), flush=True)
-        ap50: float | None = metrics.get("ap50")
+              + " ".join(f"{k}={v:.4f}" for k, v in metrics.rates().items() if v is not None), flush=True)
+        ap50: float | None = metrics.ap50
         improved: bool = ap50 is not None and ap50 > self.state.best.get("ap50", -1.0)
         if improved:
             self.export_best(metrics)  # weights first: last.pt records the best score only once they are published
         best: dict[str, float] = {**self.state.best, "ap50": ap50} if improved and ap50 is not None else self.state.best
-        self.state = replace(self.state, history=[*self.state.history, MetricRecord(self.state.step, 0, metrics)], best=best)
+        self.state = replace(self.state, history=[*self.state.history, MetricRecord(self.state.step, 0, metrics.rates())], best=best)
         self.save(self.run_dir / "last.pt")
         return metrics
 

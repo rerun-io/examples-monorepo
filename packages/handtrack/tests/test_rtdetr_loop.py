@@ -187,7 +187,8 @@ def test_a_failed_best_publication_leaves_the_previous_best_and_score(tmp_path: 
     trainer = make_trainer(tmp_path / "run", 10)
     trainer.run_dir.mkdir(parents=True)
     scores = iter([0.5, 0.6])
-    monkeypatch.setattr(rtdetr_loop.DetectionAccumulator, "summary", lambda self: {"ap50": next(scores)})
+    none: dict[str, None] = dict.fromkeys(("ap75", "ap50_left", "ap50_right", "ap75_left", "ap75_right", "recall_vis5_16", "recall_vis17_21", "fp_per_image", "side_accuracy"))
+    monkeypatch.setattr(rtdetr_loop.DetectionAccumulator, "summary", lambda self: rtdetr_loop.DetectionMetrics(images=1, ap50=next(scores), **none))
     trainer.validate([])
     assert sorted(p.name for p in trainer.run_dir.iterdir() if not p.name.startswith("last.pt")) == ["best_ema", "train.jsonl"]  # no best.pt
 
@@ -197,5 +198,5 @@ def test_a_failed_best_publication_leaves_the_previous_best_and_score(tmp_path: 
     monkeypatch.setattr(RTDetrV2ForObjectDetection, "save_pretrained", full_disk)
     with pytest.raises(OSError):
         trainer.validate([])
-    assert json.loads((trainer.run_dir / "best_ema" / "best.json").read_text())["metrics"] == {"ap50": 0.5}
+    assert json.loads((trainer.run_dir / "best_ema" / "best.json").read_text())["metrics"]["ap50"] == 0.5
     assert make_trainer(tmp_path / "run", 10, resume=True).state.best == {"ap50": 0.5}

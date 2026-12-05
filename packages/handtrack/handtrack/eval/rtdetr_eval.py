@@ -6,7 +6,7 @@ Every model runs as an ONNX graph with the stock I/O (``images`` Float32[b, 3, 6
 module's ``DetectionAccumulator`` (no second AP implementation). Every hand with >= 5 visible keypoints is a target (the fine-tune's
 label rule); recall is split into 5-16 and 17-21 visible keypoints.
 """
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -17,7 +17,7 @@ from torch import Tensor
 
 from handtrack.labels.validity import MIN_VISIBLE_KEYPOINTS
 from handtrack.models.egohand_rtdetr import LEFT, RIGHT
-from handtrack.train.rtdetr_metrics import DetectionAccumulator
+from handtrack.train.rtdetr_metrics import DetectionAccumulator, DetectionMetrics
 
 TOP_K: int = 100
 WHOLE_HAND_VISIBLE: int = MIN_VISIBLE_KEYPOINTS
@@ -88,39 +88,13 @@ def onnx_detections(labels: Int64[ndarray, "q"], boxes: Float32[ndarray, "q 4"],
                       labels=torch.from_numpy(labels[kept]).long())
 
 
-@serde(deny_unknown_fields=True)
-@dataclass(frozen=True, slots=True)
-class ScoredMetrics:
-    """``DetectionAccumulator.summary`` of one model on one image set; None where nothing was scored."""
-
-    images: int
-    truth_boxes: int
-    ap50: float | None
-    """Class-agnostic COCO AP at IoU 0.5 (101 points)."""
-    ap75: float | None
-    ap50_left: float | None
-    ap50_right: float | None
-    ap75_left: float | None
-    ap75_right: float | None
-    recall_vis5_16: float | None
-    """Recall at score >= threshold, IoU 0.5, of hands with 5-16 visible keypoints."""
-    recall_vis17_21: float | None
-    fp_per_image: float | None
-    """Detections at score >= threshold that match no target, per image."""
-    side_accuracy: float | None
-    """Share of matched detections (score >= threshold) whose side is right."""
-
-
-def score(results: list[ImageResult], model: str, threshold: float) -> ScoredMetrics:
+def score(results: list[ImageResult], model: str, threshold: float) -> DetectionMetrics:
     """``model``'s metrics over ``results``."""
     accumulator: DetectionAccumulator = DetectionAccumulator(score_threshold=threshold)
-    boxes: int = 0
     for result in results:
         detections: Detections = result.detections[model]
-        boxes += result.truth_boxes.shape[0]
         accumulator.add(detections.boxes, detections.scores, detections.labels, result.truth_boxes, result.truth_labels, result.visible)
-    summary: dict[str, float | None] = accumulator.summary()
-    return ScoredMetrics(len(results), boxes, **{f.name: summary.get(f.name) for f in fields(ScoredMetrics)[2:]})
+    return accumulator.summary()
 
 
 @serde(deny_unknown_fields=True)
@@ -134,7 +108,7 @@ class DatasetReport:
     images: int
     truth_vis5_16: int
     truth_vis17_21: int
-    metrics: ScoredMetrics
+    metrics: DetectionMetrics
     """Targets = hands with >= 5 visible keypoints (the fine-tune's label rule)."""
 
 
@@ -165,4 +139,4 @@ class ModelReport:
     datasets: list[DatasetReport]
 
 
-__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "ScoredMetrics", "dataset_report", "onnx_detections", "score")
+__all__ = ("DatasetReport", "Detections", "ImageResult", "ModelReport", "dataset_report", "onnx_detections", "score")

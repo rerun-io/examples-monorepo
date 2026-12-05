@@ -22,12 +22,12 @@ def test_accumulator_perfect_and_wrong_side() -> None:
     boxes = torch.cat([truth, torch.tensor([[0.4, 0.0, 0.5, 0.1], [0.0, 0.8, 0.1, 0.9]])])
     acc.add(boxes, torch.tensor([0.9, 0.8, 0.7, 0.1]), torch.tensor([1, 1, 2, 2]), truth, torch.tensor([1, 2]), torch.tensor([8, 20]))
     out = acc.summary()
-    assert out["ap50"] == 1.0 and out["ap75"] == 1.0
-    assert out["ap50_left"] == 1.0
-    assert out["ap50_right"] == 0.0  # the only right prediction overlaps no right hand
-    assert out["recall_vis5_16"] == 1.0 and out["recall_vis17_21"] == 1.0
-    assert out["fp_per_image"] == 1.0
-    assert out["side_accuracy"] == 0.5
+    assert out.ap50 == 1.0 and out.ap75 == 1.0
+    assert out.ap50_left == 1.0
+    assert out.ap50_right == 0.0  # the only right prediction overlaps no right hand
+    assert out.recall_vis5_16 == 1.0 and out.recall_vis17_21 == 1.0
+    assert out.fp_per_image == 1.0
+    assert out.side_accuracy == 0.5
 
 
 def test_recall_split_and_iou_threshold() -> None:
@@ -35,15 +35,15 @@ def test_recall_split_and_iou_threshold() -> None:
 
     acc = DetectionAccumulator()
     truth = torch.tensor([[0.0, 0.0, 0.2, 0.2], [0.5, 0.5, 0.7, 0.7]])
-    shifted = torch.tensor([[0.0, 0.0, 0.2, 0.26]])  # IoU 0.77 with the first truth
+    shifted = torch.tensor([[0.0, 0.0, 0.2, 0.32]])  # IoU 0.625 with the first truth: a hit at 0.5, a miss at 0.75
     acc.add(shifted, torch.tensor([0.9]), torch.tensor([1]), truth, torch.tensor([1, 1]), torch.tensor([6, 18]))
     acc.add(torch.zeros(0, 4), torch.zeros(0), torch.zeros(0, dtype=torch.int64), torch.zeros(0, 4), torch.zeros(0, dtype=torch.int64),
             torch.zeros(0, dtype=torch.int64))
     out = acc.summary()
-    assert out["recall_vis5_16"] == 1.0 and out["recall_vis17_21"] == 0.0
-    assert abs(out["ap50"] - 51 / 101) < 1e-6
-    assert abs(out["ap75"] - 51 / 101) < 1e-6
-    assert out["fp_per_image"] == 0.0
+    assert out.images == 2 and out.recall_vis5_16 == 1.0 and out.recall_vis17_21 == 0.0
+    assert abs(out.ap50 - 51 / 101) < 1e-6  # pyrefly: ignore[unsupported-operation]
+    assert out.ap75 == 0.0
+    assert out.fp_per_image == 0.0
 
 
 def test_query_detections_one_box_per_query() -> None:
