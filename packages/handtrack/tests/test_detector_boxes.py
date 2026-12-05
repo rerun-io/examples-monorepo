@@ -61,8 +61,23 @@ def test_box_targets_apply_min_visible_and_normalise_cxcywh() -> None:
     boxes = torch.tensor([[[10.0, 20.0, 30.0, 60.0], [50.0, 50.0, 52.0, 70.0]]])
     visible = torch.tensor([[5, 21]])
     targets, keep = box_targets(boxes, visible, 100, 80, DetectorLabelConfig())
-    assert keep.tolist() == [[True, False]]  # the right box is 2 px wide (< min_box_px)
+    assert keep.tolist() == [[True, True]]  # the right box is 2 px wide: positive area, so a target
     assert torch.allclose(targets[0, 0], torch.tensor([0.2, 0.5, 0.2, 0.5]))
-    assert torch.isnan(targets[0, 1]).all()
-    _, strict = box_targets(boxes, torch.tensor([[4, 21]]), 100, 80, DetectorLabelConfig(min_box_px=1.0))
-    assert strict.tolist() == [[False, True]]
+    _, strict = box_targets(boxes, torch.tensor([[4, 21]]), 100, 80, DetectorLabelConfig())
+    assert strict.tolist() == [[False, True]]  # 4 visible keypoints: not a target
+
+
+def test_five_visible_points_on_a_narrow_hand_make_a_target() -> None:
+    """Pablo's rule is >= 5 visible keypoints; a positive-area box of 2 x 10 px is a target, a zero-width one is not."""
+    from handtrack.data.detector_boxes import DetectorLabelConfig, box_targets, point_boxes
+    from handtrack.labels.coco2d import counted_keypoints, hand_keypoints
+
+    left = [(40.0 + (i % 2) * 2.0, 30.0 + 2.5 * i) for i in range(5)]  # five points in x 40..42, y 30..40
+    points, usable = hand_keypoints(*_coco(left, []))
+    visible = counted_keypoints(points, usable, 100, 80).sum(-1)
+    boxes = point_boxes(points, usable, 100, 80)
+    targets, keep = box_targets(boxes, visible, 100, 80, DetectorLabelConfig())
+    assert visible.tolist() == [[5, 0]] and keep.tolist() == [[True, False]]
+    torch.testing.assert_close(targets[0, 0], torch.tensor([0.41, 0.4375, 0.02, 0.125]))
+    flat = torch.tensor([[[40.0, 30.0, 40.0, 40.0], [math.nan] * 4]])
+    assert box_targets(flat, torch.tensor([[5, 0]]), 100, 80, DetectorLabelConfig())[1].tolist() == [[False, False]]

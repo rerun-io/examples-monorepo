@@ -39,8 +39,6 @@ class DetectorLabelConfig:
     box_source: BoxSource = "keypoints"
     box_scale: float = 1.0
     """Width and height factor about the box centre before clipping to the image (matches the stock detector's box convention)."""
-    min_box_px: float = 4.0
-    """Boxes narrower or shorter than this (source pixels, after clipping) are dropped."""
 
 
 def point_boxes(points: Float32[Tensor, "*b p 2"], usable: Bool[Tensor, "*b p"], width: int, height: int) -> Float32[Tensor, "*b 4"]:
@@ -67,10 +65,10 @@ def scale_boxes(boxes: Float32[Tensor, "*b 4"], scale: float, width: int, height
 def box_targets(boxes: Float32[Tensor, "n 2 4"], visible: Int64[Tensor, "n 2"], width: int, height: int, config: DetectorLabelConfig
                 ) -> tuple[Float32[Tensor, "n 2 4"], Bool[Tensor, "n 2"]]:
     """Per image and hand slot: the target box as normalised cxcywh (the HF RT-DETR loss format, after ``box_scale``) and whether the
-    hand is a target (enough visible keypoints and a box of at least ``min_box_px``)."""
+    hand is a target (enough visible keypoints and a finite box of positive area)."""
     scaled: Float32[Tensor, "n 2 4"] = scale_boxes(boxes, config.box_scale, width, height)
     size: Float32[Tensor, "n 2 2"] = scaled[..., 2:] - scaled[..., :2]
-    target: Bool[Tensor, "n 2"] = (visible >= config.min_visible_keypoints) & torch.isfinite(scaled).all(-1) & (size >= config.min_box_px).all(-1)
+    target: Bool[Tensor, "n 2"] = (visible >= config.min_visible_keypoints) & torch.isfinite(scaled).all(-1) & (size > 0).all(-1)
     scale: Float32[Tensor, "4"] = torch.tensor([float(width), float(height), float(width), float(height)])
     cxcywh: Float32[Tensor, "n 2 4"] = torch.cat([(scaled[..., :2] + scaled[..., 2:]) / 2, size], dim=-1) / scale
     return torch.where(target[..., None], cxcywh, torch.full_like(cxcywh, torch.nan)), target

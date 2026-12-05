@@ -82,3 +82,14 @@ def test_augment_keeps_the_contract() -> None:
     for target, visible in zip(out.labels, out.visible, strict=True):
         assert target["boxes"].shape[0] == target["class_labels"].shape[0] == visible.shape[0]
         assert target["class_labels"].dtype == torch.int64 and target["boxes"].dtype == torch.float32
+
+
+def test_the_crop_filter_leaves_uncropped_images_alone() -> None:
+    """An image the zoom did not crop keeps its small box whatever its batch partner drew."""
+    from handtrack.train.rtdetr_augment import DetectorBatch, zoom
+
+    small = {"class_labels": torch.tensor([1]), "boxes": torch.tensor([[0.5, 0.5, 0.04, 0.2]])}  # 2.6 px wide at 64 px
+    batch = DetectorBatch(torch.rand(2, 3, 64, 64), [small, small], [torch.tensor([9]), torch.tensor([9])])
+    out = zoom(batch, torch.tensor([1.2, 1.0]), torch.tensor([[0.05, 0.05], [0.0, 0.0]]), min_box_px=4.0)
+    assert out.labels[0]["class_labels"].numel() == 0  # cropped image: the sanitizer drops the 3.1 px box
+    assert out.labels[1]["class_labels"].tolist() == [1] and out.visible[1].tolist() == [9]

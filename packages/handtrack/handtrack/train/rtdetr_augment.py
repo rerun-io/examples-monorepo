@@ -86,7 +86,8 @@ def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Ten
 
     ``offset`` is in normalized input coordinates; scale > 1 crops (offset in [0, 1 - 1/scale]), scale < 1 shrinks the frame onto a
     0.5-grey canvas (offset in [1 - 1/scale, 0]). Boxes follow, are clipped to the frame, and are dropped (with their visible
-    counts) when either side falls under ``min_box_px`` input pixels or less than ``min_area_kept`` of the box stays inside.
+    counts) when either side falls under ``min_box_px`` input pixels or less than ``min_area_kept`` of the box stays inside. Images with
+    scale 1 are not cropped and keep every box, whatever the rest of the batch drew.
     """
     height: int = batch.pixel_values.shape[-2]
     width: int = batch.pixel_values.shape[-1]
@@ -107,7 +108,8 @@ def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Ten
         moved: Float32[Tensor, "n 4"] = unclipped.clamp(0.0, 1.0)
         size: Float32[Tensor, "n 2"] = moved[:, 2:] - moved[:, :2]
         full: Float32[Tensor, " n"] = (unclipped[:, 2:] - unclipped[:, :2]).prod(-1).clamp(min=1e-12)
-        keep: Bool[Tensor, " n"] = (size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
+        keep: Bool[Tensor, " n"] = ((size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
+                                    | (scale[index] == 1.0))
         kept: Float32[Tensor, "k 4"] = moved[keep]
         labels.append({"class_labels": target["class_labels"][keep], "boxes": box_convert(kept, "xyxy", "cxcywh")})
         visible.append(batch.visible[index][keep])
