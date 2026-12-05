@@ -41,9 +41,9 @@ def test_zoom_moves_pixels_and_boxes_together() -> None:
 def test_zoom_in_clips_and_drops_boxes_outside() -> None:
     from handtrack.train.rtdetr_augment import zoom
 
-    batch = make_batch([[0.1, 0.1, 0.1, 0.1], [0.55, 0.55, 0.2, 0.2], [0.75, 0.5, 0.2, 0.2]], [1, 2, 1])
-    out = zoom(batch, torch.tensor([2.0]), torch.tensor([[0.25, 0.25]]), min_box_px=2.0)
-    # The first box leaves the [0.25, 0.75] crop; the third is cut to the right edge.
+    batch = make_batch([[0.1, 0.1, 0.1, 0.1], [0.55, 0.55, 0.2, 0.2], [0.75, 0.5, 0.2, 0.2], [0.85, 0.5, 0.25, 0.2]], [1, 2, 1, 2])
+    out = zoom(batch, torch.tensor([2.0]), torch.tensor([[0.25, 0.25]]), min_box_px=2.0, min_area_kept=0.25)
+    # The first box leaves the [0.25, 0.75] crop; the third is cut to the right edge (half kept); the fourth keeps 10 % (< 25 %).
     assert out.labels[0]["class_labels"].tolist() == [2, 1]
     assert out.visible[0].tolist() == [6, 7]
     boxes = out.labels[0]["boxes"]
@@ -68,15 +68,6 @@ def test_zoom_drops_boxes_below_min_size() -> None:
     out = zoom(batch, torch.tensor([0.5]), torch.tensor([[-0.5, -0.5]]), min_box_px=2.0)
     assert out.labels[0]["boxes"].shape == (0, 4)
     assert out.visible[0].numel() == 0
-
-
-def test_zoom_drops_boxes_mostly_outside() -> None:
-    from handtrack.train.rtdetr_augment import zoom
-
-    # Crop [0.25, 0.75]: the first box keeps 50 % of its width inside, the second 10 %.
-    batch = make_batch([[0.75, 0.5, 0.25, 0.2], [0.85, 0.5, 0.25, 0.2]], [1, 2])
-    out = zoom(batch, torch.tensor([2.0]), torch.tensor([[0.25, 0.25]]), min_box_px=2.0, min_area_kept=0.25)
-    assert out.labels[0]["class_labels"].tolist() == [1]
 
 
 def test_augment_keeps_the_contract() -> None:

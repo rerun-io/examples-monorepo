@@ -21,12 +21,13 @@ import torch
 from serde import serde
 from serde.json import from_json, to_json
 from torch import Tensor, nn
+from torchvision.ops import box_convert
 from transformers import RTDetrV2ForObjectDetection
 
 from handtrack.models.egohand_rtdetr import detection_loss
 from handtrack.train.checkpoint import MetricRecord, TrainingState, save_archive, verified_payload
 from handtrack.train.rtdetr_augment import AugmentSettings, DetectorBatch, augment
-from handtrack.train.rtdetr_metrics import DetectionAccumulator, cxcywh_to_xyxy, query_detections
+from handtrack.train.rtdetr_metrics import DetectionAccumulator, query_detections
 
 
 @serde(deny_unknown_fields=True)
@@ -277,7 +278,7 @@ class RTDetrTrainer:
                 output = self.ema.module(pixel_values=pixels)
             scores, labels, boxes = query_detections(output.logits, output.pred_boxes)
             for index, target in enumerate(batch.labels):
-                accumulator.add(boxes[index], scores[index], labels[index], cxcywh_to_xyxy(target["boxes"].float()), target["class_labels"],
+                accumulator.add(boxes[index], scores[index], labels[index], box_convert(target["boxes"].float(), "cxcywh", "xyxy"), target["class_labels"],
                                 batch.visible[index])
         metrics: dict[str, float | None] = accumulator.summary()
         seconds: float = time.perf_counter() - start

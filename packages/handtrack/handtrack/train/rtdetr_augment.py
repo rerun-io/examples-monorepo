@@ -4,6 +4,7 @@ The contract: ``pixel_values`` Float32[b, 3, 640, 640] RGB in [0, 1] (the whole 
 labels dict ``{"class_labels": Int64[n] (1 left, 2 right), "boxes": Float32[n, 4] normalized cxcywh}`` and the visible-keypoint
 count of each box. Every transform works on the whole batch on the device, so the step stays GPU-bound.
 """
+import math
 from dataclasses import dataclass
 from typing import TypeAlias
 
@@ -12,6 +13,7 @@ import torch.nn.functional as F
 from jaxtyping import Bool, Float32, Int64
 from serde import serde
 from torch import Tensor
+from torchvision.ops import box_convert
 
 LEFT: int = 1
 RIGHT: int = 2
@@ -38,7 +40,6 @@ class DetectorBatch:
 class AugmentSettings:
     """Cheap batch augmentation; probabilities are per image."""
 
-    enabled: bool = True
     flip_p: float = 0.5
     """Mirror the image; left and right swap classes."""
     zoom_p: float = 0.5
@@ -68,8 +69,8 @@ def hflip(batch: DetectorBatch, mask: Bool[Tensor, " b"]) -> DetectorBatch:
     """Mirror the selected images: x -> 1 - x for the pixels and the box centres, and class 1 <-> 2 (the hand side flips)."""
     flipped: Float32[Tensor, "b 3 h w"] = torch.where(mask[:, None, None, None], batch.pixel_values.flip(-1), batch.pixel_values)
     labels: list[Labels] = []
-    for index, target in enumerate(batch.labels):
-        if not bool(mask[index]):
+    for target, flip in zip(batch.labels, mask.tolist(), strict=True):
+        if not flip:
             labels.append(target)
             continue
         boxes: Float32[Tensor, "n 4"] = target["boxes"].clone()
@@ -101,15 +102,14 @@ def zoom(batch: DetectorBatch, scale: Float32[Tensor, " b"], offset: Float32[Ten
     visible: list[Int64[Tensor, " n"]] = []
     for index, target in enumerate(batch.labels):
         boxes: Float32[Tensor, "n 4"] = target["boxes"]
-        xyxy: Float32[Tensor, "n 4"] = torch.cat([boxes[:, :2] - boxes[:, 2:] / 2, boxes[:, :2] + boxes[:, 2:] / 2], dim=1)
+        xyxy: Float32[Tensor, "n 4"] = box_convert(boxes, "cxcywh", "xyxy")
         unclipped: Float32[Tensor, "n 4"] = ((xyxy.view(-1, 2, 2) - offset[index]) * scale[index]).view(-1, 4)
         moved: Float32[Tensor, "n 4"] = unclipped.clamp(0.0, 1.0)
         size: Float32[Tensor, "n 2"] = moved[:, 2:] - moved[:, :2]
         full: Float32[Tensor, " n"] = (unclipped[:, 2:] - unclipped[:, :2]).prod(-1).clamp(min=1e-12)
         keep: Bool[Tensor, " n"] = (size[:, 0] * width >= min_box_px) & (size[:, 1] * height >= min_box_px) & (size.prod(-1) >= min_area_kept * full)
         kept: Float32[Tensor, "k 4"] = moved[keep]
-        labels.append({"class_labels": target["class_labels"][keep],
-                       "boxes": torch.cat([(kept[:, :2] + kept[:, 2:]) / 2, kept[:, 2:] - kept[:, :2]], dim=1)})
+        labels.append({"class_labels": target["class_labels"][keep], "boxes": box_convert(kept, "xyxy", "cxcywh")})
         visible.append(batch.visible[index][keep])
     return DetectorBatch(pixels, labels, visible)
 
@@ -144,13 +144,10 @@ def photometric(pixels: Float32[Tensor, "b 3 h w"], settings: AugmentSettings, g
 
 def augment(batch: DetectorBatch, settings: AugmentSettings, generator: torch.Generator) -> DetectorBatch:
     """Zoom, flip and photometric jitter with per-image random draws from ``generator`` (on the batch's device)."""
-    if not settings.enabled:
-        return batch
     count: int = batch.pixel_values.shape[0]
     device: torch.device = batch.pixel_values.device
     zoomed: Bool[Tensor, " b"] = torch.rand(count, generator=generator, device=device) < settings.zoom_p
-    log_scale: Float32[Tensor, " b"] = torch.rand(count, generator=generator, device=device) * (
-        torch.log(torch.tensor(settings.zoom_max)) - torch.log(torch.tensor(settings.zoom_min))).item() + torch.log(torch.tensor(settings.zoom_min)).item()
+    log_scale: Float32[Tensor, " b"] = torch.rand(count, generator=generator, device=device) * math.log(settings.zoom_max / settings.zoom_min) + math.log(settings.zoom_min)
     scale: Float32[Tensor, " b"] = torch.where(zoomed, torch.exp(log_scale), torch.ones_like(log_scale))
     offset: Float32[Tensor, "b 2"] = torch.rand(count, 2, generator=generator, device=device) * (1.0 - 1.0 / scale)[:, None]
     if bool(zoomed.any()):

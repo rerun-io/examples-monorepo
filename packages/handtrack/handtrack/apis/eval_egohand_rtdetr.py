@@ -17,10 +17,10 @@ import torch
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
 from serde.json import from_json, to_json
+from torchvision.ops import box_convert
 
 from handtrack.eval.rtdetr_eval import Detections, ImageResult, ModelReport, dataset_report, eval_frames, onnx_detections
 from handtrack.models.egohand_rtdetr import EGOHAND_OUTPUT_NAMES, INPUT_SIZE
-from handtrack.train.rtdetr_metrics import cxcywh_to_xyxy
 
 WORK: Path = Path("/mnt/nas/ssd-8tb/scratch/egohand-rtdetr-ft")
 
@@ -140,7 +140,7 @@ def evaluate(config: Config, sessions: dict[str, ort.InferenceSession]) -> list[
                 jpeg: bytes | None = None
                 if config.visuals:
                     jpeg = cv2.imencode(".jpg", cv2.cvtColor(hwc[i], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 88])[1].tobytes()
-                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera, truth_boxes=cxcywh_to_xyxy(batch.labels[i]["boxes"]),
+                results.append(ImageResult(dataset=name, segment=segment, frame=frame, camera=camera, truth_boxes=box_convert(batch.labels[i]["boxes"], "cxcywh", "xyxy"),
                                            truth_labels=batch.labels[i]["class_labels"], visible=batch.visible[i],
                                            detections={m: detections[m][i] for m in sessions}, jpeg=jpeg))
         print(f"{name}: {len(frames)} episodes, {sum(map(len, frames.values()))} frames, {len(results) - count} images in {time.perf_counter() - began:.0f} s", flush=True)

@@ -9,26 +9,12 @@ from dataclasses import dataclass, field
 import torch
 from jaxtyping import Bool, Float32, Int64
 from torch import Tensor
+from torchvision.ops import box_convert, box_iou
 
 from handtrack.train.rtdetr_augment import LEFT, RIGHT
 
 VISIBLE_SPLITS: dict[str, tuple[int, int]] = {"5_16": (5, 16), "17_21": (17, 21)}
 """Visible-keypoint ranges (inclusive) for the recall split: partial hands vs (nearly) whole hands."""
-
-
-def box_iou(a: Float32[Tensor, "n 4"], b: Float32[Tensor, "m 4"]) -> Float32[Tensor, "n m"]:
-    """IoU of xyxy boxes."""
-    top_left: Float32[Tensor, "n m 2"] = torch.maximum(a[:, None, :2], b[None, :, :2])
-    bottom_right: Float32[Tensor, "n m 2"] = torch.minimum(a[:, None, 2:], b[None, :, 2:])
-    inter: Float32[Tensor, "n m"] = (bottom_right - top_left).clamp(min=0).prod(-1)
-    area_a: Float32[Tensor, " n"] = (a[:, 2:] - a[:, :2]).prod(-1)
-    area_b: Float32[Tensor, " m"] = (b[:, 2:] - b[:, :2]).prod(-1)
-    return inter / (area_a[:, None] + area_b[None, :] - inter).clamp(min=1e-12)
-
-
-def cxcywh_to_xyxy(boxes: Float32[Tensor, "n 4"]) -> Float32[Tensor, "n 4"]:
-    """Centre-size boxes as corner boxes, in the same units."""
-    return torch.cat([boxes[:, :2] - boxes[:, 2:] / 2, boxes[:, :2] + boxes[:, 2:] / 2], dim=1)
 
 
 def greedy_match(pred: Float32[Tensor, "p 4"], scores: Float32[Tensor, " p"], truth: Float32[Tensor, "g 4"], threshold: float) -> Int64[Tensor, " p"]:
@@ -135,4 +121,4 @@ def query_detections(logits: Float32[Tensor, "b q c"], pred_boxes: Float32[Tenso
     scores, query = best.topk(k, dim=1)
     labels: Int64[Tensor, "b k"] = torch.gather(side, 1, query) + LEFT
     boxes: Float32[Tensor, "b k 4"] = torch.gather(pred_boxes.float(), 1, query[..., None].expand(-1, -1, 4))
-    return scores, labels, cxcywh_to_xyxy(boxes.reshape(-1, 4)).reshape(boxes.shape)
+    return scores, labels, box_convert(boxes, "cxcywh", "xyxy")
