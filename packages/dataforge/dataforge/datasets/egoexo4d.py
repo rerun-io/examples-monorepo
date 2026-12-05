@@ -93,6 +93,9 @@ class Egoexo4dConfig(FrameLimitedConfig):
 class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
     """Fetch, convert and prune one take at a time."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The wearer's Aria: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True
@@ -194,7 +197,7 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
 
     def prefetch(self, identity: SequenceIdentity, source: Take, *, force: bool) -> None:
         """Fetch the next take's raw files while this one converts; only base reads them."""
-        if not writing.should_skip(self.targets(identity)[paths.BASE_LAYER], force=force):
+        if not writing.should_skip(self.targets(identity, force=force)[paths.BASE_LAYER], force=force):
             files: list[ManifestPath] = self.take_files(source, source.exo_cameras)
             files += self.capture_timesync_files(source)
             if any(path.size is None for path in files) or sum(path.size or 0 for path in files) > self.config.prefetch_budget_gb * 1e9:

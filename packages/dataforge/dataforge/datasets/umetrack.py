@@ -42,6 +42,9 @@ class UmetrackConfig(FrameLimitedConfig):
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """One catalog dataset for real and synthetic captures."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True
@@ -49,8 +52,8 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
-        targets: dict[str, Path] = super().targets(identity)
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
+        targets: dict[str, Path] = super().targets(identity, force=force)
         if self.config.only_layers is None:
             return targets
         unknown: set[str] = set(self.config.only_layers) - set(targets)

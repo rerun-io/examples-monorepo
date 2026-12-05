@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import column_rows, raw_asset, read_back, read_chunks, recording_properties, static_values
+from conftest import column_rows, content_rules, raw_asset, read_back, read_chunks, recording_properties, static_values
 from harmony4d_synthetic import FRAMES, write_sequence
 from hub_fake import HubStore
 
@@ -71,6 +71,13 @@ def test_gopro_panes_are_cameras_every_take_ships() -> None:
     assert len(harmony4d.EXO_PANES) == 8
     assert harmony4d.EXO_PANES[0] == 1 and harmony4d.EXO_PANES[-1] == 20
     assert all(1 <= rig <= 20 for rig in harmony4d.EXO_PANES)
+
+
+def test_the_card_shows_skeletons_and_the_layout_keeps_the_meshes() -> None:
+    """Pablo, 2026-12-01: skeletons only in the card, meshes later (they made the preview layer 28.9 MB)."""
+    meshes: set[str] = {f"- {schema.person_body_path(person, 'mesh')}/**" for person in range(2)}
+    assert meshes <= set(content_rules(harmony4d.scene_view(card=True)))
+    assert not meshes & set(content_rules(harmony4d.scene_view()))
 
 
 def test_remote_sequences_are_the_release_zips(monkeypatch: pytest.MonkeyPatch) -> None:

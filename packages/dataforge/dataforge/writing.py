@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -24,7 +25,7 @@ from rerun.recording_stream import RecordingStream
 from simplecv import catalog_layers
 from simplecv.catalog_layers import atomic_write
 
-from dataforge import schema
+from dataforge import paths, schema
 from dataforge.identity import SequenceIdentity
 
 CONVERT_SCHEMA_VERSION: str = "2"
@@ -120,6 +121,13 @@ def episode_table_fields(*names: str) -> TableFields:
     """Cards and table both show ``property:episode:<name>`` for each of ``names``, then the frame count."""
     fields: tuple[TableField, ...] = (*(TableField(f"property:episode:{name}", name) for name in names), TableField("property:capture:num_frames", "frames"))
     return TableFields(cards=fields, table=fields)
+
+
+def view_rules(view: rrb.View) -> list[str]:
+    """A view's content rules with ``$origin`` filled in (no contents: the viewer's default, ``$origin/**``)."""
+    raw: object = view.contents
+    contents: list[str] = [raw] if isinstance(raw, str) else [str(rule) for rule in raw] if isinstance(raw, list) and raw else ["$origin/**"]
+    return [rule.replace("$origin", str(view.origin)) for rule in contents]
 
 
 def blueprint_views(blueprint: rrb.Blueprint) -> list[rrb.View]:
@@ -260,6 +268,12 @@ def select_segments(entry: DatasetEntry, requested: Sequence[str]) -> list[str]:
     return selected
 
 
+def registered_paths(entry: DatasetEntry) -> set[Path]:
+    """Every file the catalog dataset has registered, any layer (one segment-table query)."""
+    table = entry.segment_table().select("rerun_storage_urls").to_arrow_table()
+    return {Path(unquote(urlparse(url).path)) for urls in table.column("rerun_storage_urls").to_pylist() for url in urls or []}
+
+
 def write_segment_layer(
     entry: DatasetEntry,
     layer: str,
@@ -276,21 +290,26 @@ def write_segment_layer(
     Use ``dataforge-swap-layer`` for gated replacement on the shared server.
 
     Each file is written atomically with the segment's own recording id, so it
-    joins that segment; an existing copy of the layer is replaced. A layer never
-    restates recording properties: a second ``/__properties`` chunk collides with
-    the base segment's when the catalog merges layers. Returns the registered
-    file URIs (``register=False`` only prepares the files). ``replace=False``
-    never overwrites a file nor a registered layer: either is an error.
+    joins that segment. An existing copy is never rewritten (``paths.rebuild_target``):
+    ``replace`` writes a new version ``<output_dir>/v<stamp>/<segment>.rrd`` and
+    registers it in the old one's place, and a path the catalog lists is refused. A
+    layer never restates recording properties: a second ``/__properties`` chunk
+    collides with the base segment's when the catalog merges layers. Returns the
+    written file URIs (``register=False`` only prepares the files). ``replace=False``
+    never writes beside an existing file nor replaces a registered layer: either is an error.
     """
-    outputs: list[str] = []
+    registered: set[Path] = registered_paths(entry) if register else set()
+    written: list[Path] = []
     for segment in segments:
-        output: Path = output_dir.resolve() / f"{segment}.rrd"
-        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False, exclusive=not replace) as recording:
+        output: Path | None = paths.rebuild_target(output_dir.resolve(), segment, force=replace, stamp=paths.RUN_STAMP, registered=registered)
+        if output is None:
+            raise FileExistsError(f"{output_dir / segment}.rrd exists; replace=False never writes another version")
+        with atomic_recording(output, application_id=application_id, recording_id=segment, send_properties=False, exclusive=True) as recording:
             log(segment, recording)
-        outputs.append(output.as_uri())
+        written.append(output)
     if register:
-        catalog_layers.register_layer(entry, [output_dir.resolve() / f"{segment}.rrd" for segment in segments], layer, replace=replace)
-    return outputs
+        catalog_layers.register_layer(entry, written, layer, replace=replace)
+    return [output.as_uri() for output in written]
 
 
 def send_capture_properties(

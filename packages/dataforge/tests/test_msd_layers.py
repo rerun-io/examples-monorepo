@@ -418,15 +418,14 @@ def test_the_gt_layer_carries_a_full_path_and_a_trail_of_a_row_per_camera_frame(
 
 
 @pytest.mark.integration
-def test_only_the_gt_layer_states_the_world_axes(converted_index: tuple[FakeHub, Path, Path]) -> None:
-    """The pose layer establishes a world frame, so it owns the root ViewCoordinates."""
+def test_only_the_base_layer_states_the_world_axes(converted_index: tuple[FakeHub, Path, Path]) -> None:
+    """Root statics are base's (exoego §3): base states the device's declared up axis, gt states none."""
     _, base_target, gt_target = converted_index
 
-    gt_root: pa.Table = read_back(gt_target).reader(index=None, contents="/").to_arrow_table()
-    assert "/:ViewCoordinates:xyz" in gt_root.column_names
+    base_root: pa.Table = read_back(base_target).reader(index=None, contents="/").to_arrow_table()
     declared: list[int] = [int(direction.value) for direction in WORLD_UP_VIEW_COORDINATES[MSD_DEVICES["index"].world_up].coordinates]
-    assert [int(value) for value in gt_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
-    assert "/:ViewCoordinates:xyz" not in read_back(base_target).reader(index=None, contents="/").to_arrow_table().column_names
+    assert [int(value) for value in base_root.to_pylist()[0]["/:ViewCoordinates:xyz"][0]] == declared
+    assert "/:ViewCoordinates:xyz" not in read_back(gt_target).reader(index=None, contents="/").to_arrow_table().column_names
 
 
 @pytest.mark.integration

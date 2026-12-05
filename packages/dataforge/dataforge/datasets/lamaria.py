@@ -23,9 +23,9 @@ frame 1:1 with no retiming anywhere.
 
 **Frames.** The rig frame is imu-right, which is what LaMAria's published
 calibration uses as its body frame, so the rig node states
-``reference = "imu_00"``. The base layer logs NO transform on the rig node and
-NO root ``ViewCoordinates``: the gt layer establishes the world frame and owns
-both.
+``reference = "imu_00"``. The base layer logs the root ``ViewCoordinates`` (the
+published Z-up axis, like every root static) and NO transform on the rig node:
+the gt layer owns the rig's pose.
 
 **Orientation.** Aria Gen1 records its cameras sideways. Every frame is logged
 turned a quarter turn **clockwise** so the scene is upright, and the calibration
@@ -169,32 +169,16 @@ CP_UV_RADIUS_PX: float = 4.0
 """Marker radius of a control-point detection, in pixels of the upright 480x640
 SLAM image; it is drawn in ``CONTROL_POINT_COLOR``, the same green as the 3D point."""
 
-FOLLOW_FORWARD: tuple[float, float, float] = (-0.106, -0.617, -0.780)
-"""Where the wearer looks, in the rig (imu-right) frame: the mean optical axis of the
-SLAM stereo pair, levelled against ``FOLLOW_UP``.
-
-The published ``cam0.T_b_s`` / ``cam1.T_b_s`` rotations are ``rig_R_cam``, and each
-third column is that camera's optical axis (RDF). Aria's SLAM cameras are angled
-outward, so one camera alone is yawed ~38 deg from where the wearer faces; the pair's
-mean cancels it (the same rule msd's ``follow_frame`` applies). Checked against the
-walking direction of the two worn sequences, ``sequence_1_19`` and ``sequence_4_11``,
-which agree with this axis within 0.5 and 8.5 deg. Typed in from R_01_easy's
-published calibration; a test re-derives it from the reference fixture."""
-FOLLOW_UP: tuple[float, float, float] = (-0.980, -0.067, 0.187)
-"""The wearer's up, in the rig frame: the negated **first** column of the same rotation.
-
-Aria Gen1 records its cameras sideways, so the native image-up (RDF ``-y``) is the
-wearer's *left*; the frames are logged turned a quarter clockwise, and the turned
-image's up is the native ``-x``. Cross-checked against gravity: imu-right's
-accelerometer at rest on R_01_easy reads ``(-9.55, -0.52, 1.84)`` m/s^2, within 1 deg
-of this axis, and world ``+z`` brought into the rig frame with the pGT agrees.
-A test re-derives it from the reference fixture."""
 IMAGE_ROTATION_CW_DEG: int = 90
 """How far clockwise every logged frame, pinhole and 2D detection is turned from
 what the archive publishes. Aria Gen1 records its cameras sideways; a consumer
 that wants the published pixel coordinates back turns them the other way."""
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres; the SLAM baseline is ~11 cm, so the three frusta stay legible."""
+
+
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye(WORLD_UP, 6.0)
+"""The chase eye of both blueprints: 6 m behind the trail of a walk through a building."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,7 +642,7 @@ def build_blueprint() -> rrb.Blueprint:
         camera_views(),
         rig=RIG,
         run_source=schema.GT_RUN_SOURCE,
-        eye_controls=blueprints.follow_eye_controls(FOLLOW_FORWARD, FOLLOW_UP),
+        chase=CHASE,
         plots=blueprints.imu_plots(RIG, 0),
     )
 
@@ -669,7 +653,7 @@ def build_table_blueprint() -> rrb.Blueprint:
         len(lamaria_source.CAMERA_STREAM_IDS),
         rig=RIG,
         run_source=schema.GT_RUN_SOURCE,
-        eye_controls=blueprints.follow_eye_controls(FOLLOW_FORWARD, FOLLOW_UP),
+        chase=CHASE,
         front_pane=camera_views()[0],
     )
 
@@ -829,8 +813,8 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         deletes the VRS afterwards (``raw_files``). Nothing outside the sequence's
         own directory is touched.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
+        gt_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force):
             print(f"skip base {identity.sequence_key} → {target}")
         else:
@@ -918,6 +902,7 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
             # Deliberately NO ViewCoordinates at "/" and no transform on the rig node:
             # the gt layer establishes the world frame, so it owns both (a static
             # transform here would permanently shadow its temporal world_T_rig).
+            rr.log("/", WORLD_UP_VIEW_COORDINATES[WORLD_UP], static=True, recording=recording)  # every LaMAria world is Z-up
             log_rig_node(recording, RIG, reference=RIG_REFERENCE, num_cameras=len(streams.cameras), name="aria", kind="ego")
             for index, (stream, clip) in enumerate(zip(streams.cameras, clips, strict=True)):
                 log_camera_node(
@@ -970,11 +955,9 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
         reads the VRS, so this layer can be rebuilt over the whole corpus without
         refetching a byte.
 
-        This layer is what establishes a world frame at all, so it — not the base
-        layer — owns the root ``ViewCoordinates`` and the transform on the rig
-        node. The axis stated is the *published* one; this sequence's own gravity
-        measurement is reported and warned about rather than used to reorient one
-        rrd on its own.
+        This layer owns the transform on the rig node; the root ``ViewCoordinates``
+        (the *published* axis) is base's. This sequence's own gravity measurement is
+        reported and warned about rather than used to reorient one rrd on its own.
 
         Args:
             identity: Sequence identity; names the recording and the rrd file.
@@ -1015,8 +998,6 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
             point.name: f"{point.name}{'' if point.has_height else UNLEVELLED_LABEL_SUFFIX}" for point in points
         }
         with writing.atomic_recording(target, recording_id=identity.recording_id) as recording:
-            # The right-handed axes WORLD_UP names; every LaMAria world is Z-up.
-            rr.log("/", WORLD_UP_VIEW_COORDINATES[WORLD_UP], static=True, recording=recording)
             if trajectory.times_ns.size:
                 log_gt_path(recording, RIG, trajectory, frame_times_ns=read_frame_times(base_rrd, RIG, len(lamaria_source.CAMERA_STREAM_IDS)))
             if points:

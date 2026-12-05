@@ -139,6 +139,21 @@ layers answer different questions and never borrow from each other.
   hands is a new layer `hand_pose_smoothed` writing `/world/pred/smoothed/...`,
   not a change to the layer that copies the source.
 
+### Motion paths *(optional, derived)*
+
+```
+/world/runs/<source>/trajectory   LineStrips3D, static: the whole path, one point per camera frame, a ui-point radius
+/world/runs/<source>/trail        LineStrips3D, one row per camera frame on video_time: the poses since the previous row
+```
+
+- `<source>` is `gt`, `slam`, `slam_rs`, `slam_rs_vio`, `colsfm`, or `rig_NN` for a trail derived from that rig's own
+  pose by the optional `trail` layer (dataforge: `dataforge-trail`, written for the worn datasets).
+- A pause over 1 s in a pose track starts a new strip of the trajectory, and no trail row spans it. The rig keeps its
+  last pose through a gap: a NaN pose row hides it (§2) but empties a 0.44 viewer's 3D views, so the path writers do
+  not emit one.
+- Viewers show a trail through a cursor-relative visible time range (cards 4 s, a chase view 5 s, an overview 10 s);
+  nothing else reads these entities.
+
 ## 4. Per-rig metadata
 
 `simplecv.rerun_rig_logger.log_rig_static` logs, as static `rr.AnyValues` on each

@@ -222,6 +222,9 @@ DasEgoConfigT = TypeVar("DasEgoConfigT", bound=DasEgoConfig)
 class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
     """Fetch, verify, convert and delete one MCAP at a time; a release sets the class attributes."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (RIG,)
+    """The DAS-Ego head rig: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` narrows the sample by the generic rule before sharding, so a shard never fails on another shard's episode."""
 
@@ -285,7 +288,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
 
     def needs_mcap(self, identity: SequenceIdentity, *, force: bool) -> bool:
         """Only the sidecar and ``mcap_layers`` read the MCAP."""
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         return not self.sidecar(identity).is_file() or any(not writing.should_skip(targets[layer], force=force) for layer in self.mcap_layers)
 
     def fetch(self, source: HubEpisode) -> Path:
@@ -457,7 +460,11 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
             rrb.Spatial3DView(
                 name="Wearer",
                 origin="/world",
-                contents=[*self.world_contents(), *blueprints.video_exclusions((RIG, cam) for cam in range(NUM_CAMERAS))],
+                contents=[
+                    *self.world_contents(),
+                    *blueprints.video_exclusions((RIG, cam) for cam in range(NUM_CAMERAS)),
+                    *(f"- {schema.trajectory_path(source)}/**" for source in self.path_sources),  # a card shows no whole path
+                ],
                 eye_controls=SCENE_EYE,
             ),
             blueprints.camera_view(f"camera{REFERENCE_CAMERA}", RIG, REFERENCE_CAMERA, contents=self.pane_contents(REFERENCE_CAMERA)),

@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 import rerun as rr
 import rerun.blueprint as rrb
+from conftest import content_rules
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 
@@ -110,27 +111,20 @@ def test_blueprints_serialize_with_canonical_camera_order(tmp_path: Path) -> Non
 
 
 
-@pytest.mark.parametrize("source", ["basalt", "slam_rs", "slam_rs_vio"])
-def test_robocaps_follow_view_dims_every_run_path_like_every_rig_layout(source: str) -> None:
-    """The path/trail pair is one shared skeleton, so every RoboCap run gets the same treatment.
-
-    ``blueprints.rig_blueprint`` builds both datasets' layouts and takes the run
-    sources as arguments, so a change to how the follow view separates the path
-    from the trail lands on RoboCap's ``basalt`` paths and on both slam-rs runs
-    (final and raw VIO) too. That is intended, and asserted here rather than left
-    to be noticed on the next viewer session.
-    """
+@pytest.mark.parametrize("source", ["slam_rs", "slam_rs_vio"])
+def test_every_robocap_run_gets_the_shared_overview_and_now_treatment(source: str) -> None:
+    """Both slam-rs runs: the Overview draws the path thin and dim with a 10 s trail, Now drops the path and keeps 5 s."""
     views: list[rrb.View] = blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))
 
-    follow: rrb.View = next(view for view in views if view.name == "Follow")
-    dimmed: object = follow.visualizer_overrides[schema.trajectory_path(source)]
-    assert isinstance(dimmed, rr.LineStrips3D), "the Follow view styles the path rather than hiding it"
-    assert dimmed.radii is not None
+    overview: rrb.View = next(view for view in views if view.name == "Overview")
+    dimmed: object = overview.visualizer_overrides[schema.trajectory_path(source)]
+    assert isinstance(dimmed, rr.LineStrips3D) and dimmed.radii is not None
     assert dimmed.radii.as_arrow_array().to_pylist() == [-blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS]
-    assert follow.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_window_range()
+    assert overview.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_style(blueprints.TRAIL_WINDOW_S)
 
-    rig: rrb.View = next(view for view in views if view.name == "Rig")
-    assert rig.visualizer_overrides[schema.trail_path(source)] == rrb.EntityBehavior(visible=False)
+    now: rrb.View = next(view for view in views if view.name == "Now")
+    assert f"- {schema.trajectory_path(source)}/**" in content_rules(now)
+    assert now.visualizer_overrides[schema.trail_path(source)] == blueprints.trail_style(blueprints.NOW_TRAIL_S)
 
 
 def write_imu_db(db_path: Path) -> None:

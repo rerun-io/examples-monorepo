@@ -348,7 +348,7 @@ def test_captions_become_two_state_lanes_and_the_extras_typed_properties(
     assert (provenance["release"], provenance["hf_shard"], provenance["source_files"]) == ("oss-10k/v1", "shard-0000", ["hand/left_eye.mp4"])
     assert recording_properties(base, "gsi_slam")["frames_without_pose"] == 0
     assert recording_properties(base, "capture")["gop"] == 33
-    assert recording_properties(read_back(targets["pose"]), "gsi_mano")["transl_encoding"].startswith("metres: the wrist joint")  # type: ignore[union-attr]
+    assert recording_properties(read_back(targets["pose"]), "pose")["mano_transl_encoding"].startswith("metres: the wrist joint")  # type: ignore[union-attr]
 
 
 def test_a_caption_track_that_differs_from_the_dense_units_is_refused(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -102,9 +102,9 @@ RIG_REFERENCE: str = "imu_00"
 so the rig's reference sensor is the IMU node, not a camera."""
 IMU_DEVICE: int = 0
 """v1 logs the middle IMU (``dev0``) only. TODO(dataforge): also emit dev1/dev2."""
-RUN_SOURCE: str = "basalt"
-"""Processing source of the pose layer the blueprints already lay out; nothing writes it yet."""
-EXTRA_RUN_SOURCES: tuple[str, ...] = (schema.SLAM_RS_SOURCE, schema.SLAM_RS_VIO_SOURCE)
+RUN_SOURCE: str = schema.SLAM_RS_SOURCE
+"""Pose run the chase eye tracks: the slam-rs catalog result layer's final, loop-closed poses."""
+EXTRA_RUN_SOURCES: tuple[str, ...] = (schema.SLAM_RS_VIO_SOURCE,)
 """Further pose runs RoboCap sessions carry: the slam-rs catalog result layer writes its final
 run and its raw causal VIO run, and both get the same dim path and trail window."""
 SESSION_DIR_RE: re.Pattern[str] = re.compile(r"^(?P<device>[0-9a-f]+)_session_(?P<session>\d+)$")
@@ -120,6 +120,10 @@ MESH_MAT3X3: list[list[float]] = [
     [0.0, -1.0, 0.0],
 ]
 """Rz(-80deg) @ Rx(-90deg), the rotation half of the same hand-tuned alignment."""
+
+
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", 3.0)
+"""The chase eye of both blueprints: z up, 3 m behind the slam-rs trail."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,24 +318,6 @@ def video_epoch_ns(video_path: Path) -> int:
     return int(comment) * 1_000
 
 
-def follow_eye_controls() -> rrb.EyeControls3D:
-    """First-person eye controls aligned with RoboCap's rig frame.
-
-    Hand-placed, not derived: RoboCap's six cameras do not make a front pair
-    whose baseline names an up axis, so the numbers below come from the cap mesh
-    alignment instead.
-    """
-    return blueprints.eye_controls_from_pose(
-        # Rig-frame coordinates: the dev0 IMU frame's -Z is the wearer's up
-        # (the cap mesh alignment maps scan-up there).
-        position=(0.8, -0.8, -0.6),
-        # The rig origin coincides with the front-stereo cameras (left_front is
-        # ~4 cm away), so this lines the view up with where the wearer faces.
-        look_target=(0.0, 0.0, 0.0),
-        eye_up=(0.0, 0.0, -1.0),
-    )
-
-
 def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
     """Default layout: 3D rig + a grid of camera panes over gyro/accel plots.
 
@@ -350,7 +336,7 @@ def build_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         rig=RIG,
         run_source=RUN_SOURCE,
         extra_run_sources=EXTRA_RUN_SOURCES,
-        eye_controls=follow_eye_controls(),
+        chase=CHASE,
         plots=[
             blueprints.sensor_plot(name, schema.imu_path(RIG, IMU_DEVICE), contents)
             for name, contents in (
@@ -375,7 +361,8 @@ def build_table_blueprint(camera_names: list[str]) -> rrb.Blueprint:
         len(camera_names),
         rig=RIG,
         run_source=RUN_SOURCE,
-        eye_controls=follow_eye_controls(),
+        chase=CHASE,
+        extra_run_sources=EXTRA_RUN_SOURCES,
         front_pane=blueprints.camera_view(CAMERA_DISPLAY_ORDER[0], RIG, 0),
     )
 
@@ -494,8 +481,8 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         tag, a defect in the corpus) degrades to a warning and a gap in that
         camera's stream — one bad file must not lose the rest of a session.
         """
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        metadata_target: Path = paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity)
+        target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity), force=force)
+        metadata_target: Path = paths.write_target(paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity), force=force)
         if writing.should_skip(target, force=force):
             if not metadata_target.exists():
                 # Which shift the base's IMU stamps carry is not known here: a legacy base carries CAMERA_TO_IMU_OFFSET_NS.

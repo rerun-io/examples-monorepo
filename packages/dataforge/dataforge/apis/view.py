@@ -37,7 +37,7 @@ def main(config: Config) -> None:
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
     base_root: Path = output_root / paths.BASE_LAYER
-    candidates: list[Path] = select_recordings(sorted(base_root.glob(f"{name}__*.rrd")), name, dataset_config.sequences)
+    candidates: list[Path] = select_recordings(paths.layer_files(base_root, name), name, dataset_config.sequences)
     if not candidates:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrd for {name} under {base_root}")
     if dataset_config.sequences is not None and len(candidates) > 1:
@@ -46,7 +46,7 @@ def main(config: Config) -> None:
     # The file name is the recording id, and the sibling layers are that same
     # name under another layer directory.
     selected: Path = candidates[0]
-    found: list[Path] = [path for path in (output_root / layer / selected.name for layer in dataset.layers) if path.is_file()]
+    found: list[Path] = [path for path in (paths.current_version(output_root / layer / selected.name) for layer in dataset.layers) if path.is_file()]
     print(f"viewing {', '.join(str(path) for path in found)}")
     for layer_path in found:
         rr.log_file_from_path(layer_path)
