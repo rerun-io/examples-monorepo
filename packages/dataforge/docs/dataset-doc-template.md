@@ -27,6 +27,9 @@ exoego ports"; state only how this dataset applies them.
 - Sizes, what is fetched and what is skipped, shared files that must stay.
 - Resume, verification and mismatch policy; what, if anything, is deleted.
 - Default raw root, overrides, and the output-root rules.
+- `### Access`, when the source is gated: numbered manual steps (portal, what to accept or request, the wait, where
+  the key, token or URL file goes, when it expires, one check command). The `wizard` skill
+  (`packages/dataforge/.agents/skills/wizard`) builds a one-off wizard from these steps; no wizard is committed.
 
 ## Raw inventory
 

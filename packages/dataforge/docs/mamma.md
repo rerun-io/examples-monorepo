@@ -33,6 +33,15 @@
 
 ## Get the raw data
 
+### Access
+
+Manual, once.
+
+1. Register an account at <https://mamma.is.tue.mpg.de> (MPI login) and accept the terms.
+2. Put the login in `~/.secrets.env` on that machine (mode 600): `export MAMMA_USERNAME=...` and `export MAMMA_PASSWORD=...`.
+3. Check: the MPI fetch proof under "Get the raw data" (`--fetch-into`) comes back byte-identical.
+
+
 ```bash
 # --root defaults to data/raw/mamma in the package; DATAFORGE_RAW_ROOT overrides the raw root.
 RAW_ROOT="$HOME/datasets"   # fast storage with room: about 221 GB

@@ -3445,6 +3445,11 @@ cmd = "python tools/apps/insta360_face_masks.py"
 cwd = "packages/dataforge"
 description = "Join an Insta360 segment's lens_mask layer into its cube faces and register the masks layer (--segment --catalog-url --output-dir; env dataforge-cuda)"
 
+[feature.dataforge.tasks.dataforge-check-paths]
+cmd = "python tools/apps/check_paths.py"
+cwd = "packages/dataforge"
+description = "Check a dataset output root's layer files against the exoego:v2 entity-path rules (--root <dir>, --segments ...)"
+
 [feature.dataforge.tasks.dataforge-convert]
 cmd = "python tools/apps/convert.py"
 cwd = "packages/dataforge"
