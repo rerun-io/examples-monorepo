@@ -83,6 +83,8 @@ ignore_names = [
     "side_effect",
     # pytest's module-level skip marker.
     "pytestmark",
+    # train.rtdetr_loop: train.jsonl record fields written through serde.
+    "data_wait_ms", "wall_ms", "memory_used_mib",
 ]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*"]
 sort_by_size = true

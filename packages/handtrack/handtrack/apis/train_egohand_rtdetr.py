@@ -44,14 +44,15 @@ class Config:
     augment: AugmentSettings = field(default_factory=AugmentSettings)
 
 
-def random_rtdetr_r18(num_labels: int = 3) -> nn.Module:
+def random_rtdetr_r18() -> nn.Module:
     """RT-DETRv2 with the r18vd layout (basic blocks, 3 decoder layers) and random weights: a stand-in for tests."""
     from transformers import RTDetrResNetConfig, RTDetrV2Config, RTDetrV2ForObjectDetection
 
+    # out_features is a BackboneConfigMixin kwarg the stubs do not see.
     backbone: RTDetrResNetConfig = RTDetrResNetConfig(depths=[2, 2, 2, 2], hidden_sizes=[64, 128, 256, 512], layer_type="basic",
-                                                      downsample_in_bottleneck=True, out_features=["stage2", "stage3", "stage4"])
+                                                      downsample_in_bottleneck=True, out_features=["stage2", "stage3", "stage4"])  # pyrefly: ignore[unexpected-keyword]
     config: RTDetrV2Config = RTDetrV2Config(backbone_config=backbone, encoder_in_channels=[128, 256, 512], hidden_expansion=0.5, decoder_layers=3,
-                                            num_labels=num_labels, id2label={0: "unused", LEFT: "left_hand", RIGHT: "right_hand"})
+                                            id2label={0: "unused", LEFT: "left_hand", RIGHT: "right_hand"})
     return RTDetrV2ForObjectDetection(config)
 
 
@@ -100,8 +101,7 @@ def build_data(config: Config, device: torch.device) -> tuple[Iterator[DetectorB
 def main(config: Config) -> None:
     device: torch.device = torch.device(config.device)
     torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     run_dir: Path = config.run_root / config.run_name
     trainer: RTDetrTrainer = RTDetrTrainer(build_model(config), config.train, config.augment, run_dir, config.device, export_dir=config.export_dir,
                                            config_json=to_json(config), resume=config.resume)
