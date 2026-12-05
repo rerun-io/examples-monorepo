@@ -149,7 +149,8 @@ class EgoHandDetectorConfig:
     gpu_preprocessing: bool = False
     """Resize decoded CUDA frames in place of the reference PIL host round trip; the result is bit-identical."""
     fp8_calibration: Path | None = None
-    """Detector activation ranges; set, the three encoder input projections run in FP8, the other convolutions in FP16, decoding in FP32."""
+    """Detector activation ranges; set, the three encoder input projections run in FP8, the other convolutions in FP16, decoding in FP32.
+    The ranges belong to the weights they were measured on (the recording's ``source_sha256``): setup refuses other weights, e.g. a fine-tune."""
 
     def __post_init__(self) -> None:
         if self.fp16_trunk and self.fp8_calibration is not None:
