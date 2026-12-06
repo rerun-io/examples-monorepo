@@ -17,6 +17,7 @@ from numpy import ndarray
 from PIL import Image
 
 from dataforge import objects, writing
+from dataforge.archives import ParallelZipReader
 from dataforge.clocks import frame_times
 from dataforge.datasets.hocap import HocapConfig, HocapDataset
 from dataforge.datasets.hocap_layers import write_base, write_hands
@@ -255,10 +256,8 @@ def test_textured_obj_rejects_short_records_and_polygons(tmp_path: Path, obj: st
             textured_glb(archive, "a")
 
 
-def test_blueprints_have_nine_cameras_and_table_excludes_other_video() -> None:
-
-    dataset = HocapConfig().setup()
-    assert len(blueprint_views(dataset.table_blueprint())) == 2
+def test_the_table_card_has_the_scene_and_the_hololens_pane() -> None:
+    assert len(blueprint_views(HocapConfig().setup().table_blueprint())) == 2
 
 
 def test_default_layout_puts_each_realsense_strip_in_one_row_under_the_world_and_hololens() -> None:
@@ -300,7 +299,7 @@ def test_pv_missing_rows_are_dense_nan_quaternions(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
     target = tmp_path / "base.rrd"
     with ZipFile(tmp_path / "subject.zip", "w") as archive, writing.atomic_recording(target, recording_id="pv") as recording:
-        write_base(recording, data, archive, "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer(), ("a", "b", "c", "d", "RIGHT_HAND", "LEFT_HAND"))
+        write_base(recording, data, ParallelZipReader(archive), "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
     batch = next(c.to_record_batch() for c in read_chunks(target) if c.entity_path == f"/world/rig_{EGO_RIG:02}" and not c.is_static)
     quaternions = batch.column("Transform3D:quaternion").to_pylist()
     np.testing.assert_array_equal(quaternions[0], [[0, 0, 0, 1]])
@@ -325,7 +324,7 @@ def test_each_realsense_colour_lens_reaches_its_pinhole(tmp_path: Path, monkeypa
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
     target = tmp_path / "base.rrd"
     with ZipFile(tmp_path / "subject.zip", "w") as archive, writing.atomic_recording(target, recording_id="lens") as recording:
-        write_base(recording, data, archive, "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer(), ("a", "b", "c", "d", "RIGHT_HAND", "LEFT_HAND"))
+        write_base(recording, data, ParallelZipReader(archive), "subject_5/test", SequenceIdentity("hocap", ("subject_5", "test")), SequenceTimer())
     static: dict[str, dict[str, list]] = {}  # entity -> component -> its one static cell
     for chunk in read_chunks(target):
         if chunk.is_static and chunk.entity_path.endswith("/pinhole"):
@@ -377,24 +376,25 @@ def test_depth_millimetres_become_ten_bit_codes_up_to_the_two_metre_clip() -> No
 
 
 def test_mask_slots_map_to_dataset_wide_classes_and_background_is_transparent() -> None:
-    from dataforge.datasets.hocap_source import MASK_BACKGROUND, mask_class_lut, segmentation_classes
+    from dataforge.datasets.hocap_source import mask_class_lut, mask_slots, object_names, segmentation_classes
 
-    classes = segmentation_classes(["E", "A", "C", "B", "D"])
+    names = object_names(frozenset({"models/", "models/E/textured_mesh.obj", "models/A/textured_mesh.obj", "models/A/cleaned_mesh_2000.obj"}))
+    classes = segmentation_classes([*names, "C", "B", "D"])
     assert classes == ("A", "B", "C", "D", "E", "RIGHT_HAND", "LEFT_HAND")
-    lut = mask_class_lut(["D", "B", "E", "A"], classes)
-    # Slots 1-4 = meta.yaml objects, 5 = right hand, 6 = left hand; class = 1 + dataset-wide index.
-    assert lut[:8].tolist() == [MASK_BACKGROUND, 4, 2, 5, 1, 6, 7, MASK_BACKGROUND]
-    assert MASK_BACKGROUND == 255
+    slots = mask_slots(["D", "B", "E", "A"])
+    assert slots == {1: "D", 2: "B", 3: "E", 4: "A", 5: "RIGHT_HAND", 6: "LEFT_HAND"}
+    # Class = 1 + dataset-wide index; background (0) and unused values = 255, transparent.
+    assert mask_class_lut(slots, classes)[:8].tolist() == [255, 4, 2, 5, 1, 6, 7, 255]
 
 
 def test_a_mask_value_outside_its_label_class_list_is_rejected() -> None:
-    from dataforge.datasets.hocap_source import mask_class_lut, mask_classes, segmentation_classes
+    from dataforge.datasets.hocap_source import mask_class_lut, mask_classes, mask_slots, segmentation_classes
 
-    classes = segmentation_classes(["A", "B", "C", "D"])
-    lut = mask_class_lut(["A", "B", "C", "D"], classes)
+    slots = mask_slots(["A", "B", "C", "D"])
+    lut = mask_class_lut(slots, segmentation_classes(["A", "B", "C", "D"]))
     mask = np.array([[0, 1], [5, 0]], dtype=np.uint8)
-    assert mask_classes(mask, ["A", "RIGHT_HAND"], ["A", "B", "C", "D"], lut).tolist() == [[255, 1], [5, 255]]
+    assert mask_classes(mask, ["A", "RIGHT_HAND"], slots, lut).tolist() == [[255, 1], [5, 255]]
     with pytest.raises(ValueError, match="RIGHT_HAND"):
-        mask_classes(mask, ["A"], ["A", "B", "C", "D"], lut)
+        mask_classes(mask, ["A"], slots, lut)
     with pytest.raises(ValueError, match="7"):
-        mask_classes(np.array([[7]], dtype=np.uint8), ["A"], ["A", "B", "C", "D"], lut)
+        mask_classes(np.array([[7]], dtype=np.uint8), ["A"], slots, lut)

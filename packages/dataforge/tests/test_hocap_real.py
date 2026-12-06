@@ -79,15 +79,16 @@ def test_real_sequence_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             for value in b.column("DepthVideoStream:color_reference").to_pylist()
         ]  # fmt: skip
         assert references == [[schema.video_path(rig, 0)]], entity
-    # Masks: class ids of the base layer's annotation context (objects + hands), transparent background.
-    context = [c for c in base if c.entity_path == "/" and "AnnotationContext:context" in c.to_record_batch().schema.names]
-    labels = {
-        entry["class_description"]["info"]["label"]: entry["class_id"]
-        for c in context for row in c.to_record_batch().column("AnnotationContext:context").to_pylist() for batch in row for entry in batch
-    }  # fmt: skip
-    assert labels["RIGHT_HAND"] == 65 and labels["LEFT_HAND"] == 66 and labels["background"] == 255 and labels["Coco Wholebody"] == 0
+    # Masks: each segmentation entity carries the class list (objects + hands, transparent background) itself.
     masks = read_chunks(targets["masks"])
-    rows = [c for c in masks if c.entity_path == f"{schema.pinhole_path(0, 0)}/segmentation" and "SegmentationImage:buffer" in c.to_record_batch().schema.names]
+    entity = schema.segmentation_path(0, 0)
+    context = [c for c in masks if c.entity_path == entity and "AnnotationContext:context" in c.to_record_batch().schema.names]
+    labels = {
+        item["class_description"]["info"]["label"]: item["class_id"]
+        for c in context for row in c.to_record_batch().column("AnnotationContext:context").to_pylist() for batch in row for item in batch
+    }  # fmt: skip
+    assert labels["RIGHT_HAND"] == 65 and labels["LEFT_HAND"] == 66 and labels["background"] == 255
+    rows = [c for c in masks if c.entity_path == entity and "SegmentationImage:buffer" in c.to_record_batch().schema.names]
     assert 0 < sum(c.num_rows for c in rows) <= 30 and max(c.num_rows for c in rows) <= 16  # small chunks: a frame fetches 16 masks
     # Hand meshes: one static triangle list, none on a frame row (the 0.44 viewer warned on per-chunk triangle lists).
     for side in ("left", "right"):

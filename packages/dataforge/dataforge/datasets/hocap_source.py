@@ -1,6 +1,6 @@
 """Typed HO-Cap archive boundary; no extracted tree is read or written."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Literal
@@ -13,7 +13,9 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from serde import coerce, serde
 
+from dataforge.archives import MemberReader
 from dataforge.clocks import frame_times
+from dataforge.depth_video import CODE_MAX
 from dataforge.hands import Side, coco133_from_coco_hands
 from dataforge.records import read_member
 
@@ -318,9 +320,7 @@ def read_labels(archive: ZipFile, key: str, scene: SequenceData, *, members: fro
 
 DEPTH_MAX_MM: int = 2000
 """HO-Cap clips depth at 2 m: the shipped uint16 PNGs never exceed 2000 (0 = no depth)."""
-DEPTH_CODE_MAX: int = 1023
-"""Largest 10-bit code of the depth video."""
-DEPTH_UNIT_MM: float = DEPTH_MAX_MM / DEPTH_CODE_MAX
+DEPTH_UNIT_MM: float = DEPTH_MAX_MM / CODE_MAX
 """Millimetres per depth-video code (1.955 mm): the 2 m range spread over the 10-bit codes."""
 
 DEPTH_CODE_LUT: UInt16[ndarray, "2001"] = np.rint(np.arange(DEPTH_MAX_MM + 1) / DEPTH_UNIT_MM).astype(np.uint16)
@@ -359,33 +359,40 @@ def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*f
     return np.take(DEPTH_CODE_LUT, depth_mm)
 
 
+def object_names(model_members: frozenset[str]) -> list[str]:
+    """The objects models.zip ships, one directory per textured mesh (``models/<id>/textured_mesh.obj``)."""
+    return [name.split("/")[-2] for name in model_members if name.endswith("/textured_mesh.obj")]
+
+
 def segmentation_classes(object_names: Sequence[str]) -> tuple[str, ...]:
     """Dataset-wide classes: every object of models.zip, sorted (HO-Cap's class index), then the two hands."""
     return (*sorted(object_names), *HAND_CLASSES)
 
 
-def mask_class_lut(object_ids: Sequence[str], classes: Sequence[str]) -> UInt8[ndarray, "256"]:
-    """Mask value -> class id (1 + dataset-wide index); background and unused values -> ``MASK_BACKGROUND``."""
+def mask_slots(object_ids: Sequence[str]) -> dict[int, str]:
+    """Mask value -> class name: 1-4 the sequence's objects in meta.yaml order, 5 the right hand, 6 the left hand."""
     if len(object_ids) > OBJECT_SLOTS:
         raise ValueError(f"{len(object_ids)} objects; HO-Cap masks have {OBJECT_SLOTS} object slots")
+    return {**dict(enumerate(object_ids, start=1)), **dict(zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True))}
+
+
+def mask_class_lut(slots: dict[int, str], classes: Sequence[str]) -> UInt8[ndarray, "256"]:
+    """Mask value -> class id (1 + dataset-wide index); background and unused values -> ``MASK_BACKGROUND``."""
     lut: UInt8[ndarray, "256"] = np.full(256, MASK_BACKGROUND, dtype=np.uint8)
-    for slot, name in [*enumerate(object_ids, start=1), *zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True)]:
+    for slot, name in slots.items():
         lut[slot] = 1 + classes.index(name)
     return lut
 
 
-def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], object_ids: Sequence[str], lut: UInt8[ndarray, "256"]) -> UInt8[ndarray, "h w"]:
+def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], slots: dict[int, str], lut: UInt8[ndarray, "256"]) -> UInt8[ndarray, "h w"]:
     """One shipped ``seg_mask`` as class ids, checked against the label file's own list of visible classes.
 
     Raises:
         ValueError: A value is no slot, or a present slot's class is missing from ``listed``.
     """
-    # Counting the 256 possible values is one linear pass; np.unique hashed every pixel and dominated the masks layer.
-    values: list[int] = (np.flatnonzero(np.bincount(mask.ravel(), minlength=256)[1:]) + 1).tolist()
-    slots: dict[int, str] = {
-        **dict(enumerate(object_ids, start=1)),
-        **dict(zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True)),
-    }
+    # A 256-bin histogram finds the values present in one pass, without widening the pixels (np.unique hashed every pixel).
+    histogram: Float32[ndarray, "256"] = cv2.calcHist([mask], [0], None, [256], [0, 256]).ravel()
+    values: list[int] = [value for value in np.flatnonzero(histogram).tolist() if value]
     unknown: list[int] = [value for value in values if value not in slots]
     if unknown:
         raise ValueError(f"mask values {unknown} are no slot (1-{OBJECT_SLOTS} objects, {OBJECT_SLOTS + 1}-{OBJECT_SLOTS + 2} hands)")
@@ -393,3 +400,26 @@ def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], object_ids:
     if unlisted:
         raise ValueError(f"mask classes {unlisted} are not in the label's class list {list(listed)}")
     return np.take(lut, mask)
+
+
+def read_masks(
+    labels: MemberReader, key: str, serial: str, count: int, *, members: frozenset[str], slots: dict[int, str], lut: UInt8[ndarray, "256"]
+) -> Iterator[tuple[int, UInt8[ndarray, "h w"]]]:
+    """Each label file's ``seg_mask`` of one camera, in class ids (``mask_classes``), with its frame index.
+
+    A missing label file is a missing frame, as for the hand labels (``read_labels``).
+
+    Raises:
+        ValueError: A mask that fails ``mask_classes``, naming its member.
+    """
+    for index in range(count):
+        member: str = f"{key}/{serial}/label_{index:06d}.npz"
+        if member not in members:
+            continue
+        with np.load(BytesIO(labels.read_member(member)), allow_pickle=False) as label:
+            mask: UInt8[ndarray, "h w"] = label["seg_mask"]
+            listed: list[str] = [str(name) for name in label["obj_class_names"]]
+        try:
+            yield index, mask_classes(mask, listed, slots, lut)
+        except ValueError as error:
+            raise ValueError(f"{member}: {error}") from None

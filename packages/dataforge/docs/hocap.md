@@ -148,8 +148,9 @@ The descriptors are repeated in `dataforge/depth_video.py` (source of truth: `pa
 `<pinhole>/segmentation`, drawn at 60 % opacity over the video. Mask values are fixed slots: 1–4 the
 sequence's objects in `meta.yaml` order, 5 the right hand, 6 the left hand, 0 background. Each slot maps to
 class `1 + index` in the dataset-wide list (models.zip's objects sorted, then `RIGHT_HAND`, `LEFT_HAND`), and
-background to 255, transparent. Base's root AnnotationContext carries these classes next to the COCO-133
-classes. Every mask is checked against its label's `obj_class_names`; a value outside the slots or a class the
+background to 255, transparent. Each segmentation entity carries these classes itself (a static
+AnnotationContext), so the layer draws over any base; the hands take dataforge's side colours (`hands.HAND_ALBEDO`),
+the same as their meshes. Every mask is checked against its label's `obj_class_names`; a value outside the slots or a class the
 label does not list fails the sequence. A missing label file is a missing row. Masks go in chunks of 16 frames:
 showing one frame fetches 16 masks, not the camera's whole sequence.
 
@@ -157,10 +158,11 @@ The hand meshes log their triangle list once, statically, and a Clear on frames 
 and `log_mesh_frames`); with the triangle list on one row per chunk, the 0.44 viewer warned
 `num_positions % 3 == 0` when it met a chunk's vertices before its triangles.
 
-All member reads go through `archives.ParallelZipReader`: `ZipFile.read` moves one shared file position under a lock,
-so the camera threads took turns reading the archive.
+The camera threads of `base`, `depth` and `masks` read through `archives.ParallelZipReader` (a `MemberReader` that
+reads with `os.pread`): `ZipFile.read` moves one shared file position under a lock, so threads reading one `ZipFile`
+take turns.
 
-The default blueprint keeps `exoego_blueprint`'s arrangement: the 3D world (tabs: the labelled scene, and the
+The default blueprint is `exoego_blueprint` with `more_strips`: the 3D world (tabs: the labelled scene, and the
 depth clouds without the videos) and the HoloLens on top, and the eight RealSense cameras in one row below, in
 three tabs: colour with 2D labels, depth, and segmentation.
 

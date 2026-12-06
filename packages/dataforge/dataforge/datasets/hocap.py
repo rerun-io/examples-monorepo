@@ -30,6 +30,7 @@ from dataforge.datasets.hocap_source import (
     SOURCE_REPO,
     SOURCE_REVISION,
     SequenceData,
+    object_names,
     read_sequence,
     segmentation_classes,
 )
@@ -185,15 +186,15 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 members=images.members,
             )
             # The label and model archives open here, so the fetch stage counts them; models.zip names the dataset's objects,
-            # whose sorted order is the segmentation class id (base's annotation context, the masks).
+            # whose sorted order gives the masks' class ids.
             archives: dict[str, str] = {paths.HAND_POSE_LAYER: "labels", paths.MASKS_LAYER: "labels"}
             for name in sorted({archives[layer] for layer in pending if layer in archives}):
                 self.archive(name)
             models: Archive = self.archive("models")
-            classes: tuple[str, ...] = segmentation_classes(sorted({name.split("/")[-2] for name in models.members if name.endswith("/textured_mesh.obj")}))
+            classes: tuple[str, ...] = segmentation_classes(object_names(models.members))
         self.timer.capture_s = scene.count / FRAME_RATE
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.reader, source, identity, self.timer, classes),
+            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.reader, source, identity, self.timer),
             paths.HAND_POSE_LAYER: lambda recording: write_hands(
                 recording, scene, self.archive("labels").handle, source, members=self.archive("labels").members
             ),
@@ -209,53 +210,52 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        """``exoego_blueprint``'s arrangement with the RealSense strip in three tabs: colour, depth and segmentation.
-
-        The 3D world and the HoloLens column fill the top; each strip is one row of the eight cameras, so a pane has about
-        the 4:3 shape of its image. The world has two tabs: the labelled scene, and the depth clouds without the videos.
-        """
-        depth: list[str] = [f"- {schema.depth_path(rig, 0)}" for rig in EXO_RIGS]
-        masks: list[str] = [f"- {schema.segmentation_path(rig, 0)}" for rig in EXO_RIGS]
+        """``exoego_blueprint`` with two world tabs (the labelled scene; the depth clouds without the videos) and the
+        RealSense row in three tabs: colour, depth and segmentation, one row of the eight cameras each."""
         bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(REALSENSE_WH[0])], y_range=[0.0, float(REALSENSE_WH[1])])
         world: rrb.Tabs = rrb.Tabs(
-            rrb.Spatial3DView(name="Tag 1 world", origin="/world", contents=[*world_contents(), *depth, *masks], eye_controls=SCENE_EYE),
+            rrb.Spatial3DView(name="Tag 1 world", origin="/world", contents=[*world_contents(), *image_layer_exclusions()], eye_controls=SCENE_EYE),
             rrb.Spatial3DView(
                 name="World + depth clouds",
                 origin="/world",
-                contents=[*world_contents(), *masks, *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
+                contents=[
+                    *world_contents(),
+                    *image_layer_exclusions(depth=False),
+                    *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
+                ],
                 eye_controls=SCENE_EYE,
             ),
             active_tab=0,
         )
-        colour: rrb.Horizontal = rrb.Horizontal(
-            *(blueprints.camera_view(f"RealSense {rig:02}", rig, 0, contents=[*pane_contents(rig), *depth, *masks]) for rig in EXO_RIGS),
-            name="Colour + 2D labels",
-        )
-        depth_strip: rrb.Horizontal = rrb.Horizontal(
-            *(
-                rrb.Spatial2DView(name=f"Depth {rig:02}", origin=schema.pinhole_path(rig, 0), contents=[f"+ {schema.depth_path(rig, 0)}"], visual_bounds=bounds)
-                for rig in EXO_RIGS
-            ),
-            name="Depth",
-        )
-        mask_strip: rrb.Horizontal = rrb.Horizontal(
-            *(
-                rrb.Spatial2DView(
-                    name=f"Segmentation {rig:02}",
-                    origin=schema.pinhole_path(rig, 0),
-                    contents=[f"+ {schema.video_path(rig, 0)}", f"+ {schema.segmentation_path(rig, 0)}"],
-                    visual_bounds=bounds,
-                )
-                for rig in EXO_RIGS
-            ),
-            name="Segmentation",
-        )
-        holo: rrb.Spatial2DView = blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=pane_contents(EGO_RIG))
-        shares: list[int] = list(blueprints.EXOEGO_SHARES)
-        return rrb.Blueprint(
-            rrb.Vertical(rrb.Horizontal(world, holo, column_shares=shares), rrb.Tabs(colour, depth_strip, mask_strip, active_tab=0), row_shares=shares),
-            blueprints.time_panel(),
-            collapse_panels=True,
+        return blueprints.exoego_blueprint(
+            world,
+            ego_panes=[blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=pane_contents(EGO_RIG))],
+            exo_panes=[
+                blueprints.camera_view(f"RealSense {rig:02}", rig, 0, contents=[*pane_contents(rig), *image_layer_exclusions()]) for rig in EXO_RIGS
+            ],
+            exo_name="Colour + 2D labels",
+            more_strips=[
+                (
+                    "Depth",
+                    [
+                        blueprints.camera_view(f"Depth {rig:02}", rig, 0, contents=[f"+ {schema.depth_path(rig, 0)}"], visual_bounds=bounds)
+                        for rig in EXO_RIGS
+                    ],
+                ),
+                (
+                    "Segmentation",
+                    [
+                        blueprints.camera_view(
+                            f"Segmentation {rig:02}",
+                            rig,
+                            0,
+                            contents=[f"+ {schema.video_path(rig, 0)}", f"+ {schema.segmentation_path(rig, 0)}"],
+                            visual_bounds=bounds,
+                        )
+                        for rig in EXO_RIGS
+                    ],
+                ),
+            ],
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
@@ -270,7 +270,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                     *world_contents(),
                     *no_meshes,
                     *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
-                    *(f"- {path(rig, 0)}" for rig in EXO_RIGS for path in (schema.depth_path, schema.segmentation_path)),
+                    *image_layer_exclusions(),
                 ],
                 eye_controls=SCENE_EYE,
             ),
@@ -289,6 +289,14 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
 def world_contents() -> list[str]:
     """Pixel measurements only belong in their source camera panes."""
     return ["+ /world/**", *(f"- {schema.coco133_uv_path(rig, 0)}" for rig in EXO_RIGS)]
+
+
+def image_layer_exclusions(*, depth: bool = True) -> list[str]:
+    """Rules that drop the RealSense masks and, unless ``depth`` is False, the depth (a view that is not their own pane)."""
+    return [
+        *(f"- {schema.depth_path(rig, 0)}" for rig in EXO_RIGS if depth),
+        *(f"- {schema.segmentation_path(rig, 0)}" for rig in EXO_RIGS),
+    ]
 
 
 def pane_contents(rig: int) -> list[str]:

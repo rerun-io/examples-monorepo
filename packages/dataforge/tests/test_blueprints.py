@@ -305,3 +305,18 @@ def test_the_preview_card_still_shows_the_preview_layer() -> None:
     scene, pane = blueprint_views(card)
     assert selects(view_rules(scene), preview.preview_path(schema.rig_path(0)))
     assert selects(view_rules(pane), preview.VIDEO)
+
+
+def test_exoego_more_strips_become_named_tabs_of_the_camera_row() -> None:
+    import rerun.blueprint as rrb
+
+    from dataforge.blueprints import camera_view, exoego_blueprint
+
+    world = rrb.Tabs(rrb.Spatial3DView(name="scene"), rrb.Spatial3DView(name="clouds"))
+    cameras = [camera_view(f"cam {rig}", rig, 0) for rig in range(3)]
+    depth = [camera_view(f"depth {rig}", rig, 0, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 64.0], y_range=[0.0, 48.0])) for rig in range(3)]
+    layout = exoego_blueprint(world, ego_panes=[camera_view("ego", 8, 0)], exo_panes=cameras, exo_name="Colour", more_strips=[("Depth", depth)])
+    top, strips = list(layout.root_container.contents)
+    assert isinstance(strips, rrb.Tabs) and [str(tab.name) for tab in strips.contents] == ["Colour", "Depth"]
+    assert all(isinstance(tab, rrb.Horizontal) and len(list(tab.contents)) == 3 for tab in strips.contents)
+    assert isinstance(top, rrb.Horizontal) and list(top.contents)[0] is world, "the world tabs fill the top left"

@@ -1,4 +1,4 @@
-"""DepthVideoStream layers: the descriptors rerun-canonical draws, and the 10-bit NVENC encode."""
+"""DepthVideoStream layers: the descriptors rerun-canonical draws, the chunked samples, and the 10-bit NVENC encode."""
 
 import struct
 from pathlib import Path
@@ -24,33 +24,42 @@ def test_static_components_use_the_canonical_viewer_descriptors() -> None:
     ]
 
 
-def test_ivf_frames_split_into_one_sample_each() -> None:
-    from dataforge.depth_video import split_ivf
-
-    header = b"DKIF" + bytes(28)
-    frames = [b"abc", b"", b"defgh"]
-    ivf = header + b"".join(struct.pack("<IQ", len(f), i) + f for i, f in enumerate(frames))
-    assert split_ivf(ivf) == frames
-
-
-def test_samples_land_on_both_timelines(tmp_path: Path) -> None:
+def test_samples_land_on_both_timelines_in_whole_gop_chunks(tmp_path: Path) -> None:
     from dataforge.depth_video import log_depth_video
 
     path = tmp_path / "depth.rrd"
     rec = rr.RecordingStream("dataforge_test")
     rec.save(path)
+    count = 450
     log_depth_video(
-        rec, "/world/rig_00/cam_00/pinhole/depth", [b"a", b"b"], times_ns=np.array([0, 33_333_333], np.int64),
-        frame_indices=np.array([4, 5], np.int64), meter=511.5, color_reference="/world/rig_00/cam_00/pinhole/video", chunk_frames=200,
+        rec, "/depth", [b"x"] * count, times_ns=np.arange(count, dtype=np.int64) * 33, frame_indices=np.arange(count, dtype=np.int64) + 4,
+        meter=511.5, color_reference=None, chunk_frames=200,
     )  # fmt: skip
     rec.disconnect()
-    rows = [
-        (t, f)
-        for chunk in rrc.RrdReader(path).store().stream()
-        if "DepthVideoStream:sample" in (batch := chunk.to_record_batch()).schema.names
-        for t, f in zip(batch.column("video_time").cast("int64").to_pylist(), batch.column("frame_index").to_pylist(), strict=True)
-    ]
-    assert rows == [(0, 4), (33_333_333, 5)]
+    chunks = [b for c in rrc.RrdReader(path).store().stream() if "DepthVideoStream:sample" in (b := c.to_record_batch()).schema.names]
+    assert [b.num_rows for b in chunks] == [200, 200, 50]
+    rows = [(t, f) for b in chunks for t, f in zip(b.column("video_time").cast("int64").to_pylist(), b.column("frame_index").to_pylist(), strict=True)]
+    assert rows[:2] == [(0, 4), (33, 5)] and rows[-1] == (449 * 33, 453)
+
+
+@pytest.mark.parametrize(
+    ("times", "meter", "reference", "message"),
+    [([0, 33], 0.0, None, "meter"), ([33, 0], 511.5, None, "decrease"), ([0, 33], 511.5, "", "color_reference")],
+)
+def test_samples_the_viewer_cannot_draw_are_refused(times: list[int], meter: float, reference: str | None, message: str) -> None:
+    from dataforge.depth_video import log_depth_video
+
+    with pytest.raises(ValueError, match=message):
+        log_depth_video(
+            rr.RecordingStream("dataforge_test"), "/depth", [b"a", b"b"], times_ns=np.array(times, np.int64),
+            frame_indices=np.arange(2, dtype=np.int64), meter=meter, color_reference=reference, chunk_frames=200,
+        )  # fmt: skip
+
+
+def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
+    """An IVF stream of ``samples``, for decoding the encoder's output."""
+    header: bytes = b"DKIF" + struct.pack("<HH4sHHIIII", 0, 32, b"AV01", width, height, 30, 1, len(samples), 0)
+    return header + b"".join(struct.pack("<IQ", len(sample), index) + sample for index, sample in enumerate(samples))
 
 
 @pytest.mark.integration
@@ -59,12 +68,12 @@ def test_nvenc_qp16_keeps_ten_bit_codes_within_a_few_units(nvenc_ffmpeg: Path) -
 
     import av
 
-    from dataforge.depth_video import encode_depth_av1, join_ivf
+    from dataforge.depth_video import encode_depth_av1
 
     y, x = np.mgrid[0:240, 0:320]
     codes: UInt16[ndarray, "n h w"] = np.stack([(200 + 2 * x + y + 9 * k) % 1024 for k in range(12)]).astype(np.uint16)
     codes[:, :32, :32] = 0  # a hole
-    samples = encode_depth_av1(lambda: iter(codes), count=len(codes), width=320, height=240, qp=16, gop=10)
+    samples = encode_depth_av1(list(codes), qp=16, gop=10)
     assert len(samples) == len(codes)
     with av.open(io.BytesIO(join_ivf(samples, 240, 320)), mode="r", format="ivf") as container:
         decoded = np.stack([frame.to_ndarray(format="gray10le") for frame in container.decode(video=0)])
@@ -73,17 +82,8 @@ def test_nvenc_qp16_keeps_ten_bit_codes_within_a_few_units(nvenc_ffmpeg: Path) -
     assert np.median(error) <= 2 and np.percentile(error, 99) <= 16, (np.median(error), np.percentile(error, 99))
 
 
-def test_samples_are_chunked_in_whole_gops(tmp_path: Path) -> None:
-    from dataforge.depth_video import log_depth_video
+def test_codes_beyond_ten_bits_are_refused_before_encoding() -> None:
+    from dataforge.depth_video import encode_depth_av1
 
-    path = tmp_path / "depth.rrd"
-    rec = rr.RecordingStream("dataforge_test")
-    rec.save(path)
-    count = 450
-    log_depth_video(
-        rec, "/depth", [b"x"] * count, times_ns=np.arange(count, dtype=np.int64), frame_indices=np.arange(count, dtype=np.int64),
-        meter=511.5, color_reference=None, chunk_frames=200,
-    )  # fmt: skip
-    rec.disconnect()
-    rows = [c.num_rows for c in rrc.RrdReader(path).store().stream() if "DepthVideoStream:sample" in c.to_record_batch().schema.names]
-    assert rows == [200, 200, 50]
+    with pytest.raises(ValueError, match="1024"):
+        encode_depth_av1([np.full((48, 64), 1024, np.uint16)], qp=16, gop=10)

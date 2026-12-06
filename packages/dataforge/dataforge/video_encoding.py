@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
@@ -326,6 +326,66 @@ def run_nvenc(run: Callable[[tuple[int, ...]], subprocess.CompletedProcess[str]]
         time.sleep(delay)
     with nvenc_slot(slots) as fds:
         return run(fds)
+
+
+def split_ivf(ivf: bytes) -> list[bytes]:
+    """The frames of an IVF stream, in order: one AV1 temporal unit (a ``VideoStream`` sample) each.
+
+    Raises:
+        ValueError: The bytes are not an IVF stream.
+    """
+    if ivf[:4] != b"DKIF":
+        raise ValueError("not an IVF stream (no DKIF signature)")
+    frames: list[bytes] = []
+    position: int = int.from_bytes(ivf[6:8], "little")  # the header length
+    while position < len(ivf):
+        size: int = int.from_bytes(ivf[position : position + 4], "little")
+        frames.append(ivf[position + 12 : position + 12 + size])
+        position += 12 + size
+    return frames
+
+
+def encode_raw_to_ivf(command: Sequence[str], frames: Callable[[], Iterator[bytes]], *, count: int, label: str) -> list[bytes]:
+    """Pipe raw frames into an NVENC ffmpeg that writes IVF, in a shared slot, and return its samples.
+
+    ``command`` is the ffmpeg command line without its output path; ``frames`` is called once per attempt (``run_nvenc``
+    retries an encode a busy driver refused) and its generator is closed if ffmpeg stops reading. ffmpeg's messages go to
+    a file: a pipe nobody reads while frames are written could fill and block it.
+
+    Raises:
+        RuntimeError: ffmpeg fails, or writes another number of frames than ``count``.
+    """
+    with work_dir("ivf-") as work:
+        output: Path = work / "out.ivf"
+        log_path: Path = work / "ffmpeg.log"
+
+        def encode(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
+            source: Iterator[bytes] = frames()
+            with (
+                log_path.open("w+b") as log,
+                # Popen's own exit closes stdin and waits, so ffmpeg is reaped however the frames end.
+                subprocess.Popen([*command, str(output)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, pass_fds=fds) as ffmpeg,
+            ):
+                assert ffmpeg.stdin is not None
+                try:
+                    for frame in source:
+                        ffmpeg.stdin.write(frame)
+                except BrokenPipeError:
+                    pass  # ffmpeg exited early: its exit status and messages, read below, say why
+                finally:
+                    if isinstance(source, Generator):
+                        source.close()
+                    with contextlib.suppress(BrokenPipeError):
+                        ffmpeg.stdin.close()
+            return subprocess.CompletedProcess(command, ffmpeg.returncode, stderr=log_path.read_text(errors="replace"))
+
+        result: subprocess.CompletedProcess[str] = run_nvenc(encode)
+        if result.returncode != 0:
+            raise RuntimeError(f"{label}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
+        samples: list[bytes] = split_ivf(output.read_bytes())
+    if len(samples) != count:
+        raise RuntimeError(f"{label}: the encoder wrote {len(samples)} frames for {count}")
+    return samples
 
 
 NVENC_PRESET: str = "p4"

@@ -146,10 +146,10 @@ def test_parallel_member_reads_match_zipfile_and_check_the_crc(tmp_path: Path) -
             out.writestr(name, data, compress_type=zipfile.ZIP_STORED if i % 2 else zipfile.ZIP_DEFLATED)
     with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader:
         with ThreadPoolExecutor(8) as pool:
-            read = dict(zip(payloads, pool.map(reader.read, payloads), strict=True))
+            read = dict(zip(payloads, pool.map(reader.read_member, payloads), strict=True))
         assert read == payloads
         with pytest.raises(KeyError):
-            reader.read("missing.png")
+            reader.read_member("missing.png")
     # A flipped byte in a stored member's data fails its CRC.
     raw = bytearray(path.read_bytes())
     with zipfile.ZipFile(path) as archive:
@@ -158,4 +158,4 @@ def test_parallel_member_reads_match_zipfile_and_check_the_crc(tmp_path: Path) -
     raw[data_start + 10] ^= 0xFF
     path.write_bytes(bytes(raw))
     with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader, pytest.raises(ValueError, match="CRC"):
-        reader.read("seq/cam/frame_001.png")
+        reader.read_member("seq/cam/frame_001.png")
