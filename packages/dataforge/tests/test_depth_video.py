@@ -64,7 +64,7 @@ def test_nvenc_qp16_keeps_ten_bit_codes_within_a_few_units(nvenc_ffmpeg: Path) -
     y, x = np.mgrid[0:240, 0:320]
     codes: UInt16[ndarray, "n h w"] = np.stack([(200 + 2 * x + y + 9 * k) % 1024 for k in range(12)]).astype(np.uint16)
     codes[:, :32, :32] = 0  # a hole
-    samples = encode_depth_av1(codes, qp=16, gop=10)
+    samples = encode_depth_av1(lambda: iter(codes), count=len(codes), width=320, height=240, qp=16, gop=10)
     assert len(samples) == len(codes)
     with av.open(io.BytesIO(join_ivf(samples, 240, 320)), mode="r", format="ivf") as container:
         decoded = np.stack([frame.to_ndarray(format="gray10le") for frame in container.decode(video=0)])

@@ -323,6 +323,9 @@ DEPTH_CODE_MAX: int = 1023
 DEPTH_UNIT_MM: float = DEPTH_MAX_MM / DEPTH_CODE_MAX
 """Millimetres per depth-video code (1.955 mm): the 2 m range spread over the 10-bit codes."""
 
+DEPTH_CODE_LUT: UInt16[ndarray, "2001"] = np.rint(np.arange(DEPTH_MAX_MM + 1) / DEPTH_UNIT_MM).astype(np.uint16)
+"""Millimetres -> code, rounded to the nearest code."""
+
 HAND_CLASSES: tuple[str, str] = ("RIGHT_HAND", "LEFT_HAND")
 """The two hand classes, after the objects, as in HO-Cap's label class lists."""
 OBJECT_SLOTS: int = 4
@@ -343,7 +346,7 @@ def decode_depth_png(data: bytes) -> UInt16[ndarray, "h w"]:
     return image
 
 
-def depth_codes(depth_mm: UInt16[ndarray, "n h w"]) -> UInt16[ndarray, "n h w"]:
+def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*frames h w"]:
     """Shipped millimetres as 10-bit codes of ``DEPTH_UNIT_MM``; 0 (no depth) stays 0.
 
     Raises:
@@ -352,7 +355,8 @@ def depth_codes(depth_mm: UInt16[ndarray, "n h w"]) -> UInt16[ndarray, "n h w"]:
     deepest: int = int(depth_mm.max(initial=0))
     if deepest > DEPTH_MAX_MM:
         raise ValueError(f"depth reaches {deepest} mm; HO-Cap clips at {DEPTH_MAX_MM} mm")
-    return np.rint(depth_mm / DEPTH_UNIT_MM).astype(np.uint16)
+    # A table of the 2,001 possible values: float64 divide-and-round over every pixel cost more than decode and encode together.
+    return np.take(DEPTH_CODE_LUT, depth_mm)
 
 
 def segmentation_classes(object_names: Sequence[str]) -> tuple[str, ...]:
@@ -376,7 +380,8 @@ def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], object_ids:
     Raises:
         ValueError: A value is no slot, or a present slot's class is missing from ``listed``.
     """
-    values: list[int] = [value for value in np.unique(mask).tolist() if value]
+    # Counting the 256 possible values is one linear pass; np.unique hashed every pixel and dominated the masks layer.
+    values: list[int] = (np.flatnonzero(np.bincount(mask.ravel(), minlength=256)[1:]) + 1).tolist()
     slots: dict[int, str] = {
         **dict(enumerate(object_ids, start=1)),
         **dict(zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True)),
@@ -387,4 +392,4 @@ def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], object_ids:
     unlisted: list[str] = [slots[value] for value in values if slots[value] not in listed]
     if unlisted:
         raise ValueError(f"mask classes {unlisted} are not in the label's class list {list(listed)}")
-    return lut[mask]
+    return np.take(lut, mask)

@@ -8,6 +8,7 @@ re-lock drops pixi's conda source records, prefix-dev/pixi#7215). Both go once `
 
 import struct
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import rerun as rr
@@ -85,37 +86,55 @@ def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
     return header + b"".join(struct.pack("<IQ", len(sample), index) + sample for index, sample in enumerate(samples))
 
 
-def encode_depth_av1(codes: UInt16[ndarray, "n h w"], *, qp: int, gop: int) -> list[bytes]:
+def encode_depth_av1(frames: Callable[[], Iterator[UInt16[ndarray, "h w"]]], *, count: int, width: int, height: int, qp: int, gop: int) -> list[bytes]:
     """10-bit codes as AV1 NVENC at constant QP, no B-frames: one sample per frame, the codes in luma, flat chroma.
 
+    Frames stream into the encoder one at a time, so memory stays at one frame per camera whatever the sequence length.
+    ``frames`` is called again if the encoder has to retry for a free NVENC session.
+
     Raises:
-        ValueError: A code exceeds 10 bits.
-        RuntimeError: The encoder fails or returns another sample count.
+        ValueError: A code exceeds 10 bits, or a frame has another size.
+        RuntimeError: The encoder fails or returns another sample count than ``count``.
     """
-    count, height, width = codes.shape
-    if int(codes.max(initial=0)) > 1023:
-        raise ValueError(f"depth codes reach {int(codes.max())}; the video holds 10 bits")
     ffmpeg = resolve_ffmpeg()
     require_av1_nvenc(ffmpeg)
     chroma: bytes = (b"\x00\x02" * (height // 2 * width // 2)) * 2  # 512 = neutral 10-bit chroma, little-endian
-    frames: bytes = b"".join(frame.astype("<u2").tobytes() + chroma for frame in codes)
     command: list[str] = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-color_range", "pc",
         "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0", "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-preset", NVENC_PRESET,
         "-g", str(gop), "-bf", "0", "-rc", "constqp", "-qp", str(qp), "-color_range", "pc", "-f", "ivf", "-y",
     ]  # fmt: skip
 
-    def encode(fds: tuple[int, ...], target: Path) -> subprocess.CompletedProcess[str]:
-        # Bytes in, text stderr out: run_nvenc reads stderr as text to spot session-limit failures.
-        ran: subprocess.CompletedProcess[bytes] = subprocess.run([*command, str(target)], input=frames, pass_fds=fds, capture_output=True, check=False)
-        return subprocess.CompletedProcess(ran.args, ran.returncode, "", ran.stderr.decode(errors="replace"))
+    def encode(fds: tuple[int, ...], work: Path) -> subprocess.CompletedProcess[str]:
+        # stderr goes to a file: a pipe nobody reads while frames are written could fill and block the encoder.
+        with (work / "stderr.txt").open("w+b") as stderr:
+            process: subprocess.Popen[bytes] = subprocess.Popen(
+                [*command, str(work / "depth.ivf")], stdin=subprocess.PIPE, stderr=stderr, pass_fds=fds
+            )
+            assert process.stdin is not None
+            try:
+                for frame in frames():
+                    if frame.shape != (height, width):
+                        raise ValueError(f"depth frame {frame.shape}, expected {(height, width)}")
+                    if int(frame.max(initial=0)) > 1023:
+                        raise ValueError(f"depth codes reach {int(frame.max())}; the video holds 10 bits")
+                    process.stdin.write(frame.astype("<u2", copy=False).tobytes())
+                    process.stdin.write(chroma)
+                process.stdin.close()
+            except BrokenPipeError:
+                pass  # the encoder exited early; its return code and stderr say why
+            finally:
+                if not process.stdin.closed:
+                    process.stdin.close()
+                returncode: int = process.wait()
+            stderr.seek(0)
+            return subprocess.CompletedProcess(command, returncode, "", stderr.read().decode(errors="replace"))
 
     with work_dir("depth-") as work:
-        target: Path = work / "depth.ivf"
-        result: subprocess.CompletedProcess[str] = run_nvenc(lambda fds: encode(fds, target))
+        result: subprocess.CompletedProcess[str] = run_nvenc(lambda fds: encode(fds, work))
         if result.returncode:
             raise RuntimeError(f"av1_nvenc depth encode failed: {result.stderr[-2000:]}")
-        samples: list[bytes] = split_ivf(target.read_bytes())
+        samples: list[bytes] = split_ivf((work / "depth.ivf").read_bytes())
     if len(samples) != count:
         raise RuntimeError(f"av1_nvenc returned {len(samples)} samples for {count} frames")
     return samples

@@ -1,7 +1,7 @@
 """HO-Cap layer writers using the shared hand, object, mesh and video writers."""
 
 import colorsys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
@@ -57,8 +57,10 @@ DEPTH_QP: int = 16
 """Constant QP of the depth video: about 9x smaller than the shipped PNGs, median error under a code (2 mm)."""
 DEPTH_GOP: int = 10
 """Keyframe interval of the depth video: a seek decodes at most 10 frames."""
-DEPTH_WORKERS: int = 4
-"""Cameras decoded and encoded at once; bounds memory to four cameras' codes (a 2,457-frame sequence: 1.5 GB each)."""
+DEPTH_WORKERS: int = 8
+"""Cameras decoded and encoded at once: all eight. Frames stream into the encoder, so memory is a frame per camera."""
+MASK_WORKERS: int = 8
+"""Cameras whose label files are read at once: one per RealSense camera."""
 MASK_OPACITY: float = 0.6
 """Segmentation drawn over the camera image, which stays visible."""
 
@@ -170,10 +172,12 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Zip
     """
 
     def encode(camera: HocapCamera) -> list[bytes]:
-        depth_mm: UInt16[ndarray, "n h w"] = np.stack(
-            [decode_depth_png(subject.read(f"{key}/{camera.serial}/depth_{index:06d}.png")) for index in range(scene.count)]
-        )
-        return encode_depth_av1(depth_codes(depth_mm), qp=DEPTH_QP, gop=DEPTH_GOP)
+        def frames() -> Iterator[UInt16[ndarray, "h w"]]:
+            for index in range(scene.count):
+                yield depth_codes(decode_depth_png(subject.read(f"{key}/{camera.serial}/depth_{index:06d}.png")))
+
+        size = scene.meta.realsense  # the depth is registered to the colour image, so it has its size
+        return encode_depth_av1(frames, count=scene.count, width=size.width, height=size.height, qp=DEPTH_QP, gop=DEPTH_GOP)
 
     with ThreadPoolExecutor(max_workers=DEPTH_WORKERS) as pool:
         for camera, samples in zip(scene.exo, pool.map(encode, scene.exo), strict=True):
@@ -197,11 +201,11 @@ def write_masks(
     meshes, so no smaller exact version exists.
     """
     lut: UInt8[ndarray, "256"] = mask_class_lut(scene.meta.object_ids, classes)
-    for camera in scene.exo:
+
+    def read(camera: HocapCamera) -> tuple[list[int], list[bytes], tuple[int, int]]:
         rows: list[int] = []
         buffers: list[bytes] = []
-        height: int = 0
-        width: int = 0
+        shape: tuple[int, int] = (0, 0)
         for index in range(scene.count):
             member: str = f"{key}/{camera.serial}/label_{index:06d}.npz"
             if member not in members:
@@ -213,21 +217,26 @@ def write_masks(
                 classified: UInt8[ndarray, "h w"] = mask_classes(mask, listed, scene.meta.object_ids, lut)
             except ValueError as error:
                 raise ValueError(f"{member}: {error}") from None
-            height, width = classified.shape
+            shape = classified.shape
             rows.append(index)
             buffers.append(classified.tobytes())
-        if not rows:
-            continue
-        entity: str = schema.segmentation_path(camera.rig, 0)
-        selected: Int64[ndarray, "m"] = np.asarray(rows, dtype=np.int64)
-        rr.log(entity, rr.SegmentationImage.from_fields(opacity=MASK_OPACITY), static=True, recording=recording)
-        image_format = rr.components.ImageFormat(width, height, channel_datatype=rr.encodings.ChannelDatatype.U8)
-        rr.send_columns(
-            entity,
-            indexes=[time_column(scene.times_ns[selected]), frame_index_column(scene.frame_indices[selected])],
-            columns=rr.SegmentationImage.columns(buffer=buffers, format=[image_format] * len(buffers)),
-            recording=recording,
-        )
+        return rows, buffers, shape
+
+    # Each label is inflated twice (labels.zip, then the npz's own zip); zlib releases the GIL, so cameras read in parallel.
+    with ThreadPoolExecutor(max_workers=MASK_WORKERS) as pool:
+        for camera, (rows, buffers, (height, width)) in zip(scene.exo, pool.map(read, scene.exo), strict=True):
+            if not rows:
+                continue
+            entity: str = schema.segmentation_path(camera.rig, 0)
+            selected: Int64[ndarray, "m"] = np.asarray(rows, dtype=np.int64)
+            rr.log(entity, rr.SegmentationImage.from_fields(opacity=MASK_OPACITY), static=True, recording=recording)
+            image_format = rr.components.ImageFormat(width, height, channel_datatype=rr.encodings.ChannelDatatype.U8)
+            rr.send_columns(
+                entity,
+                indexes=[time_column(scene.times_ns[selected]), frame_index_column(scene.frame_indices[selected])],
+                columns=rr.SegmentationImage.columns(buffer=buffers, format=[image_format] * len(buffers)),
+                recording=recording,
+            )
 
 
 def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: ZipFile, key: str, *, members: frozenset[str]) -> None:
