@@ -266,14 +266,22 @@ def without_preview(layout: rrb.Blueprint) -> rrb.Blueprint:
     return layout
 
 
+def card_view_rules(card: rrb.Blueprint, camera: PreviewCamera) -> list[list[str]]:
+    """Each card view's content rules; the 2D pane's are moved to the preview camera's pinhole, whose children it draws."""
+    rules: list[list[str]] = []
+    for card_view in blueprint_views(card):
+        view: list[str] = view_rules(card_view)
+        if isinstance(card_view, rrb.Spatial2DView):
+            pane: str = str(card_view.origin)
+            view = [rule.replace(pane, camera.pinhole) for rule in view]
+        rules.append(view)
+    return rules
+
+
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
     selected: set[str] = set()
-    for card_view in blueprint_views(card):
-        rules: list[str] = view_rules(card_view)
-        if isinstance(card_view, rrb.Spatial2DView):  # the pane's 2D children come from the preview camera's pinhole
-            pane: str = str(card_view.origin)
-            rules = [rule.replace(pane, camera.pinhole) for rule in rules]
+    for rules in card_view_rules(card, camera):
         selected |= {str(chunk.entity_path) for chunk in LazyChunkStream.from_iter(chunks).filter(content=rules).to_chunks()}
     ancestors: set[str] = {"/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)}
     return {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
@@ -551,13 +559,15 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
         raise FileExistsError(f"refusing to write {target}: it exists")
     statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
     camera = camera or segment_camera(statics)
-    others: set[str] = {str(c.entity_path) for c in statics if str(c.entity_path).endswith("/pinhole/video")} - {camera.video}
-    segment_chunks: list[Chunk] = read_segment(files, content=["+ /**", *(f"- {video}/**" for video in sorted(others))])  # one video, not all
+    # Read only what the card shows, plus the camera's video: the files also hold layers no card draws (HO-Cap's depth video,
+    # masks and hand meshes: 3.2 GB in memory per segment, of which the card used 4 MB, and 16 builds at once).
+    shown: list[Chunk] = [chunk for rules in card_view_rules(card, camera) for chunk in read_segment(files, content=rules)]
+    selected: set[str] = card_entities(shown, card, camera)
+    segment_chunks: list[Chunk] = read_segment(files, content=[f"+ {path}" for path in sorted(selected | {camera.video})])
     video: CatalogVideo = camera_video(segment_chunks, camera)
     lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
-    selected: set[str] = card_entities(segment_chunks, card, camera)
     source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
     seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
     for chunk in source:
