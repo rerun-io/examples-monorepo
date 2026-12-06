@@ -80,9 +80,9 @@ Paths are zip members, after the zip's name.
 | ✅ | `subject_<N>.zip: <seq>/meta.yaml` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Capture and episode properties: subject, object IDs, task integer, sides, counts; selects extrinsics and cameras |
 | ✅ | `subject_<N>.zip: <seq>/<serial>/color_*.jpg`, 8 RealSense, 640×480 | 30 Hz, inferred | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00..07/cam_00/pinhole/video`, serial-sorted |
 | ✅ | `subject_<N>.zip: <seq>/hololens_kv5h72/color_*.jpg`, 1280×720 | 30 Hz, same index | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_08/cam_00/pinhole/video` |
-| ❌ | `subject_<N>.zip: <seq>/<serial>/depth_*.png` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`EncodedDepthImage`* | Depth deferred: uint16 mm, zero invalid, colour-registered |
+| ✅ | `subject_<N>.zip: <seq>/<serial>/depth_*.png` | 30 Hz, same index | depth | <img src="media/icons/view_2d.svg" width="14" alt="2D"> <img src="media/icons/view_3d.svg" width="14" alt="3D"> `DepthVideoStream` (custom) | `<pinhole>/depth`: 10-bit AV1 NVENC qp 16, 1.955 mm codes up to the 2 m clip, coloured in 3D by that camera's video |
 | ✅ | `calibration.zip: intrinsics/<serial>.yaml: color`, also `hololens_kv5h72.yaml` | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | Colour pinholes and source resolution on each `cam_00/pinhole`; the shipped pixels match the undistorted pinhole |
-| ❌ | Intrinsics `coeffs`, `depth`, `depth2color` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`PinholeWithDistortion`* (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Distortion would worsen the label fit; depth calibration waits for depth |
+| ❌ | Intrinsics `coeffs`, `depth`, `depth2color` | static | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`PinholeWithDistortion`* (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Distortion would worsen the label fit; the depth PNGs are already registered to the colour camera, so `depth` and `depth2color` describe the raw sensor and nothing reads them |
 | ⚠️ | `calibration.zip: extrinsics/extrinsics_<date>.yaml` | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `inv(tag_1) @ master_T_cam` on each RealSense camera; `tag_0` not used |
 | ✅ | `calibration.zip: mano/subject_<N>.yaml` | static | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | Betas at `/world/gt/hands/<side>/mano`, shared by both hands |
 | ✅ | `poses.zip: <seq>/poses_pv.npy` | 30 Hz, same index | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_08` world-from-PV; repeated rows kept; invalid rows NaN, no carry-forward |
@@ -92,8 +92,8 @@ Paths are zip members, after the zip's name.
 | ✅ | `labels.zip: <seq>/<serial>/label_*.npz: hand_joints_3d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`; camera-to-world transform from an available camera per index |
 | ✅ | Same label: `hand_joints_2d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv` on the 8 RealSense cameras; no HoloLens 2D labels are invented |
 | ❌ | Same label: `cam_K`, `obj_poses` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Copies of the calibration and the object poses, in camera frame |
-| ❌ | Same label: `seg_mask` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`SegmentationImage`* | Segmentation deferred |
-| ❌ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`AnnotationContext`* | Class lists of the masks, deferred with them; object identities come from `meta.yaml` |
+| ✅ | Same label: `seg_mask` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `SegmentationImage` | `<pinhole>/segmentation` at 640×480 (renderings of the fitted meshes: no smaller exact mask exists), dataset-wide class ids |
+| ⚠️ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | One dataset-wide context instead: models.zip's 64 objects sorted, then the hands; each label's names check its mask |
 | ✅ | `models.zip: <id>/textured_mesh.obj`, `textured_mesh.mtl`, `textured_mesh_0.png` | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>/mesh`: GLB built in memory from OBJ, MTL and PNG; confidence on the mesh entity |
 | ❌ | `models.zip: <id>/cleaned_mesh_{10000,2000}.obj` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Asset3D`* | Untextured copies; the textured mesh is used |
 
@@ -118,7 +118,7 @@ not define the clock.
 
 ## Layers and entities
 
-Layers are `base`, `hand_pose`, `hand_mesh`, `object_pose`, `object_mesh`.
+Layers are `base`, `hand_pose`, `hand_mesh`, `object_pose`, `object_mesh`, `depth`, `masks`.
 They share `hocap__<subject>__<sequence>` recording IDs. Annotation layers suppress
 automatic recording properties. Base owns the root COCO AnnotationContext and
 right-handed Z-up world coordinates. Eight world-anchored exo rigs have one
@@ -132,6 +132,26 @@ remain enabled. There is no CPU fallback. Full image-index and pose counts must
 match metadata before the optional test-only `frame_limit` selects a prefix.
 Limited outputs go under `<output_root>/preview-first<N>/`, separate from full
 recordings. Archives and member indexes are opened once per dataset instance.
+
+**Depth** (`depth` layer): each RealSense camera's shipped depth PNGs (uint16 mm, 0 = none, at most 2000)
+become `DepthVideoStream` at `<pinhole>/depth`: codes `round(mm / 1.955)` in the luma of 10-bit AV1 NVENC
+(constant QP 16, GOP 10, no B-frames, one sample per frame), `meter = 511.5`, and `color_reference` naming
+`<pinhole>/video`, so rerun-canonical colours the 3D cloud with that camera's frame. qp 16 stores about 11 % of
+the PNG bytes (about 60 MB per sequence) with a median error under one code. Frames stream into the encoder one
+at a time, all 8 cameras at once. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
+The descriptors are repeated in `dataforge/depth_video.py` (source of truth: `packages/depth-video-viewer`).
+
+**Masks** (`masks` layer): each label file's `seg_mask` becomes a `SegmentationImage` at
+`<pinhole>/segmentation`, drawn at 60 % opacity over the video. Mask values are fixed slots: 1–4 the
+sequence's objects in `meta.yaml` order, 5 the right hand, 6 the left hand, 0 background. Each slot maps to
+class `1 + index` in the dataset-wide list (models.zip's objects sorted, then `RIGHT_HAND`, `LEFT_HAND`), and
+background to 255, transparent. Base's root AnnotationContext carries these classes next to the COCO-133
+classes. Every mask is checked against its label's `obj_class_names`; a value outside the slots or a class the
+label does not list fails the sequence. A missing label file is a missing row.
+
+The default blueprint keeps `exoego_blueprint`'s arrangement: the 3D world (tabs: the labelled scene, and the
+depth clouds without the videos) and the HoloLens on top, and the eight RealSense cameras in one row below, in
+three tabs: colour with 2D labels, depth, and segmentation.
 
 2D is measured only: eight RealSense `<pinhole>/coco133_uv` tracks from the shipped
 `hand_joints_2d`. HO-Cap has no `projections` layer and no HoloLens 2D.
