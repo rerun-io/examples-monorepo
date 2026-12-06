@@ -26,7 +26,7 @@ SEGMENT_B: str = "selfcap__2025-12-21__1dbe8c49__ep002"
 SESSION_A: str = "2025-12-20__25aeb66a"
 SESSION_B: str = "2025-12-21__1dbe8c49"
 SEGMENT_A2: str = f"selfcap__{SESSION_A}__ep002"
-ONE_PROCESS_TASKS: dict[str, str] = {"soma-xlo": "--segment", "selfcap-preview": "--segment-ids"}
+ONE_PROCESS_TASKS: dict[str, str] = {"soma-xlo": "--segment", "dataforge-preview": "--sequences"}
 """Tasks with one process for every segment, and the flag that lists the segments."""
 
 
@@ -160,12 +160,14 @@ def fake_swap(pipeline: FakePipeline, _: dict[str, str], arguments: list[str], _
 def fake_one_process(task: str) -> Callable[[FakePipeline, dict[str, str], list[str], str, Path], int]:
     """One process for every segment: a segment named in ``failing`` gets no file, and its reason ends the log."""
 
-    def write(pipeline: FakePipeline, _: dict[str, str], arguments: list[str], __: str, log_path: Path) -> int:
+    def write(pipeline: FakePipeline, env: dict[str, str], arguments: list[str], __: str, log_path: Path) -> int:
         failures: dict[str, str] = pipeline.failing.get(task, {})
         start: int = arguments.index(ONE_PROCESS_TASKS[task]) + 1
-        for name in arguments[start : arguments.index("--workers") if "--workers" in arguments else None]:
+        # dataforge-preview writes under its output root; the others name their output directory.
+        output: Path = Path(env["DATAFORGE_OUTPUT_ROOT"]) / "preview" if "DATAFORGE_OUTPUT_ROOT" in env else flag_value(arguments, "--output-dir")
+        for name in arguments[start : arguments.index("--workers") if "--workers" in arguments[start:] else None]:
             if name not in failures:
-                touch(flag_value(arguments, "--output-dir") / f"{name}.rrd")
+                touch(output / f"{name}.rrd")
         log_path.write_text("\n".join(["some progress", *failures.values()]) + "\n")
         return 1 if failures else 0
 
@@ -185,7 +187,7 @@ WRITERS: dict[str, Callable[[FakePipeline, dict[str, str], list[str], str, Path]
     "selfcap-keypoints": fake_one_file,
     "soma-batch": fake_soma,
     "soma-xlo": fake_one_process("soma-xlo"),
-    "selfcap-preview": fake_one_process("selfcap-preview"),
+    "dataforge-preview": fake_one_process("dataforge-preview"),
     "dataforge-publish-blueprints": fake_nothing,
 }
 
@@ -337,7 +339,7 @@ def test_a_raw_root_run_gives_every_step_its_exact_command_in_order(config: Conf
         ({}, swap("soma", f"{root}/soma/{DATASET}/{a}/{a}.rrd", f"{root}/soma/{DATASET}/{b}/{b}.rrd")),
         ({}, pixi("selfcap-soma", "soma-xlo", "--soma-dir", f"{root}/soma", "--dataset", DATASET, "--assets", assets, "--output-dir", f"{root}/soma_xlo", "--segment", a, b)),
         ({}, swap("soma_xlo", f"{root}/soma_xlo/{a}.rrd", f"{root}/soma_xlo/{b}.rrd")),
-        ({}, pixi("selfcap-curate", "selfcap-preview", *source, "--output-dir", f"{root}/preview", "--segment-ids", a, b, "--workers", "3")),
+        ({"DATAFORGE_OUTPUT_ROOT": str(root)}, pixi("dataforge", "dataforge-preview", *catalog, "--workers", "3", "selfcap", "--sequences", a, b)),
         ({}, swap("preview", f"{root}/preview/{a}.rrd", f"{root}/preview/{b}.rrd")),
         ({}, publish()),
     ]
@@ -410,7 +412,7 @@ def test_a_segment_that_fails_calibrate_is_logged_gets_no_further_step_and_is_ab
     assert (root / "logs" / f"calib-{SEGMENT_B}.log").read_text() == "some progress\nValueError: no head track\n"
     for later in ("selfcap-keypoints", "soma-batch", "soma-xlo"):
         assert [SEGMENT_B in " ".join(command) for command in pipeline.commands_of(later)] == [False]
-    assert SEGMENT_B not in " ".join(pipeline.commands_of("selfcap-preview")[0])
+    assert SEGMENT_B not in " ".join(pipeline.commands_of("dataforge-preview")[0])
     assert pipeline.swapped_files("base") == [f"{root}/align/{SESSION_A}/{SEGMENT_A}.rrd", f"{root}/align/{SESSION_B}/{SEGMENT_B}.rrd"]
     assert pipeline.swapped_files("egohand") == [f"{root}/calib/{SEGMENT_A}/egohand/{SEGMENT_A}.rrd"]
     assert pipeline.swapped_files("calib") == [f"{root}/keypoints/{SEGMENT_A}/{SEGMENT_A}.rrd"]
@@ -469,7 +471,7 @@ def test_no_donor_lets_calibrate_borrow_from_the_run_dataset(config: Config, pip
 
 
 def test_a_preview_file_proves_the_segment_and_only_its_survivors_are_swapped(config: Config, pipeline: FakePipeline, tmp_path: Path) -> None:
-    pipeline.failing["selfcap-preview"] = {SEGMENT_B: "preview resolution mismatch"}
+    pipeline.failing["dataforge-preview"] = {SEGMENT_B: "preview resolution mismatch"}
     with pytest.raises(SystemExit):
         run.main(config)
     root: Path = tmp_path / "run"
@@ -494,12 +496,12 @@ def test_a_crash_of_the_one_soma_xlo_process_fails_only_the_segments_with_no_fil
     assert f"soma_xlo ok   {SEGMENT_A}" in messages
     assert f"soma_xlo FAIL {SEGMENT_B}: Segmentation fault; see {root}/logs/soma_xlo.log" in messages
     assert pipeline.swapped_files("soma_xlo") == [f"{root}/soma_xlo/{SEGMENT_A}.rrd"]
-    assert SEGMENT_B not in " ".join(pipeline.commands_of("selfcap-preview")[0])
+    assert SEGMENT_B not in " ".join(pipeline.commands_of("dataforge-preview")[0])
     assert "SUMMARY soma_xlo: ok 1, failed 1, wall 0 s" in messages
 
 
 def test_no_preview_survivor_stops_before_the_last_blueprints(config: Config, pipeline: FakePipeline) -> None:
-    pipeline.failing["selfcap-preview"] = {SEGMENT_A: "bad", SEGMENT_B: "worse"}
+    pipeline.failing["dataforge-preview"] = {SEGMENT_A: "bad", SEGMENT_B: "worse"}
     with pytest.raises(SystemExit, match="no segments left after preview"):
         run.main(config)
     assert pipeline.task_names().count("dataforge-publish-blueprints") == 1
@@ -738,7 +740,7 @@ def test_align_calibrate_and_soma_run_their_jobs_at_a_time_and_keypoints_one_at_
     run.main(replace(config, jobs=2, soma_jobs=2))
     assert peak == {
         "dataforge-convert": 1, "dataforge-register": 1, "selfcap-align": 2, "dataforge-swap-layer": 1, "selfcap-calibrate": 2, "selfcap-keypoints": 1,
-        "soma-batch": 2, "soma-xlo": 1, "selfcap-preview": 1, "dataforge-publish-blueprints": 1,
+        "soma-batch": 2, "soma-xlo": 1, "dataforge-preview": 1, "dataforge-publish-blueprints": 1,
     }
 
 

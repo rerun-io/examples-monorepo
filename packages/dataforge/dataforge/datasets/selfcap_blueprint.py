@@ -1,11 +1,10 @@
-"""SelfCap layouts: the segment layout at every stage, the table card, and the preview card table."""
+"""SelfCap layouts: the segment layout at every stage and the table card."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import pyarrow as pa
-import rerun as rr
 import rerun.blueprint as rrb
 from rerun.catalog import DatasetEntry
 from rerun.encodings import EntityPathLike
@@ -16,16 +15,6 @@ from dataforge.selfcap_schema import (
     EGO_STREAM_LAYOUTS,
     IMU_DEVICE,
     PREDICTIONS,
-    PREVIEW_BODY,
-    PREVIEW_CENTER,
-    PREVIEW_EXO_PINHOLE,
-    PREVIEW_IMAGE_PLANE_DISTANCE,
-    PREVIEW_LAYER,
-    PREVIEW_SKELETON,
-    PREVIEW_SOMA_XLO,
-    PREVIEW_TIMELINE,
-    PREVIEW_VIDEO_GAP_PX,
-    PREVIEW_VIDEO_SIZE,
     QUEST_STREAM_LAYOUTS,
     SKELETON,
     SOMA_MESH,
@@ -41,8 +30,6 @@ SCENE_EYE: rrb.EyeControls3D = rrb.EyeControls3D(
 """Start of every selfcap 3D view, in the default layout and the catalog cards alike: about 3.2 m from the world origin
 (where the wearer stands in most captures), orbiting it slowly. The viewer's own fit takes in the whole room and starts
 too far out. Tracking the headset does not help: on its transform the eye stays put, on its mesh it zooms onto the mesh."""
-PREVIEW_EYE: rrb.EyeControls3D = rrb.EyeControls3D(position=[0.0, 0.55, -1.9], look_target=[0.0, 0.2, 0.0], eye_up=[0.0, 1.0, 0.0], spin_speed=0.2)
-"""Card eye: world is RUB (+Y up, -Z forward), so an elevated front view of the body at ``PREVIEW_CENTER``."""
 TABLE_FIELDS: tuple[tuple[str, str], ...] = (
     ("property:calib:session", "Capture / session"),
     ("property:calib:exo_cameras", "Phones"),
@@ -225,66 +212,13 @@ def table_blueprint(*, posed_phones: bool = True) -> rrb.Blueprint:
     return blueprints.exoego_table_blueprint(scene, pane)
 
 
-def preview_table_blueprint(columns: list[str], fields: writing.TableFields) -> rrb.table.TableBlueprint:
-    """The card table of a dataset whose segments hold the ``preview`` layer: previews loop on ``preview_time``.
-
-    A card shows a 3D "Body" view and a 2D "Exo + ego" view. The fields are ``table_fields``; see ``writing.published_columns``.
-
-    Args:
-        columns: Every column of the segment table at publish time.
-    fields: The dataset's ``table_fields``.
-    """
-    # Origin = /preview/center (the window's mean body position), so a fixed camera fits every session. The rigs come
-    # from /world: pinhole frustums (and device frames), without the pinholes' 2D children (videos, overlays). The
-    # moving Quest pose is on preview_time in the preview layer; the OAK mount hangs off it.
-    slots: list[tuple[int, int]] = [(rig, cam) for rig in range(DEFAULT_EXO_CAMERAS + 2) for cam in range(3)]
-    contents: list[str] = [f"+ {PREVIEW_BODY}/**"]
-    for rig in range(DEFAULT_EXO_CAMERAS + 2):
-        contents.append(f"+ {schema.rig_path(rig)}/**")
-        for cam in range(3):
-            pinhole: str = schema.pinhole_path(rig, cam)
-            contents += [f"- {pinhole}/**", f"+ {pinhole}"]
-    planes: dict[EntityPathLike, rr.Pinhole] = {schema.pinhole_path(rig, cam): rr.Pinhole.from_fields(image_plane_distance=PREVIEW_IMAGE_PLANE_DISTANCE) for rig, cam in slots}
-    body: rrb.Spatial3DView = rrb.Spatial3DView(
-        name="Body", origin=PREVIEW_CENTER, contents=contents, line_grid=False, overrides=planes, background=SCENE_BACKGROUND, eye_controls=PREVIEW_EYE
-    )
-    # The exo video sits under a scaled copy of the exo phone's pinhole, so the 3D skeleton and xlo mesh project onto it
-    # like in the main view; the OAK video and its 2D skeleton are stacked below it in the same image space.
-    width, height = PREVIEW_VIDEO_SIZE
-    videos: rrb.Spatial2DView = rrb.Spatial2DView(
-        name="Exo + ego",
-        origin=PREVIEW_EXO_PINHOLE,
-        contents=[f"+ {PREVIEW_EXO_PINHOLE}/**", f"+ {PREVIEW_SKELETON}/**", f"+ {PREVIEW_SOMA_XLO}/**"],
-        visual_bounds=rrb.VisualBounds2D(x_range=[0, width], y_range=[0, 2 * height + PREVIEW_VIDEO_GAP_PX]),
-    )
-    preview: rrb.table.Column = rrb.table.Column(writing.SEGMENT_LINK_COLUMN, column_type=rrb.table.PreviewCell(body, videos))
-    published: writing.PublishedColumns = writing.published_columns(fields, columns)
-
-    def layout_columns(shown: tuple[writing.TableField, ...], hidden: tuple[str, ...]) -> list[rrb.table.Column]:
-        return [
-            preview,
-            *(rrb.table.Column(field.column, name=field.name) for field in shown),
-            *(rrb.table.Column(column, visible=False) for column in hidden),
-        ]
-
-    return rrb.table.TableBlueprint(
-        table_layout=rrb.table.TableLayout(columns=layout_columns(published.table_shown, published.table_hidden)),
-        card_layout=rrb.table.CardLayout(
-            title="property:RecordingInfo:name", link=writing.SEGMENT_LINK_COLUMN, fields=layout_columns(published.cards_shown, published.cards_hidden)
-        ),
-        default_layout="cards",
-        previews_config=rrb.table.PreviewsConfig(timeline=PREVIEW_TIMELINE, start_point=0.0, play_state="Playing"),
-        sort_by=None if published.sort_by is None else rrb.table.SortBy(published.sort_by, direction="Ascending"),
-    )
-
-
-def catalog_blueprints(entry: DatasetEntry, fields: writing.TableFields) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
+def catalog_blueprints(entry: DatasetEntry) -> tuple[rrb.Blueprint, rrb.Blueprint]:
     """Both layouts, as the layers on the catalog allow.
 
     The catalog holds one default layout for all its segments, and an unposed phone drawn in 3D would sit at the
     world origin, so the phones are posed only when every phone of every segment has a pose (calibrate's ``cam_00``):
-    one uncalibrated phone anywhere keeps the phones out of 3D. One query reads every segment. The table is the
-    preview card when any segment holds ``preview``, so one failed segment does not turn the cards off for all.
+    one uncalibrated phone anywhere keeps the phones out of 3D. One query reads every segment. ``dataforge-register``
+    turns the table card into the preview card once a segment holds ``preview`` (``dataforge.preview``).
     """
     rigs: range = range(DEFAULT_EXO_CAMERAS)
     posed: list[bool] = [
@@ -295,9 +229,6 @@ def catalog_blueprints(entry: DatasetEntry, fields: writing.TableFields) -> tupl
     ]
     posed_phones: bool = bool(posed) and all(posed)
     segment_layout: rrb.Blueprint = default_blueprint(posed_phones=posed_phones)
-    segments: pa.Table = entry.segment_table().to_arrow_table()
-    if any(PREVIEW_LAYER in layer_names for layer_names in segments["rerun_layer_names"].to_pylist()):
-        return segment_layout, preview_table_blueprint(segments.schema.names, fields)
     return segment_layout, table_blueprint(posed_phones=posed_phones)
 
 

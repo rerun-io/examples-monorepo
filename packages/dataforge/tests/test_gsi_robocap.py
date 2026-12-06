@@ -184,7 +184,9 @@ def episode_rrd(*, caption_drift: bool = False, dropout_frame: int | None = None
         recording.set_time("source_frame", sequence=100 + frame)
         for view in VIEWS:
             # GSI flags every sample, false on the non-key ones.
-            recording.log(f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame]), is_keyframe=frame % 4 == 0))
+            recording.log(
+                f"/camera/{view}/image", rr.VideoStream.from_fields(sample=b"\x00\x00\x00\x01" + bytes([frame]), is_keyframe=frame % 4 == 0)
+            )
         pose: Float64[ndarray, "4 4"] = world_T_rig(frame)
         for entity in ("/slam/rig", "/camera", "/hand"):
             if frame != dropout_frame:
@@ -404,7 +406,9 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
 
 
-def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(
+    bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """GSI's ``is_keyframe=false`` is not a marker (Rerun reads the flag sparsely): the base keeps the true flags only, and every
     sample byte for byte, in frame order, on the exoego clocks."""
     targets: dict[str, Path] = converted(bucket, tmp_path / "raw", tmp_path / "out", monkeypatch)
@@ -544,3 +548,16 @@ def test_keyframe_markers_keep_true_cells_and_null_the_rest_on_sliced_empty_and_
     flags: pa.ListArray = pa.array([[True], [False], None, [], [True], [False]], type=pa.list_(pa.bool_()))
     assert keyframe_markers(flags).to_pylist() == [[True], None, None, None, [True], None]
     assert keyframe_markers(flags.slice(3)).to_pylist() == [None, [True], None], "a slice keeps its offset into the values"
+
+
+def test_the_table_card_draws_the_soma_x_joints_only(tmp_path: Path) -> None:
+    card: rrb.Blueprint = GsiRobocapConfig(root=tmp_path).setup().table_blueprint()
+    scene, pane = writing.blueprint_views(card)
+    hidden: set[str] = {
+        *(schema.hand_mesh_path(side) for side in ("left", "right")),
+        schema.coco133_xyz_path(),
+        schema.coco133_uv_projected_path(0, 0),
+    }
+    assert all(f"- {path}" in scene.contents for path in hidden)  # type: ignore[operator]
+    assert not hidden & set(pane.contents), "the pane projects joints only"  # type: ignore[arg-type]
+    assert {soma_x.joints_path(side) for side in ("left", "right")} <= set(pane.contents)  # type: ignore[arg-type]

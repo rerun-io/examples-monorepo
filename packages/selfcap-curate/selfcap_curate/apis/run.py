@@ -556,12 +556,12 @@ def main(config: Config) -> None:
         SegmentStep(
             "preview",
             lambda selected: task(
-                "selfcap-curate", "selfcap-preview", "--catalog-url", config.catalog_url, "--dataset", config.dataset, "--output-dir", str(root / "preview"),
-                "--segment-ids", *selected, "--workers", str(config.preview_workers),
+                "dataforge", "dataforge-preview", *catalog, "--workers", str(config.preview_workers), REGISTRY_NAME, "--sequences", *selected
             ),
             preview_file,
             layers={"preview": preview_file},
             one_process=True,
+            env={"DATAFORGE_OUTPUT_ROOT": str(root)},  # dataforge-preview writes <root>/preview/<segment>.rrd
         ),
         segments,
     )

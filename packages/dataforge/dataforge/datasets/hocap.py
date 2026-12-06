@@ -181,14 +181,17 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
+        """The scene and the HoloLens pane with hand skeletons only: per-frame hand meshes and textured object models are
+        most of what a card would load, so they stay in the full view."""
+        no_meshes: list[str] = [*(f"- {schema.hand_mesh_path(side)}" for side in ("left", "right")), "- /world/gt/objects/**"]
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name="Scene",
                 origin="/world",
-                contents=[*world_contents(), *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
+                contents=[*world_contents(), *no_meshes, *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
                 eye_controls=SCENE_EYE,
             ),
-            blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=pane_contents(EGO_RIG)),
+            blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=[*pane_contents(EGO_RIG), *no_meshes]),
         )
 
     def table_fields(self) -> writing.TableFields:
