@@ -1,12 +1,14 @@
 """Typed HO-Cap archive boundary; no extracted tree is read or written."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Literal
 from zipfile import ZipFile
 
+import cv2
 import numpy as np
-from jaxtyping import Bool, Float32, Float64, Int64
+from jaxtyping import Bool, Float32, Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from serde import coerce, serde
@@ -312,3 +314,77 @@ def read_labels(archive: ZipFile, key: str, scene: SequenceData, *, members: fro
                     xyz[index] = (camera_joints @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
                     selected.add(index)
     return HandLabels(xyz, uv)
+
+
+DEPTH_MAX_MM: int = 2000
+"""HO-Cap clips depth at 2 m: the shipped uint16 PNGs never exceed 2000 (0 = no depth)."""
+DEPTH_CODE_MAX: int = 1023
+"""Largest 10-bit code of the depth video."""
+DEPTH_UNIT_MM: float = DEPTH_MAX_MM / DEPTH_CODE_MAX
+"""Millimetres per depth-video code (1.955 mm): the 2 m range spread over the 10-bit codes."""
+
+HAND_CLASSES: tuple[str, str] = ("RIGHT_HAND", "LEFT_HAND")
+"""The two hand classes, after the objects, as in HO-Cap's label class lists."""
+OBJECT_SLOTS: int = 4
+"""Mask values 1-4 are the sequence's objects in meta.yaml order; 5 is the right hand and 6 the left hand, whatever is visible."""
+MASK_BACKGROUND: int = 255
+"""Class of background pixels (mask value 0): transparent in the annotation context."""
+
+
+def decode_depth_png(data: bytes) -> UInt16[ndarray, "h w"]:
+    """One shipped 16-bit depth PNG, in millimetres (0 = no depth).
+
+    Raises:
+        ValueError: The PNG is not single-channel 16-bit.
+    """
+    image: ndarray | None = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if image is None or image.dtype != np.uint16 or image.ndim != 2:
+        raise ValueError(f"depth PNG decodes to {None if image is None else (image.dtype, image.shape)}; expected uint16 (h, w)")
+    return image
+
+
+def depth_codes(depth_mm: UInt16[ndarray, "n h w"]) -> UInt16[ndarray, "n h w"]:
+    """Shipped millimetres as 10-bit codes of ``DEPTH_UNIT_MM``; 0 (no depth) stays 0.
+
+    Raises:
+        ValueError: A pixel is beyond the 2000 mm clip, so the range would not hold it.
+    """
+    deepest: int = int(depth_mm.max(initial=0))
+    if deepest > DEPTH_MAX_MM:
+        raise ValueError(f"depth reaches {deepest} mm; HO-Cap clips at {DEPTH_MAX_MM} mm")
+    return np.rint(depth_mm / DEPTH_UNIT_MM).astype(np.uint16)
+
+
+def segmentation_classes(object_names: Sequence[str]) -> tuple[str, ...]:
+    """Dataset-wide classes: every object of models.zip, sorted (HO-Cap's class index), then the two hands."""
+    return (*sorted(object_names), *HAND_CLASSES)
+
+
+def mask_class_lut(object_ids: Sequence[str], classes: Sequence[str]) -> UInt8[ndarray, "256"]:
+    """Mask value -> class id (1 + dataset-wide index); background and unused values -> ``MASK_BACKGROUND``."""
+    if len(object_ids) > OBJECT_SLOTS:
+        raise ValueError(f"{len(object_ids)} objects; HO-Cap masks have {OBJECT_SLOTS} object slots")
+    lut: UInt8[ndarray, "256"] = np.full(256, MASK_BACKGROUND, dtype=np.uint8)
+    for slot, name in [*enumerate(object_ids, start=1), *zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True)]:
+        lut[slot] = 1 + classes.index(name)
+    return lut
+
+
+def mask_classes(mask: UInt8[ndarray, "h w"], listed: Sequence[str], object_ids: Sequence[str], lut: UInt8[ndarray, "256"]) -> UInt8[ndarray, "h w"]:
+    """One shipped ``seg_mask`` as class ids, checked against the label file's own list of visible classes.
+
+    Raises:
+        ValueError: A value is no slot, or a present slot's class is missing from ``listed``.
+    """
+    values: list[int] = [value for value in np.unique(mask).tolist() if value]
+    slots: dict[int, str] = {
+        **dict(enumerate(object_ids, start=1)),
+        **dict(zip((OBJECT_SLOTS + 1, OBJECT_SLOTS + 2), HAND_CLASSES, strict=True)),
+    }
+    unknown: list[int] = [value for value in values if value not in slots]
+    if unknown:
+        raise ValueError(f"mask values {unknown} are no slot (1-{OBJECT_SLOTS} objects, {OBJECT_SLOTS + 1}-{OBJECT_SLOTS + 2} hands)")
+    unlisted: list[str] = [slots[value] for value in values if slots[value] not in listed]
+    if unlisted:
+        raise ValueError(f"mask classes {unlisted} are not in the label's class list {list(listed)}")
+    return lut[mask]

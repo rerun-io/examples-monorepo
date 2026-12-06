@@ -1004,8 +1004,9 @@ def log_magnetometer(
     _log_sensor_node(recording, schema.mag_path(rig, mag), name=name, kind="mag", unit=unit)
 
 
-def annotation_context() -> rr.AnnotationContext:
-    """Root classes every layer relies on: the COCO-133 skeleton (class 0) and the §13 box labels (100-103)."""
+def annotation_context(extra: Sequence[rr.ClassDescription] = ()) -> rr.AnnotationContext:
+    """Root classes every layer relies on: the COCO-133 skeleton (class 0) and the §13 box labels (100-103), then ``extra``
+    (a dataset's own classes, e.g. segmentation classes, at ids those leave free)."""
     return rr.AnnotationContext(
         [
             rr.ClassDescription(
@@ -1017,6 +1018,7 @@ def annotation_context() -> rr.AnnotationContext:
                 rr.ClassDescription(info=rr.AnnotationInfo(id=int(layer), label=COCO133_ROI_LABELS[layer], color=COCO133_ROI_COLORS[layer]))
                 for layer in Coco133RoiLayer
             ),
+            *extra,
         ]
     )
 

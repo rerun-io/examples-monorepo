@@ -44,7 +44,7 @@ def test_real_sequence_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     identity, source = dataset.discover()[0]
     dataset.convert(identity, source, force=True)
     targets = dataset.targets(identity)
-    assert set(targets) == {"base", "hand_pose", "hand_mesh", "object_pose", "object_mesh"}
+    assert set(targets) == {"base", "hand_pose", "hand_mesh", "object_pose", "object_mesh", "depth", "masks"}
     for layer, target in targets.items():
         chunks = read_chunks(target)
         assert chunks, layer
@@ -68,6 +68,29 @@ def test_real_sequence_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert any(chunk.entity_path == schema.hand_mesh_path("right") for chunk in read_chunks(targets["hand_mesh"]))
     object_meshes = read_chunks(targets["object_mesh"])
     assert sum("Asset3D:blob" in chunk.to_record_batch().schema.names for chunk in object_meshes) == 4
+    # Depth: one AV1 sample per frame on each RealSense camera, coloured by that camera's video.
+    depth = read_chunks(targets["depth"])
+    for rig in EXO_RIGS:
+        entity = schema.depth_path(rig, 0)
+        samples = [c for c in depth if c.entity_path == entity and "DepthVideoStream:sample" in c.to_record_batch().schema.names]
+        assert sum(c.num_rows for c in samples) == 30, entity
+        references = [
+            value for c in depth if c.entity_path == entity and "DepthVideoStream:color_reference" in (b := c.to_record_batch()).schema.names
+            for value in b.column("DepthVideoStream:color_reference").to_pylist()
+        ]  # fmt: skip
+        assert references == [[schema.video_path(rig, 0)]], entity
+    # Masks: class ids of the base layer's annotation context (objects + hands), transparent background.
+    context = [c for c in base if c.entity_path == "/" and "AnnotationContext:context" in c.to_record_batch().schema.names]
+    labels = {
+        entry["class_description"]["info"]["label"]: entry["class_id"]
+        for c in context for row in c.to_record_batch().column("AnnotationContext:context").to_pylist() for batch in row for entry in batch
+    }  # fmt: skip
+    assert labels["RIGHT_HAND"] == 65 and labels["LEFT_HAND"] == 66 and labels["background"] == 255 and labels["Coco Wholebody"] == 0
+    masks = read_chunks(targets["masks"])
+    rows = [c for c in masks if c.entity_path == f"{schema.pinhole_path(0, 0)}/segmentation" and "SegmentationImage:buffer" in c.to_record_batch().schema.names]
+    assert 0 < sum(c.num_rows for c in rows) <= 30
+    values = {v for c in rows for row in c.to_record_batch().column("SegmentationImage:buffer").to_pylist() for buffer in row for v in set(buffer)}
+    assert 255 in values and values - {255} and values - {255} <= set(labels.values())
     stamps = {layer: target.stat().st_mtime_ns for layer, target in targets.items()}
     dataset.convert(identity, source, force=False)
     assert stamps == {layer: target.stat().st_mtime_ns for layer, target in targets.items()}

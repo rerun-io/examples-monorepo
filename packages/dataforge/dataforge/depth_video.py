@@ -1,0 +1,121 @@
+"""Depth layers as ``DepthVideoStream``: 10-bit codes in the luma plane of an AV1 video, drawn by rerun-canonical.
+
+The archetype is out-of-tree scaffolding of the canonical viewer's depth-video extension. Its source of truth is
+``packages/depth-video-viewer`` (``depth_video_viewer/log.py`` writes the same descriptors, ``src/archetype.rs`` reads
+them); this module repeats the few descriptors so the dataforge environment does not install that package (a PyPI-only
+re-lock drops pixi's conda source records, prefix-dev/pixi#7215). Both go once ``DepthVideoStream`` ships in Rerun.
+"""
+
+import struct
+import subprocess
+from pathlib import Path
+
+import rerun as rr
+from jaxtyping import Int64, UInt16
+from numpy import ndarray
+
+from dataforge.logging_toolkit import frame_index_column, time_column
+from dataforge.video_encoding import NVENC_PRESET, require_av1_nvenc, resolve_ffmpeg, run_nvenc, work_dir
+
+ARCHETYPE: str = "rerun.archetypes.DepthVideoStream"
+"""Archetype name of every descriptor, as the viewer extension queries it."""
+IVF_HEADER_BYTES: int = 32
+"""IVF file header; each frame then carries a 12-byte header (size, pts)."""
+
+
+def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponentBatch:
+    """``batch`` under the descriptor ``DepthVideoStream:<field>``."""
+    return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype=ARCHETYPE, component_type=batch.component_type()))
+
+
+def static_components(*, meter: float, color_reference: str | None) -> list[rr.DescribedComponentBatch]:
+    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud; logged once, static.
+
+    The viewer's fallbacks cover the rest: the depth colormap, the full code range, fill ratio 1 and nearest filtering.
+    """
+    batches: list[rr.DescribedComponentBatch] = [
+        described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
+        described(rr.components.DepthMeterBatch([meter]), "meter"),
+    ]
+    if color_reference is not None:
+        batches.append(described(rr.components.EntityPathBatch([color_reference]), "color_reference"))
+    return batches
+
+
+def log_depth_video(
+    recording: rr.RecordingStream,
+    entity: str,
+    samples: list[bytes],
+    *,
+    times_ns: Int64[ndarray, "n"],
+    frame_indices: Int64[ndarray, "n"],
+    meter: float,
+    color_reference: str | None,
+) -> None:
+    """The static components and one AV1 sample per frame, on ``video_time`` and ``frame_index``.
+
+    Raises:
+        ValueError: The sample and timestamp counts differ.
+    """
+    if not len(samples) == len(times_ns) == len(frame_indices):
+        raise ValueError(f"{entity}: {len(samples)} samples for {len(times_ns)} timestamps and {len(frame_indices)} frame indices")
+    rr.log(entity, static_components(meter=meter, color_reference=color_reference), static=True, recording=recording)
+    rr.send_columns(
+        entity,
+        indexes=[time_column(times_ns), frame_index_column(frame_indices)],
+        columns=[described(rr.components.VideoSampleBatch(samples), "sample").partition()],
+        recording=recording,
+    )
+
+
+def split_ivf(ivf: bytes) -> list[bytes]:
+    """The frames of an IVF stream, in order: one AV1 temporal unit (a ``VideoStream`` sample) each."""
+    frames: list[bytes] = []
+    offset: int = IVF_HEADER_BYTES
+    while offset < len(ivf):
+        size: int = struct.unpack_from("<I", ivf, offset)[0]
+        frames.append(ivf[offset + 12 : offset + 12 + size])
+        offset += 12 + size
+    return frames
+
+
+def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
+    """An IVF stream of ``samples`` (for decoding checks); the inverse of ``split_ivf``."""
+    header: bytes = b"DKIF" + struct.pack("<HH4sHHIIII", 0, IVF_HEADER_BYTES, b"AV01", width, height, 30, 1, len(samples), 0)
+    return header + b"".join(struct.pack("<IQ", len(sample), index) + sample for index, sample in enumerate(samples))
+
+
+def encode_depth_av1(codes: UInt16[ndarray, "n h w"], *, qp: int, gop: int) -> list[bytes]:
+    """10-bit codes as AV1 NVENC at constant QP, no B-frames: one sample per frame, the codes in luma, flat chroma.
+
+    Raises:
+        ValueError: A code exceeds 10 bits.
+        RuntimeError: The encoder fails or returns another sample count.
+    """
+    count, height, width = codes.shape
+    if int(codes.max(initial=0)) > 1023:
+        raise ValueError(f"depth codes reach {int(codes.max())}; the video holds 10 bits")
+    ffmpeg = resolve_ffmpeg()
+    require_av1_nvenc(ffmpeg)
+    chroma: bytes = (b"\x00\x02" * (height // 2 * width // 2)) * 2  # 512 = neutral 10-bit chroma, little-endian
+    frames: bytes = b"".join(frame.astype("<u2").tobytes() + chroma for frame in codes)
+    command: list[str] = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-color_range", "pc",
+        "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0", "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-preset", NVENC_PRESET,
+        "-g", str(gop), "-bf", "0", "-rc", "constqp", "-qp", str(qp), "-color_range", "pc", "-f", "ivf", "-y",
+    ]  # fmt: skip
+
+    def encode(fds: tuple[int, ...], target: Path) -> subprocess.CompletedProcess[str]:
+        # Bytes in, text stderr out: run_nvenc reads stderr as text to spot session-limit failures.
+        ran: subprocess.CompletedProcess[bytes] = subprocess.run([*command, str(target)], input=frames, pass_fds=fds, capture_output=True, check=False)
+        return subprocess.CompletedProcess(ran.args, ran.returncode, "", ran.stderr.decode(errors="replace"))
+
+    with work_dir("depth-") as work:
+        target: Path = work / "depth.ivf"
+        result: subprocess.CompletedProcess[str] = run_nvenc(lambda fds: encode(fds, target))
+        if result.returncode:
+            raise RuntimeError(f"av1_nvenc depth encode failed: {result.stderr[-2000:]}")
+        samples: list[bytes] = split_ivf(target.read_bytes())
+    if len(samples) != count:
+        raise RuntimeError(f"av1_nvenc returned {len(samples)} samples for {count} frames")
+    return samples

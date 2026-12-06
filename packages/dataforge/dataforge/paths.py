@@ -48,6 +48,8 @@ ACTIONS_LAYER: str = "actions"
 
 PROJECTIONS_LAYER: str = "projections"
 """Derived 2D: 3D keypoints projected through each camera's full lens model."""
+DEPTH_LAYER: str = "depth"
+"""Shipped depth registered to a camera, under its pinhole (``DepthVideoStream`` or ``DepthImage``)."""
 MASKS_LAYER: str = "masks"
 """Shipped per-person segmentation masks, one image per camera and frame."""
 MARKERS_LAYER: str = "markers"
