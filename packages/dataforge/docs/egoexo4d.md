@@ -26,6 +26,18 @@ eye cameras (right); the GoPros with the projected body (bottom; GoPro 5 has no 
 
 ## Get the raw data
 
+### Access
+
+Manual; the keys arrive about two days after the request and expire 14 days after issue.
+
+1. Open <https://ego4ddataset.com>, sign the Ego-Exo4D agreement and request access.
+2. Wait for the email with an AWS access key id and secret key.
+3. Store them as AWS profile `egoexo4d`: `aws configure --profile egoexo4d` (region `us-east-1`); they live in
+   `~/.aws/credentials` on that machine only.
+4. Check: `aws s3 ls --profile egoexo4d s3://ego4d-consortium-sharing/egoexo-public/v2/metadata/` lists files.
+5. Renew after 14 days: request access again (step 1).
+
+
 Store the keys as AWS profile `egoexo4d` with `aws configure --profile egoexo4d` (machine-local `~/.aws/credentials`; or pass
 `--aws-profile`), then:
 
