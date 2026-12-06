@@ -137,8 +137,9 @@ recordings. Archives and member indexes are opened once per dataset instance.
 become `DepthVideoStream` at `<pinhole>/depth`: codes `round(mm / 1.955)` in the luma of 10-bit AV1 NVENC
 (constant QP 16, GOP 10, no B-frames, one sample per frame), `meter = 511.5`, and `color_reference` naming
 `<pinhole>/video`, so rerun-canonical colours the 3D cloud with that camera's frame. qp 16 stores about 11 % of
-the PNG bytes (about 60 MB per sequence) with a median error under one code. All 8 cameras encode at once; each
-camera's PNGs decode on 4 threads a window ahead of its encoder, so an encoder never holds its NVENC slot idle. The
+the PNG bytes (about 60 MB per sequence) with a median error under one code. Two cameras at a time decode all
+their PNGs on 4 threads each before taking an NVENC slot, so a slot is held only while the encoder runs. (Reserving every
+slot, so each depth encode ran alone on the GPU, was slower: each encode first waited for the colour encodes to drain.) The
 samples go in chunks of 20 whole GOPs (200 frames, about 2 MB, the size of the colour video's chunks), so a seek fetches
 one chunk and never a second one for its keyframe. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
 The descriptors are repeated in `dataforge/depth_video.py` (source of truth: `packages/depth-video-viewer`).
@@ -249,6 +250,12 @@ Pixel evidence (dataforge sample files, headless 0.38.1 viewer, default blueprin
 `subject_1/20231025_170650` frame 270 (and a 3D zoom), `subject_8/20231024_180111` frame 392 (and an exo zoom).
 
 ## Timing
+
+**Whole dataset** (64 sequences, 40.5 min of capture; RTX 5090, 32 threads, raw on local NVMe), 2026-12-06:
+`dataforge-convert --processes 7` per subject archive, the next archive downloading meanwhile: 10.4 min of conversion
+(11.4 min wall), against 17.2 min with three threads in one process (`--jobs 3`), where the GIL capped the Python work.
+`dataforge-register`: under a minute. `dataforge-preview` in `dataforge-cuda` (NVDEC decode): 47 s for the 64 previews;
+in `dataforge` (CPU decode) 2:48.
 
 Read `<output_root>/timing/convert.jsonl` with `dataforge.timing.load_records(path, ConvertRecord)`
 and registration times with `load_records(path, RegisterRecord)`. Stages are `fetch` (zip
