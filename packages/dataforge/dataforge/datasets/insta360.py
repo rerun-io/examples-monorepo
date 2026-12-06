@@ -655,6 +655,6 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
             2,
             rig=RIG,
             run_source=RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0)),
+            chase=blueprints.ChaseEye("+z", 3.0),
             front_pane=blueprints.camera_view("lens0", RIG, 0, contents=[schema.video_path(RIG, 0)]),
         )

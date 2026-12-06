@@ -181,12 +181,13 @@ def main(config: Config) -> None:
     if config.dataset not in SOURCES:
         raise ValueError(f"dataforge-soma-x has no MANO reader for {config.dataset!r}; known: {sorted(SOURCES)}")
     dataset: DataforgeDataset = dataset_defaults[config.dataset].setup()
-    poses: list[Path] = select_recordings(sorted((config.output_root / "pose").glob(f"{config.dataset}__*.rrd")), config.dataset, config.sequences)
+    poses: list[Path] = select_recordings(paths.layer_files(config.output_root / "pose", config.dataset), config.dataset, config.sequences)
     identities: list[tuple[SequenceIdentity, Path]] = [(SequenceIdentity(config.dataset, tuple(pose.stem.split("__")[1:])), pose) for pose in poses]
     todo: list[tuple[SequenceIdentity, Path, Path]] = [
         (identity, pose, target)
         for identity, pose in identities
-        if not (target := paths.rrd_path(config.output_root, layer=paths.HAND_MESH_LAYER, identity=identity)).is_file() or config.force
+        # paths.write_target: an existing hand_mesh is skipped, or under --force rebuilt as a new version beside it.
+        if not (target := paths.write_target(paths.rrd_path(config.output_root, layer=paths.HAND_MESH_LAYER, identity=identity), force=config.force)).is_file()
     ]
     print(f"dataforge-soma-x: {len(todo)} of {len(identities)} segment(s) of {config.dataset} under {config.output_root}")
     fitters: dict[tuple[str, bool], HandFitter] = {}

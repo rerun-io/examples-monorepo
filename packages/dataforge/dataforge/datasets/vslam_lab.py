@@ -39,7 +39,6 @@ from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import ZipMemberReader
-from dataforge.basalt import FollowFrame
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.vslam_lab_source import (
     EUROC_GT_FILE,
@@ -177,8 +176,6 @@ class Benchmark:
     """Whether sequences ship ``imu_0.csv``."""
     world_up: WorldUpAxis
     """The gt world's up axis; the root ``ViewCoordinates`` of every gt layer."""
-    follow: FollowFrame
-    """Where the rig looks and which way is up, in the body frame; aims the Follow view."""
     gt: GroundTruth
     """The ground truth the gt layer reads."""
 
@@ -194,7 +191,6 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # (0.65..0.93 of unit length) while it looks down at the desk or floor (forward z -0.26..-0.68).
         world_up="+z",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="motion capture (camera optical centre)"),
     ),
     "euroc": Benchmark(
@@ -206,7 +202,6 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # Measured on MH_01_easy: gravity read through the gt rotation points +z at 0.99 of |g|.
         world_up="+z",
         # The body is imu0: cam0 looks along body +z (0.004, 0.026, 1.0) with image-up along body +x.
-        follow=FollowFrame(forward=(0.004, 0.026, 1.0), up=(1.0, -0.015, -0.004)),
         # VSLAM-LAB's groundtruth.csv is cam0 positions from TUM's supp_v2 with a placeholder rotation, not world_T_body.
         gt=GroundTruth(
             file=EUROC_GT_FILE,
@@ -225,7 +220,6 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # KinectFusion world (0.81..0.99 along -y per sequence, mean (-0.007, -0.914, 0.042)).
         world_up="-y",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KinectFusion camera poses (7-Scenes pose.txt)"),
     ),
     "kitti": Benchmark(
@@ -237,7 +231,6 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         # Measured over sequences 00..10: image-up of cam0 averages -y (0.996..1.0 of unit length).
         world_up="-y",
         # The body is cam0 (T_BS identity): it looks along +z, image-up is -y.
-        follow=FollowFrame(forward=(0.0, 0.0, 1.0), up=(0.0, -1.0, 0.0)),
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KITTI odometry poses/NN.txt (cam0)"),
     ),
 }
@@ -405,6 +398,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         """The sensor layer: every camera's video, its depth where registered, the IMU, the capture properties."""
         require_av1_nvenc(resolve_ffmpeg())
         streams: dict[StreamName, FrameIndex] = read_frame_index(source / "rgb.csv")
+        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.benchmark.world_up], static=True, recording=recording)
         log_rig_node(recording, RIG, reference=rig_reference(calibration), num_cameras=len(calibration.cameras), name=self.benchmark.label, kind="ego")
         with work_dir(f"{identity.recording_id}-") as work:
             for index, camera in enumerate(calibration.cameras):
@@ -492,8 +486,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
 
     def write_gt(self, recording: rr.RecordingStream, poses: GtTrajectory, frame_times_ns: Int64[ndarray, "n_frames"]) -> None:
         """The ground-truth layer: world_T_rig on the rig node, the whole path and its trail (a row per frame of the fastest
-        camera), the world axes."""
-        rr.log("/", WORLD_UP_VIEW_COORDINATES[self.benchmark.world_up], static=True, recording=recording)
+        camera)."""
         log_gt_path(recording, RIG, poses, frame_times_ns=frame_times_ns)
         recording.send_property(
             "gt",
@@ -545,18 +538,20 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
                 parent, name = entity.rsplit("/", 1)
                 panes.append(rrb.Spatial2DView(name=f"{prediction.source}: {name}", origin=parent, contents=[entity]))
         plots: list[rrb.TimeSeriesView] = blueprints.imu_plots(RIG, 0) if self.benchmark.has_imu else []
-        follow: FollowFrame = self.benchmark.follow
+        # A 3D view back-projects every depth image into a point cloud: both 3D views drop them.
+        depth_entities: list[str] = [
+            *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
+            *(entity for prediction in predictions for entity in prediction.depth),
+        ]
         return blueprints.rig_blueprint(
             panes,
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+            chase=blueprints.ChaseEye(self.benchmark.world_up, 3.0),
             plots=plots,
             extra_run_sources=tuple(prediction.source for prediction in predictions),
-            overview_exclude=[
-                *(schema.depth_path(RIG, index) for index in self.benchmark.depth_cameras),
-                *(entity for prediction in predictions for entity in prediction.depth),
-            ],
+            overview_exclude=depth_entities,
+            now_exclude=depth_entities,
             path_colors=prediction_colors(predictions) if path_colors is None else path_colors,
         )
 
@@ -570,12 +565,11 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         Returns:
             The segment-table layout.
         """
-        follow: FollowFrame = self.benchmark.follow
         return blueprints.table_blueprint(
             self.benchmark.num_cameras,
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls(follow.forward, follow.up),
+            chase=blueprints.ChaseEye(self.benchmark.world_up, 3.0),
             front_pane=blueprints.camera_view("rgb_0", RIG, 0, contents=[schema.video_path(RIG, 0)]),
             depth_cameras=self.benchmark.depth_cameras,
             exclude=[entity for prediction in predictions for entity in (*prediction.depth, *prediction.images)],

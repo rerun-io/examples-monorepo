@@ -811,6 +811,65 @@ def read_frame_times(base_rrd: Path, rig: int, num_cameras: int) -> Int64[ndarra
     return fastest_frame_times([np.sort(np.concatenate(chunks)) for chunks in stamps.values()])
 
 
+GT_GAP_NS: int = 1_000_000_000
+"""A pause in a ground truth longer than this splits it into spans: the path and the trail break there (the rig keeps its
+last pose, ``log_gt_path``).
+On TUM-VI it splits the exits from the motion-capture room and also the in-room occlusions, which stay under 3.5 s: a span
+is a stretch without a gap over 1 s, not a visit to the room. EuRoC's ground truth has one span (its largest gap is 5 ms)."""
+
+
+def gt_span_bounds(times_ns: Int64[ndarray, "n_poses"], gap_ns: int = GT_GAP_NS) -> list[tuple[int, int]]:
+    """``[start, stop)`` pose indices of each stretch of ``times_ns`` without a pause over ``gap_ns``."""
+    if times_ns.size == 0:
+        return []
+    starts: list[int] = [0, *(int(index) + 1 for index in np.flatnonzero(np.diff(times_ns) > gap_ns))]
+    return list(zip(starts, [*starts[1:], int(times_ns.size)], strict=True))
+
+
+def log_trail_spans(
+    recording: rr.RecordingStream,
+    entity_path: str,
+    *,
+    times_ns: Int64[ndarray, "n_poses"],
+    translations_xyz: Float64[ndarray, "n_poses 3"],
+    spans: Sequence[tuple[int, int]],
+    frame_times_ns: Int64[ndarray, "n_frames"] | None,
+) -> None:
+    """``log_trail_segments`` once per span (``gt_span_bounds``), so no trail row bridges a gap; each span gets the frame
+    times inside it, and a span with none (or ``frame_times_ns=None``) falls back to 30 rows a second."""
+    for start, stop in spans:
+        frames: Int64[ndarray, "k"] | None = None
+        if frame_times_ns is not None:
+            lo: int = int(np.searchsorted(frame_times_ns, times_ns[start], side="left"))
+            hi: int = int(np.searchsorted(frame_times_ns, times_ns[stop - 1], side="right"))
+            frames = frame_times_ns[lo:hi] if hi > lo else None
+        log_trail_segments(recording, entity_path, times_ns=times_ns[start:stop], translations_xyz=translations_xyz[start:stop], frame_times_ns=frames)
+
+
+def log_path_spans(
+    recording: rr.RecordingStream,
+    entity_path: str,
+    *,
+    times_ns: Int64[ndarray, "n_poses"],
+    translations_xyz: Float64[ndarray, "n_poses 3"],
+    spans: Sequence[tuple[int, int]],
+    frame_times_ns: Int64[ndarray, "n_frames"] | None,
+    radius_m: float | None = None,
+) -> None:
+    """The static whole path: one strip per span (``gt_span_bounds``), so no chord crosses a gap, a pose per frame
+    (``path_indices``); ``radius_m`` a metric stroke, ``None`` ``TRAJECTORY_RADIUS_UI_POINTS`` on screen."""
+    rr.log(
+        entity_path,
+        rr.LineStrips3D(
+            [translations_xyz[start:stop][path_indices(times_ns[start:stop], frame_times_ns)] for start, stop in spans],
+            colors=TRAJECTORY_COLOR,
+            radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m,
+        ),
+        static=True,
+        recording=recording,
+    )
+
+
 def log_gt_path(
     recording: rr.RecordingStream,
     rig: int,
@@ -821,11 +880,16 @@ def log_gt_path(
 ) -> None:
     """Send a gt layer's trajectory: ``world_T_rig`` on the rig node, the whole path, and its trail.
 
-    Two views of one trajectory: the static strip is the whole path (one pose per camera frame, ``path_indices``), shown
-    whole in the overview and dimmed to context in the follow view, and the per-frame trail is what the blueprint's
-    cursor-relative time range turns into recent motion on top of it. The pose track keeps every pose. It leaves
-    ``from_parent`` unset: the stored value is world_T_rig, the child-to-parent step every child frustum rides. The root
-    ``ViewCoordinates`` stays with the caller, which knows its world's up axis.
+    Two views of one trajectory: the static strips are the whole path (one pose per camera frame, ``path_indices``), and
+    the per-frame trail is what the blueprint's cursor-relative time range turns into recent motion. The pose track keeps
+    every pose and leaves ``from_parent`` unset: the stored value is world_T_rig, the child-to-parent step every child
+    frustum rides. The root ``ViewCoordinates`` is the base layer's.
+
+    A ground truth with pauses over ``GT_GAP_NS`` (TUM-VI's exists only inside its motion-capture room) is split into
+    spans: one path strip and one run of trail rows per span, so nothing draws a chord across the gap. The rig keeps its
+    last pose through a gap. Hiding it does not work in the 0.44 viewer (2026-12-02, TUM-VI corridor4): a NaN pose row
+    (exoego §2) hides the rig but empties every 3D view for the whole gap (non-finite bounds; "Can only visualize pinhole
+    under isometric transforms"), and a zero rotation draws the rig at the world origin.
 
     Args:
         recording: Destination recording stream.
@@ -837,20 +901,18 @@ def log_gt_path(
     """
     times_ns: Int64[ndarray, "n_poses"] = trajectory.times_ns
     translations_xyz: Float64[ndarray, "n_poses 3"] = trajectory.translations_xyz
+    spans: list[tuple[int, int]] = gt_span_bounds(times_ns)
     log_pose_track(recording, schema.rig_path(rig), times_ns=times_ns, translations_xyz=translations_xyz, quaternions_xyzw=trajectory.quaternions_xyzw)
-    rr.log(
+    log_path_spans(
+        recording,
         schema.trajectory_path(schema.GT_RUN_SOURCE),
-        rr.LineStrips3D(
-            [translations_xyz[path_indices(times_ns, frame_times_ns)]],
-            colors=TRAJECTORY_COLOR,
-            radii=rr.Radius.ui_points(TRAJECTORY_RADIUS_UI_POINTS) if radius_m is None else radius_m,
-        ),
-        static=True,
-        recording=recording,
+        times_ns=times_ns,
+        translations_xyz=translations_xyz,
+        spans=spans,
+        frame_times_ns=frame_times_ns,
+        radius_m=radius_m,
     )
-    log_trail_segments(
-        recording, schema.trail_path(schema.GT_RUN_SOURCE), times_ns=times_ns, translations_xyz=translations_xyz, frame_times_ns=frame_times_ns
-    )
+    log_trail_spans(recording, schema.trail_path(schema.GT_RUN_SOURCE), times_ns=times_ns, translations_xyz=translations_xyz, spans=spans, frame_times_ns=frame_times_ns)
 
 
 def log_imu(

@@ -22,7 +22,6 @@ from typing import ClassVar
 from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import paths, transports
-from dataforge.basalt import FollowFrame
 from dataforge.datasets.asl import AslConfig, AslLayout
 from dataforge.datasets.asl_tumvi_source import ImuNoise, read_camchain, read_imu_noise
 
@@ -126,9 +125,7 @@ TUMVI: AslLayout = AslLayout(
     gt_source="mocap0 (motion capture, world_T_imu0; start and end only outside the room)",
     # Measured on room1: gravity read through the mocap0 rotation points +z at 0.997 of |g|.
     world_up="+z",
-    # basalt.follow_frame of camchain.yaml (identical in all 20 sequences). The cameras look along IMU -y with image-up
-    # along IMU +z, so no camera needs a quarter turn.
-    follow=FollowFrame(forward=(-0.030, -0.999, 0.011), up=(-0.027, 0.012, 1.0)),
+    chase_distance_m=3.0,
     # The stereo baseline is ~10 cm.
     image_plane_distance=0.1,
     fetch=fetch_sequences,

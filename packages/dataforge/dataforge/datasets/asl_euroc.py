@@ -23,14 +23,11 @@ from simplecv.imu_calibration import ImuCalibration
 from yaml import YAMLError
 
 from dataforge import paths, transports
-from dataforge.basalt import CalibratedCamera, FollowFrame, Radtan8Intrinsics, rig_pose
+from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, rig_pose
 from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
-FOLLOW: FollowFrame = FollowFrame(forward=(0.011, 0.025, 1.0), up=(1.0, -0.017, -0.011))
-"""Where the rig looks, in the IMU frame: ``basalt.follow_frame`` of the cameras (identical in all 11 sequences). The
-cameras look along IMU +z with image-up along IMU +x, so no camera needs a quarter turn."""
 
 
 @serde(type_check=coerce)
@@ -221,7 +218,7 @@ EUROC: AslLayout = AslLayout(
     gt_source="state_groundtruth_estimate0 (Vicon / Leica MS50 fused with the IMU, world_T_imu0)",
     # Measured on all 11: the accelerometer read through the gt rotation averages +z at 0.998-1.0 of its norm.
     world_up="+z",
-    follow=FOLLOW,
+    chase_distance_m=4.0,
     # The stereo baseline is 11 cm.
     image_plane_distance=0.1,
     fetch=fetch_sequences,

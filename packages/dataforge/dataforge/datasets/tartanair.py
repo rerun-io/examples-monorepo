@@ -96,6 +96,10 @@ SMOKE_TRAJECTORY: str = "ArchVizTinyHouseDay/hard/P000"
 """``dataforge-smoke``'s trajectory (``TartanAirConfig.smoke_sequences``)."""
 
 
+CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", 8.0)
+"""The chase eye of both blueprints: 8 m behind a drone's trail."""
+
+
 @dataclass(frozen=True, slots=True)
 class TartanCamera:
     """One TartanAir camera as it is logged: intrinsics, model string, pose in the rig."""
@@ -357,6 +361,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         accel_ned: Float64[ndarray, "n_imu 3"],
     ) -> None:
         """Videos and calibration of this set's cameras, the IMU samples in the rig frame, the properties."""
+        rr.log("/", WORLD_UP_VIEW_COORDINATES["+z"], static=True, recording=recording)
         log_rig_node(recording, RIG, reference="imu_00", num_cameras=len(self.cameras), name="tartanair", kind="ego")
         frames_ns: Int64[ndarray, "k"] = frames * FRAME_PERIOD_NS
         with work_dir(f"{identity.recording_id}-") as work:
@@ -409,8 +414,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         )
 
     def write_gt(self, recording: rr.RecordingStream, gt: GtTrajectory, frames_ns: Int64[ndarray, "k"]) -> None:
-        """world_T_rig at every kept frame (exact, from ``pose_lcam_front.txt``), the path and its trail, the Z-up world."""
-        rr.log("/", WORLD_UP_VIEW_COORDINATES["+z"], static=True, recording=recording)
+        """world_T_rig at every kept frame (exact, from ``pose_lcam_front.txt``), the path and its trail."""
         log_gt_path(recording, RIG, gt, frame_times_ns=frames_ns)
         recording.send_property(
             "gt",
@@ -429,7 +433,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             [blueprints.camera_view(camera.name, RIG, index, contents=[schema.video_path(RIG, index)]) for index, camera in enumerate(self.cameras)],
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+            chase=CHASE,
             plots=blueprints.imu_plots(RIG, 0),
         )
 
@@ -439,7 +443,7 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
             len(self.cameras),
             rig=RIG,
             run_source=schema.GT_RUN_SOURCE,
-            eye_controls=blueprints.follow_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0)),
+            chase=CHASE,
             front_pane=blueprints.camera_view(self.cameras[0].name, RIG, 0, contents=[schema.video_path(RIG, 0)]),
         )
 

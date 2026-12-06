@@ -93,7 +93,7 @@ def convert_one(
     """Convert one sequence and return its timing record, including an individual failure."""
     dataset.timer = SequenceTimer()
     timer: SequenceTimer = dataset.timer
-    targets: dict[str, Path] = dataset.targets(identity)
+    targets: dict[str, Path] = dataset.targets(identity, force=force)
     before: dict[str, tuple[int, int]] = file_stamps(targets)
     failure: str | None = None
     try:

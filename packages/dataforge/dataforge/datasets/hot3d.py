@@ -85,6 +85,9 @@ class Hot3dQuest3Config(Hot3dConfig):
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
     """Native clocks and one recording identity across all available layers."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The headset: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` keeps the complete local sequences whose name is selected; one not on disk drops out."""
     download_selects = True
@@ -129,14 +132,14 @@ class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
         }
         return list(self.sources.items())
 
-    def targets(self, identity: SequenceIdentity) -> dict[str, Path]:
+    def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
         """Every layer, or the base alone for a sequence whose metadata ships no hand/object ground truth.
 
         ``discover`` and ``convert`` record each source; a sequence neither has seen gets every layer.
         """
+        targets: dict[str, Path] = super().targets(identity, force=force)
         source: Hot3dSource | None = self.sources.get(identity)
-        layers: tuple[str, ...] = self.layers if source is None or source.metadata.have_hand_object_pose_gt else (paths.BASE_LAYER,)
-        return paths.layer_targets(identity, layers, frame_limit=self.config.frame_limit)
+        return targets if source is None or source.metadata.have_hand_object_pose_gt else {paths.BASE_LAYER: targets[paths.BASE_LAYER]}
 
     def convert(self, identity: SequenceIdentity, source: Hot3dSource, *, force: bool) -> Path:
         """Publish all layers atomically, without touching the raw tree."""

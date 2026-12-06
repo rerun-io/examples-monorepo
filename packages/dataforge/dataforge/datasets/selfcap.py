@@ -538,6 +538,9 @@ def build_episode_plan(episode_dir: Path) -> EpisodePlan:
 class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     """Converts SelfCap episodes into exoego:v2 base-layer recordings."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (DEFAULT_EXO_CAMERAS, DEFAULT_EXO_CAMERAS + 1)
+    """The OAK head rig and the Quest: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     def default_blueprint(self, *, posed_phones: bool = True) -> rrb.Blueprint:
         """See ``selfcap_blueprint.default_blueprint``."""
         return selfcap_blueprint.default_blueprint(posed_phones=posed_phones)
@@ -622,8 +625,9 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     # ── conversion ────────────────────────────────────────────────────────
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         """Write one episode's base-layer rrd (nine cameras, ego IMU, Quest pose and hands)."""
-        target: Path = paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity)
-        gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
+        target: Path = targets[paths.BASE_LAYER]
+        gt_target: Path = targets[paths.GT_LAYER]
         if writing.should_skip(target, force=force) and gt_target.is_file():
             print(f"skip {identity.sequence_key} → {target}")
             return target

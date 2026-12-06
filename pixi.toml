@@ -3461,6 +3461,11 @@ cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...; decodes on NVDEC in env dataforge-cuda, on the CPU in dataforge)"
 
+[feature.dataforge.tasks.dataforge-trail]
+cmd = "python tools/apps/trail.py"
+cwd = "packages/dataforge"
+description = "Derive a worn dataset's head trails (the trail layer) from its converted layer files (<dataset> --sequences <key> ...)"
+
 [feature.dataforge.tasks.dataforge-register]
 cmd = "python tools/apps/register.py"
 cwd = "packages/dataforge"

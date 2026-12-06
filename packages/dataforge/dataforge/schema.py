@@ -17,6 +17,10 @@ from typing import Final
 TIMELINE: Final = "video_time"
 """The aligned duration timeline every dataforge stream logs on."""
 
+PREVIEW_TIMELINE: Final = "preview_time"
+"""The preview layer's clock (``dataforge.preview``): the same values as ``video_time``, only inside the card's window.
+``blueprints.cursor_window`` sets every trail window on both clocks, so one card works on a segment and on its preview."""
+
 CAPTURE_TIMELINE: Final = "capture_time"
 """As-cut duration clock preserved when video_time is aligned by curation."""
 
@@ -159,6 +163,11 @@ def cp_uv_path(rig: int, cam: int) -> str:
 def run_path(source: str) -> str:
     """``/world/runs/<source>`` — derived outputs from one processing source."""
     return f"/world/runs/{source}"
+
+
+def rig_source(rig: int) -> str:
+    """``rig_NN`` — the run source of a rig's derived head trail (``dataforge.trail``), which the layouts style by it."""
+    return f"rig_{_index(rig, 'rig')}"
 
 
 def trajectory_path(source: str) -> str:

@@ -91,6 +91,9 @@ class EpflConfig(FrameLimitedConfig):
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
     """Session discovery and atomic multi-layer conversion with one pose CSV pass."""
 
+    trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
+    """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
+
     selects_in_discover = True
     """``discover()`` takes exact sequence keys and fails on one it cannot find."""
     download_selects = True

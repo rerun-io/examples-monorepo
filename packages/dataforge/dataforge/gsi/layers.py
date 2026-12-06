@@ -116,9 +116,9 @@ def write_projections_layer(recording: rr.RecordingStream, episode: Episode) -> 
 
 
 def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStrips3D]:
-    """The SLAM trail through the shared cursor window over the whole path, drawn thin and dim as in ``blueprints.rig_blueprint``'s follow view."""
+    """The SLAM trail through the shared cursor window over the whole path, drawn thin and dim."""
     return {
-        schema.trail_path(RUN_SOURCE): blueprints.trail_window_range(),
+        schema.trail_path(RUN_SOURCE): blueprints.cursor_window(blueprints.TRAIL_WINDOW_S),
         schema.trajectory_path(RUN_SOURCE): rr.LineStrips3D.from_fields(
             colors=blueprints.DIM_TRAJECTORY_COLOR, radii=rr.Radius.ui_points(blueprints.DIM_TRAJECTORY_RADIUS_UI_POINTS)
         ),

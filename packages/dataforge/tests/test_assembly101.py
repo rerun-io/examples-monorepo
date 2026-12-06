@@ -202,8 +202,10 @@ def test_video_only_conversion_remuxes_own_lengths_and_actions(tmp_path: Path, m
     assert stamps == {layer: path.stat().st_mtime_ns for layer, path in targets.items() if path.exists()}
     empty = Assembly101Config(root=root, annotations_root=tmp_path / "empty-annotations", frame_limit=12).setup()
     empty.convert(identity, source, force=True)
-    assert not targets["actions"].exists()
-    assert not targets["hand_pose"].exists()
+    rebuilt = empty.targets(identity)
+    assert not rebuilt["actions"].exists(), "the earlier actions layer is dropped (a tombstone), not deleted"
+    assert targets["actions"].exists()
+    assert not rebuilt["hand_pose"].exists()
 
 
 @pytest.mark.parametrize("video_only", [None, "False", "True", "missing-row"])

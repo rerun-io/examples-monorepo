@@ -254,3 +254,24 @@ def test_parallel_jobs_convert_every_selected_sequence_with_its_own_timer(tmp_pa
     assert all(r.capture_s == float(r.recording_id.rsplit("s", 1)[1]) for r in records)
     assert all(r.stage_s["transcode"] >= 0.2 for r in records)
     assert peak[0] == 2
+
+
+def test_a_forced_rebuild_records_the_new_version_it_wrote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under ``--force`` the converter writes ``v<stamp>/``; the record names that file's bytes, not a skip."""
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
+    dataset: RobocapDataset = RobocapDataset(RobocapConfig())
+    identity: SequenceIdentity = SequenceIdentity("robocap", ("rebuilt",))
+    registered: Path = dataset.targets(identity)["base"]
+    registered.parent.mkdir(parents=True)
+    registered.write_bytes(b"registered")
+
+    def rebuild(self: RobocapDataset, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
+        target: Path = self.targets(identity, force=force)["base"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"rebuilt")
+        return target
+
+    monkeypatch.setattr(RobocapDataset, "convert", rebuild)
+    record: ConvertRecord = convert.convert_one(dataset, identity, tmp_path, force=True, version="test")
+    assert (record.skipped, record.layer_bytes, record.error) == (False, {"base": len(b"rebuilt")}, None)
+    assert registered.read_bytes() == b"registered"

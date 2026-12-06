@@ -144,3 +144,13 @@ def test_smoke_tree_follows_the_schema(capsys: pytest.CaptureFixture[str]) -> No
         except SystemExit:
             failed.append(dataset.name)
     assert not failed, capsys.readouterr().out
+
+
+def test_the_check_reads_the_file_registration_takes(tmp_path: Path) -> None:
+    """A rebuilt layer sits in ``<layer>/v<stamp>/``; the check must judge that one, as ``dataforge-register`` registers it."""
+    from dataforge.path_check import segment_layers
+
+    for relative in ("base/ds__seg.rrd", "trail/ds__seg.rrd", "trail/v20261202-030000-000000/ds__seg.rrd", "timing/ds__seg.rrd"):
+        (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / relative).touch()
+    assert segment_layers(tmp_path) == {"ds__seg": {"base": tmp_path / "base/ds__seg.rrd", "trail": tmp_path / "trail/v20261202-030000-000000/ds__seg.rrd"}}

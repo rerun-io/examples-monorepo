@@ -206,7 +206,7 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
 
     def wanted_layers(self, identity: SequenceIdentity, source: IndexRow, *, force: bool) -> dict[str, bool]:
         """Layers selected by availability and existing outputs."""
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         mesh: str | None = mesh_name(source.object_alias)
         return {
             paths.BASE_LAYER: not writing.should_skip(targets[paths.BASE_LAYER], force=force),
@@ -237,7 +237,7 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         self.fetch_missing(self.planned_files(identity, source, wants=wants))
 
     def convert(self, identity: SequenceIdentity, source: IndexRow, *, force: bool) -> Path:
-        targets: dict[str, Path] = self.targets(identity)
+        targets: dict[str, Path] = self.targets(identity, force=force)
         alias: str = source.object_alias
         mesh: str | None = mesh_name(alias)
         wants: dict[str, bool] = self.wanted_layers(identity, source, force=force)

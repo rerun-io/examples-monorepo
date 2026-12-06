@@ -20,11 +20,12 @@ import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import register_named_blueprint
 
-from dataforge import paths, preview, schema, writing
+from dataforge import blueprints, paths, preview, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
+from dataforge.trail import TRAIL_LAYER
 
 
 @dataclass
@@ -59,8 +60,9 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
-    layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, preview.PREVIEW_LAYER)))  # dataforge-preview writes the preview layer
-    paths_by_layer: dict[str, list[Path]] = {layer: sorted((output_root / layer).glob(f"{name}__*.rrd")) for layer in layers}
+    # dataforge-trail and dataforge-preview write the derived trail and preview layers
+    layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, TRAIL_LAYER, preview.PREVIEW_LAYER)))
+    paths_by_layer: dict[str, list[Path]] = {layer: paths.layer_files(output_root / layer, name) for layer in layers}
     if dataset_config.sequences is not None:
         wanted: set[str] = {path.stem for path in select_recordings(paths_by_layer[paths.BASE_LAYER], name, dataset_config.sequences)}
         paths_by_layer = {layer: [path for path in files_of_layer if path.stem in wanted] for layer, files_of_layer in paths_by_layer.items()}
@@ -99,6 +101,19 @@ def main(config: Config) -> None:
     )
 
 
+def published_layouts(entry: DatasetEntry, dataset: DataforgeDataset) -> tuple[rrb.Blueprint, rrb.Blueprint | rrb.table.TableBlueprint]:
+    """The segment layout and the table card a dataset publishes: its own, plus a worn dataset's head trails (from its trail
+    layer, ``dataforge-trail``). No segment view shows the preview layer (``preview.without_preview``). ``dataforge-preview``
+    builds from the same card, so a preview copies what the card shows."""
+    segment_layout, table_layout = dataset.catalog_blueprints(entry)
+    segment_layout = preview.without_preview(segment_layout)
+    if dataset.trail_rigs:
+        segment_layout = blueprints.with_head_trails(segment_layout, dataset.trail_rigs, blueprints.TRAIL_WINDOW_S, whole_path=not dataset.path_sources)
+        if isinstance(table_layout, rrb.Blueprint):
+            table_layout = blueprints.with_head_trails(table_layout, dataset.trail_rigs, blueprints.CARD_TRAIL_S, whole_path=False)
+    return segment_layout, table_layout
+
+
 def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog_name: str, output_root: Path) -> None:
     """Publish fresh default blueprints and retire their previous catalog entries."""
     # Every run republishes the blueprints from the current code, so a new layer's columns and a changed
@@ -115,10 +130,10 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         retiring = {row["rerun_segment_id"]: Path(unquote(urlparse(row["rerun_storage_urls"][0]).path)) for row in listed}
     stamp: str = datetime.now().strftime("%Y%m%d-%H%M%S-%f")  # microseconds: back-to-back runs never share a file name
     blueprint_path: Path = paths.blueprint_path(output_root, catalog_name, stamp=stamp).resolve()
-    segment_layout, table_layout = dataset.catalog_blueprints(entry)
+    segment_layout, table_layout = published_layouts(entry, dataset)
     timeline: str = schema.TIMELINE
     if isinstance(table_layout, rrb.Blueprint) and preview.has_preview(entry):  # one built segment is enough to turn the cards on
-        table_layout, timeline = preview.preview_card(table_layout), preview.PREVIEW_TIMELINE
+        table_layout, timeline = preview.preview_card(table_layout), schema.PREVIEW_TIMELINE
     with writing.atomic_write(blueprint_path) as temp_path:
         segment_layout.save(catalog_name, str(temp_path))
     register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
@@ -131,7 +146,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         published = writing.published_columns(dataset.table_fields(), columns)
     else:
         published = writing.save_table_blueprint(
-            table_layout, table_path, timeline=timeline, loop=timeline == preview.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
+            table_layout, table_path, timeline=timeline, loop=timeline == schema.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
         )
     register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
     # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.
