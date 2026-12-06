@@ -12,6 +12,7 @@ from huggingface_hub import HfApi
 from huggingface_hub.hf_api import RepoFile
 
 from dataforge import blueprints, paths, schema, writing
+from dataforge.archives import ParallelZipReader
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.hocap_layers import (
     write_base,
@@ -73,10 +74,12 @@ class Archive:
     """Open archive."""
     members: frozenset[str]
     """Cached central-directory names."""
+    reader: ParallelZipReader
+    """Member reads from many threads at once (``handle.read`` lets one thread read at a time)."""
 
 
 class HocapDataset(DataforgeDataset[HocapConfig, str]):
-    """Five layers sharing one source frame clock and recording identity."""
+    """Seven layers sharing one source frame clock and recording identity."""
 
     trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
     """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
@@ -104,7 +107,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         """Open each read-only archive and member set once; handles live for the run."""
         if name not in self.archives:
             handle: ZipFile = ZipFile(self.config.root / f"{name}.zip")
-            self.archives[name] = Archive(handle, frozenset(handle.namelist()))
+            self.archives[name] = Archive(handle, frozenset(handle.namelist()), ParallelZipReader(handle))
         return self.archives[name]
 
     def download(self) -> None:
@@ -190,16 +193,16 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             classes: tuple[str, ...] = segmentation_classes(sorted({name.split("/")[-2] for name in models.members if name.endswith("/textured_mesh.obj")}))
         self.timer.capture_s = scene.count / FRAME_RATE
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.handle, source, identity, self.timer, classes),
+            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.reader, source, identity, self.timer, classes),
             paths.HAND_POSE_LAYER: lambda recording: write_hands(
                 recording, scene, self.archive("labels").handle, source, members=self.archive("labels").members
             ),
             paths.HAND_MESH_LAYER: lambda recording: write_hand_meshes(recording, scene),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_poses(recording, scene),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_meshes(recording, scene, models.handle),
-            paths.DEPTH_LAYER: lambda recording: write_depth(recording, scene, images.handle, source),
+            paths.DEPTH_LAYER: lambda recording: write_depth(recording, scene, images.reader, source),
             paths.MASKS_LAYER: lambda recording: write_masks(
-                recording, scene, self.archive("labels").handle, source, members=self.archive("labels").members, classes=classes
+                recording, scene, self.archive("labels").reader, source, members=self.archive("labels").members, classes=classes
             ),
         }
         self.write_layers(identity, targets, pending, writers)

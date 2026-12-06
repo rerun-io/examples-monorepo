@@ -14,15 +14,19 @@ Monado SLAM is the first dataset that needs this; nothing here is MSD-specific.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import struct
 import subprocess
 import zipfile
+import zlib
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path, PurePosixPath
 from types import TracebackType
+from typing import Protocol
 
 PART_SUFFIX_RE: re.Pattern[str] = re.compile(r"^\.z\d+$")
 """Info-ZIP split-volume suffix (``.z01``, ``.z02``, …); the closing volume is the plain ``.zip``."""
@@ -221,3 +225,57 @@ def group_archives(entries: Sequence[tuple[str, int]]) -> dict[str, list[tuple[s
     # ".zip" sorts after ".z01".."z99" lexicographically, so one sort gives both
     # the ascending part order and the closing volume's place at the end.
     return {stem: sorted(volumes) for stem, volumes in sorted(grouped.items())}
+
+
+LOCAL_FILE_SIGNATURE: bytes = b"PK\x03\x04"
+"""First four bytes of a zip member's local file header."""
+
+
+class MemberSource(Protocol):
+    """Anything that returns a member's bytes by name: a ``ZipFile`` or a ``ParallelZipReader``."""
+
+    def read(self, name: str) -> bytes: ...
+
+
+class ParallelZipReader(AbstractContextManager["ParallelZipReader"]):
+    """Member reads of one zip from many threads at once, through the index ``archive`` already parsed.
+
+    ``ZipFile.read`` moves one shared file position under a lock (Python 3.12 ``_SharedFile``), so threads reading
+    the same ``ZipFile`` take turns: HO-Cap's camera threads spent more time waiting there than inflating. ``os.pread``
+    takes the offset in each call and shares no position, and ``zlib`` releases the GIL while it inflates, so reads
+    here run side by side. Stored and deflated members only; the CRC is checked as ``zipfile`` checks it.
+    """
+
+    LOCAL_HEADER: struct.Struct = struct.Struct("<4s2B4HL2L2H")
+    """The local file header in front of each member's data (signature through extra-field length, 30 bytes)."""
+
+    def __init__(self, archive: zipfile.ZipFile) -> None:
+        if archive.filename is None:
+            raise ValueError("ParallelZipReader needs a ZipFile opened from a path")
+        self.archive: zipfile.ZipFile = archive
+        self.fd: int = os.open(archive.filename, os.O_RDONLY)
+
+    def read(self, name: str) -> bytes:
+        """The member's bytes, decompressed and CRC-checked.
+
+        Raises:
+            KeyError: No member has this name.
+            ValueError: An unsupported compression method, a bad local header or a CRC mismatch.
+        """
+        info: zipfile.ZipInfo = self.archive.getinfo(name)
+        header: bytes = os.pread(self.fd, self.LOCAL_HEADER.size, info.header_offset)
+        fields: tuple[bytes | int, ...] = self.LOCAL_HEADER.unpack(header)
+        if fields[0] != LOCAL_FILE_SIGNATURE:
+            raise ValueError(f"{self.archive.filename}:{name}: bad local file header")
+        name_length, extra_length = int(fields[10]), int(fields[11])
+        data: bytes = os.pread(self.fd, info.compress_size, info.header_offset + self.LOCAL_HEADER.size + name_length + extra_length)
+        if info.compress_type == zipfile.ZIP_DEFLATED:
+            data = zlib.decompress(data, -zlib.MAX_WBITS)
+        elif info.compress_type != zipfile.ZIP_STORED:
+            raise ValueError(f"{self.archive.filename}:{name}: compression method {info.compress_type} is not supported")
+        if zlib.crc32(data) != info.CRC:
+            raise ValueError(f"{self.archive.filename}:{name}: CRC mismatch")
+        return data
+
+    def __exit__(self, *exc: object) -> None:
+        os.close(self.fd)

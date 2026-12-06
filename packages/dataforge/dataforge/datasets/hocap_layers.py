@@ -17,6 +17,7 @@ from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intri
 from simplecv.ops.mano.mano_np import MANOLayerNP
 
 from dataforge import hands, meshes, objects, schema, writing
+from dataforge.archives import MemberSource
 from dataforge.datasets.hocap_mesh import textured_glb
 from dataforge.datasets.hocap_source import (
     CLOCK_SOURCE,
@@ -59,6 +60,10 @@ DEPTH_GOP: int = 10
 """Keyframe interval of the depth video: a seek decodes at most 10 frames."""
 DEPTH_WORKERS: int = 8
 """Cameras decoded and encoded at once: all eight. Frames stream into the encoder, so memory is a frame per camera."""
+DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
+"""Depth frames per chunk: 20 whole GOPs, about 2 MB, the size of the colour video's chunks (Mp4Reader's)."""
+MASK_CHUNK_FRAMES: int = 16
+"""Masks per chunk: 16 x 307 KB uncompressed, so showing one frame fetches 16 masks, not the camera's whole sequence."""
 MASK_WORKERS: int = 8
 """Cameras whose label files are read at once: one per RealSense camera."""
 MASK_OPACITY: float = 0.6
@@ -86,7 +91,7 @@ def segmentation_class_descriptions(classes: Sequence[str]) -> list[rr.ClassDesc
 def write_base(
     recording: rr.RecordingStream,
     scene: SequenceData,
-    subject: ZipFile,
+    subject: MemberSource,
     key: str,
     identity: SequenceIdentity,
     timer: SequenceTimer,
@@ -97,7 +102,7 @@ def write_base(
     rr.log("/", annotation_context(segmentation_class_descriptions(classes)), static=True, recording=recording)
 
     def encode(source: HocapCamera, clip: Path) -> None:
-        # Python 3.12 ZipFile serialises shared reads with _SharedFile's lock.
+        # A ParallelZipReader: the camera threads read the subject zip side by side (ZipFile.read would make them take turns).
         count: int = encode_frames_to_mp4(
             (subject.read(f"{key}/{source.serial}/color_{index:06d}.jpg") for index in range(scene.count)),
             clip,
@@ -164,7 +169,7 @@ def write_base(
     )
 
 
-def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: ZipFile, key: str) -> None:
+def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: MemberSource, key: str) -> None:
     """Shipped depth of each RealSense camera as a 10-bit AV1 ``DepthVideoStream`` under its pinhole, coloured by its video.
 
     The PNGs are already registered to the colour camera (the authors' toolkit back-projects them with the colour intrinsics),
@@ -189,11 +194,12 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Zip
                 frame_indices=scene.frame_indices,
                 meter=1000.0 / DEPTH_UNIT_MM,
                 color_reference=schema.video_path(camera.rig, 0),
+                chunk_frames=DEPTH_CHUNK_FRAMES,
             )
 
 
 def write_masks(
-    recording: rr.RecordingStream, scene: SequenceData, labels: ZipFile, key: str, *, members: frozenset[str], classes: Sequence[str]
+    recording: rr.RecordingStream, scene: SequenceData, labels: MemberSource, key: str, *, members: frozenset[str], classes: Sequence[str]
 ) -> None:
     """Each label file's ``seg_mask`` as a ``SegmentationImage`` over its RealSense camera, in dataset-wide class ids.
 
@@ -231,12 +237,15 @@ def write_masks(
             selected: Int64[ndarray, "m"] = np.asarray(rows, dtype=np.int64)
             rr.log(entity, rr.SegmentationImage.from_fields(opacity=MASK_OPACITY), static=True, recording=recording)
             image_format = rr.components.ImageFormat(width, height, channel_datatype=rr.encodings.ChannelDatatype.U8)
-            rr.send_columns(
-                entity,
-                indexes=[time_column(scene.times_ns[selected]), frame_index_column(scene.frame_indices[selected])],
-                columns=rr.SegmentationImage.columns(buffer=buffers, format=[image_format] * len(buffers)),
-                recording=recording,
-            )
+            for start in range(0, len(rows), MASK_CHUNK_FRAMES):
+                batch: slice = slice(start, start + MASK_CHUNK_FRAMES)
+                chunk_rows: Int64[ndarray, "c"] = selected[batch]
+                rr.send_columns(
+                    entity,
+                    indexes=[time_column(scene.times_ns[chunk_rows]), frame_index_column(scene.frame_indices[chunk_rows])],
+                    columns=rr.SegmentationImage.columns(buffer=buffers[batch], format=[image_format] * len(chunk_rows)),
+                    recording=recording,
+                )
 
 
 def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: ZipFile, key: str, *, members: frozenset[str]) -> None:
@@ -270,14 +279,15 @@ def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: Zip
 
 
 def write_hand_meshes(recording: rr.RecordingStream, scene: SequenceData) -> None:
-    """Evaluate the shipped PCA parameters in small batches; clear missing rows."""
+    """Evaluate the shipped PCA parameters in small batches; a static triangle list, and a Clear on rows without a hand."""
     for side, mano in zip(MANO_SIDES, scene.mano, strict=True):
         if side not in scene.meta.mano_sides:
             continue
         model: MANOLayerNP = MANOLayerNP(side=side, betas=scene.betas, use_pca=True)
         path: str = schema.hand_mesh_path(side)
         faces: UInt32[ndarray, "f 3"] = np.asarray(model.f, dtype=np.uint32)
-        meshes.log_mesh_static(recording, path, albedo_factor=hands.HAND_ALBEDO[side])
+        # The triangle list once, statically (as SOMA-X and DAS-Ego): on a frame row the 0.44 viewer can meet vertices first.
+        meshes.log_mesh_topology(recording, path, topology=faces, albedo_factor=hands.HAND_ALBEDO[side])
         for start in range(0, scene.count, MANO_BATCH):
             batch: slice = slice(start, start + MANO_BATCH)
             parameters: Float32[ndarray, "n 51"] = mano[batch]
@@ -286,9 +296,8 @@ def write_hand_meshes(recording: rr.RecordingStream, scene: SequenceData) -> Non
             if np.any(valid):
                 result: tuple[Float32[ndarray, "k v 3"], Float32[ndarray, "k 21 3"]] = model(parameters[valid, :48], parameters[valid, 48:])
                 vertices = result[0]
-            meshes.log_mesh_batch(
-                recording, path, times_ns=scene.times_ns[batch], frame_indices=scene.frame_indices[batch], vertices=vertices, trusted=valid.tolist(),
-                topology=faces,
+            meshes.log_mesh_frames(
+                recording, path, times_ns=scene.times_ns[batch], frame_indices=scene.frame_indices[batch], vertices=vertices, trusted=valid.tolist()
             )
 
 

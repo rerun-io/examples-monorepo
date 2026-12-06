@@ -41,7 +41,7 @@ def test_samples_land_on_both_timelines(tmp_path: Path) -> None:
     rec.save(path)
     log_depth_video(
         rec, "/world/rig_00/cam_00/pinhole/depth", [b"a", b"b"], times_ns=np.array([0, 33_333_333], np.int64),
-        frame_indices=np.array([4, 5], np.int64), meter=511.5, color_reference="/world/rig_00/cam_00/pinhole/video",
+        frame_indices=np.array([4, 5], np.int64), meter=511.5, color_reference="/world/rig_00/cam_00/pinhole/video", chunk_frames=200,
     )  # fmt: skip
     rec.disconnect()
     rows = [
@@ -71,3 +71,19 @@ def test_nvenc_qp16_keeps_ten_bit_codes_within_a_few_units(nvenc_ffmpeg: Path) -
     assert decoded.shape == codes.shape
     error = np.abs(decoded.astype(np.int32) - codes.astype(np.int32))
     assert np.median(error) <= 2 and np.percentile(error, 99) <= 16, (np.median(error), np.percentile(error, 99))
+
+
+def test_samples_are_chunked_in_whole_gops(tmp_path: Path) -> None:
+    from dataforge.depth_video import log_depth_video
+
+    path = tmp_path / "depth.rrd"
+    rec = rr.RecordingStream("dataforge_test")
+    rec.save(path)
+    count = 450
+    log_depth_video(
+        rec, "/depth", [b"x"] * count, times_ns=np.arange(count, dtype=np.int64), frame_indices=np.arange(count, dtype=np.int64),
+        meter=511.5, color_reference=None, chunk_frames=200,
+    )  # fmt: skip
+    rec.disconnect()
+    rows = [c.num_rows for c in rrc.RrdReader(path).store().stream() if "DepthVideoStream:sample" in c.to_record_batch().schema.names]
+    assert rows == [200, 200, 50]

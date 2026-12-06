@@ -52,8 +52,12 @@ def log_depth_video(
     frame_indices: Int64[ndarray, "n"],
     meter: float,
     color_reference: str | None,
+    chunk_frames: int,
 ) -> None:
-    """The static components and one AV1 sample per frame, on ``video_time`` and ``frame_index``.
+    """The static components and one AV1 sample per frame, on ``video_time`` and ``frame_index``, ``chunk_frames`` per chunk.
+
+    A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
+    ``chunk_frames`` a multiple of the GOP: then a seek never needs a second chunk to reach its keyframe.
 
     Raises:
         ValueError: The sample and timestamp counts differ.
@@ -61,12 +65,14 @@ def log_depth_video(
     if not len(samples) == len(times_ns) == len(frame_indices):
         raise ValueError(f"{entity}: {len(samples)} samples for {len(times_ns)} timestamps and {len(frame_indices)} frame indices")
     rr.log(entity, static_components(meter=meter, color_reference=color_reference), static=True, recording=recording)
-    rr.send_columns(
-        entity,
-        indexes=[time_column(times_ns), frame_index_column(frame_indices)],
-        columns=[described(rr.components.VideoSampleBatch(samples), "sample").partition()],
-        recording=recording,
-    )
+    for start in range(0, len(samples), chunk_frames):
+        rows: slice = slice(start, start + chunk_frames)
+        rr.send_columns(
+            entity,
+            indexes=[time_column(times_ns[rows]), frame_index_column(frame_indices[rows])],
+            columns=[described(rr.components.VideoSampleBatch(samples[rows]), "sample").partition()],
+            recording=recording,
+        )
 
 
 def split_ivf(ivf: bytes) -> list[bytes]:

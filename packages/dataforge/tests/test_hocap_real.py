@@ -88,7 +88,12 @@ def test_real_sequence_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert labels["RIGHT_HAND"] == 65 and labels["LEFT_HAND"] == 66 and labels["background"] == 255 and labels["Coco Wholebody"] == 0
     masks = read_chunks(targets["masks"])
     rows = [c for c in masks if c.entity_path == f"{schema.pinhole_path(0, 0)}/segmentation" and "SegmentationImage:buffer" in c.to_record_batch().schema.names]
-    assert 0 < sum(c.num_rows for c in rows) <= 30
+    assert 0 < sum(c.num_rows for c in rows) <= 30 and max(c.num_rows for c in rows) <= 16  # small chunks: a frame fetches 16 masks
+    # Hand meshes: one static triangle list, none on a frame row (the 0.44 viewer warned on per-chunk triangle lists).
+    for side in ("left", "right"):
+        mesh = [c for c in read_chunks(targets["hand_mesh"]) if c.entity_path == schema.hand_mesh_path(side)]
+        triangles = [c.is_static for c in mesh if "Mesh3D:triangle_indices" in c.to_record_batch().schema.names]
+        assert triangles == [True], side
     values = {v for c in rows for row in c.to_record_batch().column("SegmentationImage:buffer").to_pylist() for buffer in row for v in set(buffer)}
     assert 255 in values and values - {255} and values - {255} <= set(labels.values())
     stamps = {layer: target.stat().st_mtime_ns for layer, target in targets.items()}
