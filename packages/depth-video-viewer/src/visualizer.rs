@@ -25,22 +25,24 @@ use re_sdk_types::archetypes::VideoStream;
 use re_sdk_types::components::{
     Colormap, DepthMeter, FillRatio, MagnificationFilter, ValueRange, VideoCodec, VideoSample,
 };
-use re_sdk_types::{RowId, View as _};
+use re_sdk_types::{ComponentDescriptor, RowId, View as _};
 use re_video::player::{DecoderDelayState, VideoPlaybackIssueSeverity};
 use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
 use re_viewer::external::{
     arrow::buffer::ScalarBuffer,
+    egui,
     re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
     re_entity_db::EntityDb,
     re_log_types::{AbsoluteTimeRange, EntityPath, EntityPathHash, TimeInt, TimelineName},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
-    ColormapWithRange, DataResult, IdentifiedViewSystem, ImageInfo, ImageStats, SystemCommand,
-    SystemCommandSender as _, TimeControlCommand, VideoStoreSource, VideoStreamCache, ViewContext,
-    ViewContextCollection, ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier,
-    ViewSystemRegistrator, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerInstruction,
-    VisualizerQueryInfo, VisualizerSystem, gpu_bridge, video_stream_time_from_query,
+    AppContext, ColormapWithRange, DataResult, IdentifiedViewSystem, ImageInfo, ImageStats,
+    MaybeMutRef, StoreViewContext, SystemCommand, SystemCommandSender as _, TimeControlCommand,
+    VideoStoreSource, VideoStreamCache, ViewContext, ViewContextCollection, ViewQuery,
+    ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator, ViewerReportSeverity,
+    VisualizerExecutionOutput, VisualizerInstruction, VisualizerQueryInfo, VisualizerSystem,
+    gpu_bridge, video_stream_time_from_query,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -87,6 +89,60 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
             .unwrap_or(DEFAULT_BIT_DEPTH);
         ValueRange::from([0.0, f64::from((1_u32 << bit_depth) - 1)])
     });
+    // No reference: the colormap.
+    registrator.register_fallback_provider(Field::ColorReference.component(), |_| {
+        re_sdk_types::components::EntityPath::from("")
+    });
+}
+
+/// The selection panel's editor of `color_reference`: "Colormap" (an empty path) or one of the recording's
+/// `VideoStream` entities. A choice becomes a blueprint override, so it switches the cloud's colours per view.
+pub fn color_reference_ui(
+    ctx: &AppContext<'_>,
+    ui: &mut egui::Ui,
+    _descriptor: &ComponentDescriptor,
+    value: &mut MaybeMutRef<'_, re_sdk_types::components::EntityPath>,
+) -> egui::Response {
+    let label = |path: &str| {
+        if path.is_empty() {
+            "Colormap".to_owned()
+        } else {
+            path.to_owned()
+        }
+    };
+    let value = match value {
+        MaybeMutRef::Ref(value) => return ui.label(label(value.0.as_str())),
+        MaybeMutRef::MutRef(value) => value,
+    };
+    let previous = value.0.as_str().to_owned();
+    // Every entity with video samples, plus the current value (its chunks may not be loaded yet).
+    let mut choices = std::collections::BTreeSet::from([String::new(), previous.clone()]);
+    if let Some(store_view) = StoreViewContext::for_active_recording(ctx) {
+        let storage = store_view.db.storage_engine();
+        let store = storage.store();
+        let sample = VideoStream::descriptor_sample().component;
+        choices.extend(
+            store
+                .all_entities_sorted()
+                .into_iter()
+                .filter(|entity| store.entity_has_component(entity, sample))
+                .map(|entity| entity.to_string()),
+        );
+    }
+    let mut selected = previous.clone();
+    let mut response = egui::ComboBox::from_id_salt("depth_video_color_reference")
+        .selected_text(label(&selected))
+        .show_ui(ui, |ui| {
+            for choice in &choices {
+                ui.selectable_value(&mut selected, choice.clone(), label(choice));
+            }
+        })
+        .response;
+    if selected != previous {
+        **value = selected.into();
+        response.mark_changed();
+    }
+    response
 }
 
 #[derive(Default)]

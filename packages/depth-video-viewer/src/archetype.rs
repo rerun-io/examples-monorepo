@@ -17,6 +17,7 @@
 //!   colours from that frame instead of the colormap (Rerun's `VideoFrameReference::video_reference` idiom).
 //!
 //! Each optional field has a viewer fallback (`register_fallbacks`), so the selection panel shows the value in effect.
+//! `color_reference` is edited with a dropdown of the recording's video streams and "Colormap" (`color_reference_ui`).
 
 use re_viewer::external::re_sdk_types::{
     ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier, components,
@@ -108,8 +109,9 @@ impl Field {
                 "color_reference",
                 components::EntityPath::name(),
                 "Color reference",
-                "Entity whose `VideoStream` is registered to the depth: the 3D cloud takes its colours from that frame.",
-                ArchetypeFieldFlags::empty(),
+                "Entity whose `VideoStream` is registered to the depth: the 3D cloud takes its colours from that frame. \
+                 Empty: the colormap.",
+                editable,
             ),
         };
         ArchetypeFieldReflection {
@@ -200,7 +202,8 @@ mod tests {
                 "colormap",
                 "depth_range",
                 "point_fill_ratio",
-                "magnification_filter"
+                "magnification_filter",
+                "color_reference"
             ]
         );
     }

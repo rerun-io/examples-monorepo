@@ -69,7 +69,8 @@ than paint an older frame. A frame within the decoder's tolerance (a few frames 
 Rerun's video visualizer draws it, so playback does not flash to the colormap. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
 port of Rerun's depth-cloud renderer with one colour texture added (its `TODO(cmc): albedo textures`), registered with
 the extension; clouds without a reference keep Rerun's renderer. Until the colour frame has decoded, the cloud uses
-the colormap. A recording can carry the reference in its own small layer (one static row per depth entity), so a
+the colormap. The selection panel switches it per view: its "Color reference" dropdown offers "Colormap" and every
+video stream in the recording, and the choice is a blueprint override. A recording can carry the reference in its own small layer (one static row per depth entity), so a
 published depth layer gains colour without being rewritten.
 
 Encoding (`encode.py`): libaom with `lossless=1`, so every code comes back exact; a fast `realtime` preset

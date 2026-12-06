@@ -34,6 +34,11 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // Before any data arrives: reflection edits do not re-match existing data.
     let (name, reflection) = archetype::reflection();
     app.add_archetype_reflection(name, reflection);
+    app.component_ui_registry_mut()
+        .add_singleline_edit_or_view_for_component(
+            archetype::Field::ColorReference.component(),
+            visualizer::color_reference_ui,
+        );
     for view in [
         re_sdk_types::blueprint::views::Spatial2DView::identifier(),
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
