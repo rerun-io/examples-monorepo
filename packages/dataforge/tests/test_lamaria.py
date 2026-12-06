@@ -74,7 +74,6 @@ def test_the_default_selection_is_the_five_surveyed_training_sequences() -> None
     assert DEFAULT_SEQUENCES == ("R_01_easy", "R_04_medium", "R_11_5cp", "sequence_1_19", "sequence_4_11")
     assert config.root == paths.raw_root() / "lamaria"
     assert config.base_url == "https://cvg-data.inf.ethz.ch/lamaria/"
-    assert config.keep_raw is False
 
 
 # ── the manifest ──────────────────────────────────────────────────────────
@@ -279,9 +278,10 @@ def archive_bodies() -> dict[str, bytes]:
         "/lamaria/ground_truth/pseudo_dense/R_11_5cp.txt": pseudo_gt_body(),
         "/lamaria/ground_truth/sparse/R_11_5cp.json": control_points_body(),
         # A stand-in for the 897 MB VRS: the reader is replaced by the ``open_streams``
-        # seam, so what matters is that the fetch, the resume and the deletion are real.
+        # seam, so what matters is that the fetch and the resume are real.
         "/lamaria/raw_data/training/R_01_easy.vrs": VRS_BODY,
         "/lamaria/raw_data/training/R_11_5cp.vrs": VRS_BODY,
+        "/lamaria/raw_data/test/sequence_1_1.vrs": VRS_BODY,
     }
 
 
@@ -335,8 +335,8 @@ def test_download_lands_the_small_files_in_the_official_layout(tmp_path: Path) -
     assert not (root / "training" / "R_01_easy" / "ground_truth" / "control_points").exists()
     assert (root / "test" / "sequence_1_1" / "aria_calibrations" / "sequence_1_1.json").is_file()
     assert not (root / "test" / "sequence_1_1" / "ground_truth").exists()
-    # The VRS files themselves are the whole point of fetching on demand.
-    assert not list(root.rglob("*.vrs"))
+    # Every raw file convert reads is local after download, the VRS included.
+    assert sorted(path.name for path in root.rglob("*.vrs")) == ["R_01_easy.vrs", "R_11_5cp.vrs", "sequence_1_1.vrs"]
 
 
 @pytest.mark.integration
@@ -686,7 +686,6 @@ def converting(
     monkeypatch: pytest.MonkeyPatch,
     *,
     sequence: str = "R_01_easy",
-    keep_raw: bool = False,
     stall_once: str | None = None,
     bodies: dict[str, bytes] | None = None,
 ) -> Iterator[FakeArchive]:
@@ -697,7 +696,6 @@ def converting(
         monkeypatch: Used for ``DATAFORGE_OUTPUT_ROOT`` and the ``open_streams`` seam.
         sequence: Which archive sequence to select — ``R_01_easy`` has pGT only,
             ``R_11_5cp`` also has control points.
-        keep_raw: Passed through to the config.
         stall_once: Suffix of the path the archive hangs up on once, mid-transfer.
         bodies: Replaces the whole archive, for a test that needs different ground truth.
     """
@@ -705,7 +703,7 @@ def converting(
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "rrd"))
     monkeypatch.setattr(lamaria, "open_streams", synthetic_streams)
     with archive(bodies, stall_once=stall_once) as (base_url, requested):
-        config: LamariaConfig = LamariaConfig(root=root, base_url=base_url, sequences=(sequence,), keep_raw=keep_raw)
+        config: LamariaConfig = LamariaConfig(root=root, base_url=base_url, sequences=(sequence,))
         LamariaDataset(config).download()
         requested.clear()
         yield FakeArchive(
@@ -875,23 +873,15 @@ def test_the_capture_properties_describe_the_sequence(converted_easy: ConvertedS
 
 
 @pytest.mark.integration
-def test_convert_deletes_the_vrs_and_the_mp4s_but_keeps_the_small_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
-) -> None:
+def test_convert_clears_its_mp4s_and_names_only_the_vrs_as_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
+    """dataforge-convert deletes the VRS (``raw_files``); the small files stay for the gt layer's rebuild."""
     with converting(tmp_path, monkeypatch) as fake:
-        convert_one(fake)
-        assert not fake.vrs_path.exists(), "raw is scratch: 18 GB of VRS must not accumulate"
+        dataset: LamariaDataset = LamariaDataset(fake.config)
+        identity, source = dataset.discover()[0]
+        dataset.convert(identity, source, force=False)
+        assert fake.requested == [], "convert reads the downloaded VRS and never fetches"
         assert not list(fake.root.rglob("*.mp4"))
-        assert (fake.root / "training" / "R_01_easy" / "aria_calibrations" / "R_01_easy.json").is_file()
-        assert (fake.root / "training" / "R_01_easy" / "ground_truth" / "pGT" / "R_01_easy.txt").is_file()
-
-
-@pytest.mark.integration
-def test_keep_raw_leaves_the_vrs_and_the_encoded_mp4s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
-    with converting(tmp_path, monkeypatch, keep_raw=True) as fake:
-        convert_one(fake)
-        assert fake.vrs_path.is_file()
-        assert sorted(path.name for path in fake.root.rglob("*.mp4")) == ["cam_00.mp4", "cam_01.mp4", "cam_02.mp4"]
+        assert dataset.raw_files(identity, source) == (fake.vrs_path,)
 
 
 @pytest.mark.integration
@@ -975,8 +965,8 @@ def test_a_failed_encode_keeps_the_vrs_and_clears_the_scratch(
 
 
 @pytest.mark.integration
-def test_a_machine_that_cannot_encode_av1_fails_before_it_fetches_anything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing GPU encoder must cost a second, not a multi-gigabyte download."""
+def test_a_machine_that_cannot_encode_av1_fails_before_it_reads_anything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing GPU encoder fails the convert at once."""
 
     def refuse(_ffmpeg: Path) -> None:
         raise RuntimeError("no av1_nvenc here")
@@ -989,8 +979,7 @@ def test_a_machine_that_cannot_encode_av1_fails_before_it_fetches_anything(tmp_p
         with pytest.raises(RuntimeError, match="no av1_nvenc here"):
             dataset.convert(identity, source, force=False)
 
-        assert fake.requested == [], "the encoder check comes before the fetch, not after it"
-        assert not fake.vrs_path.exists()
+        assert fake.requested == []
         assert not paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity).exists()
 
 
@@ -1000,11 +989,12 @@ def test_a_stalled_vrs_fetch_is_retried_and_resumed(
 ) -> None:
     """The archive hangs up mid-transfer; the retry must append, never restart."""
     monkeypatch.setattr(lamaria.transports, "RETRY_BACKOFF_S", (0.0,))
-    with converting(tmp_path, monkeypatch, stall_once=".vrs", keep_raw=True) as fake:
-        convert_one(fake)
+    with archive(None, stall_once=".vrs") as (base_url, requested):
+        root: Path = tmp_path / "raw"
+        LamariaDataset(LamariaConfig(root=root, base_url=base_url, sequences=("R_01_easy",))).download()
 
-    assert fake.vrs_path.read_bytes() == archive_bodies()["/lamaria/raw_data/training/R_01_easy.vrs"]
-    ranges: list[str] = [entry.path for entry in fake.requested if entry.path.endswith(".vrs")]
+    assert (root / "training/R_01_easy/raw_data/R_01_easy.vrs").read_bytes() == archive_bodies()["/lamaria/raw_data/training/R_01_easy.vrs"]
+    ranges: list[str] = [entry.path for entry in requested if entry.path.endswith(".vrs")]
     assert len(ranges) >= 3, f"expected HEAD, a stalled GET and a resumed GET, got {ranges}"
     assert "resuming" in capsys.readouterr().out
 
@@ -1376,7 +1366,7 @@ def test_a_missing_base_layer_is_rebuilt_without_the_gt_layer(tmp_path: Path, mo
         fake.requested.clear()
 
         assert convert_one(fake)[1] == base_target
-        assert fake.requested != [], "a missing base layer means another fetch"
+        assert fake.requested == [], "the base is rebuilt from the downloaded VRS"
         assert base_target.is_file()
         assert gt_target.stat().st_mtime_ns == gt_written_ns, "the gt layer already exists, so it is not rewritten"
 
@@ -1419,69 +1409,15 @@ def test_a_sequence_with_control_points_but_no_pgt_still_gets_a_gt_layer(
     assert gt["world_up"] == "+z", "the world is still the published one; only the measurement is missing"
 
 
-def test_prefetch_fetches_only_pending_base_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_convert_refuses_a_pending_base_without_its_vrs_and_never_fetches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "output"))
     root: Path = downloaded_root(tmp_path, manifest=manifest_fixture(), complete=("R_01_easy",))
     dataset: LamariaDataset = LamariaDataset(LamariaConfig(root=root, sequences=("R_01_easy",)))
     identity, source = dataset.discover()[0]
-    fetched: list[Path] = []
-
-    def fetch(url: str, *, dest: Path) -> Path:
-        fetched.append(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"vrs")
-        return dest
-
-    monkeypatch.setattr("dataforge.datasets.lamaria.transports.http_fetch", fetch)
-    dataset.prefetch(identity, source, force=False)
-    assert fetched == [source.vrs_path]
-    dataset.prefetch(identity, source, force=False)
-    assert fetched == [source.vrs_path]
-    source.vrs_path.unlink()
-    target: Path = dataset.targets(identity)[paths.BASE_LAYER]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"base")
-    dataset.prefetch(identity, source, force=False)
-    assert fetched == [source.vrs_path]
-
-
-@pytest.mark.parametrize("keep_raw", [False, True])
-def test_convert_reuses_prefetch_and_only_prunes_its_own_raw(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_raw: bool,
-) -> None:
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "output"))
-    root: Path = downloaded_root(tmp_path, manifest=manifest_fixture(), complete=("R_01_easy", "R_11_5cp"))
-    dataset: LamariaDataset = LamariaDataset(LamariaConfig(root=root, sequences=("R_01_easy", "R_11_5cp"), keep_raw=keep_raw))
-    discovered: list[tuple[SequenceIdentity, LamariaSource]] = dataset.discover()
-    identity, original = discovered[0]
-    source: LamariaSource = replace(original, pseudo_gt_path=None, control_points_path=None)
-    next_identity, next_source = discovered[1]
-    fetched: list[Path] = []
-
-    def fetch(url: str, *, dest: Path) -> Path:
-        fetched.append(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"vrs")
-        return dest
-
-    def write(
-        self: LamariaDataset, identity: SequenceIdentity, source: LamariaSource, *, work_dir: Path, target: Path,
-    ) -> lamaria.RecordingSummary:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(b"base")
-        return lamaria.RecordingSummary()
-
-    monkeypatch.setattr(lamaria.transports, "http_fetch", fetch)
-    monkeypatch.setattr(lamaria, "require_av1_nvenc", lambda _: None)
-    monkeypatch.setattr(lamaria, "resolve_ffmpeg", lambda: Path("ffmpeg"))
-    monkeypatch.setattr(LamariaDataset, "write_recording", write)
-    dataset.prefetch(identity, source, force=False)
-    dataset.prefetch(next_identity, next_source, force=False)
-    dataset.convert(identity, source, force=False)
-    assert fetched == [source.vrs_path, next_source.vrs_path]
-    assert source.vrs_path.is_file() is keep_raw
-    assert next_source.vrs_path.is_file()
-    assert "fetch" in dataset.timer.stage_s
+    monkeypatch.setattr(lamaria, "require_av1_nvenc", lambda _ffmpeg: None)
+    monkeypatch.setattr("dataforge.datasets.lamaria.transports.http_fetch", lambda *_args, **_kwargs: pytest.fail("convert fetched"))
+    with pytest.raises(FileNotFoundError, match="dataforge-download lamaria --sequences R_01_easy"):
+        dataset.convert(identity, source, force=False)
 
 
 @pytest.mark.integration

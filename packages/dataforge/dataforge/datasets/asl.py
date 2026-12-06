@@ -82,6 +82,11 @@ class AslLayout:
     """Where the rig looks and which way is up, in the IMU frame (``basalt.follow_frame`` of the cameras)."""
     image_plane_distance: float
     """Frustum length in metres."""
+    fetch: Callable[[Path, tuple[str, ...] | None], None]
+    """Fetches and verifies the archives holding the selected sequences (every one for None) into the root, and extracts
+    the members convert reads. Refuses (``ValueError``) a sequence the source does not ship."""
+    archive: Callable[[str], str]
+    """A sequence name → the root-relative archive ``fetch`` lands it in (shared when it holds several sequences)."""
 
 
 @dataclass
@@ -114,12 +119,21 @@ class AslDataset(DataforgeDataset[AslConfig, Path]):
             if sequence.is_dir() and not transports.local_verify(sequence, required=self.layout.required_files)
         ]
 
+    download_selects = True
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The sequence's camera frames and the archive they came from. The small files stay: the gt and sensor_metadata
+        layers rebuild from them in place (these datasets keep no sidecars)."""
+        archive: Path = self.config.root / self.layout.archive(self.layout.sequence_name(source))
+        return (*(source / "mav0").glob("cam*/data/*.png"), archive)
+
     def download(self) -> None:
-        """Verify the local tree: the sequences are fetched by hand and extracted under ``root``.
+        """Fetch the archives holding the selected sequences, extract what convert reads, and verify the tree.
 
         Raises:
             FileNotFoundError: No complete sequence under ``root``.
         """
+        self.layout.fetch(self.config.root, self.config.sequences)
         sequences: list[tuple[SequenceIdentity, Path]] = self.discover()
         if not sequences:
             raise FileNotFoundError(f"{self.config.root} holds no {self.layout.sequence_glob} directory with {', '.join(self.layout.required_files)}")

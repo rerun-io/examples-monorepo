@@ -64,6 +64,11 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
     download_jobs: int = 16
     """Episodes fetched at once: one stream from the public bucket moved ~100 MB/s, 32 streams ~470 MB/s (docs/gsi-robocap.md)."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (7.0 MB) and median (65 MB) of the manifest's 1,378,462 episodes by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("ep_3f53fad503ec2d1fbe05c478", "ep_b040be49e221a7dc51359fdb")
+
 
 class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
     """One catalog dataset in the exoego:v2 layout; one segment per episode."""
@@ -129,6 +134,10 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
 
     def identity(self, episode_id: str) -> SequenceIdentity:
         return SequenceIdentity(self.config.name, (episode_id,))
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The episode as shipped, and the shared manifest."""
+        return (source, self.manifest_path)
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Every downloaded episode, or the selected ones."""

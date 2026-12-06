@@ -3,7 +3,8 @@
 Nothing here touches the network — the HF listing helper, ``hf_fetch`` and the
 revision lookup are stubbed onto ``msd_hub``'s synthetic sequence, so a convert
 exercises the real archive reader, the real AV1 encoder and the real writers with
-only the transport faked. What each layer *wrote* is read back next door in
+only the transport faked. ``build_hub`` runs ``download`` first and then refuses every
+Hub request, so each convert below also proves that ``convert`` stays offline. What each layer *wrote* is read back next door in
 ``test_msd_layers``; what is not MSD-specific is tested in ``test_archives``
 (the readers), ``test_basalt`` (the calibration) and ``test_euroc`` (the csvs).
 """
@@ -11,7 +12,6 @@ only the transport faked. What each layer *wrote* is read back next door in
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -61,7 +61,9 @@ def test_every_device_declares_a_world_up_axis_and_names_its_gt_source() -> None
     assert {MSD_DEVICES[device].gt_source for device in ("g2", "odyssey")} == {"mocap"}
 
 
-def test_discover_groups_split_parts_and_orders_by_collection_then_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_discover_reads_the_listing_download_wrote_grouping_split_parts_by_collection_then_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     listing: dict[str, list[tuple[str, int]]] = {
         "M_monado_datasets/MI_valve_index/MIO_others": [
             ("M_monado_datasets/MI_valve_index/MIO_others/MIO10_short_2_panorama.zip", 20),
@@ -79,8 +81,11 @@ def test_discover_groups_split_parts_and_orders_by_collection_then_sequence(monk
         for path, size in files:
             store.add(REPO_ID, path, bytes(size))
     store.install(monkeypatch, msd, transports)
+    dataset: MsdDataset = MsdDataset(MsdConfig(device="index", root=tmp_path, revision=REVISION_SHA))
+    dataset.download()
+    store.refused[REPO_ID] = AssertionError("discover reached the Hub")
 
-    discovered: list[tuple[SequenceIdentity, MsdSource]] = MsdDataset(MsdConfig(device="index", revision=REVISION_SHA)).discover()
+    discovered: list[tuple[SequenceIdentity, MsdSource]] = dataset.discover()
     keys: list[str] = [identity.sequence_key for identity, _ in discovered]
     assert keys[:3] == ["MIO_others/MIO09_short_1_updown", "MIO_others/MIO10_short_2_panorama", "MIPB_beat_saber/MIPB08_long"]
     assert discovered[0][0].recording_id == "msd-index__MIO_others__MIO09_short_1_updown"
@@ -93,12 +98,27 @@ def test_discover_groups_split_parts_and_orders_by_collection_then_sequence(monk
     assert split.collection == "MIPB_beat_saber"
 
 
-def test_discover_ignores_collections_of_other_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_discover_ignores_collections_of_other_devices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store: HubStore = HubStore({REPO_ID: REVISION_SHA})
     store.install(monkeypatch, msd, transports)
-    dataset: MsdDataset = MsdDataset(MsdConfig(device="g2", revision=REVISION_SHA))
+    dataset: MsdDataset = MsdDataset(MsdConfig(device="g2", root=tmp_path, revision=REVISION_SHA))
+    dataset.download()
     assert dataset.discover() == []
     assert [call.paths for call in store.calls if call.kind == "list"] == [("M_monado_datasets/MG_reverb_g2/MGO_others",)]
+
+
+def test_discover_without_a_listing_names_the_download_to_run(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="dataforge-download msd --device g2"):
+        MsdDataset(MsdConfig(device="g2", root=tmp_path)).discover()
+
+
+def test_a_listing_of_another_revision_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The archives on disk are the listed revision's; converting them under another one would record the wrong tree."""
+    store: HubStore = HubStore({REPO_ID: REVISION_SHA})
+    store.install(monkeypatch, msd, transports)
+    MsdDataset(MsdConfig(device="g2", root=tmp_path, revision=REVISION_SHA)).download()
+    with pytest.raises(ValueError, match=REVISION_SHA):
+        MsdDataset(MsdConfig(device="g2", root=tmp_path, revision="f" * 40)).discover()
 
 
 
@@ -133,19 +153,35 @@ rounded to.
 # ── download ──────────────────────────────────────────────────────────────
 
 
-@pytest.mark.integration
-def test_download_fetches_only_the_calibration_and_prints_the_plan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], nvenc_ffmpeg: Path
+def test_download_fetches_the_calibration_and_every_archive_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, download=False)
     MsdDataset(hub.config).download()
     output: str = capsys.readouterr().out
-    assert hub.fetched == [("M_monado_datasets/MI_valve_index/extras/calibration.json",)]
+    assert hub.fetched == [
+        ("M_monado_datasets/MI_valve_index/extras/calibration.json",),
+        (f"M_monado_datasets/MI_valve_index/MIO_others/{SEQUENCE}.zip",),
+    ]
     assert (hub.root / "M_monado_datasets/MI_valve_index/extras/calibration.json").is_file()
-    # Bulk data stays remote: a single sequence is fetched by convert, then deleted.
-    assert not hub.archives[0].exists()
-    assert "msd-index: 1 sequence(s)" in output
-    assert "MIO_others: 1 sequence(s)" in output
+    assert hub.archives[0].is_file()
+    assert "msd-index: 1 of 1 sequence(s)" in output
+
+
+def test_download_fetches_only_the_selected_sequences_and_lists_them_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, download=False)
+    other: str = "M_monado_datasets/MI_valve_index/MIO_others/MIO10_short_2_panorama.zip"
+    hub.store.add(REPO_ID, other, b"zip")
+    MsdDataset(replace(hub.config, sequences=(SEQUENCE,))).download()
+
+    assert hub.archives[0].is_file()
+    assert not (hub.root / other).exists()
+    hub.store.refused[REPO_ID] = AssertionError("discover reached the Hub")
+    assert [source.sequence for _, source in MsdDataset(hub.config).discover()] == [SEQUENCE, "MIO10_short_2_panorama"]
+
+
+def test_download_honours_a_selection() -> None:
+    assert MsdDataset.download_selects
 
 
 # ── convert ───────────────────────────────────────────────────────────────
@@ -156,8 +192,9 @@ def test_one_resolved_commit_serves_the_listing_the_fetches_and_the_rrd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
 ) -> None:
     """Every Hub call and the recording carry the configured full SHA."""
-    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    hub: FakeHub = build_hub(tmp_path, monkeypatch, download=False)
     dataset: MsdDataset = MsdDataset(replace(hub.config, revision=REVISION_SHA))
+    dataset.download()
     identity, source = dataset.discover()[0]
 
     target: Path = dataset.convert(identity, source, force=False)
@@ -179,7 +216,7 @@ def test_unpinned_revision_stops_the_run(tmp_path: Path, monkeypatch: pytest.Mon
 
 @pytest.mark.integration
 @pytest.mark.parametrize("device", ["index", "g2"])
-def test_convert_writes_one_replayable_recording_and_deletes_the_raw(
+def test_convert_writes_one_replayable_recording_and_names_the_archive_as_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: MsdDeviceChoice, nvenc_ffmpeg: Path
 ) -> None:
     hub: FakeHub = build_hub(tmp_path, monkeypatch, device=device)
@@ -218,20 +255,31 @@ def test_convert_writes_one_replayable_recording_and_deletes_the_raw(
     assert capture["hf_revision"] == REVISION_SHA
     assert capture["duration_ns"] == max(hub.clocks.lasts.values()) - start_time_ns
 
-    # Raw is scratch: the archive and every temp mp4 are gone once the rrd exists.
-    assert not hub.archives[0].exists()
+    # The temp mp4s are gone; the archive is dataforge-convert's to delete (raw_files), the calibration stays for rebuilds.
     assert not list(hub.root.rglob("*.mp4"))
+    assert hub.archives[0].is_file()
+    assert dataset.raw_files(identity, source) == tuple(hub.archives)
     assert (hub.root / "M_monado_datasets" / profile.hf_dir / "extras" / "calibration.json").is_file()
 
 
+def test_raw_files_are_the_archive_volumes_and_not_the_calibration(tmp_path: Path) -> None:
+    dataset: MsdDataset = MsdDataset(MsdConfig(root=tmp_path))
+    source: MsdSource = MsdSource("MIPB_beat_saber", "MIPB08_long", ("a/MIPB08_long.z01", "a/MIPB08_long.zip"), 7)
+    identity: SequenceIdentity = SequenceIdentity("msd-index", ("MIPB_beat_saber", "MIPB08_long"))
+    assert dataset.raw_files(identity, source) == (tmp_path / "a/MIPB08_long.z01", tmp_path / "a/MIPB08_long.zip")
+
+
 @pytest.mark.integration
-def test_keep_raw_leaves_the_archive_and_the_encoded_mp4s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
-    hub: FakeHub = build_hub(tmp_path, monkeypatch, keep_raw=True)
+def test_a_sequence_whose_archives_were_not_downloaded_is_refused_with_the_download_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
+) -> None:
+    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    hub.archives[0].unlink()
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
-    dataset.convert(identity, source, force=False)
-    assert hub.archives[0].is_file()
-    assert sorted(path.name for path in hub.root.rglob("*.mp4")) == ["cam0.mp4", "cam1.mp4"]
+    with pytest.raises(FileNotFoundError, match=f"dataforge-download msd --device index --sequences MIO_others/{SEQUENCE}"):
+        dataset.convert(identity, source, force=False)
+    assert not paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity).exists()
 
 
 @pytest.mark.integration
@@ -254,12 +302,12 @@ def test_a_failed_encode_keeps_the_archive_and_clears_the_scratch(
     assert hub.archives[0].is_file()
     assert not (hub.root / "work" / SEQUENCE).exists()
     assert not paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity).exists()
-    assert "kept 0.0" in capsys.readouterr().out
+    assert "kept the archive" in capsys.readouterr().out
 
 
 @pytest.mark.integration
-def test_a_machine_that_cannot_encode_av1_fails_before_it_fetches_anything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A missing GPU encoder must cost a second, not a multi-gigabyte download."""
+def test_a_machine_that_cannot_encode_av1_fails_before_it_reads_anything(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing GPU encoder must cost a second, not a multi-gigabyte extraction."""
     hub: FakeHub = build_hub(tmp_path, monkeypatch)
 
     def refuse(_ffmpeg: Path) -> None:
@@ -272,7 +320,7 @@ def test_a_machine_that_cannot_encode_av1_fails_before_it_fetches_anything(tmp_p
     with pytest.raises(RuntimeError, match="no av1_nvenc here"):
         dataset.convert(identity, source, force=False)
 
-    assert hub.fetched == [], "the encoder check comes before the fetch, not after it"
+    assert not (hub.root / "work").exists(), "the encoder check comes before the archive is opened"
     assert not paths.rrd_path(paths.output_root(), layer=paths.BASE_LAYER, identity=identity).exists()
 
 
@@ -441,53 +489,62 @@ def test_missing_gt_and_sensor_metadata_are_rebuilt_without_fetching_an_archive(
 
     gt_target.unlink()
     metadata_target.unlink()
-    (hub.root / dataset.calibration_path).unlink()  # a fresh machine: the calibration is fetched, the archive is not
+    hub.archives[0].unlink()  # as dataforge-convert leaves it: the archive is gone, the calibration stays
     assert dataset.convert(identity, source, force=False) == base_target
 
-    assert hub.fetched[fetches:] == [(dataset.calibration_path,)]
+    assert hub.fetched[fetches:] == []
     assert gt_target.is_file()
     assert imu_metadata(metadata_target) == before
     assert base_target.read_bytes() == base_bytes
 
 
 @pytest.mark.integration
-def test_an_imu_noise_that_differs_per_axis_stops_the_convert_before_any_archive_is_fetched(
+def test_a_missing_calibration_is_refused_with_the_download_to_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path) -> None:
+    hub: FakeHub = build_hub(tmp_path, monkeypatch)
+    dataset: MsdDataset = MsdDataset(hub.config)
+    identity, source = dataset.discover()[0]
+    dataset.convert(identity, source, force=False)
+    paths.rrd_path(paths.output_root(), layer=paths.SENSOR_METADATA_LAYER, identity=identity).unlink()
+    (hub.root / dataset.calibration_path).unlink()
+    with pytest.raises(FileNotFoundError, match=f"dataforge-download msd --device index --sequences MIO_others/{SEQUENCE}"):
+        dataset.convert(identity, source, force=False)
+
+
+@pytest.mark.integration
+def test_an_imu_noise_that_differs_per_axis_stops_the_convert_before_the_archive_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path
 ) -> None:
     hub: FakeHub = build_hub(tmp_path, monkeypatch)
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
-    calibration: Path = dataset.fetch_calibration()
+    calibration: Path = hub.root / dataset.calibration_path
     document: dict = json.loads(calibration.read_text())
     document["value0"]["gyro_noise_std"] = [0.000282, 0.000282, 0.0003]
     calibration.write_text(json.dumps(document))
-    fetches: int = len(hub.fetched)
 
     with pytest.raises(ValueError, match="gyro_noise_std"):
         dataset.convert(identity, source, force=False)
-    assert len(hub.fetched) == fetches, "the calibration is checked before the multi-gigabyte archive is fetched"
+    assert not (hub.root / "work").exists(), "the calibration is checked before the multi-gigabyte archive is opened"
 
 
 @pytest.mark.integration
 def test_a_missing_gt_layer_with_no_sidecar_falls_back_to_the_archive_and_says_why(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nvenc_ffmpeg: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Without the sidecar there is nothing to rebuild from, and paying for the download is the only option."""
+    """Without the sidecar there is nothing to rebuild from, and the downloaded archive is the only option."""
     hub: FakeHub = build_hub(tmp_path, monkeypatch)
     dataset: MsdDataset = MsdDataset(hub.config)
     identity, source = dataset.discover()[0]
     base_target: Path = dataset.convert(identity, source, force=False)
     gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
     sidecar: Path = paths.sidecar_path(paths.output_root(), identity, msd.GT_SIDECAR_NAME)
-    fetches: int = len(hub.fetched)
     capsys.readouterr()
 
     gt_target.unlink()
     sidecar.unlink()
     assert dataset.convert(identity, source, force=False) == base_target
 
-    assert len(hub.fetched) > fetches, "no sidecar means the archive is the only source left"
-    assert gt_target.is_file() and sidecar.is_file(), "the fallback republishes both"
+    assert gt_target.is_file() and sidecar.is_file(), "the fallback re-reads the archive and republishes both"
     assert "cannot be rebuilt" in capsys.readouterr().out
 
 
@@ -515,52 +572,15 @@ def test_force_republishes_both_layers_and_the_sidecar(tmp_path: Path, monkeypat
     gt_target: Path = paths.rrd_path(paths.output_root(), layer=paths.GT_LAYER, identity=identity)
     sidecar: Path = paths.sidecar_path(paths.output_root(), identity, msd.GT_SIDECAR_NAME)
     before: tuple[list[int], list[list[float]]] = gt_rows(gt_target)
-    fetches: int = len(hub.fetched)
 
     assert dataset.convert(identity, source, force=True) == base_target
 
-    assert len(hub.fetched) > fetches, "a forced convert re-reads the archive"
     for published in (base_target, gt_target, sidecar):
         assert published.is_file(), f"{published} was not republished"
         assert not list(published.parent.glob("*.tmp")), f"a staged temp survived beside {published}"
     assert gt_rows(gt_target) == before, "the same inputs give the same layer"
 
 
-
-
-# ── raw budget ────────────────────────────────────────────────────────────
-
-
-@pytest.mark.integration
-def test_a_sequence_bigger_than_the_budget_is_an_announced_exception(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], nvenc_ffmpeg: Path
-) -> None:
-    # The Index and G2 long sessions are 66 GB and 55 GB of split archives: there is
-    # no smaller unit to convert, so the budget warns and the sequence goes through.
-    hub: FakeHub = build_hub(tmp_path, monkeypatch, archive_bytes=60_000_000_000, raw_budget_gb=50.0)
-    dataset: MsdDataset = MsdDataset(hub.config)
-    identity, source = dataset.discover()[0]
-    dataset.convert(identity, source, force=False)
-    output: str = capsys.readouterr().out
-    assert "above the 50 GB raw budget" in output
-    assert "accepted exception" in output
-
-
-@pytest.mark.integration
-def test_leftovers_that_would_breach_the_budget_stop_the_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    hub: FakeHub = build_hub(tmp_path, monkeypatch, archive_bytes=30_000_000_000, raw_budget_gb=50.0)
-    leftover: Path = hub.root / "M_monado_datasets/MI_valve_index/MIO_others/MIO12_moving_screens.zip"
-    leftover.parent.mkdir(parents=True, exist_ok=True)
-    leftover.touch()
-    # 25 GB of a previous failure, plus the 30 GB this sequence needs, is over the
-    # cap. The file is sparse, so it costs a byte of disk and the real stat() runs.
-    os.truncate(leftover, 25_000_000_000)
-
-    dataset: MsdDataset = MsdDataset(hub.config)
-    identity, source = dataset.discover()[0]
-    with pytest.raises(RuntimeError, match="MIO12_moving_screens.zip"):
-        dataset.convert(identity, source, force=False)
-    assert hub.fetched == []
 
 
 # ── blueprints ────────────────────────────────────────────────────────────
@@ -704,73 +724,33 @@ def test_cameras_read_independent_archives_at_the_same_time(
     assert len({id(reader.archive) for reader in readers}) == MSD_DEVICES[device].num_cameras
 
 
-@pytest.mark.parametrize("occupied, expected", [(2, True), (8, False)])
-def test_prefetch_respects_raw_budget_and_pending_base(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, occupied: int, expected: bool
-) -> None:
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "output"))
-    root: Path = tmp_path / "raw"
-    root.mkdir()
-    (root / "current.zip").write_bytes(b"x" * occupied)
-    dataset: MsdDataset = MsdDataset(MsdConfig(root=root, raw_budget_gb=10e-9))
-    identity: SequenceIdentity = SequenceIdentity("msd-index", ("collection", "next"))
-    source: MsdSource = MsdSource("collection", "next", ("next.zip",), 4)
-    current: MsdSource = MsdSource("collection", "current", ("current.zip",), occupied)
-    fetched: list[str] = []
-    monkeypatch.setattr("dataforge.datasets.msd.transports.hf_fetch", lambda *_args, **kwargs: fetched.extend(kwargs["allow_patterns"]))
-    dataset.prefetch_next(identity, source, current_source=current, force=False)
-    assert bool(fetched) is expected
-    fetched.clear()
-    target: Path = dataset.targets(identity)[paths.BASE_LAYER]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"base")
-    dataset.prefetch_next(identity, source, current_source=current, force=False)
-    assert fetched == []
-
-
-def test_prefetch_reserves_current_archives_before_they_exist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "output"))
-    dataset: MsdDataset = MsdDataset(MsdConfig(root=tmp_path / "raw", raw_budget_gb=10e-9))
-    identity: SequenceIdentity = SequenceIdentity("msd-index", ("collection", "next"))
-    source: MsdSource = MsdSource("collection", "next", ("next.zip",), 4)
-    current: MsdSource = MsdSource("collection", "current", ("current.zip",), 8)
-    fetched: list[str] = []
-    monkeypatch.setattr("dataforge.datasets.msd.transports.hf_fetch", lambda *_args, **kwargs: fetched.extend(kwargs["allow_patterns"]))
-    dataset.prefetch_next(identity, source, current_source=current, force=False)
-    assert fetched == []
-
-
-def test_convert_reuses_prefetched_archives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prefetch_and_convert_read_downloaded_archives_without_the_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from contextlib import nullcontext
-
-    from dataforge.datasets import msd
 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "output"))
     root: Path = tmp_path / "raw"
     dataset: MsdDataset = MsdDataset(MsdConfig(root=root))
     identity: SequenceIdentity = SequenceIdentity("msd-index", ("collection", "next"))
     source: MsdSource = MsdSource("collection", "next", ("next.zip",), 4)
-    fetched: list[str] = []
+    root.mkdir()
+    (root / "next.zip").write_bytes(b"data")
+    (root / dataset.calibration_path).parent.mkdir(parents=True)
+    (root / dataset.calibration_path).write_bytes(calibration_fixture("index").read_bytes())
 
-    def fetch(*_args: str, **kwargs: str | Path | list[str]) -> Path:
-        fetched.append("next.zip")
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "next.zip").write_bytes(b"data")
-        return root
+    def offline(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("reached the network")
 
-    def read(*_args: str, **kwargs: str) -> None:
+    def read(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("synthetic reader reached")
 
-    monkeypatch.setattr(msd.transports, "hf_fetch", fetch)
+    monkeypatch.setattr(msd.transports, "hf_fetch", offline)
+    monkeypatch.setattr(msd, "list_collection_files", offline)
     monkeypatch.setattr(msd, "require_av1_nvenc", lambda _: None)
     monkeypatch.setattr(msd, "resolve_ffmpeg", lambda: Path("ffmpeg"))
-    monkeypatch.setattr(MsdDataset, "calibration_file", lambda self: calibration_fixture("index"))
     monkeypatch.setattr(MsdDataset, "warn_on_follow_frame", lambda *_args: None)
     monkeypatch.setattr(msd, "open_member_reader", lambda *_args: nullcontext(None))
     monkeypatch.setattr(msd, "read_sequence", read)
     dataset.prefetch_next(identity, source, current_source=MsdSource("collection", "current", (), 0), force=False)
     with pytest.raises(RuntimeError, match="synthetic reader reached"):
         dataset.convert(identity, source, force=False)
-    assert fetched == ["next.zip"]
-    assert (root / "next.zip").read_bytes() == b"data"
-    assert "fetch" in dataset.timer.stage_s
+    assert (root / "next.zip").read_bytes() == b"data", "a failed convert keeps the archive"

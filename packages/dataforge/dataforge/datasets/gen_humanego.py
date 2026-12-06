@@ -125,6 +125,11 @@ class GenHumanEgoConfig(DasEgoConfig):
     revision: str = REVISION
     """Pinned Hub commit; an override must be a full commit sha."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (92 MB) and median (1.55 GB) of the manifest's 44,632 MCAPs by ``size_bytes`` (2026-11-30)."""
+        return ("ee7adccdba994d8fbc1405d6e3f04edf", "8f10fc8c056e4616ba22d5b3caa51f75")
+
 
 class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
     """Gen-HumanEgo: hands, MANO, actions and camera2's metric depth; no body."""

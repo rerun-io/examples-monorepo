@@ -12,18 +12,23 @@ used, because its `rgb.csv` pairs the two cameras by row count.
 
 ## Source
 
-The ETH research collection's per-sequence zips (`<sequence>.zip`, the ASL format). Fetch them by hand and extract one
-directory per sequence; `dataforge-download euroc` only checks the tree.
+The ETH research collection serves one zip per room: `machine_hall.zip` (12.7 GB), `vicon_room1.zip` (6.0 GB) and
+`vicon_room2.zip` (6.0 GB). Each holds a ROS bag and an ASL zip (`<sequence>.zip`) per sequence; only the ASL zip is read.
 
 ## Get the raw data
 
 ```bash
-export DATAFORGE_RAW_ROOT=<raw tree>       # holds euroc/MH_01_easy/mav0/ ...; read in place, never written
+export DATAFORGE_RAW_ROOT=<raw tree>       # download lands euroc/<room>.zip and euroc/<sequence>/mav0/ there
 export DATAFORGE_OUTPUT_ROOT=<rrd tree>
-pixi run -e dataforge --frozen dataforge-download euroc
+pixi run -e dataforge --frozen dataforge-download euroc --sequences V1_02_medium   # or every sequence: drop --sequences
 pixi run -e dataforge --frozen dataforge-convert --jobs 2 euroc                      # or: euroc --sequences V2_03_difficult MH_04_difficult
 pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog> euroc
 ```
+
+`download` fetches the room archives that hold the selected sequences (size and the MD5 the collection lists are pinned
+in `asl_euroc.ROOMS`; a partial archive resumes) and extracts from each sequence's ASL zip only what convert reads:
+`cam0`, `cam1`, `imu0` and `state_groundtruth_estimate0`. `convert` deletes a sequence's files once its layers are
+written, and a room archive after the last selected sequence it holds (`--keep-raw` keeps them).
 
 Put both trees on fast storage: the conversion reads every PNG once (6-14 s a sequence on an RTX 5090, encode bound).
 
@@ -48,6 +53,8 @@ Paths are per sequence, under `<sequence>/mav0/`. The machine hall (MH) ships `l
 | ❌ | `pointcloud0/data.ply` (V1, V2): Leica MS50 laser scan of the Vicon room from 6 positions, about 110 MB | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | A static map; a later layer can add it |
 | ❌ | `pointcloud0/sensor.yaml` (V1, V2): the scan's `T_WR` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Belongs to the scan, which is not logged |
 | ❌ | `mav0/body.yaml`: a comment that names the MAV (AscTec Firefly) | static | — | — | No data |
+| ❌ | `<room>.zip` (machine hall, Vicon room 1 or 2) and the `<sequence>.zip` (ASL) inside it per sequence | static | — | — | The archives `download` fetches; it extracts the rows above from `<sequence>.zip`, and `convert` deletes both once their sequences are converted |
+| ❌ | `<sequence>.bag`: a ROS bag beside each `<sequence>.zip` | — | — | — | The same streams as the ASL tree; never extracted |
 
 Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is the viewer view that shows the archetype;
 *italics* name the archetype a ❌ row would use. "(custom)" marks a simplecv archetype; all others are built into Rerun.

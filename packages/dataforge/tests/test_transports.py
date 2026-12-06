@@ -310,6 +310,7 @@ def test_content_digest_knows_each_algorithm(tmp_path: Path) -> None:
     assert content_digest(path, "sha256") == "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
     assert content_digest(path, "sha1") == "f572d396fae9206628714fb2ce00f72e94f2258f"
     assert content_digest(path, "git-sha1") == "ce013625030ba8dba906f756967f9e9ca394464a"  # git hash-object
+    assert content_digest(path, "md5") == "b1946ac92492d2347c6235b4d2611184"
 
 
 def test_verify_file_checks_size_before_the_hash(tmp_path: Path) -> None:

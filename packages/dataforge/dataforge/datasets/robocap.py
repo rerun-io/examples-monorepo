@@ -238,6 +238,12 @@ class RobocapConfig(DataforgeDatasetConfig):
     mesh_path: Path | None = None
     """Cap mesh glb; defaults to ``<root>/robocap-mesh/3DModel.glb`` when None."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The smallest session under the default root by its MP4 bytes, 57 MB (2026-11-30); with the median (9.0 GB) the pair
+        exceeds 5 GB. Nothing is downloaded: ``download`` verifies the corpus in place."""
+        return ("fe6fede545c972fa/s00000027",)
+
 
 def read_imu_channel(database: sqlite3.Connection, table: str, scale: float, offset_ns: int) -> ImuChannel:
     """Read one raw IMU table and map it onto the camera clock.

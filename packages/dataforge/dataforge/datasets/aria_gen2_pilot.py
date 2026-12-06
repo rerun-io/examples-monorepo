@@ -107,6 +107,12 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
     """``AriaGen2PilotDataset_download_urls*.json`` from projectaria.com: ``download`` fetches with it; discovery and
     convert never need it."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The smallest of the 12 sequences by ``--list-remote`` ``size_bytes``, 2.3 GB (2026-11-30); with the median (``eat_2``,
+        2.8 GB) the pair exceeds 5 GB."""
+        return ("cook_0",)
+
 
 class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
     """One recording identity across sensors, measured hands and derived pixels."""

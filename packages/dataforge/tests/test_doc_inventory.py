@@ -87,6 +87,17 @@ def test_collect_raw_types_skips_licence_files(tmp_path: Path) -> None:
     assert collect_raw_types([tmp_path]) == {"data.csv"}
 
 
+def test_collect_raw_types_skips_download_bookkeeping_in_hidden_directories(tmp_path: Path) -> None:
+    """huggingface_hub keeps .cache/huggingface/**/*.lock and *.metadata beside a local_dir download; dataforge stages in dot-dirs."""
+    (tmp_path / ".cache/huggingface/download").mkdir(parents=True)
+    (tmp_path / ".cache/huggingface/download/labels.zip.lock").write_text("")
+    (tmp_path / ".dataforge-staging").mkdir()
+    (tmp_path / ".dataforge-staging/subject_1.zip.part").write_text("")
+    (tmp_path / "data.csv").write_text("x")
+    (tmp_path / "._.DS_Store").write_text("")  # macOS AppleDouble residue, as EuRoC's room zips ship it
+    assert collect_raw_types([tmp_path]) == {"data.csv"}
+
+
 def test_collect_raw_types_rejects_a_missing_root_or_an_empty_tree(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="does not exist"):
         collect_raw_types([tmp_path / "missing"])

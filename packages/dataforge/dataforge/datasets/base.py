@@ -20,7 +20,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import ClassVar, Generic, TypeVar
+from typing import ClassVar, Generic, Self, TypeVar
 
 import rerun as rr
 import rerun.blueprint as rrb
@@ -64,6 +64,23 @@ class DataforgeDatasetConfig:
         if not self.sequences:
             raise ValueError("--sequences names no sequence: drop it to select every one")
         self.sequences = tuple(dict.fromkeys(self.sequences))
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The ``sequences`` entries ``dataforge-smoke`` runs: the smallest sequence and one near the median size, within about
+        5 GB of download (only the smallest when the pair is larger). Empty for a dataset whose data needs a person
+        (a licence form, signed links, a sign-in) or that has no public source. Each dataset says how it picked them."""
+        return ()
+
+    def smoke(self) -> Self:
+        """This config narrowed to its smoke sample.
+
+        Raises:
+            ValueError: The dataset has no smoke sample.
+        """
+        if not self.smoke_sequences:
+            raise ValueError(f"{self.command} has no smoke sample: its raw data needs a person or has no public source")
+        return replace(self, sequences=self.smoke_sequences)
 
     @property
     def name(self) -> str:
@@ -257,6 +274,9 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         with ExitStack() as stack:
             together({layer: stack.enter_context(self.layer_recording(identity, layer, targets[layer])) for layer in rest})
 
+    gpu_layers: ClassVar[tuple[str, ...]] = ()
+    """Layers ``dataforge-convert`` leaves to the GPU step ``dataforge-soma-x`` (its own environment)."""
+
     optimized_layers: ClassVar[tuple[str, ...]] = ()
     """Small columnar layers compacted before publication; mesh layers must keep their boundaries."""
 
@@ -331,6 +351,25 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     def prefetch_next(self, identity: SequenceIdentity, source: SourceT, *, current_source: SourceT, force: bool) -> None:
         """Prefetch with the current source available for shared scratch budgets."""
         self.prefetch(identity, source, force=force)
+
+    def raw_files(self, identity: SequenceIdentity, source: SourceT) -> tuple[Path, ...]:
+        """The raw files ``download`` fetched for this sequence, its share of files other sequences also use included, all under
+        ``raw_root``. ``dataforge-convert`` deletes them once the sequence's layers are written, a shared one after its last
+        selected user, unless ``--keep-raw``.
+
+        Empty, the default, keeps every raw file: our own captures (RoboCap, SelfCap, WildCap, Insta360) and raw data that
+        cannot be fetched again stay. Files a dataset's doc promises a rebuild without the network reads stay too (LaMAria's
+        ground truth, MSD's calibration, the ASL datasets' csv and yaml files); other derived-layer rebuilds download again.
+        """
+        return ()
+
+    @property
+    def raw_root(self) -> Path:
+        """The directory raw deletion never leaves: the config's ``root``."""
+        root: object = getattr(self.config, "root", None)
+        if not isinstance(root, Path):
+            raise TypeError(f"{type(self.config).__name__} has no root to delete raw files under")
+        return root
 
     @abstractmethod
     def convert(self, identity: SequenceIdentity, source: SourceT, *, force: bool) -> Path:

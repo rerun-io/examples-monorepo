@@ -62,7 +62,7 @@ member restarts. The pose-member stream runs beside the eight-file hub pool. Siz
 Hub ships (the LFS sha256, else the git blob sha1 of a file stored in git) are checked after each fetch; a file that fails the check is deleted and the download
 stops, and the first failure cancels the queued files. Transfer errors name the file and the HTTP
 status only, never the signed CDN URL. Apart from rejected files and stale temp files the download
-deletes nothing, and it refuses a root below the shared network storage root (`paths.NAS_ROOT`). It ends with a one-line summary: files
+deletes nothing, and it refuses a root on an HDD share of the NAS (`paths.NAS_RAW_ROOTS`); the SSD tier is fine. It ends with a one-line summary: files
 fetched and skipped, bytes, MB/s, seconds, and `no annotations` when the gated repo refused access.
 
 `--root` and `--annotations-root` override the two locations (`annotations_root` must end in

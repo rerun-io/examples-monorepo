@@ -82,6 +82,11 @@ class EpflConfig(FrameLimitedConfig):
         """Directory a mirror path lives under: video_root for videos, root for everything else."""
         return (self.video_root or self.root) if repo_path.startswith(f"{VIDEO_DIR}/") else self.root
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (0.70 GB) and median (1.87 GB) of the 51 sessions by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
+        return ("train/YH2040/2023_09_12_09_50_41", "test/YH2011/2023_07_03_15_02_04")
+
 
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
     """Session discovery and atomic multi-layer conversion with one pose CSV pass."""
@@ -137,6 +142,11 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         print(f"epfl download: {len(keys)} sessions; {report.summary()}")
         if failures:
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
+
+    def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        """The session's files under ``root``; videos under a separate ``--video-root`` and the SMPL model stay."""
+        files: list[Path] = [self.config.local_root(path) / path for path in session_files(source)]
+        return tuple(path for path in files if path.resolve().is_relative_to(self.config.root.resolve()))
 
     def discover(self) -> list[tuple[SequenceIdentity, str]]:
         """Sessions whose raw files are all present; others (absent, partial, or pruned after conversion) are skipped."""

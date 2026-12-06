@@ -39,6 +39,12 @@ class HocapConfig(FrameLimitedConfig):
     sequences: tuple[str, ...] | None = None
     """``subject_<n>/<sequence>`` keys or whole ``subject_<n>`` archives to download and convert; None = every sequence."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Two sequences of the smallest subject archive, ``subject_5`` (3.43 GB plus 1.65 GB of shared archives; with the median
+        archive, ``subject_7`` at 10.3 GB, the pair exceeds 5 GB): its smallest and median sequence by zip member bytes (2026-11-30)."""
+        return ("subject_5/20231027_112303", "subject_5/20231027_113202")
+
 
 @dataclass(frozen=True, slots=True)
 class Archive:
@@ -124,6 +130,10 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 continue
             pairs.append((SequenceIdentity("hocap", tuple(key.split("/"))), key))
         return pairs
+
+    def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+        """The subject's archive, shared by its sequences, and the four shared archives."""
+        return tuple(self.config.root / name for name in (f"{source.split('/')[0]}.zip", *SHARED_ARCHIVES))
 
     def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
         """Open each archive at most once and publish each requested layer atomically."""

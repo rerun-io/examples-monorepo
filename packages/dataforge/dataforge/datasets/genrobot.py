@@ -22,6 +22,11 @@ class GenrobotConfig(DasEgoConfig):
     _target: type = field(default_factory=lambda: GenrobotDataset)
     """Dataset instantiated by setup."""
 
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """Smallest (26 MB) and median (590 MB) of the manifest's 15,943 MCAPs by ``size_bytes`` (2026-11-30)."""
+        return ("d9b8ece34b9f4f1ead81c78bf725824c", "a51ae3bb93d24d9aa353cc20296d1c61")
+
 
 class GenrobotDataset(DasEgoDataset[GenrobotConfig]):
     """Gen-HumanWholeBody: body22 skeleton, hands, MANO, actions."""

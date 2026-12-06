@@ -13,8 +13,9 @@ the SLAM and RGB cameras (right), both IMUs (bottom).*
   `sequence_<n>_<m>` additional set. Only the training split has ground truth.
 - One sequence is one recording, `lamaria__<seq>`, with two layers: `base` (video and the two IMUs) and `gt` (the
   published ground truth).
-- `download` reads the index pages, writes `<root>/manifest.json` and fetches the small files. `convert` fetches one VRS
-  at a time and deletes it after the base rrd exists (`--keep-raw` keeps it). The local tree is the official layout:
+- `download` reads the index pages, writes `<root>/manifest.json` and fetches the small files and then each VRS (resumed,
+  size-checked). `convert` reads them, never fetches, and deletes the VRS once the layers exist (`--keep-raw` keeps it); the
+  small files stay for the gt layer's rebuild. The local tree is the official layout:
   `<root>/<split>/<seq>/raw_data/<seq>.vrs`, `aria_calibrations/<seq>.json`, `ground_truth/pGT/<seq>.txt` and
   `ground_truth/control_points/<seq>.json`.
 - The rig frame is imu-right, the body frame of the published calibration; the rig node states `reference = "imu_00"`.
