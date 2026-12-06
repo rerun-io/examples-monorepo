@@ -12,7 +12,7 @@ stereo pair and the Quest pair (top right); the four phones (bottom).*
 - The converter reads the `cut` subset: `<date>/<session>/episodes/episode-<NNN>/`. One episode is one segment.
 - `dataforge-download selfcap` fetches the `cut` tree from a private Hub mirror at a pinned commit, then verifies it.
   The mirror holds the 26-episode hard set for now.
-- Catalog name `selfcap`. Recording identity: `(date, first 8 characters of the session id, ep<NNN>)`.
+- Catalog name `dataforge-selfcap`. Recording identity: `(date, first 8 characters of the session id, ep<NNN>)`.
 - Layers written at ingest: `base` (every raw stream as recorded) and `gt` (the Quest hands as COCO-133 keypoints).
   Time alignment, latency correction, calibration and inferred keypoints belong to the separate `selfcap-curate`
   package. At ingest `capture_time` equals `video_time`; curate later shifts `video_time` only.

@@ -23,7 +23,7 @@ Three pinned Hugging Face sources, all fetched by `dataforge-download`:
 The separate AssemblyHands annotation product is not ingested.
 
 Recordings use `assembly101__<sequence>` identities. The catalog name is
-`assembly101`; registration supports `--catalog-name assembly101-sample` without
+`dataforge-assembly101`; registration supports `--catalog-name assembly101-sample` without
 changing those identities. Conversion requires all 12 source views. The 88 sequences from the eight
 calibration sessions without a nimble file download and convert like the others; their exo cameras
 have no Pinhole (`calibration_source = "none"`).

@@ -16,7 +16,7 @@ and the action lanes (bottom left), the six fisheye views with the projected bod
   `data/<a>/<b>/<shard>/<uuid>.mcap` (17 top-level domains) and
   `data/<a>/<b>/<c>/<d>/<shard>/<uuid>.mcap` (6). The shard is the uuid's first two characters.
   There are no calibration or annotation sidecars: everything is inside the MCAP.
-- Catalog name `genrobot`; review subsets register with `--catalog-name dataforge-genrobot-sample`.
+- Catalog name `dataforge-genrobot`; review subsets register with `--catalog-name dataforge-genrobot-sample`.
   The recording id is `genrobot__<uuid>`. The domain directories are properties, so a later
   change to the folder tree does not change an id.
 - `property:capture:*`: `hf_revision`, `clock_source`, `source_resolution`,

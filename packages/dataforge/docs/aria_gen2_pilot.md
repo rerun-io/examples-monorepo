@@ -10,7 +10,7 @@ headset (left); the RGB and the four SLAM cameras (right).*
 Aria Gen2 Pilot Dataset release `v1.0` (projectaria.com), 12 sequences:
 `clean_0, cook_0, eat_0..3, play_0..3, walk_0, walk_1`.
 
-Catalog dataset `aria_gen2_pilot` (sample `aria_gen2_pilot-sample`); recording
+Catalog dataset `dataforge-aria_gen2_pilot` (sample `aria_gen2_pilot-sample`); recording
 identity `aria_gen2_pilot__<seq>`. Properties: `property:capture:source_resolution`
 (`<stream id>:<w>x<h>` per camera), `source_revision` `AriaGen2PilotDataset v1.0`,
 `dataset_version` `v1.0`, `calibration_source`, `clock_source`, `num_frames`

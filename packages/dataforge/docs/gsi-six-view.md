@@ -6,7 +6,7 @@
   `2026-09-v2`, 1,685 episodes, 10.3 h, 174 GB. Private: GSI shares it with a partner sign-in (username
   `gsi-ots-10h`, password handed over separately). dataforge reads both from `GSI_PARTNER_USERNAME` and
   `GSI_PARTNER_PASSWORD`, which live in `~/.secrets.env` and nowhere else.
-- Catalog dataset `gsi-six-view`; one segment per episode, recording id `gsi-six-view__<episode_id>`.
+- Catalog dataset `dataforge-gsi-six-view`; one segment per episode, recording id `gsi-six-view__<episode_id>`.
 - GSI ships each episode as Rerun recordings already (`gsi.ots.customer-rrd.v2`, written by rerun-sdk 0.37.1, application
   `gsi_off_the_shelf`, recording id = episode id). `gsi-six-view` repacks them into the exoego:v2 layout without
   decoding a video: lenses move GSI's cameras, pinholes, H.265 samples and SLAM pose; the hands are read column-wise,

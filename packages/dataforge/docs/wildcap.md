@@ -10,7 +10,7 @@ videos only, no calibration.*
 - In-the-wild footage that the user collects: bare mp4s with no calibration, no metadata and no sync.
 - The user assembles the raw tree. `dataforge-download wildcap` only verifies it: each capture must hold at least one
   `*/*/*.mp4`.
-- One corpus is one topology family. `--corpus <corpus>` names the catalog dataset `wildcap-<corpus>`. The default
+- One corpus is one topology family. `--corpus <corpus>` names the catalog dataset `dataforge-wildcap-<corpus>`. The default
   root is `data/raw/wildcap-<corpus>`.
 - Recording identity: `(wildcap-<corpus>, <capture-name>)`. One capture directory is one segment.
 - The converter writes the `base` layer only. Each exo video becomes a single-camera rig (`rig_00..`, in stem order).

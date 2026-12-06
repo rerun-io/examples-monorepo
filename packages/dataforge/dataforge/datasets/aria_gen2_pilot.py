@@ -98,7 +98,7 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
     """Source selection; ``download`` writes only beneath ``root``, convert output follows DATAFORGE_OUTPUT_ROOT."""
 
     command: ClassVar[str] = "aria_gen2_pilot"
-    """CLI and catalog dataset name."""
+    """CLI name."""
     _target: type = field(default_factory=lambda: AriaGen2PilotDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "aria_gen2_pilot")

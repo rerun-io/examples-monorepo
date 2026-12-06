@@ -9,7 +9,7 @@ HoloLens view (right), the nine exo cameras (bottom).*
 
 - Canonical release: https://zenodo.org/records/15535461 (videos) and https://zenodo.org/records/15551913 (poses and annotations).
 - Mirror: https://huggingface.co/datasets/pablovela5620/epfl-smart-kitchen-av1 at `b91f2df8027e4d7e529939e78f856463f64a58cd`, CC BY-NC 4.0. This is an AV1 NVENC CQ 38 re-encode with the source frame counts preserved.
-- One catalog dataset, `epfl`; sample registration is the driver's `epfl-sample`. Identity: `epfl__<split>__<subject>__<session>`. The two byte-identical train/test copies remain distinct recordings.
+- One catalog dataset, `dataforge-epfl`; sample registration is the driver's `epfl-sample`. Identity: `epfl__<split>__<subject>__<session>`. The two byte-identical train/test copies remain distinct recordings.
 - `property:capture:source_revision`, `source_resolution`, and `video_source` identify the mirror and its provenance. Exo resolution is 1280×720; HoloLens is 896×504. Camera order is `output0`, `Aoutput0`–`Aoutput3`, `Boutput0`–`Boutput3`, then `hololens`; rigs 00–09 each have camera 00.
 
 ## Get the raw data
