@@ -137,8 +137,10 @@ recordings. Archives and member indexes are opened once per dataset instance.
 become `DepthVideoStream` at `<pinhole>/depth`: codes `round(mm / 1.955)` in the luma of 10-bit AV1 NVENC
 (constant QP 16, GOP 10, no B-frames, one sample per frame), `meter = 511.5`, and `color_reference` naming
 `<pinhole>/video`, so rerun-canonical colours the 3D cloud with that camera's frame. qp 16 stores about 11 % of
-the PNG bytes (about 60 MB per sequence) with a median error under one code. Frames stream into the encoder one
-at a time, all 8 cameras at once. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
+the PNG bytes (about 60 MB per sequence) with a median error under one code. All 8 cameras encode at once; each
+camera's PNGs decode on 4 threads a window ahead of its encoder, so an encoder never holds its NVENC slot idle. The
+samples go in chunks of 20 whole GOPs (200 frames, about 2 MB, the size of the colour video's chunks), so a seek fetches
+one chunk and never a second one for its keyframe. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
 The descriptors are repeated in `dataforge/depth_video.py` (source of truth: `packages/depth-video-viewer`).
 
 **Masks** (`masks` layer): each label file's `seg_mask` becomes a `SegmentationImage` at
@@ -147,7 +149,15 @@ sequence's objects in `meta.yaml` order, 5 the right hand, 6 the left hand, 0 ba
 class `1 + index` in the dataset-wide list (models.zip's objects sorted, then `RIGHT_HAND`, `LEFT_HAND`), and
 background to 255, transparent. Base's root AnnotationContext carries these classes next to the COCO-133
 classes. Every mask is checked against its label's `obj_class_names`; a value outside the slots or a class the
-label does not list fails the sequence. A missing label file is a missing row.
+label does not list fails the sequence. A missing label file is a missing row. Masks go in chunks of 16 frames:
+showing one frame fetches 16 masks, not the camera's whole sequence.
+
+The hand meshes log their triangle list once, statically, and a Clear on frames without a hand (`meshes.log_mesh_topology`
+and `log_mesh_frames`); with the triangle list on one row per chunk, the 0.44 viewer warned
+`num_positions % 3 == 0` when it met a chunk's vertices before its triangles.
+
+All member reads go through `archives.ParallelZipReader`: `ZipFile.read` moves one shared file position under a lock,
+so the camera threads took turns reading the archive.
 
 The default blueprint keeps `exoego_blueprint`'s arrangement: the 3D world (tabs: the labelled scene, and the
 depth clouds without the videos) and the HoloLens on top, and the eight RealSense cameras in one row below, in
