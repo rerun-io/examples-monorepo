@@ -24,6 +24,24 @@ def test_static_components_use_the_viewer_descriptors() -> None:
     assert [b.component_descriptor().component for b in defaults] == ["DepthVideoStream:codec", "DepthVideoStream:meter"]
 
 
+def test_color_reference_is_an_entity_path_under_the_viewer_descriptor() -> None:
+    props = DepthVideoProperties(meter=1000.0, color_reference="/world/cam/pinhole/video")
+    batch = static_components(props)[-1]
+    descriptor = batch.component_descriptor()
+    assert (descriptor.component, descriptor.archetype, descriptor.component_type) == (
+        "DepthVideoStream:color_reference",
+        ARCHETYPE,
+        "rerun.components.EntityPath",
+    )
+    assert batch.as_arrow_array().to_pylist() == ["/world/cam/pinhole/video"]
+
+
+def test_empty_color_reference_is_rejected() -> None:
+    rec = rr.RecordingStream("depth_video_viewer_test")
+    with pytest.raises(ValueError, match="color_reference must name an entity"):
+        log_depth_video("depth", [b"a"], np.array([0], np.int64), DepthVideoProperties(meter=1000.0, color_reference=""), recording=rec)
+
+
 def test_sample_count_must_match_timestamps() -> None:
     rec = rr.RecordingStream("depth_video_viewer_test")
     with pytest.raises(ValueError, match="2 samples for 1 timestamps"):

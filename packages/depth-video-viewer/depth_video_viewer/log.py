@@ -4,6 +4,16 @@ The archetype exists only in the depth-video-viewer, so it is logged as built-in
 descriptors. They are the descriptors of the in-tree prototype (`rerun.archetypes.DepthVideoStream`), so one
 recording works in both viewers. Out-of-tree scaffolding: a generated SDK archetype replaces this module once
 `DepthVideoStream` ships in Rerun.
+
+Contract (format `DepthVideoStream`, version unchanged by optional fields): every field is a built-in component type
+under the descriptor `DepthVideoStream:<field>` of archetype `rerun.archetypes.DepthVideoStream`, one value per row.
+Static, logged once: `codec` (`VideoCodec`, required, AV1), `meter` (`DepthMeter`), optional `colormap` (`Colormap`),
+`depth_range` (`ValueRange`, in codes), `point_fill_ratio` (`FillRatio`), `magnification_filter` (`MagnificationFilter`)
+and `color_reference` (`EntityPath`). Temporal:
+`sample` (`VideoSample`, one AV1 temporal unit per frame) on a duration timeline. `color_reference` names an entity whose
+`VideoStream` is registered to the depth pixel grid (pixel (u, v) of the depth is pixel (u, v) of the colour frame, up
+to a resolution scale); the 3D cloud then takes each point's colour from that frame instead of the colormap. The 2D
+view keeps the colormap. A stock viewer draws nothing for the entity.
 """
 
 from dataclasses import dataclass
@@ -32,6 +42,12 @@ class DepthVideoProperties:
     depth_range: tuple[float, float] | None = None
     """Visible range in codes; the viewer uses [0, 2^bit_depth - 1] without it."""
     point_fill_ratio: float | None = None
+    """3D point radius as a fraction of the projected pixel size; the viewer uses 1.0 without it."""
+    magnification_filter: rr.components.MagnificationFilter | None = None
+    """The 2D image's filter when zoomed in, as for `DepthImage`; the viewer uses nearest without it."""
+    color_reference: str | None = None
+    """Entity path of a `VideoStream` registered to the depth (same camera, same pixel grid): the 3D cloud takes its
+    colours from that video's frame at the same time. Without it the cloud uses the colormap."""
 
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
@@ -46,6 +62,10 @@ def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponent
         batches.append(_described(rr.components.ValueRangeBatch([list(props.depth_range)]), "depth_range"))
     if props.point_fill_ratio is not None:
         batches.append(_described(rr.components.FillRatioBatch([props.point_fill_ratio]), "point_fill_ratio"))
+    if props.magnification_filter is not None:
+        batches.append(_described(rr.components.MagnificationFilterBatch([props.magnification_filter]), "magnification_filter"))
+    if props.color_reference is not None:
+        batches.append(_described(rr.components.EntityPathBatch([props.color_reference]), "color_reference"))
     return batches
 
 
@@ -67,6 +87,8 @@ def log_depth_video(
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
     if not props.meter > 0:
         raise ValueError(f"meter must be positive, got {props.meter}")
+    if props.color_reference is not None and not props.color_reference:
+        raise ValueError("color_reference must name an entity (got an empty path)")
     rr.log(entity, static_components(props), static=True, recording=recording)
     sample = _described(rr.components.VideoSampleBatch(samples), "sample")
     rr.send_columns(

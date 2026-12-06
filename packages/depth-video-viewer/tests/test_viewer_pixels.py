@@ -31,6 +31,7 @@ WIDTH, HEIGHT, FRAMES, GOP = 64, 48, 14, 10
 FRAME_NS = 100_000_000
 SHOWN_FRAMES = (3, 12)
 """One frame in each GOP: the second needs a seek to the next keyframe."""
+BACKGROUND = (20, 20, 24)
 EYE = rrb.EyeControls3D(position=(0.0, -0.6, -0.9), look_target=(0.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0))
 
 
@@ -54,8 +55,10 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
     code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
     views: dict[str, rrb.View] = {
         "2d": rrb.Spatial2DView(origin=PINHOLE, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])),
-        "cloud": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
-        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
+        "cloud": rrb.Spatial3DView(
+            origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)
+        ),
+        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)),
     }
     recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{as_video}")
     recording.save(path)
@@ -122,3 +125,137 @@ def test_depth_video_draws_the_png_codes_alone_and_beside_splats(canonical_viewe
     for extension in ("gsplat", "depth-video"):
         assert f"canonical viewer: extension {extension} registered" in messages
     assert not problems, problems
+
+
+VIDEO = f"{PINHOLE}/video"
+COLOR_SCALE = 2
+"""The colour video is twice the depth's resolution and frame rate (registered: same camera, same image)."""
+
+
+def palette(color_frame: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Left and right colours of a colour frame: mid-tones, so a missing sRGB decode shows. Each frame the test expects
+    (the one at a cursor's depth sample) has its own pair; every other frame shares one pair per parity, so any other
+    frame drawn instead shows: the cursor's newer, odd frame, the previous depth sample's, or a stale one after a seek."""
+    targets = [2 * (cursor // FRAME_NS) for cursor in CURSORS_NS]
+    if color_frame in targets:
+        return (((60, 140, 200), (200, 90, 50)), ((150, 60, 170), (90, 170, 80)))[targets.index(color_frame)]
+    if color_frame % 2 == 0:
+        return ((110, 110, 40), (170, 120, 220))
+    return ((230, 200, 120), (40, 60, 110))
+
+
+def color_video_samples() -> list[bytes]:
+    """2 * FRAMES frames of an 8-bit AV1 colour video at twice the depth's rate and resolution, split left/right."""
+    import subprocess
+
+    from depth_video_viewer.encode import split_ivf
+
+    width, height = COLOR_SCALE * WIDTH, COLOR_SCALE * HEIGHT
+    frames: list[bytes] = []
+    for k in range(2 * FRAMES):
+        left, right = palette(k)
+        frame: UInt8[np.ndarray, "h w 3"] = np.zeros((height, width, 3), np.uint8)
+        frame[:, : width // 2] = left
+        frame[:, width // 2 :] = right
+        frames.append(frame.tobytes())
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", "20",
+           "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-crf", "4",
+           "-pix_fmt", "yuv444p", "-g", str(2 * GOP), "-f", "ivf", "pipe:1"]  # fmt: skip
+    samples = split_ivf(subprocess.run(cmd, input=b"".join(frames), stdout=subprocess.PIPE, check=True).stdout)
+    assert len(samples) == 2 * FRAMES
+    return samples
+
+
+def write_colored_scene(path: Path, colored: bool) -> rrb.View:
+    """The depth video with a registered colour video; `colored` adds `color_reference`. Returns the 3D cloud view."""
+    codes, unit_mm = to_codes(depth_sequence())
+    times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
+    color_times_ns: Int64[np.ndarray, "n"] = np.arange(2 * FRAMES, dtype=np.int64) * (FRAME_NS // 2)
+    view = rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {VIDEO}"], eye_controls=EYE, background=list(BACKGROUND))
+    recording = rr.RecordingStream("depth-video-color-reference", recording_id=f"depth-video-color-reference-{colored}")
+    recording.save(path)
+    recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
+    props = DepthVideoProperties(1000.0 / unit_mm, rr.components.Colormap.Turbo, (0.0, 1500.0 / unit_mm), point_fill_ratio=1.0,
+                                 color_reference=VIDEO if colored else None)  # fmt: skip
+    log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+    recording.log(VIDEO, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)
+    recording.send_columns(VIDEO, indexes=[rr.TimeColumn(TIMELINE, duration=color_times_ns.astype("timedelta64[ns]"))],
+                           columns=rr.VideoStream.columns(sample=color_video_samples()))  # fmt: skip
+    recording.flush()
+    recording.disconnect()
+    return view
+
+
+TOAST_ROWS = 60
+"""Rows at the top of a 3D capture that the start-up toast may cover (it is about 30 px high)."""
+CURSORS_NS = (12 * FRAME_NS + 3 * FRAME_NS // 4, 3 * FRAME_NS + 3 * FRAME_NS // 4)
+"""Between depth samples (the colour has a newer, odd-numbered frame there), in the second GOP, then a seek back."""
+
+
+def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_viewer: Path, tmp_path: Path) -> None:
+    background = np.array(BACKGROUND)
+    shown: dict[tuple[bool, int], UInt8[np.ndarray, "h w 3"]] = {}
+    problems: list[str] = []
+    for colored in (False, True):
+        recording_path: Path = tmp_path / f"color-{colored}.rrd"
+        view = write_colored_scene(recording_path, colored)
+        with spawn_viewer(canonical_viewer, tmp_path / f"color-{colored}-state") as viewer:
+            viewer.open(str(recording_path))
+            for cursor in CURSORS_NS:
+                viewer.set_time(TIMELINE, duration=np.timedelta64(cursor, "ns"), play_state="paused")
+                expected = palette(2 * (cursor // FRAME_NS))  # the colour frame at the depth sample's time
+                path: Path = tmp_path / f"color-{colored}-{cursor}.png"
+                deadline: float = time.monotonic() + 60.0
+                # `capture` returns settled pixels; with a colour reference, also wait for the expected colours (the
+                # colour frame decodes asynchronously; until then the cloud keeps its colormap).
+                pixels = capture(viewer, view, path)
+                while colored and _share(pixels, expected[0]) == 0.0 and (remaining := deadline - time.monotonic()) > 0:
+                    pixels = capture(viewer, view, path, timeout_s=remaining)
+                shown[colored, cursor] = pixels
+            problems += [f"{e.level} {e.target}: {e.message}" for e in viewer.get_logs() if e.level in ("ERROR", "WARN")]
+
+    for cursor in CURSORS_NS:
+        plain, colored_px = shown[False, cursor], shown[True, cursor]
+        # Same geometry: the colour source changes colours only, so the points cover the same pixels. Anti-aliased
+        # point edges blend each colour into the background differently, so each covered pixel must lie within one
+        # pixel of the other image's coverage.
+        # The top rows are left out: the viewer's start-up toast ("Listening for gRPC connections") can still cover the
+        # top-right corner in one capture; the cloud lies well below it.
+        covered_plain = np.abs(plain[TOAST_ROWS:].astype(np.int16) - background).sum(-1) > 12
+        covered_colored = np.abs(colored_px[TOAST_ROWS:].astype(np.int16) - background).sum(-1) > 12
+        outside = max(_outside_one_pixel(covered_plain, covered_colored), _outside_one_pixel(covered_colored, covered_plain))
+        assert covered_plain.mean() > 0.05 and outside < 0.001, f"{cursor}: coverage {covered_plain.mean():.3f}, outside {outside:.4f}"
+        # The colours of the colour frame at the depth sample's time, sRGB-decoded and re-encoded unchanged: each half
+        # shows its expected mid-tone; no colour of any other frame appears.
+        left, right = palette(2 * (cursor // FRAME_NS))
+        shares = {"left": _share(colored_px, left), "right": _share(colored_px, right)}
+        assert min(shares.values()) > 0.01, f"{cursor}: expected colours cover {shares}"
+        others = {c for k in range(2 * FRAMES) for c in palette(k)} - {left, right}
+        wrong = {c: _share(colored_px, c) for c in others}
+        assert max(wrong.values()) < 0.001, f"{cursor}: other frames' colours drawn: {wrong}"
+        # The colormap reference: turbo passes near a mid-tone in a handful of pixels at most.
+        assert max(_share(plain, left), _share(plain, right)) < 0.001, f"{cursor}: the colormap cloud has the video's colours"
+        # Registered by position: the image's left half draws left of its right half from this eye.
+        assert np.nonzero(_mask(colored_px, left))[1].mean() < np.nonzero(_mask(colored_px, right))[1].mean()
+    assert not problems, problems
+
+
+def _outside_one_pixel(mask: np.ndarray, other: np.ndarray) -> float:
+    """Share of `mask`'s pixels farther than one pixel (8-neighbourhood) from any pixel of `other`."""
+    grown = other.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            grown |= np.roll(np.roll(other, dy, axis=0), dx, axis=1)
+    return float((mask & ~grown).sum() / max(1, mask.sum()))
+
+
+def _mask(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> np.ndarray:
+    """Pixels within 16 units of `target`. AV1 at CRF 4, ffmpeg's BT.601 RGB-to-YUV against the decoder's matrix, and the
+    sRGB round trip move a colour by up to ~10 units; a missing sRGB decode moves these mid-tones by ~50 (140 -> ~194),
+    and the palettes differ by more than 40."""
+    return (np.abs(rgb.astype(np.int16) - np.array(target)) <= 16).all(-1)
+
+
+def _share(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> float:
+    return float(_mask(rgb, target).mean())
