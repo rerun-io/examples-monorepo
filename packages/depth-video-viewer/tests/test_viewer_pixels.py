@@ -122,3 +122,101 @@ def test_depth_video_draws_the_png_codes_alone_and_beside_splats(canonical_viewe
     for extension in ("gsplat", "depth-video"):
         assert f"canonical viewer: extension {extension} registered" in messages
     assert not problems, problems
+
+
+VIDEO = f"{PINHOLE}/video"
+MAGENTA, GREEN = (255, 0, 255), (0, 255, 0)
+
+
+def color_video_samples() -> list[bytes]:
+    """FRAMES frames of an 8-bit AV1 colour video registered to the depth: left half magenta, right half green."""
+    import subprocess
+
+    from depth_video_viewer.encode import split_ivf
+
+    frame: UInt8[np.ndarray, "h w 3"] = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
+    frame[:, : WIDTH // 2] = MAGENTA
+    frame[:, WIDTH // 2 :] = GREEN
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", "10",
+           "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-crf", "10",
+           "-pix_fmt", "yuv444p", "-g", str(GOP), "-f", "ivf", "pipe:1"]  # fmt: skip
+    samples = split_ivf(subprocess.run(cmd, input=frame.tobytes() * FRAMES, stdout=subprocess.PIPE, check=True).stdout)
+    assert len(samples) == FRAMES
+    return samples
+
+
+def write_colored_scene(path: Path, colored: bool) -> rrb.View:
+    """The depth video with a registered colour video; `colored` adds `color_reference`. Returns the 3D cloud view."""
+    codes, unit_mm = to_codes(depth_sequence())
+    times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
+    view = rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {VIDEO}", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24])
+    recording = rr.RecordingStream("depth-video-color-reference", recording_id=f"depth-video-color-reference-{colored}")
+    recording.save(path)
+    recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
+    recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
+    props = DepthVideoProperties(1000.0 / unit_mm, rr.components.Colormap.Turbo, (0.0, 1500.0 / unit_mm), point_fill_ratio=1.0,
+                                 color_reference=VIDEO if colored else None)  # fmt: skip
+    log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+    recording.log(VIDEO, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)
+    recording.send_columns(VIDEO, indexes=[rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))],
+                           columns=rr.VideoStream.columns(sample=color_video_samples()))  # fmt: skip
+    recording.flush()
+    recording.disconnect()
+    return view
+
+
+def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_viewer: Path, tmp_path: Path) -> None:
+    background = np.array([20, 20, 24])
+    shown: dict[bool, UInt8[np.ndarray, "h w 3"]] = {}
+    problems: list[str] = []
+    for colored in (False, True):
+        recording_path: Path = tmp_path / f"color-{colored}.rrd"
+        view = write_colored_scene(recording_path, colored)
+        with spawn_viewer(canonical_viewer, tmp_path / f"color-{colored}-state") as viewer:
+            viewer.open(str(recording_path))
+            viewer.set_time(TIMELINE, duration=np.timedelta64(SHOWN_FRAMES[1] * FRAME_NS, "ns"), play_state="paused")
+            path: Path = tmp_path / f"color-{colored}.png"
+            deadline: float = time.monotonic() + 60.0
+            # Settled: two identical captures in a row (the seek has landed), and with a colour reference the colour frame
+            # has arrived (it decodes asynchronously; until then the cloud keeps its colormap).
+            previous, pixels = None, capture(viewer, view, path)
+            while (previous is None or not np.array_equal(previous, pixels) or (colored and _share(pixels, MAGENTA) == 0.0)) and (
+                remaining := deadline - time.monotonic()
+            ) > 0:
+                previous, pixels = pixels, capture(viewer, view, path, timeout_s=remaining)
+            shown[colored] = pixels
+            problems += [f"{e.level} {e.target}: {e.message}" for e in viewer.get_logs() if e.level in ("ERROR", "WARN")]
+
+    plain, colored_px = shown[False], shown[True]
+    # Same geometry: the colour source changes colours only, so the points cover the same pixels. Anti-aliased point
+    # edges blend each colour into the background differently (a dark turbo red falls under the threshold sooner than
+    # green), so each covered pixel must lie within one pixel of the other image's coverage.
+    covered_plain = np.abs(plain.astype(np.int16) - background).sum(-1) > 12
+    covered_colored = np.abs(colored_px.astype(np.int16) - background).sum(-1) > 12
+    outside = max(_outside_one_pixel(covered_plain, covered_colored), _outside_one_pixel(covered_colored, covered_plain))
+    assert covered_plain.mean() > 0.05 and outside < 0.001, f"coverage {covered_plain.mean():.3f}, outside {outside:.4f}"
+    # Colours from the video: turbo never has red and blue high together (no magenta), nor pure green.
+    assert _share(plain, MAGENTA) == 0.0 and _share(plain, GREEN) == 0.0
+    assert _share(colored_px, MAGENTA) > 0.01 and _share(colored_px, GREEN) > 0.01, (_share(colored_px, MAGENTA), _share(colored_px, GREEN))
+    # Registered by position: the image's left half (magenta) draws left of its right half (green) from this eye.
+    magenta_x = np.nonzero(_mask(colored_px, MAGENTA))[1].mean()
+    green_x = np.nonzero(_mask(colored_px, GREEN))[1].mean()
+    assert magenta_x < green_x, (magenta_x, green_x)
+    assert not problems, problems
+
+
+def _outside_one_pixel(mask: np.ndarray, other: np.ndarray) -> float:
+    """Share of `mask`'s pixels farther than one pixel (8-neighbourhood) from any pixel of `other`."""
+    grown = other.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            grown |= np.roll(np.roll(other, dy, axis=0), dx, axis=1)
+    return float((mask & ~grown).sum() / max(1, mask.sum()))
+
+
+def _mask(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> np.ndarray:
+    return (np.abs(rgb.astype(np.int16) - np.array(target)) < 60).all(-1)
+
+
+def _share(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> float:
+    return float(_mask(rgb, target).mean())

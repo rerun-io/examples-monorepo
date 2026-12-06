@@ -48,9 +48,25 @@ as 16-bit PNG (`depth_codes_png`), which the viewer must draw pixel-identical to
 
 `DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 only), `sample`
 (`VideoSample`, one temporal unit per frame), `meter` (`DepthMeter`, codes per meter; default 1000), `colormap`
-(default: Rerun's depth colormap), `depth_range` (`ValueRange` in codes; default `[0, 2^bit_depth - 1]`) and `point_fill_ratio`
-(`FillRatio`). The descriptors are those of the in-tree prototype, `rerun.archetypes.DepthVideoStream` /
-`DepthVideoStream:<field>`, so one recording works in both viewers.
+(default: Rerun's depth colormap), `depth_range` (`ValueRange` in codes; default `[0, 2^bit_depth - 1]`), `point_fill_ratio`
+(`FillRatio`; default 1), `magnification_filter` (`MagnificationFilter`; default nearest, as for `DepthImage`) and
+`color_reference` (`EntityPath`, below). The descriptors are those of the in-tree prototype,
+`rerun.archetypes.DepthVideoStream` / `DepthVideoStream:<field>`, so one recording works in both viewers.
+
+As for the built-in depth archetypes, the defaults are component fallbacks (`register_fallbacks`) and the archetype is in
+the viewer's reflection (`App::add_archetype_reflection`): the selection panel shows each value in effect and offers the
+editors of `meter`, `colormap`, `depth_range`, `point_fill_ratio` and `magnification_filter`, and blueprint overrides of
+them apply.
+
+**Colour from a registered image.** `color_reference` names an entity whose `VideoStream` is registered to the depth
+(same camera, same pixel grid up to a scale), following Rerun's `VideoFrameReference::video_reference` idiom. The 3D
+cloud then takes each point's colour from that frame at the same time instead of the colormap; 2D keeps the colormap.
+The frame comes from the viewer's shared `VideoStreamCache` under the player id of Rerun's video visualizer, so a colour
+video also shown in 2D decodes once. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
+port of Rerun's depth-cloud renderer with one colour texture added (its `TODO(cmc): albedo textures`), registered with
+the extension; clouds without a reference keep Rerun's renderer. Until the colour frame has decoded, the cloud uses
+the colormap. A recording can carry the reference in its own small layer (one static row per depth entity), so a
+published depth layer gains colour without being rewritten.
 
 Encoding (`encode.py`): libaom with `lossless=1`, so every code comes back exact; a fast `realtime` preset
 (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes; a fixed GOP (`-g` and
@@ -81,7 +97,11 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
 - **Typed SDK archetype**: no generated Python/C++ `DepthVideoStream`; the helper logs built-in components under the
   archetype's descriptors.
 - **Stock viewer**: recordings render only in this binary; the stock viewer ignores the entity.
-- **Shared video machinery**: no reuse of the viewer's video cache, decode-ahead thread, or video error UI.
+- **Draw order in 2D**: the 2D views compute layer offsets from a fixed list of built-in visualizers
+  (`re_view_spatial::visualizers_processing_draw_order`), so `DepthVideoStream` has no `draw_order` field and always
+  takes the default offset. Joining needs a hook in Rerun.
+- **Shared video machinery**: the depth decodes in this crate (no decode-ahead thread or video error UI); only the
+  `color_reference` frames come from the viewer's video cache.
 - **Web**: the stock web viewer decodes through WebCodecs, which gives 8-bit RGBA. The canonical web build runs the
   same `re_rav1d` decoder in wasm instead and gets the same exact codes (`packages/canonical-viewer`). The in-tree
   branch has no web path.

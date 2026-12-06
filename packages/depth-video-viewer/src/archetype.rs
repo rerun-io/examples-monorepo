@@ -11,11 +11,17 @@
 //! - `meter`: decoded units per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
 //! - `colormap` (default: Rerun's depth colormap);
 //! - `depth_range`: visible range in decoded units (default `[0, 2^bit_depth - 1]`);
-//! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size.
+//! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size;
+//! - `magnification_filter`: the 2D image's filter when zoomed in, as for `DepthImage` (default nearest);
+//! - `color_reference`: an entity whose `VideoStream` is registered to the depth pixel grid; the 3D cloud takes its
+//!   colours from that frame instead of the colormap (Rerun's `VideoFrameReference::video_reference` idiom).
+//!
+//! Each optional field has a viewer fallback (`register_fallbacks`), so the selection panel shows the value in effect.
 
 use re_viewer::external::re_sdk_types::{
     ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier, ComponentType,
     components,
+    reflection::{ArchetypeFieldFlags, ArchetypeFieldReflection, ArchetypeReflection},
 };
 
 /// The archetype name the descriptors carry.
@@ -29,16 +35,20 @@ pub enum Field {
     Colormap,
     DepthRange,
     PointFillRatio,
+    MagnificationFilter,
+    ColorReference,
 }
 
 impl Field {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Codec,
         Self::Sample,
         Self::Meter,
         Self::Colormap,
         Self::DepthRange,
         Self::PointFillRatio,
+        Self::MagnificationFilter,
+        Self::ColorReference,
     ];
 
     /// Field name and component type.
@@ -50,6 +60,11 @@ impl Field {
             Self::Colormap => ("colormap", components::Colormap::name()),
             Self::DepthRange => ("depth_range", components::ValueRange::name()),
             Self::PointFillRatio => ("point_fill_ratio", components::FillRatio::name()),
+            Self::MagnificationFilter => (
+                "magnification_filter",
+                components::MagnificationFilter::name(),
+            ),
+            Self::ColorReference => ("color_reference", components::EntityPath::name()),
         }
     }
 
@@ -66,6 +81,78 @@ impl Field {
     pub fn component(self) -> ComponentIdentifier {
         self.descriptor().component
     }
+}
+
+impl Field {
+    /// Display name, docstring and flags for the viewer's reflection.
+    fn reflection_info(self) -> (&'static str, &'static str, ArchetypeFieldFlags) {
+        let editable = ArchetypeFieldFlags::UI_EDITABLE;
+        match self {
+            Self::Codec => (
+                "Codec",
+                "The codec of the samples: AV1 only.",
+                ArchetypeFieldFlags::REQUIRED,
+            ),
+            Self::Sample => (
+                "Sample",
+                "One AV1 temporal unit per frame, no B-frames.",
+                ArchetypeFieldFlags::empty(),
+            ),
+            Self::Meter => (
+                "Meter",
+                "Decoded units per meter: `1000 / u` for codes in units of `u` millimetres.",
+                editable,
+            ),
+            Self::Colormap => ("Colormap", "Colormap of the depth.", editable),
+            Self::DepthRange => (
+                "Depth range",
+                "Visible range in decoded units; by default the stream's full code range.",
+                editable,
+            ),
+            Self::PointFillRatio => (
+                "Point fill ratio",
+                "3D point radius as a fraction of the projected pixel size.",
+                editable,
+            ),
+            Self::MagnificationFilter => (
+                "Magnification filter",
+                "Filter of the 2D image when zoomed in, as for `DepthImage` (default: nearest).",
+                editable,
+            ),
+            Self::ColorReference => (
+                "Color reference",
+                "Entity whose `VideoStream` is registered to the depth: the 3D cloud takes its colours from that frame.",
+                ArchetypeFieldFlags::empty(),
+            ),
+        }
+    }
+}
+
+/// `DepthVideoStream` for the viewer's reflection (`App::add_archetype_reflection`), as a built-in archetype has: the
+/// selection panel then resolves its fields, shows each fallback and offers the editors of the editable ones.
+pub fn reflection() -> (ArchetypeName, ArchetypeReflection) {
+    let fields = Field::ALL
+        .map(|field| {
+            let (name, component_type) = field.name_and_type();
+            let (display_name, docstring_md, flags) = field.reflection_info();
+            ArchetypeFieldReflection {
+                name,
+                display_name,
+                component_type,
+                docstring_md,
+                flags,
+            }
+        })
+        .to_vec();
+    (
+        ArchetypeName::from(ARCHETYPE),
+        ArchetypeReflection {
+            display_name: "Depth video stream",
+            deprecation_summary: None,
+            scope: None,
+            fields,
+        },
+    )
 }
 
 pub fn all_components() -> Vec<ComponentDescriptor> {
@@ -96,6 +183,43 @@ mod tests {
         assert_eq!(
             Field::PointFillRatio.component().as_str(),
             "DepthVideoStream:point_fill_ratio"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reflection_tests {
+    use super::*;
+
+    /// The reflection lists every field under the descriptors the visualizer queries; codec is required, and every
+    /// optional field the panel can edit has a registered fallback (`visualizer::register_fallbacks`).
+    #[test]
+    fn reflection_matches_the_descriptors() {
+        let (name, reflection) = reflection();
+        assert_eq!(name.as_str(), ARCHETYPE);
+        let described: Vec<_> = reflection
+            .fields
+            .iter()
+            .map(|field| field.component_descriptor(name))
+            .collect();
+        assert_eq!(described, all_components());
+        let required: Vec<_> = reflection.required_fields().map(|f| f.name).collect();
+        assert_eq!(required, ["codec"]);
+        let editable: Vec<_> = reflection
+            .fields
+            .iter()
+            .filter(|f| f.is_ui_editable())
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            editable,
+            [
+                "meter",
+                "colormap",
+                "depth_range",
+                "point_fill_ratio",
+                "magnification_filter"
+            ]
         );
     }
 }

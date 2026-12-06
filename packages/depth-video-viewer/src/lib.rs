@@ -4,6 +4,7 @@
 //! The archetype, decoder and visualizer are out-of-tree scaffolding for checking depth as video end to end;
 //! they are deleted once `DepthVideoStream` ships in Rerun.
 mod archetype;
+mod color_cloud;
 mod decoder;
 mod visualizer;
 
@@ -19,8 +20,20 @@ pub const EXTENSION: Extension = Extension {
     register: register_depth_video,
 };
 
-/// Add the `DepthVideoStream` visualizer to `Spatial2DView` and `Spatial3DView`.
+/// Register the colour depth-cloud renderer and the archetype's reflection, then add the `DepthVideoStream` visualizer,
+/// with its component fallbacks, to `Spatial2DView` and `Spatial3DView`.
 fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
+    // `color_reference` clouds draw with this crate's renderer; re_renderer only hands out registered renderers.
+    app.with_render_ctx_mut(|ctx| {
+        ctx.renderers_mut()
+            .register::<color_cloud::ColorDepthCloudRenderer>();
+    })
+    .ok_or_else(|| {
+        anyhow::anyhow!("the DepthVideoStream visualizer needs a wgpu render context")
+    })?;
+    // Before any data arrives: reflection edits do not re-match existing data.
+    let (name, reflection) = archetype::reflection();
+    app.add_archetype_reflection(name, reflection);
     for view in [
         re_sdk_types::blueprint::views::Spatial2DView::identifier(),
         re_sdk_types::blueprint::views::Spatial3DView::identifier(),
@@ -33,7 +46,9 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
 fn register_visualizer(
     registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>,
 ) -> Result<(), re_viewer_context::ViewClassRegistryError> {
-    registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()
+    registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
+    visualizer::register_fallbacks(registrator);
+    Ok(())
 }
 
 #[cfg(test)]
