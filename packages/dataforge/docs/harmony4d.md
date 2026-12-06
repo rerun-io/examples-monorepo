@@ -125,10 +125,9 @@ None: simplecv never read Harmony4D. Where we and the release differ:
 
 ## Parity with simplecv
 
-No simplecv reader to compare with. Golden checks against the release instead (`tests/test_harmony4d_real.py`, 2026-10-13,
-pablo-dl-server): the shipped SMPL-45 joints through our lenses land on the shipped `poses2d` within 2.5 px on the 22 GoPros
+No simplecv reader to compare with. Golden checks against the release instead (`tests/test_harmony4d_real.py`, 2026-10-13): the shipped SMPL-45 joints through our lenses land on the shipped `poses2d` within 2.5 px on the 22 GoPros
 (median ≤ 0.5 px) and within 2 px on the six Aria cameras; the official neutral SMPL on the shipped parameters reproduces the
-shipped vertices within 0.01 mm (measured 0.0007 mm). Pixel evidence: https://pablos-4800gt.ilish-ruler.ts.net:8768/dataforge-harmony-egohumans/
+shipped vertices within 0.01 mm (measured 0.0007 mm).
 
 ## Timing
 
