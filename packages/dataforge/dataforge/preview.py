@@ -275,6 +275,16 @@ def card_view_rules(card: rrb.Blueprint, camera: PreviewCamera) -> list[list[str
     return rules
 
 
+def entity_placeholders(files: Sequence[Path]) -> list[Chunk]:
+    """One empty static chunk per entity of the files, from their manifests: ``card_entities`` applies the card's rules
+    to these with Rerun's own filter, without reading any payload."""
+    entities: set[str] = set()
+    for path in files:
+        reader: RrdReader = RrdReader(path)
+        entities |= {str(entity) for entity in reader.store(store=reader.recordings()[0]).schema().entity_paths()}
+    return [Chunk.from_columns(entity, indexes=[], columns=rr.AnyValues.columns(placeholder=[0])) for entity in sorted(entities)]
+
+
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
     selected: set[str] = set()
@@ -524,11 +534,9 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
         raise FileExistsError(f"refusing to write {target}: it exists")
     statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
     camera = camera or segment_camera(statics)
-    # Read only what the card shows, never another camera's video, then the chosen entities and the camera's video: the files
-    # also hold layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB in memory per segment, the card 4 MB).
-    others: list[str] = [f"- {path}/**" for path in sorted({str(c.entity_path) for c in statics if str(c.entity_path).endswith("/pinhole/video")} - {camera.video})]
-    shown: list[Chunk] = [chunk for rules in card_view_rules(card, camera) for chunk in read_segment(files, content=[*rules, *others])]
-    selected: set[str] = card_entities(shown, card, camera)
+    # The card's entities come from the files' manifests (no payload is read), so only they and the camera's video are read:
+    # the files also hold layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
+    selected: set[str] = card_entities(entity_placeholders(files), card, camera)
     segment_chunks: list[Chunk] = read_segment(files, content=[f"+ {path}" for path in sorted(selected | {camera.video})])
     video: CatalogVideo = camera_video(segment_chunks, camera)
     lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))

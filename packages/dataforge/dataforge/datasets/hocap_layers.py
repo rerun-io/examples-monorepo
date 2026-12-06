@@ -204,8 +204,10 @@ def write_masks(
     """Each label file's ``seg_mask`` as a ``SegmentationImage`` over its RealSense camera, in dataset-wide class ids.
 
     Each segmentation entity carries the classes itself (a static ``AnnotationContext``), so the layer draws over any base.
-    The masks stay 640x480: they are renderings of the fitted meshes, so no smaller exact version exists. One thread per
-    camera reads and sends its masks ``MASK_CHUNK_FRAMES`` at a time, so memory stays at a chunk per camera.
+    The masks stay 640x480: they are renderings of the fitted meshes, so no smaller exact version exists. A frame without a
+    label file gets a non-recursive ``Clear`` after a mask (as the mesh writers hide a lost hand), so latest-at does not
+    keep the previous mask over it. One thread per camera reads and sends its masks ``MASK_CHUNK_FRAMES`` at a time, so
+    memory stays at a chunk per camera.
     """
     slots: dict[int, str] = mask_slots(scene.meta.object_ids)
     lut: UInt8[ndarray, "256"] = mask_class_lut(slots, classes)
@@ -226,7 +228,12 @@ def write_masks(
         image_format = rr.components.ImageFormat(scene.meta.realsense.width, scene.meta.realsense.height, channel_datatype=rr.encodings.ChannelDatatype.U8)
         rows: list[int] = []
         buffers: list[bytes] = []
+        gaps: list[int] = []  # the first frame without a label after each run of masks
+        previous: int | None = None
         for index, mask in read_masks(labels, key, camera.serial, scene.count, members=members, slots=slots, lut=lut):
+            if previous is not None and index > previous + 1:
+                gaps.append(previous + 1)
+            previous = index
             rows.append(index)
             buffers.append(mask.tobytes())
             if len(rows) == MASK_CHUNK_FRAMES:
@@ -234,6 +241,16 @@ def write_masks(
                 rows, buffers = [], []
         if rows:
             send(entity, rows, buffers, image_format)
+        if previous is not None and previous + 1 < scene.count:
+            gaps.append(previous + 1)
+        if gaps:
+            cleared: Int64[ndarray, "g"] = np.asarray(gaps, dtype=np.int64)
+            rr.send_columns(
+                entity,
+                indexes=[time_column(scene.times_ns[cleared]), frame_index_column(scene.frame_indices[cleared])],
+                columns=rr.Clear.columns(is_recursive=[False] * len(gaps)),
+                recording=recording,
+            )
 
     with ThreadPoolExecutor(max_workers=len(scene.exo)) as pool:
         list(pool.map(write_camera, scene.exo))

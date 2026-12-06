@@ -39,6 +39,12 @@ from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified, hf_
 
 SHARED_ARCHIVES: tuple[str, ...] = ("calibration.zip", "models.zip", "poses.zip", "labels.zip")
 """Archives every sequence reads (1.65 GB); each ``subject_<n>.zip`` holds only that subject's images."""
+LAYER_ARCHIVES: dict[str, tuple[str, ...]] = {
+    paths.HAND_POSE_LAYER: ("labels",),
+    paths.OBJECT_MESH_LAYER: ("models",),
+    paths.MASKS_LAYER: ("labels", "models"),
+}
+"""The shared archives a layer reads beyond the subject, calibration and poses archives every layer needs."""
 REALSENSE_WH: tuple[int, int] = (640, 480)
 """Image size of every RealSense stream (colour, depth, masks): the 2D bounds of the depth and segmentation panes."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((-0.03, -0.91, 1.07), (-0.03, 0.04, 0.52), (0.0, 0.0, 1.0))
@@ -185,13 +191,10 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 self.config.frame_limit,
                 members=images.members,
             )
-            # The label and model archives open here, so the fetch stage counts them; models.zip names the dataset's objects,
-            # whose sorted order gives the masks' class ids.
-            archives: dict[str, str] = {paths.HAND_POSE_LAYER: "labels", paths.MASKS_LAYER: "labels"}
-            for name in sorted({archives[layer] for layer in pending if layer in archives}):
+            # The archives the pending layers read open here, so the fetch stage counts them; models.zip also names the
+            # dataset's objects, whose sorted order gives the masks' class ids.
+            for name in sorted({name for layer in pending for name in LAYER_ARCHIVES.get(layer, ())}):
                 self.archive(name)
-            models: Archive = self.archive("models")
-            classes: tuple[str, ...] = segmentation_classes(object_names(models.members))
         self.timer.capture_s = scene.count / FRAME_RATE
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
             paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.reader, source, identity, self.timer),
@@ -200,10 +203,15 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             ),
             paths.HAND_MESH_LAYER: lambda recording: write_hand_meshes(recording, scene),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_poses(recording, scene),
-            paths.OBJECT_MESH_LAYER: lambda recording: write_object_meshes(recording, scene, models.handle),
+            paths.OBJECT_MESH_LAYER: lambda recording: write_object_meshes(recording, scene, self.archive("models").handle),
             paths.DEPTH_LAYER: lambda recording: write_depth(recording, scene, images.reader, source),
             paths.MASKS_LAYER: lambda recording: write_masks(
-                recording, scene, self.archive("labels").reader, source, members=self.archive("labels").members, classes=classes
+                recording,
+                scene,
+                self.archive("labels").reader,
+                source,
+                members=self.archive("labels").members,
+                classes=segmentation_classes(object_names(self.archive("models").members)),
             ),
         }
         self.write_layers(identity, targets, pending, writers)

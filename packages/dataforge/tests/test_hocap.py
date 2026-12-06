@@ -398,3 +398,42 @@ def test_a_mask_value_outside_its_label_class_list_is_rejected() -> None:
         mask_classes(mask, ["A"], slots, lut)
     with pytest.raises(ValueError, match="7"):
         mask_classes(np.array([[7]], dtype=np.uint8), ["A"], slots, lut)
+
+
+def test_a_missing_label_clears_the_mask_until_the_next_one(tmp_path: Path) -> None:
+    from dataforge.archives import ParallelZipReader
+    from dataforge.datasets.hocap_layers import write_masks
+
+    path = tmp_path / "labels.zip"
+    with ZipFile(path, "w") as archive:
+        for index in (0, 2):  # frames 1 and 3 have no label file
+            buffer = io.BytesIO()
+            np.savez(buffer, seg_mask=np.ones((480, 640), np.uint8), obj_class_names=np.array(["a"]))
+            archive.writestr(f"subject_5/test/cam0/label_{index:06d}.npz", buffer.getvalue())
+    data = scene(times_ns=frame_times(np.arange(4), FRAME_RATE), frame_indices=np.arange(4, dtype=np.int64))
+    target = tmp_path / "masks.rrd"
+    with writing.recording_to(target, recording_id="t") as recording, ZipFile(path) as archive, ParallelZipReader(archive) as labels:
+        write_masks(recording, data, labels, "subject_5/test", members=frozenset(archive.namelist()), classes=("a", "b", "c", "d", "RIGHT_HAND", "LEFT_HAND"))
+    chunks = [c for c in read_chunks(target) if c.entity_path == "/world/rig_00/cam_00/pinhole/segmentation" and not c.is_static]
+    frames = lambda column: sorted(f for c in chunks if column in (b := c.to_record_batch()).schema.names for f, v in zip(b.column("frame_index").to_pylist(), b.column(column).to_pylist(), strict=True) if v is not None)  # noqa: E731
+    assert frames("SegmentationImage:buffer") == [0, 2]
+    assert frames("Clear:is_recursive") == [1, 3], "the mask disappears on a frame without a label, and returns with the next one"
+
+
+def test_a_resume_opens_only_the_archives_its_pending_layers_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataforge.datasets.hocap as hocap
+
+    for name in ("subject_5", "calibration", "poses"):  # no models.zip or labels.zip on disk
+        with ZipFile(tmp_path / f"{name}.zip", "w") as archive:
+            archive.writestr("subject_5/test/poses_m.npy" if name == "poses" else f"{name}.txt", b"")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    dataset = HocapConfig(root=tmp_path).setup()
+    assert isinstance(dataset, HocapDataset)
+    identity = SequenceIdentity("hocap", ("subject_5", "test"))
+    monkeypatch.setattr(HocapDataset, "pending_layers", lambda self, identity, *, force, roots: (self.targets(identity), ["object_pose"]))
+    monkeypatch.setattr(hocap, "read_sequence", lambda *args, **kwargs: scene())
+    written: list[list[str]] = []
+    monkeypatch.setattr(HocapDataset, "write_layers", lambda self, identity, targets, pending, writers: written.append(list(pending)))
+    dataset.convert(identity, "subject_5/test", force=False)
+    assert written == [["object_pose"]]
+    assert set(dataset.archives) == {"subject_5", "calibration", "poses"}

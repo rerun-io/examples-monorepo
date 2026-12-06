@@ -196,6 +196,9 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     assert pinhole.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
     keypoints: pa.RecordBatch = next(c.to_record_batch() for c in chunks if str(c.entity_path) == f"{preview.PINHOLE}/keypoints")
     assert set(keypoints.column("Points2D:positions").flatten().flatten().to_pylist()) == {240.0}, "2D children scale with the image"
+    # The card's 3D view and its 2D pane both select these entities; each row is copied once.
+    rows: dict[str, int] = {path: sum(c.num_rows for c in chunks if str(c.entity_path) == path and not c.is_static) for path in (f"{preview.PINHOLE}/keypoints", "/preview/world/hands")}
+    assert rows == {f"{preview.PINHOLE}/keypoints": SAMPLES, "/preview/world/hands": SAMPLES}
 
 
 def test_the_preview_plays_the_camera_the_card_pane_shows() -> None:

@@ -235,8 +235,10 @@ class ParallelZipReader(MemberReader):
 
     ``ZipFile.read`` moves one shared file position under a lock (Python 3.12 ``_SharedFile``), so threads reading one
     ``ZipFile`` take turns: HO-Cap's camera threads spent more time waiting there than inflating. ``os.pread`` takes the
-    offset in each call, and ``zlib`` releases the GIL while it inflates, so reads here run side by side on one
-    descriptor (``fork`` shares it). Stored and deflated members only; the CRC is checked as ``zipfile`` checks it.
+    offset in each call, and ``zlib`` releases the GIL while it inflates, so reads here run side by side. The reader
+    borrows ``archive``'s descriptor (``pread`` leaves ``ZipFile``'s own position alone), so it owns nothing: leaving its
+    context or a fork's closes nothing, and the ``ZipFile``'s owner closes the file. Stored and deflated members only;
+    the CRC is checked as ``zipfile`` checks it.
     """
 
     LOCAL_HEADER: struct.Struct = struct.Struct("<4s2B4HL2L2H")
@@ -246,11 +248,10 @@ class ParallelZipReader(MemberReader):
         if archive.fp is None:
             raise ValueError("ParallelZipReader needs an open ZipFile")
         self.archive: zipfile.ZipFile = archive
-        # A duplicate of the ZipFile's own descriptor, so the index and the reads always describe the same file.
-        self.fd: int = os.dup(archive.fp.fileno())
+        self.fd: int = archive.fp.fileno()
 
     def fork(self, work_dir: Path) -> MemberReader:
-        return self
+        return ParallelZipReader(self.archive)
 
     def read_member(self, member: str) -> bytes:
         """The member's bytes, decompressed and CRC-checked.
@@ -275,8 +276,10 @@ class ParallelZipReader(MemberReader):
         return data
 
     def iter_members(self, members: Sequence[str]) -> Iterator[bytes]:
+        if members:
+            one_parent_directory(members)
         for member in members:
             yield self.read_member(member)
 
     def __exit__(self, *exc: object) -> None:
-        os.close(self.fd)
+        """Nothing to release: the descriptor is the ``ZipFile``'s."""

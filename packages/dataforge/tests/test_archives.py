@@ -159,3 +159,19 @@ def test_parallel_member_reads_match_zipfile_and_check_the_crc(tmp_path: Path) -
     path.write_bytes(bytes(raw))
     with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader, pytest.raises(ValueError, match="CRC"):
         reader.read_member("seq/cam/frame_001.png")
+
+
+def test_parallel_reader_forks_close_independently_and_keep_one_directory_per_stream(tmp_path: Path) -> None:
+    from dataforge.archives import ParallelZipReader
+
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w") as out:
+        for name in ("seq/cam0/a.png", "seq/cam0/b.png", "seq/cam1/a.png"):
+            out.writestr(name, name.encode())
+    with zipfile.ZipFile(path) as archive, ParallelZipReader(archive) as reader:
+        with reader.fork(tmp_path / "first") as first, reader.fork(tmp_path / "second") as second:
+            assert list(first.iter_members(["seq/cam0/a.png", "seq/cam0/b.png"])) == [b"seq/cam0/a.png", b"seq/cam0/b.png"]
+            assert second.read_member("seq/cam1/a.png") == b"seq/cam1/a.png"
+        assert reader.read_member("seq/cam0/b.png") == b"seq/cam0/b.png", "the parent outlives its forks"
+        with pytest.raises(ValueError):
+            list(reader.iter_members(["seq/cam0/a.png", "seq/cam1/a.png"]))

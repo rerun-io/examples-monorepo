@@ -93,7 +93,7 @@ Paths are zip members, after the zip's name.
 | ✅ | Same label: `hand_joints_2d` | 30 Hz, same index | hand_pose | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `Points2DWithConfidence` (custom) | `<pinhole>/coco133_uv` on the 8 RealSense cameras; no HoloLens 2D labels are invented |
 | ❌ | Same label: `cam_K`, `obj_poses` | 30 Hz, same index | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* · <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Copies of the calibration and the object poses, in camera frame |
 | ✅ | Same label: `seg_mask` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `SegmentationImage` | `<pinhole>/segmentation` at 640×480 (renderings of the fitted meshes: no smaller exact mask exists), dataset-wide class ids |
-| ⚠️ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | One dataset-wide context instead: models.zip's 64 objects sorted, then the hands; each label's names check its mask |
+| ⚠️ | Same label: `obj_class_inds`, `obj_class_names` | 30 Hz, same index | masks | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `AnnotationContext` | One dataset-wide context on each segmentation entity instead: models.zip's 64 objects sorted, then the hands; each label's names check its mask |
 | ✅ | `models.zip: <id>/textured_mesh.obj`, `textured_mesh.mtl`, `textured_mesh_0.png` | static | object_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` (GLB) · <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<id>/mesh`: GLB built in memory from OBJ, MTL and PNG; confidence on the mesh entity |
 | ❌ | `models.zip: <id>/cleaned_mesh_{10000,2000}.obj` | static | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Asset3D`* | Untextured copies; the textured mesh is used |
 
@@ -151,7 +151,8 @@ class `1 + index` in the dataset-wide list (models.zip's objects sorted, then `R
 background to 255, transparent. Each segmentation entity carries these classes itself (a static
 AnnotationContext), so the layer draws over any base; the hands take dataforge's side colours (`hands.HAND_ALBEDO`),
 the same as their meshes. Every mask is checked against its label's `obj_class_names`; a value outside the slots or a class the
-label does not list fails the sequence. A missing label file is a missing row. Masks go in chunks of 16 frames:
+label does not list fails the sequence. A missing label file is a missing row, and a non-recursive `Clear` on the
+first such frame after a mask, so the previous mask does not stay over it. Masks go in chunks of 16 frames:
 showing one frame fetches 16 masks, not the camera's whole sequence.
 
 The hand meshes log their triangle list once, statically, and a Clear on frames without a hand (`meshes.log_mesh_topology`
@@ -310,4 +311,5 @@ Full-corpus conversion waits for Pablo's approval.
   the official v1.2 pkl before sign-off.
 - HoloLens calibration is rounded and source poses jitter; source misalignment of
   tens of pixels is not corrected.
-- Depth, depth calibration and segmentation masks are not ingested (see the raw inventory).
+- The raw depth sensor's calibration (`depth`, `depth2color`) is not ingested: the shipped depth is already registered
+  to the colour camera, so nothing reads it (see the raw inventory).

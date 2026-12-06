@@ -392,7 +392,7 @@ def exoego_blueprint(
         instruction: The instruction pane, for a dataset that has one.
         per_tab: Most exo panes one tab shows.
         exo_name: Tab name of the ``exo_panes`` strip when ``more_strips`` makes the row tabs.
-        more_strips: Named strips of the same static cameras, each one row of at most ``per_tab`` panes.
+        more_strips: Named strips of the same static cameras, paged like ``exo_panes`` at ``per_tab``.
 
     Returns:
         The blueprint embedded in the dataset's rrds and registered as the
@@ -402,23 +402,18 @@ def exoego_blueprint(
     if ego_panes:
         top = rrb.Horizontal(top, rrb.Vertical(*ego_panes), column_shares=list(EXOEGO_SHARES))
     root: rrb.Container | rrb.View = top
-    if more_strips:
-        named: list[tuple[str, Sequence[rrb.Spatial2DView]]] = [(exo_name, exo_panes), *more_strips]
-        if any(len(panes) > per_tab for _, panes in named):
-            raise ValueError(f"a strip of more_strips holds more than {per_tab} panes; it would not page")
-        tabbed: rrb.Tabs = rrb.Tabs(*(rrb.Horizontal(*panes, name=name) for name, panes in named), active_tab=0)
-        return rrb.Blueprint(rrb.Vertical(top, tabbed, row_shares=list(EXOEGO_SHARES)), time_panel(), collapse_panels=True)
     if exo_panes:
-        tabs: list[Sequence[rrb.Spatial2DView]] = [
-            exo_panes[start : start + per_tab] for start in range(0, len(exo_panes), per_tab)
-        ]
-        strip: rrb.Container = (
-            rrb.Horizontal(*tabs[0])
-            if len(tabs) == 1
-            else rrb.Tabs(
-                *(rrb.Horizontal(*tab, name=tab[0].name if len(tab) == 1 else f"{tab[0].name} – {tab[-1].name}") for tab in tabs), active_tab=0
-            )
-        )
+        strips: list[tuple[str, Sequence[rrb.Spatial2DView]]] = [(exo_name, exo_panes), *more_strips] if more_strips else [("", exo_panes)]
+        tabs: list[rrb.Horizontal] = []
+        for name, panes in strips:
+            pages: list[Sequence[rrb.Spatial2DView]] = [panes[start : start + per_tab] for start in range(0, len(panes), per_tab)]
+            for number, page in enumerate(pages, start=1):
+                if name:  # a named strip: its name, and the page when it pages
+                    label: str = name if len(pages) == 1 else f"{name} {number}/{len(pages)}"
+                else:  # the camera row alone: its camera range, as before
+                    label = str(page[0].name) if len(page) == 1 else f"{page[0].name} – {page[-1].name}"
+                tabs.append(rrb.Horizontal(*page, name=label))
+        strip: rrb.Container = rrb.Horizontal(*exo_panes) if len(tabs) == 1 and not more_strips else rrb.Tabs(*tabs, active_tab=0)
         root = rrb.Vertical(top, strip, row_shares=list(EXOEGO_SHARES))
     return rrb.Blueprint(root, time_panel(), collapse_panels=True)
 
