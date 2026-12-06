@@ -8,7 +8,7 @@ def test_an_insta360_base_gets_lens_masks_masked_slam_face_masks_then_colsfm(tmp
     from pipelines.step import Step
 
     steps: tuple[Step, ...] = flow_steps("insta360", segment="insta360__clip", catalog_url="rerun+http://127.0.0.1:1", output_root=tmp_path)
-    assert {(s.dataset, s.segment) for s in steps} == {("insta360", "insta360__clip")}, "every layer goes on the base's segment"
+    assert {(s.dataset, s.segment) for s in steps} == {("dataforge-insta360", "insta360__clip")}, "every layer goes on the base's segment"
     assert all(len(s.tasks) == 1 for s in steps), "each capture_to_splat step is one stage task"
     assert [(s.name, s.layer, s.tasks[0].environment, s.tasks[0].task) for s in steps] == [
         ("lens_masks", "lens_mask", "posekit", "posekit-lens-masks"),
@@ -17,14 +17,14 @@ def test_an_insta360_base_gets_lens_masks_masked_slam_face_masks_then_colsfm(tmp
         ("colsfm", "colsfm", "colsfm", "colsfm-catalog"),
     ]
     assert steps[0].tasks[0].arguments == (
-        "--dataset", "insta360", "--segment", "insta360__clip", "--catalog-url", "rerun+http://127.0.0.1:1", "--output-dir", str(tmp_path / "lens_mask"),
+        "--dataset", "dataforge-insta360", "--segment", "insta360__clip", "--catalog-url", "rerun+http://127.0.0.1:1", "--output-dir", str(tmp_path / "lens_mask"),
     )
     assert steps[1].tasks[0].arguments == (
         "--segment", "insta360__clip", "--catalog", "rerun+http://127.0.0.1:1", "--output-dir", str(tmp_path / "slam_rs"), "--mask-entity", "people_mask",
     )
     assert steps[2].tasks[0].arguments == ("--segment", "insta360__clip", "--catalog-url", "rerun+http://127.0.0.1:1", "--output-dir", str(tmp_path / "masks"))
     colsfm: tuple[str, ...] = steps[3].tasks[0].arguments
-    assert colsfm[:6] == ("--source.dataset", "insta360", "--source.segment", "insta360__clip", "--source.catalog-url", "rerun+http://127.0.0.1:1")
+    assert colsfm[:6] == ("--source.dataset", "dataforge-insta360", "--source.segment", "insta360__clip", "--source.catalog-url", "rerun+http://127.0.0.1:1")
     assert colsfm[colsfm.index("--layer-path") + 1] == str(tmp_path / "colsfm" / "insta360__clip.rrd")
     assert colsfm[colsfm.index("--source.cameras") + 1 : colsfm.index("--source.mask-entity")] == (
         "cube6_front0", "cube6_front1", "cube6_left", "cube6_right", "cube6_up", "cube6_down",

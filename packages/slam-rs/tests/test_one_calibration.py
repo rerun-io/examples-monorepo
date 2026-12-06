@@ -88,7 +88,7 @@ def test_replay_gate_and_catalog_layer_build_the_same_estimator(feed: FakeFeed, 
     for module in (tracking, replay, catalog_layer):
         monkeypatch.setattr(module, "open_segment", open_fake)
     settings = load_slam_config()
-    segment = next(s for s in load_benchmarks(settings).segments if s.dataset_name == "msd-index")
+    segment = next(s for s in load_benchmarks(settings).segments if s.dataset_name == "dataforge-msd-index")
 
     gate: Built = built_by(lambda: tracking.run_segment(settings, segment, backend="cpu"))
     replayed: Built = built_by(

@@ -22,7 +22,7 @@ from slam_rs.catalog_feed import (
     resolve_catalog_segments,
 )
 from slam_rs.catalog_layer import POSE_SOURCE, LayerDetail, LayerRun, track_layer
-from slam_rs.config import CATALOG_URL_ENV, SlamConfig, load_slam_config
+from slam_rs.config import CATALOG_URL_ENV, SlamConfig, load_slam_config, segment_dataset
 from slam_rs.tracking import SegmentRun
 
 
@@ -56,7 +56,7 @@ def main(config: Config) -> None:
     if Path(config.segment).name != config.segment:
         raise ValueError("segment ID must not contain path separators")
     settings: SlamConfig = load_slam_config()
-    dataset_name: str = config.segment.split("__", 1)[0]
+    dataset_name: str = segment_dataset(config.segment)
     is_robocap: bool = dataset_name == "robocap"
     rig_profile: RigProfile = ROBOCAP_RIG if is_robocap else dataset_rig(settings.dataset(dataset_name))
     catalog_url: str = config.catalog or settings.catalog_url
