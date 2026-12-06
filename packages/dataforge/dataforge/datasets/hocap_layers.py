@@ -1,7 +1,7 @@
 """HO-Cap layer writers using the shared hand, object, mesh and video writers."""
 
 import colorsys
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from io import BytesIO
@@ -58,12 +58,10 @@ DEPTH_QP: int = 16
 """Constant QP of the depth video: about 9x smaller than the shipped PNGs, median error under a code (2 mm)."""
 DEPTH_GOP: int = 10
 """Keyframe interval of the depth video: a seek decodes at most 10 frames."""
-DEPTH_WORKERS: int = 8
-"""Cameras decoded and encoded at once: all eight. Frames stream into the encoder, so memory is a frame per camera."""
+DEPTH_WORKERS: int = 2
+"""Cameras of a sequence decoded at once; bounds memory at two cameras' codes (614 KB a frame, 1.5 GB for 2,457 frames)."""
 DEPTH_DECODE_THREADS: int = 4
-"""PNG-decoding threads per depth camera, so each encoder gets frames as fast as it encodes them."""
-DEPTH_DECODE_WINDOW: int = 32
-"""Frames decoded ahead per camera: bounds memory at 32 decoded frames (20 MB) per camera."""
+"""PNG-decoding threads per depth camera."""
 DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
 """Depth frames per chunk: 20 whole GOPs, about 2 MB, the size of the colour video's chunks (Mp4Reader's)."""
 MASK_CHUNK_FRAMES: int = 16
@@ -184,15 +182,16 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
         def decode(index: int) -> UInt16[ndarray, "h w"]:
             return depth_codes(decode_depth_png(subject.read(f"{key}/{camera.serial}/depth_{index:06d}.png")))
 
-        def frames() -> Iterator[UInt16[ndarray, "h w"]]:
-            # The encoder holds an NVENC slot from its first frame to its last, so one decoding thread kept the slots busy
-            # waiting for PNGs. A few threads decode a window ahead, in order (zlib and libpng release the GIL).
-            with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:
-                for start in range(0, scene.count, DEPTH_DECODE_WINDOW):
-                    yield from decoders.map(decode, range(start, min(start + DEPTH_DECODE_WINDOW, scene.count)))
-
+        # Decode the whole camera before taking an NVENC slot (zlib and libpng release the GIL): the slot is then held only
+        # while the encoder runs, never while it waits for PNGs. subject_1, --processes 7: 61.8 -> 54.6 s against decoding
+        # a window ahead inside the slot. Reserving every slot, so each depth encode ran alone on the GPU, was slower
+        # (76.6 s): each encode first waited for the running colour encodes to drain.
+        with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:
+            codes: list[UInt16[ndarray, "h w"]] = list(decoders.map(decode, range(scene.count)))
         size = scene.meta.realsense  # the depth is registered to the colour image, so it has its size
-        return encode_depth_av1(frames, count=scene.count, width=size.width, height=size.height, qp=DEPTH_QP, gop=DEPTH_GOP)
+        return encode_depth_av1(
+            lambda: iter(codes), count=scene.count, width=size.width, height=size.height, qp=DEPTH_QP, gop=DEPTH_GOP
+        )
 
     with ThreadPoolExecutor(max_workers=DEPTH_WORKERS) as pool:
         for camera, samples in zip(scene.exo, pool.map(encode, scene.exo), strict=True):
