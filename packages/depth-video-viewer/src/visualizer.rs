@@ -210,15 +210,21 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                     picking_object_id: re_renderer::PickingLayerObjectId(data.entity_path.hash64()),
                 };
                 // Until the colour frame has decoded (or without a reference), the cloud keeps its colormap.
-                let color_texture = drawn.color_reference.as_ref().and_then(|path| {
-                    let color_path = EntityPath::from(path.0.as_str());
-                    color_frame(ctx, query, &color_path, drawn.sample_time, &output).unwrap_or_else(
-                        |message| {
+                let color_texture = color_reference(ctx, query, data, instruction, &output)
+                    .and_then(|color_path| {
+                        color_frame(
+                            ctx,
+                            query,
+                            &data.entity_path,
+                            &color_path,
+                            drawn.sample_time,
+                            &output,
+                        )
+                        .unwrap_or_else(|message| {
                             report(message);
                             None
-                        },
-                    )
-                });
+                        })
+                    });
                 match color_texture {
                     Some(color_texture) => color_clouds.push(ColorDepthCloud {
                         cloud,
@@ -297,8 +303,34 @@ struct DrawnDepth {
     meter: f32,
     fill_ratio: f32,
     magnification_filter: MagnificationFilter,
-    /// The entity whose video colours the 3D cloud, if any.
-    color_reference: Option<re_sdk_types::components::EntityPath>,
+}
+
+/// The entity whose `VideoStream` colours the 3D cloud, if one is set. Its own query: while its chunks load, the cloud
+/// keeps its colormap instead of disappearing, and the 2D image never waits for it.
+fn color_reference(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+    data: &DataResult,
+    instruction: &VisualizerInstruction,
+    output: &VisualizerExecutionOutput,
+) -> Option<EntityPath> {
+    let component = Field::ColorReference.component();
+    let results = re_view::latest_at_with_blueprint_resolved_data(
+        ctx,
+        None,
+        &query.latest_at_query(),
+        data,
+        [component],
+        Some(instruction),
+    );
+    if results.any_missing_chunks() {
+        output.set_missing_chunks();
+        return None;
+    }
+    results
+        .get_mono::<re_sdk_types::components::EntityPath>(component)
+        .filter(|path| !path.0.as_str().is_empty())
+        .map(|path| EntityPath::from(path.0.as_str()))
 }
 
 fn depth_texture(
@@ -315,7 +347,6 @@ fn depth_texture(
         Field::DepthRange,
         Field::PointFillRatio,
         Field::MagnificationFilter,
-        Field::ColorReference,
     ]
     .map(Field::component);
 
@@ -373,11 +404,6 @@ fn depth_texture(
         .0;
     let magnification_filter = properties
         .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
-    // Parsed into an entity path only where it is used (3D).
-    let color_reference = properties
-        .get_mono::<re_sdk_types::components::EntityPath>(Field::ColorReference.component())
-        .filter(|path| !path.0.as_str().is_empty());
-
     // Keyed by the sample's row id, so the texture manager uploads each decoded frame once.
     let image = ImageInfo::from_stored_blob(
         row_id,
@@ -413,7 +439,6 @@ fn depth_texture(
         meter,
         fill_ratio,
         magnification_filter,
-        color_reference,
     }))
 }
 
@@ -424,6 +449,7 @@ fn depth_texture(
 fn color_frame(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
+    depth_path: &EntityPath,
     color_path: &EntityPath,
     sample_time: TimeInt,
     output: &VisualizerExecutionOutput,
@@ -457,10 +483,12 @@ fn color_frame(
         Err(err) => return Err(format!("color_reference {color_path}: {err}")),
     };
     let sample_component = VideoStream::descriptor_sample().component;
-    // This cloud's own player: it follows the depth samples, which may differ from the cursor a 2D view of the same
-    // video follows, so sharing that view's player would make the two seek each other.
+    // This cloud's own player: it follows its depth stream's samples, which differ from the cursor a 2D view of the same
+    // video follows and from the samples of another depth stream coloured by the same video; a shared player would make
+    // them seek each other.
     let player = re_video::player::VideoPlayerStreamId(
         re_viewer::external::re_log_types::hash::Hash64::hash((
+            depth_path.hash(),
             color_path.hash(),
             sample_component,
             COLOR_CLOUD_PLAYER_SALT,
@@ -508,10 +536,15 @@ fn color_frame(
     if frame.show_loading_indicator {
         buffer();
     }
-    // `Behind`: the texture is an older frame (after a seek, or a lagging decoder); within tolerance is accepted, as
-    // the video visualizer does for its own frames.
-    if frame.decoder_delay_state == DecoderDelayState::Behind {
-        return Ok(None);
+    // Which decoded frames colour the cloud. A tolerance state shows a frame at most a few frames from the requested one
+    // (Rerun's `tolerated_output_delay_in_num_frames`) while the decoder catches up, and a repaint is already requested
+    // above: it converges to the exact frame. Rejecting it would flash the whole cloud to the colormap on every lag
+    // during playback; Rerun's video visualizer shows those frames too. `Behind` is an older frame (after a seek).
+    match frame.decoder_delay_state {
+        DecoderDelayState::UpToDate
+        | DecoderDelayState::UpToDateWithinTolerance
+        | DecoderDelayState::UpToDateToleratedEdgeOfLiveStream => {}
+        DecoderDelayState::Behind => return Ok(None),
     }
     let Some(texture) = frame.texture else {
         return Ok(None);

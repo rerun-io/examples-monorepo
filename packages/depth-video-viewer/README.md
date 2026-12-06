@@ -62,9 +62,11 @@ them apply.
 (same camera, same pixel grid up to a scale), following Rerun's `VideoFrameReference::video_reference` idiom. The 3D
 cloud then takes each point's colour from that frame at the same time instead of the colormap; 2D keeps the colormap.
 The frame is the one at the depth sample's time (not the cursor's: the streams may differ in rate), from the viewer's
-`VideoStreamCache` through a player of the cloud's own, so a 2D view of the same video at the cursor does not make the
-two seek each other. Loading, retries and buffering follow Rerun's video visualizer; while the colour decoder is
-behind (after a seek), the cloud keeps the colormap rather than paint an older frame. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
+`VideoStreamCache` through a player per depth entity and colour video, so neither a 2D view of the same video at the
+cursor nor a second depth stream coloured by the same video makes them seek each other. Loading, retries and buffering
+follow Rerun's video visualizer; while the colour decoder is behind (after a seek), the cloud keeps the colormap rather
+than paint an older frame. A frame within the decoder's tolerance (a few frames off while it catches up) is drawn, as
+Rerun's video visualizer draws it, so playback does not flash to the colormap. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
 port of Rerun's depth-cloud renderer with one colour texture added (its `TODO(cmc): albedo textures`), registered with
 the extension; clouds without a reference keep Rerun's renderer. Until the colour frame has decoded, the cloud uses
 the colormap. A recording can carry the reference in its own small layer (one static row per depth entity), so a

@@ -133,12 +133,14 @@ COLOR_SCALE = 2
 
 
 def palette(color_frame: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Left and right colours of a colour frame: mid-tones (so a missing sRGB decode shows) that change with the frame's
-    parity (a frame taken at the cursor instead of the depth sample shows) and between the GOPs (a stale frame after a
-    seek shows)."""
-    late = color_frame >= 2 * GOP
+    """Left and right colours of a colour frame: mid-tones, so a missing sRGB decode shows. Each frame the test expects
+    (the one at a cursor's depth sample) has its own pair; every other frame shares one pair per parity, so any other
+    frame drawn instead shows: the cursor's newer, odd frame, the previous depth sample's, or a stale one after a seek."""
+    targets = [2 * (cursor // FRAME_NS) for cursor in CURSORS_NS]
+    if color_frame in targets:
+        return (((60, 140, 200), (200, 90, 50)), ((150, 60, 170), (90, 170, 80)))[targets.index(color_frame)]
     if color_frame % 2 == 0:
-        return ((60, 140, 200), (200, 90, 50)) if late else ((150, 60, 170), (90, 170, 80))
+        return ((110, 110, 40), (170, 120, 220))
     return ((230, 200, 120), (40, 60, 110))
 
 
@@ -185,6 +187,8 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
     return view
 
 
+TOAST_ROWS = 60
+"""Rows at the top of a 3D capture that the start-up toast may cover (it is about 30 px high)."""
 CURSORS_NS = (12 * FRAME_NS + 3 * FRAME_NS // 4, 3 * FRAME_NS + 3 * FRAME_NS // 4)
 """Between depth samples (the colour has a newer, odd-numbered frame there), in the second GOP, then a seek back."""
 
@@ -203,13 +207,11 @@ def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_vi
                 expected = palette(2 * (cursor // FRAME_NS))  # the colour frame at the depth sample's time
                 path: Path = tmp_path / f"color-{colored}-{cursor}.png"
                 deadline: float = time.monotonic() + 60.0
-                # Settled: two identical captures in a row (the seek has landed) and, with a colour reference, the
-                # expected colours (the colour frame decodes asynchronously; until then the cloud keeps its colormap).
-                previous, pixels = None, capture(viewer, view, path)
-                while (previous is None or not np.array_equal(previous, pixels) or (colored and _share(pixels, expected[0]) == 0.0)) and (
-                    remaining := deadline - time.monotonic()
-                ) > 0:
-                    previous, pixels = pixels, capture(viewer, view, path, timeout_s=remaining)
+                # `capture` returns settled pixels; with a colour reference, also wait for the expected colours (the
+                # colour frame decodes asynchronously; until then the cloud keeps its colormap).
+                pixels = capture(viewer, view, path)
+                while colored and _share(pixels, expected[0]) == 0.0 and (remaining := deadline - time.monotonic()) > 0:
+                    pixels = capture(viewer, view, path, timeout_s=remaining)
                 shown[colored, cursor] = pixels
             problems += [f"{e.level} {e.target}: {e.message}" for e in viewer.get_logs() if e.level in ("ERROR", "WARN")]
 
@@ -218,12 +220,14 @@ def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_vi
         # Same geometry: the colour source changes colours only, so the points cover the same pixels. Anti-aliased
         # point edges blend each colour into the background differently, so each covered pixel must lie within one
         # pixel of the other image's coverage.
-        covered_plain = np.abs(plain.astype(np.int16) - background).sum(-1) > 12
-        covered_colored = np.abs(colored_px.astype(np.int16) - background).sum(-1) > 12
+        # The top rows are left out: the viewer's start-up toast ("Listening for gRPC connections") can still cover the
+        # top-right corner in one capture; the cloud lies well below it.
+        covered_plain = np.abs(plain[TOAST_ROWS:].astype(np.int16) - background).sum(-1) > 12
+        covered_colored = np.abs(colored_px[TOAST_ROWS:].astype(np.int16) - background).sum(-1) > 12
         outside = max(_outside_one_pixel(covered_plain, covered_colored), _outside_one_pixel(covered_colored, covered_plain))
         assert covered_plain.mean() > 0.05 and outside < 0.001, f"{cursor}: coverage {covered_plain.mean():.3f}, outside {outside:.4f}"
         # The colours of the colour frame at the depth sample's time, sRGB-decoded and re-encoded unchanged: each half
-        # shows its expected mid-tone; no colour of the cursor's newer frame or of the other GOP appears.
+        # shows its expected mid-tone; no colour of any other frame appears.
         left, right = palette(2 * (cursor // FRAME_NS))
         shares = {"left": _share(colored_px, left), "right": _share(colored_px, right)}
         assert min(shares.values()) > 0.01, f"{cursor}: expected colours cover {shares}"
