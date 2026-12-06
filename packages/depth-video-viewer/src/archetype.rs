@@ -19,8 +19,7 @@
 //! Each optional field has a viewer fallback (`register_fallbacks`), so the selection panel shows the value in effect.
 
 use re_viewer::external::re_sdk_types::{
-    ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier, ComponentType,
-    components,
+    ArchetypeName, Component as _, ComponentDescriptor, ComponentIdentifier, components,
     reflection::{ArchetypeFieldFlags, ArchetypeFieldReflection, ArchetypeReflection},
 };
 
@@ -51,31 +50,80 @@ impl Field {
         Self::ColorReference,
     ];
 
-    /// Field name and component type.
-    fn name_and_type(self) -> (&'static str, ComponentType) {
-        match self {
-            Self::Codec => ("codec", components::VideoCodec::name()),
-            Self::Sample => ("sample", components::VideoSample::name()),
-            Self::Meter => ("meter", components::DepthMeter::name()),
-            Self::Colormap => ("colormap", components::Colormap::name()),
-            Self::DepthRange => ("depth_range", components::ValueRange::name()),
-            Self::PointFillRatio => ("point_fill_ratio", components::FillRatio::name()),
+    /// Everything the viewer knows about the field: name, component type, display name, docstring and flags, as Rerun's
+    /// reflection of a built-in archetype holds it. The descriptor is derived from it.
+    fn reflection(self) -> ArchetypeFieldReflection {
+        let editable = ArchetypeFieldFlags::UI_EDITABLE;
+        let (name, component_type, display_name, docstring_md, flags) = match self {
+            Self::Codec => (
+                "codec",
+                components::VideoCodec::name(),
+                "Codec",
+                "The codec of the samples: AV1 only.",
+                ArchetypeFieldFlags::REQUIRED,
+            ),
+            Self::Sample => (
+                "sample",
+                components::VideoSample::name(),
+                "Sample",
+                "One AV1 temporal unit per frame, no B-frames.",
+                ArchetypeFieldFlags::empty(),
+            ),
+            Self::Meter => (
+                "meter",
+                components::DepthMeter::name(),
+                "Meter",
+                "Decoded units per meter: `1000 / u` for codes in units of `u` millimetres.",
+                editable,
+            ),
+            Self::Colormap => (
+                "colormap",
+                components::Colormap::name(),
+                "Colormap",
+                "Colormap of the depth.",
+                editable,
+            ),
+            Self::DepthRange => (
+                "depth_range",
+                components::ValueRange::name(),
+                "Depth range",
+                "Visible range in decoded units; by default the stream's full code range.",
+                editable,
+            ),
+            Self::PointFillRatio => (
+                "point_fill_ratio",
+                components::FillRatio::name(),
+                "Point fill ratio",
+                "3D point radius as a fraction of the projected pixel size.",
+                editable,
+            ),
             Self::MagnificationFilter => (
                 "magnification_filter",
                 components::MagnificationFilter::name(),
+                "Magnification filter",
+                "Filter of the 2D image when zoomed in, as for `DepthImage` (default: nearest).",
+                editable,
             ),
-            Self::ColorReference => ("color_reference", components::EntityPath::name()),
+            Self::ColorReference => (
+                "color_reference",
+                components::EntityPath::name(),
+                "Color reference",
+                "Entity whose `VideoStream` is registered to the depth: the 3D cloud takes its colours from that frame.",
+                ArchetypeFieldFlags::empty(),
+            ),
+        };
+        ArchetypeFieldReflection {
+            name,
+            display_name,
+            component_type,
+            docstring_md,
+            flags,
         }
     }
 
     pub fn descriptor(self) -> ComponentDescriptor {
-        let (field, component_type) = self.name_and_type();
-        let archetype = ArchetypeName::from(ARCHETYPE);
-        ComponentDescriptor {
-            archetype: Some(archetype),
-            component: ComponentIdentifier::from_archetype_field(archetype, field),
-            component_type: Some(component_type),
-        }
+        self.reflection()
+            .component_descriptor(ArchetypeName::from(ARCHETYPE))
     }
 
     pub fn component(self) -> ComponentIdentifier {
@@ -83,74 +131,16 @@ impl Field {
     }
 }
 
-impl Field {
-    /// Display name, docstring and flags for the viewer's reflection.
-    fn reflection_info(self) -> (&'static str, &'static str, ArchetypeFieldFlags) {
-        let editable = ArchetypeFieldFlags::UI_EDITABLE;
-        match self {
-            Self::Codec => (
-                "Codec",
-                "The codec of the samples: AV1 only.",
-                ArchetypeFieldFlags::REQUIRED,
-            ),
-            Self::Sample => (
-                "Sample",
-                "One AV1 temporal unit per frame, no B-frames.",
-                ArchetypeFieldFlags::empty(),
-            ),
-            Self::Meter => (
-                "Meter",
-                "Decoded units per meter: `1000 / u` for codes in units of `u` millimetres.",
-                editable,
-            ),
-            Self::Colormap => ("Colormap", "Colormap of the depth.", editable),
-            Self::DepthRange => (
-                "Depth range",
-                "Visible range in decoded units; by default the stream's full code range.",
-                editable,
-            ),
-            Self::PointFillRatio => (
-                "Point fill ratio",
-                "3D point radius as a fraction of the projected pixel size.",
-                editable,
-            ),
-            Self::MagnificationFilter => (
-                "Magnification filter",
-                "Filter of the 2D image when zoomed in, as for `DepthImage` (default: nearest).",
-                editable,
-            ),
-            Self::ColorReference => (
-                "Color reference",
-                "Entity whose `VideoStream` is registered to the depth: the 3D cloud takes its colours from that frame.",
-                ArchetypeFieldFlags::empty(),
-            ),
-        }
-    }
-}
-
 /// `DepthVideoStream` for the viewer's reflection (`App::add_archetype_reflection`), as a built-in archetype has: the
 /// selection panel then resolves its fields, shows each fallback and offers the editors of the editable ones.
 pub fn reflection() -> (ArchetypeName, ArchetypeReflection) {
-    let fields = Field::ALL
-        .map(|field| {
-            let (name, component_type) = field.name_and_type();
-            let (display_name, docstring_md, flags) = field.reflection_info();
-            ArchetypeFieldReflection {
-                name,
-                display_name,
-                component_type,
-                docstring_md,
-                flags,
-            }
-        })
-        .to_vec();
     (
         ArchetypeName::from(ARCHETYPE),
         ArchetypeReflection {
             display_name: "Depth video stream",
             deprecation_summary: None,
             scope: None,
-            fields,
+            fields: Field::ALL.map(Field::reflection).to_vec(),
         },
     )
 }
@@ -161,9 +151,6 @@ pub fn all_components() -> Vec<ComponentDescriptor> {
 
 /// Viewer default for `meter`: one unit is one millimetre.
 pub const DEFAULT_METER: f32 = 1000.0;
-
-/// Viewer default for `point_fill_ratio`: points as wide as a pixel.
-pub const DEFAULT_POINT_FILL_RATIO: f32 = 1.0;
 
 #[cfg(test)]
 mod tests {
@@ -185,11 +172,6 @@ mod tests {
             "DepthVideoStream:point_fill_ratio"
         );
     }
-}
-
-#[cfg(test)]
-mod reflection_tests {
-    use super::*;
 
     /// The reflection lists every field under the descriptors the visualizer queries; codec is required, and every
     /// optional field the panel can edit has a registered fallback (`visualizer::register_fallbacks`).

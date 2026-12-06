@@ -88,12 +88,14 @@ entity shows nothing from there until its next sample, which still decodes from 
 The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) adds a `RawLuma` decode output to
 `re_video` and a built-in visualizer. Out of tree, these are lost:
 
-- **2D hover depth readout**: picking uses the crate-private `PickableTexturedRect`. Hovering the image shows no depth.
+- **Hover depth readout**: in 2D, picking uses the crate-private `PickableTexturedRect`; in 3D, the readout comes from
+  the private `DepthImageVisualizerOutput`. Hovering shows no depth value in either view (picking still selects the entity).
 - **Auto-framing and the empty-view overlay**: the scene bounds (`SpatialViewVisualizerData`) are not exported, so the
-  views ignore the depth when they frame the scene. Set `VisualBounds2D` / `EyeControls3D`. A 2D view whose only
-  content is the depth video also draws "No data available." over the image (`ui_2d.rs:411` checks the bounds). The
-  `Pinhole` at the view origin does not help; a transparent `Boxes2D` over the image does (the comparison tool logs one). (gsplat works around the 3D framing with fallback
-  providers for the eye; not done here.)
+  views ignore the depth when they frame the scene; set `VisualBounds2D` / `EyeControls3D`, or log a transparent
+  `Boxes2D` over the image (the comparison tool does). Not done but possible from an extension: replace the
+  `VisualBounds2D` range fallback (`view_2d.rs`), declared in `replaces_fallbacks`, with one that adds the depth frame to
+  the public `SpatialViewState.bounding_boxes`, as gsplat does for `EyeControls3D`. Not possible: a 2D view whose only
+  content is the depth video still draws "No data available." over the image (`ui_2d.rs` reads the bounds directly).
 - **Typed SDK archetype**: no generated Python/C++ `DepthVideoStream`; the helper logs built-in components under the
   archetype's descriptors.
 - **Stock viewer**: recordings render only in this binary; the stock viewer ignores the entity.

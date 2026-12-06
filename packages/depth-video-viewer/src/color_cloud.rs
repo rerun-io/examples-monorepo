@@ -1,23 +1,25 @@
 //! A depth cloud coloured from a registered colour frame: `DepthVideoStream:color_reference` in 3D.
 //!
 //! A port of Rerun 0.44.0's `re_renderer::renderer::depth_cloud` (the renderer behind every depth cloud), whose shader
-//! leaves `TODO(cmc): albedo textures`. It adds one texture binding and one mode flag: each point takes the colour of the
-//! colour frame's pixel at the same normalized position (`shader/color_depth_cloud.wgsl`). Everything else, the
+//! leaves `TODO(cmc): albedo textures`. It adds one texture binding: each point takes the colour of the colour frame's
+//! pixel at the same normalized position instead of the colormap (`shader/color_depth_cloud.wgsl`). Everything else, the
 //! back-projection, point sizes, picking and outlines, is the stock code, so the cloud lines up with a stock cloud of
 //! the same depth. Clouds without a colour reference keep using the stock renderer.
 //!
 //! Out-of-tree scaffolding like the rest of this crate: it goes away once Rerun's depth clouds take an albedo texture.
+//! Until then, re-sync the copy with each Rerun bump (`.agents/skills/canonical-viewer-extend/routes/bump.md`).
 
 use re_renderer::external::{bytemuck, smallvec::smallvec, wgpu};
 use re_renderer::renderer::{
-    DrawData, DrawDataDrawable, DrawError, DrawInstruction, DrawableCollectionViewInfo, Renderer,
+    DepthCloud, DrawData, DrawDataDrawable, DrawError, DrawInstruction, DrawableCollectionViewInfo,
+    Renderer,
 };
 use re_renderer::resource_managers::GpuTexture2D;
 use re_renderer::{
-    BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, Colormap, DrawPhase, DrawableCollector,
-    GpuBindGroup, GpuBindGroupLayoutHandle, GpuRenderPipelineHandle, GpuRenderPipelinePoolAccessor,
-    OutlineMaskPreference, OutlineMaskProcessor, PickingLayerObjectId, PickingLayerProcessor,
-    PipelineLayoutDesc, RenderContext, RenderPipelineDesc, ShaderModuleDesc, ViewBuilder,
+    BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, DrawPhase, DrawableCollector, GpuBindGroup,
+    GpuBindGroupLayoutHandle, GpuRenderPipelineHandle, GpuRenderPipelinePoolAccessor,
+    OutlineMaskProcessor, PickingLayerObjectId, PickingLayerProcessor, PipelineLayoutDesc,
+    RenderContext, RenderPipelineDesc, ShaderModuleDesc, ViewBuilder,
     create_and_fill_uniform_buffer_batch, wgpu_buffer_types,
 };
 use re_viewer::external::re_renderer;
@@ -31,9 +33,8 @@ const SHADER_PATH: &str = "shader/color_depth_cloud.wgsl";
 const SAMPLE_TYPE_FLOAT: u32 = 1;
 const SAMPLE_TYPE_SINT: u32 = 2;
 const SAMPLE_TYPE_UINT: u32 = 3;
-const COLOR_SOURCE_TEXTURE: u32 = 1;
 
-/// Rerun's `DepthCloudInfoUBO`, with its row padding used for `color_source`.
+/// Rerun's `DepthCloudInfoUBO`, unchanged (it is private there).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[bytemuck(crate = "re_renderer::external::bytemuck")]
@@ -48,32 +49,15 @@ struct ColorDepthCloudInfoUbo {
     colormap: u32,
     sample_type: u32,
     radius_boost_in_ui_points: f32,
-    color_source: u32,
+    _row_padding: [f32; 1],
     _end_padding: [wgpu_buffer_types::PaddingRow; 16 - 4 - 3 - 1 - 1 - 1],
 }
 
-/// A depth cloud and the colour frame registered to its pixel grid.
+/// A stock depth cloud and the colour frame registered to its pixel grid (its colormap and depth range go unused).
 pub struct ColorDepthCloud {
-    /// The extrinsics of the camera, with an RDF coordinate system on the right-hand side.
-    pub world_from_rdf: glam::Affine3A,
-    /// The pinhole intrinsics of the depth image.
-    pub depth_camera_intrinsics: glam::Mat3,
-    /// Multiplier to get world-space depth from the depth texture's values.
-    pub world_depth_from_texture_depth: f32,
-    /// Point radius is world-space depth times this value.
-    pub point_radius_from_world_depth: f32,
-    /// The depth range in world units (kept for the shared layout; the colour texture decides colours).
-    pub min_max_depth_in_world: [f32; 2],
-    /// The depth texture's size in pixels.
-    pub depth_dimensions: glam::UVec2,
-    /// The depth values.
-    pub depth_texture: GpuTexture2D,
+    pub cloud: DepthCloud,
     /// The colour frame, any size: sampled at the same normalized position as each depth pixel.
     pub color_texture: GpuTexture2D,
-    /// Outline mask of the entity.
-    pub outline_mask_id: OutlineMaskPreference,
-    /// Picking id of the whole cloud.
-    pub picking_object_id: PickingLayerObjectId,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -124,6 +108,7 @@ impl DrawData for ColorDepthCloudDrawData {
     }
 }
 
+/// The shader's `SAMPLE_TYPE_*` for a depth texture.
 fn depth_sample_type(texture: &GpuTexture2D) -> Result<u32, ColorDepthCloudError> {
     let format = texture.format();
     match format.sample_type(None, None) {
@@ -135,10 +120,11 @@ fn depth_sample_type(texture: &GpuTexture2D) -> Result<u32, ColorDepthCloudError
 }
 
 fn ubo(
-    cloud: &ColorDepthCloud,
+    cloud: &DepthCloud,
+    sample_type: u32,
     radius_boost_in_ui_points: f32,
-) -> Result<ColorDepthCloudInfoUbo, ColorDepthCloudError> {
-    Ok(ColorDepthCloudInfoUbo {
+) -> ColorDepthCloudInfoUbo {
+    ColorDepthCloudInfoUbo {
         world_from_rdf: cloud.world_from_rdf.into(),
         depth_camera_intrinsics: cloud.depth_camera_intrinsics.into(),
         outline_mask_id: cloud.outline_mask_id.0.unwrap_or_default().into(),
@@ -146,12 +132,12 @@ fn ubo(
         world_depth_from_texture_depth: cloud.world_depth_from_texture_depth,
         point_radius_from_world_depth: cloud.point_radius_from_world_depth,
         min_max_depth_in_world: cloud.min_max_depth_in_world,
-        colormap: Colormap::Grayscale as u32,
-        sample_type: depth_sample_type(&cloud.depth_texture)?,
+        colormap: cloud.colormap as u32,
+        sample_type,
         radius_boost_in_ui_points,
-        color_source: COLOR_SOURCE_TEXTURE,
+        _row_padding: Default::default(),
         _end_padding: Default::default(),
-    })
+    }
 }
 
 impl ColorDepthCloudDrawData {
@@ -168,37 +154,45 @@ impl ColorDepthCloudDrawData {
                 instances: Vec::new(),
             });
         }
-        let outline_ubos = clouds
+        let sample_types = clouds
             .iter()
-            .map(|cloud| ubo(cloud, radius_boost_in_ui_points_for_outlines))
+            .map(|c| depth_sample_type(&c.cloud.depth_texture))
             .collect::<Result<Vec<_>, _>>()?;
-        let opaque_ubos = clouds
-            .iter()
-            .map(|cloud| ubo(cloud, 0.0))
-            .collect::<Result<Vec<_>, _>>()?;
+        let ubos = |boost: f32| {
+            clouds
+                .iter()
+                .zip(&sample_types)
+                .map(move |(c, &sample_type)| ubo(&c.cloud, sample_type, boost))
+        };
         let outline_ubos = create_and_fill_uniform_buffer_batch(
             ctx,
             "color_depth_cloud_ubos".into(),
-            outline_ubos.into_iter(),
+            ubos(radius_boost_in_ui_points_for_outlines),
         );
-        let opaque_ubos = create_and_fill_uniform_buffer_batch(
-            ctx,
-            "color_depth_cloud_ubos".into(),
-            opaque_ubos.into_iter(),
-        );
+        let opaque_ubos =
+            create_and_fill_uniform_buffer_batch(ctx, "color_depth_cloud_ubos".into(), ubos(0.0));
 
         let mut instances = Vec::with_capacity(clouds.len());
-        for ((cloud, ubo_outline), ubo_opaque) in clouds.iter().zip(outline_ubos).zip(opaque_ubos) {
+        for (((cloud, &sample_type), ubo_outline), ubo_opaque) in clouds
+            .iter()
+            .zip(&sample_types)
+            .zip(outline_ubos)
+            .zip(opaque_ubos)
+        {
+            let ColorDepthCloud {
+                cloud,
+                color_texture,
+            } = cloud;
             // As in Rerun's renderer: bind every depth sample type, the shader reads only the one in use.
             let mut texture_float = ctx.texture_manager_2d.zeroed_texture_float().handle;
             let mut texture_sint = ctx.texture_manager_2d.zeroed_texture_sint().handle;
             let mut texture_uint = ctx.texture_manager_2d.zeroed_texture_uint().handle;
-            match depth_sample_type(&cloud.depth_texture)? {
+            match sample_type {
                 SAMPLE_TYPE_FLOAT => texture_float = cloud.depth_texture.handle,
                 SAMPLE_TYPE_SINT => texture_sint = cloud.depth_texture.handle,
                 _ => texture_uint = cloud.depth_texture.handle,
             }
-            let color_format = cloud.color_texture.format();
+            let color_format = color_texture.format();
             if !matches!(
                 color_format.sample_type(None, None),
                 Some(wgpu::TextureSampleType::Float { .. })
@@ -216,7 +210,7 @@ impl ColorDepthCloudDrawData {
                             BindGroupEntry::DefaultTextureView(texture_float),
                             BindGroupEntry::DefaultTextureView(texture_sint),
                             BindGroupEntry::DefaultTextureView(texture_uint),
-                            BindGroupEntry::DefaultTextureView(cloud.color_texture.handle),
+                            BindGroupEntry::DefaultTextureView(color_texture.handle),
                         ],
                         layout,
                     },
@@ -401,13 +395,13 @@ fn register_shader() {
 mod tests {
     use super::ColorDepthCloudInfoUbo;
 
-    /// The uniform keeps Rerun's depth-cloud layout: one 256-byte block, `color_source` in the stock padding slot.
+    /// The uniform keeps Rerun's depth-cloud layout: one 256-byte block, the shader's fields at the stock offsets.
     #[test]
     fn the_uniform_keeps_the_stock_layout() {
         assert_eq!(size_of::<ColorDepthCloudInfoUbo>(), 256);
         assert_eq!(
-            std::mem::offset_of!(ColorDepthCloudInfoUbo, color_source),
-            64 + 48 + 16 + 16 + 12
+            std::mem::offset_of!(ColorDepthCloudInfoUbo, radius_boost_in_ui_points),
+            64 + 48 + 16 + 16 + 8
         );
     }
 }

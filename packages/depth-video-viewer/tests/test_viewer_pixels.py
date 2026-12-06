@@ -31,6 +31,7 @@ WIDTH, HEIGHT, FRAMES, GOP = 64, 48, 14, 10
 FRAME_NS = 100_000_000
 SHOWN_FRAMES = (3, 12)
 """One frame in each GOP: the second needs a seek to the next keyframe."""
+BACKGROUND = (20, 20, 24)
 EYE = rrb.EyeControls3D(position=(0.0, -0.6, -0.9), look_target=(0.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0))
 
 
@@ -54,8 +55,10 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
     code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
     views: dict[str, rrb.View] = {
         "2d": rrb.Spatial2DView(origin=PINHOLE, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])),
-        "cloud": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
-        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24]),
+        "cloud": rrb.Spatial3DView(
+            origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)
+        ),
+        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)),
     }
     recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{as_video}")
     recording.save(path)
@@ -149,7 +152,7 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
     """The depth video with a registered colour video; `colored` adds `color_reference`. Returns the 3D cloud view."""
     codes, unit_mm = to_codes(depth_sequence())
     times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
-    view = rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {VIDEO}", f"- {BOUNDS}"], eye_controls=EYE, background=[20, 20, 24])
+    view = rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {VIDEO}"], eye_controls=EYE, background=list(BACKGROUND))
     recording = rr.RecordingStream("depth-video-color-reference", recording_id=f"depth-video-color-reference-{colored}")
     recording.save(path)
     recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
@@ -166,7 +169,7 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
 
 
 def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_viewer: Path, tmp_path: Path) -> None:
-    background = np.array([20, 20, 24])
+    background = np.array(BACKGROUND)
     shown: dict[bool, UInt8[np.ndarray, "h w 3"]] = {}
     problems: list[str] = []
     for colored in (False, True):

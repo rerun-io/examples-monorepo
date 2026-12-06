@@ -1,10 +1,9 @@
 //! Renders a point cloud from a depth texture and a set of intrinsics, coloured from a colour texture.
 //!
 //! A copy of Rerun 0.44.0's `re_renderer/shader/depth_cloud.wgsl` (its `TODO(cmc): albedo textures`), with one change:
-//! when `color_source` is `COLOR_SOURCE_TEXTURE`, each point takes the colour of the colour texture's pixel at the same
-//! normalized position, instead of the colormap. Used by `src/color_cloud.rs` (depth-video-viewer).
+//! each point takes the colour of the colour texture's pixel at the same normalized position instead of the colormap.
+//! Used by `src/color_cloud.rs` (depth-video-viewer); re-sync with each Rerun bump.
 
-#import <./colormap.wgsl>
 #import <./global_bindings.wgsl>
 #import <./types.wgsl>
 #import <./utils/camera.wgsl>
@@ -15,16 +14,12 @@
 
 // ---
 
-// Keep in sync with `DepthCloudInfoUBO` in `depth_cloud.rs`.
+// Keep in sync with `ColorDepthCloudInfoUbo` in `color_cloud.rs` (Rerun's `DepthCloudInfoUBO`).
 
 // Which texture to read from?
 const SAMPLE_TYPE_FLOAT = 1u;
 const SAMPLE_TYPE_SINT  = 2u;
 const SAMPLE_TYPE_UINT  = 3u;
-
-// Where a point's colour comes from.
-const COLOR_SOURCE_COLORMAP = 0u;
-const COLOR_SOURCE_TEXTURE  = 1u;
 
 /// Same for all draw-phases.
 struct DepthCloudInfo {
@@ -59,9 +54,6 @@ struct DepthCloudInfo {
 
     /// Changes between the opaque and outline draw-phases.
     radius_boost_in_ui_points: f32,
-
-    /// One of `COLOR_SOURCE_*` (the padding slot of the stock layout).
-    color_source: u32,
 };
 
 @group(1) @binding(0)
@@ -139,21 +131,12 @@ fn compute_point_data(quad_idx: u32) -> PointData {
     var data: PointData;
 
     if 0.0 < world_space_depth && world_space_depth < f32max {
-        var color: vec4f;
-        if depth_cloud_info.color_source == COLOR_SOURCE_TEXTURE {
-            // The colour pixel under this depth pixel's centre (same camera, same normalized image position).
-            let color_wh = textureDimensions(color_texture);
-            let uv = (vec2f(texcoords) + 0.5) / vec2f(wh);
-            let color_texcoords = min(vec2u(uv * vec2f(color_wh)), color_wh - 1u);
-            // Video frames arrive as sRGB-encoded `Rgba8Unorm` (Rerun's YUV converter output): decode to linear, like
-            // the colormap's output.
-            color = vec4f(linear_from_srgb(textureLoad(color_texture, color_texcoords, 0).rgb), 1.0);
-        } else {
-            let normalized_depth =
-                (world_space_depth - depth_cloud_info.min_max_depth_in_world.x) /
-                (depth_cloud_info.min_max_depth_in_world.y - depth_cloud_info.min_max_depth_in_world.x);
-            color = colormap_linear(depth_cloud_info.colormap, normalized_depth);
-        }
+        // The colour pixel under this depth pixel's centre (same camera, same normalized image position). Video frames
+        // arrive as sRGB-encoded `Rgba8Unorm` (Rerun's YUV converter output): decode to linear, like a colormap's output.
+        let color_wh = textureDimensions(color_texture);
+        let uv = (vec2f(texcoords) + 0.5) / vec2f(wh);
+        let color_texcoords = min(vec2u(uv * vec2f(color_wh)), color_wh - 1u);
+        let color = vec4f(linear_from_srgb(textureLoad(color_texture, color_texcoords, 0).rgb), 1.0);
 
         // TODO(cmc): This assumes a pinhole camera; need to support other kinds at some point.
         let intrinsics = depth_cloud_info.depth_camera_intrinsics;

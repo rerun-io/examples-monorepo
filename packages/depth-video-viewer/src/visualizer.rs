@@ -26,7 +26,8 @@ use re_sdk_types::components::{
     Colormap, DepthMeter, FillRatio, MagnificationFilter, ValueRange, VideoCodec, VideoSample,
 };
 use re_sdk_types::{RowId, View as _};
-use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
+use re_video::player::VideoPlaybackIssueSeverity;
+use re_view_spatial::TransformTreeContext;
 use re_viewer::external::{
     arrow::buffer::ScalarBuffer,
     re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, RangeQuery},
@@ -35,11 +36,11 @@ use re_viewer::external::{
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
-    ColormapWithRange, DataResult, IdentifiedViewSystem, ImageInfo, ImageStats, VideoStoreSource,
-    VideoStreamCache, ViewContext, ViewContextCollection, ViewQuery, ViewSystemExecutionError,
-    ViewSystemIdentifier, ViewSystemRegistrator, ViewerReportSeverity, VisualizerExecutionOutput,
-    VisualizerInstruction, VisualizerQueryInfo, VisualizerSystem, gpu_bridge,
-    video_stream_time_from_query,
+    ColormapWithRange, DataResult, IdentifiedViewSystem, ImageInfo, ImageStats, SystemCommand,
+    SystemCommandSender as _, TimeControlCommand, VideoStoreSource, VideoStreamCache, ViewContext,
+    ViewContextCollection, ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier,
+    ViewSystemRegistrator, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerInstruction,
+    VisualizerQueryInfo, VisualizerSystem, gpu_bridge, video_stream_time_from_query,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -67,19 +68,14 @@ const DEFAULT_BIT_DEPTH: u8 = 10;
 const AT_TIME_CURSOR_SALT: u64 = 0x12356;
 
 /// Register the viewer fallbacks of the optional fields for the view being extended, as the built-in depth archetypes
-/// do (`re_component_fallbacks`): the selection panel shows them, and the visualizer reads them back.
+/// do (`re_component_fallbacks`): the selection panel shows them, and the visualizer reads them back. As for
+/// `DepthImage`, `point_fill_ratio` (1) and `magnification_filter` (nearest) take their component types' defaults.
 pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::Colormap.component(), |_| {
         ColormapWithRange::DEFAULT_DEPTH_COLORMAP
     });
     registrator.register_fallback_provider(Field::Meter.component(), |_| {
         DepthMeter::from(archetype::DEFAULT_METER)
-    });
-    registrator.register_fallback_provider(Field::PointFillRatio.component(), |_| {
-        FillRatio::from(archetype::DEFAULT_POINT_FILL_RATIO)
-    });
-    registrator.register_fallback_provider(Field::MagnificationFilter.component(), |_| {
-        MagnificationFilter::Nearest
     });
     // The full code range of the stream's bit depth, known once a frame has decoded.
     registrator.register_fallback_provider(Field::DepthRange.component(), |ctx| {
@@ -124,7 +120,6 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
         re_tracing::profile_function!();
         let output = VisualizerExecutionOutput::default();
         let transforms = systems.get::<TransformTreeContext>(&output)?;
-        let depth_offsets = systems.get::<EntityDepthOffsets>(&output)?;
         let is_3d = ctx.view_class_identifier
             == re_sdk_types::blueprint::views::Spatial3DView::identifier();
 
@@ -190,43 +185,14 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                     .image_from_camera
                     .fov_y(pinhole.resolution.unwrap_or_else(|| [1.0, 1.0].into()));
                 let pixel_width_from_depth = (0.5 * fov_y).tan() / (0.5 * dimensions.y as f32);
-                let point_radius_from_world_depth = drawn.fill_ratio * pixel_width_from_depth;
-                let min_max_depth_in_world =
-                    texture.range.map(|d| world_depth_from_texture_depth * d);
-                let picking_object_id =
-                    re_renderer::PickingLayerObjectId(data.entity_path.hash64());
-                // Until the colour frame is ready (or without a reference), the cloud uses the colormap.
-                let color_texture = match &drawn.color_reference {
-                    Some(color_path) => match color_frame(ctx, query, color_path) {
-                        Ok(texture) => texture,
-                        Err(message) => {
-                            report(message);
-                            None
-                        }
-                    },
-                    None => None,
-                };
-                if let Some(color_texture) = color_texture {
-                    color_clouds.push(ColorDepthCloud {
-                        world_from_rdf,
-                        depth_camera_intrinsics: pinhole.image_from_camera.0.into(),
-                        world_depth_from_texture_depth,
-                        point_radius_from_world_depth,
-                        min_max_depth_in_world,
-                        depth_dimensions: dimensions,
-                        depth_texture: texture.texture.clone(),
-                        color_texture,
-                        outline_mask_id: outline_mask,
-                        picking_object_id,
-                    });
-                    continue;
-                }
-                clouds.push(DepthCloud {
+                let cloud = DepthCloud {
                     world_from_rdf,
                     depth_camera_intrinsics: pinhole.image_from_camera.0.into(),
                     world_depth_from_texture_depth,
-                    point_radius_from_world_depth,
-                    min_max_depth_in_world,
+                    point_radius_from_world_depth: drawn.fill_ratio * pixel_width_from_depth,
+                    min_max_depth_in_world: texture
+                        .range
+                        .map(|d| world_depth_from_texture_depth * d),
                     depth_dimensions: dimensions,
                     depth_texture: texture.texture.clone(),
                     colormap: match texture.color_mapper {
@@ -234,36 +200,52 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                         _ => re_renderer::Colormap::Grayscale,
                     },
                     outline_mask_id: outline_mask,
-                    picking_object_id,
+                    picking_object_id: re_renderer::PickingLayerObjectId(data.entity_path.hash64()),
+                };
+                // Until the colour frame has decoded (or without a reference), the cloud keeps its colormap.
+                let color_texture = drawn.color_reference.as_ref().and_then(|path| {
+                    let color_path = EntityPath::from(path.0.as_str());
+                    color_frame(ctx, query, &color_path, &output).unwrap_or_else(|message| {
+                        report(message);
+                        None
+                    })
                 });
+                match color_texture {
+                    Some(color_texture) => color_clouds.push(ColorDepthCloud {
+                        cloud,
+                        color_texture,
+                    }),
+                    None => clouds.push(cloud),
+                }
             } else {
                 let world_from_entity = transform.target_from_instances().first().as_affine3a();
                 let [width, height] = drawn.texture.texture.width_height();
+                // `DepthImage`'s mapping (re_view_spatial `textured_rect_from_image`): nearest by default, both ways,
+                // since interpolating codes before the colormap invents depths.
+                let (texture_filter_magnification, texture_filter_minification) =
+                    match drawn.magnification_filter {
+                        MagnificationFilter::Nearest => {
+                            (TextureFilterMag::Nearest, TextureFilterMin::Nearest)
+                        }
+                        MagnificationFilter::Linear => {
+                            (TextureFilterMag::Linear, TextureFilterMin::Linear)
+                        }
+                        MagnificationFilter::Bicubic => {
+                            (TextureFilterMag::Bicubic, TextureFilterMin::Linear)
+                        }
+                    };
                 rects.push(TexturedRect {
                     top_left_corner_position: world_from_entity.transform_point3(glam::Vec3::ZERO),
                     extent_u: world_from_entity.transform_vector3(glam::Vec3::X * width as f32),
                     extent_v: world_from_entity.transform_vector3(glam::Vec3::Y * height as f32),
                     colormapped_texture: drawn.texture,
-                    // `DepthImage`'s mapping (re_view_spatial `textured_rect_from_image`): nearest by default, both
-                    // ways, since interpolating codes before the colormap invents depths.
                     options: RectangleOptions {
-                        texture_filter_magnification: match drawn.magnification_filter {
-                            MagnificationFilter::Nearest => TextureFilterMag::Nearest,
-                            MagnificationFilter::Linear => TextureFilterMag::Linear,
-                            MagnificationFilter::Bicubic => TextureFilterMag::Bicubic,
-                        },
-                        texture_filter_minification: match drawn.magnification_filter {
-                            MagnificationFilter::Nearest => TextureFilterMin::Nearest,
-                            MagnificationFilter::Linear | MagnificationFilter::Bicubic => {
-                                TextureFilterMin::Linear
-                            }
-                        },
+                        texture_filter_magnification,
+                        texture_filter_minification,
                         multiplicative_tint: re_renderer::Rgba::WHITE,
-                        depth_offset: depth_offsets
-                            .per_entity_and_visualizer
-                            .get(&(Self::identifier(), entity))
-                            .copied()
-                            .unwrap_or_default(),
+                        // An out-of-tree visualizer is not in re_view_spatial's draw-order list, so it has no depth
+                        // offset of its own (README "What is lost").
+                        depth_offset: re_renderer::DepthOffset::default(),
                         outline_mask,
                     },
                 });
@@ -307,7 +289,7 @@ struct DrawnDepth {
     fill_ratio: f32,
     magnification_filter: MagnificationFilter,
     /// The entity whose video colours the 3D cloud, if any.
-    color_reference: Option<EntityPath>,
+    color_reference: Option<re_sdk_types::components::EntityPath>,
 }
 
 fn depth_texture(
@@ -327,15 +309,6 @@ fn depth_texture(
         Field::ColorReference,
     ]
     .map(Field::component);
-    let [
-        codec_c,
-        meter_c,
-        colormap_c,
-        range_c,
-        fill_c,
-        filter_c,
-        color_c,
-    ] = components;
 
     // Properties may be overridden in the blueprint; samples are read straight from the store.
     let properties = re_view::latest_at_with_blueprint_resolved_data(
@@ -350,7 +323,7 @@ fn depth_texture(
         output.set_missing_chunks();
         return Ok(None);
     }
-    match properties.get_mono::<VideoCodec>(codec_c) {
+    match properties.get_mono::<VideoCodec>(Field::Codec.component()) {
         Some(VideoCodec::AV1) => {}
         Some(codec) => return Err(format!("DepthVideoStream supports AV1 only, got {codec:?}")),
         None => return Err("DepthVideoStream has no codec".to_owned()),
@@ -380,15 +353,20 @@ fn depth_texture(
 
     // Logged values or blueprint overrides first, then the registered fallbacks (`register_fallbacks`). The decode
     // above has run, so the depth range fallback already knows this stream's bit depth.
-    let meter = *properties.get_mono_with_fallback::<DepthMeter>(meter_c).0;
-    let colormap = properties.get_mono_with_fallback::<Colormap>(colormap_c);
-    let range = properties.get_mono_with_fallback::<ValueRange>(range_c);
+    let meter = *properties
+        .get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
+        .0;
+    let colormap = properties.get_mono_with_fallback::<Colormap>(Field::Colormap.component());
+    let range = properties.get_mono_with_fallback::<ValueRange>(Field::DepthRange.component());
     let value_range = [range.0.0[0] as f32, range.0.0[1] as f32];
-    let fill_ratio = *properties.get_mono_with_fallback::<FillRatio>(fill_c).0;
-    let magnification_filter = properties.get_mono_with_fallback::<MagnificationFilter>(filter_c);
+    let fill_ratio = *properties
+        .get_mono_with_fallback::<FillRatio>(Field::PointFillRatio.component())
+        .0;
+    let magnification_filter = properties
+        .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
+    // Parsed into an entity path only where it is used (3D).
     let color_reference = properties
-        .get_mono::<re_sdk_types::components::EntityPath>(color_c)
-        .map(|path| EntityPath::parse_forgiving(path.0.as_str()));
+        .get_mono::<re_sdk_types::components::EntityPath>(Field::ColorReference.component());
 
     // Keyed by the sample's row id, so the texture manager uploads each decoded frame once.
     let image = ImageInfo::from_stored_blob(
@@ -428,12 +406,14 @@ fn depth_texture(
     }))
 }
 
-/// The frame of `color_path`'s `VideoStream` at the time cursor, as a GPU texture: `None` while it is still decoding or
-/// loading (the cloud then keeps its colormap for that frame).
+/// The frame of `color_path`'s `VideoStream` at the time cursor, as a GPU texture, handled as Rerun's video visualizer
+/// does (`re_view_spatial` `video::show_video_frame`): `None` while the stream is loading (chunks requested, playback
+/// buffers) or has nothing to show yet; the cloud then keeps its colormap. Only a real playback error is an error.
 fn color_frame(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
     color_path: &EntityPath,
+    output: &VisualizerExecutionOutput,
 ) -> Result<Option<re_renderer::resource_managers::GpuTexture2D>, String> {
     let viewer_ctx = ctx.viewer_ctx;
     let video = match viewer_ctx
@@ -448,7 +428,10 @@ fn color_frame(
             )
         }) {
         Ok(video) => video,
-        Err(re_viewer_context::VideoStreamProcessingError::UnloadedCodec) => return Ok(None),
+        Err(re_viewer_context::VideoStreamProcessingError::UnloadedCodec) => {
+            output.set_missing_chunks();
+            return Ok(None);
+        }
         Err(err) => return Err(format!("color_reference {color_path}: {err}")),
     };
     let sample_component = VideoStream::descriptor_sample().component;
@@ -471,10 +454,36 @@ fn color_frame(
             indicate: true,
         },
     );
+    let mut loading = false;
     if let Some(err) = decoded.error {
-        return Err(format!("color_reference {color_path}: {err}"));
+        match err.severity() {
+            VideoPlaybackIssueSeverity::Error => {
+                return Err(format!("color_reference {color_path}: {err}"));
+            }
+            VideoPlaybackIssueSeverity::Informational => return Ok(None),
+            VideoPlaybackIssueSeverity::Loading => {
+                output.set_missing_chunks();
+                loading = true;
+            }
+        }
     }
-    Ok(decoded.output.and_then(|frame| frame.texture))
+    let Some(frame) = decoded.output else {
+        return Ok(None);
+    };
+    // The decode is asynchronous: keep repainting until the frame at the cursor is in, and pause playback while the
+    // stream catches up, as the video visualizer does.
+    if frame.decoder_delay_state.should_request_more_frames() {
+        viewer_ctx.egui_ctx().request_repaint();
+    }
+    if loading || frame.show_loading_indicator {
+        viewer_ctx
+            .command_sender()
+            .send_system(SystemCommand::TimeControlCommands {
+                store_id: ctx.store_id().clone(),
+                time_commands: vec![TimeControlCommand::Buffer],
+            });
+    }
+    Ok(frame.texture)
 }
 
 /// The rows of the sample component in `range`, in decode order, and whether some of their chunks are not loaded.
