@@ -60,6 +60,10 @@ DEPTH_GOP: int = 10
 """Keyframe interval of the depth video: a seek decodes at most 10 frames."""
 DEPTH_WORKERS: int = 8
 """Cameras decoded and encoded at once: all eight. Frames stream into the encoder, so memory is a frame per camera."""
+DEPTH_DECODE_THREADS: int = 4
+"""PNG-decoding threads per depth camera, so each encoder gets frames as fast as it encodes them."""
+DEPTH_DECODE_WINDOW: int = 32
+"""Frames decoded ahead per camera: bounds memory at 32 decoded frames (20 MB) per camera."""
 DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
 """Depth frames per chunk: 20 whole GOPs, about 2 MB, the size of the colour video's chunks (Mp4Reader's)."""
 MASK_CHUNK_FRAMES: int = 16
@@ -177,9 +181,15 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
     """
 
     def encode(camera: HocapCamera) -> list[bytes]:
+        def decode(index: int) -> UInt16[ndarray, "h w"]:
+            return depth_codes(decode_depth_png(subject.read(f"{key}/{camera.serial}/depth_{index:06d}.png")))
+
         def frames() -> Iterator[UInt16[ndarray, "h w"]]:
-            for index in range(scene.count):
-                yield depth_codes(decode_depth_png(subject.read(f"{key}/{camera.serial}/depth_{index:06d}.png")))
+            # The encoder holds an NVENC slot from its first frame to its last, so one decoding thread kept the slots busy
+            # waiting for PNGs. A few threads decode a window ahead, in order (zlib and libpng release the GIL).
+            with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:
+                for start in range(0, scene.count, DEPTH_DECODE_WINDOW):
+                    yield from decoders.map(decode, range(start, min(start + DEPTH_DECODE_WINDOW, scene.count)))
 
         size = scene.meta.realsense  # the depth is registered to the colour image, so it has its size
         return encode_depth_av1(frames, count=scene.count, width=size.width, height=size.height, qp=DEPTH_QP, gop=DEPTH_GOP)
