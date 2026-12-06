@@ -87,6 +87,8 @@ def log_depth_video(
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
     if not props.meter > 0:
         raise ValueError(f"meter must be positive, got {props.meter}")
+    if props.color_reference is not None and not props.color_reference:
+        raise ValueError("color_reference must name an entity (got an empty path)")
     rr.log(entity, static_components(props), static=True, recording=recording)
     sample = _described(rr.components.VideoSampleBatch(samples), "sample")
     rr.send_columns(

@@ -64,10 +64,6 @@ pub struct ColorDepthCloud {
 pub enum ColorDepthCloudError {
     #[error("Depth texture format not supported: {0:?} - use float or integer textures instead.")]
     DepthTextureFormat(wgpu::TextureFormat),
-    #[error(
-        "Colour texture format not supported: {0:?} - expected a float (normalized) colour texture."
-    )]
-    ColorTextureFormat(wgpu::TextureFormat),
     #[error(transparent)]
     Renderer(#[from] re_renderer::RendererRegistrationError),
 }
@@ -191,13 +187,6 @@ impl ColorDepthCloudDrawData {
                 SAMPLE_TYPE_FLOAT => texture_float = cloud.depth_texture.handle,
                 SAMPLE_TYPE_SINT => texture_sint = cloud.depth_texture.handle,
                 _ => texture_uint = cloud.depth_texture.handle,
-            }
-            let color_format = color_texture.format();
-            if !matches!(
-                color_format.sample_type(None, None),
-                Some(wgpu::TextureSampleType::Float { .. })
-            ) {
-                return Err(ColorDepthCloudError::ColorTextureFormat(color_format));
             }
             let bind_group = |label: &str, ubo: BindGroupEntry| {
                 ctx.gpu_resources.bind_groups.alloc(

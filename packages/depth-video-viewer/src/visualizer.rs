@@ -8,8 +8,8 @@
 //! a PNG `EncodedDepthImage` of the same codes. In 2D the texture is a colormapped rectangle; in 3D a
 //! `DepthCloud` under the entity's pinhole (copy of `re_view_spatial`'s private
 //! `process_entity_view_as_depth_cloud`). With a `color_reference`, the 3D cloud is coloured from that entity's video
-//! frame instead (`crate::color_cloud`); the frame comes from the viewer's shared `VideoStreamCache`, under the player id
-//! Rerun's own video visualizer uses, so a colour video also shown in 2D is decoded once.
+//! frame at the depth sample's time instead (`crate::color_cloud`); the frame comes from the viewer's `VideoStreamCache`,
+//! through a player of the cloud's own, since it follows the depth samples rather than the cursor.
 //!
 //! The optional fields read through viewer fallbacks (`register_fallbacks`), as the built-in depth archetypes do, so the
 //! selection panel shows the values in effect.
@@ -26,11 +26,11 @@ use re_sdk_types::components::{
     Colormap, DepthMeter, FillRatio, MagnificationFilter, ValueRange, VideoCodec, VideoSample,
 };
 use re_sdk_types::{RowId, View as _};
-use re_video::player::VideoPlaybackIssueSeverity;
-use re_view_spatial::TransformTreeContext;
+use re_video::player::{DecoderDelayState, VideoPlaybackIssueSeverity};
+use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
 use re_viewer::external::{
     arrow::buffer::ScalarBuffer,
-    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, RangeQuery},
+    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
     re_entity_db::EntityDb,
     re_log_types::{AbsoluteTimeRange, EntityPath, EntityPathHash, TimeInt, TimelineName},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
@@ -63,9 +63,8 @@ enum RowKind {
 /// Bit depth assumed before the first frame of an entity has decoded: our encoder writes AV1 Main 10-bit.
 const DEFAULT_BIT_DEPTH: u8 = 10;
 
-/// The player id Rerun's video visualizer gives the play-head stream of `entity_path` (`re_view_spatial`'s private
-/// `video_stream_id` with `AT_TIME_CURSOR_SALT`): asking under the same id shares its decoder.
-const AT_TIME_CURSOR_SALT: u64 = 0x12356;
+/// Salt of the colour clouds' video players (hashed with the colour entity and the sample component).
+const COLOR_CLOUD_PLAYER_SALT: u64 = 0x6465_7074_685f_7276;
 
 /// Register the viewer fallbacks of the optional fields for the view being extended, as the built-in depth archetypes
 /// do (`re_component_fallbacks`): the selection panel shows them, and the visualizer reads them back. As for
@@ -120,6 +119,14 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
         re_tracing::profile_function!();
         let output = VisualizerExecutionOutput::default();
         let transforms = systems.get::<TransformTreeContext>(&output)?;
+        // An out-of-tree visualizer cannot join re_view_spatial's draw-order ranking (README "What is lost"); like
+        // `DepthImage`'s default draw order, the 2D depth sits behind every layer that ranking placed.
+        let behind_built_in_layers = systems
+            .get::<EntityDepthOffsets>(&output)?
+            .per_entity_and_visualizer
+            .values()
+            .min()
+            .map_or(0, |offset| offset.saturating_sub(1));
         let is_3d = ctx.view_class_identifier
             == re_sdk_types::blueprint::views::Spatial3DView::identifier();
 
@@ -205,10 +212,12 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                 // Until the colour frame has decoded (or without a reference), the cloud keeps its colormap.
                 let color_texture = drawn.color_reference.as_ref().and_then(|path| {
                     let color_path = EntityPath::from(path.0.as_str());
-                    color_frame(ctx, query, &color_path, &output).unwrap_or_else(|message| {
-                        report(message);
-                        None
-                    })
+                    color_frame(ctx, query, &color_path, drawn.sample_time, &output).unwrap_or_else(
+                        |message| {
+                            report(message);
+                            None
+                        },
+                    )
                 });
                 match color_texture {
                     Some(color_texture) => color_clouds.push(ColorDepthCloud {
@@ -243,9 +252,7 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                         texture_filter_magnification,
                         texture_filter_minification,
                         multiplicative_tint: re_renderer::Rgba::WHITE,
-                        // An out-of-tree visualizer is not in re_view_spatial's draw-order list, so it has no depth
-                        // offset of its own (README "What is lost").
-                        depth_offset: re_renderer::DepthOffset::default(),
+                        depth_offset: behind_built_in_layers,
                         outline_mask,
                     },
                 });
@@ -285,6 +292,8 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
 /// The decoded frame at the time cursor as a colormapped GPU texture, with the cloud parameters.
 struct DrawnDepth {
     texture: ColormappedTexture,
+    /// Time of the depth sample shown: the colour frame is taken at this time, not at the cursor.
+    sample_time: TimeInt,
     meter: f32,
     fill_ratio: f32,
     magnification_filter: MagnificationFilter,
@@ -342,8 +351,8 @@ fn depth_texture(
             )
         })
         .map_err(|err| format!("Failed to decode depth video: {err}"))?;
-    let (row_id, frame) = match shown {
-        Shown::Frame(row_id, frame) => (row_id, frame),
+    let ((sample_time, row_id), frame) = match shown {
+        Shown::Frame(key, frame) => (key, frame),
         Shown::Nothing => return Ok(None),
         Shown::Loading => {
             output.set_missing_chunks();
@@ -366,7 +375,8 @@ fn depth_texture(
         .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
     // Parsed into an entity path only where it is used (3D).
     let color_reference = properties
-        .get_mono::<re_sdk_types::components::EntityPath>(Field::ColorReference.component());
+        .get_mono::<re_sdk_types::components::EntityPath>(Field::ColorReference.component())
+        .filter(|path| !path.0.as_str().is_empty());
 
     // Keyed by the sample's row id, so the texture manager uploads each decoded frame once.
     let image = ImageInfo::from_stored_blob(
@@ -399,6 +409,7 @@ fn depth_texture(
     .map_err(|err| format!("{err:#}"))?;
     Ok(Some(DrawnDepth {
         texture,
+        sample_time,
         meter,
         fill_ratio,
         magnification_filter,
@@ -406,16 +417,27 @@ fn depth_texture(
     }))
 }
 
-/// The frame of `color_path`'s `VideoStream` at the time cursor, as a GPU texture, handled as Rerun's video visualizer
-/// does (`re_view_spatial` `video::show_video_frame`): `None` while the stream is loading (chunks requested, playback
-/// buffers) or has nothing to show yet; the cloud then keeps its colormap. Only a real playback error is an error.
+/// The frame of `color_path`'s `VideoStream` at `sample_time` (the depth sample's time, not the cursor), as a GPU
+/// texture. Loading, retries and buffering follow Rerun's video visualizer (`re_view_spatial` `video::show_video_frame`).
+/// Returns `None`, and the cloud keeps its colormap, while the stream loads, has nothing at that time, or its decoder is
+/// still behind (the texture would be an older frame); only a real playback error is an error.
 fn color_frame(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
     color_path: &EntityPath,
+    sample_time: TimeInt,
     output: &VisualizerExecutionOutput,
 ) -> Result<Option<re_renderer::resource_managers::GpuTexture2D>, String> {
     let viewer_ctx = ctx.viewer_ctx;
+    let buffer = || {
+        output.set_missing_chunks();
+        viewer_ctx
+            .command_sender()
+            .send_system(SystemCommand::TimeControlCommands {
+                store_id: ctx.store_id().clone(),
+                time_commands: vec![TimeControlCommand::Buffer],
+            });
+    };
     let video = match viewer_ctx
         .store_context
         .memoizer(|cache: &mut VideoStreamCache| {
@@ -429,17 +451,19 @@ fn color_frame(
         }) {
         Ok(video) => video,
         Err(re_viewer_context::VideoStreamProcessingError::UnloadedCodec) => {
-            output.set_missing_chunks();
+            buffer();
             return Ok(None);
         }
         Err(err) => return Err(format!("color_reference {color_path}: {err}")),
     };
     let sample_component = VideoStream::descriptor_sample().component;
+    // This cloud's own player: it follows the depth samples, which may differ from the cursor a 2D view of the same
+    // video follows, so sharing that view's player would make the two seek each other.
     let player = re_video::player::VideoPlayerStreamId(
         re_viewer::external::re_log_types::hash::Hash64::hash((
             color_path.hash(),
             sample_component,
-            AT_TIME_CURSOR_SALT,
+            COLOR_CLOUD_PLAYER_SALT,
         ))
         .hash64(),
     );
@@ -447,14 +471,25 @@ fn color_frame(
     let decoded = video.read().video_renderer.frame_at(
         viewer_ctx.render_ctx(),
         player,
-        video_stream_time_from_query(&query.latest_at_query()),
+        video_stream_time_from_query(&LatestAtQuery::new(query.timeline, sample_time)),
         &VideoStoreSource {
             store: storage.store(),
             sample_component,
             indicate: true,
         },
     );
-    let mut loading = false;
+    // Decoders often recover from errors: keep polling, even on a paused timeline.
+    let retry = decoded
+        .error
+        .as_ref()
+        .is_some_and(|err| err.should_request_more_frames());
+    let behind = decoded
+        .output
+        .as_ref()
+        .is_some_and(|frame| frame.decoder_delay_state.should_request_more_frames());
+    if retry || behind {
+        viewer_ctx.egui_ctx().request_repaint();
+    }
     if let Some(err) = decoded.error {
         match err.severity() {
             VideoPlaybackIssueSeverity::Error => {
@@ -462,28 +497,33 @@ fn color_frame(
             }
             VideoPlaybackIssueSeverity::Informational => return Ok(None),
             VideoPlaybackIssueSeverity::Loading => {
-                output.set_missing_chunks();
-                loading = true;
+                buffer();
+                return Ok(None);
             }
         }
     }
     let Some(frame) = decoded.output else {
         return Ok(None);
     };
-    // The decode is asynchronous: keep repainting until the frame at the cursor is in, and pause playback while the
-    // stream catches up, as the video visualizer does.
-    if frame.decoder_delay_state.should_request_more_frames() {
-        viewer_ctx.egui_ctx().request_repaint();
+    if frame.show_loading_indicator {
+        buffer();
     }
-    if loading || frame.show_loading_indicator {
-        viewer_ctx
-            .command_sender()
-            .send_system(SystemCommand::TimeControlCommands {
-                store_id: ctx.store_id().clone(),
-                time_commands: vec![TimeControlCommand::Buffer],
-            });
+    // `Behind`: the texture is an older frame (after a seek, or a lagging decoder); within tolerance is accepted, as
+    // the video visualizer does for its own frames.
+    if frame.decoder_delay_state == DecoderDelayState::Behind {
+        return Ok(None);
     }
-    Ok(frame.texture)
+    let Some(texture) = frame.texture else {
+        return Ok(None);
+    };
+    // The shader decodes sRGB-encoded `Rgba8Unorm`, the format of Rerun's decoded video frames.
+    if texture.format() != re_renderer::external::wgpu::TextureFormat::Rgba8Unorm {
+        return Err(format!(
+            "color_reference {color_path}: expected an Rgba8Unorm video frame, got {:?}",
+            texture.format()
+        ));
+    }
+    Ok(Some(texture))
 }
 
 /// The rows of the sample component in `range`, in decode order, and whether some of their chunks are not loaded.
@@ -575,8 +615,8 @@ enum Shown {
     Loading,
     /// No sample at or before the cursor, or a clear.
     Nothing,
-    /// The decoded frame and its sample's row id.
-    Frame(RowId, Arc<LumaFrame>),
+    /// The decoded frame and its sample's key (time on the queried timeline, row id).
+    Frame(SampleKey, Arc<LumaFrame>),
 }
 
 /// Per-recording decoder state: a loaded-row index and a decoder per entity and timeline.
@@ -647,7 +687,7 @@ impl DecoderCache {
             .collect();
         let target = samples.len() - 1;
         let frame = stream.decoder.frame(&samples, target)?;
-        Ok(Shown::Frame(samples[target].key.1, frame))
+        Ok(Shown::Frame(samples[target].key, frame))
     }
 }
 

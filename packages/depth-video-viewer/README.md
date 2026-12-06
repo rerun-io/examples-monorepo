@@ -61,8 +61,10 @@ them apply.
 **Colour from a registered image.** `color_reference` names an entity whose `VideoStream` is registered to the depth
 (same camera, same pixel grid up to a scale), following Rerun's `VideoFrameReference::video_reference` idiom. The 3D
 cloud then takes each point's colour from that frame at the same time instead of the colormap; 2D keeps the colormap.
-The frame comes from the viewer's shared `VideoStreamCache` under the player id of Rerun's video visualizer, so a colour
-video also shown in 2D decodes once. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
+The frame is the one at the depth sample's time (not the cursor's: the streams may differ in rate), from the viewer's
+`VideoStreamCache` through a player of the cloud's own, so a 2D view of the same video at the cursor does not make the
+two seek each other. Loading, retries and buffering follow Rerun's video visualizer; while the colour decoder is
+behind (after a seek), the cloud keeps the colormap rather than paint an older frame. The cloud draws with `src/color_cloud.rs` + `shader/color_depth_cloud.wgsl`, a
 port of Rerun's depth-cloud renderer with one colour texture added (its `TODO(cmc): albedo textures`), registered with
 the extension; clouds without a reference keep Rerun's renderer. Until the colour frame has decoded, the cloud uses
 the colormap. A recording can carry the reference in its own small layer (one static row per depth entity), so a
@@ -88,8 +90,10 @@ entity shows nothing from there until its next sample, which still decodes from 
 The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) adds a `RawLuma` decode output to
 `re_video` and a built-in visualizer. Out of tree, these are lost:
 
-- **Hover depth readout**: in 2D, picking uses the crate-private `PickableTexturedRect`; in 3D, the readout comes from
-  the private `DepthImageVisualizerOutput`. Hovering shows no depth value in either view (picking still selects the entity).
+- **Hover depth readout and 2D picking**: Rerun's tooltip reads private types (`PickableTexturedRect` in 2D,
+  `DepthImageVisualizerOutput` in 3D), so hovering shows no depth value. In 3D, picking selects the entity and pixel; in
+  2D the rectangle's picking pass writes no id, so clicking the depth image selects nothing, and hovering it projects no
+  3D point into linked views. Not done but possible: a readout of our own from `SpatialViewState`'s picking result.
 - **Auto-framing and the empty-view overlay**: the scene bounds (`SpatialViewVisualizerData`) are not exported, so the
   views ignore the depth when they frame the scene; set `VisualBounds2D` / `EyeControls3D`, or log a transparent
   `Boxes2D` over the image (the comparison tool does). Not done but possible from an extension: replace the
@@ -99,9 +103,14 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
 - **Typed SDK archetype**: no generated Python/C++ `DepthVideoStream`; the helper logs built-in components under the
   archetype's descriptors.
 - **Stock viewer**: recordings render only in this binary; the stock viewer ignores the entity.
-- **Draw order in 2D**: the 2D views compute layer offsets from a fixed list of built-in visualizers
-  (`re_view_spatial::visualizers_processing_draw_order`), so `DepthVideoStream` has no `draw_order` field and always
-  takes the default offset. Joining needs a hook in Rerun.
+- **Draw order in 2D**: the 2D views rank layers from a fixed list of built-in visualizers
+  (`re_view_spatial::visualizers_processing_draw_order`), so `DepthVideoStream` has no `draw_order` field. It reads the
+  public ranking and sits behind every ranked layer, as `DepthImage`'s default draw order does; placing it between
+  built-in layers needs a hook in Rerun.
+- **Smaller differences from `DepthImage`**: the default depth range is the stream's full code range, not the frame's
+  data range (our codes already span the capture's depth); a visible time range shows one sample, not several; the 2D
+  view heuristics (splitting images by size), automatic opacity of overlaid images and bounds-driven defaults (image
+  plane distance, axis length) do not count the depth video.
 - **Shared video machinery**: the depth decodes in this crate (no decode-ahead thread or video error UI); only the
   `color_reference` frames come from the viewer's video cache.
 - **Web**: the stock web viewer decodes through WebCodecs, which gives 8-bit RGBA. The canonical web build runs the

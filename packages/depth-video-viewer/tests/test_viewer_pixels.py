@@ -128,23 +128,39 @@ def test_depth_video_draws_the_png_codes_alone_and_beside_splats(canonical_viewe
 
 
 VIDEO = f"{PINHOLE}/video"
-MAGENTA, GREEN = (255, 0, 255), (0, 255, 0)
+COLOR_SCALE = 2
+"""The colour video is twice the depth's resolution and frame rate (registered: same camera, same image)."""
+
+
+def palette(color_frame: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Left and right colours of a colour frame: mid-tones (so a missing sRGB decode shows) that change with the frame's
+    parity (a frame taken at the cursor instead of the depth sample shows) and between the GOPs (a stale frame after a
+    seek shows)."""
+    late = color_frame >= 2 * GOP
+    if color_frame % 2 == 0:
+        return ((60, 140, 200), (200, 90, 50)) if late else ((150, 60, 170), (90, 170, 80))
+    return ((230, 200, 120), (40, 60, 110))
 
 
 def color_video_samples() -> list[bytes]:
-    """FRAMES frames of an 8-bit AV1 colour video registered to the depth: left half magenta, right half green."""
+    """2 * FRAMES frames of an 8-bit AV1 colour video at twice the depth's rate and resolution, split left/right."""
     import subprocess
 
     from depth_video_viewer.encode import split_ivf
 
-    frame: UInt8[np.ndarray, "h w 3"] = np.zeros((HEIGHT, WIDTH, 3), np.uint8)
-    frame[:, : WIDTH // 2] = MAGENTA
-    frame[:, WIDTH // 2 :] = GREEN
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", "10",
-           "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-crf", "10",
-           "-pix_fmt", "yuv444p", "-g", str(GOP), "-f", "ivf", "pipe:1"]  # fmt: skip
-    samples = split_ivf(subprocess.run(cmd, input=frame.tobytes() * FRAMES, stdout=subprocess.PIPE, check=True).stdout)
-    assert len(samples) == FRAMES
+    width, height = COLOR_SCALE * WIDTH, COLOR_SCALE * HEIGHT
+    frames: list[bytes] = []
+    for k in range(2 * FRAMES):
+        left, right = palette(k)
+        frame: UInt8[np.ndarray, "h w 3"] = np.zeros((height, width, 3), np.uint8)
+        frame[:, : width // 2] = left
+        frame[:, width // 2 :] = right
+        frames.append(frame.tobytes())
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", "20",
+           "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-lag-in-frames", "0", "-crf", "4",
+           "-pix_fmt", "yuv444p", "-g", str(2 * GOP), "-f", "ivf", "pipe:1"]  # fmt: skip
+    samples = split_ivf(subprocess.run(cmd, input=b"".join(frames), stdout=subprocess.PIPE, check=True).stdout)
+    assert len(samples) == 2 * FRAMES
     return samples
 
 
@@ -152,6 +168,7 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
     """The depth video with a registered colour video; `colored` adds `color_reference`. Returns the 3D cloud view."""
     codes, unit_mm = to_codes(depth_sequence())
     times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
+    color_times_ns: Int64[np.ndarray, "n"] = np.arange(2 * FRAMES, dtype=np.int64) * (FRAME_NS // 2)
     view = rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {VIDEO}"], eye_controls=EYE, background=list(BACKGROUND))
     recording = rr.RecordingStream("depth-video-color-reference", recording_id=f"depth-video-color-reference-{colored}")
     recording.save(path)
@@ -161,50 +178,62 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
                                  color_reference=VIDEO if colored else None)  # fmt: skip
     log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
     recording.log(VIDEO, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)
-    recording.send_columns(VIDEO, indexes=[rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))],
+    recording.send_columns(VIDEO, indexes=[rr.TimeColumn(TIMELINE, duration=color_times_ns.astype("timedelta64[ns]"))],
                            columns=rr.VideoStream.columns(sample=color_video_samples()))  # fmt: skip
     recording.flush()
     recording.disconnect()
     return view
 
 
+CURSORS_NS = (12 * FRAME_NS + 3 * FRAME_NS // 4, 3 * FRAME_NS + 3 * FRAME_NS // 4)
+"""Between depth samples (the colour has a newer, odd-numbered frame there), in the second GOP, then a seek back."""
+
+
 def test_color_reference_colors_the_cloud_from_the_registered_video(canonical_viewer: Path, tmp_path: Path) -> None:
     background = np.array(BACKGROUND)
-    shown: dict[bool, UInt8[np.ndarray, "h w 3"]] = {}
+    shown: dict[tuple[bool, int], UInt8[np.ndarray, "h w 3"]] = {}
     problems: list[str] = []
     for colored in (False, True):
         recording_path: Path = tmp_path / f"color-{colored}.rrd"
         view = write_colored_scene(recording_path, colored)
         with spawn_viewer(canonical_viewer, tmp_path / f"color-{colored}-state") as viewer:
             viewer.open(str(recording_path))
-            viewer.set_time(TIMELINE, duration=np.timedelta64(SHOWN_FRAMES[1] * FRAME_NS, "ns"), play_state="paused")
-            path: Path = tmp_path / f"color-{colored}.png"
-            deadline: float = time.monotonic() + 60.0
-            # Settled: two identical captures in a row (the seek has landed), and with a colour reference the colour frame
-            # has arrived (it decodes asynchronously; until then the cloud keeps its colormap).
-            previous, pixels = None, capture(viewer, view, path)
-            while (previous is None or not np.array_equal(previous, pixels) or (colored and _share(pixels, MAGENTA) == 0.0)) and (
-                remaining := deadline - time.monotonic()
-            ) > 0:
-                previous, pixels = pixels, capture(viewer, view, path, timeout_s=remaining)
-            shown[colored] = pixels
+            for cursor in CURSORS_NS:
+                viewer.set_time(TIMELINE, duration=np.timedelta64(cursor, "ns"), play_state="paused")
+                expected = palette(2 * (cursor // FRAME_NS))  # the colour frame at the depth sample's time
+                path: Path = tmp_path / f"color-{colored}-{cursor}.png"
+                deadline: float = time.monotonic() + 60.0
+                # Settled: two identical captures in a row (the seek has landed) and, with a colour reference, the
+                # expected colours (the colour frame decodes asynchronously; until then the cloud keeps its colormap).
+                previous, pixels = None, capture(viewer, view, path)
+                while (previous is None or not np.array_equal(previous, pixels) or (colored and _share(pixels, expected[0]) == 0.0)) and (
+                    remaining := deadline - time.monotonic()
+                ) > 0:
+                    previous, pixels = pixels, capture(viewer, view, path, timeout_s=remaining)
+                shown[colored, cursor] = pixels
             problems += [f"{e.level} {e.target}: {e.message}" for e in viewer.get_logs() if e.level in ("ERROR", "WARN")]
 
-    plain, colored_px = shown[False], shown[True]
-    # Same geometry: the colour source changes colours only, so the points cover the same pixels. Anti-aliased point
-    # edges blend each colour into the background differently (a dark turbo red falls under the threshold sooner than
-    # green), so each covered pixel must lie within one pixel of the other image's coverage.
-    covered_plain = np.abs(plain.astype(np.int16) - background).sum(-1) > 12
-    covered_colored = np.abs(colored_px.astype(np.int16) - background).sum(-1) > 12
-    outside = max(_outside_one_pixel(covered_plain, covered_colored), _outside_one_pixel(covered_colored, covered_plain))
-    assert covered_plain.mean() > 0.05 and outside < 0.001, f"coverage {covered_plain.mean():.3f}, outside {outside:.4f}"
-    # Colours from the video: turbo never has red and blue high together (no magenta), nor pure green.
-    assert _share(plain, MAGENTA) == 0.0 and _share(plain, GREEN) == 0.0
-    assert _share(colored_px, MAGENTA) > 0.01 and _share(colored_px, GREEN) > 0.01, (_share(colored_px, MAGENTA), _share(colored_px, GREEN))
-    # Registered by position: the image's left half (magenta) draws left of its right half (green) from this eye.
-    magenta_x = np.nonzero(_mask(colored_px, MAGENTA))[1].mean()
-    green_x = np.nonzero(_mask(colored_px, GREEN))[1].mean()
-    assert magenta_x < green_x, (magenta_x, green_x)
+    for cursor in CURSORS_NS:
+        plain, colored_px = shown[False, cursor], shown[True, cursor]
+        # Same geometry: the colour source changes colours only, so the points cover the same pixels. Anti-aliased
+        # point edges blend each colour into the background differently, so each covered pixel must lie within one
+        # pixel of the other image's coverage.
+        covered_plain = np.abs(plain.astype(np.int16) - background).sum(-1) > 12
+        covered_colored = np.abs(colored_px.astype(np.int16) - background).sum(-1) > 12
+        outside = max(_outside_one_pixel(covered_plain, covered_colored), _outside_one_pixel(covered_colored, covered_plain))
+        assert covered_plain.mean() > 0.05 and outside < 0.001, f"{cursor}: coverage {covered_plain.mean():.3f}, outside {outside:.4f}"
+        # The colours of the colour frame at the depth sample's time, sRGB-decoded and re-encoded unchanged: each half
+        # shows its expected mid-tone; no colour of the cursor's newer frame or of the other GOP appears.
+        left, right = palette(2 * (cursor // FRAME_NS))
+        shares = {"left": _share(colored_px, left), "right": _share(colored_px, right)}
+        assert min(shares.values()) > 0.01, f"{cursor}: expected colours cover {shares}"
+        others = {c for k in range(2 * FRAMES) for c in palette(k)} - {left, right}
+        wrong = {c: _share(colored_px, c) for c in others}
+        assert max(wrong.values()) < 0.001, f"{cursor}: other frames' colours drawn: {wrong}"
+        # The colormap reference: turbo passes near a mid-tone in a handful of pixels at most.
+        assert max(_share(plain, left), _share(plain, right)) < 0.001, f"{cursor}: the colormap cloud has the video's colours"
+        # Registered by position: the image's left half draws left of its right half from this eye.
+        assert np.nonzero(_mask(colored_px, left))[1].mean() < np.nonzero(_mask(colored_px, right))[1].mean()
     assert not problems, problems
 
 
@@ -218,7 +247,10 @@ def _outside_one_pixel(mask: np.ndarray, other: np.ndarray) -> float:
 
 
 def _mask(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> np.ndarray:
-    return (np.abs(rgb.astype(np.int16) - np.array(target)) < 60).all(-1)
+    """Pixels within 16 units of `target`. AV1 at CRF 4, ffmpeg's BT.601 RGB-to-YUV against the decoder's matrix, and the
+    sRGB round trip move a colour by up to ~10 units; a missing sRGB decode moves these mid-tones by ~50 (140 -> ~194),
+    and the palettes differ by more than 40."""
+    return (np.abs(rgb.astype(np.int16) - np.array(target)) <= 16).all(-1)
 
 
 def _share(rgb: UInt8[np.ndarray, "h w 3"], target: tuple[int, int, int]) -> float:

@@ -10,8 +10,7 @@ move first, and merging the source before its packages exist deadlocks. Pablo ag
    AGENTS.md's "To bump" step 2 stops at the `recipes/gradio-rerun-src` edits: building and publishing the wheel there
    is the retired release-asset flow, replaced by steps 3-5 here. Re-sync the extensions' copies of Rerun internals
    against the new tag: depth-video-viewer's `src/color_cloud.rs` and `shader/color_depth_cloud.wgsl` (re_renderer's
-   `depth_cloud`) and its `AT_TIME_CURSOR_SALT` player id (re_view_spatial's `video_stream_id`); the depth-video
-   goldens fail on drift. Every gate is green except the Gradio solve.
+   `depth_cloud`); the depth-video goldens fail on drift. Every gate is green except the Gradio solve.
 3. The candidate package proof ([../release.md](../release.md)) at `B`.
 4. ai-demos PR: both recipes at `commit: B`, `version` = the new tag, build numbers 0, the npm hash, and
    `.github/rerun-source-build/`. Merge, then release.md steps 3-4.
