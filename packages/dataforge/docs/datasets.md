@@ -21,7 +21,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
 | [Harmony4D](harmony4d.md#raw-inventory) | ✅ about 20 GoPros, Aria | — | — | ✅ Aria per frame | — | ✅ SMPL, COCO-17 | — | — | 11 of 16 |
-| [HO-Cap](hocap.md#raw-inventory) | ✅ 8 RealSense, HoloLens | ❌ RealSense depth | — | ✅ HoloLens | ✅ MANO, 3D and 2D keypoints | — | ✅ 6-DoF pose, textured mesh | ⚠️ task ID only | 13 of 19 |
+| [HO-Cap](hocap.md#raw-inventory) | ✅ 8 RealSense, HoloLens | ✅ RealSense depth (AV1 video) | — | ✅ HoloLens | ✅ MANO, 3D and 2D keypoints | — | ✅ 6-DoF pose, textured mesh, masks | ⚠️ task ID only | 16 of 19 |
 | [HOT3D](hot3d.md#raw-inventory) | ✅ Aria or Quest 3 | — | ✅ Aria IMUs | ✅ headset | ✅ UmeTrack, MANO | — | ✅ 6-DoF pose, meshes | — | 17 of 28 |
 | [Insta360](insta360.md#raw-inventory) | ✅ 2 fisheye lenses | — | ✅ | — | — | — | — | — | 9 of 17 |
 | [LaMAria](lamaria.md#raw-inventory) | ✅ RGB, 2 SLAM | — | ✅ 2 IMUs | ✅ pseudo ground truth | — | — | — | — | 10 of 26 |
@@ -157,8 +157,10 @@ the object meshes (top left); the HoloLens view (top right); the eight RealSense
 
 Hand-object interaction at a table, recorded by 8 RealSense cameras and a HoloLens.
 **Logged:** RGB video of all 9 cameras, calibration, the HoloLens pose, MANO hand pose and mesh, 3D and 2D hand
-keypoints, object poses and textured meshes, sequence metadata.
-**Not logged yet:** depth, segmentation masks, lens distortion and depth calibration, and the untextured meshes.
+keypoints, object poses and textured meshes, RealSense depth (10-bit AV1 video, coloured by the camera's video in 3D),
+segmentation masks of the objects and hands, sequence metadata.
+**Not logged yet:** lens distortion, the raw depth sensor's calibration (the shipped depth is already registered to
+the colour camera), and the untextured meshes.
 Inventory: [hocap.md](hocap.md#raw-inventory).
 
 ## HOT3D

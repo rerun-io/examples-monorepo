@@ -305,3 +305,32 @@ def test_the_preview_card_still_shows_the_preview_layer() -> None:
     scene, pane = blueprint_views(card)
     assert selects(view_rules(scene), preview.preview_path(schema.rig_path(0)))
     assert selects(view_rules(pane), preview.VIDEO)
+
+
+def test_exoego_more_strips_become_named_tabs_of_the_camera_row() -> None:
+    import rerun.blueprint as rrb
+
+    from dataforge.blueprints import camera_view, exoego_blueprint
+
+    world = rrb.Tabs(rrb.Spatial3DView(name="scene"), rrb.Spatial3DView(name="clouds"))
+    cameras = [camera_view(f"cam {rig}", rig, 0) for rig in range(3)]
+    depth = [camera_view(f"depth {rig}", rig, 0, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, 64.0], y_range=[0.0, 48.0])) for rig in range(3)]
+    layout = exoego_blueprint(world, ego_panes=[camera_view("ego", 8, 0)], exo_panes=cameras, exo_name="Colour", more_strips=[("Depth", depth)])
+    top, strips = list(layout.root_container.contents)
+    assert isinstance(strips, rrb.Tabs) and [str(tab.name) for tab in strips.contents] == ["Colour", "Depth"]
+    assert all(isinstance(tab, rrb.Horizontal) and len(list(tab.contents)) == 3 for tab in strips.contents)
+    assert isinstance(top, rrb.Horizontal) and list(top.contents)[0] is world, "the world tabs fill the top left"
+
+
+def test_exoego_more_strips_page_each_strip_like_the_camera_row() -> None:
+    import rerun.blueprint as rrb
+
+    from dataforge.blueprints import camera_view, exoego_blueprint
+
+    cameras = [camera_view(f"cam {rig}", rig, 0) for rig in range(3)]
+    depth = [camera_view(f"depth {rig}", rig, 0) for rig in range(3)]
+    layout = exoego_blueprint(rrb.Spatial3DView(name="scene"), ego_panes=[], exo_panes=cameras, per_tab=2, exo_name="Colour", more_strips=[("Depth", depth)])
+    strips = list(layout.root_container.contents)[1]
+    assert isinstance(strips, rrb.Tabs)
+    tabs = [tab for tab in strips.contents if isinstance(tab, rrb.Horizontal)]
+    assert [(str(tab.name), len(list(tab.contents))) for tab in tabs] == [("Colour 1/2", 2), ("Colour 2/2", 1), ("Depth 1/2", 2), ("Depth 2/2", 1)]

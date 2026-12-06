@@ -122,7 +122,13 @@ def time_panel() -> rrb.TimePanel:
 
 
 def camera_view(
-    name: str, rig: int, cam: int, *, contents: list[str] | None = None, overrides: Mapping[EntityPathLike, ViewOverride] | None = None
+    name: str,
+    rig: int,
+    cam: int,
+    *,
+    contents: list[str] | None = None,
+    overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
+    visual_bounds: rrb.VisualBounds2D | None = None,
 ) -> rrb.Spatial2DView:
     """One camera's 2D pane.
 
@@ -136,6 +142,7 @@ def camera_view(
         cam: Camera index within the rig.
         contents: Optional entity filters; defaults to the camera subtree.
         overrides: Optional per-entity behaviour, e.g. a layer hidden by default.
+        visual_bounds: The image rectangle, for a pane whose contents report no 2D bounds (a depth video, a mask).
 
     Returns:
         The pane every dataset's camera grid is built from.
@@ -145,6 +152,7 @@ def camera_view(
         origin=schema.pinhole_path(rig, cam),
         contents=contents if contents is not None else f"{schema.pinhole_path(rig, cam)}/**",
         overrides=overrides,
+        visual_bounds=visual_bounds,
     )
 
 
@@ -357,12 +365,14 @@ def rig_blueprint(
 
 
 def exoego_blueprint(
-    world_view: rrb.Spatial3DView,
+    world_view: rrb.Spatial3DView | rrb.Tabs,
     *,
     ego_panes: Sequence[rrb.Spatial2DView],
     exo_panes: Sequence[rrb.Spatial2DView],
     instruction: rrb.TextDocumentView | None = None,
     per_tab: int = EXO_PANES_PER_TAB,
+    exo_name: str = "Cameras",
+    more_strips: Sequence[tuple[str, Sequence[rrb.Spatial2DView]]] = (),
 ) -> rrb.Blueprint:
     """The default layout of a multi-camera exo/ego capture.
 
@@ -370,15 +380,19 @@ def exoego_blueprint(
     and the static cameras run in one strip along the bottom. A rig with more than
     ``per_tab`` static cameras continues the strip in further tabs, filled in camera
     order. A dataset that ships a task instruction gets it as a strip under
-    the 3D view. This is simplecv's ``view_exoego`` arrangement, kept so every exoego
+    the 3D view. A dataset with more streams of the same static cameras (depth,
+    masks) passes them as ``more_strips``: the camera row then becomes tabs, one
+    strip each. This is simplecv's ``view_exoego`` arrangement, kept so every exoego
     dataset reads the same.
 
     Args:
-        world_view: The scene view.
+        world_view: The scene view, or tabs of scene views.
         ego_panes: One pane per worn camera, top to bottom.
         exo_panes: One pane per static camera, left to right.
         instruction: The instruction pane, for a dataset that has one.
         per_tab: Most exo panes one tab shows.
+        exo_name: Tab name of the ``exo_panes`` strip when ``more_strips`` makes the row tabs.
+        more_strips: Named strips of the same static cameras, paged like ``exo_panes`` at ``per_tab``.
 
     Returns:
         The blueprint embedded in the dataset's rrds and registered as the
@@ -389,16 +403,17 @@ def exoego_blueprint(
         top = rrb.Horizontal(top, rrb.Vertical(*ego_panes), column_shares=list(EXOEGO_SHARES))
     root: rrb.Container | rrb.View = top
     if exo_panes:
-        tabs: list[Sequence[rrb.Spatial2DView]] = [
-            exo_panes[start : start + per_tab] for start in range(0, len(exo_panes), per_tab)
-        ]
-        strip: rrb.Container = (
-            rrb.Horizontal(*tabs[0])
-            if len(tabs) == 1
-            else rrb.Tabs(
-                *(rrb.Horizontal(*tab, name=tab[0].name if len(tab) == 1 else f"{tab[0].name} – {tab[-1].name}") for tab in tabs), active_tab=0
-            )
-        )
+        strips: list[tuple[str, Sequence[rrb.Spatial2DView]]] = [(exo_name, exo_panes), *more_strips] if more_strips else [("", exo_panes)]
+        tabs: list[rrb.Horizontal] = []
+        for name, panes in strips:
+            pages: list[Sequence[rrb.Spatial2DView]] = [panes[start : start + per_tab] for start in range(0, len(panes), per_tab)]
+            for number, page in enumerate(pages, start=1):
+                if name:  # a named strip: its name, and the page when it pages
+                    label: str = name if len(pages) == 1 else f"{name} {number}/{len(pages)}"
+                else:  # the camera row alone: its camera range, as before
+                    label = str(page[0].name) if len(page) == 1 else f"{page[0].name} – {page[-1].name}"
+                tabs.append(rrb.Horizontal(*page, name=label))
+        strip: rrb.Container = rrb.Horizontal(*exo_panes) if len(tabs) == 1 and not more_strips else rrb.Tabs(*tabs, active_tab=0)
         root = rrb.Vertical(top, strip, row_shares=list(EXOEGO_SHARES))
     return rrb.Blueprint(root, time_panel(), collapse_panels=True)
 

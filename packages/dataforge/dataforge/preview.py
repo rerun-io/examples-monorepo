@@ -15,13 +15,10 @@ WINDOW_S, else its middle WINDOW_S; video samples are fetched from the keyframe 
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
 
-import contextlib
 import re
-import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import pyarrow as pa
@@ -36,7 +33,7 @@ from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
 from simplecv.catalog_video_reader import select_decode_device
 
 from dataforge import schema
-from dataforge.video_encoding import resolve_ffmpeg, run_nvenc
+from dataforge.video_encoding import encode_raw_to_ivf, resolve_ffmpeg
 from dataforge.writing import APPLICATION_ID, blueprint_views, view_rules
 
 PREVIEW_LAYER: str = "preview"
@@ -266,14 +263,32 @@ def without_preview(layout: rrb.Blueprint) -> rrb.Blueprint:
     return layout
 
 
+def card_view_rules(card: rrb.Blueprint, camera: PreviewCamera) -> list[list[str]]:
+    """Each card view's content rules; the 2D pane's are moved to the preview camera's pinhole, whose children it draws."""
+    rules: list[list[str]] = []
+    for card_view in blueprint_views(card):
+        view: list[str] = view_rules(card_view)
+        if isinstance(card_view, rrb.Spatial2DView):
+            pane: str = str(card_view.origin)
+            view = [rule.replace(pane, camera.pinhole) for rule in view]
+        rules.append(view)
+    return rules
+
+
+def entity_placeholders(files: Sequence[Path]) -> list[Chunk]:
+    """One empty static chunk per entity of the files, from their manifests: ``card_entities`` applies the card's rules
+    to these with Rerun's own filter, without reading any payload."""
+    entities: set[str] = set()
+    for path in files:
+        reader: RrdReader = RrdReader(path)
+        entities |= {str(entity) for entity in reader.store(store=reader.recordings()[0]).schema().entity_paths()}
+    return [Chunk.from_columns(entity, indexes=[], columns=rr.AnyValues.columns(placeholder=[0])) for entity in sorted(entities)]
+
+
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
     """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
     selected: set[str] = set()
-    for card_view in blueprint_views(card):
-        rules: list[str] = view_rules(card_view)
-        if isinstance(card_view, rrb.Spatial2DView):  # the pane's 2D children come from the preview camera's pinhole
-            pane: str = str(card_view.origin)
-            rules = [rule.replace(pane, camera.pinhole) for rule in rules]
+    for rules in card_view_rules(card, camera):
         selected |= {str(chunk.entity_path) for chunk in LazyChunkStream.from_iter(chunks).filter(content=rules).to_chunks()}
     ancestors: set[str] = {"/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)}
     return {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
@@ -450,25 +465,13 @@ def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo
     )
 
 
-def read_ivf(path: Path) -> list[bytes]:
-    """The AV1 temporal units of an IVF file."""
-    data: bytes = path.read_bytes()
-    position: int = int.from_bytes(data[6:8], "little")
-    frames: list[bytes] = []
-    while position < len(data):
-        size: int = int.from_bytes(data[position : position + 4], "little")
-        frames.append(data[position + 12 : position + 12 + size])
-        position += 12 + size
-    return frames
-
-
-def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap, work_dir: Path) -> tuple[Int64[ndarray, "k"], list[bytes]]:
+def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap) -> tuple[Int64[ndarray, "k"], list[bytes]]:
     """The [lo, hi) window as PREVIEW_SIZE AV1, one frame per sample; decoding starts at the keyframe before it.
 
     The frames are decoded by ``simplecv.packet_decode`` (NVDEC when CUDA is available), area-resampled and padded
     (``image``) on the decode device, and piped to ffmpeg as raw RGB, which converts them to BT.709 limited-range YUV
-    (tagged so) and encodes them on NVENC. The stream is probed before ffmpeg starts; ffmpeg's messages go to a file in
-    ``work_dir`` (a pipe nobody reads can fill and stall it), and the child is always reaped.
+    (tagged so) and encodes them on NVENC through ``video_encoding.encode_raw_to_ivf``. The stream is probed before ffmpeg
+    starts.
 
     Raises:
         ValueError: If the window holds no sample or no keyframe precedes it.
@@ -495,43 +498,23 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     left, top = image.offset
     fitted_hw: tuple[int, int] = (image.fitted[1], image.fitted[0])
     padding: tuple[int, int, int, int] = (left, width - image.fitted[0] - left, top, height - image.fitted[1] - top)
-    low: Path = work_dir / "preview.ivf"
-    log_path: Path = work_dir / "ffmpeg.log"
     command: list[str] = [
         str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
         "-r", "30", "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-fps_mode", "passthrough",
-        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf", str(low),
+        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf",
     ]  # fmt: skip
 
-    def encode(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
-        """One encode attempt in the NVENC slot ``fds``: a fresh decode of the window piped into a fresh ffmpeg."""
-        with (
-            PacketWindow(open_stream(source_video.codec, device, stream), samples) as window,
-            log_path.open("w+b") as log,
-            # Popen's own exit closes stdin and waits: ffmpeg is reaped whether the decode finishes or raises.
-            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log, pass_fds=fds) as ffmpeg,
-        ):
-            assert ffmpeg.stdin is not None
-            try:
-                for _, raw in window.frames(list(range(first - key, len(samples)))):
-                    fitted: UInt8[torch.Tensor, "1 3 fh fw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], fitted_hw)
-                    framed: UInt8[torch.Tensor, "3 ph pw"] = torch.nn.functional.pad(fitted[0], padding)
-                    ffmpeg.stdin.write(framed.permute(1, 2, 0).contiguous().cpu().numpy().tobytes())
-            except BrokenPipeError:
-                pass  # ffmpeg exited early: its exit status and messages, read below, say why
-            finally:
-                with contextlib.suppress(BrokenPipeError):
-                    ffmpeg.stdin.close()
-        return subprocess.CompletedProcess(command, ffmpeg.returncode, stderr=log_path.read_text(errors="replace"))
+    def frames() -> Iterator[bytes]:
+        """A fresh decode of the window per encode attempt, resampled and padded on the decode device."""
+        with PacketWindow(open_stream(source_video.codec, device, stream), samples) as window:
+            for _, raw in window.frames(list(range(first - key, len(samples)))):
+                fitted: UInt8[torch.Tensor, "1 3 fh fw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], fitted_hw)
+                framed: UInt8[torch.Tensor, "3 ph pw"] = torch.nn.functional.pad(fitted[0], padding)
+                yield framed.permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
 
-    result: subprocess.CompletedProcess[str] = run_nvenc(encode)
-    if result.returncode != 0:
-        raise RuntimeError(f"{entity}: ffmpeg exited with {result.returncode}: {result.stderr.strip()[-400:]}")
-    frames: list[bytes] = read_ivf(low)
     kept: Int64[ndarray, "k"] = t_ns[first:last]
-    if len(frames) != len(kept):
-        raise RuntimeError(f"{entity}: re-encode gave {len(frames)} frames for {len(kept)} source samples")
-    return kept, frames
+    encoded: list[bytes] = encode_raw_to_ivf(command, frames, count=len(kept), label=entity)
+    return kept, encoded
 
 
 def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None) -> PreviewResult:
@@ -551,13 +534,14 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
         raise FileExistsError(f"refusing to write {target}: it exists")
     statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
     camera = camera or segment_camera(statics)
-    others: set[str] = {str(c.entity_path) for c in statics if str(c.entity_path).endswith("/pinhole/video")} - {camera.video}
-    segment_chunks: list[Chunk] = read_segment(files, content=["+ /**", *(f"- {video}/**" for video in sorted(others))])  # one video, not all
+    # The card's entities come from the files' manifests (no payload is read), so only they and the camera's video are read:
+    # the files also hold layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
+    selected: set[str] = card_entities(entity_placeholders(files), card, camera)
+    segment_chunks: list[Chunk] = read_segment(files, content=[f"+ {path}" for path in sorted(selected | {camera.video})])
     video: CatalogVideo = camera_video(segment_chunks, camera)
     lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
-    selected: set[str] = card_entities(segment_chunks, card, camera)
     source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
     seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
     for chunk in source:
@@ -603,20 +587,19 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
         )
     )
     target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=f".{segment}.", dir=target.parent) as work_dir:
-        times, frames = reencode(video, camera.video, lo, hi, image, Path(work_dir))
-        chunks.append(Chunk.from_columns(VIDEO, indexes=[], columns=rr.VideoStream.columns(codec=[rr.components.VideoCodec.AV1])))
-        chunks.append(
-            Chunk.from_columns(
-                VIDEO,
-                indexes=[rr.TimeColumn(schema.PREVIEW_TIMELINE, duration=times.astype("timedelta64[ns]"))],
-                columns=rr.VideoStream.columns(sample=[np.frombuffer(frame, np.uint8) for frame in frames]),
-            )
+    times, frames = reencode(video, camera.video, lo, hi, image)
+    chunks.append(Chunk.from_columns(VIDEO, indexes=[], columns=rr.VideoStream.columns(codec=[rr.components.VideoCodec.AV1])))
+    chunks.append(
+        Chunk.from_columns(
+            VIDEO,
+            indexes=[rr.TimeColumn(schema.PREVIEW_TIMELINE, duration=times.astype("timedelta64[ns]"))],
+            columns=rr.VideoStream.columns(sample=[np.frombuffer(frame, np.uint8) for frame in frames]),
         )
-        with atomic_write(target, exclusive=True) as staged:
-            LazyChunkStream.from_iter(chunks).collect(optimize=OptimizationProfile.OBJECT_STORE).write_rrd(
-                staged, application_id=APPLICATION_ID, recording_id=segment
-            )
+    )
+    with atomic_write(target, exclusive=True) as staged:
+        LazyChunkStream.from_iter(chunks).collect(optimize=OptimizationProfile.OBJECT_STORE).write_rrd(
+            staged, application_id=APPLICATION_ID, recording_id=segment
+        )
     image_bytes: int = sum(c.to_record_batch().nbytes for c in chunks if str(c.entity_path).startswith(PINHOLE + "/") and str(c.entity_path) != VIDEO)
     scene: int = sum(c.to_record_batch().nbytes for c in chunks if not str(c.entity_path).startswith(PINHOLE))
     return PreviewResult(segment, target, camera, lo, hi, PREVIEW_SIZE, len(frames), sum(map(len, frames)), image_bytes, scene, target.stat().st_size)

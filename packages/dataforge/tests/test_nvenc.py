@@ -496,3 +496,17 @@ def test_mosaic_retries_refused_sessions(ffmpeg_commands: list[list[str]], monke
     video.transcode_crops(Path("mosaic.mp4"), [Path("a.mp4"), Path("b.mp4")], crops=[(192, 160, 0, 0), (192, 160, 192, 0)], fps=30, frames=4, gop=60, cq=36)
     assert len(attempts) == 2
     assert waits == [2.0]
+
+
+def test_ivf_frames_split_into_one_sample_each_whatever_the_header_length() -> None:
+    import struct
+
+    from dataforge.video_encoding import split_ivf
+
+    frames = [b"abc", b"", b"defgh"]
+    body = b"".join(struct.pack("<IQ", len(f), i) + f for i, f in enumerate(frames))
+    for header_length in (32, 40):
+        header = b"DKIF" + struct.pack("<HH", 0, header_length) + bytes(header_length - 8)
+        assert split_ivf(header + body) == frames
+    with pytest.raises(ValueError, match="IVF"):
+        split_ivf(b"RIFF" + bytes(28))

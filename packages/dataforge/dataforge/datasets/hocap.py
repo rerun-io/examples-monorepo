@@ -12,14 +12,41 @@ from huggingface_hub import HfApi
 from huggingface_hub.hf_api import RepoFile
 
 from dataforge import blueprints, paths, schema, writing
+from dataforge.archives import ParallelZipReader
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
-from dataforge.datasets.hocap_layers import write_base, write_hand_meshes, write_hands, write_object_meshes, write_object_poses
-from dataforge.datasets.hocap_source import EGO_RIG, EXO_RIGS, FRAME_RATE, SOURCE_REPO, SOURCE_REVISION, SequenceData, read_sequence
+from dataforge.datasets.hocap_layers import (
+    write_base,
+    write_depth,
+    write_hand_meshes,
+    write_hands,
+    write_masks,
+    write_object_meshes,
+    write_object_poses,
+)
+from dataforge.datasets.hocap_source import (
+    EGO_RIG,
+    EXO_RIGS,
+    FRAME_RATE,
+    SOURCE_REPO,
+    SOURCE_REVISION,
+    SequenceData,
+    object_names,
+    read_sequence,
+    segmentation_classes,
+)
 from dataforge.identity import SequenceIdentity
 from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified, hf_lfs_files
 
 SHARED_ARCHIVES: tuple[str, ...] = ("calibration.zip", "models.zip", "poses.zip", "labels.zip")
 """Archives every sequence reads (1.65 GB); each ``subject_<n>.zip`` holds only that subject's images."""
+LAYER_ARCHIVES: dict[str, tuple[str, ...]] = {
+    paths.HAND_POSE_LAYER: ("labels",),
+    paths.OBJECT_MESH_LAYER: ("models",),
+    paths.MASKS_LAYER: ("labels", "models"),
+}
+"""The shared archives a layer reads beyond the subject, calibration and poses archives every layer needs."""
+REALSENSE_WH: tuple[int, int] = (640, 480)
+"""Image size of every RealSense stream (colour, depth, masks): the 2D bounds of the depth and segmentation panes."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((-0.03, -0.91, 1.07), (-0.03, 0.04, 0.52), (0.0, 0.0, 1.0))
 """Tightest oblique eye with all eight cameras and the table in a 2:1 card; default and table layouts.
 
@@ -54,10 +81,12 @@ class Archive:
     """Open archive."""
     members: frozenset[str]
     """Cached central-directory names."""
+    reader: ParallelZipReader
+    """Member reads from many threads at once (``handle.read`` lets one thread read at a time)."""
 
 
 class HocapDataset(DataforgeDataset[HocapConfig, str]):
-    """Five layers sharing one source frame clock and recording identity."""
+    """Seven layers sharing one source frame clock and recording identity."""
 
     trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
     """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
@@ -67,7 +96,15 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
     download_selects = True
     """``download()`` fetches only the subject archives the selection needs."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER)
+    layers: tuple[str, ...] = (
+        paths.BASE_LAYER,
+        paths.HAND_POSE_LAYER,
+        paths.HAND_MESH_LAYER,
+        paths.OBJECT_POSE_LAYER,
+        paths.OBJECT_MESH_LAYER,
+        paths.DEPTH_LAYER,
+        paths.MASKS_LAYER,
+    )
 
     def __init__(self, config: HocapConfig) -> None:
         super().__init__(config)
@@ -77,7 +114,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         """Open each read-only archive and member set once; handles live for the run."""
         if name not in self.archives:
             handle: ZipFile = ZipFile(self.config.root / f"{name}.zip")
-            self.archives[name] = Archive(handle, frozenset(handle.namelist()))
+            self.archives[name] = Archive(handle, frozenset(handle.namelist()), ParallelZipReader(handle))
         return self.archives[name]
 
     def download(self) -> None:
@@ -154,33 +191,79 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 self.config.frame_limit,
                 members=images.members,
             )
-            # The label and model archives open here, so the fetch stage counts them.
-            archives: dict[str, str] = {paths.HAND_POSE_LAYER: "labels", paths.OBJECT_MESH_LAYER: "models"}
-            for name in sorted({archives[layer] for layer in pending if layer in archives}):
+            # The archives the pending layers read open here, so the fetch stage counts them; models.zip also names the
+            # dataset's objects, whose sorted order gives the masks' class ids.
+            for name in sorted({name for layer in pending for name in LAYER_ARCHIVES.get(layer, ())}):
                 self.archive(name)
         self.timer.capture_s = scene.count / FRAME_RATE
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
-            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.handle, source, identity, self.timer),
+            paths.BASE_LAYER: lambda recording: write_base(recording, scene, images.reader, source, identity, self.timer),
             paths.HAND_POSE_LAYER: lambda recording: write_hands(
                 recording, scene, self.archive("labels").handle, source, members=self.archive("labels").members
             ),
             paths.HAND_MESH_LAYER: lambda recording: write_hand_meshes(recording, scene),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_poses(recording, scene),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_meshes(recording, scene, self.archive("models").handle),
+            paths.DEPTH_LAYER: lambda recording: write_depth(recording, scene, images.reader, source),
+            paths.MASKS_LAYER: lambda recording: write_masks(
+                recording,
+                scene,
+                self.archive("labels").reader,
+                source,
+                members=self.archive("labels").members,
+                classes=segmentation_classes(object_names(self.archive("models").members)),
+            ),
         }
         self.write_layers(identity, targets, pending, writers)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        return blueprints.exoego_blueprint(
+        """``exoego_blueprint`` with two world tabs (the labelled scene; the depth clouds without the videos) and the
+        RealSense row in three tabs: colour, depth and segmentation, one row of the eight cameras each."""
+        bounds: rrb.VisualBounds2D = rrb.VisualBounds2D(x_range=[0.0, float(REALSENSE_WH[0])], y_range=[0.0, float(REALSENSE_WH[1])])
+        world: rrb.Tabs = rrb.Tabs(
+            rrb.Spatial3DView(name="Tag 1 world", origin="/world", contents=[*world_contents(), *image_layer_exclusions()], eye_controls=SCENE_EYE),
             rrb.Spatial3DView(
-                name="Tag 1 world",
+                name="World + depth clouds",
                 origin="/world",
-                contents=world_contents(),
+                contents=[
+                    *world_contents(),
+                    *image_layer_exclusions(depth=False),
+                    *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
+                ],
                 eye_controls=SCENE_EYE,
             ),
+            active_tab=0,
+        )
+        return blueprints.exoego_blueprint(
+            world,
             ego_panes=[blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=pane_contents(EGO_RIG))],
-            exo_panes=[blueprints.camera_view(f"RealSense {rig:02}", rig, 0, contents=pane_contents(rig)) for rig in EXO_RIGS],
+            exo_panes=[
+                blueprints.camera_view(f"RealSense {rig:02}", rig, 0, contents=[*pane_contents(rig), *image_layer_exclusions()]) for rig in EXO_RIGS
+            ],
+            exo_name="Colour + 2D labels",
+            more_strips=[
+                (
+                    "Depth",
+                    [
+                        blueprints.camera_view(f"Depth {rig:02}", rig, 0, contents=[f"+ {schema.depth_path(rig, 0)}"], visual_bounds=bounds)
+                        for rig in EXO_RIGS
+                    ],
+                ),
+                (
+                    "Segmentation",
+                    [
+                        blueprints.camera_view(
+                            f"Segmentation {rig:02}",
+                            rig,
+                            0,
+                            contents=[f"+ {schema.video_path(rig, 0)}", f"+ {schema.segmentation_path(rig, 0)}"],
+                            visual_bounds=bounds,
+                        )
+                        for rig in EXO_RIGS
+                    ],
+                ),
+            ],
         )
 
     def table_blueprint(self) -> rrb.Blueprint:
@@ -191,7 +274,12 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
             rrb.Spatial3DView(
                 name="Scene",
                 origin="/world",
-                contents=[*world_contents(), *no_meshes, *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG))],
+                contents=[
+                    *world_contents(),
+                    *no_meshes,
+                    *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
+                    *image_layer_exclusions(),
+                ],
                 eye_controls=SCENE_EYE,
             ),
             blueprints.camera_view("HoloLens", EGO_RIG, 0, contents=[*pane_contents(EGO_RIG), *no_meshes]),
@@ -209,6 +297,14 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
 def world_contents() -> list[str]:
     """Pixel measurements only belong in their source camera panes."""
     return ["+ /world/**", *(f"- {schema.coco133_uv_path(rig, 0)}" for rig in EXO_RIGS)]
+
+
+def image_layer_exclusions(*, depth: bool = True) -> list[str]:
+    """Rules that drop the RealSense masks and, unless ``depth`` is False, the depth (a view that is not their own pane)."""
+    return [
+        *(f"- {schema.depth_path(rig, 0)}" for rig in EXO_RIGS if depth),
+        *(f"- {schema.segmentation_path(rig, 0)}" for rig in EXO_RIGS),
+    ]
 
 
 def pane_contents(rig: int) -> list[str]:
