@@ -66,7 +66,5 @@ DISTORTION_COEFFICIENTS_COLUMN: Final[str] = f"/{PINHOLE_ULTRAWIDE}:simplecv.com
 """Standard 14-value Brown-Conrady coefficient component."""
 PROMPTDA_DEPTH_SAMPLE_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:DepthVideoStream:sample"
 """PromptDA depth: one 10-bit AV1 sample per frame (``DEPTH_MM_PER_CODE`` mm per code); decode the stream in order."""
-PROMPTDA_DEPTH_BLOB_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:EncodedDepthImage:blob"
-"""PromptDA depth PNGs of layers written before the DepthVideoStream switch; only the publish metrics still read them."""
 
 CameraTag: TypeAlias = Literal["wide", "uw"]

@@ -1,5 +1,6 @@
 """Reference loading and metric definitions for fused layer publication."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,9 +13,11 @@ from arkitscenes_download.paths import (
     TIMELINE,
 )
 from datafusion import col
-from jaxtyping import Bool, Float32, UInt8
+from jaxtyping import Bool, Float32, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetSelection
+from simplecv.catalog_video import packet_views
+from simplecv.depth_video import depth_meters, iter_depth_codes
 
 from gauss_surf.catalog import table_timestamps
 from gauss_surf.contracts import CameraTag
@@ -155,6 +158,72 @@ def reference_blobs_at_component_timestamps(segment_view: DatasetSelection, comp
             raise ValueError(f"reference component {component_name!r} has duplicate timestamp {timestamp}")
         references[timestamp] = blob_bytes(value, component_name)
     return references
+
+
+class DepthVideoReferences:
+    """Reference depth from a ``DepthVideoStream`` at its exact sample timestamps.
+
+    The stream decodes once, in order, so queries must come in non-decreasing time; a full-resolution stream never
+    sits in memory whole.
+    """
+
+    def __init__(self, timestamps_ns: Int64[ndarray, "n"], samples: list[Any], *, meter: float) -> None:
+        """Args:
+        timestamps_ns: Sample timestamps, strictly increasing.
+        samples: One AV1 sample per timestamp, the first a keyframe.
+        meter: Codes per metre.
+
+        Raises:
+            ValueError: The counts differ or the timestamps do not increase.
+        """
+        if len(timestamps_ns) != len(samples):
+            raise ValueError(f"{len(samples)} depth samples for {len(timestamps_ns)} timestamps")
+        if (np.diff(timestamps_ns) <= 0).any():
+            raise ValueError("depth reference timestamps must be strictly increasing")
+        self.timestamps_ns: frozenset[int] = frozenset(timestamps_ns.tolist())
+        """Every timestamp with a reference frame."""
+        self._meter: float = meter
+        self._frames: Iterator[tuple[int, UInt16[ndarray, "h w"]]] = zip(timestamps_ns.tolist(), iter_depth_codes(samples), strict=True)
+        self._last_query_ns: int | None = None
+        self._last_frame: tuple[int, Float32[ndarray, "h w"]] | None = None
+
+    def metres_at(self, timestamp_ns: int) -> Float32[ndarray, "h w"] | None:
+        """The reference in metres at exactly this timestamp, or None when the stream has no frame there. A repeated query
+        returns the same array again.
+
+        Raises:
+            ValueError: The query goes back in time.
+        """
+        if self._last_query_ns is not None and timestamp_ns < self._last_query_ns:
+            raise ValueError(f"depth references decode in time order; {timestamp_ns} ns follows {self._last_query_ns} ns")
+        self._last_query_ns = timestamp_ns
+        if timestamp_ns not in self.timestamps_ns:
+            return None
+        if self._last_frame is not None and self._last_frame[0] == timestamp_ns:
+            return self._last_frame[1]
+        for frame_ns, codes_hw in self._frames:
+            if frame_ns == timestamp_ns:
+                self._last_frame = (frame_ns, depth_meters(codes_hw, self._meter))
+                return self._last_frame[1]
+        raise ValueError(f"the depth reference stream ended before {timestamp_ns} ns")
+
+
+def depth_video_references(segment_view: DatasetSelection, sample_column: str, *, meter: float) -> DepthVideoReferences:
+    """Every sample of one ``DepthVideoStream`` column of a segment, as in-order references.
+
+    Raises:
+        ValueError: The segment lacks the column.
+    """
+    if sample_column not in set(segment_view.arrow_schema().names):
+        raise ValueError(f"catalog segment has no required comparison component: {sample_column}")
+    table: pa.Table = (
+        segment_view.reader(index=TIMELINE, fill_latest_at=False)
+        .filter(col(f'"{sample_column}"').is_not_null())
+        .select(TIMELINE, sample_column)
+        .sort(TIMELINE)
+        .to_arrow_table()
+    )
+    return DepthVideoReferences(table_timestamps(table).astype(np.int64), packet_views(table.column(sample_column)), meter=meter)
 
 
 def resize_reference_nearest(
