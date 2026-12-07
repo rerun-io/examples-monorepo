@@ -130,12 +130,15 @@ episodes (`gsi_robocap_hands`):
   its root (dataforge's DAS-Ego convention).
 - The fingertips are MANO vertices 744, 320, 443, 554 and 671.
 
-`dataforge-soma-x` (`apis/soma_x.py`, `soma_x_fit.py`, environment `dataforge-soma-x`) poses that MANO in the world
-from the pose layer (the wrist pose is world_R_rig · `global_orient` at the world wrist), and fits SOMA-X with upstream's
-own MANO conversion (SOMA-X `tools/hand/mano2soma`): the MANO betas are the identity (one per hand and episode, the
+`dataforge-soma-x` (`apis/soma_x.py`, `soma_x_fit.py`, environment `dataforge-soma-x`) reads that MANO's parameters
+in the world from the pose layer (`gsi_robocap_hands.py`: the rotation matrices as shipped, the wrist pose world_R_rig ·
+`global_orient` at the world wrist; it poses nothing), and `somafit` poses MANO on the device and fits SOMA-X with
+upstream's own MANO conversion (SOMA-X `tools/hand/mano2soma`): the MANO betas are the identity (one per hand and episode, the
 median of GSI's per-frame betas; the left with the same shape fix), the wrist-centred mesh is carried to SOMA's topology
 by the MANO backend's interpolator, and `PoseInversion` (one analytical pass, three Gauss-Newton iterations) recovers
-the rotations at the mid level of detail; the mesh is posed again at XLO (134 vertices) and logged.
+the rotations at the mid level of detail; the mesh is posed again at XLO (134 vertices) and logged. The fit runs in
+`somafit` (packages/somafit), that algorithm in Mojo on the GPU (`--device gpu`, the default) or the CPU
+(`--device cpu`), inside an accuracy band of py-soma-x's own `PoseInversion` (somafit's README).
 
 - `fit_error_mm`: median distance per vertex between the fitted mid mesh and the carried MANO mesh, without the wrist
   cut. A frame is trusted at 3 mm or less (the wrap alone leaves about 1.8 mm); an untrusted frame keeps its
@@ -194,7 +197,7 @@ min of video), wall time per command including its ~3 s of imports:
 |---|---|---|---|---|
 | download | 287 s (33.9 MB/s) | 45 s (263 MB/s in the tool) | 16 streams; sha256 on the way in, no read-back | NAS SSD writes |
 | convert | 113 s | 41 s | `--processes 8`, one BLAS thread each; no copy of the video in the retimer | NFS read + write of the base layer |
-| dataforge-soma-x | 81 s | 44 s | batch 1024; XLO posed from the fit's matrices; read ahead, write behind | the fit's host-side Python (GPU 77 % busy) |
+| dataforge-soma-x | 81 s | 7.5 s (`--device cpu` 7.1-7.6 s) | the fit in somafit (Mojo; py-soma-x took 34 s of the 44 s step), which also poses MANO from GSI's parameters (the readers did, 20 s over 4 threads); 4 reader threads; one run record per step; no dataset registry import; both fitters built side by side; no interpreter teardown | start-up: pixi 1.7 s, imports 1.8 s, fitter setup 1.8 s (py-soma-x's loaders); then 1.4 s of fits on one thread; reading (0.17 GB, 1.4 s on one thread) and writing (0.48 GB, 1.1 s) overlap them |
 | register | 5.6 s | 7.4 s | (into a 110-segment dataset) | |
 
 Threaded convert `--jobs 8` gave 1.55x (GIL). Several fit processes do not help: CUDA contexts take turns on the GPU,

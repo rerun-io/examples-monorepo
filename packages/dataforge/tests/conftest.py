@@ -1,4 +1,4 @@
-"""What the dataforge test modules share: the GPU-encoder gate, the raw-asset skip (and the Insta360 clip), the raw-root guard check, the projectaria reader oracle, rrd read-back, synthetic frames and archives, a loopback archive, and the published calibration reader.
+"""What the dataforge test modules share: the GPU-encoder gate, the SOMA-X asset gate, the raw-asset skip (and the Insta360 clip), the raw-root guard check, the projectaria reader oracle, rrd read-back, synthetic frames and archives, a loopback archive, and the published calibration reader.
 
 Each piece is here because two or more modules need exactly it: the read-back
 helpers go through the *public* reader (``RrdReader`` → ``ChunkStore`` → a
@@ -130,6 +130,36 @@ def nvenc_ffmpeg() -> Path:
     if probe.returncode:
         pytest.skip(f"AV1 NVENC unavailable: {probe.stderr.strip()}")
     return ffmpeg
+
+
+@pytest.fixture(scope="session")
+def soma_x_assets() -> None:
+    """Skip without simplecv's MANO pickles or the pinned SOMA-X snapshot in the Hugging Face cache: never download in a test
+    (the dataforge-soma-x task fetches them on its first fit)."""
+    import simplecv
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from dataforge import soma_x
+    from dataforge.soma_x_fit import SOMA_X_FILES
+
+    data: Path = Path(simplecv.__file__).resolve().parent / "data"
+    missing: list[str] = [f"simplecv data/MANO_{side}.pkl" for side in ("LEFT", "RIGHT") if not (data / f"MANO_{side}.pkl").is_file()]
+    try:
+        snapshot_download(soma_x.SOMA_X_REPO_ID, revision=soma_x.SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True)
+    except LocalEntryNotFoundError:
+        missing.append(f"{soma_x.SOMA_X_REPO_ID}@{soma_x.SOMA_X_REVISION[:12]} in the Hugging Face cache")
+    if missing:
+        pytest.skip(f"needs local assets: {', '.join(missing)}")
+
+
+@pytest.fixture(scope="session")
+def gpu_and_assets(soma_x_assets: None) -> None:
+    """``soma_x_assets``, and a CUDA GPU (somafit's kernels and py-soma-x's reference fit run on it)."""
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
 
 
 def gray_frame(index: int, *, width: int, height: int, noisy: bool = False) -> UInt8[ndarray, "height width"]:
