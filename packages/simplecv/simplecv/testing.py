@@ -11,7 +11,7 @@ import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import UInt8
+from jaxtyping import UInt8, UInt16
 from numpy import ndarray
 from pyarrow import ChunkedArray
 from rerun.catalog import DatasetEntry
@@ -30,6 +30,30 @@ def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height
     samples: list[tuple[bytes, bool]] = []
     for index in range(frames):
         frame = av.VideoFrame.from_ndarray(np.roll(base, 3 * index, axis=1), format="rgb24")
+        frame.pts = index
+        samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(frame)]
+    samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(None)]
+    return samples
+
+
+def encode_depth_av1(codes: UInt16[ndarray, "n h w"], gop: int, *, pix_fmt: str = "yuv420p10le") -> list[tuple[bytes, bool]]:
+    """10-bit depth codes as lossless AV1 (libaom), keyframe every ``gop`` frames: one ``(sample, is_keyframe)`` a frame.
+
+    Lossless, so a decoder must return ``codes`` exactly. ``yuv420p10le`` with flat chroma is the layout the NVENC
+    depth layers carry; ``gray10le`` is depth-video-viewer's monochrome encode.
+    """
+    codec = av.CodecContext.create("libaom-av1", "w")
+    codec.width, codec.height, codec.pix_fmt = codes.shape[2], codes.shape[1], pix_fmt
+    codec.time_base = Fraction(1, 30)
+    codec.gop_size, codec.max_b_frames = gop, 0
+    codec.options = {"aom-params": "lossless=1", "usage": "realtime", "cpu-used": "8", "keyint_min": str(gop)}
+    samples: list[tuple[bytes, bool]] = []
+    for index, frame_codes in enumerate(codes):
+        frame = av.VideoFrame(codec.width, codec.height, pix_fmt)
+        luma = frame.planes[0]
+        np.frombuffer(luma, dtype=np.uint16).reshape(luma.height, luma.line_size // 2)[:, : luma.width] = frame_codes
+        for chroma in frame.planes[1:]:
+            np.frombuffer(chroma, dtype=np.uint16)[:] = 512  # neutral 10-bit chroma
         frame.pts = index
         samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(frame)]
     samples += [(bytes(packet), bool(packet.is_keyframe)) for packet in codec.encode(None)]
