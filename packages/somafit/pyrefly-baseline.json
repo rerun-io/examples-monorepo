@@ -1,0 +1,25 @@
+{
+  "errors": [
+    {
+      "column": 14,
+      "path": "somafit/_static_tables.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `StageCache` in module `pxr.Usd`",
+      "severity": "error"
+    },
+    {
+      "column": 31,
+      "path": "somafit/_static_tables.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `StageCache` in module `pxr.Usd`",
+      "severity": "error"
+    },
+    {
+      "column": 10,
+      "path": "somafit/_static_tables.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `StageCacheContext` in module `pxr.Usd`",
+      "severity": "error"
+    }
+  ]
+}

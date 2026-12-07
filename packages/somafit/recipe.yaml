@@ -1,0 +1,57 @@
+# rattler-build recipe for somafit: dataforge's SOMA-X hand fit as one Mojo source for the GPU and the CPU. The script
+# compiles the extension (somafit/mojo -> somafit/_somafit_mojo.so), then pip installs the package with it. For outside
+# repos and the somafit-pkg environment only: the workspace's other somafit environments install the package editable
+# and build the extension with the _somafit-build task (the slam-rs model, AGENTS.md "Pixi-build packages"). No staging
+# output.
+package:
+  name: somafit
+  version: "0.1.0"
+
+source:
+  # pixi fingerprints every file under this directory: keep caches and built files out of it.
+  - path: .
+    filter:
+      exclude:
+        - .pixi/**
+        - '**/__pycache__/**'
+        - '**/*.so'
+
+build:
+  number: 0
+  script:
+    # pixi reuses the host prefix across source builds, and files left there are packaged: drop an earlier install.
+    - export SP_DIR="$(${{ PYTHON }} -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+    - rm -rf "$SP_DIR/somafit" "$SP_DIR"/somafit-*.dist-info
+    # Needs no GPU. On Linux the runtime compiles the CUDA kernels for the device it finds, on first use; on a Mac this
+    # build compiles and links the Metal kernels.
+    # On a Mac, Mojo emits Metal 4 kernels (AIR 2.8); conda's osx-arm64 default target (macOS 11) makes air-lld link for
+    # AIR 2.3 and drop them, so the build fails. Leave the target to the host's macOS.
+    - if: osx
+      then: unset MACOSX_DEPLOYMENT_TARGET
+    - mojo build --emit shared-lib -I somafit/mojo -o somafit/_somafit_mojo.so somafit/mojo/_somafit_mojo.mojo
+    - ${{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+    # mojo leaves its compile cache and first-run markers in the host prefix; they are no part of the package.
+    - rm -rf "$PREFIX/share/max/cache" "$PREFIX/share/max/crashdb" "$PREFIX/share/max/firstActivation"
+
+requirements:
+  host:
+    - python 3.12.*
+    - pip
+    - hatchling
+    # In host, not build: the extension's RUNPATH to the Mojo runtime libraries is then relinked into the consumer env.
+    # The pins of [feature.lietorch-mojo]: bump both together.
+    - mojo ==1.2.0
+    - max-core ==26.7.0
+  run:
+    - python 3.12.*
+    - numpy
+    - scipy
+    - jaxtyping
+    - pytorch
+    # libKGENCompilerRTShared.so and libAsyncRTMojoBindings.so, which the extension links.
+    - mojo-compiler ==1.2.0
+    - max-core ==26.7.0
+    # py-soma-x 0.3.0 (the table export and somafit.upstream) is PyPI-only: the consumer env provides it (soma-runtime).
+
+# No recipe test: importing somafit needs py-soma-x, which only the consumer env has. The somafit-pkg environment's
+# somafit-pkg-check installs this package as an outside repo does and fits once with it.

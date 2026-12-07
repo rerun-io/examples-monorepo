@@ -1323,7 +1323,7 @@ env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Track people with LAMP in a four-camera Robocap catalog segment"
 
 [feature.soma-runtime]
-platforms = ["linux-64", "linux-aarch64", "linux-64-cuda13", "linux-aarch64-cuda13"]
+platforms = ["linux-64", "linux-aarch64", "linux-64-cuda13", "linux-aarch64-cuda13", "osx-arm64"]
 
 [feature.soma-runtime.pypi-dependencies]
 # posekit's _CudaMHRHand and _CudaHandSkinning (models/egohand_soma.py) read about 12 private
@@ -3372,6 +3372,94 @@ cwd = "packages/posekit"
 description = "Launch the unified SAM3 + 2D pose Gradio playground"
 
 # ═══════════════════════════════════════════════════════════════════════════
+# somafit — dataforge's SOMA-X hand fit as one Mojo source for NVIDIA and Apple GPUs and the CPU
+# ═══════════════════════════════════════════════════════════════════════════
+# Hybrid packaging, as slam-rs (AGENTS.md, "Pixi-build packages"): every development and prod environment installs
+# somafit editable and builds its extension in place (_somafit-build), so a Python edit rebuilds nothing; only
+# somafit-pkg and outside repos install the conda package of packages/somafit/recipe.yaml.
+[feature.somafit]
+channels = ["https://conda.modular.com/max/"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.somafit.dependencies]
+python = "3.12.*"
+# The Mojo toolchain of every somafit lane. The pins of [feature.lietorch-mojo] and of packages/somafit/recipe.yaml:
+# bump them together.
+mojo = { version = "==1.2.0", channel = "https://conda.modular.com/max/" }
+max-core = { version = "==26.7.0", channel = "https://conda.modular.com/max/" }
+numpy = "*"
+scipy = "*"
+jaxtyping = "*"
+
+[feature.somafit.pypi-dependencies]
+somafit = { path = "packages/somafit", editable = true }
+
+# The extension lands beside the Python sources, where the editable install looks. No GPU needed: the runtime compiles
+# the GPU kernels for the device it finds, on first use. On a Mac, Mojo emits Metal 4 kernels (AIR 2.8); a macOS 11
+# deployment target makes air-lld link for AIR 2.3 and drop them (the recipe unsets it too).
+[feature.somafit.tasks._somafit-build]
+cmd = "env -u MACOSX_DEPLOYMENT_TARGET mojo build --emit shared-lib -I somafit/mojo -o somafit/_somafit_mojo.so somafit/mojo/_somafit_mojo.mojo"
+cwd = "packages/somafit"
+description = "Build the somafit extension (GPU and CPU kernels) in place"
+inputs = ["packages/somafit/somafit/mojo/*.mojo"]
+outputs = ["packages/somafit/somafit/_somafit_mojo.so"]
+
+# Package-only settings and tasks live in their own feature (as lietorch-mojo-pkg's): dataforge-soma-x composes
+# [feature.somafit] and keeps dataforge's PACKAGE_DIR and tests.
+[feature.somafit-package]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.somafit-package.activation.env]
+PACKAGE_DIR = "packages/somafit"
+# The tests import their sibling helper modules (helpers, assets) as pytest puts tests/ on sys.path. The baseline holds
+# the stub false positives of usd-core's compiled pxr.Usd (Usd.StageCache), which pyrefly cannot see.
+PYREFLY_EXTRA_ARGS = "--search-path tests --baseline pyrefly-baseline.json"
+
+# The test lanes build the extension first: a missing or stale .so must not skip or pass silently.
+[feature.somafit-package.tasks.tests]
+cmd = "cd $PACKAGE_DIR && pytest -q"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its unit tests"
+
+[feature.somafit-package.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its integration tests (assets; the GPU where present)"
+
+[feature.somafit-package.tasks.tests-golden]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run its golden reference tests"
+
+# somafit on a Mac: the CPU fitter (NEON) and the Apple GPU (device="gpu": identity on the CPU, frame kernels on Metal),
+# with upstream py-soma-x on the CPU torch as the reference of its tests.
+[feature.somafit-mac]
+platforms = ["osx-arm64"]
+
+[feature.somafit-mac.dependencies]
+pytorch = ">=2.8"
+
+# ── Package consumer lane ─────────────────────────────────────────────────
+# Installs the pixi-build package of packages/somafit (recipe.yaml) the way an outside repo does, from the package
+# directory as a source dependency, and fits once on the CPU with it. The other somafit environments keep the editable
+# install: pixi rebuilds a source package whenever any file under the package changes.
+[feature.somafit-pkg]
+# The max channel: the package's run dependencies (the Mojo runtime libraries).
+channels = ["https://conda.modular.com/max/"]
+# The glibc 2.35 platforms on Linux: py-soma-x's warp-lang wheels need a newer glibc than plain linux-64 declares.
+platforms = ["linux-64-cuda13", "linux-aarch64-cuda13", "osx-arm64"]
+
+[feature.somafit-pkg.dependencies]
+python = "3.12.*"
+pytorch = ">=2.8"
+somafit = { path = "packages/somafit" }
+
+[feature.somafit-pkg.tasks.somafit-pkg-check]
+cmd = "python packages/somafit/tests/check_installed.py"
+cwd = "."
+description = "Import the installed somafit package (not this tree) and fit once on the CPU"
+
+# ═══════════════════════════════════════════════════════════════════════════
 # dataforge
 # ═══════════════════════════════════════════════════════════════════════════
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
@@ -3409,14 +3497,39 @@ cuda-version = "13.0.*"
 
 [feature.dataforge-soma-x]
 # The SOMA-X step of dataforge: a GPU step that reads a segment's pose layer and writes its hand_mesh layer
-# (SOMA-X hands fitted to the source's MANO meshes). dataforge itself stays CPU-only.
+# (SOMA-X hands fitted to the source's MANO meshes). dataforge itself stays CPU-only. The fit is somafit, installed
+# editable with its Mojo toolchain by [feature.somafit]: every task that imports it builds the extension first.
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
 [feature.dataforge-soma-x.tasks.dataforge-soma-x]
 cmd = "python tools/apps/soma_x.py"
 cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
 description = "Write the hand_mesh layer (SOMA-X hands at XLO, joints, parameters, fit errors) of segments from their pose layers"
 env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
+
+[feature.dataforge-soma-x.tasks.dataforge-soma-x-bench]
+cmd = "python tools/apps/soma_x_bench.py"
+cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
+description = "Time somafit (GPU, CPU) against py-soma-x's PoseInversion on the hands of GSI pose layers, and check the accuracy band"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
+
+# dataforge's tests import somafit (tests/test_soma_x_fit.py): build the extension first, as the somafit lanes do.
+[feature.dataforge-soma-x.tasks.tests]
+cmd = "cd $PACKAGE_DIR && pytest -q"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's unit tests"
+
+[feature.dataforge-soma-x.tasks.tests-integration]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m integration \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's integration tests"
+
+[feature.dataforge-soma-x.tasks.tests-golden]
+cmd = "cd $PACKAGE_DIR && sh -c 'pytest -q -m golden \"$@\" || test $? -eq 5' _"
+depends-on = ["_somafit-build"]
+description = "Build somafit, then run dataforge's golden reference tests"
 
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
@@ -4950,6 +5063,7 @@ dataforge-soma-x = { features = [
     "dataforge",
     "dataforge-cuda",
     "soma-runtime",
+    "somafit",
     "dataforge-soma-x",
     "ffmpeg",
     "torchcodec",
@@ -4959,11 +5073,16 @@ dataforge-soma-x-dev = { features = [
     "dataforge",
     "dataforge-cuda",
     "soma-runtime",
+    "somafit",
     "dataforge-soma-x",
     "dev",
     "ffmpeg",
     "torchcodec",
 ], solve-group = "dataforge-soma-x", no-default-feature = true }
+somafit = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
+somafit-dev = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
+somafit-mac = { features = ["somafit", "somafit-package", "somafit-mac", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit-mac", no-default-feature = true }
+somafit-pkg = { features = ["somafit-pkg", "soma-runtime", "ffmpeg"], solve-group = "somafit-pkg", no-default-feature = true }
 handtrack = { features = [
     "catalog-common",
     "rerun-prerelease",

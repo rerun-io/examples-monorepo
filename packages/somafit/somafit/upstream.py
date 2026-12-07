@@ -1,0 +1,85 @@
+"""The fit somafit reproduces: py-soma-x's ``PoseInversion`` with the settings of dataforge's SOMA-X step (upstream
+``tools/hand/mano2soma``). The reference of the accuracy band (``somafit.band``) and of the benchmark; it needs CUDA.
+
+SOMA-X's MANO identity backend takes the source's betas as the SOMA-X identity. Each posed MANO mesh, centred on its
+wrist, is carried onto SOMA's hand topology by the backend's barycentric interpolator, and ``PoseInversion`` recovers
+SOMA's joint rotations and root translation at ``FIT_LOD``; the fit is then posed again at ``LOD``. ``fit_error_mm`` is
+the median distance per vertex between the fitted mesh and the carried source mesh, without the vertices that have no
+MANO correspondence (the wrist cut).
+"""
+
+from pathlib import Path
+
+import numpy as np
+import torch
+from jaxtyping import Float32, Float64
+from numpy import ndarray
+from scipy.spatial.transform import Rotation
+from soma.fitting.pose_inversion import PoseInversion
+from torch import Tensor
+
+from somafit._static_tables import soma_layers
+from somafit.fitter import Fitted, Side
+
+FIT_BATCH: int = 1024
+"""Frames per PoseInversion call, as dataforge ran it."""
+
+
+class UpstreamFitter:
+    """MANO to SOMA-X for one side with py-soma-x itself: the fit at ``FIT_LOD``, the posed mesh at ``LOD``."""
+
+    def __init__(self, side: Side, *, mano_model: Path, soma_assets: Path, fix_left_shapedirs: bool, device: str = "cuda") -> None:
+        """Build both layers and the inversion for one side (arguments as ``somafit.HandFitter``'s)."""
+        self.device: torch.device = torch.device(device)
+        self.fit_layer, self.xlo = soma_layers(
+            side, mano_model=mano_model, soma_assets=soma_assets, fix_left_shapedirs=fix_left_shapedirs, device=device
+        )
+        self.inversion: PoseInversion = PoseInversion(self.fit_layer, low_lod=False)
+        excluded: object = self.fit_layer.excluded_vert_ids
+        self.excluded: Tensor = torch.as_tensor([] if excluded is None else excluded, dtype=torch.long, device=self.device)
+        """Fit-LOD vertices without a MANO correspondence (the wrist cut): the error median leaves them out."""
+
+    def fit(self, betas: Float32[ndarray, "c"], vertices: Float32[ndarray, "n 778 3"], wrist: Float32[ndarray, "n 3"]) -> Fitted:
+        """Fit SOMA-X to posed MANO hands that share one shape.
+
+        Args:
+            betas: Float32[ndarray, "c"] the MANO shape of every frame, as ``somafit.HandFitter.fit``'s.
+            vertices: Float32[ndarray, "n 778 3"] the posed MANO vertices per frame, world metres (``HandFitter.pose_mano``
+                gives the ones somafit fits).
+            wrist: Float32[ndarray, "n 3"] where MANO's wrist joint lands, world metres; the fit runs centred on it.
+        """
+        identity: Tensor = torch.as_tensor(betas[None], dtype=torch.float32, device=self.device)
+        matrices: list[Tensor] = []
+        translations: list[Float32[ndarray, "b 3"]] = []
+        errors: list[Float32[ndarray, "b"]] = []
+        with torch.no_grad():
+            self.inversion.prepare_identity(identity)
+            for start in range(0, len(vertices), FIT_BATCH):
+                centre: Tensor = torch.as_tensor(wrist[start : start + FIT_BATCH], device=self.device)
+                posed: Tensor = torch.as_tensor(vertices[start : start + FIT_BATCH], device=self.device)
+                target: Tensor = self.fit_layer.identity_model._to_soma_interp(posed - centre[:, None])
+                result: dict[str, Tensor] = self.inversion.fit(target, body_iters=0, finger_iters=0, full_iters=1, lie_iters=3)
+                matrices.append(result["rotations"].float())
+                translations.append((result["root_translation"] + centre).float().cpu().numpy())
+                per_vertex: Tensor = result["per_vertex_error"]
+                kept: Tensor = torch.ones(per_vertex.shape[1], dtype=torch.bool, device=self.device)
+                kept[self.excluded] = False
+                errors.append((per_vertex[:, kept].median(dim=1).values * 1000.0).float().cpu().numpy())
+            rotation_matrices: Tensor = torch.cat(matrices)
+            root_translation: Float32[ndarray, "n 3"] = np.concatenate(translations)
+            self.xlo.prepare_identity(identity.expand(len(vertices), -1))
+            posed_xlo: dict[str, Tensor] = self.xlo.pose(
+                rotation_matrices, pose2rot=False, absolute_pose=True, global_translation=torch.as_tensor(root_translation, device=self.device)
+            )
+            as_matrices: Float64[ndarray, "n j 3 3"] = rotation_matrices.double().cpu().numpy()
+            fitted_rotations: Float32[ndarray, "n j 3"] = (
+                Rotation.from_matrix(as_matrices.reshape(-1, 3, 3), assume_valid=True).as_rotvec().reshape(*as_matrices.shape[:2], 3).astype(np.float32)
+            )
+        return Fitted(
+            rotations=fitted_rotations,
+            root_translation=root_translation,
+            vertices=posed_xlo["vertices"].float().cpu().numpy(),
+            joints=posed_xlo["joints"].float().cpu().numpy(),
+            joint_rotations=posed_xlo["transforms"][..., :3, :3].float().cpu().numpy(),
+            fit_error_mm=np.concatenate(errors),
+        )

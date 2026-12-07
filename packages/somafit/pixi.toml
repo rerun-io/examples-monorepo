@@ -1,0 +1,8 @@
+[package]
+name = "somafit"
+version = "0.1.0"
+
+# rattler-build (recipe.yaml): the Mojo extension is built by its recipe script, then pip installs the package. Consumed
+# as a source dependency by outside repos and the somafit-pkg environment; the other environments install it editable.
+[package.build]
+backend = { name = "pixi-build-rattler-build", version = "*" }
