@@ -429,7 +429,8 @@ To bump, in one change:
 3. the Rust `rerun`/`re_*` crates to match exactly (matching that release's egui family):
    `packages/robocap-live`, `packages/slam-rs`, the gsplat custom viewer
    (`packages/gsplat-rust-renderer/crates/*/Cargo.toml`), the depth-video viewer
-   (`packages/depth-video-viewer/Cargo.toml`) and the canonical viewer (`packages/canonical-viewer/rust/Cargo.toml`,
+   (`packages/depth-video-viewer/Cargo.toml`, whose `[patch]` paths name the canonical checkout's `rerun-<tag>` and
+   `re_rav1d-<rev>` directories; `ci/tests/test_depth_video_patch_paths.py` checks them) and the canonical viewer (`packages/canonical-viewer/rust/Cargo.toml`,
    its `[patch]` paths, and `RERUN_TAG`/`RERUN_COMMIT` with regenerated patches in
    `canonical_viewer/apis/prepare_rerun.py`, and `rerun_version` in its conda `recipe/recipe.yaml`); re-lock their Cargo with
    `cargo update -p <crate>@<old>` for the re_* family, not a blanket update, or the viewer
@@ -464,6 +465,7 @@ release ships.
 
 - **kornia-staging patched CubeCL bootstrap** — run `pixi run -e kornia-staging --frozen kornia-staging-patch-deps` once per fresh checkout (also on macOS). Cargo's path override needs the prepared `packages/kornia-staging/target/patch/` tree; the Pixi Cargo tasks prepare it automatically. The bump runbook is beside `[patch.crates-io]` in the package's `Cargo.toml`.
 - **kornia-staging patched CubeCL offline test cache** — from `packages/kornia-staging`, run `pixi run -e kornia-staging --frozen cargo fetch --locked --manifest-path target/patch/cubecl-common-0.11.0-pre.3/Cargo.toml` and `pixi run -e kornia-staging --frozen cargo fetch --locked --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml` once per Cargo home before the CubeCL park and wgpu poll tests (also on macOS). The prepared crate resolves standalone; an offline `test-log` miss means this cache is incomplete.
+- **depth-video-viewer bare Cargo / rust-analyzer bootstrap** — run `pixi run -e canonical-viewer --frozen canonical-viewer-prepare` once per checkout first: the crate's `[patch]` sections build it against the patched Rerun checkout under `packages/canonical-viewer/target/patch/`.
 - **gsplat bare Cargo / rust-analyzer bootstrap** — activate a gsplat Pixi environment once per checkout to link the installed patched `brush-src` tree at `target/brush-src`; Cargo uses path overrides (bump runbook: `packages/gsplat-rust-renderer/Cargo.toml`).
 
 - **Never use pip** — all dependency management goes through Pixi

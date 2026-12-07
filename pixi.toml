@@ -2007,7 +2007,7 @@ description = "Log a Brush PLY and a hexel PLY side by side on one orbit camera 
 # ═══════════════════════════════════════════════════════════════════════════
 # depth-video-viewer — out-of-tree Rerun viewer that draws DepthVideoStream (AV1 10-bit depth)
 # ═══════════════════════════════════════════════════════════════════════════
-# Same pattern as the gsplat-rust-renderer viewer: the Rerun 0.44.0 tag's crates, no fork.
+# Same pattern as the gsplat-rust-renderer viewer, but built against the canonical viewer's patched Rerun 0.44.0 checkout.
 [feature.depth-video-viewer]
 platforms = ["linux-64", "linux-aarch64"]
 
