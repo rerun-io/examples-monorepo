@@ -49,7 +49,7 @@ without touching the rest (no re-transcode to fix box math):
 | layer | contents |
 |---|---|
 | `base` | recording properties (clock offsets, orientation, pose provenance, …) — queryable segment-table columns |
-| `calibration` | 60 Hz `world_T_rig`, per-camera pinholes, **lens distortion** (8-coefficient polynomials via simplecv components), stereo extrinsics |
+| `calibration` | 60 Hz `world_T_rig`, per-camera pinholes, **lens distortion** (Apple's polynomial fitted to OpenCV `brown_conrady` via simplecv components, ≤0.01 px; per frame for the wide camera, whose focal length moves with focus), stereo extrinsics |
 | `video_wide` / `video_ultrawide` | AV1 `VideoStream` at native resolution and framerate |
 | `arkit_depth` | low-resolution ARKit depth + confidence |
 | `imu` | 100 Hz accelerometer / gyroscope / fused attitude |

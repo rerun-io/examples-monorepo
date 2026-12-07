@@ -12,8 +12,10 @@ from simplecv.camera_parameters import Intrinsics as SimpleCVIntrinsics
 pytest.importorskip("depth_png", reason="the ingest CLI needs depth_png from the ingest environment")
 
 from arkitscenes_download.ingest.cli import _log_distortions  # noqa: E402
+from arkitscenes_download.ingest.distortion import FOCAL_POWERS_8  # noqa: E402
 from arkitscenes_download.ingest.metadata import CameraDistortion, decode_camera_distortions  # noqa: E402
-from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE  # noqa: E402
+from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE, PINHOLE_WIDE  # noqa: E402
+from arkitscenes_download.ingest.rig import Intrinsics  # noqa: E402
 
 
 @pytest.mark.golden
@@ -44,6 +46,7 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
         width=640,
         height=480,
     )
+    assert pinhole_intrinsics.k_matrix is not None
     rrd_path: Path = tmp_path / "calibration.rrd"
     with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
@@ -51,7 +54,9 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
             recording,
             [calibration],
             pinhole_intrinsics_by_camera={"ultrawide": pinhole_intrinsics},
+            intrinsics_by_camera={"ultrawide": Intrinsics(np.array([0.0, 0.1]), np.stack([pinhole_intrinsics.k_matrix] * 2).astype(np.float64))},
             quarter_turns=0,
+            epoch=0.0,
         )
 
     reader = RrdReader(rrd_path)
@@ -79,6 +84,56 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
     assert "distortion_source" not in component_names
     assert "distortion_temporal_sample_count" not in component_names
 
+
+
+@pytest.mark.golden
+def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_focal_length(tmp_path: Path) -> None:
+    """A camera whose focal length moves gets one coefficient row per pinhole row, scaled to keep Apple's pixel field."""
+    calibration = CameraDistortion(
+        camera_name="wide",
+        coefficients=np.array(
+            [-0.006214805, -1.441307, 0.27836037, 0.09604263, -0.012224674, -0.009917021, 0.002508059, -0.00016639195], dtype=np.float32
+        ),
+        inverse_coefficients=np.zeros(8, dtype=np.float32),
+        center_xy=np.array([2033.3779296875, 1505.815185546875]),
+        reference_dimensions_wh=np.array([4032.0, 3024.0]),
+        timestamp=0.0,
+        temporal_sample_count=3,
+    )
+    K_33: np.ndarray = np.array([[1593.8175, 0.0, 967.83], [0.0, 1593.8175, 716.826], [0.0, 0.0, 1.0]])
+    focal_ratios: np.ndarray = np.array([1.0, 1.02, 0.98])
+    matrices = np.stack([K_33 * np.array([[q, 1.0, 1.0], [1.0, q, 1.0], [1.0, 1.0, 1.0]]) for q in focal_ratios])
+    pinhole_intrinsics = SimpleCVIntrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=K_33, width=1920, height=1440)
+    rrd_path: Path = tmp_path / "calibration.rrd"
+    with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
+        recording.save(rrd_path)
+        _log_distortions(
+            recording,
+            [calibration],
+            pinhole_intrinsics_by_camera={"wide": pinhole_intrinsics},
+            intrinsics_by_camera={"wide": Intrinsics(np.array([5.0, 5.1, 5.2]), matrices)},
+            quarter_turns=0,
+            epoch=5.0,
+        )
+
+    static_values: dict[str, object] = {}
+    rows: list[list[float]] = []
+    for chunk in RrdReader(rrd_path).stream():
+        if str(chunk.entity_path) != f"/{PINHOLE_WIDE}":
+            continue
+        batch = chunk.to_record_batch()
+        if "simplecv.components.DistortionModel" in batch.schema.names:
+            assert chunk.is_static
+            static_values["model"] = batch.column("simplecv.components.DistortionModel").to_pylist()[0][0]
+        if "simplecv.components.DistortionCoefficients" in batch.schema.names:
+            assert not chunk.is_static
+            rows += [cell[0] for cell in batch.column("simplecv.components.DistortionCoefficients").to_pylist()]
+
+    assert static_values["model"] == "brown_conrady"
+    coefficients_n14: np.ndarray = np.asarray(rows, dtype=np.float64)
+    assert coefficients_n14.shape == (3, 14)
+    np.testing.assert_allclose(coefficients_n14[:, :8], coefficients_n14[0, :8] * focal_ratios[:, None] ** FOCAL_POWERS_8, rtol=1e-5)
+    np.testing.assert_array_equal(coefficients_n14[:, 8:], 0.0)
 
 class CameraDistortionTest(unittest.TestCase):
     """Validate real ARKit calibration payloads."""

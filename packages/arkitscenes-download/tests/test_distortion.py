@@ -1,11 +1,12 @@
 """Behavior checks for Apple distortion evaluation and standard-model fitting."""
 
+import cv2
 import numpy as np
 import pytest
-from jaxtyping import Float32
+from jaxtyping import Float32, Float64
 from numpy import ndarray
 
-from arkitscenes_download.ingest.distortion import AppleRadialPolynomial, OpenCVRationalFit, opencv_rational_from_apple
+from arkitscenes_download.ingest.distortion import AppleRadialPolynomial, OpenCVRationalFit, focal_scaled_coefficients, opencv_rational_from_apple
 
 REAL_ULTRAWIDE_COEFFICIENTS_8: Float32[ndarray, "8"] = np.array(
     [-0.08353952, -6.350463, 5.248554, -1.9897834, 0.5831521, -0.10259675, 0.009266047, -0.0003309832],
@@ -95,3 +96,46 @@ def test_opencv_rational_fit_rejects_a_non_invertible_calibration() -> None:
             (3680, 2760),
             (640, 480),
         )
+
+
+@pytest.mark.golden
+def test_focal_scaled_fit_keeps_apple_pixel_field_when_focus_changes_the_focal_length() -> None:
+    """Segment 47670311's wide focal length moves -1.8..+2.4 % with focus while Apple's field stays fixed in pixels.
+
+    The frame-0 fit, paired with another frame's K, drifts up to ~1 px at the corners; scaled to that focal length it
+    stays within the fit's own residual.
+    """
+    coefficients_8: Float32[ndarray, "8"] = np.array(
+        [-0.006214805, -1.441307, 0.27836037, 0.09604263, -0.012224674, -0.009917021, 0.002508059, -0.00016639195],
+        dtype=np.float32,
+    )
+    center_reference_xy: Float64[ndarray, "2"] = np.array([2033.3779296875, 1505.815185546875])
+    K_33: Float64[ndarray, "3 3"] = np.array([[1593.8175, 0.0, 967.83], [0.0, 1593.8175, 716.826], [0.0, 0.0, 1.0]])
+    fit: OpenCVRationalFit = opencv_rational_from_apple(K_33, coefficients_8, center_reference_xy, (4032, 3024), (1920, 1440))
+    d = fit.distortion
+    fitted_8: Float64[ndarray, "8"] = np.array([d.k1, d.k2, d.p1, d.p2, d.k3, d.k4, d.k5, d.k6])
+
+    # Apple's exact distorted->rectified pixel field (radius normalized by the farthest reference corner).
+    model: AppleRadialPolynomial = AppleRadialPolynomial(coefficients_8)
+    reference_per_native: float = 4032 / 1920
+    center_native_xy: Float64[ndarray, "2"] = center_reference_xy / reference_per_native
+    corners_42: Float64[ndarray, "4 2"] = np.array([[0.0, 0.0], [4032.0, 0.0], [0.0, 3024.0], [4032.0, 3024.0]])
+    radius_max: float = float(np.max(np.linalg.norm(corners_42 - center_reference_xy, axis=1)))
+    x_hw, y_hw = np.meshgrid(np.arange(0.0, 1920.0, 16.0), np.arange(0.0, 1440.0, 16.0))
+    distorted_n2: Float64[ndarray, "n 2"] = np.stack([x_hw.ravel(), y_hw.ravel()], axis=1)
+    delta_n2: Float64[ndarray, "n 2"] = (distorted_n2 - center_native_xy) * reference_per_native
+    radii_n: Float64[ndarray, "n"] = np.linalg.norm(delta_n2, axis=1)
+    rectified_radii_n = np.asarray(model.distorted_to_rectified_radius((radii_n / radius_max).astype(np.float32)), dtype=np.float64) * radius_max
+    scale_n = np.divide(rectified_radii_n, radii_n, out=np.ones_like(radii_n), where=radii_n > 0.0)
+    apple_rectified_n2: Float64[ndarray, "n 2"] = center_native_xy + delta_n2 * scale_n[:, None] / reference_per_native
+
+    def max_error_px(coefficients: Float64[ndarray, "8"], focal_ratio: float) -> float:
+        K_frame_33: Float64[ndarray, "3 3"] = K_33 * np.array([[focal_ratio, 1.0, 1.0], [1.0, focal_ratio, 1.0], [1.0, 1.0, 1.0]])
+        rectified_n2 = cv2.undistortPoints(distorted_n2.reshape(-1, 1, 2), K_frame_33, coefficients, P=K_frame_33).reshape(-1, 2)  # pyrefly: ignore  # no-matching-overload
+        return float(np.max(np.linalg.norm(rectified_n2 - apple_rectified_n2, axis=1)))
+
+    focal_ratios_n: Float64[ndarray, "n=2"] = np.array([0.9821372, 1.0238202])
+    scaled_n8: Float32[ndarray, "n=2 8"] = focal_scaled_coefficients(fitted_8.astype(np.float32), focal_ratios_n)
+    for focal_ratio, scaled_8 in zip(focal_ratios_n, scaled_n8, strict=True):
+        assert max_error_px(fitted_8, float(focal_ratio)) > 0.5
+        assert max_error_px(scaled_8.astype(np.float64), float(focal_ratio)) < 0.02
