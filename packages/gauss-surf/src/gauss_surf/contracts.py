@@ -2,7 +2,7 @@
 
 from typing import Final, Literal, TypeAlias
 
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     CAM_ULTRAWIDE,
     DEPTH_PROMPTDA,
     FRAME_SELECTION_ULTRAWIDE,

@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     DEPTH_ULTRAWIDE_RECT,
     NORMALS_ULTRAWIDE_RECT,
     RGB_ULTRAWIDE_RECT,

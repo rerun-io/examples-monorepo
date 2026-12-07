@@ -43,7 +43,7 @@ def test_training_renderer_defaults_to_accepted_two_call_path() -> None:
     """Fused training needs an explicit quality-round opt-in."""
     config = Config(video_id="segment")
 
-    assert config.dataset_name == "arkitscenes-v2"
+    assert config.dataset_name == "dataforge-arkitscenes"
     assert config.bundle_dir is None
     assert config.timestamp == "run"
     assert (config.splat_output_dir, config.depth_output_dir, config.triage_output_dir) == (

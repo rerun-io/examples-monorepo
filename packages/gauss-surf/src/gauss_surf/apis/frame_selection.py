@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
     FRAME_SELECTION_ULTRAWIDE,
     FRAME_SELECTION_WIDE,
     SHARPNESS_ULTRAWIDE,
@@ -16,11 +17,11 @@ from arkitscenes_download.ingest.paths import (
     VIDEO_ULTRAWIDE,
     VIDEO_WIDE,
 )
-from arkitscenes_download.ingest.recording import atomic_recording
 from einops import rearrange
 from jaxtyping import Float32, UInt8
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry
+from simplecv.catalog_layers import atomic_recording
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
 from torch import Tensor
 
@@ -166,7 +167,7 @@ def process_segment(dataset: DatasetEntry, config: Config, video_id: str, rrd_pa
         raise RuntimeError(f"segment {video_id} rejected: {wide_result.rejection_reason}; no layer written")
 
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_recording(rrd_path, video_id, send_properties=False) as recording:
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=video_id, send_properties=False) as recording:
         _send_camera_columns(recording, SHARPNESS_WIDE, FRAME_SELECTION_WIDE, wide_result)
         _send_camera_columns(recording, SHARPNESS_ULTRAWIDE, FRAME_SELECTION_ULTRAWIDE, ultrawide_result)
     return f"{len(wide_result.chosen_indices)} wide + {len(ultrawide_result.chosen_indices)} ultrawide chosen"

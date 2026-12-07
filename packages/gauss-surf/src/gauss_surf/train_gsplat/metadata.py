@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     PINHOLE_ULTRAWIDE_RECT,
     PROMPTDA_MESH,
     SHARPNESS_ULTRAWIDE,

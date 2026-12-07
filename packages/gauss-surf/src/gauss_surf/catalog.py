@@ -9,9 +9,9 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import torch
-from arkitscenes_download.ingest.cells import component_instance as _single_instance  # noqa: F401  # re-exported
-from arkitscenes_download.ingest.paths import TIMELINE
-from arkitscenes_download.ingest.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
+from arkitscenes_download.cells import component_instance as _single_instance  # noqa: F401  # re-exported
+from arkitscenes_download.paths import CATALOG_NAME, TIMELINE
+from arkitscenes_download.timestamps import TimedeltaNs, match_exact_timestamps, table_timestamps  # noqa: F401  # re-exported
 from datafusion import col
 from jaxtyping import Float32, Int64, UInt8
 from numpy import ndarray
@@ -24,8 +24,8 @@ BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].B
 
 DEFAULT_CATALOG_URL: str = "rerun+http://127.0.0.1:51236"
 """Development catalog server URL for gauss-surf."""
-DEFAULT_DATASET_NAME: str = "arkitscenes-v2"
-"""Development ARKitScenes dataset used by the staged gauss-surf pipeline."""
+DEFAULT_DATASET_NAME: str = CATALOG_NAME
+"""The dataforge ARKitScenes dataset name, used for the development catalog of the staged gauss-surf pipeline."""
 
 def _matrix_from_cell(value: Any, component_name: str) -> Float32[ndarray, "3 3"]:
     """Decode one column-major Rerun 3x3 matrix cell."""

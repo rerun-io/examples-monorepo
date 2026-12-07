@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 import depth_png
 import numpy as np
 import torch
-from arkitscenes_download.ingest.depth import ArkitDepthConfidence
+from arkitscenes_download.paths import ArkitDepthConfidence
 from jaxtyping import Bool, Float32, Int32, UInt8, UInt16
 from numpy import ndarray
 from torch import Tensor
