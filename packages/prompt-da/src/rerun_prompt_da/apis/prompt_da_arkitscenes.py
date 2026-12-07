@@ -144,6 +144,8 @@ class PromptDADepthVideo:
 
     recording: rr.RecordingStream
     """PromptDA layer recording stream."""
+    entity: str = DEPTH_PROMPTDA
+    """Entity of the depth stream (the raw-.mov tool writes its own layer's)."""
     times_ns: list[int] = field(default_factory=list)
     """``video_time`` of each pending frame, in nanoseconds."""
     codes: list[UInt16[ndarray, "h w"]] = field(default_factory=list)
@@ -164,7 +166,7 @@ class PromptDADepthVideo:
             return
         log_depth_video(
             self.recording,
-            DEPTH_PROMPTDA,
+            self.entity,
             encode_depth_av1(self.codes, qp=DEPTH_QP, gop=DEPTH_GOP),
             times_ns=np.asarray(self.times_ns, dtype=np.int64),
             frame_indices=None,

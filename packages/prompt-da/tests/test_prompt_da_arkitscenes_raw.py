@@ -45,6 +45,7 @@ def test_a_catalog_segment_id_finds_apples_folder_and_mov(tmp_path: Path) -> Non
     (folder / "42899799.mov").touch()
     sequence_dir = raw_sequence_dir(tmp_path, "arkitscenes__42899799")
     assert sequence_dir == folder
+    assert sequence_dir is not None
     assert raw_mov_path(sequence_dir).is_file()
 
 
@@ -75,7 +76,6 @@ def test_catalog_depth_rotation_reverses_unbaking() -> None:
 
 import threading  # noqa: E402
 
-import pyarrow as pa  # noqa: E402
 import rerun as rr  # noqa: E402
 import torch  # noqa: E402
 import torch.nn.functional as F  # noqa: E402
@@ -84,10 +84,10 @@ from dataforge.datasets.arkitscenes_rig import Trajectory  # noqa: E402
 from hypothesis import HealthCheck, given, settings  # noqa: E402
 from hypothesis import strategies as st  # noqa: E402
 from monopriors.models.depth_completion.prompt_da import PromptDAPredictor  # noqa: E402
-from rerun.chunk import RrdReader  # noqa: E402
 from scipy.spatial.transform import Rotation  # noqa: E402
 from trtkit import RuntimeSpec, TensorSpec  # noqa: E402
 
+from rerun_prompt_da.apis.prompt_da_arkitscenes import PromptDADepthVideo  # noqa: E402
 from rerun_prompt_da.apis.prompt_da_arkitscenes_raw import (  # noqa: E402
     DEPTH_PROMPTDA_RAW,
     BatchLoader,
@@ -189,60 +189,56 @@ def _synthetic_loader_factory(seed: int, unpaired: frozenset[int]) -> "Callable[
     return make_loader
 
 
-def _logged_depth(rrd_path: Path) -> list[tuple[int, bytes]]:
-    """Return (video time in ns, PNG bytes) of every logged depth image, in log order."""
-    reader: RrdReader = RrdReader(rrd_path)
-    logged: list[tuple[int, bytes]] = []
-    for chunk in reader.stream(store=reader.recordings()[0]).to_chunks():
-        if str(chunk.entity_path) != f"/{DEPTH_PROMPTDA_RAW}":
-            continue
-        batch: pa.RecordBatch = chunk.to_record_batch()
-        times: list[int] = batch.column("video_time").cast(pa.int64()).to_pylist()
-        blobs: pa.Array = batch.column("EncodedDepthImage:blob").flatten()
-        logged.extend((time_ns, blob.values.to_numpy(zero_copy_only=False).tobytes()) for time_ns, blob in zip(times, blobs, strict=True))
-    return logged
+class _RecordingDepthVideo(PromptDADepthVideo):
+    """The production depth stream's interface, keeping every frame it is handed (in ``times_ns`` and, as millimetres,
+    ``codes``) instead of encoding it, so no GPU is needed."""
+
+    def add(self, timestamp_ns: int, predicted_depth_hw: np.ndarray) -> None:
+        """Record the frame and its time."""
+        self.times_ns.append(timestamp_ns)
+        self.codes.append(predicted_depth_hw.copy())
+
+    def flush(self) -> None:
+        """Keep the recorded frames."""
 
 
-def _convert(tmp_path: Path, name: str, pipelined: bool, seed: int, quarter_turns: int, unpaired: frozenset[int]) -> tuple[list[tuple[int, bytes]], _RecordingFuser, int]:
-    """Run convert_frames over 3 chunks of 3 frames in one mode; return logged depth, the fuser, and the inferred count."""
+def _convert(pipelined: bool, seed: int, quarter_turns: int, unpaired: frozenset[int]) -> tuple[_RecordingDepthVideo, _RecordingFuser, int]:
+    """Run convert_frames over 3 chunks of 3 frames in one mode; return the depth stream, the fuser, and the inferred count."""
     frames: int = 12
     wide_drop: int = 2
     chunks: list[list[int]] = [list(range(wide_drop + start, min(frames, wide_drop + start + 3))) for start in range(0, 9, 3)]
-    config = PDAArkitScenesRawConfig(pipelined=pipelined, batch_size=3, encode_workers=3, prefetch_batches=1)
+    config = PDAArkitScenesRawConfig(pipelined=pipelined, batch_size=3, prefetch_batches=1)
     fuser = _RecordingFuser()
-    rrd_path: Path = tmp_path / f"{name}.rrd"
-    with rr.RecordingStream("arkitscenes", recording_id=name, send_properties=False) as recording:
-        recording.save(rrd_path)
-        stats = convert_frames(
-            chunks,
-            _synthetic_loader_factory(seed, unpaired),
-            PromptDAPredictor(runtime=_ImageAwareRuntime()),
-            _synthetic_segment(seed, quarter_turns, frames, wide_drop),
-            fuser,
-            recording,
-            config,
-            compute_device="cpu",
-        )
-    return _logged_depth(rrd_path), fuser, stats.inferred_frames
+    depth_video = _RecordingDepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW)
+    stats = convert_frames(
+        chunks,
+        _synthetic_loader_factory(seed, unpaired),
+        PromptDAPredictor(runtime=_ImageAwareRuntime()),
+        _synthetic_segment(seed, quarter_turns, frames, wide_drop),
+        fuser,
+        depth_video,
+        config,
+        compute_device="cpu",
+    )
+    return depth_video, fuser, stats.inferred_frames
 
 
-@settings(max_examples=4, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
+@settings(max_examples=4, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     seed=st.integers(0, 2**16),
     quarter_turns=st.integers(0, 3),
     unpaired=st.frozensets(st.integers(2, 10), max_size=4),
 )
-def test_pipelined_conversion_logs_and_fuses_exactly_what_the_serial_one_does(
-    tmp_path_factory: pytest.TempPathFactory, seed: int, quarter_turns: int, unpaired: frozenset[int]
-) -> None:
-    """Same depth PNG bytes at the same times in the same order and the same fusion inputs in the same order."""
-    tmp_path: Path = tmp_path_factory.mktemp("convert")
-    serial_depth, serial_fuser, serial_count = _convert(tmp_path, "serial", False, seed, quarter_turns, unpaired)
-    piped_depth, piped_fuser, piped_count = _convert(tmp_path, "pipelined", True, seed, quarter_turns, unpaired)
+def test_pipelined_conversion_logs_and_fuses_exactly_what_the_serial_one_does(seed: int, quarter_turns: int, unpaired: frozenset[int]) -> None:
+    """Same depth at the same times in the same order and the same fusion inputs in the same order."""
+    serial_depth, serial_fuser, serial_count = _convert(False, seed, quarter_turns, unpaired)
+    piped_depth, piped_fuser, piped_count = _convert(True, seed, quarter_turns, unpaired)
 
     expected_frames: int = 9 - len(unpaired & set(range(2, 11)))
-    assert serial_count == piped_count == expected_frames == len(serial_depth)
-    assert piped_depth == serial_depth
+    assert serial_count == piped_count == expected_frames == len(serial_depth.codes)
+    assert piped_depth.times_ns == serial_depth.times_ns
+    for piped_hw, serial_hw in zip(piped_depth.codes, serial_depth.codes, strict=True):
+        assert_array_equal(piped_hw, serial_hw)
     assert len(piped_fuser.inputs) == len(serial_fuser.inputs) == expected_frames
     for piped_frame, serial_frame in zip(piped_fuser.inputs, serial_fuser.inputs, strict=True):
         for piped_array, serial_array in zip(piped_frame, serial_frame, strict=True):
@@ -251,15 +247,13 @@ def test_pipelined_conversion_logs_and_fuses_exactly_what_the_serial_one_does(
     assert len(piped_fuser.threads) <= 1
 
 
-def test_logged_depth_is_the_prediction_in_catalog_orientation(tmp_path: Path) -> None:
-    """The pipelined mode rotates on the device: a portrait capture must log a 1920x1440 PNG of the landscape prediction."""
-    import depth_png
+def test_logged_depth_is_the_prediction_in_catalog_orientation() -> None:
+    """The pipelined mode rotates on the device: a portrait capture must log a 1920x1440 frame of the landscape prediction."""
+    rotated, _, _ = _convert(True, seed=1, quarter_turns=1, unpaired=frozenset())
+    landscape, _, _ = _convert(True, seed=1, quarter_turns=0, unpaired=frozenset())
 
-    depth, _, _ = _convert(tmp_path, "rotated", True, seed=1, quarter_turns=1, unpaired=frozenset())
-    landscape, _, _ = _convert(tmp_path, "landscape", True, seed=1, quarter_turns=0, unpaired=frozenset())
-
-    rotated_hw: np.ndarray = depth_png.decode(depth[0][1])
-    landscape_hw: np.ndarray = depth_png.decode(landscape[0][1])
+    rotated_hw: np.ndarray = rotated.codes[0]
+    landscape_hw: np.ndarray = landscape.codes[0]
     assert landscape_hw.shape == (1440, 1920)
     assert_array_equal(rotated_hw, np.rot90(landscape_hw, 1))
 
@@ -302,3 +296,87 @@ def test_fast_path_batch_outputs_rotation_shape_and_range(quarter_turns: int, ba
     for frame in range(batch):
         assert int(landscape_mm[frame].min()) >= int(network_mm[frame].min()) - 1
         assert int(landscape_mm[frame].max()) <= int(network_mm[frame].max()) + 1
+
+
+# --- the depth video the raw layer writes --------------------------------------------------------------------------
+
+_HALF_STEP_MM: float = 3.0
+"""Half of the layer's 6 mm code step: the most a code can move a depth before the codec."""
+_LAST_CODE_MM: int = 1023 * 6
+"""Depth of the top code; deeper depth saturates there."""
+_FLOAT32_MM: float = 1e-3
+"""Rounding of the reader's float32 metres (code / meter), in millimetres."""
+
+
+def _stored_depth_mm(depth_mm_hw: np.ndarray) -> np.ndarray:
+    """Depth as a reader of the raw layer gets it before the codec: the codes the layer queues, divided by the meter it writes."""
+    from arkitscenes_download.paths import DEPTH_METER
+    from simplecv.depth_video import depth_meters
+
+    depth_video = PromptDADepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW)
+    depth_video.add(0, depth_mm_hw)
+    return depth_meters(depth_video.codes[0], DEPTH_METER) * np.float32(1000.0)
+
+
+@settings(max_examples=50, deadline=None)
+@given(depth_mm=st.lists(st.integers(1, _LAST_CODE_MM + 3), min_size=1, max_size=64))
+def test_depth_in_range_survives_the_codes_within_half_a_step(depth_mm: list[int]) -> None:
+    """Every depth up to the top code reads back within 3 mm (half the 6 mm step) through the meter the layer writes."""
+    depth_hw: np.ndarray = np.asarray(depth_mm, dtype=np.uint16).reshape(1, -1)
+    assert np.abs(_stored_depth_mm(depth_hw) - depth_hw).max() <= _HALF_STEP_MM + _FLOAT32_MM
+
+
+def test_no_depth_stays_no_depth() -> None:
+    """Zero is the layer's hole: it reads back as zero, and every depth of 4 mm or more reads back as depth."""
+    depth_hw: np.ndarray = np.arange(0, 7000, dtype=np.uint16).reshape(1, -1)
+    stored_hw: np.ndarray = _stored_depth_mm(depth_hw)
+    assert stored_hw[0, 0] == 0.0
+    assert (stored_hw[0, 4:] > 0.0).all()
+
+
+@settings(max_examples=25, deadline=None)
+@given(depth_mm=st.lists(st.integers(_LAST_CODE_MM + 4, 65535), min_size=1, max_size=64))
+def test_depth_beyond_the_top_code_saturates_there(depth_mm: list[int]) -> None:
+    """Depth past 6.138 m is stored as the top code (saturation), never as a hole or a wrapped small depth."""
+    stored_hw: np.ndarray = _stored_depth_mm(np.asarray(depth_mm, dtype=np.uint16).reshape(1, -1))
+    assert np.abs(stored_hw - _LAST_CODE_MM).max() <= _FLOAT32_MM
+
+
+def _room_depth_mm(frame: int) -> np.ndarray:
+    """A 1920x1440 (portrait) depth of a slanted wall 1.5-3.5 m away with a box 0.8 m in front of it, drifting per frame."""
+    y, x = np.mgrid[0:1920, 0:1440].astype(np.float32)
+    depth_mm: np.ndarray = 1500.0 + 1.0 * x + 0.3 * y + 15.0 * frame
+    box: np.ndarray = (np.abs(x - 600.0 - 8.0 * frame) < 250.0) & (np.abs(y - 900.0) < 300.0)
+    depth_mm[box] -= 800.0
+    return np.rint(depth_mm).astype(np.uint16)
+
+
+@pytest.mark.integration
+def test_written_depth_video_decodes_back_to_the_depth_it_was_handed(tmp_path: Path) -> None:
+    """The raw layer's AV1 stream decodes to the depth convert_frames hands it (the unit tests above prove what that is):
+    same times, error within the code step plus the codec's: median <= 3 mm, p99 <= 7 mm (against the old PNG layer on
+    capture 47670311 the AV1 output measured median 2 / p99 7 mm for a 336x448 student's depth and 2 / 9 mm for ViT-L's)."""
+    from simplecv.depth_video import depth_meters, iter_depth_codes, read_depth_video
+    from simplecv.nvenc import require_av1_nvenc, resolve_ffmpeg
+
+    try:
+        require_av1_nvenc(resolve_ffmpeg())
+    except (FileNotFoundError, RuntimeError) as error:
+        pytest.skip(f"no av1_nvenc ffmpeg: {error}")
+
+    times_ns: list[int] = [100_000_000 * frame + 7 for frame in range(23)]  # more than two GOPs of 10
+    frames_mm: list[np.ndarray] = [_room_depth_mm(frame) for frame in range(len(times_ns))]
+    rrd_path: Path = tmp_path / "promptda_raw.rrd"
+    with rr.RecordingStream("arkitscenes", recording_id="av1", send_properties=False) as recording:
+        recording.save(rrd_path)
+        depth_video = PromptDADepthVideo(recording, entity=DEPTH_PROMPTDA_RAW)
+        for time_ns, depth_hw in zip(times_ns, frames_mm, strict=True):
+            depth_video.add(time_ns, depth_hw)
+        depth_video.flush()
+
+    written = read_depth_video(rrd_path, DEPTH_PROMPTDA_RAW)
+    decoded_mm: np.ndarray = np.stack([depth_meters(codes, written.meter) for codes in iter_depth_codes(written.samples)]) * np.float32(1000.0)
+    assert written.times_ns.tolist() == times_ns
+    assert decoded_mm.shape == (len(times_ns), 1920, 1440)
+    error_mm: np.ndarray = np.abs(decoded_mm - np.stack(frames_mm).astype(np.float32))
+    assert np.median(error_mm) <= 3.0 and np.percentile(error_mm, 99) <= 7.0, (np.median(error_mm), np.percentile(error_mm, 99))
