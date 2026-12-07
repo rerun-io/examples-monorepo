@@ -45,6 +45,8 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
     # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
     "patches/rerun-0.44.0-headless-render-every-step.patch",
+    # Extension visualizers attach stock pickable rects (2D hover readout, click selection, bounds); depth-video uses it.
+    "patches/re_view_spatial-0.44.0-pickable-rect-exports.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (

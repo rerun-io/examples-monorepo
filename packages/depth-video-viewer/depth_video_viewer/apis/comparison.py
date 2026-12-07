@@ -31,7 +31,6 @@ from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 RAW = "depth_raw_mm"
 VIDEO = "depth_video"
-BOUNDS = "image_bounds"
 CODES_PNG = "depth_codes_png"
 ERROR = "error_video_mm"
 EYE = rrb.EyeControls3D(position=[0.0, -0.25, -0.35], look_target=[0.0, 0.0, 0.45], eye_up=[0.0, -1.0, 0.0])
@@ -162,28 +161,24 @@ def main(config: Config) -> None:
     for stat, values in (("max", error_max), ("p99", error_p99)):
         rr.send_columns(f"/errors/video/{stat}", indexes=index, columns=rr.Scalars.columns(scalars=values), recording=rec)
 
-    # A transparent box over the image gives the 2D views bounds: the out-of-tree visualizer cannot add them, and a view
-    # with no bounds draws "No data available." over the video.
-    rr.log(f"{pinhole}/{BOUNDS}", rr.Boxes2D(mins=[0, 0], sizes=[w, h], colors=[[0, 0, 0, 0]]), static=True, recording=rec)
-    rec.send_blueprint(three_way_blueprint(pinhole, (w, h), variants, float(error_max.max()), config.error_range_mm))
+    rec.send_blueprint(three_way_blueprint(pinhole, variants, float(error_max.max()), config.error_range_mm))
     rec.flush()
     sizes = ", ".join(f"{v.entity} {v.kb_per_frame:.1f}" for v in variants)
     print(f"{n} frames {w}x{h}, unit {unit:.4f} mm (meter {meter:.2f}), kB/frame: {sizes}; video error max {error_max.max():.3f} mm, "
           f"p99 max {error_p99.max():.3f} mm -> {config.output}")  # fmt: skip
 
 
-def three_way_blueprint(pinhole: str, size: tuple[int, int], variants: list[Variant], error_max: float, error_range_mm: float) -> rrb.Blueprint:
+def three_way_blueprint(pinhole: str, variants: list[Variant], error_max: float, error_range_mm: float) -> rrb.Blueprint:
     """The variants in 2D, the same as 3D clouds from one eye, then the video error map and the error plot."""
     camera = pinhole.rsplit("/", 1)[0]
-    bounds = rrb.VisualBounds2D(x_range=[0.0, size[0]], y_range=[0.0, size[1]])
-    not_in_3d = [v.entity for v in variants] + [CODES_PNG, ERROR, BOUNDS]
+    not_in_3d = [v.entity for v in variants] + [CODES_PNG, ERROR]
     views_2d, views_3d = [], []
     for v in variants:
         name = f"{v.label}: {v.kb_per_frame:.1f} kB/frame, {v.error}"
-        views_2d.append(rrb.Spatial2DView(name=name, origin=pinhole, contents=[f"$origin/{BOUNDS}", f"$origin/{v.entity}"], visual_bounds=bounds))
+        views_2d.append(rrb.Spatial2DView(name=name, origin=pinhole, contents=[f"$origin/{v.entity}"]))
         hidden = [f"- {pinhole}/{other}" for other in not_in_3d if other != v.entity]
         views_3d.append(rrb.Spatial3DView(name=name, origin=camera, contents=["$origin/**", *hidden], eye_controls=EYE, background=[20, 20, 24]))
     error_map = rrb.Spatial2DView(name=f"|video - raw| mm, 0-{error_range_mm:g} mm inferno: max {error_max:.2f} mm", origin=pinhole,
-                                  contents=[f"$origin/{BOUNDS}", f"$origin/{ERROR}"], visual_bounds=bounds)  # fmt: skip
+                                  contents=[f"$origin/{ERROR}"])  # fmt: skip
     plot = rrb.TimeSeriesView(name="Video error per frame (mm): max and p99", origin="/errors")
     return rrb.Blueprint(rrb.Vertical(rrb.Horizontal(*views_2d), rrb.Horizontal(*views_3d), rrb.Horizontal(error_map, plot)), collapse_panels=True)
