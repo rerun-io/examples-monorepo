@@ -7,7 +7,7 @@ from typing import Literal, TypeAlias
 
 import torch
 from jaxtyping import Float32, UInt8
-from torch import Tensor
+from torch import Tensor, nn
 from trtkit import (
     BackendConfig,
     TensorRtBackendConfig,
@@ -28,6 +28,7 @@ from monopriors.models.depth_completion.base_completion_depth import (
 )
 
 ModelType: TypeAlias = Literal["large", "small", "small-transparent"]
+EncoderName: TypeAlias = Literal["vitl", "vits"]
 
 NAME_TO_HFNAME: dict[ModelType, str] = {
     "large": "depth-anything/prompt-depth-anything-vitl",
@@ -35,8 +36,37 @@ NAME_TO_HFNAME: dict[ModelType, str] = {
     "small-transparent": "depth-anything/prompt-depth-anything-vits-transparent",
 }
 
+MODEL_TYPE_ENCODER: dict[ModelType, EncoderName] = {
+    "large": "vitl",
+    "small": "vits",
+    "small-transparent": "vits",
+}
+"""DINOv2 backbone each checkpoint variant was trained with; the upstream loader does not infer it."""
+
 DEFAULT_PROMPTDA_CACHE_DIR: Path = Path(os.environ.get("PROMPTDA_TRT_CACHE", "~/.cache/prompt-da")).expanduser()
 """Cache root for portable PromptDA ONNX graphs and machine-local engines."""
+
+
+def promptda_checkpoint_path(model_type: ModelType) -> Path:
+    """Return the cached Hugging Face download of ``model_type``'s checkpoint file."""
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(repo_id=NAME_TO_HFNAME[model_type], repo_type="model", filename="model.ckpt"))
+
+
+def load_promptda_network(model_type: ModelType, checkpoint_path: Path) -> nn.Module:
+    """Build the PromptDA network of ``model_type`` on the CPU and load its weights.
+
+    Args:
+        model_type: Checkpoint variant; selects the DINOv2 backbone (ViT-L or ViT-S).
+        checkpoint_path: Upstream-format checkpoint file (``{"state_dict": {"pipeline.<key>": ...}}``).
+
+    Returns:
+        The network in eval mode; loading fails on any missing or mis-shaped weight.
+    """
+    from monopriors.third_party.promptda.promptda import PromptDA
+
+    return PromptDA(encoder=MODEL_TYPE_ENCODER[model_type], ckpt_path=str(checkpoint_path)).eval()
 
 
 def ensure_multiple_of(x: float, multiple_of: int = 14) -> int:
@@ -89,9 +119,7 @@ class PromptDAConfig:
         prompt_spec = TensorSpec(PROMPT_INPUT_NAME, (1, *PROMPT_DEPTH_HW), torch.float32)
         depth_spec = TensorSpec(DEPTH_OUTPUT_NAME, (1, *image_hw), torch.float32)
         if isinstance(self.backend, TorchBackendConfig):
-            from monopriors.third_party.promptda.promptda import PromptDA
-
-            model = PromptDA.from_pretrained(NAME_TO_HFNAME[self.model_type]).to("cuda").eval()
+            model: nn.Module = load_promptda_network(self.model_type, promptda_checkpoint_path(self.model_type)).to("cuda")
             runtime: TensorRuntime = TorchRuntime(
                 model,
                 input_specs=(image_spec, prompt_spec),
@@ -181,6 +209,8 @@ class PromptDATorchPredictor(PromptDAPredictor):
 
 __all__ = (
     "DEFAULT_PROMPTDA_CACHE_DIR",
+    "MODEL_TYPE_ENCODER",
+    "EncoderName",
     "ModelType",
     "NAME_TO_HFNAME",
     "PromptDAConfig",
@@ -188,6 +218,8 @@ __all__ = (
     "PromptDATorchPredictor",
     "PromptDATrtPredictor",
     "ensure_multiple_of",
+    "load_promptda_network",
     "network_image_hw",
     "preprocess_batch",
+    "promptda_checkpoint_path",
 )
