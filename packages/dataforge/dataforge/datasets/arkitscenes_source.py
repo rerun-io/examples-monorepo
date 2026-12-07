@@ -117,6 +117,8 @@ class Capture:
     """Uptime of each frame the wide video keeps, the first snapped onto the epoch (``frame_index`` counts these)."""
     ultrawide_drop: int
     """Leading ultrawide packets before the epoch."""
+    ultrawide_frame_times_s: Float64[ndarray, "u"]
+    """Uptime of each frame the ultrawide video keeps, the first snapped onto the epoch."""
     quarter_turns: int
     """Counter-clockwise quarter turns baked into every image, from measured gravity."""
     orientation_ambiguous: bool
@@ -210,8 +212,9 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
     wide_source_times: Float64[ndarray, "w"] = track_packet_times(mov_path, 0) + alignment.offset_seconds
     ultrawide_source_times: Float64[ndarray, "u"] = track_packet_times(mov_path, 2) + alignment.ultrawide_offset_seconds
     epoch, wide_drop, ultrawide_drop = shared_epoch(wide_source_times, ultrawide_source_times)
-    # The frames the wide video keeps: the hidden negative-PTS pre-roll never decodes (``arkitscenes_mov.prepare_video_track``).
+    # The frames each video keeps: the hidden negative-PTS pre-roll never decodes (``arkitscenes_mov.prepare_video_track``).
     wide_first_kept: int = max(wide_drop, int(np.count_nonzero(wide_source_times < alignment.offset_seconds)))
+    ultrawide_first_kept: int = max(ultrawide_drop, int(np.count_nonzero(ultrawide_source_times < alignment.ultrawide_offset_seconds)))
     print(f"{video_id} timeline: epoch={epoch:.6f}s dropped_leading=(wide={wide_drop}, ultrawide={ultrawide_drop}) portrait={wide_resolution[0] < wide_resolution[1]}")
     return Capture(
         video_id=video_id,
@@ -222,6 +225,7 @@ def read_capture(sequence_dir: Path, metadata: VideoMetadata) -> Capture:
         wide_drop=wide_drop,
         wide_frame_times_s=clamped_to_epoch(wide_source_times[wide_first_kept:], epoch),
         ultrawide_drop=ultrawide_drop,
+        ultrawide_frame_times_s=clamped_to_epoch(ultrawide_source_times[ultrawide_first_kept:], epoch),
         quarter_turns=quarter_turns,
         orientation_ambiguous=orientation_is_ambiguous,
         wide_intrinsics=wide_intrinsics,

@@ -26,9 +26,11 @@ DEPTH_LAYER: Final[str] = "depth"
 GT_LAYER: Final[str] = "gt"
 GT_POSES_LAYER: Final[str] = "gt_poses"
 GT_DEPTH_LAYER: Final[str] = "gt_depth"
-ALL_LAYER_NAMES: Final[tuple[str, ...]] = (BASE_LAYER, DEPTH_LAYER, GT_LAYER, "trail", "preview", GT_POSES_LAYER, GT_DEPTH_LAYER)
-"""dataforge's layers (``base``, ``depth``, ``gt``, and the derived ``trail`` and ``preview``), then CA-1M's laser-GT
-layers, present only on covered captures."""
+VIDEO_LAYERS: Final[tuple[str, ...]] = ("video_wide", "video_ultrawide")
+"""dataforge's per-camera video layers (``arkitscenes_layers.VIDEO_LAYERS``): the base holds no video."""
+ALL_LAYER_NAMES: Final[tuple[str, ...]] = (BASE_LAYER, *VIDEO_LAYERS, DEPTH_LAYER, GT_LAYER, "trail", "preview", GT_POSES_LAYER, GT_DEPTH_LAYER)
+"""dataforge's layers (``base``, the two videos, ``depth``, ``gt``, and the derived ``trail`` and ``preview``), then CA-1M's
+laser-GT layers, present only on covered captures."""
 
 DEPTH_RANGE_MM: Final[tuple[float, float]] = (0.0, 4000.0)
 """Viewer colormap range for millimetre depth PNGs (the same 0-4 m the ARKit depth video uses)."""

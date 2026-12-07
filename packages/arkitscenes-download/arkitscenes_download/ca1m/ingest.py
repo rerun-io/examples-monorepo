@@ -219,7 +219,7 @@ def load_capture_specs(config: Config) -> list[CaptureSpec]:
 
 def read_capture_epoch(base_rrd: Path) -> float:
     """Read the ARKit uptime at ``video_time == 0`` from a base-layer RRD."""
-    # Only the property chunk: the base layer is mostly video, which must not be converted to Arrow just to be skipped.
+    # Only the property chunk: the rest of the base layer need not be converted to Arrow just to be skipped.
     for chunk in RrdReader(base_rrd).stream().filter(content="/__properties/capture").to_chunks():
         batch: Any = chunk.to_record_batch()
         if "uptime_epoch_seconds" not in batch.schema.names:
