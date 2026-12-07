@@ -6,17 +6,17 @@ from typing import Any
 
 import cv2
 import numpy as np
+import torch
 from arkitscenes_download.paths import CATALOG_NAME, ArkitDepthConfidence
 from einops import rearrange
 from jaxtyping import Float, Float32, UInt8, UInt16
-from monopriors.models.depth_completion.base_completion_depth import upsample_depth_to_image
+from monopriors.models.depth_completion.base_completion_depth import preprocess_completion_batch, upsample_depth_to_image
+from monopriors.models.depth_completion.prompt_da import PromptDAPredictor
 from numpy import ndarray
 from rerun.catalog import CatalogClient
 from scipy.spatial.transform import Rotation
 from simplecv.ops.depth import quantize_depth_m_to_mm
 from torch import Tensor
-
-from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, preprocess_batch
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
@@ -118,30 +118,39 @@ def segments_to_process(
 
 
 def run_promptda_batch(
-    predictor: PromptDATrtPredictor,
+    predictor: PromptDAPredictor,
     rgb_bhw3: UInt8[Tensor, "b h w 3"],
     prompt_bhw: Float32[Tensor, "b 192 256"],
     output_hw: tuple[int, int],
+    catalog_quarter_turns: int = 0,
+    device: str = "cuda",
 ) -> tuple[UInt16[ndarray, "b oh ow"], UInt16[ndarray, "b nh nw"]]:
     """Run one PromptDA batch and convert both predictions to uint16 millimetres.
 
     Args:
-        predictor: Cached TensorRT PromptDA predictor.
+        predictor: PromptDA predictor (the cached TensorRT one in production).
         rgb_bhw3: Landscape RGB batch with shape ``(B, H, W, 3)``.
         prompt_bhw: Prompt depth in metres with shape ``(B, 192, 256)``.
         output_hw: Full ``(H, W)`` resolution for the logged depth.
+        catalog_quarter_turns: Counter-clockwise quarter turns applied to the full-resolution depth on the device
+            before the host copy (``np.rot90`` semantics; 0 leaves it in landscape).
+        device: Device the predictor runs on; both inputs are moved there.
 
     Returns:
-        Full-resolution depth for logging and network-resolution depth for
-        fusion, both in millimetres.
+        Full-resolution depth for logging (rotated by ``catalog_quarter_turns``) and network-resolution landscape
+        depth for fusion, both in millimetres.
     """
     image_b3hw: Float32[Tensor, "b 3 nh nw"]
     prompt_b1hw: Float32[Tensor, "b 1 192 256"]
-    image_b3hw, prompt_b1hw = preprocess_batch(rgb_bhw3, prompt_bhw, predictor.image_hw)
+    image_b3hw, prompt_b1hw = preprocess_completion_batch(
+        rgb_bhw3.to(device, non_blocking=True), prompt_bhw.to(device, non_blocking=True), predictor.image_hw
+    )
     depth_model_b1hw: Float32[Tensor, "b 1 nh nw"] = predictor.runtime({"image": image_b3hw, "prompt_depth": prompt_b1hw})["depth"]
     depth_bhw: Float32[Tensor, "b oh ow"] = upsample_depth_to_image(depth_model_b1hw, output_hw)
+    if catalog_quarter_turns % 4 != 0:
+        depth_bhw = torch.rot90(depth_bhw, catalog_quarter_turns, dims=(1, 2))
     # Scale and cast on the GPU: halves the device-to-host copy and drops two full-size host passes.
-    depth_mm_bhw: UInt16[ndarray, "b oh ow"] = quantize_depth_m_to_mm(depth_bhw).cpu().numpy()
+    depth_mm_bhw: UInt16[ndarray, "b oh ow"] = quantize_depth_m_to_mm(depth_bhw).contiguous().cpu().numpy()
     depth_model_mm_bhw: UInt16[ndarray, "b nh nw"] = (
         quantize_depth_m_to_mm(
             rearrange(depth_model_b1hw, "b 1 h w -> b h w")
