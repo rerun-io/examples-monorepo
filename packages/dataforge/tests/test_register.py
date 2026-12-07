@@ -228,7 +228,7 @@ def test_back_to_back_runs_keep_only_the_latest_blueprints(tmp_path: Path, catal
     # register_named_blueprint retires each name's holder; the sweep of every listed entry drops them again (a no-op).
     assert sorted(set(catalog.unregistered)) == ["rec_new_1", "rec_new_2"]
     assert sorted((tmp_path / "blueprints").iterdir()) == sorted(registered_files(catalog)[2:])
-    assert catalog.names == {"rec_new_3": "dataforge-robocap", "rec_new_4": "dataforge-robocap table"}, "the latest pair holds the stable names"
+    assert catalog.names == {"rec_new_3": "default", "rec_new_4": "table"}, "the latest pair holds the stable names"
 
 
 def test_reports_a_count_per_layer(tmp_path: Path, catalog: FakeEntry, capsys) -> None:
@@ -348,3 +348,17 @@ def test_register_asks_for_the_full_id_when_a_part_may_belong_to_either_side_of_
     with pytest.raises(ValueError, match=r"'episode'.*robocap__day___episode.*full recording id"):
         register.main(Config(dataset=RobocapConfig(sequences=("episode",))))
     assert not catalog.registered
+
+
+def test_a_datasets_extra_layouts_publish_beside_the_defaults_and_survive_the_next_run(tmp_path: Path, catalog: FakeEntry, monkeypatch) -> None:
+    """``extra_blueprints`` adds ``"<catalog> <suffix>"`` layouts that never take the default, and the retiring sweep keeps
+    the latest of each: the run that publishes them is the one that retires their predecessors."""
+    from dataforge.datasets.robocap import RobocapDataset
+
+    monkeypatch.setattr(RobocapDataset, "extra_blueprints", lambda self: [("with gt", self.default_blueprint())])
+    make_rrds(tmp_path, paths.BASE_LAYER, ["robocap__a.rrd"])
+    register.main(Config(dataset=RobocapConfig()))
+    register.main(Config(dataset=RobocapConfig()))
+    assert [(set_default, segment_table) for _, set_default, segment_table in catalog.registrations[3:]] == [(True, False), (True, True), (False, False)]
+    assert catalog.names == {"rec_new_4": "default", "rec_new_5": "table", "rec_new_6": "with gt"}
+    assert sorted((tmp_path / "blueprints").iterdir()) == sorted(registered_files(catalog)[3:]), "the first run's files are gone"

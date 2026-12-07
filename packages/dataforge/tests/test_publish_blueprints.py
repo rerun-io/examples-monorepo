@@ -139,9 +139,9 @@ def test_the_main_registers_both_defaults_and_a_rerun_retires_only_its_own_older
     assert sorted((output_root / "blueprints").iterdir()) == sorted(second), "the older files are gone"
     assert sorted(tmp_path.glob("*/*.rrd")) == layers, "retiring deletes no layer"
     assert sorted(read_back.segment_ids()) == sorted((FOUR, THREE))
-    assert [(blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()] == [("selfcap-test", "recording"), ("selfcap-test table", "table")]
-    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("selfcap-test")
-    assert read_back.default_segment_table_blueprint() == read_back.get_blueprint_by_name("selfcap-test table")
+    assert [(blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()] == [("default", "recording"), ("table", "table")]
+    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("default")
+    assert read_back.default_segment_table_blueprint() == read_back.get_blueprint_by_name("table")
 
 
 def test_the_main_publishes_the_current_table_before_the_preview_layer_exists(tmp_path: Path, server: Server, layer: Callable[[str, str], str]) -> None:
@@ -290,3 +290,24 @@ def test_the_insta360_face_panes_play_the_viewing_faces_only_when_every_segment_
     entry.register([layer(CUBE_VIEW_LAYER, THREE)], layer_name=CUBE_VIEW_LAYER).wait()
     assert face_videos(entry) == {schema.video_view_path(RIG, cam) for cam in FACE_CAMS}
 
+
+
+def test_an_extra_layout_is_registered_by_name_and_never_becomes_the_default(
+    tmp_path: Path, server: Server, layer: Callable[[str, str], str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(SelfcapDataset, "extra_blueprints", lambda self: [("with soma", self.default_blueprint())])
+    entry: DatasetEntry = server.client().create_dataset("selfcap-test")
+    entry.register([layer("base", FOUR)], layer_name="base").wait()
+    output_root: Path = tmp_path / "output"
+    config = publish_blueprints.Config(dataset=SelfcapConfig(), catalog_url=server.url(), catalog_name="selfcap-test", output_root=output_root)
+    publish_blueprints.main(config)
+    publish_blueprints.main(config)
+    read_back: DatasetEntry = CatalogClient(server.url()).get_dataset("selfcap-test")
+    assert sorted((blueprint.name, blueprint.kind) for blueprint in read_back.blueprints()) == [
+        ("default", "recording"),
+        ("table", "table"),
+        ("with soma", "recording"),
+    ]
+    assert read_back.default_blueprint() == read_back.get_blueprint_by_name("default")
+    extra: Path = registered_blueprint(read_back, read_back.get_blueprint_by_name("with soma"))
+    assert extra.is_file() and len(list((output_root / "blueprints").iterdir())) == 3, "only the latest run's files remain"

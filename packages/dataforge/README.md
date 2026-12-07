@@ -790,6 +790,11 @@ at `setup()`):
 - **segment table** — the preview card the table renders for every visible row
   at once, so it decodes exactly one video stream.
 
+A dataset may also offer further segment layouts (`extra_blueprints()`, default none), each
+registered under its own short name (`with PromptDA`) and never as the default (the two defaults are named
+`default` and `table`: names are per dataset, so none carries the catalog name); every register run republishes
+them with the two defaults, so the retiring sweep keeps them.
+
 A multi-camera exo/ego dataset builds its default from `blueprints.exoego_blueprint`,
 simplecv's `view_exoego` arrangement: 3D top left (a task instruction, if the dataset
 has one, in a strip under it), worn cameras in a column on the right, static cameras

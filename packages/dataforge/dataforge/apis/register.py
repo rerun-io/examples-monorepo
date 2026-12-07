@@ -27,6 +27,11 @@ from dataforge.datasets.robocap import RobocapConfig
 from dataforge.timing import RegisterRecord, SequenceTimer, append_record
 from dataforge.trail import TRAIL_LAYER
 
+DEFAULT_BLUEPRINT: str = "default"
+"""Name of the segment default blueprint. Names are per dataset, so they carry no catalog prefix."""
+TABLE_BLUEPRINT: str = "table"
+"""Name of the segment-table blueprint."""
+
 
 @dataclass
 class Config:
@@ -106,16 +111,22 @@ def published_layouts(entry: DatasetEntry, dataset: DataforgeDataset) -> tuple[r
     layer, ``dataforge-trail``). No segment view shows the preview layer (``preview.without_preview``). ``dataforge-preview``
     builds from the same card, so a preview copies what the card shows."""
     segment_layout, table_layout = dataset.catalog_blueprints(entry)
-    segment_layout = preview.without_preview(segment_layout)
+    if dataset.trail_rigs and isinstance(table_layout, rrb.Blueprint):
+        table_layout = blueprints.with_head_trails(table_layout, dataset.trail_rigs, blueprints.CARD_TRAIL_S, whole_path=False)
+    return published_segment_layout(dataset, segment_layout), table_layout
+
+
+def published_segment_layout(dataset: DataforgeDataset, layout: rrb.Blueprint) -> rrb.Blueprint:
+    """A segment layout as published: without the preview layer, with a worn dataset's head trails (the default and every
+    ``extra_blueprints`` layout alike)."""
+    layout = preview.without_preview(layout)
     if dataset.trail_rigs:
-        segment_layout = blueprints.with_head_trails(segment_layout, dataset.trail_rigs, blueprints.TRAIL_WINDOW_S, whole_path=not dataset.path_sources)
-        if isinstance(table_layout, rrb.Blueprint):
-            table_layout = blueprints.with_head_trails(table_layout, dataset.trail_rigs, blueprints.CARD_TRAIL_S, whole_path=False)
-    return segment_layout, table_layout
+        layout = blueprints.with_head_trails(layout, dataset.trail_rigs, blueprints.TRAIL_WINDOW_S, whole_path=not dataset.path_sources)
+    return layout
 
 
 def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog_name: str, output_root: Path) -> None:
-    """Publish fresh default blueprints and retire their previous catalog entries."""
+    """Publish fresh default blueprints and the dataset's ``extra_blueprints``, and retire their previous catalog entries."""
     # Every run republishes the blueprints from the current code, so a new layer's columns and a changed
     # layout both land without a separate step. A live server holds registered files open (never overwrite
     # them), so the run writes new stamped files and registers them under the dataset's two names, which retires
@@ -136,7 +147,7 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         table_layout, timeline = preview.preview_card(table_layout), schema.PREVIEW_TIMELINE
     with writing.atomic_write(blueprint_path) as temp_path:
         segment_layout.save(catalog_name, str(temp_path))
-    register_named_blueprint(entry, blueprint_path.as_uri(), catalog_name)
+    register_named_blueprint(entry, blueprint_path.as_uri(), DEFAULT_BLUEPRINT)
     table_path: Path = paths.blueprint_path(output_root, catalog_name, segment_table=True, stamp=stamp).resolve()
     columns: list[str] = entry.segment_table().schema().names
     published: writing.PublishedColumns
@@ -148,7 +159,12 @@ def republish_blueprints(entry: DatasetEntry, dataset: DataforgeDataset, catalog
         published = writing.save_table_blueprint(
             table_layout, table_path, timeline=timeline, loop=timeline == schema.PREVIEW_TIMELINE, fields=dataset.table_fields(), columns=columns
         )
-    register_named_blueprint(entry, table_path.as_uri(), f"{catalog_name} table", table=True)
+    register_named_blueprint(entry, table_path.as_uri(), TABLE_BLUEPRINT, table=True)
+    for suffix, layout in dataset.extra_blueprints():  # named, never the default; files start with catalog_name, so retiring deletes them
+        extra_path: Path = paths.blueprint_path(output_root, f"{catalog_name}-{suffix.replace(' ', '-')}", stamp=stamp).resolve()
+        with writing.atomic_write(extra_path) as temp_path:
+            published_segment_layout(dataset, layout).save(catalog_name, str(temp_path))
+        register_named_blueprint(entry, extra_path.as_uri(), suffix, set_default=False)
     # The viewer refuses a table whose blueprint names a column the table lacks; check against the table as it is now.
     unknown: list[str] = writing.unknown_table_columns(published, entry.segment_table().schema().names)
     if unknown:
