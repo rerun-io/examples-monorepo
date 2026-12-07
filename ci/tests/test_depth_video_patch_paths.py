@@ -6,8 +6,9 @@ updates only the canonical manifest would leave depth-video-viewer pointing at a
 longer writes, or at another egui. This test reads both manifests as TOML, so it needs neither crate built.
 """
 
-import tomllib
 from pathlib import Path
+
+import tomllib
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 CANONICAL: Path = REPO_ROOT / "packages/canonical-viewer/rust/Cargo.toml"
