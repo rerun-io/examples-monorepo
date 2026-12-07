@@ -33,7 +33,7 @@ SPLATS: str = f"{schema.WORLD}/pred/gauss_surf"
 CARD_CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=1.5, floor_m=CHASE.floor_m)
 """The card's eye, closer than the segment layouts' CHASE: from 2.5 m it mostly stood outside the room, and the mesh's walls
 hid the camera."""
-CARD_FRUSTUM_M: float = 0.4
+CARD_FRUSTUM_M: float = 0.6
 """Image-plane distance of the wide camera's frustum in the card's 3D view, where the preview draws its video: Rerun's
 default 0.1 m is a few pixels in a card pane."""
 PREDICTIONS: str = f"{schema.WORLD}/pred"

@@ -48,17 +48,25 @@ def test_the_camera_is_the_reference_of_the_ego_rig_else_of_rig_0_and_rgb_beats_
         preview.choose_camera({}, {}, {(1, 0)})
 
 
-def test_a_square_camera_is_fitted_into_the_preview_frame_and_padded() -> None:
-    image: preview.ImageMap = preview.ImageMap.fit(512.0, 512.0)
-    assert (image.fitted, image.offset) == ((270, 270), (105, 0))
+def test_a_camera_keeps_its_own_aspect_in_the_preview_and_its_frustum_its_field_of_view() -> None:
+    """The preview image is the source fitted inside PREVIEW_SIZE, unpadded: a 480x270 frame around a portrait camera drew
+    its frustum in the card at 94 degrees across instead of 48, most of its image plane black padding (ARKitScenes
+    44796691, 2026-12-07). Expected values: the source K of 44796691's wide camera scaled by 270 / 1920 by hand."""
+    portrait: preview.ImageMap = preview.ImageMap.fit(1440.0, 1920.0)
+    assert portrait.size == (202, 270)
     pinhole: Chunk = Chunk.from_columns(
         "/cam",
         indexes=[],
-        columns=rr.Pinhole.columns(image_from_camera=[np.array([[512.0, 0, 256], [0, 512, 256], [0, 0, 1]])], resolution=[[512, 512]]),
+        columns=rr.Pinhole.columns(image_from_camera=[np.array([[1597.89, 0, 697.16], [0, 1597.89, 952.0], [0, 0, 1]])], resolution=[[1440, 1920]]),
     )
-    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), image)
-    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([270, 0, 0, 0, 270, 0, 240, 135, 1])
-    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
+    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), portrait)
+    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([224.703, 0, 0, 0, 224.703, 0, 98.038, 133.875, 1], abs=1e-3)
+    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [202.0, 270.0]
+    assert preview.ImageMap.fit(512.0, 512.0).size == (270, 270)
+    assert preview.ImageMap.fit(1920.0, 1080.0).size == (480, 270)
+    keypoints: Chunk = Chunk.from_columns("/cam/kp", indexes=[], columns=rr.Points2D.columns(positions=[[1440.0, 1920.0]], radii=[8.0]))
+    scaled: pa.RecordBatch = preview.scale_points_2d(keypoints.to_record_batch(), portrait)
+    assert scaled.column("Points2D:positions").flatten().flatten().to_pylist() == pytest.approx([202.5, 270.0])
 
 
 def card() -> rrb.Blueprint:
