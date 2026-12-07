@@ -22,7 +22,7 @@ from PIL import Image
 from rich.console import Console
 from rich.progress import Progress, TaskID
 from scipy.spatial.transform import Rotation
-from simplecv.camera_parameters import Extrinsics, PinholeParameters
+from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, PinholeParameters
 from simplecv.camera_parameters import Intrinsics as SimpleCVIntrinsics
 from simplecv.rerun_custom_types import CameraDistortion as RerunCameraDistortion
 from simplecv.rerun_custom_types import PinholeWithDistortion
@@ -37,7 +37,7 @@ from arkitscenes_download.ingest.clock import (
     shared_epoch,
 )
 from arkitscenes_download.ingest.depth import ArkitDepthConfidence, sorted_timestamped_paths
-from arkitscenes_download.ingest.distortion import OpenCVRationalFit, focal_scaled_coefficients, opencv_rational_from_apple
+from arkitscenes_download.ingest.distortion import PerFrameFit, per_frame_coefficients
 from arkitscenes_download.ingest.gt import ArkitMeshSummary, log_arkit_mesh, log_gt_boxes
 from arkitscenes_download.ingest.imu import ImuSamples, decode_imu
 from arkitscenes_download.ingest.metadata import (
@@ -271,12 +271,12 @@ def _log_distortions(
     quarter_turns: int,
     epoch: float,
 ) -> None:
-    """Log a standard fit and the framing metadata needed by rectification.
+    """Log the standard fit of Apple's calibration and the framing metadata needed by rectification.
 
     ``cameras`` maps a camera name to its baked pinhole sequence and resolution; the rows kept are those
-    ``_log_intrinsics`` logs (at or after the epoch). The fit is made at the first of them. A camera whose focal length
-    moves with focus (the wide one) gets the fit rescaled per pinhole row, because Apple's field stays fixed in pixels;
-    one with a fixed focal length stays static.
+    ``_log_intrinsics`` logs (at or after the epoch). Each row is paired with the Apple sample nearest in time and gets
+    coefficients that match that sample's field (``per_frame_coefficients``). A camera whose rows all come out equal
+    (the ultrawide) logs one static value.
     """
     camera_paths: dict[str, str] = {
         "wide": PINHOLE_WIDE,
@@ -284,7 +284,6 @@ def _log_distortions(
     }
     for distortion in distortions:
         dimensions_wh: tuple[int, int] = tuple(int(value) for value in distortion.reference_dimensions_wh)  # type: ignore[assignment]
-        center_xy: np.ndarray = rotate_pixels(distortion.center_xy, dimensions_wh, quarter_turns)
         baked_dimensions_wh: tuple[int, int] = rotate_resolution(dimensions_wh, quarter_turns)
         path: str = camera_paths[distortion.camera_name]
         intrinsics, resolution = cameras[distortion.camera_name]
@@ -292,46 +291,47 @@ def _log_distortions(
         if not np.any(keep):
             raise ValueError(f"{distortion.camera_name} has no pinhole calibration at or after the shared epoch")
         logged_matrices: np.ndarray = intrinsics.matrices[keep]
-        pinhole_intrinsics = SimpleCVIntrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=logged_matrices[0], width=resolution[0], height=resolution[1])
-        fit: OpenCVRationalFit = opencv_rational_from_apple(
-            np.asarray(pinhole_intrinsics.k_matrix, dtype=np.float64),
-            distortion.coefficients,
-            center_xy,
-            baked_dimensions_wh,
-            (pinhole_intrinsics.width, pinhole_intrinsics.height),
-        )
+        logged_timestamps: np.ndarray = intrinsics.timestamps[keep]
+        # Both clocks are ARKit uptime: pair every logged pinhole row with the Apple sample nearest in time.
+        sample_times: np.ndarray = distortion.timestamps
+        if np.any(np.diff(sample_times) < 0.0):
+            raise ValueError(f"{distortion.camera_name}: Apple calibration samples are not in time order")
+        nearest: np.ndarray = np.searchsorted((sample_times[1:] + sample_times[:-1]) / 2.0, logged_timestamps)  # midpoints split the samples
+        centers_n2: np.ndarray = rotate_pixels(distortion.centers_xy[nearest], dimensions_wh, quarter_turns)
+        per_frame: PerFrameFit = per_frame_coefficients(logged_matrices, distortion.coefficients[nearest], centers_n2, baked_dimensions_wh, resolution)
+        first_8: np.ndarray = per_frame.coefficients_n8[0]
         camera: PinholeParameters = PinholeParameters(
             name=distortion.camera_name,
             extrinsics=Extrinsics(cam_R_world=np.eye(3, dtype=np.float64), cam_t_world=np.zeros(3, dtype=np.float64)),
-            intrinsics=pinhole_intrinsics,
-            distortion=fit.distortion,
+            intrinsics=SimpleCVIntrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=logged_matrices[0], width=resolution[0], height=resolution[1]),
+            distortion=BrownConradyDistortion(*(float(value) for value in first_8)),
         )
         standard_components: RerunCameraDistortion | None = PinholeWithDistortion.from_camera(camera).distortion
         if standard_components is None:
             raise AssertionError("Brown-Conrady fit did not produce Rerun distortion components")
-        focal_ratio_n: np.ndarray = logged_matrices[:, 0, 0] / logged_matrices[0, 0, 0]
-        if np.ptp(focal_ratio_n) == 0.0:
+        if np.all(per_frame.coefficients_n8 == first_8):
             recording.log(path, standard_components, static=True)
         else:
             model_batch, coefficients_batch = standard_components.as_component_batches()  # no inverse coefficients in this fit
             recording.log(path, [model_batch], static=True)
-            coefficient_rows: np.ndarray = focal_scaled_coefficients(standard_components.coefficients, focal_ratio_n)
+            # simplecv's 14-term layout: the 8 OpenCV terms, then thin-prism and tilt terms the fit leaves at zero.
+            coefficient_rows: np.ndarray = np.pad(per_frame.coefficients_n8, ((0, 0), (0, len(standard_components.coefficients) - 8))).astype(np.float32)
             # One list-valued instance per row: the same Arrow type as the static form (AnyBatchValue.column would flatten it).
             descriptor: rr.ComponentDescriptor = coefficients_batch.component_descriptor()
             rows = rr.AnyBatchValue(descriptor, pa.array(coefficient_rows.tolist(), type=pa.list_(pa.float32())))
             columns = rr.ComponentColumnList([rr.ComponentColumn(descriptor, rows)])
-            _send_columns(recording, path, clamped_to_epoch(intrinsics.timestamps[keep], epoch), columns, epoch)
+            _send_columns(recording, path, clamped_to_epoch(logged_timestamps, epoch), columns, epoch)
         recording.log(
             path,
             rr.AnyValues(
-                distortion_center_xy=center_xy.tolist(),
+                distortion_center_xy=centers_n2[0].tolist(),
                 reference_dimensions_wh=list(baked_dimensions_wh),
             ),
             static=True,
         )
         CONSOLE.print(
-            f"Distortion fit {distortion.camera_name}: model=brown_conrady center=pinhole_principal_point "
-            f"max_residual={fit.max_residual_px:.6f}px"
+            f"Distortion fit {distortion.camera_name}: model=brown_conrady center=pinhole_principal_point rows={len(logged_matrices)} "
+            f"refits={per_frame.refits} max_error={per_frame.max_error_px:.4f}px"
         )
 
 
@@ -443,9 +443,9 @@ def ingest_sequence(config: Config) -> Path:
     distortions: list[CameraDistortion] = decode_camera_distortions_from_packets(metadata_packets[10])
     for distortion in distortions:
         CONSOLE.print(
-            f"Distortion {distortion.camera_name}: model=apple_radial_poly coefficients={distortion.coefficients.tolist()} "
-            f"inverse={distortion.inverse_coefficients.tolist()} center={distortion.center_xy.tolist()} "
-            f"reference={distortion.reference_dimensions_wh.tolist()} temporal_samples={distortion.temporal_sample_count}"
+            f"Distortion {distortion.camera_name}: model=apple_radial_poly samples={len(distortion.timestamps)} "
+            f"distinct_polynomials={len(np.unique(distortion.coefficients, axis=0))} first={distortion.coefficients[0].tolist()} "
+            f"reference={distortion.reference_dimensions_wh.tolist()}"
         )
     calibration_path: Path = sequence_output / "calibration.rrd"
     with atomic_recording(calibration_path, config.video_id, send_properties=False) as recording:

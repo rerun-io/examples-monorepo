@@ -6,7 +6,15 @@ import pytest
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 
-from arkitscenes_download.ingest.distortion import AppleRadialPolynomial, OpenCVRationalFit, focal_scaled_coefficients, opencv_rational_from_apple
+from arkitscenes_download.ingest.distortion import (
+    AppleRadialPolynomial,
+    OpenCVRationalFit,
+    PerFrameFit,
+    apple_rectified_pixels,
+    focal_scaled_coefficients,
+    opencv_rational_from_apple,
+    per_frame_coefficients,
+)
 
 REAL_ULTRAWIDE_COEFFICIENTS_8: Float32[ndarray, "8"] = np.array(
     [-0.08353952, -6.350463, 5.248554, -1.9897834, 0.5831521, -0.10259675, 0.009266047, -0.0003309832],
@@ -35,7 +43,7 @@ def test_apple_even_percent_polynomial_round_trips_real_frame_radii() -> None:
 
 @pytest.mark.golden
 def test_opencv_rational_fit_conforms_to_the_pinhole_principal_point() -> None:
-    """The standard fit keeps K unchanged and stays below 0.01 px on segment 47115416."""
+    """The standard fit keeps K unchanged and stays below 0.01 px on segment 47115416 (pinned for the 32 px fit / 8 px check grids)."""
     center_reference_xy: Float32[ndarray, "2"] = np.array([1853.150634765625, 1371.03173828125], dtype=np.float32)
     K_native_33: Float32[ndarray, "3 3"] = np.array(
         [[245.39100646972656, 0.0, 321.8739929199219], [0.0, 245.39100646972656, 238.02699279785156], [0.0, 0.0, 1.0]],
@@ -50,28 +58,25 @@ def test_opencv_rational_fit_conforms_to_the_pinhole_principal_point() -> None:
         (640, 480),
     )
 
-    assert fit.max_residual_px == pytest.approx(0.005637342, abs=5e-6)
+    assert fit.max_residual_px == pytest.approx(0.004951112, abs=5e-6)
     np.testing.assert_array_equal(fit.K_33, K_native_33)
-    assert fit.distortion.k1 == pytest.approx(0.1422690471, rel=1e-3)
-    assert fit.distortion.p1 == pytest.approx(-1.7744861e-5, rel=1e-3)
-    assert fit.distortion.p2 == pytest.approx(-1.9211448e-5, rel=1e-3)
+    assert fit.distortion.k1 == pytest.approx(0.1399982573, rel=1e-3)
+    assert fit.distortion.p1 == pytest.approx(-1.8167484e-5, rel=1e-3)
+    assert fit.distortion.p2 == pytest.approx(-1.9496657e-5, rel=1e-3)
 
 
 @pytest.mark.golden
 def test_opencv_fit_falls_back_to_polynomial_when_the_rational_denominator_misbehaves() -> None:
-    """Segment 42898472's wide lens breaks the free rational denominator; the fit returns the k4..k6=0 polynomial form instead."""
+    """Segment 44796691's wide lens breaks the free rational denominator; the fit returns the k4..k6=0 polynomial form instead."""
     coefficients_8: Float32[ndarray, "8"] = np.array(
-        [-0.00605488, -1.2373285, -0.27187824, 0.56518984, -0.19173706, 0.022887468, -0.00016848743, -9.48729e-5],
-        dtype=np.float32,
+        [-0.0060482817, -1.2334707, -0.27948856, 0.5708780, -0.19391119, 0.023412287, -0.00023939461, -9.1015827e-05], dtype=np.float32
     )
-    K_native_33: Float32[ndarray, "3 3"] = np.array(
-        [[1588.395, 0.0, 956.03998], [0.0, 1588.395, 739.82251], [0.0, 0.0, 1.0]], dtype=np.float32
-    )
+    K_native_33: Float32[ndarray, "3 3"] = np.array([[1604.2125, 0.0, 952.5375], [0.0, 1604.2125, 741.969], [0.0, 0.0, 1.0]], dtype=np.float32)
 
     fit: OpenCVRationalFit = opencv_rational_from_apple(
         K_native_33,
         coefficients_8,
-        np.array([2008.1995, 1554.1533], dtype=np.float32),
+        np.array([2000.864501953125, 1558.6820068359375], dtype=np.float32),
         (4032, 3024),
         (1920, 1440),
     )
@@ -147,3 +152,33 @@ def test_focal_scaling_refuses_terms_it_cannot_rescale() -> None:
     coefficients_14[8] = 0.01
     with pytest.raises(ValueError, match="thin-prism"):
         focal_scaled_coefficients(coefficients_14, np.array([1.02]))
+
+
+@pytest.mark.golden
+def test_per_frame_coefficients_follow_apples_own_field_on_every_frame() -> None:
+    """Two frames of segment 47332195 whose Apple polynomials differ by ~3 px at the corners (focus moved the lens).
+
+    Focal scaling alone leaves the second frame ~3 px off; the per-frame fit refits it and keeps both frames within tolerance.
+    """
+    coefficients_n8: Float32[ndarray, "2 8"] = np.array(
+        [
+            [-0.0033214837, -0.295681, -1.6500397, 1.6483345, -0.6575575, 0.13209105, -0.013187826, 0.0005202871],
+            [-0.0013226494, -1.0376968, -0.68249893, 0.9238243, -0.35130215, 0.062281847, -0.0051772, 0.00015737861],
+        ],
+        dtype=np.float32,
+    )
+    centers_n2: Float64[ndarray, "2 2"] = np.array([[2007.89892578125, 1544.4342041015625], [2006.122802734375, 1545.892333984375]])
+    K_n33: Float64[ndarray, "2 3 3"] = np.array(
+        [[[1589.3025, 0.0, 955.8825], [0.0, 1589.3025, 735.183], [0.0, 0.0, 1.0]], [[1633.59, 0.0, 955.035], [0.0, 1633.59, 735.8775], [0.0, 0.0, 1.0]]]
+    )
+    tolerance_px: float = 0.05
+
+    result: PerFrameFit = per_frame_coefficients(K_n33, coefficients_n8, centers_n2, (4032, 3024), (1920, 1440), tolerance_px)
+
+    assert result.refits == 1
+    x_hw, y_hw = np.meshgrid(np.arange(0.0, 1920.0, 8.0), np.arange(0.0, 1440.0, 8.0))
+    distorted_n2: Float64[ndarray, "n 2"] = np.stack([x_hw.ravel(), y_hw.ravel()], axis=1)
+    for row in range(2):
+        rectified_n2 = cv2.undistortPoints(distorted_n2.reshape(-1, 1, 2), K_n33[row], result.coefficients_n8[row], P=K_n33[row]).reshape(-1, 2)  # pyrefly: ignore  # no-matching-overload
+        apple_n2 = apple_rectified_pixels(coefficients_n8[row], centers_n2[row], (4032, 3024), (1920, 1440), distorted_n2)
+        assert float(np.max(np.linalg.norm(rectified_n2 - apple_n2, axis=1))) < tolerance_px
