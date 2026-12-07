@@ -101,6 +101,32 @@ last frame).
 their serial busy times. The cause is not confirmed; the likely cause is the NVDEC prefetch competing with the engine
 and the host copies for the unified memory. The serial loop did not stall there.
 
+#### Distilled student and FP8 (opt-in; the default stays ViT-L 756x1008 fp16)
+
+```bash
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799 \
+    --model-type small --checkpoint-path /path/to/student.ckpt --max-image-size 672
+```
+
+- `--model-type small --checkpoint-path`: an upstream-format PromptDA checkpoint (`{"state_dict": {"pipeline.<key>": ...}}`),
+  e.g. a ViT-L -> ViT-S distillation. The ONNX graph and the TensorRT engine are cached under the checkpoint's content
+  SHA-256 (never its path), so a new checkpoint never reuses an old engine.
+- `--max-image-size`: the longest network side; 1440x1920 maps to 756x1008 (1008), 588x784 (784), 504x672 (672), 420x560 (560).
+- `--precision fp8 --calibration-path calib.rrd`: FP8 ViT linears and FP8 attention (DPT head fp16). Write the calibration
+  (a trtkit calibration recording that names its checkpoint and network size; any other checkpoint or size is refused)
+  once per checkpoint and network size from raw Training captures:
+  `python tools/promptda_calibrate.py --output calib.rrd --checkpoint-path /path/to/student.ckpt --max-image-size 672`.
+
+Measured on 2026-12-07 (held-out ARKitScenes Validation frames, CA-1M laser depth):
+- **Model speed:** the distilled ViT-S student (`student_024411`, not published) at 672x896 (fp16) runs 10.4x faster than
+  the ViT-L engine at batch 8 on an RTX 5090 (7.9x on a GB10); at 504x672 23x (15.9x on the GB10). At both sizes its
+  accuracy stays within 5 % of ViT-L and it agrees with the ViT-L output at least twice as closely as the upsampled ARKit
+  prompt. FP8 adds 0-11 % at batch 8 (20-31 % at batch 1) for the student at 336x448-420x560 on the 5090; the measured choice
+  stays fp16.
+- **End to end** (capture 47670311, RTX 5090, against the old default conversion in the same window): the student at 504x672
+  with the pipelined loop runs at 45-50 f/s, 2.5-2.8x the fastest old run (2.5-2.9x across five earlier windows; ViT-L
+  with the same loop: 1.8-1.9x). The CPU stages (fusion pre-processing, the depth-video encode) then set the speed, not the model.
+
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's
 frame selection chose (the segment needs a registered `frame_selection` layer),
 so the depth aligns exactly with the frames later stages train on. Same
