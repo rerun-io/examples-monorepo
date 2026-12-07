@@ -24,7 +24,6 @@ pytestmark = pytest.mark.golden
 
 PINHOLE = "/world/cam/pinhole"
 DEPTH = f"{PINHOLE}/depth"
-BOUNDS = f"{PINHOLE}/image_bounds"
 SPLATS = "/world/splats"
 TIMELINE = "video_time"
 WIDTH, HEIGHT, FRAMES, GOP = 64, 48, 14, 10
@@ -54,11 +53,11 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
     meter: float = 1000.0 / unit_mm
     code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
     views: dict[str, rrb.View] = {
-        "2d": rrb.Spatial2DView(origin=PINHOLE, visual_bounds=rrb.VisualBounds2D(x_range=[0.0, float(WIDTH)], y_range=[0.0, float(HEIGHT)])),
+        "2d": rrb.Spatial2DView(origin=PINHOLE),  # frames itself: the visualizer reports the depth frame's 2D bounds, as DepthImage does
         "cloud": rrb.Spatial3DView(
-            origin="/world", contents=["/world/**", f"- {SPLATS}", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)
+            origin="/world", contents=["/world/**", f"- {SPLATS}"], eye_controls=EYE, background=list(BACKGROUND)
         ),
-        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**", f"- {BOUNDS}"], eye_controls=EYE, background=list(BACKGROUND)),
+        "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**"], eye_controls=EYE, background=list(BACKGROUND)),
     }
     recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{as_video}")
     recording.save(path)
@@ -74,9 +73,6 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
                                                               point_fill_ratio=1.0), static=True)  # fmt: skip
         recording.send_columns(DEPTH, indexes=[rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))],
                                columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))  # fmt: skip
-    # A transparent box over the image (both recordings have it): from before the visualizer gave the 2D view bounds; kept,
-    # since the frozen layout and pixels include it.
-    recording.log(BOUNDS, rr.Boxes2D(mins=[0, 0], sizes=[WIDTH, HEIGHT], colors=[[0, 0, 0, 0]]), static=True)
     recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
                                               quaternions=[[0, 0, 0, 1], [0, 0, 0, 1]], colors=[[255, 60, 200, 255], [60, 255, 120, 255]]),
                   static=True)  # fmt: skip
