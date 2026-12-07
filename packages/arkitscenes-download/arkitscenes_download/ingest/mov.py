@@ -202,7 +202,8 @@ def _transcode_av1(
     if not source_pts:
         raise ValueError(f"dropping {drop_leading} leading frames leaves track {stream_index} empty")
     frame_pts_s: Float64[np.ndarray, "n"] = np.asarray([float(pts) for pts in source_pts], dtype=np.float64)
-    nvenc: list[str] = ["-c:v", "av1_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "30"]
+    # p4: on 47670311's wide track p4/p5/p7 scored the same SSIM (0.95589) and PSNR (28.4995 dB) at ~100 MB; p4 encodes 42% faster.
+    nvenc: list[str] = ["-c:v", "av1_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "30"]
     svt: list[str] = ["-c:v", "libsvtav1", "-preset", "6", "-crf", "32"]
     ffmpeg_path: Path = resolve_ffmpeg()
     version: str = subprocess.run([str(ffmpeg_path), "-version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]

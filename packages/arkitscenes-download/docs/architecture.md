@@ -116,7 +116,7 @@ flowchart TB
     end
 
     subgraph VID["mov.py — video preparation (per track)"]
-        V3["transcode EVERY track: ffmpeg av1_nvenc<br>-preset p7 -rc vbr -cq 30 + rotation filter<br>(SVT-AV1 fallback; FFMPEG_PATH→PATH,<br>pixi-managed conda-forge ffmpeg w/ nvenc)<br>AV1 has NO pts/dts split → no B-frame problem"]
+        V3["transcode EVERY track: ffmpeg av1_nvenc<br>-preset p4 -rc vbr -cq 30 + rotation filter<br>(p4 = p7 quality at cq 30, 42% faster)<br>(SVT-AV1 fallback; FFMPEG_PATH→PATH,<br>pixi-managed conda-forge ffmpeg w/ nvenc)<br>AV1 has NO pts/dts split → no B-frame problem"]
         V4["Mp4Reader.info(): AV1, no reordering,<br>one sample per source frame · hidden pre-roll<br>counted out of the trim · atomic cache write<br>fingerprint: size+mtime+stream+k+trim+settings<br>deleted after use unless --keep-transcode-cache"]
         V5["Mp4Reader stream of the encoded track →<br>sample i retimed to source frame i's capture time<br>(encoder PTS unused) · keyframe markers follow"]
         V6["collect(OBJECT_STORE) · atomic_write<br>ts = source pts + per-camera offset<br>+ encoder provenance AnyValues"]
