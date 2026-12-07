@@ -55,8 +55,3 @@ NORMALS_SPLAT_ULTRAWIDE_RECT: str = f"{PINHOLE_ULTRAWIDE_RECT}/normals_splat"
 ERROR_RGB_ULTRAWIDE_RECT: str = f"{PINHOLE_ULTRAWIDE_RECT}/error_rgb"
 ERROR_DEPTH_ULTRAWIDE_RECT: str = f"{PINHOLE_ULTRAWIDE_RECT}/error_depth"
 ERROR_NORMAL_ULTRAWIDE_RECT: str = f"{PINHOLE_ULTRAWIDE_RECT}/error_normal"
-
-
-def gt_box(label: str) -> str:
-    """Return the entity path for one ground-truth box."""
-    return f"{GT_BOXES}/{label}"
