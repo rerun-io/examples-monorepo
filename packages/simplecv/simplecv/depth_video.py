@@ -1,28 +1,45 @@
-"""Read ``DepthVideoStream`` depth: AV1 samples whose 10-bit luma codes are linear depth, ``depth_m = code / meter``.
+"""Write and read ``DepthVideoStream`` depth: AV1 samples whose 10-bit luma codes are linear depth, ``depth_m = code / meter``.
 
-The archetype comes from ``packages/depth-video-viewer`` (``depth_video_viewer/log.py`` is its contract; dataforge's
-``depth_video.py`` writes the same descriptors): static ``DepthVideoStream:codec`` (AV1) and ``DepthVideoStream:meter``
-(codes per metre, viewer default 1000), one ``DepthVideoStream:sample`` per frame. Code 0 means no depth.
+The archetype comes from ``packages/depth-video-viewer`` (``depth_video_viewer/log.py`` is its contract; the writer here
+repeats the few descriptors so no consumer installs that package, and ``ci/tests/test_depth_video_descriptors.py`` keeps
+the names in step; both go once ``DepthVideoStream`` ships in Rerun): static ``DepthVideoStream:codec`` (AV1) and
+``DepthVideoStream:meter`` (codes per metre, viewer default 1000), one ``DepthVideoStream:sample`` per frame. Code 0 means
+no depth. Depth past the last code is stored as ``CODE_MAX`` (saturation, see :func:`millimetres_to_codes`), so a code at
+the top of the range means "at or beyond ``CODE_MAX / meter``" (6.138 m for ARKitScenes' 6 mm codes), not that depth;
+the lossy codec also moves saturated pixels a few codes down (1015-1022 measured), so no single code marks them. The
+writer also logs ``DepthVideoStream:is_keyframe`` per sample: the viewer finds keyframes in the bitstream,
+but the Rerun dataloader needs the markers to fetch a frame's window from its keyframe.
+
+The writer (``encode_depth_av1`` + ``log_depth_video``) is the one dataforge's depth layers and prompt-da's PromptDA layer
+share: 10-bit NVENC AV1 at constant QP through :mod:`simplecv.nvenc`.
 
 The codes are the luma plane exactly as the bitstream decodes it, read straight from the 10-bit plane with no colour
 conversion: libdav1d gives the same codes as libaom (checked on an ARKitScenes NVENC layer, 4,891 frames) at five times
 the speed. For random access through the Rerun dataloader see :mod:`simplecv.depth_video_dataloader`.
 """
 
-from collections.abc import Buffer, Iterable, Iterator
+import functools
+from collections.abc import Buffer, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import av
 import numpy as np
 import pyarrow as pa
+import rerun as rr
 from jaxtyping import Float32, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.chunk import RrdReader
+from rerun.experimental.video import detect_gop_start
 
 from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_codec import decode_on_cpu
+from simplecv.nvenc import NVENC_PRESET, encode_raw_to_ivf, require_av1_nvenc, resolve_ffmpeg
 
+ARCHETYPE: str = "rerun.archetypes.DepthVideoStream"
+"""Archetype name of every descriptor, as the viewer extension queries it."""
+CODE_MAX: int = 1023
+"""Largest code: the codes ride in the luma of a 10-bit video."""
 SAMPLE: str = "DepthVideoStream:sample"
 METER: str = "DepthVideoStream:meter"
 DEFAULT_METER: float = 1000.0
@@ -64,8 +81,61 @@ def iter_depth_codes(samples: Iterable[Buffer]) -> Iterator[UInt16[ndarray, "h w
         yield luma_codes(frame)
 
 
+def depth_codes_at(samples: Sequence[Buffer], times_ns: Int64[ndarray, "n"], query_ns: Int64[ndarray, "q"]) -> UInt16[ndarray, "q h w"]:
+    """Latest-at codes for each query time: the stream is decoded in order once, up to the last frame a query needs, and
+    only the frames a query lands on are kept. ``times_ns`` are the samples' times, non-decreasing (decode order).
+
+    Raises:
+        ValueError: No query, samples and timestamps of different lengths, a query precedes the first sample, or the
+            stream decodes fewer frames than the last query needs.
+    """
+    if not len(query_ns):
+        raise ValueError("no query times")
+    if len(samples) != len(times_ns):
+        raise ValueError(f"{len(samples)} samples for {len(times_ns)} timestamps")
+    frame_of_query: Int64[ndarray, "q"] = np.searchsorted(times_ns, query_ns, side="right") - 1
+    if (frame_of_query < 0).any():
+        raise ValueError(f"a query time ({int(query_ns.min())} ns) precedes the first depth sample ({int(times_ns[0])} ns)")
+    slots_of_frame: dict[int, list[int]] = {}
+    for slot, index in enumerate(frame_of_query.tolist()):
+        slots_of_frame.setdefault(index, []).append(slot)
+    # Each decoded frame goes straight into its query slots: no second copy of the result while it is assembled.
+    needed: int = int(frame_of_query.max()) + 1
+    out: np.ndarray | None = None
+    decoded: int = 0
+    for index, codes in enumerate(iter_depth_codes(samples[:needed])):
+        decoded = index + 1
+        slots: list[int] | None = slots_of_frame.get(index)
+        if slots is None:
+            continue
+        if out is None:
+            out = np.empty((len(query_ns), *codes.shape), dtype=np.uint16)
+        out[slots] = codes
+    if out is None or decoded < needed:  # a short decode leaves query slots unwritten (np.empty)
+        raise ValueError(f"the depth stream decoded {decoded} of the {needed} frames the queries need")
+    return out
+
+
+@functools.cache
+def _millimetre_code_lut(mm_per_code: float) -> UInt16[ndarray, "65536"]:
+    """Every uint16 millimetre value's code, rounded and clamped at ``CODE_MAX``; read-only, as it is shared."""
+    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / mm_per_code), CODE_MAX).astype(np.uint16)
+    lut.flags.writeable = False
+    return lut
+
+
+def millimetres_to_codes(depth_mm: UInt16[ndarray, "*batch h w"], mm_per_code: float) -> UInt16[ndarray, "*batch h w"]:
+    """uint16 millimetres as depth-video codes of ``mm_per_code`` mm, rounded to the nearest code. Depth beyond the last code
+    clamps to ``CODE_MAX`` rather than becoming a hole (NVENC smears holes into false near points): it saturates, so a
+    reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX * mm_per_code`` mm" (6.138 m at 6 mm per code), never as that
+    depth."""
+    codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(mm_per_code), depth_mm)
+    return codes
+
+
 def depth_meters(codes: UInt16[ndarray, "*batch h w"], meter: float) -> Float32[ndarray, "*batch h w"]:
-    """Depth in metres, ``code / meter``; code 0 (no depth) stays 0."""
+    """Depth in metres, ``code / meter``; code 0 (no depth) stays 0. Codes near ``CODE_MAX`` may be saturated: depth at or
+    beyond ``CODE_MAX / meter`` (module docstring)."""
     metres: Float32[ndarray, "*batch h w"] = codes.astype(np.float32) / np.float32(meter)
     return metres
 
@@ -96,3 +166,111 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
     times_ns: Int64[ndarray, "n"] = np.concatenate([column.cast(pa.int64()).to_numpy() for column in times])
     order: Int64[ndarray, "n"] = np.argsort(times_ns, kind="stable")
     return DepthVideo(times_ns=times_ns[order], samples=[samples[index] for index in order], meter=meter)
+
+
+def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponentBatch:
+    """``batch`` under the descriptor ``DepthVideoStream:<field>``."""
+    return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype=ARCHETYPE, component_type=batch.component_type()))
+
+
+def static_components(*, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None) -> list[rr.DescribedComponentBatch]:
+    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud and the colormap's range
+    in codes; logged once, static.
+
+    The viewer's fallbacks cover the rest: the depth colormap, the full code range (without ``depth_range``), fill ratio 1
+    and nearest filtering.
+    """
+    batches: list[rr.DescribedComponentBatch] = [
+        described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
+        described(rr.components.DepthMeterBatch([meter]), "meter"),
+    ]
+    if color_reference is not None:
+        batches.append(described(rr.components.EntityPathBatch([color_reference]), "color_reference"))
+    if depth_range is not None:
+        batches.append(described(rr.components.ValueRangeBatch([list(depth_range)]), "depth_range"))
+    return batches
+
+
+def log_depth_video(
+    recording: rr.RecordingStream,
+    entity: str,
+    samples: list[bytes],
+    *,
+    times_ns: Int64[ndarray, "n"],
+    frame_indices: Int64[ndarray, "n"] | None,
+    meter: float,
+    color_reference: str | None,
+    chunk_frames: int,
+    depth_range: tuple[float, float] | None = None,
+    with_static: bool = True,
+) -> None:
+    """The static components and one AV1 sample per frame with its keyframe marker, on ``video_time`` (and ``frame_index``
+    when ``frame_indices`` is given), ``chunk_frames`` per chunk.
+
+    ``with_static=False`` leaves out the static components, for a writer that logs one stream in several calls and logged
+    them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale.
+    The samples carry codes from :func:`millimetres_to_codes`: depth beyond ``CODE_MAX / meter`` is saturated at the top code.
+
+    A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
+    ``chunk_frames`` a multiple of the GOP: then a seek never needs a second chunk to reach its keyframe.
+
+    Raises:
+        ValueError: The counts differ, the timestamps decrease (the viewer decodes in time order), the meter is not
+            positive or ``color_reference`` is empty: the checks of depth-video-viewer's ``log_depth_video``.
+    """
+    if len(samples) != len(times_ns) or (frame_indices is not None and len(frame_indices) != len(samples)):
+        frames: str = "no" if frame_indices is None else str(len(frame_indices))
+        raise ValueError(f"{entity}: {len(samples)} samples for {len(times_ns)} timestamps and {frames} frame indices")
+    if (np.diff(times_ns) < 0).any():
+        raise ValueError(f"{entity}: timestamps decrease; the viewer would decode the samples out of order")
+    if not meter > 0:
+        raise ValueError(f"{entity}: meter must be positive, got {meter}")
+    if color_reference is not None and not color_reference:
+        raise ValueError(f"{entity}: color_reference must name an entity (got an empty path)")
+    if with_static:
+        rr.log(entity, static_components(meter=meter, color_reference=color_reference, depth_range=depth_range), static=True, recording=recording)
+    keyframes: list[bool] = [detect_gop_start(sample, rr.components.VideoCodec.AV1) for sample in samples]
+    for start in range(0, len(samples), chunk_frames):
+        rows: slice = slice(start, start + chunk_frames)
+        indexes: list[rr.TimeColumn] = [rr.TimeColumn("video_time", duration=times_ns[rows].astype("timedelta64[ns]"))]
+        if frame_indices is not None:
+            indexes.append(rr.TimeColumn("frame_index", sequence=frame_indices[rows]))
+        rr.send_columns(
+            entity,
+            indexes=indexes,
+            columns=[
+                described(rr.components.VideoSampleBatch(samples[rows]), "sample").partition(),
+                described(rr.components.IsKeyframeBatch(keyframes[rows]), "is_keyframe").partition(),
+            ],
+            recording=recording,
+        )
+
+
+def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int, gop: int, scratch: Path | None = None) -> list[bytes]:
+    """10-bit codes as AV1 NVENC at constant QP, no B-frames: one sample per frame, the codes in luma, flat chroma.
+
+    ``scratch`` holds the encoder's IVF output until it is split (the system's temporary directory when ``None``).
+
+    Raises:
+        ValueError: No frames, frames of different sizes, or a code beyond ``CODE_MAX``.
+        RuntimeError: The encoder fails or returns another sample count.
+    """
+    if not codes:
+        raise ValueError("no depth frames to encode")
+    height, width = codes[0].shape
+    if any(frame.shape != (height, width) for frame in codes):
+        raise ValueError(f"depth frames of different sizes; the first is {(height, width)}")
+    deepest: int = max(int(frame.max(initial=0)) for frame in codes)
+    if deepest > CODE_MAX:
+        raise ValueError(f"depth codes reach {deepest}; the video holds {CODE_MAX + 1} codes")
+    ffmpeg = resolve_ffmpeg()
+    require_av1_nvenc(ffmpeg)
+    chroma: bytes = (b"\x00\x02" * (height // 2 * width // 2)) * 2  # 512 = neutral 10-bit chroma, little-endian
+    command: list[str] = [
+        str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-color_range", "pc",
+        "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0", "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-preset", NVENC_PRESET,
+        "-g", str(gop), "-bf", "0", "-rc", "constqp", "-qp", str(qp), "-color_range", "pc", "-f", "ivf", "-y",
+    ]  # fmt: skip
+    return encode_raw_to_ivf(
+        command, lambda: (frame.astype("<u2", copy=False).tobytes() + chroma for frame in codes), count=len(codes), label="depth", scratch=scratch
+    )

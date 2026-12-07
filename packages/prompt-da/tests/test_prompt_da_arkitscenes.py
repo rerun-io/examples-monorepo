@@ -21,10 +21,12 @@ _dataloader = pytest.importorskip("rerun.experimental.dataloader", reason="ARKit
 if not hasattr(_dataloader, "NoShuffle"):
     pytest.skip("NVDEC tests need the prerelease Rerun dataloader", allow_module_level=True)
 
-from arkitscenes_download.paths import CONFIDENCE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
+from arkitscenes_download.paths import CONFIDENCE, DEPTH_METER, DEPTH_MM_PER_CODE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
+from simplecv.depth_video import DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
 from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
+from simplecv.testing import encode_depth_av1  # noqa: E402
 
 from rerun_prompt_da.apis.arkitscenes_shared import (  # noqa: E402
     filter_depth_for_fusion,
@@ -35,18 +37,31 @@ from rerun_prompt_da.apis.arkitscenes_shared import (  # noqa: E402
 from rerun_prompt_da.apis.prompt_da_arkitscenes import (  # noqa: E402
     CompletedPromptDABatch,
     PDAArkitScenesConfig,
+    PromptDADepthVideo,
     fuse_and_log_batch,
-    log_promptda_frame,
 )
 from rerun_prompt_da.promptda_stream import PromptDACollate, promptda_dataset  # noqa: E402
 
 
-def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path) -> None:
-    """Write the registered layer's two entities with only depth on video_time."""
+def _lossless_depth_av1(codes: list[np.ndarray], *, qp: int, gop: int) -> list[bytes]:
+    """The NVENC encode's stand-in: lossless libaom at the same GOP, so the codes come back exactly."""
+    assert qp == 16
+    return [sample for sample, _ in encode_depth_av1(np.stack(codes), gop)]
+
+
+def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Write the registered layer's two entities: depth as a DepthVideoStream on video_time (6 mm codes, chunked whole
+    GOPs, keyframe markers for the dataloader) and the fused mesh."""
+    monkeypatch.setattr("rerun_prompt_da.apis.prompt_da_arkitscenes.encode_depth_av1", _lossless_depth_av1)
+    monkeypatch.setattr("rerun_prompt_da.apis.prompt_da_arkitscenes.DEPTH_CHUNK_FRAMES", 20)
+    depth_mm = np.random.default_rng(1).integers(0, 7000, (25, 16, 24), dtype=np.uint16)
     rrd_path: Path = tmp_path / "promptda.rrd"
     with rr.RecordingStream("dataforge", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
-        log_promptda_frame(recording, 123_456_789, np.full((2, 3), 1500, dtype=np.uint16))
+        depth_video = PromptDADepthVideo(recording)
+        for index, frame_mm in enumerate(depth_mm):
+            depth_video.add(1_000 + 100 * index, frame_mm)
+        depth_video.flush()
         mesh: o3d.geometry.TriangleMesh = o3d.geometry.TriangleMesh(
             o3d.utility.Vector3dVector(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])),
             o3d.utility.Vector3iVector(np.array([[0, 1, 2]], dtype=np.int32)),
@@ -58,7 +73,17 @@ def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path) -> Non
     chunks = list(reader.stream(store=reader.recordings()[0]).to_chunks())
     chunks_by_path = {str(chunk.entity_path): chunk for chunk in chunks}
     assert set(chunks_by_path) == {f"/{DEPTH_PROMPTDA}", f"/{PROMPTDA_MESH}"}
-    assert "video_time" in chunks_by_path[f"/{DEPTH_PROMPTDA}"].to_record_batch().schema.names
+    depth_chunks = [c.to_record_batch() for c in chunks if str(c.entity_path) == f"/{DEPTH_PROMPTDA}" and not c.is_static]
+    assert [b.num_rows for b in depth_chunks] == [20, 5]
+    static_rows = sum(c.to_record_batch().num_rows for c in chunks if str(c.entity_path) == f"/{DEPTH_PROMPTDA}" and c.is_static)
+    assert static_rows == 1, "static components once, not per chunk"
+    assert "DepthVideoStream:is_keyframe" in depth_chunks[0].schema.names
+
+    video: DepthVideo = read_depth_video(rrd_path, DEPTH_PROMPTDA)
+    assert video.meter == pytest.approx(DEPTH_METER)
+    assert video.times_ns.tolist() == [1_000 + 100 * index for index in range(25)]
+    expected_codes = np.minimum(np.rint(depth_mm / DEPTH_MM_PER_CODE), 1023).astype(np.uint16)
+    assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), expected_codes)
 
 
 def test_promptda_dataset_uses_nvdec_and_fetches_fusion_confidence(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,7 +122,7 @@ def test_promptda_collate_keeps_stored_confidence_and_honors_ingest_rotation() -
     batch = collate([
         {
             "video": torch.arange(18, dtype=torch.uint8).reshape(3, 3, 2),
-            "depth": torch.zeros((1, 256, 192), dtype=torch.uint16),
+            "depth": torch.full((1, 256, 192), 100, dtype=torch.uint16),  # depth-video codes of 6 mm
             "conf": torch.arange(256 * 192).to(torch.uint8),
             "k": torch.eye(3, dtype=torch.float32).T.reshape(9),
             "pose_t": torch.tensor([1.0, 2.0, 3.0]),
@@ -106,6 +131,8 @@ def test_promptda_collate_keeps_stored_confidence_and_honors_ingest_rotation() -
     ])
 
     assert batch is not None
+    assert int(batch.prompt_mm_bhw.max()) == int(batch.prompt_mm_bhw.min()) == 600
+    assert_allclose(batch.prompt_bhw.cpu().numpy(), 0.6, rtol=1e-6)
     assert batch.quarter_turns == 3
     assert tuple(batch.rgb_bhw3.shape) == (1, 2, 3, 3)
     assert tuple(batch.prompt_bhw.shape) == (1, 192, 256)
@@ -142,18 +169,18 @@ def test_fuse_and_log_batch_preserves_frame_order_and_fusion_inputs(monkeypatch:
     logged_timestamps: list[int] = []
     fused_depths: list[np.ndarray] = []
 
-    def record_depth(_recording: rr.RecordingStream, timestamp_ns: int, _depth_hw: np.ndarray) -> None:
+    def record_depth(_depth_video: PromptDADepthVideo, timestamp_ns: int, _depth_hw: np.ndarray) -> None:
         logged_timestamps.append(timestamp_ns)
 
     def record_fusion(_fuser: object, *, depth_hw: np.ndarray, **_kwargs: object) -> None:
         fused_depths.append(depth_hw.copy())
 
-    monkeypatch.setattr("rerun_prompt_da.apis.prompt_da_arkitscenes.log_promptda_frame", record_depth)
+    monkeypatch.setattr(PromptDADepthVideo, "add", record_depth)
     monkeypatch.setattr(Open3DFuser, "fuse_frames", record_fusion)
     fuser: Open3DFuser = object.__new__(Open3DFuser)
     recording = rr.RecordingStream("test", recording_id="segment", send_properties=False)
 
-    inferred_frames = fuse_and_log_batch(completed, recording, fuser, PDAArkitScenesConfig().max_depth_range_meter)
+    inferred_frames = fuse_and_log_batch(completed, PromptDADepthVideo(recording), fuser, PDAArkitScenesConfig().max_depth_range_meter)
 
     assert inferred_frames == 2
     assert logged_timestamps == [100, 200]

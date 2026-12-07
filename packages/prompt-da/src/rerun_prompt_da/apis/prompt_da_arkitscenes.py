@@ -2,17 +2,18 @@
 
 This module reads RGB, prompt depth, confidence, calibration, and poses from a
 local Rerun catalog, completes depth frame-by-frame, fuses a final TSDF mesh,
-and writes a replaceable ``promptda`` layer back to the dataset.
+and writes a replaceable ``promptda`` layer back to the dataset. The depth is a
+10-bit ``DepthVideoStream`` encoded as the dataforge ARKit depth layer is
+(``DEPTH_MM_PER_CODE`` mm per code, QP 16, GOP 10, 200-frame chunks).
 """
 
 import ctypes
 import gc
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import depth_png
 import numpy as np
 import open3d as o3d
 import pyarrow as pa
@@ -20,7 +21,20 @@ import rerun as rr
 import torch
 import torch.nn.functional as F
 from arkitscenes_download.cells import landscape_quarter_turns
-from arkitscenes_download.paths import APPLICATION_ID, CATALOG_NAME, DEFAULT_CATALOG_URL, DEPTH_PROMPTDA, DEPTH_RANGE_MM, PROMPTDA_MESH, TIMELINE
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    CATALOG_NAME,
+    DEFAULT_CATALOG_URL,
+    DEPTH_CHUNK_FRAMES,
+    DEPTH_GOP,
+    DEPTH_METER,
+    DEPTH_MM_PER_CODE,
+    DEPTH_PROMPTDA,
+    DEPTH_QP,
+    DEPTH_RANGE_CODES,
+    PROMPTDA_MESH,
+    VIDEO_WIDE,
+)
 from einops import rearrange
 from jaxtyping import Float, UInt8, UInt16
 from numpy import ndarray
@@ -28,6 +42,7 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, 
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
+from simplecv.depth_video import encode_depth_av1, log_depth_video, millimetres_to_codes
 from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -119,28 +134,52 @@ class CompletedPromptDABatch:
     """Native frame height and width in catalog orientation."""
 
 
-def log_promptda_frame(
-    recording: rr.RecordingStream, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]
-) -> None:
-    """Log one encoded PromptDA depth frame on the layer's duration timeline.
+@dataclass(slots=True)
+class PromptDADepthVideo:
+    """PromptDA depth gathered into whole chunks: each full chunk is encoded and logged as one ``DepthVideoStream`` chunk.
 
-    Args:
-        recording: PromptDA layer recording stream.
-        timestamp_ns: Frame timestamp on ``video_time``, in nanoseconds.
-        predicted_depth_hw: Full-resolution uint16 depth in millimetres with shape ``(H, W)``.
+    A chunk of ``DEPTH_CHUNK_FRAMES`` (whole GOPs) is its own encode, so a segment never holds more than one chunk of
+    full-resolution depth and every chunk starts on a keyframe. Call ``flush`` once after the last frame.
     """
-    rr.set_time(TIMELINE, duration=np.timedelta64(timestamp_ns, "ns"), recording=recording)
-    rr.log(
-        DEPTH_PROMPTDA,
-        # TODO(rerun#upstream): drop depth_range once the viewer auto-ranges encoded depth (see DEPTH_RANGE_MM in ingest/blueprint.py).
-        rr.EncodedDepthImage(blob=depth_png.encode(np.ascontiguousarray(predicted_depth_hw)), media_type="image/png", meter=1000.0, depth_range=DEPTH_RANGE_MM),
-        recording=recording,
-    )
+
+    recording: rr.RecordingStream
+    """PromptDA layer recording stream."""
+    times_ns: list[int] = field(default_factory=list)
+    """``video_time`` of each pending frame, in nanoseconds."""
+    codes: list[UInt16[ndarray, "h w"]] = field(default_factory=list)
+    """Pending frames as depth-video codes."""
+    logged_static: bool = False
+    """The static components went out with the first chunk."""
+
+    def add(self, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]) -> None:
+        """Queue one full-resolution millimetre depth frame; a full chunk is encoded and logged at once."""
+        self.times_ns.append(timestamp_ns)
+        self.codes.append(millimetres_to_codes(predicted_depth_hw, DEPTH_MM_PER_CODE))
+        if len(self.codes) == DEPTH_CHUNK_FRAMES:
+            self.flush()
+
+    def flush(self) -> None:
+        """Encode and log the pending frames; the first chunk also logs the static components."""
+        if not self.codes:
+            return
+        log_depth_video(
+            self.recording,
+            DEPTH_PROMPTDA,
+            encode_depth_av1(self.codes, qp=DEPTH_QP, gop=DEPTH_GOP),
+            times_ns=np.asarray(self.times_ns, dtype=np.int64),
+            frame_indices=None,
+            meter=DEPTH_METER,
+            color_reference=f"/{VIDEO_WIDE}",
+            chunk_frames=DEPTH_CHUNK_FRAMES,
+            depth_range=DEPTH_RANGE_CODES,
+            with_static=not self.logged_static,
+        )
+        self.times_ns, self.codes, self.logged_static = [], [], True
 
 
 def fuse_and_log_batch(
     batch: CompletedPromptDABatch,
-    recording: rr.RecordingStream,
+    depth_video: PromptDADepthVideo,
     fuser: Open3DFuser,
     max_depth_meter: float,
 ) -> int:
@@ -148,7 +187,7 @@ def fuse_and_log_batch(
 
     Args:
         batch: CPU-resident inference results and matching sensor metadata.
-        recording: PromptDA layer recording stream.
+        depth_video: The layer's PromptDA depth stream.
         fuser: Segment TSDF accumulator.
         max_depth_meter: Furthest predicted depth retained for fusion, in metres.
 
@@ -161,7 +200,7 @@ def fuse_and_log_batch(
         predicted_depth_hw: UInt16[ndarray, "h w"] = np.ascontiguousarray(np.rot90(batch.depth_mm_bhw[row], -batch.quarter_turns))
         fusion_depth_hw: UInt16[ndarray, "fh fw"] = np.ascontiguousarray(np.rot90(batch.depth_model_mm_bhw[row], -batch.quarter_turns))
         confidence_hw: UInt8[ndarray, "h2 w2"] = batch.confidence_bhw[row]
-        log_promptda_frame(recording, timestamp_ns, predicted_depth_hw)
+        depth_video.add(timestamp_ns, predicted_depth_hw)
         filtered_depth_hw: UInt16[ndarray, "h w"] = filter_depth_for_fusion(
             fusion_depth_hw,
             confidence_hw,
@@ -247,6 +286,7 @@ def run_segment(
         atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=segment_id, send_properties=False) as recording,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-rrd") as executor,
     ):
+        depth_video: PromptDADepthVideo = PromptDADepthVideo(recording)
         for batch in tqdm(batches, desc=f"PromptDA {segment_id}", unit="batch"):
             inference_result: tuple[UInt16[ndarray, "b h w"], UInt16[ndarray, "b nh nw"]] = run_promptda_batch(
                 predictor,
@@ -284,9 +324,10 @@ def run_segment(
                 world_T_cam_b44=batch.world_T_cam_b44,
                 stored_hw=batch.stored_hw,
             )
-            pending_batch = executor.submit(fuse_and_log_batch, completed_batch, recording, fuser, max_depth_range_meter)
+            pending_batch = executor.submit(fuse_and_log_batch, completed_batch, depth_video, fuser, max_depth_range_meter)
         if pending_batch is not None:
             inferred_frames += pending_batch.result()
+        depth_video.flush()
         if inferred_frames == 0:
             raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
         mesh: o3d.geometry.TriangleMesh = fuser.get_mesh()

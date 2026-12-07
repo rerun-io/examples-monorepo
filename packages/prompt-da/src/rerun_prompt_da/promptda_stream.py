@@ -2,8 +2,9 @@
 
 One ``RerunIterableDataset`` carries every model input as a ``Field``: the AV1
 video (NVDEC-decoded to CUDA frames by simplecv's ``SegmentNvdecDecoder``) plus
-the LiDAR prompt depth and the numeric pose/calibration columns, all riding the
-same fetch query. PromptDA is a per-frame model, so unlike the causal multiview
+the LiDAR prompt depth (a 10-bit ``DepthVideoStream``, decoded to its codes by
+simplecv's ``DepthVideoDecoder``) and the numeric pose/calibration columns, all
+riding the same fetch query. PromptDA is a per-frame model, so unlike the causal multiview
 stereo pipeline in ``mvs`` the collate here is stateless apart from its position
 on the sampling grid: it stacks whichever rows arrived into one device-resident
 batch and hands it to the TensorRT engine.
@@ -14,7 +15,7 @@ from typing import TypedDict
 
 import numpy as np
 import torch
-from arkitscenes_download.paths import CONFIDENCE, DEPTH, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
+from arkitscenes_download.paths import CONFIDENCE, DEPTH, DEPTH_CODE_MM, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
 from einops import rearrange
 from jaxtyping import Float32, Float64, UInt8, UInt16
 from numpy import ndarray
@@ -23,11 +24,11 @@ from rerun.experimental.dataloader import (
     DataSource,
     Field,
     FixedRateSampling,
-    ImageDecoder,
     NoShuffle,
     NumericDecoder,
     RerunIterableDataset,
 )
+from simplecv.depth_video_dataloader import DepthVideoDecoder
 from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, SegmentNvdecDecoder
 from torch import Tensor
 
@@ -37,17 +38,18 @@ from rerun_prompt_da.apis.arkitscenes_shared import world_t_cam_from_pose
 class PromptDARow(TypedDict):
     """One raw Rerun dataloader sample; keys match ``promptda_dataset``'s fields.
 
-    Only ``video`` is optional: a decoder returns None to signal missing data, and of
-    the three decoders here only ``SegmentNvdecDecoder`` does so, for grid slots before
-    a segment's first packet. ``ImageDecoder`` and ``NumericDecoder`` have no None path
-    — they return an *empty* tensor when the sampling grid overshoots a segment edge, so
-    the shapes below describe a populated slot and the collate guards both edges.
+    ``video`` and ``depth`` are optional: a video decoder returns None to signal missing
+    data, for grid slots before a stream's first packet (or a window that does not reach
+    back to a keyframe). ``NumericDecoder`` has no None path — it returns an *empty*
+    tensor when the sampling grid overshoots a segment edge, so the shapes below describe
+    a populated slot and the collate guards both edges.
 
-    The video frame is device-resident (NVDEC); the rest arrive on the CPU.
+    The video frame is device-resident (NVDEC); the rest arrive on the CPU. ``depth`` is
+    in depth-video codes (``DEPTH_CODE_MM`` mm each).
     """
 
     video: UInt8[Tensor, "3 h w"] | None
-    depth: UInt16[Tensor, "1 prompt_h prompt_w"]
+    depth: UInt16[Tensor, "1 prompt_h prompt_w"] | None
     conf: UInt8[Tensor, "n"]
     k: Float32[Tensor, "k=9"]
     pose_t: Float32[Tensor, "xyz=3"]
@@ -97,7 +99,7 @@ def promptda_dataset(dataset: DatasetEntry, segment_id: str, target_fps: float, 
     video_decoder: SegmentNvdecDecoder = SegmentNvdecDecoder(dataset, VIDEO_WIDE, TIMELINE, device)
     fields: dict[str, Field] = {
         "video": Field(f"/{VIDEO_WIDE}:VideoStream:sample", decode=video_decoder),
-        "depth": Field(f"/{DEPTH}:EncodedDepthImage:blob", decode=ImageDecoder()),
+        "depth": Field(f"/{DEPTH}:DepthVideoStream:sample", decode=DepthVideoDecoder()),
         "conf": Field(f"/{CONFIDENCE}:SegmentationImage:buffer", decode=NumericDecoder()),
         "k": Field(f"/{PINHOLE_WIDE}:Pinhole:image_from_camera", decode=NumericDecoder()),
         "pose_t": Field(f"/{RIG}:Transform3D:translation", decode=NumericDecoder()),
@@ -165,12 +167,12 @@ class PromptDACollate:
             # annotation before the guard below could skip it (beartype checks annotated
             # locals, though not TypedDict fields). See PromptDARow for the two edges.
             video: Tensor | None = row["video"]
-            depth: Tensor = row["depth"]
+            depth: Tensor | None = row["depth"]
             conf: Tensor = row["conf"]
             k: Tensor = row["k"]
             pose_t: Tensor = row["pose_t"]
             pose_q: Tensor = row["pose_q"]
-            if video is None:
+            if video is None or depth is None:
                 continue
             if min(video.numel(), depth.numel(), conf.numel(), k.numel(), pose_t.numel(), pose_q.numel()) == 0:
                 continue
@@ -183,7 +185,8 @@ class PromptDACollate:
             frame_indices.append(self._grid_index)
             timestamps_ns.append(self._index_start_ns + self._grid_index * self._ns_per_sample)
             frames_3hw.append(frame_chw)
-            prompts_hw.append(rearrange(depth_1hw, "1 h w -> h w"))
+            # Codes to millimetres in int32: torch has no uint16 multiply.
+            prompts_hw.append((rearrange(depth_1hw, "1 h w -> h w").to(torch.int32) * DEPTH_CODE_MM).to(torch.uint16))
             confidence_hw: UInt8[Tensor, "stored_prompt_h stored_prompt_w"] = confidence_n.reshape(depth_1hw.shape[1:])
             confidences_hw.append(confidence_hw)
             # Rerun stores Pinhole image_from_camera flattened column-major.

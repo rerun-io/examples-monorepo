@@ -13,9 +13,10 @@ import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8, UInt16, UInt32
 from numpy import ndarray
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
+from simplecv.depth_video import encode_depth_av1, log_depth_video
 from simplecv.ops.mano.mano_np import MANOLayerNP
 
-from dataforge import hands, meshes, objects, schema, writing
+from dataforge import hands, meshes, objects, paths, schema, writing
 from dataforge.archives import MemberReader
 from dataforge.datasets.hocap_mesh import textured_glb
 from dataforge.datasets.hocap_source import (
@@ -39,7 +40,6 @@ from dataforge.datasets.hocap_source import (
     read_labels,
     read_masks,
 )
-from dataforge.depth_video import encode_depth_av1, log_depth_video
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     annotation_context,
@@ -182,7 +182,7 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
 
         with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:  # zlib and libpng release the GIL
             codes: list[UInt16[ndarray, "h w"]] = list(decoders.map(decode, range(scene.count)))
-        return encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP)
+        return encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root())
 
     with ThreadPoolExecutor(max_workers=DEPTH_WORKERS) as pool:
         for camera, samples in zip(scene.exo, pool.map(encode, scene.exo), strict=True):

@@ -142,7 +142,7 @@ their PNGs on 4 threads each before taking an NVENC slot, so a slot is held only
 slot, so each depth encode ran alone on the GPU, was slower: each encode first waited for the colour encodes to drain.) The
 samples go in chunks of 20 whole GOPs (200 frames, about 2 MB, the size of the colour video's chunks), so a seek fetches
 one chunk and never a second one for its keyframe. Only rerun-canonical draws the archetype; the stock viewer skips the layer.
-The descriptors are repeated in `dataforge/depth_video.py` (source of truth: `packages/depth-video-viewer`).
+The descriptors are repeated in `simplecv/depth_video.py` (source of truth: `packages/depth-video-viewer`).
 
 **Masks** (`masks` layer): each label file's `seg_mask` becomes a `SegmentationImage` at
 `<pinhole>/segmentation`, drawn at 60 % opacity over the video. Mask values are fixed slots: 1–4 the

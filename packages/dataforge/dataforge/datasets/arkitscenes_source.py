@@ -16,6 +16,7 @@ import rerun as rr
 from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
+from simplecv.depth_video import millimetres_to_codes
 
 from dataforge import schema
 from dataforge.datasets.arkitscenes_cdn import VideoMetadata
@@ -53,7 +54,6 @@ from dataforge.datasets.arkitscenes_rig import (
     scale_intrinsics,
     sky_angles,
 )
-from dataforge.depth_video import CODE_MAX
 
 WIDE_RESOLUTION: tuple[int, int] = (1920, 1440)
 """Source size of the wide camera (``mov`` track 0), before the orientation bake."""
@@ -71,9 +71,6 @@ DEPTH_METER: float = 1000.0 / DEPTH_MM_PER_CODE
 """Codes per metre (``DepthVideoStream:meter``)."""
 DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
 """Colormap range: 0-4 m, the scale the earlier PNG depth layers used, so colours match."""
-DEPTH_CODE_LUT: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / DEPTH_MM_PER_CODE), CODE_MAX).astype(np.uint16)
-"""Millimetres -> codes. Depth beyond the last code clamps to it rather than becoming a hole: NVENC smears holes into false
-near points."""
 
 
 class ArkitDepthConfidence(IntEnum):
@@ -90,8 +87,8 @@ def sorted_timestamped_paths(directory: Path, suffix: str = ".png") -> list[Path
 
 
 def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*frames h w"]:
-    """ARKit millimetres as 10-bit codes of ``DEPTH_MM_PER_CODE``, clamped at ``CODE_MAX``."""
-    return np.take(DEPTH_CODE_LUT, depth_mm)
+    """ARKit millimetres as 10-bit codes of ``DEPTH_MM_PER_CODE``, clamped at the last code."""
+    return millimetres_to_codes(depth_mm, DEPTH_MM_PER_CODE)
 
 
 def times_ns(times_s: Float64[ndarray, "n"], epoch: float) -> Int64[ndarray, "n"]:
