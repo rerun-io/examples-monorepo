@@ -30,6 +30,8 @@ MIRROR_SIGNS: Float32[ndarray, "3 3"] = np.array([[1, -1, -1], [-1, 1, 1], [-1, 
 MANO_LEFT expects."""
 GSI_TIPS: tuple[int, ...] = (744, 320, 443, 554, 671)
 """MANO vertices GSI uses as the thumb, index, middle, ring and pinky tips."""
+FIX_LEFT_SHAPEDIRS: bool = True
+"""GSI's left hands are posed with simplecv's ``fix_left_shapedirs`` (the right side ignores it)."""
 SOURCE_MODEL: str = (
     "MANO, GSI RoboCap-10k convention: rotation matrices (row-major), full pose, flat hand mean; transl = wrist joint "
     "position; left: fix_left_shapedirs + finger rotations mirrored; tips = vertices 744, 320, 443, 554, 671; rig frame"
@@ -124,7 +126,7 @@ def read_hands(pose_rrd: Path) -> list[soma_x.SourceHand]:
                 source=soma_x.HandSource(
                     model=SOURCE_MODEL, encoding=SOURCE_ENCODING, temporal={name: values.astype(np.float32) for name, values in record.items()}
                 ),
-                fix_left_shapedirs=True,
+                fix_left_shapedirs=FIX_LEFT_SHAPEDIRS,
             )
         )
     return result

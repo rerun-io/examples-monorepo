@@ -5,7 +5,6 @@ the projections go through each view's shipped pinhole, which needs no SLAM. See
 """
 
 from collections.abc import Iterator
-from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -28,6 +27,7 @@ from dataforge.gsi.source import (
     SOURCE_SIZE,
     VIEWS,
     Episode,
+    Streams,
     base_stream,
     static_value,
 )
@@ -128,7 +128,8 @@ def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStr
 def write_base_layer(
     recording: rr.RecordingStream,
     identity: SequenceIdentity,
-    rrd: Path,
+    streams: Streams,
+    shipped: rrc.ChunkStore,
     track: Episode,
     *,
     rig_name: str,
@@ -140,12 +141,12 @@ def write_base_layer(
     Args:
         recording: The base layer's recording.
         identity: The segment.
-        rrd: The shipped episode rrd: cameras, calibration, episode properties and the SLAM index.
+        streams: The shipped episode rrd (``episode_streams``): its cameras and SLAM index, streamed once.
+        shipped: The episode's ``shipped_store``: calibration, episode properties and start time.
         track: The episode read column-wise (``read_episode``).
         rig_name: The rig node's name.
         capture: The release's own ``property:capture:*`` fields, beside the ones every GSI release states.
     """
-    shipped: rrc.ChunkStore = rrc.RrdReader(rrd).stream().filter(content=["/meta/calibration", "/__properties/episode"]).collect()
     start_ns: int = int(static_value(shipped, "/__properties/episode", "start_ns")[0])
     frames: int = int(static_value(shipped, "/__properties/episode", "n_frames")[0])
     calibration: pa.Table = shipped.reader(index=None, contents="/meta/calibration").to_arrow_table()
@@ -163,7 +164,7 @@ def write_base_layer(
         resolutions.append(
             log_camera_source(recording, RIG, cam, name=view, source_width=SOURCE_SIZE[0], source_height=SOURCE_SIZE[1], video_codec="h265", source_num_frames=frames)
         )
-    recording.send_chunks(base_stream(rrd, start_ns))  # streamed: no copy of the six videos in memory
+    recording.send_chunks(base_stream(streams, start_ns))  # streamed: no copy of the six videos in memory
     # world_T_rig of the RDF rig frame (GSI's pose · FLU_R_RDF), dense: a SLAM dropout is a NaN row, which hides the rig.
     rdf_turn: Float64[ndarray, "4 4"] = np.eye(4)
     rdf_turn[:3, :3] = FLU_R_RDF
@@ -184,7 +185,7 @@ def write_base_layer(
     )
     log_trail_segments(recording, schema.trail_path(RUN_SOURCE), times_ns=pose_times, translations_xyz=translations, frame_times_ns=track.times_ns)
     recording.send_chunks(shipped.stream().filter(content="/__properties/episode"))
-    recording.send_chunks(rrc.RrdReader(rrd).stream().filter(content="/__properties", components="RecordingInfo:start_time"))
+    recording.send_chunks(shipped.stream().filter(content="/__properties", components="RecordingInfo:start_time"))
     recording.send_property("gsi_calibration", rr.AnyValues(**extras))
     writing.send_capture_properties(
         recording,

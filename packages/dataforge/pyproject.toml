@@ -38,6 +38,7 @@ paths = ["dataforge", "tests"]
 # keyword-only parameters a test fake must accept to match the real catalog API.
 ignore_names = [
     "__cuda_array_interface__",  # read by torch.as_tensor (dataforge.nvof views NVOF buffers).
+    "close_connection",  # BaseHTTPRequestHandler reads it: a test server ends a broken response by closing the connection.
     # Fixture the Insta360 golden test reaches through request.getfixturevalue.
     "insv_x5_clip",
     # Fixtures tests take through pytest.mark.usefixtures: the cube encoder-slot tests, the SOMA-X GPU tests.

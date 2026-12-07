@@ -15,22 +15,33 @@ from __future__ import annotations
 
 import hashlib
 import os
+import queue
 import re
 import shutil
+import statistics
 import sys
+import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections import deque
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from types import ModuleType
 from typing import IO, Literal, NamedTuple, Protocol, cast, runtime_checkable
 from zipfile import ZipFile, ZipInfo
 
 import httpx
 import requests
+import urllib3
 from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, snapshot_download
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import RepoFile
+from requests.adapters import HTTPAdapter
+
+# Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
+BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
 HfRepoType = Literal["dataset", "model"]
 """Hub repo kinds dataforge fetches from: release datasets, and model repos for body models."""
@@ -67,6 +78,10 @@ class IndexEntry(NamedTuple):
 
 class StaleLocalFile(ValueError):
     """The file on disk cannot be reconciled with the remote one, so no retry helps."""
+
+
+class TransferCancelled(RuntimeError):
+    """The caller cancelled a transfer (``stream_to``'s ``cancel``); never retried."""
 
 
 APACHE_ROW_RE: re.Pattern[str] = re.compile(
@@ -198,7 +213,7 @@ class FileIntegrity:
 class Hasher(Protocol):
     """What ``hashlib`` returns: fed in order, read once at the end."""
 
-    def update(self, data: bytes, /) -> None: ...
+    def update(self, data: bytes | bytearray | memoryview, /) -> None: ...
 
     def hexdigest(self) -> str: ...
 
@@ -282,6 +297,325 @@ class FetchJob:
     url: str
     dest: Path
     expected: FileIntegrity
+    etag: str | None = None
+    """A strong ``ETag`` every ranged GET is bound to (``If-Match``), so the ranges of one file come from one version of it."""
+
+
+class RemoteChanged(RuntimeError):
+    """The remote object is not the version the transfer started on (``If-Match`` failed, or its size or ``ETag`` moved)."""
+
+
+def publish_fetched(staged: Path, job: FetchJob, size: int, digest: str | None) -> None:
+    """Rename the fetched ``staged`` onto ``job.dest`` once the size and digest measured on the way in match ``job.expected``.
+
+    Raises:
+        IntegrityError: They differ; the bytes are kept as ``<staged>.corrupt-<n>`` and a rerun fetches afresh.
+    """
+    expected: FileIntegrity = job.expected
+    if size != expected.size_bytes or digest != expected.digest:
+        kept: Path = set_aside(staged, "corrupt")
+        raise IntegrityError(f"{job.url}: {size} bytes, {expected.algorithm} {digest}; the source lists {expected.size_bytes}, {expected.digest} (kept as {kept})")
+    os.replace(staged, job.dest)
+
+
+DEFAULT_RANGE_BYTES: int = 32 * 1024 * 1024
+"""Default HTTP byte-range size (32 MiB) for splitting large files across parallel streams."""
+
+
+@dataclass(frozen=True, slots=True)
+class ByteRange:
+    """One inclusive HTTP byte range ``[start, end]``."""
+
+    start: int
+    """First byte offset (inclusive)."""
+    end: int
+    """Last byte offset (inclusive)."""
+
+    @property
+    def length(self) -> int:
+        """Number of bytes covered by this range."""
+        return self.end - self.start + 1
+
+    @property
+    def header(self) -> str:
+        """HTTP ``Range`` header value."""
+        return f"bytes={self.start}-{self.end}"
+
+
+def plan_ranges(size_bytes: int, range_bytes: int = DEFAULT_RANGE_BYTES) -> list[ByteRange]:
+    """Split ``size_bytes`` into consecutive inclusive ``ByteRange`` spans of at most ``range_bytes``.
+
+    Raises:
+        ValueError: ``range_bytes`` is not positive or ``size_bytes`` is negative.
+    """
+    if range_bytes < 1:
+        raise ValueError(f"range_bytes must be positive, got {range_bytes}")
+    if size_bytes < 0:
+        raise ValueError(f"size_bytes must be non-negative, got {size_bytes}")
+    if size_bytes == 0:
+        return []
+    return [ByteRange(start, min(start + range_bytes - 1, size_bytes - 1)) for start in range(0, size_bytes, range_bytes)]
+
+
+def order_jobs(jobs: Sequence[FetchJob], *, largest_first: bool = True) -> list[FetchJob]:
+    """Order ``jobs`` largest first (stable on ties) so big files start at t=0 and small ones finish the tail."""
+    if not largest_first:
+        return list(jobs)
+    return sorted(jobs, key=lambda job: job.expected.size_bytes, reverse=True)
+
+
+@dataclass(frozen=True, slots=True)
+class RangeFetchConfig:
+    """Tuning parameters for keep-alive, ranged, hedged HTTP transfers. The defaults suit any server: no throughput floor, no
+    hedging, and the module's retry waits (``RETRY_BACKOFF_S``); a dataset tunes them for its own bucket (GSI RoboCap-10k's
+    ``gsi_robocap.BUCKET_FETCH``)."""
+
+    range_bytes: int = DEFAULT_RANGE_BYTES
+    """Files larger than this are split into parallel ``Range`` GETs (default 32 MiB)."""
+    stall_timeout_s: float = 60.0
+    """Per-request connect/read timeout (seconds), clamped to the caller's ``timeout_s``."""
+    min_rate_bytes_per_s: float = 0.0
+    """Throughput floor (bytes/s); a stream below this over ``min_rate_window_s`` after ``min_rate_grace_s`` is cancelled and retried (0 disables)."""
+    min_rate_grace_s: float = 2.0
+    """Seconds from request start before ``min_rate_bytes_per_s`` is enforced."""
+    min_rate_window_s: float = 2.0
+    """Sliding window (seconds) over which ``min_rate_bytes_per_s`` is measured."""
+    hedge_delay_s: float = 0.0
+    """Launch a racing backup GET on a free worker once an in-flight range has run this long (0 disables)."""
+    max_hedges: int = 2
+    """Maximum extra hedged attempts launched for one range."""
+    attempts: int = ATTEMPTS
+    """Maximum failed rounds per range (a hedge race is one round) before failing the download; a rate-floor abort is not one."""
+    retry_backoff_s: tuple[float, ...] = RETRY_BACKOFF_S
+    """Waits (seconds) before retrying a failed range."""
+    max_hash_buffer_bytes: int = 1024 * 1024 * 1024
+    """Cap on out-of-order range bytes held in memory for read-back-free hashing (1 GiB); excess ranges spill cleanly to disk."""
+    read_bytes: int = CHUNK_BYTES
+    """One socket read: the rate floor is checked between reads. 1 MiB keeps the GIL quiet at ~600 MB/s."""
+
+    def __post_init__(self) -> None:
+        if self.range_bytes < 1 or self.stall_timeout_s <= 0 or self.attempts < 1 or self.read_bytes < 1:
+            raise ValueError("range_bytes, stall_timeout_s, attempts and read_bytes must be positive")
+        if self.min_rate_bytes_per_s < 0 or self.min_rate_grace_s < 0 or self.min_rate_window_s <= 0:
+            raise ValueError("rate-floor settings must be non-negative (window positive)")
+        if self.hedge_delay_s < 0 or self.max_hedges < 0 or self.max_hash_buffer_bytes < 0:
+            raise ValueError("hedge and buffer settings must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
+class FetchResult:
+    """One verified file produced by ``iter_verified_many``."""
+
+    job: FetchJob
+    """The completed job."""
+    fetched: bool
+    """True when bytes were transferred; False when ``job.dest`` already matched ``job.expected``."""
+    elapsed_s: float
+    """Wall time spent fetching and publishing this file (0.0 when skipped)."""
+
+
+@dataclass(frozen=True, slots=True)
+class FetchFailure:
+    """One file ``iter_verified_many`` gave up on, when the caller keeps the batch going (``on_failure``)."""
+
+    job: FetchJob
+    """The failed job; a ``.part`` (or ``.part.corrupt-<n>``) file may be left beside ``job.dest``."""
+    error: Exception
+    """Why: attempts exhausted, a size or digest mismatch, or a local write error."""
+
+
+ADMIT_POLL_S: float = 0.05
+"""How often an idle download worker asks ``admit`` again about a file it held back."""
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteFileMeta:
+    """Metadata returned by a single HTTP ``HEAD``."""
+
+    size_bytes: int | None
+    """``Content-Length`` in bytes, or ``None`` if omitted."""
+    etag: str | None
+    """Raw ``ETag`` header, or ``None`` if omitted."""
+    accept_ranges: bool
+    """Whether the server advertises byte-range support (``Accept-Ranges: bytes``)."""
+
+
+class _SlowStreamError(RuntimeError):
+    """A stream dropped below ``RangeFetchConfig.min_rate_bytes_per_s`` and was aborted."""
+
+
+class _TruncatedRangeError(RuntimeError):
+    """A ranged or full GET ended with fewer bytes than promised."""
+
+
+class _RangeUnsupported(RuntimeError):
+    """The server answered 200 to a ``Range`` request."""
+
+
+SLOW_ABORTS_UNFLOORED: int = 2
+"""Rate-floor aborts of one range after which it runs without the floor: when the shared uplink is slow for every stream,
+reconnecting cannot help, and ``stall_timeout_s`` still ends a dead stream."""
+
+
+class _RateFloor:
+    """``RangeFetchConfig``'s throughput floor over one GET, from its first body byte on (the connection and the first byte are
+    not the stream's rate): ``observe`` raises ``_SlowStreamError`` once the stream moved less than ``min_rate_bytes_per_s`` over
+    a ``min_rate_window_s`` window, after ``min_rate_grace_s``."""
+
+    def __init__(self, config: RangeFetchConfig, what: str) -> None:
+        self.config: RangeFetchConfig = config
+        self.what: str = what
+        """The stream, as errors name it."""
+        self.started: float | None = None
+        self.window_t: float = 0.0
+        self.window_bytes: int = 0
+
+    def observe(self, nbytes: int) -> None:
+        """Count ``nbytes`` more received bytes."""
+        floor: float = self.config.min_rate_bytes_per_s
+        if floor <= 0.0:
+            return
+        now: float = time.monotonic()
+        if self.started is None:  # the first read: the clock starts with the body
+            self.started = self.window_t = now
+            return
+        self.window_bytes += nbytes
+        if now - self.started >= self.config.min_rate_grace_s and now - self.window_t >= self.config.min_rate_window_s:
+            rate: float = self.window_bytes / (now - self.window_t)
+            if rate < floor:
+                raise _SlowStreamError(f"{self.what}: {rate / 1e6:.2f} MB/s < floor {floor / 1e6:.2f} MB/s")
+            self.window_t, self.window_bytes = now, 0
+
+
+def _make_session(pool_maxsize: int = 4) -> requests.Session:
+    """One keep-alive ``requests.Session`` for a single worker thread."""
+    session: requests.Session = requests.Session()
+    adapter: HTTPAdapter = HTTPAdapter(pool_connections=4, pool_maxsize=pool_maxsize)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
+def _close_response_discard(response: requests.Response) -> None:
+    """Close an aborted response and its underlying socket so retries open a fresh TCP connection."""
+    if response.raw is not None:
+        with suppress(OSError):
+            response.raw.close()
+    response.close()
+
+
+def _pwrite_chunks(fd: int, chunks: Sequence[bytes], offset: int) -> None:
+    """Write ``chunks`` sequentially to ``fd`` starting at ``offset`` via ``os.pwritev`` with zero concatenation copy."""
+    pos: int = offset
+    idx: int = 0
+    chunk_off: int = 0
+    total_chunks: int = len(chunks)
+    while idx < total_chunks:
+        buffers: list[memoryview] = []
+        if chunk_off > 0:
+            buffers.append(memoryview(chunks[idx])[chunk_off:])
+            start_next: int = idx + 1
+        else:
+            start_next = idx
+        # Linux UIO_MAXIOV is 1024; cap each pwritev batch well below it.
+        end_idx: int = min(total_chunks, start_next + 512)
+        for i in range(start_next, end_idx):
+            buffers.append(memoryview(chunks[i]))
+        written: int = os.pwritev(fd, buffers, pos)
+        if written <= 0:
+            raise OSError(f"short pwritev at offset {pos}")
+        pos += written
+        left: int = written
+        while left > 0 and idx < total_chunks:
+            avail: int = len(chunks[idx]) - chunk_off
+            if left >= avail:
+                left -= avail
+                idx += 1
+                chunk_off = 0
+            else:
+                chunk_off += left
+                left = 0
+
+
+def _iter_response_chunks(response: requests.Response, chunk_size: int) -> Iterator[bytes]:
+    """Read up to ``chunk_size`` bytes per iteration directly from urllib3, without a copy into ``requests``' buffers."""
+    raw: urllib3.HTTPResponse | None = response.raw
+    if raw is not None and not raw.chunked and not response.headers.get("Content-Encoding"):
+        try:
+            while chunk := raw.read(chunk_size, decode_content=False):
+                yield chunk
+        except urllib3.exceptions.HTTPError as error:
+            raise requests.ConnectionError(error) from error
+    else:
+        yield from response.iter_content(chunk_size=chunk_size)
+
+
+def _download_range_once(
+    job: FetchJob,
+    byte_range: ByteRange,
+    *,
+    session: requests.Session,
+    timeout_s: float,
+    config: RangeFetchConfig,
+    cancel_event: threading.Event,
+    done_event: threading.Event,
+    floor: bool,
+) -> list[bytes] | None:
+    """Fetch one byte range of ``job`` as a list of byte chunks (zero copy), held in memory: a range is at most ``range_bytes``.
+    The answer must name the range asked for, of an object of ``job``'s size, and of ``job.etag`` when it has one.
+
+    Returns ``None`` if ``cancel_event`` or ``done_event`` fires before completion. ``floor`` applies the rate floor.
+    Raises ``RemoteChanged``, ``_SlowStreamError``, ``_TruncatedRangeError``, ``_RangeUnsupported`` or
+    ``requests.RequestException`` on failure; aborted streams always close their socket so retries get a fresh flow.
+    """
+    url: str = job.url
+    headers: dict[str, str] = {**IDENTITY, "Range": byte_range.header, **({} if job.etag is None else {"If-Match": job.etag})}
+    req_timeout: float = min(timeout_s, config.stall_timeout_s)
+    rate_floor: _RateFloor | None = _RateFloor(config, f"{url} ({byte_range.header})") if floor else None
+    response: requests.Response = session.get(url, headers=headers, stream=True, timeout=(req_timeout, req_timeout))
+    aborted: bool = True
+    try:
+        if response.status_code == 412:
+            raise RemoteChanged(f"{url} is no longer the version {job.etag} (If-Match failed)")
+        response.raise_for_status()
+        if response.status_code == 200:
+            raise _RangeUnsupported(f"{url} answered 200 to Range {byte_range.header}")
+        if response.status_code != 206:
+            raise _TruncatedRangeError(f"{url} answered HTTP {response.status_code} to Range {byte_range.header}")
+        answered: str | None = response.headers.get("Content-Range")
+        if answered != f"bytes {byte_range.start}-{byte_range.end}/{job.expected.size_bytes}":
+            if answered is not None and not answered.endswith(f"/{job.expected.size_bytes}"):
+                raise RemoteChanged(f"{url}: Content-Range {answered}, but the object was {job.expected.size_bytes} bytes")
+            raise _TruncatedRangeError(f"{url} answered Content-Range {answered} to Range {byte_range.header}")
+        if job.etag is not None and response.headers.get("ETag", job.etag) != job.etag:
+            raise RemoteChanged(f"{url}: ETag {response.headers['ETag']}, not {job.etag}")
+
+        expected_len: int = byte_range.length
+        announced_header: str | None = response.headers.get("Content-Length")
+        announced_len: int | None = int(announced_header) if announced_header is not None else None
+        chunks: list[bytes] = []
+        received: int = 0
+        for chunk in _iter_response_chunks(response, config.read_bytes):
+            if cancel_event.is_set() or done_event.is_set():
+                return None
+            chunks.append(chunk)
+            received += len(chunk)
+            if rate_floor is not None and received < expected_len:  # a range that is all here is never slow
+                rate_floor.observe(len(chunk))
+
+        if cancel_event.is_set() or done_event.is_set():
+            return None
+        if announced_len is not None and received < announced_len:
+            raise _TruncatedRangeError(f"{url} ({byte_range.header}): received {received} of {announced_len} bytes")
+        if received != expected_len:
+            raise _TruncatedRangeError(f"{url} ({byte_range.header}): received {received} of {expected_len} bytes")
+        aborted = False
+        return chunks
+    finally:
+        if aborted:
+            _close_response_discard(response)
+        else:
+            response.close()
 
 
 def fetch_verified(url: str, dest: Path, expected: FileIntegrity, *, timeout_s: float = 60.0, attempts: int = ATTEMPTS) -> bool:
@@ -298,20 +632,620 @@ def fetch_verified(url: str, dest: Path, expected: FileIntegrity, *, timeout_s: 
         return False
     staged: Path = dest.with_name(dest.name + ".part")
     digest: str | None = stream_to(url, staged, timeout_s=timeout_s, attempts=attempts, label=None, algorithm=expected.algorithm, size_bytes=expected.size_bytes)
-    size: int = staged.stat().st_size
-    if size != expected.size_bytes or digest != expected.digest:
-        kept: Path = set_aside(staged, "corrupt")
-        raise IntegrityError(f"{url}: {size} bytes, {expected.algorithm} {digest}; the source lists {expected.size_bytes}, {expected.digest} (kept as {kept})")
     staged.chmod(0o644)
-    os.replace(staged, dest)
+    publish_fetched(staged, FetchJob(url, dest, expected), staged.stat().st_size, digest)
     return True
+
+
+class _FileState:
+    """Per-file assembly, in-flight sequential hashing, and publication state for ``iter_verified_many``."""
+
+    def __init__(self, job: FetchJob, *, dest_exists_hint: bool) -> None:
+        self.job: FetchJob = job
+        self.staged: Path = job.dest.with_name(job.dest.name + ".part")
+        self.dest_exists_hint: bool = dest_exists_hint
+        self.started_s: float = 0.0
+        self.lock: threading.Lock = threading.Lock()
+        self.writes_cond: threading.Condition = threading.Condition(self.lock)
+        self.hash_lock: threading.Lock = threading.Lock()
+        self.fd: int | None = None
+        self.active_writes: int = 0
+        self.generation: int = 0
+        self.ranges: list[ByteRange] = []
+        self.tasks: list[_RangeTask] = []
+        self.claimed: set[int] = set()
+        self.written_ranges: int = 0
+        self.written_bytes: int = 0
+        self.next_hash_idx: int = 0
+        self.pending_hash: dict[int, tuple[list[bytes], int] | None] = {}
+        self.hasher: Hasher | None = None
+        self.done: bool = False
+
+    def reset_for_ranges(self, ranges: list[ByteRange]) -> None:
+        """Initialize range assembly state."""
+        self.ranges = ranges
+        self.claimed.clear()
+        self.written_ranges = 0
+        self.written_bytes = 0
+        self.next_hash_idx = 0
+        self.pending_hash.clear()
+        algorithm: DigestAlgorithm | None = self.job.expected.algorithm
+        self.hasher = None if algorithm is None else new_hasher(algorithm, self.job.expected.size_bytes)
+
+    def close_fd(self, *, mark_done: bool = False) -> None:
+        """Close the staged file descriptor if open, waiting for any in-progress pwrite to finish."""
+        with self.writes_cond:
+            if mark_done:
+                self.done = True
+            while self.active_writes > 0:
+                self.writes_cond.wait()
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+    def _drain_hash(self, scheduler: _RangeScheduler) -> None:
+        """Feed every contiguous ready range into ``self.hasher`` in offset order."""
+        if self.hasher is None:
+            return
+        with self.hash_lock:
+            while True:
+                with self.lock:
+                    if self.next_hash_idx not in self.pending_hash:
+                        return
+                    idx: int = self.next_hash_idx
+                    entry: tuple[list[bytes], int] | None = self.pending_hash.pop(idx)
+                    self.next_hash_idx += 1
+                    byte_range: ByteRange = self.ranges[idx]
+                    fd: int | None = self.fd
+                if entry is not None:
+                    chunks, nbytes = entry
+                    scheduler.release_hash_buffer(nbytes)
+                    for chunk in chunks:
+                        self.hasher.update(chunk)
+                else:
+                    if fd is None:
+                        raise RuntimeError(f"{self.staged}: closed before reading spilled range {idx}")
+                    feed(self.hasher, self.staged, byte_range.start, byte_range.end + 1)
+
+    def on_range_data(
+        self,
+        index: int,
+        byte_range: ByteRange,
+        generation: int,
+        chunks: list[bytes],
+        config: RangeFetchConfig,
+        scheduler: _RangeScheduler,
+    ) -> FetchResult | None:
+        """Commit one completed range; return ``FetchResult`` when this was the file's final range."""
+        with self.lock:
+            if self.done or generation != self.generation or index in self.claimed:
+                return None
+            self.claimed.add(index)
+            if self.fd is None:
+                self.fd = os.open(self.staged, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            fd: int = self.fd
+            self.active_writes += 1
+
+        try:
+            _pwrite_chunks(fd, chunks, byte_range.start)
+        finally:
+            with self.writes_cond:
+                self.active_writes -= 1
+                if self.active_writes == 0:
+                    self.writes_cond.notify_all()
+
+        nbytes: int = sum(len(chunk) for chunk in chunks)
+        with self.lock:
+            if self.done or generation != self.generation:
+                return None
+            if self.hasher is not None:
+                keep_in_ram: bool = index == self.next_hash_idx or scheduler.try_reserve_hash_buffer(nbytes, config.max_hash_buffer_bytes)
+                if keep_in_ram and index == self.next_hash_idx:
+                    scheduler.reserve_hash_buffer(nbytes)
+                self.pending_hash[index] = (chunks, nbytes) if keep_in_ram else None
+            self.written_ranges += 1
+            self.written_bytes += nbytes
+            is_last: bool = self.written_ranges == len(self.ranges)
+
+        self._drain_hash(scheduler)
+        if not is_last:
+            return None
+        digest: str | None = None if self.hasher is None else self.hasher.hexdigest()
+        with self.writes_cond:
+            while self.active_writes > 0:
+                self.writes_cond.wait()
+            if self.fd is not None:
+                os.fchmod(self.fd, 0o644)
+                os.close(self.fd)
+                self.fd = None
+            self.done = True
+
+        publish_fetched(self.staged, self.job, self.written_bytes, digest)
+        return FetchResult(job=self.job, fetched=True, elapsed_s=time.perf_counter() - self.started_s)
+
+
+class _RangeTask:
+    """One scheduled byte range (or whole-file GET) inside ``_RangeScheduler``."""
+
+    __slots__ = (
+        "file_state",
+        "index",
+        "byte_range",
+        "generation",
+        "done",
+        "last_launched_s",
+        "active_attempts",
+        "hedges_launched",
+        "failures",
+        "slow_aborts",
+        "last_error",
+    )
+
+    def __init__(self, file_state: _FileState, index: int, byte_range: ByteRange, *, generation: int) -> None:
+        self.file_state: _FileState = file_state
+        self.index: int = index
+        self.byte_range: ByteRange = byte_range
+        self.generation: int = generation
+        self.done: threading.Event = threading.Event()
+        self.last_launched_s: float = 0.0
+        self.active_attempts: int = 0
+        self.hedges_launched: int = 0
+        self.failures: int = 0
+        """Failed rounds (a hedge race is one round)."""
+        self.slow_aborts: int = 0
+        """Rate-floor aborts: a hedge signal, not a failure; after ``SLOW_ABORTS_UNFLOORED`` the range runs without the floor."""
+        self.last_error: str = ""
+
+
+class _RangeScheduler:
+    """Shared priority scheduler and tail/outlier hedger for ``iter_verified_many``."""
+
+    def __init__(
+        self,
+        files: Sequence[_FileState],
+        *,
+        workers: int,
+        config: RangeFetchConfig,
+        admit: Callable[[FetchJob], bool] | None = None,
+        isolate_failures: bool = False,
+    ) -> None:
+        self.workers: int = workers
+        self.config: RangeFetchConfig = config
+        self.admit: Callable[[FetchJob], bool] | None = admit
+        """Asked (under the scheduler lock, never blocking) before the next file starts; False holds it back for now. A file
+        already on disk under its name is not asked: it is checked, and only transferred when it does not match."""
+        self.isolate_failures: bool = isolate_failures
+        """A file that fails is reported alone (``FetchFailure``) and the others go on; otherwise it fails the batch."""
+        self.reported: set[Path] = set()
+        """Destinations already completed or failed."""
+        self.lock: threading.Lock = threading.Lock()
+        self.cond: threading.Condition = threading.Condition(self.lock)
+        self.pending_files: deque[_FileState] = deque(files)
+        self.ready_ranges: deque[_RangeTask] = deque()
+        self.in_flight: list[_RangeTask] = []
+        self.remaining_files: int = len(files)
+        self.cancel_event: threading.Event = threading.Event()
+        self.completed: queue.Queue[FetchResult | FetchFailure | BaseException | None] = queue.Queue()
+        self.error: BaseException | None = None
+        self.range_durations_s: deque[float] = deque(maxlen=64)
+        self._hash_buf_lock: threading.Lock = threading.Lock()
+        self.hash_buffer_bytes: int = 0
+
+    def reserve_hash_buffer(self, nbytes: int) -> None:
+        with self._hash_buf_lock:
+            self.hash_buffer_bytes += nbytes
+
+    def try_reserve_hash_buffer(self, nbytes: int, cap: int) -> bool:
+        with self._hash_buf_lock:
+            if self.hash_buffer_bytes + nbytes <= cap:
+                self.hash_buffer_bytes += nbytes
+                return True
+            return False
+
+    def release_hash_buffer(self, nbytes: int) -> None:
+        with self._hash_buf_lock:
+            self.hash_buffer_bytes = max(0, self.hash_buffer_bytes - nbytes)
+
+    def _hedge_threshold_s(self, has_queued_work: bool) -> float:
+        base: float = self.config.hedge_delay_s
+        if not has_queued_work or len(self.range_durations_s) < 4:
+            return base
+        return max(base, 2.5 * statistics.median(self.range_durations_s))
+
+    def _pick_hedge_locked(self, now: float, has_queued_work: bool) -> tuple[_RangeTask | None, float | None]:
+        """Pick an overdue in-flight range to hedge, or return seconds until the next one becomes eligible."""
+        if self.config.hedge_delay_s <= 0.0 or self.config.max_hedges <= 0:
+            return None, None
+        if has_queued_work:
+            active_hedges: int = sum(1 for task in self.in_flight if task.active_attempts > 1)
+            if active_hedges >= max(1, self.workers // 4):
+                return None, None
+        threshold: float = self._hedge_threshold_s(has_queued_work)
+        next_wait: float | None = None
+        for task in self.in_flight:
+            if task.done.is_set() or task.hedges_launched >= self.config.max_hedges or task.generation != task.file_state.generation:
+                continue
+            elapsed: float = now - task.last_launched_s
+            if elapsed >= threshold:
+                task.active_attempts += 1
+                task.hedges_launched += 1
+                task.last_launched_s = now
+                return task, None
+            remaining: float = threshold - elapsed
+            if next_wait is None or remaining < next_wait:
+                next_wait = remaining
+        return None, next_wait
+
+    def next_task(self) -> _FileState | _RangeTask | None:
+        """Pop the next unit of work for a worker thread, blocking until work, a hedge window, or shutdown."""
+        with self.cond:
+            while True:
+                if self.cancel_event.is_set():
+                    return None
+                has_queued: bool = bool(self.ready_ranges or self.pending_files)
+                now: float = time.monotonic()
+                hedged, next_hedge_wait = self._pick_hedge_locked(now, has_queued)
+                if hedged is not None:
+                    return hedged
+                while self.ready_ranges:
+                    task: _RangeTask = self.ready_ranges.popleft()
+                    if task.done.is_set() or task.generation != task.file_state.generation:
+                        continue
+                    task.last_launched_s = now
+                    task.active_attempts += 1
+                    self.in_flight.append(task)
+                    return task
+                held_back: bool = False
+                if self.pending_files:
+                    head: _FileState = self.pending_files[0]
+                    if self.admit is None or head.dest_exists_hint or self.admit(head.job):
+                        return self.pending_files.popleft()
+                    held_back = True
+                if self.remaining_files == 0:
+                    return None
+                idle_s: float = ADMIT_POLL_S if held_back else 0.5
+                self.cond.wait(timeout=min(next_hedge_wait, idle_s) if next_hedge_wait is not None else idle_s)
+
+    def enqueue_file_ranges(self, file_state: _FileState, tasks: list[_RangeTask]) -> _RangeTask:
+        """Queue ranges 1..k-1 for sibling workers and return range 0 already claimed as in-flight by the caller."""
+        now: float = time.monotonic()
+        first: _RangeTask = tasks[0]
+        first.last_launched_s = now
+        first.active_attempts = 1
+        with self.cond:
+            self.in_flight.append(first)
+            if len(tasks) > 1:
+                self.ready_ranges.extend(tasks[1:])
+                self.cond.notify_all()
+        return first
+
+    def finish_range_success(self, task: _RangeTask, elapsed_s: float) -> None:
+        with self.cond:
+            task.active_attempts = max(0, task.active_attempts - 1)
+            if task in self.in_flight:
+                self.in_flight.remove(task)
+            self.range_durations_s.append(elapsed_s)
+            self.cond.notify_all()
+
+    def finish_range_aborted(self, task: _RangeTask) -> None:
+        with self.cond:
+            task.active_attempts = max(0, task.active_attempts - 1)
+            if task.active_attempts == 0 and task in self.in_flight:
+                self.in_flight.remove(task)
+            self.cond.notify_all()
+
+    def handle_range_failure(self, task: _RangeTask, failure: Exception) -> tuple[bool, float, Exception | None]:
+        """Record a failed range attempt; return ``(should_requeue, backoff_s, exhausted)``: ``exhausted`` is the error to fail
+        the file with (``file_failed``) once its attempts ran out."""
+        with self.cond:
+            task.active_attempts = max(0, task.active_attempts - 1)
+            if task.done.is_set() or self.cancel_event.is_set() or task.generation != task.file_state.generation:
+                if task.active_attempts == 0 and task in self.in_flight:
+                    self.in_flight.remove(task)
+                self.cond.notify_all()
+                return False, 0.0, None
+            task.last_error = f"{type(failure).__name__}: {failure}"
+            if task.active_attempts > 0:  # a losing hedge: the round goes on with its other attempt
+                return False, 0.0, None
+            if task in self.in_flight:
+                self.in_flight.remove(task)
+            if isinstance(failure, _SlowStreamError):
+                task.slow_aborts += 1
+            else:
+                task.failures += 1
+            if task.failures >= self.config.attempts:
+                exhausted: RuntimeError = RuntimeError(
+                    f"{self.config.attempts} attempts at {task.file_state.job.url} ({task.byte_range.header}) all failed, last: {task.last_error}"
+                )
+                return False, 0.0, exhausted
+            backoff: tuple[float, ...] = self.config.retry_backoff_s
+            return True, backoff[min(task.failures + task.slow_aborts - 1, len(backoff) - 1)], None
+
+    def requeue_range(self, task: _RangeTask) -> None:
+        with self.cond:
+            if not self.cancel_event.is_set() and not task.done.is_set() and task.generation == task.file_state.generation:
+                task.last_launched_s = 0.0
+                self.ready_ranges.appendleft(task)
+                self.cond.notify()
+
+    def abandon(self, file_state: _FileState) -> bool:
+        """Stop every range of ``file_state`` (its in-flight GETs drop out at their next chunk, their bytes are never written),
+        give back its hash buffer and close its file once no write runs. Returns whether this call abandoned it: the caller
+        then owns the file alone (fails it, or fetches it again on one stream)."""
+        with self.cond:
+            with file_state.lock:
+                if file_state.done:
+                    return False
+                file_state.done = True
+                file_state.generation += 1
+                for task in file_state.tasks:
+                    task.done.set()
+                for item in file_state.pending_hash.values():
+                    if item is not None:
+                        self.release_hash_buffer(item[1])
+                file_state.pending_hash.clear()
+            self.in_flight = [task for task in self.in_flight if task.file_state is not file_state]
+            self.ready_ranges = deque(task for task in self.ready_ranges if task.file_state is not file_state)
+        file_state.close_fd()
+        return True
+
+    def complete_file(self, result: FetchResult) -> None:
+        with self.cond:
+            self.reported.add(result.job.dest)
+            self.remaining_files -= 1
+            self.completed.put(result)
+            if self.remaining_files == 0:
+                self.completed.put(None)
+                self.cond.notify_all()
+
+    def fail_locked(self, exc: BaseException) -> None:
+        if self.error is None:
+            self.error = exc
+            self.cancel_event.set()
+            self.completed.put(exc)
+            self.cond.notify_all()
+
+    def fail(self, exc: BaseException) -> None:
+        with self.cond:
+            self.fail_locked(exc)
+
+    def file_failed(self, file_state: _FileState, exc: Exception) -> None:
+        """One file failed for good: alone (``isolate_failures``, a beartype violation excepted) or with the whole batch."""
+        if not self.isolate_failures or (BeartypeException and isinstance(exc, BeartypeException)):
+            self.fail(exc)
+            return
+        with self.cond:
+            if file_state.job.dest in self.reported:
+                return
+            self.reported.add(file_state.job.dest)
+            with suppress(ValueError):
+                self.pending_files.remove(file_state)
+        self.abandon(file_state)
+        with self.cond:
+            self.remaining_files -= 1
+            self.completed.put(FetchFailure(file_state.job, exc))
+            if self.remaining_files == 0:
+                self.completed.put(None)
+            self.cond.notify_all()
+
+
+def _run_batch(
+    jobs: Sequence[FetchJob],
+    *,
+    workers: int,
+    timeout_s: float,
+    largest_first: bool,
+    config: RangeFetchConfig,
+    admit: Callable[[FetchJob], bool] | None,
+    on_failure: Callable[[FetchFailure], None] | None,
+) -> Iterator[FetchResult]:
+    """Core keep-alive, ranged, hedged batch downloader yielding each ``FetchResult`` as its file finishes; with ``on_failure``,
+    a failed file is handed to it (on the iterating thread) and the others go on."""
+    if workers < 1:
+        raise ValueError("workers must be positive")
+    if not jobs:
+        return
+
+    ordered: list[FetchJob] = order_jobs(jobs, largest_first=largest_first)
+    existing_names: dict[Path, set[str]] = {}
+    for parent in {job.dest.parent for job in ordered}:
+        parent.mkdir(parents=True, exist_ok=True)
+        existing_names[parent] = {entry.name for entry in os.scandir(parent)}
+
+    files: list[_FileState] = [
+        _FileState(job, dest_exists_hint=job.dest.name in existing_names[job.dest.parent])
+        for job in ordered
+    ]
+
+    max_ranges: int = sum(max(1, len(plan_ranges(f.job.expected.size_bytes, config.range_bytes))) for f in files)
+    n_workers: int = max(1, min(workers, max_ranges))
+    scheduler: _RangeScheduler = _RangeScheduler(files, workers=n_workers, config=config, admit=admit, isolate_failures=on_failure is not None)
+
+    def execute_range(task: _RangeTask, session: requests.Session) -> None:
+        attempt_started: float = time.monotonic()
+        try:
+            chunks: list[bytes] | None = _download_range_once(
+                task.file_state.job,
+                task.byte_range,
+                session=session,
+                timeout_s=timeout_s,
+                config=config,
+                cancel_event=scheduler.cancel_event,
+                done_event=task.done,
+                floor=task.slow_aborts < SLOW_ABORTS_UNFLOORED,
+            )
+        except RemoteChanged as changed:  # no retry brings back the version the other ranges came from
+            scheduler.finish_range_aborted(task)
+            scheduler.file_failed(task.file_state, changed)
+            return
+        except _RangeUnsupported:
+            scheduler.finish_range_aborted(task)
+            if scheduler.abandon(task.file_state):  # this worker alone now owns the file: one plain GET, streamed to disk
+                stream_whole(task.file_state, session)
+            return
+        except (requests.RequestException, _SlowStreamError, _TruncatedRangeError) as failure:
+            should_requeue, delay_s, exhausted = scheduler.handle_range_failure(task, failure)
+            if exhausted is not None:
+                scheduler.file_failed(task.file_state, exhausted)
+                return
+            if should_requeue:
+                print(
+                    f"  warning: range {task.byte_range.header} of {task.file_state.job.url} failed ({type(failure).__name__}: {failure}); "
+                    f"retrying ({task.failures}/{config.attempts} failures, {task.slow_aborts} slow aborts)",
+                    file=sys.stderr,
+                )
+                if delay_s <= 0.0 or not scheduler.cancel_event.wait(delay_s):
+                    scheduler.requeue_range(task)
+            return
+
+        if chunks is None:
+            scheduler.finish_range_aborted(task)
+            return
+        task.done.set()
+        scheduler.finish_range_success(task, time.monotonic() - attempt_started)
+        result: FetchResult | None = task.file_state.on_range_data(
+            task.index, task.byte_range, task.generation, chunks, config, scheduler
+        )
+        if result is not None:
+            scheduler.complete_file(result)
+
+    def stream_whole(file_state: _FileState, session: requests.Session) -> None:
+        """The file on one plain GET streamed to disk (``stream_to``), for a server that answered 200 to ``Range``: memory
+        stays at one block however large the file."""
+        job: FetchJob = file_state.job
+        try:
+            file_state.staged.unlink(missing_ok=True)  # the ranges written so far are not a prefix to resume
+            digest: str | None = stream_to(
+                job.url, file_state.staged, timeout_s=min(timeout_s, config.stall_timeout_s), attempts=config.attempts, label=None,
+                algorithm=job.expected.algorithm, size_bytes=job.expected.size_bytes, head=False, session=session,
+                backoff=config.retry_backoff_s, cancel=scheduler.cancel_event,
+            )  # fmt: skip
+            file_state.staged.chmod(0o644)
+            publish_fetched(file_state.staged, job, file_state.staged.stat().st_size, digest)
+        except Exception as error:  # noqa: BLE001 — file_failed fails the batch (always for a beartype violation) unless the caller isolates failures
+            scheduler.file_failed(file_state, error)
+            return
+        scheduler.complete_file(FetchResult(job=job, fetched=True, elapsed_s=time.perf_counter() - file_state.started_s))
+
+    def prepare_file(file_state: _FileState, session: requests.Session) -> None:
+        job: FetchJob = file_state.job
+        if file_state.dest_exists_hint and matches_file(job.dest, job.expected):
+            file_state.done = True
+            scheduler.complete_file(FetchResult(job=job, fetched=False, elapsed_s=0.0))
+            return
+        if scheduler.cancel_event.is_set():
+            return
+        file_state.started_s = time.perf_counter()
+        if job.expected.size_bytes == 0:
+            algorithm: DigestAlgorithm | None = job.expected.algorithm
+            digest: str | None = None if algorithm is None else new_hasher(algorithm, 0).hexdigest()
+            fd: int = os.open(file_state.staged, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                os.fchmod(fd, 0o644)
+            finally:
+                os.close(fd)
+            publish_fetched(file_state.staged, job, 0, digest)
+            file_state.done = True
+            scheduler.complete_file(FetchResult(job=job, fetched=True, elapsed_s=time.perf_counter() - file_state.started_s))
+            return
+
+        ranges: list[ByteRange] = plan_ranges(job.expected.size_bytes, config.range_bytes)
+        with file_state.lock:
+            file_state.reset_for_ranges(ranges)
+            tasks: list[_RangeTask] = [_RangeTask(file_state, idx, byte_range, generation=file_state.generation) for idx, byte_range in enumerate(ranges)]
+            file_state.tasks = tasks
+        first: _RangeTask = scheduler.enqueue_file_ranges(file_state, tasks)
+        execute_range(first, session)
+
+    def worker_loop() -> None:
+        session: requests.Session = _make_session()
+        try:
+            while True:
+                item: _FileState | _RangeTask | None = scheduler.next_task()
+                if item is None:
+                    return
+                try:
+                    if isinstance(item, _FileState):
+                        prepare_file(item, session)
+                    else:
+                        execute_range(item, session)
+                except Exception as exc:  # noqa: BLE001 — file_failed fails the batch unless the caller isolates failures
+                    scheduler.file_failed(item if isinstance(item, _FileState) else item.file_state, exc)
+        except BaseException as exc:  # noqa: BLE001 — propagate every worker failure (including BeartypeException) to the caller
+            scheduler.fail(exc)
+        finally:
+            session.close()
+
+    threads: list[threading.Thread] = [
+        threading.Thread(target=worker_loop, name=f"dataforge-fetch-{i}", daemon=True) for i in range(n_workers)
+    ]
+    for thread in threads:
+        thread.start()
+
+    finished: bool = False
+    try:
+        while True:
+            event: FetchResult | FetchFailure | BaseException | None = scheduler.completed.get()
+            if event is None:
+                finished = True
+                break
+            if isinstance(event, BaseException):
+                raise event
+            if isinstance(event, FetchFailure):
+                assert on_failure is not None  # only an isolating scheduler reports one
+                on_failure(event)
+                continue
+            yield event
+    finally:
+        scheduler.cancel_event.set()
+        with scheduler.cond:
+            scheduler.cond.notify_all()
+        for file_state in files:
+            file_state.close_fd(mark_done=True)
+        # Every file done: join briefly; a worker still blocked inside a dead losing-hedge socket cannot touch any closed file
+        # and exits on its own once stall_timeout_s fires. Stopped early (an error, a caller that stopped): wait for every
+        # worker, so no transfer still writes (a single-stream fallback writes through its own file) once this returns.
+        deadline: float | None = time.monotonic() + 0.25 if finished else None
+        for thread in threads:
+            thread.join(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+
+
+def iter_verified_many(
+    jobs: Sequence[FetchJob],
+    *,
+    workers: int,
+    report: FetchReport | None = None,
+    timeout_s: float = 60.0,
+    largest_first: bool = True,
+    config: RangeFetchConfig | None = None,
+    admit: Callable[[FetchJob], bool] | None = None,
+    on_failure: Callable[[FetchFailure], None] | None = None,
+) -> Generator[FetchResult, None, None]:
+    """Fetch ``jobs`` over keep-alive connections with parallel byte ranges and hedged retries, yielding each verified file as it lands.
+
+    Large files are split into ``config.range_bytes`` ranges fetched across the shared ``workers`` pool (one HTTP
+    ``Session`` per worker thread, no ``HEAD`` before ``GET``), scheduled largest first so big files start at t=0.
+    Each file is hashed on the way in, given mode 644 via ``fchmod``, and atomically renamed to ``job.dest`` only
+    once its size and digest match ``job.expected``. A caller that breaks out early cancels remaining transfers cleanly.
+
+    ``admit(job)`` is asked, without blocking and in schedule order, before each file not on disk starts; False holds that file (and the
+    ones after it) back while the started files' ranges go on, and it is asked again every ``ADMIT_POLL_S`` (back-pressure
+    for a byte budget). Without ``on_failure`` the first lasting failure cancels the batch and raises; with it, the failed
+    file goes to ``on_failure`` (on the iterating thread) and the other files go on.
+    """
+    cfg: RangeFetchConfig = config if config is not None else RangeFetchConfig()
+    for result in _run_batch(jobs, workers=workers, timeout_s=timeout_s, largest_first=largest_first, config=cfg, admit=admit, on_failure=on_failure):
+        if report is not None:
+            report.count(result.fetched, result.job.expected.size_bytes)
+        yield result
 
 
 def fetch_verified_many(jobs: Sequence[FetchJob], *, workers: int, report: FetchReport, timeout_s: float = 60.0) -> None:
     """``fetch_verified`` every job, ``workers`` at once; the first lasting failure cancels what has not started and raises.
 
-    One HTTP stream rarely fills a fast link (RoboCap-10k's public bucket: ~100 MB/s for one stream, ~470 MB/s for 32), so
-    files go in parallel.
+    One HTTP stream rarely fills a fast link, so files go in parallel; each one streams to disk and resumes a partial
+    ``.part`` an earlier run left (EuRoC's and TUM VI's multi-GB archives). GSI's bucket takes ``iter_verified_many``'s
+    parallel ranges instead.
     """
     if workers < 1:
         raise ValueError("workers must be positive")
@@ -328,6 +1262,64 @@ def fetch_verified_many(jobs: Sequence[FetchJob], *, workers: int, report: Fetch
         finally:
             for future in futures:
                 future.cancel()
+
+
+def http_head(url: str, *, session: requests.Session | None = None, timeout_s: float = 30.0, attempts: int = ATTEMPTS) -> RemoteFileMeta:
+    """Issue one retrying HTTP ``HEAD`` and return ``Content-Length``, ``ETag`` and ``Accept-Ranges``."""
+    last_failure: str = ""
+    own_session: requests.Session | None = None if session is not None else _make_session()
+    active_session: requests.Session = session if session is not None else own_session  # type: ignore[assignment]
+    try:
+        for attempt in attempts_of(url, attempts):
+            try:
+                response: requests.Response = active_session.head(url, headers=IDENTITY, timeout=timeout_s, allow_redirects=True)
+                response.raise_for_status()
+                announced: str | None = response.headers.get("Content-Length")
+                size_bytes: int | None = int(announced) if announced is not None else None
+                etag: str | None = response.headers.get("ETag")
+                accept_ranges: bool = response.headers.get("Accept-Ranges", "").lower() == "bytes"
+                return RemoteFileMeta(size_bytes=size_bytes, etag=etag, accept_ranges=accept_ranges)
+            except requests.RequestException as failure:
+                last_failure = f"{type(failure).__name__}: {failure}"
+                print(f"  warning: HEAD attempt {attempt}/{attempts} at {url} failed ({last_failure})", file=sys.stderr)
+    finally:
+        if own_session is not None:
+            own_session.close()
+    raise RuntimeError(f"{attempts} HEAD attempts at {url} all failed, last: {last_failure}")
+
+
+def http_fetch_parallel(
+    url: str,
+    *,
+    dest: Path,
+    workers: int = 8,
+    timeout_s: float = 60.0,
+    meta: RemoteFileMeta | None = None,
+    config: RangeFetchConfig | None = None,
+) -> None:
+    """Fetch one remote file into ``dest`` (mode 644, atomic replace) using parallel ``Range`` GETs when supported.
+
+    Every range is bound to the ``HEAD``'s strong ``ETag`` (``If-Match``), so the file is one version of the object; a version
+    change midway raises ``RemoteChanged``. One coherent stream (``stream_to``) fetches it instead when the server omits
+    ``Content-Length``, does not advertise ``Accept-Ranges: bytes`` or names no strong ``ETag``.
+    """
+    cfg: RangeFetchConfig = config if config is not None else RangeFetchConfig()
+    remote: RemoteFileMeta = meta if meta is not None else http_head(url, timeout_s=min(timeout_s, 30.0), attempts=cfg.attempts)
+    strong: bool = remote.etag is not None and not remote.etag.startswith("W/")
+    if remote.size_bytes is not None and remote.size_bytes > 0 and remote.accept_ranges and strong:
+        job: FetchJob = FetchJob(url=url, dest=dest, expected=FileIntegrity(remote.size_bytes, None, None), etag=remote.etag)
+        try:
+            for _ in _run_batch([job], workers=workers, timeout_s=timeout_s, largest_first=False, config=cfg, admit=None, on_failure=None):
+                pass
+        except BaseException:
+            dest.with_name(dest.name + ".part").unlink(missing_ok=True)  # ranges of a version that is gone, or of a failed fetch
+            raise
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    staged: Path = dest.with_name(dest.name + ".part")
+    stream_to(url, staged, timeout_s=timeout_s, attempts=cfg.attempts, label=None, algorithm=None, size_bytes=0)
+    staged.chmod(0o644)
+    os.replace(staged, dest)
 
 
 HF_ZIP_BLOCK_BYTES: int = 16 * 1024 * 1024
@@ -496,17 +1488,20 @@ class FetchReport:
         )
 
 
-def attempts_of(url: str, attempts: int) -> Iterator[int]:
-    """Yield attempt numbers ``1..attempts``, waiting ``RETRY_BACKOFF_S`` before each retry.
+def attempts_of(url: str, attempts: int, *, backoff: Sequence[float] = RETRY_BACKOFF_S, cancel: threading.Event | None = None) -> Iterator[int]:
+    """Yield attempt numbers ``1..attempts``, waiting ``backoff`` (the last wait repeats) before each retry.
 
     ``url`` is only for the waiting line it prints, to stderr so a caller's stdout stays machine-readable;
-    pass a label in its place to keep a signed URL out of logs.
+    pass a label in its place to keep a signed URL out of logs. A set ``cancel`` ends the waiting with ``TransferCancelled``.
     """
     for attempt in range(1, attempts + 1):
         if attempt > 1:
-            delay_s: float = RETRY_BACKOFF_S[min(attempt - 2, len(RETRY_BACKOFF_S) - 1)]
+            delay_s: float = backoff[min(attempt - 2, len(backoff) - 1)]
             print(f"  waiting {delay_s:g} s before attempt {attempt}/{attempts} at {url}", file=sys.stderr)
-            time.sleep(delay_s)
+            if cancel is None:
+                time.sleep(delay_s)
+            elif cancel.wait(delay_s):
+                raise TransferCancelled(url)
         yield attempt
 
 
@@ -541,24 +1536,42 @@ def http_fetch(url: str, *, dest: Path, timeout_s: float = 60.0, attempts: int =
 
 
 def stream_to(
-    url: str, dest: Path, *, timeout_s: float, attempts: int, label: str | None, algorithm: DigestAlgorithm | None, size_bytes: int
+    url: str,
+    dest: Path,
+    *,
+    timeout_s: float,
+    attempts: int,
+    label: str | None,
+    algorithm: DigestAlgorithm | None,
+    size_bytes: int,
+    head: bool = True,
+    session: requests.Session | None = None,
+    backoff: Sequence[float] = RETRY_BACKOFF_S,
+    cancel: threading.Event | None = None,
 ) -> str | None:
-    """``http_fetch``'s transfer, hashing under ``algorithm`` every byte that ends in ``dest`` as it is written.
+    """The one single-stream transfer (``http_fetch``, ``fetch_verified``, and ``iter_verified_many`` for a server that ignores
+    ``Range``): one GET streamed to ``dest`` in ``CHUNK_BYTES`` blocks, resuming the bytes ``dest`` holds, hashing under
+    ``algorithm`` every byte that ends in ``dest`` as it is written.
 
     The digest costs no second read of ``dest`` (on a network share, a read-back doubles each download's traffic):
     only a prefix left by an earlier run or a torn write is read back, once. ``size_bytes`` is the expected size, for
-    git's blob header. Returns the hex digest of ``dest``, or ``None`` without ``algorithm``.
+    git's blob header; with ``head=False`` it is also the remote size, and no ``HEAD`` is sent. ``session`` keeps the
+    connection alive across calls; ``backoff`` are the retry waits; a set ``cancel`` stops the transfer
+    (``TransferCancelled``). Returns the hex digest of ``dest``, or ``None`` without ``algorithm``.
     """
     hasher: Hasher | None = None
     hashed: int = 0  # bytes of ``dest``, from its start, that ``hasher`` has consumed
     shown: str = url if label is None else label
     last_failure: str = ""
-    for attempt in attempts_of(shown, attempts):
+    client: requests.Session | ModuleType = requests if session is None else session
+    for attempt in attempts_of(shown, attempts, backoff=backoff, cancel=cancel):
         try:
-            head: requests.Response = requests.head(url, headers=IDENTITY, timeout=timeout_s, allow_redirects=True)
-            head.raise_for_status()
-            announced: str | None = head.headers.get("Content-Length")
-            total: int | None = None if announced is None else int(announced)
+            total: int | None = size_bytes
+            if head:
+                response_head: requests.Response = client.head(url, headers=IDENTITY, timeout=timeout_s, allow_redirects=True)
+                response_head.raise_for_status()
+                announced: str | None = response_head.headers.get("Content-Length")
+                total = None if announced is None else int(announced)
 
             dest.parent.mkdir(parents=True, exist_ok=True)
             have: int = dest.stat().st_size if dest.is_file() else 0
@@ -573,10 +1586,12 @@ def stream_to(
                     raise StaleLocalFile(f"{dest} holds {have} bytes but {shown} is only {total}; delete it and refetch")
 
             headers: dict[str, str] = {**IDENTITY, "Range": f"bytes={have}-"} if have else IDENTITY
-            with requests.get(url, headers=headers, stream=True, timeout=timeout_s) as response:
+            with client.get(url, headers=headers, stream=True, timeout=timeout_s) as response:
                 response.raise_for_status()
                 # A 200 to a Range request means the server sent the whole file again.
                 resuming: bool = have > 0 and response.status_code == 206
+                length: str | None = response.headers.get("Content-Length")
+                received: int = 0
                 if algorithm is not None:
                     if resuming:  # catch up on the prefix this call did not write (an earlier run's, or a torn write)
                         hasher = hasher if hasher is not None else new_hasher(algorithm, size_bytes)
@@ -586,12 +1601,17 @@ def stream_to(
                     hashed = have if resuming else 0
                 with dest.open("ab" if resuming else "wb") as sink:
                     for block in response.iter_content(chunk_size=CHUNK_BYTES):
+                        if cancel is not None and cancel.is_set():
+                            raise TransferCancelled(shown)
                         sink.write(block)
+                        received += len(block)
                         if hasher is not None:
                             hasher.update(block)
                             hashed += len(block)
 
             written: int = dest.stat().st_size
+            if not head and length is not None and received == int(length):
+                return None if hasher is None else hasher.hexdigest()  # a whole answer: the caller checks it against the size it expects
             if total is not None and written != total:
                 raise ValueError(f"{dest} holds {written} of {total} bytes after fetching {shown}; resuming from there")
             return None if hasher is None else hasher.hexdigest()  # the resumed prefix and every written block are in it
