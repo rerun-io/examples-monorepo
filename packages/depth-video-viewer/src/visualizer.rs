@@ -248,7 +248,7 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                     * glam::Affine3A::from_mat3(pinhole.view_coordinates.from_rdf());
                 let texture = &drawn.texture;
                 let dimensions = glam::UVec2::from_array(texture.texture.width_height());
-                let world_depth_from_texture_depth = 1.0 / drawn.meter;
+                let world_depth_from_texture_depth = 1.0 / *drawn.meter.0;
                 let fov_y = pinhole
                     .image_from_camera
                     .fov_y(pinhole.resolution.unwrap_or_else(|| [1.0, 1.0].into()));
@@ -331,7 +331,7 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                         textured_rect,
                         source_data: PickableRectSourceData::Image {
                             image: drawn.image,
-                            depth_meter: Some(DepthMeter::from(drawn.meter)),
+                            depth_meter: Some(drawn.meter),
                         },
                     },
                     SpaceKind::TwoD,
@@ -379,7 +379,7 @@ struct DrawnDepth {
     image: ImageInfo,
     /// Time of the depth sample shown: the colour frame is taken at this time, not at the cursor.
     sample_time: TimeInt,
-    meter: f32,
+    meter: DepthMeter,
     fill_ratio: f32,
     magnification_filter: MagnificationFilter,
 }
@@ -472,9 +472,7 @@ fn depth_texture(
 
     // Logged values or blueprint overrides first, then the registered fallbacks (`register_fallbacks`). The decode
     // above has run, so the depth range fallback already knows this stream's bit depth.
-    let meter = *properties
-        .get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
-        .0;
+    let meter = properties.get_mono_with_fallback::<DepthMeter>(Field::Meter.component());
     let colormap = properties.get_mono_with_fallback::<Colormap>(Field::Colormap.component());
     let range = properties.get_mono_with_fallback::<ValueRange>(Field::DepthRange.component());
     let value_range = [range.0.0[0] as f32, range.0.0[1] as f32];
