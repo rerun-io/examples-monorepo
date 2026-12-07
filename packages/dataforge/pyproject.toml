@@ -43,6 +43,7 @@ ignore_names = [
     # Fixtures tests take through pytest.mark.usefixtures: the cube encoder-slot tests, the SOMA-X GPU tests.
     "slot_encoder",
     "gpu_and_assets",
+    "soma_x_assets",
     # Shared SelfCap API used by selfcap-curate and selfcap-soma (outside these scan paths).
     "SOMA_XLO", "SOMA_METRICS", "SOMA_JOINTS", "SOMA_EARS", "SAPIENS2_XYZ",
     "SOMA_LAYER",  # Public layer-name contract retained by the SelfCap schema review.
@@ -128,7 +129,7 @@ sort_by_size = true
 min_confidence = 60
 
 [tool.pytest.ini_options]
-# pytest-beartype: beartype checks dataforge only while pytest runs (AGENTS.md, Beartype).
+# pytest-beartype: beartype checks dataforge only while pytest runs (AGENTS.md, Beartype); somafit's own tests check somafit.
 beartype_packages = ["dataforge"]
 # A package imported before pytest-beartype's hook (e.g. by tests/conftest.py) would go unchecked: fail instead.
 filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]

@@ -5,9 +5,6 @@ from pathlib import Path
 import numpy as np
 import rerun as rr
 import rerun.chunk as rrc
-from jaxtyping import Float32, Float64, Int64
-from numpy import ndarray
-from scipy.spatial.transform import Rotation
 
 from dataforge import schema, soma_x
 
@@ -39,28 +36,6 @@ def hand_mesh_layer(path: Path) -> Path:
         soma_x.log_hand_fit(recording, side, fit=fit, skeleton=skeleton, source=source)
     recording.flush()
     return path
-
-
-def test_joint_errors_remove_a_constant_offset_in_each_bone_frame_and_keep_what_moves() -> None:
-    rng: np.random.Generator = np.random.default_rng(0)
-    frames, joints = 40, 4
-    parents: Int64[ndarray, "j"] = np.array([0, 0, 1, 2])
-    rotations: Float32[ndarray, "n j 3 3"] = (
-        Rotation.random(frames * joints, random_state=1).as_matrix().reshape(frames, joints, 3, 3).astype(np.float32)
-    )
-    positions: Float32[ndarray, "n j 3"] = rng.normal(size=(frames, joints, 3)).astype(np.float32)
-    carried: list[int] = [0, 1, 2, 3]
-    offsets: Float64[ndarray, "4 3"] = np.array([[0.02, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.005], [0.003, 0.003, 0.0]])
-    frames_of: Float32[ndarray, "n 4 3 3"] = rotations[:, parents[carried]]
-    keypoints: Float32[ndarray, "n 4 3"] = (positions[:, carried] + np.einsum("nkij,kj->nki", frames_of, offsets)).astype(np.float32)
-
-    raw, removed, found = soma_x.joint_errors(positions, rotations, parents, carried, keypoints)
-
-    assert np.allclose(raw, np.linalg.norm(offsets, axis=1) * 1000.0, atol=1e-3), "raw = the rigs' offset"
-    assert np.allclose(removed, 0.0, atol=1e-3) and np.allclose(found, offsets, atol=1e-6)
-    keypoints[7, 2, 0] += np.float32(0.004)  # a frame where the fit misses one joint by 4 mm
-    _, moved, _ = soma_x.joint_errors(positions, rotations, parents, carried, keypoints)
-    assert abs(moved[7, 2] - 4.0) < 0.01 and moved[np.arange(frames) != 7].max() < 1e-3
 
 
 def test_an_untrusted_frame_clears_the_mesh_and_keeps_its_errors(tmp_path: Path) -> None:

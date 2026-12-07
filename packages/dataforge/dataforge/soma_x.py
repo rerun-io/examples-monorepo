@@ -19,6 +19,7 @@ produces parameters.
 """
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import pyarrow as pa
@@ -151,10 +152,10 @@ class HandSource:
 
 @dataclass(frozen=True, slots=True)
 class SourceHand:
-    """One hand of a segment as the ``soma_x`` step fits it: the source's MANO posed in the world frame, and its own joints."""
+    """One hand of a segment as the ``soma_x`` step fits it: the source's MANO parameters in the world frame, in somafit's
+    convention (``somafit.mano``: somafit poses MANO itself), and the source's own joints."""
 
-    side: str
-    """``left`` or ``right``."""
+    side: Literal["left", "right"]
     times_ns: Int64[ndarray, "t"]
     """``video_time`` of every pose-layer row."""
     frame_indices: Int64[ndarray, "t"]
@@ -163,50 +164,17 @@ class SourceHand:
     """Rows with a usable hand, its MANO parameters and a world pose."""
     betas: Float32[ndarray, "10"]
     """The segment's MANO shape (one SOMA-X identity per hand and segment)."""
-    vertices: Float32[ndarray, "k 778 3"]
-    """MANO vertices of the present rows, world metres."""
-    joints: Float32[ndarray, "k 21 3"]
-    """MANO joints of the present rows, world metres, in OpenPose order (joint 0 the wrist)."""
+    rotations: Float32[ndarray, "k 16 3 3"]
+    """MANO's 16 joint rotations of the present rows, row-major: joint 0 the wrist's world rotation, the others relative to
+    their parent (a left hand's in MANO_LEFT's frame)."""
+    wrist: Float32[ndarray, "k 3"]
+    """Where MANO's wrist joint lands on the present rows, world metres."""
     keypoints: Float32[ndarray, "k 21 3"]
-    """The source's own 21 joints of the present rows, world metres, in the same order: what ``joint_error_mm`` compares with."""
+    """The source's own 21 joints of the present rows, world metres, in OpenPose order: what ``joint_error_mm`` compares with."""
     source: HandSource
     """The source's MANO record of every row, as shipped."""
     fix_left_shapedirs: bool
     """Whether the source posed its left hand with simplecv's ``fix_left_shapedirs``; the SOMA-X identity then uses it too."""
-
-
-def joint_errors(
-    joints: Float32[ndarray, "n j 3"],
-    joint_rotations: Float32[ndarray, "n j 3 3"],
-    parents: Int64[ndarray, "j"],
-    mano_joints: list[int],
-    keypoints: Float32[ndarray, "n k 3"],
-) -> tuple[Float32[ndarray, "n k"], Float32[ndarray, "n k"], Float32[ndarray, "k 3"]]:
-    """Distance of the SOMA-X joints at MANO's 21 joints to the source's 21 joints: raw, and with the rigs' offset removed.
-
-    The two rigs put some joints in different places (SOMA-X's wrist and knuckles sit 10-25 mm from MANO's on every frame of
-    a good fit), so the raw distance mostly measures the rigs. Each MANO joint is held rigidly by the bone that carries the
-    SOMA-X joint, so its offset is constant in that bone's frame (the parent joint's; the wrist's own): the segment's median
-    offset there is removed, and what is left moves from frame to frame, which is what a bad fit does.
-
-    Args:
-        joints: Float32[ndarray, "n j 3"] SOMA-X joints, world metres.
-        joint_rotations: Float32[ndarray, "n j 3 3"] world rotation of each SOMA-X joint's frame.
-        parents: Int64[ndarray, "j"] parent of each joint (the root its own).
-        mano_joints: SOMA-X joint index at each MANO joint, in the source's joint order.
-        keypoints: Float32[ndarray, "n k 3"] the source's joints (MANO's 21), world metres, at ``mano_joints``.
-
-    Returns:
-        Raw and offset-removed distances in mm, and the removed offsets (metres, in each bone's frame).
-    """
-    carried: Int64[ndarray, "k"] = np.asarray(mano_joints, dtype=np.int64)
-    frames: Float32[ndarray, "n k 3 3"] = joint_rotations[:, parents[carried]]
-    at: Float32[ndarray, "n k 3"] = joints[:, carried]
-    local: Float32[ndarray, "n k 3"] = np.einsum("nkji,nkj->nki", frames, keypoints - at)
-    offsets: Float32[ndarray, "k 3"] = np.median(local, axis=0).astype(np.float32)
-    corrected: Float32[ndarray, "n k 3"] = at + np.einsum("nkij,kj->nki", frames, offsets)
-    raw: Float32[ndarray, "n k"] = (np.linalg.norm(at - keypoints, axis=-1) * 1000.0).astype(np.float32)
-    return raw, (np.linalg.norm(corrected - keypoints, axis=-1) * 1000.0).astype(np.float32), offsets
 
 
 def fixed_rows(values: Float32[ndarray, "t c"]) -> pa.FixedSizeListArray:
