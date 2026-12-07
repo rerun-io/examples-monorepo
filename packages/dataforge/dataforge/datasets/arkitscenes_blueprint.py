@@ -5,6 +5,7 @@ The pages name entities a converted segment does not have until those layers are
 until then (an override or a pane on a missing entity is inert).
 """
 
+import rerun as rr
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, schema
@@ -29,6 +30,12 @@ PROMPTDA_MESH: str = f"{schema.WORLD}/pred/promptda/mesh"
 """The mesh fused from PromptDA's depth."""
 SPLATS: str = f"{schema.WORLD}/pred/gauss_surf"
 """gauss-surf's Gaussian splats (``/world/pred/gauss_surf/splats``)."""
+CARD_CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", distance_m=1.5, floor_m=CHASE.floor_m)
+"""The card's eye, closer than the segment layouts' CHASE: from 2.5 m it mostly stood outside the room, and the mesh's walls
+hid the camera."""
+CARD_FRUSTUM_M: float = 0.4
+"""Image-plane distance of the wide camera's frustum in the card's 3D view, where the preview draws its video: Rerun's
+default 0.1 m is a few pixels in a card pane."""
 PREDICTIONS: str = f"{schema.WORLD}/pred"
 """Every method's output: hidden from the default layout, which shows the capture and its shipped ground truth."""
 
@@ -116,13 +123,14 @@ def card() -> rrb.Blueprint:
     ``dataforge-preview`` copies the card's 3D content into every segment's preview layer, the mesh decimated to
     ``preview.MESH_TRIANGLES`` (the full mesh is tens of MB a capture and stays in the segment layouts). The card drops
     every method's output: the 3D ones under ``/world/pred`` (PromptDA's mesh, gauss-surf's splats), the 2D ones under each
-    pinhole, and gauss-surf's rectified ultrawide (``pinhole_rect``), whose images made a preview 30 MB.
+    pinhole, and gauss-surf's rectified ultrawide (``pinhole_rect``), whose images made a preview 30 MB. The wide camera's
+    frustum is drawn at CARD_FRUSTUM_M and seen from CARD_CHASE, so it and the preview video on it read at card size.
     """
     return blueprints.table_blueprint(
         2,
         rig=RIG,
         run_source=RUN_SOURCE,
-        chase=CHASE,
+        chase=CARD_CHASE,
         front_pane=blueprints.camera_view("wide", RIG, WIDE, contents=[schema.video_path(RIG, WIDE)]),
         depth_cameras=(DEPTH_CAM,),
         exclude=[
@@ -132,4 +140,5 @@ def card() -> rrb.Blueprint:
             *(f"{schema.pinhole_path(RIG, cam)}/pred" for cam in (WIDE, ULTRAWIDE, DEPTH_CAM)),
             f"{schema.cam_path(RIG, ULTRAWIDE)}/pinhole_rect",
         ],
+        overrides={schema.pinhole_path(RIG, WIDE): rr.Pinhole.from_fields(image_plane_distance=CARD_FRUSTUM_M)},
     )

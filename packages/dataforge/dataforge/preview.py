@@ -244,8 +244,11 @@ def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
 
     It edits ``card`` in place (callers pass a freshly built card): ``copy.deepcopy`` turns an eye's arrow fields nullable,
     and the 0.44 viewer then rejects the whole card. A chase eye tracks the /preview copy of its trail; the trail windows
-    already hold on ``preview_time`` too (``blueprints.cursor_window``).
+    already hold on ``preview_time`` too (``blueprints.cursor_window``). Overrides move like content rules: those of the
+    pane's camera land on the preview pinhole, whose frustum the 3D view draws with the preview video on it.
     """
+    camera: PreviewCamera | None = pane_camera(card)
+    pane_pinhole: str | None = None if camera is None else camera.pinhole
     for view in blueprint_views(card):
         eye: object = view.properties.get("EyeControls3D")
         if isinstance(eye, rrb.EyeControls3D) and eye.tracking_entity is not None:
@@ -255,7 +258,7 @@ def preview_card(card: rrb.Blueprint) -> rrb.Blueprint:
         if pane:
             view.contents.append(f"+ {VIDEO}")
         view.origin = PINHOLE if pane else preview_path(str(view.origin))
-        view.visualizer_overrides = {preview_path(str(path)): value for path, value in view.visualizer_overrides.items()}
+        view.visualizer_overrides = {_move_rule(str(path), pane_pinhole): value for path, value in view.visualizer_overrides.items()}
     return card
 
 

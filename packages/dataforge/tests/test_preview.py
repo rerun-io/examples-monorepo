@@ -84,6 +84,23 @@ def test_the_card_moves_under_preview_and_its_pane_plays_the_preview_video() -> 
     assert str(blueprint_views(card())[0].origin) == "/world/rig_00", "the dataset's own card is untouched"
 
 
+def test_a_3d_override_of_the_pane_camera_lands_on_the_frustum_that_plays_the_preview_video() -> None:
+    """The card's 3D view draws the pane camera's frustum with the video on it; in the preview that video is on the preview
+    pinhole, so an override of the source pinhole (a larger image plane) must follow it there."""
+    plane: rr.Pinhole = rr.Pinhole.from_fields(image_plane_distance=0.5)
+    rig_card: rrb.Blueprint = blueprints.table_blueprint(
+        1,
+        rig=0,
+        run_source="gt",
+        chase=blueprints.ChaseEye(world_up="+z", distance_m=3.0),
+        front_pane=blueprints.camera_view("cam0", 0, 0),
+        overrides={schema.pinhole_path(0, 0): plane, "/world/gt/boxes": rr.Boxes3D.from_fields(fill_mode="solid")},
+    )
+    scene, _ = blueprint_views(preview.preview_card(rig_card))
+    assert scene.visualizer_overrides[preview.PINHOLE] is plane
+    assert "/preview/world/gt/boxes" in scene.visualizer_overrides, "other overrides move under /preview as before"
+
+
 def test_a_chase_card_tracks_the_preview_trail_and_keeps_a_valid_eye() -> None:
     """The rig card's eye tracks the trail: under /preview it must track the copied trail, and the eye's fields must keep the
     non-null encoding the 0.44 viewer validates (a deep copy made them nullable and the viewer dropped the card)."""

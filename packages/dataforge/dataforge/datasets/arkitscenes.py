@@ -170,7 +170,7 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         return capture_layout(portrait=None)
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """Card: the trail and boxes beside the wide video."""
+        """Card: the decimated mesh, the trail, the boxes and the wide camera's frustum beside the wide video (``card``)."""
         return card()
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
