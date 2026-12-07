@@ -80,15 +80,21 @@ truncation 3 voxels, depth up to 4 m, averaged colour, the mesh at `world/pred/p
 Open3D's `ScalableTSDFVolume` on 2026-12-07; on capture 47670311 both gave the same vertex positions, and Open3D's
 mesh had 0.9 % more vertices at the edge of the observed region.
 
+Both loops decode only the frames they use and the pictures those reference (`hevc_selected_decode`): the wide video is
+HEVC with three temporal layers and the 10 Hz selection lands on layers 0 and 1, so on capture 47670311 1,154 of 3,460
+packets go to NVDEC. The frames are pixel-identical to a full decode; a stream outside the rule (not HEVC, unknown NAL
+types, unexpected frame count, ...) is decoded whole.
+
 `--pipelined` (opt-in; serial is the default) overlaps the stages: decode and prompt reads in a prefetch thread (video
-decode on its own CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread, the
-catalog rotation on the GPU. It writes the same depth and gives the same mesh as the serial loop.
+decode on its own CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread. It
+writes the same depth and gives the same mesh as the serial loop. The layer file is replaced only when the run
+completes, so a failed run leaves the registered layer as it was.
 
 Measured on 2026-12-07 on an RTX 5090 (capture 47670311, 576 frames, the old default conversion — Open3D TSDF, PNG
-depth, serial — run before and after in the same window): ViT-L with `--pipelined`, tsdf-rs and AV1 depth is
-1.5-1.7x faster end to end. The loop is then bound by video decode, which slows beside the ViT-L engine (18 s busy of
-21 s). Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the
-last frame).
+depth, serial, 15-18 f/s — run before and after in the same window): ViT-L with `--pipelined`, tsdf-rs, AV1 depth and
+the selected-frame decode runs at 32-34 f/s, 1.8-1.9x the fastest old run (1.5-1.7x before the selected-frame decode).
+Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the last
+frame).
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's
 frame selection chose (the segment needs a registered `frame_selection` layer),
