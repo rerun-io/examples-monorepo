@@ -1,5 +1,6 @@
 """The shared catalog layer writer and registrar: atomic files, get-or-create datasets, layer registration and properties."""
 
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -194,3 +195,26 @@ def test_an_optimized_recording_keeps_its_layout(tmp_path: Path) -> None:
     reader = rrc.RrdReader(target)
     assert reader.blueprints(), "the optimized file lost its blueprint"
     assert "/doc" in {str(chunk.entity_path) for chunk in reader.stream().to_chunks()}
+
+
+def test_an_optimized_recording_is_staged_outside_the_target_directory_and_published_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The unoptimized recording goes to the local temp directory, not beside the target (on NFS: one write, not three
+    transfers); a failure leaves the old target and no file behind."""
+    scratch: Path = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    target: Path = tmp_path / "out" / "pose.rrd"
+    with atomic_recording(target, application_id="stage-test", recording_id="seg", send_properties=False, optimize=True) as recording:
+        recording.log("/points", rr.Points3D([[0.0, 0.0, 0.0]]))
+        [staged] = list(scratch.glob("*/pose.rrd"))
+        assert [path.name for path in target.parent.iterdir() if path.suffix == ".tmp"] != [], "the publication temp file sits beside the target"
+    assert not staged.exists() and list(scratch.iterdir()) == [], "the staging directory goes"
+    assert list(target.parent.iterdir()) == [target]
+    published: bytes = target.read_bytes()
+    with (
+        pytest.raises(RuntimeError, match="writer failed"),
+        atomic_recording(target, application_id="stage-test", recording_id="seg", send_properties=False, optimize=True) as recording,
+    ):
+        recording.log("/points", rr.Points3D([[1.0, 1.0, 1.0]]))
+        raise RuntimeError("writer failed")
+    assert target.read_bytes() == published and list(target.parent.iterdir()) == [target] and list(scratch.iterdir()) == []

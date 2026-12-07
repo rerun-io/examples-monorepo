@@ -4,6 +4,9 @@ GSI's cameras are FLU and its rig frame is left_front's FLU body frame; exoego:v
 reference camera, so ``base_stream``'s lenses turn every pinhole, ``rig_T_cam`` and the rig to left_front's RDF frame
 without decoding a sample. ``read_episode`` reads the hands, the SLAM poses and the calibration column-wise for the
 derived layers (``dataforge.gsi.layers``). See docs/gsi-robocap.md.
+
+Reads go through the rrd's footer (``episode_streams``): a filtered stream then loads only the chunks it keeps, so the
+small columns every reader needs (``shipped_store``) cost a few chunks and the videos are read once, by ``base_stream``.
 """
 
 from collections.abc import Callable
@@ -132,7 +135,38 @@ def rdf_rig_T_cam_translation(translation: pa.FixedSizeListArray) -> pa.Array:
     return pa.FixedSizeListArray.from_arrays(pa.array((offsets @ FLU_R_RDF).reshape(-1), type=translation.type.value_type), 3)
 
 
-def base_stream(rrd: Path, t0_ns: int) -> rrc.LazyChunkStream:
+Streams = Callable[[], rrc.LazyChunkStream]
+"""A fresh stream over every chunk of one episode rrd (``episode_streams``)."""
+
+
+def episode_streams(rrd: Path) -> Streams:
+    """Streams over one episode rrd that read only the chunks their filters keep.
+
+    GSI's rrds have a footer: ``RrdReader.store()`` opens its chunk index without loading a chunk, and a filtered stream of
+    that store loads just the matching chunks (the episode's small columns are ~14 of 75 chunks, ~3 % of the bytes). An rrd
+    without a footer falls back to ``RrdReader.stream()``, which reads the whole file on every stream.
+    """
+    reader: rrc.RrdReader = rrc.RrdReader(rrd)
+    try:
+        return reader.store().stream
+    except RuntimeError:  # Rerun 0.44 refuses a legacy rrd without a footer here
+        return reader.stream
+
+
+def shipped_store(streams: Streams) -> rrc.ChunkStore:
+    """Every chunk of the episode but its videos, in memory: what ``read_episode``, ``read_extras`` and the base layer's
+    properties and calibration read.
+
+    Each static chunk (pinholes, ``rig_T_cam``, calibration, properties, the JSON records) and the temporal hands, SLAM rig
+    and captions. The temporal ``/camera`` subtree (video samples and keyframe flags) and GSI's own rig pose and trail stay
+    on disk: ``base_stream`` streams the cameras once.
+    """
+    static: rrc.LazyChunkStream = streams().filter(is_static=True)
+    temporal: rrc.LazyChunkStream = streams().filter(content=["/hand/**", "/slam/rig", "/captions"], is_static=False)
+    return rrc.LazyChunkStream.merge(static, temporal).collect()
+
+
+def base_stream(streams: Streams, t0_ns: int) -> rrc.LazyChunkStream:
     """GSI's cameras, pinholes, videos and SLAM index and meta at their exoego paths, retimed and turned to RDF; no sample is decoded.
 
     One streaming pass in GSI's own chunk layout, which is already GOP-sized (66-132 samples per chunk): nothing is
@@ -143,7 +177,7 @@ def base_stream(rrd: Path, t0_ns: int) -> rrc.LazyChunkStream:
     """
     retimer: Retimer = Retimer(t0_ns)
     # Each view's subtree, not ``/camera/**``: RoboCap-10k's one file also carries the rig pose on ``/camera`` itself.
-    cameras: rrc.LazyChunkStream = rrc.RrdReader(rrd).stream().filter(content=[f"/camera/{view}/**" for view in VIEWS]).flat_map(retimer)
+    cameras: rrc.LazyChunkStream = streams().filter(content=[f"/camera/{view}/**" for view in VIEWS]).flat_map(retimer)
     pinholes, cameras = cameras.split(components=PINHOLE_COMPONENTS)
     pinholes = pinholes.map(renamed({f"/camera/{view}/image": schema.pinhole_path(RIG, cam) for cam, view in enumerate(VIEWS)}))
     pinholes = pinholes.lenses(rrc.MutateLens("Pinhole:camera_xyz", rrc.Selector(".").pipe(rdf_camera_xyz)), output_mode="forward_unmatched")
@@ -166,7 +200,7 @@ def base_stream(rrd: Path, t0_ns: int) -> rrc.LazyChunkStream:
 
     run: str = schema.run_path(RUN_SOURCE)
     # GSI's /slam/path is not copied: write_base_layer draws the whole path from the pose track, a point per camera frame.
-    slam: rrc.LazyChunkStream = rrc.RrdReader(rrd).stream().filter(content=["/slam/index", "/slam/meta"]).flat_map(retimer)
+    slam: rrc.LazyChunkStream = streams().filter(content=["/slam/index", "/slam/meta"]).flat_map(retimer)
     slam = slam.map(renamed({"/slam/index": f"{run}/index", "/slam/meta": f"{run}/meta"}))
     return rrc.LazyChunkStream.merge(pinholes, cameras, slam)
 
@@ -242,20 +276,17 @@ def stacked(values: pa.ChunkedArray, width: int) -> Float32[ndarray, "f k"]:
     return np.asarray(values.combine_chunks().flatten().flatten(), dtype=np.float32).reshape(len(values), width)
 
 
-def read_episode(rrd: Path) -> Episode:
-    """Both hands, the SLAM poses and the shipped calibration of one episode.
+def read_episode(store: rrc.ChunkStore, rrd: Path) -> Episode:
+    """Both hands, the SLAM poses and the shipped calibration of one episode, from its ``shipped_store``.
+
+    Args:
+        store: The episode's ``shipped_store``.
+        rrd: The episode rrd, named in errors.
 
     Raises:
         ValueError: The SLAM poses of ``/hand`` and ``/slam/rig`` differ, so GSI's hands would not sit in its rig frame;
             or a view's calibration differs from what the layout assumes.
     """
-    store: rrc.ChunkStore = (
-        rrc.RrdReader(rrd)
-        .stream()
-        .filter(content=["/hand/**", "/camera/**", "/meta/**", "/__properties/episode", "/slam/rig"])
-        .drop(components=["VideoStream:sample", "VideoStream:codec"])
-        .collect()
-    )
     times: pa.Table = frame_rows(store, "/hand/left/keypoints3d")
     num_frames: int = times.num_rows
     world_T_rig: Float64[ndarray, "f 4 4"] = slam_poses(store, "/slam/rig", num_frames)

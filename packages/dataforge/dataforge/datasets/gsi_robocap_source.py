@@ -6,12 +6,13 @@ dense-caption record, a per-frame yield index, provenance and calibration JSON, 
 types those extras at the door and checks the ones dataforge drops against what it keeps. See docs/gsi-robocap.md.
 """
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import rerun.chunk as rrc
 from jaxtyping import Bool, Int64
@@ -20,6 +21,9 @@ from serde import SerdeError, from_dict, serde
 from serde.json import from_json
 
 from dataforge.gsi.source import SIDES, VIEWS, Episode, static_value
+
+EPISODE_ID_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]+")
+"""A GSI episode id (``ep_<24 hex>`` in the release): one file-name component that no glob or path can widen."""
 
 
 @serde
@@ -45,23 +49,49 @@ class ManifestRow:
     """The episode's index inside that shard."""
 
     def __post_init__(self) -> None:
-        """A row names a nonempty rrd by a sha256 hex digest."""
+        """A row names a nonempty rrd by a sha256 hex digest, under an id that is one literal file name (no separator, no glob
+        character, no dot first): the id names the episode's files, and a cleanup matches ``<id>.rrd.part*``."""
+        if EPISODE_ID_RE.fullmatch(self.episode_id) is None:
+            raise ValueError(f"{self.episode_id!r} is not a GSI episode id (letters, digits, '_' and '-' only)")
         if self.rrd_bytes <= 0 or len(self.rrd_sha256) != 64 or not all(char in "0123456789abcdef" for char in self.rrd_sha256):
             raise ValueError(f"{self.episode_id}: rrd_bytes {self.rrd_bytes} and rrd_sha256 {self.rrd_sha256!r} do not name an rrd")
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadedEpisode:
+    """One verified episode on disk and its manifest row: what download yields and convert takes. The manifest is read
+    once per run (``discover``, ``iter_download``) and each worker gets its rows, so no worker opens the 200 MB manifest."""
+
+    rrd: Path
+    """The episode as shipped: ``<raw root>/episodes/<episode_id>.rrd``, or a staging directory's copy."""
+    row: ManifestRow
+    """Its manifest row."""
+
+    @property
+    def episode_id(self) -> str:
+        """GSI's episode id."""
+        return self.row.episode_id
 
 
 MANIFEST_COLUMNS: tuple[str, ...] = ("episode_id", "rrd_key", "rrd_bytes", "rrd_sha256", "duration_s", "task", "hf_shard", "hf_episode_index")
 
 
-def manifest_rows(manifest: Path, episodes: list[str] | None) -> list[ManifestRow]:
+def manifest_rows(manifest: Path, episodes: Sequence[str] | None) -> list[ManifestRow]:
     """The manifest rows of ``episodes`` (every row when None), in manifest order.
+
+    Pushes ``episode_id`` filtering into ``pyarrow.parquet.read_table`` so pyarrow prunes row groups
+    whose statistics exclude ``episodes`` and materializes only the needed columns and matching rows.
 
     Raises:
         ValueError: A selected row has a null or mistyped field, or does not name an rrd.
     """
-    table: pa.Table = pq.read_table(manifest, columns=list(MANIFEST_COLUMNS))
     if episodes is not None:
-        table = table.filter(pc.field("episode_id").isin(episodes))
+        unique_ids: list[str] = list(dict.fromkeys(episodes))
+        if not unique_ids:
+            return []
+        table: pa.Table = pq.read_table(manifest, columns=list(MANIFEST_COLUMNS), filters=[("episode_id", "in", unique_ids)])
+    else:
+        table = pq.read_table(manifest, columns=list(MANIFEST_COLUMNS))
     rows: list[ManifestRow] = []
     for row in table.to_pylist():
         try:
@@ -215,17 +245,20 @@ def json_record[T](store: rrc.ChunkStore, entity: str, component: str, cls: type
         raise ValueError(f"{source}: {entity}:{component} does not decode as {cls.__name__}: {error}") from error
 
 
-def read_extras(rrd: Path, track: Episode, manifest: ManifestRow) -> Extras:
-    """The extras of one episode, after checking the dropped ones against what is kept.
+def read_extras(store: rrc.ChunkStore, rrd: Path, track: Episode, manifest: ManifestRow) -> Extras:
+    """The extras of one episode, from its ``shipped_store``, after checking the dropped ones against what is kept.
+
+    Args:
+        store: The episode's ``shipped_store``.
+        rrd: The episode rrd, named in errors.
+        track: The episode read column-wise (``read_episode``).
+        manifest: The episode's manifest row.
 
     Raises:
         ValueError: ``/captions`` differs from the dense-caption units; the yield index differs from the frames, capture
             times or ``is_usable`` flags; ``/episode/calibration_six_view`` differs from ``/meta/calibration``; or the rrd
             is not the manifest's episode.
     """
-    store: rrc.ChunkStore = (
-        rrc.RrdReader(rrd).stream().filter(content=["/captions", "/meta/**", "/episode/**", "/slam/clip_manifest", "/__properties/**"]).collect()
-    )
     captions: DenseCaptions = json_record(store, "/__properties/dense_captions", "json", DenseCaptions, rrd)
     if captions.episode_id != manifest.episode_id or captions.n_frames != len(track.frames):
         raise ValueError(
