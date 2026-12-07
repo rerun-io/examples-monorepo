@@ -47,8 +47,21 @@ DEFAULT_PROMPTDA_CACHE_DIR: Path = Path(os.environ.get("PROMPTDA_TRT_CACHE", "~/
 """Cache root for portable PromptDA ONNX graphs and machine-local engines."""
 
 
-def promptda_checkpoint_path(model_type: ModelType) -> Path:
-    """Return the cached Hugging Face download of ``model_type``'s checkpoint file."""
+def promptda_checkpoint_path(model_type: ModelType, checkpoint_path: Path | None = None) -> Path:
+    """Return the checkpoint file a PromptDA network loads.
+
+    Args:
+        model_type: Checkpoint variant; picks the Hugging Face weights when no local file is given.
+        checkpoint_path: Local upstream-format checkpoint, for example a distilled student; it must match
+            ``model_type``'s architecture.
+
+    Returns:
+        The local file, or the cached Hugging Face download of ``model_type``.
+    """
+    if checkpoint_path is not None:
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"PromptDA checkpoint not found: {checkpoint_path}")
+        return checkpoint_path
     from huggingface_hub import hf_hub_download
 
     return Path(hf_hub_download(repo_id=NAME_TO_HFNAME[model_type], repo_type="model", filename="model.ckpt"))
@@ -114,6 +127,9 @@ class PromptDAConfig:
     """Static network image width; must be divisible by 14."""
     cache_dir: Path = field(default_factory=lambda: DEFAULT_PROMPTDA_CACHE_DIR)
     """Portable ONNX cache root; TensorRT uses the backend's engine cache."""
+    checkpoint_path: Path | None = None
+    """Local upstream-format checkpoint (e.g. a distilled ViT-S student, with ``model_type="small"``) replacing the
+    Hugging Face weights; its content hash names the cached ONNX graph and engine."""
 
     def setup(self) -> "PromptDAPredictor":
         """Build the selected runtime and return a ready predictor."""
@@ -122,7 +138,7 @@ class PromptDAConfig:
         prompt_spec = TensorSpec(PROMPT_INPUT_NAME, (1, *PROMPT_DEPTH_HW), torch.float32)
         depth_spec = TensorSpec(DEPTH_OUTPUT_NAME, (1, *image_hw), torch.float32)
         if isinstance(self.backend, TorchBackendConfig):
-            model: nn.Module = load_promptda_network(self.model_type, promptda_checkpoint_path(self.model_type)).to("cuda")
+            model: nn.Module = load_promptda_network(self.model_type, promptda_checkpoint_path(self.model_type, self.checkpoint_path)).to("cuda")
             runtime: TensorRuntime = TorchRuntime(
                 model,
                 input_specs=(image_spec, prompt_spec),
@@ -133,7 +149,9 @@ class PromptDAConfig:
         else:
             from monopriors.models.depth_completion.prompt_da_export import export_promptda_onnx
 
-            onnx_path: Path = export_promptda_onnx(model_type=self.model_type, image_hw=image_hw, cache_dir=self.cache_dir)
+            onnx_path: Path = export_promptda_onnx(
+                model_type=self.model_type, image_hw=image_hw, cache_dir=self.cache_dir, checkpoint_path=self.checkpoint_path
+            )
             runtime = create_runtime_from_onnx(onnx_path, self.backend)
         return PromptDAPredictor(runtime=runtime)
 
@@ -164,6 +182,7 @@ class PromptDATrtPredictor(PromptDAPredictor):
         image_hw: tuple[int, int] = (756, 1008),
         batch_size: int = 8,
         cache_dir: Path = DEFAULT_PROMPTDA_CACHE_DIR,
+        checkpoint_path: Path | None = None,
     ) -> None:
         """Build or load the historical dynamic-batch TensorRT runtime.
 
@@ -172,6 +191,7 @@ class PromptDATrtPredictor(PromptDAPredictor):
             image_hw: Static network image height and width.
             batch_size: TensorRT profile maximum and optimum batch.
             cache_dir: PromptDA ONNX and engine cache root.
+            checkpoint_path: Local upstream-format checkpoint replacing the Hugging Face weights of ``model_type``.
         """
         configured: PromptDAPredictor = PromptDAConfig(
             model_type=model_type,
@@ -183,6 +203,7 @@ class PromptDATrtPredictor(PromptDAPredictor):
             image_height=image_hw[0],
             image_width=image_hw[1],
             cache_dir=cache_dir,
+            checkpoint_path=checkpoint_path,
         ).setup()
         super().__init__(configured.runtime)
 

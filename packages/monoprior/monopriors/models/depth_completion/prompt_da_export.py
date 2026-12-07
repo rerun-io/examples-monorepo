@@ -1,10 +1,12 @@
 """PromptDA ONNX export beside the model-specific runtime adapter."""
 
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from jaxtyping import Float32
 from torch import Tensor, nn
+from trtkit import files_content_hash
 
 from monopriors.models.depth_completion.base_completion_depth import DEPTH_OUTPUT_NAME, IMAGE_INPUT_NAME, PROMPT_DEPTH_HW, PROMPT_INPUT_NAME
 from monopriors.models.depth_completion.prompt_da import DEFAULT_PROMPTDA_CACHE_DIR, ModelType, load_promptda_network, promptda_checkpoint_path
@@ -13,6 +15,36 @@ DEFAULT_CACHE_DIR: Path = DEFAULT_PROMPTDA_CACHE_DIR
 """Compatibility name for the PromptDA artifact cache root."""
 ONNX_EXPORT_VERSION: int = 6
 """PromptDA export recipe version used in cache identities."""
+
+
+class ResolvedCheckpoint(NamedTuple):
+    """The checkpoint file a graph is exported from, and the identity that names the graph and its engine."""
+
+    path: Path
+    """Checkpoint file."""
+    identity: str
+    """Hugging Face downloads: the snapshot revision (the names production caches already hold); a local file:
+    ``sha`` plus 12 hex digits of its content's SHA-256."""
+
+
+def resolve_checkpoint(model_type: ModelType, checkpoint_path: Path | None, cache_dir: Path = DEFAULT_CACHE_DIR) -> ResolvedCheckpoint:
+    """Resolve the checkpoint of ``model_type`` (or the given local file) and its cache identity.
+
+    The identity is chosen where it is known whether the file was downloaded: a local file is keyed by its content
+    (trtkit's digest, recorded under ``cache_dir`` so an unchanged file is not reread), never by a directory name.
+
+    Args:
+        model_type: PromptDA checkpoint variant.
+        checkpoint_path: Local upstream-format checkpoint, or ``None`` for the Hugging Face weights.
+        cache_dir: Cache root keeping the content-digest records.
+
+    Returns:
+        The file and its identity.
+    """
+    path: Path = promptda_checkpoint_path(model_type, checkpoint_path)
+    if checkpoint_path is None:
+        return ResolvedCheckpoint(path=path, identity=_checkpoint_revision(path))
+    return ResolvedCheckpoint(path=path, identity=f"sha{files_content_hash([path], cache_dir=cache_dir)[:12]}")
 
 
 class _FusionBreakerOutputs(nn.Module):
@@ -38,6 +70,7 @@ def export_promptda_onnx(
     model_type: ModelType = "large",
     image_hw: tuple[int, int] = (756, 1008),
     cache_dir: Path = DEFAULT_CACHE_DIR,
+    checkpoint_path: Path | None = None,
 ) -> Path:
     """Export PromptDA to a cached dynamic-batch ONNX graph.
 
@@ -45,6 +78,7 @@ def export_promptda_onnx(
         model_type: PromptDA checkpoint variant.
         image_hw: Static image height and width, both divisible by 14.
         cache_dir: Cache root; the graph is stored below ``onnx``.
+        checkpoint_path: Local upstream-format checkpoint (e.g. a distilled student) instead of the Hugging Face weights.
 
     Returns:
         Existing or newly exported ONNX graph path.
@@ -53,15 +87,14 @@ def export_promptda_onnx(
     if height % 14 != 0 or width % 14 != 0:
         raise ValueError(f"PromptDA image size must be a multiple of the 14px patch size, got {image_hw}.")
 
-    checkpoint_path: Path = promptda_checkpoint_path(model_type)
-    checkpoint_revision: str = _checkpoint_revision(checkpoint_path)
+    checkpoint: ResolvedCheckpoint = resolve_checkpoint(model_type, checkpoint_path, cache_dir)
     onnx_dir: Path = cache_dir / "onnx"
-    onnx_path: Path = onnx_dir / f"promptda-{model_type}_{height}x{width}_v{ONNX_EXPORT_VERSION}_{checkpoint_revision}.onnx"
+    onnx_path: Path = onnx_dir / f"promptda-{model_type}_{height}x{width}_v{ONNX_EXPORT_VERSION}_{checkpoint.identity}.onnx"
     if onnx_path.exists() and _external_data_present(onnx_path):
         return onnx_path
 
     print(f"[prompt-da] exporting ONNX (one-time, may take a minute): {onnx_path.name}")
-    model: nn.Module = load_promptda_network(model_type, checkpoint_path).to("cuda")
+    model: nn.Module = load_promptda_network(model_type, checkpoint.path).to("cuda")
     wrapper: nn.Module = _FusionBreakerOutputs(model).eval()
 
     from trtkit import export_onnx
@@ -98,7 +131,7 @@ def _external_data_present(onnx_path: Path) -> bool:
 
 
 def _checkpoint_revision(checkpoint_path: Path) -> str:
-    """Return a short Hugging Face revision or size-based checkpoint tag."""
+    """Return the short revision of a Hugging Face snapshot path (``.../snapshots/<revision>/model.ckpt``)."""
     parts: tuple[str, ...] = checkpoint_path.parts
     if "snapshots" in parts:
         return parts[parts.index("snapshots") + 1][:8]
@@ -109,5 +142,7 @@ __all__ = (
     "DEFAULT_CACHE_DIR",
     "ONNX_EXPORT_VERSION",
     "PROMPT_DEPTH_HW",
+    "ResolvedCheckpoint",
     "export_promptda_onnx",
+    "resolve_checkpoint",
 )
