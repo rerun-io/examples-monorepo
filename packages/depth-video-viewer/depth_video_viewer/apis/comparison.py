@@ -162,8 +162,8 @@ def main(config: Config) -> None:
     for stat, values in (("max", error_max), ("p99", error_p99)):
         rr.send_columns(f"/errors/video/{stat}", indexes=index, columns=rr.Scalars.columns(scalars=values), recording=rec)
 
-    # A transparent box over the image gives the 2D views bounds: the out-of-tree visualizer cannot add them, and a view
-    # with no bounds draws "No data available." over the video.
+    # A transparent box over the image gives every 2D view bounds, also in a viewer without the depth-video extension,
+    # which ignores the video (rerun-canonical's visualizer adds the depth frame to the 2D bounds itself).
     rr.log(f"{pinhole}/{BOUNDS}", rr.Boxes2D(mins=[0, 0], sizes=[w, h], colors=[[0, 0, 0, 0]]), static=True, recording=rec)
     rec.send_blueprint(three_way_blueprint(pinhole, (w, h), variants, float(error_max.max()), config.error_range_mm))
     rec.flush()

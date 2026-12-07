@@ -5,7 +5,8 @@
 //!
 //! The decoded codes become an `ImageInfo` of kind depth and go through the same public upload as
 //! `DepthImage` (`gpu_bridge::image_to_gpu`, an `R16Uint` texture with the colormap), so the pixels match
-//! a PNG `EncodedDepthImage` of the same codes. In 2D the texture is a colormapped rectangle; in 3D a
+//! a PNG `EncodedDepthImage` of the same codes. In 2D the texture is a colormapped rectangle, handed to the view as a
+//! stock pickable rect with the CPU codes, so hover readout, selection and bounds work as for a depth image; in 3D a
 //! `DepthCloud` under the entity's pinhole (copy of `re_view_spatial`'s private
 //! `process_entity_view_as_depth_cloud`). With a `color_reference`, the 3D cloud is coloured from that entity's video
 //! frame at the depth sample's time instead (`crate::color_cloud`); the frame comes from the viewer's `VideoStreamCache`,
@@ -18,8 +19,8 @@ use crate::archetype::{self, Field};
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
 use crate::decoder::{DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, latest_at};
 use re_renderer::renderer::{
-    ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleDrawData,
-    RectangleOptions, TextureFilterMag, TextureFilterMin, TexturedRect,
+    ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleOptions,
+    TextureFilterMag, TextureFilterMin, TexturedRect,
 };
 use re_sdk_types::archetypes::VideoStream;
 use re_sdk_types::components::{
@@ -27,7 +28,10 @@ use re_sdk_types::components::{
 };
 use re_sdk_types::{ComponentDescriptor, RowId, View as _};
 use re_video::player::{DecoderDelayState, VideoPlaybackIssueSeverity};
-use re_view_spatial::{EntityDepthOffsets, TransformTreeContext};
+use re_view_spatial::{
+    EntityDepthOffsets, PickableRectSourceData, PickableTexturedRect, SpaceKind,
+    SpatialViewVisualizerData, TransformTreeContext,
+};
 use re_viewer::external::{
     arrow::buffer::ScalarBuffer,
     egui,
@@ -188,7 +192,8 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
 
         let mut clouds = Vec::new();
         let mut color_clouds = Vec::new();
-        let mut rects = Vec::new();
+        // The 2D rects go in as stock pickable rects: the view reads them for the hover readout, selection and bounds.
+        let mut spatial = SpatialViewVisualizerData::default();
         for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
             let entity = data.entity_path.hash();
             let report = |message: String| {
@@ -305,7 +310,7 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                             (TextureFilterMag::Bicubic, TextureFilterMin::Linear)
                         }
                     };
-                rects.push(TexturedRect {
+                let textured_rect = TexturedRect {
                     top_left_corner_position: world_from_entity.transform_point3(glam::Vec3::ZERO),
                     extent_u: world_from_entity.transform_vector3(glam::Vec3::X * width as f32),
                     extent_v: world_from_entity.transform_vector3(glam::Vec3::Y * height as f32),
@@ -317,7 +322,20 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
                         depth_offset: behind_built_in_layers,
                         outline_mask,
                     },
-                });
+                };
+                // As `DepthImage` does (re_view_spatial `process_depth_image_data`): the tooltip reads the codes from
+                // the CPU image, "Depth" = code / meter.
+                spatial.add_pickable_rect(
+                    PickableTexturedRect {
+                        ent_path: data.entity_path.clone(),
+                        textured_rect,
+                        source_data: PickableRectSourceData::Image {
+                            image: drawn.image,
+                            depth_meter: Some(DepthMeter::from(drawn.meter)),
+                        },
+                    },
+                    SpaceKind::TwoD,
+                );
             }
         }
 
@@ -342,18 +360,23 @@ impl VisualizerSystem for DepthVideoStreamVisualizer {
             .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
             draw_data.push(cloud.into());
         }
-        if !rects.is_empty() {
-            let rects = RectangleDrawData::new(render_ctx, &rects)
-                .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
-            draw_data.push(rects.into());
+        if !spatial.pickable_rects.is_empty() {
+            draw_data.push(PickableTexturedRect::to_draw_data(
+                render_ctx,
+                &spatial.pickable_rects,
+            )?);
         }
-        Ok(output.with_draw_data(draw_data))
+        Ok(output
+            .with_draw_data(draw_data)
+            .with_visualizer_data(spatial))
     }
 }
 
 /// The decoded frame at the time cursor as a colormapped GPU texture, with the cloud parameters.
 struct DrawnDepth {
     texture: ColormappedTexture,
+    /// The decoded codes on the CPU (shares the frame's buffer), for the 2D hover readout.
+    image: ImageInfo,
     /// Time of the depth sample shown: the colour frame is taken at this time, not at the cursor.
     sample_time: TimeInt,
     meter: f32,
@@ -491,6 +514,7 @@ fn depth_texture(
     .map_err(|err| format!("{err:#}"))?;
     Ok(Some(DrawnDepth {
         texture,
+        image,
         sample_time,
         meter,
         fill_ratio,

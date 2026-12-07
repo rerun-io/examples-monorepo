@@ -2051,10 +2051,12 @@ CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
 PKG_CONFIG_PATH = "${CONDA_PREFIX}/lib/pkgconfig"
 
-# Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
+# Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why). The crate builds against the canonical
+# viewer's patched Rerun checkout (its Cargo.toml `[patch]` sections), which canonical-viewer-prepare writes.
 [feature.depth-video-viewer.tasks.depth-video-viewer-rust-check]
 cmd = "cargo-fmt -- --check && cargo-clippy clippy --locked --all-targets -- -D warnings && cargo test --locked"
 cwd = "packages/depth-video-viewer"
+depends-on = [{ task = "canonical-viewer-prepare", environment = "canonical-viewer" }]
 description = "Check Rust formatting, run Clippy and the Rust unit tests"
 
 # The pixel goldens run the canonical viewer with this package's extension: build it from the current sources.

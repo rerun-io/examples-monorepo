@@ -145,7 +145,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 | Extension | Crate | Device needs, replaced fallbacks | Goldens |
 |---|---|---|---|
 | `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
-| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
+| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none; needs `re_view_spatial-0.44.0-pickable-rect-exports.patch` (2D hover readout, selection, bounds) | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats |
 
 ## Kinds of viewer change
 

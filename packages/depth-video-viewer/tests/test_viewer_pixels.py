@@ -74,7 +74,8 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
                                                               point_fill_ratio=1.0), static=True)  # fmt: skip
         recording.send_columns(DEPTH, indexes=[rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))],
                                columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))  # fmt: skip
-    # The out-of-tree visualizer gives a 2D view no bounds; a transparent box over the image does (both recordings have it).
+    # A transparent box over the image (both recordings have it): from before the visualizer gave the 2D view bounds; kept,
+    # since the frozen layout and pixels include it.
     recording.log(BOUNDS, rr.Boxes2D(mins=[0, 0], sizes=[WIDTH, HEIGHT], colors=[[0, 0, 0, 0]]), static=True)
     recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
                                               quaternions=[[0, 0, 0, 1], [0, 0, 0, 1]], colors=[[255, 60, 200, 255], [60, 255, 120, 255]]),
