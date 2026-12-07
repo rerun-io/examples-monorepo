@@ -106,3 +106,10 @@ def test_coco133_prediction_paths_preserve_shipped_defaults() -> None:
     assert schema.coco133_xyz_path(pred="rtmw_triangulated") == "/world/pred/rtmw_triangulated/coco133_xyz"
     assert schema.coco133_uv_path(2, 0) == "/world/rig_02/cam_00/pinhole/coco133_uv"
     assert schema.coco133_uv_path(2, 0, pred="sapiens2") == "/world/rig_02/cam_00/pinhole/pred/sapiens2/coco133_uv"
+
+
+def test_shipped_scene_geometry_sits_under_world_gt_and_a_methods_boxes_under_its_pred_root() -> None:
+    """§5 env mesh and §17 3D boxes: one entity each for the whole scene; a model's boxes mirror gt under /world/pred/<name>."""
+    assert schema.env_mesh_path() == "/world/gt/env_mesh"
+    assert schema.boxes3d_path() == "/world/gt/boxes"
+    assert schema.boxes3d_path(pred="cubify") == "/world/pred/cubify/boxes"
