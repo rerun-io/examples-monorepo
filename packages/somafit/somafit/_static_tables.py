@@ -109,29 +109,36 @@ def check_tables(tables: StaticHandTables, dims: CompiledDims, *, soma_source: s
     SOMA-X layers' vertex counts, kept vertices, skinning widths, refit levels, RBF control vertices and bone pairs, and the
     MANO model's array shapes. Runs once, before any address goes to the native runtimes."""
     t: StaticHandTables = tables
-    soma: list[str] = []
-    if len(t.parents) != dims.num_joints:
-        soma.append(f"{len(t.parents)} joints, not {dims.num_joints}")
-    if dims.mid_verts != t.V:
-        soma.append(f"{t.V} {FIT_LOD} vertices, not {dims.mid_verts}")
-    if dims.xlo_verts != t.X:
-        soma.append(f"{t.X} {LOD} vertices, not {dims.xlo_verts}")
-    if len(t.skin.kept_vids) != dims.kept_verts:
-        soma.append(f"{len(t.skin.kept_vids)} kept {FIT_LOD} vertices, not {dims.kept_verts}")
-    if t.skin.mlbs_idx.shape != (t.V, dims.lbs_k) or t.skin.x_lbs_idx.shape != (t.X, dims.lbs_k) or t.skin.l8i.shape[0] != dims.lbs_k:
-        soma.append(f"top skinning of {t.skin.mlbs_idx.shape[1]} and {t.skin.x_lbs_idx.shape[1]} bones per vertex, not {dims.lbs_k}")
-    if t.solver.row_subw.shape[0] != dims.refit_k or t.solver.row_nonw.shape[0] != dims.refit_k:
-        soma.append(f"{t.solver.row_subw.shape[0]} refit weights per row, not {dims.refit_k}")
     level_joints: Int32[ndarray, "l"] = np.diff(t.solver.lvl_joint_off)
-    if len(level_joints) != dims.refit_levels or int(level_joints.max(initial=0)) > dims.refit_level_joints:
-        soma.append(f"refit levels of {level_joints.tolist()} joints, not {dims.refit_levels} levels of at most {dims.refit_level_joints}")
     controls: Int32[ndarray, "j"] = np.diff(t.transfer.rbf_off)
-    if len(controls) != dims.num_joints or not ((controls > 4) & (controls <= dims.rbf_max_n)).all():
-        soma.append(f"RBF control vertices per joint {controls.tolist()}, each must be in 5..{dims.rbf_max_n}")
-    if t.solver.npairs > dims.npair_max:
-        soma.append(f"{t.solver.npairs} co-occurring bone pairs, more than {dims.npair_max}")
-    if int(t.transfer.xlo_tri.max(initial=0)) >= t.V or int(t.transfer.mano_tri.max(initial=0)) >= dims.mano_verts:
-        soma.append(f"mesh transfers index past the {FIT_LOD} level or MANO's {dims.mano_verts} vertices")
+    soma_checks: tuple[tuple[bool, str], ...] = (
+        (len(t.parents) == dims.num_joints, f"{len(t.parents)} joints, not {dims.num_joints}"),
+        (dims.mid_verts == t.V, f"{t.V} {FIT_LOD} vertices, not {dims.mid_verts}"),
+        (dims.xlo_verts == t.X, f"{t.X} {LOD} vertices, not {dims.xlo_verts}"),
+        (len(t.skin.kept_vids) == dims.kept_verts, f"{len(t.skin.kept_vids)} kept {FIT_LOD} vertices, not {dims.kept_verts}"),
+        (
+            t.skin.mlbs_idx.shape == (t.V, dims.lbs_k) and t.skin.x_lbs_idx.shape == (t.X, dims.lbs_k) and t.skin.l8i.shape[0] == dims.lbs_k,
+            f"top skinning of {t.skin.mlbs_idx.shape[1]} and {t.skin.x_lbs_idx.shape[1]} bones per vertex, not {dims.lbs_k}",
+        ),
+        (
+            t.solver.row_subw.shape[0] == dims.refit_k and t.solver.row_nonw.shape[0] == dims.refit_k,
+            f"{t.solver.row_subw.shape[0]} refit weights per row, not {dims.refit_k}",
+        ),
+        (
+            len(level_joints) == dims.refit_levels and int(level_joints.max(initial=0)) <= dims.refit_level_joints,
+            f"refit levels of {level_joints.tolist()} joints, not {dims.refit_levels} levels of at most {dims.refit_level_joints}",
+        ),
+        (
+            len(controls) == dims.num_joints and bool(((controls > 4) & (controls <= dims.rbf_max_n)).all()),
+            f"RBF control vertices per joint {controls.tolist()}, each must be in 5..{dims.rbf_max_n}",
+        ),
+        (t.solver.npairs <= dims.npair_max, f"{t.solver.npairs} co-occurring bone pairs, more than {dims.npair_max}"),
+        (
+            int(t.transfer.xlo_tri.max(initial=0)) < t.V and int(t.transfer.mano_tri.max(initial=0)) < dims.mano_verts,
+            f"mesh transfers index past the {FIT_LOD} level or MANO's {dims.mano_verts} vertices",
+        ),
+    )
+    soma: list[str] = [message for fits, message in soma_checks if not fits]
     mano: list[str] = [
         f"{name} has shape {array.shape}, not {shape}"
         for name, array, shape in (
