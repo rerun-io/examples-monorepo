@@ -17,8 +17,6 @@ from drivers import (
     fr_refit_kernel,
     fr_skel_kernel,
     fr_target_kernel,
-    mano_pose_kernel,
-    pose_mano_cpu,
     test_kabsch_svd3_cpu,
     test_kabsch_svd3_kernel,
     test_mat3_to_rotvec_cpu,
@@ -336,28 +334,6 @@ struct SomafitGpuRuntime(Movable, Writable):
         views.append(self.out.create_sub_buffer[DType.float32](0, n * OUT_WIDTH))
         self.ctx.enqueue_copy(dst, views[len(views) - 1])
 
-    def pose_mano(mut self, n: Int, rots: ImmF32Ptr, wrist: ImmF32Ptr, verts: F32Ptr, joints: F32Ptr) raises:
-        self.check_usable()
-        var views = List[DeviceBuffer[DType.float32]]()
-        self._identity(views)
-        var rd = self.ctx.enqueue_create_buffer[DType.float32](n * MANO_ROT_FLOATS)
-        var wd = self.ctx.enqueue_create_buffer[DType.float32](n * 3)
-        var vd = self.ctx.enqueue_create_buffer[DType.float32](n * MANO_VERTS * 3)
-        var jd = self.ctx.enqueue_create_buffer[DType.float32](n * MANO_OUT_JOINTS * 3)
-        self.ctx.enqueue_copy(rd, rots)
-        self.ctx.enqueue_copy(wd, wrist)
-        self.ctx.enqueue_function(
-            self.ctx.compile_function[mano_pose_kernel](), rd, wd, vd, jd, self.arena, self.table, self.counts, grid_dim=n, block_dim=256
-        )
-        self.ctx.enqueue_copy(verts, vd)
-        self.ctx.enqueue_copy(joints, jd)
-        self.ctx.synchronize()
-        _ = views^
-        _ = rd^
-        _ = wd^
-        _ = vd^
-        _ = jd^
-
 
 struct SomafitCpuRuntime(Movable, Writable):
     var ctx: DeviceContext.CPU
@@ -421,18 +397,6 @@ def prepare_identity_cpu_py(rt_obj: PythonObject) raises -> PythonObject:
     return Python.none()
 
 
-def pose_mano_cpu_py(rt_obj: PythonObject, n_obj: PythonObject, ptrs: PythonObject) raises -> PythonObject:
-    var rt = rt_obj.downcast_value_ptr[SomafitCpuRuntime]()
-    var n = Int(py=n_obj)
-    var r = _if32(ptrs, 0)
-    var w = _if32(ptrs, 1)
-    var v = _mf32(ptrs, 2)
-    var j = _mf32(ptrs, 3)
-    with GILReleased(Python()):
-        pose_mano_cpu[16](rt[].ctx, rt[].n_threads, rt[].table, n, r, w, v, j)
-    return Python.none()
-
-
 def fit_chunk_cpu_py(rt_obj: PythonObject, n_obj: PythonObject, ptrs: PythonObject) raises -> PythonObject:
     var rt = rt_obj.downcast_value_ptr[SomafitCpuRuntime]()
     var n = Int(py=n_obj)
@@ -471,11 +435,6 @@ def fit_gpu_py(rt_obj: PythonObject, n_obj: PythonObject, ptrs: PythonObject) ra
             failure = String(e)
     if failure:
         raise Error(failure)
-    return Python.none()
-
-
-def pose_mano_gpu_py(rt_obj: PythonObject, n_obj: PythonObject, ptrs: PythonObject) raises -> PythonObject:
-    rt_obj.downcast_value_ptr[SomafitGpuRuntime]()[].pose_mano(Int(py=n_obj), _if32(ptrs, 0), _if32(ptrs, 1), _mf32(ptrs, 2), _mf32(ptrs, 3))
     return Python.none()
 
 
@@ -614,12 +573,10 @@ def PyInit__somafit_mojo() abi("C") -> PythonObject:
         m.def_function[set_cpu_lanes_py]("set_cpu_lanes")
         m.def_function[cpu_lanes_py]("cpu_lanes")
         m.def_function[prepare_identity_cpu_py]("prepare_identity_cpu")
-        m.def_function[pose_mano_cpu_py]("pose_mano_cpu")
         m.def_function[fit_chunk_cpu_py]("fit_chunk_cpu")
         m.def_function[gpu_count_py]("gpu_count")
         m.def_function[create_gpu_runtime_py]("create_gpu_runtime")
         m.def_function[fit_gpu_py]("fit_gpu")
-        m.def_function[pose_mano_gpu_py]("pose_mano_gpu")
         m.def_function[pinned_block_py]("pinned_block")
         m.def_function[block_address_py]("block_address")
         m.def_function[gpu_runtime_usable_py]("gpu_runtime_usable")

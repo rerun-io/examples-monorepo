@@ -1,5 +1,5 @@
 """somafit poses MANO on the device as upstream py-soma-x's MANO rig does: both sides, both shape fixes, full-pose (GSI)
-and PCA (HO-Cap) inputs, random shapes, on every device, through ``pose_mano`` and through the fit itself."""
+and PCA (HO-Cap) inputs, random shapes, on every device, through ``fit``."""
 
 import numpy as np
 import pytest
@@ -37,13 +37,12 @@ def test_the_device_poses_mano_as_upstream_does(device: Device, side: Side, fix:
     wrist = rng.uniform(-1.0, 1.0, size=(frames, 3)).astype(np.float32)
     fingers = (rng.uniform(-1.0, 1.0, size=(frames, 45)) * PCA_LIMITS if pca else rng.normal(scale=0.6, size=(frames, 45))).astype(np.float32)
     rotations = rotations_of(side, np.concatenate([orient, fingers], axis=1), pca=pca)
-    want_vertices, want_joints = reference_pose(side, fix, betas, rotations, wrist)
+    _, want_joints = reference_pose(side, fix, betas, rotations, wrist)
 
     fast = fitter(device, side, fix)
-    vertices, joints = fast.pose_mano(betas, rotations, wrist)
-    assert np.abs(vertices - want_vertices).max() < FLOAT32_NOISE_M
-    assert np.abs(joints - want_joints).max() < FLOAT32_NOISE_M
-    assert np.abs(fast.fit(betas, rotations, wrist).mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses with the same phase"
+    fitted = fast.fit(betas, rotations, wrist)
+    assert fitted.mano_joints is not None
+    assert np.abs(fitted.mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses MANO on device as upstream does"
 
 
 @pytest.mark.integration

@@ -3,7 +3,7 @@ name = "somafit"
 version = "0.1.0"
 description = "dataforge's SOMA-X hand fit (py-soma-x PoseInversion) as one Mojo source for the GPU and the CPU"
 requires-python = ">=3.12"
-dependencies = ["numpy", "scipy", "jaxtyping", "torch", "py-soma-x"]
+dependencies = ["numpy", "scipy", "jaxtyping", "safetensors", "pyserde", "orjson", "tomli-w"]
 
 [build-system]
 requires = ["hatchling"]
@@ -21,7 +21,7 @@ beartype_packages = ["somafit"]
 # A package imported before pytest-beartype's hook (e.g. by tests/conftest.py) would go unchecked: fail instead.
 filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
 markers = [
-    "integration: needs the MANO pickles and the SOMA-X snapshot (runs on the GPU where present) (run: pixi run -e somafit-dev tests-integration)",
+    "integration: needs the MANO pickles and the precomputed SOMA-X tables (runs on the GPU where present) (run: pixi run -e somafit-dev tests-integration)",
     "golden: reference comparison against stored ground truth (run: pixi run -e somafit-dev tests-golden)",
 ]
 addopts = "-m 'not integration and not golden'"
@@ -48,6 +48,10 @@ ignore_names = [
     "__array_interface__",
     # The reader API (somafit.mano): what a source that ships MANO's transl adds to it; dataforge's tests use it.
     "rest_joints",
+    # HandTables fields: HandTables.runtime_buffers hands every table to the runtimes by field name (dataclasses.fields);
+    # soma_revision is the provenance the header carries.
+    "soma_revision", "tmpl_*", "mano_bary", "xlo_bary", "d[iw]", "l8[nw]", "m_*", "x_*", "rbf_col", "rs_vid", "lvl_joints",
+    "row_*", "bw_*", "pair_*", "r5_*", "binc_*", "blk_*", "sub_*", "chol_*",
 ]
 exclude = ["*/.pixi/*", "*/__pycache__/*"]
 sort_by_size = true

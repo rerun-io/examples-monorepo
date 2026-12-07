@@ -160,10 +160,7 @@ def build_fitter(key: FitterKey, device: Device) -> HandFitter:
 def fit_segment(
     fitters: dict[FitterKey, HandFitter], hands: list[soma_x.SourceHand], timer: SequenceTimer, *, device: Device
 ) -> tuple[dict[str, soma_x.HandFit], dict[str, soma_x.HandSkeleton]]:
-    """Fit both hands of one segment, building a side's fitter on first use; timed as ``setup`` and ``fit:<side>``.
-
-    The fitters build one after the other: building two at once runs py-soma-x's table export in two threads, and Warp
-    raises "entering a tape while one is already active" (it saved ~0.3 s)."""
+    """Fit both hands of one segment, building a side's fitter on first use; timed as ``setup`` and ``fit:<side>``."""
     fits: dict[str, soma_x.HandFit] = {}
     skeletons: dict[str, soma_x.HandSkeleton] = {}
     for hand in hands:

@@ -3,12 +3,12 @@
 import dataclasses
 
 import numpy as np
+from band import BandReport, compare
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 from somafit import Fitted
-from somafit.band import BandReport, compare
 from somafit.mano import joint_errors
 
 
@@ -84,9 +84,7 @@ def test_joint_errors_remove_a_constant_offset_in_each_bone_frame_and_keep_what_
 
     removed, found = joint_errors(positions, rotations, parents, carried, keypoints)
 
-    assert np.allclose(np.linalg.norm(keypoints - positions[:, carried], axis=-1), np.linalg.norm(offsets, axis=1), atol=1e-6), (
-        "raw = the rigs' offset"
-    )
+    assert np.allclose(np.linalg.norm(keypoints - positions[:, carried], axis=-1), np.linalg.norm(offsets, axis=1), atol=1e-6), "raw = the rigs' offset"
     assert np.allclose(removed, 0.0, atol=1e-3) and np.allclose(found, offsets, atol=1e-6)
     keypoints[7, 2, 0] += np.float32(0.004)  # a frame where the fit misses one joint by 4 mm
     moved, _ = joint_errors(positions, rotations, parents, carried, keypoints)
@@ -100,14 +98,10 @@ def test_a_missing_keypoint_leaves_only_its_frame_unscored() -> None:
     frames, joints = 3, 25
     parents: Int64[ndarray, "j"] = np.array([0, 0, 1, 2, 3, 0, 5, 6, 7, 8, 0, 10, 11, 12, 13, 0, 15, 16, 17, 18, 0, 20, 21, 22, 23])
     carried: list[int] = [0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 24]
-    rotations: Float32[ndarray, "n j 3 3"] = (
-        Rotation.random(frames * joints, random_state=5).as_matrix().reshape(frames, joints, 3, 3).astype(np.float32)
-    )
+    rotations: Float32[ndarray, "n j 3 3"] = Rotation.random(frames * joints, random_state=5).as_matrix().reshape(frames, joints, 3, 3).astype(np.float32)
     positions: Float32[ndarray, "n j 3"] = rng.normal(scale=0.05, size=(frames, joints, 3)).astype(np.float32)
     offsets: Float32[ndarray, "21 3"] = rng.normal(scale=0.01, size=(21, 3)).astype(np.float32)
-    keypoints: Float32[ndarray, "n 21 3"] = (positions[:, carried] + np.einsum("nkij,kj->nki", rotations[:, parents[carried]], offsets)).astype(
-        np.float32
-    )
+    keypoints: Float32[ndarray, "n 21 3"] = (positions[:, carried] + np.einsum("nkij,kj->nki", rotations[:, parents[carried]], offsets)).astype(np.float32)
     keypoints[1, 0, 0] = np.nan
 
     removed, found = joint_errors(positions, rotations, parents, carried, keypoints)

@@ -80,10 +80,18 @@ def _mano_out_joint[W: Int, A: AddressSpace](s_J: ScratchPtr[A], s_mano: Scratch
     return load_vec3[W](s_J, src) if src < MANO_JOINTS else load_vec3[W](s_mano, Int(tips[unsafe_offset=src - MANO_JOINTS]))
 
 
-@inline(.always)
-def _pose_mano_block[
-    for_fit: Bool
-](rots: ImmF32Ptr, wrist: ImmF32Ptr, out_a: F32Ptr, out_b: F32Ptr, arena: ImmF32Ptr, table: ArenaTable, c: TableCounts, n_total: Int, f0: Int):
+@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
+def fr_target_kernel(
+    rots: ImmF32Ptr,
+    wrist: ImmF32Ptr,
+    out_target: F32Ptr,
+    out_packed: F32Ptr,
+    arena: ImmF32Ptr,
+    table: ArenaTable,
+    c: TableCounts,
+    n_total: Int32,
+    f0: Int32,
+):
     var t = TableSet(arena, table, c)
     var f = block_idx.x
     var tid = thread_idx.x
@@ -98,44 +106,17 @@ def _pose_mano_block[
     barrier()
     phase_pose_mano[1, Block[256]](Block[256](s_red), t, s_rot, s_pf, s_A, s_J, s_mano)
     var w = load_vec3[1](wrist, f)
-    comptime if for_fit:
-        var tgt = out_a.unsafe_offset(f * (MID_VERTS * 3))
-        var m2m_c = t.i32["mano_tri"]()
-        var m2m_b = t.f32["mano_bary"]()
-        for i in range(tid, MID_VERTS, 256):
-            store_vec3[1](tgt, i, tet_point[1](s_mano, m2m_c, m2m_b, i))
-        if tid < MANO_OUT_JOINTS:
-            store_vec3[1](
-                out_b.unsafe_offset(OUT_MANO_JOINTS * n_total + (f0 + f) * (MANO_OUT_JOINTS * 3)),
-                tid,
-                _mano_out_joint[1](s_J, s_mano, t.i32["tips"](), tid) + w,
-            )
-    else:
-        var ov = out_a.unsafe_offset(f * (MANO_VERTS * 3))
-        for v in range(tid, MANO_VERTS, 256):
-            store_vec3[1](ov, v, load_vec3[1](s_mano, v) + w)
-        if tid < MANO_OUT_JOINTS:
-            store_vec3[1](out_b.unsafe_offset(f * (MANO_OUT_JOINTS * 3)), tid, _mano_out_joint[1](s_J, s_mano, t.i32["tips"](), tid) + w)
-
-
-@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
-def fr_target_kernel(
-    rots: ImmF32Ptr,
-    wrist: ImmF32Ptr,
-    out_target: F32Ptr,
-    out_packed: F32Ptr,
-    arena: ImmF32Ptr,
-    table: ArenaTable,
-    c: TableCounts,
-    n_total: Int32,
-    f0: Int32,
-):
-    _pose_mano_block[True](rots, wrist, out_target, out_packed, arena, table, c, Int(n_total), Int(f0))
-
-
-@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
-def mano_pose_kernel(rots: ImmF32Ptr, wrist: ImmF32Ptr, out_verts: F32Ptr, out_joints: F32Ptr, arena: ImmF32Ptr, table: ArenaTable, c: TableCounts):
-    _pose_mano_block[False](rots, wrist, out_verts, out_joints, arena, table, c, 0, 0)
+    var tgt = out_target.unsafe_offset(f * (MID_VERTS * 3))
+    var m2m_c = t.i32["mano_tri"]()
+    var m2m_b = t.f32["mano_bary"]()
+    for i in range(tid, MID_VERTS, 256):
+        store_vec3[1](tgt, i, tet_point[1](s_mano, m2m_c, m2m_b, i))
+    if tid < MANO_OUT_JOINTS:
+        store_vec3[1](
+            out_packed.unsafe_offset(OUT_MANO_JOINTS * Int(n_total) + (Int(f0) + f) * (MANO_OUT_JOINTS * 3)),
+            tid,
+            _mano_out_joint[1](s_J, s_mano, t.i32["tips"](), tid) + w,
+        )
 
 
 @__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
@@ -374,33 +355,6 @@ def _scatter_vec3[W: Int](dst: F32Ptr, f0: Int, valid: Int, stride: Int, idx: In
 @inline(.always)
 def _lane_mat3[W: Int](m: Mat3[W], l: Int) -> Mat3f:
     return Mat3f(Vec3f(m.r0.x[l], m.r0.y[l], m.r0.z[l]), Vec3f(m.r1.x[l], m.r1.y[l], m.r1.z[l]), Vec3f(m.r2.x[l], m.r2.y[l], m.r2.z[l]))
-
-
-def pose_mano_cpu[
-    W: Int
-](ctx: DeviceContext.CPU, n_threads: Int, t: TableSet, n_frames: Int, rots: ImmF32Ptr, wrist: ImmF32Ptr, out_verts: F32Ptr, out_joints: F32Ptr):
-    var groups = ceildiv(n_frames, W)
-    var nw = min(groups, n_threads)
-
-    def worker(wid: Int) {imm}:
-        var sc = List[Float32](length=(MANO_ROT_FLOATS + MANO_POSE_FEATURES + MANO_JOINTS * 15 + MANO_VERTS * 3) * W, fill=0.0)
-        var s_rot = F32Ptr(unsafe_from_address=Int(sc.unsafe_ptr()))
-        var s_pf = s_rot.unsafe_offset(MANO_ROT_FLOATS * W)
-        var s_A = s_pf.unsafe_offset(MANO_POSE_FEATURES * W)
-        var s_J = s_A.unsafe_offset(MANO_JOINTS * 12 * W)
-        var s_mano = s_J.unsafe_offset(MANO_JOINTS * 3 * W)
-        for g in range(wid, groups, nw):
-            var f0 = g * W
-            var valid = min(W, n_frames - f0)
-            var wv = _gather_wrist_rots[W](rots, wrist, n_frames, f0, s_rot)
-            phase_pose_mano[W, Serial](Serial(), t, s_rot, s_pf, s_A, s_J, s_mano)
-            for o in range(MANO_OUT_JOINTS):
-                _scatter_vec3[W](out_joints, f0, valid, MANO_OUT_JOINTS, o, _mano_out_joint[W](s_J, s_mano, t.i32["tips"](), o) + wv)
-            for v in range(MANO_VERTS):
-                _scatter_vec3[W](out_verts, f0, valid, MANO_VERTS, v, load_vec3[W](s_mano, v) + wv)
-        _ = len(sc)
-
-    sync_parallelize(worker, nw, ctx)
 
 
 def fit_chunk_cpu[

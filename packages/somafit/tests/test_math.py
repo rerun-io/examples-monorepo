@@ -90,8 +90,8 @@ def test_algebraic_moment_normal_equations_match_dense_formula() -> None:
 
 
 def test_static_table_chunk_and_group_helpers() -> None:
-    """Verify CSR chunking and symbolic sparse Cholesky helpers."""
-    from somafit._tables import _build_sparse_chol_pattern, chunk_segments, csr_offsets
+    """Verify CSR offset and segment chunking helpers."""
+    from somafit.tables import chunk_segments, csr_offsets
 
     off = csr_offsets(np.array([0, 5, 130, 1], dtype=np.int32))
     assert off.tolist() == [0, 0, 5, 135, 136]
@@ -99,12 +99,6 @@ def test_static_table_chunk_and_group_helpers() -> None:
     assert seg.tolist() == [1, 2, 2, 3]
     assert start.tolist() == [0, 5, 133, 135]
     assert length.tolist() == [5, 128, 2, 1]
-
-    blk_j = np.arange(25, dtype=np.int32)
-    blk_k = np.arange(25, dtype=np.int32)
-    blk_off = np.arange(26, dtype=np.int32)
-    nblocks, _ = _build_sparse_chol_pattern(blk_j, blk_k, blk_off)
-    assert nblocks == 25
 
 
 def _make_kabsch_test_matrices() -> Float32[ndarray, "n 3 3"]:
@@ -155,13 +149,6 @@ def _check_rotvec_results(R_np: Float32[ndarray, "n 3 3"], rv_out: Float32[ndarr
     assert np.abs(R_from_out - R_from_ref).max() < 1e-5
     non_pi = np.linalg.norm(rv_ref, axis=-1) < (np.pi - 1e-3)
     assert np.abs(rv_out[non_pi] - rv_ref[non_pi]).max() < 2e-5
-
-
-def test_every_host_slot_names_a_unique_slot() -> None:
-    from somafit import _somafit_mojo
-
-    names: list[str] = _somafit_mojo.host_slots()
-    assert len(names) == len(set(names)) and names[: len(_somafit_mojo.arena_slots())] == _somafit_mojo.arena_slots()
 
 
 def test_mojo_kabsch_svd3_cpu_matches_svd() -> None:

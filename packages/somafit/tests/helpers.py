@@ -1,31 +1,28 @@
-"""somafit's test helpers: fitters on the test assets, MANO hands posed by upstream py-soma-x (the reference), the band
-check and the hypothesis strategies of the band.
+"""somafit's test helpers: fitters on the precomputed safetensors tables, MANO hands posed by upstream py-soma-x (the
+reference), the band check and the hypothesis strategies of the band.
 
 somafit is imported inside the functions, as in conftest (pytest-beartype hooks in after conftest loads).
 """
 
-import tempfile
 from dataclasses import dataclass
 from functools import cache
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
 import torch
-from assets import mano_model, soma_assets
+from assets import mano_model, soma_assets, soma_tables
 from hypothesis import strategies as st
 from jaxtyping import Float32
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
+from upstream import reference_layer, reference_pose
 
 if TYPE_CHECKING:
-    from soma.hand.mano import MANOLayer
+    from band import BandReport
+    from upstream import TorchDevice, UpstreamFitter
 
-    from somafit import Device, Fitted, HandFitter, ManoModel, Side
-    from somafit._tables import TorchDevice
-    from somafit.band import BandReport
-    from somafit.upstream import UpstreamFitter
+    from somafit import Device, Fitted, HandFitter, HandTables, ManoModel, Side
 
 BATCH_SIZES: tuple[int, ...] = (1, 7, 64, 1025)
 """One frame, an odd batch, a typical batch, and more than a GPU chunk list and upstream's 1024-frame batch."""
@@ -46,17 +43,25 @@ def needs(device: str) -> None:
 
 
 @cache
+def tables(side: "Side") -> "HandTables":
+    """Precomputed SOMA-X tables of one side, loaded once per process."""
+    from somafit import load_tables
+
+    return load_tables(soma_tables(), side)
+
+
+@cache
 def fitter(device: "Device", side: "Side", fix_left_shapedirs: bool) -> "HandFitter":
     """somafit's fitter on the test assets, one per device, side and shape fix per process."""
     from somafit import HandFitter
 
-    return HandFitter(side, mano_model=mano_model(side), soma_assets=soma_assets(), fix_left_shapedirs=fix_left_shapedirs, device=device)
+    return HandFitter(tables(side), mano_model=mano_model(side), fix_left_shapedirs=fix_left_shapedirs, device=device)
 
 
 @cache
 def upstream_fitter(side: "Side", fix_left_shapedirs: bool) -> "UpstreamFitter":
     """The reference fit, one per side and shape fix per process."""
-    from somafit.upstream import UpstreamFitter
+    from upstream import UpstreamFitter
 
     return UpstreamFitter(side, mano_model=mano_model(side), soma_assets=soma_assets(), fix_left_shapedirs=fix_left_shapedirs, device=UPSTREAM_DEVICE)
 
@@ -69,49 +74,8 @@ def mano(side: "Side", fix_left_shapedirs: bool) -> "ManoModel":
     return ManoModel.load(mano_model(side), side, fix_left_shapedirs=fix_left_shapedirs)
 
 
-@cache
-def _mano_root() -> tempfile.TemporaryDirectory[str]:
-    """A py-soma-x data root holding the test MANO pickles (``<root>/MANO/MANO_<SIDE>.pkl``), removed at exit."""
-    root = tempfile.TemporaryDirectory(prefix="somafit-mano-")
-    (Path(root.name) / "MANO").mkdir()
-    for side in ("left", "right"):
-        (Path(root.name) / "MANO" / mano_model(side).name).symlink_to(mano_model(side))
-    return root
-
-
-@cache
-def reference_layer(side: "Side", fix_left_shapedirs: bool) -> "MANOLayer":
-    """Upstream py-soma-x's MANO rig (dense LBS on the CPU) of one side; x of the left model's shape directions mirrored
-    under ``fix_left_shapedirs``, as ``somafit._static_tables.soma_layers`` does for SOMA-X's MANO identity."""
-    from soma.hand.mano import MANOLayer
-
-    layer = MANOLayer(_mano_root().name, side, mode="dense")
-    if fix_left_shapedirs and side == "left":
-        shapedirs = layer._shapedirs
-        assert isinstance(shapedirs, torch.Tensor)
-        shapedirs[:, 0, :] *= -1.0
-    return layer
-
-
-def reference_pose(
-    side: "Side", fix_left_shapedirs: bool, betas: Float32[ndarray, "10"], rotations: Float32[ndarray, "n 16 3 3"], wrist: Float32[ndarray, "n 3"]
-) -> tuple[Float32[ndarray, "n 778 3"], Float32[ndarray, "n 21 3"]]:
-    """MANO posed by py-soma-x from somafit's convention (rotation matrices, world wrist): the vertices, and MANO's 16 joints
-    with simplecv's 5 tips in OpenPose order (``somafit.mano.SIMPLECV_TIPS``, ``OPENPOSE_ORDER``)."""
-    from somafit.mano import OPENPOSE_ORDER, SIMPLECV_TIPS
-
-    layer = reference_layer(side, fix_left_shapedirs)
-    with torch.no_grad():
-        layer.prepare_identity(torch.as_tensor(betas[None]))
-        posed: dict[str, torch.Tensor] = layer.pose(torch.as_tensor(rotations), pose2rot=False, global_translation=torch.as_tensor(wrist))
-    vertices: Float32[ndarray, "n 778 3"] = posed["vertices"].numpy().astype(np.float32)
-    joints: Float32[ndarray, "n 21 3"] = np.concatenate([posed["joints"].numpy(), vertices[:, list(SIMPLECV_TIPS)]], axis=1)[:, list(OPENPOSE_ORDER)]
-    return vertices, joints.astype(np.float32)
-
-
 def rotations_of(side: "Side", poses: Float32[ndarray, "n 48"], *, pca: bool) -> Float32[ndarray, "n 16 3 3"]:
-    """somafit's ``rotations`` from MANO pose vectors (``pca``: 45 PCA coefficients, expanded with the pickle's mean pose and
-    components as simplecv's ``MANOLayerNP`` does; else axis-angle)."""
+    """somafit's ``rotations`` from MANO pose vectors."""
     if pca:
         layer = reference_layer(side, False)
         mean, components = layer.hands_mean, layer.hands_components
@@ -123,8 +87,7 @@ def rotations_of(side: "Side", poses: Float32[ndarray, "n 48"], *, pca: bool) ->
 
 @dataclass(frozen=True, slots=True)
 class Case:
-    """One fit input: MANO hands of one shape as somafit takes them (rotations, world wrist), the same hands posed by
-    py-soma-x (what upstream is handed), and their 21 MANO joints (for the joint error)."""
+    """One fit input: MANO hands of one shape as somafit takes them, posed vertices for upstream, and 21 MANO joints."""
 
     side: "Side"
     fix_left_shapedirs: bool
@@ -134,13 +97,13 @@ class Case:
     vertices: Float32[ndarray, "n 778 3"]
     keypoints: Float32[ndarray, "n 21 3"]
 
-    def __repr__(self) -> str:  # hypothesis prints failing examples; arrays of 1025 hands are noise
+    def __repr__(self) -> str:
         return f"Case(side={self.side}, fix={self.fix_left_shapedirs}, frames={len(self.wrist)}, betas={np.round(self.betas, 3).tolist()})"
 
 
 def band(device: "Device", case: Case) -> "BandReport":
     """somafit on ``device`` against upstream on the same case."""
-    from somafit.band import check
+    from band import check
 
     fast: HandFitter = fitter(device, case.side, case.fix_left_shapedirs)
     new: Fitted = fast.fit(case.betas, case.rotations, case.wrist)
@@ -149,8 +112,7 @@ def band(device: "Device", case: Case) -> "BandReport":
 
 
 def synthetic_case(side: "Side", fix_left_shapedirs: bool, frames: int, seed: int, amplitude: float = 1.0) -> Case:
-    """MANO hands of one random shape in [-3, 3]: a random global orientation per frame, PCA finger poses up to 2.5 sigma on
-    the first 12 components and 1 sigma on the rest (scaled by ``amplitude``), wrists within 1 m of the origin."""
+    """MANO hands of one random shape in [-3, 3]."""
     rng = np.random.default_rng(seed)
     betas: Float32[ndarray, "10"] = rng.uniform(-3.0, 3.0, size=10).astype(np.float32)
     orient: Float32[ndarray, "n 3"] = Rotation.random(frames, random_state=rng).as_rotvec().astype(np.float32)

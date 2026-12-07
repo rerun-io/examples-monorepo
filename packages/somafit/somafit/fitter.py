@@ -14,8 +14,8 @@ from jaxtyping import Bool, Float32, Int64, UInt32
 from numpy import ndarray
 
 from somafit import _somafit_mojo
-from somafit._tables import NUM_JOINTS, CompiledDims, StaticHandTables, build_static_tables
-from somafit.mano import MANO_JOINTS, MANO_OUT_JOINTS, MANO_VERTICES, NUM_BETAS, SIMPLECV_TIPS, SOMA_JOINTS_AT_MANO, ManoModel, Side, joint_errors
+from somafit.mano import MANO_JOINTS, MANO_OUT_JOINTS, MANO_VERTICES, NUM_BETAS, SIMPLECV_TIPS, SOMA_JOINTS_AT_MANO, ManoModel, joint_errors
+from somafit.tables import NUM_JOINTS, CompiledDims, HandTables, check_mano
 
 _ROT_FLOATS: int = MANO_JOINTS * 9
 Device = Literal["gpu", "cpu"]
@@ -75,12 +75,19 @@ class Fitted:
     """SOMA-X fits of n posed hands of one shape, world metres."""
 
     rotations: Float32[ndarray, "n j 3"]
+    """Local SOMA-X joint rotations, axis-angle (radians)."""
     root_translation: Float32[ndarray, "n 3"]
+    """World root translation, metres."""
     vertices: Float32[ndarray, "n v 3"]
+    """Posed XLO hand surface vertices, world metres."""
     joints: Float32[ndarray, "n j 3"]
+    """Posed 25 SOMA-X hand joints, world metres."""
     joint_rotations: Float32[ndarray, "n j 3 3"]
+    """World rotation matrix of each of the 25 SOMA-X hand joints."""
     fit_error_mm: Float32[ndarray, "n"]
+    """Median per-vertex distance (mm) over kept mid vertices between fitted SOMA-X and carried MANO target."""
     mano_joints: Float32[ndarray, "n 21 3"] | None = None
+    """Posed 21 MANO joints in OpenPose order, world metres (present on somafit outputs; None on upstream)."""
 
 
 def _out_shapes(x: int) -> dict[str, tuple[int, ...]]:
@@ -110,16 +117,13 @@ class HandFitter:
 
     def __init__(
         self,
-        side: Side,
+        tables: HandTables,
         *,
         mano_model: Path,
-        soma_assets: Path,
         fix_left_shapedirs: bool,
         device: Device = "gpu",
         tips: tuple[int, ...] = SIMPLECV_TIPS,
     ) -> None:
-        if side not in ("left", "right"):
-            raise ValueError(f"side must be 'left' or 'right', got {side!r}")
         if device not in DEVICES:
             raise ValueError(f"device must be one of {DEVICES}, got {device!r}")
         if len(tips) != 5 or not all(0 <= tip < MANO_VERTICES for tip in tips):
@@ -128,33 +132,44 @@ class HandFitter:
             raise RuntimeError("somafit.HandFitter(device='gpu') needs a GPU, and this process sees none")
         self._lock: threading.Lock = threading.Lock()
         self.device: Device = device
-        self.mano: ManoModel = ManoModel.load(mano_model, side, fix_left_shapedirs=fix_left_shapedirs)
+        self.side = tables.side
+        self.mano: ManoModel = ManoModel.load(mano_model, tables.side, fix_left_shapedirs=fix_left_shapedirs)
+        dims: CompiledDims = CompiledDims.native()
+        check_mano(self.mano, dims, source=str(mano_model))
         self.tips: tuple[int, ...] = tuple(tips)
-        self._tables: StaticHandTables = build_static_tables(
-            side, mano=self.mano, mano_model=mano_model, soma_assets=soma_assets, fix_left_shapedirs=fix_left_shapedirs
+        self._tables: HandTables = tables
+        bufs, counts = tables.runtime_buffers()
+        bufs.update(
+            {
+                "mano_v_template": np.ascontiguousarray(self.mano.v_template),
+                "mano_shapedirs": np.ascontiguousarray(self.mano.shapedirs),
+                "mano_J_regressor": np.ascontiguousarray(self.mano.J_regressor),
+                "mano_posedirs_t": np.ascontiguousarray(self.mano.posedirs.reshape(MANO_VERTICES * 3, -1).T),
+                "mano_weights": np.ascontiguousarray(self.mano.weights),
+            }
         )
-        t = self._tables
-        V, X = t.V, t.X
-        self._out_width: int = sum(math.prod(s) for s in _out_shapes(X).values())
-        if self._out_width != CompiledDims.native().out_width:
-            raise ValueError(f"somafit output width {self._out_width} != kernel width {CompiledDims.native().out_width}")
+        self._buffers: dict[str, ndarray] = bufs
+        v, x = tables.num_mid_verts, tables.num_xlo_verts
+        self._out_width: int = sum(math.prod(s) for s in _out_shapes(x).values())
+        if self._out_width != dims.out_width:
+            raise ValueError(f"somafit output width {self._out_width} != kernel width {dims.out_width}")
         own_sizes: dict[str, int] = {
             "betas": NUM_BETAS,
             "shaped": MANO_VERTICES * 3,
             "mano_J": MANO_JOINTS * 3,
-            "rest0": V * 3,
-            "rest0x": X * 3,
-            "rest": V * 3,
+            "rest0": v * 3,
+            "rest0x": x * 3,
+            "rest": v * 3,
             "bind": NUM_JOINTS * 12,
             "binv": NUM_JOINTS * 12,
             "bind_lt": NUM_JOINTS * 3,
-            "restx": X * 3,
+            "restx": x * 3,
             "bindx": NUM_JOINTS * 12,
             "bindx_inv": NUM_JOINTS * 12,
             "bindx_lt": NUM_JOINTS * 3,
-            "moments": t.counts["npairs"] * 10,
+            "moments": counts["npairs"] * 10,
             "mu": NUM_JOINTS * 4,
-            "rbf_val": t.rbf_nnz,
+            "rbf_val": tables.rbf_nnz,
         }
         self._own: dict[str, ndarray] = {k: np.zeros(sz, dtype=np.float32) for k, sz in own_sizes.items()}
         self._own["tips"] = np.asarray(self.tips, dtype=np.int32)
@@ -163,13 +178,13 @@ class HandFitter:
         slots = self._host_slots(names)
         owners = tuple(self._host_buffer(name) for name in names)
         if device == "gpu":
-            self._runtime: object = _somafit_mojo.create_gpu_runtime(slots, owners, t.counts)
+            self._runtime: object = _somafit_mojo.create_gpu_runtime(slots, owners, counts)
         else:
-            self._runtime = _somafit_mojo.create_cpu_runtime(slots, owners, t.counts, 8 if sys.platform == "darwin" else 16)
-        self.faces: UInt32[ndarray, "f 3"] = t.faces
-        self.parents: Int64[ndarray, "25"] = t.parents
-        self.joint_names: tuple[str, ...] = t.joint_names
-        self.mano_joint_ids: list[int] = [self.joint_names.index(side.capitalize() + name) for name in SOMA_JOINTS_AT_MANO]
+            self._runtime = _somafit_mojo.create_cpu_runtime(slots, owners, counts, 8 if sys.platform == "darwin" else 16)
+        self.faces: UInt32[ndarray, "f 3"] = tables.faces
+        self.parents: Int64[ndarray, "25"] = tables.parents
+        self.joint_names: tuple[str, ...] = tables.joint_names
+        self.mano_joint_ids: list[int] = [self.joint_names.index(tables.side.capitalize() + name) for name in SOMA_JOINTS_AT_MANO]
 
     @property
     def _cpu_lanes(self) -> int:
@@ -180,7 +195,7 @@ class HandFitter:
         _somafit_mojo.set_cpu_lanes(self._runtime, lanes)
 
     def _host_buffer(self, name: str) -> ndarray:
-        return self._own[name] if name in self._own else self._tables.buffers[name]
+        return self._own[name] if name in self._own else self._buffers[name]
 
     def _host_slots(self, names: list[str]) -> tuple[tuple[int, int], ...]:
         return tuple((a.ctypes.data, a.nbytes) for a in (self._host_buffer(n) for n in names))
@@ -217,7 +232,7 @@ class HandFitter:
                 out = np.empty(n * self._out_width, dtype=np.float32)
                 _somafit_mojo.prepare_identity_cpu(self._runtime)
                 _somafit_mojo.fit_chunk_cpu(self._runtime, n, (rots_c.ctypes.data, wrist_c.ctypes.data, out.ctypes.data))
-        fitted = _unpack(out, n, self._tables.X)
+        fitted = _unpack(out, n, self._tables.num_xlo_verts)
         finite: Bool[ndarray, "n"] = np.isfinite(rotations).all(axis=(1, 2, 3)) & np.isfinite(wrist).all(axis=1)
         if not finite.all():
             for field in dataclasses.fields(Fitted):
@@ -225,22 +240,3 @@ class HandFitter:
                 if val is not None:
                     val[~finite] = np.nan
         return fitted
-
-    def pose_mano(
-        self, betas: Float32[ndarray, "c"], rotations: Float32[ndarray, "n 16 3 3"], wrist: Float32[ndarray, "n 3"]
-    ) -> tuple[Float32[ndarray, "n 778 3"], Float32[ndarray, "n 21 3"]]:
-        self._check(betas, rotations, wrist)
-        n = len(rotations)
-        rots_c: Float32[ndarray, "n 144"] = np.ascontiguousarray(rotations, dtype=np.float32).reshape(n, _ROT_FLOATS)
-        wrist_c: Float32[ndarray, "n 3"] = np.ascontiguousarray(wrist, dtype=np.float32)
-        verts: Float32[ndarray, "n 778 3"] = np.empty((n, MANO_VERTICES, 3), dtype=np.float32)
-        joints: Float32[ndarray, "n 21 3"] = np.empty((n, MANO_OUT_JOINTS, 3), dtype=np.float32)
-        with self._lock:
-            self._betas[:] = betas
-            ptrs = (rots_c.ctypes.data, wrist_c.ctypes.data, verts.ctypes.data, joints.ctypes.data)
-            if self.device == "gpu":
-                _somafit_mojo.pose_mano_gpu(self._runtime, n, ptrs)
-            else:
-                _somafit_mojo.prepare_identity_cpu(self._runtime)
-                _somafit_mojo.pose_mano_cpu(self._runtime, n, ptrs)
-        return verts, joints

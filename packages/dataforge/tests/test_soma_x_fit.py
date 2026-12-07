@@ -71,10 +71,8 @@ def test_a_fit_lands_within_the_trust_bar_and_its_joints_on_manos(side: "Side", 
 @pytest.mark.parametrize("device", ["gpu", "cpu"])
 @pytest.mark.usefixtures("gpu_and_assets")
 def test_the_steps_fit_stays_in_the_band_of_upstream_soma_x(device: "Device") -> None:
-    """somafit against py-soma-x's own PoseInversion (``somafit.upstream``, the fit this step ran before) on the same hands."""
-    from somafit.band import check
-    from somafit.upstream import UpstreamFitter
-
+    """somafit against py-soma-x's own PoseInversion (``upstream.UpstreamFitter``, the fit this step ran before) on the same hands."""
+    from dataforge.apis.soma_x_bench import UpstreamFitter, check
     from dataforge.soma_x_fit import HandFitter, mano_model, soma_assets
 
     betas, rotations, wrist, vertices, joints = mano_hands("left", 64)
@@ -250,9 +248,8 @@ def test_the_bench_fails_on_a_hand_out_of_band_and_its_copy_keeps_absent_fields_
     import dataclasses
 
     from somafit import Fitted
-    from somafit.band import compare
 
-    from dataforge.apis.soma_x_bench import copied, report_bands
+    from dataforge.apis.soma_x_bench import compare, copied, report_bands
 
     rng: np.random.Generator = np.random.default_rng(0)
     fitted = Fitted(
@@ -320,15 +317,13 @@ def test_somafit_poses_mano_as_simplecv_does(device: "Device", side: "Side", fix
     transl = rng.uniform(-1.0, 1.0, size=(frames, 3)).astype(np.float32)
     fingers = (rng.uniform(-1.0, 1.0, size=(frames, 45)) * PCA_LIMITS if pca else rng.normal(scale=0.6, size=(frames, 45))).astype(np.float32)
     poses = np.concatenate([orient, fingers], axis=1)
-    want_vertices, want_joints = simplecv_pose(side, fix, betas, poses, transl, pca=pca)
+    _, want_joints = simplecv_pose(side, fix, betas, poses, transl, pca=pca)
     rotations = simplecv_rotations(side, fix, betas, poses, pca=pca)
     wrist = (transl + mano(side, fix).rest_joints(betas)[0]).astype(np.float32)
 
     fast = fitter(device, side, fix)
-    vertices, joints = fast.pose_mano(betas, rotations, wrist)
-    assert np.abs(vertices - want_vertices).max() < FLOAT32_NOISE_M
-    assert np.abs(joints - want_joints).max() < FLOAT32_NOISE_M
-    assert np.abs(fast.fit(betas, rotations, wrist).mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses with the same phase"
+    mano_joints = fast.fit(betas, rotations, wrist).mano_joints
+    assert mano_joints is not None and np.abs(mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses MANO as simplecv does"
 
 
 @pytest.mark.integration
@@ -350,6 +345,6 @@ def test_the_rest_wrist_is_simplecvs() -> None:
 @settings(deadline=None, max_examples=12, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 @given(case=real_cases())
 def test_real_gsi_rows_with_noise_stay_in_band(device: "Device", case: Case) -> None:
-    """somafit (``somafit.band``) on GSI rows as dataforge's reader returns them, posed by simplecv for upstream."""
+    """somafit (``band.check``) on GSI rows as dataforge's reader returns them, posed by simplecv for upstream."""
     report = band(device, case)
     assert report.ok, f"{device} out of band on {case!r}: {report.summary()}"
