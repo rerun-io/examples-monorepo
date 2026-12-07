@@ -130,6 +130,12 @@ ignore_names = [
     "fixture_cuda_filter_available",
     # s3fs reads its retry count internally.
     "retries",
+    # Fields of the e2e bench's machine-written records (bench_resources.ResourceSample, apis.e2e_bench.E2eRecord), read from the JSON.
+    "pipeline_started_at", "cpu_busy_pct", "cpu_iowait_pct", "disk_read_mbs", "disk_util_pct", "disk_write_mbs", "git_commit", "git_dirty", "gpu_lock_wait_s",
+    "gpu_mem_gb", "gpu_util_pct", "load_1m", "mem_available_gb", "nas_load_after", "nas_load_before", "net_rx_mbs", "net_tx_mbs",
+    "nfs_read_mbs", "nfs_read_ops", "nfs_read_rtt_ms", "nfs_write_mbs", "nfs_write_ops", "nfs_write_rtt_ms", "nvdec_pct", "nvenc_pct",
+    "resources", "schema_sha256", "segments_expected", "segments_registered", "stage_s_sum", "total_s_max", "total_s_median",
+    "tree_read_mbs", "tree_rss_gb", "tree_threads_disk_wait", "tree_threads_running", "tree_threads_sleeping", "tree_write_mbs", "t_s",
 ]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*", "*/node_modules/*"]
 sort_by_size = true
