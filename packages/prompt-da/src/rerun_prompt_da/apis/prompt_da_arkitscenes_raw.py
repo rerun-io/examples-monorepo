@@ -6,6 +6,7 @@ depth in the original landscape camera frame, and writes a ``promptda_raw``
 layer back to the ARKitScenes catalog. The depth is a 10-bit ``DepthVideoStream``
 written by the catalog tool's writer (``PromptDADepthVideo``), so it is encoded as
 the dataforge ARKit depth layer is (6 mm per code, QP 16, GOP 10, 200-frame chunks).
+Only the reference pictures the selected frames need are decoded (``hevc_selected_decode``).
 """
 
 import queue
@@ -49,7 +50,6 @@ from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
 from simplecv.rerun_live_mesh import MeshArrays, front_faced_mesh
 from torch import Tensor
-from torchcodec.decoders import VideoDecoder
 from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import (
@@ -63,6 +63,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
     stride_for,
     world_t_cam_from_pose,
 )
+from rerun_prompt_da.hevc_selected_decode import FrameSource, open_selected_frame_decoder
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, network_image_hw
 from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
@@ -536,24 +537,13 @@ def process_segment_raw(
 
     def make_loader() -> BatchLoader:
         # torchcodec's CUDA decoder must stay on the thread that created it, so the loader is built where it runs.
-        decoder: VideoDecoder = VideoDecoder(
-            mov_path,
-            device=config.decode_device,
-            seek_mode="exact",
-            dimension_order="NHWC",
-            num_ffmpeg_threads=0,
-        )
-        decoder_num_frames: int | None = decoder.metadata.num_frames
-        if decoder_num_frames != len(wide_source_times):
-            raise AssertionError(
-                f"torchcodec reports {decoder_num_frames} frames but packet timestamps contain {len(wide_source_times)} for {segment_id}"
-            )
+        frames: FrameSource = open_selected_frame_decoder(mov_path, selected_indices, len(wide_source_times), config.decode_device)
         decode_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=decode_device) if config.pipelined and decode_device.type == "cuda" else None
 
         def load(chunk: list[int]) -> PairedBatch:
             load_started: float = time.perf_counter()
             with torch.cuda.stream(decode_stream) if decode_stream is not None else nullcontext():
-                decoded_bhw3: UInt8[Tensor, "n 1440 1920 3"] = decoder.get_frames_at(chunk).data
+                decoded_bhw3: UInt8[Tensor, "n 1440 1920 3"] = frames.frames_at(chunk)
             frame_indices: list[int] = []
             rows: list[int] = []
             depth_arrays: list[UInt16[ndarray, "192 256"]] = []
