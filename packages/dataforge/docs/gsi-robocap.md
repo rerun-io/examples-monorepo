@@ -242,7 +242,7 @@ min of video), wall time per command including its ~3 s of imports:
 | download | 287 s (33.9 MB/s) | 45 s (263 MB/s in the tool) | 16 streams; sha256 on the way in, no read-back | NAS SSD writes |
 | download (2026-12-07) | 28.9-34.4 s (16 streams, one per file, a HEAD each) | 16.0 s in the process (~595 MB/s) | 32 keep-alive streams, no HEAD, parallel 32 MiB ranges, a rate floor and hedged requests, zero-copy writes | the internet uplink (~600-630 MB/s) |
 | convert | 113 s | 41 s | `--processes 8`, one BLAS thread each; no copy of the video in the retimer | NFS read + write of the base layer |
-| convert (2026-12-07, 973170c92 → 27b00a225) | 42.1 s raw on the NAS; 28.8 s raw in `/dev/shm` | 35.4 s; 25.8 s (CPU 105 → 70 and 107 → 79 CPU-s) | footer-indexed reads (one open per episode, videos read once), the manifest read once by the parent, optimized layers staged in the local temp directory | NAS writes of the 9.6 GB of layers |
+| convert (2026-12-07) | 42.1 s raw on the NAS; 28.8 s raw in `/dev/shm` | 35.4 s; 25.8 s (CPU 105 → 70 and 107 → 79 CPU-s) | footer-indexed reads (one open per episode, videos read once), the manifest read once by the parent, optimized layers staged in the local temp directory | NAS writes of the 9.6 GB of layers |
 | dataforge-soma-x | 81 s | 7.5 s (`--device cpu` 7.1-7.6 s) | the fit in somafit (Mojo; py-soma-x took 34 s of the 44 s step), which also poses MANO from GSI's parameters (the readers did, 20 s over 4 threads); 4 reader threads; one run record per step; no dataset registry import; both fitters built side by side; no interpreter teardown | start-up: pixi 1.7 s, imports 1.8 s, fitter setup 1.8 s (py-soma-x's loaders); then 1.4 s of fits on one thread; reading (0.17 GB, 1.4 s on one thread) and writing (0.48 GB, 1.1 s) overlap them |
 | register | 5.6 s | 7.4 s | (into a 110-segment dataset) | |
 
@@ -256,7 +256,7 @@ streams ~610 MB/s.
 ### End to end: `dataforge-ingest` against the four steps
 
 `dataforge-e2e-bench` (fresh roots, a cold manifest cache, a throwaway catalog, every segment and layer verified), the
-same 100 episodes, 2026-12-07 14:33-14:41 UTC on e2e/integrated (the code of 28bfbe13e), interleaved, ark-depth-migrate frozen and
+same 100 episodes, 2026-12-07 14:33-14:41 UTC, before the review fixes, interleaved, ark-depth-migrate frozen and
 the GPU lock held for each timed pipeline (no lock wait). Wall time from the first command's start to the last one's
 end, `pixi run` and imports included. `stages` = `dataforge-download --download-jobs 32`, `dataforge-convert --processes
 8`, `dataforge-soma-x --device gpu`, `dataforge-register`; `ingest` = `dataforge-ingest` with its defaults (in-command
@@ -278,6 +278,12 @@ last episode lands) and registration (2.3-2.4 s). RAM staging peaked at 7.5-7.8 
 equal on all 400 files (`dataforge-compare-layers`, the run records' command, environment and timing fields aside);
 the four steps write the run record of each derived layer as two chunks, `dataforge-ingest` as one. `hand_mesh` differs
 by the GPU fit's run-to-run noise (vertices and joints within 0.001 mm; two runs of the four steps differ the same way).
+
+After the review fixes (the code of this change, 2026-12-07 18:26-18:34 UTC, the same 100 episodes interleaved S I I S S
+I, the GPU lock held, ark-depth-migrate no longer running): four steps 75.9, 74.8 and 74.7 s, `dataforge-ingest` 26.7,
+24.7 and 26.3 s (22.2-23.3 s in the command). Medians 74.8 s and 26.3 s (2.84x), every run verified, no worker restart,
+RAM staging peak 6.6-7.4 GB. Ten episodes with every stream throttled to 0.26 MB/s through a proxy for 12 s and for 30 s
+all landed (21 and 31 rate-floor aborts; in the 30 s case 26 ranges finished without the floor).
 
 The floors on this host: the internet uplink moves ~600-630 MB/s from the bucket, shared by every host behind the same
 uplink (two hosts downloading at once split it), so 9.52 GB takes at least ~15.5 s; NFS writes to the NAS SSD reach
