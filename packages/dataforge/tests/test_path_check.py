@@ -77,6 +77,14 @@ def _with(extra: Log) -> Log:
                 rec.log("/world/rig_00/cam_01/pinhole/video", rr.VideoStream(codec=rr.VideoCodec.H264), static=True),
             ),
         ),
+        (
+            "pinhole",
+            lambda rec: (
+                rec.log("/world/rig_00/cam_01", rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True),
+                rec.log("/world/rig_00/cam_01/pinhole", rr.Pinhole.from_fields(resolution=[2, 2]), static=True),
+                rec.log("/world/rig_00/cam_01/pinhole/video", rr.VideoStream(codec=rr.VideoCodec.H264), static=True),
+            ),
+        ),
         ("cam", lambda rec: rec.log("/world/rig_00/cam_01", rr.AnyValues(calibration_source="none"), static=True)
                 or rec.log("/world/rig_00/cam_01/pinhole/video", rr.VideoStream(codec=rr.VideoCodec.H264), static=True)),
         ("rig", lambda rec: rec.log("/world/rig_03/imu_00", rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)),
@@ -96,6 +104,47 @@ def test_a_camera_that_states_its_missing_calibration_passes(tmp_path: Path) -> 
         rec.log("/world/rig_00/cam_01/pinhole/video", rr.VideoStream(codec=rr.VideoCodec.H264), static=True)
 
     assert check(tmp_path, base=_with(uncalibrated)) == []
+
+
+def test_a_focus_breathing_camera_with_per_frame_intrinsics_passes(tmp_path: Path) -> None:
+    """§6.2, as the ARKitScenes writer logs it: only ``image_plane_distance`` static (the camera's static Pinhole), then
+    ``image_from_camera`` and ``resolution`` on every row, on video_time and frame_index. A separate low-res
+    depth camera (kind depth) does the same."""
+
+    def breathing(rec: rr.RecordingStream) -> None:
+        rec.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+        rec.log("/world/rig_00", rr.AnyValues(schema_version="exoego:v2"), static=True)
+        for cam in ("cam_00", "cam_02"):
+            rec.log(f"/world/rig_00/{cam}", rr.Transform3D(translation=[0.0, 0.0, 0.0]), static=True)
+            rec.log(f"/world/rig_00/{cam}/pinhole", rr.Pinhole.from_fields(image_plane_distance=0.1), static=True)
+        rec.log("/world/rig_00/cam_02", rr.AnyValues(name="depth", kind="depth"), static=True)
+        rec.send_property("capture", rr.AnyValues(sequence="seg"))
+        for t, focal in enumerate((100.0, 101.0)):
+            rec.set_time("video_time", duration=float(t))
+            rec.set_time("frame_index", sequence=t)
+            rec.log("/world/rig_00/cam_00/pinhole", rr.Pinhole.from_fields(image_from_camera=[[focal, 0, 32], [0, focal, 24], [0, 0, 1]], resolution=[64, 48]))
+            rec.log(
+                "/world/rig_00/cam_02/pinhole", rr.Pinhole.from_fields(image_from_camera=[[focal / 4, 0, 8], [0, focal / 4, 6], [0, 0, 1]], resolution=[16, 12])
+            )
+            rec.log("/world/rig_00/cam_02/pinhole/depth", rr.DepthImage(np.ones((12, 16), dtype=np.uint16), meter=1000.0))
+
+    assert check(tmp_path, base=breathing) == []
+
+
+def test_shipped_env_mesh_and_3d_boxes_pass_in_a_gt_layer(tmp_path: Path) -> None:
+    """§5 ``/world/gt/env_mesh`` and §17 ``/world/gt/boxes`` (one Boxes3D for the scene, instance ids beside it)."""
+
+    def scene(rec: rr.RecordingStream) -> None:
+        rec.log("/world/gt/env_mesh", rr.Mesh3D(vertex_positions=np.eye(3, dtype=np.float32), triangle_indices=[[0, 1, 2]]), static=True)
+        rec.log(
+            "/world/gt/boxes",
+            rr.Boxes3D(centers=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], half_sizes=[[0.5, 0.5, 0.5]] * 2, labels=["chair", "table"]),
+            rr.AnyValues(instance_id=["a1", "b2"]),
+            static=True,
+        )
+        rec.send_property("gt", rr.AnyValues(source="test"))
+
+    assert check(tmp_path, base=clean_base, gt=scene) == []
 
 
 def test_component_written_by_two_layers(tmp_path: Path) -> None:

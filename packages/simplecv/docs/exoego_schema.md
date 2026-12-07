@@ -74,7 +74,7 @@ and is not part of `world_T_cam`.
   /rig_00                       static exo rig: AnyValues{schema_version, reference?, num_cameras};
                                 NO transform (implicit identity)
     /cam_00                     Transform3D = rig_T_cam = world_T_cam (static) + AnyValues{name, kind}
-      /pinhole                  Pinhole / PinholeWithDistortion (static)
+      /pinhole                  Pinhole / PinholeWithDistortion (static; per-frame intrinsics: §6.2)
         /video                  VideoStream (encoded samples, video_time timeline)
         /coco133_uv             Points2DWithConfidence (projected 2D keypoints)
         /depth                  DepthImage (optional)
@@ -85,9 +85,12 @@ and is not part of `world_T_cam`.
       /pinhole/video, /pinhole/coco133_uv
     /cam_01                     fixed rig_T_cam offset (multi-camera ego devices)
       /pinhole/video, /pinhole/coco133_uv
+    /cam_02                     kind "depth": a depth stream on its own pixel grid (§4), e.g. /pinhole/depth only
     /imu_00                     peer sensor (IMU — see §8; emitted by dataforge)
     /mag_00                     peer sensor (magnetometer — see §9; emitted by dataforge)
   /gt                           ground-truth annotations (v1 paths retained, see §5; additions §10–11)
+    /env_mesh                   static environment mesh (§5)
+    /boxes                      static 3D boxes (§17)
     /people/person_NN           a person's body model and contact (§15)
 ```
 
@@ -183,7 +186,12 @@ source; absence means unknown. They describe the rig pose on the same timelines
 as that pose and do not replace its `Transform3D` or the dropout rule in §2.
 
 Per camera, on `/world/rig_NN/cam_MM`: `name` (human stream label) and `kind`
-(`"rgb"` / `"grayscale"`, a best-effort content hint). Readers must also treat as
+(`"rgb"` / `"grayscale"` / `"depth"`, a best-effort content hint).
+**Depth cameras.** A depth image on the same pixel grid as a camera's image sits on that camera's `pinhole/depth`. A
+depth stream on another grid (another size or lens, such as a low-res ARKit depth map beside the wide camera) gets its
+own `cam_MM` with `kind = "depth"`, at that physical camera's `rig_T_cam`, with its own `Pinhole` and
+`pinhole/depth` (first writer: dataforge / Gen-HumanEgo `cam_06`). It has no video, so readers that look for video
+cameras skip it; `num_cameras` counts the video cameras only. Readers must also treat as
 optional the three further per-camera keys `camera_model`,
 `distortion_valid_radius` and `image_rotation_cw_deg`, which dataforge writes for
 the Monado SLAM Datasets.
@@ -227,6 +235,7 @@ GT lives under `/world/gt/...`, independent of the rig layout:
 /world/gt/mano/{left,right}/mesh       Mesh3D (verts metres, shared faces)
 /world/gt/mano/{left,right}/...        global_orient / hand_pose / betas / mp_21
 /world/gt/env_mesh                     Mesh3D (static environment)
+/world/gt/boxes                        Boxes3D (static 3D boxes, §17)
 ```
 
 Skeleton class IDs share the root `AnnotationContext` (§6):
@@ -291,7 +300,12 @@ When ingesting a recording:
 1. Read `schema_version` (`"exoego:v2"`) on any `/world/rig_*` node; refuse older
    revisions (the v1 flat layout has no reader).
 2. Walk `/world/rig_*/cam_*`. Each calibrated camera has a static `Pinhole`/
-   `PinholeWithDistortion` and a static `rig_T_cam` `Transform3D`.
+   `PinholeWithDistortion` and a static `rig_T_cam` `Transform3D`. A camera whose
+   intrinsics change per frame (autofocus breathing: ARKit ships a K per frame)
+   logs `Pinhole:resolution` static and `Pinhole:image_from_camera` per frame on
+   `video_time`, on the same entity; readers take the intrinsics latest-at the
+   frame time. A static component shadows a temporal one of the same name, so the
+   per-frame `image_from_camera` is never also logged static.
 3. A **moving** rig has a temporal `world_T_rig` on its rig node; a **static** rig
    has none (implicit identity). Treat a temporal transform on an exo rig as an
    error.
@@ -640,6 +654,7 @@ on nothing else.
   Meta blurred, and logging them applies no blur to video pixels. Boxes we
   detect ourselves go under `pred/boxes/<label>` (§3, Layers versus paths).
 - Blueprints hide box entities by default.
+- 3D boxes in the world frame: §17.
 
 ## 14. Per-frame source provenance
 
@@ -767,6 +782,28 @@ copy of an entity the other layers write.
   out large (a few MB) is fixed in the dataset's card (a skeleton instead of a per-frame mesh), not in this layer.
 - The layer writes no `RecordingInfo` and no segment property other than its own `preview` group: a second
   `RecordingInfo` would collide with the base's when layers are stacked.
+
+## 17. 3D boxes *(first writer: dataforge / ARKitScenes)*
+
+Oriented boxes in the world frame: the furniture and objects a source annotated in a scene.
+
+**Layout:**
+
+```
+/world/gt/boxes                 Boxes3D (static) + AnyValues{instance_id}: every shipped box of the scene
+/world/pred/<name>/boxes        Boxes3D: a method's boxes (static or temporal), same layout
+```
+
+- One entity holds every box of the segment: `centers` and `half_sizes` in metres, `quaternions` (xyzw, a proper
+  rotation; each box turns about its own centre), and `labels`, the source's category string per box. `class_ids`
+  are optional; when present they come from the root `AnnotationContext` (§6.8). Boxes are static and share one
+  cadence, so §13's one-entity-per-label reason does not apply, and one entity keeps the catalog schema narrow (an
+  entity per box widens it and slows registration).
+- Identity: a static `AnyValues` `instance_id` (a list of strings, one per box, in box order) on the same entity holds
+  the source's own id verbatim. A reader matches boxes across layers by `instance_id`, never by index.
+- A scene the source annotated with no boxes gets an empty static batch.
+- Provenance (source file, annotation version) goes in static `AnyValues` on the entity. Boxes we estimate go under
+  `/world/pred/<name>/boxes` (§3, Layers versus paths).
 
 These additive sections retain `exoego:v2`. An incompatible change to existing
 paths or meanings must increment the schema version and update this document.
