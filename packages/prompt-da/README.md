@@ -66,8 +66,29 @@ source `.mov` with torchcodec rather than reading video from the catalog:
 
 ```bash
 pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register --video-id arkitscenes__42899799
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799  # needs dataforge in the env (not yet)
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799
 ```
+
+Both write the depth as a 10-bit AV1 `DepthVideoStream` in the dataforge corpus format (6 mm per code up to 6.138 m,
+NVENC constant QP 16, GOP 10, 200-frame chunks; `PromptDADepthVideo`). The raw tool's layer is
+`.../pred/promptda_raw/depth`; it used to log one 16-bit PNG per frame. On capture 47670311 (ViT-L, 576 frames) the AV1
+depth differs from the old PNG depth by 2 mm at the median, 9 mm at p99 and 17 mm at p99.9 (the 6 mm code step alone
+gives up to 3 mm), no hole appears or disappears, and the layer file shrinks from 576 to 98 MB.
+
+The raw tool fuses the depth with tsdf-rs (`packages/tsdf-rs`, a sparse colour TSDF in Rust): 1.5 cm voxels,
+truncation 3 voxels, depth up to 4 m, averaged colour, the mesh at `world/pred/promptda_raw/mesh`. It replaced
+Open3D's `ScalableTSDFVolume` on 2026-12-07; on capture 47670311 both gave the same vertex positions, and Open3D's
+mesh had 0.9 % more vertices at the edge of the observed region.
+
+`--pipelined` (opt-in; serial is the default) overlaps the stages: decode and prompt reads in a prefetch thread (video
+decode on its own CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread, the
+catalog rotation on the GPU. It writes the same depth and gives the same mesh as the serial loop.
+
+Measured on 2026-12-07 on an RTX 5090 (capture 47670311, 576 frames, the old default conversion — Open3D TSDF, PNG
+depth, serial — run before and after in the same window): ViT-L with `--pipelined`, tsdf-rs and AV1 depth is
+1.5-1.7x faster end to end. The loop is then bound by video decode, which slows beside the ViT-L engine (18 s busy of
+21 s). Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the
+last frame).
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's
 frame selection chose (the segment needs a registered `frame_selection` layer),
