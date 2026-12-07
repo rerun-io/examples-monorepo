@@ -663,6 +663,8 @@ platforms = ["linux-64"]
 [feature.prompt-da-stream.dependencies]
 # The depth PNG writers here use depth_png (packages/depth-png).
 depth-png = { path = "packages/depth-png" }
+# The raw ARKitScenes conversion fuses its depth into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
+tsdf-rs = { path = "packages/tsdf-rs" }
 imagecodecs = ">=2024.9.22"
 # The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
 trimesh = "*"
@@ -671,9 +673,12 @@ av = ">=18"
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
+# The raw-.mov tool reads Apple's clock, metadata track, rig and sensor files with dataforge's ARKitScenes decoders.
+dataforge = { path = "packages/dataforge", editable = true }
 
-# The raw-.mov tool imports its decoders from dataforge, which these envs do not install yet: prompt-da's exclusion of it
-# applies here too (re-enable with `PYREFLY_EXTRA_ARGS = ""` once dataforge is a dependency).
+# Listed before prompt-da in its environments, so this (empty) value wins and the raw decoder is typechecked here.
+[feature.prompt-da-stream.activation.env]
+PYREFLY_EXTRA_ARGS = ""
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes]
 cmd = "python tools/catalog_promptda.py"
