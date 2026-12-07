@@ -23,14 +23,13 @@ from numpy import ndarray
 
 from somafit import _somafit_mojo
 from somafit._static_tables import NUM_JOINTS, CompiledDims, StaticHandTables, build_static_tables
-from somafit.mano import MANO_JOINTS, MANO_OUT_JOINTS, MANO_VERTICES, NUM_BETAS, SIMPLECV_TIPS, SOMA_JOINTS_AT_MANO, ManoModel, joint_errors
+from somafit.mano import MANO_JOINTS, MANO_OUT_JOINTS, MANO_VERTICES, NUM_BETAS, SIMPLECV_TIPS, SOMA_JOINTS_AT_MANO, ManoModel, Side, joint_errors
 
 _ROT_FLOATS: int = MANO_JOINTS * 9
 Device = Literal["gpu", "cpu"]
 """Where a fitter runs: ``gpu`` is GPU 0 of the accelerator the extension was built for (NVIDIA on Linux, the Apple GPU on a
 Mac); ``cpu`` is SIMD on every core."""
 DEVICES: tuple[Device, ...] = get_args(Device)
-Side = Literal["left", "right"]
 
 
 def gpu_available() -> bool:

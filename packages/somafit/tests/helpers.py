@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from soma.hand.mano import MANOLayer
 
     from somafit import Device, Fitted, HandFitter, ManoModel, Side
+    from somafit._static_tables import TorchDevice
     from somafit.band import BandReport
     from somafit.upstream import UpstreamFitter
 
@@ -30,7 +31,7 @@ BATCH_SIZES: tuple[int, ...] = (1, 7, 64, 1025)
 """One frame, an odd batch, a typical batch, and more than a GPU chunk list and upstream's 1024-frame batch."""
 DEVICES: tuple["Device", ...] = ("gpu", "cpu")
 """Every somafit device; ``needs`` skips the GPU on a machine without the one the extension was built for."""
-UPSTREAM_DEVICE: str = "cuda" if torch.cuda.is_available() else "cpu"
+UPSTREAM_DEVICE: "TorchDevice" = "cuda" if torch.cuda.is_available() else "cpu"
 """Where the reference fit runs: CUDA when there is one, else py-soma-x on the CPU torch."""
 PCA_LIMITS: Float32[ndarray, "45"] = np.r_[np.full(12, 2.5), np.full(33, 1.0)].astype(np.float32)
 """Largest PCA finger coefficient per component the synthetic hands draw: 2.5 sigma on the first 12, 1 sigma on the rest."""

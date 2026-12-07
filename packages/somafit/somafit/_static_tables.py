@@ -7,6 +7,7 @@ from __future__ import annotations
 import operator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final, Literal
 
 import numpy as np
 import torch
@@ -22,13 +23,18 @@ from somafit._skin_tables import SkinTables, skin_tables
 from somafit._solver_tables import SolverTables, solver_tables
 from somafit._table_layout import NUM_JOINTS
 from somafit._transfer_tables import TransferTables, transfer_tables
-from somafit.mano import ManoModel
+from somafit.mano import ManoModel, Side
 
-__all__ = ["FIT_LOD", "LOD", "NUM_JOINTS", "CompiledDims", "StaticHandTables", "build_static_tables", "check_tables", "soma_layers"]
+__all__ = ["FIT_LOD", "LOD", "NUM_JOINTS", "Lod", "TorchDevice", "CompiledDims", "StaticHandTables", "build_static_tables", "check_tables", "soma_layers"]
 
-FIT_LOD: str = "mid"
+Lod = Literal["mid", "low", "xlo"]
+"""A SOMA-X hand level of detail (2,859, 718 or 134 vertices)."""
+TorchDevice = Literal["cpu", "cuda"]
+"""Where py-soma-x builds its layers: the table export runs on the CPU, the upstream reference on CUDA."""
+
+FIT_LOD: Final[Lod] = "mid"
 """The level the fit runs at (upstream's PoseInversion layer): the kernels are built for its 2,859 vertices."""
-LOD: str = "xlo"
+LOD: Final[Lod] = "xlo"
 """The level the fitted hand is posed at: 134 vertices."""
 
 
@@ -147,7 +153,7 @@ _USD_STAGES: Usd.StageCache = Usd.StageCache()
 
 
 def soma_layers(
-    side: str, *, mano_model: Path, soma_assets: Path, fix_left_shapedirs: bool, device: str
+    side: Side, *, mano_model: Path, soma_assets: Path, fix_left_shapedirs: bool, device: TorchDevice
 ) -> tuple[SOMAHandLayer, SOMAHandLayer]:
     """py-soma-x's hand layers of one side at ``FIT_LOD`` and ``LOD`` on ``device``, with the MANO identity model and no
     correctives (dataforge's settings); x of the left model's shape directions mirrored when the source posed with
@@ -172,7 +178,7 @@ def soma_layers(
 
 
 def build_static_tables(
-    side: str,
+    side: Side,
     *,
     mano: ManoModel,
     mano_model: Path,

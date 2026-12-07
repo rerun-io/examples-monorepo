@@ -18,7 +18,7 @@ from scipy.spatial.transform import Rotation
 from soma.fitting.pose_inversion import PoseInversion
 from torch import Tensor
 
-from somafit._static_tables import soma_layers
+from somafit._static_tables import TorchDevice, soma_layers
 from somafit.fitter import Fitted, Side
 
 FIT_BATCH: int = 1024
@@ -28,7 +28,7 @@ FIT_BATCH: int = 1024
 class UpstreamFitter:
     """MANO to SOMA-X for one side with py-soma-x itself: the fit at ``FIT_LOD``, the posed mesh at ``LOD``."""
 
-    def __init__(self, side: Side, *, mano_model: Path, soma_assets: Path, fix_left_shapedirs: bool, device: str = "cuda") -> None:
+    def __init__(self, side: Side, *, mano_model: Path, soma_assets: Path, fix_left_shapedirs: bool, device: TorchDevice = "cuda") -> None:
         """Build both layers and the inversion for one side (arguments as ``somafit.HandFitter``'s)."""
         self.device: torch.device = torch.device(device)
         self.fit_layer, self.xlo = soma_layers(

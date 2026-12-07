@@ -18,11 +18,15 @@ PCA coefficients (HO-Cap) converts them in numpy once per hand as simplecv does 
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
 from soma.hand._smpl_family_loader import load_mano_pkl, mano_parent_ids
+
+Side = Literal["left", "right"]
+"""A hand side: the MANO pickle, the SOMA-X hand layer and the fit all come per side."""
 
 MANO_PARENTS: tuple[int, ...] = (0, 0, 1, 2, 0, 4, 5, 0, 7, 8, 0, 10, 11, 0, 13, 14)
 """Parent of each of MANO's 16 joints: the wrist, then index, middle, pinky, ring and thumb, three joints each from the
@@ -64,7 +68,7 @@ class ManoModel:
     """Skinning weights."""
 
     @classmethod
-    def load(cls, path: Path, side: str, *, fix_left_shapedirs: bool) -> "ManoModel":
+    def load(cls, path: Path, side: Side, *, fix_left_shapedirs: bool) -> "ManoModel":
         """One side's MANO pickle (py-soma-x's reader); ``fix_left_shapedirs`` mirrors x of the left model's shape directions.
 
         Raises:
