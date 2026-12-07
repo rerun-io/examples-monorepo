@@ -24,7 +24,7 @@ torchcodec's ``VideoPacketDecoder`` and ``ColorConverter``, the same NVDEC decod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -125,6 +125,7 @@ def packets_to_decode(layers: Sequence[PictureLayer | None], selected: Sequence[
     return keep
 
 
+@runtime_checkable
 class FrameSource(Protocol):
     """Decoded RGB frames by presentation index, requested in increasing order."""
 
