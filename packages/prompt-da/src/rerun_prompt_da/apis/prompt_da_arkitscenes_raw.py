@@ -11,19 +11,20 @@ the dataforge ARKit depth layer is (6 mm per code, QP 16, GOP 10, 200-frame chun
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections import deque
+from collections.abc import Callable, Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Any, TypeAlias
 
 import cv2
 import numpy as np
 import pyarrow as pa
 import rerun as rr
 import torch
-from arkitscenes_download.paths import APPLICATION_ID, DATASET, DEFAULT_CATALOG_URL, DEPTH_CHUNK_FRAMES, PINHOLE_WIDE
+from arkitscenes_download.paths import APPLICATION_ID, DATASET, DEFAULT_CATALOG_URL, PINHOLE_WIDE
 from dataforge.datasets.arkitscenes_clock import clamped_to_epoch, nearest_index, path_timestamps, recover_clock_from_packets, shared_epoch
 from dataforge.datasets.arkitscenes_metadata import PoseSelection, select_pose_source
 from dataforge.datasets.arkitscenes_mov import MetadataPacket, demux_metadata_streams, track_packet_times
@@ -45,6 +46,7 @@ from monopriors.models.depth_completion.prompt_da import PromptDAPredictor
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
 from simplecv.camera_parameters import Intrinsics, rescale_intri
+from simplecv.catalog_layers import atomic_recording
 from simplecv.rerun_live_mesh import MeshArrays, front_faced_mesh
 from torch import Tensor
 from torchcodec.decoders import VideoDecoder
@@ -70,6 +72,12 @@ WIDE_HEIGHT = 1440
 WIDE_WIDTH = 1920
 DEPTH_PROMPTDA_RAW = f"{PINHOLE_WIDE}/pred/promptda_raw/depth"
 PROMPTDA_RAW_MESH = "world/pred/promptda_raw/mesh"
+FUSION_BACKLOG_BATCHES = 4
+"""Inference batches of frames that may queue behind the fusion worker (``pipelined``)."""
+WRITER_BACKLOG_BATCHES = 16
+"""Inference batches of full-resolution depth that may queue behind the depth-video writer (``pipelined``): enough to
+cover one chunk encode (the writer stops for it every 200 frames) without stalling inference, about 0.7 GB at 8 frames
+of 1440x1920 per batch, independent of the codec's chunk length."""
 
 
 @dataclass
@@ -101,11 +109,10 @@ class PDAArkitScenesRawConfig:
     register: bool = True
     """Register each completed RRD as a replacement raw PromptDA layer."""
     pipelined: bool = False
-    """Overlap the stages: decode and prompt reads in a prefetch thread, TSDF fusion in one ordered worker, the depth video
-    in one frame-ordered writer thread, the catalog rotation on the GPU and one RGB copy per batch. The logged depth and
-    the fusion inputs are identical to the serial default."""
+    """Overlap the stages: decode and prompt reads in a prefetch thread, TSDF fusion in one ordered worker and the depth
+    video in one frame-ordered writer thread. The logged depth and the fusion inputs are identical to the serial default."""
     prefetch_batches: int = 2
-    """Decoded batches the prefetch thread may hold ahead of inference (``pipelined`` only)."""
+    """Decoded batches the prefetch thread may hold ahead of inference (``pipelined`` only); at least 1."""
 
 
 @dataclass(slots=True)
@@ -123,7 +130,7 @@ class RawSegmentResult:
     prepare_s: float = 0.0
     """Clock, calibration, orientation, and pose preparation wall time."""
     decode_s: float = 0.0
-    """Accumulated torchcodec indexed-decode wall time."""
+    """Accumulated decode and prompt-pairing wall time, through the decode stream's synchronisation."""
     inference_s: float = 0.0
     """Accumulated PromptDA preprocess, runtime, and postprocess wall time."""
     fusion_s: float = 0.0
@@ -230,7 +237,7 @@ class PairedBatch:
     skipped: int
     """Frames of the chunk dropped because depth or confidence did not pair."""
     decode_s: float
-    """Wall time of the indexed decode."""
+    """Wall time of the decode and the prompt pairing, through the decode stream's synchronisation."""
 
 
 BatchLoader: TypeAlias = Callable[[list[int]], PairedBatch]
@@ -264,47 +271,69 @@ class FrameStats:
     skipped_frames: int = 0
     """Selected frames skipped because depth or confidence did not pair."""
     decode_s: float = 0.0
-    """Accumulated indexed-decode wall time."""
+    """Accumulated decode and prompt-pairing wall time."""
     inference_s: float = 0.0
     """Accumulated PromptDA preprocess, runtime, and postprocess wall time."""
     fusion_s: float = 0.0
     """Accumulated depth filtering and TSDF fusion wall time."""
     log_s: float = 0.0
-    """Accumulated depth PNG encoding and Rerun logging wall time."""
-    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-    """Guards the stage times when workers add to them."""
-
-    def add(self, stage: Literal["fusion_s", "log_s"], seconds: float) -> None:
-        """Add ``seconds`` to one stage time from any thread."""
-        with self.lock:
-            setattr(self, stage, getattr(self, stage) + seconds)
+    """Accumulated depth-video encoding and Rerun logging wall time."""
 
 
 _END_OF_BATCHES: object = object()
 """Prefetch queue sentinel after the last batch."""
+_PUT_POLL_S: float = 0.05
+"""How often a prefetch thread blocked on a full queue checks for a stop."""
 
 
-def _prefetched(chunks: list[list[int]], make_loader: Callable[[], BatchLoader], depth: int) -> Iterator[PairedBatch]:
-    """Yield the loaded chunks in order while a background thread loads up to ``depth`` batches ahead."""
-    batches: queue.Queue[PairedBatch | BaseException | object] = queue.Queue(maxsize=depth)
+def _prefetched(batches: Generator[PairedBatch, None, None], depth: int) -> Generator[PairedBatch, None, None]:
+    """Yield ``batches`` in order while one thread runs it up to ``depth`` batches ahead.
+
+    ``batches`` must not have started: it runs, and is closed, on that thread alone (torchcodec's CUDA decoder stays on
+    the thread that opened it). Whatever the thread raises is raised here. Closing this generator, which a failure in the
+    consumer does, stops the thread, even one blocked on a full queue, and returns once it has exited.
+
+    Raises:
+        ValueError: If ``depth`` is below one (an unbounded queue would hold every decoded batch).
+    """
+    if depth < 1:
+        raise ValueError(f"prefetch_batches must be at least 1, got {depth}")
+    ready: queue.Queue[PairedBatch | BaseException | object] = queue.Queue(maxsize=depth)
+    stop: threading.Event = threading.Event()
+
+    def put(item: PairedBatch | BaseException | object) -> bool:
+        while not stop.is_set():
+            try:
+                ready.put(item, timeout=_PUT_POLL_S)
+                return True
+            except queue.Full:
+                pass
+        return False
 
     def produce() -> None:
         try:
-            load: BatchLoader = make_loader()
-            for chunk in chunks:
-                batches.put(load(chunk))
-            batches.put(_END_OF_BATCHES)
+            for batch in batches:
+                if not put(batch):
+                    return
+            put(_END_OF_BATCHES)
         except BaseException as error:  # noqa: BLE001 - re-raised in the consumer thread below
-            batches.put(error)
+            put(error)
+        finally:
+            batches.close()
 
     producer: threading.Thread = threading.Thread(target=produce, name="promptda-raw-prefetch", daemon=True)
     producer.start()
-    while (item := batches.get()) is not _END_OF_BATCHES:
-        if isinstance(item, BaseException):
-            raise item
-        assert isinstance(item, PairedBatch)
-        yield item
-    producer.join()
+    try:
+        while (item := ready.get()) is not _END_OF_BATCHES:
+            if isinstance(item, BaseException):
+                raise item
+            assert isinstance(item, PairedBatch)
+            yield item
+    finally:
+        stop.set()
+        while not ready.empty():  # frees a producer blocked on a full queue without waiting for its poll
+            ready.get_nowait()
+        producer.join()
 
 
 def _fuse_frame(
@@ -353,8 +382,9 @@ def convert_frames(
 ) -> FrameStats:
     """Infer, fuse, and log every chunk, serially or (``config.pipelined``) with overlapped stages.
 
-    Both modes hand the depth video the same millimetre depth at the same times in the same frame order, and the fuser
-    the same inputs in the same order; the pipelined mode only moves work onto other threads and the GPU.
+    Both modes compute the same catalog-oriented depth and host RGB per batch and run the same fusion and writer jobs;
+    the serial mode calls them inline, the pipelined mode submits them to one ordered worker each and prefetches the
+    batches. So the depth video and the fuser receive the same inputs in the same order.
 
     Args:
         chunks: Native frame indices per inference batch.
@@ -371,28 +401,28 @@ def convert_frames(
     Returns:
         Frame counts and accumulated stage times.
     """
-    stats: FrameStats = FrameStats()
-    batches: Iterator[PairedBatch]
-    if config.pipelined:
-        batches = _prefetched(chunks, make_loader, config.prefetch_batches)
-    else:
+
+    def loaded() -> Generator[PairedBatch, None, None]:
         load: BatchLoader = make_loader()
-        batches = (load(chunk) for chunk in chunks)
-    fusion_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-fuse") if config.pipelined else None
-    log_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-log") if config.pipelined else None
-    pending_fusion: list[Future[None]] = []
-    pending_depth: list[Future[None]] = []
+        for chunk in chunks:
+            yield load(chunk)
 
     def fuse_job(
         frame_index: int, fusion_depth_hw: UInt16[ndarray, "fh fw"], confidence_hw: UInt8[ndarray, "192 256"], rgb_hw3: UInt8[ndarray, "1440 1920 3"]
-    ) -> None:
-        stats.add("fusion_s", _fuse_frame(fuser, geometry, frame_index, fusion_depth_hw, confidence_hw, rgb_hw3, config.max_depth_range_meter))
+    ) -> float:
+        return _fuse_frame(fuser, geometry, frame_index, fusion_depth_hw, confidence_hw, rgb_hw3, config.max_depth_range_meter)
 
-    def log_job(video_time_ns: int, depth_baked_hw: UInt16[ndarray, "bh bw"]) -> None:
-        log_started: float = time.perf_counter()
+    def write_job(video_time_ns: int, depth_baked_hw: UInt16[ndarray, "bh bw"]) -> float:
+        write_started: float = time.perf_counter()
         depth_video.add(video_time_ns, depth_baked_hw)
-        stats.add("log_s", time.perf_counter() - log_started)
+        return time.perf_counter() - write_started
 
+    stats: FrameStats = FrameStats()
+    batches: Generator[PairedBatch, None, None] = _prefetched(loaded(), config.prefetch_batches) if config.pipelined else loaded()
+    fusion_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-fuse") if config.pipelined else None
+    writer_pool: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-write") if config.pipelined else None
+    pending_fusion: deque[Future[float]] = deque()
+    pending_writes: deque[Future[float]] = deque()
     try:
         for batch in tqdm(batches, total=len(chunks), desc=progress_label, unit="batch"):
             stats.decode_s += batch.decode_s
@@ -400,9 +430,9 @@ def convert_frames(
             if batch.rgb_bhw3 is None:
                 continue
             rgb_bhw3: UInt8[Tensor, "b 1440 1920 3"] = batch.rgb_bhw3
-            if config.pipelined and rgb_bhw3.is_cuda:
+            if rgb_bhw3.is_cuda:
                 # Decoded on the prefetch thread's stream: keep its memory from being reused while this stream reads it.
-                rgb_bhw3.record_stream(torch.cuda.current_stream())
+                rgb_bhw3.record_stream(torch.cuda.current_stream(rgb_bhw3.device))
             prompt_bhw: Float32[Tensor, "b 192 256"] = torch.from_numpy(np.stack(batch.prompt_depths_mm).astype(np.float32) / 1000.0)
             inference_started: float = time.perf_counter()
             depth_mm_bhw: UInt16[ndarray, "b oh ow"]
@@ -412,42 +442,38 @@ def convert_frames(
                 rgb_bhw3,
                 prompt_bhw,
                 (WIDE_HEIGHT, WIDE_WIDTH),
-                catalog_quarter_turns=geometry.quarter_turns if config.pipelined else 0,
+                catalog_quarter_turns=geometry.quarter_turns,
                 device=compute_device,
             )
             # One host copy per batch instead of one synchronising copy per frame.
-            rgb_host_bhw3: UInt8[ndarray, "b 1440 1920 3"] | None = rgb_bhw3.cpu().numpy() if config.pipelined else None
+            rgb_host_bhw3: UInt8[ndarray, "b 1440 1920 3"] = rgb_bhw3.cpu().numpy()
             stats.inference_s += time.perf_counter() - inference_started
 
             for valid_index, (frame_index, confidence_hw) in enumerate(zip(batch.frame_indices, batch.confidences, strict=True)):
                 # Rerun's own seconds -> nanoseconds rounding, the value rr.set_time stores for the same float.
                 video_time_ns: int = rr.time.to_nanos(float(geometry.video_times[frame_index - geometry.wide_drop]))
                 fusion_depth_hw: UInt16[ndarray, "fh fw"] = depth_model_mm_bhw[valid_index]
-                if fusion_pool is not None and log_pool is not None and rgb_host_bhw3 is not None:
+                if fusion_pool is not None and writer_pool is not None:
                     pending_fusion.append(fusion_pool.submit(fuse_job, frame_index, fusion_depth_hw, confidence_hw, rgb_host_bhw3[valid_index]))
-                    pending_depth.append(log_pool.submit(log_job, video_time_ns, depth_mm_bhw[valid_index]))
+                    pending_writes.append(writer_pool.submit(write_job, video_time_ns, depth_mm_bhw[valid_index]))
                 else:
-                    rgb_hw3: UInt8[ndarray, "1440 1920 3"] = np.asarray(rgb_bhw3[valid_index].cpu().numpy(), dtype=np.uint8)
-                    stats.fusion_s += _fuse_frame(
-                        fuser, geometry, frame_index, fusion_depth_hw, confidence_hw, rgb_hw3, config.max_depth_range_meter
-                    )
-                    log_started: float = time.perf_counter()
-                    depth_video.add(video_time_ns, rotate_depth_for_catalog(depth_mm_bhw[valid_index], geometry.quarter_turns))
-                    stats.log_s += time.perf_counter() - log_started
+                    stats.fusion_s += fuse_job(frame_index, fusion_depth_hw, confidence_hw, rgb_host_bhw3[valid_index])
+                    stats.log_s += write_job(video_time_ns, depth_mm_bhw[valid_index])
                 stats.inferred_frames += 1
-            # Bound the host memory queued behind the workers to a few batches.
-            while len(pending_fusion) > 4 * config.batch_size:
-                pending_fusion.pop(0).result()
-            # The writer stops for an encode every DEPTH_CHUNK_FRAMES frames: up to one chunk may queue behind it (about
-            # 1.1 GB of full-resolution depth) so the encode does not stall inference.
-            while len(pending_depth) > DEPTH_CHUNK_FRAMES:
-                pending_depth.pop(0).result()
-        for future in pending_fusion + pending_depth:
-            future.result()
+            # Settle finished jobs (their errors surface here) and bound what queues behind each worker.
+            while pending_fusion and (pending_fusion[0].done() or len(pending_fusion) > FUSION_BACKLOG_BATCHES * config.batch_size):
+                stats.fusion_s += pending_fusion.popleft().result()
+            while pending_writes and (pending_writes[0].done() or len(pending_writes) > WRITER_BACKLOG_BATCHES * config.batch_size):
+                stats.log_s += pending_writes.popleft().result()
+        while pending_fusion:
+            stats.fusion_s += pending_fusion.popleft().result()
+        while pending_writes:
+            stats.log_s += pending_writes.popleft().result()
     finally:
-        for pool in (fusion_pool, log_pool):
+        batches.close()
+        for pool in (fusion_pool, writer_pool):
             if pool is not None:
-                pool.shutdown(wait=True)
+                pool.shutdown(wait=True, cancel_futures=True)
     return stats
 
 
@@ -458,6 +484,9 @@ def process_segment_raw(
     predictor: PromptDAPredictor,
 ) -> RawSegmentResult:
     """Decode, infer, fuse, log, and optionally register one raw segment."""
+    decode_device: torch.device = torch.device(config.decode_device)
+    if decode_device.type == "cuda" and decode_device.index not in (None, torch.cuda.current_device()):
+        raise ValueError(f"decode_device {config.decode_device} differs from the inference GPU cuda:{torch.cuda.current_device()}")
     wall_started: float = time.perf_counter()
     prepare_started: float = time.perf_counter()
     sequence_dir: Path | None = raw_sequence_dir(config.raw_dir, segment_id)
@@ -493,12 +522,6 @@ def process_segment_raw(
     chunks: list[list[int]] = [selected_indices[index : index + config.batch_size] for index in range(0, len(selected_indices), config.batch_size)]
     rrd_path: Path = config.output_dir / segment_id / "promptda_raw.rrd"
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    recording: rr.RecordingStream = rr.RecordingStream(
-        application_id=APPLICATION_ID,
-        recording_id=segment_id,
-        send_properties=False,
-    )
-    recording.save(rrd_path)
     fuser: TsdfRsFuser = TsdfRsFuser(voxel_size_m=config.depth_fusion_resolution, max_depth_m=config.max_depth_range_meter)
     geometry: SegmentGeometry = SegmentGeometry(
         wide_source_times=wide_source_times,
@@ -525,13 +548,12 @@ def process_segment_raw(
             raise AssertionError(
                 f"torchcodec reports {decoder_num_frames} frames but packet timestamps contain {len(wide_source_times)} for {segment_id}"
             )
-        decode_stream: torch.cuda.Stream | None = torch.cuda.Stream() if config.pipelined and config.decode_device.startswith("cuda") else None
+        decode_stream: torch.cuda.Stream | None = torch.cuda.Stream(device=decode_device) if config.pipelined and decode_device.type == "cuda" else None
 
         def load(chunk: list[int]) -> PairedBatch:
-            decode_started: float = time.perf_counter()
+            load_started: float = time.perf_counter()
             with torch.cuda.stream(decode_stream) if decode_stream is not None else nullcontext():
                 decoded_bhw3: UInt8[Tensor, "n 1440 1920 3"] = decoder.get_frames_at(chunk).data
-            decode_s: float = time.perf_counter() - decode_started
             frame_indices: list[int] = []
             rows: list[int] = []
             depth_arrays: list[UInt16[ndarray, "192 256"]] = []
@@ -551,9 +573,11 @@ def process_segment_raw(
                 depth_arrays.append(depth_hw)
                 confidence_arrays.append(confidence_hw)
             rgb_bhw3: UInt8[Tensor, "b 1440 1920 3"] | None = None
-            if rows:
+            if len(rows) == len(chunk):
+                rgb_bhw3 = decoded_bhw3
+            elif rows:
                 with torch.cuda.stream(decode_stream) if decode_stream is not None else nullcontext():
-                    rgb_bhw3 = torch.stack([decoded_bhw3[row] for row in rows])
+                    rgb_bhw3 = decoded_bhw3[rows]
             if decode_stream is not None:
                 # Wait for this stream only: a device-wide sync would also wait for the engine running the previous batch.
                 decode_stream.synchronize()
@@ -563,25 +587,25 @@ def process_segment_raw(
                 prompt_depths_mm=depth_arrays,
                 confidences=confidence_arrays,
                 skipped=len(chunk) - len(rows),
-                decode_s=decode_s,
+                decode_s=time.perf_counter() - load_started,
             )
 
         return load
 
-    depth_video: PromptDADepthVideo = PromptDADepthVideo(recording, entity=DEPTH_PROMPTDA_RAW)
-    stats: FrameStats = convert_frames(
-        chunks, make_loader, predictor, geometry, fuser, depth_video, config, progress_label=f"PromptDA raw {segment_id}"
-    )
-
-    if stats.inferred_frames == 0:
-        raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
-    fusion_started: float = time.perf_counter()
-    mesh: MeshArrays = fuser.get_mesh()
-    fusion_s: float = stats.fusion_s + time.perf_counter() - fusion_started
-    log_started: float = time.perf_counter()
-    depth_video.flush()
-    rr.log(PROMPTDA_RAW_MESH, front_faced_mesh(mesh), static=True, recording=recording)
-    recording.flush()
+    # The layer replaces the file only once complete: a failure leaves the previous (registered) file as it was.
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=segment_id, send_properties=False) as recording:
+        depth_video: PromptDADepthVideo = PromptDADepthVideo(recording, entity=DEPTH_PROMPTDA_RAW)
+        stats: FrameStats = convert_frames(
+            chunks, make_loader, predictor, geometry, fuser, depth_video, config, progress_label=f"PromptDA raw {segment_id}"
+        )
+        if stats.inferred_frames == 0:
+            raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
+        fusion_started: float = time.perf_counter()
+        mesh: MeshArrays = fuser.get_mesh()
+        fusion_s: float = stats.fusion_s + time.perf_counter() - fusion_started
+        log_started: float = time.perf_counter()
+        depth_video.flush()
+        rr.log(PROMPTDA_RAW_MESH, front_faced_mesh(mesh), static=True, recording=recording)
     log_s: float = stats.log_s + time.perf_counter() - log_started
 
     register_s: float = 0.0

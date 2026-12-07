@@ -258,13 +258,101 @@ def test_logged_depth_is_the_prediction_in_catalog_orientation() -> None:
     assert_array_equal(rotated_hw, np.rot90(landscape_hw, 1))
 
 
-def test_prompt_millimetres_survive_the_metre_round_trip() -> None:
-    """Every uint16 ARKit depth value fed to the network in float32 metres quantises back to itself."""
-    from simplecv.ops.depth import quantize_depth_m_to_mm
+class _PromptRecordingRuntime(_ImageAwareRuntime):
+    """The stand-in engine, keeping every prompt it is handed."""
 
-    depth_mm: np.ndarray = np.arange(65536, dtype=np.uint16)
-    depth_m: torch.Tensor = torch.from_numpy(depth_mm.astype(np.float32) / 1000.0)
-    assert_array_equal(quantize_depth_m_to_mm(depth_m).numpy(), depth_mm)
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompts: list[torch.Tensor] = []
+
+    def __call__(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Record the prompt, then predict."""
+        self.prompts.append(inputs["prompt_depth"].clone())
+        return super().__call__(inputs)
+
+
+def _flat_loader_factory(prompt_mm_of: "Callable[[int], int]") -> "Callable[[], BatchLoader]":
+    """Black frames whose ARKit prompt is one depth per frame, ``prompt_mm_of(frame index)`` millimetres; all paired."""
+
+    def make_loader() -> BatchLoader:
+        def load(chunk: list[int]) -> PairedBatch:
+            return PairedBatch(
+                frame_indices=list(chunk),
+                rgb_bhw3=torch.zeros((len(chunk), 1440, 1920, 3), dtype=torch.uint8),
+                prompt_depths_mm=[np.full((192, 256), prompt_mm_of(index), dtype=np.uint16) for index in chunk],
+                confidences=[np.full((192, 256), 2, dtype=np.uint8) for _ in chunk],
+                skipped=0,
+                decode_s=0.0,
+            )
+
+        return load
+
+    return make_loader
+
+
+def test_the_network_receives_the_arkit_prompt_in_metres() -> None:
+    """A 1500 mm ARKit depth reaches the engine as 1.5 (metres), whatever the mode."""
+    for pipelined in (False, True):
+        runtime = _PromptRecordingRuntime()
+        convert_frames(
+            [[2, 3], [4]],
+            _flat_loader_factory(lambda _: 1500),
+            PromptDAPredictor(runtime=runtime),
+            _synthetic_segment(0, 0, 6, 2),
+            _RecordingFuser(),
+            _RecordingDepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW),
+            PDAArkitScenesRawConfig(pipelined=pipelined, batch_size=2, prefetch_batches=1),
+            compute_device="cpu",
+        )
+        assert [prompt.shape[0] for prompt in runtime.prompts] == [2, 1]
+        for prompt in runtime.prompts:
+            assert torch.equal(prompt, torch.full_like(prompt, 1.5))
+
+
+class _FailingRuntime(_ImageAwareRuntime):
+    """The stand-in engine, failing on its second batch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: int = 0
+
+    def __call__(self, inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Fail on the second call."""
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError("engine failed")
+        return super().__call__(inputs)
+
+
+def test_a_failed_batch_stops_the_prefetch_thread() -> None:
+    """An inference error while the prefetch thread waits on a full queue propagates and leaves no thread behind."""
+    with pytest.raises(RuntimeError, match="engine failed"):
+        convert_frames(
+            [[2], [3], [4], [5], [6], [7]],
+            _flat_loader_factory(lambda _: 1500),
+            PromptDAPredictor(runtime=_FailingRuntime()),
+            _synthetic_segment(0, 0, 8, 2),
+            _RecordingFuser(),
+            _RecordingDepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW),
+            PDAArkitScenesRawConfig(pipelined=True, batch_size=1, prefetch_batches=1),
+            compute_device="cpu",
+        )
+    assert not [thread for thread in threading.enumerate() if thread.name == "promptda-raw-prefetch"]
+
+
+def test_prefetch_depth_must_be_positive() -> None:
+    """A depth of zero would make the prefetch queue unbounded."""
+    with pytest.raises(ValueError, match="prefetch_batches"):
+        convert_frames(
+            [[2]],
+            _flat_loader_factory(lambda _: 1500),
+            PromptDAPredictor(runtime=_ImageAwareRuntime()),
+            _synthetic_segment(0, 0, 4, 2),
+            _RecordingFuser(),
+            _RecordingDepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW),
+            PDAArkitScenesRawConfig(pipelined=True, batch_size=1, prefetch_batches=0),
+            compute_device="cpu",
+        )
 
 
 @settings(max_examples=25, deadline=None)
@@ -338,3 +426,46 @@ def test_written_depth_video_decodes_back_to_the_depth_it_was_handed(tmp_path: P
     assert decoded_mm.shape == (len(times_ns), 1920, 1440)
     error_mm: np.ndarray = np.abs(decoded_mm - np.stack(frames_mm).astype(np.float32))
     assert np.median(error_mm) <= 3.0 and np.percentile(error_mm, 99) <= 7.0, (np.median(error_mm), np.percentile(error_mm, 99))
+
+
+@pytest.mark.integration
+def test_pipelined_conversion_writes_every_frame_across_chunk_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the pipelined loop and the real NVENC writer, with 10-frame chunks (one GOP): 23 frames = two chunks
+    flushed by the writer thread plus a 3-frame tail flushed by the caller. Each frame has its own flat depth, so a lost,
+    repeated or reordered frame at a boundary shows up in the decoded depth and times."""
+    from simplecv.depth_video import depth_meters, iter_depth_codes, read_depth_video
+    from simplecv.nvenc import require_av1_nvenc, resolve_ffmpeg
+
+    try:
+        require_av1_nvenc(resolve_ffmpeg())
+    except (FileNotFoundError, RuntimeError) as error:
+        pytest.skip(f"no av1_nvenc ffmpeg: {error}")
+    monkeypatch.setattr("rerun_prompt_da.apis.arkitscenes_shared.DEPTH_CHUNK_FRAMES", 10)
+
+    wide_drop: int = 2
+    geometry: SegmentGeometry = _synthetic_segment(3, 0, 25, wide_drop)
+    frame_indices: list[int] = list(range(wide_drop, wide_drop + 23))
+    rrd_path: Path = tmp_path / "promptda_raw.rrd"
+    with rr.RecordingStream("arkitscenes", recording_id="chunks", send_properties=False) as recording:
+        recording.save(rrd_path)
+        depth_video = PromptDADepthVideo(recording, entity=DEPTH_PROMPTDA_RAW)
+        convert_frames(
+            [frame_indices[start : start + 3] for start in range(0, 23, 3)],
+            _flat_loader_factory(lambda index: 1000 + 100 * index),
+            PromptDAPredictor(runtime=_ImageAwareRuntime()),
+            geometry,
+            _RecordingFuser(),
+            depth_video,
+            PDAArkitScenesRawConfig(pipelined=True, batch_size=3, prefetch_batches=1),
+            compute_device="cpu",
+        )
+        depth_video.flush()
+
+    written = read_depth_video(rrd_path, DEPTH_PROMPTDA_RAW)
+    assert written.times_ns.tolist() == [rr.time.to_nanos(float(geometry.video_times[index - wide_drop])) for index in frame_indices]
+    decoded_mm: list[float] = [float(np.median(depth_meters(codes, written.meter))) * 1000.0 for codes in iter_depth_codes(written.samples)]
+    # Black frames: the stand-in engine returns 0.9 x the prompt.
+    expected_mm: list[float] = [0.9 * (1000 + 100 * index) for index in frame_indices]
+    assert len(decoded_mm) == len(expected_mm)
+    for frame, (decoded, expected) in enumerate(zip(decoded_mm, expected_mm, strict=True)):
+        assert abs(decoded - expected) <= 6.0, (frame, decoded, expected)
