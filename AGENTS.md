@@ -358,7 +358,7 @@ Check `rerun --version` first. Each release lists its breaking changes in the ch
 
 Rerun 0.34.1 keeps one descriptor open per registered `.rrd`. One ARKitScenes
 dataset uses 5,015 × 7 = 35,105, so two exceed 65,536 during the second `gt`
-layer. `arkitscenes-download-serve` uses `ulimit -n 524288`; restart the server
+layer. `dataforge-serve` uses `ulimit -n 524288`; restart the server
 to inherit it. This is a capacity workaround—the upstream fix is open-on-demand
 files or an LRU descriptor pool.
 

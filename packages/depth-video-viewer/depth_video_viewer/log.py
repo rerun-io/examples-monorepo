@@ -10,7 +10,9 @@ under the descriptor `DepthVideoStream:<field>` of archetype `rerun.archetypes.D
 Static, logged once: `codec` (`VideoCodec`, required, AV1), `meter` (`DepthMeter`), optional `colormap` (`Colormap`),
 `depth_range` (`ValueRange`, in codes), `point_fill_ratio` (`FillRatio`), `magnification_filter` (`MagnificationFilter`)
 and `color_reference` (`EntityPath`). Temporal:
-`sample` (`VideoSample`, one AV1 temporal unit per frame) on a duration timeline. `color_reference` names an entity whose
+`sample` (`VideoSample`, one AV1 temporal unit per frame) on a duration timeline, and optionally `is_keyframe`
+(`IsKeyframe`, from the bitstream) beside it: the viewer finds keyframes itself, but the Rerun dataloader's video decoder
+needs the markers to fetch a frame's window from its keyframe. `color_reference` names an entity whose
 `VideoStream` is registered to the depth pixel grid (pixel (u, v) of the depth is pixel (u, v) of the colour frame, up
 to a resolution scale); the 3D cloud then takes each point's colour from that frame instead of the colormap. The 2D
 view keeps the colormap. A stock viewer draws nothing for the entity.
@@ -22,6 +24,7 @@ import numpy as np
 import rerun as rr
 from jaxtyping import Int64
 from numpy import ndarray
+from rerun.experimental.video import detect_gop_start
 
 ARCHETYPE = "rerun.archetypes.DepthVideoStream"
 
@@ -76,10 +79,14 @@ def log_depth_video(
     props: DepthVideoProperties,
     timeline: str = "video_time",
     recording: rr.RecordingStream | None = None,
+    *,
+    keyframes: bool = False,
 ) -> None:
     """Log one AV1 sample per frame at `times_ns` on a duration timeline, plus the static components.
 
     The viewer decodes samples in time order, so the timestamps must not decrease (equal ones keep their order).
+    With `keyframes`, each sample also carries its `is_keyframe` marker, read from the bitstream, so the Rerun
+    dataloader can decode the stream at random.
     """
     if len(samples) != len(times_ns):
         raise ValueError(f"{len(samples)} samples for {len(times_ns)} timestamps")
@@ -90,10 +97,13 @@ def log_depth_video(
     if props.color_reference is not None and not props.color_reference:
         raise ValueError("color_reference must name an entity (got an empty path)")
     rr.log(entity, static_components(props), static=True, recording=recording)
-    sample = _described(rr.components.VideoSampleBatch(samples), "sample")
+    columns = [_described(rr.components.VideoSampleBatch(samples), "sample").partition()]
+    if keyframes:
+        markers = [detect_gop_start(sample, rr.components.VideoCodec.AV1) for sample in samples]
+        columns.append(_described(rr.components.IsKeyframeBatch(markers), "is_keyframe").partition())
     rr.send_columns(
         entity,
         indexes=[rr.TimeColumn(timeline, duration=times_ns.astype("timedelta64[ns]"))],
-        columns=[sample.partition()],
+        columns=columns,
         recording=recording,
     )

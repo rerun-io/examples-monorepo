@@ -1,9 +1,12 @@
-"""Typed CPU and CUDA builders for catalog training samples."""
+"""Typed CPU and CUDA builders for catalog training samples.
+
+The builders take depth already decoded to uint16 millimetres: the wide target and every prompt come from
+``DepthVideoStream`` layers, which only decode in stream order, so the dataset decodes them, not the builder.
+"""
 
 from time import perf_counter
 from typing import Protocol, runtime_checkable
 
-import depth_png
 import numpy as np
 import torch
 from arkitscenes_download.paths import ArkitDepthConfidence
@@ -34,21 +37,6 @@ from zipdepth.catalog.ultrawide import (
 )
 from zipdepth.data.transforms import AlbumentationsWrapper
 
-TARGET_DECODE_THREADS: int = 2
-"""Threads ``depth_png`` uses for one 1920x1440 target; each producer thread decodes its own sample."""
-
-
-def decode_uint16_png(blob_bytes: UInt8[ndarray, "n"], *, threads: int) -> UInt16[ndarray, "h w"]:
-    """A stored depth PNG as uint16 millimetres.
-
-    Raises:
-        ValueError: The blob is not a 16-bit greyscale PNG.
-    """
-    depth_mm_hw: ndarray = depth_png.decode(blob_bytes, threads=threads)
-    if depth_mm_hw.dtype != np.uint16:
-        raise ValueError(f"depth PNG decodes to {depth_mm_hw.dtype}, not uint16 millimetres")
-    return depth_mm_hw
-
 
 def uint16_to_int32(depth_mm: UInt16[Tensor, "*shape"]) -> Int32[Tensor, "*shape"]:
     """uint16 millimetres as int32 on the tensor's device; many PyTorch uint16 operations are unsupported.
@@ -68,8 +56,8 @@ class SampleBuilder(Protocol):
     def __call__(
         self,
         frame_chw: UInt8[Tensor, "3 h w"],
-        target_blob_bytes: UInt8[ndarray, "target_n"],
-        prompt_blob_bytes: UInt8[ndarray, "prompt_n"],
+        target_mm_hw: UInt16[ndarray, "h w"],
+        prompt_mm_hw: UInt16[ndarray, "prompt_h prompt_w"],
         confidence: UInt8[ndarray, "confidence_n"] | None,
         quarter_turns: int,
         sample_seed: int,
@@ -178,33 +166,31 @@ class CpuSampleBuilder:
     def __call__(
         self,
         frame_chw: UInt8[Tensor, "3 h w"],
-        target_blob_bytes: UInt8[ndarray, "target_n"],
-        prompt_blob_bytes: UInt8[ndarray, "prompt_n"],
+        target_mm_hw: UInt16[ndarray, "h w"],
+        prompt_mm_hw: UInt16[ndarray, "prompt_h prompt_w"],
         confidence: UInt8[ndarray, "confidence_n"] | None,
         quarter_turns: int,
         sample_seed: int,
         *,
         camera: Camera = "wide",
     ) -> dict[str, Tensor] | None:
-        """Decode, orient, filter, and transform one CPU sample."""
+        """Orient, filter, and transform one CPU sample."""
         del sample_seed
         placement: PromptPlacement | None = _resolve_placement(camera, self._ultrawide_policy)
         if camera == "ultrawide":
             _require_landscape_after_rotation(frame_chw, quarter_turns)
         started: float = perf_counter()
-        depth_mm_hw: UInt16[ndarray, "h w"] = decode_uint16_png(target_blob_bytes, threads=TARGET_DECODE_THREADS)
-        prompt_depth_mm_hw: UInt16[ndarray, "prompt_h prompt_w"] = decode_uint16_png(prompt_blob_bytes, threads=1)
         if confidence is None:
             # Confidence was not fetched: trust every prompt pixel and let the model's
             # own 0.1-4 m range gate do the filtering.
             prompt_confidence_hw: UInt8[ndarray, "prompt_h prompt_w"] = np.full(
-                prompt_depth_mm_hw.shape, ArkitDepthConfidence.HIGH, dtype=np.uint8
+                prompt_mm_hw.shape, ArkitDepthConfidence.HIGH, dtype=np.uint8
             )
         else:
-            if confidence.size != prompt_depth_mm_hw.size:
-                raise ValueError(f"prompt confidence has {confidence.size} values for prompt shape {prompt_depth_mm_hw.shape}")
-            prompt_confidence_hw = confidence.reshape(prompt_depth_mm_hw.shape)
-        if self._min_depth_span > 0.0 and depth_span_ratio(depth_mm_hw) < self._min_depth_span:
+            if confidence.size != prompt_mm_hw.size:
+                raise ValueError(f"prompt confidence has {confidence.size} values for prompt shape {prompt_mm_hw.shape}")
+            prompt_confidence_hw = confidence.reshape(prompt_mm_hw.shape)
+        if self._min_depth_span > 0.0 and depth_span_ratio(target_mm_hw) < self._min_depth_span:
             self.stats.blob_decode += perf_counter() - started
             self.stats.skipped_flat_frames += 1
             return None
@@ -214,8 +200,8 @@ class CpuSampleBuilder:
         rgb_chw: UInt8[ndarray, "3 h w"] = frame_chw.cpu().numpy()
         rgb_hwc: UInt8[ndarray, "h w 3"] = np.moveaxis(rgb_chw, 0, -1)
         rgb_landscape_hwc: UInt8[ndarray, "landscape_h landscape_w 3"] = np.ascontiguousarray(np.rot90(rgb_hwc, quarter_turns))
-        depth_landscape_mm_hw: UInt16[ndarray, "landscape_h landscape_w"] = np.ascontiguousarray(np.rot90(depth_mm_hw, quarter_turns))
-        prompt_landscape_mm_hw: UInt16[ndarray, "192 256"] = np.ascontiguousarray(np.rot90(prompt_depth_mm_hw, quarter_turns))
+        depth_landscape_mm_hw: UInt16[ndarray, "landscape_h landscape_w"] = np.ascontiguousarray(np.rot90(target_mm_hw, quarter_turns))
+        prompt_landscape_mm_hw: UInt16[ndarray, "192 256"] = np.ascontiguousarray(np.rot90(prompt_mm_hw, quarter_turns))
         confidence_landscape_hw: UInt8[ndarray, "192 256"] = np.ascontiguousarray(np.rot90(prompt_confidence_hw, quarter_turns))
         if self._target_mode == "metric":
             sample: dict[str, Tensor] = build_metric_training_sample(
@@ -246,7 +232,7 @@ class CpuSampleBuilder:
 
 
 class CudaSampleBuilder:
-    """Inflate depth and build samples on one producer-owned CUDA stream."""
+    """Upload depth and build samples on one producer-owned CUDA stream."""
 
     def __init__(
         self,
@@ -278,11 +264,8 @@ class CudaSampleBuilder:
         self.stats: BuilderStats = BuilderStats()
         """Counters local to this builder."""
 
-    def _pinned_target(self, blob_bytes: UInt8[ndarray, "n"]) -> UInt16[Tensor, "h w"]:
-        """This builder's pinned host buffer for a target PNG of this blob's size."""
-        height, width, bit_depth = depth_png.header(blob_bytes)
-        if bit_depth != 16:
-            raise ValueError(f"PromptDA target PNG is {bit_depth}-bit, not 16-bit millimetres")
+    def _pinned_target(self, height: int, width: int) -> UInt16[Tensor, "h w"]:
+        """This builder's pinned host buffer for a target of this size."""
         if (height, width) not in self._pinned_targets:
             self._pinned_targets[(height, width)] = torch.empty((height, width), dtype=torch.uint16, pin_memory=True)
         return self._pinned_targets[(height, width)]
@@ -290,15 +273,15 @@ class CudaSampleBuilder:
     def __call__(
         self,
         frame_chw: UInt8[Tensor, "3 h w"],
-        target_blob_bytes: UInt8[ndarray, "target_n"],
-        prompt_blob_bytes: UInt8[ndarray, "prompt_n"],
+        target_mm_hw: UInt16[ndarray, "h w"],
+        prompt_mm_hw: UInt16[ndarray, "prompt_h prompt_w"],
         confidence: UInt8[ndarray, "confidence_n"] | None,
         quarter_turns: int,
         sample_seed: int,
         *,
         camera: Camera = "wide",
     ) -> dict[str, Tensor] | None:
-        """Decode, filter, and augment one CUDA sample."""
+        """Upload, filter, and augment one CUDA sample."""
         placement: PromptPlacement | None = _resolve_placement(camera, self._ultrawide_policy)
         if camera == "ultrawide":
             _require_landscape_after_rotation(frame_chw, quarter_turns)
@@ -306,25 +289,24 @@ class CudaSampleBuilder:
         frame_chw.record_stream(self._stream)
         started: float = perf_counter()
         with torch.cuda.stream(self._stream):
-            # Decode on the CPU straight into pinned memory, then one H2D copy; the stream is synchronized
-            # before this call returns, so the next call may overwrite the pinned buffer.
-            pinned_hw: UInt16[Tensor, "h w"] = self._pinned_target(target_blob_bytes)
-            depth_png.decode_into(target_blob_bytes, pinned_hw.numpy(), threads=TARGET_DECODE_THREADS)
+            # Copy into pinned memory, then one H2D copy; the stream is synchronized before this call returns,
+            # so the next call may overwrite the pinned buffer.
+            pinned_hw: UInt16[Tensor, "h w"] = self._pinned_target(*target_mm_hw.shape)
+            np.copyto(pinned_hw.numpy(), target_mm_hw)
             depth_mm_cuda_hw: Int32[Tensor, "h w"] = uint16_to_int32(pinned_hw.to(device=self._device, non_blocking=True))
-            prompt_depth_mm_hw: UInt16[ndarray, "prompt_h prompt_w"] = decode_uint16_png(prompt_blob_bytes, threads=1)
             if confidence is None:
                 # Confidence was not fetched: trust every prompt pixel and let the
                 # model's own 0.1-4 m range gate do the filtering.
-                confidence = np.full(prompt_depth_mm_hw.size, ArkitDepthConfidence.HIGH, dtype=np.uint8)
-            if confidence.size != prompt_depth_mm_hw.size:
-                raise ValueError(f"prompt confidence has {confidence.size} values for prompt shape {prompt_depth_mm_hw.shape}")
-            prompt_depth_cuda_hw: Int32[Tensor, "prompt_h prompt_w"] = torch.from_numpy(prompt_depth_mm_hw).to(
+                confidence = np.full(prompt_mm_hw.size, ArkitDepthConfidence.HIGH, dtype=np.uint8)
+            if confidence.size != prompt_mm_hw.size:
+                raise ValueError(f"prompt confidence has {confidence.size} values for prompt shape {prompt_mm_hw.shape}")
+            prompt_depth_cuda_hw: Int32[Tensor, "prompt_h prompt_w"] = torch.from_numpy(prompt_mm_hw).to(
                 device=self._device,
                 dtype=torch.int32,
                 non_blocking=True,
             )
             prompt_confidence_cuda_hw: UInt8[Tensor, "prompt_h prompt_w"] = torch.from_numpy(
-                confidence.reshape(prompt_depth_mm_hw.shape)
+                confidence.reshape(prompt_mm_hw.shape)
             ).to(device=self._device, non_blocking=True)
             span_ratio: Float32[Tensor, ""] | None = (
                 depth_span_ratio_cuda(depth_mm_cuda_hw) if self._min_depth_span > 0.0 else None

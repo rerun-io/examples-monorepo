@@ -1,7 +1,7 @@
 """In-process quantization and publication of trained gsplat products."""
 
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +13,7 @@ import rerun as rr
 import torch
 from arkitscenes_download.paths import (
     APPLICATION_ID,
+    DEPTH_METER,
     DEPTH_RANGE_MM,
     DEPTH_SPLAT_ULTRAWIDE,
     DEPTH_SPLAT_WIDE,
@@ -32,7 +33,7 @@ from simplecv.catalog_layers import atomic_recording
 
 from gauss_surf.catalog import SegmentReader, register_layer
 from gauss_surf.contracts import (
-    PROMPTDA_DEPTH_BLOB_COLUMN,
+    PROMPTDA_DEPTH_SAMPLE_COLUMN,
     PROMPTDA_LAYER,
     RENDER_BACKGROUND,
     RGB_JPEG_QUALITY,
@@ -65,6 +66,7 @@ from gauss_surf.train_gsplat.layer_metrics import (
     TriageReferenceBlobs,
     TriageWriteStats,
     compute_triage_errors,
+    depth_video_references,
     load_reference_blobs,
     reference_blobs_at_component_timestamps,
     resize_reference_nearest,
@@ -152,8 +154,10 @@ class _DepthMetrics:
 
     camera: CameraTag
     """Camera summarized by this accumulator."""
-    reference_blobs: dict[int, bytes]
-    """Reference depth PNGs keyed by exact timestamp."""
+    reference_timestamps: Collection[int]
+    """Every timestamp with a reference frame; each must be rendered."""
+    reference_m_at: Callable[[int], Float32[ndarray, "h w"] | None]
+    """Reference depth in metres at exactly a timestamp, or None; called in render order."""
     coverage_fractions: list[float] = field(default_factory=list)
     """Per-frame valid fractions."""
     seen_timestamps: set[int] = field(default_factory=set)
@@ -174,10 +178,9 @@ class _DepthMetrics:
         self.seen_timestamps.add(timestamp_ns)
         splat_valid_hw: ndarray = np.isfinite(splat_m_hw) & (splat_m_hw > 0.0)
         self.coverage_fractions.append(float(np.count_nonzero(splat_valid_hw) / splat_m_hw.size))
-        reference_blob: bytes | None = self.reference_blobs.get(timestamp_ns)
-        if reference_blob is None:
+        reference_m_hw: Float32[ndarray, "reference_h reference_w"] | None = self.reference_m_at(timestamp_ns)
+        if reference_m_hw is None:
             return
-        reference_m_hw: Float32[ndarray, "reference_h reference_w"] = decode_splat_depth_png(reference_blob)
         if reference_m_hw.shape != splat_m_hw.shape:
             self.resized_reference_frames += 1
             reference_m_hw = resize_reference_nearest(reference_m_hw, splat_m_hw.shape)
@@ -195,7 +198,7 @@ class _DepthMetrics:
 
     def summary(self) -> CameraSummary:
         """Validate completeness and return the final camera summary."""
-        missing_timestamps: list[int] = [timestamp for timestamp in self.reference_blobs if timestamp not in self.seen_timestamps]
+        missing_timestamps: list[int] = [timestamp for timestamp in self.reference_timestamps if timestamp not in self.seen_timestamps]
         if missing_timestamps:
             raise ValueError(f"{self.camera} reference has no exact render timestamp for {missing_timestamps[0]}")
         if not self.coverage_fractions:
@@ -400,10 +403,8 @@ def publish_in_process(
         )
     reader.require_layers((PROMPTDA_LAYER, ULTRAWIDE_DEPTH_LAYER, ULTRAWIDE_NORMALS_LAYER))
     segment_view: DatasetSelection = reader.segment_view()
-    wide_depth_references: dict[int, bytes] = reference_blobs_at_component_timestamps(
-        segment_view,
-        PROMPTDA_DEPTH_BLOB_COLUMN,
-    )
+    # PromptDA depth is a DepthVideoStream: decoded once in render order (the wide grid is the PromptDA timestamps, in time order).
+    wide_depth_references = depth_video_references(segment_view, PROMPTDA_DEPTH_SAMPLE_COLUMN, meter=DEPTH_METER)
     ultrawide_depth_references: dict[int, bytes] = reference_blobs_at_component_timestamps(segment_view, ULTRAWIDE_REFERENCE_COLUMN)
     triage_references: list[TriageReferenceBlobs] = load_reference_blobs(segment_view)
     triage_reference_by_timestamp: dict[int, TriageReferenceBlobs] = {
@@ -422,8 +423,16 @@ def publish_in_process(
     started_at: float = time.perf_counter()
     rerun_splats: GaussianSplats = metric_splats_from_live(splats)
     _write_metric_splats(splat_rrd_path, video_id, rerun_splats)
-    wide_depth_metrics = _DepthMetrics(camera="wide", reference_blobs=wide_depth_references)
-    ultrawide_depth_metrics = _DepthMetrics(camera="uw", reference_blobs=ultrawide_depth_references)
+    wide_depth_metrics = _DepthMetrics(
+        camera="wide", reference_timestamps=wide_depth_references.timestamps_ns, reference_m_at=wide_depth_references.metres_at
+    )
+    ultrawide_depth_metrics = _DepthMetrics(
+        camera="uw",
+        reference_timestamps=ultrawide_depth_references.keys(),
+        reference_m_at=lambda timestamp_ns: (
+            decode_splat_depth_png(ultrawide_depth_references[timestamp_ns]) if timestamp_ns in ultrawide_depth_references else None
+        ),
+    )
     rgb_means: list[float] = []
     depth_means_m: list[float] = []
     normal_means_degrees: list[float] = []
