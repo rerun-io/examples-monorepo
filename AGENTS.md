@@ -213,6 +213,10 @@ function when it has meaningful reuse, hides real complexity, names a domain
 concept, or improves testability. Thin wrappers that only pass through
 arguments or hide a single call should usually be inlined at the call site.
 
+**Reuse first.** Before writing a helper, grep `packages/simplecv`, `packages/dataforge` and the package itself for
+code that already does the job (`atomic_write`, an `Mp4Reader` retag, a coefficient type), and call it. When it lacks
+one argument, extend the shared helper; when that is its own task, name it in a comment as the twin to merge into.
+
 **Ruff** — line length 150, rules: E, F, UP, B, SIM, I. Ignored: E501, F722/F821 (jaxtyping), UP037/UP040, SIM901.
 
 **pyrefly** config is monorepo-wide in root `pyrefly.toml`; do not add `[tool.pyrefly]` to per-package `pyproject.toml`. When you add a package, register it in `pyrefly.toml` in **three** places: `search-path` and `site-package-path` (omit these and imports of the new module resolve to `missing-import`), and `project-includes` (omit it and the package's files aren't typechecked at all). For unavoidable stub false-positives from compiled/untyped deps (e.g. `depthai`), add a per-package `pyrefly-baseline.json` and wire it via `PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"` in `[feature.<name>.activation.env]` (see `simplecv`, `live-rerun`).
