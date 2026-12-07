@@ -247,6 +247,14 @@ def test_pipelined_conversion_logs_and_fuses_exactly_what_the_serial_one_does(se
     assert len(piped_fuser.threads) <= 1
 
 
+def test_the_cli_runs_the_pipelined_loop_unless_told_no_pipelined() -> None:
+    """The pipelined loop is the default; ``--no-pipelined`` (the serial loop, for the GB10) is the opt-out."""
+    import tyro
+
+    assert tyro.cli(PDAArkitScenesRawConfig, args=[]).pipelined
+    assert not tyro.cli(PDAArkitScenesRawConfig, args=["--no-pipelined"]).pipelined
+
+
 def test_logged_depth_is_the_prediction_in_catalog_orientation() -> None:
     """The pipelined mode rotates on the device: a portrait capture must log a 1920x1440 frame of the landscape prediction."""
     rotated, _, _ = _convert(True, seed=1, quarter_turns=1, unpaired=frozenset())

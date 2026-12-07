@@ -702,7 +702,7 @@ description = "Ingest: run PromptDA only at frame selection's chosen wide frames
 cmd = "python tools/prompt_da_arkitscenes_raw.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs dataforge-serve running)"
+description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs dataforge-serve running; pipelined loop, pass --no-pipelined on the GB10)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # zipdepth — training / eval / export for ZipDepth; the network is vendored in

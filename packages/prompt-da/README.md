@@ -85,16 +85,21 @@ HEVC with three temporal layers and the 10 Hz selection lands on layers 0 and 1,
 packets go to NVDEC. The frames are pixel-identical to a full decode; a stream outside the rule (not HEVC, unknown NAL
 types, unexpected frame count, ...) is decoded whole.
 
-`--pipelined` (opt-in; serial is the default) overlaps the stages: decode and prompt reads in a prefetch thread (video
-decode on its own CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread. It
-writes the same depth and gives the same mesh as the serial loop. The layer file is replaced only when the run
-completes, so a failed run leaves the registered layer as it was.
+The raw tool runs a pipelined loop by default: decode and prompt reads in a prefetch thread (video decode on its own
+CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread. `--no-pipelined` runs
+the stages one after another; it writes the same depth and gives the same mesh. The layer file is replaced only when
+the run completes, so a failed run leaves the registered layer as it was.
 
 Measured on 2026-12-07 on an RTX 5090 (capture 47670311, 576 frames, the old default conversion — Open3D TSDF, PNG
-depth, serial, 15-18 f/s — run before and after in the same window): ViT-L with `--pipelined`, tsdf-rs, AV1 depth and
-the selected-frame decode runs at 32-34 f/s, 1.8-1.9x the fastest old run (1.5-1.7x before the selected-frame decode).
-Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the last
-frame).
+depth, serial, 15-18 f/s — run before and after in the same window): ViT-L with the pipelined loop, tsdf-rs, AV1 depth
+and the selected-frame decode runs at 32-34 f/s, 1.8-1.9x the fastest old run (1.5-1.7x before the selected-frame
+decode). Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the
+last frame).
+
+**On the GB10 (DGX Spark), use `--no-pipelined`.** There the pipelined loop stalled to about the old serial speed
+(~1x) in 6 of 7 runs (and in 4 of 5 runs of a second series), with either fuser: decode and inference took about 10x
+their serial busy times. The cause is not confirmed; the likely cause is the NVDEC prefetch competing with the engine
+and the host copies for the unified memory. The serial loop did not stall there.
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's
 frame selection chose (the segment needs a registered `frame_selection` layer),

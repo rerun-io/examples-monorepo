@@ -109,9 +109,10 @@ class PDAArkitScenesRawConfig:
     """TSDF voxel resolution in metres."""
     register: bool = True
     """Register each completed RRD as a replacement raw PromptDA layer."""
-    pipelined: bool = False
+    pipelined: bool = True
     """Overlap the stages: decode and prompt reads in a prefetch thread, TSDF fusion in one ordered worker and the depth
-    video in one frame-ordered writer thread. The logged depth and the fusion inputs are identical to the serial default."""
+    video in one frame-ordered writer thread. ``--no-pipelined`` runs the stages one after another instead, with the same
+    logged depth and fusion inputs; use it on the GB10, where the pipelined loop stalled in most measured runs."""
     prefetch_batches: int = 2
     """Decoded batches the prefetch thread may hold ahead of inference (``pipelined`` only); at least 1."""
 
@@ -381,7 +382,7 @@ def convert_frames(
     compute_device: str = "cuda",
     progress_label: str = "PromptDA raw",
 ) -> FrameStats:
-    """Infer, fuse, and log every chunk, serially or (``config.pipelined``) with overlapped stages.
+    """Infer, fuse, and log every chunk with overlapped stages (``config.pipelined``, the default) or serially.
 
     Both modes compute the same catalog-oriented depth and host RGB per batch and run the same fusion and writer jobs;
     the serial mode calls them inline, the pipelined mode submits them to one ordered worker each and prefetches the
