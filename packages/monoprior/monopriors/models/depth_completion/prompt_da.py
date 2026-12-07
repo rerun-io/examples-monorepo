@@ -93,8 +93,11 @@ def network_image_hw(capture_hw: tuple[int, int], max_image_size: int) -> tuple[
         Network height and width, each divisible by 14.
     """
     height, width = capture_hw
-    scale: float = min(1.0, max_image_size / max(height, width))
-    return ensure_multiple_of(height * scale), ensure_multiple_of(width * scale)
+    longest: int = max(height, width)
+    if longest > max_image_size:
+        # Integer arithmetic: the float scale 672 / 1920 gave 1440 * 0.35 = 503.99..., which floored to 490, not 504.
+        height, width = height * max_image_size // longest, width * max_image_size // longest
+    return height // 14 * 14, width // 14 * 14
 
 
 @dataclass(frozen=True, slots=True)
