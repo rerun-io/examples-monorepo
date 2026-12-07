@@ -18,10 +18,10 @@ import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
 from dataforge import paths, preview
-from dataforge.apis.register import published_layouts
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
+from dataforge.registration import published_layouts
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()

@@ -12,14 +12,13 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from socket import gethostname
 
 import numpy as np
 import rerun as rr
 from jaxtyping import Bool, Float32
 from numpy import ndarray
 from simplecv.run_record import start_run
-from somafit import Device, Fitted
+from somafit import Device, Fitted, Side
 
 from dataforge import paths, soma_x
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig, select_recordings
@@ -28,7 +27,6 @@ from dataforge.datasets.gsi_robocap_hands import read_hands as gsi_robocap_hands
 from dataforge.identity import SequenceIdentity
 from dataforge.soma_x_fit import HandFitter, mano_model
 from dataforge.timing import ConvertRecord, SequenceTimer, append_record
-from dataforge.writing import CONVERT_SCHEMA_VERSION
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
@@ -144,8 +142,23 @@ def read_segment(dataset: DataforgeDataset, pose: Path, timer: SequenceTimer) ->
         return SOURCES[dataset.config.name].read(pose)
 
 
+FitterKey = tuple[Side, bool]
+"""A fitter's side, and whether it mirrors the left model's shape directions (``fit_segment``'s cache key)."""
+
+
+def fitter_key(side: Side, fix_left_shapedirs: bool) -> FitterKey:
+    """The fitter a hand needs: only the left side uses ``fix_left_shapedirs``."""
+    return side, fix_left_shapedirs and side == "left"
+
+
+def build_fitter(key: FitterKey, device: Device) -> HandFitter:
+    """One side's fitter, built on ``device``."""
+    side, fix = key
+    return HandFitter(side, mano_model=mano_model(side), fix_left_shapedirs=fix, device=device)
+
+
 def fit_segment(
-    fitters: dict[tuple[str, bool], HandFitter], hands: list[soma_x.SourceHand], timer: SequenceTimer, *, device: Device
+    fitters: dict[FitterKey, HandFitter], hands: list[soma_x.SourceHand], timer: SequenceTimer, *, device: Device
 ) -> tuple[dict[str, soma_x.HandFit], dict[str, soma_x.HandSkeleton]]:
     """Fit both hands of one segment, building a side's fitter on first use; timed as ``setup`` and ``fit:<side>``.
 
@@ -154,10 +167,10 @@ def fit_segment(
     fits: dict[str, soma_x.HandFit] = {}
     skeletons: dict[str, soma_x.HandSkeleton] = {}
     for hand in hands:
-        key: tuple[str, bool] = (hand.side, hand.fix_left_shapedirs and hand.side == "left")
+        key: FitterKey = fitter_key(hand.side, hand.fix_left_shapedirs)
         if key not in fitters:
             with timer.stage("setup"):
-                fitters[key] = HandFitter(hand.side, mano_model=mano_model(hand.side), fix_left_shapedirs=key[1], device=device)
+                fitters[key] = build_fitter(key, device)
         with timer.stage(f"fit:{hand.side}"):
             fits[hand.side] = fit_hand(fitters[key], hand)
         skeletons[hand.side] = fitters[key].skeleton
@@ -222,27 +235,15 @@ def main(config: Config) -> None:
         if not (target := paths.write_target(paths.rrd_path(config.output_root, layer=paths.HAND_MESH_LAYER, identity=identity), force=config.force)).is_file()
     ]
     print(f"dataforge-soma-x: {len(todo)} of {len(identities)} segment(s) of {config.dataset} under {config.output_root}")
-    fitters: dict[tuple[str, bool], HandFitter] = {}
+    fitters: dict[FitterKey, HandFitter] = {}
     timers: dict[int, SequenceTimer] = {}  # each starts when its read is queued, READ_AHEAD segments ahead
     failed: list[str] = []
 
     def finish(index: int, error: str | None, total_s: float) -> None:
         """Append the segment's timing record; ``total_s`` is frozen when its last stage ended, not when this runs."""
         identity, _, target = todo[index]
-        timer: SequenceTimer = timers.pop(index)
-        record: ConvertRecord = ConvertRecord(
-            dataset=dataset.config.name,
-            recording_id=identity.recording_id,
-            converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{soma_x.SOMA_X_REVISION[:12]}",
-            started_at=timer.started_at,
-            stage_s=timer.stage_s,
-            total_s=total_s,
-            capture_s=None,
-            layer_bytes={paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {},
-            host=gethostname(),
-            skipped=False,
-            error=error,
-        )
+        layer_bytes: dict[str, int] = {paths.HAND_MESH_LAYER: target.stat().st_size} if error is None else {}
+        record: ConvertRecord = soma_x.segment_record(dataset.config.name, identity, timers.pop(index), total_s, layer_bytes, error)
         append_record(config.output_root / "timing/soma_x.jsonl", record)
         if error is not None:
             print(f"FAILED {identity.recording_id}: {error}")

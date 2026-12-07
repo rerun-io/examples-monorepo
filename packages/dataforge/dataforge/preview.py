@@ -30,7 +30,6 @@ from rerun.catalog import DatasetEntry
 from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
 from simplecv.catalog_layers import atomic_write
 from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
-from simplecv.catalog_video_reader import select_decode_device
 
 from dataforge import schema
 from dataforge.video_encoding import encode_raw_to_ivf, resolve_ffmpeg
@@ -478,6 +477,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
         RuntimeError: If ffmpeg fails or returns another number of frames.
     """
     import torch
+    from simplecv.catalog_video_reader import select_decode_device
     from simplecv.nvdec_color import StreamFormat, rgb_from_frame
     from simplecv.ops.gpu_image import area_downscale_uint8
     from simplecv.packet_decode import PacketWindow, open_stream, probe_run

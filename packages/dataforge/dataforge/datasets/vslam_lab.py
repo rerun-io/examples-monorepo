@@ -512,7 +512,7 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         """Both layouts with every prediction layer the catalog holds (``find_predictions`` over its schema).
 
         The hook for a consumer that owns its layout: subclass and override this (``segment_blueprint`` and
-        ``card_blueprint`` take a legend of its own), then publish with ``apis.register.republish_blueprints``.
+        ``card_blueprint`` take a legend of its own), then publish with ``registration.republish_blueprints``.
         ``dataforge-register`` and ``dataforge-publish-blueprints`` publish this generic one.
         """
         found: tuple[Prediction, ...] = find_predictions((column.entity_path, column.archetype) for column in entry.schema().component_columns())
