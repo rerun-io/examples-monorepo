@@ -278,8 +278,8 @@ def test_no_segment_view_shows_the_preview_layer(tmp_path: Path, monkeypatch: py
     from rerun.catalog import DatasetEntry
 
     from dataforge import preview
-    from dataforge.apis.register import published_layouts
     from dataforge.datasets.base import DataforgeDataset
+    from dataforge.registration import published_layouts
     from dataforge.writing import blueprint_views, view_rules
 
     copied: list[str] = [preview.PREFIX, preview.preview_path(schema.rig_path(0)), preview.VIDEO, preview.preview_path("/world/anything")]

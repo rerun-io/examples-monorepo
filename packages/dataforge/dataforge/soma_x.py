@@ -19,6 +19,7 @@ produces parameters.
 """
 
 from dataclasses import dataclass
+from socket import gethostname
 from typing import Literal
 
 import numpy as np
@@ -28,7 +29,10 @@ from jaxtyping import Bool, Float32, Int64, UInt32
 from numpy import ndarray
 
 from dataforge import meshes, schema
+from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import frame_index_column, time_column
+from dataforge.timing import ConvertRecord, SequenceTimer
+from dataforge.writing import CONVERT_SCHEMA_VERSION
 
 SOMA_X_REPO_ID: str = "nvidia/SOMA-X"
 """Hugging Face repository of the SOMA-X model files."""
@@ -268,4 +272,21 @@ def log_hand_fit(recording: rr.RecordingStream, side: str, *, fit: HandFit, skel
         indexes=indexes,
         columns=rr.AnyValues.columns(**{name: fixed_rows(values) for name, values in source.temporal.items()}),
         recording=recording,
+    )
+
+
+def segment_record(dataset: str, identity: SequenceIdentity, timer: SequenceTimer, total_s: float, layer_bytes: dict[str, int], error: str | None) -> ConvertRecord:
+    """One segment's ``timing/soma_x.jsonl`` record of the SOMA-X step; ``total_s`` is frozen when its last stage ended."""
+    return ConvertRecord(
+        dataset=dataset,
+        recording_id=identity.recording_id,
+        converter_version=f"{CONVERT_SCHEMA_VERSION}+soma-x-{SOMA_X_REVISION[:12]}",
+        started_at=timer.started_at,
+        stage_s=timer.stage_s,
+        total_s=total_s,
+        capture_s=None,
+        layer_bytes=layer_bytes,
+        host=gethostname(),
+        skipped=False,
+        error=error,
     )

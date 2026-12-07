@@ -3515,6 +3515,13 @@ depends-on = ["_somafit-build"]
 description = "Time somafit (GPU, CPU) against py-soma-x's PoseInversion on the hands of GSI pose layers, and check the accuracy band"
 env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
 
+[feature.dataforge-soma-x.tasks.dataforge-ingest]
+cmd = "python tools/apps/ingest.py"
+cwd = "packages/dataforge"
+depends-on = ["_somafit-build"]
+description = "A dataset's whole ingest as one overlapped pipeline per episode (GSI RoboCap-10k): download into RAM, convert, SOMA-X, publish to the output root, register in batches (--catalog-url <url> [flags] gsi-robocap --episodes-file <file>)"
+env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2", RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
+
 # dataforge's tests import somafit (tests/test_soma_x_fit.py): build the extension first, as the somafit lanes do.
 [feature.dataforge-soma-x.tasks.tests]
 cmd = "cd $PACKAGE_DIR && pytest -q"
