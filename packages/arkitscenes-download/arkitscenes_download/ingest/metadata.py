@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from jaxtyping import Float64
+from jaxtyping import Float32, Float64
 from rich.console import Console
 from scipy.spatial.transform import Rotation
 
@@ -56,22 +56,18 @@ class PoseSelection:
 
 @dataclass(frozen=True, slots=True)
 class CameraDistortion:
-    """First stream-10 polynomial calibration for one physical camera."""
+    """Every stream-10 polynomial calibration of one physical camera, in stream order."""
 
     camera_name: str
     """Stable ingest camera name (``wide`` or ``ultrawide``)."""
-    coefficients: np.ndarray
-    """Eight Apple distorted-to-rectified radial polynomial coefficients as float32."""
-    inverse_coefficients: np.ndarray
-    """Eight Apple rectified-to-distorted radial polynomial coefficients as float32."""
-    center_xy: Float64[np.ndarray, "2"]
-    """Distortion center in reference-image pixels."""
+    timestamps: Float64[np.ndarray, "n"]
+    """ARKit uptime of each sample, the clock of the pinhole rows."""
+    coefficients: Float32[np.ndarray, "n 8"]
+    """Apple distorted-to-rectified radial polynomial coefficients per sample (focus changes them on the wide camera)."""
+    centers_xy: Float64[np.ndarray, "n 2"]
+    """Distortion center per sample in reference-image pixels (it follows the moving principal point)."""
     reference_dimensions_wh: Float64[np.ndarray, "2"]
     """Calibration reference dimensions in pixels."""
-    timestamp: float
-    """Timestamp of the retained first sample."""
-    temporal_sample_count: int
-    """Number of stream entries observed for this camera."""
 
 
 def _archive_root(payload: bytes) -> tuple[dict[str, object], list[object]]:
@@ -97,47 +93,35 @@ def _decode_size(value: dict[str, object], objects: list[object]) -> Float64[np.
 
 
 def decode_camera_distortions_from_packets(packets: list[MetadataPacket]) -> list[CameraDistortion]:
-    """Decode the first polynomial calibration per camera and count its temporal samples."""
-    first_samples: dict[str, tuple[dict[str, object], list[object], float]] = {}
-    counts: dict[str, int] = {}
+    """Decode every polynomial calibration sample per camera."""
+    samples: dict[str, list[tuple[float, np.ndarray, np.ndarray, np.ndarray]]] = {}
     for packet in packets:
         for item in packet.items:
             root, objects = _archive_root(item)
             stream_identifier: str = str(objects[root["si"].data])  # type: ignore[union-attr]
-            camera_name: str | None = None
-            if "UltraWide" in stream_identifier:
-                camera_name = "ultrawide"
-            elif "WideAngle" in stream_identifier:
-                camera_name = "wide"
+            camera_name: str | None = "ultrawide" if "UltraWide" in stream_identifier else "wide" if "WideAngle" in stream_identifier else None
             if camera_name is None:
                 continue
-            counts[camera_name] = counts.get(camera_name, 0) + 1
-            if camera_name not in first_samples:
-                dictionary: dict[str, object] = objects[root["d"].data]  # type: ignore[assignment,union-attr]
-                first_samples[camera_name] = (dictionary, objects, float(root["t"]))  # pyrefly: ignore  # bad-argument-type
-
-    calibrations: list[CameraDistortion] = []
-    for camera_name in ("wide", "ultrawide"):
-        if camera_name not in first_samples:
-            continue
-        dictionary, objects, timestamp = first_samples[camera_name]
-        values: dict[str, object] = _decode_dictionary(dictionary, objects)
-        coefficients: np.ndarray = np.frombuffer(values["LensDistortionCoefficients"], dtype="<f4").copy()  # type: ignore[arg-type]
-        inverse_coefficients: np.ndarray = np.frombuffer(values["InverseLensDistortionCoefficients"], dtype="<f4").copy()  # type: ignore[arg-type]
-        center: dict[str, object] = values["LensDistortionCenter"]  # type: ignore[assignment]
-        dimensions: dict[str, object] = values["IntrinsicMatrixReferenceDimensions"]  # type: ignore[assignment]
-        calibrations.append(
-            CameraDistortion(
-                camera_name,
-                coefficients,
-                inverse_coefficients,
-                _decode_size(center, objects),
-                _decode_size(dimensions, objects),
-                timestamp,
-                counts[camera_name],
+            values: dict[str, object] = _decode_dictionary(objects[root["d"].data], objects)  # type: ignore[arg-type,union-attr]
+            samples.setdefault(camera_name, []).append(
+                (
+                    float(root["t"]),  # type: ignore[arg-type]
+                    np.frombuffer(values["LensDistortionCoefficients"], dtype="<f4"),  # type: ignore[arg-type]
+                    _decode_size(values["LensDistortionCenter"], objects),  # type: ignore[arg-type]
+                    _decode_size(values["IntrinsicMatrixReferenceDimensions"], objects),  # type: ignore[arg-type]
+                )
             )
+    return [
+        CameraDistortion(
+            camera_name,
+            np.asarray([sample[0] for sample in samples[camera_name]], dtype=np.float64),
+            np.stack([sample[1] for sample in samples[camera_name]]).astype(np.float32),
+            np.stack([sample[2] for sample in samples[camera_name]]),
+            samples[camera_name][0][3],
         )
-    return calibrations
+        for camera_name in ("wide", "ultrawide")
+        if camera_name in samples
+    ]
 
 
 def decode_camera_distortions(mov_path: Path) -> list[CameraDistortion]:

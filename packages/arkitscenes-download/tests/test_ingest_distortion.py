@@ -24,18 +24,12 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
         [-0.08353952, -6.350463, 5.248554, -1.9897834, 0.5831521, -0.10259675, 0.009266047, -0.0003309832],
         dtype=np.float32,
     )
-    inverse_8: np.ndarray = np.array(
-        [0.06613547, 7.4000044, -8.394783, 5.206168, -1.9468352, 0.3531596, -0.028574973, 0.000752457],
-        dtype=np.float32,
-    )
     calibration = CameraDistortion(
         camera_name="ultrawide",
-        coefficients=forward_8,
-        inverse_coefficients=inverse_8,
-        center_xy=np.array([1853.150634765625, 1371.03173828125], dtype=np.float64),
+        timestamps=np.array([0.0]),
+        coefficients=forward_8[None, :],
+        centers_xy=np.array([[1853.150634765625, 1371.03173828125]]),
         reference_dimensions_wh=np.array([3680.0, 2760.0], dtype=np.float64),
-        timestamp=0.0,
-        temporal_sample_count=3,
     )
     K_33: np.ndarray = np.array([[245.3910065, 0.0, 321.8739929], [0.0, 245.3910065, 238.0269928], [0.0, 0.0, 1.0]], dtype=np.float32)
     rrd_path: Path = tmp_path / "calibration.rrd"
@@ -64,7 +58,7 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
     assert standard_14.shape == (14,)
     np.testing.assert_allclose(
         standard_14[:8],
-        [0.14226905, -0.03264365, -1.7744861e-5, -1.9211448e-5, 0.00754465, 0.14195952, -0.04144133, 0.00897725],
+        [0.13999826, -0.03222231, -1.8167484e-5, -1.9496657e-5, 0.0072942, 0.13968781, -0.04101416, 0.00873629],
         atol=3e-5,
         rtol=0.0,
     )
@@ -80,14 +74,12 @@ def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_f
     """A camera whose focal length moves gets one coefficient row per pinhole row, scaled to keep Apple's pixel field."""
     calibration = CameraDistortion(
         camera_name="wide",
+        timestamps=np.array([0.0]),
         coefficients=np.array(
-            [-0.006214805, -1.441307, 0.27836037, 0.09604263, -0.012224674, -0.009917021, 0.002508059, -0.00016639195], dtype=np.float32
+            [[-0.006214805, -1.441307, 0.27836037, 0.09604263, -0.012224674, -0.009917021, 0.002508059, -0.00016639195]], dtype=np.float32
         ),
-        inverse_coefficients=np.zeros(8, dtype=np.float32),
-        center_xy=np.array([2033.3779296875, 1505.815185546875]),
+        centers_xy=np.array([[2033.3779296875, 1505.815185546875]]),
         reference_dimensions_wh=np.array([4032.0, 3024.0]),
-        timestamp=0.0,
-        temporal_sample_count=3,
     )
     K_33: np.ndarray = np.array([[1593.8175, 0.0, 967.83], [0.0, 1593.8175, 716.826], [0.0, 0.0, 1.0]])
     focal_ratios: np.ndarray = np.array([1.0, 1.02, 0.98])
@@ -127,7 +119,7 @@ class CameraDistortionTest(unittest.TestCase):
 
     @pytest.mark.integration
     def test_real_movie_has_sane_radial_lookup_tables(self) -> None:
-        """Decoded LUTs are nonempty, bounded, and mostly monotonic."""
+        """Every per-frame calibration sample decodes: 8 finite coefficients, a center inside the frame, ordered times."""
         mov_path: Path = Path("data/raw/Training/47332195/47332195.mov")
         if not mov_path.is_file():
             self.skipTest("ARKitScenes sample MOV is unavailable")
@@ -135,12 +127,12 @@ class CameraDistortionTest(unittest.TestCase):
 
         self.assertGreaterEqual(len(calibrations), 1)
         for calibration in calibrations:
-            self.assertGreater(len(calibration.coefficients), 0)
-            self.assertTrue(np.all(calibration.center_xy >= 0.0))
-            self.assertTrue(np.all(calibration.center_xy <= calibration.reference_dimensions_wh))
-            self.assertEqual(len(calibration.coefficients), 8)
+            self.assertGreater(len(calibration.timestamps), 1)
+            self.assertEqual(calibration.coefficients.shape, (len(calibration.timestamps), 8))
             self.assertTrue(np.all(np.isfinite(calibration.coefficients)))
-            self.assertGreater(calibration.temporal_sample_count, 1)
+            self.assertTrue(np.all(calibration.centers_xy >= 0.0))
+            self.assertTrue(np.all(calibration.centers_xy <= calibration.reference_dimensions_wh))
+            self.assertTrue(np.all(np.diff(calibration.timestamps) >= 0.0))
 
 
 if __name__ == "__main__":
