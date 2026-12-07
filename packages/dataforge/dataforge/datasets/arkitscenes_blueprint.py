@@ -111,10 +111,12 @@ def gauss_surf_layout(*, portrait: bool | None) -> rrb.Blueprint:
 
 
 def card() -> rrb.Blueprint:
-    """The segment-table card: the trail and boxes beside the wide video.
+    """The segment-table card: the ARKit mesh, the trail and boxes beside the wide video.
 
-    The ARKit mesh stays out: ``dataforge-preview`` copies a card's static 3D content into every segment's preview layer,
-    and the mesh is tens of MB a capture.
+    ``dataforge-preview`` copies the card's 3D content into every segment's preview layer, the mesh decimated to
+    ``preview.MESH_TRIANGLES`` (the full mesh is tens of MB a capture and stays in the segment layouts). The card drops
+    every method's output: the 3D ones under ``/world/pred`` (PromptDA's mesh, gauss-surf's splats), the 2D ones under each
+    pinhole, and gauss-surf's rectified ultrawide (``pinhole_rect``), whose images made a preview 30 MB.
     """
     return blueprints.table_blueprint(
         2,
@@ -123,5 +125,11 @@ def card() -> rrb.Blueprint:
         chase=CHASE,
         front_pane=blueprints.camera_view("wide", RIG, WIDE, contents=[schema.video_path(RIG, WIDE)]),
         depth_cameras=(DEPTH_CAM,),
-        exclude=[CONFIDENCE, schema.env_mesh_path(), PREDICTIONS, LASER],
+        exclude=[
+            CONFIDENCE,
+            PREDICTIONS,
+            LASER,
+            *(f"{schema.pinhole_path(RIG, cam)}/pred" for cam in (WIDE, ULTRAWIDE, DEPTH_CAM)),
+            f"{schema.cam_path(RIG, ULTRAWIDE)}/pinhole_rect",
+        ],
     )
