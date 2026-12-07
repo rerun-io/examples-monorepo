@@ -10,9 +10,10 @@ import numpy as np
 import rerun as rr
 import trimesh
 from jaxtyping import Float64
+from scipy.spatial.transform import Rotation
 from simplecv.rerun_log_utils import mesh_bounding_geometry
 
-from arkitscenes_download.ingest.paths import ARKIT_MESH, GT_BOXES, gt_box
+from arkitscenes_download.ingest.paths import ARKIT_MESH, GT_BOXES
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,21 +98,26 @@ def log_gt_boxes(sequence_dir: Path, video_id: str, recording: rr.RecordingStrea
         # queryable (the one-shot migration used the same marker).
         recording.log(GT_BOXES, rr.AnyValues(box_count=0), static=True)
         return 0
-    for slot, box in enumerate(boxes):
-        # Slot-indexed paths, NOT per-object uids: entity paths become dataset schema
-        # columns in the catalog, and globally-unique names make registration cost
-        # grow ~cubically with file count. The uid rides along as an extra component.
-        entity_path: str = gt_box(f"box_{slot:02d}")
-        recording.log(
-            entity_path,
-            rr.Boxes3D(half_sizes=box.half_sizes_xyz, labels=box.label, colors=stable_label_color(box.label)),
-            static=True,
-        )
-        recording.log(entity_path, rr.AnyValues(uid=box.uid), static=True)
-        # normalizedAxes rows are the box axes in world coordinates: world = axes.T @ local + center
-        # (Apple's compute_box_3d applies np.transpose(rotmat)); InstancePoses3D applies mat3x3 untransposed.
-        # Center goes in InstancePoses3D translations, NOT Boxes3D centers: instance poses compose
-        # scale->rotate->translate, whereas Boxes3D centers + separate rotation rotates the center
-        # around the entity origin (misplacing rotated boxes).
-        recording.log(entity_path, rr.InstancePoses3D(translations=box.center_xyz, mat3x3=box.axes_33.T), static=True)
+    # One entity holds every box: entity paths become dataset schema columns in the catalog, so per-box paths
+    # widened the schema with the box count and slowed registration. The uid rides along per box.
+    # normalizedAxes rows are the box axes in world coordinates (world = axes.T @ local + center, as in Apple's
+    # compute_box_3d), so the box rotation is axes.T; Boxes3D rotates each box about its own center.
+    rotations_xyzw: list[np.ndarray] = []
+    for box in boxes:
+        rotation_33: Float64[np.ndarray, "3 3"] = box.axes_33.T
+        if np.linalg.det(rotation_33) < 0.0:
+            rotation_33 = rotation_33 @ np.diag([1.0, 1.0, -1.0])  # a box is unchanged by flipping one axis; keep a proper rotation
+        rotations_xyzw.append(Rotation.from_matrix(rotation_33).as_quat())
+    recording.log(
+        GT_BOXES,
+        rr.Boxes3D(
+            centers=[box.center_xyz for box in boxes],
+            half_sizes=[box.half_sizes_xyz for box in boxes],
+            quaternions=[rr.Quaternion(xyzw=xyzw) for xyzw in rotations_xyzw],
+            labels=[box.label for box in boxes],
+            colors=[stable_label_color(box.label) for box in boxes],
+        ),
+        static=True,
+    )
+    recording.log(GT_BOXES, rr.AnyValues(uid=[box.uid for box in boxes]), static=True)
     return len(boxes)
