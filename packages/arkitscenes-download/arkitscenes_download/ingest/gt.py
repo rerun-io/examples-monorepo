@@ -1,19 +1,63 @@
 """Ground-truth mesh and oriented box logging."""
 
 import hashlib
-import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import rerun as rr
 import trimesh
 from jaxtyping import Float64
 from scipy.spatial.transform import Rotation
+from serde import SerdeError, field, serde
+from serde.json import from_json
 from simplecv.rerun_log_utils import mesh_bounding_geometry
 
 from arkitscenes_download.ingest.paths import ARKIT_MESH, GT_BOXES
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class AppleObb:
+    """``segments.obbAligned`` of one Apple 3DOD annotation (partial schema: other keys are Apple's, not checked)."""
+
+    centroid: Float64[np.ndarray, "3"]
+    """World-frame box center in metres."""
+    axes_lengths: Float64[np.ndarray, "3"] = field(rename="axesLengths")
+    """Full box extents along its axes."""
+    normalized_axes: Float64[np.ndarray, "9"] = field(rename="normalizedAxes")
+    """Row-major 3x3 whose rows are the box axes in world coordinates."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class AppleSegments:
+    """The ``segments`` record of one annotation; only the oriented box is read."""
+
+    obb_aligned: AppleObb = field(rename="obbAligned")
+    """The oriented bounding box."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class AppleAnnotation:
+    """One labelled object of ``<video_id>_3dod_annotation.json``."""
+
+    label: str
+    """Semantic category label."""
+    uid: str
+    """Stable annotation identifier."""
+    segments: AppleSegments
+    """Geometry of the object."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class AppleAnnotationFile:
+    """``<video_id>_3dod_annotation.json`` as far as the ingest reads it."""
+
+    data: list[AppleAnnotation]
+    """Every annotated object of the capture."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,25 +94,21 @@ def stable_label_color(label: str) -> tuple[int, int, int]:
 
 def load_ground_truth_boxes(sequence_dir: Path, video_id: str) -> list[GroundTruthBox]:
     """Load oriented box annotations in world coordinates."""
-    annotations: dict[str, Any] = json.loads((sequence_dir / f"{video_id}_3dod_annotation.json").read_text())
+    path: Path = sequence_dir / f"{video_id}_3dod_annotation.json"
+    try:
+        annotations: AppleAnnotationFile = from_json(AppleAnnotationFile, path.read_text())
+    except SerdeError as error:
+        raise ValueError(f"{path}: {error}") from error
     boxes: list[GroundTruthBox] = []
-    for item in annotations["data"]:
-        box: dict[str, Any] = item["segments"]["obbAligned"]
+    for item in annotations.data:
+        obb: AppleObb = item.segments.obb_aligned
         # normalizedAxes rows are the box axes in world coordinates: world = axes.T @ local + center (Apple's
         # compute_box_3d), so axes.T is box-to-world. A box is unchanged by flipping one axis, which makes a mirrored
         # axis set a proper rotation.
-        world_R_box: Float64[np.ndarray, "3 3"] = np.asarray(box["normalizedAxes"], dtype=np.float64).reshape(3, 3).T
+        world_R_box: Float64[np.ndarray, "3 3"] = obb.normalized_axes.reshape(3, 3).T
         if np.linalg.det(world_R_box) < 0.0:
             world_R_box = world_R_box @ np.diag([1.0, 1.0, -1.0])
-        boxes.append(
-            GroundTruthBox(
-                center_xyz=np.asarray(box["centroid"], dtype=np.float64),
-                half_sizes_xyz=np.asarray(box["axesLengths"], dtype=np.float64) / 2.0,
-                world_R_box=world_R_box,
-                label=str(item["label"]),
-                uid=str(item["uid"]),
-            )
-        )
+        boxes.append(GroundTruthBox(center_xyz=obb.centroid, half_sizes_xyz=obb.axes_lengths / 2.0, world_R_box=world_R_box, label=item.label, uid=item.uid))
     return boxes
 
 

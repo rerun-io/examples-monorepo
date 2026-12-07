@@ -10,12 +10,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import pytest
 import rerun as rr
 import trimesh
 from rerun.chunk import RrdReader
 from scipy.spatial.transform import Rotation
 
-from arkitscenes_download.ingest.gt import ArkitMeshSummary, log_arkit_mesh, log_gt_boxes
+from arkitscenes_download.ingest.gt import ArkitMeshSummary, load_ground_truth_boxes, log_arkit_mesh, log_gt_boxes
 
 
 def write_sequence(sequence_dir: Path, video_id: str, boxes: Sequence[dict] = ()) -> None:
@@ -112,3 +113,19 @@ def test_zero_box_capture_still_publishes_a_registerable_layer(tmp_path: Path) -
     chunks = list(RrdReader(rrd_path).stream())
     assert chunks, "zero-box gt_boxes.rrd must carry the box_count marker chunk"
     assert {str(chunk.entity_path) for chunk in chunks} == {"/world/gt_boxes"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("uid", None), ("centroid", [0.0, 0.0])],
+)
+def test_malformed_annotation_names_its_file(tmp_path: Path, field: str, value: object) -> None:
+    """A null uid or a wrong-length vector fails at the door with the annotation file in the message."""
+    record = box("U1", [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], np.eye(3))
+    if field == "uid":
+        record["uid"] = value
+    else:
+        record["segments"]["obbAligned"]["centroid"] = value
+    write_sequence(tmp_path, "vid0", [record])
+    with pytest.raises(ValueError, match="vid0_3dod_annotation.json"):
+        load_ground_truth_boxes(tmp_path, "vid0")

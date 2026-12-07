@@ -117,9 +117,9 @@ flowchart TB
 
     subgraph VID["mov.py — video preparation (per track)"]
         V3["transcode EVERY track: ffmpeg av1_nvenc<br>-preset p7 -rc vbr -cq 30 + rotation filter<br>(SVT-AV1 fallback; FFMPEG_PATH→PATH,<br>pixi-managed conda-forge ffmpeg w/ nvenc)<br>AV1 has NO pts/dts split → no B-frame problem"]
-        V4["source PTS restored · frame count<br>+ pts==dts asserted · atomic cache write<br>fingerprint: size+mtime+stream+k+settings<br>deleted after use unless --keep-transcode-cache"]
-        V5["demux prepared track →<br>raw AV1 packets (no bitstream filter)<br>500-sample batches (bounded memory)"]
-        V6["VideoStream AV1 columns<br>sample + is_keyframe<br>ts = pts + per-camera offset<br>+ encoder provenance properties"]
+        V4["Mp4Reader.info(): AV1, no reordering,<br>one sample per source frame · hidden pre-roll<br>counted out of the trim · atomic cache write<br>fingerprint: size+mtime+stream+k+trim+settings<br>deleted after use unless --keep-transcode-cache"]
+        V5["Mp4Reader stream of the encoded track →<br>sample i retimed to source frame i's capture time<br>(encoder PTS unused) · keyframe markers follow"]
+        V6["collect(OBJECT_STORE) · atomic_write<br>ts = source pts + per-camera offset<br>+ encoder provenance AnyValues"]
         V3 --> V4 --> V5 --> V6
     end
 
@@ -134,7 +134,7 @@ flowchart TB
         D1["ARKit depth: PNG passthrough (k=0)<br>or rot90 re-encode; EncodedDepthImage<br>meter=1000, 1000-frame batches"]
         D2["confidence: SegmentationImage<br>+ AnnotationContext(low/med/high),<br>batched columns"]
         D3["ARKit mesh: Mesh3D, face_rendering=Front<br>(interior visible)"]
-        D4["boxes: half_sizes + labels;<br>InstancePoses3D(translations=centroid,<br>mat3x3=normalizedAxes.T)<br>2D overlay = NATIVE viewer reprojection"]
+        D4["boxes: one Boxes3D, centers + half_sizes +<br>quaternions (world_R_box = normalizedAxes.T, proper)<br>2D overlay = NATIVE viewer reprojection"]
     end
 
     PUB["atomic layer publish (cli.py)<br>for each of 8 layers: tempfile.mkstemp(dir=output)<br>→ RecordingStream ctx → blocking finalize → os.replace<br>then rerun rrd verify all layers together"]
@@ -168,7 +168,7 @@ flowchart TB
 flowchart TD
     ROOT["/ world<br>ViewCoordinates RIGHT_HAND_Z_UP"]
     ROOT --> MESH["world/arkit_mesh — Mesh3D (Front-face)"]
-    ROOT --> BOXES["world/gt_boxes/box_&lt;slot&gt;  (shared slot paths;<br>Apple's uid is an AnyValues component)<br>Boxes3D + InstancePoses3D<br>(translations + mat3x3 together!)"]
+    ROOT --> BOXES["world/gt_boxes — one Boxes3D for every box<br>(centers + quaternions); uids as one AnyValues list<br>(recordings before 2026-12: box_&lt;slot&gt; + InstancePoses3D)"]
     ROOT --> GT["world/gt — optional CA-1M laser GT"]
     GT --> GTRIG["gt/rig_00 — laser-GT trajectory"]
     GTRIG --> GTCAM["rig_00/cam_00"]
@@ -211,7 +211,7 @@ sequenceDiagram
 
     loop base, calibration, video_wide, video_ultrawide, arkit_depth, imu, arkit_mesh, gt_boxes
         CLI->>TMP: mkstemp(suffix=.rrd.tmp) · RecordingStream sink
-        CLI->>TMP: stream layer chunks (bounded batches)
+        CLI->>TMP: stream layer chunks (bounded batches; video layers: Mp4Reader stream collected OBJECT_STORE)
         CLI->>TMP: context exit = blocking finalize
         alt success
             CLI->>FS: os.replace(tmp, <layer>.rrd) — atomic
@@ -234,11 +234,11 @@ sequenceDiagram
 | `lowres_wide.traj` rows | **world→camera** (Rodrigues axis-angle + t); usable pose is the inverse. Matches Apple `TrajStringToMatrix`. | `rig.load_trajectory` |
 | Camera frame | OpenCV RDF; pinhole default. | throughout |
 | `normalizedAxes` | **Rows** are the box axes: `world = A.T @ local + centroid` (Apple `compute_box_3d` applies `rotmat.T`). | `gt.py` |
-| Box pose in Rerun | Put **translations AND mat3x3 in `InstancePoses3D` together** — `Boxes3D(centers=…)` + separate rotation composes rotate-about-origin (rerun 0.34.1 bug). | `gt.py` |
+| Box pose in Rerun | One `Boxes3D` with `centers` + `quaternions`: rerun 0.44 rotates each box about its own centre (checked by rendering 47670311's 13 boxes against Apple's corners). Rerun 0.34.1 rotated `Boxes3D(centers=…)` + a separate `InstancePoses3D(mat3x3=…)` about the entity origin (bug 3 below). | `gt.py` |
 | Orientation | Measured gravity (circular mean of sky angles), **never** the metadata label (wrong for 6/10 sampled). | `rig.py` |
 | Clock | Per-camera offsets from per-frame metadata correspondences; camera PTS origins differ. | `clock.py` |
 | IMU units | Accel arrives in g; gyro arrives in **deg/s** (verified ratio 57.48 vs attitude derivative). | `imu.py` |
-| Video | Logged as AV1 (`av1_nvenc -cq 30`, quality-matched to source-grade HEVC at SSIM 0.984): decoded natively by dav1d, no pts/dts split so bidirectional prediction is free, packets logged raw. ~23s wide-track encode on an RTX 5090. | `mov.py` |
+| Video | Logged as AV1 (`av1_nvenc -cq 30`, quality-matched to source-grade HEVC at SSIM 0.984): decoded natively by dav1d, no pts/dts split so bidirectional prediction is free; Rerun's `Mp4Reader` streams the encoded track and each sample is retimed to its source frame's capture time. ~23s wide-track encode on an RTX 5090. | `mov.py` |
 
 ### Known rerun 0.34.1 bugs found by this project
 
