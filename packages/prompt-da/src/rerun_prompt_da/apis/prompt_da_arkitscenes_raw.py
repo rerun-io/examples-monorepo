@@ -43,7 +43,7 @@ from dataforge.datasets.arkitscenes_rig import (
 )
 from dataforge.datasets.arkitscenes_source import sorted_timestamped_paths
 from jaxtyping import Float, Float32, Float64, UInt8, UInt16
-from monopriors.models.depth_completion.prompt_da import PromptDAPredictor
+from monopriors.models.depth_completion.prompt_da import EnginePrecision, ModelType, PromptDAPredictor
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
 from simplecv.camera_parameters import Intrinsics, rescale_intri
@@ -109,6 +109,14 @@ class PDAArkitScenesRawConfig:
     """TSDF voxel resolution in metres."""
     register: bool = True
     """Register each completed RRD as a replacement raw PromptDA layer."""
+    model_type: ModelType = "large"
+    """PromptDA architecture; ``small`` with ``checkpoint_path`` runs a distilled ViT-S student."""
+    checkpoint_path: Path | None = None
+    """Local upstream-format checkpoint replacing the Hugging Face weights of ``model_type``."""
+    precision: EnginePrecision = "fp16"
+    """TensorRT engine precision; ``fp8`` needs ``calibration_path`` (``tools/promptda_calibrate.py`` writes it)."""
+    calibration_path: Path | None = None
+    """FP8 calibration recording of the same checkpoint and network size."""
     pipelined: bool = True
     """Overlap the stages: decode and prompt reads in a prefetch thread, TSDF fusion in one ordered worker and the depth
     video in one frame-ordered writer thread. ``--no-pipelined`` runs the stages one after another instead, with the same
@@ -646,9 +654,12 @@ def main(config: PDAArkitScenesRawConfig) -> None:
         print("nothing to process: no unfinished catalog segments have local raw data")
         return
     predictor: PromptDATrtPredictor = PromptDATrtPredictor(
-        model_type="large",
+        model_type=config.model_type,
         image_hw=network_image_hw((WIDE_HEIGHT, WIDE_WIDTH), config.max_image_size),
         batch_size=config.batch_size,
+        checkpoint_path=config.checkpoint_path,
+        precision=config.precision,
+        calibration_path=config.calibration_path,
     )
     results: list[RawSegmentResult] = []
     for segment_id in segment_ids:
