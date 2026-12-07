@@ -38,8 +38,7 @@ paths = ["dataforge", "tests"]
 # keyword-only parameters a test fake must accept to match the real catalog API.
 ignore_names = [
     "__cuda_array_interface__",  # read by torch.as_tensor (dataforge.nvof views NVOF buffers).
-    # Serialised fields of dataforge-ingest's run record and the e2e bench's record (JSON written for people and the bench).
-    "ingest",
+    # Serialised fields of dataforge-ingest's run records (JSON written for people).
     "worker_restarts",
     "stage_spans_s",
     "staging_peak_bytes",

@@ -255,12 +255,13 @@ streams ~610 MB/s.
 
 ### End to end: `dataforge-ingest` against the four steps
 
-`dataforge-e2e-bench` (fresh roots, a cold manifest cache, a throwaway catalog, every segment and layer verified), the
-same 100 episodes, 2026-12-07 14:33-14:41 UTC, before the review fixes, interleaved, ark-depth-migrate frozen and
-the GPU lock held for each timed pipeline (no lock wait). Wall time from the first command's start to the last one's
-end, `pixi run` and imports included. `stages` = `dataforge-download --download-jobs 32`, `dataforge-convert --processes
-8`, `dataforge-soma-x --device gpu`, `dataforge-register`; `ingest` = `dataforge-ingest` with its defaults (in-command
-spans are seconds from the command's start).
+The timing and verification harness on the unmerged branch `dataforge/e2e-bench` (closed PR #976: fresh roots, a cold
+manifest cache, a throwaway catalog, every segment and layer verified), the same 100 episodes, 2026-12-07 14:33-14:41
+UTC, before the review fixes, interleaved, ark-depth-migrate frozen and the GPU lock held for each timed pipeline (no
+lock wait). Wall time from the first command's start to the last one's end, `pixi run` and imports included. `stages` =
+`dataforge-download --download-jobs 32`, `dataforge-convert --processes 8`, `dataforge-soma-x --device gpu`,
+`dataforge-register`; `ingest` = `dataforge-ingest` with its defaults (in-command spans are seconds from the command's
+start).
 
 | Run | e2e | Phases | Host load (1 min) | NAS load |
 |---|---:|---|---|---|

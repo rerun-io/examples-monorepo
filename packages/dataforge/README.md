@@ -427,8 +427,9 @@ pixi run -e dataforge-soma-x --frozen dataforge-soma-x --dataset gsi-robocap --s
 pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-robocap --root "$R"
 ```
 
-`dataforge-e2e-bench --episodes <ids.txt> [--mode ingest]` times either path end to end on fresh roots and a throwaway
-catalog, and verifies every segment and layer. GSI's MANO encoding, the fit, the errors, the layers and the timing are in
+On 100 episodes `dataforge-ingest` takes 26.3 s against 74.8 s for the four steps (2.84x, medians of three alternating
+runs, every run verified). The timing and verification harness lives on the unmerged branch `dataforge/e2e-bench` (closed
+PR #976). GSI's MANO encoding, the fit, the errors, the layers and the timing are in
 [docs/gsi-robocap.md](docs/gsi-robocap.md).
 
 ### SLAM benchmarks through VSLAM-LAB (vslam-lab)
