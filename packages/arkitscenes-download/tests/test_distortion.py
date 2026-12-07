@@ -139,3 +139,11 @@ def test_focal_scaled_fit_keeps_apple_pixel_field_when_focus_changes_the_focal_l
     for focal_ratio, scaled_8 in zip(focal_ratios_n, scaled_n8, strict=True):
         assert max_error_px(fitted_8, float(focal_ratio)) > 0.5
         assert max_error_px(scaled_8.astype(np.float64), float(focal_ratio)) < 0.02
+
+
+def test_focal_scaling_refuses_terms_it_cannot_rescale() -> None:
+    """Nonzero thin-prism or tilt terms raise instead of being returned unscaled."""
+    coefficients_14: Float32[ndarray, "14"] = np.zeros(14, dtype=np.float32)
+    coefficients_14[8] = 0.01
+    with pytest.raises(ValueError, match="thin-prism"):
+        focal_scaled_coefficients(coefficients_14, np.array([1.02]))

@@ -14,11 +14,18 @@ from pathlib import Path
 
 import av
 import numpy as np
+import pyarrow as pa
 import rerun as rr
 from jaxtyping import Float64
+from rerun.chunk import Chunk, ChunkStore, LazyChunkStream, OptimizationProfile
 from rerun.experimental import Mp4Reader
+from simplecv.catalog_layers import atomic_write
+
+from arkitscenes_download.ingest.paths import TIMELINE
 
 TRANSCODE_DIR: Path = Path("/tmp/arkit_spike")
+SAMPLE_COLUMN: str = rr.VideoStream.descriptor_sample().component
+KEYFRAME_COLUMN: str = rr.VideoStream.descriptor_is_keyframe().component
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,8 +115,8 @@ def _packet_pts(path: Path, stream_index: int = 0) -> list[Fraction]:
     return sorted(timestamps)
 
 
-def _encoded_frame_pts(source_pts: list[Fraction], encoded_path: Path) -> Float64[np.ndarray, "n"]:
-    """Check an encoded track against its source and return the source time of each encoded frame.
+def _check_encoded_track(encoded_path: Path, num_source_frames: int) -> None:
+    """Check that an encoded track can carry its source frames as a ``VideoStream``, one sample per frame.
 
     Rerun's ``Mp4Reader.info()`` reads the container only. The encode must be AV1 without reordered frames (a
     ``VideoStream`` cannot carry them, and the reader would silently re-encode) and hold one sample per source frame:
@@ -121,9 +128,8 @@ def _encoded_frame_pts(source_pts: list[Fraction], encoded_path: Path) -> Float6
         raise ValueError(f"transcode codec is {info.codec}, expected AV1")
     if info.has_b_frames:
         raise ValueError("transcode still contains reordered frames")
-    if info.num_frames != len(source_pts):
-        raise ValueError(f"transcode frame count changed: {len(source_pts)} -> {info.num_frames}")
-    return np.asarray([float(pts) for pts in source_pts], dtype=np.float64)
+    if info.num_frames != num_source_frames:
+        raise ValueError(f"transcode frame count changed: {num_source_frames} -> {info.num_frames}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +201,7 @@ def _transcode_av1(
     source_pts: list[Fraction] = all_pts[first_kept:]
     if not source_pts:
         raise ValueError(f"dropping {drop_leading} leading frames leaves track {stream_index} empty")
+    frame_pts_s: Float64[np.ndarray, "n"] = np.asarray([float(pts) for pts in source_pts], dtype=np.float64)
     nvenc: list[str] = ["-c:v", "av1_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "30"]
     svt: list[str] = ["-c:v", "libsvtav1", "-preset", "6", "-crf", "32"]
     ffmpeg_path: Path = resolve_ffmpeg()
@@ -215,7 +222,8 @@ def _transcode_av1(
         output_path: Path = TRANSCODE_DIR / f"{path.stem}_track_{stream_index}_rot{quarter_turns % 4}_{fingerprint}.mp4"
         if output_path.exists():
             try:
-                return output_path, encoder_name, settings, version, _encoded_frame_pts(source_pts, output_path)
+                _check_encoded_track(output_path, len(source_pts))
+                return output_path, encoder_name, settings, version, frame_pts_s
             except (ValueError, RuntimeError):
                 output_path.unlink()
         with tempfile.NamedTemporaryFile(prefix=f"{output_path.stem}_encoded_", suffix=".mp4", dir=TRANSCODE_DIR, delete=False) as encoded_file:
@@ -247,7 +255,7 @@ def _transcode_av1(
                 errors.append(str(error))
                 continue
             if result.returncode == 0:
-                frame_pts_s: Float64[np.ndarray, "n"] = _encoded_frame_pts(source_pts, encoded_path)
+                _check_encoded_track(encoded_path, len(source_pts))
                 encoded_path.replace(output_path)
                 return output_path, encoder_name, settings, version, frame_pts_s
             errors.append(result.stderr[-2000:])
@@ -264,3 +272,48 @@ def prepare_video_track(
     transcode_path, encoder, settings, version, frame_pts_s = _transcode_av1(path, stream_index, quarter_turns, drop_leading)
     elapsed: float = time.perf_counter() - started
     return VideoSamples(transcode_path, not keep_transcode_cache, encoder, settings, version, elapsed, frame_pts_s)
+
+
+def write_video_layer(output_path: Path, recording_id: str, entity_path: str, video: VideoSamples, frame_times_s: Float64[np.ndarray, "n"], epoch: float) -> None:
+    """Write one video layer: Rerun's Mp4Reader reads the encoded track, a retag moves each sample onto the capture clock.
+
+    Sample ``i`` (the reader emits them in presentation order) goes to ``frame_times_s[i] - epoch``, converted to
+    nanoseconds exactly as ``send_columns`` converts the other layers' times. The reader's sparse keyframe marker
+    follows the sample it marks. The layer is written ``OBJECT_STORE``-optimized and replaces ``output_path`` atomically.
+    dataforge's ``log_video_stream(times_ns=...)`` does the same retag for a RecordingStream; a shared cursor is open work.
+    """
+    capture_ns: pa.Array = rr.TimeColumn(TIMELINE, duration=frame_times_s - epoch).as_arrow_array()
+    cursor: int = 0
+    capture_by_pts: dict[int, int] = {}
+
+    def retag(chunk: Chunk) -> Chunk:
+        nonlocal cursor
+        if chunk.is_static:  # the codec chunk carries no timeline
+            return chunk
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        index: int = batch.schema.get_field_index(TIMELINE)
+        pts: list[int] = batch.column(index).cast(pa.int64()).to_pylist()
+        if SAMPLE_COLUMN in batch.schema.names:
+            if cursor + chunk.num_rows > len(capture_ns):
+                raise ValueError(f"{video.path.name} has more samples than its {len(capture_ns)} capture times")
+            times: pa.Array = capture_ns.slice(cursor, chunk.num_rows)
+            capture_by_pts.update(zip(pts, times.cast(pa.int64()).to_pylist(), strict=True))
+            cursor += chunk.num_rows
+        elif KEYFRAME_COLUMN in batch.schema.names:  # the keyframe marker, emitted after every sample chunk
+            times = pa.array([capture_by_pts[value] for value in pts], type=pa.int64())
+        else:
+            raise ValueError(f"{video.path.name}: unexpected Mp4Reader chunk with columns {batch.schema.names}")
+        field: pa.Field = batch.schema.field(index)  # keeps rerun:kind=index; a field without it turns the chunk static
+        return Chunk.from_record_batch(batch.set_column(index, field, times.cast(field.type)))[0]
+
+    samples: LazyChunkStream = Mp4Reader(video.path, entity_path=entity_path, timeline_name=TIMELINE).stream().map(retag)
+    provenance: Chunk = Chunk.from_columns(
+        entity_path,
+        indexes=[],
+        columns=rr.AnyValues.columns(encoder=[video.encoder], encoder_settings=[video.settings], ffmpeg_version=[video.ffmpeg_version]),
+    )
+    store: ChunkStore = LazyChunkStream.merge(samples, LazyChunkStream.from_iter([provenance])).collect(optimize=OptimizationProfile.OBJECT_STORE)
+    if cursor != len(capture_ns) or len(capture_by_pts) != cursor:
+        raise ValueError(f"{video.path.name} has {cursor} samples ({len(capture_by_pts)} distinct PTS) for {len(capture_ns)} capture times")
+    with atomic_write(output_path) as temp_path:
+        store.write_rrd(temp_path, application_id="arkitscenes", recording_id=recording_id)

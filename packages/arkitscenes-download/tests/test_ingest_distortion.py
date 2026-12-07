@@ -7,12 +7,11 @@ import numpy as np
 import pytest
 import rerun as rr
 from rerun.chunk import RrdReader
-from simplecv.camera_parameters import Intrinsics as SimpleCVIntrinsics
 
 pytest.importorskip("depth_png", reason="the ingest CLI needs depth_png from the ingest environment")
 
 from arkitscenes_download.ingest.cli import _log_distortions  # noqa: E402
-from arkitscenes_download.ingest.distortion import FOCAL_POWERS_8  # noqa: E402
+from arkitscenes_download.ingest.distortion import focal_scaled_coefficients  # noqa: E402
 from arkitscenes_download.ingest.metadata import CameraDistortion, decode_camera_distortions  # noqa: E402
 from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE, PINHOLE_WIDE  # noqa: E402
 from arkitscenes_download.ingest.rig import Intrinsics  # noqa: E402
@@ -38,23 +37,14 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
         timestamp=0.0,
         temporal_sample_count=3,
     )
-    pinhole_intrinsics = SimpleCVIntrinsics.from_k_matrix(
-        camera_conventions="RDF",
-        k_matrix=np.array(
-            [[245.3910065, 0.0, 321.8739929], [0.0, 245.3910065, 238.0269928], [0.0, 0.0, 1.0]], dtype=np.float32
-        ),
-        width=640,
-        height=480,
-    )
-    assert pinhole_intrinsics.k_matrix is not None
+    K_33: np.ndarray = np.array([[245.3910065, 0.0, 321.8739929], [0.0, 245.3910065, 238.0269928], [0.0, 0.0, 1.0]], dtype=np.float32)
     rrd_path: Path = tmp_path / "calibration.rrd"
     with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
         _log_distortions(
             recording,
             [calibration],
-            pinhole_intrinsics_by_camera={"ultrawide": pinhole_intrinsics},
-            intrinsics_by_camera={"ultrawide": Intrinsics(np.array([0.0, 0.1]), np.stack([pinhole_intrinsics.k_matrix] * 2).astype(np.float64))},
+            cameras={"ultrawide": (Intrinsics(np.array([0.0, 0.1]), np.stack([K_33] * 2).astype(np.float64)), (640, 480))},
             quarter_turns=0,
             epoch=0.0,
         )
@@ -86,7 +76,6 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
 
 
 
-@pytest.mark.golden
 def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_focal_length(tmp_path: Path) -> None:
     """A camera whose focal length moves gets one coefficient row per pinhole row, scaled to keep Apple's pixel field."""
     calibration = CameraDistortion(
@@ -103,15 +92,13 @@ def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_f
     K_33: np.ndarray = np.array([[1593.8175, 0.0, 967.83], [0.0, 1593.8175, 716.826], [0.0, 0.0, 1.0]])
     focal_ratios: np.ndarray = np.array([1.0, 1.02, 0.98])
     matrices = np.stack([K_33 * np.array([[q, 1.0, 1.0], [1.0, q, 1.0], [1.0, 1.0, 1.0]]) for q in focal_ratios])
-    pinhole_intrinsics = SimpleCVIntrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=K_33, width=1920, height=1440)
     rrd_path: Path = tmp_path / "calibration.rrd"
     with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
         _log_distortions(
             recording,
             [calibration],
-            pinhole_intrinsics_by_camera={"wide": pinhole_intrinsics},
-            intrinsics_by_camera={"wide": Intrinsics(np.array([5.0, 5.1, 5.2]), matrices)},
+            cameras={"wide": (Intrinsics(np.array([5.0, 5.1, 5.2]), matrices), (1920, 1440))},
             quarter_turns=0,
             epoch=5.0,
         )
@@ -132,7 +119,7 @@ def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_f
     assert static_values["model"] == "brown_conrady"
     coefficients_n14: np.ndarray = np.asarray(rows, dtype=np.float64)
     assert coefficients_n14.shape == (3, 14)
-    np.testing.assert_allclose(coefficients_n14[:, :8], coefficients_n14[0, :8] * focal_ratios[:, None] ** FOCAL_POWERS_8, rtol=1e-5)
+    np.testing.assert_allclose(coefficients_n14, focal_scaled_coefficients(coefficients_n14[0].astype(np.float32), focal_ratios), rtol=1e-5)
     np.testing.assert_array_equal(coefficients_n14[:, 8:], 0.0)
 
 class CameraDistortionTest(unittest.TestCase):

@@ -46,6 +46,10 @@ def shared_epoch(
     Every consumer of a sequence (ingest and the raw PromptDA tool) must agree
     on this epoch, or their layers drift apart on the shared timeline.
 
+    The source times include a negative-PTS pre-roll frame that the MOV edit list
+    hides from the decoder, so the epoch can sit on a frame that is never shown;
+    the leading-frame counts include it too (``mov._transcode_av1`` subtracts it).
+
     Returns:
         The epoch in uptime seconds, plus the count of pre-epoch leading frames
         to drop from the wide and ultrawide streams respectively.
