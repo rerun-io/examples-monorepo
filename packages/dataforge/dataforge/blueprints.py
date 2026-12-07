@@ -142,7 +142,7 @@ def camera_view(
         cam: Camera index within the rig.
         contents: Optional entity filters; defaults to the camera subtree.
         overrides: Optional per-entity behaviour, e.g. a layer hidden by default.
-        visual_bounds: The image rectangle, for a pane whose contents report no 2D bounds (a depth video, a mask).
+        visual_bounds: The image rectangle, for a pane whose contents report no 2D bounds (a mask).
 
     Returns:
         The pane every dataset's camera grid is built from.
@@ -284,6 +284,7 @@ def rig_blueprint(
     now_exclude: Sequence[str] = (),
     overview_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
     now_overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
+    column_shares: tuple[int, int] = RIG_COLUMN_SHARES,
 ) -> rrb.Blueprint:
     """The default layout of a single-rig capture: an Overview over a Now view, beside the cameras, over the sensor plots.
 
@@ -308,6 +309,7 @@ def rig_blueprint(
         now_exclude: Entity paths the Now view drops (with their subtrees).
         overview_overrides: Further per-entity overrides of the Overview; they win over the shared ones.
         now_overrides: The same for the Now view.
+        column_shares: Width split between the 3D column and the camera grid (landscape frames want a wider grid).
 
     Returns:
         The blueprint embedded in the dataset's rrds and registered as the catalog dataset's default.
@@ -353,7 +355,7 @@ def rig_blueprint(
                     ),
                 ),
                 rrb.Grid(*camera_panes, grid_columns=CAMERA_GRID_COLUMNS, name="Synchronized cameras"),
-                column_shares=list(RIG_COLUMN_SHARES),
+                column_shares=list(column_shares),
             ),
             # A rig with no sensor plots (a camera-only benchmark) gets no empty plot row.
             *([rrb.Horizontal(*plots)] if plots else []),

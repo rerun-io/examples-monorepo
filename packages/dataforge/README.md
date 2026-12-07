@@ -12,7 +12,7 @@ Every dataset dataforge converts, what its source ships and what we log from it,
 
 ## Run it
 
-From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`:
+From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`, `arkitscenes`:
 
 ```bash
 # 1. Catalog server, in a tmux session so it outlives your shell. Registrations

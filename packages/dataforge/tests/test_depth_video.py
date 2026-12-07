@@ -24,6 +24,13 @@ def test_static_components_use_the_canonical_viewer_descriptors() -> None:
     ]
 
 
+def test_a_fixed_colormap_range_is_logged_in_codes() -> None:
+    from dataforge.depth_video import static_components
+
+    batches = static_components(meter=166.0, color_reference=None, depth_range=(0.0, 666.0))
+    assert [(b.component_descriptor().component, b.as_arrow_array().to_pylist()) for b in batches][-1] == ("DepthVideoStream:depth_range", [[0.0, 666.0]])
+
+
 def test_samples_land_on_both_timelines_in_whole_gop_chunks(tmp_path: Path) -> None:
     from dataforge.depth_video import log_depth_video
 

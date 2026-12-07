@@ -46,7 +46,7 @@ LAYER_ARCHIVES: dict[str, tuple[str, ...]] = {
 }
 """The shared archives a layer reads beyond the subject, calibration and poses archives every layer needs."""
 REALSENSE_WH: tuple[int, int] = (640, 480)
-"""Image size of every RealSense stream (colour, depth, masks): the 2D bounds of the depth and segmentation panes."""
+"""Image size of every RealSense stream (colour, depth, masks): the 2D bounds of the segmentation panes."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((-0.03, -0.91, 1.07), (-0.03, 0.04, 0.52), (0.0, 0.0, 1.0))
 """Tightest oblique eye with all eight cameras and the table in a 2:1 card; default and table layouts.
 
@@ -246,7 +246,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 (
                     "Depth",
                     [
-                        blueprints.camera_view(f"Depth {rig:02}", rig, 0, contents=[f"+ {schema.depth_path(rig, 0)}"], visual_bounds=bounds)
+                        blueprints.camera_view(f"Depth {rig:02}", rig, 0, contents=[f"+ {schema.depth_path(rig, 0)}"])
                         for rig in EXO_RIGS
                     ],
                 ),

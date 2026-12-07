@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 OPEN_DATASETS: tuple[str, ...] = (
-    "epfl", "euroc", "gsi-robocap", "hocap", "lamaria", "msd", "robocap", "show3d", "tartanair", "tum-vi", "umetrack", "vslam-lab",
+    "arkitscenes", "epfl", "euroc", "gsi-robocap", "hocap", "lamaria", "msd", "robocap", "show3d", "tartanair", "tum-vi", "umetrack", "vslam-lab",
 )
 """Datasets whose raw data needs no person (no licence form, signed link, sign-in or gated repository); RoboCap is read in place."""
 

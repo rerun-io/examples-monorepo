@@ -13,6 +13,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | Dataset | Cameras | Depth | IMU | Device pose | Hands | Body | Objects | Text | Shipped streams logged |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [Aria Gen2 pilot](aria_gen2_pilot.md#raw-inventory) | ✅ RGB, 4 SLAM · ❌ eye | ❌ | ✅ 2 IMUs | ✅ MPS SLAM | ✅ MPS hand tracking | — | ❌ hand-object | ❌ diarization | 8 of 28 |
+| [ARKitScenes](arkitscenes.md#raw-inventory) | ✅ wide, ultrawide (iPad Pro) | ✅ ARKit depth (AV1 video), confidence | ✅ | ✅ ARKit | — | — | ✅ 3D boxes, ARKit mesh | — | 16 of 20 |
 | [Assembly101](assembly101.md#raw-inventory) | ✅ 8 exo, 4 ego | — | — | ✅ ego extrinsics | ✅ 3D and 2D keypoints | — | — | ✅ fine and coarse actions | 11 of 23 |
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
 | [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 18 of 26 |
@@ -50,6 +51,19 @@ Meta's Aria Gen2 glasses, recorded with machine perception outputs.
 **Logged:** the RGB and SLAM cameras, both IMUs, the factory calibration, the MPS trajectory and hand tracking.
 **Not logged yet:** the eye cameras, depth, audio, the other sensors, and the extra MPS and annotation zips.
 Inventory: [aria_gen2_pilot.md](aria_gen2_pilot.md#raw-inventory).
+
+## ARKitScenes
+
+![ARKitScenes: the ARKit mesh with the 3DOD boxes and the iPad's trail in 3D, beside the wide, ultrawide, depth and confidence views](media/datasets/arkitscenes.webp)
+
+*`arkitscenes__48017950` at 30 s: the ARKit mesh, the 3DOD boxes and the iPad's path in 3D (left); wide, ultrawide,
+ARKit depth and confidence (right); the IMU (bottom).*
+
+Apple's iPad Pro room captures, turned upright by measured gravity.
+**Logged:** the wide and ultrawide videos with per-frame intrinsics and lens distortion, the 60 Hz ARKit poses, the IMU,
+the ARKit depth and confidence, the ARKit mesh and the 3DOD boxes.
+**Not logged yet:** the frame dumps, the upsampling subset's high-res depth and the Faro laser scans (not downloaded).
+Inventory: [arkitscenes.md](arkitscenes.md#raw-inventory).
 
 ## Assembly101
 

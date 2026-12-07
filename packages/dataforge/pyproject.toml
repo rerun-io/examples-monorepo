@@ -46,6 +46,7 @@ ignore_names = [
     "close_connection",  # BaseHTTPRequestHandler reads it: a test server ends a broken response by closing the connection.
     # Fixture the Insta360 golden test reaches through request.getfixturevalue.
     "insv_x5_clip",
+    "is_in_threedod",  # metadata.csv column the ARKitScenes VideoMetadata row keeps (datasets/arkitscenes_cdn.py).
     # Fixtures tests take through pytest.mark.usefixtures: the cube encoder-slot tests, the SOMA-X GPU tests.
     "slot_encoder",
     "gpu_and_assets",
