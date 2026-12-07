@@ -1,0 +1,63 @@
+[project]
+name = "somafit"
+version = "0.1.0"
+description = "dataforge's SOMA-X hand fit (py-soma-x PoseInversion) as one Mojo source for the GPU and the CPU"
+requires-python = ">=3.12"
+dependencies = ["numpy", "scipy", "jaxtyping", "torch", "py-soma-x"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["somafit"]
+# The recipe builds the extension in place; *.so is git-ignored, which hatch would otherwise honour.
+artifacts = ["somafit/_somafit_mojo.so"]
+exclude = ["somafit/mojo"]
+
+[tool.pytest.ini_options]
+# pytest-beartype: beartype checks somafit only while pytest runs (AGENTS.md, Beartype).
+beartype_packages = ["somafit"]
+# A package imported before pytest-beartype's hook (e.g. by tests/conftest.py) would go unchecked: fail instead.
+filterwarnings = ["error::pytest_beartype.roar.PytestBeartypeOptionPackagesWarning"]
+markers = [
+    "integration: needs the MANO pickles and the SOMA-X snapshot (runs on the GPU where present) (run: pixi run -e somafit-dev tests-integration)",
+    "golden: reference comparison against stored ground truth (run: pixi run -e somafit-dev tests-golden)",
+]
+addopts = "-m 'not integration and not golden'"
+
+[tool.ruff]
+line-length = 150
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+ignore = [
+    "E501",   # Line too long
+    "F722",   # jaxtyping forward annotation false positive
+    "F821",   # jaxtyping forward annotation false positive
+    "UP037",  # Remove quotes false positive with jaxtyping
+    "UP040",  # PEP 695 `type` does not parse on our Python 3.10/3.11 envs, and beartype errors name only the alias, not the shape
+]
+
+[tool.vulture]
+paths = ["somafit", "tests"]
+ignore_names = [
+    # The session fixture the asset-needing tests take through pytest.mark.usefixtures.
+    "assets",
+    # Table fields the fitter hands the runtimes by name only (StaticHandTables.table; slots.HOST_SLOTS: the GPU arena's
+    # slots, then the CPU's own tables).
+    "lvl_chunk_off", "refit_chunks", "blkc_blk", "blkc_start", "blkc_len", "pk_rc", "rbf_A_off",
+    "rs_joint", "rs_seg_off", "rs_vid", "rs_centered", "mano_bary", "xlo_bary", "tmpl_bind", "tmpl_local", "dn", "di", "dw",
+    "bw_off", "bw_v", "bw_w", "l8n", "l8w", "mlbs_w", "x_lbs_w", "x_lbs_n", "rbf_col", "lvl_joints", "lvl_jrow_off",
+    "row_vid", "row_subi", "row_noni", "row_sw", "r5_off", "r5_v", "r5_w", "pair_v", "pair_w", "binc_off", "binc_pair",
+    "binc_role", "blk_s", "blk_pair", "blk_orient", "sub_off", "sub_list", "chol_diag_slot", "chol_col_off",
+    "chol_col_rows", "chol_col_slots", "chol_row_off", "chol_row_cols", "chol_row_slots", "chol_pair_off", "chol_pair_a",
+    "chol_pair_b", "blk_to_chol_slot",
+    # numpy reads it: the base of a GPU result's arrays (fitter._PinnedOwner).
+    "__array_interface__",
+    # The reader API (somafit.mano): what a source that ships MANO's transl adds to it; dataforge's tests use it.
+    "rest_joints",
+]
+exclude = ["*/.pixi/*", "*/__pycache__/*"]
+sort_by_size = true
+min_confidence = 60

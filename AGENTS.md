@@ -110,6 +110,9 @@ that run on numpy + rerun-sdk; `slam-rs-catalog` = the catalog readers, tracking
 tyro apis, which expect `simplecv`/`dataforge` from the consumer workspace). The `slam-rs-pkg`
 environment installs both outputs exactly as an external repo would and `slam-rs-pkg-check` imports
 them; run it after touching the recipe or the package layout.
+somafit (a Mojo extension) follows the same split: its development, prod and `dataforge-soma-x` environments install it
+editable and build the extension with the `_somafit-build` task; only `somafit-pkg` (`somafit-pkg-check`) installs the
+recipe's conda package.
 
 Two rules learned the hard way:
 
