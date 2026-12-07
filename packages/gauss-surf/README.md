@@ -9,9 +9,11 @@ minutes on an RTX 5090.
 
 Uses [Rerun](https://rerun.io/) for data loading and visualization and
 [Pixi](https://pixi.sh/latest/) for installation. Everything reads from and
-writes to catalog layers produced by the sibling
-[`arkitscenes-download`](../arkitscenes-download) and
-[`prompt-da`](../prompt-da) packages.
+writes to catalog layers stacked on the dataforge `arkitscenes` dataset
+([`packages/dataforge/docs/arkitscenes.md`](../dataforge/docs/arkitscenes.md); segments `arkitscenes__<video_id>`)
+and the [`prompt-da`](../prompt-da) package's `promptda` layer. Layouts come from that dataset: `dataforge-register
+arkitscenes` publishes the named blueprint "dataforge-arkitscenes with gauss-surf" (splats, video, PromptDA kept out);
+gauss-surf registers no blueprints of its own.
 
 <p align="center">
   <img src="media/gauss-surf-github.gif" alt="Splat chase-cam with live video, splat depth, and splat normal layers" width="960" />
@@ -22,17 +24,17 @@ writes to catalog layers produced by the sibling
 ```bash
 # 1. Serve the catalog (terminal 1) and register a segment's layers into it
 pixi run -e gauss-surf gauss-surf-serve
-pixi run -e gauss-surf gauss-surf-register-segment --video-id 48018538 --default-orientation landscape
+pixi run -e gauss-surf gauss-surf-register-segment --video-id arkitscenes__48018538 --dataset-root $DATAFORGE_OUTPUT_ROOT
 
 # 2. Generate the PromptDA depth layer for the segment (once per segment)
-pixi run -e prompt-da-stream prompt-da-arkitscenes-register --video-id 48018538 \
-  --catalog-url rerun+http://127.0.0.1:51236 --dataset-name arkitscenes-v2
+pixi run -e prompt-da-stream prompt-da-arkitscenes-register --video-id arkitscenes__48018538 \
+  --catalog-url rerun+http://127.0.0.1:51236 --dataset-name dataforge-arkitscenes
 
 # 3. Run the whole pipeline: frame selection -> MoGe normals -> ultrawide signals -> training
-pixi run gauss-surf-segment-pipeline 48018538 arkitscenes-v2 my-first-run
+pixi run gauss-surf-segment-pipeline arkitscenes__48018538 dataforge-arkitscenes my-first-run
 
 # 4. Open the viewer on the result
-rerun "rerun+http://127.0.0.1:51236/dataset/<dataset-id>?segment_id=48018538"
+rerun "rerun+http://127.0.0.1:51236/dataset/<dataset-id>?segment_id=arkitscenes__48018538"
 ```
 
 Each pipeline stage is also its own task (`gauss-surf-frame-selection`,
@@ -48,12 +50,12 @@ logged and the batch continues, so a run can be stopped and resumed at will.
 
 ```bash
 CATALOG=rerun+http://<host>:51235
-CORPUS="$HOME/datasets/arkitscenes/arkitscenes.2026.07.22"   # layer-major corpus root: fast storage with room
+CORPUS="$DATAFORGE_OUTPUT_ROOT"   # the dataforge arkitscenes output root (layer-major): fast storage with room
 
 # 1. Queue: one segment id per line (e.g. every landscape gt-clean segment)
 pixi run -e prompt-da-stream python -c "
 from rerun.catalog import CatalogClient; import pyarrow as pa
-t = pa.Table.from_batches(CatalogClient('$CATALOG').get_dataset('arkitscenes-v2-gt-clean').segment_table().collect())
+t = pa.Table.from_batches(CatalogClient('$CATALOG').get_dataset('dataforge-arkitscenes-gt-clean').segment_table().collect())
 print('\n'.join(sorted(str(r['rerun_segment_id']) for r in t.to_pylist()
       if int(r['property:capture:orientation_quarter_turns_ccw'][0]) == 0)))" > queue.txt
 
@@ -72,7 +74,7 @@ pixi run -e arkitscenes-download arkitscenes-download-gt-subdataset --catalog-ur
 Run long batches in a tmux session started over `ssh <host>` (a tmux server
 started from an agent shell dies with that shell). The catalog is in-memory: if
 the server restarts, re-register from the layer tree
-(`register_catalog.py --rrd-dir $CORPUS`, then `dataset.register(<layer>/*.rrd)` for
+(`dataforge-register arkitscenes`, then `dataset.register(<layer>/*.rrd)` for
 the derived layers) — the RRDs on disk are the durable product. Segments with
 fewer than `--min-chosen` sharp windows (default 200) are rejected by design and
 get no PromptDA layer.

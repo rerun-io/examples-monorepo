@@ -14,12 +14,13 @@ import rerun as rr
 import rerun.blueprint as rrb
 import torch
 import torch.multiprocessing
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     CAM_WIDE,
+    DATASET,
     DEPTH,
+    DEPTH_RANGE_MM,
+    PINHOLE_DEPTH,
     PINHOLE_WIDE,
-    PINHOLE_WIDE_LOWRES,
     RIG,
     TIMELINE,
     VIDEO_WIDE,
@@ -60,8 +61,8 @@ class CatalogDataConfig:
     """Catalog server URL."""
     dataset_name: str = ARKITSCENES_DATASET
     """Catalog dataset entry name."""
-    segments: tuple[str, ...] = ("42899799",)
-    """Segment ids to process sequentially; empty runs every registered segment."""
+    segments: tuple[str, ...] = (f"{DATASET}__42899799",)
+    """Recording ids (``arkitscenes__<video_id>``) to process sequentially; empty runs every registered segment."""
 
 
 @dataclass
@@ -94,7 +95,7 @@ def stream_blueprint(portrait: bool) -> rrb.Blueprint:
             rrb.Vertical(
                 rrb.Spatial2DView(name="RGB", origin=PINHOLE_WIDE, contents=["$origin/video"]),
                 rrb.Spatial2DView(
-                    name="prompt (ARKit LiDAR)", origin=PINHOLE_WIDE_LOWRES, overrides={f"/{DEPTH}": depth_range}
+                    name="prompt (ARKit LiDAR)", origin=PINHOLE_DEPTH, overrides={f"/{DEPTH}": depth_range}
                 ),
                 rrb.Spatial2DView(
                     name="PromptDA", origin=PINHOLE_PROMPTDA, overrides={f"/{DEPTH_PROMPTDA_STREAM}": depth_range}
@@ -170,7 +171,7 @@ def process_segment(dataset: DatasetEntry, segment_id: str, config: Config, pred
             prompt_mm_hw: UInt16[ndarray, "stored_prompt_h stored_prompt_w"] = batch.prompt_mm_bhw[row]
             predicted_mm_hw: UInt16[ndarray, "pred_h pred_w"] = predicted_mm_bhw[row]
             log_pinhole(PINHOLE_WIDE, K_native_33, batch.stored_hw, batch.stored_hw)
-            log_pinhole(PINHOLE_WIDE_LOWRES, K_native_33, batch.stored_hw, prompt_mm_hw.shape)
+            log_pinhole(PINHOLE_DEPTH, K_native_33, batch.stored_hw, prompt_mm_hw.shape)
             log_pinhole(PINHOLE_PROMPTDA, K_native_33, batch.stored_hw, predicted_mm_hw.shape)
             rr.log(DEPTH, rr.DepthImage(prompt_mm_hw, meter=1000.0))
             rr.log(DEPTH_PROMPTDA_STREAM, rr.DepthImage(predicted_mm_hw, meter=1000.0))

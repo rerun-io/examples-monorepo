@@ -242,7 +242,7 @@ def test_catalog_throughput_config_has_safe_smoke_defaults() -> None:
     """Keep the throughput probe small unless the caller requests more data."""
     config: CatalogThroughputConfig = CatalogThroughputConfig()
 
-    assert config.dataset_name == "arkitscenes-v2"
+    assert config.dataset_name == "dataforge-arkitscenes"
     assert config.num_segments == 2
     assert config.batch_size == 8
     assert config.builder == "cuda"

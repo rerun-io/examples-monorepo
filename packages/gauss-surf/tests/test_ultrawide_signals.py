@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 import torch
-from arkitscenes_download.ingest.paths import FRAME_SELECTION_ULTRAWIDE
+from arkitscenes_download.paths import FRAME_SELECTION_ULTRAWIDE
 from jaxtyping import Float32, UInt8
 from monopriors.models.moge_v2 import MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
@@ -50,7 +50,7 @@ def test_unmigrated_apple_distortion_requires_calibration_reingest() -> None:
         DISTORTION_COEFFICIENTS_COLUMN: [[float(index) for index in range(8)]],
     }
 
-    with pytest.raises(SystemExit, match="arkitscenes-download-ingest.*gauss-surf-register-segment"):
+    with pytest.raises(SystemExit, match="dataforge-convert arkitscenes.*gauss-surf-register-segment"):
         brown_conrady_coefficients(static_row, video_id="47115416")
 
 
@@ -61,7 +61,7 @@ def test_brown_conrady_distortion_requires_fourteen_coefficients() -> None:
         DISTORTION_COEFFICIENTS_COLUMN: [[float(index) for index in range(8)]],
     }
 
-    with pytest.raises(SystemExit, match="arkitscenes-download-ingest.*gauss-surf-register-segment"):
+    with pytest.raises(SystemExit, match="dataforge-convert arkitscenes.*gauss-surf-register-segment"):
         brown_conrady_coefficients(static_row, video_id="47115416")
 
 
@@ -72,7 +72,7 @@ def test_distortion_reader_rejects_an_unrecognized_model_label() -> None:
         DISTORTION_COEFFICIENTS_COLUMN: [[float(index) for index in range(14)]],
     }
 
-    with pytest.raises(SystemExit, match="mystery_model.*arkitscenes-download-ingest"):
+    with pytest.raises(SystemExit, match="mystery_model.*dataforge-convert arkitscenes"):
         brown_conrady_coefficients(static_row, video_id="47115416")
 
 

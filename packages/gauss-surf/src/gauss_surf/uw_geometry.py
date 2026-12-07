@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import open3d as o3d
 import pyarrow as pa
-from arkitscenes_download.ingest.paths import TIMELINE
+from arkitscenes_download.paths import TIMELINE
 from jaxtyping import Float32, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation

@@ -2,7 +2,7 @@
 
 Helpers shared with the catalog-dataloader tool are covered by
 ``test_prompt_da_arkitscenes.py``; timeline helpers live in
-``arkitscenes-download``'s ``test_ingest_clock.py``.
+dataforge's ``test_arkitscenes_clock.py``.
 """
 
 from pathlib import Path
@@ -15,11 +15,13 @@ pytest.importorskip("pyarrow", reason="ARKitScenes catalog deps live in the prom
 pytest.importorskip("rerun.catalog", reason="ARKitScenes catalog deps live in the prompt-da-stream envs")
 pytest.importorskip("imagecodecs", reason="ARKitScenes ingest deps live in the prompt-da-stream envs")
 pytest.importorskip("torchcodec", reason="raw video decode deps live in the prompt-da-stream envs")
-pytest.importorskip("arkitscenes_download", reason="ARKitScenes ingest deps live in the prompt-da-stream envs")
+pytest.importorskip("arkitscenes_download", reason="ARKitScenes catalog deps live in the prompt-da-stream envs")
+pytest.importorskip("dataforge", reason="the raw .mov decoders moved to dataforge, which the prompt-da-stream envs do not install yet")
 
 from rerun_prompt_da.apis.arkitscenes_shared import segments_to_process  # noqa: E402
 from rerun_prompt_da.apis.prompt_da_arkitscenes_raw import (  # noqa: E402
     nearest_timestamped_path,
+    raw_mov_path,
     raw_sequence_dir,
     rotate_depth_for_catalog,
 )
@@ -32,6 +34,16 @@ def test_nearest_timestamped_path_enforces_pairing_tolerance() -> None:
     assert nearest_timestamped_path(paths, 1.0121, tolerance_s=0.002) is None
     assert nearest_timestamped_path(paths, 1.016, tolerance_s=None) == paths[2]
     assert nearest_timestamped_path([], 1.0, tolerance_s=None) is None
+
+
+def test_a_catalog_segment_id_finds_apples_folder_and_mov(tmp_path: Path) -> None:
+    """``arkitscenes__42899799`` reads ``Validation/42899799/42899799.mov``; the recording keeps the catalog id."""
+    folder: Path = tmp_path / "Validation" / "42899799"
+    folder.mkdir(parents=True)
+    (folder / "42899799.mov").touch()
+    sequence_dir = raw_sequence_dir(tmp_path, "arkitscenes__42899799")
+    assert sequence_dir == folder
+    assert raw_mov_path(sequence_dir).is_file()
 
 
 def test_process_all_skips_existing_layer_and_missing_raw_data(tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ import pyarrow as pa
 from jaxtyping import Bool, Int64, Shaped
 from numpy import ndarray
 
-from arkitscenes_download.ingest.paths import TIMELINE
+from arkitscenes_download.paths import TIMELINE
 
 TimedeltaNs: TypeAlias = Shaped[ndarray, " n"]
 """One-dimensional ``timedelta64[ns]`` timestamps."""

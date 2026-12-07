@@ -15,7 +15,7 @@ from warnings import warn
 import numpy as np
 import pyarrow as pa
 import torch
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
     CONFIDENCE,
     DEPTH,
     DEPTH_PROMPTDA,
@@ -24,7 +24,7 @@ from arkitscenes_download.ingest.paths import (
     TIMELINE,
     VIDEO_WIDE,
 )
-from arkitscenes_download.ingest.timestamps import match_exact_timestamps, table_timestamps
+from arkitscenes_download.timestamps import match_exact_timestamps, table_timestamps
 from datafusion import col
 from jaxtyping import Bool, Int64, Shaped, UInt8
 from numpy import ndarray

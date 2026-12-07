@@ -661,10 +661,10 @@ description = "Run the gradio app in dev mode"
 platforms = ["linux-64"]
 
 [feature.prompt-da-stream.dependencies]
-# arkitscenes_download and the depth PNG writers here use depth_png (packages/depth-png).
+# The depth PNG writers here use depth_png (packages/depth-png).
 depth-png = { path = "packages/depth-png" }
 imagecodecs = ">=2024.9.22"
-# arkitscenes_download.ingest imports these at package load.
+# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
 trimesh = "*"
 pillow = "*"
 av = ">=18"
@@ -672,9 +672,8 @@ av = ">=18"
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 
-# Listed before prompt-da in its environments, so this (empty) value wins and the raw decoder is typechecked here.
-[feature.prompt-da-stream.activation.env]
-PYREFLY_EXTRA_ARGS = ""
+# The raw-.mov tool imports its decoders from dataforge, which these envs do not install yet: prompt-da's exclusion of it
+# applies here too (re-enable with `PYREFLY_EXTRA_ARGS = ""` once dataforge is a dependency).
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes]
 cmd = "python tools/catalog_promptda.py"
@@ -686,7 +685,7 @@ description = "Run PromptDA over ARKitScenes catalog segments and stream the res
 cmd = "python tools/prompt_da_arkitscenes.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1", OMP_WAIT_POLICY = "PASSIVE", KMP_BLOCKTIME = "0" }
-description = "Ingest: run PromptDA over local ARKitScenes segments with NVDEC and register the promptda layer — writes an RRD, shows nothing (needs arkitscenes-download-serve running)"
+description = "Ingest: run PromptDA over local ARKitScenes segments with NVDEC and register the promptda layer — writes an RRD, shows nothing (needs dataforge-serve running)"
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes-chosen]
 cmd = "python tools/prompt_da_chosen.py"
@@ -698,7 +697,7 @@ description = "Ingest: run PromptDA only at frame selection's chosen wide frames
 cmd = "python tools/prompt_da_arkitscenes_raw.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs arkitscenes-download-serve running)"
+description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs dataforge-serve running, and dataforge in this env: not yet)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # zipdepth — training / eval / export for ZipDepth; the network is vendored in
@@ -755,7 +754,7 @@ description = "Export, build, parity-check, and benchmark static-batch fp16 ZipD
 platforms = ["linux-64"]
 
 [feature.zipdepth-catalog.dependencies]
-# arkitscenes_download.ingest imports these at package load.
+# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
 imagecodecs = ">=2024.9.22"
 depth-png = { path = "packages/depth-png" }
 trimesh = "*"
@@ -3188,20 +3187,21 @@ depends-on = ["mvs-download-depth-model"]
 description = "Predict metric depth for catalog segments and log it to Rerun"
 
 
-# ─── arkitscenes-download (ARKitScenes → layered Rerun recordings) ──────────
-# linux-64 only: the video transcode prefers av1_nvenc with a libsvtav1 CPU fallback.
+# ─── arkitscenes-download (CA-1M laser GT for the dataforge arkitscenes dataset) ──
+# The ingest moved to dataforge (dataforge-download/convert/register arkitscenes). What stays: the CA-1M tool, the GT-clean
+# sub-dataset, and the layer contract prompt-da / gauss-surf / zipdepth import. The dependencies predate the move
+# (the code left uses pillow, curl and simplecv); trim them, and modal, at the next re-lock.
 [feature.arkitscenes-download]
 platforms = ["linux-64"]
 
 [feature.arkitscenes-download.dependencies]
 python = "3.12.*"
-# Depth PNG encode/decode (Up filter, Rust): packages/depth-png.
 depth-png = { path = "packages/depth-png" }
-ffmpeg = "*"  # ingest/mov.py and the modal jobs run the FFmpeg CLI (av1_nvenc)
+ffmpeg = "*"
 imagecodecs = ">=2024.9.22"
 trimesh = "*"
-pillow = "*"
-curl = "*"
+pillow = "*"  # CA-1M depth PNGs
+curl = "*"  # CA-1M downloads
 rich = "*"
 
 [feature.arkitscenes-download.pypi-dependencies]
@@ -3211,48 +3211,16 @@ modal = ">=1.0"
 
 [feature.arkitscenes-download.activation.env]
 PACKAGE_DIR = "packages/arkitscenes-download"
-# Modal's decorated-function stubs (ParamSpec) and the container-only boto3
-# import are unavoidable false positives; baseline them.
-PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-sample]
-cmd = "python tools/apps/download.py --download-dir data --num-random 5 --seed 42 --no-include-point-clouds"
-cwd = "packages/arkitscenes-download"
-description = "Download a 5-sequence ARKitScenes sample (mov + depth + calibration, no point clouds)"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-ingest]
-cmd = "python tools/apps/ingest_batch.py --workers 2"
-cwd = "packages/arkitscenes-download"
-depends-on = ["arkitscenes-download-sample"]
-description = "Ingest every downloaded sequence into layered .rrd files under data/rrd/"
 
 [feature.arkitscenes-download.tasks.arkitscenes-download-ca1m]
 cmd = "python tools/apps/ca1m_ingest.py"
 cwd = "packages/arkitscenes-download"
-description = "Ingest CA-1M laser GT into stackable gt_poses and gt_depth layer RRDs"
+description = "Ingest CA-1M laser GT into the gt_poses and gt_depth layers that stack on the dataforge arkitscenes base layer (--output, --dataset-root)"
 
 [feature.arkitscenes-download.tasks.arkitscenes-download-gt-subdataset]
 cmd = "python tools/apps/make_gt_subdataset.py"
 cwd = "packages/arkitscenes-download"
-description = "Create the GT-clean sub-dataset (laser GT present, bounded interior gaps) on the local catalog"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-serve]
-# Rerun keeps one handle open per registered RRD. One full corpus has
-# 5015 segments * 8 layers = 40120 RRDs, so 65536 cannot hold two corpora.
-cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51235'"
-cwd = "packages/arkitscenes-download"
-description = "Serve a Rerun catalog for registered ARKitScenes recordings"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-register]
-cmd = "python tools/apps/register_catalog.py --rrd-dir data/rrd"
-cwd = "packages/arkitscenes-download"
-env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Register ingested layer .rrds into the catalog on :51235"
-
-[feature.arkitscenes-download.tasks.arkitscenes-download-view]
-cmd = "rerun rerun+http://127.0.0.1:51235"
-cwd = "packages/arkitscenes-download"
-description = "Open the native Rerun viewer on the local catalog"
+description = "Create the GT-clean sub-dataset of dataforge-arkitscenes (laser GT present, bounded interior gaps) on the local catalog"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # gauss-surf — GausSurf splat pipeline over ARKitScenes catalog segments
@@ -3264,14 +3232,14 @@ description = "Open the native Rerun viewer on the local catalog"
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.gauss-surf.dependencies]
-# arkitscenes_download and the depth PNG writers here use depth_png (packages/depth-png).
+# The depth PNG writers here use depth_png (packages/depth-png).
 depth-png = { path = "packages/depth-png" }
 # Pinned to match the pyrefly site-package-path registration (python3.12).
 python = "3.12.*"
 # Open3D RaycastingScene renders ultrawide depth from the PromptDA TSDF mesh.
 open3d = ">=0.19.0,<0.20"
 imagecodecs = ">=2024.9.22"
-# arkitscenes_download.ingest imports these at package load.
+# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
 trimesh = "*"
 pillow = "*"
 av = ">=18"
@@ -3336,7 +3304,7 @@ description = "Write the depth-only ultrawide_depth layer RRDs for one shard of 
 cmd = "python tools/apps/register_segment.py"
 cwd = "packages/gauss-surf"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Reseed one ARKitScenes segment and the v2 blueprints on the development catalog"
+description = "Reseed one dataforge ARKitScenes segment (--video-id arkitscenes__<id> --dataset-root <dataforge output root>) on the development catalog"
 
 [feature.gauss-surf.tasks.gauss-surf-train-gsplat]
 cmd = "python tools/apps/train_gsplat.py"
@@ -3507,7 +3475,7 @@ cwd = "packages/dataforge"
 description = "Prepare DataForge's calibrated RoboCap scene and live blueprint for the Rust recorder"
 
 [feature.dataforge.tasks.dataforge-serve]
-# One open fd per registered rrd; the default 1024 overflows fast (see arkitscenes-download-serve).
+# One open fd per registered rrd; the default 1024 overflows fast (AGENTS.md, "OSS catalog file-descriptor limits").
 cmd = "bash -c 'ulimit -n 524288 && exec rerun server --port 51235'"
 cwd = "packages/dataforge"
 description = "Start the local in-memory Rerun catalog on :51235 (own shell; keep running to register/view)"

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from arkitscenes_download.ingest.layer_batch import run_layer_batch, segment_ids_from_selection
+from arkitscenes_download.layer_batch import run_layer_batch, segment_ids_from_selection
 
 
 def test_run_layer_batch_skips_generation_but_still_registers_existing(tmp_path: Path) -> None:
