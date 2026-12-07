@@ -11,14 +11,14 @@ import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
 
 import av
 import numpy as np
-from jaxtyping import Bool, Float64
+import rerun as rr
+from jaxtyping import Float64
+from rerun.experimental import Mp4Reader
 
 TRANSCODE_DIR: Path = Path("/tmp/arkit_spike")
-VIDEO_BATCH_SIZE: int = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +37,8 @@ class VideoSamples:
     """Preparing ffmpeg version."""
     transcode_seconds: float
     """Wall time spent preparing and verifying this track."""
+    frame_pts_s: Float64[np.ndarray, "n"]
+    """Source-track presentation time of each encoded frame, in seconds, in sample order."""
 
 
 def resolve_ffmpeg() -> Path:
@@ -46,18 +48,6 @@ def resolve_ffmpeg() -> Path:
     if executable is None:
         raise FileNotFoundError("ffmpeg is required; run in the Pixi viz environment or set FFMPEG_PATH")
     return Path(executable)
-
-
-@dataclass(frozen=True, slots=True)
-class VideoPacketSamples:
-    """Frame-aligned raw AV1 packet samples for a Rerun VideoStream."""
-
-    timestamps: Float64[np.ndarray, "n"]
-    """Presentation timestamps in seconds on the prepared track clock."""
-    payloads: list[bytes]
-    """One raw AV1 packet per frame."""
-    is_keyframes: Bool[np.ndarray, "n"]
-    """Whether each access unit starts an independently decodable frame."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,37 +92,6 @@ def demux_metadata_streams(path: Path, indices: tuple[int, ...]) -> dict[int, li
     return packets
 
 
-def iter_video_samples(video: VideoSamples, batch_size: int = VIDEO_BATCH_SIZE):
-    """Yield bounded batches of ordered frame-sized raw AV1 packets."""
-    timestamps: list[float] = []
-    payloads: list[bytes] = []
-    is_keyframes: list[bool] = []
-    # Disable MOV edit-list application so a negative pre-roll sample remains a
-    # distinct access unit instead of being hidden from the packet stream.
-    sample_count: int = 0
-    with av.open(str(video.path), options={"advanced_editlist": "0"}) as container:
-        stream: av.video.stream.VideoStream = container.streams.video[0]
-        expected_sample_count: int = stream.frames
-        for packet in container.demux(stream):
-            if packet.size == 0:
-                continue
-            if packet.pts is None or packet.dts is None or packet.time_base is None:
-                raise ValueError("prepared video packet has no usable timestamp")
-            if packet.pts != packet.dts:
-                raise ValueError("prepared VideoStream packet contains a B-frame")
-            timestamps.append(float(packet.pts * packet.time_base))
-            payloads.append(bytes(packet))
-            is_keyframes.append(bool(packet.is_keyframe))
-            sample_count += 1
-            if len(timestamps) == batch_size:
-                yield VideoPacketSamples(np.asarray(timestamps, dtype=np.float64), payloads, np.asarray(is_keyframes, dtype=np.bool_))
-                timestamps, payloads, is_keyframes = [], [], []
-        if timestamps:
-            yield VideoPacketSamples(np.asarray(timestamps, dtype=np.float64), payloads, np.asarray(is_keyframes, dtype=np.bool_))
-        if expected_sample_count and sample_count != expected_sample_count:
-            raise ValueError(f"prepared track declared {expected_sample_count} frames but demuxed {sample_count} samples")
-
-
 def track_packet_times(path: Path, stream_index: int) -> Float64[np.ndarray, "n"]:
     """Sorted presentation times in seconds for one source video track."""
     return np.asarray([float(timestamp) for timestamp in _packet_pts(path, stream_index)], dtype=np.float64)
@@ -149,65 +108,22 @@ def _packet_pts(path: Path, stream_index: int = 0) -> list[Fraction]:
     return sorted(timestamps)
 
 
-def _verify_transcode(source_pts: list[Fraction], output_path: Path) -> None:
-    """Reject a transcode unless its codec, frames, timing, and order match."""
-    output_pts: list[Fraction] = _packet_pts(output_path)
-    with av.open(str(output_path)) as container:
-        stream: av.video.stream.VideoStream = container.streams.video[0]
-        if stream.frames != len(source_pts):
-            raise ValueError(f"transcode frame count changed: {len(source_pts)} -> {stream.frames}")
-        # A negative pre-roll sample may be hidden by the MP4 edit list while still
-        # contributing to the declared frame count; tracks starting at zero retain all PTS.
-        expected_pts: list[Fraction] = source_pts[1:] if source_pts[0] < 0 else source_pts
-        if output_pts != expected_pts:
-            raise ValueError("transcode did not preserve the source PTS sequence exactly")
-        if stream.codec_context.codec.id != av.Codec("av1", "r").id:
-            raise ValueError(f"transcode codec is {stream.codec_context.name!r}, expected AV1")
-        for packet in container.demux(stream):
-            if packet.size != 0 and packet.pts != packet.dts:
-                raise ValueError("transcode still contains reordered packets")
+def _encoded_frame_pts(source_pts: list[Fraction], encoded_path: Path) -> Float64[np.ndarray, "n"]:
+    """Check an encoded track against its source and return the source time of each encoded frame.
 
-
-def _restore_source_pts(encoded_path: Path, source_pts: list[Fraction], output_path: Path) -> None:
-    """Remux encoded frames onto the source track's exact presentation grid."""
-    with av.open(str(encoded_path)) as input_container, av.open(str(output_path), mode="w", format="mp4") as output_container:
-        input_stream: av.video.stream.VideoStream = input_container.streams.video[0]
-        # PyAV exposes the AV1 decoder as libdav1d, which cannot be used as an
-        # output template. Select the AV1 encoder context only to construct the
-        # mux stream; packets and codec configuration remain stream copies.
-        output_stream: av.video.stream.VideoStream = cast(av.video.stream.VideoStream, output_container.add_stream("av1"))
-        output_stream.codec_context.extradata = input_stream.codec_context.extradata
-        output_stream.codec_context.width = input_stream.codec_context.width
-        output_stream.codec_context.height = input_stream.codec_context.height
-        output_stream.time_base = Fraction(1, 16_800)
-        packet_index: int = 0
-        for packet in input_container.demux(input_stream):
-            if packet.size == 0:
-                continue
-            if packet_index == 0 and input_stream.frames == len(source_pts) - 1:
-                duplicate: av.Packet = av.Packet(bytes(packet))
-                first_pts_ticks: Fraction = source_pts[0] / output_stream.time_base
-                if first_pts_ticks.denominator != 1:
-                    raise ValueError("source PTS is not representable on the MOV time base")
-                duplicate.pts = int(first_pts_ticks)
-                duplicate.dts = int(first_pts_ticks)
-                duplicate.time_base = output_stream.time_base
-                duplicate.stream = output_stream
-                output_container.mux(duplicate)
-                packet_index += 1
-            if packet_index >= len(source_pts):
-                raise ValueError("transcode produced more frames than the source")
-            pts_ticks: Fraction = source_pts[packet_index] / output_stream.time_base
-            if pts_ticks.denominator != 1:
-                raise ValueError("source PTS is not representable on the MOV time base")
-            packet.pts = int(pts_ticks)
-            packet.dts = int(pts_ticks)
-            packet.time_base = output_stream.time_base
-            packet.stream = output_stream
-            output_container.mux(packet)
-            packet_index += 1
-        if packet_index != len(source_pts):
-            raise ValueError(f"transcode frame count changed: {len(source_pts)} -> {packet_index}")
+    Rerun's ``Mp4Reader.info()`` reads the container only. The encode must be AV1 without reordered frames (a
+    ``VideoStream`` cannot carry them, and the reader would silently re-encode) and hold one sample per source frame:
+    ``-fps_mode passthrough`` neither drops nor duplicates, so sample ``i`` shows source frame ``i``. The encoder's own
+    timestamps are not used: it rounds them onto its time base, up to half a frame off on the 60 fps wide track.
+    """
+    info = Mp4Reader(encoded_path).info()
+    if info.codec != rr.VideoCodec.AV1:
+        raise ValueError(f"transcode codec is {info.codec}, expected AV1")
+    if info.has_b_frames:
+        raise ValueError("transcode still contains reordered frames")
+    if info.num_frames != len(source_pts):
+        raise ValueError(f"transcode frame count changed: {len(source_pts)} -> {info.num_frames}")
+    return np.asarray([float(pts) for pts in source_pts], dtype=np.float64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,10 +181,18 @@ def ffmpeg_cuda_filters(ffmpeg_path: Path) -> frozenset[str] | None:
     return parse_cuda_filters(hwaccels, filters)
 
 
-def _transcode_av1(path: Path, stream_index: int, quarter_turns: int = 0, drop_leading: int = 0) -> tuple[Path, str, str, str]:
-    """Transcode one video track to calibrated AV1 settings, dropping leading frames."""
+def _transcode_av1(
+    path: Path, stream_index: int, quarter_turns: int = 0, drop_leading: int = 0
+) -> tuple[Path, str, str, str, Float64[np.ndarray, "n"]]:
+    """Transcode one video track to calibrated AV1 settings, dropping leading frames; also return each frame's source time."""
     TRANSCODE_DIR.mkdir(parents=True, exist_ok=True)
-    source_pts: list[Fraction] = _packet_pts(path, stream_index)[drop_leading:]
+    all_pts: list[Fraction] = _packet_pts(path, stream_index)
+    # The MOV edit list hides negative-PTS pre-roll samples from the decoder, so ``drop_leading`` (counted over all
+    # packets) covers them first; the select filter counts decoded frames and drops only the rest.
+    hidden: int = sum(1 for pts in all_pts if pts < 0)
+    first_kept: int = max(drop_leading, hidden)
+    decoded_drop: int = first_kept - hidden
+    source_pts: list[Fraction] = all_pts[first_kept:]
     if not source_pts:
         raise ValueError(f"dropping {drop_leading} leading frames leaves track {stream_index} empty")
     nvenc: list[str] = ["-c:v", "av1_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "30"]
@@ -277,8 +201,8 @@ def _transcode_av1(path: Path, stream_index: int, quarter_turns: int = 0, drop_l
     version: str = subprocess.run([str(ffmpeg_path), "-version"], check=True, capture_output=True, text=True).stdout.splitlines()[0]
     stat = path.stat()
     errors: list[str] = []
-    cpu_chain: DecodeChain = cpu_decode_chain(quarter_turns, drop_leading)
-    cuda_chain: DecodeChain | None = cuda_decode_chain(quarter_turns, drop_leading, ffmpeg_cuda_filters(ffmpeg_path))
+    cpu_chain: DecodeChain = cpu_decode_chain(quarter_turns, decoded_drop)
+    cuda_chain: DecodeChain | None = cuda_decode_chain(quarter_turns, decoded_drop, ffmpeg_cuda_filters(ffmpeg_path))
     # NVDEC + transpose_cuda gives av1_nvenc the same pixels as the CPU chain
     # (byte-identical AV1 on a real MOV), so the decode path is not part of the
     # settings or cache identity. Any failure on the GPU chain retries on the CPU.
@@ -286,19 +210,16 @@ def _transcode_av1(path: Path, stream_index: int, quarter_turns: int = 0, drop_l
     attempts += [("av1_nvenc", nvenc, cpu_chain), ("svt_av1", svt, cpu_chain)]
     for encoder_name, encoder, chain in attempts:
         settings: str = " ".join(encoder)
-        identity: str = f"{stat.st_size}:{stat.st_mtime_ns}:{stream_index}:{quarter_turns % 4}:{drop_leading}:{settings}"
+        identity: str = f"{stat.st_size}:{stat.st_mtime_ns}:{stream_index}:{quarter_turns % 4}:{decoded_drop}:{settings}"
         fingerprint: str = hashlib.sha256(identity.encode()).hexdigest()[:16]
         output_path: Path = TRANSCODE_DIR / f"{path.stem}_track_{stream_index}_rot{quarter_turns % 4}_{fingerprint}.mp4"
         if output_path.exists():
             try:
-                _verify_transcode(source_pts, output_path)
-                return output_path, encoder_name, settings, version
-            except (ValueError, av.FFmpegError):
+                return output_path, encoder_name, settings, version, _encoded_frame_pts(source_pts, output_path)
+            except (ValueError, RuntimeError):
                 output_path.unlink()
         with tempfile.NamedTemporaryFile(prefix=f"{output_path.stem}_encoded_", suffix=".mp4", dir=TRANSCODE_DIR, delete=False) as encoded_file:
             encoded_path: Path = Path(encoded_file.name)
-        with tempfile.NamedTemporaryFile(prefix=f"{output_path.stem}_restored_", suffix=".mp4", dir=TRANSCODE_DIR, delete=False) as restored_file:
-            restored_path: Path = Path(restored_file.name)
         command: list[str] = [
             str(ffmpeg_path),
             "-y",
@@ -326,14 +247,12 @@ def _transcode_av1(path: Path, stream_index: int, quarter_turns: int = 0, drop_l
                 errors.append(str(error))
                 continue
             if result.returncode == 0:
-                _restore_source_pts(encoded_path, source_pts, restored_path)
-                _verify_transcode(source_pts, restored_path)
-                restored_path.replace(output_path)
-                return output_path, encoder_name, settings, version
+                frame_pts_s: Float64[np.ndarray, "n"] = _encoded_frame_pts(source_pts, encoded_path)
+                encoded_path.replace(output_path)
+                return output_path, encoder_name, settings, version, frame_pts_s
             errors.append(result.stderr[-2000:])
         finally:
             encoded_path.unlink(missing_ok=True)
-            restored_path.unlink(missing_ok=True)
     raise RuntimeError("every AV1 transcode attempt failed:\n" + "\n".join(errors))
 
 
@@ -342,6 +261,6 @@ def prepare_video_track(
 ) -> VideoSamples:
     """Prepare one track by always transcoding it to AV1."""
     started: float = time.perf_counter()
-    transcode_path, encoder, settings, version = _transcode_av1(path, stream_index, quarter_turns, drop_leading)
+    transcode_path, encoder, settings, version, frame_pts_s = _transcode_av1(path, stream_index, quarter_turns, drop_leading)
     elapsed: float = time.perf_counter() - started
-    return VideoSamples(transcode_path, not keep_transcode_cache, encoder, settings, version, elapsed)
+    return VideoSamples(transcode_path, not keep_transcode_cache, encoder, settings, version, elapsed, frame_pts_s)

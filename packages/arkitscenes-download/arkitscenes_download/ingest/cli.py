@@ -6,7 +6,9 @@ they are frame-agnostic scalar channels, not spatial vector archetypes.
 """
 
 import csv
+import os
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,8 +18,11 @@ from typing import Any
 
 import depth_png
 import numpy as np
+import pyarrow as pa
 import rerun as rr
 from PIL import Image
+from rerun.chunk import Chunk, ChunkStore, LazyChunkStream, OptimizationProfile
+from rerun.experimental import Mp4Reader
 from rich.console import Console
 from rich.progress import Progress, TaskID
 from scipy.spatial.transform import Rotation
@@ -36,7 +41,7 @@ from arkitscenes_download.ingest.clock import (
     shared_epoch,
 )
 from arkitscenes_download.ingest.depth import ArkitDepthConfidence, sorted_timestamped_paths
-from arkitscenes_download.ingest.distortion import OpenCVRationalFit, opencv_rational_from_apple
+from arkitscenes_download.ingest.distortion import OpenCVRationalFit, focal_scaled_coefficients, opencv_rational_from_apple
 from arkitscenes_download.ingest.gt import ArkitMeshSummary, log_arkit_mesh, log_gt_boxes
 from arkitscenes_download.ingest.imu import ImuSamples, decode_imu
 from arkitscenes_download.ingest.metadata import (
@@ -49,10 +54,8 @@ from arkitscenes_download.ingest.metadata import (
 )
 from arkitscenes_download.ingest.mov import (
     MetadataPacket,
-    VideoPacketSamples,
     VideoSamples,
     demux_metadata_streams,
-    iter_video_samples,
     prepare_video_track,
     track_packet_times,
 )
@@ -149,30 +152,54 @@ def _log_intrinsics(recording: rr.RecordingStream, path: str, intrinsics: Intrin
     _send_columns(recording, path, timestamps, rr.Pinhole.columns(image_from_camera=intrinsics.matrices[keep], resolution=resolutions), epoch)
 
 
-def _log_video(recording: rr.RecordingStream, path: str, video: VideoSamples, clock_offset: float, epoch: float, description: str) -> np.ndarray:
-    """Log one prepared track in bounded raw AV1 packet batches."""
-    timestamp_batches: list[np.ndarray] = []
-    recording.log(path, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)
-    recording.log(path, rr.AnyValues(encoder=video.encoder, encoder_settings=video.settings, ffmpeg_version=video.ffmpeg_version), static=True)
-    first_batch: bool = True
+def _write_video_layer(output_path: Path, recording_id: str, entity_path: str, video: VideoSamples, frame_times_s: np.ndarray, epoch: float) -> None:
+    """Write one video layer: Rerun's Mp4Reader reads the encoded track, a retag moves each sample onto the capture clock.
+
+    Sample ``i`` (the reader emits them in presentation order) goes to ``frame_times_s[i] - epoch``, converted to
+    nanoseconds exactly as ``send_columns`` converts the other layers' times. The reader's sparse keyframe marker
+    follows the sample it marks. The layer is written ``OBJECT_STORE``-optimized and replaces ``output_path`` atomically.
+    """
+    capture_ns: pa.Array = rr.TimeColumn(TIMELINE, duration=frame_times_s - epoch).as_arrow_array()
+    cursor: int = 0
+    capture_by_pts: dict[int, int] = {}
+
+    def retag(chunk: Chunk) -> Chunk:
+        nonlocal cursor
+        if chunk.is_static:  # the codec chunk carries no timeline
+            return chunk
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        index: int = batch.schema.get_field_index(TIMELINE)
+        old_field: pa.Field = batch.schema.field(index)
+        pts: list[int] = batch.column(index).cast(pa.int64()).to_pylist()
+        if "VideoStream:sample" in batch.schema.names:
+            if cursor + chunk.num_rows > len(capture_ns):
+                raise ValueError(f"{video.path.name} has more samples than its {len(capture_ns)} capture times")
+            times: pa.Array = capture_ns.slice(cursor, chunk.num_rows)
+            capture_by_pts.update(zip(pts, times.cast(pa.int64()).to_pylist(), strict=True))
+            cursor += chunk.num_rows
+        else:  # the keyframe marker, emitted after every sample chunk
+            times = pa.array([capture_by_pts[value] for value in pts], type=pa.int64()).cast(old_field.type)
+        # Keep the field metadata: without rerun:kind=index the chunk silently turns static.
+        new_field: pa.Field = pa.field(old_field.name, times.type, nullable=old_field.nullable, metadata=old_field.metadata)
+        return Chunk.from_record_batch(batch.set_column(index, new_field, times))[0]
+
+    samples: LazyChunkStream = Mp4Reader(video.path, entity_path=entity_path, timeline_name=TIMELINE).stream().map(retag)
+    provenance: Chunk = Chunk.from_columns(
+        entity_path,
+        indexes=[],
+        columns=rr.AnyValues.columns(encoder=[video.encoder], encoder_settings=[video.settings], ffmpeg_version=[video.ffmpeg_version]),
+    )
+    store: ChunkStore = LazyChunkStream.merge(samples, LazyChunkStream.from_iter([provenance])).collect(optimize=OptimizationProfile.OBJECT_STORE)
+    if cursor != len(capture_ns):
+        raise ValueError(f"{video.path.name} has {cursor} samples for {len(capture_ns)} capture times")
+    descriptor, temp_name = tempfile.mkstemp(dir=output_path.parent, suffix=".rrd.tmp")
+    os.close(descriptor)
     try:
-        with Progress(console=CONSOLE, transient=True) as progress:
-            task_id: TaskID = progress.add_task(description, total=None)
-            for samples in iter_video_samples(video):
-                aligned: np.ndarray = samples.timestamps + clock_offset
-                if first_batch:
-                    aligned = clamped_to_epoch(aligned, epoch)
-                    first_batch = False
-                samples = VideoPacketSamples(aligned, samples.payloads, samples.is_keyframes)
-                if len(samples.timestamps) > 1 and not np.all(np.diff(samples.timestamps) > 0.0):
-                    raise ValueError("clock-aligned VideoStream timestamps are not strictly increasing")
-                _send_columns(recording, path, samples.timestamps, rr.VideoStream.columns(sample=samples.payloads, is_keyframe=samples.is_keyframes), epoch)  # pyrefly: ignore  # bad-argument-type
-                timestamp_batches.append(samples.timestamps)
-                progress.advance(task_id, len(samples.timestamps))
+        store.write_rrd(temp_name, application_id="arkitscenes", recording_id=recording_id)
+        os.chmod(temp_name, 0o644)  # mkstemp temps are 0600; NFS mounts and the catalog server need world-readable files
+        os.replace(temp_name, output_path)
     finally:
-        if video.delete_after_use:
-            video.path.unlink(missing_ok=True)
-    return np.concatenate(timestamp_batches)
+        Path(temp_name).unlink(missing_ok=True)
 
 
 def _log_sky_angles(recording: rr.RecordingStream, path: str, timestamps: np.ndarray, angles: np.ndarray, epoch: float) -> None:
@@ -294,9 +321,15 @@ def _log_distortions(
     recording: rr.RecordingStream,
     distortions: list[CameraDistortion],
     pinhole_intrinsics_by_camera: dict[str, SimpleCVIntrinsics],
+    intrinsics_by_camera: dict[str, Intrinsics],
     quarter_turns: int,
+    epoch: float,
 ) -> None:
-    """Log a standard fit and the framing metadata needed by rectification."""
+    """Log a standard fit and the framing metadata needed by rectification.
+
+    The fit is made at the first logged pinhole. A camera whose focal length moves with focus (the wide one) gets the
+    fit rescaled per pinhole row, because Apple's field stays fixed in pixels; one with a fixed focal length stays static.
+    """
     camera_paths: dict[str, str] = {
         "wide": PINHOLE_WIDE,
         "ultrawide": PINHOLE_ULTRAWIDE,
@@ -323,11 +356,21 @@ def _log_distortions(
         standard_components: RerunCameraDistortion | None = PinholeWithDistortion.from_camera(camera).distortion
         if standard_components is None:
             raise AssertionError("Brown-Conrady fit did not produce Rerun distortion components")
-        recording.log(
-            path,
-            standard_components,
-            static=True,
-        )
+        intrinsics: Intrinsics = intrinsics_by_camera[distortion.camera_name]
+        keep: np.ndarray = intrinsics.timestamps >= epoch
+        focal_n: np.ndarray = intrinsics.matrices[keep, 0, 0]
+        focal_ratio_n: np.ndarray = focal_n / focal_n[0]  # the fit is made at the first logged pinhole
+        if np.ptp(focal_ratio_n) == 0.0:
+            recording.log(path, standard_components, static=True)
+        else:
+            model_batch, coefficients_batch = standard_components.as_component_batches()[:2]
+            recording.log(path, [model_batch], static=True)
+            coefficient_rows: np.ndarray = focal_scaled_coefficients(standard_components.coefficients, focal_ratio_n)
+            # One list-valued instance per row: the same Arrow type as the static form (AnyBatchValue.column would flatten it).
+            descriptor: rr.ComponentDescriptor = coefficients_batch.component_descriptor()
+            rows = rr.AnyBatchValue(descriptor, pa.array(coefficient_rows.tolist(), type=pa.list_(pa.float32())))
+            columns = rr.ComponentColumnList([rr.ComponentColumn(descriptor, rows)])
+            _send_columns(recording, path, clamped_to_epoch(intrinsics.timestamps[keep], epoch), columns, epoch)
         recording.log(
             path,
             rr.AnyValues(
@@ -421,27 +464,20 @@ def ingest_sequence(config: Config) -> Path:
     ultrawide_video: VideoSamples = prepare_video_track(mov_path, 2, quarter_turns, config.keep_transcode_cache, drop_leading=ultrawide_drop)
     CONSOLE.print(f"Transcode {config.video_id} ultrawide: {ultrawide_video.transcode_seconds:.2f}s ({ultrawide_video.encoder})")
 
-    wide_path: Path = sequence_output / "video_wide.rrd"
-    with atomic_recording(wide_path, config.video_id, send_properties=False) as recording:
-        wide_video_timestamps: np.ndarray = _log_video(
-            recording,
-            VIDEO_WIDE,
-            wide_video,
-            alignment.offset_seconds,
-            epoch,
-            f"{config.video_id} video-wide",
-        )
-
-    ultrawide_path: Path = sequence_output / "video_ultrawide.rrd"
-    with atomic_recording(ultrawide_path, config.video_id, send_properties=False) as recording:
-        ultrawide_video_timestamps: np.ndarray = _log_video(
-            recording,
-            VIDEO_ULTRAWIDE,
-            ultrawide_video,
-            alignment.ultrawide_offset_seconds,
-            epoch,
-            f"{config.video_id} video-ultrawide",
-        )
+    # Each encoded frame's capture time: its source PTS on the shared clock, the first frame snapped onto the epoch.
+    wide_video_timestamps: np.ndarray = clamped_to_epoch(wide_video.frame_pts_s + alignment.offset_seconds, epoch)
+    ultrawide_video_timestamps: np.ndarray = clamped_to_epoch(ultrawide_video.frame_pts_s + alignment.ultrawide_offset_seconds, epoch)
+    for layer_name, entity_path, video, frame_times_s in (
+        ("video_wide", VIDEO_WIDE, wide_video, wide_video_timestamps),
+        ("video_ultrawide", VIDEO_ULTRAWIDE, ultrawide_video, ultrawide_video_timestamps),
+    ):
+        if not np.all(np.diff(frame_times_s) > 0.0):
+            raise ValueError(f"{layer_name}: clock-aligned frame times are not strictly increasing")
+        try:
+            _write_video_layer(sequence_output / f"{layer_name}.rrd", config.video_id, entity_path, video, frame_times_s, epoch)
+        finally:
+            if video.delete_after_use:
+                video.path.unlink(missing_ok=True)
 
     trajectory_unbaked = resample_trajectory(pose_trajectory_unbaked, wide_video_timestamps)
     trajectory: Trajectory = rotate_trajectory(trajectory_unbaked, quarter_turns)
@@ -481,7 +517,9 @@ def ingest_sequence(config: Config) -> Path:
         _log_sky_angles(recording, SKY_ANGLE_WIDE, trajectory.timestamps, sky_angles(trajectory.quaternion_xyzw), epoch)
         ultrawide_sky_angles: np.ndarray = interpolate_sky_angles(trajectory_sparse, ultrawide_video_timestamps)
         _log_sky_angles(recording, SKY_ANGLE_ULTRAWIDE, ultrawide_video_timestamps, ultrawide_sky_angles, epoch)
-        _log_distortions(recording, distortions, pinhole_intrinsics_by_camera, quarter_turns)
+        _log_distortions(
+            recording, distortions, pinhole_intrinsics_by_camera, {"wide": wide_intrinsics, "ultrawide": ultrawide_intrinsics}, quarter_turns, epoch
+        )
 
     confidence: list[Path] = sorted_timestamped_paths(sequence_dir / "confidence")
     depth_started: float = time.perf_counter()

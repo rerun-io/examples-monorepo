@@ -9,6 +9,29 @@ from numpy import ndarray
 from scipy.optimize import least_squares
 from simplecv.camera_parameters import BrownConradyDistortion
 
+FOCAL_POWERS_8: Float64[ndarray, "8"] = np.array([2.0, 4.0, 1.0, 1.0, 6.0, 2.0, 4.0, 6.0])
+"""Focal-ratio power of each OpenCV term ``k1 k2 p1 p2 k3 k4 k5 k6`` that keeps one pixel distortion field.
+
+OpenCV distorts normalized coordinates ``x = (u - cx) / f``, so a field fixed in pixels needs ``k_n * q**(2n)`` and
+``p * q`` when the focal length changes by ``q``.
+"""
+
+
+def focal_scaled_coefficients(coefficients_k: Float32[ndarray, "k"], focal_ratio_n: Float64[ndarray, "n"]) -> Float32[ndarray, "n k"]:
+    """Rescale a Brown-Conrady fit to other focal lengths with the same pixel field (Apple's field is fixed in pixels).
+
+    Args:
+        coefficients_k: OpenCV-ordered coefficients ``k1 k2 p1 p2 k3 k4 k5 k6`` and optionally the thin-prism and tilt
+            terms after them, which the Apple fit leaves at zero and this keeps unchanged.
+        focal_ratio_n: Each frame's focal length divided by the focal length the fit was made at.
+
+    Returns:
+        One coefficient row per focal ratio.
+    """
+    powers_k: Float64[ndarray, "k"] = np.zeros(len(coefficients_k))
+    powers_k[:8] = FOCAL_POWERS_8
+    return (coefficients_k[None, :] * focal_ratio_n[:, None] ** powers_k[None, :]).astype(np.float32)
+
 
 @dataclass(frozen=True, slots=True)
 class AppleRadialPolynomial:
@@ -239,9 +262,7 @@ def opencv_rational_from_apple(
     )
 
     ratio: float = float(K_native[0, 0]) / focal_fit_px
-    distortion_physical_8: Float64[ndarray, "8"] = distortion_fit_8 * np.array(
-        [ratio**2, ratio**4, ratio, ratio, ratio**6, ratio**2, ratio**4, ratio**6]
-    )
+    distortion_physical_8: Float64[ndarray, "8"] = distortion_fit_8 * ratio**FOCAL_POWERS_8
     distortion: BrownConradyDistortion = BrownConradyDistortion(
         k1=float(distortion_physical_8[0]),
         k2=float(distortion_physical_8[1]),
