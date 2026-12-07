@@ -1,0 +1,38 @@
+re_view_spatial: export the pickable-rect types for extension visualizers.
+
+What: `PickableTexturedRect`, `PickableRectSourceData` (were `pub(crate)`) and `SpatialViewVisualizerData` (`pub` in
+the private `visualizers` module) become public exports of `re_view_spatial`, beside `EntityDepthOffsets` and
+`TransformTreeContext`, which 0.44 already exports "for extensions".
+
+Why: the spatial views build their 2D hover tooltip (entity path, zoomed patch, Position, Depth, Val), click selection
+and scene bounds from the `SpatialViewVisualizerData` that each visualizer attaches to its output (looked up by type,
+so an extension visualizer takes part once it can name the type). The depth-video extension draws a `DepthVideoStream`
+like a depth image but could not attach that data, so hovering it showed nothing while a PNG `EncodedDepthImage` of the
+same codes showed the readout.
+
+Upstream: none. Drop when Rerun exports these types or ships `DepthVideoStream` itself.
+
+Proof: headless MCP hover on a 2D depth video (packages/depth-video-viewer README, "Hover depth readout"): no tooltip
+without the patch and the extension change; with both, the tooltip shows the same Position, Depth and Val as the PNG.
+
+diff --git a/crates/views/re_view_spatial/src/lib.rs b/crates/views/re_view_spatial/src/lib.rs
+index aa0113f..7436257 100644
+--- a/crates/views/re_view_spatial/src/lib.rs
++++ b/crates/views/re_view_spatial/src/lib.rs
+@@ -25,7 +25,7 @@ mod view_2d;
+ mod view_3d;
+ mod visualizers;
+ 
+-pub(crate) use pickable_textured_rect::{PickableRectSourceData, PickableTexturedRect};
++pub use pickable_textured_rect::{PickableRectSourceData, PickableTexturedRect};
+ pub(crate) use pinhole::Pinhole;
+ use re_sdk_types::blueprint::archetypes::Background;
+ use re_sdk_types::blueprint::components::BackgroundKind;
+@@ -39,6 +39,7 @@ pub use view_3d::SpatialView3D;
+ 
+ // Export some other types that are useful for extensions.
+ pub use contexts::{EntityDepthOffsets, TransformTreeContext};
++pub use visualizers::SpatialViewVisualizerData;
+ 
+ /// Whether a space is 2D or 3D.
+ /// Also used for subspaces, e.g. 2D pinhole subspace in 3D.
