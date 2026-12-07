@@ -12,10 +12,10 @@ from jaxtyping import Bool, Float32, Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from serde import coerce, serde
+from simplecv.depth_video import CODE_MAX
 
 from dataforge.archives import MemberReader
 from dataforge.clocks import frame_times
-from dataforge.depth_video import CODE_MAX
 from dataforge.hands import Side, coco133_from_coco_hands
 from dataforge.records import read_member
 

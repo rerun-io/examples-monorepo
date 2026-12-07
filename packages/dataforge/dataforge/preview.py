@@ -31,7 +31,7 @@ from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
 from simplecv.catalog_layers import atomic_write
 from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
 
-from dataforge import schema
+from dataforge import paths, schema
 from dataforge.video_encoding import encode_raw_to_ivf, resolve_ffmpeg
 from dataforge.writing import APPLICATION_ID, blueprint_views, view_rules
 
@@ -513,7 +513,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
                 yield framed.permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
 
     kept: Int64[ndarray, "k"] = t_ns[first:last]
-    encoded: list[bytes] = encode_raw_to_ivf(command, frames, count=len(kept), label=entity)
+    encoded: list[bytes] = encode_raw_to_ivf(command, frames, count=len(kept), label=entity, scratch=paths.work_root())
     return kept, encoded
 
 

@@ -9,7 +9,7 @@ import rerun as rr
 from jaxtyping import Float32, Int64, UInt16
 from numpy import ndarray
 
-from simplecv.depth_video import DepthVideo, depth_meters, iter_depth_codes, luma_codes, read_depth_video
+from simplecv.depth_video import DepthVideo, depth_codes_at, depth_meters, iter_depth_codes, luma_codes, read_depth_video
 from simplecv.testing import encode_depth_av1
 
 GOP: int = 10
@@ -95,3 +95,29 @@ def test_an_entity_without_depth_video_is_an_error(tmp_path: Path) -> None:
 def test_an_eight_bit_frame_is_not_depth() -> None:
     with pytest.raises(ValueError, match="10-bit"):
         luma_codes(av.VideoFrame(64, 48, "yuv420p"))
+
+
+def test_latest_at_codes_for_query_times_between_and_on_samples() -> None:
+    codes: UInt16[ndarray, "n h w"] = _codes(frames=15)
+    samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes, GOP)]
+    times_ns: Int64[ndarray, "n"] = 100 * np.arange(15, dtype=np.int64)
+
+    picked: UInt16[ndarray, "q h w"] = depth_codes_at(samples, times_ns, np.array([1250, 0, 399, 1250], dtype=np.int64))
+
+    np.testing.assert_array_equal(picked, codes[[12, 0, 3, 12]])
+    with pytest.raises(ValueError, match="precedes"):
+        depth_codes_at(samples, times_ns + 10, np.array([5], dtype=np.int64))
+
+
+def test_latest_at_fails_when_the_decoder_yields_fewer_frames_than_a_query_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One decoded picture for two samples: the second query has no frame, never uninitialised memory."""
+    import simplecv.depth_video as depth_video
+
+    monkeypatch.setattr(depth_video, "iter_depth_codes", lambda samples: iter([np.ones((2, 3), np.uint16)]))
+    with pytest.raises(ValueError, match="decoded 1 of the 2 frames"):
+        depth_codes_at([b"a", b"b"], np.array([0, 100], np.int64), np.array([0, 100], np.int64))
+
+
+def test_latest_at_refuses_samples_and_times_of_different_lengths() -> None:
+    with pytest.raises(ValueError, match="2 samples for 3 timestamps"):
+        depth_codes_at([b"a", b"b"], np.array([0, 100, 200], np.int64), np.array([0], np.int64))
