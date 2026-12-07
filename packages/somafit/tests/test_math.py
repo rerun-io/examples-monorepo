@@ -90,10 +90,8 @@ def test_algebraic_moment_normal_equations_match_dense_formula() -> None:
 
 
 def test_static_table_chunk_and_group_helpers() -> None:
-    """Verify CSR chunking, contiguous skin grouping, and symbolic sparse Cholesky helpers."""
-    from somafit._skin_tables import _build_skin_groups
-    from somafit._solver_tables import _build_sparse_chol_pattern
-    from somafit._table_layout import chunk_segments, csr_offsets
+    """Verify CSR chunking and symbolic sparse Cholesky helpers."""
+    from somafit._tables import _build_sparse_chol_pattern, chunk_segments, csr_offsets
 
     off = csr_offsets(np.array([0, 5, 130, 1], dtype=np.int32))
     assert off.tolist() == [0, 0, 5, 135, 136]
@@ -102,20 +100,11 @@ def test_static_table_chunk_and_group_helpers() -> None:
     assert start.tolist() == [0, 5, 133, 135]
     assert length.tolist() == [5, 128, 2, 1]
 
-    cnts = np.array([1, 1, 2, 2, 1], dtype=np.int32)
-    idx_sm = np.array([[0, 0, 1, 1, 2], [0, 0, 3, 3, 0]], dtype=np.int32)
-    g_start, g_len, g_k, g_bones = _build_skin_groups(cnts, idx_sm, 2)
-    assert g_start.tolist() == [0, 2, 4]
-    assert g_len.tolist() == [2, 2, 1]
-    assert g_k.tolist() == [1, 2, 1]
-    assert g_bones[1].tolist() == [1, 3]
-
-    # Diagonal-only 25-joint graph yields exactly 25 sparse Cholesky blocks
     blk_j = np.arange(25, dtype=np.int32)
     blk_k = np.arange(25, dtype=np.int32)
     blk_off = np.arange(26, dtype=np.int32)
-    chol = _build_sparse_chol_pattern(blk_j, blk_k, blk_off)
-    assert chol.nblocks == 25
+    nblocks, _ = _build_sparse_chol_pattern(blk_j, blk_k, blk_off)
+    assert nblocks == 25
 
 
 def _make_kabsch_test_matrices() -> Float32[ndarray, "n 3 3"]:
@@ -168,23 +157,11 @@ def _check_rotvec_results(R_np: Float32[ndarray, "n 3 3"], rv_out: Float32[ndarr
     assert np.abs(rv_out[non_pi] - rv_ref[non_pi]).max() < 2e-5
 
 
-def test_every_host_slot_names_a_fitter_buffer_or_a_field_of_one_table_group() -> None:
-    """The runtimes take one host buffer per ``host_slots()`` name (``slots.mojo``; the arena's slots first); the fitter
-    finds each by name, among its own buffers or as the field of exactly one table group (``StaticHandTables.table``), so a
-    name it cannot resolve fails here rather than as a wrong binding."""
+def test_every_host_slot_names_a_unique_slot() -> None:
     from somafit import _somafit_mojo
-    from somafit._skin_tables import SkinTables
-    from somafit._solver_tables import SolverTables
-    from somafit._transfer_tables import TransferTables
 
     names: list[str] = _somafit_mojo.host_slots()
     assert len(names) == len(set(names)) and names[: len(_somafit_mojo.arena_slots())] == _somafit_mojo.arena_slots()
-    own: set[str] = {"betas", "shaped", "mano_J", "tips", "rest0", "rest0x", "rest", "rest4", "bind", "binv", "bind_lt", "restx",
-                     "bindx", "bindx_inv", "bindx_lt", "moments", "mu", "rbf_val", "rbf_A"}  # fmt: skip
-    groups: list[set[str]] = [set(group.__dataclass_fields__) for group in (TransferTables, SkinTables, SolverTables)]
-    for name in names:
-        if name not in own:
-            assert sum(name.split(".")[0] in fields for fields in groups) == 1, name
 
 
 def test_mojo_kabsch_svd3_cpu_matches_svd() -> None:

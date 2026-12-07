@@ -8,7 +8,9 @@ import somafit
 
 if __name__ == "__main__":
     assert "site-packages" in somafit.__file__, f"somafit imported from {somafit.__file__}, not from the installed package"
-    fitter = somafit.HandFitter("right", mano_model=mano_model("right"), soma_assets=soma_assets(download=True), fix_left_shapedirs=False, device="cpu")
+    fitter = somafit.HandFitter(
+        "right", mano_model=mano_model("right"), soma_assets=soma_assets(download=True), fix_left_shapedirs=False, device="cpu"
+    )
     frames: int = 4
     rotations = np.ascontiguousarray(np.broadcast_to(np.eye(3, dtype=np.float32), (frames, 16, 3, 3)))
     fitted = fitter.fit(np.zeros(10, dtype=np.float32), rotations, np.zeros((frames, 3), dtype=np.float32))

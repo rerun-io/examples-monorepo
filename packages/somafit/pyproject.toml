@@ -44,15 +44,6 @@ paths = ["somafit", "tests"]
 ignore_names = [
     # The session fixture the asset-needing tests take through pytest.mark.usefixtures.
     "assets",
-    # Table fields the fitter hands the runtimes by name only (StaticHandTables.table; slots.HOST_SLOTS: the GPU arena's
-    # slots, then the CPU's own tables).
-    "lvl_chunk_off", "refit_chunks", "blkc_blk", "blkc_start", "blkc_len", "pk_rc", "rbf_A_off",
-    "rs_joint", "rs_seg_off", "rs_vid", "rs_centered", "mano_bary", "xlo_bary", "tmpl_bind", "tmpl_local", "dn", "di", "dw",
-    "bw_off", "bw_v", "bw_w", "l8n", "l8w", "mlbs_w", "x_lbs_w", "x_lbs_n", "rbf_col", "lvl_joints", "lvl_jrow_off",
-    "row_vid", "row_subi", "row_noni", "row_sw", "r5_off", "r5_v", "r5_w", "pair_v", "pair_w", "binc_off", "binc_pair",
-    "binc_role", "blk_s", "blk_pair", "blk_orient", "sub_off", "sub_list", "chol_diag_slot", "chol_col_off",
-    "chol_col_rows", "chol_col_slots", "chol_row_off", "chol_row_cols", "chol_row_slots", "chol_pair_off", "chol_pair_a",
-    "chol_pair_b", "blk_to_chol_slot",
     # numpy reads it: the base of a GPU result's arrays (fitter._PinnedOwner).
     "__array_interface__",
     # The reader API (somafit.mano): what a source that ships MANO's transl adds to it; dataforge's tests use it.

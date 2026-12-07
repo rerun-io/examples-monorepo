@@ -40,38 +40,37 @@ the fitter (`dataforge.soma_x_fit.HandFitter`) with its pinned assets and the sk
 
 - `somafit/mojo/`: the kernels and their runtimes. Every stage is written once for a "team" (`team.mojo`, with the GPU
   reductions): one GPU thread block per frame, or one CPU thread with 16 frames in SIMD lanes (8 on macOS). `phases.mojo`
-  holds MANO's posing (`phase_pose_mano`), the skeleton transfer, the refit and the target moments;
-  `normal_equations.mojo` the Gauss-Newton normal equations and their GPU and CPU solves; `line_search.mojo` and
-  `median_error.mojo` the step and the fit error. `math3d.mojo` holds the lane-generic vector and rotation algebra,
-  `hand.mojo` the compiled dimensions and the joint tree, `slots.mojo` the buffer, count and output layouts shared with
-  Python. `fit_kernels.mojo` and `identity_kernels.mojo` are the GPU kernels, `gpu_runtime.mojo` runs them (below);
-  `identity_cpu.mojo` prepares an identity on the CPU and `fit_cpu.mojo` fits its frames on every core with the GIL
-  released.
+  holds all 8 single-source phases (MANO posing, skeleton transfer, analytical refit, root update, target moments,
+  Gauss-Newton normal equations, children-first sparse 3x3 Cholesky with fused forward solve, 5-way line search, and
+  median error). `math3d.mojo` holds the compiled dimensions, joint tree, lane-generic 3D algebra, rotations and polar
+  SVD; `slots.mojo` holds the unified `TableSet` and arena/output layouts shared with Python; `identity.mojo` prepares
+  an identity on the CPU (shaping, template repose, moments and 25 parallel RBF solves) for every backend; `drivers.mojo`
+  holds the GPU kernels and CPU parallel driver; and `_somafit_mojo.mojo` holds the unified GPU runtime, CPU runtime and
+  CPython bindings.
 - `somafit/mano.py`: the MANO model tables and the reader convention.
-- `somafit/_static_tables.py`: the identity-independent tables, read once per side from py-soma-x's own layers, in three
-  groups, each beside its exporter (`_transfer_tables.py`, `_skin_tables.py`, `_solver_tables.py`), and their check
-  against the compiled dimensions.
+- `somafit/_tables.py`: the identity-independent tables, read once per side from py-soma-x's own layers into named
+  contiguous numpy arrays, and their check against the compiled dimensions.
 - `somafit/upstream.py`: py-soma-x's fit as dataforge ran it: the reference of the band and of the benchmark.
 - `somafit/band.py`: the accuracy band.
 
 ## The GPU runtime
 
 `device="gpu"` is GPU 0 of the accelerator the extension was built for: NVIDIA on Linux, the Apple GPU on a Mac. One Mojo
-runtime (`somafit/mojo/gpu_runtime.mojo`) serves both; Python hands it numpy arrays and gets numpy back, with no torch call
+runtime (`somafit/mojo/_somafit_mojo.mojo`) serves both; Python hands it numpy arrays and gets numpy back, with no torch call
 on the way. Per fitter it owns:
 
-- the arena: one device buffer with every fixed-size table (`slots.ARENA_SLOTS`: the frame kernels' tables, the identity's
-  outputs, the GPU identity's own tables), uploaded once;
-- the per-frame buffers, grown to the largest call, and a pinned staging buffer for the frames' MANO parameters;
-- its streams and events: the identity on the main stream, each 256-frame chunk uploaded on a copy stream and fitted on one
-  of three worker streams (the upload of a chunk overlaps the fit of the ones before it), the packed output copied into a
-  pinned block that `fit` returns without a copy (the pool: "Behaviour at the edges").
+- the arena: one device buffer with every fixed-size table (`slots.ARENA_SLOTS`: the 12 identity outputs as a contiguous
+  prefix, followed by the 67 frame static tables), uploaded once;
+- the per-frame buffers, grown to the largest call, a pinned staging buffer for the frames' MANO parameters, and a small
+  (~72 KB) pinned identity staging buffer;
+- its streams and events: the inputs (`rotations`, `wrist`) upload on a copy stream while the CPU prepares the identity
+  and stages its 12 outputs into one contiguous pinned H2D copy; on NVIDIA, 256-frame chunks run across three worker
+  streams (on an Apple GPU, all frames run in one chunk); the packed output copies into a pinned block that `fit` returns
+  without a copy (the pool: "Behaviour at the edges").
 
-`fr_gn_kernel` reads its 37 tables from the arena (an Apple GPU binds at most 31 buffers to a kernel) through a table it
-takes by value. The targets differ in three measured places, each a `comptime` branch: the identity runs on the CPU on an
-Apple GPU (`id_rbf_kernel` needs 69 KB of threadgroup memory, it has 32 KB); an Apple GPU fits a call in one chunk
-(unified memory, nothing to overlap; chunks cost it 5 %); the arena table holds device addresses on NVIDIA (offsets cost
-the 5090 2.5 %) and offsets on an Apple GPU (a pointer rebuilt from an integer does not read there).
+`fr_gn_kernel` reads its tables from the arena (an Apple GPU binds at most 31 buffers to a kernel) through a `TableSet`
+it takes by value (`ArenaTable` holds device addresses on NVIDIA and float offsets into `arena` on an Apple GPU).
+Static threadgroup memory stays under Metal's 32 KB cap (~25.3 KB in `fr_gn_kernel`).
 
 ## Build
 

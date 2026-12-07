@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from soma.hand.mano import MANOLayer
 
     from somafit import Device, Fitted, HandFitter, ManoModel, Side
-    from somafit._static_tables import TorchDevice
+    from somafit._tables import TorchDevice
     from somafit.band import BandReport
     from somafit.upstream import UpstreamFitter
 

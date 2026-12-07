@@ -18,7 +18,7 @@ from scipy.spatial.transform import Rotation
 from soma.fitting.pose_inversion import PoseInversion
 from torch import Tensor
 
-from somafit._static_tables import TorchDevice, soma_layers
+from somafit._tables import TorchDevice, soma_layers
 from somafit.fitter import Fitted, Side
 
 FIT_BATCH: int = 1024
@@ -73,7 +73,10 @@ class UpstreamFitter:
             )
             as_matrices: Float64[ndarray, "n j 3 3"] = rotation_matrices.double().cpu().numpy()
             fitted_rotations: Float32[ndarray, "n j 3"] = (
-                Rotation.from_matrix(as_matrices.reshape(-1, 3, 3), assume_valid=True).as_rotvec().reshape(*as_matrices.shape[:2], 3).astype(np.float32)
+                Rotation.from_matrix(as_matrices.reshape(-1, 3, 3), assume_valid=True)
+                .as_rotvec()
+                .reshape(*as_matrices.shape[:2], 3)
+                .astype(np.float32)
             )
         return Fitted(
             rotations=fitted_rotations,
