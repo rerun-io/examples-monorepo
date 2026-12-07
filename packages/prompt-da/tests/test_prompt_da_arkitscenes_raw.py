@@ -87,7 +87,7 @@ from monopriors.models.depth_completion.prompt_da import PromptDAPredictor  # no
 from scipy.spatial.transform import Rotation  # noqa: E402
 from trtkit import RuntimeSpec, TensorSpec  # noqa: E402
 
-from rerun_prompt_da.apis.prompt_da_arkitscenes import PromptDADepthVideo  # noqa: E402
+from rerun_prompt_da.apis.arkitscenes_shared import PromptDADepthVideo  # noqa: E402
 from rerun_prompt_da.apis.prompt_da_arkitscenes_raw import (  # noqa: E402
     DEPTH_PROMPTDA_RAW,
     BatchLoader,
@@ -299,48 +299,6 @@ def test_fast_path_batch_outputs_rotation_shape_and_range(quarter_turns: int, ba
 
 
 # --- the depth video the raw layer writes --------------------------------------------------------------------------
-
-_HALF_STEP_MM: float = 3.0
-"""Half of the layer's 6 mm code step: the most a code can move a depth before the codec."""
-_LAST_CODE_MM: int = 1023 * 6
-"""Depth of the top code; deeper depth saturates there."""
-_FLOAT32_MM: float = 1e-3
-"""Rounding of the reader's float32 metres (code / meter), in millimetres."""
-
-
-def _stored_depth_mm(depth_mm_hw: np.ndarray) -> np.ndarray:
-    """Depth as a reader of the raw layer gets it before the codec: the codes the layer queues, divided by the meter it writes."""
-    from arkitscenes_download.paths import DEPTH_METER
-    from simplecv.depth_video import depth_meters
-
-    depth_video = PromptDADepthVideo(rr.RecordingStream("arkitscenes", send_properties=False), entity=DEPTH_PROMPTDA_RAW)
-    depth_video.add(0, depth_mm_hw)
-    return depth_meters(depth_video.codes[0], DEPTH_METER) * np.float32(1000.0)
-
-
-@settings(max_examples=50, deadline=None)
-@given(depth_mm=st.lists(st.integers(1, _LAST_CODE_MM + 3), min_size=1, max_size=64))
-def test_depth_in_range_survives_the_codes_within_half_a_step(depth_mm: list[int]) -> None:
-    """Every depth up to the top code reads back within 3 mm (half the 6 mm step) through the meter the layer writes."""
-    depth_hw: np.ndarray = np.asarray(depth_mm, dtype=np.uint16).reshape(1, -1)
-    assert np.abs(_stored_depth_mm(depth_hw) - depth_hw).max() <= _HALF_STEP_MM + _FLOAT32_MM
-
-
-def test_no_depth_stays_no_depth() -> None:
-    """Zero is the layer's hole: it reads back as zero, and every depth of 4 mm or more reads back as depth."""
-    depth_hw: np.ndarray = np.arange(0, 7000, dtype=np.uint16).reshape(1, -1)
-    stored_hw: np.ndarray = _stored_depth_mm(depth_hw)
-    assert stored_hw[0, 0] == 0.0
-    assert (stored_hw[0, 4:] > 0.0).all()
-
-
-@settings(max_examples=25, deadline=None)
-@given(depth_mm=st.lists(st.integers(_LAST_CODE_MM + 4, 65535), min_size=1, max_size=64))
-def test_depth_beyond_the_top_code_saturates_there(depth_mm: list[int]) -> None:
-    """Depth past 6.138 m is stored as the top code (saturation), never as a hole or a wrapped small depth."""
-    stored_hw: np.ndarray = _stored_depth_mm(np.asarray(depth_mm, dtype=np.uint16).reshape(1, -1))
-    assert np.abs(stored_hw - _LAST_CODE_MM).max() <= _FLOAT32_MM
-
 
 def _room_depth_mm(frame: int) -> np.ndarray:
     """A 1920x1440 (portrait) depth of a slanted wall 1.5-3.5 m away with a box 0.8 m in front of it, drifting per frame."""

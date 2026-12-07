@@ -53,6 +53,7 @@ from tqdm import tqdm
 from rerun_prompt_da.apis.arkitscenes_shared import (
     ARKITSCENES_DATASET,
     NATIVE_FPS,
+    PromptDADepthVideo,
     connect_catalog,
     filter_depth_for_fusion,
     run_promptda_batch,
@@ -60,9 +61,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
     stride_for,
     world_t_cam_from_pose,
 )
-from rerun_prompt_da.apis.prompt_da_arkitscenes import PromptDADepthVideo
-from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
-from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
+from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, network_image_hw
 from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
 PROMPTDA_RAW_LAYER = "promptda_raw"
