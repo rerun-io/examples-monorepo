@@ -29,6 +29,7 @@ from monopriors.models.depth_completion.base_completion_depth import (
 
 ModelType: TypeAlias = Literal["large", "small", "small-transparent"]
 EncoderName: TypeAlias = Literal["vitl", "vits"]
+EnginePrecision: TypeAlias = Literal["fp16", "fp8"]
 
 NAME_TO_HFNAME: dict[ModelType, str] = {
     "large": "depth-anything/prompt-depth-anything-vitl",
@@ -130,6 +131,12 @@ class PromptDAConfig:
     checkpoint_path: Path | None = None
     """Local upstream-format checkpoint (e.g. a distilled ViT-S student, with ``model_type="small"``) replacing the
     Hugging Face weights; its content hash names the cached ONNX graph and engine."""
+    precision: EnginePrecision = "fp16"
+    """TensorRT engine precision: ``fp16`` (the export as is) or ``fp8`` (FP8 ViT linears and attention, head fp16;
+    needs ``calibration_path``). The torch backend runs fp16/fp32 only."""
+    calibration_path: Path | None = None
+    """Activation maxima for ``precision="fp8"``: a ``prompt_da_quantize`` calibration recording of the same checkpoint
+    and network size (refused otherwise); its content hash names the quantised graph and engine."""
 
     def setup(self) -> "PromptDAPredictor":
         """Build the selected runtime and return a ready predictor."""
@@ -137,6 +144,10 @@ class PromptDAConfig:
         image_spec = TensorSpec(IMAGE_INPUT_NAME, (3, *image_hw), torch.float32)
         prompt_spec = TensorSpec(PROMPT_INPUT_NAME, (1, *PROMPT_DEPTH_HW), torch.float32)
         depth_spec = TensorSpec(DEPTH_OUTPUT_NAME, (1, *image_hw), torch.float32)
+        if self.precision == "fp8" and not isinstance(self.backend, TensorRtBackendConfig):
+            raise ValueError("precision='fp8' needs the TensorRT backend.")
+        if self.precision == "fp8" and self.calibration_path is None:
+            raise ValueError("precision='fp8' needs a calibration_path (tools/promptda_calibrate.py writes one).")
         if isinstance(self.backend, TorchBackendConfig):
             model: nn.Module = load_promptda_network(self.model_type, promptda_checkpoint_path(self.model_type, self.checkpoint_path)).to("cuda")
             runtime: TensorRuntime = TorchRuntime(
@@ -147,11 +158,16 @@ class PromptDAConfig:
                 autocast_dtype=self.backend.autocast_dtype,
             )
         else:
-            from monopriors.models.depth_completion.prompt_da_export import export_promptda_onnx
+            from monopriors.models.depth_completion.prompt_da_export import export_promptda_onnx, resolve_checkpoint
 
             onnx_path: Path = export_promptda_onnx(
                 model_type=self.model_type, image_hw=image_hw, cache_dir=self.cache_dir, checkpoint_path=self.checkpoint_path
             )
+            if self.precision == "fp8" and self.calibration_path is not None:
+                from monopriors.models.depth_completion.prompt_da_quantize import quantize_promptda_onnx
+
+                identity: str = resolve_checkpoint(self.model_type, self.checkpoint_path, self.cache_dir).identity
+                onnx_path = quantize_promptda_onnx(onnx_path, self.calibration_path, identity, image_hw)
             runtime = create_runtime_from_onnx(onnx_path, self.backend)
         return PromptDAPredictor(runtime=runtime)
 
@@ -183,6 +199,8 @@ class PromptDATrtPredictor(PromptDAPredictor):
         batch_size: int = 8,
         cache_dir: Path = DEFAULT_PROMPTDA_CACHE_DIR,
         checkpoint_path: Path | None = None,
+        precision: EnginePrecision = "fp16",
+        calibration_path: Path | None = None,
     ) -> None:
         """Build or load the historical dynamic-batch TensorRT runtime.
 
@@ -192,6 +210,8 @@ class PromptDATrtPredictor(PromptDAPredictor):
             batch_size: TensorRT profile maximum and optimum batch.
             cache_dir: PromptDA ONNX and engine cache root.
             checkpoint_path: Local upstream-format checkpoint replacing the Hugging Face weights of ``model_type``.
+            precision: Engine precision, ``fp16`` or ``fp8`` (needs ``calibration_path``).
+            calibration_path: Calibration recording for the FP8 engine.
         """
         configured: PromptDAPredictor = PromptDAConfig(
             model_type=model_type,
@@ -204,6 +224,8 @@ class PromptDATrtPredictor(PromptDAPredictor):
             image_width=image_hw[1],
             cache_dir=cache_dir,
             checkpoint_path=checkpoint_path,
+            precision=precision,
+            calibration_path=calibration_path,
         ).setup()
         super().__init__(configured.runtime)
 
@@ -235,6 +257,7 @@ __all__ = (
     "DEFAULT_PROMPTDA_CACHE_DIR",
     "MODEL_TYPE_ENCODER",
     "EncoderName",
+    "EnginePrecision",
     "ModelType",
     "NAME_TO_HFNAME",
     "PromptDAConfig",
