@@ -9,11 +9,8 @@ import pytest
 import rerun as rr
 from rerun.chunk import RrdReader
 
-pytest.importorskip("depth_png", reason="the ingest CLI needs depth_png from the ingest environment")
-
-from arkitscenes_download.ingest.cli import _write_video_layer  # noqa: E402
-from arkitscenes_download.ingest.mov import VideoSamples  # noqa: E402
-from arkitscenes_download.ingest.paths import TIMELINE, VIDEO_WIDE  # noqa: E402
+from arkitscenes_download.ingest.mov import VideoSamples, write_video_layer
+from arkitscenes_download.ingest.paths import TIMELINE, VIDEO_WIDE
 
 NUM_FRAMES: int = 25
 
@@ -40,7 +37,7 @@ def test_video_layer_puts_every_sample_on_the_capture_clock(av1_mp4: Path, tmp_p
     video = VideoSamples(av1_mp4, False, "svt_av1", "-c:v libsvtav1", "ffmpeg test", 0.0, np.zeros(NUM_FRAMES))
     output: Path = tmp_path / "video_wide.rrd"
 
-    _write_video_layer(output, "segment", VIDEO_WIDE, video, frame_times_s, epoch)
+    write_video_layer(output, "segment", VIDEO_WIDE, video, frame_times_s, epoch)
 
     sample_ns: list[int] = []
     keyframe_ns: list[int] = []
@@ -66,5 +63,5 @@ def test_video_layer_rejects_a_frame_count_mismatch(av1_mp4: Path, tmp_path: Pat
     """A track whose sample count differs from its capture times fails instead of misplacing frames."""
     video = VideoSamples(av1_mp4, False, "svt_av1", "-c:v libsvtav1", "ffmpeg test", 0.0, np.zeros(NUM_FRAMES))
     with pytest.raises(ValueError, match="samples"):
-        _write_video_layer(tmp_path / "video_wide.rrd", "segment", VIDEO_WIDE, video, 100.0 + np.arange(NUM_FRAMES - 1) / 60.0, 100.0)
+        write_video_layer(tmp_path / "video_wide.rrd", "segment", VIDEO_WIDE, video, 100.0 + np.arange(NUM_FRAMES - 1) / 60.0, 100.0)
     assert not (tmp_path / "video_wide.rrd").exists()

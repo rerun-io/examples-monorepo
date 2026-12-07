@@ -12,8 +12,9 @@ from simplecv.camera_parameters import BrownConradyDistortion
 FOCAL_POWERS_8: Float64[ndarray, "8"] = np.array([2.0, 4.0, 1.0, 1.0, 6.0, 2.0, 4.0, 6.0])
 """Focal-ratio power of each OpenCV term ``k1 k2 p1 p2 k3 k4 k5 k6`` that keeps one pixel distortion field.
 
-OpenCV distorts normalized coordinates ``x = (u - cx) / f``, so a field fixed in pixels needs ``k_n * q**(2n)`` and
-``p * q`` when the focal length changes by ``q``.
+OpenCV distorts normalized coordinates ``x = (u - cx) / f``. When the focal length changes by ``q``, a field fixed in
+pixels needs each radial term scaled by ``q`` to the power of its ``r`` exponent (``k1, k4``: r², ``k2, k5``: r⁴,
+``k3, k6``: r⁶; ``k4..k6`` are the rational denominator's terms) and the tangential ``p1, p2`` by ``q``.
 """
 
 
@@ -21,13 +22,18 @@ def focal_scaled_coefficients(coefficients_k: Float32[ndarray, "k"], focal_ratio
     """Rescale a Brown-Conrady fit to other focal lengths with the same pixel field (Apple's field is fixed in pixels).
 
     Args:
-        coefficients_k: OpenCV-ordered coefficients ``k1 k2 p1 p2 k3 k4 k5 k6`` and optionally the thin-prism and tilt
-            terms after them, which the Apple fit leaves at zero and this keeps unchanged.
+        coefficients_k: OpenCV-ordered coefficients ``k1 k2 p1 p2 k3 k4 k5 k6``, optionally followed by thin-prism and
+            tilt terms, which must be zero (the Apple fit leaves them at zero).
         focal_ratio_n: Each frame's focal length divided by the focal length the fit was made at.
 
     Returns:
         One coefficient row per focal ratio.
+
+    Raises:
+        ValueError: If a thin-prism or tilt term is nonzero.
     """
+    if np.any(coefficients_k[8:] != 0.0):
+        raise ValueError("thin-prism and tilt terms are not rescaled; the Apple fit leaves them at zero")
     powers_k: Float64[ndarray, "k"] = np.zeros(len(coefficients_k))
     powers_k[:8] = FOCAL_POWERS_8
     return (coefficients_k[None, :] * focal_ratio_n[:, None] ** powers_k[None, :]).astype(np.float32)

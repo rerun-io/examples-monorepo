@@ -6,6 +6,7 @@ the box count (docs/full-run-runbook.md §8). The uid survives per box as a comp
 """
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -17,22 +18,8 @@ from scipy.spatial.transform import Rotation
 from arkitscenes_download.ingest.gt import ArkitMeshSummary, log_arkit_mesh, log_gt_boxes
 
 
-def write_sequence(sequence_dir: Path, video_id: str, uids: list[str], boxes: list[dict] | None = None) -> None:
-    boxes = boxes if boxes is not None else [
-        {
-            "label": "chair",
-            "uid": uid,
-            "segments": {
-                "obbAligned": {
-                    "centroid": [0.0, 0.0, 0.0],
-                    "axesLengths": [1.0, 1.0, 1.0],
-                    "normalizedAxes": list(np.eye(3).ravel()),
-                }
-            },
-        }
-        for uid in uids
-    ]
-    (sequence_dir / f"{video_id}_3dod_annotation.json").write_text(json.dumps({"data": boxes}))
+def write_sequence(sequence_dir: Path, video_id: str, boxes: Sequence[dict] = ()) -> None:
+    (sequence_dir / f"{video_id}_3dod_annotation.json").write_text(json.dumps({"data": list(boxes)}))
     mesh = trimesh.Trimesh(vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 1, 2]], vertex_colors=[[255, 0, 0, 255]] * 3)
     mesh.export(sequence_dir / f"{video_id}_3dod_mesh.ply")
 
@@ -41,7 +28,7 @@ def logged_box_columns(tmp_path: Path, video_id: str, boxes: list[dict]) -> tupl
     """Log a synthetic sequence's boxes and read back (entity paths, component name -> per-box values)."""
     sequence_dir = tmp_path / video_id
     sequence_dir.mkdir()
-    write_sequence(sequence_dir, video_id, [], boxes=boxes)
+    write_sequence(sequence_dir, video_id, boxes)
     rrd_path = tmp_path / f"{video_id}.rrd"
     with rr.RecordingStream("gt_test", recording_id=video_id, send_properties=False) as recording:
         recording.save(str(rrd_path))
@@ -97,7 +84,7 @@ def test_arkit_mesh_logger_returns_framing_geometry(tmp_path: Path) -> None:
     video_id: str = "0001"
     sequence_dir: Path = tmp_path / video_id
     sequence_dir.mkdir()
-    write_sequence(sequence_dir, video_id, [])
+    write_sequence(sequence_dir, video_id)
     rrd_path: Path = tmp_path / "arkit_mesh.rrd"
     recording = rr.RecordingStream("mesh_test", recording_id=video_id)
     recording.save(rrd_path)
@@ -115,7 +102,7 @@ def test_zero_box_capture_still_publishes_a_registerable_layer(tmp_path: Path) -
     """An empty annotation list must not produce a chunkless (unregisterable) RRD."""
     sequence_dir = tmp_path / "seq"
     sequence_dir.mkdir()
-    write_sequence(sequence_dir, "vid0", uids=[])
+    write_sequence(sequence_dir, "vid0")
     rrd_path = tmp_path / "gt_boxes.rrd"
     with rr.RecordingStream(application_id="arkitscenes", recording_id="vid0", send_properties=False) as recording:
         recording.save(rrd_path)
