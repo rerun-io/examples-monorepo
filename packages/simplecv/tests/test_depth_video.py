@@ -11,9 +11,11 @@ from numpy import ndarray
 
 from simplecv.depth_video import (
     DepthVideo,
+    codes_from_millimetres,
     depth_codes_at,
     depth_meters,
     iter_depth_codes,
+    log_depth_video,
     luma_codes,
     millimetres_per_code,
     read_catalog_depth_video,
@@ -85,21 +87,25 @@ def test_an_rrd_stream_reads_back_in_time_order_with_its_meter(tmp_path: Path) -
 
 
 @pytest.mark.integration
-def test_a_catalog_stream_reads_back_in_time_order_with_its_float32_meter_as_whole_millimetres(tmp_path: Path) -> None:
-    """catches: catalog depth read out of time order (chunks logged out of order), the stream's meter not read (codes
-    scaled by a hard-coded step), or the float32-stored 1000/6 meter not recognised as 6 mm per code."""
-    codes: UInt16[ndarray, "n h w"] = _codes(frames=12)
-    samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes, GOP)]
+def test_a_stream_written_at_a_non_millimetre_meter_reads_back_in_metres_through_the_catalog(tmp_path: Path) -> None:
+    """catches: a reader that scales codes by a hard-coded step instead of the stream's meter, a writer whose codes and
+    logged meter disagree, or the float32-stored 1000/6 meter not read back as 6 mm per code."""
+    meter: float = 1000.0 / 6.0
+    depth_mm: UInt16[ndarray, "n h w"] = np.random.default_rng(5).integers(0, 6000, (12, 48, 64), dtype=np.uint16)
+    samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes_from_millimetres(depth_mm, meter), GOP)]
     times_ns: Int64[ndarray, "n"] = 1_000_000 + 16_666_667 * np.arange(len(samples), dtype=np.int64)
     path: Path = tmp_path / "depth.rrd"
-    _write_depth_rrd(path, "/world/cam/depth", samples, times_ns, meter=1000.0 / 6.0)
+    with rr.RecordingStream("depth-video-test", recording_id="depth") as recording:
+        recording.save(path)
+        log_depth_video(recording, "/world/cam/depth", samples, times_ns=times_ns, frame_indices=None, meter=meter, color_reference=None, chunk_frames=5)
 
     with rr.server.Server(datasets={"depth": [path]}) as server:
         video: DepthVideo = read_catalog_depth_video(server.client().get_dataset("depth").filter_segments("depth"), "world/cam/depth")
 
     np.testing.assert_array_equal(video.times_ns, times_ns)
+    metres: Float32[ndarray, "n h w"] = depth_meters(np.stack(list(iter_depth_codes(video.samples))), video.meter)
+    np.testing.assert_allclose(metres, depth_mm / 1000.0, atol=0.003 + 1e-6)  # half a 6 mm code (lossless encode)
     assert millimetres_per_code(video.meter) == 6
-    np.testing.assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), codes)
 
 
 def test_a_stream_without_meter_takes_the_viewer_default_of_millimetre_codes(tmp_path: Path) -> None:

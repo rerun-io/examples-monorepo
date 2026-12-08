@@ -40,6 +40,8 @@ def test_every_strided_frame_decodes_in_order_to_six_millimetres_per_code(stride
 @pytest.mark.integration
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the depth video decoder copies to CUDA")
 def test_the_dataloader_decoder_returns_cuda_int32_millimetres_with_each_rows_metadata() -> None:
+    """catches: a decoded depth not scaled by its segment's millimetres per code, left on the CPU, or paired with another
+    row's sample metadata."""
     from rerun.experimental.dataloader import DecodeRequest, FieldBatch
 
     from zipdepth.catalog.dataloader_dataset import CudaDepthVideoDecoder, _SampleMetadata
@@ -55,7 +57,7 @@ def test_the_dataloader_decoder_returns_cuda_int32_millimetres_with_each_rows_me
     metadata: dict[tuple[str, int], _SampleMetadata] = {
         ("segment", frame): _SampleMetadata(segment_seed_index=0, sample_index=index, quarter_turns=1) for index, frame in enumerate(frames)
     }
-    decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(torch.device("cuda"), metadata)
+    decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(torch.device("cuda"), {"segment": 6}, metadata)
 
     decoded: list[torch.Tensor | None] = list(decoder.decode(batch, requests))
 

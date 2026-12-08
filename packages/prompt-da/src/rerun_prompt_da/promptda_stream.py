@@ -15,7 +15,7 @@ from typing import TypedDict
 
 import numpy as np
 import torch
-from arkitscenes_download.paths import CONFIDENCE, DEPTH, DEPTH_CODE_MM, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
+from arkitscenes_download.paths import CONFIDENCE, DEPTH, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
 from einops import rearrange
 from jaxtyping import Float32, Float64, UInt8, UInt16
 from numpy import ndarray
@@ -28,6 +28,7 @@ from rerun.experimental.dataloader import (
     NumericDecoder,
     RerunIterableDataset,
 )
+from simplecv.depth_video import millimetres_per_code, read_catalog_depth_meters
 from simplecv.depth_video_dataloader import DepthVideoDecoder
 from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, SegmentNvdecDecoder
 from torch import Tensor
@@ -45,7 +46,7 @@ class PromptDARow(TypedDict):
     a populated slot and the collate guards both edges.
 
     The video frame is device-resident (NVDEC); the rest arrive on the CPU. ``depth`` is
-    in depth-video codes (``DEPTH_CODE_MM`` mm each).
+    in depth-video codes (the stream's meter gives their scale).
     """
 
     video: UInt8[Tensor, "3 h w"] | None
@@ -116,6 +117,18 @@ def promptda_dataset(dataset: DatasetEntry, segment_id: str, target_fps: float, 
     return samples, video_decoder
 
 
+def prompt_mm_per_code(dataset: DatasetEntry, segment_id: str) -> int:
+    """Millimetres per code of the segment's ARKit prompt depth, from the stream's static meter (one static query).
+
+    Raises:
+        ValueError: The segment has no prompt depth stream.
+    """
+    meters: dict[str, float] = read_catalog_depth_meters(dataset.filter_segments(segment_id), DEPTH)
+    if segment_id not in meters:
+        raise ValueError(f"segment {segment_id} has no prompt depth on /{DEPTH}")
+    return millimetres_per_code(meters[segment_id])
+
+
 class PromptDACollate:
     """Stateful collate_fn: raw Rerun dataloader samples in, one ``PromptDABatch`` out.
 
@@ -129,6 +142,7 @@ class PromptDACollate:
         self,
         samples: RerunIterableDataset,
         device: torch.device,
+        prompt_mm_per_code: int,
         quarter_turns: int | None = None,
         timestamp_step_ns: int | None = None,
     ) -> None:
@@ -137,6 +151,7 @@ class PromptDACollate:
         Args:
             samples: The dataset this collate consumes (provides the grid timing).
             device: Inference device the assembled batch lands on.
+            prompt_mm_per_code: Millimetres per prompt depth code, from the stream's meter (:func:`prompt_mm_per_code`).
             quarter_turns: Counter-clockwise rotation to landscape, or None to infer
                 a quarter turn from a portrait frame's shape.
             timestamp_step_ns: Output timeline step, or None to use the sampling
@@ -148,6 +163,7 @@ class PromptDACollate:
         self._index_start_ns: int = segment.index_start
         self._ns_per_sample: int = ns_per_sample if timestamp_step_ns is None else timestamp_step_ns
         self._device: torch.device = device
+        self._prompt_mm_per_code: int = prompt_mm_per_code
         self._quarter_turns: int | None = quarter_turns
         self._grid_index: int = -1
 
@@ -186,7 +202,7 @@ class PromptDACollate:
             timestamps_ns.append(self._index_start_ns + self._grid_index * self._ns_per_sample)
             frames_3hw.append(frame_chw)
             # Codes to millimetres in int32: torch has no uint16 multiply.
-            prompts_hw.append((rearrange(depth_1hw, "1 h w -> h w").to(torch.int32) * DEPTH_CODE_MM).to(torch.uint16))
+            prompts_hw.append((rearrange(depth_1hw, "1 h w -> h w").to(torch.int32) * self._prompt_mm_per_code).to(torch.uint16))
             confidence_hw: UInt8[Tensor, "stored_prompt_h stored_prompt_w"] = confidence_n.reshape(depth_1hw.shape[1:])
             confidences_hw.append(confidence_hw)
             # Rerun stores Pinhole image_from_camera flattened column-major.

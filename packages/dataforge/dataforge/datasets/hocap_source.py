@@ -12,7 +12,7 @@ from jaxtyping import Bool, Float32, Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from serde import coerce, serde
-from simplecv.depth_video import CODE_MAX
+from simplecv.depth_video import CODE_MAX, codes_from_millimetres
 
 from dataforge.archives import MemberReader
 from dataforge.clocks import frame_times
@@ -320,11 +320,9 @@ def read_labels(archive: ZipFile, key: str, scene: SequenceData, *, members: fro
 
 DEPTH_MAX_MM: int = 2000
 """HO-Cap clips depth at 2 m: the shipped uint16 PNGs never exceed 2000 (0 = no depth)."""
-DEPTH_UNIT_MM: float = DEPTH_MAX_MM / CODE_MAX
-"""Millimetres per depth-video code (1.955 mm): the 2 m range spread over the 10-bit codes."""
-
-DEPTH_CODE_LUT: UInt16[ndarray, "2001"] = np.rint(np.arange(DEPTH_MAX_MM + 1) / DEPTH_UNIT_MM).astype(np.uint16)
-"""Millimetres -> code, rounded to the nearest code."""
+DEPTH_METER: float = 1000.0 / (DEPTH_MAX_MM / CODE_MAX)
+"""Codes per metre of the depth videos (``DepthVideoStream:meter``, 1.955 mm a code): the 2 m range spread over the 10-bit
+codes. The writer encodes and logs with this one value."""
 
 HAND_CLASSES: tuple[str, str] = ("RIGHT_HAND", "LEFT_HAND")
 """The two hand classes, after the objects, as in HO-Cap's label class lists."""
@@ -347,7 +345,7 @@ def decode_depth_png(data: bytes) -> UInt16[ndarray, "h w"]:
 
 
 def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*frames h w"]:
-    """Shipped millimetres as 10-bit codes of ``DEPTH_UNIT_MM``; 0 (no depth) stays 0.
+    """Shipped millimetres as 10-bit codes at ``DEPTH_METER``; 0 (no depth) stays 0.
 
     Raises:
         ValueError: A pixel is beyond the 2000 mm clip, so the range would not hold it.
@@ -355,8 +353,8 @@ def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*f
     deepest: int = int(depth_mm.max(initial=0))
     if deepest > DEPTH_MAX_MM:
         raise ValueError(f"depth reaches {deepest} mm; HO-Cap clips at {DEPTH_MAX_MM} mm")
-    # A table of the 2,001 possible values: float64 divide-and-round over every pixel cost more than decode and encode together.
-    return np.take(DEPTH_CODE_LUT, depth_mm)
+    # A lookup table (codes_from_millimetres): float64 divide-and-round over every pixel cost more than decode and encode together.
+    return codes_from_millimetres(depth_mm, DEPTH_METER)
 
 
 def object_names(model_members: frozenset[str]) -> list[str]:

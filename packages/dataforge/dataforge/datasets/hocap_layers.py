@@ -21,7 +21,7 @@ from dataforge.archives import MemberReader
 from dataforge.datasets.hocap_mesh import textured_glb
 from dataforge.datasets.hocap_source import (
     CLOCK_SOURCE,
-    DEPTH_UNIT_MM,
+    DEPTH_METER,
     EGO_RIG,
     FRAME_RATE,
     MANO_SIDES,
@@ -186,7 +186,7 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
                 samples,
                 times_ns=scene.times_ns,
                 frame_indices=scene.frame_indices,
-                meter=1000.0 / DEPTH_UNIT_MM,
+                meter=DEPTH_METER,
                 color_reference=schema.video_path(camera.rig, 0),
             )
 

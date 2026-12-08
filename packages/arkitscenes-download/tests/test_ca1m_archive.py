@@ -5,16 +5,15 @@ import json
 import tarfile
 from pathlib import Path
 
+import depth_png
 import numpy as np
-from PIL import Image
+import pytest
 
 from arkitscenes_download.ca1m.archive import Ca1mFrame, parse_archive
 
 
 def _png_bytes(depth_hw: np.ndarray) -> bytes:
-    buffer = io.BytesIO()
-    Image.fromarray(depth_hw).save(buffer, format="PNG")
-    return buffer.getvalue()
+    return depth_png.encode(np.ascontiguousarray(depth_hw))
 
 
 def _add_bytes(archive: tarfile.TarFile, name: str, payload: bytes) -> None:
@@ -24,7 +23,9 @@ def _add_bytes(archive: tarfile.TarFile, name: str, payload: bytes) -> None:
 
 
 def test_archive_frames_roundtrip_in_timestamp_order(tmp_path: Path) -> None:
-    """Grouped RT, K, and unchanged uint16 PNG payloads become sorted frames."""
+    """Grouped RT, K, and unchanged uint16 PNG payloads become sorted frames.
+
+    catches: frames out of timestamp order, PNG bytes re-encoded on the way through, or width and height swapped."""
     archive_path: Path = tmp_path / "ca1m-val-00000001.tar"
     expected_depth: dict[int, np.ndarray] = {
         2_000_000_000: np.asarray([[0, 1000, 2000], [3000, 4000, 5000]], dtype=np.uint16),
@@ -47,8 +48,24 @@ def test_archive_frames_roundtrip_in_timestamp_order(tmp_path: Path) -> None:
     assert [frame.timestamp_ns for frame in frames] == [1_000_000_000, 2_000_000_000]
     for frame in frames:
         assert frame.depth_png == expected_png[frame.timestamp_ns]
-        with Image.open(io.BytesIO(frame.depth_png)) as decoded:
-            decoded_depth_hw: np.ndarray = np.asarray(decoded)
-        np.testing.assert_array_equal(decoded_depth_hw, expected_depth[frame.timestamp_ns])
+        np.testing.assert_array_equal(depth_png.decode(frame.depth_png), expected_depth[frame.timestamp_ns])
         expected_hw: tuple[int, int] = expected_depth[frame.timestamp_ns].shape
         assert frame.resolution_wh == (expected_hw[1], expected_hw[0])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [depth_png.encode(np.zeros((2, 3), dtype=np.uint8)), depth_png.encode(np.zeros((2, 3), dtype=np.uint16))[:-20]],
+    ids=["8-bit", "truncated"],
+)
+def test_a_depth_png_that_is_not_whole_uint16_is_refused(tmp_path: Path, payload: bytes) -> None:
+    """catches: an 8-bit or truncated depth PNG forwarded into the gt_depth layer as laser ground truth (what PIL's
+    mode check and verify() refused before the depth_png validation)."""
+    archive_path: Path = tmp_path / "ca1m-val-00000001.tar"
+    with tarfile.open(archive_path, mode="w") as archive:
+        _add_bytes(archive, "00000001/1000.gt/RT.json", json.dumps(np.eye(4).tolist()).encode())
+        _add_bytes(archive, "00000001/1000.gt/depth.png", payload)
+        _add_bytes(archive, "00000001/1000.gt/depth/K.json", json.dumps(np.eye(3).tolist()).encode())
+
+    with pytest.raises(ValueError, match="2D uint16 PNG"):
+        parse_archive(archive_path)

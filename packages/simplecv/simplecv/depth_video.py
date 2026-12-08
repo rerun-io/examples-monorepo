@@ -3,8 +3,10 @@
 The archetype comes from ``packages/depth-video-viewer`` (``depth_video_viewer/log.py`` is its contract; the writer here
 repeats the few descriptors so no consumer installs that package, and ``ci/tests/test_depth_video_descriptors.py`` keeps
 the names in step; both go once ``DepthVideoStream`` ships in Rerun): static ``DepthVideoStream:codec`` (AV1) and
-``DepthVideoStream:meter`` (codes per metre, viewer default 1000), one ``DepthVideoStream:sample`` per frame. Code 0 means
-no depth. Depth past the last code is stored as ``CODE_MAX`` (saturation, see :func:`millimetres_to_codes`), so a code at
+``DepthVideoStream:meter`` (codes per metre, viewer default 1000), one ``DepthVideoStream:sample`` per frame. As for
+``DepthImage``, ``depth_m = code / meter`` and the stream's meter is the only scale: writers encode with
+:func:`codes_from_millimetres` at the meter they log, readers decode with the meter they read. Code 0 means
+no depth. Depth past the last code is stored as ``CODE_MAX`` (saturation, see :func:`codes_from_millimetres`), so a code at
 the top of the range means "at or beyond ``CODE_MAX / meter``" (6.138 m for ARKitScenes' 6 mm codes), not that depth;
 the lossy codec also moves saturated pixels a few codes down (1015-1022 measured), so no single code marks them. The
 writer also logs ``DepthVideoStream:is_keyframe`` per sample: the viewer finds keyframes in the bitstream,
@@ -125,19 +127,21 @@ def depth_codes_at(samples: Sequence[Buffer], times_ns: Int64[ndarray, "n"], que
 
 
 @functools.cache
-def _millimetre_code_lut(mm_per_code: float) -> UInt16[ndarray, "65536"]:
-    """Every uint16 millimetre value's code, rounded and clamped at ``CODE_MAX``; read-only, as it is shared."""
-    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / mm_per_code), CODE_MAX).astype(np.uint16)
+def _millimetre_code_lut(meter: float) -> UInt16[ndarray, "65536"]:
+    """Every uint16 millimetre value's code at ``meter`` codes per metre, rounded and clamped at ``CODE_MAX``; read-only,
+    as it is shared."""
+    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / (1000.0 / meter)), CODE_MAX).astype(np.uint16)
     lut.flags.writeable = False
     return lut
 
 
-def millimetres_to_codes(depth_mm: UInt16[ndarray, "*batch h w"], mm_per_code: float) -> UInt16[ndarray, "*batch h w"]:
-    """uint16 millimetres as depth-video codes of ``mm_per_code`` mm, rounded to the nearest code. Depth beyond the last code
-    clamps to ``CODE_MAX`` rather than becoming a hole (NVENC smears holes into false near points): it saturates, so a
-    reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX * mm_per_code`` mm" (6.138 m at 6 mm per code), never as that
-    depth."""
-    codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(mm_per_code), depth_mm)
+def codes_from_millimetres(depth_mm: UInt16[ndarray, "*batch h w"], meter: float) -> UInt16[ndarray, "*batch h w"]:
+    """uint16 millimetres as the depth-video codes of a stream with ``meter`` codes per metre (``code = round(depth_m *
+    meter)``), so a writer encodes with the very meter it logs (:func:`log_depth_video`) and a reader's ``code / meter`` is
+    the depth. Depth beyond the last code clamps to ``CODE_MAX`` rather than becoming a hole (NVENC smears holes into false
+    near points): it saturates, so a reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX / meter``" (6.138 m at 6 mm per
+    code), never as that depth."""
+    codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(meter), depth_mm)
     return codes
 
 
@@ -192,6 +196,24 @@ def read_catalog_depth_video(segment: DatasetSelection, entity: str, timeline: s
         order: Int64[ndarray, "n"] = np.argsort(times_ns, kind="stable")
         times_ns, samples = times_ns[order], [samples[index] for index in order]
     return DepthVideo(times_ns=times_ns, samples=samples, meter=meter)
+
+
+def read_catalog_depth_meters(selection: DatasetSelection, entity: str) -> dict[str, float]:
+    """Each selected segment's static ``DepthVideoStream:meter`` on ``entity`` (:data:`DEFAULT_METER` where it logs none),
+    from one static-only query: for readers that decode samples elsewhere (the Rerun dataloader) and need only the scale.
+    A segment without ``entity`` is absent from the result.
+    """
+    entity_path: str = f"/{entity.strip('/')}"
+    meter_column: str = f"{entity_path}:{METER}"
+    reader = selection.filter_contents([entity_path]).reader(index=None)
+    if meter_column not in set(reader.schema().names):
+        table: pa.Table = reader.select("rerun_segment_id").to_arrow_table()
+        return dict.fromkeys(table.column("rerun_segment_id").to_pylist(), DEFAULT_METER)
+    table = reader.select("rerun_segment_id", meter_column).to_arrow_table()
+    return {
+        str(segment_id): float(values[0]) if values else DEFAULT_METER
+        for segment_id, values in zip(table.column("rerun_segment_id").to_pylist(), table.column(meter_column).to_pylist(), strict=True)
+    }
 
 
 def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> DepthVideo:
@@ -263,7 +285,7 @@ def log_depth_video(
 
     ``with_static=False`` leaves out the static components, for a writer that logs one stream in several calls and logged
     them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale.
-    The samples carry codes from :func:`millimetres_to_codes`: depth beyond ``CODE_MAX / meter`` is saturated at the top code.
+    The samples carry codes from :func:`codes_from_millimetres` at the same ``meter``: depth beyond ``CODE_MAX / meter`` is saturated at the top code.
 
     A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
     ``chunk_frames`` a multiple of the GOP: then a seek never needs a second chunk to reach its keyframe.
