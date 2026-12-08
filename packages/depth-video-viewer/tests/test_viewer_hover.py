@@ -18,11 +18,11 @@ import rerun as rr
 import rerun.blueprint as rrb
 from canonical_viewer.pixels import spawn_viewer
 from jaxtyping import Int64
+from test_viewer_pixels import DEPTH, FRAME_NS, FRAMES, GOP, HEIGHT, PINHOLE, TIMELINE, WIDTH, depth_sequence
 
 from depth_video_viewer.apis.comparison import png_u16
 from depth_video_viewer.encode import encode_av1, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
-from tests.test_viewer_pixels import DEPTH, FRAME_NS, FRAMES, GOP, HEIGHT, PINHOLE, TIMELINE, WIDTH, depth_sequence
 
 pytestmark = pytest.mark.golden
 
