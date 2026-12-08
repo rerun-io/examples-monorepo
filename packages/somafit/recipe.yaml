@@ -47,11 +47,13 @@ requirements:
     - numpy
     - scipy
     - jaxtyping
-    - pytorch
+    - safetensors
+    - pyserde >=0.31.2
+    - orjson >=3.11,<4
+    - tomli-w >=1.2,<2
     # libKGENCompilerRTShared.so and libAsyncRTMojoBindings.so, which the extension links.
     - mojo-compiler ==1.2.0
     - max-core ==26.7.0
-    # py-soma-x 0.3.0 (the table export and somafit.upstream) is PyPI-only: the consumer env provides it (soma-runtime).
 
-# No recipe test: importing somafit needs py-soma-x, which only the consumer env has. The somafit-pkg environment's
-# somafit-pkg-check installs this package as an outside repo does and fits once with it.
+# The somafit-pkg environment's somafit-pkg-check installs this package as an outside repo does (with no torch,
+# py-soma-x, warp or usd-core) and fits once on the CPU from the precomputed safetensors tables.

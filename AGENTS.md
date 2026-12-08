@@ -244,9 +244,9 @@ are checked on the way in; the rest of the code holds typed objects, never dicts
   trajectories, per-frame model outputs and sample tables live in Rerun (an `.rrd`,
   registered as a catalog layer when the segment is on the catalog), and pyserde carries
   only the metadata that names them. The test is the role of the data, not its size.
-- **Data artifacts are Rerun recordings** (`.rrd` / catalog); no Parquet, npz or JSON data files. One named exception: the RKNN
-  conversion hand-off (`handtrack/data/array_table.py` -> `robocap-live/tools/rknn_convert.py`) stays Parquet because rknn-toolkit2
-  pins numpy <=1.26.4 and rerun-sdk needs numpy >=2; revisit when Rockchip supports numpy 2.
+- **Data artifacts are Rerun recordings** (`.rrd` / catalog); no Parquet, npz or JSON data files. Two named exceptions:
+  1. The RKNN conversion hand-off (`handtrack/data/array_table.py` -> `robocap-live/tools/rknn_convert.py`) stays Parquet because rknn-toolkit2 pins numpy <=1.26.4 and rerun-sdk needs numpy >=2; revisit when Rockchip supports numpy 2.
+  2. `somafit`'s precomputed SOMA-X hand tables (`somafit_tables.safetensors`, validated into `@serde` `HandTables` at load) are a `.safetensors` file: fixed numeric model tables, not a recording.
 - Data that belongs to a recording or a model (camera calibration, quantization ranges, goldens, eval outputs) lives inside a .rrd (static entities + recording properties), not in JSON sidecars.
 - **No npz/npy.** Never write them: not for outputs, caches, intermediates, test
   fixtures or frozen references. A frozen reference that a golden test needs is an

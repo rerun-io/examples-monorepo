@@ -3358,6 +3358,10 @@ max-core = { version = "==26.7.0", channel = "https://conda.modular.com/max/" }
 numpy = "*"
 scipy = "*"
 jaxtyping = "*"
+safetensors = "*"
+pyserde = ">=0.31.2"
+orjson = ">=3.11,<4"
+tomli-w = ">=1.2,<2"
 
 [feature.somafit.pypi-dependencies]
 somafit = { path = "packages/somafit", editable = true }
@@ -3379,9 +3383,8 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.somafit-package.activation.env]
 PACKAGE_DIR = "packages/somafit"
-# The tests import their sibling helper modules (helpers, assets) as pytest puts tests/ on sys.path. The baseline holds
-# the stub false positives of usd-core's compiled pxr.Usd (Usd.StageCache), which pyrefly cannot see.
-PYREFLY_EXTRA_ARGS = "--search-path tests --baseline pyrefly-baseline.json"
+# The tests import their sibling helper modules (helpers, assets, band, upstream) as pytest puts tests/ on sys.path.
+PYREFLY_EXTRA_ARGS = "--search-path tests"
 
 # The test lanes build the extension first: a missing or stale .so must not skip or pass silently.
 [feature.somafit-package.tasks.tests]
@@ -3414,12 +3417,11 @@ pytorch = ">=2.8"
 [feature.somafit-pkg]
 # The max channel: the package's run dependencies (the Mojo runtime libraries).
 channels = ["https://conda.modular.com/max/"]
-# The glibc 2.35 platforms on Linux: py-soma-x's warp-lang wheels need a newer glibc than plain linux-64 declares.
-platforms = ["linux-64-cuda13", "linux-aarch64-cuda13", "osx-arm64"]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [feature.somafit-pkg.dependencies]
 python = "3.12.*"
-pytorch = ">=2.8"
+huggingface_hub = "*"
 somafit = { path = "packages/somafit" }
 
 [feature.somafit-pkg.tasks.somafit-pkg-check]
@@ -3520,7 +3522,8 @@ PACKAGE_DIR = "packages/dataforge"
 # tests/conftest.py holds the shared fixtures and read-back helpers, and test
 # modules import them by module name the way pytest puts them on sys.path;
 # pyrefly needs the same directory on its search path to resolve that import.
-PYREFLY_EXTRA_ARGS = "--search-path tests"
+# The SOMA-X bench imports somafit's test oracle (band, upstream) from packages/somafit/tests the same way.
+PYREFLY_EXTRA_ARGS = "--search-path tests --search-path ../somafit/tests"
 # huggingface_hub reads its transfer knobs once, at import, so hf_fetch cannot turn
 # this on from inside the call; it has to be in the environment dataforge launches with.
 HF_XET_HIGH_PERFORMANCE = "1"
@@ -5054,10 +5057,10 @@ dataforge-soma-x-dev = { features = [
     "ffmpeg",
     "torchcodec",
 ], solve-group = "dataforge-soma-x", no-default-feature = true }
-somafit = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
-somafit-dev = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
+somafit = { features = ["somafit", "somafit-package", "ffmpeg"], solve-group = "somafit", no-default-feature = true }
+somafit-dev = { features = ["somafit", "somafit-package", "dataforge-cuda", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit-dev", no-default-feature = true }
 somafit-mac = { features = ["somafit", "somafit-package", "somafit-mac", "soma-runtime", "dev", "ffmpeg"], solve-group = "somafit-mac", no-default-feature = true }
-somafit-pkg = { features = ["somafit-pkg", "soma-runtime", "ffmpeg"], solve-group = "somafit-pkg", no-default-feature = true }
+somafit-pkg = { features = ["somafit-pkg", "ffmpeg"], solve-group = "somafit-pkg", no-default-feature = true }
 handtrack = { features = [
     "catalog-common",
     "rerun-prerelease",

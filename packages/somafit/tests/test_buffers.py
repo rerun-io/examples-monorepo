@@ -1,26 +1,30 @@
-"""The buffer contracts between Python and the native runtimes: what the GPU arena copies from each host buffer, and the
-compiled dimensions every table must fit."""
+"""The buffer contracts between Python and the native runtimes: GPU arena copies, compiled dimensions, and safetensors door validation."""
 
 import dataclasses
-import re
-from functools import cache
+import subprocess
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import orjson
 import pytest
-from assets import mano_model, soma_assets
-from helpers import fitter, mano
+from assets import soma_tables
+from helpers import mano, tables
+from numpy import ndarray
+from safetensors import safe_open
+from safetensors.numpy import save_file
 
 if TYPE_CHECKING:
-    from somafit._static_tables import StaticHandTables
+    from somafit.tables import HandTables
 
 
-def plan(slots: dict[str, tuple[int, int]], *, identity_on_gpu: bool) -> dict[str, tuple[int, int, int]]:
+def plan(slots: dict[str, tuple[int, int]]) -> dict[str, tuple[int, int, int]]:
     """``_somafit_mojo.plan_arena`` of every arena slot, by name: ``(start float, floats, copy bytes)``."""
     from somafit import _somafit_mojo
 
     names: list[str] = _somafit_mojo.arena_slots()
-    planned, total = _somafit_mojo.plan_arena(tuple(slots[name] for name in names), identity_on_gpu)
+    planned, total = _somafit_mojo.plan_arena(tuple(slots[name] for name in names))
     by_name: dict[str, tuple[int, int, int]] = dict(zip(names, planned, strict=True))
     ends: list[int] = [start + max(floats, 1) for start, floats, _ in planned]
     assert all(start % 4 == 0 for start, _, _ in planned), "every slot starts on a 16-byte boundary"
@@ -30,115 +34,133 @@ def plan(slots: dict[str, tuple[int, int]], *, identity_on_gpu: bool) -> dict[st
 
 
 def test_the_arena_copies_exactly_the_source_bytes_of_odd_sized_and_empty_buffers() -> None:
-    """The kept mask (2,859 bytes) and the uint16 packed block table (650 bytes) are not whole floats: the slots are padded
-    on the device, the copies read exactly the host bytes. An empty buffer copies nothing; a device-only one (address 0)
-    gets its slot and no copy."""
     from somafit import _somafit_mojo
 
     slots: dict[str, tuple[int, int]] = {name: (4096 * (k + 1), 64) for k, name in enumerate(_somafit_mojo.arena_slots())}
-    slots["kept"] = (0x10000, 2859)
-    slots["pk_rc"] = (0x20000, 650)
-    slots["rest4"] = (0x30000, 0)
-    slots["rbf_A"] = (0, 1000)
-    planned = plan(slots, identity_on_gpu=True)
-    assert planned["kept"][1:] == (715, 2859)
-    assert planned["pk_rc"][1:] == (163, 650)
-    assert planned["rest4"][1:] == (0, 0)
-    assert planned["rbf_A"][1:] == (250, 0)
-    assert planned["rest"][1:] == (16, 64)
+    slots["rest"] = (0x10000, 2859)
+    slots["bind"] = (0x20000, 650)
+    slots["mu"] = (0x30000, 0)
+    slots["moments"] = (0, 1000)
+    planned = plan(slots)
+    assert planned["rest"][1:] == (715, 2859)
+    assert planned["bind"][1:] == (163, 650)
+    assert planned["mu"][1:] == (0, 0)
+    assert planned["moments"][1:] == (250, 0)
+    assert planned["rbf_val"][1:] == (16, 64)
 
-    # Where the identity runs on the CPU (an Apple GPU), its slots hold nothing and copy nothing.
-    apple = plan(slots, identity_on_gpu=False)
-    assert apple["kept"][1:] == (715, 2859) and apple["betas"][1:] == (0, 0) and apple["mano_shapedirs"][1:] == (0, 0)
+
+def test_load_tables_refuses_mismatched_hash_layout_dims_or_corrupt_header(tmp_path: Path) -> None:
+    from somafit.tables import EXPECTED_SOMA_ASSET_HASH, LAYOUT_VERSION, SOMA_X_REVISION, CompiledDims, load_tables
+
+    base_meta: dict[str, str] = {
+        "layout_version": str(LAYOUT_VERSION),
+        "soma_revision": SOMA_X_REVISION,
+        "soma_asset_hash": EXPECTED_SOMA_ASSET_HASH,
+        "dims": orjson.dumps(CompiledDims.native().soma_header_dims()).decode(),
+        "joint_names_right": orjson.dumps([f"J{i}" for i in range(25)]).decode(),
+    }
+    dummy = {"right.faces": np.zeros((1, 3), dtype=np.uint32)}
+
+    bad_layout: Path = tmp_path / "bad_layout.safetensors"
+    save_file(dummy, str(bad_layout), metadata={**base_meta, "layout_version": str(LAYOUT_VERSION + 1)})
+    with pytest.raises(ValueError, match="layout_version"):
+        load_tables(bad_layout, "right")
+
+    bad_hash: Path = tmp_path / "bad_hash.safetensors"
+    save_file(dummy, str(bad_hash), metadata={**base_meta, "soma_asset_hash": "0" * 64})
+    with pytest.raises(ValueError, match="soma_asset_hash"):
+        load_tables(bad_hash, "right")
+
+    bad_dims_dict = {**CompiledDims.native().soma_header_dims(), "xlo_verts": 135}
+    bad_dims: Path = tmp_path / "bad_dims.safetensors"
+    save_file(dummy, str(bad_dims), metadata={**base_meta, "dims": orjson.dumps(bad_dims_dict).decode()})
+    with pytest.raises(ValueError, match="header dims"):
+        load_tables(bad_dims, "right")
+
+    no_meta: Path = tmp_path / "no_meta.safetensors"
+    save_file(dummy, str(no_meta))
+    with pytest.raises(ValueError, match="missing safetensors header metadata"):
+        load_tables(no_meta, "right")
+
+    missing_fields: Path = tmp_path / "missing_fields.safetensors"
+    save_file(dummy, str(missing_fields), metadata=base_meta)
+    with pytest.raises(ValueError, match="invalid somafit tables"):
+        load_tables(missing_fields, "right")
 
 
 @pytest.mark.integration
 @pytest.mark.usefixtures("assets")
-def test_the_arena_copies_each_production_table_exactly() -> None:
-    from somafit import _somafit_mojo
+def test_tables_that_do_not_fit_the_compiled_kernels_are_refused_naming_their_source(tmp_path: Path) -> None:
+    from somafit.tables import CompiledDims, check_mano, check_tables, load_tables
 
-    cpu = fitter("cpu", "right", True)  # rest4 exists only for the GPU: empty here
-    names: list[str] = _somafit_mojo.arena_slots()
-    slots: dict[str, tuple[int, int]] = dict(zip(names, cpu._host_slots(names), strict=True))
-    planned = plan(slots, identity_on_gpu=True)
-    assert cpu._tables.skin.kept.nbytes == 2859 and cpu._tables.solver.pk_rc.nbytes == 650
-    assert planned["kept"][2] == 2859 and planned["pk_rc"][2] == 650 and planned["rest4"][2] == 0
-    for name in names:
-        address, size = slots[name]
-        assert planned[name][2] == (size if address else 0), name
-    assert np.array_equal([planned[name][1] for name in names], [-(-slots[name][1] // 4) for name in names])
-
-
-@cache
-def right_tables() -> "StaticHandTables":
-    """The right hand's tables, built without a runtime (no native kernel runs)."""
-    from somafit._static_tables import build_static_tables
-
-    return build_static_tables("right", mano=mano("right", True), mano_model=mano_model("right"), soma_assets=soma_assets(), fix_left_shapedirs=True)
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("assets")
-def test_tables_that_do_not_fit_the_compiled_kernels_are_refused_naming_their_source() -> None:
-    """A vertex count, a kept-vertex count, a skinning width, the refit levels, an RBF regressor or the pair count that the
-    kernels are not compiled for would let them index past a buffer: the check refuses them before any address is handed."""
-    from somafit._static_tables import CompiledDims, check_tables
-
-    tables = right_tables()
+    right: HandTables = tables("right")
+    right_mano = mano("right", True)
     dims = CompiledDims.native()
-    assert (dims.mid_verts, dims.xlo_verts, dims.kept_verts, dims.num_joints) == (tables.V, tables.X, len(tables.skin.kept_vids), 25)
-    check_tables(tables, dims, soma_source="SOMA", mano_source="MANO")
+    assert (dims.mid_verts, dims.xlo_verts, dims.kept_verts, dims.num_joints) == (right.num_mid_verts, right.num_xlo_verts, len(right.kept_vids), 25)
+    check_tables(right, dims, source="SOMA")
+    check_mano(right_mano, dims, source="MANO")
 
-    def refused(source: str, what: str, *, tables: "StaticHandTables" = tables, **changed: int) -> None:
-        with pytest.raises(ValueError, match=rf"^{source}: does not fit .*{what}"):
-            check_tables(tables, dataclasses.replace(dims, **changed), soma_source="SOMA", mano_source="MANO")
+    def refused_soma(what: str, *, changed_tables: "HandTables" = right, **changed_dims: int) -> None:
+        with pytest.raises(ValueError, match=rf"^SOMA: does not fit .*{what}"):
+            check_tables(changed_tables, dataclasses.replace(dims, **changed_dims), source="SOMA")
 
-    refused("SOMA", "2859 mid vertices, not 2860", mid_verts=2860)
-    refused("SOMA", "134 xlo vertices, not 133", xlo_verts=133)
-    refused("SOMA", "2821 kept mid vertices, not 2822", kept_verts=2822)
-    refused("SOMA", "per vertex, not 7", lbs_k=7)
-    refused("SOMA", "refit weights per row, not 4", refit_k=4)
-    refused("SOMA", "not 4 levels", refit_levels=4)
-    refused("SOMA", "at most 4", refit_level_joints=4)
-    refused("SOMA", "must be in 5..300", rbf_max_n=300)
-    refused("SOMA", "106 co-occurring bone pairs, more than 105", npair_max=105)
-    refused("MANO", "shapedirs has shape .*, not \\(778, 3, 11\\)", num_betas=11)
-    refused("MANO", "J_regressor .* weights", mano_joints=17)
-    refused("MANO", "posedirs has shape \\(135, 2334\\)", mano_pose_features=136)
-    refused("SOMA", "2858 mid vertices", tables=dataclasses.replace(tables, V=2858))
-    refused("SOMA", "2820 kept", tables=dataclasses.replace(tables, skin=dataclasses.replace(tables.skin, kept_vids=tables.skin.kept_vids[:-1])))
-    refused("SOMA", "113 co-occurring", tables=dataclasses.replace(tables, solver=dataclasses.replace(tables.solver, npairs=113)))
-    grown = tables.transfer.rbf_off.copy()
-    grown[4:] += 321 - (grown[4] - grown[3])  # joint 3 gets 321 control vertices
-    refused("SOMA", "RBF control vertices", tables=dataclasses.replace(tables, transfer=dataclasses.replace(tables.transfer, rbf_off=grown)))
+    def refused_mano(what: str, **changed_dims: int) -> None:
+        with pytest.raises(ValueError, match=rf"^MANO: does not fit .*{what}"):
+            check_mano(right_mano, dataclasses.replace(dims, **changed_dims), source="MANO")
 
+    refused_soma("2859 mid vertices, not 2860", mid_verts=2860)
+    refused_soma("134 xlo vertices, not 133", xlo_verts=133)
+    refused_soma("2821 kept mid vertices, not 2822", kept_verts=2822)
+    refused_soma("per vertex, not 7", lbs_k=7)
+    refused_soma("refit weights per row, not 4", refit_k=4)
+    refused_soma("not 4 levels", refit_levels=4)
+    refused_soma("at most 4", refit_level_joints=4)
+    refused_soma("must be in 5..300", rbf_max_n=300)
+    refused_soma("106 co-occurring bone pairs, more than 105", npair_max=105)
+    refused_mano("shapedirs has shape .*, not \\(778, 3, 11\\)", num_betas=11)
+    refused_mano("J_regressor .* weights|J_regressor has shape", mano_joints=17)
+    refused_mano("posedirs has shape \\(135, 2334\\)", mano_pose_features=136)
 
-@pytest.mark.integration
-@pytest.mark.usefixtures("assets")
-def test_a_build_against_other_compiled_dimensions_names_the_asset(monkeypatch: pytest.MonkeyPatch) -> None:
-    from somafit import _static_tables
-
-    other = dataclasses.replace(_static_tables.CompiledDims.native(), xlo_verts=135)
-    monkeypatch.setattr(_static_tables.CompiledDims, "native", classmethod(lambda cls: other))
-    with pytest.raises(ValueError, match=rf"^{re.escape(str(soma_assets()))} \(right hand\): .*134 xlo vertices, not 135"):
-        _static_tables.build_static_tables(
-            "right", mano=mano("right", True), mano_model=mano_model("right"), soma_assets=soma_assets(), fix_left_shapedirs=True
-        )
+    # Also verify a real safetensors file with a wrong shape or unknown field is rejected at the door by pyserde
+    with safe_open(str(soma_tables()), framework="numpy") as f:
+        meta = f.metadata()
+        tensors = {k: f.get_tensor(k) for k in list(f.keys())}
+    bad_shape_tensors = {**tensors, "right.mano_bary": tensors["right.mano_bary"][:, :3]}
+    bad_shape: Path = tmp_path / "bad_shape.safetensors"
+    save_file(bad_shape_tensors, str(bad_shape), metadata=meta)
+    with pytest.raises(ValueError, match="invalid somafit tables"):
+        load_tables(bad_shape, "right")
+    extra_field: Path = tmp_path / "extra_field.safetensors"
+    save_file({**tensors, "right.unexpected_table": np.zeros(1, dtype=np.float32)}, str(extra_field), metadata=meta)
+    with pytest.raises(ValueError, match="invalid somafit tables"):
+        load_tables(extra_field, "right")
 
 
 def test_the_runtimes_take_their_buffers_and_counts_by_name() -> None:
-    """Both runtimes resolve every host buffer by its ``host_slots()`` name and every count by key, once at creation: a
-    missing or misspelt count, a wrong buffer list or an unsupported lane width is refused before any fit."""
     from somafit import _somafit_mojo
 
     names: list[str] = _somafit_mojo.host_slots()
     assert names[: len(_somafit_mojo.arena_slots())] == _somafit_mojo.arena_slots() and len(set(names)) == len(names)
-    slots: tuple[tuple[int, int], ...] = tuple((0, 0) for _ in names)  # never read: no fit runs
+    slots: tuple[tuple[int, int], ...] = tuple((0, 0) for _ in names)
     counts: dict[str, int] = dict.fromkeys(
-        ("rbf_nc", "rs_nk", "rs_nc", "nrows", "bw_nc", "npairs", "blkc_n", "m_reg_nc", "m_rs_nk", "m_rs_nc", "x_reg_nc", "x_rs_nk",
-         "x_rs_nc", "pair_nc", "r5_nc", "chol_nblocks", "n_nz_blks", "l8_ngroups"),
+        (
+            "rbf_nc",
+            "rs_nk",
+            "rs_nc",
+            "nrows",
+            "bw_nc",
+            "npairs",
+            "blkc_n",
+            "chol_nblocks",
+            "m_reg_nc",
+            "m_rs_nk",
+            "m_rs_nc",
+            "x_reg_nc",
+            "x_rs_nk",
+            "x_rs_nc",
+        ),
         1,
-    )  # fmt: skip
+    )
     runtime = _somafit_mojo.create_cpu_runtime(slots, (), counts, 8)
     assert _somafit_mojo.cpu_lanes(runtime) == 8
     with pytest.raises(Exception, match="one of 16, 8, 1, got 4"):
@@ -146,8 +168,28 @@ def test_the_runtimes_take_their_buffers_and_counts_by_name() -> None:
     with pytest.raises(Exception, match="host buffers"):
         _somafit_mojo.create_cpu_runtime(slots[:-1], (), counts, 16)
     misspelt = {("n_rows" if key == "nrows" else key): value for key, value in counts.items()}
-    with pytest.raises(Exception, match="nrows"):  # the KeyError, as the extension raises it
+    with pytest.raises(Exception, match="nrows"):
         _somafit_mojo.create_cpu_runtime(slots, (), misspelt, 16)
-    with pytest.raises(Exception, match="18 named table counts, got 19"):
+    with pytest.raises(Exception, match="expected 14 table counts, got 15"):
         _somafit_mojo.create_cpu_runtime(slots, (), {**counts, "extra": 1}, 16)
 
+
+@pytest.mark.golden
+@pytest.mark.usefixtures("assets")
+def test_the_exporter_writes_the_pinned_tables_from_the_pinned_soma_x_snapshot(tmp_path: Path) -> None:
+    """``tools/export_tables.py`` on the pinned SOMA-X snapshot reproduces the pinned file: its header and every table, bit for bit."""
+    from assets import MANO_DIR, soma_assets
+
+    output: Path = tmp_path / "somafit_tables.safetensors"
+    exporter: Path = Path(__file__).resolve().parents[1] / "tools" / "export_tables.py"
+    subprocess.run(
+        [sys.executable, str(exporter), "--soma-assets", str(soma_assets()), "--mano-dir", str(MANO_DIR), "--output", str(output)], check=True
+    )
+    with safe_open(str(soma_tables()), framework="numpy") as pinned, safe_open(str(output), framework="numpy") as exported:
+        assert exported.metadata() == pinned.metadata()
+        keys: list[str] = sorted(pinned.keys())
+        assert sorted(exported.keys()) == keys
+        for key in keys:
+            want: ndarray = pinned.get_tensor(key)
+            got: ndarray = exported.get_tensor(key)
+            assert got.dtype == want.dtype and np.array_equal(got, want), key

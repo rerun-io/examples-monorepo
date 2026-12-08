@@ -16,14 +16,15 @@ PCA coefficients (HO-Cap) converts them in numpy once per hand as simplecv does 
 ``batch_rodrigues``); posing needs the matrices either way.
 """
 
+import pickle
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
+import scipy.sparse as sp
 from jaxtyping import Bool, Float32, Int64
 from numpy import ndarray
-from soma.hand._smpl_family_loader import load_mano_pkl, mano_parent_ids
 
 Side = Literal["left", "right"]
 """A hand side: the MANO pickle, the SOMA-X hand layer and the fit all come per side."""
@@ -54,6 +55,19 @@ SOMA_JOINTS_AT_MANO: tuple[str, ...] = (
 per finger the three joints from the knuckle out and the tip. SOMA's ``Index1``..``Pinky1`` are metacarpal joints MANO lacks."""
 
 
+def _dense_f32(value: Any) -> ndarray:
+    """Convert a MANO pickle array (dense or scipy sparse) into a C-contiguous float32 ndarray."""
+    raw: Any = value.toarray() if sp.issparse(value) else value
+    return np.ascontiguousarray(raw, dtype=np.float32)
+
+
+def _parents_from_kintree(kintree_table: Int64[ndarray, "2 16"]) -> tuple[int, ...]:
+    """Convert MANO's 2x16 ``kintree_table`` into a tuple of parent indices (root mapped to 0)."""
+    joint_ids: list[int] = [int(v) for v in kintree_table[1]]
+    col_of: dict[int, int] = {jid: idx for idx, jid in enumerate(joint_ids)}
+    return tuple(0 if idx == 0 else col_of[int(kintree_table[0, idx])] for idx in range(len(joint_ids)))
+
+
 @dataclass(frozen=True, slots=True)
 class ManoModel:
     """The MANO model of one side, float32, as simplecv's ``MANOLayerNP`` holds it."""
@@ -69,25 +83,33 @@ class ManoModel:
 
     @classmethod
     def load(cls, path: Path, side: Side, *, fix_left_shapedirs: bool) -> "ManoModel":
-        """One side's MANO pickle (py-soma-x's reader); ``fix_left_shapedirs`` mirrors x of the left model's shape directions.
+        """Load one side's MANO pickle directly (no ``torch`` or ``py-soma-x``); ``fix_left_shapedirs`` mirrors x of
+        the left model's shape directions.
 
         Raises:
-            ValueError: The pickle's joint tree is not MANO's (``MANO_PARENTS``).
+            FileNotFoundError: ``path`` does not exist.
+            ValueError: The pickle's joint tree is not MANO's (``MANO_PARENTS``) or ``side`` is invalid.
         """
-        data: dict[str, ndarray] = load_mano_pkl(path.parent, side, model_path=path)
-        parents: tuple[int, ...] = tuple(int(parent) for parent in mano_parent_ids(data["kintree_table"]))
+        if side not in ("left", "right"):
+            raise ValueError(f"side must be 'left' or 'right', got {side!r}")
+        if not path.is_file():
+            raise FileNotFoundError(f"MANO model not found at '{path}'")
+        with path.open("rb") as handle:
+            data: dict[str, Any] = pickle.load(handle, encoding="latin1")
+        kintree: Int64[ndarray, "2 16"] = np.asarray(data["kintree_table"], dtype=np.int64)
+        parents: tuple[int, ...] = _parents_from_kintree(kintree)
         if parents != MANO_PARENTS:
             raise ValueError(f"{path}: joint tree {parents} is not MANO's {MANO_PARENTS}")
-        shapedirs: Float32[ndarray, "778 3 10"] = np.ascontiguousarray(data["shapedirs"], dtype=np.float32)
+        shapedirs: Float32[ndarray, "778 3 10"] = _dense_f32(data["shapedirs"])
         if fix_left_shapedirs and side == "left":
             shapedirs = shapedirs.copy()
             shapedirs[:, 0, :] *= -1.0
         return cls(
-            v_template=np.ascontiguousarray(data["v_template"], dtype=np.float32),
+            v_template=_dense_f32(data["v_template"]),
             shapedirs=shapedirs,
-            posedirs=np.ascontiguousarray(data["posedirs"], dtype=np.float32),
-            J_regressor=np.ascontiguousarray(data["J_regressor"], dtype=np.float32),
-            weights=np.ascontiguousarray(data["weights"], dtype=np.float32),
+            posedirs=_dense_f32(data["posedirs"]),
+            J_regressor=_dense_f32(data["J_regressor"]),
+            weights=_dense_f32(data["weights"]),
         )
 
     def rest_joints(self, betas: Float32[ndarray, "10"]) -> Float32[ndarray, "16 3"]:

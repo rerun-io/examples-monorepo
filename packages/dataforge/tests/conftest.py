@@ -137,14 +137,19 @@ def soma_x_assets() -> None:
     """Skip without simplecv's MANO pickles or the pinned SOMA-X snapshot in the Hugging Face cache: never download in a test
     (the dataforge-soma-x task fetches them on its first fit)."""
     import simplecv
-    from huggingface_hub import snapshot_download
+    from huggingface_hub import hf_hub_download, snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
+    from somafit.tables import TABLES_FILENAME, TABLES_REPO_ID, TABLES_REVISION
 
     from dataforge import soma_x
     from dataforge.soma_x_fit import SOMA_X_FILES
 
     data: Path = Path(simplecv.__file__).resolve().parent / "data"
     missing: list[str] = [f"simplecv data/MANO_{side}.pkl" for side in ("LEFT", "RIGHT") if not (data / f"MANO_{side}.pkl").is_file()]
+    try:
+        hf_hub_download(TABLES_REPO_ID, filename=TABLES_FILENAME, revision=TABLES_REVISION, local_files_only=True)
+    except LocalEntryNotFoundError:
+        missing.append(f"{TABLES_REPO_ID}@{TABLES_REVISION[:12]} in the Hugging Face cache")
     try:
         snapshot_download(soma_x.SOMA_X_REPO_ID, revision=soma_x.SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True)
     except LocalEntryNotFoundError:

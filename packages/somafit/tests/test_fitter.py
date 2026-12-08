@@ -4,11 +4,10 @@ import os
 import subprocess
 import sys
 import threading
-from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import DEVICES, fitter, needs, synthetic_case
+from helpers import DEVICES, fitter, needs, synthetic_case, tables
 
 from somafit import Device
 
@@ -118,16 +117,6 @@ def test_bad_input_raises_and_a_non_finite_frame_stays_in_its_frame(device: Devi
             assert np.abs(dirty.vertices[others] - clean.vertices[others]).max() < 5e-5
 
 
-def test_old_device_names_are_refused_before_any_work() -> None:
-    from somafit import HandFitter
-
-    # Under pytest the Literal hint rejects them first (beartype); outside it, the fitter's own check does.
-    refused = (ValueError, sys.modules["beartype.roar"].BeartypeException)
-    for name in ("cuda", "cuda:0", "mps"):
-        with pytest.raises(refused):
-            HandFitter("right", mano_model=Path("unused.pkl"), soma_assets=Path("unused"), fix_left_shapedirs=False, device=name)  # pyrefly: ignore[bad-argument-type]
-
-
 @pytest.mark.skipif(sys.platform == "darwin", reason="a Mac cannot hide its Apple GPU from one process")
 def test_a_process_that_sees_no_gpu_says_so_instead_of_crashing() -> None:
     """``DeviceContext()`` segfaults in Mojo 1.2.0 when no GPU is visible: ``gpu_available`` and the runtime ask first."""
@@ -168,12 +157,12 @@ def test_a_gpu_fit_that_fails_part_way_drains_its_work_or_leaves_the_fitter_refu
     overwrite their buffers. Now the runtime drains its streams before raising and the next fit is clean; when even the
     drain fails, the fitter refuses every later call (and lends out no pinned block) instead of reusing those buffers."""
     needs("gpu")
-    from assets import mano_model, soma_assets
+    from assets import mano_model
 
     from somafit import HandFitter, _somafit_mojo
     from somafit import fitter as fitter_module
 
-    fast = HandFitter("right", mano_model=mano_model("right"), soma_assets=soma_assets(), fix_left_shapedirs=True, device="gpu")  # broken below
+    fast = HandFitter(tables("right"), mano_model=mano_model("right"), fix_left_shapedirs=True, device="gpu")  # broken below
     case = synthetic_case("right", True, 600, seed=8, amplitude=0.5)  # three chunks on NVIDIA, one on an Apple GPU
     clean = fast.fit(case.betas, case.rotations, case.wrist)
 
@@ -190,8 +179,6 @@ def test_a_gpu_fit_that_fails_part_way_drains_its_work_or_leaves_the_fitter_refu
     assert not _somafit_mojo.gpu_runtime_usable(fast._runtime) and len(fitter_module._QUARANTINED) == 1
     with pytest.raises(Exception, match="unusable.*injected drain fault"):
         fast.fit(case.betas, case.rotations, case.wrist)
-    with pytest.raises(Exception, match="unusable"):
-        fast.pose_mano(case.betas, case.rotations, case.wrist)
     with pytest.raises(Exception, match="unusable"):
         _somafit_mojo.pinned_block(fast._runtime, 16)
 
