@@ -431,6 +431,7 @@ def table_blueprint(
     exclude: Sequence[str] = (),
     extra_run_sources: Sequence[str] = (),
     path_colors: Mapping[str, tuple[int, int, int]] | None = None,
+    overrides: Mapping[EntityPathLike, ViewOverride] | None = None,
 ) -> rrb.Blueprint:
     """The segment-table card of a rig dataset: a world chase view of the last ``CARD_TRAIL_S`` of motion beside one video.
 
@@ -448,6 +449,7 @@ def table_blueprint(
         exclude: Further entity paths the card drops (with their subtrees), e.g. derived images.
         extra_run_sources: Further run sources whose trail the card shows through the same window and whose path it drops.
         path_colors: Run source -> trail colour (a figure legend), overriding the layer's own.
+        overrides: Further per-entity overrides of the chase view (``now_view``).
 
     Returns:
         The blueprint registered with ``DatasetEntry.register_table_blueprint``.
@@ -467,6 +469,7 @@ def table_blueprint(
                     *(f"- {schema.depth_path(rig, index)}/**" for index in depth_cameras),
                     *(f"- {path}/**" for path in exclude),
                 ],
+                overrides=overrides,
             ),
             front_pane,
             column_shares=list(RIG_COLUMN_SHARES),

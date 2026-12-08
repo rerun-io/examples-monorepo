@@ -12,8 +12,9 @@ from conftest import raw_asset
 from rerun.chunk import RrdReader
 from rerun.experimental import Mp4Reader
 
-from dataforge import paths
+from dataforge import paths, preview
 from dataforge.datasets.arkitscenes_clock import clamped_to_epoch
+from dataforge.datasets.arkitscenes_gt import PlyMesh, read_ply_mesh
 from dataforge.datasets.arkitscenes_metadata import decode_camera_distortions
 from dataforge.datasets.arkitscenes_mov import prepare_video_track
 from dataforge.video_encoding import AV1_GOP
@@ -186,3 +187,18 @@ def test_the_depth_and_gt_layers_write_the_depth_camera_mesh_and_boxes(layers: d
     assert depth["/world/rig_00/cam_02/pinhole/confidence", "SegmentationImage:buffer"].rows == samples.rows
     assert gt["/world/gt/env_mesh", "Mesh3D:vertex_positions"].static
     assert gt["/world/gt/boxes", "Boxes3D:centers"].static and gt["/world/gt/boxes", "instance_id"].static
+
+
+@pytest.mark.parametrize("video_id", ["47333219", "44796691"], ids=["median-mesh", "largest-mesh"])
+def test_the_preview_copy_of_the_arkit_mesh_fits_the_budget_and_spans_the_scene(video_id: str) -> None:
+    """Of the 11 validation captures, the median ARKit mesh (1.9 M triangles) and the largest (3.8 M). The decimated copy keeps
+    the scene's extent: its box holds the box of the full mesh's vertices from 0.1 % to 99.9 % on each axis. Past that, a full
+    box can reach up to 0.7 m further (47670311) through sparse scan fragments thinner than a cell, which clustering drops."""
+    ply: Path = raw_asset(f"ARKitScenes mesh {video_id}", paths.raw_root() / "arkitscenes" / "Training" / video_id / f"{video_id}_3dod_mesh.ply")
+    arkit: PlyMesh = read_ply_mesh(ply)
+    small: preview.Mesh = preview.decimate_mesh(preview.Mesh(arkit.vertices, arkit.triangles.astype(np.uint32), arkit.colors))
+    assert len(small.triangles) <= preview.MESH_TRIANGLES
+    assert small.positions.nbytes + small.triangles.nbytes + (small.colors.nbytes if small.colors is not None else 0) <= 1_000_000
+    assert (small.positions.min(axis=0) >= arkit.vertices.min(axis=0)).all() and (small.positions.max(axis=0) <= arkit.vertices.max(axis=0)).all()
+    assert (small.positions.min(axis=0) <= np.quantile(arkit.vertices, 0.001, axis=0)).all()
+    assert (small.positions.max(axis=0) >= np.quantile(arkit.vertices, 0.999, axis=0)).all()

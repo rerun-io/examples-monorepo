@@ -313,12 +313,35 @@ def test_depth_panes_frame_themselves() -> None:
                 assert view.properties.get("VisualBounds2D") is None, (name, view.name)
 
 
-def test_the_card_leaves_out_the_mesh_and_the_depth_cloud() -> None:
-    from dataforge.datasets.arkitscenes import ArkitscenesConfig
-    from dataforge.writing import blueprint_views, view_rules
+SEGMENT_WITH_EVERY_LAYER: tuple[str, ...] = (
+    "/world/gt/boxes", "/world/gt/env_mesh", "/world/gt/laser", "/world/gt/laser/rig_00", "/world/gt/laser/rig_00/cam_00/pinhole",
+    "/world/gt/laser/rig_00/cam_00/pinhole/depth", "/world/pred/promptda/mesh", "/world/rig_00", "/world/rig_00/cam_00",
+    "/world/rig_00/cam_00/pinhole", "/world/rig_00/cam_00/pinhole/pred/frame_selection/chosen",
+    "/world/rig_00/cam_00/pinhole/pred/frame_selection/sharpness", "/world/rig_00/cam_00/pinhole/pred/promptda/depth",
+    "/world/rig_00/cam_00/pinhole/sky_angle_rad", "/world/rig_00/cam_00/pinhole/video", "/world/rig_00/cam_01", "/world/rig_00/cam_01/pinhole",
+    "/world/rig_00/cam_01/pinhole/pred/frame_selection/chosen", "/world/rig_00/cam_01/pinhole/pred/frame_selection/sharpness",
+    "/world/rig_00/cam_01/pinhole/sky_angle_rad", "/world/rig_00/cam_01/pinhole/video", "/world/rig_00/cam_01/pinhole_rect",
+    "/world/rig_00/cam_01/pinhole_rect/depth", "/world/rig_00/cam_01/pinhole_rect/rgb", "/world/rig_00/cam_02", "/world/rig_00/cam_02/pinhole",
+    "/world/rig_00/cam_02/pinhole/confidence", "/world/rig_00/cam_02/pinhole/depth", "/world/rig_00/imu_00", "/world/rig_00/imu_00/accel",
+    "/world/rig_00/imu_00/gyro", "/world/rig_00/imu_00/motion/attitude", "/world/runs/rig_00/trail", "/world/runs/rig_00/trajectory",
+)  # fmt: skip
+"""Entities of arkitscenes__47670311 with base, depth, gt, trail and every consumer layer (promptda, frame_selection,
+ultrawide_depth, CA-1M's gt_poses and gt_depth) registered, 2026-12-07."""
 
-    scene = next(view for view in blueprint_views(ArkitscenesConfig().setup().table_blueprint()) if isinstance(view, rrb.Spatial3DView))
-    rules: list[str] = view_rules(scene)
-    assert "- /world/gt/env_mesh/**" in rules
-    assert "- /world/rig_00/cam_02/pinhole/depth/**" in rules
-    assert "- /world/rig_00/cam_00/pinhole/video/**" in rules
+
+def test_the_card_copies_the_capture_mesh_trail_and_boxes_and_no_method_output() -> None:
+    """``dataforge-preview`` copies what the card selects: the ARKit mesh (decimated), never a consumer layer (gauss-surf's
+    rectified ultrawide images made a preview 30 MB), the depth cloud, the laser frame or another camera's video."""
+    from rerun.chunk import Chunk
+
+    from dataforge import preview
+    from dataforge.datasets.arkitscenes import ArkitscenesConfig
+
+    placeholders: list[Chunk] = [Chunk.from_columns(path, indexes=[], columns=rr.AnyValues.columns(placeholder=[0])) for path in SEGMENT_WITH_EVERY_LAYER]
+    selected: set[str] = preview.card_entities(placeholders, ArkitscenesConfig().setup().table_blueprint(), preview.PreviewCamera(0, 0))
+    assert selected == {
+        "/world", "/world/gt/boxes", "/world/gt/env_mesh", "/world/runs/rig_00/trail", "/world/rig_00", "/world/rig_00/cam_00",
+        "/world/rig_00/cam_00/pinhole", "/world/rig_00/cam_00/pinhole/sky_angle_rad", "/world/rig_00/cam_01", "/world/rig_00/cam_01/pinhole",
+        "/world/rig_00/cam_01/pinhole/sky_angle_rad", "/world/rig_00/cam_02", "/world/rig_00/cam_02/pinhole", "/world/rig_00/imu_00",
+        "/world/rig_00/imu_00/accel", "/world/rig_00/imu_00/gyro", "/world/rig_00/imu_00/motion/attitude",
+    }  # fmt: skip
