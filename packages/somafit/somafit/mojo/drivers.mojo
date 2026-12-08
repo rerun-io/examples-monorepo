@@ -300,20 +300,6 @@ def fr_out_kernel(
         out_packed[unsafe_offset=OUT_FIT_ERROR * nt + g] = fit_error_mm[unsafe_offset=f]
 
 
-@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
-def test_kabsch_svd3_kernel(H_in: ImmF32Ptr, R_out: F32Ptr, n_i32: Int32):
-    var i = global_idx.x
-    if i < Int(n_i32):
-        store_mat3[1](R_out, i, kabsch_svd3[1](load_mat3[1](H_in, i)))
-
-
-@__llvm_metadata(MAX_THREADS_PER_BLOCK_METADATA=StaticTuple[Int32, 1](256))
-def test_mat3_to_rotvec_kernel(R_in: ImmF32Ptr, rv_out: F32Ptr, n_i32: Int32):
-    var i = global_idx.x
-    if i < Int(n_i32):
-        store_vec3[1](rv_out, i, mat3_to_rotvec(load_mat3[1](R_in, i)))
-
-
 # ---------------------------------------------------------------- CPU parallel driver (W = 16 / 8 / 1, Serial)
 
 

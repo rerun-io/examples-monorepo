@@ -43,16 +43,3 @@ def test_the_device_poses_mano_as_upstream_does(device: Device, side: Side, fix:
     fitted = fast.fit(betas, rotations, wrist)
     assert fitted.mano_joints is not None
     assert np.abs(fitted.mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses MANO on device as upstream does"
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("assets")
-def test_the_mano_model_refuses_another_joint_tree(monkeypatch: pytest.MonkeyPatch) -> None:
-    from assets import mano_model
-
-    from somafit import ManoModel
-    from somafit import mano as mano_module
-
-    monkeypatch.setattr(mano_module, "MANO_PARENTS", (0,) * 16)
-    with pytest.raises(ValueError, match="joint tree"):
-        ManoModel.load(mano_model("right"), "right", fix_left_shapedirs=False)

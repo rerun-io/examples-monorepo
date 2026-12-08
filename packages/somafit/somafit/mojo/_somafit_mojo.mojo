@@ -18,9 +18,7 @@ from drivers import (
     fr_skel_kernel,
     fr_target_kernel,
     test_kabsch_svd3_cpu,
-    test_kabsch_svd3_kernel,
     test_mat3_to_rotvec_cpu,
-    test_mat3_to_rotvec_kernel,
 )
 from identity import CPU_RBF_PER_JOINT, prepare_identity_cpu
 from math3d import (
@@ -524,34 +522,6 @@ def hand_parents_py() raises -> PythonObject:
     return out
 
 
-def test_kabsch_svd3_py(h_a: PythonObject, r_a: PythonObject, n_o: PythonObject) raises -> PythonObject:
-    var n = Int(py=n_o)
-    var ctx = open_gpu()
-    var h = ctx.enqueue_create_buffer[DType.float32](n * 9)
-    var r = ctx.enqueue_create_buffer[DType.float32](n * 9)
-    ctx.enqueue_copy(h, ImmF32Ptr(unsafe_from_address=Int(py=h_a)))
-    ctx.enqueue_function(ctx.compile_function[test_kabsch_svd3_kernel](), h, r, Int32(n), grid_dim=ceildiv(n, 256), block_dim=256)
-    ctx.enqueue_copy(F32Ptr(unsafe_from_address=Int(py=r_a)), r)
-    ctx.synchronize()
-    _ = h^
-    _ = r^
-    return Python.none()
-
-
-def test_mat3_to_rotvec_py(r_a: PythonObject, rv_a: PythonObject, n_o: PythonObject) raises -> PythonObject:
-    var n = Int(py=n_o)
-    var ctx = open_gpu()
-    var r = ctx.enqueue_create_buffer[DType.float32](n * 9)
-    var rv = ctx.enqueue_create_buffer[DType.float32](n * 3)
-    ctx.enqueue_copy(r, ImmF32Ptr(unsafe_from_address=Int(py=r_a)))
-    ctx.enqueue_function(ctx.compile_function[test_mat3_to_rotvec_kernel](), r, rv, Int32(n), grid_dim=ceildiv(n, 256), block_dim=256)
-    ctx.enqueue_copy(F32Ptr(unsafe_from_address=Int(py=rv_a)), rv)
-    ctx.synchronize()
-    _ = r^
-    _ = rv^
-    return Python.none()
-
-
 def test_kabsch_svd3_cpu_py(h_a: PythonObject, r_a: PythonObject, n_o: PythonObject) raises -> PythonObject:
     test_kabsch_svd3_cpu(ImmF32Ptr(unsafe_from_address=Int(py=h_a)), F32Ptr(unsafe_from_address=Int(py=r_a)), Int(py=n_o))
     return Python.none()
@@ -586,8 +556,6 @@ def PyInit__somafit_mojo() abi("C") -> PythonObject:
         m.def_function[plan_arena_py]("plan_arena")
         m.def_function[compiled_dims_py]("compiled_dims")
         m.def_function[hand_parents_py]("hand_parents")
-        m.def_function[test_kabsch_svd3_py]("test_kabsch_svd3")
-        m.def_function[test_mat3_to_rotvec_py]("test_mat3_to_rotvec")
         m.def_function[test_kabsch_svd3_cpu_py]("test_kabsch_svd3_cpu")
         m.def_function[test_mat3_to_rotvec_cpu_py]("test_mat3_to_rotvec_cpu")
         return m.finalize()

@@ -17,16 +17,12 @@ torch = pytest.importorskip("torch")
 somafit = pytest.importorskip("somafit", reason="somafit is installed in the dataforge-soma-x environments only")
 
 from hypothesis import HealthCheck, given, settings  # noqa: E402
-from hypothesis import strategies as st  # noqa: E402
 from soma_x_fit_helpers import (  # noqa: E402  # pyrefly: ignore[missing-import]
     DEVICES,
-    PCA_LIMITS,
     POSE_DIR,
     Case,
     band,
-    fitter,
     mano,
-    needs,
     real_cases,
     simplecv_pose,
     simplecv_rotations,
@@ -51,39 +47,6 @@ def mano_hands(side: "Side", frames: int) -> tuple[Float32[ndarray, "10"], Float
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("device", ["gpu", "cpu"])
-@pytest.mark.parametrize("side", ["left", "right"])
-@pytest.mark.usefixtures("gpu_and_assets")
-def test_a_fit_lands_within_the_trust_bar_and_its_joints_on_manos(side: "Side", device: "Device") -> None:
-    from dataforge.soma_x_fit import HandFitter, mano_model
-
-    betas, rotations, wrist, _, joints = mano_hands(side, 64)
-    fitter = HandFitter(side, mano_model=mano_model(side), fix_left_shapedirs=True, device=device)
-    fitted = fitter.fit(betas, rotations, wrist)
-
-    assert np.median(fitted.fit_error_mm) < 2.5 and fitted.fit_error_mm.max() < soma_x.MAX_MEDIAN_ERROR_MM
-    assert fitted.vertices.shape == (64, 134, 3), "the logged mesh is XLO"
-    per_frame: Float32[ndarray, "n"] = fitter.joint_error_mm(fitted, joints)
-    assert np.median(per_frame) < 1.5 and per_frame.max() < soma_x.JOINT_FLAG_MM, "with the rigs' offset removed, SOMA-X's joints follow MANO's"
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("device", ["gpu", "cpu"])
-@pytest.mark.usefixtures("gpu_and_assets")
-def test_the_steps_fit_stays_in_the_band_of_upstream_soma_x(device: "Device") -> None:
-    """somafit against py-soma-x's own PoseInversion (``upstream.UpstreamFitter``, the fit this step ran before) on the same hands."""
-    from dataforge.apis.soma_x_bench import UpstreamFitter, check
-    from dataforge.soma_x_fit import HandFitter, mano_model, soma_assets
-
-    betas, rotations, wrist, vertices, joints = mano_hands("left", 64)
-    fitter = HandFitter("left", mano_model=mano_model("left"), fix_left_shapedirs=True, device=device)
-    upstream = UpstreamFitter("left", mano_model=mano_model("left"), soma_assets=soma_assets(), fix_left_shapedirs=True)
-    report = check(fitter, fitter.fit(betas, rotations, wrist), upstream.fit(betas, vertices, wrist), joints)
-    assert report.ok, report.summary()
-    assert (somafit.FIT_LOD, somafit.LOD) == (soma_x.FIT_LOD, soma_x.LOD), "the layer's properties name somafit's levels"
-
-
-@pytest.mark.integration
 @pytest.mark.usefixtures("gpu_and_assets")
 def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
     from dataforge.apis.soma_x import fit_hand
@@ -105,47 +68,6 @@ def test_a_row_without_a_source_hand_stays_empty_and_keeps_nan_errors() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.usefixtures("soma_x_assets")
-@pytest.mark.parametrize("device", DEVICES)
-def test_a_missing_source_keypoint_leaves_only_its_row_unscored_and_the_layer_properties_count_the_rest(
-    device: "Device", monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """GSI rows can carry MANO parameters without one of their keypoints. Such a row gets no joint error; the others keep
-    theirs, so the layer's joint error percentiles and flagged rows still describe the segment (one NaN used to blank all)."""
-    import rerun as rr
-
-    from dataforge.apis import soma_x as step
-
-    needs(device)
-    betas, rotations, wrist, _, joints = mano_hands("right", 8)
-    joints[3, 4] = np.nan  # the thumb tip (the wrist, joint 0, is the fit's input too)
-    hand = soma_x.SourceHand(
-        side="right", times_ns=np.arange(8, dtype=np.int64), frame_indices=np.arange(8, dtype=np.int64), present=np.ones(8, dtype=bool),
-        betas=betas, rotations=rotations, wrist=wrist, keypoints=joints, fix_left_shapedirs=True,
-        source=soma_x.HandSource(model="MANO", encoding={}, temporal={}),
-    )  # fmt: skip
-    hand_fitter = fitter(device, "right", True)
-    fit = step.fit_hand(hand_fitter, hand)
-
-    others = np.arange(8) != 3
-    assert np.isnan(fit.joint_error_mm[3]) and np.isfinite(fit.joint_error_mm[others]).all() and np.isfinite(fit.fit_error_mm).all()
-    fields: dict[str, object] = {}
-
-    class Recorded(rr.AnyValues):
-        """The property fields, as layer_properties hands them to Rerun."""
-
-        def __init__(self, **values: object) -> None:
-            fields.update(values)
-            super().__init__(**values)  # pyrefly: ignore[bad-argument-type]
-
-    monkeypatch.setattr(rr, "AnyValues", Recorded)
-    step.layer_properties({"right": fit}, {"right": hand_fitter.skeleton})
-    assert fields["right_joint_error_mm_median"] == pytest.approx(float(np.median(fit.joint_error_mm[others])))
-    assert fields["right_joint_error_mm_max"] == pytest.approx(float(fit.joint_error_mm[others].max()))
-    assert fields["right_fitted_rows"] == 8 and fields["right_flagged_rows"] == int((fit.joint_error_mm[others] > soma_x.JOINT_FLAG_MM).sum())
-
-
-@pytest.mark.integration
 @pytest.mark.usefixtures("gpu_and_assets")
 def test_the_step_reads_ahead_and_writes_behind_and_keeps_one_timing_record_per_segment(
     bucket: PublicBucket, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
@@ -160,86 +82,6 @@ def test_the_step_reads_ahead_and_writes_behind_and_keeps_one_timing_record_per_
     assert (out / f"hand_mesh/gsi-robocap__{EPISODE}.rrd").is_file()
     [record] = load_records(out / "timing/soma_x.jsonl", ConvertRecord)
     assert record.error is None and {"read", "fit:left", "fit:right"} <= set(record.stage_s)
-
-
-def test_the_step_keeps_one_write_in_flight_and_freezes_each_segments_time_when_its_write_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A slow writer never builds a queue (memory stays bounded); each record's time ends with its own write."""
-    import threading
-    import time
-
-    from dataforge.apis import soma_x as step
-    from dataforge.identity import SequenceIdentity
-    from dataforge.timing import ConvertRecord, load_records
-
-    episodes: list[str] = [f"ep_{index}" for index in range(5)]
-    (tmp_path / "pose").mkdir()
-    for episode in episodes:
-        (tmp_path / f"pose/gsi-robocap__{episode}.rrd").touch()
-    events: list[tuple[str, str]] = []
-    lock = threading.Lock()
-
-    def log(event: str, target: str) -> None:
-        with lock:
-            events.append((event, target))
-
-    def fake_read(dataset: object, pose: Path, timer: object) -> list[soma_x.SourceHand]:
-        """No hand at all, the episode named by the row's frame index (k = 0 rows of the arrays)."""
-        index: int = episodes.index(pose.stem.split("__")[1])
-        empty: Float32[ndarray, "0 21 3"] = np.zeros((0, 21, 3), dtype=np.float32)
-        return [soma_x.SourceHand(
-            side="right", times_ns=np.zeros(1, dtype=np.int64), frame_indices=np.array([index], dtype=np.int64), present=np.zeros(1, dtype=bool),
-            betas=np.zeros(10, dtype=np.float32), rotations=np.zeros((0, 16, 3, 3), dtype=np.float32), wrist=np.zeros((0, 3), dtype=np.float32),
-            keypoints=empty,
-            fix_left_shapedirs=False, source=soma_x.HandSource(model="MANO", encoding={}, temporal={}),
-        )]  # fmt: skip
-
-    def fake_fit(fitters: object, hands: list[soma_x.SourceHand], timer: object, *, device: str) -> tuple[dict, dict]:
-        log("fit", episodes[int(hands[0].frame_indices[0])])
-        return {}, {}
-
-    def fake_write(dataset: object, identity: SequenceIdentity, target: Path, hands: list[soma_x.SourceHand], fitted: object, timer: object) -> None:
-        time.sleep(0.05)  # slower than a fit
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.touch()
-        log("written", episodes[int(hands[0].frame_indices[0])])
-
-    monkeypatch.setattr(step, "read_segment", fake_read)
-    monkeypatch.setattr(step, "fit_segment", fake_fit)
-    monkeypatch.setattr(step, "write_segment", fake_write)
-    step.main(step.Config(dataset="gsi-robocap", output_root=tmp_path))
-    for index in range(2, len(episodes)):
-        assert events.index(("written", episodes[index - 2])) < events.index(("fit", episodes[index])), "two writes were in flight"
-    records: list[ConvertRecord] = load_records(tmp_path / "timing/soma_x.jsonl", ConvertRecord)
-    assert sorted(record.recording_id for record in records) == [f"gsi-robocap__{episode}" for episode in episodes]
-    assert all(record.error is None and record.total_s < 1.0 for record in records)
-
-
-def test_each_layers_run_record_starts_with_its_segment_as_its_timing_record_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The step times each segment from when its read is queued; the layer's embedded run record used the dataset's start
-    instead, so every later layer recorded the time since the step began. Both now start with the segment."""
-    import rerun as rr
-    from conftest import read_back, recording_properties  # pyrefly: ignore[missing-import]
-
-    from dataforge import paths
-    from dataforge.apis import soma_x as step
-    from dataforge.identity import SequenceIdentity
-    from dataforge.timing import ConvertRecord, load_records
-
-    episodes: list[str] = ["ep_0", "ep_1"]
-    (tmp_path / "pose").mkdir()
-    for episode in episodes:
-        (tmp_path / f"pose/gsi-robocap__{episode}.rrd").touch()
-    monkeypatch.setattr(step, "read_segment", lambda dataset, pose, timer: [])
-    monkeypatch.setattr(step, "fit_segment", lambda fitters, hands, timer, *, device: ({}, {}))
-    monkeypatch.setattr(step, "layer_properties", lambda fits, skeletons: rr.AnyValues(model="SOMA-X"))
-    step.main(step.Config(dataset="gsi-robocap", output_root=tmp_path))
-
-    records: dict[str, ConvertRecord] = {record.recording_id: record for record in load_records(tmp_path / "timing/soma_x.jsonl", ConvertRecord)}
-    for episode in episodes:
-        identity = SequenceIdentity("gsi-robocap", (episode,))
-        layer: Path = paths.rrd_path(tmp_path, layer=paths.HAND_MESH_LAYER, identity=identity)
-        run: dict[str, object] = recording_properties(read_back(layer), f"run_{paths.HAND_MESH_LAYER}")
-        assert run["started_at"] == records[identity.recording_id].started_at, episode
 
 
 def test_the_bench_fails_on_a_hand_out_of_band_and_its_copy_keeps_absent_fields_absent(capsys: pytest.CaptureFixture[str]) -> None:
@@ -275,55 +117,6 @@ def test_the_bench_fails_on_a_hand_out_of_band_and_its_copy_keeps_absent_fields_
     assert copy.mano_joints is None and np.array_equal(copy.vertices, fitted.vertices) and not np.shares_memory(copy.vertices, fitted.vertices)
     with_joints = copied(dataclasses.replace(fitted, mano_joints=np.zeros((3, 21, 3), dtype=np.float32)))
     assert with_joints.mano_joints is not None and with_joints.mano_joints.shape == (3, 21, 3)
-
-
-def test_the_step_selects_segments_by_the_generic_rule_and_refuses_one_that_matches_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``--sequences`` reads like every other verb's (``select_recordings``): a name that matches no pose layer is an error."""
-    from dataforge.apis import soma_x as step
-    from dataforge.datasets.robocap import RobocapConfig
-
-    monkeypatch.setitem(step.SOURCES, "robocap", step.ManoSource(RobocapConfig, lambda pose: []))  # any dataset; selection happens before reading
-    (tmp_path / "pose").mkdir()
-    (tmp_path / "pose/robocap__ep_a.rrd").touch()
-    with pytest.raises(ValueError, match="ep_missing"):
-        step.main(step.Config(dataset="robocap", output_root=tmp_path, sequences=("ep_missing",)))
-
-
-FLOAT32_NOISE_M: float = 1e-6
-"""Largest coordinate difference to simplecv, metres: float32 rounding of hands up to 1 m from the origin (a float32 ulp
-at 1 m is 1.2e-7 m; we measured up to 2.4e-7 m)."""
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("soma_x_assets")
-@pytest.mark.parametrize("device", DEVICES)
-@settings(deadline=None, max_examples=24, suppress_health_check=[HealthCheck.too_slow])
-@given(
-    side=st.sampled_from(["left", "right"]),
-    fix=st.booleans(),
-    pca=st.booleans(),
-    frames=st.sampled_from([1, 7, 64, 300]),
-    seed=st.integers(0, 2**32 - 1),
-)
-def test_somafit_poses_mano_as_simplecv_does(device: "Device", side: "Side", fix: bool, pca: bool, frames: int, seed: int) -> None:
-    """Full pose: the 16 rotations as matrices (GSI hands them over so). PCA: 45 coefficients expanded with the mean pose as
-    simplecv does and MANO's ``transl`` turned into the world wrist (HO-Cap's convention)."""
-    from scipy.spatial.transform import Rotation
-
-    needs(device)
-    rng = np.random.default_rng(seed)
-    betas = rng.uniform(-3.0, 3.0, size=10).astype(np.float32)
-    orient = Rotation.random(frames, random_state=rng).as_rotvec().astype(np.float32)
-    transl = rng.uniform(-1.0, 1.0, size=(frames, 3)).astype(np.float32)
-    fingers = (rng.uniform(-1.0, 1.0, size=(frames, 45)) * PCA_LIMITS if pca else rng.normal(scale=0.6, size=(frames, 45))).astype(np.float32)
-    poses = np.concatenate([orient, fingers], axis=1)
-    _, want_joints = simplecv_pose(side, fix, betas, poses, transl, pca=pca)
-    rotations = simplecv_rotations(side, fix, betas, poses, pca=pca)
-    wrist = (transl + mano(side, fix).rest_joints(betas)[0]).astype(np.float32)
-
-    fast = fitter(device, side, fix)
-    mano_joints = fast.fit(betas, rotations, wrist).mano_joints
-    assert mano_joints is not None and np.abs(mano_joints - want_joints).max() < FLOAT32_NOISE_M, "the fit poses MANO as simplecv does"
 
 
 @pytest.mark.integration

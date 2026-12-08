@@ -163,7 +163,7 @@ Per frame, against `UpstreamFitter` on the same input in the same process (`test
 
 **Known limit.** Beyond the anatomical range (PCA finger amplitude 1.5 to 2.5 times the strategies' limits), single frames
 can land on another solution than upstream's (up to 0.36–0.8 mm and 1.8–5 deg on 1–2 frames in 8,200), which the per-call
-p99 and 1% term let through (`tests/test_band.py`). None occur at amplitude <= 1 or in the GSI hands.
+p99 and 1% term let through. None occur at amplitude <= 1 or in the GSI hands.
 
 ## Behaviour at the edges
 

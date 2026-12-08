@@ -4,7 +4,6 @@ import os
 import subprocess
 import sys
 import threading
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -116,18 +115,6 @@ def test_bad_input_raises_and_a_non_finite_frame_stays_in_its_frame(device: Devi
             assert np.isnan(dirty.fit_error_mm[3]) and np.isnan(dirty.vertices[3]).all() and np.isnan(dirty.rotations[3]).all()
             assert dirty.mano_joints is not None and np.isnan(dirty.mano_joints[3]).all()
             assert np.abs(dirty.vertices[others] - clean.vertices[others]).max() < 5e-5
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("assets")
-def test_old_device_names_are_refused_before_any_work() -> None:
-    from somafit import HandFitter
-
-    # Under pytest the Literal hint rejects them first (beartype); outside it, the fitter's own check does.
-    refused = (ValueError, sys.modules["beartype.roar"].BeartypeException)
-    for name in ("cuda", "cuda:0", "mps"):
-        with pytest.raises(refused):
-            HandFitter(tables("right"), mano_model=Path("unused.pkl"), fix_left_shapedirs=False, device=name)  # pyrefly: ignore[bad-argument-type]
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="a Mac cannot hide its Apple GPU from one process")

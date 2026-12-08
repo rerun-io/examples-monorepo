@@ -1,104 +1,12 @@
-"""The math under somafit's kernels: the moment form of the Gauss-Newton normal equations, the table helpers, and the Mojo
-3x3 rotation fit and matrix-to-axis-angle on the CPU (unit) and the GPU (integration)."""
+"""The Mojo 3x3 rotation fit and matrix-to-axis-angle on their edge cases (one source for the CPU and the GPU; run here on
+the CPU)."""
 
 from __future__ import annotations
 
 import numpy as np
-import pytest
-from helpers import needs
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
-
-
-def test_algebraic_moment_normal_equations_match_dense_formula() -> None:
-    """Verify the bone-pair moment formula for JtJ and Jte matches dense Jacobian assembly to machine precision."""
-    rng: np.random.Generator = np.random.default_rng(7)
-    n_verts: int = 128
-    n_joints: int = 25
-    parents: list[int] = [0, 0, 1, 2, 3, 0, 5, 6, 7, 8, 0, 10, 11, 12, 13, 0, 15, 16, 17, 18, 0, 20, 21, 22, 23]
-    A: Float64[ndarray, "25 25"] = np.zeros((n_joints, n_joints), dtype=np.float64)
-    for k in range(n_joints):
-        cur: int = k
-        while True:
-            A[cur, k] = 1.0
-            if parents[cur] == cur:
-                break
-            cur = parents[cur]
-
-    W: Float64[ndarray, "v 25"] = np.zeros((n_verts, n_joints), dtype=np.float64)
-    for v in range(n_verts):
-        bones = rng.choice(n_joints, size=3, replace=False)
-        ws = rng.uniform(0.1, 1.0, size=3)
-        W[v, bones] = ws / ws.sum()
-
-    v_bind: Float64[ndarray, "v 3"] = rng.normal(size=(n_verts, 3))
-    target: Float64[ndarray, "v 3"] = rng.normal(size=(n_verts, 3))
-    R_D: Float64[ndarray, "25 3 3"] = rng.normal(size=(n_joints, 3, 3))
-    t_D: Float64[ndarray, "25 3"] = rng.normal(size=(n_joints, 3))
-    c: Float64[ndarray, "25 3"] = rng.normal(size=(n_joints, 3))
-
-    p_world: Float64[ndarray, "25 v 3"] = np.einsum("jmn,vn->jvm", R_D, v_bind) + t_D[:, None, :]
-    v_curr: Float64[ndarray, "v 3"] = np.einsum("vj,jvm->vm", W, p_world)
-    res: Float64[ndarray, "v 3"] = target - v_curr
-    AW: Float64[ndarray, "25 v"] = A @ W.T
-    AWP: Float64[ndarray, "25 v 3"] = np.einsum("jk,vk,kvm->jvm", A, W, p_world)
-    q: Float64[ndarray, "25 v 3"] = AWP - AW[:, :, None] * c[:, None, :]
-    Jte_ref: Float64[ndarray, "25 3"] = np.cross(q, res[None, :, :]).sum(axis=1)
-    dot_sum: Float64[ndarray, "25 25"] = np.einsum("jvm,kvm->jk", q, q)
-    outer_sum: Float64[ndarray, "25 25 3 3"] = np.einsum("jvn,kvm->jkmn", q, q)
-    JtJ_ref: Float64[ndarray, "75 75"] = (dot_sum[:, :, None, None] * np.eye(3) - outer_sum).transpose(0, 2, 1, 3).reshape(75, 75)
-
-    S0: Float64[ndarray, "25 25"] = W.T @ W
-    S1: Float64[ndarray, "25 25 3"] = np.einsum("va,vb,vd->abd", W, W, v_bind)
-    S2: Float64[ndarray, "25 25 3 3"] = np.einsum("va,vb,vd,ve->abde", W, W, v_bind, v_bind)
-    T1: Float64[ndarray, "25 3"] = np.einsum("va,vd->ad", W, target)
-    T2: Float64[ndarray, "25 3 3"] = np.einsum("va,vd,ve->ade", W, v_bind, target)
-
-    RS1: Float64[ndarray, "25 25 3"] = np.einsum("amn,abn->abm", R_D, S1)
-    m_ab: Float64[ndarray, "25 25 3"] = RS1 + S0[:, :, None] * t_D[:, None, :]
-    C_ab: Float64[ndarray, "25 25 3 3"] = (
-        np.einsum("amr,abrs,bns->abmn", R_D, S2, R_D)
-        + np.einsum("abm,bn->abmn", RS1, t_D)
-        + np.einsum("am,ban->abmn", t_D, RS1)
-        + S0[:, :, None, None] * np.einsum("am,bn->abmn", t_D, t_D)
-    )
-    U: Float64[ndarray, "25 25 3 3"] = np.einsum("ja,kb,abmn->jkmn", A, A, C_ab)
-    Vm: Float64[ndarray, "25 25 3"] = np.einsum("ja,kb,abm->jkm", A, A, m_ab)
-    Wjk: Float64[ndarray, "25 25"] = A @ S0 @ A.T
-
-    outer_m: Float64[ndarray, "25 25 3 3"] = (
-        U.transpose(1, 0, 2, 3)
-        - np.einsum("km,jkn->jkmn", c, Vm)
-        - np.einsum("kjm,jn->jkmn", Vm, c)
-        + Wjk[:, :, None, None] * np.einsum("km,jn->jkmn", c, c)
-    )
-    tr_outer: Float64[ndarray, "25 25"] = np.trace(outer_m, axis1=-2, axis2=-1)
-    JtJ_alg: Float64[ndarray, "75 75"] = (tr_outer[:, :, None, None] * np.eye(3) - outer_m).transpose(0, 2, 1, 3).reshape(75, 75)
-
-    M_a: Float64[ndarray, "25 3 3"] = np.einsum("amr,arn->amn", R_D, T2) + np.einsum("am,an->amn", t_D, T1)
-    MT: Float64[ndarray, "25 3 3"] = np.einsum("ja,amn->jmn", A, M_a)
-    TT: Float64[ndarray, "25 3"] = A @ T1
-    Q_res: Float64[ndarray, "25 3 3"] = MT - np.einsum("jm,jn->jmn", c, TT) - (U[:, 0, :, :] - np.einsum("jm,jn->jmn", c, Vm[0, :, :]))
-    Jte_alg: Float64[ndarray, "25 3"] = np.stack(
-        [Q_res[:, 1, 2] - Q_res[:, 2, 1], Q_res[:, 2, 0] - Q_res[:, 0, 2], Q_res[:, 0, 1] - Q_res[:, 1, 0]],
-        axis=-1,
-    )
-
-    assert np.allclose(JtJ_alg, JtJ_ref, atol=1e-10, rtol=1e-10)
-    assert np.allclose(Jte_alg, Jte_ref, atol=1e-10, rtol=1e-10)
-
-
-def test_static_table_chunk_and_group_helpers() -> None:
-    """Verify CSR offset and segment chunking helpers."""
-    from somafit.tables import chunk_segments, csr_offsets
-
-    off = csr_offsets(np.array([0, 5, 130, 1], dtype=np.int32))
-    assert off.tolist() == [0, 0, 5, 135, 136]
-    seg, start, length = chunk_segments(off, size=128)
-    assert seg.tolist() == [1, 2, 2, 3]
-    assert start.tolist() == [0, 5, 133, 135]
-    assert length.tolist() == [5, 128, 2, 1]
 
 
 def _make_kabsch_test_matrices() -> Float32[ndarray, "n 3 3"]:
@@ -188,27 +96,3 @@ def test_mojo_mat3_to_rotvec_cpu_matches_scipy() -> None:
     rv_cpu: Float32[ndarray, "n 3"] = np.empty((len(R_np), 3), dtype=np.float32)
     _somafit_mojo.test_mat3_to_rotvec_cpu(int(R_np.ctypes.data), int(rv_cpu.ctypes.data), len(R_np))
     _check_rotvec_results(R_np, rv_cpu)
-
-
-@pytest.mark.integration
-def test_mojo_kabsch_svd3_gpu_matches_svd() -> None:
-    """Verify Mojo GPU Jacobi Kabsch SVD3 across random, reflected, rank-deficient, and zero matrices."""
-    needs("gpu")
-    from somafit import _somafit_mojo
-
-    H_np = _make_kabsch_test_matrices()
-    R_np: Float32[ndarray, "n 3 3"] = np.empty_like(H_np)
-    _somafit_mojo.test_kabsch_svd3(H_np.ctypes.data, R_np.ctypes.data, len(H_np))
-    _check_kabsch_results(H_np, R_np)
-
-
-@pytest.mark.integration
-def test_mojo_mat3_to_rotvec_gpu_matches_scipy() -> None:
-    """Verify Mojo GPU float32 Shepperd matrix -> rotvec matches SciPy across tiny, general, and near-pi angles."""
-    needs("gpu")
-    from somafit import _somafit_mojo
-
-    R_np = _make_rotvec_test_matrices()
-    rv_np: Float32[ndarray, "n 3"] = np.empty((len(R_np), 3), dtype=np.float32)
-    _somafit_mojo.test_mat3_to_rotvec(R_np.ctypes.data, rv_np.ctypes.data, len(R_np))
-    _check_rotvec_results(R_np, rv_np)

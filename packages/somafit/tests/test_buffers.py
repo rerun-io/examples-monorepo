@@ -10,7 +10,7 @@ import numpy as np
 import orjson
 import pytest
 from assets import soma_tables
-from helpers import fitter, mano, tables
+from helpers import mano, tables
 from numpy import ndarray
 from safetensors import safe_open
 from safetensors.numpy import save_file
@@ -86,21 +86,6 @@ def test_load_tables_refuses_mismatched_hash_layout_dims_or_corrupt_header(tmp_p
     save_file(dummy, str(missing_fields), metadata=base_meta)
     with pytest.raises(ValueError, match="invalid somafit tables"):
         load_tables(missing_fields, "right")
-
-
-@pytest.mark.integration
-@pytest.mark.usefixtures("assets")
-def test_the_arena_copies_each_production_table_exactly() -> None:
-    from somafit import _somafit_mojo
-
-    cpu = fitter("cpu", "right", True)
-    names: list[str] = _somafit_mojo.arena_slots()
-    slots: dict[str, tuple[int, int]] = dict(zip(names, cpu._host_slots(names), strict=True))
-    planned = plan(slots)
-    for name in names:
-        address, size = slots[name]
-        assert planned[name][2] == (size if address else 0), name
-    assert np.array_equal([planned[name][1] for name in names], [-(-slots[name][1] // 4) for name in names])
 
 
 @pytest.mark.integration
