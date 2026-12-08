@@ -37,6 +37,7 @@ DEPTH_RANGE_MM: Final[tuple[float, float]] = (0.0, 4000.0)
 """Viewer colormap range for millimetre depth PNGs (the same 0-4 m the ARKit depth video uses)."""
 # Depth-video meter shared by the ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer) writers; both
 # encode with ``simplecv.depth_video``'s defaults (``DEPTH_QP``, ``DEPTH_GOP``, ``DEPTH_CHUNK_FRAMES``).
+# float64 1000/6, not the float32 the stream stores: a code table built from the float32 value maps 512 inputs differently.
 DEPTH_METER: Final[float] = 1000.0 / 6.0
 """Codes per metre of the ARKit and PromptDA depth videos (``DepthVideoStream:meter``): 6 mm a code. The writers encode
 (``simplecv.depth_video.codes_from_millimetres``) and log with this one value; readers take the scale from the stream's

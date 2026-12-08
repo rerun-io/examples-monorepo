@@ -55,12 +55,17 @@ def test_archive_frames_roundtrip_in_timestamp_order(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "payload",
-    [depth_png.encode(np.zeros((2, 3), dtype=np.uint8)), depth_png.encode(np.zeros((2, 3), dtype=np.uint16))[:-20]],
-    ids=["8-bit", "truncated"],
+    [
+        depth_png.encode(np.zeros((2, 3), dtype=np.uint8)),
+        depth_png.encode(np.zeros((2, 3), dtype=np.uint16))[:-20],
+        depth_png.encode(np.zeros((2, 3), dtype=np.uint16))[:-12],
+        depth_png.encode(np.zeros((2, 3), dtype=np.uint16))[:-6],
+    ],
+    ids=["8-bit", "truncated", "no-IEND", "half-IEND"],
 )
 def test_a_depth_png_that_is_not_whole_uint16_is_refused(tmp_path: Path, payload: bytes) -> None:
     """catches: an 8-bit or truncated depth PNG forwarded into the gt_depth layer as laser ground truth (what PIL's
-    mode check and verify() refused before the depth_png validation)."""
+    mode check and verify() refused before the depth_png validation), including a stream cut at or inside its IEND chunk."""
     archive_path: Path = tmp_path / "ca1m-val-00000001.tar"
     with tarfile.open(archive_path, mode="w") as archive:
         _add_bytes(archive, "00000001/1000.gt/RT.json", json.dumps(np.eye(4).tolist()).encode())

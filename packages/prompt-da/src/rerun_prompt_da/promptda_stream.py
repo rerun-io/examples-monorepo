@@ -118,15 +118,8 @@ def promptda_dataset(dataset: DatasetEntry, segment_id: str, target_fps: float, 
 
 
 def prompt_mm_per_code(dataset: DatasetEntry, segment_id: str) -> int:
-    """Millimetres per code of the segment's ARKit prompt depth, from the stream's static meter (one static query).
-
-    Raises:
-        ValueError: The segment has no prompt depth stream.
-    """
-    meters: dict[str, float] = read_catalog_depth_meters(dataset.filter_segments(segment_id), DEPTH)
-    if segment_id not in meters:
-        raise ValueError(f"segment {segment_id} has no prompt depth on /{DEPTH}")
-    return millimetres_per_code(meters[segment_id])
+    """Millimetres per code of the segment's ARKit prompt depth, from the stream's static meter (one static query)."""
+    return millimetres_per_code(read_catalog_depth_meters(dataset.filter_segments(segment_id), DEPTH, [segment_id])[segment_id])
 
 
 class PromptDACollate:

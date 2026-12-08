@@ -337,9 +337,11 @@ class RerunPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         # Each stream's scale, once per segment from its static meter.
         selection = dataset_entry.filter_segments(self._segment_ids)
         target_mm_per_code: dict[str, int] = {
-            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH_PROMPTDA).items()
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH_PROMPTDA, self._segment_ids).items()
         }
-        prompt_mm_per_code: dict[str, int] = {segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH).items()}
+        prompt_mm_per_code: dict[str, int] = {
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH, self._segment_ids).items()
+        }
         self._target_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, target_mm_per_code, metadata_by_timestamp)
         self._prompt_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, prompt_mm_per_code)
         fields: dict[str, Field] = {

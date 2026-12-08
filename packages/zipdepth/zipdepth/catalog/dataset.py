@@ -40,7 +40,14 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
-from simplecv.depth_video import DepthVideo, depth_codes_at, iter_depth_codes, millimetres_per_code, read_catalog_depth_video
+from simplecv.depth_video import (
+    DepthVideo,
+    depth_codes_at,
+    iter_depth_codes,
+    millimetres_per_code,
+    read_catalog_depth_meters,
+    read_catalog_depth_video,
+)
 from torch import Tensor
 from torch.utils.data import IterableDataset, get_worker_info
 from torchvision.io import ImageReadMode, decode_jpeg
@@ -58,8 +65,6 @@ PROMPTDA_SAMPLE_COLUMN: str = f"/{DEPTH_PROMPTDA}:DepthVideoStream:sample"
 """Catalog column containing the PromptDA depth video's AV1 samples."""
 PROMPT_SAMPLE_COLUMN: str = f"/{DEPTH}:DepthVideoStream:sample"
 """Catalog column containing the ARKit LiDAR prompt depth video's AV1 samples."""
-PROMPTDA_METER_COLUMN: str = f"/{DEPTH_PROMPTDA}:DepthVideoStream:meter"
-"""Catalog column containing the PromptDA depth video's static codes per metre."""
 TARGET_DECODE_THREADS: int = 2
 """Threads ``depth_png`` uses for one ultrawide target PNG; each producer thread decodes its own sample."""
 CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
@@ -398,7 +403,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         """Query one segment's chosen PromptDA rows and its prompt depth video, and open its video decoder."""
         started: float = perf_counter()
         contents: list[str] = [f"/{DEPTH_PROMPTDA}"]
-        columns: list[str] = [TIMELINE, PROMPTDA_SAMPLE_COLUMN, PROMPTDA_METER_COLUMN]
+        columns: list[str] = [TIMELINE, PROMPTDA_SAMPLE_COLUMN]
         if self._load_confidence:
             contents.append(f"/{CONFIDENCE}")
             columns.append(CONFIDENCE_COLUMN)
@@ -408,7 +413,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         # decoder stays on this thread because NVDEC creation needs the producer's CUDA
         # context. The depth query does not sort client-side — the reader's row order is
         # trusted, and the guard below fails loudly if that server contract ever breaks.
-        def _query_depth_tables() -> tuple[pa.Table, DepthVideo]:
+        def _query_depth_tables() -> tuple[pa.Table, DepthVideo, float]:
             promptda: pa.Table = (
                 self._dataset_entry.filter_segments(segment_id)
                 .filter_contents(contents)
@@ -417,12 +422,13 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
                 .select(*columns)
                 .to_arrow_table()
             )
-            return promptda, self._query_prompt_depth(segment_id)
+            target_meter: float = read_catalog_depth_meters(self._dataset_entry.filter_segments(segment_id), DEPTH_PROMPTDA, [segment_id])[segment_id]
+            return promptda, self._query_prompt_depth(segment_id), target_meter
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="segment-depth-query") as pool:
             tables_future = pool.submit(_query_depth_tables)
             decoder: ChunkedVideoDecoder = open_decoders(self._dataset_entry, segment_id, [VIDEO_WIDE], TIMELINE, self._device)[0]
-            table, prompt_depth = tables_future.result()
+            table, prompt_depth, target_meter = tables_future.result()
         stats.segment_query += perf_counter() - started
         if table.num_rows == 0:
             return None
@@ -447,7 +453,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             quarter_turns=self._quarter_turns(segment_id),
             segment_seed=self._segment_seed(segment_id),
             target_samples=packet_views(table.column(PROMPTDA_SAMPLE_COLUMN)),
-            target_mm_per_code=millimetres_per_code(float(table.column(PROMPTDA_METER_COLUMN)[0].as_py()[0])),
+            target_mm_per_code=millimetres_per_code(target_meter),
             prompts_mm=prompts_mm,
             confidences=confidences,
             packet_indices=packet_indices_n,
