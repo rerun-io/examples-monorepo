@@ -2045,6 +2045,8 @@ canonical-viewer = { path = "packages/canonical-viewer", editable = true }
 [feature.depth-video-viewer.activation.env]
 PACKAGE_DIR = "packages/depth-video-viewer"
 PYREFLY_TARGET = "depth_video_viewer tools tests"
+# tests/test_viewer_hover.py imports its sibling test_viewer_pixels by name (pytest puts tests/ on the path), as dataforge does.
+PYREFLY_EXTRA_ARGS = "--search-path tests"
 CARGO_PROFILE_DEV_DEBUG = "0"
 CARGO_PROFILE_TEST_DEBUG = "0"
 CARGO_INCREMENTAL = "0"
