@@ -43,12 +43,6 @@ PUBLIC_URL: str = "https://public.rrd.store"
 """The public bucket: ``RoboCap-10k/manifest.parquet`` and every episode's ``rrd_key``."""
 MANIFEST_KEY: str = "RoboCap-10k/manifest.parquet"
 """Object key of the release manifest inside the public bucket."""
-BUCKET_FETCH: transports.RangeFetchConfig = transports.RangeFetchConfig(
-    stall_timeout_s=10.0, min_rate_bytes_per_s=2.0 * 1024 * 1024, min_rate_grace_s=2.0, hedge_delay_s=2.5, retry_backoff_s=(0.2, 0.5, 1.5)
-)
-"""The public bucket's transfer tuning: a range below 2 MB/s for 2 s of its body is cancelled and tried again (not a failure;
-after two such aborts it runs without the floor, as when the shared uplink is slow for every stream), one still running after
-2.5 s gets a racing request, and retries wait 0.2-1.5 s, so one slow stream never holds the run (docs/gsi-robocap.md)."""
 MANIFEST_CACHE_ENV: str = "DATAFORGE_MANIFEST_CACHE_DIR"
 """Environment variable overriding the local manifest cache directory (empty string disables caching)."""
 PANE_ORDER: tuple[int, ...] = (2, 3, 0, 1, 4, 5)
@@ -91,7 +85,7 @@ def fetch_manifest(
     cache_dir: Path | None = None,
     workers: int = 8,
     timeout_s: float = 60.0,
-    range_config: transports.RangeFetchConfig = BUCKET_FETCH,
+    range_config: transports.RangeFetchConfig = transports.HEDGED,
 ) -> Path:
     """A local copy of ``manifest.parquet``, fetched once in parallel ranges (``transports.http_fetch_parallel``), mode 644.
 
@@ -232,7 +226,7 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
             jobs,
             workers=self.config.download_jobs,
             report=report,
-            config=BUCKET_FETCH,
+            config=transports.HEDGED,
             admit=None if admit is None else lambda job: admit(row_by_dest[job.dest]),
             on_failure=None if on_failure is None else lambda failed: on_failure(row_by_dest[failed.job.dest], failed.error),
         ):

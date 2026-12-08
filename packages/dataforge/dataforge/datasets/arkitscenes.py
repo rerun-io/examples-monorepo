@@ -32,10 +32,11 @@ from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout
 from dataforge.datasets.arkitscenes_cdn import (
     METADATA_FILE,
     MISSING_3DOD_VIDEO_IDS,
+    PlannedDownload,
     VideoMetadata,
     asset_to_filename,
     asset_url,
-    download_video,
+    fetch_assets,
     fetch_metadata,
     load_metadata,
     plan_video_downloads,
@@ -155,17 +156,14 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         unknown: list[str] = [video_id for video_id in selected if video_id not in metadata]
         if unknown:
             raise ValueError(f"arkitscenes: {unknown} are not in {METADATA_FILE}")
-        failed: dict[str, list[str]] = {}
+        plans: list[PlannedDownload] = []
         for video_id in selected:
             if video_id in MISSING_3DOD_VIDEO_IDS:
                 print(f"skip {video_id}: Apple never released its mesh, annotation and trajectory")
                 continue
-            row: VideoMetadata = metadata[video_id]
-            if missing := download_video(row, plan_video_downloads(row, ASSETS, self.config.root), self.config.root):
-                failed[video_id] = missing
-                print(f"  {video_id}: FAILED {missing}")
-            else:
-                print(f"  {video_id}: done")
+            plans += plan_video_downloads(metadata[video_id], ASSETS, self.config.root)
+        failed: dict[str, list[str]] = fetch_assets(plans)
+        print(f"arkitscenes: {len(plans)} asset(s) of {len(selected)} capture(s) fetched, {sum(map(len, failed.values()))} failed")
         if failed:
             raise RuntimeError(f"arkitscenes: transfers failed for {len(failed)} capture(s), rerun to resume: {failed}")
 

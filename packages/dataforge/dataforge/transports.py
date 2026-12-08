@@ -368,7 +368,7 @@ def order_jobs(jobs: Sequence[FetchJob], *, largest_first: bool = True) -> list[
 class RangeFetchConfig:
     """Tuning parameters for keep-alive, ranged, hedged HTTP transfers. The defaults suit any server: no throughput floor, no
     hedging, and the module's retry waits (``RETRY_BACKOFF_S``); a dataset tunes them for its own bucket (GSI RoboCap-10k's
-    ``gsi_robocap.BUCKET_FETCH``)."""
+    ``HEDGED``)."""
 
     range_bytes: int = DEFAULT_RANGE_BYTES
     """Files larger than this are split into parallel ``Range`` GETs (default 32 MiB)."""
@@ -400,6 +400,15 @@ class RangeFetchConfig:
             raise ValueError("rate-floor settings must be non-negative (window positive)")
         if self.hedge_delay_s < 0 or self.max_hedges < 0 or self.max_hash_buffer_bytes < 0:
             raise ValueError("hedge and buffer settings must be non-negative")
+
+
+HEDGED: RangeFetchConfig = RangeFetchConfig(
+    stall_timeout_s=10.0, min_rate_bytes_per_s=2.0 * 1024 * 1024, min_rate_grace_s=2.0, hedge_delay_s=2.5, retry_backoff_s=(0.2, 0.5, 1.5)
+)
+"""Tuning for a server that caps each connection (TUM 14 MB/s, the ETH research collection 12 MB/s, the Hub's CDN 17 MB/s per
+stream) or has slow streams (GSI's bucket): a range below 2 MB/s for 2 s of its body is cancelled and tried again (not a failure;
+after two such aborts it runs without the floor, as when the shared uplink is slow for every stream), one still running after
+2.5 s gets a racing request, and retries wait 0.2-1.5 s, so one slow stream never holds the run (docs/gsi-robocap.md)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -616,25 +625,6 @@ def _download_range_once(
             _close_response_discard(response)
         else:
             response.close()
-
-
-def fetch_verified(url: str, dest: Path, expected: FileIntegrity, *, timeout_s: float = 60.0, attempts: int = ATTEMPTS) -> bool:
-    """Fetch ``url`` unless ``dest`` already holds the expected bytes; return whether bytes were fetched.
-
-    The bytes stream into ``<dest>.part`` (resumed when a run left one) and are hashed on the way in, so the check costs
-    no read-back; mode 644 is set before the rename, so ``dest`` only ever holds verified, world-readable bytes.
-
-    Raises:
-        IntegrityError: The fetched size or digest differs from ``expected``; the bytes are kept as
-            ``<dest>.part.corrupt-<n>`` and a rerun fetches afresh.
-    """
-    if matches_file(dest, expected):
-        return False
-    staged: Path = dest.with_name(dest.name + ".part")
-    digest: str | None = stream_to(url, staged, timeout_s=timeout_s, attempts=attempts, label=None, algorithm=expected.algorithm, size_bytes=expected.size_bytes)
-    staged.chmod(0o644)
-    publish_fetched(staged, FetchJob(url, dest, expected), staged.stat().st_size, digest)
-    return True
 
 
 class _FileState:
@@ -1240,30 +1230,6 @@ def iter_verified_many(
         yield result
 
 
-def fetch_verified_many(jobs: Sequence[FetchJob], *, workers: int, report: FetchReport, timeout_s: float = 60.0) -> None:
-    """``fetch_verified`` every job, ``workers`` at once; the first lasting failure cancels what has not started and raises.
-
-    One HTTP stream rarely fills a fast link, so files go in parallel; each one streams to disk and resumes a partial
-    ``.part`` an earlier run left (EuRoC's and TUM VI's multi-GB archives). GSI's bucket takes ``iter_verified_many``'s
-    parallel ranges instead.
-    """
-    if workers < 1:
-        raise ValueError("workers must be positive")
-
-    def fetch(job: FetchJob) -> None:
-        fetched: bool = fetch_verified(job.url, job.dest, job.expected, timeout_s=timeout_s)
-        report.count(fetched, job.expected.size_bytes)
-
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs)))) as executor:
-        futures: list[Future[None]] = [executor.submit(fetch, job) for job in jobs]
-        try:
-            for future in as_completed(futures):
-                future.result()
-        finally:
-            for future in futures:
-                future.cancel()
-
-
 def http_head(url: str, *, session: requests.Session | None = None, timeout_s: float = 30.0, attempts: int = ATTEMPTS) -> RemoteFileMeta:
     """Issue one retrying HTTP ``HEAD`` and return ``Content-Length``, ``ETag`` and ``Accept-Ranges``."""
     last_failure: str = ""
@@ -1571,7 +1537,7 @@ def stream_to(
     backoff: Sequence[float] = RETRY_BACKOFF_S,
     cancel: threading.Event | None = None,
 ) -> str | None:
-    """The one single-stream transfer (``http_fetch``, ``fetch_verified``, and ``iter_verified_many`` for a server that ignores
+    """The one single-stream transfer (``http_fetch`` and ``iter_verified_many`` for a server that ignores
     ``Range``): one GET streamed to ``dest`` in ``CHUNK_BYTES`` blocks, resuming the bytes ``dest`` holds, hashing under
     ``algorithm`` every byte that ends in ``dest`` as it is written.
 

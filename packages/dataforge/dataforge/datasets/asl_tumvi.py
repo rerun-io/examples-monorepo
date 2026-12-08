@@ -94,7 +94,8 @@ def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
     jobs: list[transports.FetchJob] = [
         transports.FetchJob(f"{TARS_URL}/dataset-{name}_512_16.tar", root / f"dataset-{name}_512_16.tar", TARS[name]) for name in names
     ]
-    transports.fetch_verified_many(jobs, workers=min(4, len(jobs)), report=report)
+    # TUM caps each connection near 14 MB/s: 16 ranged streams move ~100 MB/s (8: 104, 32: 100; 2026-12-08)
+    list(transports.iter_verified_many(jobs, workers=16, report=report, config=transports.HEDGED))
     extracted: int = 0
     for job in jobs:
         with tarfile.open(job.dest) as archive:
