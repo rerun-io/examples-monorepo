@@ -12,7 +12,6 @@ from rerun.chunk import RrdReader
 
 pytest.importorskip("rerun.catalog", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
 pytest.importorskip("pyarrow", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
-pytest.importorskip("imagecodecs", reason="ARKitScenes ingest deps live in the PromptDA catalog lanes")
 pytest.importorskip("torchcodec", reason="NVDEC decode deps live in the PromptDA catalog lanes")
 pytest.importorskip("arkitscenes_download", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
 pytest.importorskip("tsdf_rs", reason="the layer's TSDF (packages/tsdf-rs) lives in the PromptDA catalog lanes")
@@ -23,7 +22,7 @@ if not hasattr(_dataloader, "NoShuffle"):
 from arkitscenes_download.paths import CONFIDENCE, DEPTH_METER, DEPTH_MM_PER_CODE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
-from simplecv.depth_video import DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
+from simplecv.depth_video import DEPTH_GOP, DEPTH_QP, DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
 from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
 from simplecv.rerun_live_mesh import front_faced_mesh  # noqa: E402
 from simplecv.testing import encode_depth_av1  # noqa: E402
@@ -44,15 +43,19 @@ from rerun_prompt_da.promptda_stream import PromptDACollate, promptda_dataset  #
 from rerun_prompt_da.tsdf_fusion import TsdfRsFuser  # noqa: E402
 
 
-def _lossless_depth_av1(codes: list[np.ndarray], *, qp: int, gop: int) -> list[bytes]:
-    """The NVENC encode's stand-in: lossless libaom at the same GOP, so the codes come back exactly."""
-    assert qp == 16
+def _lossless_depth_av1(codes: list[np.ndarray], *, qp: int = DEPTH_QP, gop: int = DEPTH_GOP) -> list[bytes]:
+    """The NVENC encode's stand-in (``simplecv.depth_video``'s defaults): lossless libaom at the same GOP, so the codes
+    come back exactly."""
+    assert qp == DEPTH_QP
     return [sample for sample, _ in encode_depth_av1(np.stack(codes), gop)]
 
 
 def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Write the registered layer's two entities: depth as a DepthVideoStream on video_time (6 mm codes, chunked whole
-    GOPs, keyframe markers for the dataloader) and the fused mesh."""
+    GOPs, keyframe markers for the dataloader) and the fused mesh.
+
+    catches: PromptDA depth written at another scale than the ARKit depth's 6 mm codes, static components repeated per
+    chunk, missing keyframe markers, frames reordered across chunks, or a missing mesh entity."""
     monkeypatch.setattr("rerun_prompt_da.apis.prompt_da_arkitscenes.encode_depth_av1", _lossless_depth_av1)
     monkeypatch.setattr("rerun_prompt_da.apis.prompt_da_arkitscenes.DEPTH_CHUNK_FRAMES", 20)
     depth_mm = np.random.default_rng(1).integers(0, 7000, (25, 16, 24), dtype=np.uint16)

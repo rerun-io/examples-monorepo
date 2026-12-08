@@ -54,16 +54,10 @@ from dataforge.logging_toolkit import (
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, parallel_clips, work_dir
 
-DEPTH_QP: int = 16
-"""Constant QP of the depth video: about 9x smaller than the shipped PNGs, median error under a code (2 mm)."""
-DEPTH_GOP: int = 10
-"""Keyframe interval of the depth video: a seek decodes at most 10 frames."""
 DEPTH_WORKERS: int = 2
 """Cameras of a sequence decoded at once; bounds memory at two cameras' codes (614 KB a frame, 1.5 GB for 2,457 frames)."""
 DEPTH_DECODE_THREADS: int = 4
 """PNG-decoding threads per depth camera."""
-DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
-"""Depth frames per chunk: 20 whole GOPs, about 2 MB, the size of the colour video's chunks (Mp4Reader's)."""
 MASK_CHUNK_FRAMES: int = 16
 """Masks per chunk: 16 x 307 KB uncompressed, so showing one frame fetches 16 masks, not the camera's whole sequence."""
 MASK_OPACITY: float = 0.6
@@ -182,7 +176,7 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
 
         with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as decoders:  # zlib and libpng release the GIL
             codes: list[UInt16[ndarray, "h w"]] = list(decoders.map(decode, range(scene.count)))
-        return encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root())
+        return encode_depth_av1(codes, scratch=paths.work_root())
 
     with ThreadPoolExecutor(max_workers=DEPTH_WORKERS) as pool:
         for camera, samples in zip(scene.exo, pool.map(encode, scene.exo), strict=True):
@@ -194,7 +188,6 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
                 frame_indices=scene.frame_indices,
                 meter=1000.0 / DEPTH_UNIT_MM,
                 color_reference=schema.video_path(camera.rig, 0),
-                chunk_frames=DEPTH_CHUNK_FRAMES,
             )
 
 

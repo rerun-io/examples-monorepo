@@ -12,13 +12,12 @@ from numpy import ndarray
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 pytest.importorskip("rerun.experimental.dataloader", reason="requires the rerun.experimental.dataloader dependency in this environment")
 pytest.importorskip("torchcodec", reason="requires the torchcodec dependency in this environment")
-pytest.importorskip("imagecodecs", reason="requires the imagecodecs dependency in this environment")
 
 from rerun.catalog import DatasetEntry, DatasetSelection
+from simplecv.depth_video import DepthVideo
 
 from gauss_surf.catalog import SegmentReader
 from gauss_surf.render_io import RenderCamera
-from gauss_surf.train_gsplat.layer_metrics import DepthVideoReferences
 from gauss_surf.train_gsplat.publish import (
     PublishStats,
     UltrawideQuantizedRender,
@@ -45,7 +44,9 @@ def _camera(camera: str, index: int) -> RenderCamera:
 
 
 def test_publish_replaces_existing_canonical_rrds(tmp_path: Path, monkeypatch: Any) -> None:
-    """A rerun atomically replaces all three existing canonical layer files."""
+    """A rerun atomically replaces all three existing canonical layer files.
+
+    catches: a republish that leaves an old canonical layer file in place or registers other than the three layers once each."""
     cameras: list[RenderCamera] = [
         *[_camera("wide", index) for index in range(2)],
         *[_camera("uw", index) for index in range(3)],
@@ -74,8 +75,8 @@ def test_publish_replaces_existing_canonical_rrds(tmp_path: Path, monkeypatch: A
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.load_render_cameras", lambda _path: cameras)
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.reference_blobs_at_component_timestamps", lambda _view, _column: {})
     monkeypatch.setattr(
-        "gauss_surf.train_gsplat.publish.depth_video_references",
-        lambda _view, _column, meter: DepthVideoReferences(np.zeros(0, dtype=np.int64), [], meter=meter),
+        "gauss_surf.train_gsplat.publish.read_catalog_depth_video",
+        lambda _view, _entity, _timeline: DepthVideo(times_ns=np.zeros(0, dtype=np.int64), samples=[], meter=1000.0 / 6.0),
     )
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.load_reference_blobs", lambda _view: [])
     monkeypatch.setattr("gauss_surf.train_gsplat.publish._quantized_wide_render", fake_quantized_wide_render)

@@ -1,6 +1,6 @@
 """Stream chosen-frame PromptDA targets from a Rerun catalog.
 
-PromptDA depth and the ARKit prompt depth are ``DepthVideoStream`` layers (AV1, ``DEPTH_CODE_MM`` mm per code). A
+PromptDA depth and the ARKit prompt depth are ``DepthVideoStream`` layers (AV1, codes scaled by each stream's meter). A
 segment's PromptDA video is decoded once in order while its chosen frames are built (about 15 ms a 1920x1440 frame on
 the CPU; a stride above one still decodes the frames between), and its ARKit depth video (256x192, over a thousand
 frames a second) is decoded once up to the last chosen frame, keeping the latest-at frame for each. The rectified
@@ -27,7 +27,6 @@ import torch
 from arkitscenes_download.paths import (
     CONFIDENCE,
     DEPTH,
-    DEPTH_CODE_MM,
     DEPTH_PROMPTDA,
     DEPTH_ULTRAWIDE_RECT,
     RGB_ULTRAWIDE_RECT,
@@ -41,7 +40,7 @@ from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
-from simplecv.depth_video import depth_codes_at, iter_depth_codes
+from simplecv.depth_video import DepthVideo, depth_codes_at, iter_depth_codes, millimetres_per_code, read_catalog_depth_video
 from torch import Tensor
 from torch.utils.data import IterableDataset, get_worker_info
 from torchvision.io import ImageReadMode, decode_jpeg
@@ -59,6 +58,8 @@ PROMPTDA_SAMPLE_COLUMN: str = f"/{DEPTH_PROMPTDA}:DepthVideoStream:sample"
 """Catalog column containing the PromptDA depth video's AV1 samples."""
 PROMPT_SAMPLE_COLUMN: str = f"/{DEPTH}:DepthVideoStream:sample"
 """Catalog column containing the ARKit LiDAR prompt depth video's AV1 samples."""
+PROMPTDA_METER_COLUMN: str = f"/{DEPTH_PROMPTDA}:DepthVideoStream:meter"
+"""Catalog column containing the PromptDA depth video's static codes per metre."""
 TARGET_DECODE_THREADS: int = 2
 """Threads ``depth_png`` uses for one ultrawide target PNG; each producer thread decodes its own sample."""
 CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
@@ -123,6 +124,8 @@ class _WideSegment:
     """Base augmentation seed for this segment, pass, and rank."""
     target_samples: list[UInt8[ndarray, "target_n_bytes"]]
     """Every PromptDA depth-video sample in stream order; the chosen frames are every ``frame_stride``-th."""
+    target_mm_per_code: int
+    """Millimetres per PromptDA depth code, from the stream's meter."""
     prompts_mm: UInt16[ndarray, "n_chosen prompt_h prompt_w"]
     """Latest-at ARKit LiDAR depth in millimetres for each chosen frame."""
     confidences: list[UInt8[ndarray, "confidence_n_values"] | None]
@@ -155,11 +158,11 @@ class _UltrawideSegment:
     """Chosen-frame timeline position in nanoseconds."""
 
 
-def iter_strided_depth_mm(samples: Sequence[Buffer], stride: int) -> Iterator[UInt16[ndarray, "h w"]]:
+def iter_strided_depth_mm(samples: Sequence[Buffer], stride: int, mm_per_code: int) -> Iterator[UInt16[ndarray, "h w"]]:
     """Every ``stride``-th frame of a depth video, decoded in stream order from its first sample, in uint16 millimetres."""
     codes_hw: UInt16[ndarray, "h w"]
     for codes_hw in islice(iter_depth_codes(samples), 0, None, stride):
-        yield codes_hw * DEPTH_CODE_MM
+        yield codes_hw * np.uint16(mm_per_code)
 
 
 def decode_uint16_png(blob_bytes: UInt8[ndarray, "n"], *, threads: int) -> UInt16[ndarray, "h w"]:
@@ -387,23 +390,15 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             raise ValueError(f"segment {segment_id}: reader returned rows out of {TIMELINE} order; the no-sort fast path assumes index order")
         return all_times_n
 
-    def _query_prompt_depth(self, segment_id: str) -> tuple[Int64[ndarray, "n_depth"], list[UInt8[ndarray, "n_bytes"]]]:
-        """Every ARKit prompt depth-video sample of one segment, in stream order, with its timeline position in nanoseconds."""
-        table: pa.Table = (
-            self._dataset_entry.filter_segments(segment_id)
-            .filter_contents([f"/{DEPTH}"])
-            .reader(index=TIMELINE)
-            .filter(col(f'"{PROMPT_SAMPLE_COLUMN}"').is_not_null())
-            .select(TIMELINE, PROMPT_SAMPLE_COLUMN)
-            .to_arrow_table()
-        )
-        return self._require_ordered_rows(table, segment_id).astype(np.int64), packet_views(table.column(PROMPT_SAMPLE_COLUMN))
+    def _query_prompt_depth(self, segment_id: str) -> DepthVideo:
+        """Every ARKit prompt depth-video sample of one segment, in stream order, and the stream's meter."""
+        return read_catalog_depth_video(self._dataset_entry.filter_segments(segment_id), DEPTH, TIMELINE)
 
     def _prepare_wide(self, segment_id: str, stats: CatalogDatasetStats) -> _WideSegment | None:
         """Query one segment's chosen PromptDA rows and its prompt depth video, and open its video decoder."""
         started: float = perf_counter()
         contents: list[str] = [f"/{DEPTH_PROMPTDA}"]
-        columns: list[str] = [TIMELINE, PROMPTDA_SAMPLE_COLUMN]
+        columns: list[str] = [TIMELINE, PROMPTDA_SAMPLE_COLUMN, PROMPTDA_METER_COLUMN]
         if self._load_confidence:
             contents.append(f"/{CONFIDENCE}")
             columns.append(CONFIDENCE_COLUMN)
@@ -413,7 +408,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         # decoder stays on this thread because NVDEC creation needs the producer's CUDA
         # context. The depth query does not sort client-side — the reader's row order is
         # trusted, and the guard below fails loudly if that server contract ever breaks.
-        def _query_depth_tables() -> tuple[pa.Table, tuple[Int64[ndarray, "n_depth"], list[UInt8[ndarray, "n_bytes"]]]]:
+        def _query_depth_tables() -> tuple[pa.Table, DepthVideo]:
             promptda: pa.Table = (
                 self._dataset_entry.filter_segments(segment_id)
                 .filter_contents(contents)
@@ -427,7 +422,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="segment-depth-query") as pool:
             tables_future = pool.submit(_query_depth_tables)
             decoder: ChunkedVideoDecoder = open_decoders(self._dataset_entry, segment_id, [VIDEO_WIDE], TIMELINE, self._device)[0]
-            table, (prompt_times_ns, prompt_samples) = tables_future.result()
+            table, prompt_depth = tables_future.result()
         stats.segment_query += perf_counter() - started
         if table.num_rows == 0:
             return None
@@ -436,7 +431,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         chosen_times_n: Shaped[ndarray, "n_chosen"] = all_times_n[:: self._frame_stride]
         started = perf_counter()
         prompts_mm: UInt16[ndarray, "n_chosen prompt_h prompt_w"] = self._prompts_mm_at(
-            segment_id, prompt_times_ns, prompt_samples, chosen_times_n.astype(np.int64)
+            segment_id, prompt_depth, chosen_times_n.astype(np.int64)
         )
         stats.blob_decode += perf_counter() - started
         confidences: list[UInt8[ndarray, "confidence_n_values"] | None]
@@ -452,6 +447,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             quarter_turns=self._quarter_turns(segment_id),
             segment_seed=self._segment_seed(segment_id),
             target_samples=packet_views(table.column(PROMPTDA_SAMPLE_COLUMN)),
+            target_mm_per_code=millimetres_per_code(float(table.column(PROMPTDA_METER_COLUMN)[0].as_py()[0])),
             prompts_mm=prompts_mm,
             confidences=confidences,
             packet_indices=packet_indices_n,
@@ -460,17 +456,15 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         )
 
     @staticmethod
-    def _prompts_mm_at(
-        segment_id: str, times_ns: Int64[ndarray, "n_depth"], samples: list[UInt8[ndarray, "n_bytes"]], query_ns: Int64[ndarray, "n_chosen"]
-    ) -> UInt16[ndarray, "n_chosen prompt_h prompt_w"]:
+    def _prompts_mm_at(segment_id: str, depth: DepthVideo, query_ns: Int64[ndarray, "n_chosen"]) -> UInt16[ndarray, "n_chosen prompt_h prompt_w"]:
         """Latest-at ARKit prompt depth in millimetres for each query time: one in-order decode up to the last one.
 
         Raises:
             ValueError: The segment has no prompt depth, or a query precedes its first frame.
         """
-        if not samples:
-            raise ValueError(f"segment {segment_id}: no ARKit prompt depth samples in {PROMPT_SAMPLE_COLUMN}")
-        return depth_codes_at(samples, times_ns, query_ns) * DEPTH_CODE_MM
+        if not depth.samples:
+            raise ValueError(f"segment {segment_id}: no ARKit prompt depth samples on /{DEPTH}")
+        return depth_codes_at(depth.samples, depth.times_ns, query_ns) * np.uint16(millimetres_per_code(depth.meter))
 
     def _quarter_turns(self, segment_id: str) -> int:
         """Return the counter-clockwise turns that bring stored frames to landscape."""
@@ -490,7 +484,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         packet_index: np.int64
         time_ns: np.int64
         first_decode_error_reported: bool = False
-        targets_mm: Iterator[UInt16[ndarray, "h w"]] = iter_strided_depth_mm(prepared.target_samples, self._frame_stride)
+        targets_mm: Iterator[UInt16[ndarray, "h w"]] = iter_strided_depth_mm(prepared.target_samples, self._frame_stride, prepared.target_mm_per_code)
         sample_inputs = zip(
             prepared.prompts_mm,
             prepared.confidences,
@@ -569,13 +563,13 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             .select(*columns)
             .to_arrow_table()
         )
-        prompt_times_ns, prompt_samples = self._query_prompt_depth(segment_id)
+        prompt_depth: DepthVideo = self._query_prompt_depth(segment_id)
         stats.segment_query += perf_counter() - started
         table: pa.Table = _drop_null_payload_rows(chosen, columns[1:])
-        if not prompt_samples:
+        if not prompt_depth.samples:
             table = table.slice(0, 0)
         elif table.num_rows:
-            table = table.filter(pa.array(table_timestamps(table).astype(np.int64) >= prompt_times_ns[0]))
+            table = table.filter(pa.array(table_timestamps(table).astype(np.int64) >= prompt_depth.times_ns[0]))
         stats.skipped_missing_payload_frames += chosen.num_rows - table.num_rows
         if table.num_rows == 0:
             return None
@@ -602,7 +596,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             confidences = [confidences[index] for index in kept]
             times_ns = times_ns[kept]
         started = perf_counter()
-        prompts_mm: UInt16[ndarray, "n_chosen prompt_h prompt_w"] = self._prompts_mm_at(segment_id, prompt_times_ns, prompt_samples, times_ns)
+        prompts_mm: UInt16[ndarray, "n_chosen prompt_h prompt_w"] = self._prompts_mm_at(segment_id, prompt_depth, times_ns)
         stats.blob_decode += perf_counter() - started
         return _UltrawideSegment(
             quarter_turns=self._quarter_turns(segment_id),

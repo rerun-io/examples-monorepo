@@ -158,7 +158,11 @@ def test_malformed_annotation_names_its_file(tmp_path: Path, field: str, value: 
 
 
 def test_depth_codes_are_six_millimetres_and_clamp_instead_of_leaving_holes() -> None:
-    from dataforge.datasets.arkitscenes_source import DEPTH_METER, DEPTH_RANGE_CODES, depth_codes
+    """catches: a changed depth scale in the shared contract (every stored ARKit depth would read off), or far depth
+    encoded as a hole instead of the last code."""
+    from arkitscenes_download.paths import DEPTH_METER, DEPTH_RANGE_CODES
+
+    from dataforge.datasets.arkitscenes_source import depth_codes
 
     depth_mm = np.array([[0, 6, 9, 4000], [6138, 6141, 7000, 65535]], dtype=np.uint16)
     np.testing.assert_array_equal(depth_codes(depth_mm), [[0, 1, 2, 667], [1023, 1023, 1023, 1023]])

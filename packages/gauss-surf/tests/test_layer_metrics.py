@@ -70,11 +70,14 @@ def test_colorize_error_clips_scale_and_masks_invalid_pixels() -> None:
 
 
 def test_depth_video_references_decode_in_order_at_exact_sample_timestamps() -> None:
+    """catches: a splat-depth reference compared against the wrong PromptDA frame, a non-sample time given a frame, the
+    stream's meter not applied, or a backwards query silently returning a later frame."""
+    from simplecv.depth_video import DepthVideo
     from simplecv.testing import encode_depth_av1
 
     codes_nhw = np.random.default_rng(1).integers(0, 1024, (14, 8, 12), dtype=np.uint16)
     samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes_nhw, 10)]
-    references = DepthVideoReferences(np.arange(14, dtype=np.int64) * 100, samples, meter=1000.0 / 6.0)
+    references = DepthVideoReferences(DepthVideo(times_ns=np.arange(14, dtype=np.int64) * 100, samples=samples, meter=1000.0 / 6.0))
 
     assert references.timestamps_ns == frozenset(range(0, 1400, 100))
     assert references.metres_at(50) is None

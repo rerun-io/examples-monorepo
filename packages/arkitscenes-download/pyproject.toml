@@ -70,8 +70,6 @@ ignore_names = [
     "HIGH",
     "DEPTH_METER",
     "DEPTH_RANGE_CODES",
-    "DEPTH_QP",
-    "DEPTH_CHUNK_FRAMES",
 ]
 
 [tool.pytest.ini_options]

@@ -2,9 +2,10 @@
 
 The segments come from the dataforge ``arkitscenes`` dataset (``packages/dataforge/docs/arkitscenes.md``): recording id
 ``arkitscenes__<video_id>``, catalog ``dataforge-arkitscenes``, entity paths per exoego:v2
-(``packages/simplecv/docs/exoego_schema.md``). These constants restate dataforge's (``dataforge.schema``,
-``dataforge.datasets.arkitscenes_blueprint``) because the consumer environments do not install dataforge; once they do,
-import those and delete the copies here. Standard-library only.
+(``packages/simplecv/docs/exoego_schema.md``). dataforge depends on this package and its ARKitScenes writer imports the
+ARKitScenes values from here (depth scale, confidence classes, entity paths, video layers), so writer and readers move
+together. The generic dataforge names (``TIMELINE``, ``APPLICATION_ID``, the layer names) restate ``dataforge.schema``,
+``dataforge.writing`` and ``dataforge.paths``, which this package cannot import. Standard-library only.
 """
 
 from enum import IntEnum
@@ -27,35 +28,29 @@ GT_LAYER: Final[str] = "gt"
 GT_POSES_LAYER: Final[str] = "gt_poses"
 GT_DEPTH_LAYER: Final[str] = "gt_depth"
 VIDEO_LAYERS: Final[tuple[str, ...]] = ("video_wide", "video_ultrawide")
-"""dataforge's per-camera video layers (``arkitscenes_layers.VIDEO_LAYERS``): the base holds no video."""
+"""dataforge's per-camera video layers (wide, ultrawide; ``arkitscenes_layers.VIDEO_LAYERS`` maps cameras to them): the base holds no video."""
 ALL_LAYER_NAMES: Final[tuple[str, ...]] = (BASE_LAYER, *VIDEO_LAYERS, DEPTH_LAYER, GT_LAYER, "trail", "preview", GT_POSES_LAYER, GT_DEPTH_LAYER)
 """dataforge's layers (``base``, the two videos, ``depth``, ``gt``, and the derived ``trail`` and ``preview``), then CA-1M's
 laser-GT layers, present only on covered captures."""
 
 DEPTH_RANGE_MM: Final[tuple[float, float]] = (0.0, 4000.0)
 """Viewer colormap range for millimetre depth PNGs (the same 0-4 m the ARKit depth video uses)."""
-# Depth-video encoding shared by ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer):
-# ``dataforge.datasets.arkitscenes_source.DEPTH_MM_PER_CODE`` / ``DEPTH_METER`` / ``DEPTH_RANGE_CODES`` and
-# ``arkitscenes_layers.DEPTH_QP`` / ``DEPTH_GOP`` / ``DEPTH_CHUNK_FRAMES``.
+# Depth-video scale shared by ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer); both encode
+# with ``simplecv.depth_video``'s defaults (``DEPTH_QP``, ``DEPTH_GOP``, ``DEPTH_CHUNK_FRAMES``).
 DEPTH_CODE_MM: Final[int] = 6
-"""Millimetres per ``DepthVideoStream`` code; codes clamp at 1023 (6.138 m), so depth beyond reads as the last code. An
-integer, so codes times ``DEPTH_CODE_MM`` are exact millimetres inside uint16."""
+"""Millimetres per ``DepthVideoStream`` code; codes clamp at 1023, so the top code means "at or beyond 6.138 m". ARKit depth
+does reach further (up to 7.5 m in 4 of 10 validation captures, 0.04-0.6 % of their pixels); those pixels saturate
+(``simplecv.depth_video``). An integer, so codes times ``DEPTH_CODE_MM`` are exact millimetres inside uint16."""
 DEPTH_MM_PER_CODE: Final[float] = float(DEPTH_CODE_MM)
 """``DEPTH_CODE_MM`` as the float step of the millimetres -> codes rounding."""
 DEPTH_METER: Final[float] = 1000.0 / DEPTH_MM_PER_CODE
 """Codes per metre (``DepthVideoStream:meter``)."""
 DEPTH_RANGE_CODES: Final[tuple[float, float]] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
-"""Colormap range in codes: the same 0-4 m as ``DEPTH_RANGE_MM``."""
-DEPTH_QP: Final[int] = 16
-"""Constant QP of the depth videos."""
-DEPTH_GOP: Final[int] = 10
-"""Keyframe interval of the depth videos: a random read decodes at most 10 frames."""
-DEPTH_CHUNK_FRAMES: Final[int] = 20 * DEPTH_GOP
-"""Depth frames per chunk: 20 whole GOPs."""
+"""Colormap range in codes: the same 0-4 m as ``DEPTH_RANGE_MM`` (the scale the earlier PNG depth layers used)."""
 
 
 class ArkitDepthConfidence(IntEnum):
-    """ARKit per-pixel depth confidence, the class ids of the ``CONFIDENCE`` SegmentationImage."""
+    """ARKit per-pixel depth confidence: uint8 in the raw confidence PNGs, the class ids of the ``CONFIDENCE`` SegmentationImage."""
 
     LOW = 0
     MEDIUM = 1

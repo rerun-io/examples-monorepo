@@ -27,10 +27,11 @@ def _codes(frames: int = 23, height: int = 24, width: int = 32) -> UInt16[ndarra
 
 @pytest.mark.parametrize("stride", [1, 3])
 def test_every_strided_frame_decodes_in_order_to_six_millimetres_per_code(stride: int) -> None:
+    """catches: PromptDA targets paired with the wrong frame under a stride, or codes not scaled to uint16 millimetres."""
     codes: UInt16[ndarray, "n h w"] = _codes()
     samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes, GOP)]
 
-    depths_mm: list[UInt16[ndarray, "h w"]] = list(iter_strided_depth_mm(samples, stride))
+    depths_mm: list[UInt16[ndarray, "h w"]] = list(iter_strided_depth_mm(samples, stride, mm_per_code=6))
 
     assert all(depth.dtype == np.uint16 for depth in depths_mm)
     np.testing.assert_array_equal(np.stack(depths_mm), codes[::stride].astype(np.uint16) * 6)

@@ -9,7 +9,16 @@ import rerun as rr
 from jaxtyping import Float32, Int64, UInt16
 from numpy import ndarray
 
-from simplecv.depth_video import DepthVideo, depth_codes_at, depth_meters, iter_depth_codes, luma_codes, read_depth_video
+from simplecv.depth_video import (
+    DepthVideo,
+    depth_codes_at,
+    depth_meters,
+    iter_depth_codes,
+    luma_codes,
+    millimetres_per_code,
+    read_catalog_depth_video,
+    read_depth_video,
+)
 from simplecv.testing import encode_depth_av1
 
 GOP: int = 10
@@ -72,6 +81,24 @@ def test_an_rrd_stream_reads_back_in_time_order_with_its_meter(tmp_path: Path) -
 
     np.testing.assert_array_equal(video.times_ns, times_ns)
     assert video.meter == pytest.approx(1000.0 / 6.0)
+    np.testing.assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), codes)
+
+
+@pytest.mark.integration
+def test_a_catalog_stream_reads_back_in_time_order_with_its_float32_meter_as_whole_millimetres(tmp_path: Path) -> None:
+    """catches: catalog depth read out of time order (chunks logged out of order), the stream's meter not read (codes
+    scaled by a hard-coded step), or the float32-stored 1000/6 meter not recognised as 6 mm per code."""
+    codes: UInt16[ndarray, "n h w"] = _codes(frames=12)
+    samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes, GOP)]
+    times_ns: Int64[ndarray, "n"] = 1_000_000 + 16_666_667 * np.arange(len(samples), dtype=np.int64)
+    path: Path = tmp_path / "depth.rrd"
+    _write_depth_rrd(path, "/world/cam/depth", samples, times_ns, meter=1000.0 / 6.0)
+
+    with rr.server.Server(datasets={"depth": [path]}) as server:
+        video: DepthVideo = read_catalog_depth_video(server.client().get_dataset("depth").filter_segments("depth"), "world/cam/depth")
+
+    np.testing.assert_array_equal(video.times_ns, times_ns)
+    assert millimetres_per_code(video.meter) == 6
     np.testing.assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), codes)
 
 

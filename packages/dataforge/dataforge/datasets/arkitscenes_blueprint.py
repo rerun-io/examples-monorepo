@@ -7,6 +7,7 @@ until then (an override or a pane on a missing entity is inert).
 
 import rerun as rr
 import rerun.blueprint as rrb
+from arkitscenes_download import paths as contract
 
 from dataforge import blueprints, schema
 from dataforge.datasets.arkitscenes_layers import CONFIDENCE, DEPTH_CAM, IMU, RIG, ULTRAWIDE, WIDE
@@ -20,13 +21,13 @@ PORTRAIT_SHARES: tuple[int, int] = blueprints.RIG_COLUMN_SHARES
 """3D column to camera grid for upright (tall) frames."""
 LANDSCAPE_SHARES: tuple[int, int] = (1, 1)
 """A wider camera grid for landscape frames, which fill it with two rows of 4:3 panes."""
-LASER: str = f"{schema.WORLD}/gt/laser"
+LASER: str = f"/{contract.LASER}"
 """CA-1M's laser ground truth (``packages/arkitscenes-download`` ca1m tool): its own aligned frame under ``/world/gt``."""
-LASER_PINHOLE: str = f"{LASER}/rig_00/cam_00/pinhole"
+LASER_PINHOLE: str = f"/{contract.LASER_PINHOLE_WIDE}"
 """The laser-rendered depth's camera."""
-PROMPTDA_DEPTH: str = f"{schema.pinhole_path(RIG, WIDE)}/pred/promptda/depth"
+PROMPTDA_DEPTH: str = f"/{contract.DEPTH_PROMPTDA}"
 """PromptDA's depth on the wide camera's grid (``packages/prompt-da``)."""
-PROMPTDA_MESH: str = f"{schema.WORLD}/pred/promptda/mesh"
+PROMPTDA_MESH: str = f"/{contract.PROMPTDA_MESH}"
 """The mesh fused from PromptDA's depth."""
 SPLATS: str = f"{schema.WORLD}/pred/gauss_surf"
 """gauss-surf's Gaussian splats (``/world/pred/gauss_surf/splats``)."""

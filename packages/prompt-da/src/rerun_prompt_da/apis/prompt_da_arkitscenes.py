@@ -4,7 +4,7 @@ This module reads RGB, prompt depth, confidence, calibration, and poses from a
 local Rerun catalog, completes depth frame-by-frame, fuses a final TSDF mesh,
 and writes a replaceable ``promptda`` layer back to the dataset. The depth is a
 10-bit ``DepthVideoStream`` encoded as the dataforge ARKit depth layer is
-(``DEPTH_MM_PER_CODE`` mm per code, QP 16, GOP 10, 200-frame chunks).
+(``DEPTH_MM_PER_CODE`` mm per code, ``simplecv.depth_video``'s QP, GOP and chunk defaults).
 """
 
 import ctypes
@@ -24,12 +24,9 @@ from arkitscenes_download.paths import (
     APPLICATION_ID,
     CATALOG_NAME,
     DEFAULT_CATALOG_URL,
-    DEPTH_CHUNK_FRAMES,
-    DEPTH_GOP,
     DEPTH_METER,
     DEPTH_MM_PER_CODE,
     DEPTH_PROMPTDA,
-    DEPTH_QP,
     DEPTH_RANGE_CODES,
     PROMPTDA_MESH,
     VIDEO_WIDE,
@@ -41,7 +38,7 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, 
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
-from simplecv.depth_video import encode_depth_av1, log_depth_video, millimetres_to_codes
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, encode_depth_av1, log_depth_video, millimetres_to_codes
 from simplecv.rerun_live_mesh import front_faced_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -165,12 +162,11 @@ class PromptDADepthVideo:
         log_depth_video(
             self.recording,
             DEPTH_PROMPTDA,
-            encode_depth_av1(self.codes, qp=DEPTH_QP, gop=DEPTH_GOP),
+            encode_depth_av1(self.codes),
             times_ns=np.asarray(self.times_ns, dtype=np.int64),
             frame_indices=None,
             meter=DEPTH_METER,
             color_reference=f"/{VIDEO_WIDE}",
-            chunk_frames=DEPTH_CHUNK_FRAMES,
             depth_range=DEPTH_RANGE_CODES,
             with_static=not self.logged_static,
         )

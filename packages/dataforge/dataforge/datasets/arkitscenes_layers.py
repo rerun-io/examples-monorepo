@@ -12,6 +12,8 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import rerun as rr
+from arkitscenes_download import paths as contract
+from arkitscenes_download.paths import DEPTH_METER, DEPTH_RANGE_CODES, ArkitDepthConfidence
 from jaxtyping import Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from PIL import Image
@@ -37,11 +39,8 @@ from dataforge.datasets.arkitscenes_rig import (
     sky_angles,
 )
 from dataforge.datasets.arkitscenes_source import (
-    DEPTH_METER,
-    DEPTH_RANGE_CODES,
     ULTRAWIDE_RESOLUTION,
     WIDE_RESOLUTION,
-    ArkitDepthConfidence,
     Capture,
     depth_codes,
     times_ns,
@@ -74,19 +73,13 @@ IMU: int = 0
 """``imu_00``: CoreMotion accelerometer, gyroscope and attitude."""
 NUM_VIDEO_CAMERAS: int = 2
 """Cameras with video (``num_cameras`` counts these only, exoego §4)."""
-VIDEO_LAYERS: dict[int, str] = {WIDE: "video_wide", ULTRAWIDE: "video_ultrawide"}
-"""Camera -> the layer of its video, at the camera's ``pinhole/video`` path: video is most of the bytes and rarely changes,
-so rewrites of the base's metadata don't move it."""
+VIDEO_LAYERS: dict[int, str] = dict(zip((WIDE, ULTRAWIDE), contract.VIDEO_LAYERS, strict=True))
+"""Camera -> the layer of its video (``arkitscenes_download.paths.VIDEO_LAYERS``), at the camera's ``pinhole/video`` path:
+video is most of the bytes and rarely changes, so rewrites of the base's metadata don't move it."""
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres: a room-scale capture."""
-CONFIDENCE: str = f"{schema.pinhole_path(RIG, DEPTH_CAM)}/confidence"
+CONFIDENCE: str = f"/{contract.CONFIDENCE}"
 """The ARKit confidence maps (a SegmentationImage; the layouts drop its plane from the 3D views)."""
-DEPTH_QP: int = 16
-"""Constant QP of the depth video (HO-Cap's value: median error under a code)."""
-DEPTH_GOP: int = 10
-"""Keyframe interval of the depth video: a seek decodes at most 10 frames."""
-DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
-"""Depth frames per chunk: 20 whole GOPs."""
 DECODE_THREADS: int = 8
 """PNG-decoding threads for depth and confidence."""
 CONFIDENCE_CHUNK_FRAMES: int = 1000
@@ -429,12 +422,11 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     log_depth_video(
         recording,
         schema.depth_path(RIG, DEPTH_CAM),
-        encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
+        encode_depth_av1(codes, scratch=paths.work_root()),
         times_ns=depth_ns,
         frame_indices=nearest_framesets(wide_ns, depth_ns),
         meter=DEPTH_METER,
         color_reference=schema.video_path(RIG, WIDE),
-        chunk_frames=DEPTH_CHUNK_FRAMES,
         depth_range=DEPTH_RANGE_CODES,
     )
     recording.log(
