@@ -169,7 +169,8 @@ def select_recordings(files: list[Path], dataset: str, sequences: tuple[str, ...
     """The layer files (stem = recording id) of ``dataset`` that ``sequences`` names, for the verbs that read files.
 
     The generic rule, read from file names without decoding them: an entry is the stem itself, a key whose recording id
-    is the stem, or a part of every reading of the stem (``stem_readings``). A part that only some readings hold is
+    is the stem or begins it at a ``__`` joint (a budget tier names a listed row, e.g. a Harmony4D zip of several
+    segments), or a part of every reading of the stem (``stem_readings``). A part that only some readings hold is
     ambiguous, and the error asks for the full recording id instead of guessing. None keeps every file.
 
     Raises:
@@ -190,7 +191,9 @@ def select_recordings(files: list[Path], dataset: str, sequences: tuple[str, ...
         readings: list[tuple[str, ...]] = stem_readings(path.stem.removeprefix(f"{dataset}__"))
         hits: set[str] = set()
         for entry in sequences:
-            if path.stem in (entry, encoded.get(entry)) or (readings and all(entry in parts for parts in readings)):
+            prefix: str | None = encoded.get(entry)
+            row: bool = prefix is not None and path.stem.startswith(f"{prefix}__")  # a listed row holding several segments
+            if path.stem in (entry, prefix) or row or (readings and all(entry in parts for parts in readings)):
                 hits.add(entry)
             elif any(entry in parts for parts in readings):
                 ambiguous.append(f"{entry!r} in {path.stem}")
