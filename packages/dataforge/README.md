@@ -704,7 +704,10 @@ Iterate on the smoke tier: blueprint, download, convert, layer and preview chang
 Use small for performance tests of the batched pipelines and full only for the real corpus.
 
 A verb refuses an output root inside another tier's folder, so tiers never mix. `dataforge-tier` runs steps 2-4 on
-one tier (default `smoke`). Keep the transient raw scratch on local disk: convert deletes it per segment, and over
+one tier (default `smoke`), with download and convert overlapped for every dataset: the tier's listed rows go in batches
+of `--batch-gb` raw (8), one thread downloads batch after batch while `--processes` worker processes (4) convert each landed
+batch, and a batch's raw is deleted once its segments are converted; at most `--ahead` batches (2) wait, so the raw scratch
+stays near `(ahead + 1) x batch-gb` however large the tier's raw is (MSD index small: 280 GB raw for 10 GB of layers). Keep the transient raw scratch on local disk: convert deletes it per segment, and over
 NFS that costs minutes on small-file datasets (ARKitScenes' 41,616 depth PNGs for 3 scenes):
 
 ```bash
