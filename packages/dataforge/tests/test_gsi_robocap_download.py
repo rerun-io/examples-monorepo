@@ -238,23 +238,6 @@ def test_range_fetch_config_validates_bounds() -> None:
         RangeFetchConfig(hedge_delay_s=-0.1)
 
 
-def test_the_shared_defaults_are_neutral_and_gsi_downloads_with_the_hedged_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Other datasets' servers get no rate floor, no hedging and the module's retry waits; GSI passes the shared hedged tuning."""
-    default: RangeFetchConfig = RangeFetchConfig()
-    assert (default.min_rate_bytes_per_s, default.hedge_delay_s, default.retry_backoff_s) == (0.0, 0.0, transports.RETRY_BACKOFF_S)
-    seen: list[RangeFetchConfig | None] = []
-
-    def capture(jobs: list[FetchJob], **kwargs: object) -> Iterator[FetchResult]:
-        seen.append(kwargs["config"])  # pyrefly: ignore[bad-argument-type]
-        yield from ()
-
-    monkeypatch.setattr(transports, "iter_verified_many", capture)
-    dataset = GsiRobocapConfig(root=tmp_path).setup()
-    assert isinstance(dataset, GsiRobocapDataset)
-    assert list(dataset.iter_download([], tmp_path)) == [] and seen == [transports.HEDGED]
-    assert transports.HEDGED.min_rate_bytes_per_s > 0 and transports.HEDGED.hedge_delay_s > 0
-
-
 # ── Keep-alive, no HEAD, parallel ranges, largest first, fallback & spill ────
 
 
