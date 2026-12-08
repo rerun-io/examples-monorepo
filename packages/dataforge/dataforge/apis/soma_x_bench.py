@@ -2,28 +2,35 @@
 pose layers, and check somafit's accuracy band.
 
 Each backend fits every hand once per run; runs interleave the backends, so drift hits them alike. somafit takes the hands'
-MANO parameters and poses MANO itself, inside its timed fit; upstream takes the posed vertices (``HandFitter.pose_mano``,
-untimed). The first run's fits go through the band check (``somafit.band.check``) against upstream's
-(``somafit.upstream``), hand by hand; the command exits non-zero when a hand is out of band.
+MANO parameters and poses MANO itself, inside its timed fit; upstream takes the vertices py-soma-x's MANO poses (untimed).
+The first run's fits go through the band check (``band.check``) against upstream's (``upstream.UpstreamFitter``), hand by
+hand; the command exits non-zero when a hand is out of band.
+
+The band and upstream are somafit's test oracle (``packages/somafit/tests``), outside its runtime package: the
+dataforge-soma-x environments install somafit editable, so the bench imports them from beside it.
 """
 
 import dataclasses
 import statistics
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+import somafit
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from somafit import Device, Fitted, Side
-from somafit.band import BandReport, check
-from somafit.upstream import UpstreamFitter
 
 from dataforge import soma_x
 from dataforge.datasets.gsi_robocap_hands import read_hands
 from dataforge.soma_x_fit import HandFitter, mano_model, soma_assets
+
+sys.path.append(str(Path(somafit.__file__).resolve().parents[1] / "tests"))
+from band import BandReport, check, compare  # noqa: E402, F401  (compare: re-exported for dataforge's bench tests)
+from upstream import UpstreamFitter, reference_pose  # noqa: E402
 
 type HandKey = tuple[Side, bool]
 """A fitter's side and shape fix."""
@@ -110,8 +117,7 @@ def main(config: Config) -> None:
         upstream: dict[HandKey, UpstreamFitter] = {
             (side, fix): UpstreamFitter(side, mano_model=mano_model(side), soma_assets=assets, fix_left_shapedirs=fix) for side, fix in keys
         }
-        poser: dict[HandKey, HandFitter] = fast[config.devices[0]]
-        vertices: list[Float32[ndarray, "n 778 3"]] = [poser[(hand.side, hand.fix_left_shapedirs)].pose_mano(hand.betas, hand.rotations, hand.wrist)[0] for hand in hands]
+        vertices: list[Float32[ndarray, "n 778 3"]] = [reference_pose(hand.side, hand.fix_left_shapedirs, hand.betas, hand.rotations, hand.wrist)[0] for hand in hands]
         backends["upstream"] = lambda index, hand: upstream[(hand.side, hand.fix_left_shapedirs)].fit(hand.betas, vertices[index], hand.wrist)
     for fit in backends.values():
         for key in keys:

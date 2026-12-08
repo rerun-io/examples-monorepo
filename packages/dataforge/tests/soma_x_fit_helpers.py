@@ -11,16 +11,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-import pytest
 from hypothesis import strategies as st
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 
 if TYPE_CHECKING:
     from somafit import Device, Fitted, ManoModel, Side
-    from somafit.band import BandReport
-    from somafit.upstream import UpstreamFitter
 
+    from dataforge.apis.soma_x_bench import BandReport, UpstreamFitter
     from dataforge.soma_x import SourceHand
     from dataforge.soma_x_fit import HandFitter
 
@@ -31,16 +29,6 @@ REAL_EPISODES: int = 6
 BATCH_SIZES: tuple[int, ...] = (1, 7, 64, 1025)
 """One frame, an odd batch, a typical batch, and more than a GPU chunk list and upstream's 1024-frame batch."""
 DEVICES: tuple["Device", ...] = ("gpu", "cpu")
-PCA_LIMITS: Float32[ndarray, "45"] = np.r_[np.full(12, 2.5), np.full(33, 1.0)].astype(np.float32)
-"""Largest PCA finger coefficient per component the synthetic hands draw: 2.5 sigma on the first 12, 1 sigma on the rest."""
-
-
-def needs(device: str) -> None:
-    """Skip a GPU case on a machine without a GPU somafit can drive (the CPU cases need only the assets)."""
-    from somafit import gpu_available
-
-    if device == "gpu" and not gpu_available():
-        pytest.skip("needs the GPU somafit was built for")
 
 
 @cache
@@ -54,8 +42,7 @@ def fitter(device: "Device", side: "Side", fix_left_shapedirs: bool) -> "HandFit
 @cache
 def upstream_fitter(side: "Side", fix_left_shapedirs: bool) -> "UpstreamFitter":
     """The reference, one per side and shape fix per process."""
-    from somafit.upstream import UpstreamFitter
-
+    from dataforge.apis.soma_x_bench import UpstreamFitter
     from dataforge.soma_x_fit import mano_model, soma_assets
 
     return UpstreamFitter(side, mano_model=mano_model(side), soma_assets=soma_assets(), fix_left_shapedirs=fix_left_shapedirs)
@@ -90,7 +77,7 @@ class Case:
 
 def band(device: "Device", case: Case) -> "BandReport":
     """dataforge's fitter on ``device`` against upstream on the same case."""
-    from somafit.band import check
+    from dataforge.apis.soma_x_bench import check
 
     fast: HandFitter = fitter(device, case.side, case.fix_left_shapedirs)
     new: Fitted = fast.fit(case.betas, case.rotations, case.wrist)

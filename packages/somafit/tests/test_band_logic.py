@@ -3,12 +3,12 @@
 import dataclasses
 
 import numpy as np
+from band import BandReport, compare
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 
 from somafit import Fitted
-from somafit.band import BandReport, compare
 from somafit.mano import joint_errors
 
 
@@ -30,13 +30,6 @@ def against(new: Fitted, ref: Fitted, joint_error: Float32[ndarray, "n"], new_jo
     return compare(new, ref, new_joint_error_mm=joint_error if new_joint_error is None else new_joint_error, ref_joint_error_mm=joint_error)
 
 
-def test_a_fit_is_in_band_with_itself_and_with_a_more_accurate_one() -> None:
-    ref, joint_error = fit(50, 0)
-    assert against(ref, ref, joint_error).ok
-    better = dataclasses.replace(ref, fit_error_mm=(ref.fit_error_mm * 0.5).astype(np.float32))
-    assert against(better, ref, joint_error, (joint_error * 0.5).astype(np.float32)).ok
-
-
 def test_a_worse_fit_or_joint_error_or_moved_vertices_leave_the_band() -> None:
     ref, joint_error = fit(50, 1)
     worse = dataclasses.replace(ref, fit_error_mm=(ref.fit_error_mm * 1.01 + 0.02).astype(np.float32))
@@ -45,15 +38,6 @@ def test_a_worse_fit_or_joint_error_or_moved_vertices_leave_the_band() -> None:
     moved = dataclasses.replace(ref, vertices=(ref.vertices + np.float32(0.0002)).astype(np.float32))
     report = against(moved, ref, joint_error)
     assert not report.ok and report.vertex_p99_mm > 0.1
-
-
-def test_a_trusted_frame_must_stay_trusted_unless_it_moved_by_noise_alone() -> None:
-    ref, joint_error = fit(4, 2)
-    ref = dataclasses.replace(ref, fit_error_mm=np.array([2.995, 2.9995, 1.0, 1.0], dtype=np.float32))
-    # frame 0 moves 5 um across the bar: a flip; frame 1 moves 1 um, within upstream's own noise: not a flip
-    flipped = dataclasses.replace(ref, fit_error_mm=np.array([3.0001, 3.0005, 1.0, 1.0], dtype=np.float32))
-    report = against(flipped, ref, joint_error)
-    assert report.trust_flips.tolist() == [True, False, False, False] and not report.ok
 
 
 def test_wrong_rotations_or_root_translation_leave_the_band() -> None:

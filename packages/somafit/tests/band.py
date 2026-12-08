@@ -1,4 +1,4 @@
-"""The accuracy band somafit keeps against upstream (``somafit.upstream``), per frame, on the same input in the same process.
+"""The accuracy band somafit keeps against upstream (``upstream.UpstreamFitter``), per frame, on the same input in the same process.
 
 The decided band: ``fit_error_mm`` and the joint error (``HandFitter.joint_error_mm``, offset removed, mean over MANO's
 21 joints) at most 1 % + 0.01 mm above upstream's (lower is allowed); XLO vertices and joints within 0.1 mm of
