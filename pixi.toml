@@ -3488,7 +3488,7 @@ arkitscenes-download = { path = "packages/arkitscenes-download", editable = true
 # Decodes the JPEG bytes of VRS image records straight to YUV planes (HOT3D);
 # loads the conda libjpeg-turbo's libturbojpeg.
 PyTurboJPEG = ">=2.0.0,<3"
-# SMPL skinning for the EPFL body_mesh layer, through simplecv's SmplxLayerTorch
+# The SMPL faces of Harmony4D's body_mesh layer (dataforge.smpl), through simplecv's SmplxLayerTorch
 # (same pin as [feature.simplecv] and [feature.lamp]).
 smplx = ">=0.1.28"
 

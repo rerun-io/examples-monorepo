@@ -9,9 +9,8 @@ from typing import ClassVar
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from jaxtyping import Int64
 
-from dataforge import blueprints, meshes, paths, schema, writing
+from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.epfl_actions import read_actions
 from dataforge.datasets.epfl_download import (
@@ -36,7 +35,6 @@ from dataforge.datasets.epfl_source import (
     read_timestamps,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.smpl import fetch_smpl_neutral
 from dataforge.transports import FetchReport, hf_list_files
 
 KITCHEN_UP: tuple[float, float, float] = (-0.03, -0.81, -0.58)
@@ -50,18 +48,16 @@ KITCHEN_GRID: rrb.LineGrid3D = rrb.LineGrid3D(visible=True, plane=rr.components.
 
 @dataclass
 class EpflConfig(FrameLimitedConfig):
-    """Raw tree as `dataforge-download epfl` lays it out under root; videos and SMPL may live elsewhere."""
+    """Raw tree as `dataforge-download epfl` lays it out under root; videos may live elsewhere."""
 
     command: ClassVar[str] = "epfl"
     """CLI name."""
     _target: type = field(default_factory=lambda: EpflDataset)
     """Dataset constructor."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "epfl")
-    """Raw root: Public_release_pose (and by default Public_release_videos and body_models), as download() writes it."""
+    """Raw root: Public_release_pose (and by default Public_release_videos), as download() writes it."""
     video_root: Path | None = None
     """Root containing Public_release_videos; defaults to root. download() fetches videos here too."""
-    smpl_model_root: Path | None = None
-    """Official neutral SMPL model root, containing smpl/SMPL_NEUTRAL.pkl; defaults to root/body_models."""
 
     @property
     def pose_root(self) -> Path:
@@ -72,11 +68,6 @@ class EpflConfig(FrameLimitedConfig):
     def videos_root(self) -> Path:
         """Public_release_videos under video_root, falling back to root."""
         return (self.video_root or self.root) / VIDEO_DIR
-
-    @property
-    def smpl_root(self) -> Path:
-        """smpl_model_root, falling back to root/body_models (where download() puts the model)."""
-        return self.smpl_model_root or self.root / "body_models"
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
@@ -108,15 +99,13 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         paths.HAND_POSE_LAYER,
         paths.BODY_POSE_LAYER,
         paths.HAND_MESH_LAYER,
-        paths.BODY_MESH_LAYER,
         paths.PROJECTIONS_LAYER,
         paths.ACTIONS_LAYER,
     )
 
-    final_per_raw = 2.5
-    """2.51 on the 2026-12-01 smoke run (2 sessions, 2.57 GB raw -> 6.46 GB, ``dataforge-rrd/smoke/epfl/timing``); 2.39 on the
-    full run of 2026-09-26 (51 sessions, 100.2 GB -> 239.5 GB, ``dataforge-epfl-rrd/timing``). The 10 Hz SMPL and full-rate MANO
-    meshes outweigh the AV1 videos."""
+    final_per_raw = 1.45
+    """1.45 on the 2026-12-08 smoke run without the body mesh (3 sessions, 2.78 GB raw -> 4.04 GB); with the 10 Hz SMPL body
+    mesh it was 2.37-2.51 (2026-12-01 smoke, 2026-09-26 full run). The full-rate MANO meshes outweigh the AV1 videos."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per session the pinned mirror ships complete; one Hub listing call, nothing downloaded."""
@@ -128,7 +117,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         ]
 
     def download(self) -> None:
-        """Fetch the selected sessions' files, then the SMPL model unless it is in place; never deletes a raw file.
+        """Fetch the selected sessions' files; never deletes a raw file.
 
         Files already complete are skipped. Failures are collected and raised once, after every other file ran.
         """
@@ -149,16 +138,12 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 report.count(fetch(*job), job[2].size_bytes)
             except FetchError as error:
                 failures.append(str(error))
-        try:
-            fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
-        except FileNotFoundError as error:
-            failures.append(str(error))
         print(f"epfl download: {len(keys)} sessions; {report.summary()}")
         if failures:
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
 
     def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
-        """The session's files under ``root``; videos under a separate ``--video-root`` and the SMPL model stay."""
+        """The session's files under ``root``; videos under a separate ``--video-root``."""
         files: list[Path] = [self.config.local_root(path) / path for path in session_files(source)]
         return tuple(path for path in files if path.resolve().is_relative_to(self.config.root.resolve()))
 
@@ -189,7 +174,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         )
         if not pending:
             return targets[paths.BASE_LAYER]
-        writer: MeshWriter | None = MeshWriter(self.config.smpl_root) if any(layer in pending for layer in (paths.HAND_MESH_LAYER, paths.BODY_MESH_LAYER)) else None
+        writer: MeshWriter | None = MeshWriter() if paths.HAND_MESH_LAYER in pending else None
         pose = self.config.pose_root / source
         video = self.config.videos_root / source
         with self.timer.stage("fetch"):
@@ -200,7 +185,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         times = timestamps[: self.config.frame_limit]
         frames = np.arange(len(times), dtype=np.int64)
         self.timer.capture_s = float((times[-1] - times[0]) / 1e9 + 1 / 30)
-        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:], paths.HAND_MESH_LAYER: FITS[:2], paths.BODY_MESH_LAYER: FITS[2:]}
+        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:], paths.HAND_MESH_LAYER: FITS[:2]}
 
         def write_pose_layers(recordings: dict[str, rr.RecordingStream]) -> None:
             """Every pose-fed layer from one pass over the pose CSVs, batch by batch."""
@@ -210,7 +195,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     case paths.HAND_POSE_LAYER | paths.BODY_POSE_LAYER:
                         start_parameters(recording, layer_specs[layer])
                         layer_writers[layer] = partial(write_hand_pose if layer == paths.HAND_POSE_LAYER else write_pose, recording, specs=layer_specs[layer])
-                    case paths.HAND_MESH_LAYER | paths.BODY_MESH_LAYER:
+                    case paths.HAND_MESH_LAYER:
                         assert writer is not None
                         writer.start(recording, layer_specs[layer])
                         layer_writers[layer] = partial(writer.write, recording, specs=layer_specs[layer])
@@ -226,10 +211,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 stop: int = start + len(rows)
                 for layer, write in layer_writers.items():
                     with self.timer.stage(f"write:{layer}"):
-                        if layer == paths.BODY_MESH_LAYER:
-                            keep: Int64[np.ndarray, "k"] = np.flatnonzero(frames[start:stop] % meshes.BODY_MESH_STRIDE == 0)
-                            write([rows[i] for i in keep], times[start:stop][keep], frames[start:stop][keep])
-                        elif layer in (paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER):
+                        if layer in (paths.HAND_POSE_LAYER, paths.PROJECTIONS_LAYER):
                             write(rows, times[start:stop], frames[start:stop], describe=start == 0)
                         else:
                             write(rows, times[start:stop], frames[start:stop])
@@ -267,7 +249,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     contents=[
                         f"+ {schema.video_path(rig, 0)}",
                         f"+ {schema.coco133_uv_projected_path(rig, 0)}",
-                        *(f"+ {spec.mesh_path}" for spec in FITS),
+                        *(f"+ {schema.hand_mesh_path(side)}" for side in ("left", "right")),
                     ],
                 )
                 for rig, name in enumerate(EXO_CAMERAS)
@@ -282,6 +264,8 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 origin=schema.cam_path(0, 0),
                 contents=[
                     "+ /world/**",
+                    # Datasets converted before the body mesh was dropped still hold it (~5.8 GB per session): never copy it.
+                    f"- {schema.body_path('mesh')}",
                     *(f"- {schema.coco133_uv_projected_path(rig, 0)}" for rig in EXO_RIGS),
                     *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
                 ],
@@ -295,7 +279,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 contents=[
                     f"+ {schema.video_path(0, 0)}",
                     f"+ {schema.coco133_uv_projected_path(0, 0)}",
-                    *(f"+ {spec.mesh_path}" for spec in FITS),
+                    *(f"+ {schema.hand_mesh_path(side)}" for side in ("left", "right")),
                 ],
             ),
         )

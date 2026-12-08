@@ -191,11 +191,9 @@ def test_rejected_meshes_actions_and_projection_rrds(tmp_path: Path, monkeypatch
     (tmp_path / "data").mkdir()
     for side in ("LEFT", "RIGHT"):
         (tmp_path / "data" / f"MANO_{side}.pkl").touch()
-    (tmp_path / "smpl").mkdir()
-    (tmp_path / "smpl/SMPL_NEUTRAL.pkl").touch()
     target = tmp_path / "derived.rrd"
     with writing.atomic_recording(target, recording_id="derived", send_properties=False) as recording:
-        MeshWriter(tmp_path).write(recording, [row], times, frames, specs=FITS[:2])
+        MeshWriter().write(recording, [row], times, frames, specs=FITS[:2])
         write_actions(recording, {"fine": [Segment(0, 1, "Grab")]}, times)
         write_projections(recording, {name: camera for name in EXO_CAMERAS}, [row], times, frames)
     chunks = read_chunks(target)
@@ -205,17 +203,6 @@ def test_rejected_meshes_actions_and_projection_rrds(tmp_path: Path, monkeypatch
     action = next(c.to_record_batch() for c in chunks if str(c.entity_path) == "/task/actions/fine")
     assert action.column("TextDocument:text").to_pylist() == [["Grab"]]
     assert len({str(c.entity_path) for c in chunks if str(c.entity_path).endswith("/coco133_uv_projected")}) == 9
-
-
-def test_missing_smpl_fails_before_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataforge.datasets.epfl import EpflConfig
-    from dataforge.identity import SequenceIdentity
-
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = EpflConfig(root=tmp_path / "raw", smpl_model_root=tmp_path / "absent").setup()
-    with pytest.raises(FileNotFoundError, match="official neutral SMPL"):
-        dataset.convert(SequenceIdentity("epfl", ("train", "subject", "session")), "train/subject/session", force=True)
-    assert not (tmp_path / "out").exists()
 
 
 def test_action_end_at_clock_length_keeps_last_frame_active() -> None:
@@ -296,12 +283,9 @@ def test_missing_mano_fails_before_output(tmp_path: Path, monkeypatch: pytest.Mo
     from dataforge.datasets.epfl import EpflConfig
     from dataforge.identity import SequenceIdentity
 
-    model_root = tmp_path / "models"
-    (model_root / "smpl").mkdir(parents=True)
-    (model_root / "smpl/SMPL_NEUTRAL.npz").touch()
     monkeypatch.setattr(simplecv, "__file__", str(tmp_path / "__init__.py"))
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = EpflConfig(root=tmp_path / "raw", smpl_model_root=model_root).setup()
+    dataset = EpflConfig(root=tmp_path / "raw").setup()
     with pytest.raises(FileNotFoundError, match=str(tmp_path / "data/MANO_LEFT.pkl")):
         dataset.convert(SequenceIdentity("epfl", ("train", "subject", "session")), "train/subject/session", force=True)
     assert not (tmp_path / "out").exists()
@@ -337,3 +321,15 @@ def test_default_root_is_the_dataset_directory_under_the_raw_root(monkeypatch: p
 
     monkeypatch.setenv("DATAFORGE_RAW_ROOT", "/raw")
     assert EpflConfig().root == Path("/raw/epfl")
+
+
+def test_the_card_never_reads_the_body_mesh_older_conversions_registered() -> None:
+    """Older EPFL segments still hold a per-frame SMPL body mesh (~5.8 GB per session); the preview card must skip it."""
+    from dataforge import preview, schema
+    from dataforge.datasets.epfl import EpflConfig
+
+    card = EpflConfig().setup().table_blueprint()
+    entities = [schema.body_path("mesh"), schema.body_path("smpl"), schema.hand_mesh_path("left"), "/world/gt/coco133_xyz"]
+    selected = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card) or preview.PreviewCamera(0, 0))
+    assert schema.body_path("mesh") not in selected
+    assert {schema.hand_mesh_path("left"), "/world/gt/coco133_xyz"} <= selected

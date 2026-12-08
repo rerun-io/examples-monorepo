@@ -13,7 +13,7 @@ from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 from serde import SerdeError, coerce, from_dict, serde
 
-from dataforge import hands, schema
+from dataforge import schema
 from dataforge.records import read_json
 
 SOURCE_REVISION: str = "b91f2df8027e4d7e529939e78f856463f64a58cd"
@@ -131,10 +131,6 @@ class FitSpec:
     """Joint rows in the source CSV."""
     parameters_path: str
     """Raw parameter entity."""
-    mesh_path: str
-    """Derived mesh entity."""
-    albedo: tuple[int, int, int, int]
-    """Mesh RGBA color."""
 
 
 FITS: tuple[FitSpec, ...] = (
@@ -148,8 +144,6 @@ FITS: tuple[FitSpec, ...] = (
         slice(91, 112),
         slice(0, 21),
         schema.hand_mano_path("left"),
-        schema.hand_mesh_path("left"),
-        hands.HAND_ALBEDO["left"],
     ),
     FitSpec(
         "right",
@@ -161,8 +155,6 @@ FITS: tuple[FitSpec, ...] = (
         slice(112, 133),
         slice(21, 42),
         schema.hand_mano_path("right"),
-        schema.hand_mesh_path("right"),
-        hands.HAND_ALBEDO["right"],
     ),
     FitSpec(
         "body",
@@ -173,9 +165,10 @@ FITS: tuple[FitSpec, ...] = (
         BODY_L2_THRESHOLD,
         slice(0, 17),
         slice(0, 17),
+        # TODO: the body has no mesh layer (a per-frame SMPL mesh made the preview card read ~5.8 GB per session).
+        # Convert the SMPL fit to SOMA and log it at the XLO level, as dataforge/soma_x.py and dataforge/apis/soma_x.py
+        # do for hands (the SOMA-X fit by packages/somafit, logged at soma_x.LOD = "xlo").
         schema.body_path("smpl"),
-        schema.body_path("mesh"),
-        hands.BODY_ALBEDO,
     ),
 )
 """The three independent fits in each matched pair of source rows."""
