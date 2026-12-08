@@ -13,10 +13,11 @@ import rerun as rr
 from jaxtyping import Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from PIL import Image
+from simplecv.depth_video import encode_depth_av1, log_depth_video
 from simplecv.rerun_custom_types import CameraDistortion as RerunCameraDistortion
 from simplecv.rig import CameraKind
 
-from dataforge import schema, writing
+from dataforge import paths, schema, writing
 from dataforge.clocks import nearest_framesets
 from dataforge.datasets.arkitscenes_clock import clamped_to_epoch, path_timestamps
 from dataforge.datasets.arkitscenes_distortion import PerFrameFit, per_frame_coefficients
@@ -43,7 +44,6 @@ from dataforge.datasets.arkitscenes_source import (
     depth_codes,
     times_ns,
 )
-from dataforge.depth_video import encode_depth_av1, log_depth_video
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     IDENTITY_TRANSFORM,
@@ -400,7 +400,7 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     log_depth_video(
         recording,
         schema.depth_path(RIG, DEPTH_CAM),
-        encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP),
+        encode_depth_av1(codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
         times_ns=depth_ns,
         frame_indices=nearest_framesets(wide_ns, depth_ns),
         meter=DEPTH_METER,

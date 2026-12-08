@@ -27,7 +27,7 @@ from gauss_surf.catalog import (
 from gauss_surf.contracts import (
     FRAME_SELECTION_LAYER,
     MOGE_NORMALS_LAYER,
-    PROMPTDA_DEPTH_BLOB_COLUMN,
+    PROMPTDA_DEPTH_SAMPLE_COLUMN,
     PROMPTDA_LAYER,
     ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN,
     ULTRAWIDE_DEPTH_LAYER,
@@ -229,7 +229,7 @@ def prepare_training_metadata(reader: SegmentReader, bundle_dir: Path) -> Metada
         training_frames.append({**entry, "file_path": f"images_uw/{entry['stem']}.jpg", "holdout": False})
 
     wide_render_table: pa.Table = reader.chosen_table(
-        PROMPTDA_DEPTH_BLOB_COLUMN,
+        PROMPTDA_DEPTH_SAMPLE_COLUMN,
         (WIDE_INTRINSICS_COLUMN, WIDE_RESOLUTION_COLUMN),
     )
     uw_render_table: pa.Table = reader.chosen_table(UW_GRID_COLUMN, ())

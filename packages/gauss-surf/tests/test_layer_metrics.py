@@ -7,7 +7,14 @@ from numpy import ndarray
 
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 
-from gauss_surf.train_gsplat.layer_metrics import TriageErrors, angular_error_degrees, colorize_error, compute_triage_errors, viridis_like
+from gauss_surf.train_gsplat.layer_metrics import (
+    DepthVideoReferences,
+    TriageErrors,
+    angular_error_degrees,
+    colorize_error,
+    compute_triage_errors,
+    viridis_like,
+)
 
 
 def test_viridis_like_has_stable_endpoints() -> None:
@@ -60,3 +67,19 @@ def test_colorize_error_clips_scale_and_masks_invalid_pixels() -> None:
     np.testing.assert_array_equal(color_hw3[0, 0], [68, 1, 84])
     np.testing.assert_array_equal(color_hw3[0, 1], [0, 0, 0])
     np.testing.assert_array_equal(color_hw3[0, 2], [253, 231, 37])
+
+
+def test_depth_video_references_decode_in_order_at_exact_sample_timestamps() -> None:
+    from simplecv.testing import encode_depth_av1
+
+    codes_nhw = np.random.default_rng(1).integers(0, 1024, (14, 8, 12), dtype=np.uint16)
+    samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes_nhw, 10)]
+    references = DepthVideoReferences(np.arange(14, dtype=np.int64) * 100, samples, meter=1000.0 / 6.0)
+
+    assert references.timestamps_ns == frozenset(range(0, 1400, 100))
+    assert references.metres_at(50) is None
+    np.testing.assert_allclose(references.metres_at(100), codes_nhw[1] * 0.006, rtol=1e-6)
+    np.testing.assert_allclose(references.metres_at(100), codes_nhw[1] * 0.006, rtol=1e-6)  # a repeated time is non-decreasing
+    np.testing.assert_allclose(references.metres_at(1200), codes_nhw[12] * 0.006, rtol=1e-6)
+    with pytest.raises(ValueError, match="in time order"):
+        references.metres_at(300)

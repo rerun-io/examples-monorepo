@@ -18,6 +18,7 @@ from rerun.catalog import DatasetEntry, DatasetSelection
 
 from gauss_surf.catalog import SegmentReader
 from gauss_surf.render_io import RenderCamera
+from gauss_surf.train_gsplat.layer_metrics import DepthVideoReferences
 from gauss_surf.train_gsplat.publish import (
     PublishStats,
     UltrawideQuantizedRender,
@@ -72,6 +73,10 @@ def test_publish_replaces_existing_canonical_rrds(tmp_path: Path, monkeypatch: A
 
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.load_render_cameras", lambda _path: cameras)
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.reference_blobs_at_component_timestamps", lambda _view, _column: {})
+    monkeypatch.setattr(
+        "gauss_surf.train_gsplat.publish.depth_video_references",
+        lambda _view, _column, meter: DepthVideoReferences(np.zeros(0, dtype=np.int64), [], meter=meter),
+    )
     monkeypatch.setattr("gauss_surf.train_gsplat.publish.load_reference_blobs", lambda _view: [])
     monkeypatch.setattr("gauss_surf.train_gsplat.publish._quantized_wide_render", fake_quantized_wide_render)
     monkeypatch.setattr("gauss_surf.train_gsplat.publish._quantized_ultrawide_render", fake_quantized_ultrawide_render)

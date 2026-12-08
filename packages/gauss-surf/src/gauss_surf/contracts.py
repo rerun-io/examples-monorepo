@@ -64,7 +64,7 @@ DISTORTION_MODEL_COLUMN: Final[str] = f"/{PINHOLE_ULTRAWIDE}:simplecv.components
 """Generic standard-model label on the native ultrawide pinhole."""
 DISTORTION_COEFFICIENTS_COLUMN: Final[str] = f"/{PINHOLE_ULTRAWIDE}:simplecv.components.DistortionCoefficients"
 """Standard 14-value Brown-Conrady coefficient component."""
-PROMPTDA_DEPTH_BLOB_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:EncodedDepthImage:blob"
-"""PromptDA encoded depth blob component."""
+PROMPTDA_DEPTH_SAMPLE_COLUMN: Final[str] = f"/{DEPTH_PROMPTDA}:DepthVideoStream:sample"
+"""PromptDA depth: one 10-bit AV1 sample per frame (``DEPTH_MM_PER_CODE`` mm per code); decode the stream in order."""
 
 CameraTag: TypeAlias = Literal["wide", "uw"]

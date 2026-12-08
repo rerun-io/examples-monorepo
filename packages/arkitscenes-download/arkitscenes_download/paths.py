@@ -32,6 +32,24 @@ layers, present only on covered captures."""
 
 DEPTH_RANGE_MM: Final[tuple[float, float]] = (0.0, 4000.0)
 """Viewer colormap range for millimetre depth PNGs (the same 0-4 m the ARKit depth video uses)."""
+# Depth-video encoding shared by ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer):
+# ``dataforge.datasets.arkitscenes_source.DEPTH_MM_PER_CODE`` / ``DEPTH_METER`` / ``DEPTH_RANGE_CODES`` and
+# ``arkitscenes_layers.DEPTH_QP`` / ``DEPTH_GOP`` / ``DEPTH_CHUNK_FRAMES``.
+DEPTH_CODE_MM: Final[int] = 6
+"""Millimetres per ``DepthVideoStream`` code; codes clamp at 1023 (6.138 m), so depth beyond reads as the last code. An
+integer, so codes times ``DEPTH_CODE_MM`` are exact millimetres inside uint16."""
+DEPTH_MM_PER_CODE: Final[float] = float(DEPTH_CODE_MM)
+"""``DEPTH_CODE_MM`` as the float step of the millimetres -> codes rounding."""
+DEPTH_METER: Final[float] = 1000.0 / DEPTH_MM_PER_CODE
+"""Codes per metre (``DepthVideoStream:meter``)."""
+DEPTH_RANGE_CODES: Final[tuple[float, float]] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
+"""Colormap range in codes: the same 0-4 m as ``DEPTH_RANGE_MM``."""
+DEPTH_QP: Final[int] = 16
+"""Constant QP of the depth videos."""
+DEPTH_GOP: Final[int] = 10
+"""Keyframe interval of the depth videos: a random read decodes at most 10 frames."""
+DEPTH_CHUNK_FRAMES: Final[int] = 20 * DEPTH_GOP
+"""Depth frames per chunk: 20 whole GOPs."""
 
 
 class ArkitDepthConfidence(IntEnum):
@@ -79,6 +97,7 @@ LASER_PINHOLE_WIDE: Final[str] = f"{LASER_CAM_WIDE}/pinhole"
 LASER_DEPTH: Final[str] = f"{LASER_PINHOLE_WIDE}/depth"
 # PromptDA layer (written by the prompt-da package).
 DEPTH_PROMPTDA: Final[str] = f"{PINHOLE_WIDE}/pred/promptda/depth"
+"""PromptDA depth on the wide pixel grid: a 10-bit ``DepthVideoStream`` (``DEPTH_MM_PER_CODE``), keyframe markers included."""
 PROMPTDA_MESH: Final[str] = f"{WORLD}/pred/promptda/mesh"
 # Frame-selection layer (written by the gauss-surf package).
 SHARPNESS_WIDE: Final[str] = f"{PINHOLE_WIDE}/pred/frame_selection/sharpness"

@@ -7,6 +7,7 @@ from threading import Event
 from typing import Literal
 
 import pytest
+from simplecv import nvenc
 
 from dataforge import video_encoding as video
 
@@ -23,7 +24,7 @@ def test_invalid_slot_counts(value: str, entry: str, monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", value)
     with pytest.raises(ValueError, match="DATAFORGE_NVENC_SLOTS"):
         if entry == "parser":
-            video.nvenc_slot_count()
+            nvenc.nvenc_slot_count()
         else:
             with video.nvenc_slot():
                 pytest.fail("invalid slot count accepted")
@@ -31,7 +32,7 @@ def test_invalid_slot_counts(value: str, entry: str, monkeypatch: pytest.MonkeyP
 
 def test_slots_bound_concurrent_holders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     entered = Event()
     waiting = Event()
 
@@ -57,9 +58,9 @@ PERMANENT: tuple[str, ...] = ("No capable devices found", "bad input", DECODER_C
 
 @pytest.mark.parametrize("error", ["OpenEncodeSessionEx failed", "incompatible client key", ENCODER_CONTEXT_OOM, *PERMANENT])
 def test_session_retry_only(error: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     waits = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     calls = []
 
     def run(fds: tuple[int, ...]) -> subprocess.CompletedProcess[str]:
@@ -80,7 +81,7 @@ def test_gray_transcode_command(
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     commands = []
 
     def run(command: list[str], *, pass_fds: tuple[int, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -131,7 +132,7 @@ def ffmpeg_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[lis
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     commands: list[list[str]] = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -169,7 +170,7 @@ def test_keep_selects_source_frames_before_any_other_filter(decode: Literal["cpu
 def test_nvdec_failure_falls_back(stderr: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     commands = []
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -213,10 +214,10 @@ else:
     sys.exit(1)
 """)
     script.chmod(0o700)
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path / "slots")
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "1")
     waits = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     with pytest.raises(RuntimeError, match="OpenEncodeSessionEx failed"):
         video.encode_frames_to_mp4(iter([b"a", b"b"]), tmp_path / "clip.mp4", source=video.FrameSource("png"), fps=30, ffmpeg=script)
     assert waits == []
@@ -291,9 +292,9 @@ def test_keep_keeps_exactly_the_selected_frames(decode: Literal["cpu", "cuda"], 
 
 
 def test_session_failure_never_falls_back_to_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
-    monkeypatch.setattr(video.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(nvenc.time, "sleep", lambda seconds: None)
     commands = []
 
     def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -310,7 +311,7 @@ def test_session_failure_never_falls_back_to_cpu(tmp_path: Path, monkeypatch: py
 def test_slot_released_after_exception(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import fcntl
 
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "1")
     with pytest.raises(RuntimeError, match="encoder failed"), video.nvenc_slot():
         raise RuntimeError("encoder failed")
@@ -330,8 +331,10 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from simplecv import nvenc
+
 from dataforge import video_encoding as video
-video.NVENC_SLOT_DIR = Path(sys.argv[1])
+nvenc.NVENC_SLOT_DIR = Path(sys.argv[1])
 with video.nvenc_slot() as fds:
     subprocess.Popen(
         [sys.executable, "-c", "import os, sys; os.read(int(sys.argv[1]), 1); print('done', flush=True)", sys.argv[2]],
@@ -457,7 +460,7 @@ def test_mosaic_packets_match_separate_crops(tmp_path: Path, nvenc_ffmpeg: Path,
 def test_shared_decode_reserves_every_encoder_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
     monkeypatch.setenv("DATAFORGE_FFMPEG", "/fake/ffmpeg")
-    monkeypatch.setattr(video, "NVENC_SLOT_DIR", tmp_path)
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
     entered: Event = Event()
@@ -484,7 +487,7 @@ def test_mosaic_retries_refused_sessions(ffmpeg_commands: list[list[str]], monke
     """A shared decode retries the whole batch after an external encoder takes a session."""
     monkeypatch.setenv("DATAFORGE_NVENC_SLOTS", "2")
     waits: list[float] = []
-    monkeypatch.setattr(video.time, "sleep", waits.append)
+    monkeypatch.setattr(nvenc.time, "sleep", waits.append)
     attempts: list[tuple[int, ...]] = []
 
     def run(command: list[str], *, pass_fds: tuple[int, ...], **kwargs: object) -> subprocess.CompletedProcess[str]:
