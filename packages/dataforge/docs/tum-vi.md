@@ -20,7 +20,7 @@ motion-capture ground truth. dataforge converts the raw ASL tree directly (`data
 ## Get the raw data
 
 `download` fetches each selected sequence's tar from TUM's server (size and TUM's MD5 pinned in `asl_tumvi.TARS`; 1.1 GB for
-`corridor4` to 20 GB for `outdoors6`, about 5 MB/s per stream, four at once) and extracts only what convert reads:
+`corridor4` to 20 GB for `outdoors6`, 16 ranged streams at ~100-150 MB/s; TUM caps one stream near 14 MB/s) and extracts only what convert reads:
 `mav0/{cam0,cam1,imu0,mocap0}` and `dso/{camchain,imu_config}.yaml`, one `dataset-<name>_512_16/` directory per sequence.
 `convert` reads the tree in place and deletes a sequence's directory and tar once its layers are written (`--keep-raw`
 keeps them).
