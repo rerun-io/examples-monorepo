@@ -1,54 +1,66 @@
 """Behavior checks for MOV video-track preparation."""
 
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
-import av
 import numpy as np
 import pytest
+import rerun as rr
+from rerun.experimental import Mp4Reader
 
-from arkitscenes_download.ingest.mov import iter_video_samples, prepare_video_track
+from arkitscenes_download.ingest.mov import prepare_video_track
 
 pytestmark = pytest.mark.integration
 
 
 class IngestMovTest(unittest.TestCase):
-    """Check AV1 preparation and packet iteration."""
+    """Check AV1 preparation."""
 
-    def test_prepared_track_becomes_ordered_raw_frame_samples(self) -> None:
-        """VideoStream samples are raw AV1 packets with ordered PTS."""
+    def test_prepared_track_is_av1_without_reordering_and_keeps_every_source_frame(self) -> None:
+        """The encoded track holds one AV1 sample per source frame, in order, with no B-frames."""
         mov_path: Path = Path("data/raw/Training/47332195/47332195.mov")
         if not mov_path.exists():
             self.skipTest("ARKitScenes sample MOV is unavailable")
 
         video = prepare_video_track(mov_path, 2, 0)
-        batches = list(iter_video_samples(video))
-        timestamps = np.concatenate([batch.timestamps for batch in batches])
-        payloads = [payload for batch in batches for payload in batch.payloads]
-        is_keyframes = np.concatenate([batch.is_keyframes for batch in batches])
+        info = Mp4Reader(video.path).info()
 
-        self.assertEqual(len(timestamps), 1080)
-        self.assertTrue((timestamps[1:] > timestamps[:-1]).all())
-        self.assertEqual(len(timestamps), len(payloads))
-        self.assertEqual(len(timestamps), len(is_keyframes))
-        self.assertTrue(is_keyframes[0])
-        self.assertFalse(payloads[0].startswith((b"\x00\x00\x01", b"\x00\x00\x00\x01")))
+        self.assertEqual(info.codec, rr.VideoCodec.AV1)
+        self.assertFalse(info.has_b_frames)
+        self.assertEqual(info.num_frames, 1080)
+        self.assertEqual(len(video.frame_pts_s), 1080)
+        self.assertTrue((np.diff(video.frame_pts_s) > 0.0).all())
+        video.path.unlink()
 
-    def test_packet_iterator_is_bounded_and_av1_packets_are_not_reordered(self) -> None:
-        """Prepared AV1 packets have PTS equal to DTS and batches stay bounded."""
+    def test_trim_counts_the_hidden_preroll_and_keeps_the_right_first_image(self) -> None:
+        """47332195's wide track starts with a -1/60 s pre-roll frame the MOV edit list hides from the decoder.
+
+        Dropping two leading packets (the hidden one plus one shown frame) must start the encode on the source frame
+        at 1/60 s: the encoded first image is closest to that source frame, not to its neighbours.
+        """
         mov_path: Path = Path("data/raw/Training/47332195/47332195.mov")
-        if not mov_path.exists():
-            self.skipTest("ARKitScenes sample MOV is unavailable")
+        ffmpeg: str | None = shutil.which("ffmpeg")
+        if not mov_path.exists() or ffmpeg is None:
+            self.skipTest("ARKitScenes sample MOV or ffmpeg is unavailable")
+        executable: str = ffmpeg
 
-        video = prepare_video_track(mov_path, 2, 0)
-        batches = list(iter_video_samples(video, batch_size=127))
+        def gray_frames(input_args: list[str], count: int) -> list[np.ndarray]:
+            raw: bytes = subprocess.run(
+                [executable, "-v", "error", *input_args, "-frames:v", str(count), "-f", "rawvideo", "-pix_fmt", "gray", "-"], check=True, capture_output=True
+            ).stdout
+            return [np.frombuffer(raw[i * 1920 * 1440 : (i + 1) * 1920 * 1440], np.uint8).reshape(1440, 1920).astype(np.float32) for i in range(count)]
 
-        self.assertEqual(sum(len(batch.timestamps) for batch in batches), 1080)
-        self.assertTrue(all(len(batch.timestamps) <= 127 for batch in batches))
-        with av.open(str(video.path), options={"advanced_editlist": "0"}) as container:
-            stream: av.video.stream.VideoStream = container.streams.video[0]
-            self.assertEqual(stream.codec_context.codec.id, av.Codec("av1", "r").id)
-            self.assertTrue(all(packet.pts == packet.dts for packet in container.demux(stream) if packet.size != 0))
+        video = prepare_video_track(mov_path, 0, 0, drop_leading=2)
+        try:
+            self.assertAlmostEqual(float(video.frame_pts_s[0]), 1.0 / 60.0, places=9)
+            encoded_first: np.ndarray = gray_frames(["-i", str(video.path)], 1)[0]
+        finally:
+            video.path.unlink()
+        shown: list[np.ndarray] = gray_frames(["-noautorotate", "-i", str(mov_path), "-map", "0:0"], 3)  # pts 0, 1/60, 2/60
+        differences: list[float] = [float(np.abs(encoded_first - frame).mean()) for frame in shown]
+        self.assertEqual(int(np.argmin(differences)), 1, f"mean abs difference to source frames at 0, 1/60, 2/60 s: {differences}")
 
 
 if __name__ == "__main__":

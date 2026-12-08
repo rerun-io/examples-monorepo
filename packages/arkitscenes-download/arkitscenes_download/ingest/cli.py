@@ -16,12 +16,13 @@ from typing import Any
 
 import depth_png
 import numpy as np
+import pyarrow as pa
 import rerun as rr
 from PIL import Image
 from rich.console import Console
 from rich.progress import Progress, TaskID
 from scipy.spatial.transform import Rotation
-from simplecv.camera_parameters import Extrinsics, PinholeParameters
+from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, PinholeParameters
 from simplecv.camera_parameters import Intrinsics as SimpleCVIntrinsics
 from simplecv.rerun_custom_types import CameraDistortion as RerunCameraDistortion
 from simplecv.rerun_custom_types import PinholeWithDistortion
@@ -36,7 +37,7 @@ from arkitscenes_download.ingest.clock import (
     shared_epoch,
 )
 from arkitscenes_download.ingest.depth import ArkitDepthConfidence, sorted_timestamped_paths
-from arkitscenes_download.ingest.distortion import OpenCVRationalFit, opencv_rational_from_apple
+from arkitscenes_download.ingest.distortion import PerFrameFit, per_frame_coefficients
 from arkitscenes_download.ingest.gt import ArkitMeshSummary, log_arkit_mesh, log_gt_boxes
 from arkitscenes_download.ingest.imu import ImuSamples, decode_imu
 from arkitscenes_download.ingest.metadata import (
@@ -49,12 +50,11 @@ from arkitscenes_download.ingest.metadata import (
 )
 from arkitscenes_download.ingest.mov import (
     MetadataPacket,
-    VideoPacketSamples,
     VideoSamples,
     demux_metadata_streams,
-    iter_video_samples,
     prepare_video_track,
     track_packet_times,
+    write_video_layer,
 )
 from arkitscenes_download.ingest.paths import (
     CAM_ULTRAWIDE,
@@ -147,32 +147,6 @@ def _log_intrinsics(recording: rr.RecordingStream, path: str, intrinsics: Intrin
     timestamps: np.ndarray = clamped_to_epoch(intrinsics.timestamps[keep], epoch)
     resolutions: list[tuple[int, int]] = [resolution] * len(timestamps)
     _send_columns(recording, path, timestamps, rr.Pinhole.columns(image_from_camera=intrinsics.matrices[keep], resolution=resolutions), epoch)
-
-
-def _log_video(recording: rr.RecordingStream, path: str, video: VideoSamples, clock_offset: float, epoch: float, description: str) -> np.ndarray:
-    """Log one prepared track in bounded raw AV1 packet batches."""
-    timestamp_batches: list[np.ndarray] = []
-    recording.log(path, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)
-    recording.log(path, rr.AnyValues(encoder=video.encoder, encoder_settings=video.settings, ffmpeg_version=video.ffmpeg_version), static=True)
-    first_batch: bool = True
-    try:
-        with Progress(console=CONSOLE, transient=True) as progress:
-            task_id: TaskID = progress.add_task(description, total=None)
-            for samples in iter_video_samples(video):
-                aligned: np.ndarray = samples.timestamps + clock_offset
-                if first_batch:
-                    aligned = clamped_to_epoch(aligned, epoch)
-                    first_batch = False
-                samples = VideoPacketSamples(aligned, samples.payloads, samples.is_keyframes)
-                if len(samples.timestamps) > 1 and not np.all(np.diff(samples.timestamps) > 0.0):
-                    raise ValueError("clock-aligned VideoStream timestamps are not strictly increasing")
-                _send_columns(recording, path, samples.timestamps, rr.VideoStream.columns(sample=samples.payloads, is_keyframe=samples.is_keyframes), epoch)  # pyrefly: ignore  # bad-argument-type
-                timestamp_batches.append(samples.timestamps)
-                progress.advance(task_id, len(samples.timestamps))
-    finally:
-        if video.delete_after_use:
-            video.path.unlink(missing_ok=True)
-    return np.concatenate(timestamp_batches)
 
 
 def _log_sky_angles(recording: rr.RecordingStream, path: str, timestamps: np.ndarray, angles: np.ndarray, epoch: float) -> None:
@@ -293,52 +267,71 @@ def _log_calibration_rig(
 def _log_distortions(
     recording: rr.RecordingStream,
     distortions: list[CameraDistortion],
-    pinhole_intrinsics_by_camera: dict[str, SimpleCVIntrinsics],
+    cameras: dict[str, tuple[Intrinsics, tuple[int, int]]],
     quarter_turns: int,
+    epoch: float,
 ) -> None:
-    """Log a standard fit and the framing metadata needed by rectification."""
+    """Log the standard fit of Apple's calibration and the framing metadata needed by rectification.
+
+    ``cameras`` maps a camera name to its baked pinhole sequence and resolution; the rows kept are those
+    ``_log_intrinsics`` logs (at or after the epoch). Each row is paired with the Apple sample nearest in time and gets
+    coefficients that match that sample's field (``per_frame_coefficients``). A camera whose rows all come out equal
+    (the ultrawide) logs one static value.
+    """
     camera_paths: dict[str, str] = {
         "wide": PINHOLE_WIDE,
         "ultrawide": PINHOLE_ULTRAWIDE,
     }
     for distortion in distortions:
         dimensions_wh: tuple[int, int] = tuple(int(value) for value in distortion.reference_dimensions_wh)  # type: ignore[assignment]
-        center_xy: np.ndarray = rotate_pixels(distortion.center_xy, dimensions_wh, quarter_turns)
         baked_dimensions_wh: tuple[int, int] = rotate_resolution(dimensions_wh, quarter_turns)
         path: str = camera_paths[distortion.camera_name]
-        pinhole_intrinsics: SimpleCVIntrinsics = pinhole_intrinsics_by_camera[distortion.camera_name]
-        fit: OpenCVRationalFit = opencv_rational_from_apple(
-            np.asarray(pinhole_intrinsics.k_matrix, dtype=np.float64),
-            distortion.coefficients,
-            center_xy,
-            baked_dimensions_wh,
-            (pinhole_intrinsics.width, pinhole_intrinsics.height),
-        )
+        intrinsics, resolution = cameras[distortion.camera_name]
+        keep: np.ndarray = intrinsics.timestamps >= epoch
+        if not np.any(keep):
+            raise ValueError(f"{distortion.camera_name} has no pinhole calibration at or after the shared epoch")
+        logged_matrices: np.ndarray = intrinsics.matrices[keep]
+        logged_timestamps: np.ndarray = intrinsics.timestamps[keep]
+        # Both clocks are ARKit uptime: pair every logged pinhole row with the Apple sample nearest in time.
+        sample_times: np.ndarray = distortion.timestamps
+        if np.any(np.diff(sample_times) < 0.0):
+            raise ValueError(f"{distortion.camera_name}: Apple calibration samples are not in time order")
+        nearest: np.ndarray = np.searchsorted((sample_times[1:] + sample_times[:-1]) / 2.0, logged_timestamps)  # midpoints split the samples
+        centers_n2: np.ndarray = rotate_pixels(distortion.centers_xy[nearest], dimensions_wh, quarter_turns)
+        per_frame: PerFrameFit = per_frame_coefficients(logged_matrices, distortion.coefficients[nearest], centers_n2, baked_dimensions_wh, resolution)
+        first_8: np.ndarray = per_frame.coefficients_n8[0]
         camera: PinholeParameters = PinholeParameters(
             name=distortion.camera_name,
             extrinsics=Extrinsics(cam_R_world=np.eye(3, dtype=np.float64), cam_t_world=np.zeros(3, dtype=np.float64)),
-            intrinsics=pinhole_intrinsics,
-            distortion=fit.distortion,
+            intrinsics=SimpleCVIntrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=logged_matrices[0], width=resolution[0], height=resolution[1]),
+            distortion=BrownConradyDistortion(*(float(value) for value in first_8)),
         )
         standard_components: RerunCameraDistortion | None = PinholeWithDistortion.from_camera(camera).distortion
         if standard_components is None:
             raise AssertionError("Brown-Conrady fit did not produce Rerun distortion components")
-        recording.log(
-            path,
-            standard_components,
-            static=True,
-        )
+        if np.all(per_frame.coefficients_n8 == first_8):
+            recording.log(path, standard_components, static=True)
+        else:
+            model_batch, coefficients_batch = standard_components.as_component_batches()  # no inverse coefficients in this fit
+            recording.log(path, [model_batch], static=True)
+            # simplecv's 14-term layout: the 8 OpenCV terms, then thin-prism and tilt terms the fit leaves at zero.
+            coefficient_rows: np.ndarray = np.pad(per_frame.coefficients_n8, ((0, 0), (0, len(standard_components.coefficients) - 8))).astype(np.float32)
+            # One list-valued instance per row: the same Arrow type as the static form (AnyBatchValue.column would flatten it).
+            descriptor: rr.ComponentDescriptor = coefficients_batch.component_descriptor()
+            rows = rr.AnyBatchValue(descriptor, pa.array(coefficient_rows.tolist(), type=pa.list_(pa.float32())))
+            columns = rr.ComponentColumnList([rr.ComponentColumn(descriptor, rows)])
+            _send_columns(recording, path, clamped_to_epoch(logged_timestamps, epoch), columns, epoch)
         recording.log(
             path,
             rr.AnyValues(
-                distortion_center_xy=center_xy.tolist(),
+                distortion_center_xy=centers_n2[0].tolist(),
                 reference_dimensions_wh=list(baked_dimensions_wh),
             ),
             static=True,
         )
         CONSOLE.print(
-            f"Distortion fit {distortion.camera_name}: model=brown_conrady center=pinhole_principal_point "
-            f"max_residual={fit.max_residual_px:.6f}px"
+            f"Distortion fit {distortion.camera_name}: model=brown_conrady center=pinhole_principal_point rows={len(logged_matrices)} "
+            f"refits={per_frame.refits} max_error={per_frame.max_error_px:.4f}px"
         )
 
 
@@ -416,32 +409,28 @@ def ingest_sequence(config: Config) -> Path:
     portrait: bool = wide_resolution[0] < wide_resolution[1]
     CONSOLE.print(f"Timeline: epoch={epoch:.6f}s dropped_leading=(wide={wide_drop}, ultrawide={ultrawide_drop}) portrait={portrait}")
 
-    wide_video: VideoSamples = prepare_video_track(mov_path, 0, quarter_turns, config.keep_transcode_cache, drop_leading=wide_drop)
-    CONSOLE.print(f"Transcode {config.video_id} wide: {wide_video.transcode_seconds:.2f}s ({wide_video.encoder})")
-    ultrawide_video: VideoSamples = prepare_video_track(mov_path, 2, quarter_turns, config.keep_transcode_cache, drop_leading=ultrawide_drop)
-    CONSOLE.print(f"Transcode {config.video_id} ultrawide: {ultrawide_video.transcode_seconds:.2f}s ({ultrawide_video.encoder})")
-
-    wide_path: Path = sequence_output / "video_wide.rrd"
-    with atomic_recording(wide_path, config.video_id, send_properties=False) as recording:
-        wide_video_timestamps: np.ndarray = _log_video(
-            recording,
-            VIDEO_WIDE,
-            wide_video,
-            alignment.offset_seconds,
-            epoch,
-            f"{config.video_id} video-wide",
-        )
-
-    ultrawide_path: Path = sequence_output / "video_ultrawide.rrd"
-    with atomic_recording(ultrawide_path, config.video_id, send_properties=False) as recording:
-        ultrawide_video_timestamps: np.ndarray = _log_video(
-            recording,
-            VIDEO_ULTRAWIDE,
-            ultrawide_video,
-            alignment.ultrawide_offset_seconds,
-            epoch,
-            f"{config.video_id} video-ultrawide",
-        )
+    # One cleanup for both prepared tracks: a failure anywhere from the first encode to the last write leaves nothing in TRANSCODE_DIR.
+    videos: list[VideoSamples] = []
+    try:
+        for stream_index, drop_leading in ((0, wide_drop), (2, ultrawide_drop)):
+            videos.append(prepare_video_track(mov_path, stream_index, quarter_turns, config.keep_transcode_cache, drop_leading=drop_leading))
+        wide_video, ultrawide_video = videos
+        CONSOLE.print(f"Transcode {config.video_id} wide: {wide_video.transcode_seconds:.2f}s ({wide_video.encoder})")
+        CONSOLE.print(f"Transcode {config.video_id} ultrawide: {ultrawide_video.transcode_seconds:.2f}s ({ultrawide_video.encoder})")
+        # Each encoded frame's capture time: its source PTS on the shared clock, the first frame snapped onto the epoch.
+        wide_video_timestamps: np.ndarray = clamped_to_epoch(wide_video.frame_pts_s + alignment.offset_seconds, epoch)
+        ultrawide_video_timestamps: np.ndarray = clamped_to_epoch(ultrawide_video.frame_pts_s + alignment.ultrawide_offset_seconds, epoch)
+        for layer_name, entity_path, video, frame_times_s in (
+            ("video_wide", VIDEO_WIDE, wide_video, wide_video_timestamps),
+            ("video_ultrawide", VIDEO_ULTRAWIDE, ultrawide_video, ultrawide_video_timestamps),
+        ):
+            if not np.all(np.diff(frame_times_s) > 0.0):
+                raise ValueError(f"{layer_name}: clock-aligned frame times are not strictly increasing")
+            write_video_layer(sequence_output / f"{layer_name}.rrd", config.video_id, entity_path, video, frame_times_s, epoch)
+    finally:
+        for video in videos:
+            if video.delete_after_use:
+                video.path.unlink(missing_ok=True)
 
     trajectory_unbaked = resample_trajectory(pose_trajectory_unbaked, wide_video_timestamps)
     trajectory: Trajectory = rotate_trajectory(trajectory_unbaked, quarter_turns)
@@ -454,23 +443,9 @@ def ingest_sequence(config: Config) -> Path:
     distortions: list[CameraDistortion] = decode_camera_distortions_from_packets(metadata_packets[10])
     for distortion in distortions:
         CONSOLE.print(
-            f"Distortion {distortion.camera_name}: model=apple_radial_poly coefficients={distortion.coefficients.tolist()} "
-            f"inverse={distortion.inverse_coefficients.tolist()} center={distortion.center_xy.tolist()} "
-            f"reference={distortion.reference_dimensions_wh.tolist()} temporal_samples={distortion.temporal_sample_count}"
-        )
-    pinhole_intrinsics_by_camera: dict[str, SimpleCVIntrinsics] = {}
-    for camera_name, intrinsics, resolution in (
-        ("wide", wide_intrinsics, wide_resolution),
-        ("ultrawide", ultrawide_intrinsics, ultrawide_resolution),
-    ):
-        logged_indices: np.ndarray = np.flatnonzero(intrinsics.timestamps >= epoch)
-        if len(logged_indices) == 0:
-            raise ValueError(f"{camera_name} has no pinhole calibration at or after the shared epoch")
-        pinhole_intrinsics_by_camera[camera_name] = SimpleCVIntrinsics.from_k_matrix(
-            camera_conventions="RDF",
-            k_matrix=intrinsics.matrices[int(logged_indices[0])],
-            width=resolution[0],
-            height=resolution[1],
+            f"Distortion {distortion.camera_name}: model=apple_radial_poly samples={len(distortion.timestamps)} "
+            f"distinct_polynomials={len(np.unique(distortion.coefficients, axis=0))} first={distortion.coefficients[0].tolist()} "
+            f"reference={distortion.reference_dimensions_wh.tolist()}"
         )
     calibration_path: Path = sequence_output / "calibration.rrd"
     with atomic_recording(calibration_path, config.video_id, send_properties=False) as recording:
@@ -481,7 +456,9 @@ def ingest_sequence(config: Config) -> Path:
         _log_sky_angles(recording, SKY_ANGLE_WIDE, trajectory.timestamps, sky_angles(trajectory.quaternion_xyzw), epoch)
         ultrawide_sky_angles: np.ndarray = interpolate_sky_angles(trajectory_sparse, ultrawide_video_timestamps)
         _log_sky_angles(recording, SKY_ANGLE_ULTRAWIDE, ultrawide_video_timestamps, ultrawide_sky_angles, epoch)
-        _log_distortions(recording, distortions, pinhole_intrinsics_by_camera, quarter_turns)
+        _log_distortions(
+            recording, distortions, {"wide": (wide_intrinsics, wide_resolution), "ultrawide": (ultrawide_intrinsics, ultrawide_resolution)}, quarter_turns, epoch
+        )
 
     confidence: list[Path] = sorted_timestamped_paths(sequence_dir / "confidence")
     depth_started: float = time.perf_counter()

@@ -10,7 +10,6 @@ from arkitscenes_download.ingest.paths import (
     GT_RIG,
     NORMALS_SPLAT_WIDE,
     PINHOLE_WIDE,
-    gt_box,
 )
 
 
@@ -18,7 +17,6 @@ def test_arkit_and_laser_ground_truth_paths_are_separate() -> None:
     """ARKit geometry stays outside the optional laser-GT subtree."""
     assert ARKIT_MESH == "world/arkit_mesh"
     assert GT_BOXES == "world/gt_boxes"
-    assert gt_box("box_00") == "world/gt_boxes/box_00"
     assert GT == "world/gt"
     assert GT_RIG == "world/gt/rig_00"
     assert GT_CAM_WIDE == "world/gt/rig_00/cam_00"

@@ -7,13 +7,14 @@ import numpy as np
 import pytest
 import rerun as rr
 from rerun.chunk import RrdReader
-from simplecv.camera_parameters import Intrinsics as SimpleCVIntrinsics
 
 pytest.importorskip("depth_png", reason="the ingest CLI needs depth_png from the ingest environment")
 
 from arkitscenes_download.ingest.cli import _log_distortions  # noqa: E402
+from arkitscenes_download.ingest.distortion import focal_scaled_coefficients  # noqa: E402
 from arkitscenes_download.ingest.metadata import CameraDistortion, decode_camera_distortions  # noqa: E402
-from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE  # noqa: E402
+from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE, PINHOLE_WIDE  # noqa: E402
+from arkitscenes_download.ingest.rig import Intrinsics  # noqa: E402
 
 
 @pytest.mark.golden
@@ -23,35 +24,23 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
         [-0.08353952, -6.350463, 5.248554, -1.9897834, 0.5831521, -0.10259675, 0.009266047, -0.0003309832],
         dtype=np.float32,
     )
-    inverse_8: np.ndarray = np.array(
-        [0.06613547, 7.4000044, -8.394783, 5.206168, -1.9468352, 0.3531596, -0.028574973, 0.000752457],
-        dtype=np.float32,
-    )
     calibration = CameraDistortion(
         camera_name="ultrawide",
-        coefficients=forward_8,
-        inverse_coefficients=inverse_8,
-        center_xy=np.array([1853.150634765625, 1371.03173828125], dtype=np.float64),
+        timestamps=np.array([0.0]),
+        coefficients=forward_8[None, :],
+        centers_xy=np.array([[1853.150634765625, 1371.03173828125]]),
         reference_dimensions_wh=np.array([3680.0, 2760.0], dtype=np.float64),
-        timestamp=0.0,
-        temporal_sample_count=3,
     )
-    pinhole_intrinsics = SimpleCVIntrinsics.from_k_matrix(
-        camera_conventions="RDF",
-        k_matrix=np.array(
-            [[245.3910065, 0.0, 321.8739929], [0.0, 245.3910065, 238.0269928], [0.0, 0.0, 1.0]], dtype=np.float32
-        ),
-        width=640,
-        height=480,
-    )
+    K_33: np.ndarray = np.array([[245.3910065, 0.0, 321.8739929], [0.0, 245.3910065, 238.0269928], [0.0, 0.0, 1.0]], dtype=np.float32)
     rrd_path: Path = tmp_path / "calibration.rrd"
     with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
         _log_distortions(
             recording,
             [calibration],
-            pinhole_intrinsics_by_camera={"ultrawide": pinhole_intrinsics},
+            cameras={"ultrawide": (Intrinsics(np.array([0.0, 0.1]), np.stack([K_33] * 2).astype(np.float64)), (640, 480))},
             quarter_turns=0,
+            epoch=0.0,
         )
 
     reader = RrdReader(rrd_path)
@@ -69,7 +58,7 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
     assert standard_14.shape == (14,)
     np.testing.assert_allclose(
         standard_14[:8],
-        [0.14226905, -0.03264365, -1.7744861e-5, -1.9211448e-5, 0.00754465, 0.14195952, -0.04144133, 0.00897725],
+        [0.13999826, -0.03222231, -1.8167484e-5, -1.9496657e-5, 0.0072942, 0.13968781, -0.04101416, 0.00873629],
         atol=3e-5,
         rtol=0.0,
     )
@@ -80,12 +69,57 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
     assert "distortion_temporal_sample_count" not in component_names
 
 
+
+def test_calibration_rrd_logs_per_frame_wide_distortion_when_focus_changes_the_focal_length(tmp_path: Path) -> None:
+    """A camera whose focal length moves gets one coefficient row per pinhole row, scaled to keep Apple's pixel field."""
+    calibration = CameraDistortion(
+        camera_name="wide",
+        timestamps=np.array([0.0]),
+        coefficients=np.array(
+            [[-0.006214805, -1.441307, 0.27836037, 0.09604263, -0.012224674, -0.009917021, 0.002508059, -0.00016639195]], dtype=np.float32
+        ),
+        centers_xy=np.array([[2033.3779296875, 1505.815185546875]]),
+        reference_dimensions_wh=np.array([4032.0, 3024.0]),
+    )
+    K_33: np.ndarray = np.array([[1593.8175, 0.0, 967.83], [0.0, 1593.8175, 716.826], [0.0, 0.0, 1.0]])
+    focal_ratios: np.ndarray = np.array([1.0, 1.02, 0.98])
+    matrices = np.stack([K_33 * np.array([[q, 1.0, 1.0], [1.0, q, 1.0], [1.0, 1.0, 1.0]]) for q in focal_ratios])
+    rrd_path: Path = tmp_path / "calibration.rrd"
+    with rr.RecordingStream(application_id="distortion_test", recording_id="segment", send_properties=False) as recording:
+        recording.save(rrd_path)
+        _log_distortions(
+            recording,
+            [calibration],
+            cameras={"wide": (Intrinsics(np.array([5.0, 5.1, 5.2]), matrices), (1920, 1440))},
+            quarter_turns=0,
+            epoch=5.0,
+        )
+
+    static_values: dict[str, object] = {}
+    rows: list[list[float]] = []
+    for chunk in RrdReader(rrd_path).stream():
+        if str(chunk.entity_path) != f"/{PINHOLE_WIDE}":
+            continue
+        batch = chunk.to_record_batch()
+        if "simplecv.components.DistortionModel" in batch.schema.names:
+            assert chunk.is_static
+            static_values["model"] = batch.column("simplecv.components.DistortionModel").to_pylist()[0][0]
+        if "simplecv.components.DistortionCoefficients" in batch.schema.names:
+            assert not chunk.is_static
+            rows += [cell[0] for cell in batch.column("simplecv.components.DistortionCoefficients").to_pylist()]
+
+    assert static_values["model"] == "brown_conrady"
+    coefficients_n14: np.ndarray = np.asarray(rows, dtype=np.float64)
+    assert coefficients_n14.shape == (3, 14)
+    np.testing.assert_allclose(coefficients_n14, focal_scaled_coefficients(coefficients_n14[0].astype(np.float32), focal_ratios), rtol=1e-5)
+    np.testing.assert_array_equal(coefficients_n14[:, 8:], 0.0)
+
 class CameraDistortionTest(unittest.TestCase):
     """Validate real ARKit calibration payloads."""
 
     @pytest.mark.integration
     def test_real_movie_has_sane_radial_lookup_tables(self) -> None:
-        """Decoded LUTs are nonempty, bounded, and mostly monotonic."""
+        """Every per-frame calibration sample decodes: 8 finite coefficients, a center inside the frame, ordered times."""
         mov_path: Path = Path("data/raw/Training/47332195/47332195.mov")
         if not mov_path.is_file():
             self.skipTest("ARKitScenes sample MOV is unavailable")
@@ -93,12 +127,12 @@ class CameraDistortionTest(unittest.TestCase):
 
         self.assertGreaterEqual(len(calibrations), 1)
         for calibration in calibrations:
-            self.assertGreater(len(calibration.coefficients), 0)
-            self.assertTrue(np.all(calibration.center_xy >= 0.0))
-            self.assertTrue(np.all(calibration.center_xy <= calibration.reference_dimensions_wh))
-            self.assertEqual(len(calibration.coefficients), 8)
+            self.assertGreater(len(calibration.timestamps), 1)
+            self.assertEqual(calibration.coefficients.shape, (len(calibration.timestamps), 8))
             self.assertTrue(np.all(np.isfinite(calibration.coefficients)))
-            self.assertGreater(calibration.temporal_sample_count, 1)
+            self.assertTrue(np.all(calibration.centers_xy >= 0.0))
+            self.assertTrue(np.all(calibration.centers_xy <= calibration.reference_dimensions_wh))
+            self.assertTrue(np.all(np.diff(calibration.timestamps) >= 0.0))
 
 
 if __name__ == "__main__":

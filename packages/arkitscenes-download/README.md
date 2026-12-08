@@ -49,7 +49,7 @@ without touching the rest (no re-transcode to fix box math):
 | layer | contents |
 |---|---|
 | `base` | recording properties (clock offsets, orientation, pose provenance, …) — queryable segment-table columns |
-| `calibration` | 60 Hz `world_T_rig`, per-camera pinholes, **lens distortion** (8-coefficient polynomials via simplecv components), stereo extrinsics |
+| `calibration` | 60 Hz `world_T_rig`, per-camera pinholes, **lens distortion** (Apple's per-frame polynomial fitted to OpenCV `brown_conrady` via simplecv components: per pinhole row for the wide camera, whose focus moves the lens, within 0.05 px of that frame's Apple field or 25% over the model's own residual where it cannot reach that; one static value for the ultrawide), stereo extrinsics |
 | `video_wide` / `video_ultrawide` | AV1 `VideoStream` at native resolution and framerate |
 | `arkit_depth` | low-resolution ARKit depth + confidence |
 | `imu` | 100 Hz accelerometer / gyroscope / fused attitude |
@@ -117,6 +117,11 @@ Facts that shape consumption:
   different `gt_provenance`.
 - **Better mesh:** TSDF-fuse the laser `gt_depth` into a true GT mesh
   (`arkit_mesh` is a device product).
+- **Draco for meshes and laser scans** (later): measured on 47670311's ARKit mesh, 58 MB `.ply` → 5.6 MB at
+  14-bit positions (today's `arkit_mesh.rrd`: 34.6 MB); one FARO scan (41.9 M points), 1.84 GB → 110 MB at 16 bits
+  (0.25 mm) or 78 MB at 14 bits (1 mm), encode ~15 s, decode ~3 s. Needs a canonical-viewer extension to decode
+  (native and web), like the depth-video work; it does not speed up the download from Apple, and the scans still
+  lack the camera→FARO transform (ARKitScenes#41).
 - **Mesh in the `world GT` tab** once wanted (excluded for now).
 - **RGB under the GT camera:** blocked on
   [rerun#10422](https://github.com/rerun-io/rerun/issues/10422)

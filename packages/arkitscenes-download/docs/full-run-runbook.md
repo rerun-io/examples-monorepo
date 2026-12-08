@@ -164,6 +164,9 @@ any file failed schema deserialization; rebuilt fresh, ~1 min).
   the same entity. Converter patched (46 tests pass); all 5,015 `gt_boxes` files rewritten and
   propagated to all copies (local/HF/S3), byte-verified. Broken boxes = 1 h+ + corruption; fixed boxes =
   **11 s**.
+- **Since 2026-12** the converter writes every box of a capture on the one `/world/gt_boxes` entity (one `Boxes3D`
+  with per-box centres and quaternions, uids as one `rr.AnyValues(uid=[…])` list); recordings converted before keep
+  the `box_NN` slots.
 - **Rule going forward: never mint unbounded unique entity paths.** Identity belongs in
   component values, not path names.
 - Repro + issue text: `rerun-io/rerun-schema-width-register-repro`.
