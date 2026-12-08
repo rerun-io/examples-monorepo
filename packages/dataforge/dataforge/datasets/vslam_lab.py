@@ -40,7 +40,6 @@ from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import ZipMemberReader
-from dataforge.datasets.asl_euroc import BITSTREAMS, EUROC_SEQUENCES, ROOMS
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.vslam_lab_source import (
     EUROC_GT_FILE,
@@ -57,6 +56,7 @@ from dataforge.datasets.vslam_lab_source import (
     read_poses,
 )
 from dataforge.euroc import nominal_fps
+from dataforge.euroc_archives import BITSTREAMS, EUROC_SEQUENCES, ROOMS
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     GtTrajectory,
