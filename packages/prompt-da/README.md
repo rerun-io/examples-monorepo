@@ -61,12 +61,12 @@ pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments arki
 
 To register a `promptda` layer on a **local** catalog instead (needs
 `dataforge-serve` running and the dataforge `arkitscenes` dataset registered; its "with PromptDA" blueprint shows the
-layer, so these tools register none), use the sibling tools — `-raw` decodes the
-source `.mov` with torchcodec rather than reading video from the catalog:
+layer, so these tools register none), use the sibling tools. PromptDA on ARKitScenes always reads the catalog
+(the AV1 `video_wide` layer and the ARKit depth layer), never Apple's raw `.mov`; it fuses the depth into a mesh with
+tsdf-rs (`rerun_prompt_da/tsdf_fusion.py`):
 
 ```bash
 pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register --video-id arkitscenes__42899799
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799  # needs dataforge in the env (not yet)
 ```
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's

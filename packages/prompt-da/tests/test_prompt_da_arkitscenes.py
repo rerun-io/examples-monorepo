@@ -4,19 +4,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-import open3d as o3d
 import pytest
 import rerun as rr
 import torch
 from numpy.testing import assert_allclose, assert_array_equal
 from rerun.chunk import RrdReader
-from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
 
 pytest.importorskip("rerun.catalog", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
 pytest.importorskip("pyarrow", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
 pytest.importorskip("imagecodecs", reason="ARKitScenes ingest deps live in the PromptDA catalog lanes")
 pytest.importorskip("torchcodec", reason="NVDEC decode deps live in the PromptDA catalog lanes")
 pytest.importorskip("arkitscenes_download", reason="ARKitScenes catalog deps live in the PromptDA catalog lanes")
+pytest.importorskip("tsdf_rs", reason="the layer's TSDF (packages/tsdf-rs) lives in the PromptDA catalog lanes")
 _dataloader = pytest.importorskip("rerun.experimental.dataloader", reason="ARKitScenes streaming needs the Rerun dataloader")
 if not hasattr(_dataloader, "NoShuffle"):
     pytest.skip("NVDEC tests need the prerelease Rerun dataloader", allow_module_level=True)
@@ -26,6 +25,7 @@ from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
 from simplecv.depth_video import DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
 from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
+from simplecv.rerun_live_mesh import front_faced_mesh  # noqa: E402
 from simplecv.testing import encode_depth_av1  # noqa: E402
 
 from rerun_prompt_da.apis.arkitscenes_shared import (  # noqa: E402
@@ -41,6 +41,7 @@ from rerun_prompt_da.apis.prompt_da_arkitscenes import (  # noqa: E402
     fuse_and_log_batch,
 )
 from rerun_prompt_da.promptda_stream import PromptDACollate, promptda_dataset  # noqa: E402
+from rerun_prompt_da.tsdf_fusion import TsdfRsFuser  # noqa: E402
 
 
 def _lossless_depth_av1(codes: list[np.ndarray], *, qp: int, gop: int) -> list[bytes]:
@@ -62,12 +63,10 @@ def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkey
         for index, frame_mm in enumerate(depth_mm):
             depth_video.add(1_000 + 100 * index, frame_mm)
         depth_video.flush()
-        mesh: o3d.geometry.TriangleMesh = o3d.geometry.TriangleMesh(
-            o3d.utility.Vector3dVector(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])),
-            o3d.utility.Vector3iVector(np.array([[0, 1, 2]], dtype=np.int32)),
-        )
-        mesh.compute_vertex_normals()
-        log_fused_mesh(PROMPTDA_MESH, mesh, recording=recording)
+        vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        normals = np.tile(np.array([0.0, 0.0, 1.0], dtype=np.float32), (3, 1))
+        mesh = (vertices, np.array([[0, 1, 2]], dtype=np.uint32), np.full((3, 3), 128, dtype=np.uint8), normals)
+        recording.log(PROMPTDA_MESH, front_faced_mesh(mesh), static=True)
 
     reader: RrdReader = RrdReader(rrd_path)
     chunks = list(reader.stream(store=reader.recordings()[0]).to_chunks())
@@ -176,8 +175,8 @@ def test_fuse_and_log_batch_preserves_frame_order_and_fusion_inputs(monkeypatch:
         fused_depths.append(depth_hw.copy())
 
     monkeypatch.setattr(PromptDADepthVideo, "add", record_depth)
-    monkeypatch.setattr(Open3DFuser, "fuse_frames", record_fusion)
-    fuser: Open3DFuser = object.__new__(Open3DFuser)
+    monkeypatch.setattr(TsdfRsFuser, "fuse_frames", record_fusion)
+    fuser: TsdfRsFuser = object.__new__(TsdfRsFuser)
     recording = rr.RecordingStream("test", recording_id="segment", send_properties=False)
 
     inferred_frames = fuse_and_log_batch(completed, PromptDADepthVideo(recording), fuser, PDAArkitScenesConfig().max_depth_range_meter)

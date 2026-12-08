@@ -5,10 +5,9 @@ from pathlib import Path
 import torch
 from jaxtyping import Float32
 from torch import Tensor, nn
-from trtkit import sweep_stale_onnx_exports
 
 from monopriors.models.depth_completion.base_completion_depth import DEPTH_OUTPUT_NAME, IMAGE_INPUT_NAME, PROMPT_DEPTH_HW, PROMPT_INPUT_NAME
-from monopriors.models.depth_completion.prompt_da import DEFAULT_PROMPTDA_CACHE_DIR, NAME_TO_HFNAME, ModelType
+from monopriors.models.depth_completion.prompt_da import DEFAULT_PROMPTDA_CACHE_DIR, ModelType, load_promptda_network, promptda_checkpoint_path
 
 DEFAULT_CACHE_DIR: Path = DEFAULT_PROMPTDA_CACHE_DIR
 """Compatibility name for the PromptDA artifact cache root."""
@@ -54,19 +53,15 @@ def export_promptda_onnx(
     if height % 14 != 0 or width % 14 != 0:
         raise ValueError(f"PromptDA image size must be a multiple of the 14px patch size, got {image_hw}.")
 
-    from huggingface_hub import hf_hub_download
-
-    from monopriors.third_party.promptda.promptda import PromptDA
-
-    checkpoint_path: Path = Path(hf_hub_download(repo_id=NAME_TO_HFNAME[model_type], repo_type="model", filename="model.ckpt"))
+    checkpoint_path: Path = promptda_checkpoint_path(model_type)
     checkpoint_revision: str = _checkpoint_revision(checkpoint_path)
     onnx_dir: Path = cache_dir / "onnx"
     onnx_path: Path = onnx_dir / f"promptda-{model_type}_{height}x{width}_v{ONNX_EXPORT_VERSION}_{checkpoint_revision}.onnx"
-    if onnx_path.exists():
+    if onnx_path.exists() and _external_data_present(onnx_path):
         return onnx_path
 
     print(f"[prompt-da] exporting ONNX (one-time, may take a minute): {onnx_path.name}")
-    model: nn.Module = PromptDA.from_pretrained(str(checkpoint_path)).to("cuda").eval()
+    model: nn.Module = load_promptda_network(model_type, checkpoint_path).to("cuda")
     wrapper: nn.Module = _FusionBreakerOutputs(model).eval()
 
     from trtkit import export_onnx
@@ -86,9 +81,20 @@ def export_promptda_onnx(
     )
     del wrapper, model
     torch.cuda.empty_cache()
-    stale_prefix: str = f"promptda-{model_type}_{height}x{width}_"
-    sweep_stale_onnx_exports(onnx_dir, stale_prefix, keep_paths={onnx_path})
     return onnx_path
+
+
+def _external_data_present(onnx_path: Path) -> bool:
+    """Whether every external-weights file the graph references exists (the protobuf alone is read, not the weights).
+
+    Exports from before this check could lose their ``<name>.onnx.data`` sidecar to the old stale-file sweep; such a
+    graph is exported again instead of failing later in the TensorRT parser.
+    """
+    import onnx
+
+    model: onnx.ModelProto = onnx.load(str(onnx_path), load_external_data=False)
+    locations: set[str] = {entry.value for tensor in model.graph.initializer for entry in tensor.external_data if entry.key == "location"}
+    return all((onnx_path.parent / location).is_file() for location in locations)
 
 
 def _checkpoint_revision(checkpoint_path: Path) -> str:

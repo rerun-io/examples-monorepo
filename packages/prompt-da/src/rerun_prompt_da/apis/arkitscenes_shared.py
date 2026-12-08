@@ -1,7 +1,6 @@
-"""Helpers shared by the catalog-dataloader and raw-disk ARKitScenes PromptDA tools."""
+"""Helpers shared by the ARKitScenes PromptDA catalog tools (grid, chosen frames, streaming)."""
 
 import sys
-from collections.abc import Callable
 from typing import Any
 
 import cv2
@@ -91,13 +90,11 @@ def segments_to_process(
     video_id: str | None,
     process_all: bool,
     layer_name: str,
-    is_processable: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """Select catalog segment ids according to the requested execution mode.
 
     An explicit ``video_id`` is always processed (replacing any existing layer);
-    ``process_all`` selects segments still missing ``layer_name``, additionally
-    filtered by ``is_processable`` when the tool needs local data to exist.
+    ``process_all`` selects segments still missing ``layer_name``.
     """
     if (video_id is None) == (not process_all):
         raise SystemExit("give exactly one of --video-id or --process-all")
@@ -110,8 +107,6 @@ def segments_to_process(
     for row in rows:
         segment_id: str = str(row["rerun_segment_id"])
         if layer_name in (row.get("rerun_layer_names") or []):
-            continue
-        if is_processable is not None and not is_processable(segment_id):
             continue
         selected.append(segment_id)
     return selected

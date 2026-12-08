@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
 import pyarrow as pa
 import rerun as rr
 import torch
@@ -43,7 +42,7 @@ from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
 from simplecv.depth_video import encode_depth_av1, log_depth_video, millimetres_to_codes
-from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
+from simplecv.rerun_live_mesh import front_faced_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -59,6 +58,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
 from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
+from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
 PROMPTDA_LAYER = "promptda"
 
@@ -180,7 +180,7 @@ class PromptDADepthVideo:
 def fuse_and_log_batch(
     batch: CompletedPromptDABatch,
     depth_video: PromptDADepthVideo,
-    fuser: Open3DFuser,
+    fuser: TsdfRsFuser,
     max_depth_meter: float,
 ) -> int:
     """Log and fuse one completed batch in row order.
@@ -279,7 +279,7 @@ def run_segment(
         expected_frames: Frames the source could have produced, for the skipped count.
     """
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    fuser: Open3DFuser = Open3DFuser(fusion_resolution=depth_fusion_resolution, max_fusion_depth=max_depth_range_meter)
+    fuser: TsdfRsFuser = TsdfRsFuser(voxel_size_m=depth_fusion_resolution, max_depth_m=max_depth_range_meter)
     inferred_frames: int = 0
     pending_batch: Future[int] | None = None
     with (
@@ -330,12 +330,10 @@ def run_segment(
         depth_video.flush()
         if inferred_frames == 0:
             raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
-        mesh: o3d.geometry.TriangleMesh = fuser.get_mesh()
-        mesh.compute_vertex_normals()
-        log_fused_mesh(PROMPTDA_MESH, mesh, recording=recording)
-    # Open3D's TSDF churn leaves ~0.6 GB of freed native pages per segment resident in
-    # glibc arenas (measured: OOM at 142 GB after 234 segments). The fuser, executor and
-    # recording are out of scope here, so return those pages to the OS at the boundary.
+        rr.log(PROMPTDA_MESH, front_faced_mesh(fuser.get_mesh()), static=True, recording=recording)
+    # Per-segment native churn (measured with the Open3D fuser: ~0.6 GB of freed pages per segment stayed resident in
+    # glibc arenas, OOM at 142 GB after 234 segments). The fuser, executor and recording are out of scope here, so
+    # return those pages to the OS at the boundary.
     gc.collect()
     _MALLOC_TRIM(0)
     skipped_decodes: int = 0 if expected_frames is None else expected_frames - inferred_frames
