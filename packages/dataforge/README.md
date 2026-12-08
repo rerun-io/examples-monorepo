@@ -514,12 +514,12 @@ msd's gt. After that the zip may go.
 [`theairlabcmu/tartanair2`](https://huggingface.co/datasets/theairlabcmu/tartanair2)
 (revision `0d2d145e`, the one COLMAP's benchmark pins) ships each environment
 as one zip per camera that holds every trajectory. `download` reads each zip's
-central directory through HTTP `Range` requests and fetches only the chosen
-trajectories' members (`--trajectories <Env>/<easy|hard>/P0NN ...`), so the
-default subset is about 13 GB instead of 35 GB of whole zips. It can restart:
-a member already on disk at its size is skipped, and every member's CRC is checked.
-The range reads go through `dataforge.transports.hf_zip` (`HfFileSystem`, 16 MiB
-blocks), the same opener Assembly101 uses.
+central directory and fetches only the chosen trajectories' members
+(`--trajectories <Env>/<easy|hard>/P0NN ...`) of the IMU zip and the `--camera-set`'s
+camera zips, so the default fisheye subset is about 5 GB instead of 35 GB of whole zips.
+It can restart: a member already on disk at its size is skipped, and every member's CRC
+is checked. `dataforge.hub_zip` resolves each zip once to its CDN URL and fetches the
+members' byte spans as up to 32 parallel `Range` requests.
 
 One trajectory converts three ways, one catalog dataset per `--camera-set`, so
 the same motion runs through each camera model: `pinhole` (`lcam_front` +
@@ -530,7 +530,7 @@ rig reference; its synthetic noise model says so. The module docstring states
 the NED-to-RDF axes, the Z-up world, the clock and the pixel-centre convention.
 
 ```bash
-pixi run -e dataforge --frozen dataforge-download tartanair --root <raw>
+pixi run -e dataforge --frozen dataforge-download tartanair --camera-set fisheye --root <raw>
 DATAFORGE_OUTPUT_ROOT=<rrd> pixi run -e dataforge --frozen dataforge-convert tartanair --camera-set fisheye --root <raw>
 ```
 

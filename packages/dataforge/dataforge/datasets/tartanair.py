@@ -1,8 +1,8 @@
 """TartanAir V2: one trajectory, three camera sets on the same motion, with exact ground truth and a noise-free IMU.
 
-``download`` range-reads the chosen trajectories' members out of the environment-wide zips on Hugging Face (one zip per
-camera and one for the IMU, ``<Env>/Data_<easy|hard>/<archive>.zip``, each holding every trajectory) through
-``dataforge.transports.hf_zip``; ``convert`` writes,
+``download`` fetches the chosen trajectories' members out of the environment-wide zips on Hugging Face (one zip per
+camera and one for the IMU, ``<Env>/Data_<easy|hard>/<archive>.zip``, each holding every trajectory) as parallel byte
+ranges (``dataforge.hub_zip``), for the IMU and the cameras of ``--camera-set`` only; ``convert`` writes,
 per trajectory, one recording for the ``--camera-set`` it is given, so the same motion runs with each camera model:
 
 * ``pinhole``: ``lcam_front`` + ``rcam_front``, 640x640, f = 320 px, 0.25 m baseline (``brown_conrady``, all zero).
@@ -39,14 +39,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Literal, Self, TypeAlias
-from zipfile import ZipInfo
 
-import httpx
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 from huggingface_hub import HfFileSystem
-from huggingface_hub.errors import HfHubHTTPError
 from jaxtyping import Float64, Int64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
@@ -55,9 +52,10 @@ from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
+from dataforge.hub_zip import extract_hub_members
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import GtTrajectory, ImuChannel, log_camera_source, log_gt_path, log_imu, log_rig_node, log_video_stream
-from dataforge.transports import FetchReport, extract_zip_members, hf_list_files, hf_zip, transfer_error
+from dataforge.transports import FetchReport, hf_list_files, hf_zip
 from dataforge.video_encoding import FrameSource, encode_frames_to_mp4, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES
 
@@ -293,9 +291,10 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER)
 
-    final_per_raw = 0.018
-    """One camera set's layers per byte of the six archives ``download`` reads for every set: fisheye and equirect 0.018 (254 MB
-    from 13.8 GB, 6 trajectories, 2026-11-17 and the 2026-12-01 smoke, ``dataforge-rrd/tartanair/timing``), pinhole 0.009."""
+    final_per_raw = 0.05
+    """One camera set's layers per byte of the archives ``download`` reads for that set (``imu`` and its cameras): fisheye
+    0.051 (93 MB from 1.84 GB, the three smoke trajectories, 2026-12-07); the earlier 0.018 fisheye / 0.009 pinhole per byte of
+    all six archives scale to about 0.046 / 0.05 with each set's share of them."""
 
     def __init__(self, config: TartanAirConfig) -> None:
         super().__init__(config)
@@ -307,34 +306,31 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         return self.config.root / environment / f"Data_{difficulty}" / number
 
     def download(self) -> None:
-        """Fetch every camera of every set, the IMU and the pose files of each trajectory; complete members are skipped."""
-        archives: tuple[str, ...] = ("imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras))
-        filesystem: HfFileSystem = HfFileSystem()
+        """Fetch this camera set's images, the IMU and the pose file of each trajectory; complete members are skipped.
+
+        ``pose_lcam_front.txt`` ships in every left camera's zip, so every set's first zip carries it.
+        """
         report: FetchReport = FetchReport()
         for trajectory in self.config.trajectories:
             prefix: str = f"{self.trajectory_dir(trajectory).relative_to(self.config.root).as_posix()}/"
-            for archive in archives:
-                zip_path: str = f"{prefix.rsplit('/', 2)[0]}/{archive}.zip"
-                try:
-                    with hf_zip(filesystem, HF_REPO, HF_REVISION, zip_path) as zip_file:
-                        members: list[ZipInfo] = [info for info in zip_file.infolist() if info.filename.startswith(prefix) and not info.is_dir()]
-                        if not members:
-                            raise FileNotFoundError(f"{zip_path} at {HF_REVISION} holds no member under {prefix}")
-                        extract_zip_members(zip_file, members, self.config.root, report)
-                except (HfHubHTTPError, httpx.HTTPError) as error:
-                    raise transfer_error(f"{HF_REPO}@{HF_REVISION[:8]}/{zip_path}", error) from None
-                print(f"{trajectory} {archive}: {len(members)} members")
+            folder: str = prefix.rsplit("/", 2)[0]
+            zip_paths: list[str] = [f"{folder}/{archive}.zip" for archive in self.archives()]
+            extract_hub_members(HF_REPO, HF_REVISION, zip_paths, prefix, self.config.root, report)
         print(f"tartanair: {report.summary()}")
+
+    def archives(self) -> tuple[str, ...]:
+        """The zips ``download`` reads: ``imu`` and this set's ``image_<camera>``."""
+        return ("imu", *(f"image_{camera.name}" for camera in self.cameras))
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every trajectory of the release (``<Env>_<difficulty>_P0NN``, grouped by environment), from one Hub listing and the
         central directory of each environment-difficulty's ``imu.zip``; nothing is extracted.
 
-        ``size_bytes`` is an estimate: a trajectory's share of the six archives ``download`` reads (``imu`` and every camera
-        set's images) is its share of the uncompressed IMU bytes, which grow with its frame count. ``files`` is empty: the
+        ``size_bytes`` is an estimate: a trajectory's share of the archives ``download`` reads (``imu`` and this camera set's
+        images) is its share of the uncompressed IMU bytes, which grow with its frame count. ``files`` is empty: the
         trajectory's members are extracted from archives every trajectory of the environment shares.
         """
-        archives: set[str] = {"imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras)}
+        archives: set[str] = set(self.archives())
         zips: dict[str, int] = defaultdict(int)  # "<Env>/Data_<difficulty>" -> bytes of the archives download reads
         for file in hf_list_files(HF_REPO, HF_REVISION):
             folder, _, name = file.path.rpartition("/")
@@ -360,6 +356,11 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
                 key: str = f"{environment}_{difficulty.removeprefix('Data_')}_{number}"
                 rows.append(RemoteSequence(key, round(zips[folder] * size / total), (), group=environment))
         return rows
+
+    def raw_files(self, identity: SequenceIdentity, source: TrajectorySource) -> tuple[Path, ...]:
+        """Every file under the trajectory's folder: the Hub serves it again, and download skips the members on disk. Without
+        it a tier kept all its raw (the small tier of tartanair-fisheye is ~2 TB of zips for 100 GB of layers)."""
+        return tuple(path for path in source.directory.rglob("*") if path.is_file())
 
     def discover(self) -> list[tuple[SequenceIdentity, TrajectorySource]]:
         """Every configured trajectory whose poses, IMU and this set's cameras are on disk."""

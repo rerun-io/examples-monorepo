@@ -1,6 +1,6 @@
 """tartanair: the download of one trajectory's zip members, and the NED -> RDF conversions of the converter.
 
-The unit tests use in-memory zips on the fake Hub and hand-made poses and IMU samples. The integration test converts the first
+The unit tests serve in-memory zips through a fake CDN (``hub_zip.HubZip``'s resolve and range GET) and use hand-made poses and IMU samples. The integration test converts the first
 2 s of a downloaded trajectory and reads the layers back the way a consumer does; it skips naming the trajectory
 when the raw data is not on this machine.
 """
@@ -22,25 +22,33 @@ if TYPE_CHECKING:
     from dataforge.datasets.tartanair import CameraSet
 
 
-def test_download_lands_only_the_trajectory_members_from_the_pinned_zips_and_resumes(
+def test_download_lands_only_the_camera_set_members_from_the_pinned_zips_and_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from hub_fake import HubStore  # pyrefly: ignore[missing-import]
+    from dataforge import hub_zip
+    from dataforge.datasets.tartanair import HF_REPO, HF_REVISION, TartanAirConfig
 
-    from dataforge.datasets import tartanair
-    from dataforge.datasets.tartanair import CAMERA_SETS, HF_REPO, HF_REVISION, TartanAirConfig
-
-    hub = HubStore({HF_REPO: HF_REVISION})
-    archives: list[str] = ["imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras)]
-    for archive in archives:
+    zips: dict[str, bytes] = {}
+    for archive in ("imu", "image_lcam_fish", "image_rcam_fish", "image_lcam_front"):
         members: dict[str, bytes] = {f"Env/Data_easy/{number}/{archive}/{number}.txt": number.encode() * 100 for number in ("P000", "P001")}
-        hub.add(HF_REPO, f"Env/Data_easy/{archive}.zip", zip_bytes(members), lfs=True)
-    hub.install(monkeypatch, tartanair)
+        zips[f"Env/Data_easy/{archive}.zip"] = zip_bytes(members)
+    resolved: list[str] = []
+
+    def resolve(self: hub_zip.HubZip) -> tuple[str, int]:  # the CDN URL is the zip's repo path in this fake
+        path: str = self.resolve_url.removeprefix(f"https://huggingface.co/datasets/{HF_REPO}/resolve/{HF_REVISION}/")
+        resolved.append(path)
+        if path not in zips:
+            raise RuntimeError(f"{path}: resolve answered HTTP 404, not a redirect to the CDN")
+        return path, len(zips[path])
+
+    monkeypatch.setattr(hub_zip.HubZip, "resolve", resolve)
+    monkeypatch.setattr(hub_zip.HubZip, "get", lambda self, span: zips[self.url][span.start : span.stop])
     config = TartanAirConfig(root=tmp_path, trajectories=("Env/easy/P000",))
     config.setup().download()
-    landed: list[str] = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*.txt"))
+    archives: list[str] = ["imu", "image_lcam_fish", "image_rcam_fish"]
+    landed: list[str] = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*") if path.is_file())
     assert landed == sorted(f"Env/Data_easy/P000/{archive}/P000.txt" for archive in archives)
-    assert [call.paths[0] for call in hub.calls] == [f"Env/Data_easy/{archive}.zip" for archive in archives]
+    assert resolved == [f"Env/Data_easy/{archive}.zip" for archive in archives]
     assert capsys.readouterr().out.rstrip().endswith("0 already complete")
     config.setup().download()
     assert capsys.readouterr().out.rstrip().endswith(f"; {len(archives)} already complete")
