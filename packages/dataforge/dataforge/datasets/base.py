@@ -414,6 +414,16 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """
         return self.default_blueprint(), self.table_blueprint()
 
+    def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
+        """Further named segment layouts ``dataforge-register`` publishes beside the default: ``(suffix, layout)`` pairs,
+        registered under ``suffix`` itself (names are per dataset; the ``.rbl`` file name starts with the catalog name, so the
+        retiring sweep finds it) and never as the default (e.g. a layout that adds a derived layer's views).
+
+        Every run republishes them with the defaults, so the sweep that retires older blueprints keeps them. Most datasets
+        have none.
+        """
+        return []
+
     def register_assets(self, entry: DatasetEntry, output_root: Path) -> None:
         """Register the dataset's shared static models as catalog assets, after its layers are registered.
 
