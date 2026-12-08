@@ -61,45 +61,13 @@ pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments arki
 
 To register a `promptda` layer on a **local** catalog instead (needs
 `dataforge-serve` running and the dataforge `arkitscenes` dataset registered; its "with PromptDA" blueprint shows the
-layer, so these tools register none), use the sibling tools — `-raw` decodes the
-source `.mov` with torchcodec rather than reading video from the catalog:
+layer, so these tools register none), use the sibling tools. PromptDA on ARKitScenes always reads the catalog
+(the AV1 `video_wide` layer and the ARKit depth layer), never Apple's raw `.mov`; it fuses the depth into a mesh with
+tsdf-rs (`rerun_prompt_da/tsdf_fusion.py`):
 
 ```bash
 pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register --video-id arkitscenes__42899799
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799
 ```
-
-Both write the depth as a 10-bit AV1 `DepthVideoStream` in the dataforge corpus format (6 mm per code up to 6.138 m,
-NVENC constant QP 16, GOP 10, 200-frame chunks; `PromptDADepthVideo`). The raw tool's layer is
-`.../pred/promptda_raw/depth`; it used to log one 16-bit PNG per frame. On capture 47670311 (ViT-L, 576 frames) the AV1
-depth differs from the old PNG depth by 2 mm at the median, 9 mm at p99 and 17 mm at p99.9 (the 6 mm code step alone
-gives up to 3 mm), no hole appears or disappears, and the layer file shrinks from 576 to 98 MB.
-
-The raw tool fuses the depth with tsdf-rs (`packages/tsdf-rs`, a sparse colour TSDF in Rust): 1.5 cm voxels,
-truncation 3 voxels, depth up to 4 m, averaged colour, the mesh at `world/pred/promptda_raw/mesh`. It replaced
-Open3D's `ScalableTSDFVolume` on 2026-12-07; on capture 47670311 both gave the same vertex positions, and Open3D's
-mesh had 0.9 % more vertices at the edge of the observed region.
-
-Both loops decode only the frames they use and the pictures those reference (`hevc_selected_decode`): the wide video is
-HEVC with three temporal layers and the 10 Hz selection lands on layers 0 and 1, so on capture 47670311 1,154 of 3,460
-packets go to NVDEC. The frames are pixel-identical to a full decode; a stream outside the rule (not HEVC, unknown NAL
-types, unexpected frame count, ...) is decoded whole.
-
-The raw tool runs a pipelined loop by default: decode and prompt reads in a prefetch thread (video decode on its own
-CUDA stream), TSDF fusion in one ordered worker, the depth video in one ordered writer thread. `--no-pipelined` runs
-the stages one after another; it writes the same depth and gives the same mesh. The layer file is replaced only when
-the run completes, so a failed run leaves the registered layer as it was.
-
-Measured on 2026-12-07 on an RTX 5090 (capture 47670311, 576 frames, the old default conversion — Open3D TSDF, PNG
-depth, serial, 15-18 f/s — run before and after in the same window): ViT-L with the pipelined loop, tsdf-rs, AV1 depth
-and the selected-frame decode runs at 32-34 f/s, 1.8-1.9x the fastest old run (1.5-1.7x before the selected-frame
-decode). Writing AV1 instead of PNG costs 4-11 % of the pipelined speed (the final 200-frame chunk is encoded after the
-last frame).
-
-**On the GB10 (DGX Spark), use `--no-pipelined`.** There the pipelined loop stalled to about the old serial speed
-(~1x) in 6 of 7 runs (and in 4 of 5 runs of a second series), with either fuser: decode and inference took about 10x
-their serial busy times. The cause is not confirmed; the likely cause is the NVDEC prefetch competing with the engine
-and the host copies for the unified memory. The serial loop did not stall there.
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's
 frame selection chose (the segment needs a registered `frame_selection` layer),

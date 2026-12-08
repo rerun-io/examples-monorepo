@@ -610,8 +610,6 @@ onnx = "*"
 
 [feature.prompt-da.activation.env]
 PACKAGE_DIR = "packages/prompt-da"
-# The raw ARKitScenes decoder (torchcodec) runs only in the prompt-da-stream envs, which typecheck it.
-PYREFLY_EXTRA_ARGS = "--project-excludes=src/rerun_prompt_da/apis/prompt_da_arkitscenes_raw.py"
 
 # Explicit platforms required — see AGENTS.md "Platforms & lockfile".
 [feature.prompt-da-demo]
@@ -661,9 +659,7 @@ description = "Run the gradio app in dev mode"
 platforms = ["linux-64"]
 
 [feature.prompt-da-stream.dependencies]
-# The depth PNG writers here use depth_png (packages/depth-png).
-depth-png = { path = "packages/depth-png" }
-# The raw ARKitScenes conversion fuses its depth into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
+# The ARKitScenes PromptDA layer fuses its depth into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
 tsdf-rs = { path = "packages/tsdf-rs" }
 imagecodecs = ">=2024.9.22"
 # The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
@@ -673,12 +669,6 @@ av = ">=18"
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
-# The raw-.mov tool reads Apple's clock, metadata track, rig and sensor files with dataforge's ARKitScenes decoders.
-dataforge = { path = "packages/dataforge", editable = true }
-
-# Listed before prompt-da in its environments, so this (empty) value wins and the raw decoder is typechecked here.
-[feature.prompt-da-stream.activation.env]
-PYREFLY_EXTRA_ARGS = ""
 
 [feature.prompt-da-stream.tasks.prompt-da-arkitscenes]
 cmd = "python tools/catalog_promptda.py"
@@ -697,12 +687,6 @@ cmd = "python tools/prompt_da_chosen.py"
 cwd = "packages/prompt-da"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1", OMP_WAIT_POLICY = "PASSIVE", KMP_BLOCKTIME = "0" }
 description = "Ingest: run PromptDA only at frame selection's chosen wide frames and register the promptda layer (needs the segment's frame_selection layer)"
-
-[feature.prompt-da-stream.tasks.prompt-da-arkitscenes-register-raw]
-cmd = "python tools/prompt_da_arkitscenes_raw.py"
-cwd = "packages/prompt-da"
-env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Ingest: same as prompt-da-arkitscenes-register but decodes the raw .mov with torchcodec, registering the promptda_raw layer (needs dataforge-serve running; pipelined loop, pass --no-pipelined on the GB10)"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # zipdepth — training / eval / export for ZipDepth; the network is vendored in

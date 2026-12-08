@@ -11,12 +11,12 @@ import ctypes
 import gc
 from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
 import pyarrow as pa
+import rerun as rr
 import torch
 import torch.nn.functional as F
 from arkitscenes_download.cells import landscape_quarter_turns
@@ -24,7 +24,15 @@ from arkitscenes_download.paths import (
     APPLICATION_ID,
     CATALOG_NAME,
     DEFAULT_CATALOG_URL,
+    DEPTH_CHUNK_FRAMES,
+    DEPTH_GOP,
+    DEPTH_METER,
+    DEPTH_MM_PER_CODE,
+    DEPTH_PROMPTDA,
+    DEPTH_QP,
+    DEPTH_RANGE_CODES,
     PROMPTDA_MESH,
+    VIDEO_WIDE,
 )
 from einops import rearrange
 from jaxtyping import Float, UInt8, UInt16
@@ -33,14 +41,14 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, 
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
-from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
+from simplecv.depth_video import encode_depth_av1, log_depth_video, millimetres_to_codes
+from simplecv.rerun_live_mesh import front_faced_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import (
     NATIVE_FPS,
-    PromptDADepthVideo,
     connect_catalog,
     filter_depth_for_fusion,
     run_promptda_batch,
@@ -50,6 +58,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
 from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
+from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
 PROMPTDA_LAYER = "promptda"
 
@@ -125,10 +134,53 @@ class CompletedPromptDABatch:
     """Native frame height and width in catalog orientation."""
 
 
+@dataclass(slots=True)
+class PromptDADepthVideo:
+    """PromptDA depth gathered into whole chunks: each full chunk is encoded and logged as one ``DepthVideoStream`` chunk.
+
+    A chunk of ``DEPTH_CHUNK_FRAMES`` (whole GOPs) is its own encode, so a segment never holds more than one chunk of
+    full-resolution depth and every chunk starts on a keyframe. Call ``flush`` once after the last frame.
+    """
+
+    recording: rr.RecordingStream
+    """PromptDA layer recording stream."""
+    times_ns: list[int] = field(default_factory=list)
+    """``video_time`` of each pending frame, in nanoseconds."""
+    codes: list[UInt16[ndarray, "h w"]] = field(default_factory=list)
+    """Pending frames as depth-video codes."""
+    logged_static: bool = False
+    """The static components went out with the first chunk."""
+
+    def add(self, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]) -> None:
+        """Queue one full-resolution millimetre depth frame; a full chunk is encoded and logged at once."""
+        self.times_ns.append(timestamp_ns)
+        self.codes.append(millimetres_to_codes(predicted_depth_hw, DEPTH_MM_PER_CODE))
+        if len(self.codes) == DEPTH_CHUNK_FRAMES:
+            self.flush()
+
+    def flush(self) -> None:
+        """Encode and log the pending frames; the first chunk also logs the static components."""
+        if not self.codes:
+            return
+        log_depth_video(
+            self.recording,
+            DEPTH_PROMPTDA,
+            encode_depth_av1(self.codes, qp=DEPTH_QP, gop=DEPTH_GOP),
+            times_ns=np.asarray(self.times_ns, dtype=np.int64),
+            frame_indices=None,
+            meter=DEPTH_METER,
+            color_reference=f"/{VIDEO_WIDE}",
+            chunk_frames=DEPTH_CHUNK_FRAMES,
+            depth_range=DEPTH_RANGE_CODES,
+            with_static=not self.logged_static,
+        )
+        self.times_ns, self.codes, self.logged_static = [], [], True
+
+
 def fuse_and_log_batch(
     batch: CompletedPromptDABatch,
     depth_video: PromptDADepthVideo,
-    fuser: Open3DFuser,
+    fuser: TsdfRsFuser,
     max_depth_meter: float,
 ) -> int:
     """Log and fuse one completed batch in row order.
@@ -227,7 +279,7 @@ def run_segment(
         expected_frames: Frames the source could have produced, for the skipped count.
     """
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    fuser: Open3DFuser = Open3DFuser(fusion_resolution=depth_fusion_resolution, max_fusion_depth=max_depth_range_meter)
+    fuser: TsdfRsFuser = TsdfRsFuser(voxel_size_m=depth_fusion_resolution, max_depth_m=max_depth_range_meter)
     inferred_frames: int = 0
     pending_batch: Future[int] | None = None
     with (
@@ -278,12 +330,10 @@ def run_segment(
         depth_video.flush()
         if inferred_frames == 0:
             raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
-        mesh: o3d.geometry.TriangleMesh = fuser.get_mesh()
-        mesh.compute_vertex_normals()
-        log_fused_mesh(PROMPTDA_MESH, mesh, recording=recording)
-    # Open3D's TSDF churn leaves ~0.6 GB of freed native pages per segment resident in
-    # glibc arenas (measured: OOM at 142 GB after 234 segments). The fuser, executor and
-    # recording are out of scope here, so return those pages to the OS at the boundary.
+        rr.log(PROMPTDA_MESH, front_faced_mesh(fuser.get_mesh()), static=True, recording=recording)
+    # Per-segment native churn (measured with the Open3D fuser: ~0.6 GB of freed pages per segment stayed resident in
+    # glibc arenas, OOM at 142 GB after 234 segments). The fuser, executor and recording are out of scope here, so
+    # return those pages to the OS at the boundary.
     gc.collect()
     _MALLOC_TRIM(0)
     skipped_decodes: int = 0 if expected_frames is None else expected_frames - inferred_frames

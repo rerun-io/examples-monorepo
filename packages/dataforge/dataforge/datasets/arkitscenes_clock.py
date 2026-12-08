@@ -43,8 +43,8 @@ def shared_epoch(
 ) -> tuple[float, int, int]:
     """Locate the first instant BOTH cameras have a frame.
 
-    Every consumer of a sequence (ingest and the raw PromptDA tool) must agree
-    on this epoch, or their layers drift apart on the shared timeline.
+    Every layer the ingest writes for a sequence takes this epoch, or the layers
+    drift apart on the shared timeline.
 
     The source times include a negative-PTS pre-roll frame that the MOV edit list
     hides from the decoder, so the epoch can sit on a frame that is never shown;
@@ -73,15 +73,6 @@ def clamped_to_epoch(timestamps: Float64[np.ndarray, "n"], epoch: float) -> Floa
     clamped: Float64[np.ndarray, "n"] = timestamps.copy()
     clamped[0] = epoch
     return clamped
-
-
-def nearest_index(timestamps: Float64[np.ndarray, "n"], timestamp: float) -> int:
-    """Return the index of the sorted timestamp nearest to a query timestamp."""
-    if len(timestamps) == 0:
-        raise ValueError("cannot select from an empty timestamp sequence")
-    insertion: int = int(np.searchsorted(timestamps, timestamp))
-    candidates: list[int] = [index for index in (insertion - 1, insertion) if 0 <= index < len(timestamps)]
-    return min(candidates, key=lambda index: abs(float(timestamps[index]) - timestamp))
 
 
 def timestamp_from_path(path: Path) -> float:

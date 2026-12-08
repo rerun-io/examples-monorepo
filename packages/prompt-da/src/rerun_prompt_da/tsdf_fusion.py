@@ -1,8 +1,8 @@
-"""The raw ARKitScenes conversion's TSDF fuser: a sparse colour TSDF with marching cubes (``packages/tsdf-rs``).
+"""The ARKitScenes PromptDA layer's TSDF fuser: a sparse colour TSDF with marching cubes (``packages/tsdf-rs``).
 
 Same conventions as the Open3D ``ScalableTSDFVolume`` it replaced (simplecv ``Open3DFuser``): millimetre depth,
 pixel intrinsics on the depth raster, ``cam_T_world`` poses, a truncation of three voxels and averaged RGB. The Rust
-volume releases the GIL while it integrates, so the pipelined loop's fusion worker no longer stalls the other threads.
+volume releases the GIL while it integrates, so the fusion worker thread no longer stalls decode and inference.
 """
 
 from dataclasses import dataclass, field

@@ -14,7 +14,7 @@ from pathlib import Path
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 DATAFORGE: Path = REPO_ROOT / "packages/dataforge/dataforge/datasets"
 PATHS: Path = REPO_ROOT / "packages/arkitscenes-download/arkitscenes_download/paths.py"
-PROMPTDA_WRITER: Path = REPO_ROOT / "packages/prompt-da/src/rerun_prompt_da/apis/arkitscenes_shared.py"
+PROMPTDA_WRITER: Path = REPO_ROOT / "packages/prompt-da/src/rerun_prompt_da/apis/prompt_da_arkitscenes.py"
 
 
 def module_constants(path: Path) -> dict[str, object]:

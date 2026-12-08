@@ -1,4 +1,4 @@
-"""The raw conversion's TSDF adapter (tsdf-rs): units, pose direction, intrinsics, colour and depth limits.
+"""The PromptDA layer's TSDF adapter (tsdf-rs): units, pose direction, intrinsics, colour and depth limits.
 
 One fixed scene: a wall 2 m in front of the world origin, red left of x = 0 and blue right of it, seen by three posed
 cameras with an off-centre principal point. Depth is rendered exactly (ray-plane intersection) into uint16 millimetres,

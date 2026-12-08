@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from dataforge.datasets.arkitscenes_clock import analyze_clock_correspondences, clamped_to_epoch, nearest_index, shared_epoch
+from dataforge.datasets.arkitscenes_clock import analyze_clock_correspondences, clamped_to_epoch, shared_epoch
 
 
 class ClockAlignmentTest(unittest.TestCase):
@@ -38,15 +38,6 @@ class SharedTimelineTest(unittest.TestCase):
         late = clamped_to_epoch(np.array([10.3, 10.4], dtype=np.float64), epoch=10.0)
         np.testing.assert_allclose(late, [10.3, 10.4])
         self.assertEqual(len(clamped_to_epoch(np.array([], dtype=np.float64), epoch=10.0)), 0)
-
-    def test_nearest_index_picks_the_closer_neighbor(self) -> None:
-        """Both insertion neighbors are considered, including the boundaries."""
-        timestamps = np.array([1.0, 1.01, 1.02], dtype=np.float64)
-        self.assertEqual(nearest_index(timestamps, 1.0119), 1)
-        self.assertEqual(nearest_index(timestamps, 0.5), 0)
-        self.assertEqual(nearest_index(timestamps, 2.0), 2)
-        with self.assertRaisesRegex(ValueError, "empty"):
-            nearest_index(np.array([], dtype=np.float64), 1.0)
 
 
 if __name__ == "__main__":
