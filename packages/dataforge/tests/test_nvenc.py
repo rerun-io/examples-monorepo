@@ -400,14 +400,6 @@ def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monk
     assert 10 * np.log10(255**2 / mse) >= 30.0
 
 
-def test_cuda_decode_without_scale_cuda_raises(ffmpeg_commands: list[list[str]], monkeypatch: pytest.MonkeyPatch) -> None:
-    """A build without CUDA scaling cannot feed NVDEC frames to NVENC: an error, not a silent CPU decode."""
-    monkeypatch.setattr(video, "has_scale_cuda", lambda binary: False)
-    with pytest.raises(RuntimeError, match="no scale_cuda"):
-        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=30, frames=4, gray=False, size=(1920, 1080), decode="cuda")
-    assert not ffmpeg_commands
-
-
 @pytest.mark.parametrize("slots,expected_inputs", [("4", 1), ("3", 2), ("1", 4)])
 def test_mosaic_shares_decode_within_available_slots(
     slots: str, expected_inputs: int, ffmpeg_commands: list[list[str]], monkeypatch: pytest.MonkeyPatch

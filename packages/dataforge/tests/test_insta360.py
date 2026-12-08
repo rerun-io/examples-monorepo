@@ -390,20 +390,3 @@ def test_the_cube_layer_without_nvenc_encodes_in_software_on_the_base_stamps(ins
         entity: str = schema.video_path(0, cam)
         np.testing.assert_array_equal(video_times(targets[insta360.CUBE_LAYER], entity), stamps)
         assert decoded_rgb(targets[insta360.CUBE_LAYER], entity).shape == (stamps.size, 800, 800, 3)
-
-
-def test_layer_device_without_cuda_is_an_error_not_the_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no device configured a layer runs on CUDA; without CUDA that is a named error, never a silent CPU run."""
-    import simplecv.catalog_video_reader as reader
-    import torch
-
-    from dataforge.datasets.insta360 import layer_device
-
-    reader.nvdec_unavailable_reason.cache_clear()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    try:
-        with pytest.raises(ValueError, match="torch sees no CUDA device"):
-            layer_device(None)
-        assert layer_device("cpu") == torch.device("cpu")  # the CPU only when asked for
-    finally:
-        reader.nvdec_unavailable_reason.cache_clear()

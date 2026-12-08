@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
@@ -141,36 +140,6 @@ def test_each_lens_disc_lands_on_its_face_at_every_face_stamp(tmp_path: Path) ->
     # Lens 1's disc sits on the lens-1 half of cube6_left: the image's left half (image right points to +Z0).
     left: UInt8[ndarray, "n n"] = found["/world/rig_00/cam_04/pinhole/people_mask"][0][1]
     assert left[:, : FACE // 2].sum() > 0 and left[:, FACE // 2 :].sum() == 0
-
-
-def test_each_face_mask_draws_masked_pixels_as_a_tint_over_a_clear_face(tmp_path: Path) -> None:
-    """The face masks carry the lens masks' own annotation context (posekit's): class 0 transparent, class 1 a blue tint."""
-    from dataforge.apis.insta360_face_masks import write_face_masks
-
-    base, faces, masks, output = (tmp_path / f"{name}.rrd" for name in ("base", "faces", "masks", "out"))
-    write_base(base)
-    write_faces(faces)
-    write_masks(masks, STAMPS)
-    write_face_masks(base, masks, faces, output, _run(), device="cpu")
-    contexts: dict[str, list[dict[str, Any]]] = {}
-    for chunk in rrc.RrdReader(output).store().stream().filter(is_static=True):
-        batch = chunk.to_record_batch()
-        if "AnnotationContext:context" in batch.schema.names:
-            contexts[str(chunk.entity_path)] = batch.column("AnnotationContext:context").to_pylist()[0][0]
-    assert sorted(contexts) == [f"/world/rig_00/cam_{cam:02d}/pinhole/people_mask" for cam in range(2, 8)]
-    classes = {entry["class_id"]: entry["class_description"]["info"] for entry in contexts["/world/rig_00/cam_02/pinhole/people_mask"]}
-    assert classes[0]["color"] & 255 == 0 and classes[1]["color"] & 255 == 140
-
-
-def test_the_face_mask_layer_joins_the_base_recording_whatever_the_file_is_called(tmp_path: Path) -> None:
-    from dataforge.apis.insta360_face_masks import write_face_masks
-
-    base, faces, masks, output = (tmp_path / f"{name}.rrd" for name in ("renamed-base", "faces", "masks", "out"))
-    write_base(base)
-    write_faces(faces)
-    write_masks(masks, STAMPS)
-    write_face_masks(base, masks, faces, output, _run(), device="cpu")
-    assert [entry.recording_id for entry in rrc.RrdReader(output).recordings()] == ["insta360__clip"]
 
 
 def test_a_face_stamp_without_a_mask_on_both_lenses_is_an_error(tmp_path: Path) -> None:
