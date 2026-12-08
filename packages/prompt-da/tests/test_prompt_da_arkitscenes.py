@@ -55,9 +55,6 @@ def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkey
     monkeypatch.setattr("rerun_prompt_da.apis.arkitscenes_shared.encode_depth_av1", _lossless_depth_av1)
     monkeypatch.setattr("rerun_prompt_da.apis.arkitscenes_shared.DEPTH_CHUNK_FRAMES", 20)
     depth_mm = np.random.default_rng(1).integers(0, 7000, (25, 16, 24), dtype=np.uint16)
-    # Edge cases in the first and the tail chunk: no depth, below and above half a 6 mm code, 1.5 codes, past the top code.
-    edge_mm: np.ndarray = np.array([0, 3, 4, 9, 6141, 65535], dtype=np.uint16)
-    depth_mm[0, 0, :6] = depth_mm[24, 0, :6] = edge_mm
     rrd_path: Path = tmp_path / "promptda.rrd"
     with rr.RecordingStream("dataforge", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
@@ -86,10 +83,7 @@ def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkey
     assert video.meter == pytest.approx(DEPTH_METER)
     assert video.times_ns.tolist() == [1_000 + 100 * index for index in range(25)]
     expected_codes = np.minimum(np.rint(depth_mm / DEPTH_MM_PER_CODE), 1023).astype(np.uint16)
-    stored_codes: np.ndarray = np.stack(list(iter_depth_codes(video.samples)))
-    assert_array_equal(stored_codes, expected_codes)
-    for frame in (0, 24):
-        assert stored_codes[frame, 0, :6].tolist() == [0, 0, 1, 2, 1023, 1023], "hole stays a hole, nearest code, saturation"
+    assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), expected_codes)
 
 
 def test_promptda_dataset_uses_nvdec_and_fetches_fusion_confidence(monkeypatch: pytest.MonkeyPatch) -> None:

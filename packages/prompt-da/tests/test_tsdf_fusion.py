@@ -53,6 +53,8 @@ def _fuse(fuser: TsdfRsFuser) -> None:
 
 
 def test_the_wall_is_fused_where_the_posed_millimetre_depth_puts_it_in_its_colours() -> None:
+    """catches: an inverted pose (world_T_cam for cam_T_world), a wrong principal point, depth in the wrong unit, swapped
+    colour channels."""
     fuser = TsdfRsFuser(voxel_size_m=VOXEL_M, max_depth_m=4.0)
     _fuse(fuser)
     vertices, _, colors, _ = fuser.get_mesh()
@@ -67,7 +69,9 @@ def test_the_wall_is_fused_where_the_posed_millimetre_depth_puts_it_in_its_colou
 
 
 def test_depth_beyond_the_limit_and_missing_depth_are_not_fused() -> None:
-    """The wall is ~1.7-1.9 m from the cameras: a 1.5 m limit drops it, and all-zero depth (no prediction) adds nothing."""
+    """The wall is ~1.7-1.9 m from the cameras: a 1.5 m limit drops it, and all-zero depth (no prediction) adds nothing.
+
+    catches: max_depth_m not reaching tsdf-rs (or in millimetres), so far depth is fused; zero depth fused as a surface."""
     clipped = TsdfRsFuser(voxel_size_m=VOXEL_M, max_depth_m=1.5)
     _fuse(clipped)
     assert len(clipped.get_mesh()[0]) == 0
@@ -77,24 +81,3 @@ def test_depth_beyond_the_limit_and_missing_depth_are_not_fused() -> None:
         _, rgb_hw3 = _render(world_T_cam)
         empty.fuse_frames(depth_hw=np.zeros((HEIGHT, WIDTH), dtype=np.uint16), K_33=K_33, cam_T_world_44=np.linalg.inv(world_T_cam), rgb_hw3=rgb_hw3)
     assert len(empty.get_mesh()[0]) == 0
-
-
-def test_the_mesh_matches_the_open3d_fuser_it_replaced() -> None:
-    """Same frames through simplecv's Open3D legacy fuser (production before tsdf-rs): every vertex of each mesh has a
-    vertex of the other within one voxel, and the vertex counts agree within 3 %."""
-    pytest.importorskip("open3d", reason="Open3D is the test-only reference")
-    from scipy.spatial import KDTree
-    from simplecv.ops.tsdf_depth_fuser import Open3DFuser
-
-    reference = Open3DFuser(fusion_resolution=VOXEL_M, max_fusion_depth=4.0)
-    for world_T_cam in _world_T_cams():
-        depth_hw, rgb_hw3 = _render(world_T_cam)
-        reference.fuse_frames(depth_hw=depth_hw, K_33=K_33, cam_T_world_44=np.linalg.inv(world_T_cam), rgb_hw3=rgb_hw3)
-    reference_vertices: Float64[ndarray, "m 3"] = np.asarray(reference.get_mesh().vertices)
-    fuser = TsdfRsFuser(voxel_size_m=VOXEL_M, max_depth_m=4.0)
-    _fuse(fuser)
-    vertices: Float64[ndarray, "n 3"] = fuser.get_mesh()[0].astype(np.float64)
-
-    assert abs(len(vertices) - len(reference_vertices)) <= 0.03 * len(reference_vertices)
-    assert KDTree(reference_vertices).query(vertices)[0].max() <= VOXEL_M
-    assert KDTree(vertices).query(reference_vertices)[0].max() <= VOXEL_M

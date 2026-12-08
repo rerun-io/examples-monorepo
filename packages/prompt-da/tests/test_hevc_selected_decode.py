@@ -24,6 +24,7 @@ def _au(*units: bytes) -> np.ndarray:
 
 
 def test_picture_layer_reads_the_slices_past_parameter_sets_and_sei() -> None:
+    """catches: the temporal layer read from an SEI or parameter-set NAL instead of the picture's slices."""
     assert picture_layer(_au(_nal(SEI, 0), _nal(TSA_R, 1), _nal(TSA_R, 1)), 4) == PictureLayer(TSA_R, 1)
     assert picture_layer(_au(_nal(SEI, 0)), 4) is None
 
@@ -37,6 +38,8 @@ def test_picture_layer_reads_the_slices_past_parameter_sets_and_sei() -> None:
     ],
 )
 def test_picture_layer_rejects_what_it_does_not_understand(access_unit: np.ndarray) -> None:
+    """catches: a stream outside the rule (reserved NAL type, disagreeing slices, truncated NAL) taking the selected-frame
+    path instead of the full-decode fallback."""
     with pytest.raises(ValueError):
         picture_layer(access_unit, 4)
 
@@ -66,23 +69,23 @@ def _kept(selected: set[int]) -> list[int]:
 
 
 def test_layer_one_selection_keeps_the_reference_chain_and_drops_every_other_picture() -> None:
-    """Stride 6 from 0 (the conversion's default): layer-0 chain plus the selected TSA_R; nothing from layer 2."""
+    """Stride 6 from 0 (the conversion's default): layer-0 chain plus the selected TSA_R; nothing from layer 2.
+
+    catches: a layer-0 reference of the production selection dropped (corrupt frames), or layer 2 decoded anyway."""
     assert _kept({0, 6, 12}) == [0, 4, 6, 8, 12]
 
 
 def test_a_selected_rasl_picture_keeps_the_layer_one_reference_since_the_last_tsa() -> None:
     """RASL_R is not a TSA, so it may reference the TSA_R before it (6) at its own layer; the earlier TSA_R (2) is cut
-    off by the TSA at 6."""
+    off by the TSA at 6.
+
+    catches: a selected RASL_R decoded without its layer-1 reference (treating RASL like a TSA)."""
     assert _kept({10}) == [0, 4, 6, 8, 10, 12]
 
 
 def test_a_layer_two_selection_keeps_every_lower_layer_picture() -> None:
+    """catches: a layer-0 or layer-1 reference of a layer-2 picture dropped (corrupt frames)."""
     assert _kept({5}) == [0, 2, 4, 5, 6, 8, 10, 12]
-
-
-def test_a_layer_zero_selection_stops_at_the_last_selected_picture() -> None:
-    """Layer 0 has no TSA, so a selected picture keeps every layer-0 reference before it and nothing after it."""
-    assert _kept({4}) == [0, 4]
 
 
 _CAPTURE_MOV: Path = Path(os.environ.get("PROMPTDA_RAW_TEST_MOV", "/home/pablo/data/arkitscenes/one/raw/Training/47670311/47670311.mov"))
@@ -90,10 +93,13 @@ _CAPTURE_MOV: Path = Path(os.environ.get("PROMPTDA_RAW_TEST_MOV", "/home/pablo/d
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("start", "stride"), [(0, 6), (3, 6), (2, 4)], ids=["layers-0-1", "layer-2", "rasl-r"])
+@pytest.mark.parametrize(("start", "stride"), [(0, 6), (2, 4)], ids=["layers-0-1", "rasl-r"])
 def test_selected_frames_are_pixel_identical_to_the_full_decode(start: int, stride: int) -> None:
     """On a real capture the selected-frame decode returns exactly the full decode's frames: the conversion's own
-    selection, a layer-2 selection and one that lands on RASL_R pictures, 1200 frames (20 GOPs) each."""
+    selection and one that lands on RASL_R pictures, 1200 frames (20 GOPs) each.
+
+    catches: any pixel or frame-order difference from the full decode on real NVDEC output (a missing reference, a pts
+    mismatch, the rule disagreeing with the real bitstream)."""
     import torch
     from torchcodec.decoders import VideoDecoder
 

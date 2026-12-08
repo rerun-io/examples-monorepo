@@ -14,7 +14,9 @@ def _save_upstream_checkpoint(network: torch.nn.Module, path: Path) -> None:
 
 
 def test_small_model_type_loads_a_vits_network(tmp_path: Path) -> None:
-    """``small`` must build the ViT-S architecture (embed dim 384) and load every weight of its checkpoint."""
+    """``small`` must build the ViT-S architecture (embed dim 384) and load every weight of its checkpoint.
+
+    catches: the upstream loader building ViT-L for every checkpoint (a ``small`` checkpoint failing to load or loading partly)."""
     from monopriors.third_party.promptda.promptda import PromptDA
 
     torch.manual_seed(3)
@@ -34,7 +36,9 @@ def test_small_model_type_loads_a_vits_network(tmp_path: Path) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for the ONNX export")
 def test_export_keeps_its_weights_and_repairs_a_graph_without_them(tmp_path: Path) -> None:
     """A fresh export keeps its external-weights sidecar, other sizes' graphs survive it, and a cached graph whose sidecar
-    is gone (the old stale sweep deleted it) is exported again instead of being handed to TensorRT."""
+    is gone (the old stale sweep deleted it) is exported again instead of being handed to TensorRT.
+
+    catches: the export deleting the .onnx.data it just wrote or another size's graph; a weightless cached graph reused."""
     import onnx
 
     from monopriors.models.depth_completion.prompt_da_export import export_promptda_onnx
