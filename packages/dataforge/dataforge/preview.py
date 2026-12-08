@@ -12,12 +12,15 @@ Everything lives under ``/preview`` on the timeline ``preview_time`` (same value
 
 The card is the dataset's own table card with every path moved under /preview and its 2D pane moved to the preview
 camera (``preview_card``), so the dataset supplies nothing but its card. The window is the whole segment up to
-WINDOW_S, else its middle WINDOW_S; video samples are fetched from the keyframe before it. The file holds no
+WINDOW_S, else its middle WINDOW_S, on the segment's ``video_time`` range in the segment table. The segment is
+registered first: its video samples, from the keyframe before the window to its end, come from one windowed catalog
+query (``window_video``), so the read does not grow with the segment's length; the card's other entities and the
+statics are read from the layer files. The file holds no
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
 
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,12 +28,14 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
+from datafusion import Expr, col, lit
 from jaxtyping import Float32, Float64, Int64, UInt8, UInt32
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
-from rerun.chunk import Chunk, LazyChunkStream, OptimizationProfile, RrdReader
+from rerun.chunk import Chunk, LazyChunkStream, LazyStore, OptimizationProfile
 from simplecv.catalog_layers import atomic_write
-from simplecv.catalog_video import CatalogVideo, catalog_codec, packet_views
+from simplecv.catalog_video import CatalogVideo, catalog_codec, catalog_keyframes, packet_views
+from simplecv.catalog_video_codec import CatalogCodecName
 
 from dataforge import paths, schema
 from dataforge.video_encoding import encode_raw_to_ivf, resolve_ffmpeg
@@ -48,6 +53,8 @@ VIDEO: str = f"{PINHOLE}/video"
 """The re-encoded video."""
 WINDOW_S: float = 15.0
 """Longest window; a longer segment keeps its middle WINDOW_S."""
+LEAD_NS: int = 5_000_000_000
+"""How far before the window the video read reaches for the keyframe that starts its GOP (sources use GOPs of 1-2 s)."""
 PREVIEW_SIZE: tuple[int, int] = (480, 270)
 """Box the preview video is fitted inside, keeping the source's aspect. It is not padded to the box: the pinhole spans the
 video, so padding would widen the camera's frustum in the card's 3D view (a portrait camera's 48 degrees drew as 94) and fill
@@ -158,15 +165,6 @@ def choose_camera(rigs: dict[int, dict[str, str]], cameras: dict[tuple[int, int]
 
 RIG_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)")
 CAM_NODE: re.Pattern[str] = re.compile(r"/world/rig_(\d+)/cam_(\d+)")
-
-
-def read_segment(files: Sequence[Path], *, content: list[str] | None = None, is_static: bool | None = None) -> list[Chunk]:
-    """The recording chunks of one segment's layer files that pass the filter, read straight from disk (skipped chunks are not read)."""
-    chunks: list[Chunk] = []
-    for path in files:
-        reader: RrdReader = RrdReader(path)
-        chunks += reader.stream(store=reader.recordings()[0]).filter(content=content, is_static=is_static).to_chunks()
-    return chunks
 
 
 def segment_camera(chunks: Sequence[Chunk]) -> PreviewCamera:
@@ -287,23 +285,20 @@ def card_view_rules(card: rrb.Blueprint, camera: PreviewCamera) -> list[list[str
     return rules
 
 
-def entity_placeholders(files: Sequence[Path]) -> list[Chunk]:
-    """One empty static chunk per entity of the files, from their manifests: ``card_entities`` applies the card's rules
-    to these with Rerun's own filter, without reading any payload."""
-    entities: set[str] = set()
-    for path in files:
-        reader: RrdReader = RrdReader(path)
-        entities |= {str(entity) for entity in reader.store(store=reader.recordings()[0]).schema().entity_paths()}
+def entity_placeholders(entities: Iterable[str]) -> list[Chunk]:
+    """One empty static chunk per entity: ``card_entities`` applies the card's rules to these with Rerun's own filter,
+    without reading any payload."""
     return [Chunk.from_columns(entity, indexes=[], columns=rr.AnyValues.columns(placeholder=[0])) for entity in sorted(entities)]
 
 
 def card_entities(chunks: Sequence[Chunk], card: rrb.Blueprint, camera: PreviewCamera) -> set[str]:
-    """Every entity of the segment a view of the card selects, the source camera's ancestors, no video."""
+    """Every entity of the segment a view of the card selects, the source camera's ancestors, no video and no /preview."""
     selected: set[str] = set()
     for rules in card_view_rules(card, camera):
         selected |= {str(chunk.entity_path) for chunk in LazyChunkStream.from_iter(chunks).filter(content=rules).to_chunks()}
     ancestors: set[str] = {"/".join(camera.pinhole.split("/")[:depth]) or "/" for depth in range(2, camera.pinhole.count("/") + 2)}
-    return {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
+    copied: set[str] = {path for path in selected | ancestors if not path.endswith("/pinhole/video") and not path.startswith("/__properties")}
+    return {path for path in copied if path != PREFIX and not path.startswith(PREFIX + "/")}  # an older preview layer's
 
 
 def _rename_frames(batch: pa.RecordBatch) -> pa.RecordBatch:
@@ -535,44 +530,37 @@ def window_seeds(chunks: list[Chunk], lo: int) -> dict[tuple[str, tuple[str, ...
     return seeds
 
 
-def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo:
-    """The source camera's samples on ``video_time``, in time order, with their keyframe flags and codec.
+def window_video(entry: DatasetEntry, segment: str, entity: str, codec: CatalogCodecName, lo: int, hi: int, *, lead_ns: int = LEAD_NS) -> CatalogVideo:
+    """The video's samples from the last keyframe at or before ``lo`` up to ``hi`` (exclusive), read from the catalog.
+
+    The query filters the bare ``video_time`` index with literals of its own type, which the server pushes down to the
+    chunks: it reads only the chunks that overlap ``[lo - lead_ns, hi)``, so a 4 h session costs what a 1 min one does.
+    A lead without a keyframe is read again with no lower bound.
 
     Raises:
-        ValueError: If the video has no samples, no codec or repeated timestamps.
+        ValueError: If the window holds no sample or the sample times repeat.
     """
-    own: list[Chunk] = [chunk for chunk in chunks if str(chunk.entity_path) == camera.video]
-    codecs: list[pa.Array] = [b.column("VideoStream:codec") for b in (c.to_record_batch() for c in own) if "VideoStream:codec" in b.schema.names]
-    times: list[Int64[ndarray, "r"]] = []
-    samples: list[pa.Array] = []
-    keyframe_times: set[int] = set()
-    for chunk in own:
-        if chunk.is_static or schema.TIMELINE not in chunk.timeline_names:
-            continue
-        batch: pa.RecordBatch = chunk.to_record_batch()
-        stamps: Int64[ndarray, "r"] = batch.column(schema.TIMELINE).cast(pa.int64()).to_numpy()
-        if "VideoStream:is_keyframe" in batch.schema.names:
-            flags: pa.Array = batch.column("VideoStream:is_keyframe")
-            keyframe_times |= {int(s) for s, flag in zip(stamps, flags.to_pylist(), strict=True) if flag and flag[0]}
-        if "VideoStream:sample" in batch.schema.names:
-            column: pa.Array = batch.column("VideoStream:sample")
-            valid: pa.Array = column.is_valid()
-            times.append(stamps[valid.to_numpy(zero_copy_only=False)])
-            samples.append(column.filter(valid))
-    if not times:
-        raise ValueError(f"{camera.video}: no samples")
-    all_times: Int64[ndarray, "n"] = np.concatenate(times)
-    order: Int64[ndarray, "n"] = np.argsort(all_times, kind="stable")
-    all_times = all_times[order]
-    if np.any(np.diff(all_times) <= 0):
-        raise ValueError(f"{camera.video}: expected strictly increasing sample times")
-    views: list[UInt8[ndarray, " n_bytes"]] = packet_views(pa.chunked_array(samples))  # chunk by chunk: a joined column overflows past 2 GiB
-    return CatalogVideo(
-        all_times,
-        [views[index] for index in order],
-        [int(s) in keyframe_times for s in all_times],
-        catalog_codec(pa.chunked_array(codecs), camera.video),
-    )
+    from simplecv.catalog_video_reader import time_window
+
+    sample: str = f"{entity}:VideoStream:sample"
+    keyframe: str = f"{entity}:VideoStream:is_keyframe"
+    reader = entry.filter_segments(segment).filter_contents([entity]).reader(index=schema.TIMELINE)
+    end: Expr = col(schema.TIMELINE) <= lit(pa.scalar(hi - 1, type=pa.duration("ns")))
+    for in_range in (time_window(schema.TIMELINE, pa.duration("ns"), lo - lead_ns, hi - 1), end):
+        table: pa.Table = reader.filter(in_range).select(schema.TIMELINE, sample, keyframe).to_arrow_table()
+        table = table.filter(table[sample].is_valid()).sort_by(schema.TIMELINE)
+        t_ns: Int64[ndarray, "n"] = table[schema.TIMELINE].cast(pa.int64()).to_numpy()
+        flags: list[bool] = catalog_keyframes(table[keyframe])
+        before_lo: Int64[ndarray, "k"] = np.flatnonzero(np.asarray(flags) & (t_ns <= lo))
+        if len(before_lo):
+            break
+    if not np.any(t_ns >= lo):
+        raise ValueError(f"{segment} {entity}: no samples in the window")
+    if np.any(np.diff(t_ns) <= 0):
+        raise ValueError(f"{segment} {entity}: expected strictly increasing sample times")
+    first: int = int(before_lo[-1]) if len(before_lo) else 0  # no keyframe at all: reencode names that
+    views: list[UInt8[ndarray, " n_bytes"]] = packet_views(table[sample].slice(first))
+    return CatalogVideo(t_ns[first:], views, flags[first:], codec)
 
 
 def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap) -> tuple[Int64[ndarray, "k"], list[bytes]]:
@@ -628,12 +616,15 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     return kept, encoded
 
 
-def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None) -> PreviewResult:
+def build_preview(
+    entry: DatasetEntry, segment: str, span_ns: tuple[int, int], target: Path, card: rrb.Blueprint, camera: PreviewCamera | None = None
+) -> PreviewResult:
     """Write the preview layer of one segment to the new file ``target``; it appears complete or not at all.
 
     Args:
-        files: The segment's layer files (its base and other layers), read straight from disk.
+        entry: The catalog dataset that holds the segment, every layer registered; everything is read from it.
         segment: The segment; it is also the recording id of the layer file.
+        span_ns: The segment's first and last ``video_time`` (its segment-table range); the window is its middle.
         target: New layer file; an existing one is refused.
         card: The dataset's table card (not yet moved under /preview); it decides what is copied.
         camera: The camera whose video the card plays; None chooses by ``segment_camera``.
@@ -643,14 +634,24 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
     """
     if target.exists() or target.is_symlink():
         raise FileExistsError(f"refusing to write {target}: it exists")
-    statics: list[Chunk] = read_segment(files, is_static=True)  # rig metadata, pinholes and each video's codec
+    # The segment store fetches only the chunks a filter keeps, through the server's chunk index (no file is scanned).
+    # Assets stay out: the preview copies the segment's own layers (an old preview layer's /preview paths are never selected).
+    store: LazyStore = entry.segment_store(segment, include_assets=False)
+    statics: list[Chunk] = store.stream().filter(is_static=True).to_chunks()  # rig metadata, pinholes and each video's codec
     camera = camera or segment_camera(statics)
-    # The card's entities come from the files' manifests (no payload is read), so only they and the camera's video are read:
-    # the files also hold layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
-    selected: set[str] = card_entities(entity_placeholders(files), card, camera)
-    segment_chunks: list[Chunk] = read_segment(files, content=[f"+ {path}" for path in sorted(selected | {camera.video})])
-    video: CatalogVideo = camera_video(segment_chunks, camera)
-    lo, hi = window(int(video.t_ns[0]), int(video.t_ns[-1]))
+    # The card's entities come from the store's schema (no payload is read), so only they and the camera's video are read:
+    # a segment also holds layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
+    # The stream has no time filter, so these entities come whole; only the video, by far the largest, is read for the window.
+    entities: list[str] = [str(path) for path in store.schema().entity_paths()]
+    selected: set[str] = card_entities(entity_placeholders(entities), card, camera)  # never the video: window_video reads it
+    segment_chunks: list[Chunk] = store.stream().filter(content=[f"+ {path}" for path in sorted(selected)]).to_chunks()
+    lo, hi = window(*span_ns)
+    codecs: list[pa.Array] = [
+        batch.column("VideoStream:codec")
+        for batch in (chunk.to_record_batch() for chunk in statics if str(chunk.entity_path) == camera.video)
+        if "VideoStream:codec" in batch.schema.names
+    ]
+    video: CatalogVideo = window_video(entry, segment, camera.video, catalog_codec(pa.chunked_array(codecs), camera.video), lo, hi)
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
     source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
