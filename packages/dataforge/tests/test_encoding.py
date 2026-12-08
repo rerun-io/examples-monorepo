@@ -7,9 +7,11 @@ ffmpeg has no ``av1_nvenc``.
 
 from __future__ import annotations
 
+import io
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal
 
 import av
 import numpy as np
@@ -17,6 +19,7 @@ import pytest
 from conftest import gray_frame, png_frame
 from jaxtyping import UInt8
 from numpy import ndarray
+from PIL import Image
 
 from dataforge import writing
 from dataforge.logging_toolkit import log_video_stream
@@ -217,10 +220,26 @@ def mean_abs_error(left: UInt8[ndarray, "height width"], right: UInt8[ndarray, "
     return float(np.abs(left.astype(np.int32) - right.astype(np.int32)).mean())
 
 
+def encoded_frame(source: UInt8[ndarray, "height width"], kind: Literal["gray8", "gray-jpeg", "rgb-jpeg-2x"]) -> tuple[bytes, FrameSource, tuple[int, int] | None]:
+    """``source`` as one frame of ``kind``: raw planes, a gray JPEG, or an RGB 4:2:0 JPEG at twice the size (scaled back on the GPU)."""
+    if kind == "gray8":
+        return source.tobytes(), FrameSource("gray8", width=ROTATE_WIDTH, height=ROTATE_HEIGHT), None
+    image: Image.Image = Image.fromarray(source)
+    if kind == "rgb-jpeg-2x":
+        image = image.convert("RGB").resize((2 * ROTATE_WIDTH, 2 * ROTATE_HEIGHT), Image.Resampling.NEAREST)
+    buffer: io.BytesIO = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=95)
+    return buffer.getvalue(), FrameSource("jpeg"), (ROTATE_WIDTH, ROTATE_HEIGHT) if kind == "rgb-jpeg-2x" else None
+
+
 @pytest.mark.integration
+@pytest.mark.parametrize("kind", ["gray8", "gray-jpeg", "rgb-jpeg-2x"])
 @pytest.mark.parametrize("turns", [0, 1, 2, 3])
-def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(tmp_path: Path, nvenc_ffmpeg: Path, turns: int) -> None:
-    """``rotate_cw_quarter_turns=k`` must land exactly where ``np.rot90(frame, k=-k)`` does.
+def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(
+    tmp_path: Path, nvenc_ffmpeg: Path, turns: int, kind: Literal["gray8", "gray-jpeg", "rgb-jpeg-2x"]
+) -> None:
+    """``rotate_cw_quarter_turns=k`` must land exactly where ``np.rot90(frame, k=-k)`` does, for raw planes and for JPEGs,
+    which turn, scale and leave full range on the GPU.
 
     ``np.rot90`` with a negative k is the clockwise direction, and it is the
     reference ``dataforge.basalt``'s calibration roll was derived against — so
@@ -233,13 +252,9 @@ def test_a_rotated_encode_turns_every_frame_that_many_quarters_clockwise(tmp_pat
     """
     source: UInt8[ndarray, "height width"] = marked_frame()
     output: Path = tmp_path / f"cw{turns}.mp4"
+    encoded: tuple[bytes, FrameSource, tuple[int, int] | None] = encoded_frame(source, kind)
     fed: int = encode_frames_to_mp4(
-        [source.tobytes()] * ROTATE_FRAMES,
-        output,
-        source=FrameSource("gray8", width=ROTATE_WIDTH, height=ROTATE_HEIGHT),
-        fps=FPS,
-        rotate_cw_quarter_turns=turns,
-        ffmpeg=nvenc_ffmpeg,
+        [encoded[0]] * ROTATE_FRAMES, output, source=encoded[1], fps=FPS, rotate_cw_quarter_turns=turns, ffmpeg=nvenc_ffmpeg, size=encoded[2]
     )
     assert fed == ROTATE_FRAMES
 

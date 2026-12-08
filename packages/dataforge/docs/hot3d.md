@@ -237,9 +237,9 @@ objects because the viewer's pinhole cannot project them through a fisheye lens.
   stamp `VrsImageReader.capture_timestamps` read for the same index, and the
   record count must equal the stream's (a preview reads only its prefix). The recorder
   keeps a record lz4- or zstd-compressed when that is smaller (Aria `P0015_179e1b84` has one
-  zstd RGB record); the reader inflates it with pyarrow's codec. `dataforge.jpeg.decode_jpeg_frames` decodes them with
-  TurboJPEG to the JPEG's own planes (gray, or YUV 4:2:0 for RGB) on 8 threads per camera;
-  ffmpeg rotates them, maps the JPEG's full-range YUV to limited range and encodes.
+  zstd RGB record); the reader inflates it with pyarrow's codec. `encode_frames_to_mp4` pipes the JPEG bytes to ffmpeg,
+  which decodes them on NVDEC, rotates them, maps the JPEG's full-range YUV to limited range on the GPU and encodes
+  (before 2026-12-08: TurboJPEG decoded them on 8 CPU threads per camera).
   Gray streams are byte-identical to the old RGB/gray path; RGB skips the old
   YUV→RGB→YUV round trip (chroma within 19 levels, mean 0.6).
   `parallel_clips` runs camera jobs with a separate reader per job and

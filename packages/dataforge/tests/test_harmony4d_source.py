@@ -175,7 +175,6 @@ def test_rig_slots_and_stored_sizes(sequence: Sequence) -> None:
 
 
 def test_encode_refuses_frames_that_do_not_match_the_logged_lens(sequence: Sequence, files: ZipSequenceFiles, tmp_path: Path) -> None:
-    pytest.importorskip("turbojpeg", reason="PyTurboJPEG is a dataforge-env dependency")
-    job = encode_job(files, "exo/cam01/images", sequence.frames, tmp_path / "cam01.mp4", (1, 2), aria_camera(sequence.glasses[0], 0))
-    with pytest.raises(ValueError, match="the logged lens is"):
+    job = encode_job(files, "exo/cam01/images", sequence.frames, tmp_path / "cam01.mp4", 1, aria_camera(sequence.glasses[0], 0))
+    with pytest.raises(ValueError, match="not the logged lens's"):
         job()

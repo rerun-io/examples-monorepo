@@ -6,7 +6,7 @@ a converter never materializes a decoded frame tree on disk. Two properties are
 load-bearing for the Rerun side and are enforced rather than documented — the ban
 on B-frames (``rr.VideoStream`` rejects reordered samples) and the sample-count
 check against the finished container.
-Datasets that ship JPEGs decoded on the CPU (HOT3D) feed planes from ``dataforge.jpeg``.
+JPEG frames (HOT3D, Harmony4D, HO-Cap) go in as bytes and decode, scale and turn on the GPU.
 
 This module knows nothing about Rerun: it turns frames into an mp4 and counts
 what landed. ``dataforge.logging_toolkit`` remuxes that mp4 into a recording, and
@@ -156,7 +156,8 @@ RAW_PIXEL_FORMATS: dict[FrameKind, str] = {"gray8": "gray", "rgb24": "rgb24", "y
 
 ENCODED_INPUTS: dict[FrameKind, tuple[str, ...]] = {
     "png": ("-f", "image2pipe", "-framerate", "{fps}", "-c:v", "png"),
-    "jpeg": ("-f", "image2pipe", "-framerate", "{fps}", "-c:v", "mjpeg"),
+    # JPEGs decode on NVDEC; a layout NVDEC refuses (4:2:2) reaches scale_cuda as CPU frames and ffmpeg fails.
+    "jpeg": ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-f", "image2pipe", "-framerate", "{fps}", "-c:v", "mjpeg"),
     "hevc": ("-f", "hevc", "-r", "{fps}"),
 }
 """ffmpeg input options for each self-describing frame kind (encoded images, a raw Annex-B stream)."""
@@ -177,6 +178,13 @@ transpose, hence the pair. Which way "clockwise" turns is pinned to
 ``dataforge.basalt.rotate_camera_cw`` remaps a calibration against that same
 reference and the two must agree.
 """
+CUDA_TRANSPOSE_FILTERS: dict[int, tuple[str, ...]] = {
+    0: (),
+    1: ("transpose_cuda=dir=clock",),
+    2: ("transpose_cuda=dir=reversal",),
+    3: ("transpose_cuda=dir=cclock",),
+}
+"""``TRANSPOSE_FILTERS`` for CUDA frames (JPEGs decoded on NVDEC)."""
 EVEN_DIMENSION_AND_PIXEL_FORMAT: str = "pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p"
 """The ``-vf`` tail every encode ends with; a rotation stage goes *ahead* of it,
 so the pad rounds up the dimensions the file actually carries."""
@@ -428,6 +436,7 @@ def encode_frames_to_mp4(
     rotate_cw_quarter_turns: int = 0,
     ffmpeg: Path | None = None,
     filter_threads: int | None = None,
+    size: tuple[int, int] | None = None,
 ) -> int:
     """Encode an iterable of frames into an AV1 mp4 by piping them through ffmpeg.
 
@@ -460,6 +469,8 @@ def encode_frames_to_mp4(
             pixels must roll it the same way (``basalt.rotate_camera_cw``).
         ffmpeg: Binary to use; ``None`` resolves via ``resolve_ffmpeg()``.
         filter_threads: CPU filter workers; cap when camera jobs also decode in parallel.
+        size: ``(width, height)`` to scale JPEG frames to on the GPU, before any rotation; ``None`` keeps their size.
+            JPEGs decode, scale, turn and convert to limited-range 4:2:0 on the GPU, so the CPU only pipes their bytes.
 
     Returns:
         Number of frames fed into the encoder.
@@ -471,6 +482,23 @@ def encode_frames_to_mp4(
         raise ValueError(f"{rotate_cw_quarter_turns} is not a clockwise quarter turn count; it must be one of {sorted(TRANSPOSE_FILTERS)}")
     if filter_threads is not None and filter_threads < 1:
         raise ValueError("filter_threads must be positive")
+    if size is not None and source.kind != "jpeg":
+        raise ValueError(f"size scales JPEG frames on the GPU, not {source.kind} frames")
+    filters: list[str] = (
+        [
+            # A gray JPEG keeps its range: its samples go into Y as they are, as the 4:2:0 conversion of gray8 frames does.
+            f"scale_cuda={'' if size is None else f'{size[0]}:{size[1]}:'}format=nv12",
+            "colorspace_cuda=range=tv",
+            "setparams=range=tv",
+            *CUDA_TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+        ]
+        if source.kind == "jpeg"
+        else [
+            *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+            *(["scale=in_range=full:out_range=limited"] if source.full_range else []),
+            EVEN_DIMENSION_AND_PIXEL_FORMAT,
+        ]
+    )
     binary: Path = resolve_ffmpeg() if ffmpeg is None else ffmpeg
     require_av1_nvenc(binary)
     command: list[str] = [
@@ -482,13 +510,7 @@ def encode_frames_to_mp4(
         *(["-filter_threads", str(filter_threads)] if filter_threads is not None else []),
         *source.input_args(fps=fps),
         "-vf",
-        ",".join(
-            [
-                *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
-                *(["scale=in_range=full:out_range=limited"] if source.full_range else []),
-                EVEN_DIMENSION_AND_PIXEL_FORMAT,
-            ]
-        ),
+        ",".join(filters),
         *_nvenc_args(gop=gop, cq=cq),
         str(output),
     ]
