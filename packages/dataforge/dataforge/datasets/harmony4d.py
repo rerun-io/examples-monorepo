@@ -22,7 +22,7 @@ from dataforge.datasets.harmony4d_layers import EGO_RIG_OFFSET, LAYERS, Clock, w
 from dataforge.datasets.harmony4d_source import ARIA_MODES, FPS, ZipSequenceFiles, read_sequence, sequences_in
 from dataforge.identity import SequenceIdentity
 from dataforge.smpl import fetch_smpl_neutral, smpl_faces
-from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified, hf_list_files
+from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified_many, hf_list_files
 
 SOURCE_REPO: str = "Jyun-Ting/Harmony4D"
 SOURCE_REVISION: str = "3fedb23fd9d1a92541d98ccbce025c695bd752e4"
@@ -147,9 +147,8 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
             if unknown:
                 raise ValueError(f"harmony4d: no archive for {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}; see `dataforge-download harmony4d --list-remote`")
         report: FetchReport = FetchReport()
-        for file in archives:
-            if self.config.selects(archive_key(file.path)):
-                report.count(hf_fetch_verified(SOURCE_REPO, file, local_dir=self.config.root, revision=SOURCE_REVISION), file.size_bytes)
+        selected: list[HfFileInfo] = [file for file in archives if self.config.selects(archive_key(file.path))]
+        hf_fetch_verified_many(SOURCE_REPO, selected, local_dir=self.config.root, revision=SOURCE_REVISION, report=report)
         fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
         print(f"harmony4d download: {report.summary()}")
 

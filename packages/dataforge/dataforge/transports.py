@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import IO, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
+from urllib.parse import urljoin
 from zipfile import ZipFile, ZipInfo
 
 import httpx
@@ -578,26 +579,27 @@ def _download_range_once(
     ``requests.RequestException`` on failure; aborted streams always close their socket so retries get a fresh flow.
     """
     url: str = job.url
+    where: str = url.split("?", 1)[0]  # messages leave out the query: a CDN signature does not belong in a log
     headers: dict[str, str] = {**IDENTITY, "Range": byte_range.header, **({} if job.etag is None else {"If-Match": job.etag})}
     req_timeout: float = min(timeout_s, config.stall_timeout_s)
-    rate_floor: _RateFloor | None = _RateFloor(config, f"{url} ({byte_range.header})") if floor else None
+    rate_floor: _RateFloor | None = _RateFloor(config, f"{where} ({byte_range.header})") if floor else None
     response: requests.Response = session.get(url, headers=headers, stream=True, timeout=(req_timeout, req_timeout))
     aborted: bool = True
     try:
         if response.status_code == 412:
-            raise RemoteChanged(f"{url} is no longer the version {job.etag} (If-Match failed)")
+            raise RemoteChanged(f"{where} is no longer the version {job.etag} (If-Match failed)")
         response.raise_for_status()
         if response.status_code == 200:
-            raise _RangeUnsupported(f"{url} answered 200 to Range {byte_range.header}")
+            raise _RangeUnsupported(f"{where} answered 200 to Range {byte_range.header}")
         if response.status_code != 206:
-            raise _TruncatedRangeError(f"{url} answered HTTP {response.status_code} to Range {byte_range.header}")
+            raise _TruncatedRangeError(f"{where} answered HTTP {response.status_code} to Range {byte_range.header}")
         answered: str | None = response.headers.get("Content-Range")
         if answered != f"bytes {byte_range.start}-{byte_range.end}/{job.expected.size_bytes}":
             if answered is not None and not answered.endswith(f"/{job.expected.size_bytes}"):
-                raise RemoteChanged(f"{url}: Content-Range {answered}, but the object was {job.expected.size_bytes} bytes")
-            raise _TruncatedRangeError(f"{url} answered Content-Range {answered} to Range {byte_range.header}")
+                raise RemoteChanged(f"{where}: Content-Range {answered}, but the object was {job.expected.size_bytes} bytes")
+            raise _TruncatedRangeError(f"{where} answered Content-Range {answered} to Range {byte_range.header}")
         if job.etag is not None and response.headers.get("ETag", job.etag) != job.etag:
-            raise RemoteChanged(f"{url}: ETag {response.headers['ETag']}, not {job.etag}")
+            raise RemoteChanged(f"{where}: ETag {response.headers['ETag']}, not {job.etag}")
 
         expected_len: int = byte_range.length
         announced_header: str | None = response.headers.get("Content-Length")
@@ -615,9 +617,9 @@ def _download_range_once(
         if cancel_event.is_set() or done_event.is_set():
             return None
         if announced_len is not None and received < announced_len:
-            raise _TruncatedRangeError(f"{url} ({byte_range.header}): received {received} of {announced_len} bytes")
+            raise _TruncatedRangeError(f"{where} ({byte_range.header}): received {received} of {announced_len} bytes")
         if received != expected_len:
-            raise _TruncatedRangeError(f"{url} ({byte_range.header}): received {received} of {expected_len} bytes")
+            raise _TruncatedRangeError(f"{where} ({byte_range.header}): received {received} of {expected_len} bytes")
         aborted = False
         return chunks
     finally:
@@ -1080,7 +1082,7 @@ def _run_batch(
                 return
             if should_requeue:
                 print(
-                    f"  warning: range {task.byte_range.header} of {task.file_state.job.url} failed ({type(failure).__name__}: {failure}); "
+                    f"  warning: range {task.byte_range.header} of {task.file_state.job.url.split('?', 1)[0]} failed ({type(failure).__name__}: {failure}); "
                     f"retrying ({task.failures}/{config.attempts} failures, {task.slow_aborts} slow aborts)",
                     file=sys.stderr,
                 )
@@ -1456,6 +1458,55 @@ def hf_fetch_verified(repo_id: str, file: HfFileInfo, *, local_dir: Path, revisi
         kept: Path = set_aside(staged, f"{algorithm}-mismatch")
         raise ValueError(f"{repo_id}@{revision} {file.path}: fetched bytes differ from the shipped size/{algorithm}; kept as {kept}, rerun") from None
     return True
+
+
+def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str) -> tuple[str, int]:
+    """The signed CDN URL a dataset file of a pinned Hub repo redirects to, and its size.
+
+    A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (the Hub allows about 3,000 ``resolve`` calls per 5 min per
+    IP; the CDN, which serves ranged ``GET``s at about 17 MB/s per stream, has no such limit).
+
+    Raises:
+        RuntimeError: The Hub answers anything but a redirect with a size, or every attempt fails.
+    """
+    resolve_url: str = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
+    label: str = f"{repo_id}@{revision[:8]}/{path}"
+    for _ in attempts_of(label, ATTEMPTS):
+        try:
+            response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30)
+        except requests.RequestException:
+            continue
+        if response.is_redirect and "Location" in response.headers:
+            size: str | None = response.headers.get("X-Linked-Size") or response.headers.get("Content-Length")
+            if size is not None:
+                return urljoin(resolve_url, response.headers["Location"]), int(size)
+        if response.status_code < 500 and response.status_code != 429:
+            raise RuntimeError(f"{label}: resolve answered HTTP {response.status_code}, not a redirect to the CDN")
+    raise RuntimeError(f"{label}: {ATTEMPTS} resolve attempts failed")
+
+
+HF_STREAMS: int = 32
+"""Parallel range GETs for whole Hub files: 17 MB/s per CDN stream, so 32 fill a 10 GbE link with room for slow streams."""
+
+
+def hf_fetch_verified_many(
+    repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str, report: FetchReport, streams: int = HF_STREAMS
+) -> None:
+    """Fetch every file of ``files`` that ``local_dir`` does not already hold, as parallel hedged byte ranges from the Hub's CDN.
+
+    ``hf_fetch_verified`` for many large files: each file is resolved to its CDN URL once, split into ranges across one pool of
+    ``streams`` workers (``iter_verified_many`` with ``HEDGED``), hashed on the way in and published only when its size and
+    LFS sha256 (git blob sha1 for a git file) match. A file already in place is counted as such and not fetched.
+    """
+    require_commit_sha(revision)
+    session: requests.Session = requests.Session()
+    try:
+        jobs: list[FetchJob] = [
+            FetchJob(hf_cdn_url(session, repo_id, revision, file.path)[0], local_dir / file.path, file.integrity) for file in files
+        ]
+    finally:
+        session.close()
+    list(iter_verified_many(jobs, workers=streams, report=report, config=HEDGED))
 
 
 @dataclass
