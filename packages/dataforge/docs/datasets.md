@@ -16,7 +16,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [ARKitScenes](arkitscenes.md#raw-inventory) | ✅ wide, ultrawide (iPad Pro) | ✅ ARKit depth (AV1 video), confidence | ✅ | ✅ ARKit | — | — | ✅ 3D boxes, ARKit mesh | — | 16 of 20 |
 | [Assembly101](assembly101.md#raw-inventory) | ✅ 8 exo, 4 ego | — | — | ✅ ego extrinsics | ✅ 3D and 2D keypoints | — | — | ✅ fine and coarse actions | 11 of 23 |
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
-| [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 17 of 25 |
+| [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 16 of 24 |
 | [EuRoC MAV](euroc.md#raw-inventory) | ⚠️ stereo pairs only | — | ✅ | ✅ ground truth | — | — | — | — | 6 of 16 |
 | [Gen-HumanEgo](gen-humanego.md#raw-inventory) | ✅ 6 fisheye | ✅ one camera | ✅ | ✅ VIO | ✅ 21 joints, MANO | — | — | ✅ annotations | 16 of 25 |
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
@@ -98,7 +98,7 @@ Inventory: [egoexo4d.md](egoexo4d.md#raw-inventory).
 HoloLens view (right), the nine exo cameras (bottom).*
 
 Cooking in a kitchen, recorded by 9 exo cameras and a HoloLens.
-**Logged:** all videos, calibration, the HoloLens pose, MANO hands and their meshes, the SMPL body parameters (no body mesh; TODO: SOMA at XLO), and the action labels.
+**Logged:** all videos, calibration, the HoloLens pose, the MANO hand and SMPL body parameters and keypoints (no meshes; TODO: SOMA at XLO), and the action labels.
 **Not logged yet:** depth, the IMUs, the HoloLens eye and hand streams, and audio.
 Inventory: [epfl.md](epfl.md#raw-inventory).
 

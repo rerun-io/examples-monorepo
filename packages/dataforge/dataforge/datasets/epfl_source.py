@@ -133,6 +133,9 @@ class FitSpec:
     """Raw parameter entity."""
 
 
+# TODO: EPFL logs no meshes (per-frame SMPL and MANO meshes made the preview card read ~5.8 GB per session). Convert
+# the SMPL body and the MANO hands to SOMA and log them at the XLO level, as dataforge/soma_x.py and
+# dataforge/apis/soma_x.py do for hands (the SOMA-X fit by packages/somafit, logged at soma_x.LOD = "xlo").
 FITS: tuple[FitSpec, ...] = (
     FitSpec(
         "left",
@@ -165,9 +168,6 @@ FITS: tuple[FitSpec, ...] = (
         BODY_L2_THRESHOLD,
         slice(0, 17),
         slice(0, 17),
-        # TODO: the body has no mesh layer (a per-frame SMPL mesh made the preview card read ~5.8 GB per session).
-        # Convert the SMPL fit to SOMA and log it at the XLO level, as dataforge/soma_x.py and dataforge/apis/soma_x.py
-        # do for hands (the SOMA-X fit by packages/somafit, logged at soma_x.LOD = "xlo").
         schema.body_path("smpl"),
     ),
 )

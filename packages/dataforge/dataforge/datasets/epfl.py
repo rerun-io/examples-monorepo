@@ -22,7 +22,6 @@ from dataforge.datasets.epfl_download import (
     session_files,
 )
 from dataforge.datasets.epfl_layers import start_parameters, write_actions, write_base, write_hand_pose, write_pose, write_projections
-from dataforge.datasets.epfl_mesh import MeshWriter
 from dataforge.datasets.epfl_source import (
     EGO_RIG,
     EXO_CAMERAS,
@@ -44,6 +43,8 @@ SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.63, -0.53, -
 """Tightest oblique eye with all nine exo cameras and the walking area (a standing person) in a 2:1 card, in output0's frame."""
 KITCHEN_GRID: rrb.LineGrid3D = rrb.LineGrid3D(visible=True, plane=rr.components.Plane3D(normal=KITCHEN_UP, distance=-1.82))
 """The floor (shipped ankle height) in output0's frame."""
+OLD_MESHES: tuple[str, ...] = (schema.body_path("mesh"), schema.hand_mesh_path("left"), schema.hand_mesh_path("right"))
+"""The per-frame SMPL and MANO meshes EPFL no longer logs; catalogs converted before still hold them, and the card skips them."""
 
 
 @dataclass
@@ -98,14 +99,13 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         paths.BASE_LAYER,
         paths.HAND_POSE_LAYER,
         paths.BODY_POSE_LAYER,
-        paths.HAND_MESH_LAYER,
         paths.PROJECTIONS_LAYER,
         paths.ACTIONS_LAYER,
     )
 
-    final_per_raw = 1.45
-    """1.45 on the 2026-12-08 smoke run without the body mesh (3 sessions, 2.78 GB raw -> 4.04 GB); with the 10 Hz SMPL body
-    mesh it was 2.37-2.51 (2026-12-01 smoke, 2026-09-26 full run). The full-rate MANO meshes outweigh the AV1 videos."""
+    final_per_raw = 0.87
+    """0.87 on the 2026-12-08 smoke run without meshes (3 sessions, 2.78 GB raw -> 2.43 GB); with the SMPL body and MANO hand
+    meshes it was 2.37-2.51 (2026-12-01 smoke, 2026-09-26 full run)."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per session the pinned mirror ships complete; one Hub listing call, nothing downloaded."""
@@ -174,7 +174,6 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         )
         if not pending:
             return targets[paths.BASE_LAYER]
-        writer: MeshWriter | None = MeshWriter() if paths.HAND_MESH_LAYER in pending else None
         pose = self.config.pose_root / source
         video = self.config.videos_root / source
         with self.timer.stage("fetch"):
@@ -185,7 +184,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         times = timestamps[: self.config.frame_limit]
         frames = np.arange(len(times), dtype=np.int64)
         self.timer.capture_s = float((times[-1] - times[0]) / 1e9 + 1 / 30)
-        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:], paths.HAND_MESH_LAYER: FITS[:2]}
+        layer_specs: dict[str, tuple[FitSpec, ...]] = {paths.HAND_POSE_LAYER: FITS[:2], paths.BODY_POSE_LAYER: FITS[2:]}
 
         def write_pose_layers(recordings: dict[str, rr.RecordingStream]) -> None:
             """Every pose-fed layer from one pass over the pose CSVs, batch by batch."""
@@ -195,10 +194,6 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     case paths.HAND_POSE_LAYER | paths.BODY_POSE_LAYER:
                         start_parameters(recording, layer_specs[layer])
                         layer_writers[layer] = partial(write_hand_pose if layer == paths.HAND_POSE_LAYER else write_pose, recording, specs=layer_specs[layer])
-                    case paths.HAND_MESH_LAYER:
-                        assert writer is not None
-                        writer.start(recording, layer_specs[layer])
-                        layer_writers[layer] = partial(writer.write, recording, specs=layer_specs[layer])
                     case _:
                         layer_writers[layer] = partial(write_projections, recording, cameras)
             batches = iter(pose_batches(pose / "pose_3d", len(times), total=source_count))
@@ -239,18 +234,12 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                     "HoloLens (shipped pose drift)", EGO_RIG, 0, contents=["+ /world/gt/**", f"+ {schema.pinhole_path(EGO_RIG, 0)}/**"]
                 )
             ],
-            # Exo panes also draw the meshes, through Rerun's pinhole despite the lens model: off by 1-4 px
-            # mid-image, up to ~30 px at the edges (decision, 2026-09-25). The skeleton stays lens-projected.
             exo_panes=[
                 blueprints.camera_view(
                     name,
                     rig,
                     0,
-                    contents=[
-                        f"+ {schema.video_path(rig, 0)}",
-                        f"+ {schema.coco133_uv_projected_path(rig, 0)}",
-                        *(f"+ {schema.hand_mesh_path(side)}" for side in ("left", "right")),
-                    ],
+                    contents=[f"+ {schema.video_path(rig, 0)}", f"+ {schema.coco133_uv_projected_path(rig, 0)}"],
                 )
                 for rig, name in enumerate(EXO_CAMERAS)
             ],
@@ -264,8 +253,8 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 origin=schema.cam_path(0, 0),
                 contents=[
                     "+ /world/**",
-                    # Datasets converted before the body mesh was dropped still hold it (~5.8 GB per session): never copy it.
-                    f"- {schema.body_path('mesh')}",
+                    # Datasets converted before the meshes were dropped still hold them (~5.8 GB per session): never copy them.
+                    *(f"- {path}" for path in OLD_MESHES),
                     *(f"- {schema.coco133_uv_projected_path(rig, 0)}" for rig in EXO_RIGS),
                     *blueprints.video_exclusions((rig, 0) for rig in (*EXO_RIGS, EGO_RIG)),
                 ],
@@ -276,11 +265,7 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                 "output0",
                 0,
                 0,
-                contents=[
-                    f"+ {schema.video_path(0, 0)}",
-                    f"+ {schema.coco133_uv_projected_path(0, 0)}",
-                    *(f"+ {schema.hand_mesh_path(side)}" for side in ("left", "right")),
-                ],
+                contents=[f"+ {schema.video_path(0, 0)}", f"+ {schema.coco133_uv_projected_path(0, 0)}"],
             ),
         )
 

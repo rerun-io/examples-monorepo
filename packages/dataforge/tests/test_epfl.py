@@ -169,14 +169,13 @@ def test_blueprint_and_discovery_missing_assets(tmp_path: Path, capsys: pytest.C
     assert "pose3d_mano.csv" in capsys.readouterr().out
 
 
-def test_rejected_meshes_actions_and_projection_rrds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rejected_rows_actions_and_projection_rrds(tmp_path: Path) -> None:
     from conftest import read_chunks
 
     from dataforge import writing
     from dataforge.actions import Segment
     from dataforge.datasets.epfl_layers import write_actions, write_projections
-    from dataforge.datasets.epfl_mesh import MeshWriter
-    from dataforge.datasets.epfl_source import EXO_CAMERAS, FITS, ExoCamera, parse_pose_row
+    from dataforge.datasets.epfl_source import EXO_CAMERAS, ExoCamera, parse_pose_row
 
     mano, smpl = pose_cells()
     mano["l2_dist_left"] = mano["l2_dist_right"] = smpl["l2_dist"] = ""
@@ -184,22 +183,11 @@ def test_rejected_meshes_actions_and_projection_rrds(tmp_path: Path, monkeypatch
     times = np.array([29300000000], dtype=np.int64)
     frames = np.array([0], dtype=np.int64)
     camera = ExoCamera(np.eye(3), np.zeros(8), np.eye(4))
-    # Rejected rows never evaluate a model; only the asset-path checks need fixtures.
-    import simplecv
-
-    monkeypatch.setattr(simplecv, "__file__", str(tmp_path / "__init__.py"))
-    (tmp_path / "data").mkdir()
-    for side in ("LEFT", "RIGHT"):
-        (tmp_path / "data" / f"MANO_{side}.pkl").touch()
     target = tmp_path / "derived.rrd"
     with writing.atomic_recording(target, recording_id="derived", send_properties=False) as recording:
-        MeshWriter().write(recording, [row], times, frames, specs=FITS[:2])
         write_actions(recording, {"fine": [Segment(0, 1, "Grab")]}, times)
         write_projections(recording, {name: camera for name in EXO_CAMERAS}, [row], times, frames)
     chunks = read_chunks(target)
-    vertex_batches = [c.to_record_batch() for c in chunks if "Mesh3D:vertex_positions" in c.to_record_batch().schema.names]
-    assert len(vertex_batches) == 2
-    assert all(b.column("Mesh3D:vertex_positions").to_pylist() == [[]] for b in vertex_batches)
     action = next(c.to_record_batch() for c in chunks if str(c.entity_path) == "/task/actions/fine")
     assert action.column("TextDocument:text").to_pylist() == [["Grab"]]
     assert len({str(c.entity_path) for c in chunks if str(c.entity_path).endswith("/coco133_uv_projected")}) == 9
@@ -277,20 +265,6 @@ def test_readers_check_full_count_but_allow_prefix(tmp_path: Path) -> None:
         list(pose_batches(tmp_path, 3))
 
 
-def test_missing_mano_fails_before_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import simplecv
-
-    from dataforge.datasets.epfl import EpflConfig
-    from dataforge.identity import SequenceIdentity
-
-    monkeypatch.setattr(simplecv, "__file__", str(tmp_path / "__init__.py"))
-    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = EpflConfig(root=tmp_path / "raw").setup()
-    with pytest.raises(FileNotFoundError, match=str(tmp_path / "data/MANO_LEFT.pkl")):
-        dataset.convert(SequenceIdentity("epfl", ("train", "subject", "session")), "train/subject/session", force=True)
-    assert not (tmp_path / "out").exists()
-
-
 @pytest.mark.parametrize("unsupported", ["shared_strings", "extra_sheet", "formula", "boolean"])
 def test_xlsx_rejects_other_layouts(tmp_path: Path, unsupported: str) -> None:
     from zipfile import ZipFile
@@ -323,13 +297,14 @@ def test_default_root_is_the_dataset_directory_under_the_raw_root(monkeypatch: p
     assert EpflConfig().root == Path("/raw/epfl")
 
 
-def test_the_card_never_reads_the_body_mesh_older_conversions_registered() -> None:
-    """Older EPFL segments still hold a per-frame SMPL body mesh (~5.8 GB per session); the preview card must skip it."""
+def test_the_card_never_reads_the_meshes_older_conversions_registered() -> None:
+    """Older EPFL segments still hold per-frame SMPL and MANO meshes (~5.8 GB per session); the preview card must skip them."""
     from dataforge import preview, schema
     from dataforge.datasets.epfl import EpflConfig
 
     card = EpflConfig().setup().table_blueprint()
-    entities = [schema.body_path("mesh"), schema.body_path("smpl"), schema.hand_mesh_path("left"), "/world/gt/coco133_xyz"]
+    meshes = [schema.body_path("mesh"), schema.hand_mesh_path("left"), schema.hand_mesh_path("right")]
+    entities = [*meshes, schema.body_path("smpl"), schema.hand_mano_path("left"), "/world/gt/coco133_xyz"]
     selected = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card) or preview.PreviewCamera(0, 0))
-    assert schema.body_path("mesh") not in selected
-    assert {schema.hand_mesh_path("left"), "/world/gt/coco133_xyz"} <= selected
+    assert not set(meshes) & selected
+    assert {schema.hand_mano_path("left"), "/world/gt/coco133_xyz"} <= selected

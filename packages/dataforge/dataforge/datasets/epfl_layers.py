@@ -1,4 +1,4 @@
-"""EPFL layer writers using shared camera, video, keypoint and mesh contracts."""
+"""EPFL layer writers using shared camera, video and keypoint contracts."""
 
 from pathlib import Path
 

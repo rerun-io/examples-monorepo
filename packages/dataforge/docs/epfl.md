@@ -3,7 +3,7 @@
 ![EPFL Smart Kitchen: the 3D kitchen with the SMPL body, the HoloLens view and nine exo views](media/datasets/epfl.webp)
 
 *`epfl__train__YH2025__2023_06_09_09_17_42` at 633 s: the kitchen in 3D with the SMPL body and MANO hands (left), the
-HoloLens view (right), the nine exo cameras (bottom). Captured before the body mesh was dropped (2026-12-08).*
+HoloLens view (right), the nine exo cameras (bottom). Captured before the body and hand meshes were dropped (2026-12-08).*
 
 ## Source
 
@@ -23,7 +23,7 @@ pixi run -e dataforge dataforge-download epfl --sequences train/YH2007/2023_10_3
 ```
 
 - Per session (key `<split>/<subject>/<session>`, 51 in total, 0.70–4.0 GB, 1.96 GB mean): `Public_release_videos/<key>/videos/*.mp4` (the ten RGB streams), `Public_release_videos/<key>/meta_data/{camera_matrix.json,timestamps.txt,holo_data_wpose.csv}`, `Public_release_pose/<key>/pose_3d/pose3d_{mano,smpl}.csv` and `Public_release_pose/<key>/annotations/*`. These are `RemoteSequence.files`: `convert` deletes them once the session is converted (`--keep-raw` keeps them). Depth videos, depth timestamps and IMU CSVs are not fetched (not ingested).
-- MANO ships in the repo (simplecv's `data/MANO_*.pkl`). Registering needs no raw file. No SMPL model is needed: EPFL logs no body mesh (see **Body mesh** below).
+- Registering needs no raw file. No SMPL or MANO model is needed: EPFL logs no meshes (see **Meshes** below).
 - A rerun skips files that already have the listed size. The Hub client downloads into `<root>/.download` (and `<video-root>/.download`), never onto the destination: an interrupted file is discarded and fetched again whole, and its stale temp file is removed on the next run. Only a copy whose size and hash match the listing (sha256 for LFS files, the git blob sha1 otherwise) is renamed into place, so a failed replacement leaves the old file intact. A mismatching copy is kept as `.download/<file>.<ns>.mismatch`; every failure of a run is reported together at the end, after the other files were fetched. `download` never deletes a raw file; `.download` is safe to delete. Measured: 2.01 GB in 44 s (46 MB/s, hashing included).
 - Overrides: `--video-root` puts (and reads) `Public_release_videos` elsewhere.
 - Conversion writes every RRD and its `<output_root>/work` scratch directory outside the protected raw NAS shares (`paths.NAS_RAW_ROOTS`) and outside both raw roots (symlink targets included), and refuses otherwise. Discovery lists only sessions whose raw files are all present and prints one line per skipped session.
@@ -46,7 +46,6 @@ Paths are relative to the session in their release tree (`Public_release_videos/
 | ❌ | Same CSV: `hololefts`, `holorights` | release row clock | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Points3D`* | Raw 26-joint HoloLens hand tracking deferred (facts §16) |
 | ✅ | `pose_3d/pose3d_mano.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, slots 91–132, shipped joints and confidence |
 | ✅ | Same CSV: `left/right_poses`, `Rh`, `Th`, `shapes` | release row clock | hand_pose | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `/world/gt/hands/<side>/mano`: temporal `poses`, `Rh`, `Th`, `shapes`; static `use_pca`, `root`, `translation_pivot`, `source` |
-| ✅ | Same parameters + simplecv MANO | release row clock | hand_mesh | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/hands/<side>/mesh`, full rate; rejected rows are empty |
 | ✅ | Same CSV: `l2_dist_left/right` | release row clock | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/hands/<side>/mano/l2_dist`; empty cells are NaN |
 | ✅ | Both pose CSVs: `rgb_frameid` | release row clock | hand_pose | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/rgb_frameid`, checked for equality and consecutiveness |
 | ✅ | `pose_3d/pose3d_smpl.csv`: `kp3ds`, `kp3ds_conf` | release row clock | hand_pose | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3DWithConfidence` (custom) | `/world/gt/coco133_xyz`, body slots 0–16 |
@@ -74,16 +73,16 @@ All ten videos run at 30 Hz. `video_time` preserves `timestamps.txt` microsecond
 
 ## Layers and entities
 
-Six files per recording: `base`, `hand_pose`, `body_pose`, `hand_mesh`, `projections`, `actions`. Only base sends the default blueprint and RecordingInfo. Base and actions publish in separate atomic recordings before the pose layers open; a later pose failure preserves those completed files. Every file shares the recording identity. Existing files are skipped unless forced. Prefix conversions use `preview-first<N>` and cannot replace full recordings.
+Five files per recording: `base`, `hand_pose`, `body_pose`, `projections`, `actions`. Only base sends the default blueprint and RecordingInfo. Base and actions publish in separate atomic recordings before the pose layers open; a later pose failure preserves those completed files. Every file shares the recording identity. Existing files are skipped unless forced. Prefix conversions use `preview-first<N>` and cannot replace full recordings.
 
 `hand_pose` is the sole owner of the combined `Points3DWithConfidence` entity. Body and hands are separate fits joined on their shipped row key, following upstream's merge. Uncovered slots 17–90 are NaN/0. No derived wrist or thumb slots are introduced. Shipped confidence is retained, including values above one and zero-confidence positions. NaN confidence becomes zero. Body residual ≥0.09 or hand residual ≥0.06, and empty/nonfinite residuals, reject that fit: its positions become NaN and confidence zero. Residuals remain independent raw Scalars; they are never used as confidence magnitudes.
 
-MANO meshes use simplecv `MANOLayerNP(use_pca=False)` with the shipped 45 finger angles, root replaced by `Rh`, and translation `Th + (R(Rh)-I) @ root_joint_template`. The SMPL parameters keep `gender="neutral (assumed)"`, after facts §16 and EasyMocap's default. Shapes remain temporal data; FK rebuilds the model when shapes change. Meshes live at `/world/gt/hands/<side>/mesh`; rejected rows have empty vertex arrays. Both large pose CSVs are streamed together once per pending layer set, in batches of 64; no full-session mesh or pose table is materialized.
+The MANO parameters (`hand_pose`, `/world/gt/hands/<side>/mano`) keep the shipped 45 finger angles, `Rh` and the origin-pivot `Th`; a MANO model with the root replaced by `Rh` needs the translation `Th + (R(Rh)-I) @ root_joint_template`. The SMPL parameters (`body_pose`, `/world/gt/body/smpl`) keep `gender="neutral (assumed)"`, after facts §16 and EasyMocap's default. Shapes remain temporal data. Both large pose CSVs are streamed together once per pending layer set, in batches of 64; no full-session pose table is materialized.
 
 Each parameter entity has one static `AnyValues` with `use_pca=False`, `root="Rh"`, `translation_pivot="origin"`, and `source="pose3d_mano.csv"` or `"pose3d_smpl.csv"`. SMPL also records `gender="neutral (assumed)"`.
 
 
-**Body mesh: not logged** (decision, 2026-12-08). The 10 Hz SMPL `body_mesh` layer made every preview card read the whole session's mesh, about 5.8 GB, to keep 15 s. TODO: convert the SMPL fit to SOMA and log it at the XLO level, as `dataforge/soma_x.py` and `dataforge/apis/soma_x.py` do for hands. `body_pose` (SMPL parameters) and the keypoints stay at 30 Hz; `hand_mesh` stays at full rate. Catalogs converted before keep their `body_mesh` layer; the table card excludes `/world/gt/body/mesh`, so a preview never reads it.
+**Meshes: not logged** (decision, 2026-12-08). The 10 Hz SMPL `body_mesh` and the full-rate MANO `hand_mesh` layers made every preview card read the whole session's meshes, about 5.8 GB, to keep 15 s. TODO: convert the SMPL body and the MANO hands to SOMA and log them at the XLO level, as `dataforge/soma_x.py` and `dataforge/apis/soma_x.py` do for hands. The parameters and the keypoints stay at 30 Hz. Catalogs converted before keep their `body_mesh` and `hand_mesh` layers; the table card excludes `/world/gt/body/mesh` and `/world/gt/hands/<side>/mesh`, so a preview never reads them.
 
 2D is projected only: the release ships no 2D keypoints. `projections` applies OpenCV's complete rational Brown–Conrady model to all nine exo cameras. It writes only `<pinhole>/coco133_uv_projected`, with derived-source properties. Missing, behind-camera and offscreen points are NaN/0; visible points keep the 3D confidence. These cameras qualify for the agreed fisheye exception because Rerun's Pinhole cannot express their distortion. No shipped `coco133_uv` is invented. Exo panes show video, the derived pixels, and the hand and body meshes; the meshes go through Rerun's pinhole despite the lens model, off by 1–4 px mid-image and up to ~30 px at the edges (decision, 2026-09-25). HoloLens is a zero-distortion pinhole and includes world geometry. All nine exo panes are accessible through tabs; the table card decodes one stream and exposes subject, split, activity, frames.
 
@@ -92,15 +91,14 @@ Fine and coarse actions use half-open intervals. Seconds map to `round(s*30)`, t
 ## Differences from simplecv
 
 1. Empty residuals reject fits, as upstream `convert2d2a.py` specifies; simplecv treats them as accepted (audit defect 1).
-2. Meshes follow the same rejection gate, clearing rejected frames instead of drawing opaque diverged fits.
-3. Every stream uses unshifted device timestamps. This fixes the PTS/rebased-label clock split and preserves skipped device ticks.
-4. `rgb_frameid` is checked and logged rather than ignored.
-5. Every row's betas are logged and used; they are not collapsed to frame zero.
-6. HoloLens missing transforms become NaN instead of carry-forward. Source drift remains visible and is recorded in provenance.
-7. All nine exo panes are available, rather than a maximum of eight.
-8. Accepted joints with shipped confidence zero retain their shipped position, as facts §8 requires; simplecv masks these positions.
+2. Every stream uses unshifted device timestamps. This fixes the PTS/rebased-label clock split and preserves skipped device ticks.
+3. `rgb_frameid` is checked and logged rather than ignored.
+4. Every row's betas are logged; they are not collapsed to frame zero.
+5. HoloLens missing transforms become NaN instead of carry-forward. Source drift remains visible and is recorded in provenance.
+6. All nine exo panes are available, rather than a maximum of eight.
+7. Accepted joints with shipped confidence zero retain their shipped position, as facts §8 requires; simplecv masks these positions.
 
-Asset tests accept `DATAFORGE_EPFL_POSE_ROOT`, `DATAFORGE_EPFL_VIDEO_ROOT` and `DATAFORGE_EPFL_PARITY_ROOT`. The first two default to the tree `dataforge-download epfl --sequences train/YH2007/2023_10_30_10_05_27` writes (`EpflConfig().root`); the parity root has no portable default: point it at a directory that holds `Public_release_pose/<session>/pose_3d/` with the MANO and SMPL pose CSVs. Tests skip when required assets are absent. `test_epfl_download.py` runs against a fake Hub; its integration test fetches one 8 KB annotation file and skips when the Hub is unreachable.
+Asset tests accept `DATAFORGE_EPFL_POSE_ROOT` and `DATAFORGE_EPFL_VIDEO_ROOT`. Both default to the tree `dataforge-download epfl --sequences train/YH2007/2023_10_30_10_05_27` writes (`EpflConfig().root`). Tests skip when required assets are absent. `test_epfl_download.py` runs against a fake Hub; its integration test fetches one 8 KB annotation file and skips when the Hub is unreachable.
 
 The XLSX reader supports only the release's single-sheet layout with inline strings and numeric cells. It rejects shared strings, formulas, other cell types, and additional worksheets.
 
@@ -147,7 +145,6 @@ Read with `dataforge.timing.load_records(path, ConvertRecord)`; registration use
 ## Known gaps
 
 - Soft speed gate not met; the causes and levers are under "Timing".
-- Meshes in the exo panes go through Rerun's pinhole, 1–4 px off mid-image and up to
-  ~30 px at the edges. No body mesh (TODO: SOMA at XLO).
+- No body or hand mesh (TODO: SOMA at XLO).
 - HoloLens overlay drift is a source limitation.
 - Not ingested yet: depth, IMU, gaze, raw HoloLens hand tracking, audio.

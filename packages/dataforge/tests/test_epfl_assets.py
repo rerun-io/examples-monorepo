@@ -18,7 +18,6 @@ KEY = "train/YH2007/2023_10_30_10_05_27"
 # Defaults: the tree `dataforge-download epfl --sequences <KEY>` lays out.
 POSE_ROOT: Path = Path(os.environ.get("DATAFORGE_EPFL_POSE_ROOT", str(EpflConfig().root)))
 VIDEO_ROOT: Path = Path(os.environ.get("DATAFORGE_EPFL_VIDEO_ROOT", str(POSE_ROOT)))
-PARITY_ROOT: Path = Path(os.environ.get("DATAFORGE_EPFL_PARITY_ROOT", "/home/pablo/exoego-data/epfl/simplecv_root"))
 
 
 @pytest.mark.integration
@@ -36,16 +35,12 @@ def test_real_session_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         raw_asset("EPFL asset", video / "meta_data" / name)
     for name in ("actions_annotations.xlsx", "activity_annotations.json"):
         raw_asset("EPFL asset", pose / "annotations" / name)
-    import simplecv
-
-    for side in ("LEFT", "RIGHT"):
-        raw_asset("EPFL asset", Path(simplecv.__file__).parent / "data" / f"MANO_{side}.pkl")
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path))
     dataset = config.setup()
     identity, source = dataset.discover()[0]
     dataset.convert(identity, source, force=True)
     targets = dataset.targets(identity)
-    assert set(targets) == {"base", "hand_pose", "body_pose", "hand_mesh", "actions", "projections"}
+    assert set(targets) == {"base", "hand_pose", "body_pose", "actions", "projections"}
     for path in targets.values():
         assert path.stat().st_size > 0
     base = read_chunks(targets["base"])
@@ -54,12 +49,6 @@ def test_real_session_all_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     joints = [chunk for chunk in read_chunks(targets["hand_pose"]) if str(chunk.entity_path) == "/world/gt/coco133_xyz" and not chunk.is_static]
     assert sum(chunk.num_rows for chunk in joints) == 60
     assert not any(str(chunk.entity_path) == "/world/gt/coco133_xyz" for chunk in read_chunks(targets["body_pose"]))
-    left = [chunk for chunk in read_chunks(targets["hand_mesh"]) if str(chunk.entity_path) == "/world/gt/hands/left/mesh" and not chunk.is_static]
-    assert sum(chunk.num_rows for chunk in left) == 60
-    # Topology rides on the vertex chunks, never as a static triangle list.
-    chunks = [chunk for chunk in read_chunks(targets["hand_mesh"]) if str(chunk.entity_path) == "/world/gt/hands/left/mesh"]
-    assert not any(chunk.is_static and "Mesh3D:triangle_indices" in chunk.to_record_batch().schema.names for chunk in chunks)
-    assert any(not chunk.is_static and "Mesh3D:triangle_indices" in chunk.to_record_batch().schema.names for chunk in chunks)
 
 
 @pytest.mark.golden
@@ -139,33 +128,3 @@ def test_simplecv_parity_on_matching_source_rows() -> None:
         f"empty-residual differences={empty_residual_joints}, shipped-zero-confidence differences={zero_confidence_joints}, "
         f"unexplained=0, max position error={max_position_error:.9g} m, max confidence error={max_confidence_error:.9g}"
     )
-
-
-@pytest.mark.golden
-def test_mano_fk_matches_shipped_joints_band() -> None:
-    import simplecv
-
-    from dataforge.datasets.epfl_mesh import MeshWriter, corrected_translation, hand_side
-    from dataforge.datasets.epfl_source import pose_batches
-
-    root = PARITY_ROOT / "Public_release_pose" / KEY / "pose_3d"
-    for model in ("mano", "smpl"):
-        raw_asset("EPFL asset", root / f"pose3d_{model}.csv")
-    for side in ("LEFT", "RIGHT"):
-        raw_asset("EPFL asset", Path(simplecv.__file__).parent / "data" / f"MANO_{side}.pkl")
-    rows = next(pose_batches(root, 60, total=67_890))
-    writer = MeshWriter()
-    distances = []
-    for spec in FITS[:2]:
-        for row in rows:
-            fit = getattr(row, spec.name)
-            if not fit.accepted:
-                continue
-            model = writer.hand_model(hand_side(spec), fit.parameters.shapes)
-            pose = fit.parameters.poses[None].copy()
-            pose[:, :3] = fit.parameters.Rh
-            joints = model(pose, corrected_translation([fit], model.root_trans.reshape(3)))[1][0]
-            distances.extend(np.linalg.norm(joints - row.positions[spec.coco], axis=1).tolist())
-    assert distances
-    assert np.median(distances) <= 0.003
-    assert max(distances) <= 0.01
