@@ -25,7 +25,8 @@ WORLD_CHILD: re.Pattern[str] = re.compile(r"^/world/(rig_\d+|gt|pred|runs)(/|$)"
 """§3: /world holds the rigs, ground truth, predictions and run paths."""
 INDEXED: re.Pattern[str] = re.compile(r"(?:^|/)(?:rig|cam|imu|mag|audio|person)_(\d+)(?=/|$)")
 PINHOLE: re.Pattern[str] = re.compile(r"^/world/rig_\d+/cam_\d+/pinhole(?=/|$)")
-"""A camera's pinhole node; anything under it (video, keypoints, depth) needs the node's static Pinhole, unless the camera states its calibration source."""
+"""A camera's pinhole node; anything under it (video, keypoints, depth) needs the node's static Pinhole, unless the camera states its calibration source.
+Any static Pinhole component counts (a focus-breathing camera logs only ``image_plane_distance`` static and K with the resolution per frame, §6.2)."""
 CALIBRATION_SOURCE: str = "calibration_source"
 """Camera-node AnyValue naming where its calibration came from; its presence excuses a missing Pinhole (§6.2: calibrated cameras only)."""
 RIG_PREFIX: re.Pattern[str] = re.compile(r"^/world/rig_\d+(?=/|$)")
@@ -92,6 +93,10 @@ def check_segment(layers: Mapping[str, Path]) -> list[Violation]:
         stated: bool = any(c.component == CALIBRATION_SOURCE for c in entities.get(camera, []))
         if not stated and not any(c.archetype == "Pinhole" and c.static for c in entities.get(pinhole, [])):
             violations.append(Violation("pinhole", f"{pinhole} has no static Pinhole"))
+        # A calibrated camera projects: it needs K as well as a size, static or per frame (§6.2).
+        logged: set[str] = {c.component for c in entities.get(pinhole, []) if c.archetype == "Pinhole"}
+        if not stated and logged and (missing := sorted({"Pinhole:image_from_camera", "Pinhole:resolution"} - logged)):
+            violations.append(Violation("pinhole", f"{pinhole} has no {', '.join(missing)}"))
     for entity, entity_columns in sorted(entities.items()):
         if not TOP_LEVEL.match(entity):
             violations.append(Violation("top", entity))

@@ -7,7 +7,7 @@ the ``video_time`` timeline and optional ``FRAME_INDEX`` sequence timeline, worl
 emitter of the IMU section (§8) and of the magnetometer section (§9), whose
 ``.../mag_MM/{field,heading}`` is the same peer-sensor shape, and of §5's
 surveyed control points (``/world/gt/control_points`` with per-camera
-``.../pinhole/cp_uv`` detections).
+``.../pinhole/cp_uv`` detections), and of §17's 3D boxes (``/world/gt/boxes``).
 """
 
 from __future__ import annotations
@@ -158,6 +158,16 @@ def heading_path(rig: int, mag: int) -> str:
 def control_points_path() -> str:
     """``/world/gt/control_points`` — a sequence's surveyed points, in the world frame."""
     return "/world/gt/control_points"
+
+
+def env_mesh_path() -> str:
+    """§5: ``/world/gt/env_mesh`` — the source's static environment mesh, in the world frame."""
+    return "/world/gt/env_mesh"
+
+
+def boxes3d_path() -> str:
+    """§17: ``/world/gt/boxes`` — every shipped 3D box of the scene in one Boxes3D."""
+    return "/world/gt/boxes"
 
 
 def cp_uv_path(rig: int, cam: int) -> str:
