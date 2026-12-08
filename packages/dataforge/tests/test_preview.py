@@ -48,17 +48,25 @@ def test_the_camera_is_the_reference_of_the_ego_rig_else_of_rig_0_and_rgb_beats_
         preview.choose_camera({}, {}, {(1, 0)})
 
 
-def test_a_square_camera_is_fitted_into_the_preview_frame_and_padded() -> None:
-    image: preview.ImageMap = preview.ImageMap.fit(512.0, 512.0)
-    assert (image.fitted, image.offset) == ((270, 270), (105, 0))
+def test_a_camera_keeps_its_own_aspect_in_the_preview_and_its_frustum_its_field_of_view() -> None:
+    """The preview image is the source fitted inside PREVIEW_SIZE, unpadded: a 480x270 frame around a portrait camera drew
+    its frustum in the card at 94 degrees across instead of 48, most of its image plane black padding (ARKitScenes
+    44796691, 2026-12-07). Expected values: the source K of 44796691's wide camera scaled by 270 / 1920 by hand."""
+    portrait: preview.ImageMap = preview.ImageMap.fit(1440.0, 1920.0)
+    assert portrait.size == (202, 270)
     pinhole: Chunk = Chunk.from_columns(
         "/cam",
         indexes=[],
-        columns=rr.Pinhole.columns(image_from_camera=[np.array([[512.0, 0, 256], [0, 512, 256], [0, 0, 1]])], resolution=[[512, 512]]),
+        columns=rr.Pinhole.columns(image_from_camera=[np.array([[1597.89, 0, 697.16], [0, 1597.89, 952.0], [0, 0, 1]])], resolution=[[1440, 1920]]),
     )
-    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), image)
-    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([270, 0, 0, 0, 270, 0, 240, 135, 1])
-    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [480.0, 270.0]
+    batch: pa.RecordBatch = preview.scale_pinhole(pinhole.to_record_batch(), portrait)
+    assert batch.column("Pinhole:image_from_camera").flatten().flatten().to_pylist() == pytest.approx([224.703, 0, 0, 0, 224.703, 0, 98.038, 133.875, 1], abs=1e-3)
+    assert batch.column("Pinhole:resolution").flatten().flatten().to_pylist() == [202.0, 270.0]
+    assert preview.ImageMap.fit(512.0, 512.0).size == (270, 270)
+    assert preview.ImageMap.fit(1920.0, 1080.0).size == (480, 270)
+    keypoints: Chunk = Chunk.from_columns("/cam/kp", indexes=[], columns=rr.Points2D.columns(positions=[[1440.0, 1920.0]], radii=[8.0]))
+    scaled: pa.RecordBatch = preview.scale_points_2d(keypoints.to_record_batch(), portrait)
+    assert scaled.column("Points2D:positions").flatten().flatten().to_pylist() == pytest.approx([202.5, 270.0])
 
 
 def card() -> rrb.Blueprint:
@@ -82,6 +90,23 @@ def test_the_card_moves_under_preview_and_its_pane_plays_the_preview_video() -> 
     assert str(pane.origin) == preview.PINHOLE
     assert pane.contents == [f"{preview.PINHOLE}/keypoints", "/preview/world/hands", f"+ {preview.VIDEO}"], "the source video is not on the card"
     assert str(blueprint_views(card())[0].origin) == "/world/rig_00", "the dataset's own card is untouched"
+
+
+def test_a_3d_override_of_the_pane_camera_lands_on_the_frustum_that_plays_the_preview_video() -> None:
+    """The card's 3D view draws the pane camera's frustum with the video on it; in the preview that video is on the preview
+    pinhole, so an override of the source pinhole (a larger image plane) must follow it there."""
+    plane: rr.Pinhole = rr.Pinhole.from_fields(image_plane_distance=0.5)
+    rig_card: rrb.Blueprint = blueprints.table_blueprint(
+        1,
+        rig=0,
+        run_source="gt",
+        chase=blueprints.ChaseEye(world_up="+z", distance_m=3.0),
+        front_pane=blueprints.camera_view("cam0", 0, 0),
+        overrides={schema.pinhole_path(0, 0): plane, "/world/gt/boxes": rr.Boxes3D.from_fields(fill_mode="solid")},
+    )
+    scene, _ = blueprint_views(preview.preview_card(rig_card))
+    assert scene.visualizer_overrides[preview.PINHOLE] is plane
+    assert "/preview/world/gt/boxes" in scene.visualizer_overrides, "other overrides move under /preview as before"
 
 
 def test_a_chase_card_tracks_the_preview_trail_and_keeps_a_valid_eye() -> None:
@@ -125,6 +150,69 @@ def test_the_window_rows_move_to_preview_time_and_frames_follow_their_entities()
     assert batch_of(preview.copy_window(static, "/preview/world/object", 0, FRAME_NS)).num_rows == 1, "static rows stay static"
 
 
+def grid_mesh(side: int) -> preview.Mesh:
+    """A flat ``side`` x ``side`` vertex grid over the unit square at z = 0.5, two triangles per cell, vertex red alternating
+    0 / 200 like a checkerboard (mean 100)."""
+    u, v = np.meshgrid(np.linspace(0.0, 1.0, side), np.linspace(0.0, 1.0, side), indexing="ij")
+    positions: np.ndarray = np.stack([u.ravel(), v.ravel(), np.full(side * side, 0.5)], axis=1).astype(np.float32)
+    corner: np.ndarray = (np.arange(side - 1)[:, None] * side + np.arange(side - 1)[None, :]).ravel()
+    triangles: np.ndarray = np.concatenate(
+        [np.stack([corner, corner + side, corner + 1], axis=1), np.stack([corner + 1, corner + side, corner + side + 1], axis=1)]
+    ).astype(np.uint32)
+    red: np.ndarray = np.where((np.arange(side)[:, None] + np.arange(side)[None, :]).ravel() % 2 == 0, 0, 200)
+    colors: np.ndarray = np.stack([red, np.full_like(red, 50), np.zeros_like(red), np.full_like(red, 255)], axis=1).astype(np.uint8)
+    return preview.Mesh(positions, triangles, colors)
+
+
+def test_a_mesh_over_budget_is_decimated_to_just_under_it_with_its_colours_averaged() -> None:
+    full: preview.Mesh = grid_mesh(201)  # 80,000 triangles
+    small: preview.Mesh = preview.decimate_mesh(full, max_triangles=2_000)
+    assert 1_000 <= len(small.triangles) <= 2_000, "near the budget, not far below it"
+    assert small.colors is not None
+    assert np.abs(small.colors[:, 0].astype(np.int64) - 100).max() <= 25, "each vertex is the mean of a checkerboard cell"
+    assert (small.colors[:, 1:] == [50, 0, 255]).all(), "a constant channel stays constant"
+    assert np.allclose(small.positions[:, 2], 0.5), "averaged vertices stay on the plane"
+    assert np.allclose(small.positions.min(axis=0), [0.0, 0.0, 0.5], atol=0.05) and np.allclose(small.positions.max(axis=0), [1.0, 1.0, 0.5], atol=0.05)
+
+
+def test_a_decimated_mesh_has_no_degenerate_duplicate_or_dangling_parts() -> None:
+    small: preview.Mesh = preview.decimate_mesh(grid_mesh(101), max_triangles=500)
+    corners: np.ndarray = np.sort(small.triangles, axis=1)
+    assert ((corners[:, 0] != corners[:, 1]) & (corners[:, 1] != corners[:, 2])).all(), "no triangle collapsed onto an edge or a point"
+    assert len(np.unique(corners, axis=0)) == len(corners), "no triangle twice"
+    assert set(np.unique(small.triangles).tolist()) == set(range(len(small.positions))), "every vertex is used, every index valid"
+
+
+def test_a_mesh_within_budget_is_kept_as_it_is() -> None:
+    full: preview.Mesh = grid_mesh(11)
+    assert preview.decimate_mesh(full, max_triangles=200) is full
+
+
+def mesh_chunk(path: str, mesh: preview.Mesh) -> Chunk:
+    """``mesh`` as one static Mesh3D row, as a dataset logs its environment mesh."""
+    assert mesh.colors is not None
+    return Chunk.from_columns(
+        path,
+        indexes=[],
+        columns=[
+            *rr.Mesh3D.columns(vertex_positions=mesh.positions, vertex_colors=mesh.colors).partition([len(mesh.positions)]),
+            *rr.Mesh3D.columns(triangle_indices=mesh.triangles).partition([len(mesh.triangles)]),
+            *rr.Mesh3D.columns(face_rendering=[rr.components.MeshFaceRendering.Front]),
+        ],
+    )
+
+
+def test_a_large_static_mesh_chunk_is_replaced_by_its_decimation_and_a_small_one_is_not() -> None:
+    small: Chunk = mesh_chunk("/world/object", grid_mesh(11))
+    assert preview.decimated_chunk(small) is small
+    grid: preview.Mesh = grid_mesh(201)
+    teal: preview.Mesh = preview.Mesh(grid.positions, grid.triangles, np.tile(np.array([10, 50, 200, 255], np.uint8), (len(grid.positions), 1)))
+    batch: pa.RecordBatch = preview.decimated_chunk(mesh_chunk("/world/env", teal)).to_record_batch()
+    assert len(batch.column("Mesh3D:triangle_indices").flatten()) <= preview.MESH_TRIANGLES
+    assert set(batch.column("Mesh3D:vertex_colors").flatten().to_pylist()) == {0x0A32C8FF}, "colours stay packed as 0xRRGGBBAA"
+    assert batch.column("Mesh3D:face_rendering").to_pylist() == mesh_chunk("/world/env", grid_mesh(3)).to_record_batch().column("Mesh3D:face_rendering").to_pylist()
+
+
 SAMPLES: int = 40
 """Source frames, 4 s at 10 fps; H.264 with a keyframe every 7."""
 
@@ -162,6 +250,8 @@ def write_segment(path: Path, tmp_path: Path) -> None:
             schema.rig_path(1), indexes=[times(SAMPLES)], columns=rr.Transform3D.columns(translation=np.tile([0.0, 0.0, 1.0], (SAMPLES, 1)))
         )
         recording.send_columns("/world/hands", indexes=[times(SAMPLES)], columns=rr.Points3D.columns(positions=np.ones((SAMPLES, 3), np.float32)))
+        env: preview.Mesh = grid_mesh(201)
+        recording.log("/world/env", rr.Mesh3D(vertex_positions=env.positions, triangle_indices=env.triangles, vertex_colors=env.colors), static=True)
         recording.send_columns(
             f"{schema.pinhole_path(1, 1)}/keypoints",
             indexes=[times(SAMPLES)],
@@ -190,6 +280,8 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     assert all(path.startswith("/preview") or path == "/__properties/preview" for path in paths)
     assert {preview.VIDEO, f"{preview.PINHOLE}/keypoints", "/preview/world/rig_01", "/preview/world/hands"} <= paths
     assert {name for chunk in chunks for name in chunk.timeline_names} == {schema.PREVIEW_TIMELINE}, "only the window, on its own timeline"
+    (env,) = [c.to_record_batch() for c in chunks if str(c.entity_path) == "/preview/world/env"]
+    assert len(env.column("Mesh3D:triangle_indices").flatten()) <= preview.MESH_TRIANGLES < 80_000, "the environment mesh is decimated"
     pinhole: pa.RecordBatch = next(
         c.to_record_batch() for c in chunks if str(c.entity_path) == preview.PINHOLE and "Pinhole:resolution" in c.to_record_batch().schema.names
     )

@@ -46,6 +46,7 @@ ignore_names = [
     "PROMPTDA_MESH",
     "SPLATS",
     "DEPTH_SPLAT_WIDE",
+    "NORMALS_SPLAT_WIDE",
     "DEPTH_SPLAT_ULTRAWIDE",
     "RGB_SPLAT_ULTRAWIDE_RECT",
     "NORMALS_SPLAT_ULTRAWIDE_RECT",
@@ -64,12 +65,13 @@ ignore_names = [
     "CONFIDENCE",
     "DEPTH",
     "VIDEO_ULTRAWIDE",
-    "ENV_MESH",
-    "GT_BOXES",
-    "IMU",
     "LOW",
     "MEDIUM",
     "HIGH",
+    "DEPTH_METER",
+    "DEPTH_RANGE_CODES",
+    "DEPTH_QP",
+    "DEPTH_CHUNK_FRAMES",
 ]
 
 [tool.pytest.ini_options]

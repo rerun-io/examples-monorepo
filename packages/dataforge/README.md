@@ -410,6 +410,15 @@ manifest (sha256-checked, kept as shipped); `convert` writes base, pose, project
 own `dataforge-soma-x` environment) poses GSI's MANO and fits SOMA-X hands to it, written as the `hand_mesh` layer at
 XLO in EgoHand's look, with each frame's fit and joint errors.
 
+`dataforge-ingest` runs all four as one overlapped pipeline per episode (raw episodes in RAM only, layers published to
+`DATAFORGE_OUTPUT_ROOT` once, registration in batches); it is the recommended path:
+
+```bash
+pixi run -e dataforge-soma-x --frozen dataforge-ingest --catalog-url <url> gsi-robocap --episodes-file <ids.txt>   # or --sequences <episode_id> ...
+```
+
+The four steps, for a raw tree you keep or one step on its own:
+
 ```bash
 R="$HOME/datasets/robocap-10k"
 pixi run -e dataforge --frozen dataforge-download gsi-robocap --root "$R" --sequences <episode_id> ...
@@ -418,7 +427,10 @@ pixi run -e dataforge-soma-x --frozen dataforge-soma-x --dataset gsi-robocap --s
 pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-robocap --root "$R"
 ```
 
-GSI's MANO encoding, the fit, the errors and the layers are in [docs/gsi-robocap.md](docs/gsi-robocap.md).
+On 100 episodes `dataforge-ingest` takes 26.3 s against 74.8 s for the four steps (2.84x, medians of three alternating
+runs, every run verified). The timing and verification harness lives on the unmerged branch `dataforge/e2e-bench` (closed
+PR #976). GSI's MANO encoding, the fit, the errors, the layers and the timing are in
+[docs/gsi-robocap.md](docs/gsi-robocap.md).
 
 ### SLAM benchmarks through VSLAM-LAB (vslam-lab)
 

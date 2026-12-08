@@ -1,4 +1,4 @@
-"""ARKitScenes (Apple, 2021): iPad Pro room captures -> a base, a depth and a gt layer per capture.
+"""ARKitScenes (Apple, 2021): iPad Pro room captures -> base, video_wide, video_ultrawide, depth and gt layers per capture.
 
 The raw release is per-capture folders on Apple's CDN (``arkitscenes_cdn``): ``<video_id>.mov`` holds both videos (wide
 1920x1440 at 60 Hz, ultrawide 640x480) and every timed-metadata stream (clocks, calibration, poses, IMU); beside it
@@ -6,7 +6,9 @@ ship the 256x192 ARKit depth and confidence PNGs, per-frame intrinsics, the 10 H
 3DOD box annotations. Moved from ``packages/arkitscenes-download`` (its ingest), entity paths now exoego:v2:
 
 * ``base``: the rig (``world_T_rig`` at the wide video's 60 Hz), the wide and ultrawide cameras (per-frame K, exoego §6.2,
-  and per-frame Brown-Conrady fit of Apple's lens polynomial), their AV1 videos, the IMU and the capture properties.
+  and per-frame Brown-Conrady fit of Apple's lens polynomial), the IMU and the capture properties.
+* ``video_wide``, ``video_ultrawide``: each camera's AV1 video at its ``pinhole/video`` path. Video is most of the bytes
+  and rarely changes, so rewrites of the base's metadata don't move it.
 * ``depth``: the ARKit depth camera ``cam_02`` (exoego §4 ``kind = "depth"``): depth as a 10-bit ``DepthVideoStream``
   and confidence as a ``SegmentationImage``.
 * ``gt``: the ARKit mesh (``/world/gt/env_mesh``) and the 3DOD boxes (``/world/gt/boxes``, exoego §17).
@@ -35,10 +37,21 @@ from dataforge.datasets.arkitscenes_cdn import (
     load_metadata,
     plan_video_downloads,
 )
-from dataforge.datasets.arkitscenes_layers import write_base, write_depth, write_gt
+from dataforge.datasets.arkitscenes_layers import (
+    ULTRAWIDE,
+    VIDEO_LAYERS,
+    WIDE,
+    CaptureVideos,
+    transcode_videos,
+    write_base,
+    write_depth,
+    write_gt,
+    write_video,
+)
 from dataforge.datasets.arkitscenes_source import Capture, read_capture
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
 from dataforge.identity import SequenceIdentity
+from dataforge.video_encoding import work_dir
 
 FOLDS: tuple[str, ...] = ("Training", "Validation")
 """The release's split folders under the raw root."""
@@ -83,9 +96,9 @@ class ArkitscenesConfig(DataforgeDatasetConfig):
 
 
 class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
-    """Converts ARKitScenes captures into a base, a depth and a gt layer each."""
+    """Converts ARKitScenes captures into a base, two video, a depth and a gt layer each."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.DEPTH_LAYER, paths.GT_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, VIDEO_LAYERS[WIDE], VIDEO_LAYERS[ULTRAWIDE], paths.DEPTH_LAYER, paths.GT_LAYER)
     trail_rigs: ClassVar[tuple[int, ...]] = (0,)
     """The iPad: its head trail comes from ``dataforge-trail``."""
     download_selects = True
@@ -160,7 +173,12 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
             paths.DEPTH_LAYER: lambda recording: write_depth(recording, capture),
             paths.GT_LAYER: lambda recording: write_gt(recording, capture),
         }
-        self.write_layers(identity, targets, pending, writers, base_blueprint=capture_layout(portrait=capture.portrait))
+        with work_dir("arkitscenes-") as work:
+            if set(VIDEO_LAYERS.values()) & set(pending):  # only the video layers need the transcode
+                videos: CaptureVideos = transcode_videos(capture, work, self.timer)
+                writers[VIDEO_LAYERS[WIDE]] = lambda recording: write_video(recording, capture, videos, WIDE)
+                writers[VIDEO_LAYERS[ULTRAWIDE]] = lambda recording: write_video(recording, capture, videos, ULTRAWIDE)
+            self.write_layers(identity, targets, pending, writers, base_blueprint=capture_layout(portrait=capture.portrait))
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
@@ -170,7 +188,7 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         return capture_layout(portrait=None)
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """Card: the trail and boxes beside the wide video."""
+        """Card: the decimated mesh, the trail, the boxes and the wide camera's frustum beside the wide video (``card``)."""
         return card()
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:

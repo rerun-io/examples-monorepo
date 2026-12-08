@@ -64,10 +64,12 @@ def atomic_write(target: Path, *, exclusive: bool = False) -> Iterator[Path]:
         temp_path.chmod(0o644)  # mkstemp temps are 0600; NFS mounts and the catalog server need world-readable files
         if exclusive:
             os.link(temp_path, target)  # unlike os.replace, refuses a target that appeared since entry
+            temp_path.unlink()
         else:
-            os.replace(temp_path, target)
-    finally:
+            os.replace(temp_path, target)  # the temp name is gone: no unlink (on NFS, one round trip less per file)
+    except BaseException:
         temp_path.unlink(missing_ok=True)
+        raise
 
 
 @contextmanager
@@ -95,24 +97,32 @@ def atomic_recording(
             stacks onto, and its ``RecordingInfo`` would replace the base's when it registers (module docstring).
             Explicit ``send_property`` calls land either way.
         optimize: Compact column batches for object-store publication. Only use on layers whose full payload fits
-            in memory; mesh layers keep their lazy-loading boundaries.
+            in memory; mesh layers keep their lazy-loading boundaries. The recording is first saved to a local temp
+            file (``tempfile``'s directory, ``TMPDIR``), not beside ``target``, so a network target is written once.
         exclusive: Never replace ``target`` (``atomic_write(exclusive=True)``).
     """
     # The recording stream is the inner context on purpose: it flushes and closes before atomic_write reaches its os.replace.
     with atomic_write(target, exclusive=exclusive) as temp_path:
-        with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
-            recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
-            yield recording
-        if optimize:
-            # Work on the unpublished artifact; a failed optimization must leave the old target intact.
-            with atomic_write(temp_path) as optimized:
-                store: rrc.ChunkStore = rrc.RrdReader(temp_path).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE)
-                if default_blueprint is None:
-                    store.write_rrd(optimized, application_id=application_id, recording_id=recording_id)
-                else:  # write_rrd carries no blueprint: the optimized file must keep the layout it was given
-                    with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
-                        rewrite.save(optimized, default_blueprint=default_blueprint, write_footer=True)
-                        rewrite.send_chunks(store)
+        if not optimize:
+            with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
+                recording.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
+                yield recording
+            return
+        # Rerun 0.44 reads chunks back only from a file path (no reader of rrd bytes, no chunk sink), so the unoptimized
+        # recording goes to a local temp file; beside an NFS target it cost a write, a read-back and a second write.
+        with tempfile.TemporaryDirectory(prefix="atomic-recording-") as scratch:
+            unoptimized: Path = Path(scratch) / target.name
+            with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=send_properties) as recording:
+                recording.save(unoptimized, default_blueprint=default_blueprint, write_footer=True)
+                yield recording
+            store: rrc.ChunkStore = rrc.RrdReader(unoptimized).stream().collect(optimize=rrc.OptimizationProfile.OBJECT_STORE)
+        # A failed optimization raises before atomic_write publishes: the old target stays intact.
+        if default_blueprint is None:
+            store.write_rrd(temp_path, application_id=application_id, recording_id=recording_id)
+        else:  # write_rrd carries no blueprint: the optimized file must keep the layout it was given
+            with rr.RecordingStream(application_id=application_id, recording_id=recording_id, send_properties=False) as rewrite:
+                rewrite.save(temp_path, default_blueprint=default_blueprint, write_footer=True)
+                rewrite.send_chunks(store)
 
 
 def ensure_dataset(client: CatalogClient, name: str) -> DatasetEntry:

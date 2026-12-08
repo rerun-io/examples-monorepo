@@ -279,9 +279,12 @@ def local_raw(raw: Path, data: bytes) -> Path:
 
 def test_download_fetches_the_manifest_and_only_the_named_episode_verified_and_world_readable(bucket: PublicBucket, tmp_path: Path) -> None:
     GsiRobocapConfig(root=tmp_path / "raw", url=bucket.url, sequences=(EPISODE,)).setup().download()
-    GsiRobocapConfig(root=tmp_path / "raw", url=bucket.url, sequences=(EPISODE,)).setup().download()
+    served: list[str] = list(bucket.served)  # this server ignores Range: the episode's ranged GET gets a 200, then one plain GET
+    (tmp_path / "episodes.txt").write_text(f"{EPISODE}\n")
+    GsiRobocapConfig(root=tmp_path / "raw", url=bucket.url, episodes_file=tmp_path / "episodes.txt").setup().download()  # the same episode, by file
 
-    assert bucket.served == ["RoboCap-10k/manifest.parquet", f"RoboCap-10k/episodes/{EPISODE}.rrd"], "a verified file is not fetched again"
+    assert bucket.served == served, "a verified file is not fetched again"
+    assert set(served) == {"RoboCap-10k/manifest.parquet", f"RoboCap-10k/episodes/{EPISODE}.rrd"}
     episode: Path = tmp_path / f"raw/episodes/{EPISODE}.rrd"
     assert episode.read_bytes() == (bucket.root / f"RoboCap-10k/episodes/{EPISODE}.rrd").read_bytes()
     assert {episode.stat().st_mode & 0o777, (tmp_path / "raw/manifest.parquet").stat().st_mode & 0o777} == {0o644}
@@ -387,6 +390,10 @@ def test_a_manifest_row_that_does_not_name_an_rrd_is_refused_naming_the_episode(
         assert [row.episode_id for row in manifest_rows(manifest, ["ep_a"])] == ["ep_a"], "only the selected rows are decoded"
         with pytest.raises(ValueError, match=f"the row of {name} does not decode"):
             manifest_rows(manifest, None)
+    for name in ("../ep_b", "/tmp/ep_b", "ep_*", "ep_b/x", ".ep_b", ""):  # the id names files and a cleanup glob: one literal name only
+        pq.write_table(pa.table({column: [row[column] for row in (good, {**good, "episode_id": name})] for column in MANIFEST_COLUMNS}), manifest)
+        with pytest.raises(ValueError, match="is not a GSI episode id"):
+            manifest_rows(manifest, None)
 
 
 def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per_episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,6 +411,21 @@ def test_convert_in_worker_processes_writes_the_layers_and_one_timing_record_per
     assert list(raw.iterdir()) == [], "the converted episode and its manifest are deleted (raw_files)"
     [record] = load_records(tmp_path / "out/timing/convert.jsonl", ConvertRecord)
     assert record.error is None and record.recording_id == f"gsi-robocap__{EPISODE}" and record.stage_s["write:base"] > 0
+
+
+def test_discover_reads_the_manifest_once_and_convert_never_reopens_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each discovered episode carries its manifest row, so convert (a worker process, with ``--processes``) needs no manifest."""
+    raw: Path = local_raw(tmp_path / "raw", episode_rrd())
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    dataset = GsiRobocapConfig(root=raw, sequences=(EPISODE,)).setup()
+    [(identity, source)] = dataset.discover()
+    (raw / "manifest.parquet").unlink()
+    dataset.convert(identity, source, force=False)
+    assert recording_properties(read_back(dataset.targets(identity)["base"]), "capture")["category"] == "Picks up a cup."
+    (raw / f"episodes/{EPISODE}.rrd").rename(raw / "episodes/ep_unlisted.rrd")
+    local_raw(tmp_path / "listed", episode_rrd()).joinpath("manifest.parquet").rename(raw / "manifest.parquet")
+    with pytest.raises(ValueError, match=r"no row for the downloaded episode\(s\) \['ep_unlisted'\]"):
+        GsiRobocapConfig(root=raw).setup().discover()
 
 
 def test_the_base_video_keeps_every_sample_and_flags_only_the_keyframes(
@@ -512,6 +534,32 @@ def test_a_slam_dropout_hides_the_rig_and_the_world_hands_for_that_frame(tmp_pat
     assert np.isnan(np.asarray(rows(pose, schema.coco133_xyz_path(), ":positions")[1], dtype=np.float32)).all(), "no world position without a pose"
     pixels = np.asarray(rows(read_back(targets["projections"]), schema.coco133_uv_projected_path(0, 0), ":positions")[1], dtype=np.float32)
     assert np.isfinite(pixels[91:133]).all(), "projections need no SLAM: the hands are in GSI's rig frame"
+
+
+def test_an_episode_without_a_footer_converts_to_the_same_layers_through_full_streams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GSI's rrds have a footer, so convert loads only the chunks each read keeps; a legacy rrd without one takes the full-stream
+    fallback (``episode_streams``) and gives the same layers."""
+    from dataforge.apis.compare_layers import compare_layers
+
+    footered: Path = tmp_path / "footered.rrd"
+    footered.write_bytes(episode_rrd())
+    legacy: Path = tmp_path / "legacy.rrd"
+    with rr.RecordingStream("gsi-oss-six-view", recording_id=EPISODE, send_properties=False) as recording:
+        recording.save(legacy, write_footer=False)
+        recording.send_chunks(rrc.RrdReader(footered).stream())
+    with pytest.raises(RuntimeError, match="without footer"):
+        rrc.RrdReader(legacy).store()
+    targets: dict[str, dict[str, Path]] = {}
+    for name, rrd in (("footered", footered), ("legacy", legacy)):
+        monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / name / "out"))
+        dataset = GsiRobocapConfig(root=local_raw(tmp_path / name / "raw", rrd.read_bytes()), sequences=(EPISODE,)).setup()
+        [(identity, source)] = dataset.discover()
+        dataset.convert(identity, source, force=False)
+        targets[name] = dataset.targets(identity)
+    for layer in ("base", "pose", "projections", "actions"):
+        run_fields: list[tuple[str, str]] = [(f"/__properties/run_{layer}", field) for field in ("started_at", "wall_s", "process_peak_rss_mb", "environment", "config")]
+        other_bytes: list[tuple[str, str]] = [("/__properties/capture", "rrd_sha256")]  # the two files' own hashes
+        assert compare_layers(targets["footered"][layer], targets["legacy"][layer], ignore=run_fields + other_bytes).mismatches == [], layer
 
 
 @pytest.mark.parametrize("frames", [[0, 1, 2], [0, None, 2]])

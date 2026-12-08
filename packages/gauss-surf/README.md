@@ -12,7 +12,7 @@ Uses [Rerun](https://rerun.io/) for data loading and visualization and
 writes to catalog layers stacked on the dataforge `arkitscenes` dataset
 ([`packages/dataforge/docs/arkitscenes.md`](../dataforge/docs/arkitscenes.md); segments `arkitscenes__<video_id>`)
 and the [`prompt-da`](../prompt-da) package's `promptda` layer. Layouts come from that dataset: `dataforge-register
-arkitscenes` publishes the named blueprint "dataforge-arkitscenes with gauss-surf" (splats, video, PromptDA kept out);
+arkitscenes` publishes the named blueprint "with gauss-surf" (splats, video, PromptDA kept out);
 gauss-surf registers no blueprints of its own.
 
 <p align="center">

@@ -17,7 +17,6 @@ import numpy as np
 import rerun as rr
 from jaxtyping import Float64, Int64
 from rerun.chunk import RrdReader
-from scipy.spatial.transform import Rotation
 from simplecv.catalog_layers import atomic_recording
 
 from arkitscenes_download.ca1m.alignment import ClockDiagnostics, RigidAlignment, diagnose_clock, rigid_umeyama
@@ -220,7 +219,7 @@ def load_capture_specs(config: Config) -> list[CaptureSpec]:
 
 def read_capture_epoch(base_rrd: Path) -> float:
     """Read the ARKit uptime at ``video_time == 0`` from a base-layer RRD."""
-    # Only the property chunk: the base layer is mostly video, which must not be converted to Arrow just to be skipped.
+    # Only the property chunk: the rest of the base layer need not be converted to Arrow just to be skipped.
     for chunk in RrdReader(base_rrd).stream().filter(content="/__properties/capture").to_chunks():
         batch: Any = chunk.to_record_batch()
         if "uptime_epoch_seconds" not in batch.schema.names:
@@ -243,7 +242,6 @@ def read_base_trajectory(base_rrd: Path) -> BaseTrajectory:
     times_parts: list[np.ndarray] = []
     translation_parts: list[np.ndarray] = []
     cam_translation_xyz: Float64[np.ndarray, "3"] | None = None
-    cam_rotation_xyzw: Float64[np.ndarray, "4"] | None = None
     cam_rotation_33: Float64[np.ndarray, "3 3"] | None = None
     for chunk in RrdReader(base_rrd).stream().filter(content=[f"/{RIG}", f"/{CAM_WIDE}"]).to_chunks():
         entity_path: str = str(chunk.entity_path)
@@ -258,14 +256,10 @@ def read_base_trajectory(base_rrd: Path) -> BaseTrajectory:
         elif entity_path == f"/{CAM_WIDE}" and chunk.is_static:
             if "Transform3D:translation" in batch.schema.names:
                 cam_translation_xyz = _component_array(batch, "Transform3D:translation", 3)[0]
-            if "Transform3D:quaternion" in batch.schema.names:
-                cam_rotation_xyzw = _component_array(batch, "Transform3D:quaternion", 4)[0]
             if "Transform3D:mat3x3" in batch.schema.names:  # dataforge logs rig_T_cam as a matrix, column-major
                 cam_rotation_33 = _component_array(batch, "Transform3D:mat3x3", 9)[0].reshape(3, 3, order="F")
     if not times_parts or not translation_parts:
         raise ValueError(f"base layer {base_rrd} has no world/rig_00 trajectory")
-    if cam_rotation_33 is None and cam_rotation_xyzw is not None:
-        cam_rotation_33 = Rotation.from_quat(cam_rotation_xyzw).as_matrix()
     if cam_translation_xyz is None or cam_rotation_33 is None:
         raise ValueError(f"base layer {base_rrd} has no static cam_00 transform")
 

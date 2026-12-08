@@ -5,7 +5,6 @@ import pytest
 import rerun as rr
 import rerun.chunk as rrc
 
-from depth_video_viewer.encode import encode_av1
 from depth_video_viewer.log import ARCHETYPE, DepthVideoProperties, log_depth_video, static_components
 
 
@@ -72,19 +71,3 @@ def test_timestamps_survive_an_rrd_round_trip(tmp_path: Path) -> None:
         for t in batch.column("video_time").cast("int64").to_pylist()
     ]
     assert written == times.tolist()
-
-
-def test_keyframe_markers_follow_the_bitstream_for_the_rerun_dataloader(tmp_path: Path) -> None:
-    codes = np.random.default_rng(2).integers(0, 1024, (12, 16, 16), dtype=np.uint16)
-    path = tmp_path / "keyframes.rrd"
-    rec = rr.RecordingStream("depth_video_viewer_test")
-    rec.save(path)
-    log_depth_video("depth", encode_av1(codes, gop=5), np.arange(12, dtype=np.int64), DepthVideoProperties(meter=1000.0), recording=rec, keyframes=True)
-    rec.disconnect()
-    markers = [
-        flag
-        for chunk in rrc.RrdReader(path).store().stream()
-        if "DepthVideoStream:is_keyframe" in (batch := chunk.to_record_batch()).schema.names
-        for flag in batch.column("DepthVideoStream:is_keyframe").flatten().to_pylist()
-    ]
-    assert markers == [index % 5 == 0 for index in range(12)]

@@ -13,7 +13,7 @@ pa = pytest.importorskip("pyarrow", reason="Arrow catalog dependencies live in t
 
 from simplecv.testing import encode_depth_av1  # noqa: E402
 
-from zipdepth.catalog.dataset import iter_strided_depth_mm  # noqa: E402
+from zipdepth.catalog.dataset import decode_uint16_png, iter_strided_depth_mm  # noqa: E402
 
 GOP: int = 10
 
@@ -62,3 +62,13 @@ def test_the_dataloader_decoder_returns_cuda_int32_millimetres_with_each_rows_me
         assert depth is not None and depth.dtype == torch.int32 and depth.device.type == "cuda"
         np.testing.assert_array_equal(depth.cpu().numpy(), codes[frame].astype(np.int32) * 6)
         assert decoder.take_metadata(depth).sample_index == index
+
+
+def test_an_ultrawide_target_png_decodes_to_uint16_millimetres_and_an_8_bit_png_is_refused() -> None:
+    """The rectified ultrawide depth is still a PNG layer, decoded in the dataset."""
+    import depth_png
+
+    depth_mm: UInt16[ndarray, "h w"] = np.random.default_rng(3).integers(0, 65535, (24, 32), dtype=np.uint16)
+    np.testing.assert_array_equal(decode_uint16_png(np.frombuffer(depth_png.encode(depth_mm), np.uint8), threads=1), depth_mm)
+    with pytest.raises(ValueError, match="uint16"):
+        decode_uint16_png(np.frombuffer(depth_png.encode(depth_mm.astype(np.uint8)), np.uint8), threads=1)

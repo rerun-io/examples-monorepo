@@ -7,7 +7,9 @@ exactly as for `DepthImage`/`EncodedDepthImage`.
 It is an out-of-tree extension of the canonical viewer (`packages/canonical-viewer`): the library exports
 `EXTENSION`, which adds one visualizer to `Spatial2DView` and `Spatial3DView` through `App::extend_view_class`, and
 `rerun-canonical` lists it beside gsplat; there is no standalone binary. Rerun's crates come from git tag `0.44.0`
-(not on crates.io) with a `[patch.crates-io]` for its unreleased egui, no Rerun fork.
+(not on crates.io), redirected to the canonical viewer's patched checkout (`canonical-viewer-prepare`), with a
+`[patch.crates-io]` for its unreleased egui. It relies on one of those patches,
+`re_view_spatial-0.44.0-pickable-rect-exports.patch` (below, "Hover depth readout").
 
 The Rust archetype, decoder and visualizer and the Python `log.py` are out-of-tree scaffolding for checking depth as
 video end to end. They are deleted once `DepthVideoStream` ships in Rerun; the encoder settings, the comparison tool
@@ -93,16 +95,11 @@ entity shows nothing from there until its next sample, which still decodes from 
 The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) adds a `RawLuma` decode output to
 `re_video` and a built-in visualizer. Out of tree, these are lost:
 
-- **Hover depth readout and 2D picking**: Rerun's tooltip reads private types (`PickableTexturedRect` in 2D,
-  `DepthImageVisualizerOutput` in 3D), so hovering shows no depth value. In 3D, picking selects the entity and pixel; in
-  2D the rectangle's picking pass writes no id, so clicking the depth image selects nothing, and hovering it projects no
-  3D point into linked views. Not done but possible: a readout of our own from `SpatialViewState`'s picking result.
-- **Auto-framing and the empty-view overlay**: the scene bounds (`SpatialViewVisualizerData`) are not exported, so the
-  views ignore the depth when they frame the scene; set `VisualBounds2D` / `EyeControls3D`, or log a transparent
-  `Boxes2D` over the image (the comparison tool does). Not done but possible from an extension: replace the
-  `VisualBounds2D` range fallback (`view_2d.rs`), declared in `replaces_fallbacks`, with one that adds the depth frame to
-  the public `SpatialViewState.bounding_boxes`, as gsplat does for `EyeControls3D`. Not possible: a 2D view whose only
-  content is the depth video still draws "No data available." over the image (`ui_2d.rs` reads the bounds directly).
+- **Hover depth readout in 3D**: the 3D tooltip finds depth clouds through the stock depth visualizers' own output type
+  (`DepthImageVisualizerOutput`, looked up by their identifiers), so hovering the cloud shows the entity and pixel but no
+  depth value. 2D has the full readout (below); a 3D one needs a larger Rerun patch.
+- **Auto-framing in 3D**: the 3D views ignore the depth cloud when they frame the scene; set `EyeControls3D`. In 2D the
+  depth frame counts in the scene bounds (below).
 - **Typed SDK archetype**: no generated Python/C++ `DepthVideoStream`; the helper logs built-in components under the
   archetype's descriptors.
 - **Stock viewer**: recordings render only in this binary; the stock viewer ignores the entity.
@@ -112,13 +109,39 @@ The in-tree prototype (branch `pablo/depth-video-stream` in a Rerun checkout) ad
   built-in layers needs a hook in Rerun.
 - **Smaller differences from `DepthImage`**: the default depth range is the stream's full code range, not the frame's
   data range (our codes already span the capture's depth); a visible time range shows one sample, not several; the 2D
-  view heuristics (splitting images by size), automatic opacity of overlaid images and bounds-driven defaults (image
-  plane distance, axis length) do not count the depth video.
+  view heuristics (splitting images by size) and bounds-driven defaults (image plane distance, axis length) do not
+  count the depth video. The automatic opacity of overlaid images does, in 2D (below).
 - **Shared video machinery**: the depth decodes in this crate (no decode-ahead thread or video error UI); only the
   `color_reference` frames come from the viewer's video cache.
 - **Web**: the stock web viewer decodes through WebCodecs, which gives 8-bit RGBA. The canonical web build runs the
   same `re_rav1d` decoder in wasm instead and gets the same exact codes (`packages/canonical-viewer`). The in-tree
   branch has no web path.
+
+## Hover depth readout
+
+In 2D the visualizer hands its rectangle to the view as a stock `PickableTexturedRect` inside the
+`SpatialViewVisualizerData` it attaches to its output, with the decoded codes as a CPU `ImageInfo` of kind depth, as
+`DepthImage` does. The view then treats it like a PNG `EncodedDepthImage` of the same codes: hovering shows the
+tooltip (entity path, zoomed patch, "Position", "Depth" = code / meter, "Val" = the 10-bit code), clicking selects the
+entity, hovering projects the depth into linked 3D views, and the depth frame counts in the 2D scene bounds (no "No data
+available." overlay when it is the only content). The types are `pub(crate)` or in a private module in Rerun 0.44, so
+the canonical viewer exports them (`re_view_spatial-0.44.0-pickable-rect-exports.patch`).
+
+Because the view now counts a depth image, a colour image or video in the **same 2D view** drops to 50 % opacity by
+default, as it does over a PNG depth image (stock `fallback_opacity_for_image_kind`: colour is 0.5 when the view drew a
+depth image in the last frame; a segmentation image is 0.5 beside any colour or depth image). Before this change the
+colour video stayed opaque and hid the depth. This is stock parity and intended. A view that must keep the colour opaque
+sets `opacity` on it or leaves the depth out of that view (the dataforge camera panes keep colour and depth in separate
+panes). Before/after, one 2D view with an AV1 colour video and the depth video
+([released canonical_015a91b_8](https://artifacts.ilish-ruler.ts.net/depth-video-hover/opacity-video-and-depth-video-before-fleet-canonical_015a91b_8.png),
+[this change](https://artifacts.ilish-ruler.ts.net/depth-video-hover/opacity-video-and-depth-video-after-branch.png),
+tailnet-only).
+
+Test: `tests/test_viewer_hover.py` (golden) runs rerun-canonical headless with the depth alone in a 2D view (no other
+entity, no visual bounds) and drives it through `rerun-canonical mcp` (egui toolset over stdio). It hovers a source
+pixel at frame 3 (first GOP) and at frame 12 (after a seek into the second GOP) and requires the video's tooltip to
+equal the PNG recording's (Position, Depth, Val; Val = the logged code), with no "No data available.". Against the
+released `canonical_015a91b_8` it fails: no tooltip, and the view shows "No data available.".
 
 ## Measurements
 

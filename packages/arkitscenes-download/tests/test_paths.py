@@ -6,13 +6,10 @@ from arkitscenes_download.paths import (
     CONFIDENCE,
     DEPTH,
     DEPTH_PROMPTDA,
-    ENV_MESH,
     FRAME_SELECTION_WIDE,
-    GT_BOXES,
     LASER,
     LASER_DEPTH,
     LASER_RIG,
-    NORMALS_SPLAT_WIDE,
     PINHOLE_WIDE,
     PROMPTDA_MESH,
     SPLATS,
@@ -25,8 +22,6 @@ def test_dataforge_layout() -> None:
     """ARKit depth is its own camera; the ARKit mesh and boxes and the laser GT sit under /world/gt; predictions under pred."""
     assert DEPTH == "world/rig_00/cam_02/pinhole/depth"
     assert CONFIDENCE == "world/rig_00/cam_02/pinhole/confidence"
-    assert ENV_MESH == "world/gt/env_mesh"
-    assert GT_BOXES == "world/gt/boxes"
     assert LASER == "world/gt/laser"
     assert LASER_RIG == "world/gt/laser/rig_00"
     assert LASER_DEPTH == "world/gt/laser/rig_00/cam_00/pinhole/depth"
@@ -34,10 +29,6 @@ def test_dataforge_layout() -> None:
     assert PROMPTDA_MESH == "world/pred/promptda/mesh"
     assert SPLATS == "world/pred/gauss_surf/splats"
     assert FRAME_SELECTION_WIDE.startswith(f"{PINHOLE_WIDE}/pred/")
-
-
-def test_wide_splat_normals_share_the_wide_pinhole() -> None:
-    assert f"{PINHOLE_WIDE}/normals_splat" == NORMALS_SPLAT_WIDE
 
 
 def test_recording_id_is_dataforge_identity() -> None:

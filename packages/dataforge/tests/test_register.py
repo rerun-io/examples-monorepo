@@ -351,7 +351,7 @@ def test_register_asks_for_the_full_id_when_a_part_may_belong_to_either_side_of_
 
 
 def test_a_datasets_extra_layouts_publish_beside_the_defaults_and_survive_the_next_run(tmp_path: Path, catalog: FakeEntry, monkeypatch) -> None:
-    """``extra_blueprints`` adds ``"<catalog> <suffix>"`` layouts that never take the default, and the retiring sweep keeps
+    """``extra_blueprints`` adds layouts named by their suffix that never take the default, and the retiring sweep keeps
     the latest of each: the run that publishes them is the one that retires their predecessors."""
     from dataforge.datasets.robocap import RobocapDataset
 

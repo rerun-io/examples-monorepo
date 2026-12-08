@@ -1,7 +1,7 @@
 """Seed a development catalog with one ARKitScenes segment.
 
 Layouts are not registered here: the dataforge ``arkitscenes`` dataset publishes them (``dataforge-register
-arkitscenes``), the gauss-surf one as the named blueprint "dataforge-arkitscenes with gauss-surf".
+arkitscenes``), the gauss-surf one as the named blueprint "with gauss-surf".
 """
 
 from dataclasses import dataclass, field

@@ -24,9 +24,11 @@ Layout:
 
 - `current` (default) — `zipdepth/catalog/dataset.py`: one projected datafusion query per segment
   (`filter_segments` + `filter_contents` before `reader`, `fill_latest_at` for the sparse prompt/confidence
-  cells), zero-copy Arrow blob views, PNG un-filter and sample building on the GPU, one NVDEC decoder per
-  producer thread. Measured on the RTX 5090: **~150 frames/s, 7.7 ms median data wait per step**, GPU 84–90%,
-  i.e. training is compute-bound (2026-09-03, 8 producers, batch 8, 768×1024).
+  cells), PromptDA targets and ARKit prompts decoded from their `DepthVideoStream`s (CPU, in order, ~15 ms per
+  1920×1440 frame), ultrawide PNG targets un-filtered on the GPU, one NVDEC decoder per producer thread. Measured on
+  the RTX 5090 before the depth layers became `DepthVideoStream`s (PNG targets un-filtered on the GPU): **~150
+  frames/s, 7.7 ms median data wait per step**, GPU 84–90%, i.e. compute-bound (2026-09-03, 8 producers, batch 8,
+  768×1024); not re-measured since.
 - `rerun` — `zipdepth/catalog/dataloader_dataset.py`: the same samples through the idiomatic
   `rerun.experimental.dataloader.RerunIterableDataset` with our decoders as `ColumnDecoder`s. Bit-identical
   output (live equivalence test) but **8.4 frames/s** on 0.37: there is no public exact-timestamp sample index

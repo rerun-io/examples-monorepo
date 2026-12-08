@@ -1,9 +1,11 @@
-"""ARKitScenes layer writers: ``base`` (rig, cameras, videos, poses, IMU), ``depth`` (the ARKit depth camera) and ``gt`` (mesh, boxes).
+"""ARKitScenes layer writers: ``base`` (rig, cameras, poses, IMU), ``video_wide``/``video_ultrawide`` (``write_video``), ``depth``
+(the ARKit depth camera) and ``gt`` (mesh, boxes).
 
 Moved from the layer half of ``arkitscenes_download.ingest.cli.ingest_sequence``; entity paths follow exoego:v2.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
@@ -58,7 +60,7 @@ from dataforge.logging_toolkit import (
     time_column,
 )
 from dataforge.timing import SequenceTimer
-from dataforge.video_encoding import AV1_GOP, encode_concurrently, work_dir
+from dataforge.video_encoding import AV1_GOP, encode_concurrently
 
 RIG: int = 0
 """The iPad: the one rig, moving."""
@@ -72,6 +74,9 @@ IMU: int = 0
 """``imu_00``: CoreMotion accelerometer, gyroscope and attitude."""
 NUM_VIDEO_CAMERAS: int = 2
 """Cameras with video (``num_cameras`` counts these only, exoego §4)."""
+VIDEO_LAYERS: dict[int, str] = {WIDE: "video_wide", ULTRAWIDE: "video_ultrawide"}
+"""Camera -> the layer of its video, at the camera's ``pinhole/video`` path: video is most of the bytes and rarely changes,
+so rewrites of the base's metadata don't move it."""
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres: a room-scale capture."""
 CONFIDENCE: str = f"{schema.pinhole_path(RIG, DEPTH_CAM)}/confidence"
@@ -112,7 +117,8 @@ def log_breathing_camera_node(
 
     ``logging_toolkit.log_camera_node`` logs the whole Pinhole static, which would shadow the per-frame K. As there, the
     optional keys are named and a None one is left off: ``image_rotation_cw_deg`` is the clockwise turn of frames baked by
-    ``quarter_turns`` counter-clockwise (absent when unturned).
+    ``quarter_turns`` counter-clockwise (absent when unturned). Twin to merge into a per-frame-K ``logging_toolkit`` helper:
+    ``mamma_syn.write_bedlam_base`` logs its zoom camera the same way.
     """
     rr.log(
         schema.cam_path(RIG, cam),
@@ -205,65 +211,89 @@ def log_distortions(
         )
 
 
+@dataclass(frozen=True, slots=True)
+class CaptureVideos:
+    """Both MOV tracks transcoded to AV1 (in the caller's work directory); their frame times are ``read_capture``'s."""
+
+    wide: VideoSamples
+    """The wide track."""
+    ultrawide: VideoSamples
+    """The ultrawide track."""
+
+
+def transcode_videos(capture: Capture, work: Path, timer: SequenceTimer) -> CaptureVideos:
+    """Each MOV track to AV1, rotated upright, its pre-epoch leading frames dropped (the encoder opens on a keyframe).
+
+    Raises:
+        ValueError: If a video keeps other frames than ``read_capture`` counted, or a track's times do not increase.
+    """
+    with timer.stage("transcode"):
+        wide, ultrawide = encode_concurrently(
+            [
+                partial(prepare_video_track, capture.mov_path, 0, work / "wide.mp4", capture.quarter_turns, capture.wide_drop),
+                partial(prepare_video_track, capture.mov_path, 2, work / "ultrawide.mp4", capture.quarter_turns, capture.ultrawide_drop),
+            ]
+        )
+    print(f"{capture.video_id} transcode: wide {wide.transcode_seconds:.1f}s, ultrawide {ultrawide.transcode_seconds:.1f}s")
+    for name, video, offset_s, frame_times_s in (
+        ("wide", wide, capture.alignment.offset_seconds, capture.wide_frame_times_s),
+        ("ultrawide", ultrawide, capture.alignment.ultrawide_offset_seconds, capture.ultrawide_frame_times_s),
+    ):
+        if not np.array_equal(clamped_to_epoch(video.frame_pts_s + offset_s, capture.epoch), frame_times_s):
+            raise ValueError(f"{capture.video_id}: the {name} video keeps other frames than read_capture counted")
+        if not np.all(np.diff(frame_times_s) > 0.0):
+            raise ValueError(f"{capture.video_id} {name}: clock-aligned frame times are not strictly increasing")
+    return CaptureVideos(wide, ultrawide)
+
+
+def write_video(recording: rr.RecordingStream, capture: Capture, videos: CaptureVideos, cam: int) -> None:
+    """One camera's AV1 video (layer ``VIDEO_LAYERS[cam]``) at its base path, on ``video_time`` and ``frame_index``."""
+    video, frame_times_s = (videos.wide, capture.wide_frame_times_s) if cam == WIDE else (videos.ultrawide, capture.ultrawide_frame_times_s)
+    wide_ns: Int64[ndarray, "w"] = times_ns(capture.wide_frame_times_s, capture.epoch)
+    frame_ns: Int64[ndarray, "n"] = times_ns(frame_times_s, capture.epoch)
+    log_video_stream(recording, video.path, schema.video_path(RIG, cam), times_ns=frame_ns, frame_indices=nearest_framesets(wide_ns, frame_ns))
+
+
 def write_base(recording: rr.RecordingStream, capture: Capture, identity: SequenceIdentity, timer: SequenceTimer) -> None:
-    """Rig, both cameras (calibration, per-frame distortion, AV1 video), the 60 Hz pose track, IMU and the capture properties."""
+    """Rig, both cameras (calibration, per-frame distortion, source and codec notes), the 60 Hz pose track, IMU and the
+    capture properties; the videos are their own layers (``write_video``)."""
     epoch: float = capture.epoch
     recording.log("/", rr.ViewCoordinates.RIGHT_HAND_Z_UP, annotation_context(), static=True)
     log_rig_node(recording, RIG, reference=schema.CAM0_REFERENCE, num_cameras=NUM_VIDEO_CAMERAS, name="iPad Pro", kind="ego")
-    with work_dir("arkitscenes-") as work:
-        with timer.stage("transcode"):
-            # Each MOV track to AV1, rotated upright, its pre-epoch leading frames dropped (the encoder opens on a keyframe).
-            wide_video, ultrawide_video = encode_concurrently(
-                [
-                    partial(prepare_video_track, capture.mov_path, 0, work / "wide.mp4", capture.quarter_turns, capture.wide_drop),
-                    partial(prepare_video_track, capture.mov_path, 2, work / "ultrawide.mp4", capture.quarter_turns, capture.ultrawide_drop),
-                ]
-            )
-        print(f"{capture.video_id} transcode: wide {wide_video.transcode_seconds:.1f}s, ultrawide {ultrawide_video.transcode_seconds:.1f}s")
-        # Each encoded frame's capture time: its source PTS on the shared clock, the first frame snapped onto the epoch.
-        wide_times_s: Float64[ndarray, "w"] = clamped_to_epoch(wide_video.frame_pts_s + capture.alignment.offset_seconds, epoch)
-        ultrawide_times_s: Float64[ndarray, "u"] = clamped_to_epoch(ultrawide_video.frame_pts_s + capture.alignment.ultrawide_offset_seconds, epoch)
-        if not np.array_equal(wide_times_s, capture.wide_frame_times_s):
-            raise ValueError(f"{capture.video_id}: the wide video keeps other frames than read_capture counted")
-        wide_ns: Int64[ndarray, "w"] = times_ns(wide_times_s, epoch)
-        resolutions: list[str] = []
-        cameras: tuple[tuple[int, str, VideoSamples, Float64[ndarray, "n"], Intrinsics, tuple[int, int], tuple[int, int], rr.Transform3D], ...] = (
-            (WIDE, "wide", wide_video, wide_times_s, capture.wide_intrinsics, capture.wide_resolution, WIDE_RESOLUTION, IDENTITY_TRANSFORM),
-            (
-                ULTRAWIDE,
-                "ultrawide",
-                ultrawide_video,
-                ultrawide_times_s,
-                capture.ultrawide_intrinsics,
-                capture.ultrawide_resolution,
-                ULTRAWIDE_RESOLUTION,
-                rr.Transform3D(translation=capture.extrinsics.translation_m, quaternion=rr.Quaternion(xyzw=capture.extrinsics.quaternion_xyzw)),
-            ),
+    wide_times_s: Float64[ndarray, "w"] = capture.wide_frame_times_s
+    ultrawide_times_s: Float64[ndarray, "u"] = capture.ultrawide_frame_times_s
+    wide_ns: Int64[ndarray, "w"] = times_ns(wide_times_s, epoch)
+    resolutions: list[str] = []
+    cameras: tuple[tuple[int, str, Intrinsics, tuple[int, int], tuple[int, int], rr.Transform3D], ...] = (
+        (WIDE, "wide", capture.wide_intrinsics, capture.wide_resolution, WIDE_RESOLUTION, IDENTITY_TRANSFORM),
+        (
+            ULTRAWIDE,
+            "ultrawide",
+            capture.ultrawide_intrinsics,
+            capture.ultrawide_resolution,
+            ULTRAWIDE_RESOLUTION,
+            rr.Transform3D(translation=capture.extrinsics.translation_m, quaternion=rr.Quaternion(xyzw=capture.extrinsics.quaternion_xyzw)),
+        ),
+    )
+    for cam, name, intrinsics, resolution, source_resolution, rig_T_cam in cameras:
+        log_breathing_camera_node(
+            recording,
+            cam,
+            name=name,
+            kind="rgb",
+            rig_T_cam=rig_T_cam,
+            intrinsics=intrinsics,
+            resolution=resolution,
+            epoch=epoch,
+            wide_ns=wide_ns,
+            quarter_turns=capture.quarter_turns,
+            extrinsics_source="mebx" if cam == ULTRAWIDE else None,
         )
-        for cam, name, video, frame_times_s, intrinsics, resolution, source_resolution, rig_T_cam in cameras:
-            if not np.all(np.diff(frame_times_s) > 0.0):
-                raise ValueError(f"{capture.video_id} {name}: clock-aligned frame times are not strictly increasing")
-            log_breathing_camera_node(
-                recording,
-                cam,
-                name=name,
-                kind="rgb",
-                rig_T_cam=rig_T_cam,
-                intrinsics=intrinsics,
-                resolution=resolution,
-                epoch=epoch,
-                wide_ns=wide_ns,
-                quarter_turns=capture.quarter_turns,
-                extrinsics_source="mebx" if cam == ULTRAWIDE else None,
+        resolutions.append(
+            log_camera_source(
+                recording, RIG, cam, name=name, source_width=source_resolution[0], source_height=source_resolution[1], video_codec="av1", cq=AV1_CQ, gop=AV1_GOP
             )
-            resolutions.append(
-                log_camera_source(
-                    recording, RIG, cam, name=name, source_width=source_resolution[0], source_height=source_resolution[1], video_codec="av1", cq=AV1_CQ, gop=AV1_GOP
-                )
-            )
-            frame_ns: Int64[ndarray, "n"] = times_ns(frame_times_s, epoch)
-            with timer.stage(f"log:{name}"):
-                log_video_stream(recording, video.path, schema.video_path(RIG, cam), times_ns=frame_ns, frame_indices=nearest_framesets(wide_ns, frame_ns))
+        )
     pose: Trajectory = rotate_trajectory(resample_trajectory(capture.pose_selection.trajectory, wide_times_s), capture.quarter_turns)
     before: int = int(np.count_nonzero(wide_times_s < capture.pose_selection.trajectory.timestamps[0]))
     after: int = int(np.count_nonzero(wide_times_s > capture.pose_selection.trajectory.timestamps[-1]))

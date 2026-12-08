@@ -112,4 +112,3 @@ def test_shipped_scene_geometry_sits_under_world_gt_and_a_methods_boxes_under_it
     """§5 env mesh and §17 3D boxes: one entity each for the whole scene; a model's boxes mirror gt under /world/pred/<name>."""
     assert schema.env_mesh_path() == "/world/gt/env_mesh"
     assert schema.boxes3d_path() == "/world/gt/boxes"
-    assert schema.boxes3d_path(pred="cubify") == "/world/pred/cubify/boxes"

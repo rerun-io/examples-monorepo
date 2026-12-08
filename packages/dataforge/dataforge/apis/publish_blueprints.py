@@ -7,9 +7,9 @@ from pathlib import Path
 
 from rerun.catalog import CatalogClient, DatasetEntry
 
-from dataforge.apis.register import republish_blueprints
 from dataforge.datasets.base import DataforgeDataset
 from dataforge.datasets.registry import AnnotatedDatasetUnion
+from dataforge.registration import republish_blueprints
 
 
 @dataclass

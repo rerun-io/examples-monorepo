@@ -35,6 +35,42 @@
 
 ## Get the raw data
 
+The recommended path is one command, `dataforge-ingest`: download, convert, SOMA-X and register as one overlapped
+pipeline per episode, with the raw episodes in RAM only (100 episodes: 27 s against 76 s for the four steps, see
+[Timing](#timing)).
+
+```bash
+pixi run -e dataforge-soma-x --frozen dataforge-ingest --catalog-url <url> gsi-robocap --episodes-file <ids.txt>   # or --sequences <episode_id> ...
+```
+
+- As every dataforge verb, it takes the dataset as a subcommand: the command's own flags (`--processes`,
+  `--staging-budget-gb`, ...) before `gsi-robocap`, the dataset's after it (`--sequences` or `--episodes-file`,
+  `--download-jobs`, `--url`, `--manifest-cache-dir`, as `dataforge-download gsi-robocap` takes them). A dataset without a
+  per-episode download from a manifest is refused, naming what it lacks.
+- The manifest is fetched once (in parallel 32 MiB ranges, each bound to the manifest's ETag, cached by that ETag under `~/.cache/dataforge/gsi-robocap`;
+  `DATAFORGE_MANIFEST_CACHE_DIR` moves the cache, an empty value turns it off) and parsed once, for the selected rows
+  only. Each convert task carries its episode's row, so no worker opens the manifest.
+- The episodes download largest first over `--download-jobs` (32) streams into a fresh `dataforge-ingest-*` directory
+  under `--staging-root` (`/dev/shm`), never to the NAS; at most `--staging-budget-gb` (18) of raw and staged bytes sit
+  in RAM, and the next episode waits below that.
+- `--processes` (12) convert workers convert each episode as it lands, into RAM, and delete it: exactly the layers the
+  command's plan found missing on the output root, at the staged paths it names. `--fit-processes` (2) GPU fit processes
+  write its `hand_mesh` (`--device cpu` fits on the CPU) from the pose layer this run staged, or else the published one; `--publish-jobs` (6) threads copy each
+  layer to `DATAFORGE_OUTPUT_ROOT` once (temp file, mode 644, rename). Finished episodes register in batches
+  (`--register-batch`, base first); the blueprints are published after the first batch and published again at the end
+  only if the segment table's columns changed. Existing layers are skipped (`--force` writes a new
+  version, `--replace` re-registers).
+- One bad episode fails alone: a download that fails for good, a convert error, a convert worker that crashes (the
+  worker is replaced) or a failed fit. The others go on and the command exits non-zero with the failed recording ids.
+  Workers that cannot start (no GPU, a missing model) stop the run at once; so does an error of the command itself, which
+  first stops the download and waits for its transfers. A layer file is never replaced: one another run published
+  meanwhile fails the episode, and a rerun registers it. A failed blueprint publication fails no episode.
+- Records: `timing/{convert,soma_x,register}.jsonl` as the four steps write them, `timing/ingest.jsonl` (each episode's
+  download, convert, fit, publish and register spans) and `timing/ingest_run.jsonl` (the run: wall time, start-up steps,
+  stage spans, RAM peak, worker restarts). The layers are the ones the four steps write.
+
+The four steps stay for a raw tree you keep, or for one step on its own:
+
 ```bash
 R="$HOME/datasets/robocap-10k"   # raw root: manifest.parquet and episodes/<episode_id>.rrd, kept as shipped
 pixi run -e dataforge --frozen dataforge-download gsi-robocap --root "$R" --sequences <episode_id> ...
@@ -44,12 +80,20 @@ pixi run -e dataforge --frozen dataforge-register --catalog-url <url> gsi-roboca
 ```
 
 `DATAFORGE_OUTPUT_ROOT` sets where the layers go (default `data/dataforge/rrd` in the package). Download fetches the
-manifest once, then the named episodes, `--download-jobs` (16) at once; it refuses to run without `--sequences` (the
-release is 128 TB). Every file streams to a `.part` beside its name, hashed on the way in (no read-back), gets mode 644,
-and takes its name only once its size and sha256 match the manifest; a file already on disk and matching is not fetched
-again. Convert's `--processes` runs that many spawned workers with one BLAS thread each; threaded `--jobs` stall on the
+manifest once (ranged, ETag-cached as above), then the named episodes over `--download-jobs` (32) keep-alive streams; it
+refuses to run without `--sequences` (the release is 128 TB). No episode gets a HEAD (size and sha256 come from the
+manifest); an episode over 32 MiB is fetched as parallel 32 MiB ranges, largest episodes first. A range that runs below
+2 MB/s after 2 s is cancelled and retried, and a range still running after 2.5 s (or 2.5 times the median range time)
+gets a second, racing request from an idle stream, so one slow stream no longer holds the run. Every file is written to
+a `.part` beside its name, hashed on the way in (no read-back), gets mode 644, and takes its name only once its size and
+sha256 match the manifest; a file already on disk and matching is not fetched again. Convert's `--processes` runs that many spawned workers with one BLAS thread each; threaded `--jobs` stall on the
 GIL here. `--list-remote` reads the manifest. Convert reads
 the raw episodes and deletes each one, and the manifest after the last, once its layers are written (`--keep-raw` keeps them).
+The parent reads the manifest rows of the selected episodes once and hands each worker its episode's row. A worker opens
+each episode once, through the rrd's footer: the small columns (every static chunk, the hands, the SLAM rig and the
+captions, about 3 % of the bytes) load into memory once for every reader, and the videos stream once into the base layer.
+An rrd without a footer falls back to full streams. The pose, projections and actions layers are compacted from a copy in
+the local temp directory (`TMPDIR`), so each one is written to the output root once.
 
 ## Raw inventory
 
@@ -130,12 +174,15 @@ episodes (`gsi_robocap_hands`):
   its root (dataforge's DAS-Ego convention).
 - The fingertips are MANO vertices 744, 320, 443, 554 and 671.
 
-`dataforge-soma-x` (`apis/soma_x.py`, `soma_x_fit.py`, environment `dataforge-soma-x`) poses that MANO in the world
-from the pose layer (the wrist pose is world_R_rig · `global_orient` at the world wrist), and fits SOMA-X with upstream's
-own MANO conversion (SOMA-X `tools/hand/mano2soma`): the MANO betas are the identity (one per hand and episode, the
+`dataforge-soma-x` (`apis/soma_x.py`, `soma_x_fit.py`, environment `dataforge-soma-x`) reads that MANO's parameters
+in the world from the pose layer (`gsi_robocap_hands.py`: the rotation matrices as shipped, the wrist pose world_R_rig ·
+`global_orient` at the world wrist; it poses nothing), and `somafit` poses MANO on the device and fits SOMA-X with
+upstream's own MANO conversion (SOMA-X `tools/hand/mano2soma`): the MANO betas are the identity (one per hand and episode, the
 median of GSI's per-frame betas; the left with the same shape fix), the wrist-centred mesh is carried to SOMA's topology
 by the MANO backend's interpolator, and `PoseInversion` (one analytical pass, three Gauss-Newton iterations) recovers
-the rotations at the mid level of detail; the mesh is posed again at XLO (134 vertices) and logged.
+the rotations at the mid level of detail; the mesh is posed again at XLO (134 vertices) and logged. The fit runs in
+`somafit` (packages/somafit), that algorithm in Mojo on the GPU (`--device gpu`, the default) or the CPU
+(`--device cpu`), inside an accuracy band of py-soma-x's own `PoseInversion` (somafit's README).
 
 - `fit_error_mm`: median distance per vertex between the fitted mid mesh and the carried MANO mesh, without the wrist
   cut. A frame is trusted at 3 mm or less (the wrap alone leaves about 1.8 mm); an untrusted frame keeps its
@@ -193,9 +240,53 @@ min of video), wall time per command including its ~3 s of imports:
 | Step | Before | After | What changed | Limit now |
 |---|---|---|---|---|
 | download | 287 s (33.9 MB/s) | 45 s (263 MB/s in the tool) | 16 streams; sha256 on the way in, no read-back | NAS SSD writes |
+| download (2026-12-07) | 28.9-34.4 s (16 streams, one per file, a HEAD each) | 16.0 s in the process (~595 MB/s) | 32 keep-alive streams, no HEAD, parallel 32 MiB ranges, a rate floor and hedged requests, zero-copy writes | the internet uplink (~600-630 MB/s) |
 | convert | 113 s | 41 s | `--processes 8`, one BLAS thread each; no copy of the video in the retimer | NFS read + write of the base layer |
-| dataforge-soma-x | 81 s | 44 s | batch 1024; XLO posed from the fit's matrices; read ahead, write behind | the fit's host-side Python (GPU 77 % busy) |
+| convert (2026-12-07) | 42.1 s raw on the NAS; 28.8 s raw in `/dev/shm` | 35.4 s; 25.8 s (CPU 105 → 70 and 107 → 79 CPU-s) | footer-indexed reads (one open per episode, videos read once), the manifest read once by the parent, optimized layers staged in the local temp directory | NAS writes of the 9.6 GB of layers |
+| dataforge-soma-x | 81 s | 7.5 s (`--device cpu` 7.1-7.6 s) | the fit in somafit (Mojo; py-soma-x took 34 s of the 44 s step), which also poses MANO from GSI's parameters (the readers did, 20 s over 4 threads); 4 reader threads; one run record per step; no dataset registry import; both fitters built side by side; no interpreter teardown | start-up: pixi 1.7 s, imports 1.8 s, fitter setup 1.8 s (py-soma-x's loaders); then 1.4 s of fits on one thread; reading (0.17 GB, 1.4 s on one thread) and writing (0.48 GB, 1.1 s) overlap them |
 | register | 5.6 s | 7.4 s | (into a 110-segment dataset) | |
 
-Threaded convert `--jobs 8` gave 1.55x (GIL). Several fit processes do not help: CUDA contexts take turns on the GPU,
-and four of them ran out of its 32 GB. One stream from the public bucket moves ~100 MB/s; 32 streams ~470 MB/s.
+The 2026-12-07 convert row: medians of 3-4 interleaved runs per cell on a shared host, runs with ark-depth-migrate
+frozen and the NAS load under 6. The read stage fell from 110 to 16 worker-s (raw on the NAS) and from 17 to 10 (raw in
+RAM); the one cold NFS read of each raw episode moved into `write:base`. Every layer of the 100 episodes compared equal
+with `dataforge-compare-layers`, with the same chunk counts. Threaded convert `--jobs 8` gave 1.55x (GIL). Several fit processes do not help: CUDA contexts take turns on the GPU,
+and four of them ran out of its 32 GB. One stream from the public bucket moves ~90-100 MB/s; 16 streams ~585 MB/s, 32
+streams ~610 MB/s.
+
+### End to end: `dataforge-ingest` against the four steps
+
+The timing and verification harness on the unmerged branch `dataforge/e2e-bench` (closed PR #976: fresh roots, a cold
+manifest cache, a throwaway catalog, every segment and layer verified), the same 100 episodes, 2026-12-07 14:33-14:41
+UTC, before the review fixes, interleaved, ark-depth-migrate frozen and the GPU lock held for each timed pipeline (no
+lock wait). Wall time from the first command's start to the last one's end, `pixi run` and imports included. `stages` =
+`dataforge-download --download-jobs 32`, `dataforge-convert --processes 8`, `dataforge-soma-x --device gpu`,
+`dataforge-register`; `ingest` = `dataforge-ingest` with its defaults (in-command spans are seconds from the command's
+start).
+
+| Run | e2e | Phases | Host load (1 min) | NAS load |
+|---|---:|---|---|---|
+| stages 1 | 75.9 s | download 27.8, convert 32.5, soma-x 8.8, register 6.7 | 63.0 → 23.1 | 3.3 → 3.9 |
+| ingest 1 | 27.1 s | 3.2 outside the command; manifest parsed 1.1; download 1.2-16.9, convert 3.7-17.1, fit 4.1-17.1, publish 4.1-20.9, register 20.9-23.3, blueprints -23.4 | 29.3 → 21.3 | 3.6 → 4.1 |
+| ingest 2 | 26.9 s | 3.6 outside; manifest 1.1; download 1.1-17.4, convert 4.2-17.6, fit 4.6-17.6, publish 4.6-20.3, register 20.3-22.6, blueprints -22.8 | 29.7 → 21.3 | 4.6 → 5.1 |
+| stages 2 | 75.0 s | download 28.1, convert 32.4, soma-x 8.3, register 6.2 | 42.6 → 16.5 | 3.1 → 4.7 |
+| stages 3 | 76.9 s | download 28.8, convert 33.0, soma-x 8.8, register 6.3 | 26.6 → 12.5 | 4.3 → 5.4 |
+| ingest 3 | 31.3 s | 3.8 outside; manifest 2.9; download 2.9-19.0, convert 5.5-19.3, fit 5.9-19.3, publish 5.9-24.4, register 24.4-26.8, blueprints -26.9 | 23.2 → 17.5 | 4.7 → 5.8 |
+
+Medians: four steps 75.9 s, `dataforge-ingest` 27.1 s (2.8x). Inside `dataforge-ingest` the download runs at the
+internet floor (9.52 GB in 15.7-16.3 s, 585-605 MB/s), convert and the fit keep up with it, and what is left is the
+start-up (3.2-3.8 s of pixi and imports, 1.1-2.9 s for the manifest), the last layers' publication (3.4-5.4 s after the
+last episode lands) and registration (2.3-2.4 s). RAM staging peaked at 7.5-7.8 GB. The CPU layers of both paths are
+equal on all 400 files (`dataforge-compare-layers`, the run records' command, environment and timing fields aside);
+the four steps write the run record of each derived layer as two chunks, `dataforge-ingest` as one. `hand_mesh` differs
+by the GPU fit's run-to-run noise (vertices and joints within 0.001 mm; two runs of the four steps differ the same way).
+
+After the review fixes (the code of this change, 2026-12-07 18:26-18:34 UTC, the same 100 episodes interleaved S I I S S
+I, the GPU lock held, ark-depth-migrate no longer running): four steps 75.9, 74.8 and 74.7 s, `dataforge-ingest` 26.7,
+24.7 and 26.3 s (22.2-23.3 s in the command). Medians 74.8 s and 26.3 s (2.84x), every run verified, no worker restart,
+RAM staging peak 6.6-7.4 GB. Ten episodes with every stream throttled to 0.26 MB/s through a proxy for 12 s and for 30 s
+all landed (21 and 31 rate-floor aborts; in the 30 s case 26 ranges finished without the floor).
+
+The floors on this host: the internet uplink moves ~600-630 MB/s from the bucket, shared by every host behind the same
+uplink (two hosts downloading at once split it), so 9.52 GB takes at least ~15.5 s; NFS writes to the NAS SSD reach
+~450-700 MB/s, so the 10.1 GB of layers take at least ~14-22 s. `dataforge-ingest` overlaps the two, so its in-command
+time is about the download plus the publication and registration tail.

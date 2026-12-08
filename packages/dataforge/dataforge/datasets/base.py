@@ -291,10 +291,11 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     @contextmanager
     def layer_recording(
-        self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None
+        self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None, *, started_at: str | None = None
     ) -> Iterator[rr.RecordingStream]:
         """Open one layer's atomic recording (``writing.atomic_recording``); on a clean exit it gets its run record
-        (:mod:`simplecv.run_record`), timed from the sequence's start.
+        (:mod:`simplecv.run_record`), timed from the sequence's start: ``started_at`` (ISO 8601) for a caller that times
+        each segment itself (``dataforge-soma-x``), else the dataset's own timer.
 
         Only the base layer embeds a blueprint (``blueprint``, else the dataset's default) and Rerun's own
         ``RecordingInfo``; a derived layer stacks onto it under the same recording id.
@@ -307,7 +308,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         """
         base: bool = layer == paths.BASE_LAYER
         run: RunStart = self.run if self.run is not None else start_run(self.config, source=Path(__file__), environment=RUN_ENVIRONMENT)
-        sequence: RunStart = replace(run, started=datetime.fromisoformat(self.timer.started_at))
+        sequence: RunStart = replace(run, started=datetime.fromisoformat(self.timer.started_at if started_at is None else started_at))
         with writing.atomic_recording(
             target,
             recording_id=identity.recording_id,
@@ -415,7 +416,8 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
         """Further named segment layouts ``dataforge-register`` publishes beside the default: ``(suffix, layout)`` pairs,
-        registered as ``"<catalog> <suffix>"`` and never as the default (e.g. a layout that adds a derived layer's views).
+        registered under ``suffix`` itself (names are per dataset; the ``.rbl`` file name starts with the catalog name, so the
+        retiring sweep finds it) and never as the default (e.g. a layout that adds a derived layer's views).
 
         Every run republishes them with the defaults, so the sweep that retires older blueprints keeps them. Most datasets
         have none.

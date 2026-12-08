@@ -18,7 +18,7 @@ the Overview and the chase view (left); wide, ultrawide, ARKit depth and confide
   `source_resolution`, `num_frames` (wide frames), `num_cameras` (2: the video cameras). `property:quality:*`:
   `pose_fit_translation_rms_m`, `orientation_ambiguous`. `property:faro:has_scans`.
 - Camera sources (`log_camera_source`): wide 1920×1440 and ultrawide 640×480, before the bake; `video_codec` `av1`,
-  `cq` 30, no `gop` (NVENC's default). The ARKit depth camera `cam_02` (256×192) has no video, so no source keys.
+  `cq` 30, `gop` 60 (1 s wide, 6 s ultrawide). The ARKit depth camera `cam_02` (256×192) has no video, so no source keys.
 
 ## Get the raw data
 
@@ -43,8 +43,8 @@ Paths are relative to `<fold>/<video_id>/`; `.mov` tracks are named by stream in
 | | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
 | --- | --- | --- | --- | --- | --- |
 | ✅ | `metadata.csv` | static | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `split`, `visit_id`, `faro:has_scans`; `sky_direction` only printed (gravity decides the bake) |
-| ✅ | `<video_id>/<video_id>.mov` track 0, HEVC 1920×1440 | 60 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_00/pinhole/video`, turned upright, AV1 NVENC cq 30 |
-| ✅ | `.mov` track 2, HEVC 640×480 | 10 Hz | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_01/pinhole/video` |
+| ✅ | `<video_id>/<video_id>.mov` track 0, HEVC 1920×1440 | 60 Hz | video_wide | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_00/pinhole/video`, turned upright, AV1 NVENC cq 30 |
+| ✅ | `.mov` track 2, HEVC 640×480 | 10 Hz | video_ultrawide | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `VideoStream` (AV1) | `/world/rig_00/cam_01/pinhole/video` |
 | ✅ | `.mov` tracks 1, 3 (mebx `OriginalTimestampWhenWrittenToFile`) | per frame | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | Clock recovery (see Clocks); `uptime_epoch_seconds` |
 | ✅ | `.mov` track 4 (mebx `visionTransform`) | 60 Hz | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00` at every wide frame, aligned to `lowres_wide.traj`; falls back to the trajectory when the fit fails its gate |
 | ✅ | `.mov` track 5 (mebx `extrinsicsMap`) | static | base | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/cam_01` (wide-from-ultrawide) |
@@ -83,9 +83,12 @@ Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is t
 
 - `base`: `/` (`RIGHT_HAND_Z_UP`, the shared annotation context); `/world/rig_00` (`kind` ego, `reference` cam_00,
   `num_cameras` 2, `world_T_rig` per wide frame); `cam_00` wide and `cam_01` ultrawide with `image_rotation_cw_deg`, the
-  static `Pinhole:resolution` and the per-frame `image_from_camera` (resolution repeated on each row: the 0.44 viewer
-  draws nothing otherwise), the distortion fit (`distortion_center_xy`, `reference_dimensions_wh` beside it), the
-  videos, `pinhole/sky_angle_rad`; `imu_00`.
+  static `Pinhole:image_plane_distance` and the per-frame `image_from_camera` with `resolution` on each row (never static,
+  exoego §6 rule 2: the 0.44 viewer draws nothing otherwise), the distortion fit (`distortion_center_xy`, `reference_dimensions_wh` beside it), the camera
+  source notes (`video_codec`, `cq`, `gop`), `pinhole/sky_angle_rad`; `imu_00`. No video.
+- `video_wide`, `video_ultrawide`: `cam_00/pinhole/video` and `cam_01/pinhole/video` (`VideoStream` codec, samples and
+  keyframe markers, on `video_time` and `frame_index`). Video is most of the bytes and rarely changes, so rewrites of the
+  base's metadata don't move it.
 - `depth`: `cam_02` (`kind` depth, `rig_T_cam` identity: the depth maps are registered to the wide camera), its per-frame
   Pinhole, `pinhole/depth` (`DepthVideoStream`, `meter` 1000/6 codes per metre, `depth_range` 0-4 m in codes, the
   scale of the earlier PNG layers, chunks of 200 frames) and `pinhole/confidence`.
@@ -98,8 +101,8 @@ Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is t
   with PR #960), so portrait and landscape captures both show whole; each base layer embeds the layout of its own
   orientation. Extras: `with CA-1M` (`/world/gt/laser/...`), `with PromptDA` (`cam_00/pinhole/pred/promptda/depth`,
   `/world/pred/promptda/mesh`), `with gauss-surf` (`/world/pred/gauss_surf/splats`); their panes stay empty until those
-  layers are registered. The card shows the trail and boxes beside the wide video; the mesh stays out of it, because the
-  preview layer copies a card's static 3D content.
+  layers are registered. The card shows the decimated mesh, the trail, the boxes and the wide camera with its video beside
+  the wide video (the preview layer copies a card's 3D content, a mesh decimated).
 - No 2D keypoints.
 
 ## Differences from simplecv
@@ -107,7 +110,7 @@ Key: ✅ logged, ⚠️ partly logged, ❌ shipped but not logged. The icon is t
 There is no simplecv loader; the earlier converter is `packages/arkitscenes-download`. Against it:
 
 - Paths follow exoego:v2: `pinhole_lowres` became `cam_02`, `/world/arkit_mesh` and `/world/gt_boxes` became
-  `/world/gt/env_mesh` and `/world/gt/boxes`; the eight layers became three.
+  `/world/gt/env_mesh` and `/world/gt/boxes`; the eight layers became five (base, video_wide, video_ultrawide, depth, gt).
 - Depth is a 10-bit AV1 `DepthVideoStream` instead of one PNG per frame; beyond 6.138 m it clamps to the last code, so code 1023 (1015-1023 after the lossy encode) reads as "at or beyond 6.138 m"; 4 of the 10 validation captures reach 7.5 m in 0.04-0.6 % of their pixels.
 - The video is logged with dataforge's `log_video_stream(times_ns=...)` instead of a local retag.
 - The mesh is read with numpy instead of trimesh. There is no software AV1 fallback.
@@ -124,7 +127,7 @@ None: no simplecv loader exists. The moved decoders keep their tests (`test_arki
 
 - 666.7 s of capture in 133.7 s wall: 0.20x real time. Summed per-capture `total_s` 374.9 s, 33.7 s per capture-minute
   (0.36-0.73x real time per capture; the transcode and the depth encode dominate, then the distortion fit).
-- Output: base 1.37 GB, depth 0.16 GB, gt 0.28 GB.
+- Output: base 1.37 GB (both videos were still in the base then), depth 0.16 GB, gt 0.28 GB.
 - `arkitscenes-download` ran its full corpus at about 0.1x real time with 4 workers; the difference here is not
   isolated from the shared GPU.
 - `dataforge-trail` 12 s, `dataforge-register` 14 s (first) and 24 s (with preview), `dataforge-preview` 35 s (NVDEC).

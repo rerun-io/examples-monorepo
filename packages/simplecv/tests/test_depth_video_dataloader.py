@@ -22,8 +22,8 @@ from simplecv.testing import encode_depth_av1  # noqa: E402
 
 GOP: int = 10
 METER: float = 1000.0 / 6.0
-ARKIT_DEPTH_AV1: Path = Path("/mnt/nas/datasets/arkitscenes/arkitscenes.2026.07.22/arkit_depth_av1")
-"""Migrated ARKitScenes low-res depth layers (read only); the integration test skips without them."""
+ARKIT_DEPTH_AV1: Path = Path("/mnt/nas/datasets/arkitscenes/dataforge-arkitscenes.2026.12/depth")
+"""dataforge ARKitScenes depth layers (read only); the integration test skips without them."""
 
 
 def _codes(frames: int = 25, height: int = 48, width: int = 64) -> UInt16[ndarray, "n h w"]:
@@ -115,23 +115,23 @@ def test_the_dataloader_serves_exact_depth_from_a_catalog(tmp_path: Path) -> Non
 
 
 def _arkit_depth_file() -> Path:
-    files: list[Path] = sorted(ARKIT_DEPTH_AV1.glob("*.rrd")) if ARKIT_DEPTH_AV1.is_dir() else []
+    files: list[Path] = sorted(ARKIT_DEPTH_AV1.glob("arkitscenes__*.rrd")) if ARKIT_DEPTH_AV1.is_dir() else []
     if not files:
-        pytest.skip(f"no migrated ARKitScenes depth layer under {ARKIT_DEPTH_AV1}")
+        pytest.skip(f"no dataforge ARKitScenes depth layer under {ARKIT_DEPTH_AV1}")
     return files[0]
 
 
 @pytest.mark.integration
-def test_a_migrated_arkitscenes_depth_layer_decodes_alike_in_order_and_at_random() -> None:
+def test_an_arkitscenes_depth_layer_decodes_alike_in_order_and_at_random() -> None:
     from rerun.experimental.video import detect_gop_start
 
-    video: DepthVideo = read_depth_video(_arkit_depth_file(), "/world/rig_00/cam_00/pinhole_lowres/depth")
+    video: DepthVideo = read_depth_video(_arkit_depth_file(), "/world/rig_00/cam_02/pinhole/depth")
     samples: list[bytes] = [bytes(sample) for sample in video.samples[:60]]
     in_order: UInt16[ndarray, "n h w"] = np.stack(list(iter_depth_codes(samples)))
     keyframes: list[int] = [index for index, sample in enumerate(samples) if detect_gop_start(sample, rr.components.VideoCodec.AV1)]
     assert keyframes[:3] == [0, GOP, 2 * GOP], "the layers are written with a fixed GOP"
     assert video.meter == pytest.approx(METER)
-    assert in_order.shape[1:] == (192, 256) and int(in_order.max()) <= 1023
+    assert sorted(in_order.shape[1:]) == [192, 256] and int(in_order.max()) <= 1023  # upright: portrait or landscape
 
     frames: list[int] = [57, 13, 40, 1]
     requests: list[DecodeRequest] = [_request(position, frame, max(k for k in keyframes if k <= frame)) for position, frame in enumerate(frames)]

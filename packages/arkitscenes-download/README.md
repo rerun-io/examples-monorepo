@@ -1,7 +1,7 @@
 # arkitscenes-download
 
 The ARKitScenes download and ingest moved to dataforge: `dataforge-download arkitscenes`, `dataforge-convert arkitscenes`,
-`dataforge-register arkitscenes` write and register the `base`, `depth` and `gt` layers of the catalog dataset
+`dataforge-register arkitscenes` write and register the `base`, `video_wide`, `video_ultrawide`, `depth` and `gt` layers of the catalog dataset
 `dataforge-arkitscenes` (segments `arkitscenes__<video_id>`); see
 [`packages/dataforge/docs/arkitscenes.md`](../dataforge/docs/arkitscenes.md). Its blueprints, including the layouts for
 the layers other packages add ("with CA-1M", "with PromptDA", "with gauss-surf"), are the dataforge dataset's.

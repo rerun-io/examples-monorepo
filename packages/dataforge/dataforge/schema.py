@@ -165,9 +165,9 @@ def env_mesh_path() -> str:
     return "/world/gt/env_mesh"
 
 
-def boxes3d_path(*, pred: str | None = None) -> str:
-    """§17: ``/world/gt/boxes`` — every shipped 3D box of the scene in one Boxes3D; a model's under ``/world/pred/<pred>``."""
-    return f"{'/world/gt' if pred is None else f'/world/pred/{pred}'}/boxes"
+def boxes3d_path() -> str:
+    """§17: ``/world/gt/boxes`` — every shipped 3D box of the scene in one Boxes3D."""
+    return "/world/gt/boxes"
 
 
 def cp_uv_path(rig: int, cam: int) -> str:

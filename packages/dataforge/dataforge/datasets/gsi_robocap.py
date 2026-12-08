@@ -8,10 +8,12 @@ GSI ships no hand vertices here: the ``dataforge-soma-x`` step poses GSI's MANO 
 (``gsi_robocap_hands``). Download keeps the raw files as shipped; convert never deletes them. See docs/gsi-robocap.md.
 """
 
+import hashlib
 import os
-from collections.abc import Callable
+import re
+import shutil
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
 from pathlib import Path
 from typing import ClassVar
 
@@ -19,13 +21,14 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
+import rerun.chunk as rrc
 from jaxtyping import Int64
 from numpy import ndarray
 
 from dataforge import actions, blueprints, paths, schema, soma_x, transports, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.gsi_robocap_hands import SOURCE_ENCODING, SOURCE_MODEL
-from dataforge.datasets.gsi_robocap_source import Extras, ManifestRow, manifest_rows, read_extras
+from dataforge.datasets.gsi_robocap_source import DownloadedEpisode, Extras, ManifestRow, manifest_rows, read_extras
 from dataforge.gsi.layers import (
     POSE_LAYER,
     trail_overrides,
@@ -33,11 +36,21 @@ from dataforge.gsi.layers import (
     write_pose_layer,
     write_projections_layer,
 )
-from dataforge.gsi.source import RIG, SIDES, VIEWS, Episode, read_episode
+from dataforge.gsi.source import RIG, SIDES, VIEWS, Episode, Streams, episode_streams, read_episode, shipped_store
 from dataforge.identity import SequenceIdentity
 
 PUBLIC_URL: str = "https://public.rrd.store"
 """The public bucket: ``RoboCap-10k/manifest.parquet`` and every episode's ``rrd_key``."""
+MANIFEST_KEY: str = "RoboCap-10k/manifest.parquet"
+"""Object key of the release manifest inside the public bucket."""
+BUCKET_FETCH: transports.RangeFetchConfig = transports.RangeFetchConfig(
+    stall_timeout_s=10.0, min_rate_bytes_per_s=2.0 * 1024 * 1024, min_rate_grace_s=2.0, hedge_delay_s=2.5, retry_backoff_s=(0.2, 0.5, 1.5)
+)
+"""The public bucket's transfer tuning: a range below 2 MB/s for 2 s of its body is cancelled and tried again (not a failure;
+after two such aborts it runs without the floor, as when the shared uplink is slow for every stream), one still running after
+2.5 s gets a racing request, and retries wait 0.2-1.5 s, so one slow stream never holds the run (docs/gsi-robocap.md)."""
+MANIFEST_CACHE_ENV: str = "DATAFORGE_MANIFEST_CACHE_DIR"
+"""Environment variable overriding the local manifest cache directory (empty string disables caching)."""
 PANE_ORDER: tuple[int, ...] = (2, 3, 0, 1, 4, 5)
 """The panes in eye, front and side pairs, left before right."""
 FOLLOW_EYE: rrb.EyeControls3D = blueprints.headset_eye_controls((0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
@@ -48,10 +61,75 @@ ACTION_LEVELS: tuple[str, ...] = ("high_level", "low_level")
 """``/task/actions/<level>``: GSI's high-level task and low-level step of each caption unit."""
 
 
+MANIFEST_VERSION_ATTEMPTS: int = 3
+"""Fetches of the manifest that may each find a new version midway (``transports.RemoteChanged``) before giving up."""
+
+
+def default_manifest_cache_dir() -> Path | None:
+    """Default local cache directory for ``manifest.parquet``; ``DATAFORGE_MANIFEST_CACHE_DIR=''`` disables it."""
+    override: str | None = os.environ.get(MANIFEST_CACHE_ENV)
+    if override is not None:
+        return Path(override) if override else None
+    return Path.home() / ".cache/dataforge/gsi-robocap"
+
+
+def _manifest_cache_prefix(manifest_url: str) -> str:
+    """``manifest-<url tag>-``: every cached version of one manifest URL starts with it."""
+    return f"manifest-{hashlib.sha256(manifest_url.encode()).hexdigest()[:12]}-"
+
+
+def _manifest_cache_filename(manifest_url: str, *, key: str, size_bytes: int | None) -> str:
+    safe_key: str = re.sub(r"[^0-9A-Za-z._-]+", "_", key).strip("_")[:80] or "manifest"
+    size_part: str = f"-{size_bytes}" if size_bytes is not None else ""
+    return f"{_manifest_cache_prefix(manifest_url)}{safe_key}{size_part}.parquet"
+
+
+def fetch_manifest(
+    url: str,
+    dest: Path,
+    *,
+    cache_dir: Path | None = None,
+    workers: int = 8,
+    timeout_s: float = 60.0,
+    range_config: transports.RangeFetchConfig = BUCKET_FETCH,
+) -> Path:
+    """A local copy of ``manifest.parquet``, fetched once in parallel ranges (``transports.http_fetch_parallel``), mode 644.
+
+    * ``dest`` already on disk is used as it is, with no network call.
+    * With ``cache_dir`` and a remote ``ETag``, the copy is the cache's (keyed by ETag and size), fetched into it on a miss;
+      every range is bound to that ETag, so the cached bytes are that version's, and older versions of it are deleted.
+    * Otherwise it is fetched into ``dest``.
+    """
+    if dest.is_file():
+        return dest
+    manifest_url: str = f"{url.rstrip('/')}/{MANIFEST_KEY}"
+    for attempt in range(1, MANIFEST_VERSION_ATTEMPTS + 1):
+        meta: transports.RemoteFileMeta = transports.http_head(manifest_url, timeout_s=min(timeout_s, 30.0))
+        local: Path = dest
+        if cache_dir is not None and meta.etag is not None:
+            local = cache_dir / _manifest_cache_filename(manifest_url, key=meta.etag, size_bytes=meta.size_bytes)
+            if local.is_file() and (meta.size_bytes is None or local.stat().st_size == meta.size_bytes):
+                return local
+        try:
+            with writing.atomic_write(local) as temp:
+                transports.http_fetch_parallel(manifest_url, dest=temp, workers=workers, timeout_s=timeout_s, meta=meta, config=range_config)
+        except transports.RemoteChanged as changed:  # a new release mid-fetch: start again from its HEAD
+            if attempt == MANIFEST_VERSION_ATTEMPTS:
+                raise
+            print(f"  warning: {changed}; fetching the manifest again")
+            continue
+        if local != dest:  # earlier versions of this manifest in the cache (~200 MB each) are not read again
+            for stale in local.parent.glob(f"{_manifest_cache_prefix(manifest_url)}*.parquet"):
+                if stale != local:
+                    stale.unlink(missing_ok=True)
+        return local
+    raise AssertionError("unreachable: the last attempt returns or raises")
+
+
 @dataclass
 class GsiRobocapConfig(DataforgeDatasetConfig):
-    """GSI's public RoboCap-10k; every verb works on the episodes named in ``sequences`` (episode ids). Download needs them
-    (the whole release is ~128 TB); convert takes every downloaded episode without."""
+    """GSI's public RoboCap-10k; every verb works on the episodes named in ``sequences`` (episode ids) and ``episodes_file``.
+    Download and ingest need them (the whole release is ~128 TB); convert takes every downloaded episode without."""
 
     command: ClassVar[str] = "gsi-robocap"
     """CLI name."""
@@ -61,8 +139,20 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
     """Raw root: ``manifest.parquet`` and ``episodes/<episode_id>.rrd`` as shipped; convert reads them and leaves them."""
     url: str = PUBLIC_URL
     """The public bucket."""
-    download_jobs: int = 16
-    """Episodes fetched at once: one stream from the public bucket moved ~100 MB/s, 32 streams ~470 MB/s (docs/gsi-robocap.md)."""
+    download_jobs: int = 32
+    """Concurrent HTTP streams across episodes and 32 MiB ranges (32 streams saturates the ~600 MB/s bucket plateau)."""
+    manifest_cache_dir: Path | None = field(default_factory=default_manifest_cache_dir)
+    """Local cache directory for ``manifest.parquet``, keyed by the remote ETag; None disables it."""
+    episodes_file: Path | None = None
+    """Text file of episode ids, one per line, added to ``sequences``. Read when the episodes are, so a run record holds the
+    path, not the ids (a corpus-scale list would land in every layer's run record)."""
+
+    def episodes(self) -> tuple[str, ...] | None:
+        """``sequences`` and the ids of ``episodes_file``, each once, in order; None when neither names one."""
+        listed: list[str] = [] if self.episodes_file is None else [line.strip() for line in self.episodes_file.read_text().splitlines() if line.strip()]
+        if self.sequences is None and self.episodes_file is None:
+            return None
+        return tuple(dict.fromkeys((*(self.sequences or ()), *listed)))
 
     @property
     def smoke_sequences(self) -> tuple[str, ...]:
@@ -70,7 +160,7 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
         return ("ep_3f53fad503ec2d1fbe05c478", "ep_b040be49e221a7dc51359fdb")
 
 
-class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
+class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
     """One catalog dataset in the exoego:v2 layout; one segment per episode."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, POSE_LAYER, paths.PROJECTIONS_LAYER, paths.ACTIONS_LAYER, paths.HAND_MESH_LAYER)
@@ -87,86 +177,140 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
         """The public manifest, fetched once into the raw root."""
         return self.config.root / "manifest.parquet"
 
-    @cached_property
-    def manifest(self) -> dict[str, ManifestRow]:
-        """The manifest rows of the selected (or, without a selection, the downloaded) episodes, by id."""
-        wanted: list[str] = list(self.config.sequences) if self.config.sequences is not None else [path.stem for path in self.episode_files()]
-        return {row.episode_id: row for row in manifest_rows(self.manifest_path, wanted)}
-
     def episode_files(self) -> list[Path]:
         """Every downloaded episode rrd."""
         return sorted((self.config.root / "episodes").glob("*.rrd"))
 
-    def fetch_manifest(self) -> None:
-        """Fetch the manifest unless it is on disk; mode 644 before it takes its name."""
-        if self.manifest_path.is_file():
-            return
-        staged: Path = self.manifest_path.with_name(self.manifest_path.name + ".part")
-        transports.http_fetch(f"{self.config.url}/RoboCap-10k/manifest.parquet", dest=staged)
-        staged.chmod(0o644)
-        os.replace(staged, self.manifest_path)
+    def load_manifest(self, episodes: Sequence[str] | None, *, keep: bool = True) -> dict[str, ManifestRow]:
+        """The manifest rows of ``episodes`` (every row when None), by id; the manifest is fetched once (``fetch_manifest``).
+
+        With ``keep`` the file stays at ``manifest_path``, where ``discover`` reads it. Without, the rows come from the manifest
+        cache's copy, and a copy fetched into ``manifest_path`` (no cache) is deleted once they are read."""
+        existed: bool = self.manifest_path.is_file()
+        path: Path = fetch_manifest(
+            self.config.url, self.manifest_path, cache_dir=self.config.manifest_cache_dir, workers=min(self.config.download_jobs, 16)
+        )
+        if keep and path != self.manifest_path:
+            with writing.atomic_write(self.manifest_path) as temp:
+                shutil.copyfile(path, temp)
+        rows: dict[str, ManifestRow] = {row.episode_id: row for row in manifest_rows(path, episodes)}
+        if not keep and not existed and path == self.manifest_path:
+            path.unlink()
+        return rows
+
+    def iter_download(
+        self,
+        rows: Sequence[ManifestRow],
+        dest_dir: Path,
+        *,
+        admit: Callable[[ManifestRow], bool] | None = None,
+        on_failure: Callable[[ManifestRow, Exception], None] | None = None,
+        report: transports.FetchReport | None = None,
+    ) -> Generator[DownloadedEpisode, None, None]:
+        """Download the episodes of ``rows`` into ``dest_dir`` as ``<episode_id>.rrd`` and yield each one as it lands.
+
+        Episodes go largest first over ``download_jobs`` keep-alive HTTP streams, in parallel byte ranges with hedged retries;
+        each is checked against its row's size and sha256 on the way in, then takes its name (mode 644). An episode already
+        there with its row's bytes is yielded without a transfer.
+
+        * ``admit(row)`` is asked (never blocking) before each episode starts; False holds it back for now while the started
+          episodes go on (back-pressure for a staging byte budget).
+        * Without ``on_failure`` the first episode that fails for good stops the download and raises; with it, that episode
+          goes to ``on_failure(row, error)`` and the others go on.
+        """
+        row_by_dest: dict[Path, ManifestRow] = {dest_dir / f"{row.episode_id}.rrd": row for row in rows}
+        jobs: list[transports.FetchJob] = [
+            transports.FetchJob(f"{self.config.url}/{row.rrd_key}", dest, transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256))
+            for dest, row in row_by_dest.items()
+        ]
+        for result in transports.iter_verified_many(
+            jobs,
+            workers=self.config.download_jobs,
+            report=report,
+            config=BUCKET_FETCH,
+            admit=None if admit is None else lambda job: admit(row_by_dest[job.dest]),
+            on_failure=None if on_failure is None else lambda failed: on_failure(row_by_dest[failed.job.dest], failed.error),
+        ):
+            yield DownloadedEpisode(result.job.dest, row_by_dest[result.job.dest])
 
     def download(self) -> None:
         """Fetch the manifest, then every selected episode not already on disk with the manifest's size and sha256."""
-        if self.config.sequences is None:
-            raise ValueError(f"{self.config.command}: name the episodes with --sequences; the whole release is ~128 TB")
-        self.fetch_manifest()
-        selected: list[str] = list(dict.fromkeys(self.config.sequences))
-        unknown: list[str] = sorted(set(selected) - set(self.manifest))
+        named: tuple[str, ...] | None = self.config.episodes()
+        if not named:
+            raise ValueError(f"{self.config.command}: name the episodes with --sequences or --episodes-file; the whole release is ~128 TB")
+        selected: list[str] = list(named)
+        rows: dict[str, ManifestRow] = self.load_manifest(selected)
+        unknown: list[str] = sorted(set(selected) - set(rows))
         if unknown:
             raise ValueError(f"{self.config.command}: the manifest has no episode(s) {unknown}")
         report: transports.FetchReport = transports.FetchReport()
-        jobs: list[transports.FetchJob] = [
-            transports.FetchJob(
-                f"{self.config.url}/{row.rrd_key}",
-                self.config.root / "episodes" / f"{row.episode_id}.rrd",
-                transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256),
-            )
-            for row in (self.manifest[episode] for episode in selected)
-        ]
-        transports.fetch_verified_many(jobs, workers=self.config.download_jobs, report=report)
+        for _ in self.iter_download([rows[episode] for episode in selected], self.config.root / "episodes", report=report):
+            pass
         print(f"{self.config.command}: {report.summary()}")
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every episode of the manifest, fetched first when it is not on disk."""
-        self.fetch_manifest()
-        return [RemoteSequence(row.episode_id, row.rrd_bytes, (f"episodes/{row.episode_id}.rrd",)) for row in manifest_rows(self.manifest_path, None)]
+        return [RemoteSequence(row.episode_id, row.rrd_bytes, (f"episodes/{row.episode_id}.rrd",)) for row in self.load_manifest(None).values()]
 
     def identity(self, episode_id: str) -> SequenceIdentity:
         return SequenceIdentity(self.config.name, (episode_id,))
 
-    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+    def raw_files(self, identity: SequenceIdentity, source: DownloadedEpisode) -> tuple[Path, ...]:
         """The episode as shipped, and the shared manifest."""
-        return (source, self.manifest_path)
+        return (source.rrd, self.manifest_path)
 
-    def discover(self) -> list[tuple[SequenceIdentity, Path]]:
-        """Every downloaded episode, or the selected ones."""
-        selected: set[str] | None = None if self.config.sequences is None else set(self.config.sequences)
-        return [(self.identity(path.stem), path) for path in self.episode_files() if selected is None or path.stem in selected]
+    def discover(self) -> list[tuple[SequenceIdentity, DownloadedEpisode]]:
+        """Every downloaded episode, or the selected ones, each with its manifest row (one manifest read for the whole run).
 
-    def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
-        """Write each pending CPU layer; the raw episode stays. ``hand_mesh`` is left to the ``dataforge-soma-x`` step."""
+        Raises:
+            ValueError: A downloaded episode has no manifest row.
+        """
+        named: tuple[str, ...] | None = self.config.episodes()
+        selected: set[str] | None = None if named is None else set(named)
+        files: list[Path] = [path for path in self.episode_files() if selected is None or path.stem in selected]
+        if not files:
+            return []
+        rows: dict[str, ManifestRow] = {row.episode_id: row for row in manifest_rows(self.manifest_path, [path.stem for path in files])}
+        unknown: list[str] = sorted(path.stem for path in files if path.stem not in rows)
+        if unknown:
+            raise ValueError(f"{self.config.command}: {self.manifest_path} has no row for the downloaded episode(s) {unknown}")
+        return [(self.identity(path.stem), DownloadedEpisode(path, rows[path.stem])) for path in files]
+
+    def convert(self, identity: SequenceIdentity, source: DownloadedEpisode, *, force: bool) -> Path:
+        """Write each pending CPU layer (``convert_layers``); the raw episode stays. ``hand_mesh`` is left to the
+        ``dataforge-soma-x`` step."""
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
-        pending = [layer for layer in pending if layer not in self.gpu_layers]
-        row: ManifestRow = self.manifest[identity.parts[0]]
+        self.convert_layers(identity, source, {layer: targets[layer] for layer in pending if layer not in self.gpu_layers})
+        return targets[paths.BASE_LAYER]
+
+    def convert_layers(self, identity: SequenceIdentity, source: DownloadedEpisode, targets: Mapping[str, Path]) -> None:
+        """Write exactly the CPU layers ``targets`` names, each to its path, in its order: ``convert`` passes the pending ones,
+        ``dataforge-ingest`` the staged paths of the layers its plan found missing on the output root.
+
+        One footer-indexed open of the rrd serves every read: the small columns once into memory (``shipped_store``), then
+        the videos streamed once into the base layer."""
+        row: ManifestRow = source.row
         self.timer.capture_s = row.duration_s
-        if not pending:
-            return targets[paths.BASE_LAYER]
+        if not targets:
+            return
         with self.timer.stage("read"):
-            track: Episode = read_episode(source)
-            extras: Extras = read_extras(source, track, row)
-        if paths.BASE_LAYER in pending:
+            streams: Streams = episode_streams(source.rrd)
+            shipped: rrc.ChunkStore = shipped_store(streams)
+            track: Episode = read_episode(shipped, source.rrd)
+            extras: Extras = read_extras(shipped, source.rrd, track, row)
+        if paths.BASE_LAYER in targets:
             with self.timer.stage(f"write:{paths.BASE_LAYER}"):
-                self.write_base(identity, source, targets[paths.BASE_LAYER], track, row, extras)
+                self.write_base(identity, streams, shipped, targets[paths.BASE_LAYER], track, row, extras)
         writers: dict[str, Callable[[rr.RecordingStream], None]] = {
             POSE_LAYER: lambda recording: write_pose(recording, track),
             paths.PROJECTIONS_LAYER: lambda recording: write_projections_layer(recording, track),
             paths.ACTIONS_LAYER: lambda recording: write_actions_layer(recording, track, extras),
         }
-        self.write_layers(identity, targets, [layer for layer in pending if layer != paths.BASE_LAYER], writers)
-        return targets[paths.BASE_LAYER]
+        self.write_layers(identity, targets, [layer for layer in targets if layer != paths.BASE_LAYER], writers)
 
-    def write_base(self, identity: SequenceIdentity, source: Path, target: Path, track: Episode, row: ManifestRow, extras: Extras) -> None:
+    def write_base(
+        self, identity: SequenceIdentity, streams: Streams, shipped: rrc.ChunkStore, target: Path, track: Episode, row: ManifestRow, extras: Extras
+    ) -> None:
         """The base layer (``write_base_layer``) with RoboCap-10k's capture properties and typed extras; outside ``write_layers`` so it keeps
         GSI's ``RecordingInfo`` start time, the capture's own."""
         with writing.atomic_recording(
@@ -175,7 +319,8 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, Path]):
             write_base_layer(
                 recording,
                 identity,
-                source,
+                streams,
+                shipped,
                 track,
                 rig_name=self.config.command,
                 capture={

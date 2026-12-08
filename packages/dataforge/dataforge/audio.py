@@ -18,7 +18,6 @@ import av
 import numpy as np
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
-from scipy.signal import butter, sosfiltfilt
 
 LOUDNESS_RATE_HZ: int = 16_000
 """Rate the loudness is measured at; the band below stays well under its Nyquist frequency."""
@@ -51,6 +50,8 @@ def band_loudness_db(samples: Float32[ndarray, "n"]) -> Float64[ndarray, "m"]:
     """Band level of mono ``LOUDNESS_RATE_HZ`` samples, in dB over its own median, one value per ``LOUDNESS_HOP``."""
     if samples.size < LOUDNESS_HOP:
         return np.zeros(0)  # shorter than one window; the filter needs more samples than its padding
+    from scipy.signal import butter, sosfiltfilt  # here, not at the top: scipy.signal costs every importer of the logging toolkit 0.3 s
+
     sos = butter(4, LOUDNESS_BAND_HZ, btype="band", fs=LOUDNESS_RATE_HZ, output="sos")
     band: Float64[ndarray, "n"] = sosfiltfilt(sos, samples.astype(np.float64))
     power: Float64[ndarray, "n"] = np.convolve(band**2, np.ones(LOUDNESS_HOP) / LOUDNESS_HOP, mode="same")[::LOUDNESS_HOP]

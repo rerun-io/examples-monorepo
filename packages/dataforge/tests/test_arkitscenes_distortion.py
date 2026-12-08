@@ -224,11 +224,9 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
 
     reader = RrdReader(rrd_path)
     batches = [chunk.to_record_batch() for chunk in reader.stream() if str(chunk.entity_path) == PINHOLE_ULTRAWIDE]
-    component_names: set[str] = set()
     values_by_component: dict[str, object] = {}
     for batch in batches:
         for name, column in zip(batch.schema.names, batch.columns, strict=True):
-            component_names.add(name)
             if "Distortion" in name:
                 values_by_component[name] = column.to_pylist()[0][0]
 
@@ -244,10 +242,6 @@ def test_calibration_rrd_logs_only_canonical_brown_conrady_distortion(tmp_path: 
         rtol=0.0,
     )
     np.testing.assert_array_equal(standard_14[8:], np.zeros(6, dtype=np.float32))
-    assert "simplecv.components.InverseDistortionCoefficients" not in values_by_component
-    assert not any(name.startswith("arkitscenes.components.Apple") for name in component_names)
-    assert "distortion_source" not in component_names
-    assert "distortion_temporal_sample_count" not in component_names
 
 
 

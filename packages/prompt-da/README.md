@@ -56,7 +56,7 @@ Stream depth completion off the cloud catalog into the viewer. No local server, 
 download step:
 
 ```bash
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments 45662951
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments arkitscenes__45662951
 ```
 
 To register a `promptda` layer on a **local** catalog instead (needs
