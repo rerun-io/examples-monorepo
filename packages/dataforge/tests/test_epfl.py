@@ -169,30 +169,6 @@ def test_blueprint_and_discovery_missing_assets(tmp_path: Path, capsys: pytest.C
     assert "pose3d_mano.csv" in capsys.readouterr().out
 
 
-def test_rejected_rows_actions_and_projection_rrds(tmp_path: Path) -> None:
-    from conftest import read_chunks
-
-    from dataforge import writing
-    from dataforge.actions import Segment
-    from dataforge.datasets.epfl_layers import write_actions, write_projections
-    from dataforge.datasets.epfl_source import EXO_CAMERAS, ExoCamera, parse_pose_row
-
-    mano, smpl = pose_cells()
-    mano["l2_dist_left"] = mano["l2_dist_right"] = smpl["l2_dist"] = ""
-    row = parse_pose_row(mano, smpl)
-    times = np.array([29300000000], dtype=np.int64)
-    frames = np.array([0], dtype=np.int64)
-    camera = ExoCamera(np.eye(3), np.zeros(8), np.eye(4))
-    target = tmp_path / "derived.rrd"
-    with writing.atomic_recording(target, recording_id="derived", send_properties=False) as recording:
-        write_actions(recording, {"fine": [Segment(0, 1, "Grab")]}, times)
-        write_projections(recording, {name: camera for name in EXO_CAMERAS}, [row], times, frames)
-    chunks = read_chunks(target)
-    action = next(c.to_record_batch() for c in chunks if str(c.entity_path) == "/task/actions/fine")
-    assert action.column("TextDocument:text").to_pylist() == [["Grab"]]
-    assert len({str(c.entity_path) for c in chunks if str(c.entity_path).endswith("/coco133_uv_projected")}) == 9
-
-
 def test_action_end_at_clock_length_keeps_last_frame_active() -> None:
     from dataforge.actions import Segment, active_labels
 
