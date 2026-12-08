@@ -119,32 +119,23 @@ def written_columns(path: Path) -> dict[tuple[str, str], Written]:
 
 @pytest.fixture(scope="module")
 def layers(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[tuple[str, str], Written]]:
-    """The base, depth and gt layers of the capture, written by the dataset's writers (``convert`` minus the raw cleanup)."""
-    from dataforge.datasets.arkitscenes_cdn import load_metadata
-    from dataforge.datasets.arkitscenes_layers import write_base, write_depth, write_gt
-    from dataforge.datasets.arkitscenes_source import read_capture
+    """Every layer of the capture, written by the dataset's own ``convert`` into a fresh output root (the raw stays)."""
+    from dataforge.datasets.arkitscenes import ArkitscenesConfig
     from dataforge.identity import SequenceIdentity
-    from dataforge.timing import SequenceTimer
     from dataforge.video_encoding import require_av1_nvenc, resolve_ffmpeg
 
     folder: Path = capture_dir()
-    metadata_csv: Path = raw_asset("ARKitScenes metadata.csv", folder.parents[1] / "metadata.csv")
+    raw_asset("ARKitScenes metadata.csv", folder.parents[1] / "metadata.csv")
     try:
         require_av1_nvenc(resolve_ffmpeg())
     except RuntimeError as error:
         pytest.skip(f"no AV1 NVENC: {error}")
-    capture = read_capture(folder, load_metadata(metadata_csv)[VIDEO_ID])
-    out: Path = tmp_path_factory.mktemp("layers")
-    writers = {
-        "base": lambda recording: write_base(recording, capture, SequenceIdentity("arkitscenes", (VIDEO_ID,)), SequenceTimer()),
-        "depth": lambda recording: write_depth(recording, capture),
-        "gt": lambda recording: write_gt(recording, capture),
-    }
-    for layer, write in writers.items():
-        with rr.RecordingStream("dataforge", recording_id=f"arkitscenes__{VIDEO_ID}", send_properties=False) as recording:
-            recording.save(out / f"{layer}.rrd")
-            write(recording)
-    return {layer: written_columns(out / f"{layer}.rrd") for layer in writers}
+    out: Path = tmp_path_factory.mktemp("rrd")
+    dataset = ArkitscenesConfig(root=folder.parents[1], sequences=(VIDEO_ID,)).setup()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DATAFORGE_OUTPUT_ROOT", str(out))
+        dataset.convert(SequenceIdentity("arkitscenes", (VIDEO_ID,)), folder, force=False)
+    return {layer: written_columns(out / layer / f"arkitscenes__{VIDEO_ID}.rrd") for layer in dataset.layers}
 
 
 BOTH: set[str] = {"video_time", "frame_index"}
@@ -154,7 +145,7 @@ def test_the_base_layer_writes_what_ca1m_prompt_da_and_gauss_surf_read(layers: d
     """The columns the consumers name (``arkitscenes_download/paths.py``, ``gauss_surf/contracts.py``, the CA-1M base
     readers), static or temporal as they read them, on the timelines they query."""
     base = layers["base"]
-    frames: int = base["/world/rig_00/cam_00/pinhole/video", "VideoStream:sample"].rows
+    frames: int = layers["video_wide"]["/world/rig_00/cam_00/pinhole/video", "VideoStream:sample"].rows
     for component in ("Transform3D:translation", "Transform3D:quaternion"):
         assert not base["/world/rig_00", component].static and base["/world/rig_00", component].timelines == BOTH
         assert base["/world/rig_00", component].rows == frames, "world_T_rig at every wide frame"
@@ -166,7 +157,6 @@ def test_the_base_layer_writes_what_ca1m_prompt_da_and_gauss_surf_read(layers: d
         assert not base[pinhole, "Pinhole:resolution"].static, "§6.2: a static resolution makes a K-less pinhole on other timelines"
         assert base[pinhole, "Pinhole:image_from_camera"].timelines == BOTH, "§6.2: K per frame on both timelines"
         assert base[pinhole, "Pinhole:resolution"].timelines == BOTH, "§6.2: the resolution repeated on every K row"
-        assert base[f"{pinhole}/video", "VideoStream:sample"].timelines == BOTH
         assert base[pinhole, "simplecv.components.DistortionModel"].static
         assert (pinhole, "simplecv.components.DistortionCoefficients") in base
     wide_k: Written = base["/world/rig_00/cam_00/pinhole", "Pinhole:image_from_camera"]
@@ -175,6 +165,22 @@ def test_the_base_layer_writes_what_ca1m_prompt_da_and_gauss_surf_read(layers: d
     assert not base["/world/rig_00/imu_00/accel", "Scalars:scalars"].static
     for name in ("uptime_epoch_seconds", "video_id", "num_frames", "orientation", "orientation_quarter_turns_ccw", "pose_source"):
         assert ("/__properties/capture", name) in base, name
+
+
+def test_each_video_is_its_own_layer_at_the_camera_s_video_path_and_the_base_holds_none(
+    layers: dict[str, dict[tuple[str, str], Written]],
+) -> None:
+    """Video is most of the bytes and rarely changes: metadata rewrites of the base must not move it."""
+    assert not [key for key in layers["base"] if key[1].startswith("VideoStream:")], "the base holds no video"
+    for layer, cam in (("video_wide", "cam_00"), ("video_ultrawide", "cam_01")):
+        video: dict[tuple[str, str], Written] = layers[layer]
+        path: str = f"/world/rig_00/{cam}/pinhole/video"
+        assert {entity for entity, _ in video if not entity.startswith("/__properties")} == {path}, layer
+        assert video[path, "VideoStream:codec"].static
+        assert video[path, "VideoStream:sample"].timelines == BOTH and video[path, "VideoStream:is_keyframe"].timelines == BOTH
+    assert layers["video_wide"]["/world/rig_00/cam_00/pinhole/video", "VideoStream:sample"].rows == layers["base"]["/world/rig_00", "Transform3D:translation"].rows, (
+        "one sample per wide frame"
+    )
 
 
 def test_the_depth_and_gt_layers_write_the_depth_camera_mesh_and_boxes(layers: dict[str, dict[tuple[str, str], Written]]) -> None:
