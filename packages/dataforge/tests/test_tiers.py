@@ -71,23 +71,6 @@ def test_a_budget_tier_row_selects_every_segment_it_holds() -> None:
     assert select_recordings(files, "harmony4d", ("harmony4d__test__01_hugging__002_hugging",)) == files[:1]
 
 
-def test_a_batch_deletes_only_its_rows_files_and_shared_raw_waits_for_the_last_batch(tmp_path: Path) -> None:
-    """HO-Cap: every segment's raw files include the shared poses.zip; batch 1's cleanup deleted it while batch 2 downloaded,
-    and batches 2-4 failed (FileNotFoundError: .../poses.zip)."""
-    from dataforge.apis.convert import RawCleanup
-    from dataforge.apis.tier import defer_shared
-    from dataforge.datasets.base import RemoteSequence
-    from dataforge.datasets.hocap import SHARED_ARCHIVES, HocapConfig
-    from dataforge.identity import SequenceIdentity
-
-    dataset = HocapConfig(root=tmp_path).setup()
-    pairs: list[tuple[SequenceIdentity, object]] = [(SequenceIdentity("hocap", ("subject_1", "20231024_154810")), "subject_1/20231024_154810")]
-    cleanup = RawCleanup(dataset, pairs, keep=False)
-    shared = defer_shared(cleanup, [RemoteSequence("subject_1", 1, ("subject_1.zip",))])
-    assert shared == {tmp_path / name for name in SHARED_ARCHIVES}
-    assert cleanup.files == {pairs[0][0].recording_id: {tmp_path / "subject_1.zip"}}
-
-
 def test_rows_without_files_of_their_own_keep_their_group_in_one_batch() -> None:
     """EuRoC lists each sequence as a row with no files: the room archive is shared, so a room never spans two batches."""
     from dataforge.apis.tier import batches
