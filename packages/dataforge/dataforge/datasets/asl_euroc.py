@@ -24,7 +24,8 @@ from yaml import YAMLError
 
 from dataforge import paths, transports
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, rig_pose
-from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
+from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslDataset, AslLayout
+from dataforge.datasets.base import RemoteSequence
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
@@ -235,11 +236,35 @@ class EurocConfig(AslConfig):
     """Registry key and CLI subcommand."""
     layout: ClassVar[AslLayout] = EUROC
     """EuRoC's calibration, ground truth and world."""
+    _target: type = field(default_factory=lambda: EurocDataset)
+    """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "euroc")
     """The raw tree holding one directory per sequence (``MH_01_easy`` ...); only read."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Two sequences of ``vicon_room1`` (6.04 GB; ETH serves one archive per room, ``vicon_room2`` is 6.01 GB and
-        ``machine_hall`` 12.7 GB): its smallest and median sequence by the size of their ASL zips, 668 and 801 MB (2026-11-30)."""
-        return ("V1_02_medium", "V1_03_difficult")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """All three sequences of ``vicon_room1``: ETH serves one archive per room, so they cost one 6.04 GB download."""
+        return (
+            "V1_01_easy",  # slow motion, the cleanest case
+            "V1_02_medium",  # the smallest ASL zip (668 MB)
+            "V1_03_difficult",  # fast motion and motion blur, the hardest of the room
+        )
+
+
+class EurocDataset(AslDataset):
+    """EuRoC: the shared ASL converter, plus the listing of ETH's room archives."""
+
+    final_per_raw: ClassVar[float] = 0.0147
+    """Measured 2026-12-07 on all 11 sequences (NAS ``dataforge-rrd/euroc``, timing/convert.jsonl of 2026-11-30): 0.364 GB of
+    layers from the 24.7 GB of the three room archives."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence, grouped by room (machine hall, vicon room 1, vicon room 2: the scene and its ground-truth system).
+
+        ETH serves one archive per room, so each sequence counts an equal share of its room's archive and lists no files of its own.
+        """
+        rooms: list[str] = list(EUROC_SEQUENCES.values())
+        return [
+            RemoteSequence(key=name, size_bytes=ROOMS[room][1].size_bytes // rooms.count(room), files=(), group=room)
+            for name, room in EUROC_SEQUENCES.items()
+        ]

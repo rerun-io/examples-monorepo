@@ -24,8 +24,10 @@ cameras and the IMU noise model (`dataforge/robocap_kalibr.py`). The captures ar
 
 - `dataforge-download robocap` only verifies the local corpus: it needs `*_session_*` and `0factory-calibration-*`
   folders under the root. There is no remote fetch.
-- Default root: `RobocapConfig.root`; override with `--root`. The cap mesh defaults to `<root>/robocap-mesh/3DModel.glb`
-  (`--mesh-path`).
+- Default root: `RobocapConfig.root` (`/mnt/nas/ssd-8tb/datasets/dataforge-raw/robocap`); override with `--root`. The
+  cap mesh defaults to `<root>/robocap-mesh/3DModel.glb` (`--mesh-path`).
+- `--tier smoke|small|<N>gb` (`dataforge.tiers`) lists the sessions on the root with their folder bytes, grouped by cap
+  serial; the final output is about the raw size (`final_per_raw` 1.0, measured on 7 sessions). Nothing is deleted.
 
 ## Raw inventory
 

@@ -34,9 +34,13 @@ class UmetrackConfig(FrameLimitedConfig):
     do not change with it. None converts every layer."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (6.6 MB) and median (76 MB) of the 2,410 recordings by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("synthetic/hand_hand/training/user_08/recording_01", "real/separate_hand/training/user_26/recording_18")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three of the smallest recordings, real and synthetic, both interaction kinds."""
+        return (
+            "synthetic/hand_hand/training/user_08/recording_01",  # the smallest recording (7 MB), synthetic, converted by the 2026-12-01 smoke
+            "real/hand_hand/training/user_08/recording_01",  # its real twin (8 MB): same user and take, real capture
+            "real/separate_hand/training/user_26/recording_18",  # a median real one-hand-at-a-time recording (76 MB), converted by the 2026-12-01 smoke
+        )
 
 
 class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
@@ -51,6 +55,10 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     """``download()`` fetches only the selected sequences."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.HAND_MESH_LAYER, paths.PROJECTIONS_LAYER)
+
+    final_per_raw = 0.35
+    """The full run of 2026-09-26 (all 2,410 recordings, 168.7 GB -> 58.7 GB, ``dataforge-umetrack-rrd/timing``); the 2026-12-01
+    smoke run's two recordings wrote 0.19 (real) and 0.62 (synthetic, 7 MB)."""
 
     def targets(self, identity: SequenceIdentity, *, force: bool = False) -> dict[str, Path]:
         targets: dict[str, Path] = super().targets(identity, force=force)
@@ -94,7 +102,8 @@ class UmetrackDataset(DataforgeDataset[UmetrackConfig, Path]):
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per recording: its label JSON and stacked MP4, sized from the index."""
         return [
-            RemoteSequence(key, sum(remote.size_bytes for remote in files), tuple(remote.path for remote in files))
+            # Grouped by ``<real|synthetic>/<interaction>`` (``real/separate_hand``): capture kind and what the hands do.
+            RemoteSequence(key, sum(remote.size_bytes for remote in files), tuple(remote.path for remote in files), group="/".join(key.split("/")[:2]))
             for key, files in load_index(self.config.root).recordings().items()
         ]
 

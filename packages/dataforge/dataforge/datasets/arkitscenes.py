@@ -18,6 +18,7 @@ measured and decided is in ``packages/dataforge/docs/arkitscenes.md``.
 """
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -30,9 +31,11 @@ from arkitscenes_download.paths import DATASET
 from dataforge import paths, transports, writing
 from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout, card, gauss_surf_layout, promptda_layout
 from dataforge.datasets.arkitscenes_cdn import (
+    ARKITSCENES_URL,
     METADATA_FILE,
     MISSING_3DOD_VIDEO_IDS,
     VideoMetadata,
+    asset_to_filename,
     download_video,
     fetch_metadata,
     load_metadata,
@@ -50,7 +53,7 @@ from dataforge.datasets.arkitscenes_layers import (
     write_video,
 )
 from dataforge.datasets.arkitscenes_source import Capture, read_capture
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.video_encoding import work_dir
 
@@ -91,9 +94,13 @@ class ArkitscenesConfig(DataforgeDatasetConfig):
     deletes a converted capture's files unless ``--keep-raw``."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The smallest (322 MB) and the median (653 MB) of the 11 captures the port was validated on (2026-12-07)."""
-        return ("47430408", "41418155")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three of the 11 captures the port was validated on, 2.37 GB of download (``HEAD`` sizes, 2026-12-07)."""
+        return (
+            "47430408",  # the smallest (0.32 GB), portrait (sky_direction Left)
+            "47332195",  # landscape (Down), the hard case: hidden pre-roll and a moving lens polynomial (1.17 GB)
+            "47429971",  # the Validation fold, the other split (0.87 GB)
+        )
 
 
 class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
@@ -112,6 +119,32 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         if not csv_path.is_file():
             raise FileNotFoundError(f"no {METADATA_FILE} in {self.config.root}; run `dataforge-download arkitscenes` first")
         return load_metadata(csv_path)
+
+    final_per_raw: ClassVar[float] = 0.287
+    """Measured 2026-12-07 on the 11 captures the port was validated on (``~/data/arkitscenes/dataforge-final2/rrd/timing/convert.jsonl``,
+    base + depth + gt, video still in base) against the ``HEAD`` sizes of their ``ASSETS``: 2.17 GB of layers from 7.58 GB."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every capture of ``metadata.csv`` (fetched when absent) that download fetches, sized by ``HEAD`` of its ``ASSETS``.
+
+        Grouped by ``visit_id``, the venue (one room, several captures): a tier spreads over rooms, not over captures of one room.
+        Apple's CDN answers about 40,000 ``HEAD`` requests for the whole release, so a listing takes a few minutes.
+        """
+        metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
+        captures: list[VideoMetadata] = [row for row in metadata.values() if row.video_id not in MISSING_3DOD_VIDEO_IDS]
+        names: list[list[str]] = [[name for asset in ASSETS if (name := asset_to_filename(row.video_id, asset, row)) is not None] for row in captures]
+        urls: list[str] = [f"{ARKITSCENES_URL}/raw/{row.fold}/{row.video_id}/{name}" for row, files in zip(captures, names, strict=True) for name in files]
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            sizes: dict[str, int | None] = dict(zip(urls, pool.map(lambda url: transports.http_head(url).size_bytes, urls), strict=True))
+        return [
+            RemoteSequence(
+                key=row.video_id,
+                size_bytes=sum(sizes[f"{ARKITSCENES_URL}/raw/{row.fold}/{row.video_id}/{name}"] or 0 for name in files),
+                files=tuple(f"{row.fold}/{row.video_id}/{name.removesuffix('.zip')}" for name in files),
+                group=row.visit_id,
+            )
+            for row, files in zip(captures, names, strict=True)
+        ]
 
     def download(self) -> None:
         """Fetch ``metadata.csv`` and each selected capture's ``ASSETS``; rerunning skips what is already there.

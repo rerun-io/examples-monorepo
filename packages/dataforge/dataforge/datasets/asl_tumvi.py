@@ -22,8 +22,9 @@ from typing import ClassVar
 from simplecv.imu_calibration import ImuCalibration
 
 from dataforge import paths, transports
-from dataforge.datasets.asl import AslConfig, AslLayout
+from dataforge.datasets.asl import AslConfig, AslDataset, AslLayout
 from dataforge.datasets.asl_tumvi_source import ImuNoise, read_camchain, read_imu_noise
+from dataforge.datasets.base import RemoteSequence
 
 
 def sequence_name(directory: Path) -> str:
@@ -142,11 +143,34 @@ class TumViConfig(AslConfig):
     """Registry key and CLI subcommand."""
     layout: ClassVar[AslLayout] = TUMVI
     """TUM-VI's calibration, ground truth and world."""
+    _target: type = field(default_factory=lambda: TumViDataset)
+    """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "tum-vi")
     """The raw tree holding the ``dataset-<name>_512_16`` directories; only read."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The smallest of the 28 ``512_16`` tars on TUM's server, 1.1 GB (2026-11-30); with the median (``slides3``, 4.5 GB) the pair
-        exceeds 5 GB."""
-        return ("corridor4",)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three tars, 11.5 GB (sizes of TUM's server, 2026-11-30)."""
+        return (
+            "room4",  # 1.36 GB, all in the motion-capture room: ground truth throughout
+            "corridor4",  # the smallest tar (1.14 GB): ground truth at the start and end only, gaps in the gt spans
+            "outdoors4",  # the smallest outdoors tar (9.04 GB): no outdoors run is converted yet (docs/tum-vi.md), so it is the untested case
+        )
+
+
+class TumViDataset(AslDataset):
+    """TUM-VI: the shared ASL converter, plus the listing of TUM's per-sequence tars."""
+
+    final_per_raw: ClassVar[float] = 0.0150
+    """Measured 2026-12-07 on 20 of the 28 sequences, every one but outdoors (NAS ``dataforge-rrd/tum-vi``,
+    timing/convert.jsonl of 2026-11-30): 1.22 GB of layers from 81.0 GB of tars."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence's tar, grouped by environment (``corridor``, ``magistrale``, ``outdoors``, ``room``, ``slides``):
+        where the run went decides its ground-truth coverage and its scene."""
+        return [
+            RemoteSequence(
+                key=name, size_bytes=integrity.size_bytes, files=(f"dataset-{name}_512_16.tar", f"dataset-{name}_512_16"), group=name.rstrip("0123456789")
+            )
+            for name, integrity in TARS.items()
+        ]

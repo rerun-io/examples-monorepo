@@ -34,6 +34,8 @@ at each end and only frames with a remaining IMU sample at or before them and on
 from __future__ import annotations
 
 import math
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import ClassVar, Literal, Self, TypeAlias
@@ -52,10 +54,10 @@ from simplecv.imu_calibration import Gravity, ImuCalibration, ImuTimeShift
 from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import blueprints, paths, schema, writing
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import GtTrajectory, ImuChannel, log_camera_source, log_gt_path, log_imu, log_rig_node, log_video_stream
-from dataforge.transports import FetchReport, extract_zip_members, hf_zip, transfer_error
+from dataforge.transports import FetchReport, extract_zip_members, hf_list_files, hf_zip, transfer_error
 from dataforge.video_encoding import FrameSource, encode_frames_to_mp4, work_dir
 from dataforge.world_up import WORLD_UP_VIEW_COORDINATES
 
@@ -91,9 +93,6 @@ DEFAULT_TRAJECTORIES: tuple[str, ...] = (
     "OldTownFall/hard/P001",
 )
 """The subset: two ArchViz smoke trajectories, a 15 s ArchViz one for VIO start-up, two long outdoor ones."""
-
-SMOKE_TRAJECTORY: str = "ArchVizTinyHouseDay/hard/P000"
-"""``dataforge-smoke``'s trajectory (``TartanAirConfig.smoke_sequences``)."""
 
 
 CHASE: blueprints.ChaseEye = blueprints.ChaseEye("+z", 8.0)
@@ -257,14 +256,18 @@ class TartanAirConfig(FrameLimitedConfig):
         return f"{self.command}-{self.camera_set}"
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The trajectory ``smoke`` fetches: the smallest of the default environment's 14 (374 MB of zip members over the six
-        archives ``download`` reads, 2026-11-30), converted once per camera set."""
-        return (SMOKE_TRAJECTORY.replace("/", "_"),)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The same three trajectories for every camera set: two of the smallest indoor ones and a long outdoor one."""
+        return (
+            "ArchVizTinyHouseDay_hard_P000",  # the default environment's smallest (0.42 GB of the six archives), the old smoke trajectory
+            "ArchVizTinyHouseNight_hard_P001",  # the smallest of the release (0.33 GB): night lighting
+            "OldTownFall_hard_P001",  # outdoor, long (4.0 GB), converted 2026-11-17
+        )
 
-    def smoke(self) -> Self:
-        """Download and convert only the smoke trajectory."""
-        return replace(self, trajectories=(SMOKE_TRAJECTORY,), sequences=self.smoke_sequences)
+    def with_sequences(self, sequences: tuple[str, ...]) -> Self:
+        """Narrowed to ``sequences`` (``<Env>_<difficulty>_P0NN`` sequence keys), and ``trajectories`` to the same ones, so
+        ``download`` fetches them and ``discover`` finds them."""
+        return replace(self, sequences=sequences, trajectories=tuple("/".join(key.rsplit("_", 2)) for key in sequences))
 
 
 def log_imu_metadata(recording: rr.RecordingStream) -> None:
@@ -289,6 +292,10 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
     """Range-extracts TartanAir V2 trajectories and converts them into base, gt and sensor_metadata layers for one camera set."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER)
+
+    final_per_raw = 0.018
+    """One camera set's layers per byte of the six archives ``download`` reads for every set: fisheye and equirect 0.018 (254 MB
+    from 13.8 GB, 6 trajectories, 2026-11-17 and the 2026-12-01 smoke, ``dataforge-rrd/tartanair/timing``), pinhole 0.009."""
 
     def __init__(self, config: TartanAirConfig) -> None:
         super().__init__(config)
@@ -318,6 +325,41 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
                     raise transfer_error(f"{HF_REPO}@{HF_REVISION[:8]}/{zip_path}", error) from None
                 print(f"{trajectory} {archive}: {len(members)} members")
         print(f"tartanair: {report.summary()}")
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every trajectory of the release (``<Env>_<difficulty>_P0NN``, grouped by environment), from one Hub listing and the
+        central directory of each environment-difficulty's ``imu.zip``; nothing is extracted.
+
+        ``size_bytes`` is an estimate: a trajectory's share of the six archives ``download`` reads (``imu`` and every camera
+        set's images) is its share of the uncompressed IMU bytes, which grow with its frame count. ``files`` is empty: the
+        trajectory's members are extracted from archives every trajectory of the environment shares.
+        """
+        archives: set[str] = {"imu", *(f"image_{camera.name}" for cameras in CAMERA_SETS.values() for camera in cameras)}
+        zips: dict[str, int] = defaultdict(int)  # "<Env>/Data_<difficulty>" -> bytes of the archives download reads
+        for file in hf_list_files(HF_REPO, HF_REVISION):
+            folder, _, name = file.path.rpartition("/")
+            if name.removesuffix(".zip") in archives:
+                zips[folder] += file.size_bytes
+        filesystem: HfFileSystem = HfFileSystem()
+
+        def imu_bytes(folder: str) -> dict[str, int]:
+            """Uncompressed IMU bytes per trajectory (``<Env>/Data_<difficulty>/P0NN``) in ``<folder>/imu.zip``."""
+            shares: dict[str, int] = defaultdict(int)
+            with hf_zip(filesystem, HF_REPO, HF_REVISION, f"{folder}/imu.zip") as zip_file:
+                for info in zip_file.infolist():
+                    shares["/".join(info.filename.split("/")[:3])] += info.file_size
+            return shares
+
+        with ThreadPoolExecutor(16) as pool:
+            shares: list[dict[str, int]] = list(pool.map(imu_bytes, sorted(zips)))
+        rows: list[RemoteSequence] = []
+        for folder, trajectories in zip(sorted(zips), shares, strict=True):
+            total: int = sum(trajectories.values())
+            for trajectory, size in sorted(trajectories.items()):
+                environment, difficulty, number = trajectory.split("/")
+                key: str = f"{environment}_{difficulty.removeprefix('Data_')}_{number}"
+                rows.append(RemoteSequence(key, round(zips[folder] * size / total), (), group=environment))
+        return rows
 
     def discover(self) -> list[tuple[SequenceIdentity, TrajectorySource]]:
         """Every configured trajectory whose poses, IMU and this set's cameras are on disk."""

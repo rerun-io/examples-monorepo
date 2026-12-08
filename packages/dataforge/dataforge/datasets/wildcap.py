@@ -38,7 +38,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import log_rig_node, log_video_stream
 
@@ -200,6 +200,23 @@ class WildcapDataset(DataforgeDataset[WildcapConfig, Path]):
         if missing:
             raise FileNotFoundError(f"WildCap tree at {self.config.root} is missing: {', '.join(missing)}")
         print(f"wildcap: {self.config.root} — {len(self.sequences())} convertible capture(s)")
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Unmeasured (2026-12-07: no converted wildcap output found on this host or the NAS). The base stores the mp4s'
+    video streams as they are, so close to 1 is expected."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered capture with the bytes of the mp4s convert reads; the tree is local and nothing is deleted."""
+        return [
+            # One group: the raw tree names no day or device, and a corpus is one topology family (one dataset).
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum(path.stat().st_size for group in ("exo", "ego") for path in group_videos(capture_dir, group)),
+                files=(),
+                group=self.config.corpus,
+            )
+            for identity, capture_dir in self.discover()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every capture directory holding at least one readable mp4 with its path."""

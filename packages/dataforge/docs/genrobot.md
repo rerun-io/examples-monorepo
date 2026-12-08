@@ -52,7 +52,7 @@ Manual; Hugging Face grants access per account, sometimes after a review.
 ```bash
 pixi run -e dataforge --frozen dataforge-download genrobot      # writes data/raw/genrobot/manifest.json
 # rrds go to data/dataforge/rrd in the package, on local disk, never the NAS; DATAFORGE_OUTPUT_ROOT overrides it.
-pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2 --extra-episodes <uuid> ...
+pixi run -e dataforge --frozen dataforge-convert --tier small genrobot   # or --tier <N>gb, --sequences <uuid> ...
 pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
 ```
 
@@ -62,10 +62,10 @@ pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genro
   checks each against its LFS sha256 (`transports.hf_fetch_verified`), converts it, and deletes
   it once its base layer is published. `--keep-raw` keeps it. The raw root is scratch; at most
   two MCAPs (up to 2.3 GB each) are on it at once.
-- `--per-domain N` takes the first N episodes of every top-level domain in uuid order (uuids are
-  random hex, so this is a stratified random sample). `--extra-episodes` adds named episodes to
-  that sample; `--sequences <uuid> ...` converts only the named episodes (of the sample, when one
-  is set). `download` refuses `--sequences`: it fetches only the listing.
+- `--tier <N>gb` (e.g. `dataforge-convert --tier 1000gb genrobot`; `smoke` and `small` too) takes a task-stratified
+  sample by the shared tier rule (`dataforge.tiers`): the groups are the task folders (the full domain path), read from
+  the pinned Hub listing before anything is fetched. `--sequences <uuid> ...` converts only the named episodes.
+  `download` refuses `--sequences`: it fetches only the listing.
 - Write the rrds to local disk and copy them to the NAS afterwards, paced, as one step. Do not
   convert straight onto the NAS while catalogs read from it.
 

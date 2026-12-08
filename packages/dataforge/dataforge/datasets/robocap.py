@@ -64,7 +64,7 @@ from simplecv.imu_calibration import CameraImuTimeOffset, ImuCalibration, ImuTim
 from yaml import YAMLError
 
 from dataforge import blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import ImuChannel, log_camera_node, log_imu, log_rig_node, log_video_stream
 from dataforge.robocap_kalibr import (
@@ -237,16 +237,19 @@ class RobocapConfig(DataforgeDatasetConfig):
 
     _target: type = field(default_factory=lambda: RobocapDataset)
     """Dataset class instantiated by ``setup()``."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/robocap")
+    root: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/robocap")
     """Corpus root holding ``<device>_session_<N>/`` and the factory calibration."""
     mesh_path: Path | None = None
     """Cap mesh glb; defaults to ``<root>/robocap-mesh/3DModel.glb`` when None."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The smallest session under the default root by its MP4 bytes, 57 MB (2026-11-30); with the median (9.0 GB) the pair
-        exceeds 5 GB. Nothing is downloaded: ``download`` verifies the corpus in place."""
-        return ("fe6fede545c972fa/s00000027",)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Both caps (each has its own calibration and time shift), at their shortest sessions: 16.4 GB read in place."""
+        return (
+            "f408193e6447b3b0/s00000065",  # Cap A, its smallest session
+            "f408193e6447b3b0/s00000064",  # Cap A, the next smallest: a second session of one cap
+            "fe6fede545c972fa/s00000027",  # Cap B, its smallest session
+        )
 
 
 def read_imu_channel(database: sqlite3.Connection, table: str, scale: float, offset_ns: int) -> ImuChannel:
@@ -370,6 +373,11 @@ def build_table_blueprint(camera_names: list[str]) -> rrb.Blueprint:
 class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
     """Converts RoboCap sessions into exoego:v2 base-layer recordings."""
 
+    final_per_raw: ClassVar[float] = 1.0
+    """Measured 0.996 (2026-12-07): 7 sessions with their raw folders still on the corpus root (Cap A 63/64/65/67, Cap B
+    27/28/29), 120.7 GB of raw session files against 120.2 GB of base + sensor_metadata in their ``timing/convert.jsonl``
+    (``<root>/rrd-*`` runs of 2026-11-27..29 and ``dataforge-rrd/smoke/robocap``). Convert remuxes the videos and adds the IMU."""
+
     def default_blueprint(self) -> rrb.Blueprint:
         """Corpus-wide layout: every RoboCap rig has the same six cameras."""
         return build_blueprint(list(CAMERA_DISPLAY_ORDER))
@@ -399,6 +407,19 @@ class RobocapDataset(DataforgeDataset[RobocapConfig, RobocapSource]):
         video_less_session_dirs: list[Path] = sorted(set(session_dirs) - discovered_dirs)
         if video_less_session_dirs:
             print(f"  warning: session directories contain no videos: {', '.join(path.name for path in video_less_session_dirs)}")
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered session with the bytes of its folder; the corpus is local and nothing is deleted after convert."""
+        return [
+            # Group by cap: each cap has its own calibration and time shift, so a smoke run covers both.
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum(path.stat().st_size for path in source.session_dir.iterdir() if path.is_file()),
+                files=(),
+                group=source.device,
+            )
+            for identity, source in self.discover()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, RobocapSource]]:
         """Pair every ``(device, session)`` on disk with its directory and the segments inside."""

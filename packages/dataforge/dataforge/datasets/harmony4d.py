@@ -88,15 +88,18 @@ class Harmony4dConfig(FrameLimitedConfig):
     def smpl_root(self) -> Path:
         return self.smpl_model_root or self.root / "body_models"
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """One sequence each of the two smallest zips, plus a take whose zip has no ``ego/`` directory."""
+        return (
+            "test/01_hugging/002_hugging",  # the smallest zip (1.7 GB), the hugging activity
+            "test/15_mma4/016_mma4",  # second smallest zip (2.3 GB), the mma activity
+            "test/05_sword2/009_sword2",  # no ego/ in the zip (every 05_sword2 take): Aria panes stay empty (8.8 GB zip)
+        )
+
     def selects(self, key: str) -> bool:
         """Whether ``sequences`` names this archive or sequence key, or one that contains it."""
         return self.sequences is None or any(key == wanted or key.startswith(wanted + "/") or wanted.startswith(key + "/") for wanted in self.sequences)
-
-    @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The one sequence of each of the two smallest zips, ``test/01_hugging`` (1.7 GB) and ``test/15_mma4`` (2.3 GB; the median zip,
-        13.3 GB, exceeds 5 GB with the smallest), by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("test/01_hugging/002_hugging", "test/15_mma4/016_mma4")
 
 
 def archive_key(path: str) -> str:
@@ -116,6 +119,9 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
     """``download()`` fetches only the zips the selection names."""
 
     layers = LAYERS
+    final_per_raw = 0.12
+    """The full run of 2026-10-13 (22 zips, 208 sequences, 351.6 GB -> 40.7 GB of base, body_mesh, body_pose and projections in
+    ``dataforge-harmony4d-rrd``); 0.13 on the 2026-12-01 smoke run (2 zips, ``dataforge-rrd/smoke/harmony4d/timing``)."""
     _open: tuple[Path, dict[str, ZipSequenceFiles]] | None = None
     """The zip the last sequence came from, kept open with every sequence of it listed: discover sorts a zip's sequences
     together, and parsing a 40 GB zip's central directory takes seconds."""
@@ -126,7 +132,11 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per zip: the release packs a scene's sequences into one archive, so a zip is the unit to fetch and prune."""
-        return [RemoteSequence(archive_key(file.path), file.size_bytes, (file.path,)) for file in self.archives()]
+        # Grouped by activity (``hugging``, ``sword``, ``mma`` ... from ``test/05_sword2.zip``): a zip is one scene of one split.
+        return [
+            RemoteSequence(archive_key(file.path), file.size_bytes, (file.path,), group=re.sub(r"\d*(_part\d+)?$", "", archive_key(file.path).split("_", 1)[1]))
+            for file in self.archives()
+        ]
 
     def download(self) -> None:
         """Fetch the selected zips (size and LFS sha256 checked) and the SMPL model unless in place; never deletes a raw file."""

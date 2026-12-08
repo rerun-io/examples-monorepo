@@ -13,7 +13,7 @@ from threading import local
 
 from simplecv.run_record import RunStart, start_run
 
-from dataforge import forkserver, paths
+from dataforge import forkserver, paths, tiers
 from dataforge.conversion import convert_in_worker, convert_one, converter_version, prefetch_one, start_worker
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig
 from dataforge.datasets.registry import AnnotatedDatasetUnion
@@ -28,6 +28,11 @@ class Config:
 
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset to convert; the raw-tree location and the selection (``<dataset> --sequences a b``) live on the dataset config."""
+    tier: str = "full"
+    """smoke, small, full, or a final-output budget ``<N>gb`` (``dataforge.tiers``): the segments to convert, the same ones
+    ``dataforge-download --tier`` fetched."""
+    confirm_over_1tb: bool = False
+    """Start a budget selection whose estimated final output passes 1 TB (``--tier full`` is checked at download)."""
     force: bool = False
     """Rewrite recordings that already exist instead of skipping them."""
     jobs: int = 1
@@ -81,7 +86,9 @@ def main(config: Config) -> None:
     the process still exits non-zero so a caller can tell a partial run apart
     from a clean one.
     """
-    dataset_config: DataforgeDatasetConfig = config.dataset
+    # full needs no listing here: the >1 TB check runs where a corpus run starts (dataforge-download, -ingest, -tier)
+    tiers.require_tier_root(config.tier, paths.output_root())
+    dataset_config: DataforgeDatasetConfig = config.dataset if config.tier == "full" else tiers.narrow(config.dataset, config.tier, confirm=config.confirm_over_1tb)
     dataset: DataforgeDataset = dataset_config.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start

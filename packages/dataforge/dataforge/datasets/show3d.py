@@ -10,10 +10,11 @@ from typing import ClassVar, Literal
 import pyarrow as pa
 import pyarrow.parquet as pq
 import rerun.blueprint as rrb
+from huggingface_hub import hf_hub_download
 from serde import from_dict
 
 from dataforge import archives, blueprints, paths, schema, transports, writing
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.show3d_captions import Caption, write_captions_layer
 from dataforge.datasets.show3d_hands import (
     HandFrame,
@@ -120,10 +121,13 @@ class Show3dConfig(DataforgeDatasetConfig):
         transports.require_commit_sha(self.revision)
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (11 MB) and median (249 MB) of the 2,137 scene directories at ``REVISION``, summed from the Hub's file listing
-        (2026-11-30)."""
-        return ("BBL925/mustard_shake-vigorously_da70", "SPI102/milk_pouring-out_cfa8")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The smallest scenes with and without each optional annotation (Hub listing sizes, 2026-12-07)."""
+        return (
+            "BBL925/mustard_shake-vigorously_da70",  # the smallest scene (11 MB): no hand pose, no object pose
+            "SAN822/dumbbell_tapping_fcb5",  # the smallest with hand pose (32 MB): hand_pose and hand_mesh
+            "SPI102/keyboard_toss-away_83ef",  # the smallest with object pose (76 MB): object_pose and object_mesh
+        )
 
 
 class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
@@ -144,6 +148,10 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
     )
     """SHOW3D publication and loading order."""
 
+    final_per_raw = 0.61
+    """The full corpus in ``dataforge-show3d-rrd`` (all 2,130 listed scenes, 564.5 GB listed -> 344.2 GB over the six layers,
+    2026-12-07); the 2026-12-01 smoke run's two scenes wrote 0.67 and 0.71."""
+
     def download(self) -> None:
         transports.hf_fetch(
             REPO_ID,
@@ -159,6 +167,34 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             f"object scenes={sum(source.has_object_pose for _, source in sources)}"
         )
         print("  convert fetches one scene bundle at a time; calibration and annotations are retained")
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every scene of the indexes (``subject/scene``, grouped by subject: one person's hands and objects), sized from one Hub
+        listing: its ``scenes/`` files plus its hand pose, caption and object pose; the two index parquets come from the Hub cache."""
+        indexed: set[str] = set()
+        for split in ("train", "test"):
+            table: pa.Table = pq.read_table(
+                hf_hub_download(REPO_ID, f"dataset_index_{split}.parquet", repo_type="dataset", revision=self.config.revision), columns=["subject_id", "scene_id", "num_frames"]
+            )
+            indexed.update(f"{row['subject_id']}/{row['scene_id']}" for row in table.to_pylist() if row["num_frames"] > 0)
+        scenes: dict[str, list[transports.HfFileInfo]] = {}
+        annotations: dict[str, int] = {}
+        for file in transports.hf_list_files(REPO_ID, self.config.revision):
+            parts: list[str] = file.path.split("/")
+            if parts[0] == "scenes" and len(parts) > 3:
+                scenes.setdefault("/".join(parts[1:3]), []).append(file)
+            else:
+                annotations[file.path] = file.size_bytes
+        return [
+            RemoteSequence(
+                key,
+                sum(file.size_bytes for file in files) + sum(annotations.get(name, 0) for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))),
+                tuple(file.path for file in files),
+                group=key.split("/")[0],
+            )
+            for key, files in sorted(scenes.items())
+            if key in indexed
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, IndexRow]]:
         pairs: list[tuple[SequenceIdentity, IndexRow]] = []

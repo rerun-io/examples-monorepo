@@ -13,7 +13,7 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from simplecv.ops.mano.mano_np import MANOLayerNP
 
-from dataforge.das_ego.dataset import HubEpisode, shard, stratified_subset
+from dataforge.das_ego.dataset import HubEpisode, shard
 from dataforge.das_ego.pose import MIRROR_X, PoseTrack, check_mano, skin
 from dataforge.das_ego.source import CameraCalibration, parse_hub_path
 from dataforge.datasets.gen_humanego import GenHumanEgoConfig, GenHumanEgoDataset
@@ -76,21 +76,6 @@ def episode(task: str, uuid_head: str, size_gb: float) -> HubEpisode:
     return HubEpisode(path=f"data/home/room/{task}/{uuid[:2]}/{uuid}.mcap", size_bytes=int(size_gb * 1e9), sha256="0" * 64)
 
 
-def test_the_subset_covers_every_task_once_before_any_task_twice() -> None:
-    episodes: list[HubEpisode] = [
-        *(episode("big/wash", f"a{index}", 1.0) for index in range(6)),
-        episode("big/dry", "b0", 1.0),
-        *(episode("small/fold", f"c{index}", 1.0) for index in range(3)),
-    ]
-    chosen: list[HubEpisode] = stratified_subset(episodes, budget_bytes=int(5.5e9))
-    tasks: list[str] = [item.path.split("/")[3] + "/" + item.path.split("/")[4] for item in chosen]
-    assert len(chosen) == 5, "the budget holds five 1 GB episodes"
-    assert {"big/wash", "big/dry", "small/fold"} <= set(tasks)
-    assert tasks.count("big/wash") == 2 and tasks.count("small/fold") == 2, "rounds alternate tasks; dry runs out after one"
-    assert chosen == stratified_subset(list(reversed(episodes)), budget_bytes=int(5.5e9)), "the listing order does not matter"
-    assert [item.uuid for item in chosen if "wash" in item.path] == ["a0".ljust(32, "0"), "a1".ljust(32, "0")], "uuid order within a task"
-
-
 def test_shards_split_the_selection_without_overlap() -> None:
     items: list[int] = list(range(10))
     parts: list[list[int]] = [shard(items, index, 3) for index in range(3)]
@@ -136,8 +121,8 @@ def test_the_left_root_convention_is_found_per_hand_and_used_for_its_mesh(mirror
     np.testing.assert_allclose(vertices, layer(pose, np.zeros((1, 3), dtype=np.float32))[0], atol=1e-5)
 
 
-def test_the_config_selects_a_budgeted_shard(tmp_path: Path) -> None:
-    config: GenHumanEgoConfig = GenHumanEgoConfig(root=tmp_path, budget_tb=0.001, shard_index=1, num_shards=2)
+def test_the_config_selects_a_shard(tmp_path: Path) -> None:
+    config: GenHumanEgoConfig = GenHumanEgoConfig(root=tmp_path, shard_index=1, num_shards=2)
     assert config.name == "gen-humanego"
     assert isinstance(config.setup(), GenHumanEgoDataset)
     with pytest.raises(ValueError):

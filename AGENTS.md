@@ -154,6 +154,8 @@ BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].B
 export) reads it and stays eager. Only the `tests/conftest.py` of packages that reach such code (monoprior, posekit,
 zipdepth, handtrack, slam-rs and their dependents) sets it, with `os.environ.setdefault`.
 
+**Iterate on smoke.** Dataset work (blueprints, download, convert, layers, previews) runs on `--tier smoke`; `small` is the throughput test and `full` the corpus. Tiers: `packages/dataforge/README.md#tiers`.
+
 **`tools/` scripts must be thin shims** — the Tyro `Config` dataclass and `main()` belong in the
 package (e.g. `<module>/apis/<name>.py`) so tests can import them and beartype checks them; the
 `tools/` script just wires them up.

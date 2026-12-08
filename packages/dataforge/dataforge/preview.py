@@ -659,11 +659,19 @@ def build_preview(files: Sequence[Path], segment: str, target: Path, card: rrb.B
             pinhole_rows.append(chunk)
             continue
         chunks += copy_window(decimated_chunk(chunk), preview_path(path), lo, hi, seed=seeds.get(seed_key(chunk)))
-    resolution: list[float] = next(
-        chunk.to_record_batch().column("Pinhole:resolution").flatten().flatten().to_numpy(zero_copy_only=False)[:2].tolist()
-        for chunk in pinhole_rows
-        if str(chunk.entity_path) == camera.pinhole and "Pinhole:resolution" in chunk.to_record_batch().schema.names
+    resolution: list[float] | None = next(
+        (
+            chunk.to_record_batch().column("Pinhole:resolution").flatten().flatten().to_numpy(zero_copy_only=False)[:2].tolist()
+            for chunk in pinhole_rows
+            if str(chunk.entity_path) == camera.pinhole and "Pinhole:resolution" in chunk.to_record_batch().schema.names
+        ),
+        None,
     )
+    if resolution is None:  # a camera with no pinhole (an uncalibrated Assembly101 exo session): the frame size is the video's
+        from simplecv.packet_decode import probe_run
+
+        stream = probe_run(video.codec, [sample for sample, key in zip(video.samples, video.keyframes, strict=True) if key][:1]).stream
+        resolution = [float(stream.width), float(stream.height)]
     image: ImageMap = ImageMap.fit(resolution[0], resolution[1])
     for chunk in pinhole_rows:
         path = str(chunk.entity_path)

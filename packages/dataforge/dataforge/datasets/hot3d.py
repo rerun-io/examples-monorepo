@@ -60,11 +60,17 @@ class Hot3dAriaConfig(Hot3dConfig):
     """CLI name."""
     device: ClassVar[Device] = "aria"
     """Source device."""
+    _target: type = field(default_factory=lambda: Hot3dAriaDataset)
+    """The Aria reader."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (0.55 GB) and median (1.72 GB) of the 198 Aria sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("P0015_179e1b84", "P0010_573b2de6")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three of the 198 Aria sequences (sizes of ``--list-remote``, 2026-12-07)."""
+        return (
+            "P0015_179e1b84",  # the smallest sequence (0.55 GB), training split: every layer
+            "P0016_d0f1e62b",  # the smallest test-split sequence: no hand or object ground truth, so base only
+            "P0001_4bf4e21a",  # the simplecv parity sequence (docs/hot3d.md), a third participant
+        )
 
 
 @dataclass
@@ -75,11 +81,17 @@ class Hot3dQuest3Config(Hot3dConfig):
     """CLI name."""
     device: ClassVar[Device] = "quest3"
     """Source device."""
+    _target: type = field(default_factory=lambda: Hot3dQuest3Dataset)
+    """The Quest 3 reader."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (0.20 GB) and median (1.73 GB) of the 226 Quest 3 sequences by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("P0003_cae067da", "P0017_dca3ec2e")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three of the 226 Quest 3 sequences (sizes of ``--list-remote``, 2026-12-07)."""
+        return (
+            "P0003_cae067da",  # the smallest (0.19 GB); its camera 0 looks along -x of the device frame, unlike most (FOLLOW_EYE)
+            "P0005_97c0603a",  # the smallest test-split sequence: no hand or object ground truth, so base only
+            "P0002_5a9cfa51",  # the simplecv parity sequence and the Quest image-rotation check (docs/hot3d.md), a third participant
+        )
 
 
 class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
@@ -211,3 +223,18 @@ class Hot3dDataset(DataforgeDataset[Hot3dConfig, Hot3dSource]):
             writing.TableField("property:capture:num_frames", "frames"),
         )
         return writing.TableFields(cards=fields, table=fields)
+
+
+class Hot3dAriaDataset(Hot3dDataset):
+    """HOT3D Aria: the shared reader with the Aria output ratio."""
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Unmeasured (2026-12-07): no converted HOT3D Aria output exists."""
+
+
+class Hot3dQuest3Dataset(Hot3dDataset):
+    """HOT3D Quest 3: the shared reader with the Quest 3 output ratio."""
+
+    final_per_raw: ClassVar[float] = 0.058
+    """Measured 2026-12-07 on all 226 sequences (NAS ``dataforge-rrd/hot3d-quest3``, written 2026-09-26 to 2026-11-09): 22.3 GB of
+    base, hand_pose, projections and soma_x (no object layers then) from 386.6 GB of listed download."""

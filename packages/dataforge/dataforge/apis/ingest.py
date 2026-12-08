@@ -59,7 +59,7 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import atomic_write
 from simplecv.run_record import RunStart, start_run
 
-from dataforge import forkserver, paths, registration, soma_x
+from dataforge import forkserver, paths, registration, soma_x, tiers
 from dataforge.apis import ingest_worker
 from dataforge.conversion import converter_version, start_worker
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset
@@ -119,8 +119,13 @@ class Config:
     """The dataset and its episodes (``gsi-robocap --sequences a b`` or ``--episodes-file F``), with its download flags
     (``--download-jobs``, ``--url``, ``--manifest-cache-dir``) as ``dataforge-download`` takes them. The episodes stage in RAM:
     ``--root`` is not used."""
+    tier: str = "full"
+    """smoke, small or ``<N>gb`` selects the episodes by the shared tier rule (``dataforge.tiers``) and names the catalog
+    ``dataforge-gsi-robocap-<tier>``; full takes the episodes named with ``--sequences`` or ``--episodes-file``."""
+    confirm_over_1tb: bool = False
+    """Start a selection whose estimated final output passes 1 TB."""
     catalog_name: str | None = None
-    """Catalog dataset name; ``dataforge-<dataset>`` by default."""
+    """Catalog dataset name; ``dataforge-<dataset>[-<tier>]`` by default."""
     processes: int = 12
     """Convert worker processes: an episode converts from RAM in well under a second of CPU, so 12 keep up with ~600 MB/s."""
     fit_processes: int = 2
@@ -140,6 +145,8 @@ class Config:
     """Write a new version of layers that exist (``paths.write_target``) instead of skipping them."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment (``dataforge-register --replace``)."""
+    blueprints: bool = True
+    """Publish the blueprints (``dataforge-register --no-blueprints``: off when a ``dataforge-preview`` step follows)."""
     device: Literal["gpu", "cpu"] = "gpu"
     """Where somafit fits (``dataforge-soma-x --device``)."""
 
@@ -157,8 +164,14 @@ class Config:
         if self.dataset is None:
             raise SystemExit(f"dataforge-ingest takes its dataset after its own flags: dataforge-ingest --catalog-url URL [...] {' | '.join(INGEST_DATASETS)} --sequences ...")
         named: tuple[str, ...] | None = self.dataset.episodes()
+        if self.tier != "full":
+            if named is not None:
+                raise SystemExit(f"dataforge-ingest --tier {self.tier} selects the episodes itself: drop --sequences and --episodes-file")
+            named = tiers.narrow(self.dataset, self.tier, confirm=self.confirm_over_1tb).sequences
         if not named:
-            raise SystemExit(f"dataforge-ingest {self.dataset.command}: name the episodes with --sequences or --episodes-file; the whole release is ~128 TB")
+            raise SystemExit(
+                f"dataforge-ingest {self.dataset.command}: name the episodes with --sequences or --episodes-file, or pick a --tier; the whole release is ~128 TB"
+            )
         return list(named)
 
 
@@ -717,6 +730,8 @@ class CatalogRegistrar:
     catalog_name: str
     output_root: Path
     replace: bool
+    blueprints: bool = True
+    """False leaves the blueprints to the ``dataforge-register`` after a preview step."""
 
     def __post_init__(self) -> None:
         self.entry: DatasetEntry = CatalogClient(self.catalog_url).create_dataset(self.catalog_name, exist_ok=True)
@@ -727,6 +742,8 @@ class CatalogRegistrar:
         """The segment table's columns the published blueprints were built for."""
 
     def publish_blueprints(self) -> None:
+        if not self.blueprints:
+            return
         with self.timer.stage("blueprints"):
             self.dataset.register_assets(self.entry, self.output_root)
             self.columns = registration.republish_blueprints(self.entry, self.dataset, self.catalog_name, self.output_root)
@@ -737,7 +754,9 @@ class CatalogRegistrar:
     def finish(self, segments: int) -> None:
         with self.timer.stage("blueprints_check"):
             current: list[str] = self.entry.segment_table().schema().names
-        if self.columns is None:
+        if not self.blueprints:
+            pass
+        elif self.columns is None:
             print(f"{self.catalog_name}: the blueprints were not published during the run; publishing them")
             self.publish_blueprints()
         elif set(current) != set(self.columns):
@@ -779,7 +798,8 @@ def main(config: Config) -> None:
     episodes: list[str] = config.episodes()
     assert config.dataset is not None  # episodes() refuses a run without one
     output_root: Path = paths.output_root()
-    catalog_name: str = config.catalog_name or f"dataforge-{DATASET}"
+    tiers.require_tier_root(config.tier, output_root)
+    catalog_name: str = config.catalog_name or tiers.catalog_name(DATASET, config.tier)
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     config.staging_root.mkdir(parents=True, exist_ok=True)
     staging: Path = Path(tempfile.mkdtemp(prefix="dataforge-ingest-", dir=config.staging_root))
@@ -803,7 +823,7 @@ def main(config: Config) -> None:
     }
     try:
         try:
-            registrar: CatalogRegistrar = CatalogRegistrar(config.catalog_url, catalog_name, output_root, config.replace)
+            registrar: CatalogRegistrar = CatalogRegistrar(config.catalog_url, catalog_name, output_root, config.replace, config.blueprints)
             head_s["catalog_ready"] = now()
             dataset: GsiRobocapDataset = GsiRobocapDataset(dataset_config)
             rows: list[ManifestRow] = list(dataset.load_manifest(episodes, keep=False).values())
