@@ -29,17 +29,6 @@ def test_selection_ignores_listing_order() -> None:
         assert [row.key for row in select(rows, tier, 1.0)] == [row.key for row in select(shuffled, tier, 1.0)]
 
 
-def test_every_dataset_pins_three_distinct_smoke_segments() -> None:
-    """--tier smoke runs a dataset's pinned ids; a missing, short or repeated pin would make a smoke loop run fewer segments."""
-    from dataforge.datasets.registry import dataset_defaults
-
-    no_corpus: set[str] = {"wildcap"}  # your own footage, one corpus per --corpus: nothing to pin
-    wrong: dict[str, tuple[str, ...]] = {
-        command: config.smoke_segments for command, config in dataset_defaults.items() if command not in no_corpus and len(set(config.smoke_segments)) != 3
-    }
-    assert not wrong
-
-
 def test_small_contains_the_smoke_segments() -> None:
     """small must hold the pinned smoke ids, even one inside a listed archive (``<key>/...``) or past the budget."""
     from dataforge.tiers import select

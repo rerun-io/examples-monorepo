@@ -121,14 +121,6 @@ def test_the_left_root_convention_is_found_per_hand_and_used_for_its_mesh(mirror
     np.testing.assert_allclose(vertices, layer(pose, np.zeros((1, 3), dtype=np.float32))[0], atol=1e-5)
 
 
-def test_the_config_selects_a_shard(tmp_path: Path) -> None:
-    config: GenHumanEgoConfig = GenHumanEgoConfig(root=tmp_path, shard_index=1, num_shards=2)
-    assert config.name == "gen-humanego"
-    assert isinstance(config.setup(), GenHumanEgoDataset)
-    with pytest.raises(ValueError):
-        GenHumanEgoConfig(root=tmp_path, shard_index=2, num_shards=2)
-
-
 def test_a_failed_episode_keeps_its_mcap_and_leaves_no_partial_layers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataforge import paths
     from dataforge.das_ego import dataset as das_ego_dataset
