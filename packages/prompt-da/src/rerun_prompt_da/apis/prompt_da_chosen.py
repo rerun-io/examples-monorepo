@@ -25,7 +25,6 @@ from arkitscenes_download.paths import (
     CONFIDENCE,
     DEFAULT_CATALOG_URL,
     DEPTH,
-    DEPTH_CODE_MM,
     FRAME_SELECTION_WIDE,
     PINHOLE_WIDE,
     RIG,
@@ -37,9 +36,8 @@ from datafusion import col
 from jaxtyping import Float64, UInt16
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
-from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_reader import ChunkedVideoDecoder, open_decoders
-from simplecv.depth_video import depth_codes_at
+from simplecv.depth_video import DepthVideo, depth_codes_at, millimetres_per_code, read_catalog_depth_video
 
 from rerun_prompt_da.apis.arkitscenes_shared import connect_catalog, world_t_cam_from_pose
 from rerun_prompt_da.apis.prompt_da_arkitscenes import (
@@ -53,7 +51,6 @@ from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
 
 CHOSEN_SHARPNESS_COLUMN: str = f"/{FRAME_SELECTION_WIDE}:sharpness"
 """Sparse chosen-wide-frame component written by gauss-surf frame selection."""
-DEPTH_SAMPLE_COLUMN: str = f"/{DEPTH}:DepthVideoStream:sample"
 CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
 INTRINSICS_COLUMN: str = f"/{PINHOLE_WIDE}:Pinhole:image_from_camera"
 POSE_TRANSLATION_COLUMN: str = f"/{RIG}:Transform3D:translation"
@@ -115,22 +112,10 @@ def chosen_batches(
     )
     if table.num_rows == 0:
         raise RuntimeError(f"segment {video_id} frame_selection layer contains no chosen wide rows")
-    depth_table: pa.Table = (
-        dataset.filter_segments(video_id)
-        .filter_contents([f"/{DEPTH}"])
-        .reader(index=TIMELINE)
-        .filter(col(f'"{DEPTH_SAMPLE_COLUMN}"').is_not_null())
-        .select(TIMELINE, DEPTH_SAMPLE_COLUMN)
-        .sort(TIMELINE)
-        .to_arrow_table()
-    )
-    prompt_codes_nhw: UInt16[ndarray, "n ph pw"] = depth_codes_at(
-        packet_views(depth_table.column(DEPTH_SAMPLE_COLUMN)),
-        table_timestamps(depth_table).astype(np.int64),
-        table_timestamps(table).astype(np.int64),
-    )
-    # Codes to millimetres; 1023 codes of 6 mm stay inside uint16.
-    prompts_mm_nhw: UInt16[ndarray, "n ph pw"] = prompt_codes_nhw * np.uint16(DEPTH_CODE_MM)
+    prompt_depth: DepthVideo = read_catalog_depth_video(dataset.filter_segments(video_id), DEPTH, TIMELINE)
+    prompt_codes_nhw: UInt16[ndarray, "n ph pw"] = depth_codes_at(prompt_depth.samples, prompt_depth.times_ns, table_timestamps(table).astype(np.int64))
+    # Codes to millimetres at the stream's meter; 1023 codes of 6 mm stay inside uint16.
+    prompts_mm_nhw: UInt16[ndarray, "n ph pw"] = prompt_codes_nhw * np.uint16(millimetres_per_code(prompt_depth.meter))
 
     device: torch.device = torch.device("cuda")
     decoder: ChunkedVideoDecoder = open_decoders(dataset, video_id, [VIDEO_WIDE], TIMELINE, device)[0]

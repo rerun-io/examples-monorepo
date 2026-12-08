@@ -661,11 +661,6 @@ platforms = ["linux-64"]
 [feature.prompt-da-stream.dependencies]
 # The ARKitScenes PromptDA layer fuses its depth into a sparse colour TSDF, marching-cubes mesh (packages/tsdf-rs).
 tsdf-rs = { path = "packages/tsdf-rs" }
-imagecodecs = ">=2024.9.22"
-# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
-trimesh = "*"
-pillow = "*"
-av = ">=18"
 
 [feature.prompt-da-stream.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
@@ -743,12 +738,6 @@ description = "Export, build, parity-check, and benchmark static-batch fp16 ZipD
 platforms = ["linux-64"]
 
 [feature.zipdepth-catalog.dependencies]
-# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
-imagecodecs = ">=2024.9.22"
-depth-png = { path = "packages/depth-png" }
-trimesh = "*"
-pillow = "*"
-av = ">=18"
 # torch.cuda.utilization() backend for the IO-vs-GPU training instrumentation.
 nvidia-ml-py = "*"
 
@@ -3182,25 +3171,18 @@ description = "Predict metric depth for catalog segments and log it to Rerun"
 
 # ─── arkitscenes-download (CA-1M laser GT for the dataforge arkitscenes dataset) ──
 # The ingest moved to dataforge (dataforge-download/convert/register arkitscenes). What stays: the CA-1M tool, the GT-clean
-# sub-dataset, and the layer contract prompt-da / gauss-surf / zipdepth import. The dependencies predate the move
-# (the code left uses pillow, curl and simplecv); trim them, and modal, at the next re-lock.
+# sub-dataset, and the layer contract dataforge / prompt-da / gauss-surf / zipdepth import.
 [feature.arkitscenes-download]
 platforms = ["linux-64"]
 
 [feature.arkitscenes-download.dependencies]
 python = "3.12.*"
-depth-png = { path = "packages/depth-png" }
-ffmpeg = "*"
-imagecodecs = ">=2024.9.22"
-trimesh = "*"
 pillow = "*"  # CA-1M depth PNGs
 curl = "*"  # CA-1M downloads
-rich = "*"
 
 [feature.arkitscenes-download.pypi-dependencies]
 arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 tyro = ">=0.9,<1"
-modal = ">=1.0"
 
 [feature.arkitscenes-download.activation.env]
 PACKAGE_DIR = "packages/arkitscenes-download"
@@ -3231,11 +3213,7 @@ depth-png = { path = "packages/depth-png" }
 python = "3.12.*"
 # Open3D RaycastingScene renders ultrawide depth from the PromptDA TSDF mesh.
 open3d = ">=0.19.0,<0.20"
-imagecodecs = ">=2024.9.22"
-# The arkitscenes_download ingest imported these at package load; it moved to dataforge. Review at the next re-lock.
-trimesh = "*"
 pillow = "*"
-av = ">=18"
 einops = "*"
 # gsplat 1.6.0 (upstream v1.6.0 commit c3d59bbb, not on PyPI) prebuilt on the ai-demos channel
 # for cuda 13.0 / torch 2.12 / py312, linux-64 and linux-aarch64: no source build at install,
@@ -3446,6 +3424,8 @@ pytorch = ">=2.8.0"
 ffmpeg = "*"
 # libturbojpeg for PyTurboJPEG (pypi), which dlopens it from the env.
 libjpeg-turbo = ">=3.0.0,<4"
+# The image readers (ARKitScenes depth and confidence PNGs, Gen-HumanEgo, HOT3D, ...) import PIL.
+pillow = "*"
 
 # The GPU lane of the Insta360 cube layer: CUDA torch, so torchcodec decodes on NVDEC, remaps in CUDA and feeds NVENC
 # from device memory. Same code as the plain env; the cube device picks the lane.
@@ -3501,6 +3481,10 @@ description = "Build somafit, then run dataforge's golden reference tests"
 
 [feature.dataforge.pypi-dependencies]
 dataforge = { path = "packages/dataforge", editable = true }
+# The arkitscenes dataset writes the layer contract in arkitscenes_download.paths; only the verbs' dataset registry imports
+# it, so it is declared here rather than in dataforge's pyproject (a pyproject change re-solves every env that installs
+# dataforge PyPI-only, and pixi 0.83 then drops conda source records: prefix-dev/pixi#7215).
+arkitscenes-download = { path = "packages/arkitscenes-download", editable = true }
 # Decodes the JPEG bytes of VRS image records straight to YUV planes (HOT3D);
 # loads the conda libjpeg-turbo's libturbojpeg.
 PyTurboJPEG = ">=2.0.0,<3"

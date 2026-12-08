@@ -10,22 +10,21 @@ import numpy as np
 import pyarrow as pa
 import torch
 from arkitscenes_download.paths import (
-    DEPTH_CODE_MM,
+    DEPTH_PROMPTDA,
     DEPTH_ULTRAWIDE_RECT,
     NORMALS_MOGE,
     NORMALS_ULTRAWIDE_RECT,
     RGB_ULTRAWIDE_RECT,
+    TIMELINE,
     VIDEO_WIDE,
 )
 from einops import rearrange
 from jaxtyping import Float32
 from PIL import Image
-from simplecv.catalog_video import packet_views
-from simplecv.depth_video import depth_codes_at
+from simplecv.depth_video import DepthVideo, depth_codes_at, millimetres_per_code, read_catalog_depth_video
 
 from gauss_surf.catalog import SegmentReader, TimedeltaNs, table_timestamps
 from gauss_surf.contracts import (
-    PROMPTDA_DEPTH_SAMPLE_COLUMN,
     ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN,
     WIDE_CHOSEN_SHARPNESS_COLUMN,
     CameraTag,
@@ -282,7 +281,9 @@ def load_gpu_cache(
 
     wide_table: pa.Table = reader.chosen_table(WIDE_CHOSEN_SHARPNESS_COLUMN, (WIDE_NORMAL_COLUMN,))
     # PromptDA depth is a DepthVideoStream: every sample, in order, so the chosen frames decode from their keyframes.
-    promptda_table: pa.Table = reader.chosen_table(PROMPTDA_DEPTH_SAMPLE_COLUMN, (PROMPTDA_DEPTH_SAMPLE_COLUMN,))
+    promptda_depth: DepthVideo = read_catalog_depth_video(reader.segment_view(), DEPTH_PROMPTDA, TIMELINE)
+    if not promptda_depth.samples:
+        raise SystemExit(f"segment {reader.video_id} has no PromptDA depth samples on /{DEPTH_PROMPTDA}")
     uw_table: pa.Table = reader.chosen_table(
         ULTRAWIDE_CHOSEN_SHARPNESS_COLUMN,
         (UW_RGB_COLUMN, UW_DEPTH_COLUMN, UW_NORMAL_COLUMN),
@@ -316,13 +317,9 @@ def load_gpu_cache(
     wide_normal_nhw3: torch.Tensor = torch.empty((len(wide_rows), *wide_normal_hw3), dtype=torch.uint8, device=device)
     wide_rgb_nhw3: torch.Tensor = torch.empty((len(wide_rows), *wide_hw, 3), dtype=torch.uint8, device=device)
     decoded_wide = reader.decode_frames(VIDEO_WIDE, wide_timestamps, device=device)
-    wide_depth_mm_nhw: np.ndarray = depth_codes_at(
-        packet_views(promptda_table.column(PROMPTDA_DEPTH_SAMPLE_COLUMN)),
-        table_timestamps(promptda_table).astype(np.int64),
-        wide_timestamps.astype(np.int64),
-    )
-    # Codes to millimetres in place (the frames are full-resolution); 1023 codes of 6 mm stay inside uint16.
-    wide_depth_mm_nhw *= np.uint16(DEPTH_CODE_MM)
+    wide_depth_mm_nhw: np.ndarray = depth_codes_at(promptda_depth.samples, promptda_depth.times_ns, wide_timestamps.astype(np.int64))
+    # Codes to millimetres at the stream's meter, in place (the frames are full-resolution); 1023 codes of 6 mm stay inside uint16.
+    wide_depth_mm_nhw *= np.uint16(millimetres_per_code(promptda_depth.meter))
     for index, (row, frame_chw) in enumerate(zip(wide_rows, decoded_wide, strict=True)):
         decoded_rgb_hw3: torch.Tensor = rearrange(frame_chw, "c h w -> h w c")
         depth_hw: np.ndarray = wide_depth_mm_nhw[index]

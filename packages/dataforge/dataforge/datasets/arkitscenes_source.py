@@ -7,12 +7,12 @@ gravity-measured quarter turns. IMU acceleration and gyro Scalars stay in the or
 """
 
 from dataclasses import dataclass
-from enum import IntEnum
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import rerun as rr
+from arkitscenes_download.paths import DEPTH_MM_PER_CODE
 from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
@@ -63,22 +63,6 @@ LOWRES_RESOLUTION: tuple[int, int] = (256, 192)
 """Size of the ARKit depth and confidence maps (and of ``lowres_wide_intrinsics``)."""
 LOWRES_TO_WIDE: float = 7.5
 """The wide camera's K is the lowres K scaled by 1920 / 256."""
-
-DEPTH_MM_PER_CODE: float = 6.0
-"""Millimetres per depth-video code: the top code, 1023, means "at or beyond 6.138 m". ARKit depth does reach further (up to
-7.5 m in 4 of 10 validation captures, 0.04-0.6 % of their pixels); those pixels saturate (``simplecv.depth_video``)."""
-DEPTH_METER: float = 1000.0 / DEPTH_MM_PER_CODE
-"""Codes per metre (``DepthVideoStream:meter``)."""
-DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
-"""Colormap range: 0-4 m, the scale the earlier PNG depth layers used, so colours match."""
-
-
-class ArkitDepthConfidence(IntEnum):
-    """ARKit per-pixel depth confidence, stored as uint8 in the raw confidence PNGs."""
-
-    LOW = 0
-    MEDIUM = 1
-    HIGH = 2
 
 
 def sorted_timestamped_paths(directory: Path, suffix: str = ".png") -> list[Path]:

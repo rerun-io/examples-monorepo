@@ -11,7 +11,8 @@ writer also logs ``DepthVideoStream:is_keyframe`` per sample: the viewer finds k
 but the Rerun dataloader needs the markers to fetch a frame's window from its keyframe.
 
 The writer (``encode_depth_av1`` + ``log_depth_video``) is the one dataforge's depth layers and prompt-da's PromptDA layer
-share: 10-bit NVENC AV1 at constant QP through :mod:`simplecv.nvenc`.
+share: 10-bit NVENC AV1 at constant QP through :mod:`simplecv.nvenc`, with one encoding by default (``DEPTH_QP``,
+``DEPTH_GOP``, ``DEPTH_CHUNK_FRAMES``).
 
 The codes are the luma plane exactly as the bitstream decodes it, read straight from the 10-bit plane with no colour
 conversion: libdav1d gives the same codes as libaom (checked on an ARKitScenes NVENC layer, 4,891 frames) at five times
@@ -29,6 +30,7 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Float32, Int64, UInt8, UInt16
 from numpy import ndarray
+from rerun.catalog import DatasetSelection
 from rerun.chunk import RrdReader
 from rerun.experimental.video import detect_gop_start
 
@@ -44,6 +46,12 @@ SAMPLE: str = "DepthVideoStream:sample"
 METER: str = "DepthVideoStream:meter"
 DEFAULT_METER: float = 1000.0
 """The viewer's ``meter`` when a stream logs none (``archetype.rs`` ``DEFAULT_METER``): one code is one millimetre."""
+DEPTH_QP: int = 16
+"""Constant QP of the depth videos: about 9x smaller than 16-bit PNGs, median error under a code (measured on HO-Cap)."""
+DEPTH_GOP: int = 10
+"""Keyframe interval of the depth videos: a seek decodes at most 10 frames."""
+DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
+"""Depth frames per chunk: 20 whole GOPs (about 2 MB for HO-Cap, the size of a colour video's chunks)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +148,52 @@ def depth_meters(codes: UInt16[ndarray, "*batch h w"], meter: float) -> Float32[
     return metres
 
 
+def millimetres_per_code(meter: float) -> int:
+    """Whole millimetres per code of a stream with ``meter`` codes per metre, so codes times it are exact uint16 millimetres.
+    The catalog stores ``meter`` as float32 (``1000 / 6`` reads back as 166.66667), hence the tolerance.
+
+    Raises:
+        ValueError: A code is not a whole number of millimetres.
+    """
+    step: float = 1000.0 / meter
+    whole: int = round(step)
+    if whole < 1 or abs(step - whole) > 1e-4 * whole:
+        raise ValueError(f"meter {meter} gives {step} mm per code, not a whole number of millimetres")
+    return whole
+
+
+def read_catalog_depth_video(segment: DatasetSelection, entity: str, timeline: str = "video_time") -> DepthVideo:
+    """Every sample of one ``DepthVideoStream`` entity of a catalog segment, in time order, and the stream's static meter
+    (:data:`DEFAULT_METER` when it logs none): the catalog twin of :func:`read_depth_video`. A segment without samples
+    gives an empty ``DepthVideo``.
+
+    ``segment`` is a one-segment selection (``dataset.filter_segments(segment_id)``); the read is narrowed to ``entity``.
+
+    Raises:
+        ValueError: The dataset has no ``DepthVideoStream`` samples on ``entity``.
+    """
+    entity_path: str = f"/{entity.strip('/')}"
+    sample_column: str = f"{entity_path}:{SAMPLE}"
+    meter_column: str = f"{entity_path}:{METER}"
+    reader = segment.filter_contents([entity_path]).reader(index=timeline)
+    names: set[str] = set(reader.schema().names)
+    if sample_column not in names:
+        raise ValueError(f"catalog segment has no depth video samples: {sample_column}")
+    columns: list[str] = [timeline, sample_column, *([meter_column] if meter_column in names else [])]
+    table: pa.Table = reader.select(*columns).to_arrow_table()
+    table = table.filter(table.column(sample_column).is_valid())
+    if not table.num_rows:
+        return DepthVideo(times_ns=np.zeros(0, dtype=np.int64), samples=[], meter=DEFAULT_METER)
+    meters: list[float | None] = table.column(meter_column).combine_chunks().flatten().to_pylist() if meter_column in names else []
+    meter: float = next((float(value) for value in meters if value is not None), DEFAULT_METER)
+    times_ns: Int64[ndarray, "n"] = table.column(timeline).cast(pa.int64()).to_numpy().astype(np.int64)
+    samples: list[UInt8[ndarray, "n_bytes"]] = packet_views(table.column(sample_column))
+    if (np.diff(times_ns) < 0).any():
+        order: Int64[ndarray, "n"] = np.argsort(times_ns, kind="stable")
+        times_ns, samples = times_ns[order], [samples[index] for index in order]
+    return DepthVideo(times_ns=times_ns, samples=samples, meter=meter)
+
+
 def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> DepthVideo:
     """The samples and meter of one ``DepthVideoStream`` entity of an ``.rrd``, sorted by ``timeline``.
 
@@ -200,7 +254,7 @@ def log_depth_video(
     frame_indices: Int64[ndarray, "n"] | None,
     meter: float,
     color_reference: str | None,
-    chunk_frames: int,
+    chunk_frames: int = DEPTH_CHUNK_FRAMES,
     depth_range: tuple[float, float] | None = None,
     with_static: bool = True,
 ) -> None:
@@ -246,7 +300,7 @@ def log_depth_video(
         )
 
 
-def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int, gop: int, scratch: Path | None = None) -> list[bytes]:
+def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int = DEPTH_QP, gop: int = DEPTH_GOP, scratch: Path | None = None) -> list[bytes]:
     """10-bit codes as AV1 NVENC at constant QP, no B-frames: one sample per frame, the codes in luma, flat chroma.
 
     ``scratch`` holds the encoder's IVF output until it is split (the system's temporary directory when ``None``).

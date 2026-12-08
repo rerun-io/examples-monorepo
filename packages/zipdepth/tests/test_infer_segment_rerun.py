@@ -9,7 +9,6 @@ pytest.importorskip("rerun.catalog", reason="rerun.catalog is required by this t
 pytest.importorskip("rerun.experimental.dataloader", reason="rerun.experimental.dataloader is required by this test module")
 pytest.importorskip("torchcodec", reason="torchcodec is required by this test module")
 pytest.importorskip("arkitscenes_download", reason="arkitscenes_download is required by this test module")
-pytest.importorskip("imagecodecs", reason="imagecodecs is required by this test module")
 
 from zipdepth.apis.eval_catalog import MetricCatalogDepthMetrics  # noqa: E402
 

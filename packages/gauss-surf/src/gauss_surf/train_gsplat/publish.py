@@ -13,7 +13,7 @@ import rerun as rr
 import torch
 from arkitscenes_download.paths import (
     APPLICATION_ID,
-    DEPTH_METER,
+    DEPTH_PROMPTDA,
     DEPTH_RANGE_MM,
     DEPTH_SPLAT_ULTRAWIDE,
     DEPTH_SPLAT_WIDE,
@@ -30,10 +30,10 @@ from jaxtyping import Float32, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry, DatasetSelection
 from simplecv.catalog_layers import atomic_recording
+from simplecv.depth_video import read_catalog_depth_video
 
 from gauss_surf.catalog import SegmentReader, register_layer
 from gauss_surf.contracts import (
-    PROMPTDA_DEPTH_SAMPLE_COLUMN,
     PROMPTDA_LAYER,
     RENDER_BACKGROUND,
     RGB_JPEG_QUALITY,
@@ -61,12 +61,12 @@ from gauss_surf.train_gsplat.layer_metrics import (
     RGB_ERROR_MAXIMUM,
     ULTRAWIDE_REFERENCE_COLUMN,
     CameraSummary,
+    DepthVideoReferences,
     SplatTriageWriteStats,
     TriageErrors,
     TriageReferenceBlobs,
     TriageWriteStats,
     compute_triage_errors,
-    depth_video_references,
     load_reference_blobs,
     reference_blobs_at_component_timestamps,
     resize_reference_nearest,
@@ -404,7 +404,7 @@ def publish_in_process(
     reader.require_layers((PROMPTDA_LAYER, ULTRAWIDE_DEPTH_LAYER, ULTRAWIDE_NORMALS_LAYER))
     segment_view: DatasetSelection = reader.segment_view()
     # PromptDA depth is a DepthVideoStream: decoded once in render order (the wide grid is the PromptDA timestamps, in time order).
-    wide_depth_references = depth_video_references(segment_view, PROMPTDA_DEPTH_SAMPLE_COLUMN, meter=DEPTH_METER)
+    wide_depth_references = DepthVideoReferences(read_catalog_depth_video(segment_view, DEPTH_PROMPTDA, TIMELINE))
     ultrawide_depth_references: dict[int, bytes] = reference_blobs_at_component_timestamps(segment_view, ULTRAWIDE_REFERENCE_COLUMN)
     triage_references: list[TriageReferenceBlobs] = load_reference_blobs(segment_view)
     triage_reference_by_timestamp: dict[int, TriageReferenceBlobs] = {

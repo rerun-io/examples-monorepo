@@ -25,6 +25,7 @@ from typing import ClassVar
 
 import rerun as rr
 import rerun.blueprint as rrb
+from arkitscenes_download.paths import DATASET
 
 from dataforge import paths, transports, writing
 from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout, card, gauss_surf_layout, promptda_layout
@@ -81,8 +82,8 @@ def required_files(video_id: str) -> tuple[str, ...]:
 class ArkitscenesConfig(DataforgeDatasetConfig):
     """ARKitScenes raw captures: ``--sequences`` takes video ids."""
 
-    command: ClassVar[str] = "arkitscenes"
-    """Registry key and CLI subcommand."""
+    command: ClassVar[str] = DATASET
+    """Registry key and CLI subcommand: the recording-id prefix of the layer contract (``arkitscenes_download.paths``)."""
     _target: type = field(default_factory=lambda: ArkitscenesDataset)
     """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "arkitscenes")
