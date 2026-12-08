@@ -1,0 +1,200 @@
+"""ARKitScenes (Apple, 2021): iPad Pro room captures -> a base, a depth and a gt layer per capture.
+
+The raw release is per-capture folders on Apple's CDN (``arkitscenes_cdn``): ``<video_id>.mov`` holds both videos (wide
+1920x1440 at 60 Hz, ultrawide 640x480) and every timed-metadata stream (clocks, calibration, poses, IMU); beside it
+ship the 256x192 ARKit depth and confidence PNGs, per-frame intrinsics, the 10 Hz trajectory, the ARKit mesh and the
+3DOD box annotations. Moved from ``packages/arkitscenes-download`` (its ingest), entity paths now exoego:v2:
+
+* ``base``: the rig (``world_T_rig`` at the wide video's 60 Hz), the wide and ultrawide cameras (per-frame K, exoego §6.2,
+  and per-frame Brown-Conrady fit of Apple's lens polynomial), their AV1 videos, the IMU and the capture properties.
+* ``depth``: the ARKit depth camera ``cam_02`` (exoego §4 ``kind = "depth"``): depth as a 10-bit ``DepthVideoStream``
+  and confidence as a ``SegmentationImage``.
+* ``gt``: the ARKit mesh (``/world/gt/env_mesh``) and the 3DOD boxes (``/world/gt/boxes``, exoego §17).
+
+Every image is turned upright by the quarter turns gravity measures, and so are its calibration and the poses. What was
+measured and decided is in ``packages/dataforge/docs/arkitscenes.md``.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+from typing import ClassVar
+
+import rerun as rr
+import rerun.blueprint as rrb
+
+from dataforge import paths, transports, writing
+from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout, card, gauss_surf_layout, promptda_layout
+from dataforge.datasets.arkitscenes_cdn import (
+    METADATA_FILE,
+    MISSING_3DOD_VIDEO_IDS,
+    VideoMetadata,
+    download_video,
+    fetch_metadata,
+    load_metadata,
+    plan_video_downloads,
+)
+from dataforge.datasets.arkitscenes_layers import write_base, write_depth, write_gt
+from dataforge.datasets.arkitscenes_source import Capture, read_capture
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.identity import SequenceIdentity
+
+FOLDS: tuple[str, ...] = ("Training", "Validation")
+"""The release's split folders under the raw root."""
+ASSETS: tuple[str, ...] = (
+    "mov",
+    "annotation",
+    "mesh",
+    "lowres_wide.traj",
+    "confidence",
+    "lowres_depth",
+    "lowres_wide_intrinsics",
+    "ultrawide_intrinsics",
+)
+"""The raw assets ``download`` fetches and ``convert`` reads (``docs/arkitscenes.md`` lists the rest)."""
+
+
+FOLDER_SUFFIXES: dict[str, str] = {"confidence": ".png", "lowres_depth": ".png", "lowres_wide_intrinsics": ".pincam", "ultrawide_intrinsics": ".pincam"}
+"""The folders ``convert`` reads and the one file type it reads from each (``read_capture``)."""
+
+
+def required_files(video_id: str) -> tuple[str, ...]:
+    """The capture-relative files and folders ``convert`` reads."""
+    return (f"{video_id}.mov", f"{video_id}_3dod_annotation.json", f"{video_id}_3dod_mesh.ply", "lowres_wide.traj", *FOLDER_SUFFIXES)
+
+
+@dataclass
+class ArkitscenesConfig(DataforgeDatasetConfig):
+    """ARKitScenes raw captures: ``--sequences`` takes video ids."""
+
+    command: ClassVar[str] = "arkitscenes"
+    """Registry key and CLI subcommand."""
+    _target: type = field(default_factory=lambda: ArkitscenesDataset)
+    """Dataset class instantiated by ``setup()``."""
+    root: Path = field(default_factory=lambda: paths.raw_root() / "arkitscenes")
+    """Raw root, laid out as Apple's ``raw/`` folder: ``metadata.csv`` and ``<fold>/<video_id>/``. ``dataforge-convert``
+    deletes a converted capture's files unless ``--keep-raw``."""
+
+    @property
+    def smoke_sequences(self) -> tuple[str, ...]:
+        """The smallest (322 MB) and the median (653 MB) of the 11 captures the port was validated on (2026-12-07)."""
+        return ("47430408", "41418155")
+
+
+class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
+    """Converts ARKitScenes captures into a base, a depth and a gt layer each."""
+
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.DEPTH_LAYER, paths.GT_LAYER)
+    trail_rigs: ClassVar[tuple[int, ...]] = (0,)
+    """The iPad: its head trail comes from ``dataforge-trail``."""
+    download_selects = True
+    """``download()`` fetches the selected captures, every capture of ``metadata.csv`` when unset."""
+
+    @cached_property
+    def metadata(self) -> dict[str, VideoMetadata]:
+        """``metadata.csv`` by video id."""
+        csv_path: Path = self.config.root / METADATA_FILE
+        if not csv_path.is_file():
+            raise FileNotFoundError(f"no {METADATA_FILE} in {self.config.root}; run `dataforge-download arkitscenes` first")
+        return load_metadata(csv_path)
+
+    def download(self) -> None:
+        """Fetch ``metadata.csv`` and each selected capture's ``ASSETS``; rerunning skips what is already there.
+
+        Raises:
+            RuntimeError: Some transfers failed (named per capture), after every capture was tried; rerun to resume.
+        """
+        metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
+        selected: tuple[str, ...] = self.config.sequences if self.config.sequences is not None else tuple(metadata)
+        unknown: list[str] = [video_id for video_id in selected if video_id not in metadata]
+        if unknown:
+            raise ValueError(f"arkitscenes: {unknown} are not in {METADATA_FILE}")
+        failed: dict[str, list[str]] = {}
+        for video_id in selected:
+            if video_id in MISSING_3DOD_VIDEO_IDS:
+                print(f"skip {video_id}: Apple never released its mesh, annotation and trajectory")
+                continue
+            row: VideoMetadata = metadata[video_id]
+            if missing := download_video(row, plan_video_downloads(row, ASSETS, self.config.root), self.config.root):
+                failed[video_id] = missing
+                print(f"  {video_id}: FAILED {missing}")
+            else:
+                print(f"  {video_id}: done")
+        if failed:
+            raise RuntimeError(f"arkitscenes: transfers failed for {len(failed)} capture(s), rerun to resume: {failed}")
+
+    def discover(self) -> list[tuple[SequenceIdentity, Path]]:
+        """Every capture folder under the fold folders that holds every file ``convert`` reads."""
+        found: list[tuple[SequenceIdentity, Path]] = []
+        for fold in FOLDS:
+            fold_dir: Path = self.config.root / fold
+            if not fold_dir.is_dir():
+                continue
+            for source in sorted(path for path in fold_dir.iterdir() if path.is_dir()):
+                missing: list[str] = transports.local_verify(source, required=required_files(source.name))
+                if missing:
+                    print(f"skip {source.name}: missing {missing[0]}")
+                    continue
+                found.append((SequenceIdentity(self.config.name, (source.name,)), source))
+        return found
+
+    def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
+        """The files ``convert`` reads, nothing else: optional assets (``highres_depth``, ``wide``), unrelated files and the
+        shared ``metadata.csv`` stay."""
+        files: list[Path] = [source / name for name in required_files(source.name) if name not in FOLDER_SUFFIXES]
+        for folder, suffix in FOLDER_SUFFIXES.items():
+            files.extend(sorted((source / folder).glob(f"*{suffix}")))
+        return tuple(files)
+
+    def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
+        """Read the capture's clocks and calibration once, then write each pending layer."""
+        targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root, source])
+        if not pending:
+            return targets[paths.BASE_LAYER]
+        with self.timer.stage("fetch"):
+            capture: Capture = read_capture(source, self.metadata[source.name])
+        self.timer.capture_s = float(capture.wide_frame_times_s[-1] - capture.wide_frame_times_s[0])
+        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+            paths.BASE_LAYER: lambda recording: write_base(recording, capture, identity, self.timer),
+            paths.DEPTH_LAYER: lambda recording: write_depth(recording, capture),
+            paths.GT_LAYER: lambda recording: write_gt(recording, capture),
+        }
+        self.write_layers(identity, targets, pending, writers, base_blueprint=capture_layout(portrait=capture.portrait))
+        return targets[paths.BASE_LAYER]
+
+    def default_blueprint(self) -> rrb.Blueprint:
+        """The layout for either orientation (landscape shares, the depth pane bounded for both): Apple's ``sky_direction``
+        makes 2,732 of the 5,071 captures landscape (``Up``/``Down``) and 2,335 portrait (``Left``/``Right``); measured
+        gravity made 5 of the 11 validation captures landscape. Each base layer embeds the exact layout of its own orientation."""
+        return capture_layout(portrait=None)
+
+    def table_blueprint(self) -> rrb.Blueprint:
+        """Card: the trail and boxes beside the wide video."""
+        return card()
+
+    def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
+        """The layouts of the layers other packages stack on, for either orientation."""
+        return [
+            ("with CA-1M", ca1m_layout(portrait=None)),
+            ("with PromptDA", promptda_layout(portrait=None)),
+            ("with gauss-surf", gauss_surf_layout(portrait=None)),
+        ]
+
+    def table_fields(self) -> writing.TableFields:
+        cards: tuple[writing.TableField, ...] = (
+            writing.TableField("property:capture:split", "split"),
+            writing.TableField("property:capture:orientation", "orientation"),
+            writing.TableField("property:capture:num_frames", "frames"),
+        )
+        return writing.TableFields(
+            cards=cards,
+            table=(
+                writing.TableField("property:capture:video_id", "video"),
+                *cards,
+                writing.TableField("property:capture:visit_id", "visit"),
+                writing.TableField("property:capture:pose_source", "pose source"),
+                writing.TableField("property:faro:has_scans", "laser scans"),
+            ),
+            sort_by="property:capture:video_id",
+        )

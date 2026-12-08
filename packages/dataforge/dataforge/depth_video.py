@@ -28,10 +28,12 @@ def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponen
     return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype=ARCHETYPE, component_type=batch.component_type()))
 
 
-def static_components(*, meter: float, color_reference: str | None) -> list[rr.DescribedComponentBatch]:
-    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud; logged once, static.
+def static_components(*, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None) -> list[rr.DescribedComponentBatch]:
+    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud and the colormap's range
+    in codes; logged once, static.
 
-    The viewer's fallbacks cover the rest: the depth colormap, the full code range, fill ratio 1 and nearest filtering.
+    The viewer's fallbacks cover the rest: the depth colormap, the full code range (without ``depth_range``), fill ratio 1
+    and nearest filtering.
     """
     batches: list[rr.DescribedComponentBatch] = [
         described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
@@ -39,6 +41,8 @@ def static_components(*, meter: float, color_reference: str | None) -> list[rr.D
     ]
     if color_reference is not None:
         batches.append(described(rr.components.EntityPathBatch([color_reference]), "color_reference"))
+    if depth_range is not None:
+        batches.append(described(rr.components.ValueRangeBatch([list(depth_range)]), "depth_range"))
     return batches
 
 
@@ -52,8 +56,11 @@ def log_depth_video(
     meter: float,
     color_reference: str | None,
     chunk_frames: int,
+    depth_range: tuple[float, float] | None = None,
 ) -> None:
     """The static components and one AV1 sample per frame, on ``video_time`` and ``frame_index``, ``chunk_frames`` per chunk.
+
+    ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale.
 
     A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
     ``chunk_frames`` a multiple of the GOP: then a seek never needs a second chunk to reach its keyframe.
@@ -70,7 +77,7 @@ def log_depth_video(
         raise ValueError(f"{entity}: meter must be positive, got {meter}")
     if color_reference is not None and not color_reference:
         raise ValueError(f"{entity}: color_reference must name an entity (got an empty path)")
-    rr.log(entity, static_components(meter=meter, color_reference=color_reference), static=True, recording=recording)
+    rr.log(entity, static_components(meter=meter, color_reference=color_reference, depth_range=depth_range), static=True, recording=recording)
     for start in range(0, len(samples), chunk_frames):
         rows: slice = slice(start, start + chunk_frames)
         rr.send_columns(

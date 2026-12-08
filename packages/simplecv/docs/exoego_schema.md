@@ -302,10 +302,18 @@ When ingesting a recording:
 2. Walk `/world/rig_*/cam_*`. Each calibrated camera has a static `Pinhole`/
    `PinholeWithDistortion` and a static `rig_T_cam` `Transform3D`. A camera whose
    intrinsics change per frame (autofocus breathing: ARKit ships a K per frame)
-   logs `Pinhole:resolution` static and `Pinhole:image_from_camera` per frame on
-   `video_time`, on the same entity; readers take the intrinsics latest-at the
-   frame time. A static component shadows a temporal one of the same name, so the
-   per-frame `image_from_camera` is never also logged static.
+   logs, on the same entity, only `Pinhole:image_plane_distance` static (its
+   static Pinhole) and one row per frame holding `Pinhole:image_from_camera` and
+   `Pinhole:resolution` (the 0.44 viewer resolves a pinhole from its temporal
+   rows and draws nothing from rows without a resolution). The resolution is
+   never static: a static resolution makes the entity a pinhole on every
+   timeline, also those without K rows, and the viewer warns "missing transform"
+   there.
+   The rows sit on `video_time` and, in a frame-indexed recording, on
+   `frame_index` (the nearest frame, as for the videos), so K resolves on either
+   timeline; per-frame distortion rows do the same. Readers take the intrinsics
+   latest-at the frame time. A static component shadows a temporal one of the
+   same name, so the per-frame `image_from_camera` is never also logged static.
 3. A **moving** rig has a temporal `world_T_rig` on its rig node; a **static** rig
    has none (implicit identity). Treat a temporal transform on an exo rig as an
    error.
