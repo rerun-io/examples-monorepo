@@ -3415,8 +3415,6 @@ insta360-io = { path = "packages/insta360-io" }
 tyro = ">=0.9.1,<0.10"
 # transports.http_fetch streams and resumes LaMAria's Apache-served files with it.
 requests = "*"
-# CPU torch here (simplecv imports it at module load); dataforge-cuda swaps in the CUDA build.
-pytorch = ">=2.8.0"
 # 7zz: the only extractor that reads MSD's Info-ZIP multi-volume archives
 # (<seq>.z01/.z02/.zip), which Python's zipfile refuses outright.
 7zip = ">=24.09"
@@ -3428,8 +3426,9 @@ libjpeg-turbo = ">=3.0.0,<4"
 # The image readers (ARKitScenes depth and confidence PNGs, Gen-HumanEgo, HOT3D, ...) import PIL.
 pillow = "*"
 
-# The GPU lane of the Insta360 cube layer: CUDA torch, so torchcodec decodes on NVDEC, remaps in CUDA and feeds NVENC
-# from device memory. Same code as the plain env; the cube device picks the lane.
+# CUDA torch for every dataforge env (simplecv imports torch at module load): torchcodec decodes on NVDEC, and the
+# Insta360 cube layer remaps in CUDA and feeds NVENC from device memory. dataforge has no CPU-only env: a decode that
+# cannot run on NVDEC is an error, never a silent CPU fallback.
 [feature.dataforge-cuda]
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
@@ -3439,7 +3438,7 @@ cuda-version = "13.0.*"
 
 [feature.dataforge-soma-x]
 # The SOMA-X step of dataforge: a GPU step that reads a segment's pose layer and writes its hand_mesh layer
-# (SOMA-X hands fitted to the source's MANO meshes). dataforge itself stays CPU-only. The fit is somafit, installed
+# (SOMA-X hands fitted to the source's MANO meshes). The fit is somafit, installed
 # editable with its Mojo toolchain by [feature.somafit]: every task that imports it builds the extension first.
 platforms = ["linux-64-cuda13", "linux-aarch64-cuda13"]
 
@@ -3512,7 +3511,7 @@ description = "Fetch (or verify, for local corpora) a dataset's raw tree"
 [feature.dataforge.tasks.dataforge-insta360-face-masks]
 cmd = "python tools/apps/insta360_face_masks.py"
 cwd = "packages/dataforge"
-description = "Join an Insta360 segment's lens_mask layer into its cube faces and register the masks layer (--segment --catalog-url --output-dir; env dataforge-cuda)"
+description = "Join an Insta360 segment's lens_mask layer into its cube faces and register the masks layer (--segment --catalog-url --output-dir)"
 
 [feature.dataforge.tasks.dataforge-check-paths]
 cmd = "python tools/apps/check_paths.py"
@@ -3528,7 +3527,7 @@ description = "Convert discovered sequences into their layer rrds (<dataset> --s
 cmd = "python tools/apps/preview.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...; decodes on NVDEC in env dataforge-cuda, on the CPU in dataforge)"
+description = "Write the preview layer (a short low-res card copy) of a dataset's registered segments (<dataset> --sequences <key> ...; decodes on NVDEC)"
 
 [feature.dataforge.tasks.dataforge-trail]
 cmd = "python tools/apps/trail.py"
@@ -4984,27 +4983,15 @@ fdanyone-rerun-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "fdanyone-rerun", no-default-feature = true }
+# The one dataforge env (and its dev twin) is the CUDA one; there is no CPU-only dataforge env.
 dataforge = { features = [
-    "common",
-    "dataforge",
-    "ffmpeg",
-    "torchcodec",
-], solve-group = "dataforge", no-default-feature = true }
-dataforge-dev = { features = [
-    "common",
-    "dataforge",
-    "dev",
-    "ffmpeg",
-    "torchcodec",
-], solve-group = "dataforge", no-default-feature = true }
-dataforge-cuda = { features = [
     "common",
     "dataforge",
     "dataforge-cuda",
     "ffmpeg",
     "torchcodec",
 ], solve-group = "stages", no-default-feature = true }
-dataforge-cuda-dev = { features = [
+dataforge-dev = { features = [
     "common",
     "dataforge",
     "dataforge-cuda",

@@ -578,7 +578,7 @@ def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo
 def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap) -> tuple[Int64[ndarray, "k"], list[bytes]]:
     """The [lo, hi) window as AV1 of ``image.size``, one frame per sample; decoding starts at the keyframe before it.
 
-    The frames are decoded by ``simplecv.packet_decode`` (NVDEC when CUDA is available), area-resampled (``image``) on the
+    The frames are decoded on NVDEC by ``simplecv.packet_decode`` (an error without it), area-resampled (``image``) on the
     decode device, and piped to ffmpeg as raw RGB, which converts them to BT.709 limited-range YUV
     (tagged so) and encodes them on NVENC through ``video_encoding.encode_raw_to_ivf``. The stream is probed before ffmpeg
     starts.
@@ -604,7 +604,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     key: int = int(keyframes[-1])
     samples: list[UInt8[ndarray, "b"]] = source_video.samples[key:last]
     stream: StreamFormat = probe_run(source_video.codec, [s for s, k in zip(samples, source_video.keyframes[key:last], strict=True) if k]).stream
-    device: torch.device = torch.device(select_decode_device())
+    device: torch.device = torch.device(select_decode_device("cuda"))  # never the CPU: it decodes ~10x slower
     width, height = image.size
     command: list[str] = [
         str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",

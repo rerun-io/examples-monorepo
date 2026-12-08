@@ -128,7 +128,7 @@ def test_each_lens_disc_lands_on_its_face_at_every_face_stamp(tmp_path: Path) ->
     write_base(base)
     write_faces(faces)
     write_masks(masks, [*STAMPS, 999_000_000])
-    write_face_masks(base, masks, faces, output, _run())
+    write_face_masks(base, masks, faces, output, _run(), device="cpu")
     found = read_masks(output)
     assert sorted(found) == [f"/world/rig_00/cam_{cam:02d}/pinhole/people_mask" for cam in range(2, 8)]
     record: dict[str, object] = recording_properties(read_back(output), "run_masks")
@@ -151,7 +151,7 @@ def test_each_face_mask_draws_masked_pixels_as_a_tint_over_a_clear_face(tmp_path
     write_base(base)
     write_faces(faces)
     write_masks(masks, STAMPS)
-    write_face_masks(base, masks, faces, output, _run())
+    write_face_masks(base, masks, faces, output, _run(), device="cpu")
     contexts: dict[str, list[dict[str, Any]]] = {}
     for chunk in rrc.RrdReader(output).store().stream().filter(is_static=True):
         batch = chunk.to_record_batch()
@@ -169,7 +169,7 @@ def test_the_face_mask_layer_joins_the_base_recording_whatever_the_file_is_calle
     write_base(base)
     write_faces(faces)
     write_masks(masks, STAMPS)
-    write_face_masks(base, masks, faces, output, _run())
+    write_face_masks(base, masks, faces, output, _run(), device="cpu")
     assert [entry.recording_id for entry in rrc.RrdReader(output).recordings()] == ["insta360__clip"]
 
 
@@ -181,7 +181,7 @@ def test_a_face_stamp_without_a_mask_on_both_lenses_is_an_error(tmp_path: Path) 
     write_faces(faces)
     write_masks(masks, STAMPS[:1])
     with pytest.raises(ValueError, match="no mask on both lenses"):
-        write_face_masks(base, masks, faces, output, _run())
+        write_face_masks(base, masks, faces, output, _run(), device="cpu")
     assert not output.exists()
 
 
@@ -201,8 +201,8 @@ def test_a_quarter_size_mask_with_its_scale_joins_like_its_nearest_upsample(tmp_
             for entity, rows in read_masks(small).items():
                 mask = next(m for t, m in rows if t == stamp)
                 recording.log(entity, rr.SegmentationImage(np.repeat(np.repeat(mask, 4, axis=0), 4, axis=1)))
-    write_face_masks(base, small, faces, out_small, _run())
-    write_face_masks(base, full, faces, out_full, _run())
+    write_face_masks(base, small, faces, out_small, _run(), device="cpu")
+    write_face_masks(base, full, faces, out_full, _run(), device="cpu")
     got, want = read_masks(out_small), read_masks(out_full)
     assert sorted(got) == sorted(want)
     for entity in want:
@@ -221,7 +221,7 @@ def test_a_scale_that_does_not_reach_the_lens_size_is_an_error(tmp_path: Path) -
     write_faces(faces)
     write_masks(masks, STAMPS, factor=4, scale=3.0)
     with pytest.raises(ValueError, match="scale"):
-        write_face_masks(base, masks, faces, output, _run())
+        write_face_masks(base, masks, faces, output, _run(), device="cpu")
 
 
 @pytest.mark.integration
@@ -235,13 +235,13 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
     write_base(base)
     write_faces(faces)
     write_masks(masks, STAMPS)
-    write_face_masks(base, masks, faces, by_file, _run())
+    write_face_masks(base, masks, faces, by_file, _run(), device="cpu")
     with rr.server.Server() as server:
         entry = ensure_dataset(server.client(), "dataforge-insta360")
         register_layer(entry, [base], None)
         register_layer(entry, [faces], "cube")
         register_layer(entry, [masks], "lens_mask")
-        main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out"))
+        main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=tmp_path / "out", device="cpu"))
         registered = registered_layer_files(entry, "insta360__clip")
         # An output directory holding another layer's file under the segment's name would replace it: the base (a link
         # to it), or a later step's layer such as slam_rs.
@@ -250,13 +250,13 @@ def test_the_catalog_names_the_input_layers_and_gets_the_face_mask_layer(tmp_pat
         same.hardlink_to(base)
         register_layer(entry, [same], None)
         with pytest.raises(ValueError, match="file of layer base"):
-            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=same.parent))
+            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=same.parent, device="cpu"))
         slam: Path = tmp_path / "slam_rs" / "insta360__clip.rrd"
         slam.parent.mkdir()
         slam.write_bytes(faces.read_bytes())
         register_layer(entry, [slam], "slam_rs")
         with pytest.raises(ValueError, match="file of layer slam_rs"):
-            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=slam.parent))
+            main(Config(segment="insta360__clip", catalog_url=server.url(), output_dir=slam.parent, device="cpu"))
         assert slam.read_bytes() == faces.read_bytes()
     output: Path = tmp_path / "out" / "insta360__clip.rrd"
     assert registered["masks"] == output.resolve()

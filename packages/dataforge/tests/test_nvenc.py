@@ -1,5 +1,6 @@
 """NVENC scheduling and file transcode contracts without a GPU."""
 
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -166,8 +167,8 @@ def test_keep_selects_source_frames_before_any_other_filter(decode: Literal["cpu
     assert command[command.index("-frames:v") + 1] == "4"
 
 
-@pytest.mark.parametrize("stderr", ["decoder failed", DECODER_CONTEXT_OOM])  # the decoder's CUDA context out of memory falls back too
-def test_nvdec_failure_falls_back(stderr: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("stderr", ["decoder failed", DECODER_CONTEXT_OOM])
+def test_nvdec_failure_raises_without_a_cpu_retry(stderr: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(video, "require_av1_nvenc", lambda binary: None)
     monkeypatch.setattr(video, "mp4_frame_count", lambda path: 4)
     monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path)
@@ -178,11 +179,9 @@ def test_nvdec_failure_falls_back(stderr: str, monkeypatch: pytest.MonkeyPatch, 
         return subprocess.CompletedProcess(command, int("-hwaccel" in command), "", stderr)
 
     monkeypatch.setattr(video.subprocess, "run", run)
-    video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=60, frames=4, gray=True, decode="cuda")
-    assert len(commands) == 2
-    assert "-hwaccel" in commands[0] and commands[0][commands[0].index("-vf") + 1] == "scale_cuda=format=nv12"
-    assert "-hwaccel" not in commands[1] and "format=gray" in commands[1][commands[1].index("-vf") + 1]
-    assert f"NVDEC path failed ({stderr}); CPU decode" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match=f"(?s)NVDEC decode of in.mp4 failed.*{re.escape(stderr)}"):
+        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=60, frames=4, gray=True, decode="cuda")
+    assert len(commands) == 1 and "-hwaccel" in commands[0]
 
 
 def test_encoder_check_cached(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,7 +225,7 @@ else:
 
 
 @pytest.mark.integration
-def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import av
     import numpy as np
 
@@ -260,8 +259,6 @@ def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: 
         assert video.transcode_mp4(source, target, fps=30, gop=60, cq=36, frames=12, gray=True, decode=mode) == 12
         with av.open(str(target)) as container:
             decoded.append(np.stack([frame.to_ndarray(format="gray") for frame in container.decode(video=0)]).astype(np.float64))
-    if "NVDEC path failed" in capsys.readouterr().out:
-        pytest.skip("NVDEC unavailable; CPU fallback ran")
     assert decoded[0].shape == decoded[1].shape == (12, 160, 256)
     mse = np.mean((decoded[0] - decoded[1]) ** 2)
     assert mse == 0.0 or 10 * np.log10(255**2 / mse) >= 40.0
@@ -373,7 +370,7 @@ with open(sys.argv[1], "a+b") as slot:
 
 
 @pytest.mark.integration
-def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A 4K H.264 source with B-frames (GoPro-like) comes out 1080p, every frame, with no reordered samples."""
     import av
     import numpy as np
@@ -398,25 +395,17 @@ def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monk
         with av.open(str(target)) as container:
             pts = [packet.pts for packet in container.demux(video=0) if packet.pts is not None]
         assert pts == sorted(pts)
-    if "NVDEC path failed" in capsys.readouterr().out:
-        pytest.skip("NVDEC unavailable; CPU fallback ran")
     assert decoded[0].shape == decoded[1].shape == (12, 1080, 1920, 3)
     mse = np.mean((decoded[0] - decoded[1]) ** 2)
     assert 10 * np.log10(255**2 / mse) >= 30.0
 
 
-def test_missing_cuda_filters_choose_cpu_without_fallback_noise(
-    ffmpeg_commands: list[list[str]], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Builds without CUDA scaling skip NVDEC entirely, including for grayscale streams."""
+def test_cuda_decode_without_scale_cuda_raises(ffmpeg_commands: list[list[str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A build without CUDA scaling cannot feed NVDEC frames to NVENC: an error, not a silent CPU decode."""
     monkeypatch.setattr(video, "has_scale_cuda", lambda binary: False)
-    for gray in (False, True):
-        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=30, frames=4, gray=gray, size=(1920, 1080), decode="cuda")
-    assert len(ffmpeg_commands) == 2
-    for command in ffmpeg_commands:
-        assert "-hwaccel" not in command
-        assert "scale=1920:1080" in command[command.index("-vf") + 1]
-    assert "NVDEC path failed" not in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="no scale_cuda"):
+        video.transcode_mp4(Path("in.mp4"), Path("out.mp4"), gop=60, cq=36, fps=30, frames=4, gray=False, size=(1920, 1080), decode="cuda")
+    assert not ffmpeg_commands
 
 
 @pytest.mark.parametrize("slots,expected_inputs", [("4", 1), ("3", 2), ("1", 4)])

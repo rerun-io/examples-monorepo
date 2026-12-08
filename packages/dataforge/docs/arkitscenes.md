@@ -124,7 +124,7 @@ None: no simplecv loader exists. The moved decoders keep their tests (`test_arki
 
 ## Timing
 
-2026-12-07 on pablo-dl-server (RTX 5090), converter `2+f9d8b9eb5031`, env `dataforge-cuda`, the 11 validation captures
+2026-12-07 on pablo-dl-server (RTX 5090), converter `2+f9d8b9eb5031`, env `dataforge` (then named `dataforge-cuda`), the 11 validation captures
 (`--processes 4 --keep-raw`), while another job held 8 NVENC/NVDEC workers on the same GPU:
 
 - 666.7 s of capture in 133.7 s wall: 0.20x real time. Summed per-capture `total_s` 374.9 s, 33.7 s per capture-minute

@@ -14,7 +14,7 @@ import rerun as rr
 from jaxtyping import Float64
 from rerun.experimental import Mp4Reader
 
-from dataforge.video_encoding import AV1_GOP, _nvenc_args, nvenc_session_failure, require_av1_nvenc, resolve_ffmpeg, run_nvenc
+from dataforge.video_encoding import AV1_GOP, _nvenc_args, require_av1_nvenc, resolve_ffmpeg, run_nvenc
 
 AV1_CQ: int = 30
 """The video encode's constant quality (``-cq``), also logged as ``property:camera_source:cq``."""
@@ -121,7 +121,6 @@ class DecodeChain:
     """The ``-vf`` graph: optional leading-frame trim, rotation, then PTS rebase."""
 
 
-CPU_ROTATIONS: dict[int, str] = {0: "", 1: "transpose=2,", 2: "hflip,vflip,", 3: "transpose=1,"}
 CUDA_ROTATIONS: dict[int, str] = {0: "", 1: "transpose_cuda=dir=cclock,", 2: "transpose_cuda=dir=reversal,", 3: "transpose_cuda=dir=clock,"}
 CUDA_INPUT_ARGS: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
 
@@ -129,11 +128,6 @@ CUDA_INPUT_ARGS: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format"
 def _trim_filter(drop_leading: int) -> str:
     """Drop leading frames post-decode in presentation order, so the encoder opens the kept range on a fresh keyframe."""
     return f"select='gte(n\\,{drop_leading})'," if drop_leading else ""
-
-
-def cpu_decode_chain(quarter_turns: int, drop_leading: int) -> DecodeChain:
-    """Software decode with CPU rotation; works with every encoder and ffmpeg build."""
-    return DecodeChain((), _trim_filter(drop_leading) + CPU_ROTATIONS[quarter_turns % 4] + "setpts=PTS-STARTPTS")
 
 
 def cuda_decode_chain(quarter_turns: int, drop_leading: int, cuda_filters: frozenset[str] | None) -> DecodeChain | None:
@@ -169,8 +163,11 @@ def ffmpeg_cuda_filters(ffmpeg_path: Path) -> frozenset[str] | None:
 def prepare_video_track(path: Path, stream_index: int, output: Path, quarter_turns: int = 0, drop_leading: int = 0) -> VideoSamples:
     """Transcode one video track to AV1 at ``output``, baking the rotation and dropping leading frames; also return each frame's source time.
 
-    NVDEC + ``transpose_cuda`` gives av1_nvenc the same pixels as the CPU chain (byte-identical AV1 on a real MOV), so a
-    failed GPU decode retries on the CPU; an NVENC session clash retries the same command (``video_encoding.run_nvenc``).
+    NVDEC decodes and ``transpose_cuda`` turns the frames on the GPU; there is no CPU decode to fall back to. An NVENC
+    session clash retries the same command (``video_encoding.run_nvenc``).
+
+    Raises:
+        RuntimeError: If the ffmpeg build lacks the cuda hwaccel or ``transpose_cuda`` (a rotated track), or the transcode fails.
     """
     started: float = time.perf_counter()
     all_pts: list[Fraction] = _packet_pts(path, stream_index)
@@ -185,19 +182,17 @@ def prepare_video_track(path: Path, stream_index: int, output: Path, quarter_tur
     frame_pts_s: Float64[np.ndarray, "n"] = np.asarray([float(pts) for pts in source_pts], dtype=np.float64)
     ffmpeg_path: Path = resolve_ffmpeg()
     require_av1_nvenc(ffmpeg_path)
-    cuda_chain: DecodeChain | None = cuda_decode_chain(quarter_turns, decoded_drop, ffmpeg_cuda_filters(ffmpeg_path))
-    chains: list[DecodeChain] = [*([cuda_chain] if cuda_chain is not None else []), cpu_decode_chain(quarter_turns, decoded_drop)]
-    errors: list[str] = []
-    for chain in chains:
-        command: list[str] = [
-            str(ffmpeg_path), "-y", "-v", "warning", "-copyts", "-noautorotate", *chain.input_args, "-i", str(path),
-            "-map", f"0:{stream_index}", "-an", "-vf", chain.video_filter, *AV1_SETTINGS, "-fps_mode", "passthrough", str(output),
-        ]  # fmt: skip
-        result: subprocess.CompletedProcess[str] = run_nvenc(lambda fds, command=command: subprocess.run(command, pass_fds=fds, check=False, capture_output=True, text=True))
-        if result.returncode == 0:
-            _check_encoded_track(output, len(source_pts))
-            return VideoSamples(output, time.perf_counter() - started, frame_pts_s)
-        errors.append(result.stderr[-2000:])
-        if nvenc_session_failure(result.stderr):
-            break
-    raise RuntimeError(f"every AV1 transcode attempt of {path.name} track {stream_index} failed:\n" + "\n".join(errors))
+    cuda_filters: frozenset[str] | None = ffmpeg_cuda_filters(ffmpeg_path)
+    chain: DecodeChain | None = cuda_decode_chain(quarter_turns, decoded_drop, cuda_filters)
+    if chain is None:
+        missing: str = "the cuda hwaccel" if cuda_filters is None else "transpose_cuda"
+        raise RuntimeError(f"cannot decode {path.name} track {stream_index} on NVDEC: {ffmpeg_path} has no {missing}")
+    command: list[str] = [
+        str(ffmpeg_path), "-y", "-v", "warning", "-copyts", "-noautorotate", *chain.input_args, "-i", str(path),
+        "-map", f"0:{stream_index}", "-an", "-vf", chain.video_filter, *AV1_SETTINGS, "-fps_mode", "passthrough", str(output),
+    ]  # fmt: skip
+    result: subprocess.CompletedProcess[str] = run_nvenc(lambda fds: subprocess.run(command, pass_fds=fds, check=False, capture_output=True, text=True))
+    if result.returncode:
+        raise RuntimeError(f"NVDEC transcode of {path.name} track {stream_index} failed:\n{result.stderr[-2000:]}")
+    _check_encoded_track(output, len(source_pts))
+    return VideoSamples(output, time.perf_counter() - started, frame_pts_s)

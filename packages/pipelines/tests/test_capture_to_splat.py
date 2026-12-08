@@ -13,7 +13,7 @@ def test_an_insta360_base_gets_lens_masks_masked_slam_face_masks_then_colsfm(tmp
     assert [(s.name, s.layer, s.tasks[0].environment, s.tasks[0].task) for s in steps] == [
         ("lens_masks", "lens_mask", "posekit", "posekit-lens-masks"),
         ("slam", "slam_rs", "slam-rs-cuda", "slam-rs-catalog-layer"),
-        ("face_masks", "masks", "dataforge-cuda", "dataforge-insta360-face-masks"),
+        ("face_masks", "masks", "dataforge", "dataforge-insta360-face-masks"),
         ("colsfm", "colsfm", "colsfm", "colsfm-catalog"),
     ]
     assert steps[0].tasks[0].arguments == (
