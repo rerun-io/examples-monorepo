@@ -14,7 +14,7 @@ from typing import TypedDict
 
 import numpy as np
 import torch
-from arkitscenes_download.ingest.paths import CONFIDENCE, DEPTH, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
+from arkitscenes_download.paths import CONFIDENCE, DEPTH, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
 from einops import rearrange
 from jaxtyping import Float32, Float64, UInt8, UInt16
 from numpy import ndarray

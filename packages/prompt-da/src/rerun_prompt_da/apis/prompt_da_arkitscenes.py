@@ -19,26 +19,21 @@ import pyarrow as pa
 import rerun as rr
 import torch
 import torch.nn.functional as F
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM, make_blueprint
-from arkitscenes_download.ingest.catalog import DEFAULT_CATALOG_URL, ORIENTATIONS
-from arkitscenes_download.ingest.cells import landscape_quarter_turns, portrait_from_segment_row
-from arkitscenes_download.ingest.paths import DEPTH_PROMPTDA, PROMPTDA_MESH, TIMELINE
-from arkitscenes_download.ingest.recording import atomic_recording
+from arkitscenes_download.cells import landscape_quarter_turns
+from arkitscenes_download.paths import APPLICATION_ID, CATALOG_NAME, DEFAULT_CATALOG_URL, DEPTH_PROMPTDA, DEPTH_RANGE_MM, PROMPTDA_MESH, TIMELINE
 from einops import rearrange
 from jaxtyping import Float, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
-from simplecv.catalog_layers import register_named_blueprint
+from simplecv.catalog_layers import atomic_recording
 from simplecv.ops.tsdf_depth_fuser import Open3DFuser, log_fused_mesh
-from simplecv.rerun_log_utils import mesh_bounding_geometry
 from torch import Tensor
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import (
-    ARKITSCENES_DATASET,
     NATIVE_FPS,
     connect_catalog,
     filter_depth_for_fusion,
@@ -68,10 +63,9 @@ class PDAArkitScenesConfig:
     """Process every segment that does not yet have a PromptDA layer."""
     catalog_url: str = DEFAULT_CATALOG_URL
     """URL of the local Rerun catalog server."""
-    dataset_name: str = "arkitscenes-v2"
-    """Catalog dataset to read segments from and register layers on. Distinct from
-    ``ARKITSCENES_DATASET``, which is the recording application id shared by every
-    layer RRD regardless of which catalog dataset serves them."""
+    dataset_name: str = CATALOG_NAME
+    """Catalog dataset to read segments from and register layers on (``dataforge-register arkitscenes`` creates it, with the
+    "with PromptDA" layout among its blueprints)."""
     output_dir: Path = Path("data/promptda")
     """Directory for generated layer RRDs (``<output_dir>/<segment_id>.rrd``, corpus layer-major naming)."""
     target_fps: float = 10.0
@@ -87,8 +81,6 @@ class PDAArkitScenesConfig:
     fusion is decode-bound so finer voxels are effectively free in wall time)."""
     register: bool = True
     """Register each completed RRD as a replacement PromptDA layer."""
-    update_blueprint: bool = True
-    """Register portrait and landscape blueprints containing PromptDA views."""
 
 
 @dataclass(slots=True)
@@ -229,7 +221,6 @@ def grid_batches(
 def run_segment(
     batches: Iterable[PromptDABatch],
     segment_id: str,
-    portrait: bool,
     rrd_path: Path,
     predictor: PromptDATrtPredictor,
     *,
@@ -242,7 +233,6 @@ def run_segment(
     Args:
         batches: Landscape-oriented inference batches in timeline order.
         segment_id: Catalog segment identifier (the recording id).
-        portrait: Whether the segment's embedded blueprint uses the portrait layout.
         rrd_path: Layer RRD destination; written atomically.
         predictor: Cached TensorRT PromptDA predictor.
         max_depth_range_meter: Furthest predicted depth retained for TSDF fusion.
@@ -254,7 +244,7 @@ def run_segment(
     inferred_frames: int = 0
     pending_batch: Future[int] | None = None
     with (
-        atomic_recording(rrd_path, segment_id, send_properties=False) as recording,
+        atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=segment_id, send_properties=False) as recording,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="promptda-rrd") as executor,
     ):
         for batch in tqdm(batches, desc=f"PromptDA {segment_id}", unit="batch"):
@@ -301,17 +291,7 @@ def run_segment(
             raise RuntimeError(f"segment {segment_id!r} produced zero inferred frames")
         mesh: o3d.geometry.TriangleMesh = fuser.get_mesh()
         mesh.compute_vertex_normals()
-        vertices: Float[ndarray, "n 3"] = np.asarray(mesh.vertices)
         log_fused_mesh(PROMPTDA_MESH, mesh, recording=recording)
-        # Embed the PromptDA layout in this layer, framed on the fused mesh (the
-        # same per-sequence treatment the base layer gives the ARKit mesh). Sent at
-        # the end of the stream so it wins blueprint activation when the segment's
-        # layers load together in the viewer.
-        if len(vertices) > 0:
-            rr.send_blueprint(
-                make_blueprint(portrait=portrait, framing=mesh_bounding_geometry(vertices), include_promptda=True),
-                recording=recording,
-            )
     # Open3D's TSDF churn leaves ~0.6 GB of freed native pages per segment resident in
     # glibc arenas (measured: OOM at 142 GB after 234 segments). The fuser, executor and
     # recording are out of scope here, so return those pages to the OS at the boundary.
@@ -324,7 +304,6 @@ def run_segment(
 def process_segment(
     dataset_entry: DatasetEntry,
     segment_id: str,
-    portrait: bool,
     quarter_turns: int,
     config: PDAArkitScenesConfig,
     predictor: PromptDATrtPredictor,
@@ -334,7 +313,6 @@ def process_segment(
     return run_segment(
         batches,
         segment_id,
-        portrait,
         config.output_dir / f"{segment_id}.rrd",
         predictor,
         max_depth_range_meter=config.max_depth_range_meter,
@@ -369,7 +347,6 @@ def main(config: PDAArkitScenesConfig) -> None:
         image_hw=network_image_hw((1440, 1920), config.max_image_size),
         batch_size=config.batch_size,
     )
-    portrait_by_id: dict[str, bool] = {str(row["rerun_segment_id"]): portrait_from_segment_row(row) for row in rows}
     quarter_turns_by_id: dict[str, int] = {str(row["rerun_segment_id"]): landscape_quarter_turns(row) for row in rows}
     results: list[SegmentResult] = []
     registration_handles: list[RegistrationOperation] = []
@@ -377,7 +354,6 @@ def main(config: PDAArkitScenesConfig) -> None:
         result: SegmentResult = process_segment(
             dataset_entry,
             segment_id,
-            portrait_by_id[segment_id],
             quarter_turns_by_id[segment_id],
             config,
             predictor,
@@ -393,15 +369,6 @@ def main(config: PDAArkitScenesConfig) -> None:
             )
     for registration_handle in registration_handles:
         registration_handle.wait()
-
-    if config.register and config.update_blueprint:
-        # The portrait/landscape pair is shared with the ARKitScenes ingest under the same names: replace whatever
-        # holds them, and leave the dataset's other blueprints (the segment-table one) alone.
-        for orientation, is_portrait in ORIENTATIONS:
-            blueprint_path: Path = config.output_dir / f"{ARKITSCENES_DATASET}-{orientation}.rbl"
-            blueprint_path.parent.mkdir(parents=True, exist_ok=True)
-            make_blueprint(portrait=is_portrait, include_promptda=True).save(f"arkitscenes-{orientation}", blueprint_path)
-            register_named_blueprint(dataset_entry, blueprint_path.resolve().as_uri(), orientation, set_default=is_portrait)
 
     print(f"segments processed: {len(results)}")
     print(f"frames inferred: {sum(r.inferred_frames for r in results)}")

@@ -20,7 +20,9 @@ import open3d as o3d
 import pyarrow as pa
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    DEPTH_RANGE_MM,
     DEPTH_ULTRAWIDE_RECT,
     PINHOLE_ULTRAWIDE,
     PINHOLE_ULTRAWIDE_RECT,
@@ -29,12 +31,11 @@ from arkitscenes_download.ingest.paths import (
     TIMELINE,
     VIDEO_ULTRAWIDE,
 )
-from arkitscenes_download.ingest.recording import atomic_recording
-from arkitscenes_download.schema import DEPTH_RANGE_MM
 from einops import rearrange
 from jaxtyping import Float32, UInt8, UInt32
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, DatasetSelection
+from simplecv.catalog_layers import atomic_recording
 from simplecv.catalog_video_reader import select_decode_device
 from torch import Tensor
 
@@ -207,7 +208,7 @@ def generate_ultrawide_depth(reader: SegmentReader, rrd_path: Path, *, batch_siz
     coverage_fractions: list[float] = []
     processed_frames: int = 0
     with (
-        atomic_recording(rrd_path, reader.video_id, send_properties=False) as recording,
+        atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=reader.video_id, send_properties=False) as recording,
         ThreadPoolExecutor(encoder_workers) as encoders,
     ):
         rr.send_columns(

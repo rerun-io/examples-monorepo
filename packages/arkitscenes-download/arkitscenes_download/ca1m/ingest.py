@@ -1,6 +1,11 @@
-"""Ingest Apple's CA-1M laser ground truth as stackable ARKitScenes layers."""
+"""Ingest Apple's CA-1M laser ground truth as two layers that stack on the dataforge ``arkitscenes`` dataset.
+
+Reads each capture's dataforge ``base`` layer (its clock epoch and ``world_T_rig``) and writes ``gt_poses`` and ``gt_depth``
+beside it in the same layer-major output root, under ``/world/gt/laser`` (``arkitscenes_download.paths``).
+"""
 
 import json
+import subprocess
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
@@ -12,20 +17,30 @@ import numpy as np
 import rerun as rr
 from jaxtyping import Float64, Int64
 from rerun.chunk import RrdReader
-from scipy.spatial.transform import Rotation
+from simplecv.catalog_layers import atomic_recording
 
 from arkitscenes_download.ca1m.alignment import ClockDiagnostics, RigidAlignment, diagnose_clock, rigid_umeyama
 from arkitscenes_download.ca1m.archive import Ca1mFrame, parse_archive
-from arkitscenes_download.download_dataset import download_file
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM
-from arkitscenes_download.ingest.paths import CAM_WIDE, GT, GT_DEPTH, GT_PINHOLE_WIDE, GT_RIG, RIG, TIMELINE
-from arkitscenes_download.ingest.recording import atomic_recording
-from arkitscenes_download.schema import GT_DEPTH_LAYER, GT_POSES_LAYER
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    BASE_LAYER,
+    CAM_WIDE,
+    DEPTH_RANGE_MM,
+    GT_DEPTH_LAYER,
+    GT_POSES_LAYER,
+    LASER,
+    LASER_DEPTH,
+    LASER_PINHOLE_WIDE,
+    LASER_RIG,
+    RIG,
+    TIMELINE,
+    current_layer_file,
+    recording_id,
+)
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
-DEFAULT_DATASET_ROOT: Path = Path("/mnt/nas/datasets/arkitscenes/arkitscenes.2026.07.22")
 DEFAULT_SCRATCH: Path = Path("/var/tmp/ca1m-scratch")
 MANIFEST_URLS: dict[str, str] = {
     "train": "https://raw.githubusercontent.com/apple/ml-cubifyanything/main/data/train.txt",
@@ -42,8 +57,9 @@ class Config:
 
     output: Path
     """Layer-major output root; ``gt_poses`` and ``gt_depth`` are created beneath it."""
-    dataset_root: Path = DEFAULT_DATASET_ROOT
-    """Existing ARKitScenes layer-major root containing ``base`` and ``calibration``."""
+    dataset_root: Path
+    """The dataforge ``arkitscenes`` output root (``DATAFORGE_OUTPUT_ROOT``), layer-major: ``base/arkitscenes__<video_id>.rrd``.
+    Usually the same directory as ``output``, so ``dataforge-check-paths`` sees every layer of a segment."""
     scratch: Path = DEFAULT_SCRATCH
     """Manifest and resumable tar download/cache directory."""
     video_ids: list[str] | None = None
@@ -69,8 +85,8 @@ class CaptureSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class CalibrationTrajectory:
-    """Existing ARKit world-from-rig trajectory."""
+class BaseTrajectory:
+    """The base layer's ARKit world-from-rig trajectory."""
 
     video_times_s: Float64[np.ndarray, "n"]
     """Capture-relative trajectory times in seconds."""
@@ -92,7 +108,7 @@ class GtCoverage:
     gt_end_s: float
     """video_time of the last written GT frame."""
     video_end_s: float
-    """End of the capture's calibration timeline (video_time seconds)."""
+    """End of the capture's pose track (video_time seconds)."""
     max_interior_gap_s: float
     """Largest gap between consecutive GT frames."""
 
@@ -106,9 +122,9 @@ class CaptureResult:
     frames: int
     """Number of CA-1M frames written."""
     clock_delta_ms_median: float
-    """Median nearest-calibration timestamp delta in milliseconds."""
+    """Median nearest-pose timestamp delta in milliseconds."""
     clock_delta_ms_max: float
-    """Maximum nearest-calibration timestamp delta in milliseconds."""
+    """Maximum nearest-pose timestamp delta in milliseconds."""
     clock_fraction_over_10ms: float
     """Fraction of timestamp matches farther than ten milliseconds."""
     umeyama_rms_mm: float
@@ -143,6 +159,24 @@ class CaptureFailure:
     """Wall time before the failure in seconds."""
 
 
+def download_file(url: str, dst_path: Path) -> int | None:
+    """Download ``url`` to ``dst_path`` with curl: resumable into ``<name>.part``, renamed on success, so a file at
+    ``dst_path`` is complete. Returns its size, or None when the transfer failed (the ``.part`` stays for a resume).
+
+    The twin of ``dataforge.datasets.arkitscenes_cdn.download_file`` (this environment does not install dataforge).
+    """
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if dst_path.exists():
+        return dst_path.stat().st_size
+    part_path: Path = dst_path.parent / (dst_path.name + ".part")
+    command: list[str] = ["curl", "-L", "--fail", "--no-progress-meter", "--retry", "5", "--retry-delay", "3", "--retry-connrefused"]
+    if subprocess.run([*command, "-C", "-", "-o", str(part_path), url], check=False).returncode != 0:
+        print(f"    transfer failed: {url}")
+        return None
+    part_path.rename(dst_path)
+    return dst_path.stat().st_size
+
+
 def _manifest_paths(config: Config) -> dict[str, Path]:
     """Fetch each pinned manifest once into scratch."""
     manifest_root: Path = config.scratch / "manifests"
@@ -174,7 +208,7 @@ def load_capture_specs(config: Config) -> list[CaptureSpec]:
             specs_by_id[video_id] = CaptureSpec(video_id, split, url)
 
     if config.video_ids is None:
-        selected_ids: list[str] = sorted(video_id for video_id in specs_by_id if (config.dataset_root / "base" / f"{video_id}.rrd").is_file())
+        selected_ids: list[str] = sorted(video_id for video_id in specs_by_id if current_layer_file(config.dataset_root, BASE_LAYER, video_id).is_file())
     else:
         selected_ids = list(dict.fromkeys(config.video_ids))
     missing_ids: list[str] = [video_id for video_id in selected_ids if video_id not in specs_by_id]
@@ -185,10 +219,8 @@ def load_capture_specs(config: Config) -> list[CaptureSpec]:
 
 def read_capture_epoch(base_rrd: Path) -> float:
     """Read the ARKit uptime at ``video_time == 0`` from a base-layer RRD."""
-    reader: RrdReader = RrdReader(base_rrd)
-    for chunk in reader.stream():
-        if str(chunk.entity_path).rsplit("/", 1)[-1] != "capture":
-            continue
+    # Only the property chunk: the base layer is mostly video, which must not be converted to Arrow just to be skipped.
+    for chunk in RrdReader(base_rrd).stream().filter(content="/__properties/capture").to_chunks():
         batch: Any = chunk.to_record_batch()
         if "uptime_epoch_seconds" not in batch.schema.names:
             continue
@@ -205,14 +237,13 @@ def _component_array(batch: Any, name: str, width: int) -> Float64[np.ndarray, "
     return array.reshape(len(values), width)
 
 
-def read_calibration_trajectory(calibration_rrd: Path) -> CalibrationTrajectory:
+def read_base_trajectory(base_rrd: Path) -> BaseTrajectory:
     """Read world-from-rig samples, requiring the wide camera to be the rig reference."""
     times_parts: list[np.ndarray] = []
     translation_parts: list[np.ndarray] = []
     cam_translation_xyz: Float64[np.ndarray, "3"] | None = None
-    cam_rotation_xyzw: Float64[np.ndarray, "4"] | None = None
-    reader: RrdReader = RrdReader(calibration_rrd)
-    for chunk in reader.stream():
+    cam_rotation_33: Float64[np.ndarray, "3 3"] | None = None
+    for chunk in RrdReader(base_rrd).stream().filter(content=[f"/{RIG}", f"/{CAM_WIDE}"]).to_chunks():
         entity_path: str = str(chunk.entity_path)
         batch: Any = chunk.to_record_batch()
         if entity_path == f"/{RIG}" and not chunk.is_static:
@@ -225,26 +256,26 @@ def read_calibration_trajectory(calibration_rrd: Path) -> CalibrationTrajectory:
         elif entity_path == f"/{CAM_WIDE}" and chunk.is_static:
             if "Transform3D:translation" in batch.schema.names:
                 cam_translation_xyz = _component_array(batch, "Transform3D:translation", 3)[0]
-            if "Transform3D:quaternion" in batch.schema.names:
-                cam_rotation_xyzw = _component_array(batch, "Transform3D:quaternion", 4)[0]
+            if "Transform3D:mat3x3" in batch.schema.names:  # dataforge logs rig_T_cam as a matrix, column-major
+                cam_rotation_33 = _component_array(batch, "Transform3D:mat3x3", 9)[0].reshape(3, 3, order="F")
     if not times_parts or not translation_parts:
-        raise ValueError(f"calibration layer {calibration_rrd} has no world/rig_00 trajectory")
-    if cam_translation_xyz is None or cam_rotation_xyzw is None:
-        raise ValueError(f"calibration layer {calibration_rrd} has no static cam_00 transform")
+        raise ValueError(f"base layer {base_rrd} has no world/rig_00 trajectory")
+    if cam_translation_xyz is None or cam_rotation_33 is None:
+        raise ValueError(f"base layer {base_rrd} has no static cam_00 transform")
 
     # CA-1M RT.json is FARO-world-from-camera; treating it as FARO-world-from-rig
     # is only valid while cam_00 IS the rig reference (identity extrinsic), which
     # our own ingest guarantees. Fail loudly if that schema assumption ever breaks.
     rig_from_cam00_44: Float64[np.ndarray, "4 4"] = np.eye(4, dtype=np.float64)
-    rig_from_cam00_44[:3, :3] = Rotation.from_quat(cam_rotation_xyzw).as_matrix()
+    rig_from_cam00_44[:3, :3] = cam_rotation_33
     rig_from_cam00_44[:3, 3] = cam_translation_xyz
     if not np.allclose(rig_from_cam00_44, np.eye(4), rtol=0.0, atol=1e-6):
-        raise ValueError(f"calibration layer {calibration_rrd}: cam_00 is not the rig reference; CA-1M poses assume camera == rig")
+        raise ValueError(f"base layer {base_rrd}: cam_00 is not the rig reference; CA-1M poses assume camera == rig")
 
     video_times_s: Float64[np.ndarray, "n"] = np.concatenate(times_parts).astype(np.float64)
     translations_xyz: Float64[np.ndarray, "n 3"] = np.concatenate(translation_parts).astype(np.float64)
     order: Int64[np.ndarray, "n"] = np.argsort(video_times_s).astype(np.int64)
-    return CalibrationTrajectory(video_times_s[order], translations_xyz[order])
+    return BaseTrajectory(video_times_s[order], translations_xyz[order])
 
 
 def _write_pose_layer(
@@ -255,15 +286,15 @@ def _write_pose_layer(
     alignment: RigidAlignment,
     coverage: GtCoverage,
 ) -> None:
-    """Write aligned GT poses plus the typed ``gt`` recording-property group.
+    """Write aligned GT poses plus the ``gt_poses`` recording-property group.
 
-    Provenance, alignment quality, and coverage become ``property:gt:<field>``
+    Provenance, alignment quality, and coverage become ``property:gt_poses:<field>``
     segment-table columns so segments are sortable and filterable in the
     catalog without an entity reader. Deeper diagnostics stay in the audit log.
     """
-    with atomic_recording(output_path, video_id, send_properties=False) as recording:
+    with atomic_recording(output_path, application_id=APPLICATION_ID, recording_id=recording_id(video_id), send_properties=False) as recording:
         recording.send_property(
-            "gt",
+            GT_POSES_LAYER,
             rr.AnyValues(
                 provenance=PROVENANCE,
                 umeyama_rms_m=float(alignment.rms_m),
@@ -272,9 +303,9 @@ def _write_pose_layer(
                 max_interior_gap_s=float(coverage.max_interior_gap_s),
             ),
         )
-        recording.log(GT, rr.Transform3D(translation=alignment.translation_xyz, mat3x3=alignment.rotation_33), static=True)
+        recording.log(LASER, rr.Transform3D(translation=alignment.translation_xyz, mat3x3=alignment.rotation_33), static=True)
         rr.send_columns(
-            GT_RIG,
+            LASER_RIG,
             indexes=[rr.TimeColumn(TIMELINE, duration=video_times_s)],
             columns=rr.Transform3D.columns(translation=faro_from_rig_n44[:, :3, 3], mat3x3=faro_from_rig_n44[:, :3, :3]),
             recording=recording,
@@ -286,9 +317,10 @@ def _write_depth_layer(output_path: Path, video_id: str, video_times_s: Float64[
     intrinsics_n33: Float64[np.ndarray, "n 3 3"] = np.stack([frame.intrinsics_33 for frame in frames])
     resolutions_wh: list[tuple[int, int]] = [frame.resolution_wh for frame in frames]
     depth_pngs: list[bytes] = [frame.depth_png for frame in frames]
-    with atomic_recording(output_path, video_id, send_properties=False) as recording:
+    with atomic_recording(output_path, application_id=APPLICATION_ID, recording_id=recording_id(video_id), send_properties=False) as recording:
+        recording.send_property(GT_DEPTH_LAYER, rr.AnyValues(provenance=PROVENANCE))  # a derived layer states what it holds
         rr.send_columns(
-            GT_PINHOLE_WIDE,
+            LASER_PINHOLE_WIDE,
             indexes=[rr.TimeColumn(TIMELINE, duration=video_times_s)],
             columns=rr.Pinhole.columns(
                 image_from_camera=intrinsics_n33,
@@ -298,7 +330,7 @@ def _write_depth_layer(output_path: Path, video_id: str, video_times_s: Float64[
             recording=recording,
         )
         rr.send_columns(
-            GT_DEPTH,
+            LASER_DEPTH,
             indexes=[rr.TimeColumn(TIMELINE, duration=video_times_s)],
             columns=rr.EncodedDepthImage.columns(
                 blob=depth_pngs,
@@ -319,8 +351,9 @@ def ingest_capture(spec: CaptureSpec, config: Config) -> CaptureResult:
     if download_file(spec.url, tar_path) is None:
         raise RuntimeError(f"failed to download the CA-1M tar from {spec.url}")
 
-    epoch_seconds: float = read_capture_epoch(config.dataset_root / "base" / f"{spec.video_id}.rrd")
-    calibration: CalibrationTrajectory = read_calibration_trajectory(config.dataset_root / "calibration" / f"{spec.video_id}.rrd")
+    base_rrd: Path = current_layer_file(config.dataset_root, BASE_LAYER, spec.video_id)
+    epoch_seconds: float = read_capture_epoch(base_rrd)
+    poses: BaseTrajectory = read_base_trajectory(base_rrd)
     frames: list[Ca1mFrame] = parse_archive(tar_path, expected_video_id=spec.video_id)
     timestamps_ns: Int64[np.ndarray, "n"] = np.asarray([frame.timestamp_ns for frame in frames], dtype=np.int64)
     # parse_archive sorts by timestamp, so video_times_s is ascending.
@@ -328,7 +361,7 @@ def ingest_capture(spec: CaptureSpec, config: Config) -> CaptureResult:
     if video_times_s[0] < 0.0:
         raise ValueError(f"CA-1M frames precede video_time zero (first at {video_times_s[0]:.3f}s); never seen in the corpus")
 
-    diagnostics: ClockDiagnostics = diagnose_clock(video_times_s, calibration.video_times_s)
+    diagnostics: ClockDiagnostics = diagnose_clock(video_times_s, poses.video_times_s)
     if diagnostics.should_warn:
         print(
             f"WARN id={spec.video_id}: CA-1M clock assumption may be broken; median={diagnostics.median_delta_s * 1000.0:.3f}ms "
@@ -338,10 +371,10 @@ def ingest_capture(spec: CaptureSpec, config: Config) -> CaptureResult:
     pair_mask: np.ndarray = diagnostics.deltas_s <= 0.010
     num_pairs: int = int(np.count_nonzero(pair_mask))
     if num_pairs < 3:
-        raise ValueError(f"only {num_pairs} CA-1M/calibration pairs are within 10 ms")
+        raise ValueError(f"only {num_pairs} CA-1M/base pose pairs are within 10 ms")
     alignment: RigidAlignment = rigid_umeyama(
         faro_from_rig_n44[pair_mask, :3, 3],
-        calibration.translations_xyz[diagnostics.nearest_indices[pair_mask]],
+        poses.translations_xyz[diagnostics.nearest_indices[pair_mask]],
     )
     if alignment.source_extent2_m < DEGENERATE_EXTENT2_M:
         print(
@@ -352,7 +385,7 @@ def ingest_capture(spec: CaptureSpec, config: Config) -> CaptureResult:
     coverage: GtCoverage = GtCoverage(
         gt_start_s=float(video_times_s[0]),
         gt_end_s=float(video_times_s[-1]),
-        video_end_s=float(calibration.video_times_s.max()),
+        video_end_s=float(poses.video_times_s.max()),
         max_interior_gap_s=float(np.diff(video_times_s).max()) if len(video_times_s) > 1 else 0.0,
     )
 
@@ -360,8 +393,8 @@ def ingest_capture(spec: CaptureSpec, config: Config) -> CaptureResult:
     depth_dir: Path = config.output / GT_DEPTH_LAYER
     poses_dir.mkdir(parents=True, exist_ok=True)
     depth_dir.mkdir(parents=True, exist_ok=True)
-    _write_pose_layer(poses_dir / f"{spec.video_id}.rrd", spec.video_id, video_times_s, faro_from_rig_n44, alignment, coverage)
-    _write_depth_layer(depth_dir / f"{spec.video_id}.rrd", spec.video_id, video_times_s, frames)
+    _write_pose_layer(poses_dir / f"{recording_id(spec.video_id)}.rrd", spec.video_id, video_times_s, faro_from_rig_n44, alignment, coverage)
+    _write_depth_layer(depth_dir / f"{recording_id(spec.video_id)}.rrd", spec.video_id, video_times_s, frames)
     if not config.keep_tars:
         tar_path.unlink()
     return CaptureResult(
@@ -401,8 +434,8 @@ def run(config: Config) -> list[str]:
     selected_specs: list[CaptureSpec] = load_capture_specs(config)
     specs: list[CaptureSpec] = []
     for spec in selected_specs:
-        poses_path: Path = config.output / GT_POSES_LAYER / f"{spec.video_id}.rrd"
-        depth_path: Path = config.output / GT_DEPTH_LAYER / f"{spec.video_id}.rrd"
+        poses_path: Path = config.output / GT_POSES_LAYER / f"{recording_id(spec.video_id)}.rrd"
+        depth_path: Path = config.output / GT_DEPTH_LAYER / f"{recording_id(spec.video_id)}.rrd"
         if not config.force and poses_path.is_file() and depth_path.is_file():
             print(f"id={spec.video_id} skipped=both_outputs_exist")
         else:

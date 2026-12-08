@@ -18,17 +18,14 @@ import open3d as o3d
 import pyarrow as pa
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.blueprint import DEPTH_RANGE_MM
-from arkitscenes_download.ingest.catalog import DEFAULT_CATALOG_URL
-from arkitscenes_download.ingest.clock import clamped_to_epoch, nearest_index, path_timestamps, recover_clock_from_packets, shared_epoch
-from arkitscenes_download.ingest.depth import sorted_timestamped_paths
-from arkitscenes_download.ingest.metadata import PoseSelection, select_pose_source
-from arkitscenes_download.ingest.mov import MetadataPacket, demux_metadata_streams, track_packet_times
-from arkitscenes_download.ingest.paths import PINHOLE_WIDE
-from arkitscenes_download.ingest.rig import (
+from arkitscenes_download.paths import APPLICATION_ID, DATASET, DEFAULT_CATALOG_URL, DEPTH_RANGE_MM, PINHOLE_WIDE
+from dataforge.datasets.arkitscenes_clock import clamped_to_epoch, nearest_index, path_timestamps, recover_clock_from_packets, shared_epoch
+from dataforge.datasets.arkitscenes_metadata import PoseSelection, select_pose_source
+from dataforge.datasets.arkitscenes_mov import MetadataPacket, demux_metadata_streams, track_packet_times
+from dataforge.datasets.arkitscenes_rig import (
     Intrinsics as TimedIntrinsics,
 )
-from arkitscenes_download.ingest.rig import (
+from dataforge.datasets.arkitscenes_rig import (
     Trajectory,
     load_intrinsics,
     load_trajectory,
@@ -37,6 +34,7 @@ from arkitscenes_download.ingest.rig import (
     scale_intrinsics,
     sky_angles,
 )
+from dataforge.datasets.arkitscenes_source import sorted_timestamped_paths
 from jaxtyping import Float, Float32, Float64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, RegistrationOperation
@@ -63,8 +61,8 @@ PROMPTDA_RAW_LAYER = "promptda_raw"
 PAIRING_TOLERANCE_S = 0.002
 WIDE_HEIGHT = 1440
 WIDE_WIDTH = 1920
-DEPTH_PROMPTDA_RAW = f"{PINHOLE_WIDE}/depth_promptda_raw"
-PROMPTDA_RAW_MESH = "world/promptda_raw/mesh"
+DEPTH_PROMPTDA_RAW = f"{PINHOLE_WIDE}/pred/promptda_raw/depth"
+PROMPTDA_RAW_MESH = "world/pred/promptda_raw/mesh"
 
 
 @dataclass
@@ -164,8 +162,14 @@ def rotate_depth_for_catalog(depth_hw: UInt16[ndarray, "h w"], quarter_turns: in
 
 
 def raw_sequence_dir(raw_dir: Path, video_id: str) -> Path | None:
-    """Locate a raw sequence by scanning both dataset folds."""
-    return next((candidate for fold in ("Training", "Validation") if (candidate := raw_dir / fold / video_id).is_dir()), None)
+    """Locate a raw sequence by scanning both dataset folds; ``video_id`` may be the segment id ``arkitscenes__<video_id>``."""
+    folder: str = video_id.removeprefix(f"{DATASET}__")
+    return next((candidate for fold in ("Training", "Validation") if (candidate := raw_dir / fold / folder).is_dir()), None)
+
+
+def raw_mov_path(sequence_dir: Path) -> Path:
+    """Apple's MOV of a raw capture, ``<video_id>.mov``: named after the folder, never after the catalog segment id."""
+    return sequence_dir / f"{sequence_dir.name}.mov"
 
 
 def _read_raw_png(path: Path, dtype: type[np.uint8] | type[np.uint16]) -> ndarray:
@@ -210,7 +214,7 @@ def process_segment_raw(
     sequence_dir: Path | None = raw_sequence_dir(config.raw_dir, segment_id)
     if sequence_dir is None:
         raise FileNotFoundError(f"raw sequence {segment_id!r} not found under {config.raw_dir}")
-    mov_path: Path = sequence_dir / f"{segment_id}.mov"
+    mov_path: Path = raw_mov_path(sequence_dir)
     lowres_depth_paths: list[Path] = sorted_timestamped_paths(sequence_dir / "lowres_depth")
     confidence_paths: list[Path] = sorted_timestamped_paths(sequence_dir / "confidence")
     pincam_paths: list[Path] = sorted_timestamped_paths(sequence_dir / "lowres_wide_intrinsics", ".pincam")
@@ -253,7 +257,7 @@ def process_segment_raw(
     rrd_path: Path = config.output_dir / segment_id / "promptda_raw.rrd"
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
     recording: rr.RecordingStream = rr.RecordingStream(
-        application_id=ARKITSCENES_DATASET,
+        application_id=APPLICATION_ID,
         recording_id=segment_id,
         send_properties=False,
     )

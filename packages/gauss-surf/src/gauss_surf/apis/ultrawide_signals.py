@@ -12,7 +12,9 @@ import open3d as o3d
 import pyarrow as pa
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    DEPTH_RANGE_MM,
     DEPTH_ULTRAWIDE_RECT,
     NORMALS_ULTRAWIDE_RECT,
     PINHOLE_ULTRAWIDE,
@@ -22,13 +24,12 @@ from arkitscenes_download.ingest.paths import (
     TIMELINE,
     VIDEO_ULTRAWIDE,
 )
-from arkitscenes_download.ingest.recording import atomic_recording
-from arkitscenes_download.schema import DEPTH_RANGE_MM
 from einops import rearrange
 from jaxtyping import Float32, UInt8, UInt32
 from monopriors.models.moge_v2 import MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
 from rerun.catalog import DatasetEntry, DatasetSelection
+from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
 
 from gauss_surf.catalog import (
@@ -147,8 +148,8 @@ def brown_conrady_coefficients(static_row: dict[str, Any], *, video_id: str) -> 
         raise SystemExit(f"component {DISTORTION_MODEL_COLUMN!r} is not a string")
     model: str = model_value
     migration_instruction: str = (
-        f"re-ingest segment {video_id}'s calibration with arkitscenes-download-ingest "
-        f"(`tools/apps/ingest_sequence.py`), then reseed it with gauss-surf-register-segment"
+        f"re-convert segment {video_id}'s base layer with dataforge-convert arkitscenes --force "
+        f"(packages/dataforge), then reseed it with gauss-surf-register-segment"
     )
     if model != "brown_conrady":
         raise SystemExit(
@@ -174,7 +175,7 @@ def _load_inputs(reader: SegmentReader) -> UltrawideInputs:
     if missing_distortion_columns:
         raise SystemExit(
             f"segment {reader.video_id} lacks Brown-Conrady calibration columns {missing_distortion_columns}; "
-            f"re-ingest that segment's calibration with arkitscenes-download-ingest (`tools/apps/ingest_sequence.py`), "
+            f"re-convert that segment's base layer with dataforge-convert arkitscenes --force (packages/dataforge), "
             f"then reseed it with gauss-surf-register-segment"
         )
     required_columns: tuple[str, ...] = (
@@ -413,8 +414,8 @@ def main(config: Config) -> None:
     depth_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_DEPTH_LAYER}.rrd"
     normals_rrd_path: Path = segment_output_dir / f"{ULTRAWIDE_NORMALS_LAYER}.rrd"
     with (
-        atomic_recording(depth_rrd_path, config.video_id, send_properties=False) as depth_recording,
-        atomic_recording(normals_rrd_path, config.video_id, send_properties=False) as normals_recording,
+        atomic_recording(depth_rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as depth_recording,
+        atomic_recording(normals_rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as normals_recording,
     ):
         _send_rectified_pinhole(depth_recording, inputs)
         stats: SignalStats = _process_and_write(

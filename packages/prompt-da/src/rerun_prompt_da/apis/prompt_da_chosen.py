@@ -19,11 +19,20 @@ import cv2
 import numpy as np
 import pyarrow as pa
 import torch
-from arkitscenes_download.ingest.catalog import DEFAULT_CATALOG_URL
-from arkitscenes_download.ingest.cells import component_instance, landscape_quarter_turns, portrait_from_segment_row
-from arkitscenes_download.ingest.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
-from arkitscenes_download.ingest.paths import CONFIDENCE, DEPTH, FRAME_SELECTION_WIDE, PINHOLE_WIDE, RIG, TIMELINE, VIDEO_WIDE
-from arkitscenes_download.ingest.timestamps import match_exact_timestamps, table_timestamps
+from arkitscenes_download.cells import component_instance, landscape_quarter_turns
+from arkitscenes_download.layer_batch import LayerBatchSummary, run_layer_batch, segment_ids_from_selection
+from arkitscenes_download.paths import (
+    CATALOG_NAME,
+    CONFIDENCE,
+    DEFAULT_CATALOG_URL,
+    DEPTH,
+    FRAME_SELECTION_WIDE,
+    PINHOLE_WIDE,
+    RIG,
+    TIMELINE,
+    VIDEO_WIDE,
+)
+from arkitscenes_download.timestamps import match_exact_timestamps, table_timestamps
 from datafusion import col
 from jaxtyping import Float64, UInt16
 from numpy import ndarray
@@ -59,7 +68,7 @@ class PDAChosenConfig:
     """Newline-separated segment identifiers for batch mode; mutually exclusive with ``video_id``."""
     catalog_url: str = DEFAULT_CATALOG_URL
     """URL of the local Rerun catalog server."""
-    dataset_name: str = "arkitscenes-v2"
+    dataset_name: str = CATALOG_NAME
     """Catalog dataset to read segments from and register layers on."""
     output_dir: Path = Path("data/promptda")
     """Directory for generated layer RRDs (``<output_dir>/<video_id>.rrd``, corpus layer-major naming)."""
@@ -167,12 +176,10 @@ def main(config: PDAChosenConfig) -> None:
 
     def generate(video_id: str, rrd_path: Path) -> str:
         row: dict[str, Any] = row_by_id[video_id]
-        portrait: bool = portrait_from_segment_row(row)
         quarter_turns: int = landscape_quarter_turns(row)
         result: SegmentResult = run_segment(
             chosen_batches(dataset, video_id, quarter_turns, config.batch_size),
             video_id,
-            portrait,
             rrd_path,
             predictor(),
             max_depth_range_meter=config.max_depth_range_meter,

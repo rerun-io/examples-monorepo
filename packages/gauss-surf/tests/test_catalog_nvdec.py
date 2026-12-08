@@ -13,7 +13,7 @@ rr = pytest.importorskip("rerun", reason="the catalog server comes from rerun-sd
 pytest.importorskip("rerun.catalog", reason="requires the rerun.catalog dependency in this environment")
 pytest.importorskip("torchcodec", reason="requires the torchcodec dependency in this environment")
 
-from arkitscenes_download.ingest.paths import TIMELINE, VIDEO_WIDE  # noqa: E402
+from arkitscenes_download.paths import TIMELINE, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from simplecv.testing import encode_h264  # noqa: E402
 from torch import Tensor  # noqa: E402

@@ -21,7 +21,7 @@ _dataloader = pytest.importorskip("rerun.experimental.dataloader", reason="ARKit
 if not hasattr(_dataloader, "NoShuffle"):
     pytest.skip("NVDEC tests need the prerelease Rerun dataloader", allow_module_level=True)
 
-from arkitscenes_download.ingest.paths import CONFIDENCE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
+from arkitscenes_download.paths import CONFIDENCE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
 from simplecv.rerun_dataloader import SegmentNvdecDecoder  # noqa: E402
@@ -44,7 +44,7 @@ from rerun_prompt_da.promptda_stream import PromptDACollate, promptda_dataset  #
 def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path) -> None:
     """Write the registered layer's two entities with only depth on video_time."""
     rrd_path: Path = tmp_path / "promptda.rrd"
-    with rr.RecordingStream("arkitscenes", recording_id="segment", send_properties=False) as recording:
+    with rr.RecordingStream("dataforge", recording_id="segment", send_properties=False) as recording:
         recording.save(rrd_path)
         log_promptda_frame(recording, 123_456_789, np.full((2, 3), 1500, dtype=np.uint16))
         mesh: o3d.geometry.TriangleMesh = o3d.geometry.TriangleMesh(

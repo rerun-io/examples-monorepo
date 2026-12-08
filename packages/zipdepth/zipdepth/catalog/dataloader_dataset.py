@@ -19,7 +19,7 @@ import numpy as np
 import pyarrow as pa
 import torch
 import torch.distributed as dist
-from arkitscenes_download.ingest.paths import DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
+from arkitscenes_download.paths import DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
 from jaxtyping import Int32, Int64, Shaped, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry

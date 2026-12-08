@@ -30,8 +30,7 @@ import pyarrow as pa
 import rerun as rr
 import rerun.blueprint as rrb
 import torch
-from arkitscenes_download.ingest.paths import PINHOLE_ULTRAWIDE_RECT, PINHOLE_WIDE, PINHOLE_WIDE_LOWRES, TIMELINE
-from arkitscenes_download.schema import DEPTH_RANGE_MM
+from arkitscenes_download.paths import DEPTH_RANGE_MM, PINHOLE_DEPTH, PINHOLE_ULTRAWIDE_RECT, PINHOLE_WIDE, TIMELINE
 from jaxtyping import Bool, Float32, Float64, UInt8, UInt16
 from monopriors.models.depth_completion.base_completion_depth import MAX_METRIC_DEPTH_M, MIN_METRIC_DEPTH_M
 from monopriors.models.depth_completion.zipdepth_prompt import ZipDepthPrompt, load_zipdepth_prompt
@@ -79,7 +78,7 @@ ULTRAWIDE_ROOT: str = f"/{PINHOLE_ULTRAWIDE_RECT}"
 """Entity carrying the rectified ultrawide pinhole and its images."""
 WIDE_ROOT: str = f"/{PINHOLE_WIDE}"
 """Entity carrying the wide pinhole and its images."""
-WIDE_PROMPT_ENTITY: str = f"/{PINHOLE_WIDE_LOWRES}/prompt"
+WIDE_PROMPT_ENTITY: str = f"/{PINHOLE_DEPTH}/prompt"
 """Entity carrying the raw 192x256 ARKit LiDAR prompt."""
 PREFILL_DEPTH_ENTITY: str = f"{ULTRAWIDE_ROOT}/prefill_depth"
 """Entity carrying MoGe-2's aligned metric depth, the pre-fill prompt's source."""

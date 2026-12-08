@@ -11,7 +11,9 @@ import depth_png
 import numpy as np
 import rerun as rr
 import torch
-from arkitscenes_download.ingest.paths import (
+from arkitscenes_download.paths import (
+    APPLICATION_ID,
+    DEPTH_RANGE_MM,
     DEPTH_SPLAT_ULTRAWIDE,
     DEPTH_SPLAT_WIDE,
     ERROR_DEPTH_ULTRAWIDE_RECT,
@@ -20,13 +22,13 @@ from arkitscenes_download.ingest.paths import (
     NORMALS_SPLAT_ULTRAWIDE_RECT,
     NORMALS_SPLAT_WIDE,
     RGB_SPLAT_ULTRAWIDE_RECT,
+    SPLATS,
     TIMELINE,
 )
-from arkitscenes_download.ingest.recording import atomic_recording
-from arkitscenes_download.schema import DEPTH_RANGE_MM
 from jaxtyping import Float32, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry, DatasetSelection
+from simplecv.catalog_layers import atomic_recording
 
 from gauss_surf.catalog import SegmentReader, register_layer
 from gauss_surf.contracts import (
@@ -278,9 +280,9 @@ def metric_splats_from_live(splats: torch.nn.ParameterDict | dict[str, torch.Ten
 def _write_metric_splats(rrd_path: Path, video_id: str, splats: GaussianSplats) -> None:
     """Write live metric-world Gaussian tensors as one static layer recording."""
     rrd_path.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_recording(rrd_path, video_id, send_properties=False) as recording:
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=video_id, send_properties=False) as recording:
         rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True, recording=recording)
-        rr.log("world/splats", splats.as_archetype(), static=True, recording=recording)
+        rr.log(SPLATS, splats.as_archetype(), static=True, recording=recording)
 
 
 def _quantized_depth_normal_render(
@@ -432,8 +434,8 @@ def publish_in_process(
     d2h_transfers: dict[str, int] = {"depth": 0, "normal": 0, "rgb": 0}
 
     with (
-        atomic_recording(depth_rrd_path, video_id, send_properties=False) as depth_recording,
-        atomic_recording(triage_rrd_path, video_id, send_properties=False) as triage_recording,
+        atomic_recording(depth_rrd_path, application_id=APPLICATION_ID, recording_id=video_id, send_properties=False) as depth_recording,
+        atomic_recording(triage_rrd_path, application_id=APPLICATION_ID, recording_id=video_id, send_properties=False) as triage_recording,
         ThreadPoolExecutor(max_workers=encoder_workers, thread_name_prefix="gauss-surf-png") as executor,
         torch.inference_mode(),
     ):

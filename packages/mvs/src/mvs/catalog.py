@@ -1,6 +1,6 @@
 """The ARKitScenes catalog input the mvs apps share, and how they log what every frame carries.
 
-Entity paths mirror the arkitscenes-download rig schema (``ingest/paths.py``); the source video is relayed once, from
+Entity paths mirror the earlier arkitscenes-download rig schema (its ``ingest/paths.py``, since removed); the source video is relayed once, from
 the raw AV1 samples chunk by chunk through the NVDEC decoder's reader, never re-encoded per frame.
 """
 

@@ -7,8 +7,8 @@ from jaxtyping import Int64, Shaped
 from numpy import ndarray
 from numpy.testing import assert_array_equal
 
-from arkitscenes_download.ingest.paths import TIMELINE
-from arkitscenes_download.ingest.timestamps import match_exact_timestamps, table_timestamps
+from arkitscenes_download.paths import TIMELINE
+from arkitscenes_download.timestamps import match_exact_timestamps, table_timestamps
 
 
 def test_table_timestamps_returns_the_timeline_column_as_timedelta_ns() -> None:

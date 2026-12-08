@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     # common/catalog-common: numpy, scipy, jaxtyping, rerun-sdk, av, opencv,
     #                        pyserde, huggingface_hub, hf-transfer
-    # feature deps (conda): ffmpeg (av1_nvenc/libsvtav1), depth-png (packages/depth-png), imagecodecs, trimesh, pillow, curl, rich
+    # feature deps (conda): pillow (CA-1M depth PNGs), curl (CA-1M downloads); the rest of the feature predates the move to dataforge
     "tyro",
 ]
 
@@ -35,16 +35,18 @@ paths = ["arkitscenes_download", "tests", "tools"]
 exclude = ["*/.pixi/*", "*/__pycache__/*", "*/build/*", "*/dist/*"]
 sort_by_size = true
 min_confidence = 60
-# benchmark/full_run/convert: Modal CLI entrypoints, invoked via `modal run ...::name`
-# is_in_threedod: metadata.csv row field, parsed for schema completeness
-# Foreign-layer entity paths are consumed by packages/prompt-da and packages/gauss-surf.
+# Foreign-layer entity paths are consumed by packages/prompt-da, packages/gauss-surf and packages/zipdepth.
 ignore_names = [
-    "is_in_threedod",
     "pytestmark",
     "clock_fraction_over_10ms",
+    "ALL_LAYER_NAMES",
+    "VIDEO_WIDE",
+    "ArkitDepthConfidence",
     "DEPTH_PROMPTDA",
     "PROMPTDA_MESH",
+    "SPLATS",
     "DEPTH_SPLAT_WIDE",
+    "NORMALS_SPLAT_WIDE",
     "DEPTH_SPLAT_ULTRAWIDE",
     "RGB_SPLAT_ULTRAWIDE_RECT",
     "NORMALS_SPLAT_ULTRAWIDE_RECT",
@@ -60,12 +62,12 @@ ignore_names = [
     "RGB_ULTRAWIDE_RECT",
     "DEPTH_ULTRAWIDE_RECT",
     "NORMALS_ULTRAWIDE_RECT",
-    "benchmark",
-    "full_run",
-    "convert",
-    # Rerun protocol hooks invoked dynamically for custom Apple provenance components.
-    "as_arrow_array",
-    "as_component_batches",
+    "CONFIDENCE",
+    "DEPTH",
+    "VIDEO_ULTRAWIDE",
+    "LOW",
+    "MEDIUM",
+    "HIGH",
 ]
 
 [tool.pytest.ini_options]

@@ -56,16 +56,17 @@ Stream depth completion off the cloud catalog into the viewer. No local server, 
 download step:
 
 ```bash
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments 45662951
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes --data.segments arkitscenes__45662951
 ```
 
 To register a `promptda` layer on a **local** catalog instead (needs
-`arkitscenes-download-serve` running), use the sibling tools — `-raw` decodes the
+`dataforge-serve` running and the dataforge `arkitscenes` dataset registered; its "with PromptDA" blueprint shows the
+layer, so these tools register none), use the sibling tools — `-raw` decodes the
 source `.mov` with torchcodec rather than reading video from the catalog:
 
 ```bash
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register --video-id 42899799
-pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id 42899799
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register --video-id arkitscenes__42899799
+pixi run -e prompt-da-stream --frozen prompt-da-arkitscenes-register-raw --video-id arkitscenes__42899799  # needs dataforge in the env (not yet)
 ```
 
 `prompt-da-arkitscenes-chosen` infers only at the wide frames gauss-surf's

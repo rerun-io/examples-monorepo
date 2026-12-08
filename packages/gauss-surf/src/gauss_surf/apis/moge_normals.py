@@ -11,14 +11,14 @@ import pyarrow as pa
 import rerun as rr
 import torch
 import torch.nn.functional as functional
-from arkitscenes_download.ingest.paths import NORMALS_MOGE, PINHOLE_MOGE, TIMELINE, VIDEO_WIDE
-from arkitscenes_download.ingest.recording import atomic_recording
+from arkitscenes_download.paths import APPLICATION_ID, NORMALS_MOGE, PINHOLE_MOGE, TIMELINE, VIDEO_WIDE
 from einops import rearrange
 from jaxtyping import Float32, UInt8
 from monopriors.models.moge_v2 import DEFAULT_IMAGE_HW, MoGeV2NormalOutput, MoGeV2TrtPredictor
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import Intrinsics, rescale_intri
+from simplecv.catalog_layers import atomic_recording
 from torch import Tensor
 
 from gauss_surf.catalog import (
@@ -198,7 +198,7 @@ def main(config: Config) -> None:
 
     config.output_dir.mkdir(parents=True, exist_ok=True)
     rrd_path: Path = config.output_dir / f"{config.video_id}.rrd"
-    with atomic_recording(rrd_path, config.video_id, send_properties=False) as recording:
+    with atomic_recording(rrd_path, application_id=APPLICATION_ID, recording_id=config.video_id, send_properties=False) as recording:
         _send_pinhole_columns(recording, inputs)
         inferred_frames: int = _infer_and_write_normals(reader, inputs, predictor, recording)
     if inferred_frames != len(inputs.timestamps):
