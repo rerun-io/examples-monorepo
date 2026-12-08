@@ -4,7 +4,7 @@ This module reads RGB, prompt depth, confidence, calibration, and poses from a
 local Rerun catalog, completes depth frame-by-frame, fuses a final TSDF mesh,
 and writes a replaceable ``promptda`` layer back to the dataset. The depth is a
 10-bit ``DepthVideoStream`` encoded as the dataforge ARKit depth layer is
-(``DEPTH_MM_PER_CODE`` mm per code, ``simplecv.depth_video``'s QP, GOP and chunk defaults).
+(the same ``DEPTH_METER``, ``simplecv.depth_video``'s QP, GOP and chunk defaults).
 """
 
 import ctypes
@@ -25,7 +25,6 @@ from arkitscenes_download.paths import (
     CATALOG_NAME,
     DEFAULT_CATALOG_URL,
     DEPTH_METER,
-    DEPTH_MM_PER_CODE,
     DEPTH_PROMPTDA,
     DEPTH_RANGE_CODES,
     PROMPTDA_MESH,
@@ -38,7 +37,7 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer, 
 from rerun.experimental.dataloader import RerunIterableDataset
 from simplecv.camera_parameters import Intrinsics, rescale_intri
 from simplecv.catalog_layers import atomic_recording
-from simplecv.depth_video import DEPTH_CHUNK_FRAMES, encode_depth_av1, log_depth_video, millimetres_to_codes
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, codes_from_millimetres, encode_depth_av1, log_depth_video
 from simplecv.rerun_live_mesh import front_faced_mesh
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -53,7 +52,7 @@ from rerun_prompt_da.apis.arkitscenes_shared import (
     stride_for,
 )
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
-from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
+from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, prompt_mm_per_code, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor
 from rerun_prompt_da.tsdf_fusion import TsdfRsFuser
 
@@ -151,7 +150,7 @@ class PromptDADepthVideo:
     def add(self, timestamp_ns: int, predicted_depth_hw: UInt16[ndarray, "h w"]) -> None:
         """Queue one full-resolution millimetre depth frame; a full chunk is encoded and logged at once."""
         self.times_ns.append(timestamp_ns)
-        self.codes.append(millimetres_to_codes(predicted_depth_hw, DEPTH_MM_PER_CODE))
+        self.codes.append(codes_from_millimetres(predicted_depth_hw, DEPTH_METER))
         if len(self.codes) == DEPTH_CHUNK_FRAMES:
             self.flush()
 
@@ -246,6 +245,7 @@ def grid_batches(
         collate_fn=PromptDACollate(
             samples,
             device,
+            prompt_mm_per_code(dataset_entry, segment_id),
             quarter_turns=quarter_turns,
             timestamp_step_ns=round(1_000_000_000 / NATIVE_FPS) * stride,
         ),

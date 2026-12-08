@@ -35,17 +35,15 @@ laser-GT layers, present only on covered captures."""
 
 DEPTH_RANGE_MM: Final[tuple[float, float]] = (0.0, 4000.0)
 """Viewer colormap range for millimetre depth PNGs (the same 0-4 m the ARKit depth video uses)."""
-# Depth-video scale shared by ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer); both encode
-# with ``simplecv.depth_video``'s defaults (``DEPTH_QP``, ``DEPTH_GOP``, ``DEPTH_CHUNK_FRAMES``).
-DEPTH_CODE_MM: Final[int] = 6
-"""Millimetres per ``DepthVideoStream`` code; codes clamp at 1023, so the top code means "at or beyond 6.138 m". ARKit depth
-does reach further (up to 7.5 m in 4 of 10 validation captures, 0.04-0.6 % of their pixels); those pixels saturate
-(``simplecv.depth_video``). An integer, so codes times ``DEPTH_CODE_MM`` are exact millimetres inside uint16."""
-DEPTH_MM_PER_CODE: Final[float] = float(DEPTH_CODE_MM)
-"""``DEPTH_CODE_MM`` as the float step of the millimetres -> codes rounding."""
-DEPTH_METER: Final[float] = 1000.0 / DEPTH_MM_PER_CODE
-"""Codes per metre (``DepthVideoStream:meter``)."""
-DEPTH_RANGE_CODES: Final[tuple[float, float]] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
+# Depth-video meter shared by the ARKit depth (dataforge ``depth`` layer) and PromptDA depth (prompt-da's layer) writers; both
+# encode with ``simplecv.depth_video``'s defaults (``DEPTH_QP``, ``DEPTH_GOP``, ``DEPTH_CHUNK_FRAMES``).
+# float64 1000/6, not the float32 the stream stores: a code table built from the float32 value maps 512 inputs differently.
+DEPTH_METER: Final[float] = 1000.0 / 6.0
+"""Codes per metre of the ARKit and PromptDA depth videos (``DepthVideoStream:meter``): 6 mm a code. The writers encode
+(``simplecv.depth_video.codes_from_millimetres``) and log with this one value; readers take the scale from the stream's
+meter. Codes clamp at 1023, so the top code means "at or beyond 6.138 m". ARKit depth does reach further (up to 7.5 m in 4
+of 10 validation captures, 0.04-0.6 % of their pixels); those pixels saturate (``simplecv.depth_video``)."""
+DEPTH_RANGE_CODES: Final[tuple[float, float]] = (0.0, 4.0 * DEPTH_METER)
 """Colormap range in codes: the same 0-4 m as ``DEPTH_RANGE_MM`` (the scale the earlier PNG depth layers used)."""
 
 
@@ -94,7 +92,7 @@ LASER_PINHOLE_WIDE: Final[str] = f"{LASER_CAM_WIDE}/pinhole"
 LASER_DEPTH: Final[str] = f"{LASER_PINHOLE_WIDE}/depth"
 # PromptDA layer (written by the prompt-da package).
 DEPTH_PROMPTDA: Final[str] = f"{PINHOLE_WIDE}/pred/promptda/depth"
-"""PromptDA depth on the wide pixel grid: a 10-bit ``DepthVideoStream`` (``DEPTH_MM_PER_CODE``), keyframe markers included."""
+"""PromptDA depth on the wide pixel grid: a 10-bit ``DepthVideoStream`` (``DEPTH_METER``), keyframe markers included."""
 PROMPTDA_MESH: Final[str] = f"{WORLD}/pred/promptda/mesh"
 # Frame-selection layer (written by the gauss-surf package).
 SHARPNESS_WIDE: Final[str] = f"{PINHOLE_WIDE}/pred/frame_selection/sharpness"

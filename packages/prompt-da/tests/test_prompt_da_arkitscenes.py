@@ -19,7 +19,7 @@ _dataloader = pytest.importorskip("rerun.experimental.dataloader", reason="ARKit
 if not hasattr(_dataloader, "NoShuffle"):
     pytest.skip("NVDEC tests need the prerelease Rerun dataloader", allow_module_level=True)
 
-from arkitscenes_download.paths import CONFIDENCE, DEPTH_METER, DEPTH_MM_PER_CODE, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
+from arkitscenes_download.paths import CONFIDENCE, DEPTH_METER, DEPTH_PROMPTDA, PROMPTDA_MESH, VIDEO_WIDE  # noqa: E402
 from rerun.catalog import DatasetEntry  # noqa: E402
 from rerun.experimental.dataloader import RerunIterableDataset  # noqa: E402
 from simplecv.depth_video import DEPTH_GOP, DEPTH_QP, DepthVideo, iter_depth_codes, read_depth_video  # noqa: E402
@@ -84,7 +84,7 @@ def test_promptda_layer_rrd_keeps_depth_and_mesh_contract(tmp_path: Path, monkey
     video: DepthVideo = read_depth_video(rrd_path, DEPTH_PROMPTDA)
     assert video.meter == pytest.approx(DEPTH_METER)
     assert video.times_ns.tolist() == [1_000 + 100 * index for index in range(25)]
-    expected_codes = np.minimum(np.rint(depth_mm / DEPTH_MM_PER_CODE), 1023).astype(np.uint16)
+    expected_codes = np.minimum(np.rint(depth_mm / 6.0), 1023).astype(np.uint16)
     assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), expected_codes)
 
 
@@ -115,12 +115,15 @@ def test_promptda_dataset_uses_nvdec_and_fetches_fusion_confidence(monkeypatch: 
 
 
 def test_promptda_collate_keeps_stored_confidence_and_honors_ingest_rotation() -> None:
-    """Prepare landscape model inputs while retaining confidence in catalog orientation."""
+    """Prepare landscape model inputs while retaining confidence in catalog orientation.
+
+    catches: prompt codes not scaled by the stream's millimetres per code, confidence turned with the frames, or the
+    ingest rotation ignored."""
     samples: RerunIterableDataset = object.__new__(RerunIterableDataset)
     samples._sample_index = SimpleNamespace(  # pyrefly: ignore  # bad-assignment — minimal synthetic sampling grid
         segments=[SimpleNamespace(index_start=100)], ns_per_sample=10
     )
-    collate: PromptDACollate = PromptDACollate(samples, torch.device("cpu"), quarter_turns=3, timestamp_step_ns=12)
+    collate: PromptDACollate = PromptDACollate(samples, torch.device("cpu"), prompt_mm_per_code=6, quarter_turns=3, timestamp_step_ns=12)
     batch = collate([
         {
             "video": torch.arange(18, dtype=torch.uint8).reshape(3, 3, 2),

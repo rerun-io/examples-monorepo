@@ -484,9 +484,11 @@ fn decode_any(png_bytes: &[u8], out: Output<'_>) -> Result<[u32; 2], DepthPngErr
     match out {
         Output::U8(out) if bits == 8 && out.len() == samples => {
             reader.next_frame(out)?;
+            reader.finish()?; // a stream cut before its IEND chunk is refused, as in the fast path
         }
         Output::U16(out) if bits == 16 && out.len() == samples => {
             reader.next_frame(bytemuck::cast_slice_mut(out))?;
+            reader.finish()?;
             for sample in out.iter_mut() {
                 *sample = u16::from_be(*sample);
             }
@@ -523,12 +525,14 @@ struct UpLayout<'a> {
 
 impl<'a> UpLayout<'a> {
     /// Walks the chunks and checks their CRCs; `None` unless the IHDR says greyscale, 8 or 16
-    /// bits, not interlaced, the zlib stream has a plain header, and a band table is consistent.
+    /// bits, not interlaced, the stream ends in a whole IEND chunk, the zlib stream has a plain
+    /// header, and a band table is consistent.
     fn parse(png_bytes: &'a [u8]) -> Option<Self> {
         let mut rest = png_bytes.strip_prefix(PNG_SIGNATURE)?;
         let mut header: Option<(u32, u32, bool)> = None;
         let mut table: Option<&'a [u8]> = None;
         let mut idat: Vec<&'a [u8]> = Vec::new();
+        let mut ended = false;
         while rest.len() >= 12 {
             let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
             let end = 8usize.checked_add(length)?;
@@ -558,11 +562,17 @@ impl<'a> UpLayout<'a> {
                     header = Some((width, height, depth == 16));
                 }
                 b"IDAT" => idat.push(data),
-                b"IEND" => break,
+                b"IEND" => {
+                    ended = true;
+                    break;
+                }
                 kind if kind == BANDS_CHUNK => table = Some(data),
                 _ => {}
             }
             rest = &rest[end + 4..];
+        }
+        if !ended {
+            return None; // truncated: no whole IEND chunk
         }
         let (width, height, sixteen_bit) = header?;
         let zlib: Cow<'a, [u8]> = match idat.as_slice() {

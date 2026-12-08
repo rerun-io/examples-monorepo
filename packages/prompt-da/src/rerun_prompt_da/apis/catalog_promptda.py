@@ -38,7 +38,7 @@ from tqdm import tqdm
 
 from rerun_prompt_da.apis.arkitscenes_shared import ARKITSCENES_DATASET
 from rerun_prompt_da.apis.prompt_da_trt_polycam import network_image_hw
-from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, promptda_dataset
+from rerun_prompt_da.promptda_stream import PromptDABatch, PromptDACollate, prompt_mm_per_code, promptda_dataset
 from rerun_prompt_da.trt_predictor import PromptDATrtPredictor, preprocess_batch
 
 CLOUD_CATALOG_URL: str = "rerun://api.latest.cloud.rerun.io:443"
@@ -128,7 +128,7 @@ def process_segment(dataset: DatasetEntry, segment_id: str, config: Config, pred
     # num_workers stays 0: the NVDEC decoder is CUDA-stateful and the collate tracks
     # its position on the sampling grid, so both need natural order in this process.
     loader: DataLoader = DataLoader(
-        samples, batch_size=config.batch_size, num_workers=0, collate_fn=PromptDACollate(samples, device)
+        samples, batch_size=config.batch_size, num_workers=0, collate_fn=PromptDACollate(samples, device, prompt_mm_per_code(dataset, segment_id))
     )
     grid_slots: int = samples.sample_index.total_samples
     first_batch: bool = True

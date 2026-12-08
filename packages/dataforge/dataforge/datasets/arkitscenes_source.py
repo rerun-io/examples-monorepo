@@ -12,11 +12,11 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from arkitscenes_download.paths import DEPTH_MM_PER_CODE
+from arkitscenes_download.paths import DEPTH_METER
 from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
-from simplecv.depth_video import millimetres_to_codes
+from simplecv.depth_video import codes_from_millimetres
 
 from dataforge import schema
 from dataforge.datasets.arkitscenes_cdn import VideoMetadata
@@ -71,8 +71,8 @@ def sorted_timestamped_paths(directory: Path, suffix: str = ".png") -> list[Path
 
 
 def depth_codes(depth_mm: UInt16[ndarray, "*frames h w"]) -> UInt16[ndarray, "*frames h w"]:
-    """ARKit millimetres as 10-bit codes of ``DEPTH_MM_PER_CODE``, clamped at the last code."""
-    return millimetres_to_codes(depth_mm, DEPTH_MM_PER_CODE)
+    """ARKit millimetres as 10-bit codes at ``DEPTH_METER``, clamped at the last code."""
+    return codes_from_millimetres(depth_mm, DEPTH_METER)
 
 
 def times_ns(times_s: Float64[ndarray, "n"], epoch: float) -> Int64[ndarray, "n"]:

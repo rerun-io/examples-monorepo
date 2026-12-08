@@ -3177,7 +3177,8 @@ platforms = ["linux-64"]
 
 [feature.arkitscenes-download.dependencies]
 python = "3.12.*"
-pillow = "*"  # CA-1M depth PNGs
+# CA-1M depth PNGs: validated with depth_png's decode (packages/depth-png).
+depth-png = { path = "packages/depth-png" }
 curl = "*"  # CA-1M downloads
 
 [feature.arkitscenes-download.pypi-dependencies]

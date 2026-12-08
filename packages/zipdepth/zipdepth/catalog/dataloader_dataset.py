@@ -22,7 +22,7 @@ import numpy as np
 import pyarrow as pa
 import torch
 import torch.distributed as dist
-from arkitscenes_download.paths import DEPTH_CODE_MM, DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
+from arkitscenes_download.paths import DEPTH, DEPTH_PROMPTDA, TIMELINE, VIDEO_WIDE
 from jaxtyping import Int32, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
@@ -41,6 +41,7 @@ from rerun.experimental.dataloader import (
     ShuffleStrategy,
     Yuv420Frame,
 )
+from simplecv.depth_video import millimetres_per_code, read_catalog_depth_meters
 from simplecv.depth_video_dataloader import DepthVideoDecoder
 from simplecv.rerun_dataloader import RECOMMENDED_FETCH_BLOCK_SIZE, SegmentNvdecDecoder
 from torch import Tensor
@@ -146,12 +147,19 @@ class _ExactTimestampRerunDataset(RerunIterableDataset):
 class CudaDepthVideoDecoder(DepthVideoDecoder):
     """Decode ``DepthVideoStream`` rows to CUDA int32 millimetres, optionally remembering each target row's sample metadata."""
 
-    def __init__(self, device: torch.device, metadata_by_timestamp: dict[tuple[str, int], _SampleMetadata] | None = None) -> None:
-        """Bind the output device and optional target-sample metadata."""
+    def __init__(
+        self,
+        device: torch.device,
+        mm_per_code_by_segment: dict[str, int],
+        metadata_by_timestamp: dict[tuple[str, int], _SampleMetadata] | None = None,
+    ) -> None:
+        """Bind the output device, each segment's millimetres per code (from its stream's meter), and optional target-sample
+        metadata."""
         if device.type != "cuda":
             raise ValueError("CudaDepthVideoDecoder requires a CUDA device")
         super().__init__()
         self._device: torch.device = device
+        self._mm_per_code_by_segment: dict[str, int] = mm_per_code_by_segment
         self._metadata_by_timestamp: dict[tuple[str, int], _SampleMetadata] | None = metadata_by_timestamp
         self._metadata_by_tensor: dict[int, _SampleMetadata] = {}
         self.decode_s: float = 0.0
@@ -173,20 +181,20 @@ class CudaDepthVideoDecoder(DepthVideoDecoder):
         """Decode each request's codes from its keyframe, then upload them as int32 millimetres."""
         started: float = perf_counter()
         decoded: list[Tensor | None] = []
+        request: DecodeRequest
         codes: Tensor | None
-        for codes in super().decode(batch, requests):
+        for request, codes in zip(requests, super().decode(batch, requests), strict=True):
             if codes is None:
                 decoded.append(None)
                 continue
             codes_hw: UInt16[Tensor, "h w"] = codes[0]
-            depth_mm: Int32[Tensor, "h w"] = uint16_to_int32(codes_hw.to(device=self._device)) * DEPTH_CODE_MM
+            depth_mm: Int32[Tensor, "h w"] = uint16_to_int32(codes_hw.to(device=self._device)) * self._mm_per_code_by_segment[request.segment_id]
             decoded.append(depth_mm)
         # No device-wide synchronize: the consumers use the tensors on the same stream, and a sync only for this timer
         # would stall training twice per fetch block (target and prompt decoders).
         self.decode_s += perf_counter() - started
 
         if self._metadata_by_timestamp is not None:
-            request: DecodeRequest
             decoded_depth: Tensor | None
             for request, decoded_depth in zip(requests, decoded, strict=True):
                 if decoded_depth is None:
@@ -326,8 +334,16 @@ class RerunPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             TIMELINE,
             device,
         )
-        self._target_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, metadata_by_timestamp)
-        self._prompt_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device)
+        # Each stream's scale, once per segment from its static meter.
+        selection = dataset_entry.filter_segments(self._segment_ids)
+        target_mm_per_code: dict[str, int] = {
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH_PROMPTDA, self._segment_ids).items()
+        }
+        prompt_mm_per_code: dict[str, int] = {
+            segment_id: millimetres_per_code(meter) for segment_id, meter in read_catalog_depth_meters(selection, DEPTH, self._segment_ids).items()
+        }
+        self._target_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, target_mm_per_code, metadata_by_timestamp)
+        self._prompt_decoder: CudaDepthVideoDecoder = CudaDepthVideoDecoder(device, prompt_mm_per_code)
         fields: dict[str, Field] = {
             "video": Field(f"/{VIDEO_WIDE}:VideoStream:sample", decode=self._video_decoder),
             "target": Field(PROMPTDA_SAMPLE_COLUMN, decode=self._target_decoder),

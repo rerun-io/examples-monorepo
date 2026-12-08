@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
     # common/catalog-common: numpy, scipy, jaxtyping, rerun-sdk, av, opencv,
     #                        pyserde, huggingface_hub, hf-transfer
-    # feature deps (conda): pillow (CA-1M depth PNGs), curl (CA-1M downloads); the rest of the feature predates the move to dataforge
+    # feature deps (conda): depth-png (CA-1M depth PNGs), curl (CA-1M downloads)
     "tyro",
 ]
 
@@ -38,6 +38,7 @@ min_confidence = 60
 # Foreign-layer entity paths are consumed by packages/prompt-da, packages/gauss-surf and packages/zipdepth.
 ignore_names = [
     "pytestmark",
+    "size",  # tarfile.TarInfo.size, read by tarfile.addfile in tests/test_ca1m_archive.py
     "clock_fraction_over_10ms",
     "ALL_LAYER_NAMES",
     "VIDEO_WIDE",
