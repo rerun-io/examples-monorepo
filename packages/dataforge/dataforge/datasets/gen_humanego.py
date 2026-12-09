@@ -140,10 +140,9 @@ class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
     path_sources: ClassVar[tuple[str, ...]] = (VIO_RUN_SOURCE,)
     """The pose layer's VIO path (``write_trajectory``); the card excludes it."""
 
-    final_per_raw: ClassVar[float] = 0.93
-    """Measured 2026-12-01 on the smoke run (``dataforge-rrd/smoke/gen-humanego/timing/convert.jsonl``): 2 episodes,
-    1.646 GB of MCAP (92 MB and 1.55 GB, the smallest and the median of 44,632) -> 1.530 GB over the 7 convert layers
-    (0.89 and 0.93). The 2026-11-07 scratch run (4 episodes, converter 347c6208) wrote 1.7x: its depth layer was ~2.7x larger."""
+    final_per_raw: ClassVar[float] = 0.56
+    """0.93 measured 2026-12-01 on the smoke run (2 episodes, 1.646 GB of MCAP -> 1.530 GB over the 7 convert layers),
+    times 0.60 for the AV1 depth layers: the 2026-12-09 smoke pair wrote 0.622 GB with PNG depth and 0.373 GB with AV1."""
 
     repo_id: ClassVar[str] = REPO_ID
     with_body: ClassVar[bool] = False

@@ -73,6 +73,8 @@ class DepthVideo:
     """One AV1 temporal unit per frame; decode with :func:`iter_depth_codes`."""
     meter: float
     """Codes per metre."""
+    frame_indices: Int64[ndarray, "n"] | None = None
+    """Each sample's ``frame_index``, in the order of ``times_ns``; None when a sample has none."""
 
 
 def luma_codes(frame: av.VideoFrame) -> UInt16[ndarray, "h w"]:
@@ -237,6 +239,7 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
     """
     entity_path: str = f"/{entity.strip('/')}"
     times: list[pa.Array] = []
+    frames: list[pa.Array | None] = []
     samples: list[UInt8[ndarray, "n_bytes"]] = []
     meter: float = DEFAULT_METER
     for chunk in RrdReader(path).stream().filter(content=entity_path, components=[SAMPLE, METER]).to_chunks():
@@ -246,12 +249,18 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
                 meter = float(batch.column(METER).flatten()[0].as_py())
         elif SAMPLE in batch.schema.names and timeline in batch.schema.names:
             times.append(batch.column(timeline))
+            frames.append(batch.column("frame_index") if "frame_index" in batch.schema.names else None)
             samples += packet_views(pa.chunked_array([batch.column(SAMPLE)]))
     if not samples:
         raise ValueError(f"{path}: no {SAMPLE} on {entity_path} along {timeline}")
     times_ns: Int64[ndarray, "n"] = np.concatenate([column.cast(pa.int64()).to_numpy() for column in times])
     order: Int64[ndarray, "n"] = np.argsort(times_ns, kind="stable")
-    return DepthVideo(times_ns=times_ns[order], samples=[samples[index] for index in order], meter=meter)
+    frame_indices: Int64[ndarray, "n"] | None = (
+        None
+        if any(column is None for column in frames)
+        else np.concatenate([column.cast(pa.int64()).to_numpy() for column in frames if column is not None])[order]
+    )
+    return DepthVideo(times_ns=times_ns[order], samples=[samples[index] for index in order], meter=meter, frame_indices=frame_indices)
 
 
 def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponentBatch:
@@ -259,12 +268,14 @@ def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponen
     return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype=ARCHETYPE, component_type=batch.component_type()))
 
 
-def static_components(*, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None) -> list[rr.DescribedComponentBatch]:
-    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud and the colormap's range
-    in codes; logged once, static.
+def static_components(
+    *, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None, point_fill_ratio: float | None = None
+) -> list[rr.DescribedComponentBatch]:
+    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud, the colormap's range
+    in codes and the 3D points' fill ratio; logged once, static.
 
     The viewer's fallbacks cover the rest: the depth colormap, the full code range (without ``depth_range``), fill ratio 1
-    and nearest filtering.
+    (without ``point_fill_ratio``) and nearest filtering.
     """
     batches: list[rr.DescribedComponentBatch] = [
         described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
@@ -274,6 +285,8 @@ def static_components(*, meter: float, color_reference: str | None, depth_range:
         batches.append(described(rr.components.EntityPathBatch([color_reference]), "color_reference"))
     if depth_range is not None:
         batches.append(described(rr.components.ValueRangeBatch([list(depth_range)]), "depth_range"))
+    if point_fill_ratio is not None:
+        batches.append(described(rr.components.FillRatioBatch([point_fill_ratio]), "point_fill_ratio"))
     return batches
 
 
@@ -288,13 +301,15 @@ def log_depth_video(
     color_reference: str | None,
     chunk_frames: int = DEPTH_CHUNK_FRAMES,
     depth_range: tuple[float, float] | None = None,
+    point_fill_ratio: float | None = None,
     with_static: bool = True,
 ) -> None:
     """The static components and one AV1 sample per frame with its keyframe marker, on ``video_time`` (and ``frame_index``
     when ``frame_indices`` is given), ``chunk_frames`` per chunk.
 
     ``with_static=False`` leaves out the static components, for a writer that logs one stream in several calls and logged
-    them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale.
+    them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale;
+    ``point_fill_ratio`` shrinks the 3D points (1 fills the gaps).
     The samples carry codes from :func:`codes_from_millimetres` at the same ``meter``: depth beyond ``CODE_MAX / meter`` is saturated at the top code.
 
     A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
@@ -314,7 +329,12 @@ def log_depth_video(
     if color_reference is not None and not color_reference:
         raise ValueError(f"{entity}: color_reference must name an entity (got an empty path)")
     if with_static:
-        rr.log(entity, static_components(meter=meter, color_reference=color_reference, depth_range=depth_range), static=True, recording=recording)
+        rr.log(
+            entity,
+            static_components(meter=meter, color_reference=color_reference, depth_range=depth_range, point_fill_ratio=point_fill_ratio),
+            static=True,
+            recording=recording,
+        )
     keyframes: list[bool] = [detect_gop_start(sample, rr.components.VideoCodec.AV1) for sample in samples]
     for start in range(0, len(samples), chunk_frames):
         rows: slice = slice(start, start + chunk_frames)

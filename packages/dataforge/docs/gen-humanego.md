@@ -40,7 +40,7 @@ Manual; Hugging Face grants access per account.
 | Size | 15,943 MCAPs, 8.8 TB | 44,632 MCAPs, 62.0 TB |
 | Path depth | 2 or 4 domain levels | always 4 |
 | Body | SMPL-X body22 skeleton (`robotx/motioncapture/...`) | none |
-| Depth | none | camera2 Ego-Depth, 512x416, shipped float16, stored as millimetre PNG (`depth` layer) |
+| Depth | none | camera2 Ego-Depth, 512x416, shipped float16, stored as a 10-bit AV1 depth video (`depth` layer) |
 | Hand topics | `handtracking/{left,right}` | the same, plus `handtracking_raw/{left,right}` and `handtracking/scores_debug` |
 | Hand flags | `is_valid` False on every frame seen | `is_valid` True wherever MANO is shipped |
 | Left MANO root | as shipped | as shipped on some episodes, mirrored on others (found per episode) |
@@ -64,7 +64,7 @@ Paths in `egov4_urdf.zip` are zip members, after the zip's name.
 | ✅ | Same message: exposure fields, where the firmware ships them | 30 Hz | base | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N/exposure`, as shipped |
 | ✅ | `/robot0/sensor/camera{0..5}/camera_info` (double sphere, plus `T_b_c`) | once | base, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_0N`: `rig_T_cam`, a frustum `Pinhole`; `ds_coefficients`, `calib_T_cam` as shipped |
 | ❌ | `/robot0/sensor/camera{2,3}/camera_info_resize` | once | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`Pinhole`* | Describes a 960×780 image the file does not contain |
-| ✅ | `/robot0/sensor/camera2/depth` (`foxglove.CompressedImage`, `predz_i_zstd;dtype=float16`) | 30 Hz | depth, depth_pinhole | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `EncodedDepthImage` | `rig_00/cam_06/pinhole/depth` (uint16 mm PNG, `meter = 1000`); resampled onto a pinhole grid at `rig_00/cam_07/pinhole/depth` |
+| ✅ | `/robot0/sensor/camera2/depth` (`foxglove.CompressedImage`, `predz_i_zstd;dtype=float16`) | 30 Hz | depth, depth_pinhole | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `DepthVideoStream` | `rig_00/cam_06/pinhole/depth` (`DepthVideoStream`, 4 mm codes, `meter = 250`); resampled onto a pinhole grid at `rig_00/cam_07/pinhole/depth` |
 | ✅ | `/robot0/sensor/camera2/depth_info` (`foxglove.DepthInfo`) | once | depth, depth_pinhole, sidecar | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` ⚠️ untyped | `rig_00/cam_06`: `kind = depth`, a frustum from `K`, its own lens (`ds_coefficients`), the codec; `rig_00/cam_07`: the ideal pinhole grid |
 | ❌ | `/robot0/sensor/camera2/conf_vis_compressed` (H.264) | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | A picture of the depth confidence over the image, not data |
 | ❌ | `/robot0/sensor/depth/vis_compressed` (H.264) | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | A colour-mapped rendering of the depth topic |
@@ -124,34 +124,28 @@ Firmware differences seen in the subset run (dataforge handles both):
 - 3D views leave this image out: a `Pinhole` back-projection would ignore the double-sphere lens and bend
   the cloud. The `depth_pinhole` layer resamples every frame onto an ideal pinhole grid (192x156, 120 degrees
   across) on node `rig_00/cam_07`, at camera2's pose: each grid pixel takes the depth of the double-sphere pixel
-  its ray passes through (nearest). A point's z does not depend on the lens model, so the values stay exact; only
-  the pixel grid changes. The viewer back-projects it natively. It is built from the depth layer and the
-  sidecar's `depth_info`, never from the MCAP, so it can be added to converted episodes. About 20 % of the depth
+  its ray passes through (nearest). A point's z does not depend on the lens model, so only the pixel grid
+  changes; the resampled codes are encoded again. The viewer back-projects it natively. It is built from the depth layer and the
+  sidecar's `depth_info`, never from the MCAP, so it can be added to converted episodes. About 40 % of the depth
   layer's size.
 - Checked in 3D: on a living-room episode the table below camera2, fitted as a plane in world coordinates from
   `depth_pinhole`, is a median 2.1 degrees from world up (13 frames, 1.4 to 8.0): the depth, camera2's
   `rig_T_cam` and the VIO's gravity agree.
-- Stored as `EncodedDepthImage`: uint16 millimetres (`meter = 1000`) in a 16-bit greyscale PNG (zlib level 4, "up" filter, written by `depth_png`),
-  0 for no depth, full resolution, 30 fps (`millimetres`, `depth_png`). float16 itself resolves only 0.24 mm at
-  the 0.46 m median depth and 0.5 mm at 1 m, so rounding adds at most 0.5 mm (p50 0.26 mm). Float16 frames took
-  306 KB in the rrd (lz4), two thirds of an episode's output; a PNG takes 123 KB, the pinhole frame 25 KB.
-  `depth_pinhole` resamples the millimetre layer: nearest-pixel resampling only picks values, so it commutes
-  with the rounding and the pinhole layer is quantised once (`test_the_pinhole_grid_quantises_once`).
-- PNG over RVL, measured on three episodes (11,782 frames, depth to 10 m in a field): the sizes tie (RVL 1.2 %
-  smaller in total; either wins an episode by 5-8 %); both decode in 0.7-1.1 ms a 512x416 frame in Rerun
-  0.42's own decoders (re_rvl; image 0.25 for PNG), bit-exact; PNG level 6 encodes in 20 ms (RVL 3 ms). PNG reads in any
-  image library and needs no encoder of ours; Rerun reads RVL only in the ROS `compressedDepth` framing.
-- PNG settings, one episode (1,187 frames): zlib level 4 with the "up" row filter encodes a fisheye frame in 3.8 ms
-  at 105 KB; level 6 with adaptive filters takes 20 ms at 103 KB (+1.8 %; the pinhole frame +3.1 %). The subset was
-  re-encoded at level 6; later conversions use level 4 + up. The millimetres are the same either way.
-- `depth_png` (packages/depth-png: Rust, the `png` crate on zlib-rs, "up" on every row) encodes and decodes the
-  frames instead of OpenCV. On episode `0003946848af465d9544e451b165fddc` (5,224 frames, one thread) a fisheye frame
-  encodes in 2.9 ms at 111.4 KB (OpenCV level 4 + up: 3.8 ms, 112.6 KB) and decodes in 0.41 ms (OpenCV: 1.0 ms);
-  re-converting its `depth_pinhole` from the stored depth layer gives the stored millimetres frame for frame.
-  The subset stays as written (OpenCV, level 6); `depth_png` reads any 16-bit greyscale PNG.
-- `EncodedDepthImage` is marked unstable in Rerun 0.42. Its Python docstring gives `meter = 0.001` for
-  millimetres, but the viewer reads `meter` as units per metre, as `DepthImage` does (its fallback for integer
-  depth is 1000), so the layers set 1000. The 3D view back-projects it under a `Pinhole` as it does a `DepthImage`.
+- Stored as a `DepthVideoStream` (`simplecv.depth_video`, dataforge's one depth encoding, as HO-Cap and
+  ARKitScenes): the float16 metres rounded to millimetres, then to codes of 4 mm (`MM_PER_CODE`, `meter = 250`,
+  range 4.092 m; deeper depth saturates at the last code), 0 for no depth, 10-bit AV1 NVENC at `DEPTH_QP` 16,
+  GOP 10, 1,000 frames per NVENC session (`ENCODE_FRAMES`; a session start costs 0.55 s on the Spark). Measured 2026-12-09 on the two smoke episodes (1,808 frames)
+  against the millimetre PNGs it replaces: 26.7 and 25.3 times smaller (178 MB -> 6.7 MB; 4.4 KB a frame), MAE
+  2.80 mm, p99 14 mm, max 95 mm, no saturated pixel (depth p99.9 1.63 m, max 2.21 m). 2 mm codes would give MAE
+  1.78 mm at 1.7 times the bytes but saturate at 2.05 m; the docs' field episodes reach 10 m.
+- No depth stays no depth except next to it: 0 false-zero pixels on the larger episode (126 on the smaller), but
+  about 1,700 border pixels a frame (of ~37,000 holes) decode as a small code, median 4 mm, p99 28 mm: points at the
+  camera centre in 3D. A guard band in the viewer (codes 1-7 = no depth) would drop them, as for HO-Cap.
+- `depth_pinhole` decodes the depth video, resamples the codes and encodes them again: against the PNG pinhole
+  layer, MAE 4.3 mm, p99 22 mm, max 103 mm, no false-zero or false-nonzero pixel (the grid stays inside the
+  fisheye's valid circle), 2.5 MB for 1,495 frames (38 MB as PNG).
+- The fisheye `depth` layer stays next to `depth_pinhole`: the pinhole grid keeps 30,000 of the ~175,000 valid
+  fisheye pixels a frame and only the central 120 x 103 degrees, and as AV1 the fisheye layer costs 4.4 KB a frame.
 
 ## Hands
 
@@ -177,8 +171,8 @@ Firmware differences seen in the subset run (dataforge handles both):
 | Layer | Entities |
 | --- | --- |
 | `base` | As whole-body: root `ViewCoordinates`, COCO-133 context, `rig_00` with `world_T_rig`, six cameras, `imu_00`, `/frames`, `task/instruction` |
-| `depth` | `rig_00/cam_06` (depth camera node, frustum) and `rig_00/cam_06/pinhole/depth` (`EncodedDepthImage`, PNG, `meter = 1000`, turbo) |
-| `depth_pinhole` | `rig_00/cam_07` (pinhole node at camera2's pose) and `rig_00/cam_07/pinhole/depth` (`EncodedDepthImage`, PNG, 192x156), shown in 3D |
+| `depth` | `rig_00/cam_06` (depth camera node, frustum) and `rig_00/cam_06/pinhole/depth` (`DepthVideoStream`, 4 mm codes, `meter = 250`) |
+| `depth_pinhole` | `rig_00/cam_07` (pinhole node at camera2's pose) and `rig_00/cam_07/pinhole/depth` (`DepthVideoStream`, 192x156, point fill 0.35), shown in 3D |
 | `pose` | `world/gt/coco133_xyz`; per hand `wrist`, `confidence`, `mano`, `quality`, `scores`; `world/runs/vio/trajectory` |
 | `actions` | `task/actions/coarse` and `task/actions/fine` as `StateChange` tracks |
 | `projections` | per camera `pinhole/coco133_uv_projected` (hands only) |
