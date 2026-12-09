@@ -69,3 +69,14 @@ def test_a_budget_tier_row_selects_every_segment_it_holds() -> None:
     files: list[Path] = [Path(f"harmony4d__test__{stem}.rrd") for stem in ("01_hugging__002_hugging", "05_sword2__009_sword2", "05_sword2__010_sword2")]
     assert select_recordings(files, "harmony4d", ("test/05_sword2",)) == files[1:]
     assert select_recordings(files, "harmony4d", ("harmony4d__test__01_hugging__002_hugging",)) == files[:1]
+
+
+def test_rows_without_files_of_their_own_keep_their_group_in_one_batch() -> None:
+    """EuRoC lists each sequence as a row with no files: the room archive is shared, so a room never spans two batches."""
+    from dataforge.apis.tier import batches
+    from dataforge.datasets.base import RemoteSequence
+
+    rows = [RemoteSequence(f"MH_0{i}", 3, (), group="machine_hall") for i in range(5)] + [RemoteSequence("V1_01", 3, (), group="vicon_room1")]
+    assert [[row.key for row in batch] for batch in batches(rows, 7.0)] == [[f"MH_0{i}" for i in range(5)], ["V1_01"]]
+    own = [RemoteSequence(f"s{i}", 3, (f"s{i}.zip",), group="g") for i in range(3)]
+    assert [len(batch) for batch in batches(own, 7.0)] == [2, 1]

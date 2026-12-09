@@ -115,7 +115,13 @@ def select(rows: Sequence[RemoteSequence], tier: str, final_per_raw: float, smok
 
 
 def narrow(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) -> DataforgeDatasetConfig:
-    """``config`` narrowed to the segments ``tier`` takes, after the output-root and size checks.
+    """``config`` narrowed to the segments ``tier`` takes (``pick``)."""
+    return pick(config, tier, confirm=confirm)[0]
+
+
+def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) -> tuple[DataforgeDatasetConfig, list[RemoteSequence]]:
+    """``config`` narrowed to the segments ``tier`` takes, after the output-root and size checks, and the listed rows it took
+    (empty when nothing was listed: smoke, an explicit ``--sequences``, a dataset that cannot list its source).
 
     An explicit ``--sequences`` is kept as given (only with ``--tier full``). A dataset that cannot list its source has a
     full tier only, with no size estimate.
@@ -129,12 +135,12 @@ def narrow(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) 
     if config.sequences is not None:
         if tier != "full":
             raise ValueError(f"--tier {tier} selects the segments itself: drop --sequences")
-        return config
+        return config, []
     if tier == "smoke":
         if len(config.smoke_segments) != SMOKE_SEGMENTS:
             raise ValueError(f"{config.command} pins no smoke segments: its raw data has no fixed corpus")
         print(f"{config.command} --tier smoke: {', '.join(config.smoke_segments)}")
-        return config.with_sequences(config.smoke_segments)
+        return config.with_sequences(config.smoke_segments), []
     dataset = config.setup()
     try:
         rows: list[RemoteSequence] = dataset.remote_sequences()
@@ -142,11 +148,11 @@ def narrow(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) 
         if tier != "full":
             raise ValueError(f"{config.command} cannot list its source before downloading, so it has only --tier smoke and full") from None
         print(f"{config.command}: cannot list its source; no size estimate for --tier full")
-        return config
+        return config, []
     picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments)
     raw: int = sum(row.size_bytes for row in picked)
     final: float = raw * dataset.final_per_raw
     print(f"{config.command} --tier {tier}: {len(picked)} of {len(rows)} listed segments, {raw / 1e9:.1f} GB raw, ~{final / 1e9:.1f} GB final (x{dataset.final_per_raw:g})")
     if final > CONFIRM_GB * 1e9 and not confirm:
         raise SystemExit(f"{config.command} --tier {tier} would write ~{final / 1e12:.1f} TB: pass --confirm-over-1tb to start it")
-    return config if tier == "full" else config.with_sequences(tuple(row.key for row in picked))
+    return (config if tier == "full" else config.with_sequences(tuple(row.key for row in picked))), picked
