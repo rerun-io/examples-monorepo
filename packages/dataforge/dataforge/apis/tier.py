@@ -71,8 +71,12 @@ class Config:
     """Start a selection whose estimated final output passes 1 TB."""
     keep_raw: bool = False
     """Keep the tier's raw files after convert (re-converting while iterating on a converter skips the download)."""
-    processes: int = 4
-    """Segments converted at once, each in its own worker process (one BLAS thread each)."""
+    processes: int = 8
+    """Segments converted at once, each in its own worker process (one BLAS thread each).
+
+    Default 8 matches the 8 NVENC sessions on RTX 5090 (measured on Harmony4D small: 8 processes saturate the encoder
+    at 100% / ~2,723 fps; pass ``--processes 4`` on smaller-VRAM GPUs such as 3060 or Spark).
+    """
     batch_gb: float = 8.0
     """Target raw size of one download batch on the batched path (at least one listed row; rows sharing an archive stay
     in one batch when they share a group). Streamed datasets use ``STREAM_RAW_BUDGET_BYTES`` instead unless
