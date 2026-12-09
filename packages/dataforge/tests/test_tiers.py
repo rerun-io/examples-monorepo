@@ -59,3 +59,13 @@ def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
     assert (catalog_name("gsi-robocap", "full"), catalog_name("gsi-robocap", "small"), catalog_name("gsi-robocap", "1000gb")) == (
         "dataforge-gsi-robocap", "dataforge-gsi-robocap-small", "dataforge-gsi-robocap-1000gb"
     )
+
+
+def test_a_budget_tier_row_selects_every_segment_it_holds() -> None:
+    """A budget tier names listed rows; a Harmony4D row (one zip) holds several segments, and register / preview found none of
+    them (``No sequence matches 'test/01_hugging'``), so ``dataforge-tier --tier small`` stopped at register."""
+    from dataforge.datasets.base import select_recordings
+
+    files: list[Path] = [Path(f"harmony4d__test__{stem}.rrd") for stem in ("01_hugging__002_hugging", "05_sword2__009_sword2", "05_sword2__010_sword2")]
+    assert select_recordings(files, "harmony4d", ("test/05_sword2",)) == files[1:]
+    assert select_recordings(files, "harmony4d", ("harmony4d__test__01_hugging__002_hugging",)) == files[:1]
