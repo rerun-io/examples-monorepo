@@ -48,9 +48,10 @@ def cam_to_world_batched(
 
 def pixels_in_image(pixels: Float[ndarray, "n 2"], width: int, height: int) -> Bool[ndarray, "n"]:
     """Finite pixels inside ``[0, width) x [0, height)``; the image-bounds rule of the dataforge projections layer."""
-    return (
-        np.isfinite(pixels).all(axis=1) & (pixels[:, 0] >= 0) & (pixels[:, 0] < width) & (pixels[:, 1] >= 0) & (pixels[:, 1] < height)
-    )
+    u: Float[ndarray, "n"] = pixels[:, 0]
+    v: Float[ndarray, "n"] = pixels[:, 1]
+    # IEEE-754 comparisons with NaN or +/-inf against finite bounds are False, so finite checks are redundant.
+    return (u >= 0) & (u < width) & (v >= 0) & (v < height)
 
 
 def filter_out_of_bounds(
