@@ -1,7 +1,7 @@
 """Assembly101 JSON boundaries and columnar hand streams."""
 
 import csv
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, TypeAlias, TypeVar
@@ -11,9 +11,10 @@ import orjson
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
 from serde import from_dict, serde
+from simplecv.data.skeleton.assembly_hands import assembly21_to_coco133_batch
 
-from dataforge.hands import coco133_from_hands
-from dataforge.records import read_json
+from dataforge.hands import ROWS_PER_2D_BATCH, ROWS_PER_3D_BATCH, coco133_from_hands, coco133_scores_from_hands
+from dataforge.records import read_csv_float_matrix, read_json
 
 FRAME_RATE: int = 60
 ANNOTATION_RATE: int = 30
@@ -59,31 +60,119 @@ def read_confidence(path: Path) -> dict[int, Float32[ndarray, "2"]]:
     return {int(key): columns[index] for index, key in enumerate(rows)}
 
 
-def frame_batches(rows: Mapping[str, object], frame_limit: int | None) -> Iterator[list[str]]:
-    """Numeric frame keys below the limit, in 256-frame batches."""
-    keys: list[str] = sorted(rows, key=int)
-    if frame_limit is not None:
-        keys = [key for key in keys if int(key) < frame_limit]
-    for start in range(0, len(keys), 256):
-        yield keys[start : start + 256]
+_CSV_DELETE: bytes = b":[]{} \t\r\n"
+"""JSON punctuation and whitespace, newlines included: a pretty-printed array spans lines."""
 
 
-def coco_rows(
-    keys: list[str], pairs: list[dict[str, list[list[float | int]]]], confidence: dict[int, Float32[ndarray, "2"]], dimensions: int, scale: float
-) -> HandRows:
-    """Decode a batch into raw COCO rows; shared writers apply the confidence rule."""
-    joints: Float32[ndarray, "n 2 21 d"] = np.full((len(pairs), 2, 21, dimensions), np.nan, dtype=np.float32)
-    for hand, key in enumerate(("0", "1")):
-        present: list[int] = [index for index, pair in enumerate(pairs) if pair.get(key) is not None]
-        if present:
-            values: Float32[ndarray, "p j d"] = np.asarray([pairs[index][key] for index in present], dtype=np.float32)
-            if values.shape != (len(present), 21, dimensions):
-                raise ValueError(f"expected 21 x {dimensions} hand coordinates, got {values.shape[1:]}")
-            joints[present, hand] = values
-    joints *= np.float32(scale)
-    confidence_batch: Float32[ndarray, "n 2"] = np.stack([confidence[int(key)] for key in keys])
-    positions, scores = coco133_from_hands(joints, confidence_batch)
-    return np.array(keys, dtype=np.int64), positions, scores
+def _parse_hand_chunks_csv(chunks: list[bytes], dimensions: int) -> Float32[ndarray, "m 21 d"]:
+    """Parse raw JSON hand-array byte slices directly in Arrow C++ as float64 -> float32 (exact IEEE parity)."""
+    n_cols: int = 21 * dimensions
+    if not chunks:
+        return np.empty((0, 21, dimensions), dtype=np.float32)
+    # Rows are joined by ";" (no JSON number holds one), so newlines inside a pretty-printed array can go with the punctuation.
+    cleaned: bytes = b";".join(chunks).translate(None, _CSV_DELETE).replace(b",;", b"\n").replace(b";", b"\n").rstrip(b",")
+    parsed: Float32[ndarray, "m c"] = read_csv_float_matrix(
+        cleaned,
+        n_cols=n_cols,
+        expected_rows=len(chunks),
+        allow_nulls=False,
+        context=f"expected 21 x {dimensions} hand coordinates",
+    ).astype(np.float32)
+    return parsed.reshape(-1, 21, dimensions)
+
+
+def _iter_sorted_frame_batches(
+    frame_ids: list[int], batch_size: int
+) -> Iterator[tuple[Int64[ndarray, "n"], list[int]]]:
+    """Sort scanned numeric frame keys stably and yield ``(frames, source_indices)`` batches."""
+    if not frame_ids:
+        return
+    frames_all: Int64[ndarray, "t"] = np.array(frame_ids, dtype=np.int64)
+    order: Int64[ndarray, "t"] = np.argsort(frames_all, kind="mergesort")
+    for start in range(0, len(order), batch_size):
+        batch_order: Int64[ndarray, "n"] = order[start : start + batch_size]
+        yield frames_all[batch_order], batch_order.tolist()
+
+
+def _scan_hand_arrays(
+    path: Path,
+    *,
+    camera_names: tuple[str, ...] | None,
+    frame_limit: int | None,
+) -> tuple[list[int], list[list[tuple[int, int, bytes]]]]:
+    """Scan Assembly101 3D (``camera_names=None``) or 2D landmark JSON once, validating keys, values and cameras."""
+    raw: bytes = path.read_bytes()
+    cam_map: dict[bytes, int] | None = (
+        {name.encode(): idx for idx, name in enumerate(camera_names)} if camera_names is not None else None
+    )
+    expected_cams: set[int] = set(range(len(camera_names))) if camera_names is not None else set()
+    hand_depth: int = 2 if cam_map is None else 3
+    parts: list[bytes] = raw.split(b'"')
+    del raw
+    if not parts[0].lstrip(b" \t\r\n").startswith(b"{"):
+        raise ValueError(f"{path}: expected top-level JSON object")
+    frame_ids: list[int] = []
+    frame_entries: list[list[tuple[int, int, bytes]]] = []
+    keep_frame: bool = False
+    cur_frame: int = -1
+    cur_cam: int = 0 if cam_map is None else -1
+    seen_cams: set[int] = set()
+    depth: int = parts[0].count(b"{") - parts[0].count(b"}")
+
+    def check_frame_cameras() -> None:
+        if camera_names is not None and keep_frame and seen_cams != expected_cams:
+            missing: list[str] = [camera_names[idx] for idx in sorted(expected_cams - seen_cams)]
+            raise KeyError(f"{path}: frame {cur_frame} missing camera(s) {missing}")
+
+    for i in range(1, len(parts) - 1, 2):
+        key_bytes: bytes = parts[i]
+        val_bytes: bytes = parts[i + 1]
+        if depth == 1:
+            check_frame_cameras()
+            try:
+                cur_frame = int(key_bytes)
+            except ValueError as error:
+                raise ValueError(f"{path}: invalid frame key {key_bytes!r}") from error
+            keep_frame = frame_limit is None or cur_frame < frame_limit
+            if cam_map is not None:
+                cur_cam = -1
+                seen_cams.clear()
+            if keep_frame:
+                if not val_bytes.lstrip(b": \t\r\n").startswith(b"{"):
+                    raise ValueError(f"{path}: frame {cur_frame}: expected JSON object")
+                frame_ids.append(cur_frame)
+                frame_entries.append([])
+            depth += val_bytes.count(b"{") - val_bytes.count(b"}")
+        elif cam_map is not None and depth == 2 and keep_frame:
+            cur_cam = cam_map.get(key_bytes, -1)
+            if cur_cam >= 0:
+                if not val_bytes.lstrip(b": \t\r\n").startswith(b"{"):
+                    raise ValueError(f"{path}: frame {cur_frame}, camera {key_bytes!r}: expected JSON object")
+                seen_cams.add(cur_cam)
+            depth += val_bytes.count(b"{") - val_bytes.count(b"}")
+        elif depth == hand_depth and keep_frame and cur_cam >= 0:
+            if key_bytes != b"0" and key_bytes != b"1":
+                raise ValueError(f"{path}: frame {cur_frame}: unexpected hand key {key_bytes!r}")
+            stripped: bytes = val_bytes.lstrip(b": \t\r\n")
+            if stripped.startswith(b"["):
+                if b"]" not in stripped:
+                    raise ValueError(f"{path}: frame {cur_frame}: malformed hand array for key {key_bytes!r}")
+                frame_entries[-1].append((cur_cam, 0 if key_bytes == b"0" else 1, val_bytes))
+                tail: bytes = val_bytes.rsplit(b"]", 1)[-1]
+                depth += tail.count(b"{") - tail.count(b"}")
+            elif stripped.startswith(b"null"):
+                after_null: bytes = stripped[4:].lstrip(b" \t\r\n")
+                if after_null and after_null[0:1] not in (b",", b"}"):
+                    raise ValueError(f"{path}: frame {cur_frame}: unexpected hand value for key {key_bytes!r}")
+                depth += after_null.count(b"{") - after_null.count(b"}")
+            else:
+                raise ValueError(f"{path}: frame {cur_frame}: hand key {key_bytes!r} must be list or null")
+        else:
+            depth += val_bytes.count(b"{") - val_bytes.count(b"}")
+    check_frame_cameras()
+    if depth != 0:
+        raise ValueError(f"{path}: unbalanced braces in landmark JSON")
+    return frame_ids, frame_entries
 
 
 def read_hand_rows(
@@ -94,22 +183,63 @@ def read_hand_rows(
     scale: float,
     frame_limit: int | None,
 ) -> Iterator[HandRows]:
-    """Read 3D once; sort numeric keys and release consumed source frames in batches."""
-    rows: dict[str, dict[str, list[list[float | int]]]] = orjson.loads(path.read_bytes())
-    for keys in frame_batches(rows, frame_limit):
-        yield coco_rows(keys, [rows.pop(key) for key in keys], confidence, dimensions, scale)
+    """Read 3D once; sort numeric keys and parse batches directly via Arrow CSV without per-float Python objects."""
+    batch_size: int = ROWS_PER_3D_BATCH if dimensions == 3 else ROWS_PER_2D_BATCH
+    frame_ids, frame_entries = _scan_hand_arrays(path, camera_names=None, frame_limit=frame_limit)
+    scale_f32: np.float32 = np.float32(scale)
+    for frames, src_indices in _iter_sorted_frame_batches(frame_ids, batch_size):
+        local_f: list[int] = []
+        local_h: list[int] = []
+        chunks: list[bytes] = []
+        for local_idx, src_idx in enumerate(src_indices):
+            for _, hand_idx, chunk in frame_entries[src_idx]:
+                local_f.append(local_idx)
+                local_h.append(hand_idx)
+                chunks.append(chunk)
+            frame_entries[src_idx] = []
+        joints: Float32[ndarray, "n 2 21 d"] = np.full((len(frames), 2, 21, dimensions), np.nan, dtype=np.float32)
+        if chunks:
+            parsed: Float32[ndarray, "m 21 d"] = _parse_hand_chunks_csv(chunks, dimensions)
+            joints[np.array(local_f, dtype=np.intp), np.array(local_h, dtype=np.intp)] = parsed
+            joints *= scale_f32
+        confidence_batch: Float32[ndarray, "n 2"] = np.stack([confidence[f] for f in frames.tolist()])
+        positions, scores = coco133_from_hands(joints, confidence_batch)
+        yield frames, positions, scores
 
 
 def read_pixels(
     path: Path, confidence: dict[int, Float32[ndarray, "2"]], camera_scales: dict[str, float], frame_limit: int | None
 ) -> Iterator[tuple[str, HandRows]]:
-    """Read the large 2D member once; keep only one 256-frame camera batch in addition to it."""
-    rows: dict[str, dict[str, dict[str, list[list[float | int]]]]] = orjson.loads(path.read_bytes())
-    for keys in frame_batches(rows, frame_limit):
-        for camera, scale in camera_scales.items():
-            yield camera, coco_rows(keys, [rows[key].pop(camera) for key in keys], confidence, 2, scale)
-        for key in keys:
-            del rows[key]
+    """Read the large 2D member once; parse each object-store-sized batch via Arrow CSV and share batch scores across cameras."""
+    cam_items: list[tuple[str, float]] = list(camera_scales.items())
+    camera_names: tuple[str, ...] = tuple(cam for cam, _ in cam_items)
+    n_cams: int = len(cam_items)
+    frame_ids, frame_entries = _scan_hand_arrays(
+        path, camera_names=camera_names, frame_limit=frame_limit
+    )
+    for frames, src_indices in _iter_sorted_frame_batches(frame_ids, ROWS_PER_2D_BATCH):
+        local_c: list[int] = []
+        local_f: list[int] = []
+        local_h: list[int] = []
+        chunks: list[bytes] = []
+        for local_idx, src_idx in enumerate(src_indices):
+            for cam_idx, hand_idx, chunk in frame_entries[src_idx]:
+                local_c.append(cam_idx)
+                local_f.append(local_idx)
+                local_h.append(hand_idx)
+                chunks.append(chunk)
+            frame_entries[src_idx] = []
+        joints_all: Float32[ndarray, "c n 2 21 2"] = np.full((n_cams, len(frames), 2, 21, 2), np.nan, dtype=np.float32)
+        if chunks:
+            parsed: Float32[ndarray, "m 21 2"] = _parse_hand_chunks_csv(chunks, 2)
+            joints_all[np.array(local_c, dtype=np.intp), np.array(local_f, dtype=np.intp), np.array(local_h, dtype=np.intp)] = parsed
+        confidence_batch: Float32[ndarray, "n 2"] = np.stack([confidence[f] for f in frames.tolist()])
+        scores: Float32[ndarray, "n 133"] = coco133_scores_from_hands(confidence_batch)
+        for cam_idx, (camera, scale) in enumerate(cam_items):
+            cam_joints: Float32[ndarray, "n 2 21 2"] = joints_all[cam_idx]
+            if scale != 1.0:
+                cam_joints *= np.float32(scale)
+            yield camera, (frames, assembly21_to_coco133_batch(cam_joints), scores)
 
 
 def read_transforms(path: Path) -> dict[str, Float64[ndarray, "4 4"]]:

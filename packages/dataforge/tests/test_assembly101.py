@@ -28,7 +28,7 @@ from dataforge.datasets.assembly101_source import (
     read_pixels,
     read_transforms,
 )
-from dataforge.hands import confidence_rule
+from dataforge.hands import coco133_from_hands, confidence_rule
 
 
 def test_hand_rows_use_numeric_keys_and_shipped_confidence(tmp_path: Path) -> None:
@@ -352,3 +352,112 @@ def test_hand_confidence_missing_key_names_source(tmp_path: Path) -> None:
     path.write_text('{"2": {"0": 0.25}}')
     with pytest.raises(ValueError, match=str(path)):
         read_confidence(path)
+
+
+def _coco_rows_reference(
+    keys: list[str],
+    pairs: list[dict[str, list[list[float | int]] | None]],
+    confidence: dict[int, np.ndarray],
+    dimensions: int,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Reference dict-based COCO-133 decoder used to verify the Arrow CSV parser."""
+    joints = np.full((len(pairs), 2, 21, dimensions), np.nan, dtype=np.float32)
+    for hand, key in enumerate(("0", "1")):
+        present = [index for index, pair in enumerate(pairs) if pair.get(key) is not None]
+        if present:
+            joints[present, hand] = np.asarray([pairs[index][key] for index in present], dtype=np.float32)
+    joints *= np.float32(scale)
+    confidence_batch = np.stack([confidence[int(key)] for key in keys])
+    positions, scores = coco133_from_hands(joints, confidence_batch)
+    return np.array(keys, dtype=np.int64), positions, scores
+
+
+def test_arrow_landmark_parsers_match_orjson_and_reject_bad_shapes(tmp_path: Path) -> None:
+    """Fast Arrow CSV parsers must match reference orjson decoding bit-for-bit across missing hands, order, limits and formatting."""
+    rng = np.random.default_rng(7)
+    cams = {"C10095:rgb": 2.0 / 3.0, "84346135:mono10bit": 1.0}
+    raw_3d = {
+        "12": {"0": rng.uniform(-500, 500, (21, 3)).tolist()},
+        "2": {"1": rng.uniform(-500, 500, (21, 3)).tolist(), "0": None},
+        "20": {"0": rng.uniform(-500, 500, (21, 3)).tolist(), "1": rng.uniform(-500, 500, (21, 3)).tolist()},
+    }
+    raw_2d = {
+        "12": {
+            "C10095:rgb": {"0": rng.uniform(0, 1920, (21, 2)).tolist(), "1": None},
+            "84346135:mono10bit": {"0": rng.uniform(0, 636, (21, 2)).tolist()},
+        },
+        "2": {
+            "C10095:rgb": {"1": rng.uniform(0, 1920, (21, 2)).tolist()},
+            "84346135:mono10bit": {"0": rng.uniform(0, 636, (21, 2)).tolist(), "1": rng.uniform(0, 636, (21, 2)).tolist()},
+        },
+        "20": {
+            "C10095:rgb": {"0": rng.uniform(0, 1920, (21, 2)).tolist()},
+            "84346135:mono10bit": {"1": rng.uniform(0, 636, (21, 2)).tolist()},
+        },
+    }
+    confidence = {f: np.array([0.3, 0.8], dtype=np.float32) for f in (2, 12, 20)}
+    for indent in (None, 2):
+        p3 = tmp_path / f"l3d_{indent}.json"
+        p2 = tmp_path / f"l2d_{indent}.json"
+        p3.write_text(json.dumps(raw_3d, indent=indent))
+        p2.write_text(json.dumps(raw_2d, indent=indent))
+        batches_3d = list(read_hand_rows(p3, confidence, dimensions=3, scale=0.001, frame_limit=15))
+        ref_3d = _coco_rows_reference(["2", "12"], [raw_3d["2"], raw_3d["12"]], confidence, 3, 0.001)
+        assert len(batches_3d) == 1
+        np.testing.assert_array_equal(batches_3d[0][0], ref_3d[0])
+        np.testing.assert_array_equal(batches_3d[0][1], ref_3d[1])
+        np.testing.assert_array_equal(batches_3d[0][2], ref_3d[2])
+
+        batches_2d = dict(read_pixels(p2, confidence, cams, frame_limit=15))
+        for cam, scale in cams.items():
+            ref_2d = _coco_rows_reference(["2", "12"], [raw_2d["2"][cam], raw_2d["12"][cam]], confidence, 2, scale)
+            np.testing.assert_array_equal(batches_2d[cam][0], ref_2d[0])
+            np.testing.assert_array_equal(batches_2d[cam][1], ref_2d[1])
+            np.testing.assert_array_equal(batches_2d[cam][2], ref_2d[2])
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"2": {"0": [[1.0, 2.0, 3.0]] * 20}}))
+    with pytest.raises(ValueError, match="21 x 3"):
+        list(read_hand_rows(bad, confidence, dimensions=3, scale=0.001, frame_limit=None))
+
+
+@pytest.mark.parametrize("bad_value", [123, True, {}, "not-a-list"])
+def test_hand_scanner_rejects_non_list_non_null_hand_values(tmp_path: Path, bad_value: object) -> None:
+    """B1: malformed hand values that are neither list nor null must raise, never silently become NaN."""
+    confidence = {2: np.array([0.3, 0.8], dtype=np.float32)}
+    p3 = tmp_path / "bad3d.json"
+    p3.write_text(json.dumps({"2": {"0": bad_value}}))
+    with pytest.raises(ValueError, match="must be list or null"):
+        list(read_hand_rows(p3, confidence, dimensions=3, scale=0.001, frame_limit=None))
+    p2 = tmp_path / "bad2d.json"
+    p2.write_text(json.dumps({"2": {"C10095:rgb": {"0": bad_value}}}))
+    with pytest.raises(ValueError, match="must be list or null"):
+        list(read_pixels(p2, confidence, {"C10095:rgb": 1.0}, frame_limit=None))
+
+
+def test_hand_scanner_rejects_unexpected_hand_key_missing_camera_and_bad_frame_key(tmp_path: Path) -> None:
+    """B1: unexpected hand keys, missing expected cameras, and non-integer frame keys must raise naming the path."""
+    confidence = {2: np.array([0.3, 0.8], dtype=np.float32)}
+    valid_hand = [[1.0, 2.0, 3.0]] * 21
+    valid_2d = [[1.0, 2.0]] * 21
+
+    bad_key_3d = tmp_path / "bad_key_3d.json"
+    bad_key_3d.write_text(json.dumps({"2": {"2": valid_hand}}))
+    with pytest.raises(ValueError, match="unexpected hand key"):
+        list(read_hand_rows(bad_key_3d, confidence, dimensions=3, scale=0.001, frame_limit=None))
+
+    bad_key_2d = tmp_path / "bad_key_2d.json"
+    bad_key_2d.write_text(json.dumps({"2": {"C10095:rgb": {"left": valid_2d}}}))
+    with pytest.raises(ValueError, match="unexpected hand key"):
+        list(read_pixels(bad_key_2d, confidence, {"C10095:rgb": 1.0}, frame_limit=None))
+
+    missing_cam = tmp_path / "missing_cam.json"
+    missing_cam.write_text(json.dumps({"2": {"C10095:rgb": {"0": valid_2d}}}))
+    with pytest.raises(KeyError, match="84346135:mono10bit"):
+        list(read_pixels(missing_cam, confidence, {"C10095:rgb": 1.0, "84346135:mono10bit": 1.0}, frame_limit=None))
+
+    bad_frame = tmp_path / "bad_frame.json"
+    bad_frame.write_text(json.dumps({"not_an_int": {"0": valid_hand}}))
+    with pytest.raises(ValueError, match=str(bad_frame)):
+        list(read_hand_rows(bad_frame, confidence, dimensions=3, scale=0.001, frame_limit=None))
