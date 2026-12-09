@@ -26,14 +26,16 @@ left), the front stereo pair (right), gyroscope and accelerometer (bottom).*
 ## Get the raw data
 
 ```bash
-pixi run -e dataforge --frozen dataforge-download tartanair --root <raw>
+pixi run -e dataforge --frozen dataforge-download tartanair --camera-set fisheye --root <raw>
 DATAFORGE_OUTPUT_ROOT=<rrd> pixi run -e dataforge --frozen dataforge-convert tartanair --camera-set fisheye --root <raw>
 ```
 
-- `download` reads the central directory of each zip through HTTP `Range` requests
-  (`dataforge.transports.hf_zip`). It fetches only the chosen trajectories' members (`--trajectories
-  <Env>/<easy|hard>/P0NN ...`) of `imu.zip` and the five camera zips of the three camera sets.
-- The default subset is about 13 GB instead of 35 GB of whole zips.
+- `download` reads the central directory of each zip, then fetches only the chosen trajectories' members
+  (`--trajectories <Env>/<easy|hard>/P0NN ...`) of `imu.zip` and the camera zips of `--camera-set` (`pose_lcam_front.txt`
+  comes with the set's left camera). Each zip is resolved once to its CDN URL; the members' byte spans of every zip go
+  out as up to 32 parallel HTTP `Range` requests (`dataforge.hub_zip`): 200 MB/s for `OldTownFall_hard_P001`.
+- For the default subset that is about 5 GB for `fisheye`, 2.4 GB for `pinhole` and 5.6 GB for `equirect`, of 13 GB
+  for all three sets and 35 GB of whole zips. Converting another set later fetches that set's zips.
 - A member already on disk at its size is skipped. Every member's CRC is checked.
 - The default raw root is `<raw root>/tartanair-v2`; the tree is `<Env>/Data_<difficulty>/P<NNN>/`, as the zips name
   their members.
@@ -41,8 +43,8 @@ DATAFORGE_OUTPUT_ROOT=<rrd> pixi run -e dataforge --frozen dataforge-convert tar
 ## Raw inventory
 
 Paths are zip members after the zip's name; inside a zip every path starts with `<Env>/Data_<difficulty>/P<NNN>/`.
-`download` fetches `imu.zip` and the `image_` zips of `lcam_front`, `rcam_front`, `lcam_fish`, `rcam_fish` and
-`lcam_equirect`. The other zips are listed from the Hub revision; they are not downloaded.
+`download` fetches `imu.zip` and the `image_` zips of the `--camera-set`: `lcam_front` and `rcam_front`, `lcam_fish` and
+`rcam_fish`, or `lcam_equirect`. The other zips are listed from the Hub revision; they are not downloaded.
 
 | | Shipped file or stream | Rate | Layer | Archetype | Logged as, or why not |
 | --- | --- | --- | --- | --- | --- |
@@ -52,7 +54,7 @@ Paths are zip members after the zip's name; inside a zip every path starts with 
 | ✅ | No calibration file: the published camera models (f = 320 px pinhole, 195° equidistant fisheye, full-sphere equirect, 0.25 m baseline) | static | base | <img src="media/icons/view_2d.svg" width="14" alt="2D"> `PinholeWithDistortion` (custom) · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` | `/world/rig_00/cam_NN/pinhole` with `brown_conrady`, `kannala_brandt` or `equirectangular` coefficients; `rig_T_cam` on `/world/rig_00/cam_NN`; constants in the converter |
 | ❌ | `image_rcam_equirect.zip` | 10 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | The equirect set is monocular; not downloaded |
 | ❌ | `image_lcam_<face>.zip`, `image_rcam_<face>.zip` (face = back, bottom, left, right, top): `image_lcam_back/<frame>_lcam_back.png` and the like | 10 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | The other cube faces; no camera set uses them; not downloaded |
-| ✅ | `pose_lcam_front.txt` (a copy in every zip; `download` keeps one) | 10 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `/world/rig_00` world_T_rig at the kept frames (NED world turned Z-up, rig = lcam_front RDF); `/world/runs/gt/trajectory` and `/world/runs/gt/trail`; `property:gt` with pose count, duration and path length |
+| ✅ | `pose_lcam_front.txt` (a copy in every left camera's zip) | 10 Hz | gt | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Transform3D` · <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` · <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` (properties) | `/world/rig_00` world_T_rig at the kept frames (NED world turned Z-up, rig = lcam_front RDF); `/world/runs/gt/trajectory` and `/world/runs/gt/trail`; `property:gt` with pose count, duration and path length |
 | ❌ | `image_rcam_front.zip: pose_rcam_front.txt`; cube-face zips: `pose_lcam_back.txt` and the like | 10 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Transform3D`* | Each camera's own pose; the fixed `rig_T_cam` from `pose_lcam_front.txt` gives the same |
 | ⚠️ | `imu.zip: imu/gyro.txt` | 100 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00/imu_00/gyro`, rad/s, body NED turned into the RDF rig frame; `IMU_TRIM` = 10 samples dropped at each end |
 | ⚠️ | `imu.zip: imu/acc.txt` | 100 Hz | base | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/rig_00/imu_00/accel`, specific force in m/s² (g = 9.8), RDF rig frame; same trim |
