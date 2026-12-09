@@ -20,11 +20,11 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.chunk as rrc
-from jaxtyping import Bool, Float32, Float64, Int64, UInt8
+from jaxtyping import Bool, Float32, Float64, Int64, UInt32
 from numpy import ndarray
 from simplecv.data.skeleton.assembly_hands import assembly21_to_coco133_batch
 from simplecv.data.skeleton.coco_133 import COCO_133_IDS, LEFT_HAND_IDX, RIGHT_HAND_IDX
-from simplecv.rerun_custom_types import Points2DWithConfidence, Points3DWithConfidence, confidence_scores_to_rgb
+from simplecv.rerun_custom_types import Points2DWithConfidence, Points3DWithConfidence, confidence_scores_to_rgba_u32
 from simplecv.umetrack_temp.generic_hand_model_numpy import LEFT_HAND_INDEX, RIGHT_HAND_INDEX
 
 from dataforge import paths, schema
@@ -34,6 +34,8 @@ HAND_OF_SLOT: Int64[ndarray, "133"] = np.full(133, -1, dtype=np.int64)
 """Owning hand index, or -1 for uncovered COCO slots."""
 HAND_OF_SLOT[9] = HAND_OF_SLOT[LEFT_HAND_IDX] = 0
 HAND_OF_SLOT[10] = HAND_OF_SLOT[RIGHT_HAND_IDX] = 1
+_COVERED_HAND_SLOTS: Bool[ndarray, "133"] = HAND_OF_SLOT >= 0
+_COVERED_HAND_INDICES: Int64[ndarray, "k"] = HAND_OF_SLOT[_COVERED_HAND_SLOTS]
 
 
 Side: TypeAlias = Literal["left", "right"]
@@ -73,6 +75,21 @@ def coco133_from_coco_hands(joints_lr: Float32[ndarray, "2 21 d"]) -> Float32[nd
     return result
 
 
+def coco133_from_coco_hands_batch(joints_lr: Float32[ndarray, "n 2 21 d"]) -> Float32[ndarray, "n 133 d"]:
+    """Copy Float32[n,2,21,d] left/right COCO hands into COCO-133 hand slots (no derived slots)."""
+    result: Float32[ndarray, "n 133 d"] = np.full((len(joints_lr), 133, joints_lr.shape[-1]), np.nan, dtype=np.float32)
+    result[:, LEFT_HAND_IDX] = joints_lr[:, 0]
+    result[:, RIGHT_HAND_IDX] = joints_lr[:, 1]
+    return result
+
+
+def coco133_scores_from_hands(confidence: Float32[ndarray, "n 2"]) -> Float32[ndarray, "n 133"]:
+    """Expand Float32[n,2] per-hand scores into the covered COCO-133 hand and wrist slots."""
+    scores: Float32[ndarray, "n 133"] = np.zeros((len(confidence), 133), dtype=np.float32)
+    scores[:, _COVERED_HAND_SLOTS] = confidence[:, _COVERED_HAND_INDICES]
+    return scores
+
+
 def coco133_from_hands(
     joints: Float32[ndarray, "n 2 21 d"], confidence: Float32[ndarray, "n 2"]
 ) -> tuple[Float32[ndarray, "n 133 d"], Float32[ndarray, "n 133"]]:
@@ -83,10 +100,7 @@ def coco133_from_hands(
     """
     if joints.shape[-1] not in (2, 3):
         raise ValueError("hand landmarks must have 2 or 3 coordinates")
-    scores: Float32[ndarray, "n 133"] = np.zeros((len(joints), 133), dtype=np.float32)
-    covered: Bool[ndarray, "133"] = HAND_OF_SLOT >= 0
-    scores[:, covered] = confidence[:, HAND_OF_SLOT[covered]]
-    return assembly21_to_coco133_batch(joints), scores
+    return assembly21_to_coco133_batch(joints), coco133_scores_from_hands(confidence)
 
 
 def confidence_rule(
@@ -111,6 +125,23 @@ def confidence_rule(
     masked: Float32[ndarray, "t 133 d"] = np.where(valid[..., None], positions, np.float32(np.nan))
     scores: Float32[ndarray, "t 133"] = np.where(valid, np.float32(1.0) if confidence is None else confidence, np.float32(0.0))
     return masked, scores
+
+
+def _object_store_rows_per_batch(dimension: Literal[2, 3]) -> int:
+    """Dense COCO-133 rows per chunk fitting ``OptimizationProfile.OBJECT_STORE.max_bytes``.
+
+    Reserves 4 KiB for chunk headers/metadata and 64 B per row for timeline/list-offset overhead,
+    with 133 points × (d float32 coords + float32 confidence + uint32 RGBA color) per row.
+    """
+    max_bytes: int = cast(int, rrc.OptimizationProfile.OBJECT_STORE.max_bytes)
+    row_bytes: int = 133 * (dimension * 4 + 4 + 4) + 64
+    return (max_bytes - 4096) // row_bytes
+
+
+ROWS_PER_2D_BATCH: int = _object_store_rows_per_batch(2)
+"""Object-store chunk row target for dense COCO-133 2D columns."""
+ROWS_PER_3D_BATCH: int = _object_store_rows_per_batch(3)
+"""Object-store chunk row target for dense COCO-133 3D columns."""
 
 
 def log_keypoint_descriptors(recording: rr.RecordingStream, path: str, *, dimension: Literal[2, 3]) -> None:
@@ -181,7 +212,7 @@ def sparse_keypoint_columns(
         confidences=kept,
         keypoint_ids=np.broadcast_to(np.arange(133, dtype=np.uint16), keep.shape)[keep],
         class_ids=np.zeros(kept.size, dtype=np.int32),
-        colors=confidence_scores_to_rgb(((kept - color_range[0]) / (color_range[1] - color_range[0])).reshape(1, -1, 1))[0],
+        colors=confidence_scores_to_rgba_u32(kept, color_range),
     ).partition(keep.sum(axis=1).tolist())
 
 
@@ -201,15 +232,18 @@ def _send_keypoint_rows(
     high: float = color_range[1]
     if not np.isfinite(color_range).all() or low >= high:
         raise ValueError("color_range must contain finite, increasing bounds")
-    # Budget positions, confidence, packed colours (2D and 3D), offsets, row IDs and both clocks; a display copy adds ids and classes per point.
-    row_bytes = 133 * (dimension * 4 + 4 + 4) + 64
-    rows_per_batch = (cast(int, rrc.OptimizationProfile.OBJECT_STORE.max_bytes) - 4096) // row_bytes
+    rows_per_batch: int = ROWS_PER_3D_BATCH if dimension == 3 else ROWS_PER_2D_BATCH
+    archetype = Points3DWithConfidence if dimension == 3 else Points2DWithConfidence
     for start in range(0, len(positions), rows_per_batch):
-        stop = start + rows_per_batch
+        stop: int = start + rows_per_batch
         masked, scores = confidence_rule(positions[start:stop], None if confidence is None else confidence[start:stop])
-        colors: UInt8[ndarray, "n 3"] = confidence_scores_to_rgb(((scores - low) / (high - low)).reshape(1, -1, 1))[0]
-        archetype = Points3DWithConfidence if dimension == 3 else Points2DWithConfidence
-        columns = archetype.columns(positions=masked.reshape(-1, dimension), confidences=scores.reshape(-1), colors=colors)
+        flat_scores: Float32[ndarray, "n"] = scores.reshape(-1)
+        colors: UInt32[ndarray, "n"] = confidence_scores_to_rgba_u32(flat_scores, color_range)
+        columns = archetype.columns(
+            positions=masked.reshape(-1, dimension),
+            confidences=flat_scores,
+            colors=colors,
+        )
         indexes = [time_column(times_ns[start:stop]), *([] if frame_indices is None else [frame_index_column(frame_indices[start:stop])])]
         rr.send_columns(path, indexes=indexes, columns=columns.partition([133] * len(masked)), recording=recording)
 
@@ -248,7 +282,7 @@ def log_projections(
     *,
     times_ns: Int64[ndarray, "t"],
     frame_indices: Int64[ndarray, "t"] | None,
-    confidence: Float32[ndarray, "t 133"],
+    confidence: Float32[ndarray, "t 133"] | None,
     describe: bool = True,
     color_range: tuple[float, float] = (0.0, 1.0),
 ) -> None:
