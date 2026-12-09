@@ -110,8 +110,9 @@ class RemoteSequence:
 
     key: str
     """Value the dataset config's ``sequences`` accepts to download or convert just this sequence."""
-    size_bytes: int
-    """Bytes ``download()`` fetches for ``files``; shared files (calibration, models, annotations) are not counted."""
+    size_bytes: int | None
+    """Bytes ``download()`` fetches for ``files``; shared files (calibration, models, annotations) are not counted. None when
+    the source lists the row without its size: the dataset's ``row_size`` fetches it when a tier reaches the row."""
     files: tuple[str, ...]
     """Raw-root-relative paths only this sequence uses, safe to delete once it is converted; empty when the
     source packs several sequences into one archive."""
@@ -336,6 +337,13 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence the source offers, without downloading it; see ``RemoteSequence``."""
         raise NotImplementedError(f"{type(self).__name__} cannot list its source")
+
+    def row_size(self, row: RemoteSequence) -> int:
+        """``row``'s bytes as listed; a source that lists rows without sizes fetches one row's here (``tiers.select`` calls it
+        only for the rows it reaches)."""
+        if row.size_bytes is None:
+            raise ValueError(f"{type(self).__name__} listed {row.key} without a size and fetches none")
+        return row.size_bytes
 
     @abstractmethod
     def discover(self) -> list[tuple[SequenceIdentity, SourceT]]:

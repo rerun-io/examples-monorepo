@@ -94,11 +94,11 @@ def batches(rows: list[RemoteSequence], batch_bytes: float) -> list[list[RemoteS
     group: str | None = None
     for row in sorted(rows, key=lambda row: (row.group, row.key)):
         split: bool = not (whole_groups and row.group == group)
-        if not packed or (split and size + row.size_bytes > batch_bytes):
+        if not packed or (split and size + tiers.listed_size(row) > batch_bytes):
             packed.append([])
             size = 0
         packed[-1].append(row)
-        size += row.size_bytes
+        size += tiers.listed_size(row)
         group = row.group
     return packed
 
@@ -402,7 +402,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             finally:
                 overlap.download_s += perf_counter() - started
             key_set: set[str] = set(keys)
-            overlap.raw_bytes += sum(row.size_bytes for row in rows if row.key in key_set)
+            overlap.raw_bytes += sum(tiers.listed_size(row) for row in rows if row.key in key_set)
             print(f"downloaded batch of {len(keys)} row(s), {len(pairs)} segment(s) in {perf_counter() - started:.1f} s")
             submit_landed(pool, keys, tuple(name for row in rows if row.key in set(keys) for name in row.files), narrowed, pairs, in_flight.release)
 
