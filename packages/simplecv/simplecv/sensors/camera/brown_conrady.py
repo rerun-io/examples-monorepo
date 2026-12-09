@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import cv2
 import numpy as np
 from einops import rearrange
-from jaxtyping import Float
+from jaxtyping import Bool, Float, Float64
 from numpy import ndarray
 
 from simplecv.camera_parameters import BrownConradyDistortion, PinholeParameters
@@ -41,36 +41,23 @@ def cam_to_image_batched(
     return uv
 
 
-def _distort_normalized_points(
-    points_xy: Float[ndarray, "n 2"],
+def _distort_xy(
+    x: Float[ndarray, "n"],
+    y: Float[ndarray, "n"],
     distortion: BrownConradyDistortion,
-) -> Float[ndarray, "n 2"]:
-    """Apply Brown–Conrady distortion in normalized coordinates.
+) -> tuple[Float[ndarray, "n"], Float[ndarray, "n"]]:
+    """Apply Brown–Conrady distortion in normalized coordinates ``(x, y)``.
 
-    The implementation mirrors OpenCV's rational model (k1–k6, p1–p2) with optional
-    thin-prism (s1–s4) and tilt (tau_x, tau_y) terms. Points are assumed to already be
-    normalized by the focal lengths.
+    Mirrors OpenCV's rational model (k1–k6, p1–p2) with optional thin-prism (s1–s4)
+    and tilt (tau_x, tau_y) terms, evaluating ``1 + k1*r2 + k2*r4 + k3*r6`` in the
+    original polynomial order.
     """
-
-    x: Float[ndarray, "n"] = points_xy[:, 0]
-    y: Float[ndarray, "n"] = points_xy[:, 1]
-
     r2: Float[ndarray, "n"] = x * x + y * y
     r4: Float[ndarray, "n"] = r2 * r2
     r6: Float[ndarray, "n"] = r4 * r2
 
-    radial_num: Float[ndarray, "n"] = (
-        1.0
-        + distortion.k1 * r2
-        + distortion.k2 * r4
-        + distortion.k3 * r6
-    )
-    radial_den: Float[ndarray, "n"] = (
-        1.0
-        + distortion.k4 * r2
-        + distortion.k5 * r4
-        + distortion.k6 * r6
-    )
+    radial_num: Float[ndarray, "n"] = 1.0 + distortion.k1 * r2 + distortion.k2 * r4 + distortion.k3 * r6
+    radial_den: Float[ndarray, "n"] = 1.0 + distortion.k4 * r2 + distortion.k5 * r4 + distortion.k6 * r6
     eps: float = float(2.0**-52)
     radial_safe: Float[ndarray, "n"] = radial_num / np.where(
         np.abs(radial_den) < eps, np.sign(radial_den) * eps, radial_den
@@ -95,31 +82,77 @@ def _distort_normalized_points(
         s_tx: float = float(np.sin(distortion.tau_x))
         c_ty: float = float(np.cos(distortion.tau_y))
         s_ty: float = float(np.sin(distortion.tau_y))
-
-        # Rotation R(tau_x, tau_y)
-        R00: float = c_ty
-        R01: float = s_ty * s_tx
-        R02: float = -s_ty * c_tx
-        R10: float = 0.0
-        R11: float = c_tx
-        R12: float = s_tx
-        R20: float = s_ty
-        R21: float = -c_ty * s_tx
-        R22: float = c_ty * c_tx
-
-        x1: Float[ndarray, "n"] = R00 * x_distorted + R01 * y_distorted + R02
-        y1: Float[ndarray, "n"] = R10 * x_distorted + R11 * y_distorted + R12
-        z1: Float[ndarray, "n"] = R20 * x_distorted + R21 * y_distorted + R22
-
-        R13: float = R02
-        R23: float = R12
-        R33: float = R22
-
+        r02: float = -s_ty * c_tx
+        r12: float = s_tx
+        r22: float = c_ty * c_tx
+        x1: Float[ndarray, "n"] = c_ty * x_distorted + (s_ty * s_tx) * y_distorted + r02
+        y1: Float[ndarray, "n"] = c_tx * y_distorted + r12
+        z1: Float[ndarray, "n"] = s_ty * x_distorted - (c_ty * s_tx) * y_distorted + r22
         denom_safe: Float[ndarray, "n"] = np.where(np.abs(z1) < eps, np.sign(z1) * eps, z1)
-        x_distorted = R33 * (x1 / denom_safe) - R13
-        y_distorted = R33 * (y1 / denom_safe) - R23
+        x_distorted = r22 * (x1 / denom_safe) - r02
+        y_distorted = r22 * (y1 / denom_safe) - r12
 
+    return x_distorted, y_distorted
+
+
+def _distort_normalized_points(
+    points_xy: Float[ndarray, "n 2"],
+    distortion: BrownConradyDistortion,
+) -> Float[ndarray, "n 2"]:
+    """Apply Brown–Conrady distortion in normalized coordinates."""
+    x_distorted, y_distorted = _distort_xy(points_xy[:, 0], points_xy[:, 1], distortion)
     return np.stack((x_distorted, y_distorted), axis=-1)
+
+
+def project_brown_conrady(
+    points_cam: Float64[ndarray, "n 3"],
+    K: Float64[ndarray, "3 3"],
+    distortion: BrownConradyDistortion | None = None,
+) -> Float64[ndarray, "n 2"]:
+    """Project camera-frame points through an exact pinhole or OpenCV Brown-Conrady lens.
+
+    Avoids ``cv2.projectPoints`` Jacobian allocation/computation while matching OpenCV's
+    rational (k1-k6, p1-p2), thin-prism (s1-s4) and tilt (tau_x, tau_y) equations.
+    Points with non-finite coordinates or ``z <= 0`` become NaN (image-bounds clipping
+    belongs to the caller's lens).
+
+    Args:
+        points_cam: Camera-frame 3D points ``Float64[ndarray, "n 3"]`` in RDF axes.
+        K: Intrinsic matrix ``Float64[ndarray, "3 3"]``.
+        distortion: Optional Brown-Conrady distortion; ``None`` projects as an ideal pinhole.
+
+    Returns:
+        Projected pixel coordinates ``Float64[ndarray, "n 2"]``.
+    """
+    n_points: int = len(points_cam)
+    if n_points == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    x: Float64[ndarray, "n"] = points_cam[:, 0]
+    y: Float64[ndarray, "n"] = points_cam[:, 1]
+    z: Float64[ndarray, "n"] = points_cam[:, 2]
+    # IEEE-754 propagation: invalid z becomes NaN; non-finite x/y stays NaN/inf and is masked below.
+    valid_z: Bool[ndarray, "n"] = (z > 0.0) & np.isfinite(z)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        inv_z: Float64[ndarray, "n"] = 1.0 / z
+        inv_z[~valid_z] = np.nan
+        nx: Float64[ndarray, "n"] = x * inv_z
+        ny: Float64[ndarray, "n"] = y * inv_z
+        if distortion is not None:
+            nx, ny = _distort_xy(nx, ny, distortion)
+        fx: float = float(K[0, 0])
+        fy: float = float(K[1, 1])
+        cx: float = float(K[0, 2])
+        cy: float = float(K[1, 2])
+        skew: float = float(K[0, 1])
+        u: Float64[ndarray, "n"] = fx * nx + cx + (skew * ny if skew != 0.0 else 0.0)
+        v: Float64[ndarray, "n"] = fy * ny + cy
+    projected: Float64[ndarray, "n 2"] = np.empty((n_points, 2), dtype=np.float64)
+    projected[:, 0] = u
+    projected[:, 1] = v
+    invalid: Bool[ndarray, "n"] = ~(np.isfinite(u) & np.isfinite(v))
+    if np.any(invalid):
+        projected[invalid] = np.nan
+    return projected
 
 
 def _opencv_distort_view(

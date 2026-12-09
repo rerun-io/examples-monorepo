@@ -15,7 +15,7 @@ import math
 from collections.abc import Callable
 
 import numpy as np
-from jaxtyping import Bool, Float64
+from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 
 from simplecv.camera_parameters import Fisheye624Parameters
@@ -32,15 +32,23 @@ SOPHUS_EPSILON: float = 1e-10
 """``Sophus::Constants<double>::epsilon()``, the floor on the angle solve's derivative."""
 
 
-
 def _libm(function: Callable[..., float], *arguments: Float64[ndarray, "n"]) -> Float64[ndarray, "n"]:
     """Apply a libm function point by point (see the module docstring for why not numpy's)."""
-    return np.fromiter(map(function, *arguments), dtype=np.float64, count=len(arguments[0]))
+    return np.fromiter(map(function, *(arg.tolist() for arg in arguments)), dtype=np.float64, count=len(arguments[0]))
 
 
-def _distort(params: Float64[ndarray, "15"], xr: Float64[ndarray, "n"], yr: Float64[ndarray, "n"]) -> tuple[Float64[ndarray, "n"], Float64[ndarray, "n"]]:
+def _distort(
+    params: Float64[ndarray, "15"] | Float64[ndarray, "n 15"],
+    xr: Float64[ndarray, "n"],
+    yr: Float64[ndarray, "n"],
+) -> tuple[Float64[ndarray, "n"], Float64[ndarray, "n"]]:
     """Tangential and thin-prism terms on the radially distorted normalised point."""
-    p1, p2, s1, s2, s3, s4 = (float(value) for value in params[9:15])
+    p1 = params[..., 9]
+    p2 = params[..., 10]
+    s1 = params[..., 11]
+    s2 = params[..., 12]
+    s3 = params[..., 13]
+    s4 = params[..., 14]
     squared_norm: Float64[ndarray, "n"] = xr * xr + yr * yr
     temp: Float64[ndarray, "n"] = 2.0 * (xr * p1 + yr * p2)
     u: Float64[ndarray, "n"] = xr + (temp * xr + squared_norm * p1)
@@ -66,9 +74,11 @@ def _distortion_jacobian(
     )
 
 
-def project_no_checks(camera: Fisheye624Parameters, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
-    """Project camera-frame points with no visibility test (``projectNoChecks``); z must not be 0."""
-    params: Float64[ndarray, "15"] = camera.params
+def _project_no_checks_params(
+    params: Float64[ndarray, "15"] | Float64[ndarray, "n 15"],
+    points_cam: Float64[ndarray, "n 3"],
+) -> tuple[Float64[ndarray, "n"], Float64[ndarray, "n"]]:
+    """Core FISHEYE624 forward equations for static ``[15]`` or per-point ``[n, 15]`` parameters."""
     inv_z: Float64[ndarray, "n"] = 1.0 / points_cam[:, 2]
     a: Float64[ndarray, "n"] = points_cam[:, 0] * inv_z
     b: Float64[ndarray, "n"] = points_cam[:, 1] * inv_z
@@ -77,15 +87,20 @@ def project_no_checks(camera: Fisheye624Parameters, points_cam: Float64[ndarray,
     theta_sq: Float64[ndarray, "n"] = theta * theta
     theta_radial: Float64[ndarray, "n"] = np.ones_like(theta)
     theta_power: Float64[ndarray, "n"] = theta_sq
-    for k in params[3:9]:
-        theta_radial = theta_radial + theta_power * float(k)
+    for idx in range(3, 9):
+        theta_radial = theta_radial + theta_power * params[..., idx]
         theta_power = theta_power * theta_sq
     with np.errstate(divide="ignore", invalid="ignore"):
         theta_by_r: Float64[ndarray, "n"] = np.where(r < np.finfo(np.float64).eps, 1.0, theta / r)
     scale: Float64[ndarray, "n"] = theta_radial * theta_by_r
     u, v = _distort(params, scale * a, scale * b)
-    f, cx, cy = (float(value) for value in params[:3])
-    return np.stack([f * u + cx, f * v + cy], axis=1)
+    return params[..., 0] * u + params[..., 1], params[..., 0] * v + params[..., 2]
+
+
+def project_no_checks(camera: Fisheye624Parameters, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
+    """Project camera-frame points with no visibility test (``projectNoChecks``); z must not be 0."""
+    px, py = _project_no_checks_params(camera.params, points_cam)
+    return np.stack([px, py], axis=1)
 
 
 def visible_pixels(camera: Fisheye624Parameters, pixels: Float64[ndarray, "n 2"]) -> Bool[ndarray, "n"]:
@@ -100,17 +115,52 @@ def visible_pixels(camera: Fisheye624Parameters, pixels: Float64[ndarray, "n 2"]
     return inside & (du * du + dv * dv <= camera.valid_radius * camera.valid_radius)
 
 
-def project(camera: Fisheye624Parameters, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
+def project(
+    camera: Fisheye624Parameters,
+    points_cam: Float64[ndarray, "n 3"],
+    *,
+    frame_params: Float64[ndarray, "t 15"] | None = None,
+    frame_indices: Int64[ndarray, "n"] | None = None,
+) -> Float64[ndarray, "n 2"]:
     """Project camera-frame points as ``CameraCalibration.project`` does, NaN where it returns nothing.
 
-    A point projects when it lies inside the field-of-view cone
-    (``atan2(|xy|, z) <= max_solid_angle``) and its pixel is visible.
+    A point projects when ``z > 0``, it lies inside the field-of-view cone
+    (``atan2(|xy|, z) <= max_solid_angle``), and its pixel is visible.
+    Pass ``frame_params`` (with optional ``frame_indices``) to use per-frame
+    15-element parameters while reusing ``camera``'s image size, cone angle and valid radius.
     """
-    norm_xy: Float64[ndarray, "n"] = np.sqrt(points_cam[:, 0] * points_cam[:, 0] + points_cam[:, 1] * points_cam[:, 1])
-    in_cone: Bool[ndarray, "n"] = _libm(math.atan2, norm_xy, points_cam[:, 2]) <= camera.max_solid_angle
-    pixels: Float64[ndarray, "n 2"] = np.full((len(points_cam), 2), np.nan)
-    pixels[in_cone] = project_no_checks(camera, points_cam[in_cone])
-    pixels[~visible_pixels(camera, pixels)] = np.nan
+    if (frame_params is None) != (frame_indices is None):
+        raise ValueError("frame_params and frame_indices must be passed together")
+    n_pts: int = len(points_cam)
+    if n_pts == 0:
+        return np.empty((0, 2), dtype=np.float64)
+    in_front: Bool[ndarray, "n"] = points_cam[:, 2] > 0.0
+    if not np.any(in_front):
+        return np.full((n_pts, 2), np.nan, dtype=np.float64)
+    front_idx: Int64[ndarray, "f"] = np.flatnonzero(in_front)
+    pts_front: Float64[ndarray, "f 3"] = points_cam[front_idx]
+    norm_xy: Float64[ndarray, "f"] = np.sqrt(pts_front[:, 0] * pts_front[:, 0] + pts_front[:, 1] * pts_front[:, 1])
+    cone_ok: Bool[ndarray, "f"] = _libm(math.atan2, norm_xy, pts_front[:, 2]) <= camera.max_solid_angle
+    if not np.any(cone_ok):
+        return np.full((n_pts, 2), np.nan, dtype=np.float64)
+    cone_idx: Int64[ndarray, "m"] = front_idx[cone_ok]
+    pts_in: Float64[ndarray, "m 3"] = pts_front[cone_ok]
+    if frame_params is not None and frame_indices is not None:
+        p_in: Float64[ndarray, "15"] | Float64[ndarray, "m 15"] = frame_params[frame_indices[cone_idx]]
+    else:
+        p_in = camera.params
+    px, py = _project_no_checks_params(p_in, pts_in)
+    inside: Bool[ndarray, "m"] = (
+        (px >= -0.5) & (px <= camera.width - 0.5) & (py >= -0.5) & (py <= camera.height - 0.5)
+    )
+    if camera.valid_radius is not None:
+        du: Float64[ndarray, "m"] = px - p_in[..., 1]
+        dv: Float64[ndarray, "m"] = py - p_in[..., 2]
+        inside = inside & (du * du + dv * dv <= camera.valid_radius * camera.valid_radius)
+    pixels: Float64[ndarray, "n 2"] = np.full((n_pts, 2), np.nan, dtype=np.float64)
+    dst: Int64[ndarray, "k"] = cone_idx[inside]
+    pixels[dst, 0] = px[inside]
+    pixels[dst, 1] = py[inside]
     return pixels
 
 
@@ -184,6 +234,26 @@ def unproject(camera: Fisheye624Parameters, pixels: Float64[ndarray, "n 2"]) -> 
     return rays
 
 
+def rotate_cw90_params(params: Float64[ndarray, "... 15"], height: int) -> Float64[ndarray, "... 15"]:
+    """Rotate 15-element FISHEYE624 intrinsic parameter vector(s) a quarter turn clockwise.
+
+    Maps ``[f, cx, cy, k1..k6, p1, p2, s1..s4]`` to
+    ``[f, height - cy - 1, cx, k1..k6, -p2, p1, -s3, -s4, s1, s2]``.
+    """
+    out: Float64[ndarray, "... 15"] = np.empty_like(params, dtype=np.float64)
+    out[..., 0] = params[..., 0]
+    out[..., 1] = height - params[..., 2] - 1.0
+    out[..., 2] = params[..., 1]
+    out[..., 3:9] = params[..., 3:9]
+    out[..., 9] = -params[..., 10]
+    out[..., 10] = params[..., 9]
+    out[..., 11] = -params[..., 13]
+    out[..., 12] = -params[..., 14]
+    out[..., 13] = params[..., 11]
+    out[..., 14] = params[..., 12]
+    return out
+
+
 def rotate_cw90(camera: Fisheye624Parameters) -> Fisheye624Parameters:
     """The calibration of the same camera once its images are turned a quarter turn clockwise.
 
@@ -193,15 +263,11 @@ def rotate_cw90(camera: Fisheye624Parameters) -> Fisheye624Parameters:
     optical axis (a right-multiplied ``rotZ(-pi/2)``), its translation unchanged.
     The field of view and the valid radius do not change.
     """
-    old: Float64[ndarray, "15"] = camera.params
-    params: Float64[ndarray, "15"] = np.array(
-        [old[0], camera.height - old[2] - 1, old[1], *old[3:9], -old[10], old[9], -old[13], -old[14], old[11], old[12]], dtype=np.float64
-    )
     return Fisheye624Parameters(
         name=camera.name,
         width=camera.height,
         height=camera.width,
-        params=params,
+        params=rotate_cw90_params(camera.params, camera.height),
         rig_T_cam=camera.rig_T_cam @ SE3.rot_z(math.pi / -2.0),
         max_solid_angle=camera.max_solid_angle,
         valid_radius=camera.valid_radius,

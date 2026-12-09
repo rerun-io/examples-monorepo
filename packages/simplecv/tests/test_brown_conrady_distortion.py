@@ -10,7 +10,11 @@ from hypothesis import strategies as st
 from hypothesis.strategies import DrawFn, composite
 
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.sensors.camera.brown_conrady import project_brown_conrady_diagonal, project_brown_conrady_grid
+from simplecv.sensors.camera.brown_conrady import (
+    project_brown_conrady,
+    project_brown_conrady_diagonal,
+    project_brown_conrady_grid,
+)
 
 
 @composite
@@ -199,3 +203,21 @@ def test_brown_conrady_diagonal_matches_opencv_with_shared_distortion() -> None:
         uv_cv[frame_idx] = uv_flat.reshape(xyz_world.shape[1], 2)
 
     np.testing.assert_allclose(uv_bc, uv_cv, rtol=1e-9, atol=1e-9)
+
+
+def test_project_brown_conrady_matches_opencv_rational_and_tilt() -> None:
+    """Pure-NumPy project_brown_conrady matches cv2.projectPoints across rational, prism and tilt terms."""
+    rng = np.random.default_rng(7)
+    pts = rng.uniform(-0.8, 0.8, (200, 3)).astype(np.float64)
+    pts[:, 2] = rng.uniform(0.5, 4.0, 200)
+    K = np.array([[910.0, 0.0, 640.0], [0.0, 905.0, 360.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    for coeffs in (
+        np.array([0.12, -0.25, 0.001, -0.002, 0.08, 0.05, -0.1, 0.03], dtype=np.float64),
+        np.array([0.1, -0.2, 0.001, -0.001, 0.05, 0.04, -0.08, 0.02, 0.002, -0.001, 0.003, -0.002, 0.01, -0.015], dtype=np.float64),
+    ):
+        ref = cv2.projectPoints(pts, np.zeros(3), np.zeros(3), K, coeffs)[0].reshape(-1, 2)
+        got = project_brown_conrady(pts, K, BrownConradyDistortion(*(float(x) for x in coeffs)))
+        np.testing.assert_allclose(got, ref, rtol=0.0, atol=1e-10)
+    # Behind-camera and non-finite points stay NaN.
+    bad = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, 0.0], [np.nan, 0.0, 1.0], [0.0, np.inf, 1.0]], dtype=np.float64)
+    assert np.isnan(project_brown_conrady(bad, K, BrownConradyDistortion(0.1, -0.1, 0.0, 0.0, 0.0))).all()
