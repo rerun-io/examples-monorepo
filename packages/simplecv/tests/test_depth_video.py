@@ -54,11 +54,20 @@ def test_metres_are_codes_over_meter_and_no_depth_stays_zero() -> None:
     np.testing.assert_allclose(metres, [[[0.0, 0.036], [3.0, 6.138]]], rtol=1e-6)
 
 
-def _write_depth_rrd(path: Path, entity: str, samples: list[bytes], times_ns: Int64[ndarray, "n"], meter: float | None) -> None:
+def _write_depth_rrd(
+    path: Path,
+    entity: str,
+    samples: list[bytes],
+    times_ns: Int64[ndarray, "n"],
+    meter: float | None,
+    frame_indices: Int64[ndarray, "n"] | None = None,
+) -> None:
     """The descriptors dataforge's ``log_depth_video`` writes, in two chunks logged out of time order."""
 
     def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponentBatch:
-        return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype="rerun.archetypes.DepthVideoStream", component_type=batch.component_type()))
+        return batch.described(
+            rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype="rerun.archetypes.DepthVideoStream", component_type=batch.component_type())
+        )
 
     with rr.RecordingStream("depth-video-test", recording_id="depth") as rec:
         rec.save(path)
@@ -68,23 +77,29 @@ def _write_depth_rrd(path: Path, entity: str, samples: list[bytes], times_ns: In
         rec.log(entity, static, static=True)
         half: int = len(samples) // 2
         for rows in (slice(half, None), slice(0, half)):
+            indexes: list[rr.TimeColumn] = [rr.TimeColumn("video_time", duration=times_ns[rows].astype("timedelta64[ns]"))]
+            if frame_indices is not None:
+                indexes.append(rr.TimeColumn("frame_index", sequence=frame_indices[rows]))
             rec.send_columns(
                 entity,
-                indexes=[rr.TimeColumn("video_time", duration=times_ns[rows].astype("timedelta64[ns]"))],
+                indexes=indexes,
                 columns=[described(rr.components.VideoSampleBatch(samples[rows]), "sample").partition()],
             )
 
 
-def test_an_rrd_stream_reads_back_in_time_order_with_its_meter(tmp_path: Path) -> None:
+def test_an_rrd_stream_reads_back_in_time_order_with_its_meter_and_frame_indices(tmp_path: Path) -> None:
     codes: UInt16[ndarray, "n h w"] = _codes()
     samples: list[bytes] = [sample for sample, _ in encode_depth_av1(codes, GOP)]
     times_ns: Int64[ndarray, "n"] = 1_000_000 + 16_666_667 * np.arange(len(samples), dtype=np.int64)
+    frame_indices: Int64[ndarray, "n"] = 40 + 2 * np.arange(len(samples), dtype=np.int64)
     path: Path = tmp_path / "depth.rrd"
-    _write_depth_rrd(path, "/world/cam/depth", samples, times_ns, meter=1000.0 / 6.0)
+    _write_depth_rrd(path, "/world/cam/depth", samples, times_ns, meter=1000.0 / 6.0, frame_indices=frame_indices)
 
     video: DepthVideo = read_depth_video(path, "/world/cam/depth")
 
     np.testing.assert_array_equal(video.times_ns, times_ns)
+    assert video.frame_indices is not None
+    np.testing.assert_array_equal(video.frame_indices, frame_indices)
     assert video.meter == pytest.approx(1000.0 / 6.0)
     np.testing.assert_array_equal(np.stack(list(iter_depth_codes(video.samples))), codes)
 
@@ -160,7 +175,8 @@ def test_a_stream_without_meter_takes_the_viewer_default_of_millimetre_codes(tmp
     path: Path = tmp_path / "depth.rrd"
     _write_depth_rrd(path, "depth", samples, np.arange(3, dtype=np.int64), meter=None)
 
-    assert read_depth_video(path, "/depth").meter == 1000.0
+    video: DepthVideo = read_depth_video(path, "/depth")
+    assert video.meter == 1000.0 and video.frame_indices is None
 
 
 def test_an_entity_without_depth_video_is_an_error(tmp_path: Path) -> None:

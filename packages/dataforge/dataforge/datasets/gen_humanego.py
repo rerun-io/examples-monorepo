@@ -36,6 +36,7 @@ from dataforge.datasets.gen_humanego_depth import (
     DEPTH_TOPICS,
     DepthInfo,
     depth_path,
+    pinhole_depth_path,
     write_depth_layer,
     write_depth_pinhole_layer,
 )
@@ -140,10 +141,9 @@ class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
     path_sources: ClassVar[tuple[str, ...]] = (VIO_RUN_SOURCE,)
     """The pose layer's VIO path (``write_trajectory``); the card excludes it."""
 
-    final_per_raw: ClassVar[float] = 0.93
-    """Measured 2026-12-01 on the smoke run (``dataforge-rrd/smoke/gen-humanego/timing/convert.jsonl``): 2 episodes,
-    1.646 GB of MCAP (92 MB and 1.55 GB, the smallest and the median of 44,632) -> 1.530 GB over the 7 convert layers
-    (0.89 and 0.93). The 2026-11-07 scratch run (4 episodes, converter 347c6208) wrote 1.7x: its depth layer was ~2.7x larger."""
+    final_per_raw: ClassVar[float] = 0.56
+    """0.93 measured 2026-12-01 on the smoke run (2 episodes, 1.646 GB of MCAP -> 1.530 GB over the 7 convert layers),
+    times 0.60 for the AV1 depth layers: the 2026-12-09 smoke pair wrote 0.622 GB with PNG depth and 0.373 GB with AV1."""
 
     repo_id: ClassVar[str] = REPO_ID
     with_body: ClassVar[bool] = False
@@ -179,6 +179,10 @@ class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
 
     def pose_writer(self, file: EpisodeFile, episode: Episode, track: PoseTrack) -> Callable[[rr.RecordingStream], None]:
         return partial(write_humanego_pose_layer, file=file, episode=episode, track=track)
+
+    card_exclusions: ClassVar[tuple[str, ...]] = (f"- {pinhole_depth_path()}",)
+    """The depth cloud stays out of the card: a card decodes each AV1 depth frame on the CPU (8.9 ms on the Spark, card grid
+    37 -> 28 FPS); the segment view keeps it."""
 
     def world_contents(self) -> list[str]:
         """The shared 3D scene with the pinhole-resampled depth, without the fisheye depth image a ``Pinhole`` would bend."""

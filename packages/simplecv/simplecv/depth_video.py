@@ -30,7 +30,7 @@ import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Float32, Int64, UInt8, UInt16
+from jaxtyping import Bool, Float, Float32, Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetSelection
 from rerun.chunk import RrdReader
@@ -54,6 +54,9 @@ DEPTH_GOP: int = 10
 """Keyframe interval of the depth videos: a seek decodes at most 10 frames."""
 DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
 """Depth frames per chunk: 20 whole GOPs (about 2 MB for HO-Cap, the size of a colour video's chunks)."""
+DEPTH_ENCODE_FRAMES: int = 5 * DEPTH_CHUNK_FRAMES
+"""Depth frames per NVENC encode, whole chunks: each encode starts a session (0.55 s on the Spark; one 1,495-frame Gen-HumanEgo
+encode took 1.3 s, eight of 200 frames 5.5 s), and 1,000 frames of 512x416 codes take 426 MB."""
 DEPTH_NVENC_PRESET: str = "p4"
 """AV1 NVENC preset for 10-bit ``DepthVideoStream`` encodes.
 
@@ -73,6 +76,8 @@ class DepthVideo:
     """One AV1 temporal unit per frame; decode with :func:`iter_depth_codes`."""
     meter: float
     """Codes per metre."""
+    frame_indices: Int64[ndarray, "n"] | None = None
+    """Each sample's ``frame_index``, in the order of ``times_ns``; None when a sample has none."""
 
 
 def luma_codes(frame: av.VideoFrame) -> UInt16[ndarray, "h w"]:
@@ -149,6 +154,31 @@ def codes_from_millimetres(depth_mm: UInt16[ndarray, "*batch h w"], meter: float
     near points): it saturates, so a reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX / meter``" (6.138 m at 6 mm per
     code), never as that depth."""
     codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(meter), depth_mm)
+    return codes
+
+
+def codes_from_meters(depth_m: Float[ndarray, "*batch h w"], meter: float) -> UInt16[ndarray, "*batch h w"]:
+    """Float metres as the depth-video codes of a stream with ``meter`` codes per metre (``code = round(depth_m * meter)``), one
+    rounding; NaN and non-positive depth become 0, "no depth", and depth beyond the last code saturates at ``CODE_MAX``
+    (:func:`codes_from_millimetres`), however far."""
+    metres: Float64[ndarray, "*batch h w"] = depth_m.astype(np.float64)
+    valid: Bool[ndarray, "*batch h w"] = np.isfinite(metres) & (metres > 0)
+    codes: UInt16[ndarray, "*batch h w"] = np.where(valid, np.minimum(np.rint(np.where(valid, metres, 0.0) * meter), CODE_MAX), 0).astype(np.uint16)
+    return codes
+
+
+@functools.cache
+def _unit_code_lut(units_per_meter: float, meter: float) -> UInt16[ndarray, "65536"]:
+    """Every uint16 sensor value's code, for a sensor of ``units_per_meter`` and a stream of ``meter`` codes per metre."""
+    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / (units_per_meter / meter)), CODE_MAX).astype(np.uint16)
+    lut.flags.writeable = False
+    return lut
+
+
+def codes_from_units(depth: UInt16[ndarray, "*batch h w"], *, units_per_meter: float, meter: float) -> UInt16[ndarray, "*batch h w"]:
+    """uint16 sensor depth of ``units_per_meter`` units per metre (TUM's ``depth_factor`` 5000) as the codes of a stream with
+    ``meter`` codes per metre, rounded, saturating at ``CODE_MAX`` as :func:`codes_from_millimetres` does."""
+    codes: UInt16[ndarray, "*batch h w"] = np.take(_unit_code_lut(units_per_meter, meter), depth)
     return codes
 
 
@@ -237,6 +267,7 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
     """
     entity_path: str = f"/{entity.strip('/')}"
     times: list[pa.Array] = []
+    frames: list[pa.Array | None] = []
     samples: list[UInt8[ndarray, "n_bytes"]] = []
     meter: float = DEFAULT_METER
     for chunk in RrdReader(path).stream().filter(content=entity_path, components=[SAMPLE, METER]).to_chunks():
@@ -246,12 +277,18 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
                 meter = float(batch.column(METER).flatten()[0].as_py())
         elif SAMPLE in batch.schema.names and timeline in batch.schema.names:
             times.append(batch.column(timeline))
+            frames.append(batch.column("frame_index") if "frame_index" in batch.schema.names else None)
             samples += packet_views(pa.chunked_array([batch.column(SAMPLE)]))
     if not samples:
         raise ValueError(f"{path}: no {SAMPLE} on {entity_path} along {timeline}")
     times_ns: Int64[ndarray, "n"] = np.concatenate([column.cast(pa.int64()).to_numpy() for column in times])
     order: Int64[ndarray, "n"] = np.argsort(times_ns, kind="stable")
-    return DepthVideo(times_ns=times_ns[order], samples=[samples[index] for index in order], meter=meter)
+    frame_indices: Int64[ndarray, "n"] | None = (
+        None
+        if any(column is None for column in frames)
+        else np.concatenate([column.cast(pa.int64()).to_numpy() for column in frames if column is not None])[order]
+    )
+    return DepthVideo(times_ns=times_ns[order], samples=[samples[index] for index in order], meter=meter, frame_indices=frame_indices)
 
 
 def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponentBatch:
@@ -259,12 +296,14 @@ def described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedComponen
     return batch.described(rr.ComponentDescriptor(f"DepthVideoStream:{field}", archetype=ARCHETYPE, component_type=batch.component_type()))
 
 
-def static_components(*, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None) -> list[rr.DescribedComponentBatch]:
-    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud and the colormap's range
-    in codes; logged once, static.
+def static_components(
+    *, meter: float, color_reference: str | None, depth_range: tuple[float, float] | None = None, point_fill_ratio: float | None = None
+) -> list[rr.DescribedComponentBatch]:
+    """Codec (AV1), codes per metre and, if set, the colour video whose frames colour the 3D cloud, the colormap's range
+    in codes and the 3D points' fill ratio; logged once, static.
 
     The viewer's fallbacks cover the rest: the depth colormap, the full code range (without ``depth_range``), fill ratio 1
-    and nearest filtering.
+    (without ``point_fill_ratio``) and nearest filtering.
     """
     batches: list[rr.DescribedComponentBatch] = [
         described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec"),
@@ -274,6 +313,8 @@ def static_components(*, meter: float, color_reference: str | None, depth_range:
         batches.append(described(rr.components.EntityPathBatch([color_reference]), "color_reference"))
     if depth_range is not None:
         batches.append(described(rr.components.ValueRangeBatch([list(depth_range)]), "depth_range"))
+    if point_fill_ratio is not None:
+        batches.append(described(rr.components.FillRatioBatch([point_fill_ratio]), "point_fill_ratio"))
     return batches
 
 
@@ -288,13 +329,15 @@ def log_depth_video(
     color_reference: str | None,
     chunk_frames: int = DEPTH_CHUNK_FRAMES,
     depth_range: tuple[float, float] | None = None,
+    point_fill_ratio: float | None = None,
     with_static: bool = True,
 ) -> None:
     """The static components and one AV1 sample per frame with its keyframe marker, on ``video_time`` (and ``frame_index``
     when ``frame_indices`` is given), ``chunk_frames`` per chunk.
 
     ``with_static=False`` leaves out the static components, for a writer that logs one stream in several calls and logged
-    them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale.
+    them with the first. ``depth_range`` fixes the colormap's range, in codes, for a dataset whose colours must match an earlier fixed scale;
+    ``point_fill_ratio`` shrinks the 3D points (1 fills the gaps).
     The samples carry codes from :func:`codes_from_millimetres` at the same ``meter``: depth beyond ``CODE_MAX / meter`` is saturated at the top code.
 
     A chunk is what the catalog serves and the viewer fetches whole, so a frame should not cost the whole stream. Make
@@ -314,7 +357,12 @@ def log_depth_video(
     if color_reference is not None and not color_reference:
         raise ValueError(f"{entity}: color_reference must name an entity (got an empty path)")
     if with_static:
-        rr.log(entity, static_components(meter=meter, color_reference=color_reference, depth_range=depth_range), static=True, recording=recording)
+        rr.log(
+            entity,
+            static_components(meter=meter, color_reference=color_reference, depth_range=depth_range, point_fill_ratio=point_fill_ratio),
+            static=True,
+            recording=recording,
+        )
     keyframes: list[bool] = [detect_gop_start(sample, rr.components.VideoCodec.AV1) for sample in samples]
     for start in range(0, len(samples), chunk_frames):
         rows: slice = slice(start, start + chunk_frames)

@@ -1,4 +1,4 @@
-"""Gen-HumanEgo ``depth`` layer: GenRobot's Ego-Depth on camera2, decoded from its PredZ codec into millimetre PNGs.
+"""Gen-HumanEgo ``depth`` layer: GenRobot's Ego-Depth on camera2, decoded from its PredZ codec into a 10-bit AV1 depth video.
 
 ``/robot0/sensor/camera2/depth`` ships one ``foxglove.CompressedImage`` per reference frame whose ``format`` is
 ``predz_i_zstd;dtype=float16``. ``/robot0/sensor/camera2/depth_info`` (one message) gives its size (512x416),
@@ -9,42 +9,51 @@ against the prediction ``left + up - up_left`` (zero outside the image). That pr
 sum, so a frame decodes with two ``cumsum`` calls. Values are metres along the optical axis (z-depth: the
 datakit point cloud scales each double-sphere ray by ``depth / ray_z``); the fisheye border ships as NaN.
 
-Each frame is stored as an ``EncodedDepthImage``: uint16 millimetres in a 16-bit PNG, 0 for no depth. float16
-itself resolves only 0.24 mm at the 0.46 m median depth and 0.5 mm at 1 m, so rounding to 1 mm adds at most
-0.5 mm, and a frame takes a third of the bytes. PNG and RVL tie on size (RVL 1.2 % smaller over three episodes)
-and decode cost; PNG reads in any image library (``docs/gen-humanego.md``).
+The frames are a ``DepthVideoStream`` (``simplecv.depth_video``), dataforge's one depth encoding: codes of
+``MM_PER_CODE`` mm, 0 for no depth, depth beyond the last code saturated, 10-bit AV1 at ``DEPTH_QP``.
 
 The depth image gets its own camera node, ``cam_06`` (``kind = "depth"``): it has its own lens and size, at
 camera2's pose (the shipped depth is a resampling of camera2, ``frame_id = camera2_depth_predz``).
 
-A 3D view back-projects a ``DepthImage`` through a plain ``Pinhole``, which would bend this fisheye depth. The
+A 3D view back-projects depth through a plain ``Pinhole``, which would bend this fisheye depth. The
 ``depth_pinhole`` layer therefore resamples each frame onto an ideal pinhole grid (``PINHOLE_GRID``) on node
-``cam_07``: every grid pixel takes the depth of the double-sphere pixel its ray passes through. A point's z is
-the same under either lens model, so the values stay exact; only the pixel grid changes. It is derived from
-the depth layer alone, so it never needs the MCAP.
+``cam_07``: every grid pixel takes the code of the double-sphere pixel its ray passes through. A point's z is
+the same under either lens model, so only the pixel grid changes; the resampled codes are encoded again. It is
+derived from the depth layer alone, so it never needs the MCAP.
 """
 
 from __future__ import annotations
 
 import struct
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-import rerun.chunk as rrc
-from depth_png import decode as decode_png
-from depth_png import encode as encode_png
-from jaxtyping import Float64, Int32, Int64, UInt8, UInt16
+from jaxtyping import Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from serde import serde
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
+from simplecv.depth_video import (
+    DEPTH_CHUNK_FRAMES,
+    DEPTH_ENCODE_FRAMES,
+    DEPTH_GOP,
+    DEPTH_QP,
+    DepthVideo,
+    codes_from_meters,
+    encode_depth_av1,
+    iter_depth_codes,
+    log_depth_video,
+    read_depth_video,
+)
 
 from dataforge import paths, schema
-from dataforge.das_ego.layers import RIG, Retimer, shipped_counts
-from dataforge.das_ego.source import REFERENCE_CAMERA, CameraCalibration, DoubleSphere, EpisodeClock, EpisodeFile, rig_T_cam
-from dataforge.logging_toolkit import ChunkBatcher, log_camera_node
+from dataforge.das_ego.layers import RIG, shipped_counts
+from dataforge.das_ego.source import REFERENCE_CAMERA, CameraCalibration, DoubleSphere, EpisodeClock, EpisodeFile, rig_T_cam, topic_rows
+from dataforge.logging_toolkit import log_camera_node
 
 DEPTH_LAYER: str = paths.DEPTH_LAYER
 """Metric Ego-Depth of camera2, one image per reference frame (dataforge's shared depth layer name)."""
@@ -71,9 +80,16 @@ IMAGE_PLANE_DISTANCE_M: float = 0.05
 ZSTD_MAGIC: bytes = b"\x28\xb5\x2f\xfd"
 """Start of every zstd frame."""
 UNITS_PER_METRE: float = 1000.0
-"""Stored depth unit: millimetres, the ``meter`` of every depth image."""
-PNG_LEVEL: int = 4
-"""zlib level of ``depth_png`` (packages/depth-png, "up" row filter on every row): 2.9 ms a fisheye frame, a few percent larger than level 6 with adaptive filters (20 ms)."""
+"""Millimetres per metre: ``MM_PER_CODE`` is in millimetres."""
+MM_PER_CODE: float = 4.0
+"""Millimetres per depth-video code: codes reach 4.092 m."""
+DEPTH_METER: float = UNITS_PER_METRE / MM_PER_CODE
+"""Codes per metre (``DepthVideoStream:meter``)."""
+DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 2.0 * DEPTH_METER)
+"""Colormap range of both depth streams, in codes: 0-2 m, where the hands and the table are (the smoke episodes reach p99.9
+1.63 m). Without it the view spans all 1,023 codes (4.09 m) and near depth is one flat blue."""
+DECODE_THREADS: int = 8
+"""PredZ-decoding threads (zstd and numpy release the GIL)."""
 
 
 @serde
@@ -155,71 +171,15 @@ def decode_predz(frame: bytes, *, height: int, width: int) -> UInt8[ndarray, "n"
     return bits.reshape(-1).view(np.uint8)
 
 
-def millimetres(depth: ndarray) -> ndarray:
-    """float16 metres as uint16 millimetres, rounded; NaN and non-positive depth become 0, "no depth".
-
-    Raises:
-        ValueError: A depth is beyond the 65.535 m a uint16 millimetre holds.
-    """
-    metres: ndarray = depth.astype(np.float32)
-    valid = np.isfinite(metres) & (metres > 0)
-    if np.any(metres[valid] * UNITS_PER_METRE > np.iinfo(np.uint16).max):
-        raise ValueError(f"a depth of {metres[valid].max():.1f} m does not fit a uint16 millimetre")
-    return np.where(valid, np.rint(metres * UNITS_PER_METRE), 0).astype(np.uint16)
-
-
-def depth_png(mm: UInt16[ndarray, "h w"]) -> bytes:
-    """One millimetre image as a 16-bit greyscale PNG."""
-    return encode_png(mm, level=PNG_LEVEL)
-
-
-def decode_depth_png(blob: bytes) -> UInt16[ndarray, "h w"]:
-    """A stored depth frame back as uint16 millimetres, whichever encoder wrote it (the subset's frames are OpenCV's).
-
-    Raises:
-        ValueError: The blob is not a 16-bit greyscale PNG.
-    """
-    image: ndarray = decode_png(blob)
-    if image.dtype != np.uint16:
-        raise ValueError(f"not a 16-bit greyscale PNG: decodes to {image.dtype}")
-    return image
-
-
-def png_blobs(images: list[bytes]) -> pa.ListArray:
-    """Encoded frames as an ``EncodedDepthImage:blob`` column."""
-    offsets: Int32[ndarray, "r"] = np.concatenate([[0], np.cumsum([len(image) for image in images])]).astype(np.int32)
-    return pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.frombuffer(b"".join(images), dtype=np.uint8)))
-
-
-def depth_blobs(frames: pa.BinaryArray, *, height: int, width: int) -> pa.ListArray:
-    """Each shipped PredZ frame as a millimetre PNG; the NaN border becomes 0, "no depth"."""
-    return png_blobs(
-        [depth_png(millimetres(decode_predz(frame, height=height, width=width).view(np.float16).reshape(height, width))) for frame in frames.to_pylist()]
-    )
-
-
-def log_depth_image(recording: rr.RecordingStream, entity: str, *, point_fill_ratio: float | None = None) -> None:
-    """The static half of a depth entity: PNG, millimetres, turbo."""
-    rr.log(
-        entity,
-        rr.EncodedDepthImage.from_fields(
-            media_type=rr.components.MediaType.PNG, meter=UNITS_PER_METRE, colormap="turbo", point_fill_ratio=point_fill_ratio
-        ),
-        static=True,
-        recording=recording,
-    )
+def depth_codes(frame: bytes, info: DepthInfo) -> UInt16[ndarray, "h w"]:
+    """One shipped PredZ frame as depth-video codes; the NaN border becomes 0, "no depth"."""
+    metres: ndarray = decode_predz(frame, height=info.height, width=info.width).view(np.float16).reshape(info.height, info.width)
+    return codes_from_meters(metres, DEPTH_METER)
 
 
 def depth_path() -> str:
     """``/world/rig_00/cam_06/pinhole/depth``."""
     return schema.depth_path(RIG, DEPTH_CAM)
-
-
-def depth_lens(info: DepthInfo) -> rrc.DeriveLens:
-    """PredZ frames as millimetre PNGs; the media type and the unit are static."""
-    return rrc.DeriveLens("foxglove.CompressedImage:message", output_entity=depth_path()).to_component(
-        rr.EncodedDepthImage.descriptor_blob(), rrc.Selector(".data").pipe(lambda data: depth_blobs(data, height=info.height, width=info.width)), cast_to="auto"
-    )
 
 
 def depth_camera(info: DepthInfo, calibration: CameraCalibration) -> PinholeParameters:
@@ -235,7 +195,7 @@ def depth_camera(info: DepthInfo, calibration: CameraCalibration) -> PinholePara
 
 
 def log_depth_node(recording: rr.RecordingStream, *, calibration: CameraCalibration, info: DepthInfo) -> None:
-    """The static part of the ``depth`` layer: camera node ``cam_06``, its double-sphere coefficients, the depth image's encoding."""
+    """The static part of the ``depth`` layer: camera node ``cam_06`` and its double-sphere coefficients."""
     log_camera_node(
         recording, RIG, DEPTH_CAM, depth_camera(info, calibration),
         name="camera2_depth", kind="depth", image_plane_distance=IMAGE_PLANE_DISTANCE_M, camera_model="ds",
@@ -246,7 +206,6 @@ def log_depth_node(recording: rr.RecordingStream, *, calibration: CameraCalibrat
         static=True,
         recording=recording,
     )
-    log_depth_image(recording, depth_path())
 
 
 def send_depth_property(recording: rr.RecordingStream, *, info: DepthInfo, frames: int) -> None:
@@ -257,32 +216,50 @@ def send_depth_property(recording: rr.RecordingStream, *, info: DepthInfo, frame
             source_topic=pa.array([DEPTH_TOPIC], type=pa.string()),
             codec=pa.array([info.codec], type=pa.string()),
             num_frames=pa.array([frames], type=pa.int64()),
-            value=pa.array(["z-depth in millimetres along camera2's optical axis, uint16 PNG; 0 is no depth (the shipped NaN border)"], type=pa.string()),
+            value=pa.array(
+                [f"z-depth along camera2's optical axis, {MM_PER_CODE:g} mm per code; 0 is no depth (the shipped NaN border)"], type=pa.string()
+            ),
         ),
     )
 
 
 def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: EpisodeClock, calibration: CameraCalibration, info: DepthInfo) -> int:
-    """The ``depth`` layer: the depth camera node and one millimetre PNG per shipped frame, on the episode clock.
+    """The ``depth`` layer: the depth camera node and the shipped frames as a depth video on the episode clock, encoded
+    ``DEPTH_ENCODE_FRAMES`` at a time so memory stays at two batches of codes.
 
     Returns:
         Depth frames written.
 
     Raises:
-        ValueError: The written frames differ from the MCAP's message count or from ``depth_info.count``.
+        ValueError: The MCAP's depth messages differ from its message count or from ``depth_info.count``.
     """
-    log_depth_node(recording, calibration=calibration, info=info)
-    retimer: Retimer = Retimer(clock, native_rate=frozenset())
-    batcher: ChunkBatcher = ChunkBatcher()
-    stream: rrc.LazyChunkStream = EpisodeFile(mcap).stream([DEPTH_TOPIC]).flat_map(retimer).lenses(depth_lens(info)).flat_map(batcher)
-    recording.send_chunks(stream)
-    recording.send_chunks(batcher.flush())
-    written: int = retimer.rows[DEPTH_TOPIC]
+    stamps, messages = topic_rows(EpisodeFile(mcap), DEPTH_TOPIC)
     shipped: int = shipped_counts(mcap).get(DEPTH_TOPIC, 0)
-    if written != shipped or written != info.count:
-        raise ValueError(f"{mcap}: wrote {written} depth frames, the MCAP holds {shipped} and depth_info counts {info.count}")
-    send_depth_property(recording, info=info, frames=written)
-    return written
+    if len(stamps) != shipped or len(stamps) != info.count:
+        raise ValueError(f"{mcap}: read {len(stamps)} depth frames, the MCAP holds {shipped} and depth_info counts {info.count}")
+    log_depth_node(recording, calibration=calibration, info=info)
+    frames: list[bytes] = messages.field("data").to_pylist()
+    times_ns: Int64[ndarray, "n"] = clock.video_time_ns(stamps)
+    frame_indices: Int64[ndarray, "n"] = clock.frame_indices(stamps)
+
+    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
+        log_depth_video(
+            recording, depth_path(), encoded.result(), times_ns=times_ns[rows], frame_indices=frame_indices[rows],
+            meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
+        )  # fmt: skip
+
+    pending: tuple[slice, Future[list[bytes]]] | None = None
+    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=1) as encoder:
+        for start in range(0, len(frames), DEPTH_ENCODE_FRAMES):  # a batch decodes while the last one encodes
+            rows: slice = slice(start, start + DEPTH_ENCODE_FRAMES)
+            codes: list[UInt16[ndarray, "h w"]] = list(pool.map(lambda frame: depth_codes(frame, info), frames[rows]))
+            if pending is not None:
+                send(*pending)
+            pending = (rows, encoder.submit(encode_depth_av1, codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()))
+        if pending is not None:
+            send(*pending)
+    send_depth_property(recording, info=info, frames=len(frames))
+    return len(frames)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +300,7 @@ def pinhole_lookup(lens: DoubleSphere, grid: PinholeGrid, *, source_width: int, 
 def resample_depth(depth: ndarray, rows: Int64[ndarray, "h w"], cols: Int64[ndarray, "h w"]) -> ndarray:
     """A depth image on the lookup's grid, same dtype; 0 (no depth) where the grid pixel has no source pixel.
 
-    Nearest-pixel resampling only picks values, so it commutes with ``millimetres``: the pinhole layer is quantised once.
+    Nearest-pixel resampling only picks values, so it never blends a hole (0) into a depth.
     """
     out: ndarray = np.zeros(rows.shape, dtype=depth.dtype)
     found = rows >= 0
@@ -339,7 +316,7 @@ def pinhole_depth_path() -> str:
 def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *, calibration: CameraCalibration, info: DepthInfo) -> None:
     """The ``depth_pinhole`` layer: the depth layer's frames resampled onto ``PINHOLE_GRID`` at camera2's pose, read from its rrd."""
     grid: PinholeGrid = PINHOLE_GRID
-    rows, cols = pinhole_lookup(DoubleSphere.from_coefficients(info.coefficients), grid, source_width=info.width, source_height=info.height)
+    grid_rows, grid_cols = pinhole_lookup(DoubleSphere.from_coefficients(info.coefficients), grid, source_width=info.width, source_height=info.height)
     transform: Float64[ndarray, "4 4"] = rig_T_cam(calibration.T_b_c)
     camera: PinholeParameters = PinholeParameters(
         name="camera2_depth_pinhole",
@@ -349,27 +326,32 @@ def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *,
         ),
     )
     log_camera_node(
-        recording, RIG, PINHOLE_CAM, camera, name="camera2_depth_pinhole", kind="depth", image_plane_distance=IMAGE_PLANE_DISTANCE_M, camera_model="pinhole"
+        recording,
+        RIG,
+        PINHOLE_CAM,
+        camera,
+        name="camera2_depth_pinhole",
+        kind="depth",
+        image_plane_distance=IMAGE_PLANE_DISTANCE_M,
+        camera_model="pinhole",
     )
-    log_depth_image(recording, pinhole_depth_path(), point_fill_ratio=0.35)  # sparse enough to see the hand meshes inside the cloud
-
-    def resample(blobs: pa.ListArray) -> pa.ListArray:
-        """Every frame of a chunk: decode the millimetre PNG, pick the grid's pixels, encode again."""
-        images: list[bytes] = []
-        for blob in blobs.to_pylist():
-            depth: UInt16[ndarray, "h w"] = decode_depth_png(bytes(blob))
+    video: DepthVideo = read_depth_video(depth_rrd, depth_path())
+    if video.frame_indices is None:
+        raise ValueError(f"{depth_rrd}: the depth video has no frame_index")
+    frame_indices: Int64[ndarray, "n"] = video.frame_indices
+    for batch, depths in enumerate(batched(iter_depth_codes(video.samples), DEPTH_ENCODE_FRAMES)):  # memory: one batch, not the episode
+        resampled: list[UInt16[ndarray, "gh gw"]] = []
+        for depth in depths:
             if depth.shape != (info.height, info.width):
                 raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
-            images.append(depth_png(resample_depth(depth, rows, cols)))
-        return png_blobs(images)
-
-    lens: rrc.DeriveLens = rrc.DeriveLens("EncodedDepthImage:blob", output_entity=pinhole_depth_path()).to_component(
-        rr.EncodedDepthImage.descriptor_blob(), rrc.Selector(".").pipe(resample), cast_to="auto"
-    )
-    batcher: ChunkBatcher = ChunkBatcher()
-    stream: rrc.LazyChunkStream = rrc.RrdReader(depth_rrd).store().stream().filter(content=depth_path()).drop(is_static=True).lenses(lens).flat_map(batcher)
-    recording.send_chunks(stream)
-    recording.send_chunks(batcher.flush())
+            resampled.append(resample_depth(depth, grid_rows, grid_cols))
+        rows: slice = slice(batch * DEPTH_ENCODE_FRAMES, batch * DEPTH_ENCODE_FRAMES + len(resampled))
+        log_depth_video(
+            recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
+            times_ns=video.times_ns[rows], frame_indices=frame_indices[rows], meter=video.meter, color_reference=None,
+            chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
+            with_static=batch == 0,
+        )  # fmt: skip
     recording.send_property(
         DEPTH_PINHOLE_LAYER,
         rr.AnyValues(

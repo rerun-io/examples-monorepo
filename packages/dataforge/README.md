@@ -379,7 +379,7 @@ pixi run -e dataforge --frozen dataforge-register --tier 1000gb gen-humanego   #
 | Layer | Contents |
 | --- | --- |
 | `base` | As Gen-HumanWholeBody: six H.264 fisheye streams, double-sphere calibration, VIO `world_T_rig`, IMU, `/frames`, task |
-| `depth` | camera2's Ego-Depth (512x416), decoded from GenRobot's PredZ float16 and stored as millimetre PNGs (`EncodedDepthImage`), on its own `cam_06` node |
+| `depth` | camera2's Ego-Depth (512x416), decoded from GenRobot's PredZ float16 and stored as a 10-bit AV1 `DepthVideoStream`, on its own `cam_06` node |
 | `depth_pinhole` | The same depth resampled onto a 120-degree pinhole grid (`cam_07`), which the 3D view back-projects correctly |
 | `pose` | COCO-133 hand slots, wrists, MANO parameters, shipped flags and detector scores, the VIO path |
 | `actions` | Coarse and fine `StateChange` tracks |
@@ -472,9 +472,9 @@ pixi run -e dataforge --frozen dataforge-register vslam-lab --benchmark rgbdtum
 
 One sequence is up to three layers under `vslam-lab-<benchmark>__<sequence>`:
 `base` (one AV1 video per camera at its pinhole, `rig_T_cam` = the yaml's
-`T_BS`; depth as `rr.EncodedDepthImage`, the sensor's own 16-bit PNGs with
-`meter` = `depth_factor`, on the RGB camera's pinhole, to which it is
-registered; the IMU), `gt` (world_T_body on
+`T_BS`; depth as a 10-bit AV1 `DepthVideoStream` of 6 mm codes, from the
+sensor's 16-bit PNGs over `depth_factor`, on the RGB camera's pinhole, to which it is
+registered, coloured by its video; the IMU), `gt` (world_T_body on
 `rig_00`, its path and trail, the root `ViewCoordinates`) and, where
 `calibration.yaml` carries an IMU noise model, `sensor_metadata` (simplecv's
 `ImuCalibration` on the IMU node). The rig frame is VSLAM-LAB's body frame,
@@ -763,7 +763,7 @@ is a nominal-rate fiction for such a file.
 | `egoexo4d` | one Ego-Exo4D take with an Ego-Exo4D-HM fit; take files fetched on demand (licence keys) and deleted after base | **four** rrds: `base` with the localized GoPros (KB4, 1080p AV1), the Aria RGB/SLAM/eye cameras and its trajectory; `body_pose` (SMPL-H parameters, COCO-133 keypoints), `body_mesh` (SMPL-H, 10 Hz), `projections`; see [docs/egoexo4d.md](docs/egoexo4d.md) |
 | `mamma` | one MAMMA sequence of the `--family` (eval, markerless-dance, markerless-multiple-people, markerless-iphones; syn and syn-bedlam: the MammaSyn renders and BEDLAM clips from their WebDataset shards), read in place from the release | **four to six** rrds: `base` with every camera (AV1, videos above 3.2 MP at half size, the Vicon radial lens as data); `body_pose` (SMPL-X parameters and COCO-133 keypoints per person, tagged `mosh_gt`, `mamma_pred` or `synthetic_gt`), `body_mesh` (SMPL-X, 10 Hz; syn: every 6 Hz frame), `projections` (through the Vicon lens; syn: pinhole); eval and syn add `masks` (palette PNGs at a quarter size) and, on Extra, `markers`; see [docs/mamma.md](docs/mamma.md) and [docs/mamma-syn.md](docs/mamma-syn.md) |
 | `harmony4d` | one Harmony4D sequence, read in place from its release zip (one zip per scene and split, fetched from the Hub) | **four** rrds: `base` with ~20 GoPros (OPENCV_FISHEYE, 4K JPEG frames as 1080p AV1) and, when worn, both Aria glasses' rgb/slam cameras (upright) and per-frame poses; `body_pose` (SMPL parameters, SMPL-45 joints, COCO-17 keypoints in COCO-133 per person), `body_mesh` (shipped SMPL vertices, 10 Hz), `projections` (through each full lens, plus the shipped boxes); see [docs/harmony4d.md](docs/harmony4d.md) |
-| `vslam-lab` | one VSLAM-LAB benchmark sequence, read from a local VSLAM-LAB tree | up to **three** rrds: `base` with one AV1 video per camera, depth as the sensor's 16-bit PNGs (`EncodedDepthImage`) where the benchmark has it, the IMU where it has one; `gt` with world_T_body, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model |
+| `vslam-lab` | one VSLAM-LAB benchmark sequence, read from a local VSLAM-LAB tree | up to **three** rrds: `base` with one AV1 video per camera, depth as a 10-bit AV1 `DepthVideoStream` where the benchmark has it, the IMU where it has one; `gt` with world_T_body, its path and trail, and the root `ViewCoordinates`; `sensor_metadata` with the IMU noise model |
 | `insta360` | one Insta360 dual-fisheye `.insv` clip in `--root` | `base` with both lenses as AV1 `VideoStream`s at most 1920 wide, each lens a `mei_v6` camera with its readout and exposure, the IMU as the rig reference; on a body with a device profile `sensor_metadata`, the IMU noise model and time shift; with `--panorama` also `panorama`, the RGB AV1 equirectangular panorama at twice the lens width (3840x1920 at 1920), flow seam on CUDA, on the frame times |
 
 A config's `command` is its CLI subcommand; its `name` is the prefix of every

@@ -28,6 +28,7 @@ from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.registry import dataset_defaults
 from dataforge.datasets.vslam_lab import (
     BENCHMARKS,
+    DEPTH_MM_PER_CODE,
     GT_PATH_COLOR,
     PREDICTION_PALETTE,
     Prediction,
@@ -276,19 +277,35 @@ def test_a_forced_refresh_whose_gt_is_refused_replaces_no_layer(tmp_path: Path, 
     assert {layer: target.read_bytes() for layer, target in built.targets(identity).items()} == published
 
 
-def test_depth_is_sent_as_the_sensor_png_bytes_on_the_capture_clocks_only(tmp_path: Path) -> None:
+@pytest.mark.integration
+def test_depth_is_a_depth_video_in_metres_with_its_holes_on_the_capture_clocks_only(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
+    from simplecv.depth_video import DepthVideo, depth_meters, iter_depth_codes, read_depth_video
+
     source: Path = tum_sequence(tmp_path / "raw")
+    native: list[UInt16[ndarray, "128 160"]] = []
+    for index in range(3):  # a room-like slope over the fixture's flat frames, with a hole
+        rows, cols = np.mgrid[0:128, 0:160]
+        frame: ndarray = (2500 * (index + 1) + 20 * rows + 10 * cols).astype(np.uint16)
+        frame[40:60, 50:90] = 0
+        frame[0:10, 0:20] = 65535  # 7-Scenes' Kinect hole
+        cv2.imwrite(str(source / f"depth_0/{index}.png"), frame)
+        native.append(frame)
     rrd: Path = tmp_path / "depth.rrd"
     with writing.recording_to(rrd, recording_id="depth") as recording:
         log_depth(recording, source, read_frame_index(source / "rgb.csv")["depth_0"], 0, meter=5000.0)
-    store: rrc.ChunkStore = read_back(rrd)
-    entity: str = schema.depth_path(0, 0)
-    blobs: pa.Table = column_rows(store, f"{entity}:EncodedDepthImage:blob")
-    assert blobs.column(schema.TIMELINE).cast(pa.int64()).to_pylist() == list(TUM_STAMPS)
-    assert [bytes(cell[0]) for cell in blobs.column(1).to_pylist()] == [(source / f"depth_0/{index}.png").read_bytes() for index in range(3)]
-    assert column_rows(store, f"{entity}:EncodedDepthImage:meter").column(1).to_pylist() == [[5000.0]] * 3
+    video: DepthVideo = read_depth_video(rrd, schema.depth_path(0, 0))
+    assert video.times_ns.tolist() == list(TUM_STAMPS)
+    assert video.frame_indices is not None and video.frame_indices.tolist() == [0, 1, 2]
+    metres: ndarray = depth_meters(np.stack(list(iter_depth_codes(video.samples))), video.meter)
+    expected: ndarray = np.where(np.stack(native) == 65535, 0, np.stack(native)) / 5000.0
+    assert np.all(metres[expected > 0] > 0), "a depth never becomes a hole"
+    hole_cores: ndarray = np.stack([cv2.erode((frame == 0).astype(np.uint8), np.ones((17, 17), np.uint8)) for frame in expected]) > 0
+    assert hole_cores.any() and np.all(metres[hole_cores] == 0), "a hole stays a hole more than 8 px from a depth edge (lossy AV1 rings at the edge)"
+    assert np.all(metres[:, 0:2, 0:6] == 0), "7-Scenes' 65535 is no depth, not saturated depth"
+    both: ndarray = (metres > 0) & (expected > 0)
+    assert np.abs(metres - expected)[both].max() <= 3.5 * DEPTH_MM_PER_CODE / 1000, "within 3 codes of the sensor's depth"
     # Only the capture clocks: no wall-clock log_time of whenever the conversion ran.
-    assert sorted(column.name for column in store.schema().index_columns()) == sorted([schema.FRAME_INDEX, schema.TIMELINE])
+    assert sorted(column.name for column in read_back(rrd).schema().index_columns()) == sorted([schema.FRAME_INDEX, schema.TIMELINE])
 
 
 def test_a_depth_frame_that_is_not_a_16_bit_gray_png_is_refused(tmp_path: Path) -> None:
@@ -344,9 +361,8 @@ def test_a_tum_sequence_converts_video_depth_and_gt_on_upstream_stamps(tmp_path:
     store: rrc.ChunkStore = read_back(base_rrd)
     video: pa.Table = column_rows(store, f"{schema.video_path(0, 0)}:VideoStream:sample")
     assert video.column(schema.TIMELINE).cast(pa.int64()).to_pylist() == list(TUM_STAMPS)
-    depth: pa.Table = column_rows(store, f"{schema.depth_path(0, 0)}:EncodedDepthImage:meter")
+    depth: pa.Table = column_rows(store, f"{schema.depth_path(0, 0)}:DepthVideoStream:sample")
     assert depth.column(schema.TIMELINE).cast(pa.int64()).to_pylist() == list(TUM_STAMPS)
-    assert depth.column(1).to_pylist()[0] == [5000.0]
     assert sorted(column.name for column in store.schema().index_columns()) == sorted([schema.FRAME_INDEX, schema.TIMELINE])
     capture: dict[str, object] = recording_properties(store, "capture")
     assert (capture["num_cameras"], capture["num_frames"], capture["start_time_ns"], capture["benchmark"]) == (1, 3, TUM_STAMPS[0], "RGBDTUM")

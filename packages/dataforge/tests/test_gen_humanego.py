@@ -211,15 +211,28 @@ def test_a_finished_episode_names_an_mcap_left_by_an_interrupted_run_as_its_raw_
     assert stale.exists() and dataset.raw_files(identity, item) == (stale,), "convert keeps the MCAP; RawCleanup deletes it"
 
 
-def test_depth_is_stored_as_millimetre_png_with_zero_for_no_depth() -> None:
-    from dataforge.datasets.gen_humanego_depth import decode_depth_png, depth_png, millimetres
+def test_depth_codes_keep_no_depth_at_zero_round_to_a_code_and_saturate() -> None:
+    from simplecv.depth_video import CODE_MAX
 
-    depth: ndarray = np.array([[0.4567, np.nan, 0.0], [1.19, 0.0805, 2.5]], dtype=np.float16)
-    mm: UInt16[ndarray, "2 3"] = millimetres(depth)
-    np.testing.assert_array_equal(decode_depth_png(depth_png(mm)), mm)
-    assert mm[0, 1] == 0 and mm[0, 2] == 0, "the NaN border and zero stay 'no depth'"
-    valid = np.isfinite(depth) & (depth > 0)
-    assert np.abs(mm[valid] - depth[valid].astype(np.float32) * 1000.0).max() <= 0.5
+    from dataforge.datasets.gen_humanego_depth import MM_PER_CODE, depth_codes
+
+    depth: ndarray = np.array([[0.4567, np.nan, 0.0], [1.19, 0.0805, 9.5]], dtype=np.float16)
+    info: DepthInfo = DepthInfo(depth_topic=DEPTH_TOPIC, height=2, width=3, count=1, K=[1.0] * 9, xi=0.0, alpha=0.5, codec=CODEC, dtype="float16")
+    codes: UInt16[ndarray, "2 3"] = depth_codes(encode_predz(depth.view(np.uint16)), info)
+    assert codes[0, 1] == 0 and codes[0, 2] == 0, "the NaN border and zero stay 'no depth'"
+    assert codes[1, 2] == CODE_MAX, "depth past the last code saturates instead of becoming a hole"
+    near: ndarray = np.array([[True, False, False], [True, True, False]])
+    assert np.abs(codes[near] * MM_PER_CODE - depth[near].astype(np.float32) * 1000.0).max() <= MM_PER_CODE / 2 + 0.5
+
+
+def test_depth_past_what_a_uint16_millimetre_holds_saturates_too() -> None:
+    from simplecv.depth_video import CODE_MAX
+
+    from dataforge.datasets.gen_humanego_depth import depth_codes
+
+    depth: ndarray = np.array([[70.0, 0.5]], dtype=np.float16)  # an outlier pixel past 65.535 m
+    info: DepthInfo = DepthInfo(depth_topic=DEPTH_TOPIC, height=1, width=2, count=1, K=[1.0] * 9, xi=0.0, alpha=0.5, codec=CODEC, dtype="float16")
+    assert depth_codes(encode_predz(depth.view(np.uint16)), info).tolist() == [[CODE_MAX, 125]]
 
 
 def depth_fixture() -> tuple[ndarray, DepthInfo, CameraCalibration]:
@@ -228,107 +241,105 @@ def depth_fixture() -> tuple[ndarray, DepthInfo, CameraCalibration]:
         depth_topic=DEPTH_TOPIC, height=416, width=512, count=2, K=[172.8, 0.0, 259.2, 0.0, 172.8, 207.5, 0.0, 0.0, 1.0],
         xi=-0.0044, alpha=0.574, codec=CODEC, dtype="float16",
     )  # fmt: skip
-    calibration: CameraCalibration = CameraCalibration(width=512, height=416, distortion_model="ds", D=info.coefficients, T_b_c=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], frame_id="test")
+    calibration: CameraCalibration = CameraCalibration(
+        width=512, height=416, distortion_model="ds", D=info.coefficients, T_b_c=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], frame_id="test"
+    )
     rng: np.random.Generator = np.random.default_rng(3)
     depth: ndarray = rng.uniform(0.08, 1.19, size=(2, 416, 512)).astype(np.float16)
     depth[:, :, :20] = np.nan  # the fisheye border
     return depth, info, calibration
 
 
-def test_the_pinhole_grid_quantises_once() -> None:
-    from dataforge.das_ego.source import DoubleSphere
-    from dataforge.datasets.gen_humanego_depth import PINHOLE_GRID, millimetres, pinhole_lookup, resample_depth
-
-    depth, info, _ = depth_fixture()
-    rows, cols = pinhole_lookup(DoubleSphere.from_coefficients(info.coefficients), PINHOLE_GRID, source_width=512, source_height=416)
-    from_float: ndarray = millimetres(np.stack([resample_depth(frame, rows, cols) for frame in depth]))
-    from_mm: ndarray = np.stack([resample_depth(frame, rows, cols) for frame in millimetres(depth)])
-    np.testing.assert_array_equal(from_mm, from_float)
-
-
-def test_the_pinhole_layer_resamples_the_millimetre_depth_layer(tmp_path: Path) -> None:
-    import rerun as rr
-    import rerun.chunk as rrc
+@pytest.mark.integration
+def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from simplecv.depth_video import (
+        DEPTH_GOP,
+        DEPTH_QP,
+        DepthVideo,
+        codes_from_meters,
+        encode_depth_av1,
+        iter_depth_codes,
+        log_depth_video,
+        read_depth_video,
+    )
 
     from dataforge import writing
     from dataforge.das_ego.source import DoubleSphere
+    from dataforge.datasets import gen_humanego_depth
     from dataforge.datasets.gen_humanego_depth import (
+        DEPTH_METER,
         PINHOLE_GRID,
-        decode_depth_png,
         depth_path,
-        depth_png,
-        log_depth_image,
-        millimetres,
         pinhole_depth_path,
         pinhole_lookup,
         resample_depth,
         write_depth_pinhole_layer,
     )
 
-    depth, info, calibration = depth_fixture()
+    monkeypatch.setattr(gen_humanego_depth, "DEPTH_ENCODE_FRAMES", 1)  # two frames, two encode batches: the batch boundary is covered
+    _, info, calibration = depth_fixture()
+    rows, cols = np.mgrid[0:416, 0:512]
+    depth: ndarray = np.stack([0.25 + offset + rows / 1000 + cols / 2000 for offset in (0.0, 0.3)]).astype(np.float16)  # smooth, as a room is
+    depth[:, :, :20] = np.nan  # the fisheye border
+    codes: UInt16[ndarray, "2 416 512"] = codes_from_meters(depth, DEPTH_METER)
     depth_rrd: Path = tmp_path / "depth.rrd"
     with writing.atomic_recording(depth_rrd, recording_id="test", send_properties=False) as recording:
-        log_depth_image(recording, depth_path())
-        for index, frame in enumerate(millimetres(depth)):
-            recording.set_time("video_time", duration=index / 30)
-            rr.log(depth_path(), rr.EncodedDepthImage.from_fields(blob=depth_png(frame)), recording=recording)
+        samples: list[bytes] = encode_depth_av1(list(codes), qp=DEPTH_QP, gop=DEPTH_GOP, scratch=tmp_path)
+        log_depth_video(
+            recording, depth_path(), samples, times_ns=np.array([0, 33_000_000]), frame_indices=np.array([7, 8]),
+            meter=DEPTH_METER, color_reference=None, chunk_frames=200,
+        )  # fmt: skip
     pinhole_rrd: Path = tmp_path / "depth_pinhole.rrd"
     with writing.atomic_recording(pinhole_rrd, recording_id="test", send_properties=False) as recording:
         write_depth_pinhole_layer(recording, depth_rrd, calibration=calibration, info=info)
 
-    blobs: list[bytes] = []
-    for chunk in rrc.RrdReader(pinhole_rrd).store().stream().filter(content=pinhole_depth_path()).drop(is_static=True).to_chunks():
-        blobs.extend(bytes(row[0]) for row in chunk.to_record_batch().column("EncodedDepthImage:blob").to_pylist())
-    rows, cols = pinhole_lookup(DoubleSphere.from_coefficients(info.coefficients), PINHOLE_GRID, source_width=512, source_height=416)
-    expected: ndarray = millimetres(np.stack([resample_depth(frame, rows, cols) for frame in depth]))
-    np.testing.assert_array_equal(np.stack([decode_depth_png(blob) for blob in blobs]), expected)
+    pinhole: DepthVideo = read_depth_video(pinhole_rrd, pinhole_depth_path())
+    assert pinhole.meter == DEPTH_METER and pinhole.frame_indices is not None and pinhole.frame_indices.tolist() == [7, 8]
+    grid_rows, grid_cols = pinhole_lookup(DoubleSphere.from_coefficients(info.coefficients), PINHOLE_GRID, source_width=512, source_height=416)
+    expected: ndarray = np.stack([resample_depth(frame, grid_rows, grid_cols) for frame in codes]).astype(np.int32)
+    got: ndarray = np.stack(list(iter_depth_codes(pinhole.samples))).astype(np.int32)
+    assert np.all(got[expected == 0] == 0), "a hole stays a hole through both encodes"
+    assert np.all(got[expected > 0] > 0), "a depth never becomes a hole"
+    assert np.abs(got - expected).max() <= 3, "two encodes at QP 16 move a smooth surface by at most 3 codes"
 
 
-def stored_like_frames() -> list[UInt16[ndarray, "416 512"]]:
-    """Millimetre frames like the depth layer's: a smooth surface, noise, a zero border."""
-    rng: np.random.Generator = np.random.default_rng(5)
-    rows, cols = np.mgrid[0:416, 0:512]
-    frames: list[UInt16[ndarray, "416 512"]] = []
-    for offset in (300, 900):
-        mm: ndarray = (offset + rows + cols // 2 + rng.integers(0, 3, size=(416, 512))).astype(np.uint16)
-        mm[:, :20] = 0
-        frames.append(mm)
-    return frames
+def test_the_depth_streams_log_a_colormap_range_that_fits_indoor_hand_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without ``depth_range`` the view maps all 1,023 codes (0-4.09 m) and near indoor depth comes out flat blue."""
+    from dataclasses import replace
+
+    import rerun as rr
+
+    from dataforge.datasets import gen_humanego_depth as depth
+
+    logged: list[dict] = []
+    monkeypatch.setattr(depth, "topic_rows", lambda file, topic: (np.array([0, 1], dtype=np.int64), pa.array([{"data": b"a"}, {"data": b"b"}])))
+    monkeypatch.setattr(depth, "shipped_counts", lambda mcap: {depth.DEPTH_TOPIC: 2})
+    monkeypatch.setattr(depth, "EpisodeFile", lambda mcap: None)
+    monkeypatch.setattr(depth, "log_depth_node", lambda recording, **_: None)
+    monkeypatch.setattr(depth, "send_depth_property", lambda recording, **_: None)
+    monkeypatch.setattr(depth, "depth_codes", lambda frame, info: np.zeros((2, 3), dtype=np.uint16))
+    monkeypatch.setattr(depth, "encode_depth_av1", lambda codes, **_: [b"x"] * len(codes))
+    monkeypatch.setattr(depth, "log_depth_video", lambda recording, entity, samples, **kwargs: logged.append(kwargs))
+    from dataforge.das_ego.source import EpisodeClock
+
+    _, info, calibration = depth_fixture()
+    clock: EpisodeClock = EpisodeClock(t0_ns=0, frame_times_ns=np.array([0, 1], dtype=np.int64), frame_numbers=np.array([0, 1], dtype=np.int64))
+    depth.write_depth_layer(rr.RecordingStream("test"), Path("episode.mcap"), clock=clock, calibration=calibration, info=replace(info, count=2))
+    assert logged and all(kwargs["depth_range"] == (0.0, 2.0 * depth.DEPTH_METER) for kwargs in logged)
 
 
-def test_depth_png_writes_up_filtered_rows_that_opencv_reads() -> None:
-    import zlib
+def test_the_card_and_its_preview_leave_the_depth_cloud_to_the_segment_view() -> None:
+    """A card decodes every AV1 depth frame on the CPU (8.9 ms a frame on the Spark: 37 -> 28 FPS for the card grid), so the
+    card and the preview copied from it drop the depth; the segment's own blueprint keeps it."""
+    from dataforge import preview
+    from dataforge.datasets.gen_humanego import GenHumanEgoConfig
+    from dataforge.datasets.gen_humanego_depth import depth_path, pinhole_depth_path
 
-    import cv2
-
-    from dataforge.datasets.gen_humanego_depth import depth_png
-
-    for mm in stored_like_frames():
-        blob: bytes = depth_png(mm)
-        np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(blob, dtype=np.uint8), cv2.IMREAD_UNCHANGED), mm)
-        idat: bytes = blob[blob.index(b"IDAT") + 4 : blob.index(b"IEND") - 8]  # one IDAT chunk, without its CRC
-        rows: ndarray = np.frombuffer(zlib.decompress(idat), dtype=np.uint8).reshape(416, 1 + 2 * 512)
-        assert set(rows[:, 0].tolist()) == {2}, "every row carries the Up filter"
-
-
-def test_decode_depth_png_reads_the_opencv_pngs_the_subset_was_written_with() -> None:
-    import cv2
-
-    from dataforge.datasets.gen_humanego_depth import decode_depth_png
-
-    for mm in stored_like_frames():
-        for params in ([cv2.IMWRITE_PNG_COMPRESSION, 6], [cv2.IMWRITE_PNG_COMPRESSION, 4, cv2.IMWRITE_PNG_FILTER, cv2.IMWRITE_PNG_FILTER_UP]):
-            np.testing.assert_array_equal(decode_depth_png(cv2.imencode(".png", mm, params)[1].tobytes()), mm)
-
-
-def test_decode_depth_png_refuses_images_that_are_not_16_bit_greyscale() -> None:
-    import cv2
-
-    from dataforge.datasets.gen_humanego_depth import decode_depth_png
-
-    grey8: ndarray = np.zeros((4, 5), dtype=np.uint8)
-    for image in (grey8, np.zeros((4, 5, 3), dtype=np.uint8)):
-        with pytest.raises(ValueError):
-            decode_depth_png(cv2.imencode(".png", image)[1].tobytes())
-    with pytest.raises(ValueError):
-        decode_depth_png(b"not a png")
+    dataset = GenHumanEgoConfig().setup()
+    card = dataset.table_blueprint()
+    entities: list[str] = ["/world", "/world/rig_00", pinhole_depth_path(), depth_path(), "/world/hands/left"]
+    selected: set[str] = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card))
+    assert pinhole_depth_path() not in selected and depth_path() not in selected
+    assert "/world/hands/left" in selected
+    segment = dataset.default_blueprint()
+    assert pinhole_depth_path() in preview.card_entities(preview.entity_placeholders(entities), segment, preview.pane_camera(card))
