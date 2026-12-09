@@ -60,19 +60,17 @@ def read_confidence(path: Path) -> dict[int, Float32[ndarray, "2"]]:
     return {int(key): columns[index] for index, key in enumerate(rows)}
 
 
-_CSV_DELETE_COMPACT: bytes = b":[]{} \t\r"
-_CSV_DELETE_MULTILINE: bytes = b":[]{} \t\r\n"
+_CSV_DELETE: bytes = b":[]{} \t\r\n"
+"""JSON punctuation and whitespace, newlines included: a pretty-printed array spans lines."""
 
 
-def _parse_hand_chunks_csv(chunks: list[bytes], dimensions: int, *, has_newlines: bool) -> Float32[ndarray, "m 21 d"]:
+def _parse_hand_chunks_csv(chunks: list[bytes], dimensions: int) -> Float32[ndarray, "m 21 d"]:
     """Parse raw JSON hand-array byte slices directly in Arrow C++ as float64 -> float32 (exact IEEE parity)."""
     n_cols: int = 21 * dimensions
     if not chunks:
         return np.empty((0, 21, dimensions), dtype=np.float32)
-    if has_newlines:
-        cleaned: bytes = b";".join(chunks).translate(None, _CSV_DELETE_MULTILINE).replace(b",;", b"\n").replace(b";", b"\n").rstrip(b",")
-    else:
-        cleaned = b"\n".join(chunks).translate(None, _CSV_DELETE_COMPACT).replace(b",\n", b"\n").rstrip(b",")
+    # Rows are joined by ";" (no JSON number holds one), so newlines inside a pretty-printed array can go with the punctuation.
+    cleaned: bytes = b";".join(chunks).translate(None, _CSV_DELETE).replace(b",;", b"\n").replace(b";", b"\n").rstrip(b",")
     parsed: Float32[ndarray, "m c"] = read_csv_float_matrix(
         cleaned,
         n_cols=n_cols,
@@ -101,10 +99,9 @@ def _scan_hand_arrays(
     *,
     camera_names: tuple[str, ...] | None,
     frame_limit: int | None,
-) -> tuple[list[int], list[list[tuple[int, int, bytes]]], bool]:
+) -> tuple[list[int], list[list[tuple[int, int, bytes]]]]:
     """Scan Assembly101 3D (``camera_names=None``) or 2D landmark JSON once, validating keys, values and cameras."""
     raw: bytes = path.read_bytes()
-    has_newlines: bool = b"\n" in raw
     cam_map: dict[bytes, int] | None = (
         {name.encode(): idx for idx, name in enumerate(camera_names)} if camera_names is not None else None
     )
@@ -175,7 +172,7 @@ def _scan_hand_arrays(
     check_frame_cameras()
     if depth != 0:
         raise ValueError(f"{path}: unbalanced braces in landmark JSON")
-    return frame_ids, frame_entries, has_newlines
+    return frame_ids, frame_entries
 
 
 def read_hand_rows(
@@ -188,7 +185,7 @@ def read_hand_rows(
 ) -> Iterator[HandRows]:
     """Read 3D once; sort numeric keys and parse batches directly via Arrow CSV without per-float Python objects."""
     batch_size: int = ROWS_PER_3D_BATCH if dimensions == 3 else ROWS_PER_2D_BATCH
-    frame_ids, frame_entries, has_newlines = _scan_hand_arrays(path, camera_names=None, frame_limit=frame_limit)
+    frame_ids, frame_entries = _scan_hand_arrays(path, camera_names=None, frame_limit=frame_limit)
     scale_f32: np.float32 = np.float32(scale)
     for frames, src_indices in _iter_sorted_frame_batches(frame_ids, batch_size):
         local_f: list[int] = []
@@ -202,7 +199,7 @@ def read_hand_rows(
             frame_entries[src_idx] = []
         joints: Float32[ndarray, "n 2 21 d"] = np.full((len(frames), 2, 21, dimensions), np.nan, dtype=np.float32)
         if chunks:
-            parsed: Float32[ndarray, "m 21 d"] = _parse_hand_chunks_csv(chunks, dimensions, has_newlines=has_newlines)
+            parsed: Float32[ndarray, "m 21 d"] = _parse_hand_chunks_csv(chunks, dimensions)
             joints[np.array(local_f, dtype=np.intp), np.array(local_h, dtype=np.intp)] = parsed
             joints *= scale_f32
         confidence_batch: Float32[ndarray, "n 2"] = np.stack([confidence[f] for f in frames.tolist()])
@@ -217,7 +214,7 @@ def read_pixels(
     cam_items: list[tuple[str, float]] = list(camera_scales.items())
     camera_names: tuple[str, ...] = tuple(cam for cam, _ in cam_items)
     n_cams: int = len(cam_items)
-    frame_ids, frame_entries, has_newlines = _scan_hand_arrays(
+    frame_ids, frame_entries = _scan_hand_arrays(
         path, camera_names=camera_names, frame_limit=frame_limit
     )
     for frames, src_indices in _iter_sorted_frame_batches(frame_ids, ROWS_PER_2D_BATCH):
@@ -234,7 +231,7 @@ def read_pixels(
             frame_entries[src_idx] = []
         joints_all: Float32[ndarray, "c n 2 21 2"] = np.full((n_cams, len(frames), 2, 21, 2), np.nan, dtype=np.float32)
         if chunks:
-            parsed: Float32[ndarray, "m 21 2"] = _parse_hand_chunks_csv(chunks, 2, has_newlines=has_newlines)
+            parsed: Float32[ndarray, "m 21 2"] = _parse_hand_chunks_csv(chunks, 2)
             joints_all[np.array(local_c, dtype=np.intp), np.array(local_f, dtype=np.intp), np.array(local_h, dtype=np.intp)] = parsed
         confidence_batch: Float32[ndarray, "n 2"] = np.stack([confidence[f] for f in frames.tolist()])
         scores: Float32[ndarray, "n 133"] = coco133_scores_from_hands(confidence_batch)
