@@ -173,3 +173,27 @@ def test_a_hub_fetch_proof_with_an_unknown_key_fetches_nothing(family: SynFamily
     with pytest.raises(ValueError, match="batch/typo"):
         config.setup().download()
     assert [entry for entry in fetched if entry.startswith("hub")] == []
+
+
+def test_streamed_rows_are_the_listed_valid_sequences_and_an_unknown_key_is_named(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tier streams what ``remote_sequences`` lists: a directory without ``metadata.json`` or under 1 MB of shards (the
+    release's broken ones, which discovery skips) is no row, and a selected key the listing lacks is an error."""
+    from dataforge import transports
+    from dataforge.datasets import mamma_syn
+    from dataforge.datasets.mamma import MammaConfig
+
+    def info(path: str, size: int) -> transports.HfFileInfo:
+        return transports.HfFileInfo(path, size, "0" * 64, "0" * 40)
+
+    listing: list[transports.HfFileInfo] = [
+        info("Singles/batch/seq_a/metadata.json", 10), info("Singles/batch/seq_a/000.tar", 2_000_000),
+        info("Singles/batch/broken/000.tar", 2_000_000),  # no metadata.json
+        info("Singles/batch/tiny/metadata.json", 10), info("Singles/batch/tiny/000.tar", 10),  # under 1 MB of shards
+    ]  # fmt: skip
+    monkeypatch.setattr(mamma_syn.transports, "hf_list_files", lambda repo, revision: listing)
+    monkeypatch.setattr(mamma_syn, "fetch_models", lambda model_root: None)
+    config = MammaConfig(family="syn", root=tmp_path / "release", model_root=tmp_path / "models")
+    assert list(config.setup().remote_files().rows) == ["batch/seq_a"]
+    assert [row.key for row in config.setup().remote_sequences()] == ["batch/seq_a"]
+    with pytest.raises(ValueError, match="batch/typo"):
+        MammaConfig(family="syn", root=tmp_path / "release", model_root=tmp_path / "models", sequences=("batch/seq_a", "batch/typo")).setup().remote_files()
