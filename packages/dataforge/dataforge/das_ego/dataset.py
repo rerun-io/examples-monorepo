@@ -354,6 +354,9 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
         print(f"done {identity.sequence_key}: {', '.join(written)}")
         return targets[paths.BASE_LAYER]
 
+    card_exclusions: ClassVar[tuple[str, ...]] = ()
+    """Entities the card's 3D view (and so the preview copied from it) leaves out though the segment view shows them."""
+
     def world_contents(self) -> list[str]:
         """What the 3D views show."""
         return world_contents(with_body=self.with_body)
@@ -406,6 +409,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
                     *self.world_contents(),
                     *blueprints.video_exclusions((RIG, cam) for cam in range(NUM_CAMERAS)),
                     *(f"- {schema.trajectory_path(source)}/**" for source in self.path_sources),  # a card shows no whole path
+                    *self.card_exclusions,
                 ],
                 eye_controls=SCENE_EYE,
             ),

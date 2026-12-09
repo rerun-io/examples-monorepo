@@ -36,6 +36,7 @@ from dataforge.datasets.gen_humanego_depth import (
     DEPTH_TOPICS,
     DepthInfo,
     depth_path,
+    pinhole_depth_path,
     write_depth_layer,
     write_depth_pinhole_layer,
 )
@@ -178,6 +179,10 @@ class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
 
     def pose_writer(self, file: EpisodeFile, episode: Episode, track: PoseTrack) -> Callable[[rr.RecordingStream], None]:
         return partial(write_humanego_pose_layer, file=file, episode=episode, track=track)
+
+    card_exclusions: ClassVar[tuple[str, ...]] = (f"- {pinhole_depth_path()}",)
+    """The depth cloud stays out of the card: a card decodes each AV1 depth frame on the CPU (8.9 ms on the Spark, card grid
+    37 -> 28 FPS); the segment view keeps it."""
 
     def world_contents(self) -> list[str]:
         """The shared 3D scene with the pinhole-resampled depth, without the fisheye depth image a ``Pinhole`` would bend."""

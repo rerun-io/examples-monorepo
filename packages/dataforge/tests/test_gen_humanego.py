@@ -326,3 +326,20 @@ def test_the_depth_streams_log_a_colormap_range_that_fits_indoor_hand_work(monke
     clock: EpisodeClock = EpisodeClock(t0_ns=0, frame_times_ns=np.array([0, 1], dtype=np.int64), frame_numbers=np.array([0, 1], dtype=np.int64))
     depth.write_depth_layer(rr.RecordingStream("test"), Path("episode.mcap"), clock=clock, calibration=calibration, info=replace(info, count=2))
     assert logged and all(kwargs["depth_range"] == (0.0, 2.0 * depth.DEPTH_METER) for kwargs in logged)
+
+
+def test_the_card_and_its_preview_leave_the_depth_cloud_to_the_segment_view() -> None:
+    """A card decodes every AV1 depth frame on the CPU (8.9 ms a frame on the Spark: 37 -> 28 FPS for the card grid), so the
+    card and the preview copied from it drop the depth; the segment's own blueprint keeps it."""
+    from dataforge import preview
+    from dataforge.datasets.gen_humanego import GenHumanEgoConfig
+    from dataforge.datasets.gen_humanego_depth import depth_path, pinhole_depth_path
+
+    dataset = GenHumanEgoConfig().setup()
+    card = dataset.table_blueprint()
+    entities: list[str] = ["/world", "/world/rig_00", pinhole_depth_path(), depth_path(), "/world/hands/left"]
+    selected: set[str] = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card))
+    assert pinhole_depth_path() not in selected and depth_path() not in selected
+    assert "/world/hands/left" in selected
+    segment = dataset.default_blueprint()
+    assert pinhole_depth_path() in preview.card_entities(preview.entity_placeholders(entities), segment, preview.pane_camera(card))
