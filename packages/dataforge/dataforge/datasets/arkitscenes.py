@@ -32,14 +32,17 @@ from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout
 from dataforge.datasets.arkitscenes_cdn import (
     METADATA_FILE,
     MISSING_3DOD_VIDEO_IDS,
+    STREAMS,
     PlannedDownload,
     VideoMetadata,
+    asset_jobs,
     asset_to_filename,
     asset_url,
     fetch_assets,
     fetch_metadata,
     load_metadata,
     plan_video_downloads,
+    unpack,
 )
 from dataforge.datasets.arkitscenes_layers import (
     ULTRAWIDE,
@@ -144,27 +147,46 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
             for row, files in zip(captures, names, strict=True)
         ]
 
+    def planned(self) -> dict[str, list[PlannedDownload]]:
+        """``metadata.csv`` (fetched when absent), then each selected capture's pending ``ASSETS`` by video id (every capture
+        when unset); the captures Apple never released a mesh, annotation and trajectory for are skipped."""
+        metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
+        selected: tuple[str, ...] = self.config.sequences if self.config.sequences is not None else tuple(metadata)
+        unknown: list[str] = [video_id for video_id in selected if video_id not in metadata]
+        if unknown:
+            raise ValueError(f"arkitscenes: {unknown} are not in {METADATA_FILE}")
+        for video_id in selected:
+            if video_id in MISSING_3DOD_VIDEO_IDS:
+                print(f"skip {video_id}: Apple never released its mesh, annotation and trajectory")
+        return {video_id: plan_video_downloads(metadata[video_id], ASSETS, self.config.root) for video_id in selected if video_id not in MISSING_3DOD_VIDEO_IDS}
+
     def download(self) -> None:
         """Fetch ``metadata.csv`` and each selected capture's ``ASSETS``; rerunning skips what is already there.
 
         Raises:
             RuntimeError: Some transfers failed (named per capture), after every capture was tried; rerun to resume.
         """
-        metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
-        selected: tuple[str, ...] = self.config.sequences if self.config.sequences is not None else tuple(metadata)
-        unknown: list[str] = [video_id for video_id in selected if video_id not in metadata]
-        if unknown:
-            raise ValueError(f"arkitscenes: {unknown} are not in {METADATA_FILE}")
-        plans: list[PlannedDownload] = []
-        for video_id in selected:
-            if video_id in MISSING_3DOD_VIDEO_IDS:
-                print(f"skip {video_id}: Apple never released its mesh, annotation and trajectory")
-                continue
-            plans += plan_video_downloads(metadata[video_id], ASSETS, self.config.root)
+        plans: list[PlannedDownload] = [plan for captures in self.planned().values() for plan in captures]
         failed: dict[str, list[str]] = fetch_assets(plans)
-        print(f"arkitscenes: {len(plans)} asset(s) of {len(selected)} capture(s) fetched, {sum(map(len, failed.values()))} failed")
+        print(f"arkitscenes: {len(plans)} asset(s) fetched, {sum(map(len, failed.values()))} failed")
         if failed:
             raise RuntimeError(f"arkitscenes: transfers failed for {len(failed)} capture(s), rerun to resume: {failed}")
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per capture: its pending ``ASSETS`` (sized by ``HEAD``), the zips extracted as the capture lands.
+
+        Raises:
+            RuntimeError: Some ``HEAD`` failed after its retries (named per capture); nothing was fetched.
+        """
+        planned: dict[str, list[PlannedDownload]] = self.planned()
+        plans: dict[Path, PlannedDownload] = {plan.dst_path: plan for captures in planned.values() for plan in captures}
+        jobs, failed = asset_jobs(list(plans.values()))
+        if failed:
+            raise RuntimeError(f"arkitscenes: HEAD failed for {dict(failed)}; rerun")
+        rows: dict[str, list[transports.FetchJob]] = {video_id: [] for video_id in planned}
+        for job in jobs:
+            rows[plans[job.dest].video_id].append(job)
+        return transports.RemoteFiles(rows, streams=STREAMS, unpack=lambda key: [unpack(plans[job.dest]) for job in rows[key]])
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Every capture folder under the fold folders that holds every file ``convert`` reads."""
