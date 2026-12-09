@@ -2,8 +2,9 @@
 
 The files go to ``<output root>/preview/<segment>.rrd``, where ``dataforge-register`` registers them and then publishes
 the card table on ``preview_time``. A rebuild (``--force``) writes a new version, ``preview/v<stamp>/<segment>.rrd``, and
-never a file the catalog has registered (``paths.rebuild_target``); ``dataforge-register --replace`` then registers it. The catalog gives the segment list and each segment's layer files (one query); every
-build then reads those files from disk, so the catalog serves no per-segment queries.
+never a file the catalog has registered (``paths.rebuild_target``); ``dataforge-register --replace`` then registers it.
+One segment-table read gives the segments and their ``video_time`` ranges; each build then reads its segment from the
+catalog (``preview.build_preview``): a few small queries whose cost does not grow with the segment's length.
 """
 
 import sys
@@ -17,7 +18,7 @@ import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
-from dataforge import paths, preview, tiers
+from dataforge import paths, preview, schema, tiers
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
@@ -60,16 +61,20 @@ def main(config: Config) -> None:
     card: rrb.Blueprint | rrb.table.TableBlueprint = published_layouts(entry, dataset)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
-    table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
-    layer_files: dict[str, list[tuple[str, Path]]] = {
-        segment: [(name, Path(unquote(urlparse(url).path))) for name, url in zip(names, urls, strict=True)]
-        for segment, names, urls in zip(*(table[c].to_pylist() for c in table.column_names), strict=True)
+    table: pa.Table = entry.segment_table().select(
+        "rerun_segment_id", "rerun_layer_names", "rerun_storage_urls", f"{schema.TIMELINE}:start", f"{schema.TIMELINE}:end"
+    ).to_arrow_table()
+    spans: dict[str, tuple[int, int]] = {
+        segment: (int(start), int(end))
+        for segment, start, end in zip(
+            table["rerun_segment_id"].to_pylist(),
+            table[f"{schema.TIMELINE}:start"].cast(pa.int64()).to_pylist(),
+            table[f"{schema.TIMELINE}:end"].cast(pa.int64()).to_pylist(),
+            strict=True,
+        )
     }
-    files: dict[str, list[Path]] = {
-        segment: [path for name, path in found if name != preview.PREVIEW_LAYER] for segment, found in layer_files.items()
-    }
-    registered: set[Path] = {path.resolve() for found in layer_files.values() for _, path in found}
-    segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(files)], dataset_config.name, dataset_config.sequences)]
+    registered: set[Path] = {Path(unquote(urlparse(url).path)).resolve() for urls in table["rerun_storage_urls"].to_pylist() for url in urls}
+    segments: list[str] = [path.name for path in select_recordings([Path(s) for s in sorted(spans)], dataset_config.name, dataset_config.sequences)]
     output: Path = paths.output_root() / preview.PREVIEW_LAYER
     camera: preview.PreviewCamera | None = preview.pane_camera(card)
 
@@ -80,7 +85,7 @@ def main(config: Config) -> None:
             print(f"preview skip {segment}: built already (--force builds a new version)", flush=True)
             return True
         try:
-            result: preview.PreviewResult = preview.build_preview(files[segment], segment, target, card, camera)
+            result: preview.PreviewResult = preview.build_preview(entry, segment, spans[segment], target, card, camera)
         except BeartypeException:
             raise
         except Exception as error:

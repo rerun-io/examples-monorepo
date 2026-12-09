@@ -18,6 +18,7 @@ import rerun as rr  # noqa: E402
 import rerun.blueprint as rrb  # noqa: E402
 from rerun.chunk import Chunk, RrdReader  # noqa: E402
 from rerun.server import Server  # noqa: E402
+from simplecv.catalog_video import CatalogVideo  # noqa: E402
 
 from dataforge import blueprints, preview, schema  # noqa: E402
 from dataforge.logging_toolkit import log_rig_node  # noqa: E402
@@ -262,6 +263,21 @@ def write_segment(path: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
+def test_the_video_is_read_from_the_keyframe_before_the_window_to_its_end(tmp_path: Path) -> None:
+    """Only the window and its lead GOP come from the catalog; a lead without a keyframe is widened until it holds one."""
+    base: Path = tmp_path / "base.rrd"
+    write_segment(base, tmp_path)
+    with Server(port=0) as server:
+        entry = server.client().create_dataset("test")
+        entry.register([base.as_uri()], layer_name="base").wait()
+        video: CatalogVideo = preview.window_video(entry, "test__seg", schema.video_path(1, 1), "h264", 20 * FRAME_NS, 25 * FRAME_NS, lead_ns=FRAME_NS // 2)
+    # Keyframes every 7 samples: sample 14 is the last one at or before sample 20.
+    assert video.t_ns.tolist() == [i * FRAME_NS for i in range(14, 25)]
+    assert video.keyframes == [i % 7 == 0 for i in range(14, 25)]
+    assert len(video.samples) == 11 and video.codec == "h264"
+
+
+@pytest.mark.integration
 def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     base: Path = tmp_path / "base.rrd"
     write_segment(base, tmp_path)
@@ -269,7 +285,8 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
         entry = server.client().create_dataset("test")
         entry.register([base.as_uri()], layer_name="base").wait()
         target: Path = tmp_path / "preview" / "test__seg.rrd"
-        result: preview.PreviewResult = preview.build_preview([base], "test__seg", target, card())
+        span: tuple[int, int] = (0, (SAMPLES - 1) * FRAME_NS)
+        result: preview.PreviewResult = preview.build_preview(entry, "test__seg", span, target, card())
         entry.register([target.as_uri()], layer_name="preview").wait()
         assert preview.has_preview(entry)
         properties: dict = entry.segment_table().to_arrow_table().select(["property:preview:source_camera", "property:preview:width"]).to_pylist()[0]
@@ -324,3 +341,12 @@ def test_preview_refuses_another_tiers_output_root(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "dataforge-rrd" / "robocap"))
     with pytest.raises(ValueError, match="dataforge-rrd"):  # before any catalog call: the URL below has no server
         preview_api.main(preview_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1"))
+
+
+def test_a_registered_preview_layer_is_never_copied_into_the_next_preview() -> None:
+    """A rebuild reads a segment that already holds a preview layer: a card that selects everything must not pick it up."""
+    entities: list[str] = ["/", "/preview", "/preview/camera/pinhole/video", "/world", "/world/hands", schema.video_path(1, 1)]
+    whole: rrb.Blueprint = rrb.Blueprint(rrb.Spatial3DView(origin="/"))
+    selected: set[str] = preview.card_entities(preview.entity_placeholders(entities), whole, preview.PreviewCamera(1, 1))
+    assert not {path for path in selected if path.startswith("/preview")}
+    assert "/world/hands" in selected
