@@ -171,13 +171,8 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         """One row per selected scene: every file under ``scenes/<key>/`` and its hand pose, caption and object pose; the indexes,
         hand profiles and object meshes (``download``) come first. Convert then finds its inputs on disk (``fetch_missing``)."""
         self.download()
-        rows: dict[str, list[transports.HfFileInfo]] = {identity.sequence_key: [] for identity, _ in self.discover()}
-        annotation: dict[str, str] = {name: key for key in rows for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))}
-        for file in transports.hf_list_files(REPO_ID, self.config.revision):
-            parts: list[str] = file.path.split("/")
-            key: str | None = "/".join(parts[1:3]) if parts[0] == "scenes" and len(parts) > 3 else annotation.get(file.path)
-            if key in rows:
-                rows[key].append(file)
+        listed: dict[str, list[transports.HfFileInfo]] = scene_files(transports.hf_list_files(REPO_ID, self.config.revision))
+        rows: dict[str, list[transports.HfFileInfo]] = {identity.sequence_key: listed.get(identity.sequence_key, []) for identity, _ in self.discover()}
         return transports.RemoteFiles(
             {key: transports.hf_jobs(REPO_ID, files, local_dir=self.config.root, revision=self.config.revision) for key, files in rows.items()}
         )
@@ -191,22 +186,9 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
                 hf_hub_download(REPO_ID, f"dataset_index_{split}.parquet", repo_type="dataset", revision=self.config.revision), columns=["subject_id", "scene_id", "num_frames"]
             )
             indexed.update(f"{row['subject_id']}/{row['scene_id']}" for row in table.to_pylist() if row["num_frames"] > 0)
-        scenes: dict[str, list[transports.HfFileInfo]] = {}
-        annotations: dict[str, int] = {}
-        for file in transports.hf_list_files(REPO_ID, self.config.revision):
-            parts: list[str] = file.path.split("/")
-            if parts[0] == "scenes" and len(parts) > 3:
-                scenes.setdefault("/".join(parts[1:3]), []).append(file)
-            else:
-                annotations[file.path] = file.size_bytes
         return [
-            RemoteSequence(
-                key,
-                sum(file.size_bytes for file in files) + sum(annotations.get(name, 0) for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))),
-                tuple(file.path for file in files),
-                group=key.split("/")[0],
-            )
-            for key, files in sorted(scenes.items())
+            RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files), group=key.split("/")[0])
+            for key, files in scene_files(transports.hf_list_files(REPO_ID, self.config.revision)).items()
             if key in indexed
         ]
 
@@ -421,6 +403,21 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             rrb.Spatial3DView(name="Scene", origin="/world", contents=preview_world_contents(), eye_controls=CARD_EYE),
             blueprints.camera_view(headset.source_name, headset.rig, headset.cam, contents=pane_contents(headset)),
         )
+
+
+def scene_files(listing: list[transports.HfFileInfo]) -> dict[str, list[transports.HfFileInfo]]:
+    """Each scene's files in a Hub listing, by ``subject/scene``: everything under ``scenes/<key>/`` plus its hand pose,
+    caption and object pose, in key order."""
+    scenes: dict[str, list[transports.HfFileInfo]] = {}
+    for file in listing:
+        parts: list[str] = file.path.split("/")
+        if parts[0] == "scenes" and len(parts) > 3:
+            scenes.setdefault("/".join(parts[1:3]), []).append(file)
+    annotation: dict[str, str] = {name: key for key in scenes for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))}
+    for file in listing:
+        if file.path in annotation:
+            scenes[annotation[file.path]].append(file)
+    return dict(sorted(scenes.items()))
 
 
 def metadata_files(key: str) -> list[str]:

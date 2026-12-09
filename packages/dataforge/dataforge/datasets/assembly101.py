@@ -39,7 +39,7 @@ from dataforge.datasets.assembly101_source import (
 )
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
-from dataforge.transports import FetchReport, HfFileInfo, RemoteFiles, hf_jobs
+from dataforge.transports import FetchReport, RemoteFiles, hf_job
 
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((1.17, 1.57, -0.62), (0.29, 0.6, 0.13), (0.0, 1.0, 0.0))
 """Tightest oblique eye with the exo cameras and the table in a 2:1 card (+Y up); default and table layouts.
@@ -153,12 +153,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         videos: dict[str, list[RemoteFile]] = self.fetch(videos=False)
         return RemoteFiles(
             {
-                key: hf_jobs(
-                    MIRROR_REPO,
-                    [HfFileInfo(r.path, r.integrity.size_bytes, r.integrity.digest if r.integrity.algorithm == "sha256" else None, r.integrity.digest or "") for r in files],
-                    local_dir=self.config.root,
-                    revision=MIRROR_REVISION,
-                )
+                key: [hf_job(MIRROR_REPO, file.path, self.config.root / file.path, file.integrity, revision=MIRROR_REVISION) for file in files]
                 for key, files in videos.items()
             }
         )
