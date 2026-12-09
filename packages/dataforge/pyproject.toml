@@ -39,6 +39,8 @@ paths = ["dataforge", "tests"]
 ignore_names = [
     "Rh", "Th",  # EPFL fit parameters, logged by name (epfl_layers.log_parameters reads them with getattr).
     "__cuda_array_interface__",  # read by torch.as_tensor (dataforge.nvof views NVOF buffers).
+    "auth",  # requests.Session.auth: the session calls it on every request (transports._make_session).
+    "fresh_hub_listings",  # autouse fixture in tests/conftest.py: pytest calls it for every test.
     # File protocol zipfile calls on dataforge.hub_zip.HubZip, and io calls on the tests' stream.
     "tell",
     "seekable",

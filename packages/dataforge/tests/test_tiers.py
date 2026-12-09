@@ -119,249 +119,252 @@ def test_rows_without_files_of_their_own_keep_their_group_in_one_batch() -> None
     assert [len(batch) for batch in batches(own, 7.0)] == [2, 1]
 
 
-def test_stream_order_ramps_from_medium_archives_then_small_tail() -> None:
+def test_stream_order_lands_the_smallest_row_first_then_goes_largest_first() -> None:
     from dataforge.apis.tier import stream_order
-    from dataforge.datasets.base import RemoteSequence
 
-    rows = [
-        RemoteSequence("mid", 12, ("mid.zip",)),
-        RemoteSequence("big", 40, ("big.zip",)),
-        RemoteSequence("tiny", 2, ("tiny.zip",)),
-        RemoteSequence("small", 5, ("small.zip",)),
-        RemoteSequence("large", 25, ("large.zip",)),
-    ]
-    assert [row.key for row in stream_order(rows)] == ["mid", "large", "big", "small", "tiny"]
-
-    # Skewed histogram (one giant archive, rest < max/4): must promote largest smaller archive first, not the giant.
-    skewed = [
-        RemoteSequence("giant", 60, ("giant.zip",)),
-        RemoteSequence("small_a", 2, ("a.zip",)),
-        RemoteSequence("small_b", 5, ("b.zip",)),
-    ]
-    assert [row.key for row in stream_order(skewed)] == ["small_b", "giant", "small_a"]
-
-    # Bench-shaped histogram (10.7 / 29.6 / 44.1 GB): smallest >= max/4 exceeds max/2, so promote 10.7 GB first.
-    bench = [
-        RemoteSequence("max_zip", 44, ("max.zip",)),
-        RemoteSequence("heavy_zip", 30, ("heavy.zip",)),
-        RemoteSequence("ramp_zip", 10, ("ramp.zip",)),
-    ]
-    assert [row.key for row in stream_order(bench)] == ["ramp_zip", "heavy_zip", "max_zip"]
+    assert stream_order({"a": 5, "b": 1, "c": 9, "d": 3, "e": 7}) == ["b", "c", "e", "a", "d"]
+    # Harmony4D bench: 10.7 GB first, then the 44.1 GB zip (35 segments) before the 29.6 GB one, so the run ends on 10 segments.
+    assert stream_order({"max": 44_100, "heavy": 29_600, "ramp": 10_700}) == ["ramp", "max", "heavy"]
 
 
-def test_raw_budget_enforces_bytes_idle_admit_archive_cap_and_thread_safety() -> None:
-    """``RawBudget`` prevents byte overshoot, enforces the archive count cap, admits one archive when idle, and holds under contention."""
+def test_raw_budget_is_three_largest_rows_plus_two_waves_capped_by_free_disk() -> None:
+    from dataforge.apis.tier import DISK_FLOOR_BYTES, raw_budget
+
+    rows = {"a": 40_000, "b": 10_000, "c": 10_000}
+    segments = {"a": 4, "b": 1, "c": 1}  # 10,000 bytes per segment
+    assert raw_budget(rows, segments, processes=8, free_bytes=10**15) == 3 * 40_000 + 2 * 8 * 10_000
+    assert raw_budget(rows, segments, processes=8, free_bytes=DISK_FLOOR_BYTES + 50_000) == 50_000
+    assert raw_budget(rows, segments, processes=8, free_bytes=DISK_FLOOR_BYTES // 2) == 0  # RawBudget then runs one row at a time
+
+
+def test_raw_budget_admits_within_bytes_or_when_idle_and_times_the_hold() -> None:
     from concurrent.futures import ThreadPoolExecutor
 
     from dataforge.apis.tier import RawBudget
 
-    # Byte overshoot and release
-    budget = RawBudget(100, max_active=4)
-    assert budget.admit("a", 60)
-    assert budget.admit("a", 60)  # idempotent for active key
+    budget = RawBudget(100)
+    assert budget.admit("a", 60) and budget.admit("a", 60)  # idempotent for an active row
     assert not budget.admit("b", 50)  # 60 + 50 > 100
-    assert budget.admit("c", 40)  # 60 + 40 <= 100
+    assert budget.admit("c", 40)
     budget.release("a")
-    assert budget.admit("b", 50)  # 40 + 50 <= 100
+    assert budget.admit("b", 50)
+    assert budget.held_s > 0.0
 
-    # Archive count cap independent of bytes
-    capped = RawBudget(10_000, max_active=2)
-    assert capped.admit("k0", 10)
-    assert capped.admit("k1", 10)
-    assert not capped.admit("k2", 10)
-    capped.release("k0")
-    assert capped.admit("k2", 10)
-
-    # Idle admit allows a single archive larger than budget_bytes, then blocks others until release
-    idle = RawBudget(50, max_active=2)
-    assert idle.admit("huge", 200)
+    idle = RawBudget(50)
+    assert idle.admit("huge", 200)  # larger than the budget, but nothing else is active
     assert not idle.admit("tiny", 1)
-    idle.release("huge")
-    assert idle.admit("tiny", 1)
 
-    # Multi-threaded contention hammer: active count and multi-item byte sum never exceed limits
-    shared = RawBudget(100, max_active=3)
-    violations: list[str] = []
+    shared = RawBudget(100)
+    over: list[int] = []
 
-    def worker(tid: int) -> None:
+    def hammer(tid: int) -> None:
         for step in range(150):
-            key = f"t{tid}_{step}"
-            size = 20 + ((tid * 13 + step * 7) % 45)
-            if shared.admit(key, size):
+            if shared.admit(f"t{tid}_{step}", 20 + (tid * 13 + step * 7) % 45):
                 with shared._lock:
-                    count = len(shared._active)
                     total = sum(shared._active.values())
-                if count > 3 or (count > 1 and total > 100):
-                    violations.append(f"count={count} total={total}")
-                shared.release(key)
+                if len(shared._active) > 1 and total > 100:
+                    over.append(total)
+                shared.release(f"t{tid}_{step}")
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for future in [pool.submit(worker, tid) for tid in range(8)]:
-            future.result()
-    assert violations == []
-    assert shared._active == {}
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(hammer, range(8)))
+    assert over == [] and shared._active == {}
 
 
-def test_convert_overlapped_isolates_failures_prunes_safely_and_releases_on_callback_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``convert_overlapped`` isolates archive download/discover failures, prunes only removed files' parents without
-    following symlinks or deleting unrelated empty dirs, and still releases budget/semaphore when a callback raises."""
-    import threading
-    import time
-    from collections.abc import Callable, Generator
+def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real hedged pool on a loopback server: a two-file row lands once both files have; a 404 fails its row alone; a row's
+    raw (what it fetched and what its unpack step extracted) goes after its segments convert and a file the rows share (a
+    manifest) after the last; a timing-write failure still releases its row, so the one-row-at-a-time budget never stalls."""
+    import hashlib
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import dataclass, field
 
+    from conftest import serve
     from simplecv.run_record import start_run
 
-    from dataforge import paths
+    from dataforge import transports
     from dataforge.apis import tier as tier_api
-    from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
+    from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig
     from dataforge.identity import SequenceIdentity
     from dataforge.timing import ConvertRecord, append_record
 
     raw = tmp_path / "raw"
-    outside_empty = tmp_path / "outside_empty"
-    unrelated_empty = raw / "unrelated_empty"
-    outside_empty.mkdir(parents=True)
-    unrelated_empty.mkdir(parents=True)
-    (raw / "symlink_to_empty").symlink_to(outside_empty)
+    raw.mkdir()
+    (raw / "manifest.txt").write_text("shared")
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    bodies = {f"/{name}": f"bytes of {name}".encode() * 1000 for name in ("rowa/1.bin", "rowa/2.bin", "rowb/1.bin", "timing/1.bin")}
+    landed_at_convert: list[set[str]] = []
 
-    @dataclass
-    class FakeConfig(DataforgeDatasetConfig):
-        command = "fake"
-        _target: type = field(default_factory=lambda: FakeDataset)
-        root: Path = raw
-        use_stream: bool = True
+    with serve(bodies) as cdn:
 
-    class FakeDataset(DataforgeDataset[FakeConfig, Path]):
-        selects_in_discover = True
-        download_selects = True
-        layers = ("base",)
+        def job(name: str, size: int | None = None) -> transports.FetchJob:
+            body = bodies.get(f"/{name}", b"x")
+            integrity = transports.FileIntegrity(size or len(body), "sha256", hashlib.sha256(body).hexdigest())
+            return transports.FetchJob(f"{cdn.base_url}/{name}", raw / name, integrity)
 
-        def download(self) -> None:
-            for key in self.config.sequences or ():
-                archive = raw / f"{key}.zip"
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                archive.write_bytes(b"zip")
+        def unpack(key: str) -> list[Path]:
+            (raw / f"unpacked_{key}").mkdir()
+            (raw / f"unpacked_{key}/data.txt").write_text(key)
+            return [raw / f"unpacked_{key}"]
 
-        def download_stream(
-            self,
-            *,
-            admit: Callable[[str], bool] | None = None,
-            on_failure: Callable[[str, Exception], None] | None = None,
-        ) -> Generator[tuple[str, float], None, None] | None:
-            if not self.config.use_stream:
-                return None
+        @dataclass
+        class FakeConfig(DataforgeDatasetConfig):
+            command = "fake"
+            _target: type = field(default_factory=lambda: FakeDataset)
+            root: Path = raw
 
-            def stream() -> Generator[tuple[str, float], None, None]:
-                for key in self.config.sequences or ():
-                    deadline = time.monotonic() + 2.0
-                    while admit is not None and not admit(key):
-                        if time.monotonic() > deadline:
-                            raise TimeoutError(f"admit deadlocked waiting to admit {key}")
-                        time.sleep(0.005)
-                    if key == "bad_dl":
-                        assert on_failure is not None
-                        on_failure(key, RuntimeError("cdn 500"))
-                        continue
-                    archive = raw / f"{key}.zip"
-                    archive.parent.mkdir(parents=True, exist_ok=True)
-                    archive.write_bytes(b"zip")
-                    yield key, 0.1
+        class FakeDataset(DataforgeDataset[FakeConfig, str]):
+            selects_in_discover = True
+            download_selects = True
+            layers = ("base",)
 
-            return stream()
+            def download(self) -> None:
+                raise AssertionError("a streamed dataset never batches")
 
-        def discover(self) -> list[tuple[SequenceIdentity, Path]]:
-            keys = self.config.sequences or ()
-            if keys == ("bad_zip",):
-                raise RuntimeError("corrupt zip")
-            if keys == ("empty/row",):
-                return []
-            return [(SequenceIdentity("fake", (k.replace("/", "_"),)), raw / f"{k}.zip") for k in keys]
+            def remote_files(self) -> transports.RemoteFiles:
+                plan = {"rowa": [job("rowa/1.bin"), job("rowa/2.bin")], "rowb": [job("rowb/1.bin")], "gone": [job("gone/1.bin", 5)], "timing": [job("timing/1.bin")]}
+                return transports.RemoteFiles({key: plan[key] for key in self.config.sequences or ()}, streams=4, unpack=unpack)
 
-        def raw_files(self, identity: SequenceIdentity, source: Path) -> tuple[Path, ...]:
-            return (source,)
+            def discover(self) -> list[tuple[SequenceIdentity, str]]:
+                return [(SequenceIdentity("fake", (key,)), key) for key in self.config.sequences or ()]
 
-        def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
-            return tmp_path / "out" / f"{identity.recording_id}.rrd"
+            def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+                return (*sorted((raw / source).glob("*.bin")), *sorted((raw / f"unpacked_{source}").glob("*")), raw / "manifest.txt")
 
-        def default_blueprint(self) -> object:
-            raise NotImplementedError
+            def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
+                raise AssertionError("convert_in_batch is replaced")
 
-        def table_blueprint(self) -> object:
-            raise NotImplementedError
+            def default_blueprint(self) -> object:
+                raise NotImplementedError
 
-    def fake_convert_in_batch(narrowed: object, run_start: object, identity: SequenceIdentity, source: object, version: str) -> ConvertRecord:
-        return ConvertRecord(
-            dataset="fake",
-            recording_id=identity.recording_id,
-            converter_version=version,
-            started_at="2026-12-08T00:00:00+00:00",
-            stage_s={},
-            total_s=0.01,
-            capture_s=1.0,
-            layer_bytes={},
-            host="test",
-            skipped=False,
-            error=None,
-        )
+            def table_blueprint(self) -> object:
+                raise NotImplementedError
 
-    class InProcessPool(ThreadPoolExecutor):
-        def __init__(self, max_workers: int, **_: object) -> None:
-            super().__init__(max_workers=max_workers)
+        def fake_convert(narrowed: object, run_start: object, identity: SequenceIdentity, source: str, version: str) -> ConvertRecord:
+            landed_at_convert.append({path.name for path in (raw / source).glob("*.bin")} | {path.name for path in raw.glob("*.txt")} | {path.parent.name for path in raw.glob("unpacked_*/*")})
+            return ConvertRecord("fake", identity.recording_id, version, "2026-12-08T00:00:00+00:00", {}, 0.01, 1.0, {}, "test", False)
 
-    real_unlink = paths.unlink_raw
+        def flaky_append(path: Path, record: ConvertRecord) -> None:
+            if record.recording_id == "fake__timing":
+                raise PermissionError("NFS EACCES")
+            append_record(path, record)
 
-    def flaky_append(path: Path, record: ConvertRecord) -> None:
-        if "fail_timing" in record.recording_id:
-            raise PermissionError("NFS EACCES")
-        append_record(path, record)
+        class InProcessPool(ThreadPoolExecutor):
+            def __init__(self, max_workers: int, **_: object) -> None:
+                super().__init__(max_workers=max_workers)
 
-    def flaky_unlink(path: Path, *, root: Path) -> Path:
-        if path.name == "fail_unlink.zip":
-            raise PermissionError("unlink EACCES")
-        return real_unlink(path, root=root)
+        monkeypatch.setattr(tier_api, "ProcessPoolExecutor", InProcessPool)
+        monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert)
+        monkeypatch.setattr(tier_api, "append_record", flaky_append)
+        monkeypatch.setattr(tier_api, "raw_budget", lambda *_: 0)  # one row at a time: a leaked release would hang the run
+        cfg = tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", tier="smoke", processes=2)
+        run_start = start_run(cfg, source=Path(__file__), environment=RUN_ENVIRONMENT)
+        overlap = tier_api.convert_overlapped(FakeConfig(sequences=("rowa", "rowb", "gone", "timing")), [], cfg, run_start)
 
-    monkeypatch.setattr(tier_api, "ProcessPoolExecutor", InProcessPool)
-    monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert_in_batch)
-    monkeypatch.setattr(tier_api, "append_record", flaky_append)
-    monkeypatch.setattr(paths, "unlink_raw", flaky_unlink)
+    assert sorted(overlap.failed) == ["fake__timing", "gone"]
+    # rowa (after rowb) converted with both its files and the shared manifest, and rowb's unpacked folder already gone
+    assert {"1.bin", "2.bin", "manifest.txt", "unpacked_rowa"} in landed_at_convert
+    assert not (raw / "rowa").exists() and not (raw / "rowb").exists()  # unlinked after convert, directories pruned at the end
+    assert not (raw / "manifest.txt").exists()  # the shared file went after the last row
+    assert (raw / "timing/1.bin").is_file()  # a failed timing write keeps its row's raw
 
-    # Streamed path with ahead=0 (1 archive at a time): any leaked release after callback errors deadlocks admit.
-    rows = [
-        RemoteSequence("fail_timing", 20, ("fail_timing.zip",)),
-        RemoteSequence("fail_unlink", 20, ("fail_unlink.zip",)),
-        RemoteSequence("bad_dl", 20, ("bad_dl.zip",)),
-        RemoteSequence("bad_zip", 20, ("bad_zip.zip",)),
-        RemoteSequence("empty/row", 20, ("empty/row.zip",)),
-        RemoteSequence("good/a", 20, ("good/a.zip",)),
-    ]
-    cfg = tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", tier="small", processes=2, ahead=0, batch_gb=1.0)
-    run_start = start_run(cfg, source=Path(__file__), environment=RUN_ENVIRONMENT)
-    overlap = tier_api.convert_overlapped(FakeConfig(use_stream=True), rows, cfg, run_start)
 
-    assert sorted(overlap.failed) == ["bad_dl", "bad_zip", "fail_unlink", "fake__fail_timing"]
-    assert not (raw / "good/a.zip").exists()
-    assert not (raw / "good").exists()  # removed archive's own empty parent was pruned
-    assert (raw / "fail_timing.zip").is_file()  # failed timing record keeps its raw file
-    assert unrelated_empty.is_dir()  # pre-existing unrelated empty dir stays intact
-    assert (raw / "symlink_to_empty").is_symlink() and outside_empty.is_dir()  # symlink untouched
+def test_a_half_failed_row_releases_its_budget_a_file_outside_the_raw_root_lands_and_an_empty_plan_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``broken``'s first file is missing (404) and its second lands: the row fails, its landed file goes and its budget is
+    released, so ``after`` still runs under a one-row budget. ``outside`` fetches a file outside the raw root (EPFL's
+    ``--video-root``): the row converts and that file stays. A selection with no row streams nothing and returns."""
+    import hashlib
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import dataclass, field
 
-    # Batched path with ahead=0 (Semaphore(1)): a callback exception on batch 1 must still release batch 2.
-    batched_rows = [
-        RemoteSequence("fail_timing", 2_000_000_000, ("fail_timing.zip",)),
-        RemoteSequence("good/b", 2_000_000_000, ("good/b.zip",)),
-    ]
-    batched_out: list[tier_api.Overlap] = []
-    thread = threading.Thread(
-        target=lambda: batched_out.append(tier_api.convert_overlapped(FakeConfig(use_stream=False), batched_rows, cfg, run_start)),
-        daemon=True,
-    )
-    thread.start()
-    thread.join(timeout=5.0)
-    assert not thread.is_alive(), "batched convert_overlapped deadlocked after callback exception"
-    assert batched_out[0].failed == ["fake__fail_timing"]
-    assert not (raw / "good/b.zip").exists() and not (raw / "good").exists()
+    from conftest import serve
+    from simplecv.run_record import start_run
+
+    from dataforge import transports
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig
+    from dataforge.identity import SequenceIdentity
+    from dataforge.timing import ConvertRecord
+
+    raw, videos = tmp_path / "raw", tmp_path / "videos"
+    raw.mkdir()
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    bodies = {f"/{name}": f"bytes of {name}".encode() * 1000 for name in ("broken/2.bin", "after/1.bin", "outside/1.bin")}
+    converted: list[str] = []
+
+    with serve(bodies) as cdn:
+
+        def job(name: str, root: Path = raw) -> transports.FetchJob:
+            body = bodies.get(f"/{name}", b"missing")
+            return transports.FetchJob(f"{cdn.base_url}/{name}", root / name, transports.FileIntegrity(len(body), "sha256", hashlib.sha256(body).hexdigest()))
+
+        @dataclass
+        class FakeConfig(DataforgeDatasetConfig):
+            command = "fake"
+            _target: type = field(default_factory=lambda: FakeDataset)
+            root: Path = raw
+
+        class FakeDataset(DataforgeDataset[FakeConfig, str]):
+            selects_in_discover = True
+            download_selects = True
+            layers = ("base",)
+
+            def download(self) -> None:
+                raise AssertionError("a streamed dataset never batches")
+
+            def remote_files(self) -> transports.RemoteFiles:
+                plan = {"broken": [job("broken/1.bin"), job("broken/2.bin")], "after": [job("after/1.bin")], "outside": [job("outside/1.bin", videos)]}
+                return transports.RemoteFiles({key: plan[key] for key in self.config.sequences or () if key in plan}, streams=1)
+
+            def discover(self) -> list[tuple[SequenceIdentity, str]]:
+                return [(SequenceIdentity("fake", (key,)), key) for key in self.config.sequences or ()]
+
+            def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+                return tuple(sorted((raw / source).glob("*.bin")))
+
+            def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
+                raise AssertionError("convert_in_batch is replaced")
+
+            def default_blueprint(self) -> object:
+                raise NotImplementedError
+
+            def table_blueprint(self) -> object:
+                raise NotImplementedError
+
+        def fake_convert(narrowed: object, run_start: object, identity: SequenceIdentity, source: str, version: str) -> ConvertRecord:
+            converted.append(source)
+            return ConvertRecord("fake", identity.recording_id, version, "2026-12-09T00:00:00+00:00", {}, 0.01, 1.0, {}, "test", False)
+
+        class InProcessPool(ThreadPoolExecutor):
+            def __init__(self, max_workers: int, **_: object) -> None:
+                super().__init__(max_workers=max_workers)
+
+        monkeypatch.setattr(tier_api, "ProcessPoolExecutor", InProcessPool)
+        monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert)
+        monkeypatch.setattr(tier_api, "stream_order", lambda row_bytes: [key for key in ("broken", "after", "outside") if key in row_bytes])
+        monkeypatch.setattr(tier_api, "raw_budget", lambda *_: 0)  # one row at a time: a leaked row would hang the run
+        cfg = tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", tier="smoke", processes=1)
+        run_start = start_run(cfg, source=Path(__file__), environment=RUN_ENVIRONMENT)
+        outcome: list[object] = []
+
+        def run(sequences: tuple[str, ...]) -> None:
+            try:
+                outcome.append(tier_api.convert_overlapped(FakeConfig(sequences=sequences), [], cfg, run_start))
+            except Exception as error:  # noqa: BLE001 - the assertion below names it
+                outcome.append(error)
+
+        worker = threading.Thread(target=run, args=(("broken", "after", "outside"),), daemon=True)
+        worker.start()
+        worker.join(timeout=60)
+        assert not worker.is_alive(), "the run hung: the failed row's budget was never released"
+        overlap = outcome.pop()
+        assert isinstance(overlap, tier_api.Overlap), overlap
+        run(("unlisted",))  # every selected capture missing upstream (ARKitScenes' MISSING_3DOD_VIDEO_IDS): no row
+        assert isinstance(outcome.pop(), tier_api.Overlap)
+
+    assert overlap.failed == ["broken"] and sorted(converted) == ["after", "outside"]
+    assert not (raw / "broken").exists() or not any((raw / "broken").iterdir())  # the half-landed row left no raw file
+    assert (videos / "outside/1.bin").is_file()  # outside the raw root: not the run's to delete

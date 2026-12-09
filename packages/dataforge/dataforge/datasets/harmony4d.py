@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import re
 import zipfile
-from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
@@ -23,7 +22,7 @@ from dataforge.datasets.harmony4d_layers import EGO_RIG_OFFSET, LAYERS, Clock, w
 from dataforge.datasets.harmony4d_source import ARIA_MODES, FPS, ZipSequenceFiles, read_sequence, sequences_in
 from dataforge.identity import SequenceIdentity
 from dataforge.smpl import fetch_smpl_neutral, smpl_faces
-from dataforge.transports import FetchFailure, FetchJob, FetchReport, HfFileInfo, hf_fetch_verified_many, hf_iter_verified_many, hf_list_files
+from dataforge.transports import FetchReport, HfFileInfo, RemoteFiles, hf_fetch_verified_many, hf_jobs, hf_list_files
 
 SOURCE_REPO: str = "Jyun-Ting/Harmony4D"
 SOURCE_REVISION: str = "3fedb23fd9d1a92541d98ccbce025c695bd752e4"
@@ -160,33 +159,12 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
         fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
         print(f"harmony4d download: {report.summary()}")
 
-    def download_stream(
-        self,
-        *,
-        admit: Callable[[str], bool] | None = None,
-        on_failure: Callable[[str, Exception], None] | None = None,
-    ) -> Generator[tuple[str, float], None, None]:
-        """Stream all selected zips through one shared CDN pool in ``config.sequences`` order, yielding ``(archive_key, elapsed_s)`` as each lands."""
-        selected: list[HfFileInfo] = self._selected_archives()
+    def remote_files(self) -> RemoteFiles:
+        """Each selected zip is one row (``test/01_hugging``), signed lazily on the Hub's CDN; the SMPL model is fetched first."""
         fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
-        key_by_dest: dict[Path, str] = {self.config.root / file.path: archive_key(file.path) for file in selected}
-        report: FetchReport = FetchReport()
-        admit_job: Callable[[FetchJob], bool] | None = (lambda job: admit(key_by_dest[job.dest])) if admit is not None else None
-        fail_job: Callable[[FetchFailure], None] | None = (
-            (lambda failure: on_failure(key_by_dest[failure.job.dest], failure.error)) if on_failure is not None else None
+        return RemoteFiles(
+            {archive_key(file.path): hf_jobs(SOURCE_REPO, [file], local_dir=self.config.root, revision=SOURCE_REVISION) for file in self._selected_archives()}
         )
-        for result in hf_iter_verified_many(
-            SOURCE_REPO,
-            selected,
-            local_dir=self.config.root,
-            revision=SOURCE_REVISION,
-            report=report,
-            largest_first=False,
-            admit=admit_job,
-            on_failure=fail_job,
-        ):
-            yield key_by_dest[result.job.dest], result.elapsed_s
-        print(f"harmony4d download: {report.summary()}")
 
     def discover(self) -> list[tuple[SequenceIdentity, Harmony4dSequence]]:
         """Every sequence directory (one with an ``exo/`` tree) inside the local zips; zips not yet downloaded are skipped."""

@@ -131,43 +131,7 @@ def test_split_batches_keeps_small_aria_groups_together_and_splits_exo_contiguou
     ]
 
 
-def test_download_stream_yields_zips_in_requested_order_and_respects_admit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    hub = harmony_hub(monkeypatch)
-    zips: dict[str, bytes] = {f"/{path}": data for (repo, path), data in hub.files.items() if repo == SOURCE_REPO and path.endswith(".zip")}
-    with serve(zips) as cdn:
-        resolved: list[str] = []
-
-        def fake_cdn_url(_session: object, _repo: str, _revision: str, path: str) -> tuple[str, int]:
-            resolved.append(path)
-            return f"{cdn.base_url}/{path}", len(zips[f"/{path}"])
-
-        monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
-        first_landed: bool = False
-        admitted: list[str] = []
-
-        def admit(key: str) -> bool:
-            if key == "train/02_grappling" and not first_landed:
-                return False
-            admitted.append(key)
-            return True
-
-        # Request smallest first (28 B before 31 B): largest_first=True would invert admission order.
-        dataset = Harmony4dConfig(root=tmp_path / "raw", sequences=("test/01_hugging", "train/02_grappling")).setup()
-        landed: list[str] = []
-        for key, _ in dataset.download_stream(admit=admit):
-            landed.append(key)
-            if key == "test/01_hugging":
-                # Second archive must not have had its CDN URL signed while held back by admit.
-                assert resolved == ["test/01_hugging.zip"]
-                first_landed = True
-        assert landed == ["test/01_hugging", "train/02_grappling"]
-        assert admitted == ["test/01_hugging", "train/02_grappling"]
-        assert resolved == ["test/01_hugging.zip", "train/02_grappling.zip"]
-        assert (tmp_path / "raw/test/01_hugging.zip").read_bytes() == b"bytes of test/01_hugging.zip"
-        assert (tmp_path / "raw/train/02_grappling.zip").read_bytes() == b"bytes of train/02_grappling.zip"
-
-
-def test_hf_iter_verified_many_signs_lazily_and_resigns_on_403(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_hf_jobs_sign_lazily_and_resigns_on_403(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hashlib
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -212,8 +176,8 @@ def test_hf_iter_verified_many_signs_lazily_and_resigns_on_403(monkeypatch: pyte
         monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
         report = transports.FetchReport()
         results = list(
-            transports.hf_iter_verified_many(
-                SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION, report=report, streams=2, largest_first=False
+            transports.iter_verified_many(
+                transports.hf_jobs(SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION), workers=2, report=report, largest_first=False, config=transports.HEDGED
             )
         )
         assert [r.job.dest.name for r in results] == ["done.zip", "expiring.zip"]
@@ -225,7 +189,7 @@ def test_hf_iter_verified_many_signs_lazily_and_resigns_on_403(monkeypatch: pyte
         server.server_close()
 
 
-def test_hf_iter_verified_many_preserves_order_when_first_head_is_slow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_hf_jobs_keep_order_when_first_head_is_slow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A slow lazy HEAD on file 0 must not let sibling workers pop file 1 and enqueue its ranges ahead of file 0."""
     import hashlib
     import time
@@ -250,8 +214,8 @@ def test_hf_iter_verified_many_preserves_order_when_first_head_is_slow(monkeypat
         monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
         report = transports.FetchReport()
         results = list(
-            transports.hf_iter_verified_many(
-                SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION, report=report, streams=4, largest_first=False
+            transports.iter_verified_many(
+                transports.hf_jobs(SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION), workers=4, report=report, largest_first=False, config=transports.HEDGED
             )
         )
         assert len(results) == 2

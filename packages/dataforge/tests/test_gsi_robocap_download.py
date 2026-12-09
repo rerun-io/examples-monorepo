@@ -1,5 +1,5 @@
 """Unit and network integration tests for the fast GSI RoboCap-10k downloader: range planning, keep-alive reuse,
-no-HEAD verified fetches, throughput-floor retry, speculative hedging, manifest filtering/caching, and ``iter_download``."""
+no-HEAD verified fetches, throughput-floor retry, speculative hedging, manifest filtering/caching, and ``episode_jobs`` on the shared pool."""
 
 from __future__ import annotations
 
@@ -700,10 +700,22 @@ def test_load_manifest_keeps_the_file_in_the_raw_root_only_when_asked(tmp_path: 
         assert dataset.manifest_path.is_file(), "a manifest that was there stays"
 
 
-# ── Per-episode pipeline API (iter_download + convert manifest reuse) ────────
+# ── Per-episode pipeline API (episode_jobs on the shared pool + convert manifest reuse) ────────
 
 
-def test_iter_download_pluggable_dest_budget_and_convert_manifest_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def fetch_episodes(
+    dataset: GsiRobocapDataset, rows: list[ManifestRow], dest: Path, report: FetchReport, admit: Callable[[ManifestRow], bool] | None = None
+) -> list[DownloadedEpisode]:
+    """The episodes of ``rows`` through the shared hedged pool, as ``dataforge-ingest`` fetches them."""
+    by_dest: dict[Path, ManifestRow] = {dest / f"{row.episode_id}.rrd": row for row in rows}
+    results = transports.iter_verified_many(
+        dataset.episode_jobs(rows, dest), workers=dataset.config.download_jobs, report=report, config=transports.HEDGED,
+        admit=None if admit is None else lambda job: admit(by_dest[job.dest]),
+    )  # fmt: skip
+    return [DownloadedEpisode(result.job.dest, by_dest[result.job.dest]) for result in results]
+
+
+def test_episode_jobs_pluggable_dest_budget_and_convert_manifest_reuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     ep_bytes: bytes = episode_rrd()
     extra_a: bytes = b"A" * 12_000
     extra_b: bytes = b"B" * 24_000
@@ -730,9 +742,7 @@ def test_iter_download_pluggable_dest_budget_and_convert_manifest_reuse(tmp_path
 
         started_ids: list[str] = []
         report: FetchReport = FetchReport()
-        yielded: list[DownloadedEpisode] = list(
-            dataset.iter_download(rows, staging_dir, report=report, admit=lambda row: started_ids.append(row.episode_id) is None)
-        )
+        yielded: list[DownloadedEpisode] = fetch_episodes(dataset, rows, staging_dir, report, admit=lambda row: started_ids.append(row.episode_id) is None)
 
         assert not nas_root.exists(), "rows from the manifest cache and staging into dest_dir never touch the raw root"
         assert {ep.episode_id for ep in yielded} == {EPISODE, "ep_small_a", "ep_large_b"}
@@ -743,11 +753,11 @@ def test_iter_download_pluggable_dest_budget_and_convert_manifest_reuse(tmp_path
             assert (ep.rrd.stat().st_mode & 0o777) == 0o644
             assert ep.rrd.stat().st_size == ep.row.rrd_bytes
 
-        # Re-running iter_download into the same dest_dir skips every verified episode.
+        # Fetching again into the same dest_dir skips every verified episode.
         gets_before: int = sum(1 for r in server.requests if r.method == "GET")
         started_ids.clear()
         report_again: FetchReport = FetchReport()
-        list(dataset.iter_download(rows, staging_dir, report=report_again, admit=lambda row: started_ids.append(row.episode_id) is None))
+        fetch_episodes(dataset, rows, staging_dir, report_again, admit=lambda row: started_ids.append(row.episode_id) is None)
         assert (report_again.fetched, report_again.skipped) == (0, 3)
         assert started_ids == [] and sum(1 for r in server.requests if r.method == "GET") == gets_before
 
@@ -780,7 +790,7 @@ def test_real_public_bucket_downloads_small_episodes_and_reuses_manifest_cache(t
     rows: list[ManifestRow] = list(dataset.load_manifest(SMALL_REAL_EPISODES, keep=False).values())
 
     report: FetchReport = FetchReport()
-    downloaded: list[DownloadedEpisode] = list(dataset.iter_download(rows, staging, report=report))
+    downloaded: list[DownloadedEpisode] = fetch_episodes(dataset, rows, staging, report)
     assert {ep.episode_id for ep in downloaded} == set(SMALL_REAL_EPISODES)
     assert (report.fetched, report.skipped) == (3, 0)
     for ep in downloaded:
@@ -793,5 +803,5 @@ def test_real_public_bucket_downloads_small_episodes_and_reuses_manifest_cache(t
 
     # Second run skips all 3 verified episodes and reuses the cached manifest.
     report_second: FetchReport = FetchReport()
-    list(dataset.iter_download(list(dataset.load_manifest(SMALL_REAL_EPISODES, keep=False).values()), staging, report=report_second))
+    fetch_episodes(dataset, list(dataset.load_manifest(SMALL_REAL_EPISODES, keep=False).values()), staging, report_second)
     assert (report_second.fetched, report_second.skipped) == (0, 3)

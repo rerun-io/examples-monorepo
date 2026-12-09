@@ -1,8 +1,10 @@
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from conftest import serve, zip_bytes  # pyrefly: ignore[missing-import]
 from hub_fake import HubStore
 
@@ -499,3 +501,68 @@ def test_extract_zip_members_refuses_a_path_outside_the_root(tmp_path: Path, hub
     with hf_zip(transports.HfFileSystem(), HUB_REPO, HUB_REVISION, "evil.zip") as archive, pytest.raises(ValueError, match="outside"):
         extract_zip_members(archive, archive.infolist(), tmp_path / "root", FetchReport())
     assert not list(tmp_path.rglob("evil.txt"))
+
+
+def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The Hub's ~3,000 resolves per 5 min: a call past the pacer's limit waits for the window; a gated repo answers only a
+    resolve that carries the account's token."""
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pacer = transports._Pacer(2, 0.3)
+    started = time.monotonic()
+    for _ in range(3):
+        pacer.wait()
+    assert time.monotonic() - started >= 0.29
+
+    class Gated(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+            elif self.path.endswith(".txt"):  # a small git file: the Hub serves it in place, no CDN redirect
+                self.send_response(200)
+                self.send_header("Content-Length", "7")
+                self.end_headers()
+                return
+            else:
+                self.send_response(302)
+                self.send_header("Location", "https://cdn.example/signed")
+                self.send_header("X-Linked-Size", "42")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-6/7")
+            self.send_header("Content-Length", "7")
+            self.end_headers()
+            self.wfile.write(b"7 bytes")
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Gated)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(transports, "_hf_resolve_url", lambda repo, revision, path: f"http://127.0.0.1:{server.server_port}/{path}")
+        monkeypatch.setattr(transports, "get_token", lambda: "hf_test")
+        monkeypatch.setattr(transports, "HF_HOST", "127.0.0.1")  # the loopback server stands in for the Hub
+        session: requests.Session = transports._make_session()  # its auth hook is the one place the token is attached
+        assert transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.zip") == ("https://cdn.example/signed", 42)
+        assert transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.txt") == (f"http://127.0.0.1:{server.server_port}/a.txt", 7)
+        # A small git file of the gated repo is served in place: its ranged GET goes to the Hub and needs the token too.
+        body = b"7 bytes"
+        job = transports.FetchJob(f"http://127.0.0.1:{server.server_port}/meta.json", tmp_path / "meta.json", transports.FileIntegrity(7, "sha256", hashlib.sha256(body).hexdigest()))
+        assert [r.fetched for r in transports.iter_verified_many([job], workers=1)] == [True]
+        assert (tmp_path / "meta.json").read_bytes() == body
+        monkeypatch.setattr(transports, "get_token", lambda: None)
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            transports.hf_cdn_url(session, "org/gated", "0" * 40, "a.zip")
+    finally:
+        server.shutdown()
+        server.server_close()

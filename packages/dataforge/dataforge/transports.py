@@ -13,6 +13,7 @@ whether a partial resumes stay with each dataset.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import queue
@@ -30,13 +31,13 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import IO, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from zipfile import ZipFile, ZipInfo
 
 import httpx
 import requests
 import urllib3
-from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, snapshot_download
+from huggingface_hub import HfApi, HfFileSystem, get_token, hf_hub_download, snapshot_download
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import RepoFile
 from requests.adapters import HTTPAdapter
@@ -503,9 +504,21 @@ class _RateFloor:
             self.window_t, self.window_bytes = now, 0
 
 
+HF_HOST: str = "huggingface.co"
+"""The Hub host: the only host the pool sends the local Hub token to."""
+
+
+def _hub_token(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Add the local Hub token to a request for the Hub itself (a gated repo's small git file is served there, not on the CDN)."""
+    if urlparse(request.url or "").hostname == HF_HOST and (token := get_token()) is not None:
+        request.headers["Authorization"] = f"Bearer {token}"
+    return request
+
+
 def _make_session(pool_maxsize: int = 4) -> requests.Session:
-    """One keep-alive ``requests.Session`` for a single worker thread."""
+    """One keep-alive ``requests.Session`` for a single worker thread; requests to the Hub carry the local token."""
     session: requests.Session = requests.Session()
+    session.auth = _hub_token
     adapter: HTTPAdapter = HTTPAdapter(pool_connections=4, pool_maxsize=pool_maxsize)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
@@ -1469,9 +1482,19 @@ def hf_file_info(entry: RepoFile) -> HfFileInfo:
 
 
 def hf_list_files(repo_id: str, revision: str, path_in_repo: str | None = None) -> list[HfFileInfo]:
-    """Every dataset file under ``path_in_repo`` at a pinned revision, in one recursive listing call."""
+    """Every dataset file under ``path_in_repo`` at a pinned revision, in one recursive listing call. A commit's listing never
+    changes, so this process lists it once (a tier run lists the repo to pick its rows, then again for their files)."""
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is not None:
+        return list(_commit_listing(repo_id, revision, path_in_repo))
     entries = HfApi().list_repo_tree(repo_id, repo_type="dataset", revision=revision, path_in_repo=path_in_repo, recursive=True)
     return [hf_file_info(entry) for entry in entries if isinstance(entry, RepoFile)]
+
+
+@functools.cache
+def _commit_listing(repo_id: str, revision: str, path_in_repo: str | None) -> tuple[HfFileInfo, ...]:
+    """``hf_list_files`` at a commit, once per process."""
+    entries = HfApi().list_repo_tree(repo_id, repo_type="dataset", revision=revision, path_in_repo=path_in_repo, recursive=True)
+    return tuple(hf_file_info(entry) for entry in entries if isinstance(entry, RepoFile))
 
 
 def hf_lfs_files(repo_id: str, names: Sequence[str], *, revision: str, repo_type: HfRepoType = "dataset") -> list[HfFileInfo]:
@@ -1529,11 +1552,36 @@ def _hf_resolve_url(repo_id: str, revision: str, path: str) -> str:
     return f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
 
 
+class _Pacer:
+    """At most ``limit`` calls in any ``window_s``: a caller past the limit sleeps until the oldest call leaves the window."""
+
+    def __init__(self, limit: int, window_s: float) -> None:
+        self.limit: int = limit
+        self.window_s: float = window_s
+        self.calls: deque[float] = deque()
+        self.lock: threading.Lock = threading.Lock()
+
+    def wait(self) -> None:
+        with self.lock:
+            now: float = time.monotonic()
+            while self.calls and now - self.calls[0] >= self.window_s:
+                self.calls.popleft()
+            if len(self.calls) >= self.limit:
+                time.sleep(self.calls[0] + self.window_s - now)
+                self.calls.popleft()
+            self.calls.append(time.monotonic())
+
+
+HF_RESOLVES: _Pacer = _Pacer(2_700, 300.0)
+"""The Hub allows about 3,000 ``resolve`` calls per 5 min per IP; every signing in this process shares one pace below it."""
+
+
 def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str) -> tuple[str, int]:
     """The signed CDN URL a dataset file of a pinned Hub repo redirects to, and its size.
 
-    A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (the Hub allows about 3,000 ``resolve`` calls per 5 min per
-    IP; the CDN, which serves ranged ``GET``s at about 17 MB/s per stream, has no such limit).
+    A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (paced by ``HF_RESOLVES``; the CDN, which serves ranged
+    ``GET``s at about 17 MB/s per stream, has no such limit). A ``session`` from ``_make_session`` carries the local Hub token,
+    when there is one, so a gated repo the account may read signs like a public one.
 
     Raises:
         RuntimeError: The Hub answers anything but a redirect with a size, or every attempt fails.
@@ -1541,6 +1589,7 @@ def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str
     resolve_url: str = _hf_resolve_url(repo_id, revision, path)
     label: str = f"{repo_id}@{revision[:8]}/{path}"
     for _ in attempts_of(label, ATTEMPTS):
+        HF_RESOLVES.wait()
         try:
             response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30)
         except requests.RequestException:
@@ -1549,6 +1598,8 @@ def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str
             size: str | None = response.headers.get("X-Linked-Size") or response.headers.get("Content-Length")
             if size is not None:
                 return urljoin(resolve_url, response.headers["Location"]), int(size)
+        if response.status_code == 200 and "Content-Length" in response.headers:  # a small git (non-LFS) file is served in place
+            return resolve_url, int(response.headers["Content-Length"])
         if response.status_code < 500 and response.status_code != 429:
             raise RuntimeError(f"{label}: resolve answered HTTP {response.status_code}, not a redirect to the CDN")
     raise RuntimeError(f"{label}: {ATTEMPTS} resolve attempts failed")
@@ -1558,52 +1609,42 @@ HF_STREAMS: int = 32
 """Parallel range GETs for whole Hub files: 17 MB/s per CDN stream, so 32 fill a 10 GbE link with room for slow streams."""
 
 
-def hf_iter_verified_many(
-    repo_id: str,
-    files: Sequence[HfFileInfo],
-    *,
-    local_dir: Path,
-    revision: str,
-    report: FetchReport,
-    streams: int = HF_STREAMS,
-    largest_first: bool = True,
-    admit: Callable[[FetchJob], bool] | None = None,
-    on_failure: Callable[[FetchFailure], None] | None = None,
-) -> Generator[FetchResult, None, None]:
-    """Stream-fetch every file of ``files`` not already in ``local_dir`` over one shared CDN range pool, yielding each verified file as it lands.
-
-    Each file's signed CDN URL is resolved lazily when the file is admitted and missing on disk (and refreshed on HTTP
-    403 so back-pressured archives never fail on expired signatures). Keeping one keep-alive pool of ``streams`` workers
-    (``HEDGED``) across files avoids per-file TLS cold starts and tail drains, while ``admit`` bounds raw disk usage.
-    """
+def hf_job(repo_id: str, path: str, dest: Path, integrity: FileIntegrity, *, revision: str) -> FetchJob:
+    """A ``FetchJob`` for one Hub file at ``dest``. It signs its CDN URL lazily (``hf_cdn_url``): when the pool starts it, and
+    again on HTTP 403, so a file held back by a raw budget never starts on an expired signature."""
     require_commit_sha(revision)
-
-    def make_resolver(path: str) -> Callable[[requests.Session], str]:
-        def resolve(session: requests.Session) -> str:
-            return hf_cdn_url(session, repo_id, revision, path)[0]
-
-        return resolve
-
-    jobs: list[FetchJob] = [
-        FetchJob(
-            _hf_resolve_url(repo_id, revision, file.path),
-            local_dir / file.path,
-            file.integrity,
-            resolve_url=make_resolver(file.path),
-        )
-        for file in files
-    ]
-    yield from iter_verified_many(
-        jobs, workers=streams, report=report, largest_first=largest_first, config=HEDGED, admit=admit, on_failure=on_failure
+    return FetchJob(
+        _hf_resolve_url(repo_id, revision, path), dest, integrity, resolve_url=lambda session: hf_cdn_url(session, repo_id, revision, path)[0]
     )
+
+
+def hf_jobs(repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str) -> list[FetchJob]:
+    """One :func:`hf_job` per Hub file, into ``local_dir`` under its repo path."""
+    return [hf_job(repo_id, file.path, local_dir / file.path, file.integrity, revision=revision) for file in files]
 
 
 def hf_fetch_verified_many(
     repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str, report: FetchReport, streams: int = HF_STREAMS
 ) -> None:
     """Fetch every file of ``files`` that ``local_dir`` does not already hold, as parallel hedged byte ranges from the Hub's CDN."""
-    for _ in hf_iter_verified_many(repo_id, files, local_dir=local_dir, revision=revision, report=report, streams=streams):
+    for _ in iter_verified_many(hf_jobs(repo_id, files, local_dir=local_dir, revision=revision), workers=streams, report=report, config=HEDGED):
         pass
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteFiles:
+    """What a dataset's selected rows fetch, for ``dataforge-tier``'s streaming engine: each row's files by row key (a row lands
+    once all of its files have), and the pool to fetch them with."""
+
+    rows: dict[str, list[FetchJob]]
+    """``RemoteSequence.key`` -> the files only that row needs; files the rows share are fetched before ``remote_files`` returns."""
+    streams: int = HF_STREAMS
+    """Parallel range GETs across every file."""
+    config: RangeFetchConfig = HEDGED
+    """Range, floor and hedge tuning for the server."""
+    unpack: Callable[[str], list[Path]] | None = None
+    """Run on a row once all its files have landed, before it converts: extracts what ``discover`` reads from the row's archives
+    and returns the files or folders it wrote, which belong to the row like its fetched files (raw goes after it converts)."""
 
 
 @dataclass
