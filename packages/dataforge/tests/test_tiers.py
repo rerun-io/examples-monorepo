@@ -25,7 +25,7 @@ def test_selection_ignores_listing_order() -> None:
 
     rows = listing()
     shuffled = random.Random(0).sample(rows, len(rows))
-    for tier in ("small", "500gb"):
+    for tier in ("bench", "small", "500gb"):
         assert [row.key for row in select(rows, tier, 1.0)] == [row.key for row in select(shuffled, tier, 1.0)]
 
 
@@ -58,17 +58,43 @@ def test_budget_counts_final_bytes_not_raw() -> None:
     assert raw_10gb <= 10e9 < raw_10gb_at_tenth <= 100e9
 
 
+def test_bench_takes_the_stratified_order_up_to_the_first_row_past_25_gb_or_32_segments() -> None:
+    from dataforge.tiers import BENCH_RAW_BYTES, BENCH_SEGMENTS, select, stratified_order
+
+    rows = [*listing()[:80], *listing()[80:81]]  # 40 x 1 GB, 40 x 2 GB, one 60 GB row
+    picked = select(rows, "bench", 1.0)
+    order = stratified_order(rows)
+    assert [row.key for row in picked] == [row.key for row in order[: len(picked)]]  # a prefix: no row skipped
+    after = order[len(picked)]
+    assert sum(row.size_bytes for row in picked) + after.size_bytes > BENCH_RAW_BYTES or len(picked) + 1 > BENCH_SEGMENTS
+    assert [row.key for row in select(random.Random(7).sample(rows, len(rows)), "bench", 1.0)] == [row.key for row in picked]
+    # Archives of ~10 segments: at most 3 whole archives; when the first archive already passes 25 GB, the smallest one alone.
+    assert len(select(rows, "bench", 1.0, segments_per_row=10.0)) <= 3
+    assert [row.key for row in select(listing()[80:], "bench", 1.0)] == ["long4"]
+
+
 def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
     from dataforge.tiers import catalog_name, require_tier_root
 
     require_tier_root("smoke", tmp_path / "dataforge-smoke" / "hocap")
+    require_tier_root("bench", tmp_path / "dataforge-bench" / "harmony4d")
     require_tier_root("full", tmp_path / "local")  # a root outside the NAS tier folders is the caller's choice
     with pytest.raises(ValueError, match="dataforge-rrd"):
         require_tier_root("smoke", tmp_path / "dataforge-rrd" / "hocap")
+    with pytest.raises(ValueError, match="dataforge-bench"):
+        require_tier_root("small", tmp_path / "dataforge-bench" / "harmony4d")
     with pytest.raises(ValueError, match="dataforge-smoke"):
         require_tier_root("full", tmp_path / "dataforge-smoke" / "hocap")
-    assert (catalog_name("gsi-robocap", "full"), catalog_name("gsi-robocap", "small"), catalog_name("gsi-robocap", "1000gb")) == (
-        "dataforge-gsi-robocap", "dataforge-gsi-robocap-small", "dataforge-gsi-robocap-1000gb"
+    assert (
+        catalog_name("gsi-robocap", "full"),
+        catalog_name("gsi-robocap", "bench"),
+        catalog_name("gsi-robocap", "small"),
+        catalog_name("gsi-robocap", "1000gb"),
+    ) == (
+        "dataforge-gsi-robocap",
+        "dataforge-gsi-robocap-bench",
+        "dataforge-gsi-robocap-small",
+        "dataforge-gsi-robocap-1000gb",
     )
 
 
@@ -91,6 +117,7 @@ def test_rows_without_files_of_their_own_keep_their_group_in_one_batch() -> None
     assert [[row.key for row in batch] for batch in batches(rows, 7.0)] == [[f"MH_0{i}" for i in range(5)], ["V1_01"]]
     own = [RemoteSequence(f"s{i}", 3, (f"s{i}.zip",), group="g") for i in range(3)]
     assert [len(batch) for batch in batches(own, 7.0)] == [2, 1]
+
 
 def test_stream_order_ramps_from_medium_archives_then_small_tail() -> None:
     from dataforge.apis.tier import stream_order

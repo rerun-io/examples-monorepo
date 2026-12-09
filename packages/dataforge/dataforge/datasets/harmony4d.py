@@ -122,6 +122,8 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
     final_per_raw = 0.12
     """The full run of 2026-10-13 (22 zips, 208 sequences, 351.6 GB -> 40.7 GB of base, body_mesh, body_pose and projections in
     ``dataforge-harmony4d-rrd``); 0.13 on the 2026-12-01 smoke run (2 zips, ``dataforge-rrd/smoke/harmony4d/timing``)."""
+    segments_per_row = 208 / 22
+    """208 converted sequences across 22 release zips (~9.5 segments per listed zip)."""
     _open: tuple[Path, dict[str, ZipSequenceFiles]] | None = None
     """The zip the last sequence came from, kept open with every sequence of it listed: discover sorts a zip's sequences
     together, and parsing a 40 GB zip's central directory takes seconds."""

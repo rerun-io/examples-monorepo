@@ -1,7 +1,8 @@
 """Size tiers: which segments of a dataset a verb works on, by one rule for every dataset.
 
 A tier is a budget on the *final* output (the layer rrds), never on the raw download: raw is fetched per segment and
-deleted after convert. ``smoke`` is the dataset's 2 pinned ``smoke_segments``, ``small`` is a 100 GB budget, ``full``
+deleted after convert. ``smoke`` is the dataset's 2 pinned ``smoke_segments``, ``bench`` is a fixed slice of
+up to 25 GB of listed raw and 32 segments (whole archives), ``small`` is a 100 GB budget, ``full``
 has no cap, and ``<N>gb`` is the budget mechanism with another number (``1000gb``: a 1 TB training set).
 
 smoke needs no listing: the same 2 hand-picked segments every run, so loops compare like for like. A budget reads the
@@ -29,14 +30,18 @@ from dataforge.datasets.base import DataforgeDatasetConfig, RemoteSequence
 
 SMOKE_SEGMENTS: int = 2
 """Segments in a smoke run: each dataset pins that many (``DataforgeDatasetConfig.smoke_segments``)."""
+BENCH_RAW_BYTES: float = 25e9
+"""Listed raw bytes a bench run downloads at most (unless the smallest archive alone is larger)."""
+BENCH_SEGMENTS: int = 32
+"""Segments a bench run takes at most (rows times the dataset's ``segments_per_row``)."""
 SMALL_GB: float = 100.0
 """Final-output budget of the small tier."""
 CONFIRM_GB: float = 1000.0
 """A selection whose estimated final output passes this needs ``--confirm-over-1tb``."""
 
-TIER_PATTERN: re.Pattern[str] = re.compile(r"smoke|small|full|[1-9][0-9]*gb")
+TIER_PATTERN: re.Pattern[str] = re.compile(r"smoke|bench|small|full|[1-9][0-9]*gb")
 """Valid ``--tier`` values."""
-TIER_DIR_PATTERN: re.Pattern[str] = re.compile(r"dataforge-(rrd|smoke|small|[1-9][0-9]*gb)")
+TIER_DIR_PATTERN: re.Pattern[str] = re.compile(r"dataforge-(rrd|smoke|bench|small|[1-9][0-9]*gb)")
 """Top-level NAS folders of the tiers; an output root inside another tier's folder is refused."""
 
 
@@ -44,10 +49,10 @@ def check_tier(tier: str) -> str:
     """``tier`` itself, if it is a valid tier.
 
     Raises:
-        ValueError: Not smoke, small, full or ``<N>gb``.
+        ValueError: Not smoke, bench, small, full or ``<N>gb``.
     """
     if not TIER_PATTERN.fullmatch(tier):
-        raise ValueError(f"--tier {tier!r}: expected smoke, small, full or <N>gb (a final-output budget, e.g. 1000gb)")
+        raise ValueError(f"--tier {tier!r}: expected smoke, bench, small, full or <N>gb (a final-output budget, e.g. 1000gb)")
     return tier
 
 
@@ -90,9 +95,17 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def select(rows: Sequence[RemoteSequence], tier: str, final_per_raw: float, smoke: Sequence[str] = ()) -> list[RemoteSequence]:
-    """The rows a budget tier takes: the rows holding the ``smoke`` segments, then the stratified order up to the first row
-    that would pass the budget; full takes every row.
+def select(
+    rows: Sequence[RemoteSequence],
+    tier: str,
+    final_per_raw: float,
+    smoke: Sequence[str] = (),
+    *,
+    segments_per_row: float = 1.0,
+) -> list[RemoteSequence]:
+    """The rows a tier takes: ``bench`` takes the stratified order up to the first row that would pass ``BENCH_RAW_BYTES`` of
+    listed raw or ``BENCH_SEGMENTS`` segments (a row is a whole archive), or the smallest row when the first already does; a budget tier takes the rows holding ``smoke``, then the stratified order up
+    to the first row that would pass the budget; ``full`` takes every row.
 
     A smoke id is a row's key, or names a segment inside one (``<key>/...``, a listed archive of several segments).
     """
@@ -100,6 +113,13 @@ def select(rows: Sequence[RemoteSequence], tier: str, final_per_raw: float, smok
         return list(rows)
     if tier == "smoke":
         raise ValueError("smoke is the pinned smoke_segments, not a selection")
+    if tier == "bench":
+        picked: list[RemoteSequence] = []
+        for row in stratified_order(rows):
+            if sum(row.size_bytes for row in picked) + row.size_bytes > BENCH_RAW_BYTES or (len(picked) + 1) * segments_per_row > BENCH_SEGMENTS:
+                break
+            picked.append(row)
+        return picked or sorted(rows, key=lambda row: (row.size_bytes, row.key))[:1]
     budget: float = (SMALL_GB if tier == "small" else float(tier.removesuffix("gb"))) * 1e9
     chosen: list[RemoteSequence] = [row for row in rows if any(segment == row.key or segment.startswith(f"{row.key}/") for segment in smoke)]
     total: float = sum(row.size_bytes for row in chosen) * final_per_raw
@@ -149,7 +169,7 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
             raise ValueError(f"{config.command} cannot list its source before downloading, so it has only --tier smoke and full") from None
         print(f"{config.command}: cannot list its source; no size estimate for --tier full")
         return config, []
-    picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments)
+    picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments, segments_per_row=dataset.segments_per_row)
     raw: int = sum(row.size_bytes for row in picked)
     final: float = raw * dataset.final_per_raw
     print(f"{config.command} --tier {tier}: {len(picked)} of {len(rows)} listed segments, {raw / 1e9:.1f} GB raw, ~{final / 1e9:.1f} GB final (x{dataset.final_per_raw:g})")
