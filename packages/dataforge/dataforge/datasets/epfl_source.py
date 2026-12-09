@@ -341,12 +341,14 @@ _SOURCE_JOINTS: dict[str, int] = {
 
 
 def _parse_large_string_floats(
-    col: pa.LargeStringArray,
+    column: pa.LargeStringArray | pa.ChunkedArray,
     *,
     width: int,
     nested: bool = False,
 ) -> Float64[ndarray, "n w"]:
-    """Parse JSON-array CSV cells into ``[n, width]`` float64 via Arrow C++, validating every cell's width."""
+    """Parse JSON-array CSV cells into ``[n, width]`` float64 via Arrow C++, validating every cell's width. A chunked column (a
+    batch's slice of the file) is combined first; that copies the slice, never the file."""
+    col: pa.LargeStringArray = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
     n_rows: int = len(col)
     if n_rows == 0:
         return np.empty((0, width), dtype=np.float64)
@@ -380,7 +382,7 @@ def _read_pose_table(path: Path, columns: tuple[str, ...]) -> pa.Table:
         strings_can_be_null=True,
     )
     try:
-        return pacsv.read_csv(path, read_options=_CSV_READ_OPTS, convert_options=conv).combine_chunks()
+        return pacsv.read_csv(path, read_options=_CSV_READ_OPTS, convert_options=conv)  # chunked: each batch combines only its slice
     except (pa.ArrowInvalid, pa.ArrowKeyError) as error:
         raise ValueError(f"{path}: {error}") from error
 
@@ -417,7 +419,7 @@ def pose_column_batches(root: Path, count: int, *, total: int | None = None) -> 
     if count == 0:
         return
 
-    id_columns: list[pa.Array] = [table["rgb_frameid"].chunk(0).slice(0, count) for table in (mano_tbl, smpl_tbl)]
+    id_columns: list[pa.Array] = [table["rgb_frameid"].slice(0, count).combine_chunks() for table in (mano_tbl, smpl_tbl)]
     for column in id_columns:  # an empty cell is a null, which to_numpy would turn into a float NaN
         if column.null_count:
             raise ValueError(f"{root}: invalid pose row {column.is_null().index(True).as_py()}: empty rgb_frameid")
@@ -434,15 +436,14 @@ def pose_column_batches(root: Path, count: int, *, total: int | None = None) -> 
 
     l2_by_fit: dict[Literal["left", "right", "body"], Float64[ndarray, "c"]] = {
         spec.name: (mano_tbl if spec.file == "pose3d_mano.csv" else smpl_tbl)[spec.residual]
-        .chunk(0)
         .slice(0, count)
         .to_numpy(zero_copy_only=False)
         .astype(np.float64, copy=False)
         for spec in FITS
     }
-    cols_by_file: dict[str, dict[str, pa.LargeStringArray]] = {
-        "pose3d_mano.csv": {name: mano_tbl[name].chunk(0) for name in _MANO_COLUMNS if name != "rgb_frameid" and name not in _RESIDUAL_COLUMNS},
-        "pose3d_smpl.csv": {name: smpl_tbl[name].chunk(0) for name in _SMPL_COLUMNS if name != "rgb_frameid" and name not in _RESIDUAL_COLUMNS},
+    cols_by_file: dict[str, dict[str, pa.ChunkedArray]] = {
+        "pose3d_mano.csv": {name: mano_tbl[name] for name in _MANO_COLUMNS if name != "rgb_frameid" and name not in _RESIDUAL_COLUMNS},
+        "pose3d_smpl.csv": {name: smpl_tbl[name] for name in _SMPL_COLUMNS if name != "rgb_frameid" and name not in _RESIDUAL_COLUMNS},
     }
 
     for start in range(0, count, BATCH_SIZE):
@@ -503,13 +504,13 @@ def holo_batches(path: Path, count: int, *, total: int | None = None) -> Iterato
         null_values=[],
         strings_can_be_null=False,
     )
-    tbl: pa.Table = pacsv.read_csv(path, read_options=_CSV_READ_OPTS, convert_options=conv).combine_chunks()
+    tbl: pa.Table = pacsv.read_csv(path, read_options=_CSV_READ_OPTS, convert_options=conv)
     n_rows: int = tbl.num_rows
     if n_rows < count or ((total is None or count == total) and n_rows != count):
         raise ValueError(f"{path}: HoloLens rows do not match expected count {count}")
     if count == 0:
         return
-    col: pa.LargeStringArray = tbl["world2holo"].chunk(0).slice(0, count)
+    col: pa.LargeStringArray = tbl["world2holo"].slice(0, count).combine_chunks()
     compact: list[str] = ["".join(cell.split()) for cell in col.to_pylist()]
     if "" in compact:
         raise ValueError(f"{path}: HoloLens row {compact.index('')}: empty world2holo cell")
