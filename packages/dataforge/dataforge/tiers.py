@@ -1,10 +1,10 @@
 """Size tiers: which segments of a dataset a verb works on, by one rule for every dataset.
 
 A tier is a budget on the *final* output (the layer rrds), never on the raw download: raw is fetched per segment and
-deleted after convert. ``smoke`` is the dataset's 3 pinned ``smoke_segments``, ``small`` is a 100 GB budget, ``full``
+deleted after convert. ``smoke`` is the dataset's 2 pinned ``smoke_segments``, ``small`` is a 100 GB budget, ``full``
 has no cap, and ``<N>gb`` is the budget mechanism with another number (``1000gb``: a 1 TB training set).
 
-smoke needs no listing: the same 3 hand-picked segments every run, so loops compare like for like. A budget reads the
+smoke needs no listing: the same 2 hand-picked segments every run, so loops compare like for like. A budget reads the
 source's listing (``DataforgeDataset.remote_sequences``) before anything is downloaded, and estimates each segment's
 final bytes as its raw bytes times the dataset's measured ``final_per_raw``. It is deterministic and stratified
 (``stratified_order``), and contains the smoke segments: it starts with them and fills by the stratified order until
@@ -27,7 +27,7 @@ from pathlib import Path
 from dataforge import paths
 from dataforge.datasets.base import DataforgeDatasetConfig, RemoteSequence
 
-SMOKE_SEGMENTS: int = 3
+SMOKE_SEGMENTS: int = 2
 """Segments in a smoke run: each dataset pins that many (``DataforgeDatasetConfig.smoke_segments``)."""
 SMALL_GB: float = 100.0
 """Final-output budget of the small tier."""

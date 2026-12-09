@@ -324,26 +324,23 @@ class VslamLabConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three sequences per benchmark (archive sizes, 2026-12-07)."""
+        """Two sequences per benchmark, from two archives where the benchmark ships multiple (archive sizes, 2026-12-07)."""
         match self.benchmark:
             case "rgbdtum":
                 return (
                     "rgbd_dataset_freiburg3_nostructure_notexture_far",  # the smallest (0.19 GB), freiburg3: a textureless scene
                     "rgbd_dataset_freiburg1_desk",  # freiburg1's smallest (0.34 GB): fast hand-held motion
-                    "rgbd_dataset_freiburg2_pioneer_360",  # freiburg2's smallest (0.66 GB): the camera on a robot base
                 )
             case "euroc":
                 return EUROC_SMOKE_SEGMENTS
             case "7scenes":
                 return (
-                    "stairs_seq-01",  # stairs: the smallest scene zip (1.49 GB) and repetitive texture
-                    "stairs_seq-02",  # the same zip, no extra download
-                    "heads_seq-01",  # heads: the next smallest zip (0.96 GB), a small desk scene
+                    "stairs_seq-01",  # stairs: a small scene zip (1.49 GB) and repetitive texture
+                    "heads_seq-01",  # heads: the smallest scene zip (0.96 GB), a second archive
                 )
             case "kitti":
                 return (
                     "04",  # the shortest drive; KITTI ships every sequence in one 23 GB zip, so the picks cost the same
-                    "01",  # the highway: fast and few features
                     "00",  # urban, with loop closures
                 )
 

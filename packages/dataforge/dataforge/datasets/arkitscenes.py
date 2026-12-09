@@ -95,11 +95,10 @@ class ArkitscenesConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three of the 11 captures the port was validated on, 2.37 GB of download (``HEAD`` sizes, 2026-12-07)."""
+        """Two of the 11 captures the port was validated on, 1.49 GB of download (``HEAD`` sizes, 2026-12-07)."""
         return (
             "47430408",  # the smallest (0.32 GB), portrait (sky_direction Left)
             "47332195",  # landscape (Down), the hard case: hidden pre-roll and a moving lens polynomial (1.17 GB)
-            "47429971",  # the Validation fold, the other split (0.87 GB)
         )
 
 

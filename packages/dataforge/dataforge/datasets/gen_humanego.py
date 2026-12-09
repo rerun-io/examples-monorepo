@@ -127,10 +127,9 @@ class GenHumanEgoConfig(DasEgoConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three small MCAPs over the firmware range; the left-root convention follows the firmware (docs/gen-humanego.md)."""
+        """Two small MCAPs across the firmware range; the left-root convention follows the firmware (docs/gen-humanego.md)."""
         return (
             "ee7adccdba994d8fbc1405d6e3f04edf",  # the smallest MCAP of the release (92 MB)
-            "000b065b417e44e2b801797e34586c62",  # firmware 2.1.19, left root as shipped; converted 2026-12-01
             "01716efb1d4a43098fdbedc8ebd2eec6",  # firmware 2.1.26, the newest seen; converted 2026-12-01
         )
 

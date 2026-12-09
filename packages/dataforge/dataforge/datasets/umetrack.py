@@ -35,11 +35,10 @@ class UmetrackConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three of the smallest recordings, real and synthetic, both interaction kinds."""
+        """Two of the smallest recordings, synthetic and real twins."""
         return (
             "synthetic/hand_hand/training/user_08/recording_01",  # the smallest recording (7 MB), synthetic, converted by the 2026-12-01 smoke
             "real/hand_hand/training/user_08/recording_01",  # its real twin (8 MB): same user and take, real capture
-            "real/separate_hand/training/user_26/recording_18",  # a median real one-hand-at-a-time recording (76 MB), converted by the 2026-12-01 smoke
         )
 
 

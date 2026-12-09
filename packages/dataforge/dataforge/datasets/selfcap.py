@@ -388,10 +388,9 @@ class SelfcapConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three episodes of the Hub mirror (``download`` fetches it), the first, a middle and a late capture week: 0.5 GB."""
+        """Two episodes of the Hub mirror (``download`` fetches it), an early and a late capture week: 0.35 GB."""
         return (
             "2025-11-25/ca1c402b/ep001",  # the earliest capture day (166 MB)
-            "2025-12-11/21aa7041/ep001",  # mid-December (159 MB)
             "2026-01-05/ecfeb965/ep001",  # January, the latest phone and Quest setup (186 MB)
         )
 

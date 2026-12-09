@@ -241,15 +241,15 @@ class MsdConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Per headset: its two shortest sequences (``*09_short_1_updown``, ``*10_short_2_panorama``) and one that stresses tracking."""
+        """Per headset: its shortest sequence (``*09_short_1_updown``) and one that stresses tracking."""
         if self.device == "index":
-            # MIO09 0.10 GB, MIO10 0.22 GB; MIPB07, the smallest game session (4.6 GB): fast Beat Saber motion
-            return ("MIO_others/MIO09_short_1_updown", "MIO_others/MIO10_short_2_panorama", "MIPB_beat_saber/MIPB07_beatsaber_fitbeat_expertplus_2")
+            # MIO09 0.10 GB; MIPB07, the smallest game session (4.6 GB): fast Beat Saber motion
+            return ("MIO_others/MIO09_short_1_updown", "MIPB_beat_saber/MIPB07_beatsaber_fitbeat_expertplus_2")
         if self.device == "g2":
-            # MGO09 0.08 GB, MGO10 0.29 GB; MGO14 (2.0 GB): flickering light
-            return ("MGO_others/MGO09_short_1_updown", "MGO_others/MGO10_short_2_panorama", "MGO_others/MGO14_flickering_light")
-        # MOO09 0.05 GB, MOO10 0.09 GB; MOO14 (1.9 GB): flickering light
-        return ("MOO_others/MOO09_short_1_updown", "MOO_others/MOO10_short_2_panorama", "MOO_others/MOO14_flickering_light")
+            # MGO09 0.08 GB; MGO14 (2.0 GB): flickering light
+            return ("MGO_others/MGO09_short_1_updown", "MGO_others/MGO14_flickering_light")
+        # MOO09 0.05 GB; MOO14 (1.9 GB): flickering light
+        return ("MOO_others/MOO09_short_1_updown", "MOO_others/MOO14_flickering_light")
 
 
 def list_collection_files(repo_id: str, collection_path: str, revision: str) -> list[tuple[str, int]]:

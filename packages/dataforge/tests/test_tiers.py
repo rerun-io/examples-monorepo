@@ -29,12 +29,23 @@ def test_selection_ignores_listing_order() -> None:
         assert [row.key for row in select(rows, tier, 1.0)] == [row.key for row in select(shuffled, tier, 1.0)]
 
 
+def test_every_dataset_pins_smoke_segments_matching_contract() -> None:
+    """Every dataset config pins either ``SMOKE_SEGMENTS`` distinct segments or none (no fixed corpus)."""
+    from dataforge.datasets.registry import dataset_defaults
+    from dataforge.tiers import SMOKE_SEGMENTS
+
+    for name, config in sorted(dataset_defaults.items()):
+        smoke = config.smoke_segments
+        assert len(smoke) in (0, SMOKE_SEGMENTS), f"{name}: expected 0 or {SMOKE_SEGMENTS} smoke segments, got {smoke}"
+        assert len(set(smoke)) == len(smoke), f"{name}: duplicate smoke segments {smoke}"
+
+
 def test_small_contains_the_smoke_segments() -> None:
     """small must hold the pinned smoke ids, even one inside a listed archive (``<key>/...``) or past the budget."""
     from dataforge.tiers import select
 
-    keys = {row.key for row in select(listing(), "small", 1.0, smoke=("long4", "a7", "b3/inside"))}
-    assert {"long4", "a7", "b3"} <= keys
+    keys = {row.key for row in select(listing(), "small", 1.0, smoke=("long4", "b3/inside"))}
+    assert {"long4", "b3"} <= keys
 
 
 def test_budget_counts_final_bytes_not_raw() -> None:

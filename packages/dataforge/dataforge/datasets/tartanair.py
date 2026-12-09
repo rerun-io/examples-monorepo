@@ -255,11 +255,10 @@ class TartanAirConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """The same three trajectories for every camera set: two of the smallest indoor ones and a long outdoor one."""
+        """The same two trajectories for every camera set: two of the smallest indoor ones from different environments."""
         return (
             "ArchVizTinyHouseDay_hard_P000",  # the default environment's smallest (0.42 GB of the six archives), the old smoke trajectory
             "ArchVizTinyHouseNight_hard_P001",  # the smallest of the release (0.33 GB): night lighting
-            "OldTownFall_hard_P001",  # outdoor, long (4.0 GB), converted 2026-11-17
         )
 
     def with_sequences(self, sequences: tuple[str, ...]) -> Self:

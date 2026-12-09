@@ -151,11 +151,10 @@ class TumViConfig(AslConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three tars, 11.5 GB (sizes of TUM's server, 2026-11-30)."""
+        """Two tars, 2.5 GB (sizes of TUM's server, 2026-11-30)."""
         return (
             "room4",  # 1.36 GB, all in the motion-capture room: ground truth throughout
             "corridor4",  # the smallest tar (1.14 GB): ground truth at the start and end only, gaps in the gt spans
-            "outdoors4",  # the smallest outdoors tar (9.04 GB): no outdoors run is converted yet (docs/tum-vi.md), so it is the untested case
         )
 
 

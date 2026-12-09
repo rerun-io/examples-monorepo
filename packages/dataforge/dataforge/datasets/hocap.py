@@ -68,12 +68,10 @@ class HocapConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three sequences of the smallest subject archive, ``subject_5`` (3.43 GB, one download for all three); every HO-Cap
-        sequence carries all seven layers (depth and masks included), so one archive covers each code path."""
+        """Two sequences from two different subject archives (``subject_5`` and ``subject_1``)."""
         return (
-            "subject_5/20231027_112303",  # the archive's smallest sequence, converted by the 2026-12-01 smoke run
-            "subject_5/20231027_113202",  # its median sequence, also converted then
-            "subject_5/20231027_113535",  # a third sequence of the same archive: no extra download
+            "subject_5/20231027_112303",  # the smallest subject archive (3.43 GB), converted by the 2026-12-01 smoke run
+            "subject_1/20231025_170650",  # a second subject archive, verified in docs/hocap.md
         )
 
 

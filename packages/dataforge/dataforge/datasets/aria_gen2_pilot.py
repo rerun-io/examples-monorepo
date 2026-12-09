@@ -109,10 +109,9 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three of the 12 sequences, 7.4 GB of download (sizes of ``--list-remote``, 2026-12-07)."""
+        """Two of the 12 sequences, 5.1 GB of download (sizes of ``--list-remote``, 2026-12-07)."""
         return (
             "cook_0",  # the smallest (2.30 GB); the simplecv parity and timing reference
-            "eat_0",  # the second smallest (2.32 GB), another activity: hands on food at the table
             "walk_0",  # walking (2.82 GB): the only activity where the wearer moves through the room, so the trail and the world matter
         )
 

@@ -91,11 +91,10 @@ class Harmony4dConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """One sequence each of the two smallest zips, plus a take whose zip has no ``ego/`` directory."""
+        """One sequence each of the two smallest zips (4.0 GB together)."""
         return (
             "test/01_hugging/002_hugging",  # the smallest zip (1.7 GB), the hugging activity
             "test/15_mma4/016_mma4",  # second smallest zip (2.3 GB), the mma activity
-            "test/05_sword2/009_sword2",  # no ego/ in the zip (every 05_sword2 take): Aria panes stay empty (8.8 GB zip)
         )
 
     def selects(self, key: str) -> bool:

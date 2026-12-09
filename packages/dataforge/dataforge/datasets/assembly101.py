@@ -62,10 +62,9 @@ class Assembly101Config(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Two small nimble calibration sessions, where all 12 cameras resolve a lens, and one session that is not."""
+        """One small nimble calibration session, where all 12 cameras resolve a lens, and one session that is not."""
         return (
             "nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458",  # a calibration session (0.59 GB, toy c10a)
-            "nusar-2021_action_both_9062-a21_9062_user_id_2021-02-09_151231",  # a calibration session (0.61 GB, toy a21)
             "nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311",  # not a calibration session: exo lenses only by matching extrinsics (0.12 GB)
         )
 

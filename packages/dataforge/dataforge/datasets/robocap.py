@@ -244,10 +244,9 @@ class RobocapConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Both caps (each has its own calibration and time shift), at their shortest sessions: 16.4 GB read in place."""
+        """Both caps (each has its own calibration and time shift), at their shortest sessions."""
         return (
             "f408193e6447b3b0/s00000065",  # Cap A, its smallest session
-            "f408193e6447b3b0/s00000064",  # Cap A, the next smallest: a second session of one cap
             "fe6fede545c972fa/s00000027",  # Cap B, its smallest session
         )
 

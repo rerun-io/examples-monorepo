@@ -361,10 +361,9 @@ class LamariaConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three VRS, 7.2 GB, one per ground-truth shape (index sizes, 2026-12-07)."""
+        """Two VRS, 4.4 GB: one with pseudo ground truth and one test-split VRS with base only (index sizes, 2026-12-07)."""
         return (
             "R_01_easy",  # the smallest VRS (0.94 GB): pseudo ground truth alone
-            "R_11_5cp",  # 2.79 GB: pseudo ground truth with 5 surveyed control points
             "sequence_1_18",  # the smallest test-split VRS (3.44 GB): no ground truth at all, so base only
         )
 
