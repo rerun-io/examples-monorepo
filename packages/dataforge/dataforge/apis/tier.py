@@ -125,20 +125,18 @@ class Overlap:
     """Batches and segments that failed, by key."""
 
 
-BATCH_DATASET: dict[str, DataforgeDataset] = {}
-"""A worker's dataset for the batch it converts, by the batch config's repr: set up once per batch, not per segment."""
+BATCH_DATASET: list[tuple[DataforgeDatasetConfig, DataforgeDataset]] = []
+"""A worker's dataset for the batch it converts, with the batch config it was set up from: set up once per batch, not per segment."""
 
 
 def convert_in_batch(narrowed: DataforgeDatasetConfig, run_start: RunStart, identity: SequenceIdentity, source: object, version: str) -> ConvertRecord:
     """``convert_one`` in a worker, on a dataset narrowed to the segment's batch. A dataset set up with the whole tier checks
     every selected segment's raw files, and an earlier batch's are deleted (Assembly101: 'missing or incomplete sequences')."""
-    key: str = repr(narrowed)
-    if key not in BATCH_DATASET:
-        BATCH_DATASET.clear()
+    if not BATCH_DATASET or BATCH_DATASET[0][0] != narrowed:
         dataset: DataforgeDataset = narrowed.setup()
         dataset.run = run_start
-        BATCH_DATASET[key] = dataset
-    return convert_one(BATCH_DATASET[key], identity, source, force=False, version=version)
+        BATCH_DATASET[:] = [(narrowed, dataset)]
+    return convert_one(BATCH_DATASET[0][1], identity, source, force=False, version=version)
 
 
 def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequence], config: Config, run_start: RunStart) -> Overlap:
@@ -170,6 +168,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             cleanup.converted(record)
 
     with ProcessPoolExecutor(config.processes, mp_context=get_context("spawn")) as pool:
+        row_by_key: dict[str, RemoteSequence] = {row.key: row for row in rows}
         for keys in plan:
             while not in_flight.acquire(timeout=1.0):
                 delete_converted_raw()
@@ -191,10 +190,11 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 continue
             finally:
                 overlap.download_s += perf_counter() - started
-            overlap.raw_bytes += sum(row.size_bytes for row in rows if row.key in set(keys))
+            batch_rows: list[RemoteSequence] = [row_by_key[key] for key in keys if key in row_by_key]
+            overlap.raw_bytes += sum(row.size_bytes for row in batch_rows)
             print(f"downloaded batch of {len(keys)} row(s), {len(pairs)} segment(s) in {perf_counter() - started:.1f} s")
             cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw)
-            shared |= defer_shared(cleanup, [row for row in rows if row.key in set(keys)])
+            shared |= defer_shared(cleanup, batch_rows)
             left: list[int] = [len(pairs)]
             done: list[ConvertRecord] = []
 
@@ -237,7 +237,7 @@ def main(config: Config) -> None:
     preview and publish the blueprints, stopping at the first failed step."""
     selected, rows = tiers.pick(config.dataset, config.tier, confirm=config.confirm_over_1tb)
     dataset: DataforgeDataset = selected.setup()
-    # SHOW3D and Gen-HumanEgo delete their raw files by their own keep_raw, not convert's.
+    # SHOW3D, EgoExo4D and the DAS-Ego datasets delete their raw files by their own keep_raw, not convert's.
     if config.keep_raw and any(f.name == "keep_raw" for f in fields(selected)):
         selected = replace(selected, keep_raw=True)  # pyrefly: ignore[unexpected-keyword]
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
