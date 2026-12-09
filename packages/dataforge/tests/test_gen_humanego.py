@@ -301,3 +301,28 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
     assert np.all(got[expected == 0] == 0), "a hole stays a hole through both encodes"
     assert np.all(got[expected > 0] > 0), "a depth never becomes a hole"
     assert np.abs(got - expected).max() <= 3, "two encodes at QP 16 move a smooth surface by at most 3 codes"
+
+
+def test_the_depth_streams_log_a_colormap_range_that_fits_indoor_hand_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without ``depth_range`` the view maps all 1,023 codes (0-4.09 m) and near indoor depth comes out flat blue."""
+    from dataclasses import replace
+
+    import rerun as rr
+
+    from dataforge.datasets import gen_humanego_depth as depth
+
+    logged: list[dict] = []
+    monkeypatch.setattr(depth, "topic_rows", lambda file, topic: (np.array([0, 1], dtype=np.int64), pa.array([{"data": b"a"}, {"data": b"b"}])))
+    monkeypatch.setattr(depth, "shipped_counts", lambda mcap: {depth.DEPTH_TOPIC: 2})
+    monkeypatch.setattr(depth, "EpisodeFile", lambda mcap: None)
+    monkeypatch.setattr(depth, "log_depth_node", lambda recording, **_: None)
+    monkeypatch.setattr(depth, "send_depth_property", lambda recording, **_: None)
+    monkeypatch.setattr(depth, "depth_codes", lambda frame, info: np.zeros((2, 3), dtype=np.uint16))
+    monkeypatch.setattr(depth, "encode_depth_av1", lambda codes, **_: [b"x"] * len(codes))
+    monkeypatch.setattr(depth, "log_depth_video", lambda recording, entity, samples, **kwargs: logged.append(kwargs))
+    from dataforge.das_ego.source import EpisodeClock
+
+    _, info, calibration = depth_fixture()
+    clock: EpisodeClock = EpisodeClock(t0_ns=0, frame_times_ns=np.array([0, 1], dtype=np.int64), frame_numbers=np.array([0, 1], dtype=np.int64))
+    depth.write_depth_layer(rr.RecordingStream("test"), Path("episode.mcap"), clock=clock, calibration=calibration, info=replace(info, count=2))
+    assert logged and all(kwargs["depth_range"] == (0.0, 2.0 * depth.DEPTH_METER) for kwargs in logged)

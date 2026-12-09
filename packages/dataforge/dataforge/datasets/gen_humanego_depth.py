@@ -85,6 +85,9 @@ MM_PER_CODE: float = 4.0
 """Millimetres per depth-video code: codes reach 4.092 m."""
 DEPTH_METER: float = UNITS_PER_METRE / MM_PER_CODE
 """Codes per metre (``DepthVideoStream:meter``)."""
+DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 2.0 * DEPTH_METER)
+"""Colormap range of both depth streams, in codes: 0-2 m, where the hands and the table are (the smoke episodes reach p99.9
+1.63 m). Without it the view spans all 1,023 codes (4.09 m) and near depth is one flat blue."""
 DECODE_THREADS: int = 8
 """PredZ-decoding threads (zstd and numpy release the GIL)."""
 
@@ -242,7 +245,7 @@ def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: Episo
     def send(rows: slice, encoded: Future[list[bytes]]) -> None:
         log_depth_video(
             recording, depth_path(), encoded.result(), times_ns=times_ns[rows], frame_indices=frame_indices[rows],
-            meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0,
+            meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
         )  # fmt: skip
 
     pending: tuple[slice, Future[list[bytes]]] | None = None
@@ -346,7 +349,7 @@ def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *,
         log_depth_video(
             recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
             times_ns=video.times_ns[rows], frame_indices=frame_indices[rows], meter=video.meter, color_reference=None,
-            chunk_frames=DEPTH_CHUNK_FRAMES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
+            chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
             with_static=batch == 0,
         )  # fmt: skip
     recording.send_property(

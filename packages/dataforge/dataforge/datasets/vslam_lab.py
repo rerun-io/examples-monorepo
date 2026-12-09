@@ -83,6 +83,9 @@ IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres."""
 DEPTH_MM_PER_CODE: float = 6.0
 """Millimetres per depth-video code: codes reach 6.138 m, ARKitScenes' step for the same room-scale range."""
+DEPTH_RANGE_CODES: tuple[float, float] = (0.0, 4000.0 / DEPTH_MM_PER_CODE)
+"""Colormap range in codes: 0-4 m, the indoor scale ARKitScenes uses (TUM's desk reaches p99 3.4 m); without it the view
+spans all 1,023 codes (6.1 m)."""
 INVALID_DEPTH: int = 65535
 """A sensor's "no depth" besides 0: 7-Scenes ships its Kinect holes as 65535 and VSLAM-LAB copies the PNGs unchanged."""
 DEPTH_DECODE_THREADS: int = 8
@@ -407,7 +410,7 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
         log_depth_video(
             recording, schema.depth_path(RIG, camera), encoded.result(), times_ns=frames.times_ns[rows], frame_indices=frame_indices[rows],
             meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
-            chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0,
+            chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
         )  # fmt: skip
 
     pending: tuple[slice, Future[list[bytes]]] | None = None
