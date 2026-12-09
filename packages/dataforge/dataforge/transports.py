@@ -1618,6 +1618,9 @@ class RemoteFiles:
     """Parallel range GETs across every file."""
     config: RangeFetchConfig = HEDGED
     """Range, floor and hedge tuning for the server."""
+    unpack: Callable[[str], list[Path]] | None = None
+    """Run on a row once all its files have landed, before it converts: extracts what ``discover`` reads from the row's archives
+    and returns the files or folders it wrote, which belong to the row like its fetched files (raw goes after it converts)."""
 
 
 @dataclass

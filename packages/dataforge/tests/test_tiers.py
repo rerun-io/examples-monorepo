@@ -173,8 +173,8 @@ def test_raw_budget_admits_within_bytes_or_when_idle_and_times_the_hold() -> Non
 
 def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real hedged pool on a loopback server: a two-file row lands once both files have; a 404 fails its row alone; a row's
-    raw goes after its segments convert and a file the rows share (a manifest) after the last; a timing-write failure still
-    releases its row, so the one-row-at-a-time budget never stalls."""
+    raw (what it fetched and what its unpack step extracted) goes after its segments convert and a file the rows share (a
+    manifest) after the last; a timing-write failure still releases its row, so the one-row-at-a-time budget never stalls."""
     import hashlib
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import dataclass, field
@@ -202,6 +202,11 @@ def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(t
             integrity = transports.FileIntegrity(size or len(body), "sha256", hashlib.sha256(body).hexdigest())
             return transports.FetchJob(f"{cdn.base_url}/{name}", raw / name, integrity)
 
+        def unpack(key: str) -> list[Path]:
+            (raw / f"unpacked_{key}").mkdir()
+            (raw / f"unpacked_{key}/data.txt").write_text(key)
+            return [raw / f"unpacked_{key}"]
+
         @dataclass
         class FakeConfig(DataforgeDatasetConfig):
             command = "fake"
@@ -218,13 +223,13 @@ def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(t
 
             def remote_files(self) -> transports.RemoteFiles:
                 plan = {"rowa": [job("rowa/1.bin"), job("rowa/2.bin")], "rowb": [job("rowb/1.bin")], "gone": [job("gone/1.bin", 5)], "timing": [job("timing/1.bin")]}
-                return transports.RemoteFiles({key: plan[key] for key in self.config.sequences or ()}, streams=4)
+                return transports.RemoteFiles({key: plan[key] for key in self.config.sequences or ()}, streams=4, unpack=unpack)
 
             def discover(self) -> list[tuple[SequenceIdentity, str]]:
                 return [(SequenceIdentity("fake", (key,)), key) for key in self.config.sequences or ()]
 
             def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
-                return (*sorted((raw / source).glob("*.bin")), raw / "manifest.txt")
+                return (*sorted((raw / source).glob("*.bin")), *sorted((raw / f"unpacked_{source}").glob("*")), raw / "manifest.txt")
 
             def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
                 raise AssertionError("convert_in_batch is replaced")
@@ -236,7 +241,7 @@ def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(t
                 raise NotImplementedError
 
         def fake_convert(narrowed: object, run_start: object, identity: SequenceIdentity, source: str, version: str) -> ConvertRecord:
-            landed_at_convert.append({path.name for path in (raw / source).glob("*.bin")} | {path.name for path in raw.glob("*.txt")})
+            landed_at_convert.append({path.name for path in (raw / source).glob("*.bin")} | {path.name for path in raw.glob("*.txt")} | {path.parent.name for path in raw.glob("unpacked_*/*")})
             return ConvertRecord("fake", identity.recording_id, version, "2026-12-08T00:00:00+00:00", {}, 0.01, 1.0, {}, "test", False)
 
         def flaky_append(path: Path, record: ConvertRecord) -> None:
@@ -257,7 +262,8 @@ def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(t
         overlap = tier_api.convert_overlapped(FakeConfig(sequences=("rowa", "rowb", "gone", "timing")), [], cfg, run_start)
 
     assert sorted(overlap.failed) == ["fake__timing", "gone"]
-    assert {"1.bin", "2.bin", "manifest.txt"} in landed_at_convert  # rowa converted with both files and the shared manifest
+    # rowa (after rowb) converted with both its files and the shared manifest, and rowb's unpacked folder already gone
+    assert {"1.bin", "2.bin", "manifest.txt", "unpacked_rowa"} in landed_at_convert
     assert not (raw / "rowa").exists() and not (raw / "rowb").exists()  # unlinked after convert, directories pruned at the end
     assert not (raw / "manifest.txt").exists()  # the shared file went after the last row
     assert (raw / "timing/1.bin").is_file()  # a failed timing write keeps its row's raw

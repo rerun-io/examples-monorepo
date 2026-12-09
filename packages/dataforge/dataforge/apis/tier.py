@@ -315,16 +315,17 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             inside: tuple[str, ...] = tuple(wanted for wanted in selected.sequences or () if wanted == key or wanted.startswith(f"{key}/"))
             narrowed: DataforgeDatasetConfig = selected.with_sequences(inside or (key,))
             try:
+                unpacked: list[Path] = [] if plan.unpack is None else plan.unpack(key)
                 pairs: list[tuple[SequenceIdentity, object]] = narrowed.setup().selected()
             except BeartypeException:
                 raise
             except Exception as error:
-                fail(key, error, "discover")
+                fail(key, error, "unpack or discover")
                 budget.release(key)
                 return
             overlap.raw_bytes += row_bytes[key]
             print(f"downloaded {key} ({len(pairs)} segment(s)) at {perf_counter() - started:.1f} s", flush=True)
-            own: tuple[str, ...] = tuple(job.dest.relative_to(dataset.raw_root).as_posix() for job in plan.rows[key])
+            own: tuple[str, ...] = tuple(path.relative_to(dataset.raw_root).as_posix() for path in [*(job.dest for job in plan.rows[key]), *unpacked])
             submit_landed(pool, [key], own, narrowed, pairs, lambda: budget.release(key))
 
         def failed_file(failure: FetchFailure) -> None:
