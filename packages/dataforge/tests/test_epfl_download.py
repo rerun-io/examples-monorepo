@@ -60,18 +60,17 @@ def test_download_subset_then_resume_skips_complete(tmp_path: Path, monkeypatch:
     config = EpflConfig(root=tmp_path / "raw", sequences=(KEYS[1],))
     dataset = config.setup()
     dataset.download()
-    assert body_requests(hub) == ["info", "fetch"]
-    assert sorted(hub.fetched) == sorted([SMPL_FILE, *session_files(KEYS[1])])
-    assert (tmp_path / "raw/body_models/smpl/SMPL_NEUTRAL.pkl").read_bytes() == content(SMPL_FILE)
+    assert body_requests(hub) == []  # EPFL logs no body mesh, so it never fetches the SMPL model
+    assert sorted(hub.fetched) == sorted(session_files(KEYS[1]))
     assert [identity.parts for identity, _ in dataset.discover()] == [tuple(KEYS[1].split("/"))]
-    assert "fetched 17 file(s)" in capsys.readouterr().out  # the session's 17; SMPL is fetched apart
+    assert "fetched 17 file(s)" in capsys.readouterr().out
 
     hub.calls.clear()
     dataset.download()
     assert hub.fetched == [] and body_requests(hub) == []
     assert "fetched 0 file(s)" in capsys.readouterr().out
 
-    # A truncated file is fetched again (forced past the Hub's staging metadata); others and the in-place SMPL stay skipped.
+    # A truncated file is fetched again (forced past the Hub's staging metadata); others stay skipped.
     truncated = tmp_path / "raw" / session_files(KEYS[1])[0]
     truncated.write_bytes(b"x")
     dataset.download()
@@ -80,11 +79,10 @@ def test_download_subset_then_resume_skips_complete(tmp_path: Path, monkeypatch:
     assert truncated.read_bytes() == content(session_files(KEYS[1])[0])
 
 
-def test_download_all_splits_videos_and_never_fetches_into_an_explicit_smpl_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_download_all_splits_videos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     hub = epfl_hub(monkeypatch)
-    config = EpflConfig(root=tmp_path / "raw", video_root=tmp_path / "videos", smpl_model_root=tmp_path / "models")
-    with pytest.raises(ValueError, match="no official neutral SMPL at"):
-        config.setup().download()
+    config = EpflConfig(root=tmp_path / "raw", video_root=tmp_path / "videos")
+    config.setup().download()
     assert body_requests(hub) == []
     assert len(hub.fetched) == len(KEYS) * len(session_files(KEYS[0]))
     assert (tmp_path / "videos" / session_files(KEYS[0])[-1]).is_file()
@@ -135,24 +133,6 @@ def test_interrupted_replacement_keeps_old_bytes_and_drops_stale_temp(tmp_path: 
         dataset.download()
     assert (tmp_path / target).read_bytes() == b"old"
     assert not stale.exists()
-
-
-def test_smpl_in_place_skips_private_repo_and_denied_repo_names_the_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    hub = epfl_hub(monkeypatch)
-    # A synthetic signed query stands in for the redirect the real client would carry.
-    signed = "https://cdn.invalid/smpl?X-Signature=synthetic"
-    hub.refused[smpl.BODY_MODELS_REPO] = HfHubHTTPError(f"403 for {signed}", response=httpx.Response(403, request=httpx.Request("GET", signed)))
-    with pytest.raises(ValueError, match="place body_models/smpl/SMPL_NEUTRAL.pkl under") as error:
-        EpflConfig(root=tmp_path, sequences=(KEYS[0],)).setup().download()
-    assert "X-Signature" not in str(error.value)
-    # The sessions landed before the model failure.
-    assert all((tmp_path / path).is_file() for path in session_files(KEYS[0]))
-    model = tmp_path / "body_models/smpl/SMPL_NEUTRAL.pkl"
-    model.parent.mkdir(parents=True)
-    model.write_bytes(b"user-placed model")
-    hub.calls.clear()
-    EpflConfig(root=tmp_path, sequences=(KEYS[0],)).setup().download()
-    assert hub.fetched == [] and body_requests(hub) == []
 
 
 def test_discover_skips_pruned_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
