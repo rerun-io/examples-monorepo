@@ -198,7 +198,7 @@ def test_download_fails_when_a_transfer_fails(tmp_path: Path, monkeypatch: pytes
     csv_path: Path = tmp_path / "metadata.csv"
     csv_path.write_text("video_id,visit_id,fold,sky_direction,has_laser_scanner_point_clouds,is_in_upsampling,is_in_threedod\n123,7,Training,Up,0,0,1\n")
     monkeypatch.setattr(arkitscenes, "fetch_metadata", lambda root: csv_path)
-    def unavailable(url: str) -> transports.RemoteFileMeta:
+    def unavailable(url: str, **_: object) -> transports.RemoteFileMeta:
         raise RuntimeError(f"4 HEAD attempts at {url} all failed")
 
     monkeypatch.setattr(transports, "http_head", unavailable)

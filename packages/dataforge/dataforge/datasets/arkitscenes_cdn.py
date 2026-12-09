@@ -12,7 +12,6 @@ import csv
 import shutil
 import zipfile
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypeAlias
@@ -242,15 +241,8 @@ def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
         The failed assets by capture; empty when every asset is on disk.
     """
 
-    def head(plan: PlannedDownload) -> transports.RemoteFileMeta | None:
-        try:
-            return transports.http_head(plan.url)
-        except RuntimeError:  # unavailable after the transport's retries
-            return None
-
     failed: defaultdict[str, list[str]] = defaultdict(list)
-    with ThreadPoolExecutor(max_workers=STREAMS) as pool:
-        metas: list[transports.RemoteFileMeta | None] = list(pool.map(head, plans))
+    metas: list[transports.RemoteFileMeta | None] = transports.http_head_many([plan.url for plan in plans], workers=STREAMS, missing_ok=True)
     by_dest: dict[Path, PlannedDownload] = {}
     jobs: list[transports.FetchJob] = []
     for plan, meta in zip(plans, metas, strict=True):

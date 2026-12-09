@@ -29,7 +29,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import ModuleType
-from typing import IO, Literal, NamedTuple, Protocol, cast, runtime_checkable
+from typing import IO, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
 from zipfile import ZipFile, ZipInfo
 
 import httpx
@@ -1254,23 +1254,35 @@ def http_head(url: str, *, session: requests.Session | None = None, timeout_s: f
     raise RuntimeError(f"{attempts} HEAD attempts at {url} all failed, last: {last_failure}")
 
 
-def http_head_many(urls: Sequence[str], *, workers: int = 32) -> list[RemoteFileMeta]:
-    """:func:`http_head` for many URLs on ``workers`` threads, each reusing one keep-alive session; results in ``urls`` order."""
+@overload
+def http_head_many(urls: Sequence[str], *, workers: int = ..., missing_ok: Literal[False] = ...) -> list[RemoteFileMeta]: ...
+@overload
+def http_head_many(urls: Sequence[str], *, workers: int = ..., missing_ok: Literal[True]) -> list[RemoteFileMeta | None]: ...
+def http_head_many(urls: Sequence[str], *, workers: int = 32, missing_ok: bool = False) -> list[RemoteFileMeta] | list[RemoteFileMeta | None]:
+    """:func:`http_head` for many URLs on ``workers`` threads, each reusing one keep-alive session; results in ``urls`` order.
+
+    ``missing_ok`` gives None for a URL whose ``HEAD`` still fails after the retries, instead of raising.
+    """
     local: threading.local = threading.local()
     sessions: list[requests.Session] = []
     sessions_lock: threading.Lock = threading.Lock()
 
-    def head(url: str) -> RemoteFileMeta:
+    def head(url: str) -> RemoteFileMeta | None:
         session: requests.Session | None = getattr(local, "session", None)
         if session is None:
             session = local.session = _make_session()
             with sessions_lock:
                 sessions.append(session)
-        return http_head(url, session=session)
+        try:
+            return http_head(url, session=session)
+        except RuntimeError:  # unavailable after the retries
+            if missing_ok:
+                return None
+            raise
 
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(head, urls))
+            return list(pool.map(head, urls))  # pyrefly: ignore[bad-return]
     finally:
         for session in sessions:
             session.close()
