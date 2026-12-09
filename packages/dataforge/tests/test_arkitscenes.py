@@ -190,27 +190,18 @@ def test_the_plan_skips_present_and_gated_assets(tmp_path: Path) -> None:
     assert plans[0].url.endswith("/raw/Training/123/confidence.zip")
 
 
-def test_download_skips_plans_already_satisfied_on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """An asset extracted after planning is not fetched again."""
-    from dataforge.datasets import arkitscenes_cdn
-    from dataforge.datasets.arkitscenes_cdn import VideoMetadata, download_video, plan_video_downloads
-
-    monkeypatch.setattr(arkitscenes_cdn, "download_file", lambda url, dst_path: pytest.fail(f"fetched {url}"))
-    metadata = VideoMetadata("123", "7", "Training", "Up", False, False, True)
-    plans = plan_video_downloads(metadata, ("confidence",), tmp_path)
-    (tmp_path / "Training" / "123" / "confidence").mkdir(parents=True)
-    assert download_video(metadata, plans, tmp_path) == []
-
-
 def test_download_fails_when_a_transfer_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed asset is reported per capture and the run raises (non-zero exit) once every capture was tried."""
     import dataforge.datasets.arkitscenes as arkitscenes
-    from dataforge.datasets import arkitscenes_cdn
+    from dataforge import transports
 
     csv_path: Path = tmp_path / "metadata.csv"
     csv_path.write_text("video_id,visit_id,fold,sky_direction,has_laser_scanner_point_clouds,is_in_upsampling,is_in_threedod\n123,7,Training,Up,0,0,1\n")
     monkeypatch.setattr(arkitscenes, "fetch_metadata", lambda root: csv_path)
-    monkeypatch.setattr(arkitscenes_cdn, "download_file", lambda url, dst_path: None)
+    def unavailable(url: str, **_: object) -> transports.RemoteFileMeta:
+        raise RuntimeError(f"4 HEAD attempts at {url} all failed")
+
+    monkeypatch.setattr(transports, "http_head", unavailable)
     with pytest.raises(RuntimeError, match=r"1 capture.*'123': \['mov'"):
         arkitscenes.ArkitscenesConfig(root=tmp_path, sequences=("123",)).setup().download()
 

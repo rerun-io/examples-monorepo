@@ -26,7 +26,7 @@ pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog> euroc
 ```
 
 `download` fetches the room archives that hold the selected sequences (size and the MD5 the collection lists are pinned
-in `asl_euroc.ROOMS`; a partial archive resumes) and extracts from each sequence's ASL zip only what convert reads:
+in `asl_euroc.ROOMS`; 4 ranged streams of 256 MiB, as the collection allows, ~35 MB/s; an interrupted archive restarts) and extracts from each sequence's ASL zip only what convert reads:
 `cam0`, `cam1`, `imu0` and `state_groundtruth_estimate0`. `convert` deletes a sequence's files once its layers are
 written, and a room archive after the last selected sequence it holds (`--keep-raw` keeps them).
 

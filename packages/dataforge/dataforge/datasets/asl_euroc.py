@@ -9,7 +9,7 @@ not converted.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, Literal
 from zipfile import ZipFile
@@ -162,6 +162,12 @@ CONVERTED_DIRS: tuple[str, ...] = ("mav0/cam0/", "mav0/cam1/", "mav0/imu0/", "ma
 """What convert reads of a sequence's ASL zip; ``leica0``/``vicon0``, ``pointcloud0`` and ``body.yaml`` are not extracted."""
 
 
+RESEARCH_COLLECTION: transports.RangeFetchConfig = replace(transports.HEDGED, range_bytes=256 * 1024 * 1024, hedge_delay_s=0.0, retry_backoff_s=(5.0, 15.0, 30.0))
+"""The research collection caps each connection near 12 MB/s (8 ranged streams moved 60 MB/s) but answers 429 to every request
+from a host that sent too many (16 streams of 32 MiB ranges did, 2026-12-08): 4 streams, 256 MiB ranges, no hedged requests,
+and retries that wait out its window."""
+
+
 def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
     """Fetch the room archives holding ``sequences`` (all 11 for None) and extract each one's ``CONVERTED_DIRS`` to ``root/<seq>``."""
     names: list[str] = list(EUROC_SEQUENCES) if sequences is None else list(sequences)
@@ -173,7 +179,7 @@ def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
     jobs: list[transports.FetchJob] = [
         transports.FetchJob(room_url(room), root / f"{room}.zip", ROOMS[room][1]) for room in rooms
     ]
-    transports.fetch_verified_many(jobs, workers=len(jobs), report=report)
+    list(transports.iter_verified_many(jobs, workers=4, report=report, config=RESEARCH_COLLECTION))
     extracted: transports.FetchReport = transports.FetchReport()
     for name in names:
         room: str = EUROC_SEQUENCES[name]

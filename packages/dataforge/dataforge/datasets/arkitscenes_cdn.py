@@ -1,19 +1,22 @@
 """ARKitScenes raw download from Apple's CDN, moved from ``arkitscenes_download.download_dataset``.
 
 Adapted from the official Apple downloader (https://github.com/apple/ARKitScenes/blob/main/download_data.py). The raw
-root mirrors the CDN's ``raw/`` folder: ``<root>/metadata.csv`` and ``<root>/<fold>/<video_id>/<asset>``. Transfers shell
-out to ``curl`` (resumable, retrying).
+root mirrors the CDN's ``raw/`` folder: ``<root>/metadata.csv`` and ``<root>/<fold>/<video_id>/<asset>``. Transfers go
+through ``transports.iter_verified_many``: every pending asset of a batch at once over keep-alive streams, large ones in
+parallel ranges bound to their ``ETag``.
 """
 
 from __future__ import annotations
 
 import csv
 import shutil
-import subprocess
 import zipfile
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, TypeAlias
+
+from dataforge import transports
 
 ARKITSCENES_URL: Final = "https://docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1"
 """Base URL for all v1 ARKitScenes assets."""
@@ -122,49 +125,6 @@ def _parse_bool(value: str) -> bool:
     return value.strip().lower() in {"true", "1", "1.0", "yes"}
 
 
-def download_file(url: str, dst_path: Path) -> int | None:
-    """Download ``url`` to ``dst_path`` with curl (resumable, retrying).
-
-    Returns:
-        The downloaded size in bytes on success (or the on-disk size if the
-        file already exists); None if the asset is unavailable (HTTP 4xx) or
-        the transfer failed after retries. Test ``is None``, not truthiness —
-        a zero-byte file is a success.
-    """
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    if dst_path.exists():
-        return dst_path.stat().st_size
-
-    part_path: Path = dst_path.parent / (dst_path.name + ".part")
-    command: list[str] = [
-        "curl",
-        "-L",
-        "--fail",
-        "--no-progress-meter",
-        "--retry",
-        "5",
-        "--retry-delay",
-        "3",
-        "--retry-connrefused",
-        "-C",
-        "-",
-        "-o",
-        str(part_path),
-        url,
-    ]
-    returncode: int = subprocess.run(command, check=False).returncode
-    if returncode == 0:
-        size: int = part_path.stat().st_size
-        part_path.rename(dst_path)
-        return size
-    if returncode == 22:  # curl --fail: server returned HTTP >= 400
-        part_path.unlink(missing_ok=True)
-        print(f"    unavailable (HTTP error): {url}")
-        return None
-    print(f"    transfer failed (curl exit {returncode}; keeping .part for resume): {url}")
-    return None
-
-
 def extract_zip(zip_path: Path, video_dir: Path, folder_name: str) -> None:
     """Extract an asset archive into ``video_dir/<folder_name>/`` atomically.
 
@@ -238,8 +198,8 @@ def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], 
 def fetch_metadata(root: Path) -> Path:
     """Download (if absent) the raw dataset ``metadata.csv`` to ``<root>/metadata.csv`` and return its path."""
     csv_path: Path = root / METADATA_FILE
-    if download_file(f"{ARKITSCENES_URL}/raw/{METADATA_FILE}", csv_path) is None:
-        raise RuntimeError(f"Failed to download raw {METADATA_FILE}")
+    if not csv_path.is_file():
+        transports.http_fetch(f"{ARKITSCENES_URL}/raw/{METADATA_FILE}", dest=csv_path)
     return csv_path
 
 
@@ -266,29 +226,41 @@ def load_metadata(csv_path: Path) -> dict[str, VideoMetadata]:
     return metadata
 
 
-def download_video(metadata: VideoMetadata, plans: list[PlannedDownload], root: Path) -> list[str]:
-    """Download an already-filtered list of pending assets for one sequence into ``<root>/<fold>/<video_id>``.
+STREAMS: Final = 32
+"""Keep-alive streams shared by every asset of a batch: one stream from Apple's CDN moves 20-190 MB/s, 16 move ~420 MB/s
+(2026-12-08); the assets are mostly small files, which one ``curl`` after another fetched at 39 MB/s."""
 
-    Assets already present on disk (extracted folder for zips, file for the
-    rest) are skipped, so the call is idempotent and resumable. A zip is
-    deleted once extracted.
+
+def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
+    """Fetch every planned asset at once over ``STREAMS`` streams and extract each zip as it lands (then delete it).
+
+    Each asset gets a ``HEAD`` first (size and ``ETag``, 32 at a time), so its ranges come from one version of it and its
+    size is checked before it takes its name. An asset whose ``HEAD`` or transfer fails is reported, the others go on.
 
     Returns:
-        The assets whose transfer failed (unavailable or out of retries); the others are on disk.
+        The failed assets by capture; empty when every asset is on disk.
     """
-    video_dir: Path = root / metadata.fold / metadata.video_id
-    failed: list[str] = []
-    for plan in plans:
-        # Plans snapshot disk state at planning time; re-check just before the
-        # transfer so an asset landed since then (or planned twice) is skipped
-        # instead of re-downloaded and re-extracted onto the existing directory.
-        extracted_dir: Path = video_dir / plan.filename.removesuffix(".zip")
-        if (plan.is_zip and extracted_dir.is_dir()) or (not plan.is_zip and plan.dst_path.exists()):
+
+    failed: defaultdict[str, list[str]] = defaultdict(list)
+    metas: list[transports.RemoteFileMeta | None] = transports.http_head_many([plan.url for plan in plans], workers=STREAMS, missing_ok=True)
+    by_dest: dict[Path, PlannedDownload] = {}
+    jobs: list[transports.FetchJob] = []
+    for plan, meta in zip(plans, metas, strict=True):
+        if meta is None or meta.size_bytes is None:
+            failed[plan.video_id].append(plan.asset)
             continue
-        if download_file(plan.url, plan.dst_path) is None:
-            failed.append(plan.asset)
-            continue
+        strong: bool = meta.etag is not None and not meta.etag.startswith("W/")
+        jobs.append(transports.FetchJob(plan.url, plan.dst_path, transports.FileIntegrity(meta.size_bytes, None, None), etag=meta.etag if strong else None))
+        by_dest[plan.dst_path] = plan
+        plan.dst_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def failure(lost: transports.FetchFailure) -> None:
+        print(f"    transfer failed: {lost.job.url} ({type(lost.error).__name__}: {lost.error})")
+        failed[by_dest[lost.job.dest].video_id].append(by_dest[lost.job.dest].asset)
+
+    for result in transports.iter_verified_many(jobs, workers=STREAMS, config=transports.HEDGED, on_failure=failure):
+        plan: PlannedDownload = by_dest[result.job.dest]
         if plan.is_zip:
-            extract_zip(plan.dst_path, video_dir, plan.filename.removesuffix(".zip"))
+            extract_zip(plan.dst_path, plan.dst_path.parent, plan.filename.removesuffix(".zip"))
             plan.dst_path.unlink(missing_ok=True)
-    return failed
+    return dict(failed)

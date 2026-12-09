@@ -31,7 +31,9 @@ pixi run -e dataforge --frozen dataforge-download arkitscenes --sequences 474304
   annotation and mesh, `lowres_wide.traj`, and the `confidence`, `lowres_depth`, `lowres_wide_intrinsics` and
   `ultrawide_intrinsics` zips, extracted and deleted). About 0.3-1.2 GB a capture. It skips the 24 captures Apple never
   released a mesh, annotation and trajectory for. `--list-remote` is not supported (the CDN has no listing).
-- Transfers shell out to `curl` (resumable, retried); a present file or extracted folder is skipped.
+- Every pending asset of the selection gets a `HEAD` (32 at a time), then goes through `transports.iter_verified_many`
+  over 32 streams, each range bound to its `ETag`; each zip is extracted as it lands. A present file or extracted folder is
+  skipped; an interrupted file restarts.
 - Raw root `ArkitscenesConfig.root` (default `paths.raw_root() / "arkitscenes"`, `--root` or `DATAFORGE_RAW_ROOT`),
   laid out as Apple's `raw/`: `metadata.csv` and `<fold>/<video_id>/`. `convert` deletes a converted capture's files
   unless `--keep-raw`; `metadata.csv` stays.

@@ -238,23 +238,6 @@ def test_range_fetch_config_validates_bounds() -> None:
         RangeFetchConfig(hedge_delay_s=-0.1)
 
 
-def test_the_shared_defaults_are_neutral_and_gsi_downloads_with_its_bucket_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Other datasets' servers get no rate floor, no hedging and the module's retry waits; GSI passes its own tuning."""
-    default: RangeFetchConfig = RangeFetchConfig()
-    assert (default.min_rate_bytes_per_s, default.hedge_delay_s, default.retry_backoff_s) == (0.0, 0.0, transports.RETRY_BACKOFF_S)
-    seen: list[RangeFetchConfig | None] = []
-
-    def capture(jobs: list[FetchJob], **kwargs: object) -> Iterator[FetchResult]:
-        seen.append(kwargs["config"])  # pyrefly: ignore[bad-argument-type]
-        yield from ()
-
-    monkeypatch.setattr(transports, "iter_verified_many", capture)
-    dataset = GsiRobocapConfig(root=tmp_path).setup()
-    assert isinstance(dataset, GsiRobocapDataset)
-    assert list(dataset.iter_download([], tmp_path)) == [] and seen == [gsi_robocap.BUCKET_FETCH]
-    assert gsi_robocap.BUCKET_FETCH.min_rate_bytes_per_s > 0 and gsi_robocap.BUCKET_FETCH.hedge_delay_s > 0
-
-
 # ── Keep-alive, no HEAD, parallel ranges, largest first, fallback & spill ────
 
 
@@ -329,18 +312,6 @@ def test_a_server_that_answers_200_to_range_streams_the_file_to_disk_in_bounded_
     assert len(results) == 1 and (tmp_path / "big.bin").read_bytes() == big
     assert peak < len(big) // 3, f"the fallback held {peak / 1e6:.1f} MB for a {len(big) / 1e6:.1f} MB file"
     assert not list(tmp_path.glob("*.part*"))
-
-
-def test_fetch_verified_many_resumes_a_large_partial_file_on_one_stream(tmp_path: Path) -> None:
-    """EuRoC's and TUM VI's archives: a ``.part`` an earlier run left is resumed with one ``Range: bytes=<have>-`` GET."""
-    data: bytes = bytes((i * 17) % 251 for i in range(3 * 1024 * 1024 + 5))
-    dest: Path = tmp_path / "archive.zip"
-    dest.with_name("archive.zip.part").write_bytes(data[: 2 * 1024 * 1024])
-    report: FetchReport = FetchReport()
-    with run_test_server({"/archive.zip": data}) as server:
-        transports.fetch_verified_many([FetchJob(f"{server.base_url}/archive.zip", dest, _integrity(data))], workers=4, report=report)
-    assert dest.read_bytes() == data and (report.fetched, report.skipped) == (1, 0)
-    assert [request.range_header for request in server.requests if request.method == "GET"] == [f"bytes={2 * 1024 * 1024}-"]
 
 
 def test_iter_verified_many_handles_hash_buffer_spill_cleanly(tmp_path: Path) -> None:

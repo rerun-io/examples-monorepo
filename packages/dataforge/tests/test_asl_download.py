@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import tarfile
+from collections.abc import Iterator
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -43,12 +44,13 @@ def test_euroc_download_fetches_the_sequences_room_and_extracts_what_convert_rea
 
     fetched: list[str] = []
 
-    def fetch_many(jobs: list[transports.FetchJob], *, workers: int, report: transports.FetchReport) -> None:
+    def fetch_many(jobs: list[transports.FetchJob], **_: object) -> Iterator[transports.FetchResult]:
         for job in jobs:
             fetched.append(job.dest.name)
             write_room(job.dest, job.dest.stem, [name for name, room in EUROC_SEQUENCES.items() if room == job.dest.stem])
+            yield transports.FetchResult(job, True, 0.0)
 
-    monkeypatch.setattr(transports, "fetch_verified_many", fetch_many)
+    monkeypatch.setattr(transports, "iter_verified_many", fetch_many)
     dataset = EurocConfig(root=tmp_path, sequences=("V1_02_medium",)).setup()
     assert dataset.download_selects
     dataset.download()
@@ -70,7 +72,7 @@ def test_tumvi_download_fetches_each_sequences_tar_and_extracts_what_convert_rea
 
     fetched: list[str] = []
 
-    def fetch_many(jobs: list[transports.FetchJob], *, workers: int, report: transports.FetchReport) -> None:
+    def fetch_many(jobs: list[transports.FetchJob], **_: object) -> Iterator[transports.FetchResult]:
         for job in jobs:
             fetched.append(job.dest.name)
             top: str = job.dest.name.removesuffix(".tar")
@@ -80,8 +82,9 @@ def test_tumvi_download_fetches_each_sequences_tar_and_extracts_what_convert_rea
                     info: tarfile.TarInfo = tarfile.TarInfo(f"{top}/{member}")
                     info.size = len(data)
                     archive.addfile(info, io.BytesIO(data))
+            yield transports.FetchResult(job, True, 0.0)
 
-    monkeypatch.setattr(transports, "fetch_verified_many", fetch_many)
+    monkeypatch.setattr(transports, "iter_verified_many", fetch_many)
     dataset = TumViConfig(root=tmp_path, sequences=("corridor4",)).setup()
     assert dataset.download_selects
     dataset.download()
