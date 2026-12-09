@@ -1577,6 +1577,8 @@ def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str
             size: str | None = response.headers.get("X-Linked-Size") or response.headers.get("Content-Length")
             if size is not None:
                 return urljoin(resolve_url, response.headers["Location"]), int(size)
+        if response.status_code == 200 and "Content-Length" in response.headers:  # a small git (non-LFS) file is served in place
+            return resolve_url, int(response.headers["Content-Length"])
         if response.status_code < 500 and response.status_code != 429:
             raise RuntimeError(f"{label}: resolve answered HTTP {response.status_code}, not a redirect to the CDN")
     raise RuntimeError(f"{label}: {ATTEMPTS} resolve attempts failed")

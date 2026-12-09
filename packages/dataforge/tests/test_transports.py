@@ -519,6 +519,11 @@ def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_
         def do_HEAD(self) -> None:
             if self.headers.get("Authorization") != "Bearer hf_test":
                 self.send_response(401)
+            elif self.path.endswith(".txt"):  # a small git file: the Hub serves it in place, no CDN redirect
+                self.send_response(200)
+                self.send_header("Content-Length", "7")
+                self.end_headers()
+                return
             else:
                 self.send_response(302)
                 self.send_header("Location", "https://cdn.example/signed")
@@ -535,6 +540,7 @@ def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_
         monkeypatch.setattr(transports, "_hf_resolve_url", lambda repo, revision, path: f"http://127.0.0.1:{server.server_port}/{path}")
         monkeypatch.setattr(transports, "get_token", lambda: "hf_test")
         assert transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip") == ("https://cdn.example/signed", 42)
+        assert transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.txt") == (f"http://127.0.0.1:{server.server_port}/a.txt", 7)
         monkeypatch.setattr(transports, "get_token", lambda: None)
         with pytest.raises(RuntimeError, match="HTTP 401"):
             transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip")
