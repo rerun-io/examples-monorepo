@@ -26,7 +26,7 @@ from dataforge import paths, transports
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, rig_pose
 from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslDataset, AslLayout
 from dataforge.datasets.base import RemoteSequence
-from dataforge.euroc_archives import BITSTREAMS, EUROC_SEQUENCES, ROOMS
+from dataforge.euroc_archives import EUROC_FINAL_PER_RAW, EUROC_SEQUENCES, EUROC_SMOKE_SEGMENTS, ROOMS, room_url
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
@@ -171,7 +171,7 @@ def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
     rooms: list[str] = sorted({EUROC_SEQUENCES[name] for name in names})
     report: transports.FetchReport = transports.FetchReport()
     jobs: list[transports.FetchJob] = [
-        transports.FetchJob(f"{BITSTREAMS}/{ROOMS[room][0]}/content", root / f"{room}.zip", ROOMS[room][1]) for room in rooms
+        transports.FetchJob(room_url(room), root / f"{room}.zip", ROOMS[room][1]) for room in rooms
     ]
     transports.fetch_verified_many(jobs, workers=len(jobs), report=report)
     extracted: transports.FetchReport = transports.FetchReport()
@@ -226,20 +226,14 @@ class EurocConfig(AslConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """All three sequences of ``vicon_room1``: ETH serves one archive per room, so they cost one 6.04 GB download."""
-        return (
-            "V1_01_easy",  # slow motion, the cleanest case
-            "V1_02_medium",  # the smallest ASL zip (668 MB)
-            "V1_03_difficult",  # fast motion and motion blur, the hardest of the room
-        )
+        """All three sequences of ``vicon_room1``: ETH serves one archive per room, so they cost one download."""
+        return EUROC_SMOKE_SEGMENTS
 
 
 class EurocDataset(AslDataset):
     """EuRoC: the shared ASL converter, plus the listing of ETH's room archives."""
 
-    final_per_raw: ClassVar[float] = 0.0147
-    """Measured 2026-12-07 on all 11 sequences (NAS ``dataforge-rrd/euroc``, timing/convert.jsonl of 2026-11-30): 0.364 GB of
-    layers from the 24.7 GB of the three room archives."""
+    final_per_raw: ClassVar[float] = EUROC_FINAL_PER_RAW
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence, grouped by room (machine hall, vicon room 1, vicon room 2: the scene and its ground-truth system).

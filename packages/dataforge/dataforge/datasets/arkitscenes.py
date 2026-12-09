@@ -18,7 +18,6 @@ measured and decided is in ``packages/dataforge/docs/arkitscenes.md``.
 """
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -31,11 +30,11 @@ from arkitscenes_download.paths import DATASET
 from dataforge import paths, transports, writing
 from dataforge.datasets.arkitscenes_blueprint import ca1m_layout, capture_layout, card, gauss_surf_layout, promptda_layout
 from dataforge.datasets.arkitscenes_cdn import (
-    ARKITSCENES_URL,
     METADATA_FILE,
     MISSING_3DOD_VIDEO_IDS,
     VideoMetadata,
     asset_to_filename,
+    asset_url,
     download_video,
     fetch_metadata,
     load_metadata,
@@ -133,13 +132,12 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
         metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
         captures: list[VideoMetadata] = [row for row in metadata.values() if row.video_id not in MISSING_3DOD_VIDEO_IDS]
         names: list[list[str]] = [[name for asset in ASSETS if (name := asset_to_filename(row.video_id, asset, row)) is not None] for row in captures]
-        urls: list[str] = [f"{ARKITSCENES_URL}/raw/{row.fold}/{row.video_id}/{name}" for row, files in zip(captures, names, strict=True) for name in files]
-        with ThreadPoolExecutor(max_workers=32) as pool:
-            sizes: dict[str, int | None] = dict(zip(urls, pool.map(lambda url: transports.http_head(url).size_bytes, urls), strict=True))
+        urls: list[str] = [asset_url(row, name) for row, files in zip(captures, names, strict=True) for name in files]
+        sizes: dict[str, int | None] = {url: meta.size_bytes for url, meta in zip(urls, transports.http_head_many(urls), strict=True)}
         return [
             RemoteSequence(
                 key=row.video_id,
-                size_bytes=sum(sizes[f"{ARKITSCENES_URL}/raw/{row.fold}/{row.video_id}/{name}"] or 0 for name in files),
+                size_bytes=sum(sizes[asset_url(row, name)] or 0 for name in files),
                 files=tuple(f"{row.fold}/{row.video_id}/{name.removesuffix('.zip')}" for name in files),
                 group=row.visit_id,
             )

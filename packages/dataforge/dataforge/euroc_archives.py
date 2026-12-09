@@ -21,3 +21,19 @@ EUROC_SEQUENCES: dict[str, str] = {
     **{name: "vicon_room2" for name in ("V2_01_easy", "V2_02_medium", "V2_03_difficult")},
 }
 """Every sequence and the room archive that holds it."""
+
+EUROC_SMOKE_SEGMENTS: tuple[str, ...] = (
+    "V1_01_easy",  # slow motion, the cleanest case
+    "V1_02_medium",  # the smallest ASL zip (668 MB)
+    "V1_03_difficult",  # fast motion and motion blur, the hardest of the room
+)
+"""Smoke sequences of every EuRoC reader: all three of ``vicon_room1``, one 6.04 GB archive."""
+
+EUROC_FINAL_PER_RAW: float = 0.0147
+"""Measured 2026-12-07 on all 11 sequences (NAS ``dataforge-rrd/euroc``, timing/convert.jsonl of 2026-11-30): 0.364 GB of
+layers from the 24.7 GB of the three room archives."""
+
+
+def room_url(room: str) -> str:
+    """URL of one room's archive (a key of ``ROOMS``)."""
+    return f"{BITSTREAMS}/{ROOMS[room][0]}/content"

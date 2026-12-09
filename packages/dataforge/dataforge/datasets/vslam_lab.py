@@ -24,7 +24,6 @@ compares 1:1 with the upstream file.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
@@ -56,7 +55,7 @@ from dataforge.datasets.vslam_lab_source import (
     read_poses,
 )
 from dataforge.euroc import nominal_fps
-from dataforge.euroc_archives import BITSTREAMS, EUROC_SEQUENCES, ROOMS
+from dataforge.euroc_archives import EUROC_FINAL_PER_RAW, EUROC_SEQUENCES, EUROC_SMOKE_SEGMENTS, ROOMS, room_url
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     GtTrajectory,
@@ -210,7 +209,7 @@ def benchmark_archives(benchmark: BenchmarkChoice) -> dict[str, list[tuple[str, 
         case "euroc":
             rooms: dict[str, list[tuple[str, str]]] = {}
             for name, room in EUROC_SEQUENCES.items():
-                rooms.setdefault(f"{BITSTREAMS}/{ROOMS[room][0]}/content", []).append((name, room))
+                rooms.setdefault(room_url(room), []).append((name, room))
             return rooms
         case "7scenes":
             return {f"{SEVEN_SCENES_URL}/{scene}.zip": [(f"{scene}_seq-{index:02d}", scene) for index in indexes] for scene, indexes in SEVEN_SCENES_SEQUENCES.items()}
@@ -271,8 +270,7 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
             source="state_groundtruth_estimate0 (Vicon / Leica MS50, world_T_imu0)",
             zip_member=EUROC_GT_MEMBER,
         ),
-        # 2026-12-07: 0.365 GB of layers from the 24.7 GB of the three room archives, all 11 (~/exoego-data/slam-bench, 2026-10-14).
-        final_per_raw=0.0147,
+        final_per_raw=EUROC_FINAL_PER_RAW,
     ),
     "7scenes": Benchmark(
         directory="7SCENES",
@@ -335,11 +333,7 @@ class VslamLabConfig(DataforgeDatasetConfig):
                     "rgbd_dataset_freiburg2_pioneer_360",  # freiburg2's smallest (0.66 GB): the camera on a robot base
                 )
             case "euroc":
-                return (
-                    "V1_01_easy",  # the three sequences of vicon_room1: one 6.04 GB archive
-                    "V1_02_medium",  # the smallest ASL zip
-                    "V1_03_difficult",  # fast motion
-                )
+                return EUROC_SMOKE_SEGMENTS
             case "7scenes":
                 return (
                     "stairs_seq-01",  # stairs: the smallest scene zip (1.49 GB) and repetitive texture
@@ -432,9 +426,10 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         Keys are the sequence directory names, which convert selects; VSLAM-LAB's ``download-sequence`` fetches them.
         """
         archives: dict[str, list[tuple[str, str]]] = benchmark_archives(self.config.benchmark)
-        listed: dict[str, int] = {f"{BITSTREAMS}/{uuid}/content": integrity.size_bytes for uuid, integrity in ROOMS.values()}  # ETH's HEAD has no size
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            sizes: list[int | None] = list(pool.map(lambda url: listed[url] if url in listed else transports.http_head(url).size_bytes, archives))
+        listed: dict[str, int] = {room_url(room): integrity.size_bytes for room, (_, integrity) in ROOMS.items()}  # ETH's HEAD has no size
+        unlisted: list[str] = [url for url in archives if url not in listed]
+        heads: dict[str, int | None] = {url: meta.size_bytes for url, meta in zip(unlisted, transports.http_head_many(unlisted, workers=8), strict=True)}
+        sizes: list[int | None] = [listed[url] if url in listed else heads[url] for url in archives]
         rows: list[RemoteSequence] = []
         for (url, members), size in zip(archives.items(), sizes, strict=True):
             if size is None:

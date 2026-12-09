@@ -1288,6 +1288,28 @@ def http_head(url: str, *, session: requests.Session | None = None, timeout_s: f
     raise RuntimeError(f"{attempts} HEAD attempts at {url} all failed, last: {last_failure}")
 
 
+def http_head_many(urls: Sequence[str], *, workers: int = 32) -> list[RemoteFileMeta]:
+    """:func:`http_head` for many URLs on ``workers`` threads, each reusing one keep-alive session; results in ``urls`` order."""
+    local: threading.local = threading.local()
+    sessions: list[requests.Session] = []
+    sessions_lock: threading.Lock = threading.Lock()
+
+    def head(url: str) -> RemoteFileMeta:
+        session: requests.Session | None = getattr(local, "session", None)
+        if session is None:
+            session = local.session = _make_session()
+            with sessions_lock:
+                sessions.append(session)
+        return http_head(url, session=session)
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(head, urls))
+    finally:
+        for session in sessions:
+            session.close()
+
+
 def http_fetch_parallel(
     url: str,
     *,
