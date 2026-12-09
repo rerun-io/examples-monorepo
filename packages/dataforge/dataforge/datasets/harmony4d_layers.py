@@ -184,7 +184,7 @@ def write_base(
     resolutions: list[str] = []
     # Group same-geometry (source + stored size) and color-kind clips so one shared ffmpeg + NVENC session encodes many clips without per-clip startup.
     grouped_clips: dict[tuple[bool, tuple[int, int], tuple[int, int]], list[ClipInput]] = {}
-    ordered_outputs: list[tuple[tuple[int, int], Path]] = []
+    slot_by_clip: dict[Path, tuple[int, int]] = {}
     n_frames: int = len(clock.frames)
     with work_dir("harmony4d-") as work:
         for camera in sequence.exo:
@@ -213,7 +213,7 @@ def write_base(
             grouped_clips.setdefault((False, (camera.width, camera.height), size), []).append(
                 ClipInput(_validated_jpegs(files, f"exo/{camera.name}/images", clock.frames, halved, size), clip, n_frames)
             )
-            ordered_outputs.append(((rig, 0), clip))
+            slot_by_clip[clip] = (rig, 0)
         for glasses in sequence.glasses:
             rig = ego_rig(glasses)
             log_rig_node(recording, rig, reference=None, num_cameras=len(ARIA_MODES), name=glasses.name, kind="ego")
@@ -250,12 +250,11 @@ def write_base(
                 grouped_clips.setdefault((mode != "rgb", aria_src, aria_size), []).append(
                     ClipInput(_validated_jpegs(files, f"ego/{glasses.name}/images/{mode}", clock.frames, 0, aria_size), clip, n_frames)
                 )
-                ordered_outputs.append(((rig, index), clip))
+                slot_by_clip[clip] = (rig, index)
             log_dense_pose_track(
                 recording, schema.rig_path(rig), times_ns=clock.times_ns, frame_indices=clock.frames, transforms=glasses.world_T_rig[: len(clock.frames)]
             )
 
-        slot_by_clip: dict[Path, tuple[int, int]] = {clip: slot for slot, clip in ordered_outputs}
         jobs: list[tuple[tuple[Path, ...], Callable[[], object]]] = [
             (
                 tuple(clip_spec.output for clip_spec in chunk),
@@ -273,7 +272,7 @@ def write_base(
         recording,
         identity,
         num_frames=len(clock.frames),
-        num_cameras=len(ordered_outputs),
+        num_cameras=len(slot_by_clip),
         source_num_frames=len(sequence.frames),
         fps=FPS,
         source_revision=source_revision,

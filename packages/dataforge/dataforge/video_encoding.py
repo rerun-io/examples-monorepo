@@ -246,12 +246,13 @@ class FrameSource:
 
 
 def nvenc_av1_options(*, gop: int, cq: int) -> dict[str, int]:
-    """``_nvenc_args``'s rate control as torchcodec ``extra_options`` (its ``rc`` option is numeric: 1 = vbr); never B-frames."""
+    """``nvenc_codec_args``' rate control as torchcodec ``extra_options`` (its ``rc`` option is numeric: 1 = vbr); never B-frames."""
     return {"rc": 1, "cq": cq, "bf": 0, "g": gop}
 
 
 def nvenc_codec_args(*, gop: int, cq: int) -> list[str]:
-    """Shared AV1 NVENC codec and rate-control options; never emit B-frames."""
+    """Shared AV1 NVENC codec and rate-control options; never emit B-frames. No ``+faststart``: every MP4 is read locally once
+    (logged into a recording) and unlinked, so moving its index to the front would only rewrite the file a second time."""
     return [
         "-c:v",
         "av1_nvenc",
@@ -266,11 +267,6 @@ def nvenc_codec_args(*, gop: int, cq: int) -> list[str]:
         "-g",
         str(gop),
     ]
-
-
-def _nvenc_args(*, gop: int, cq: int) -> list[str]:
-    """Shared output options for pipe and file inputs; never emit B-frames."""
-    return [*nvenc_codec_args(gop=gop, cq=cq), "-movflags", "+faststart"]
 
 
 def _encode_filters(source: FrameSource, *, rotate_cw_quarter_turns: int, size: tuple[int, int] | None) -> list[str]:
@@ -353,7 +349,7 @@ def transcode_mp4(
             *(CUDA_INPUT_ARGS if cuda else ()),
             "-r", str(fps), "-i", str(source), "-map", "0:v:0", "-an",
             *(["-vf", ",".join(filters)] if filters else []),
-            "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq),
+            "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq),
             "-frames:v", str(frames), str(output),
         ]
         return run_nvenc(lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False))
@@ -411,7 +407,7 @@ def transcode_tiles_on_gpu(
     command: list[str] = [str(binary), "-hide_banner", "-loglevel", "error", "-y", *CUDA_INPUT_ARGS,
                           "-r", str(fps), "-i", str(source), "-filter_complex", gpu_tile_graph(crops, turns)]
     for index, output in enumerate(outputs):
-        command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
+        command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
     result: subprocess.CompletedProcess[str] = run_nvenc(
         lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False), slots=len(outputs)
     )
@@ -454,7 +450,7 @@ def transcode_crops(
             filters.append(f"[tile{index}]crop=" + ":".join(str(value) for value in crop) + f",format=gray,{EVEN_DIMENSION_AND_PIXEL_FORMAT}[cam{index}]")
         command.extend(["-filter_complex", ";".join(filters)])
         for index, output in enumerate(batch):
-            command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *_nvenc_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
+            command.extend(["-map", f"[cam{index}]", "-an", "-fps_mode", "passthrough", *nvenc_codec_args(gop=gop, cq=cq), "-frames:v", str(frames), str(output)])
         result: subprocess.CompletedProcess[str] = run_nvenc(
             lambda fds, command=command: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False), slots=len(batch)
         )
@@ -530,8 +526,6 @@ def encode_frames_to_mp4(
             filter_threads=filter_threads,
             size=size,
         ),
-        "-movflags",
-        "+faststart",
         str(output),
     ]
     fed, returncode, stderr_text = _run_pipe_encode(command, frames)
@@ -703,7 +697,6 @@ def encode_clips_to_mp4s(
 
     with tempfile.TemporaryDirectory(prefix="seg-", dir=clips[0].output.parent) as seg_root:
         seg_dir: Path = Path(seg_root)
-        # Segment MP4s are read locally once and unlinked, so skip the +faststart second-pass rewrite.
         command: list[str] = [
             *prefix,
             "-forced-idr",
