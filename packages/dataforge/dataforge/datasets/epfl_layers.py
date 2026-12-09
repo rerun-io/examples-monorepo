@@ -2,16 +2,14 @@
 
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pyarrow as pa
 import rerun as rr
 from jaxtyping import Float32, Float64, Int64
 from numpy import ndarray
-from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
-from simplecv.sensors.camera.base_camera import pixels_in_image
+from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
 
-from dataforge import hands, paths, schema, writing
+from dataforge import hands, paths, projections, schema, writing
 from dataforge.actions import Segment, active_labels, log_actions
 from dataforge.datasets.epfl_source import (
     CAMERA_NAMES,
@@ -21,9 +19,9 @@ from dataforge.datasets.epfl_source import (
     SOURCE_REVISION,
     EgoCamera,
     ExoCamera,
-    Fit,
+    FitBatch,
     FitSpec,
-    PoseRow,
+    PoseBatch,
     holo_batches,
 )
 from dataforge.identity import SequenceIdentity
@@ -134,77 +132,104 @@ def start_parameters(recording: rr.RecordingStream, specs: tuple[FitSpec, ...]) 
         rr.log(spec.parameters_path, rr.AnyValues(use_pca=False, drop_untyped_nones=True, **metadata), static=True, recording=recording)
 
 
-def log_parameters(recording: rr.RecordingStream, path: str, fits: list[Fit], times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"]) -> None:
+def log_parameters(
+    recording: rr.RecordingStream, path: str, fits: FitBatch, times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"]
+) -> None:
     """Keep all raw parameters, including rejected fits and per-frame betas."""
-    columns = {}
-    for field in ("poses", "Rh", "Th", "shapes"):
-        values = np.stack([getattr(fit.parameters, field) for fit in fits])
-        columns[field] = pa.FixedSizeListArray.from_arrays(pa.array(values.reshape(-1)), values.shape[1])
+    columns = {
+        "poses": pa.FixedSizeListArray.from_arrays(pa.array(fits.poses.reshape(-1)), fits.poses.shape[1]),
+        "Rh": pa.FixedSizeListArray.from_arrays(pa.array(fits.Rh.reshape(-1)), fits.Rh.shape[1]),
+        "Th": pa.FixedSizeListArray.from_arrays(pa.array(fits.Th.reshape(-1)), fits.Th.shape[1]),
+        "shapes": pa.FixedSizeListArray.from_arrays(pa.array(fits.shapes.reshape(-1)), fits.shapes.shape[1]),
+    }
     rr.send_columns(path, indexes=[time_column(times), frame_index_column(frames)], columns=rr.AnyValues.columns(**columns), recording=recording)
     rr.send_columns(
         path + "/l2_dist",
         indexes=[time_column(times), frame_index_column(frames)],
-        columns=rr.Scalars.columns(scalars=[fit.parameters.l2_dist for fit in fits]),
+        columns=rr.Scalars.columns(scalars=fits.l2_dist),
         recording=recording,
     )
 
 
 def write_pose(
-    recording: rr.RecordingStream, rows: list[PoseRow], times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"], *, specs: tuple[FitSpec, ...]
+    recording: rr.RecordingStream, batch: PoseBatch, times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"], *, specs: tuple[FitSpec, ...]
 ) -> None:
     """Write raw parameters for the fits owned by this layer."""
     for spec in specs:
-        log_parameters(recording, spec.parameters_path, [getattr(row, spec.name) for row in rows], times, frames)
+        log_parameters(recording, spec.parameters_path, batch.fits[spec.name], times, frames)
 
 
 def write_hand_pose(
-    recording: rr.RecordingStream, rows: list[PoseRow], times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"], *, specs: tuple[FitSpec, ...], describe: bool = True
+    recording: rr.RecordingStream,
+    batch: PoseBatch,
+    times: Int64[ndarray, "n"],
+    frames: Int64[ndarray, "n"],
+    *,
+    specs: tuple[FitSpec, ...],
+    describe: bool = True,
 ) -> None:
     """The hand_pose layer owns joined COCO keypoints and the source frame id."""
-    write_pose(recording, rows, times, frames, specs=specs)
+    write_pose(recording, batch, times, frames, specs=specs)
     hands.log_keypoints3d(
         recording,
         times_ns=times,
         frame_indices=frames,
         describe=describe,
-        positions=np.stack([row.positions for row in rows]),
-        confidence=np.stack([row.confidence for row in rows]),
+        positions=batch.positions,
+        confidence=batch.confidence,
     )
     rr.send_columns(
         "/world/gt/rgb_frameid",
         indexes=[time_column(times), frame_index_column(frames)],
-        columns=rr.Scalars.columns(scalars=[row.rgb_frameid for row in rows]),
+        columns=rr.Scalars.columns(scalars=batch.rgb_frameid.astype(np.float64)),
         recording=recording,
+    )
+
+
+def exo_projection_camera(camera: ExoCamera) -> projections.ProjectionCamera:
+    """Wrap one static EPFL exo camera with its exact eight-coefficient Brown-Conrady lens."""
+    return projections.ProjectionCamera(
+        pose=projections.StaticPose(cam_T_world=camera.word2cam),
+        lens=projections.BrownConradyLens(
+            K=camera.K,
+            distortion=BrownConradyDistortion(*(float(value) for value in camera.dist)),
+            size=camera.size,
+        ),
+    )
+
+
+def exo_projection_targets(cameras: dict[str, ExoCamera]) -> tuple[tuple[str, projections.ProjectionCamera], ...]:
+    """Build static ``(entity_path, ProjectionCamera)`` targets once per session for all nine exo views."""
+    return tuple(
+        (schema.coco133_uv_projected_path(rig, 0), exo_projection_camera(cameras[name]))
+        for rig, name in enumerate(EXO_CAMERAS)
     )
 
 
 def project_keypoints(camera: ExoCamera, points: Float32[ndarray, "n 133 3"]) -> Float32[ndarray, "n 133 2"]:
     """Project through all eight coefficients; reject missing, behind and offscreen points."""
-    flat = points.reshape(-1, 3).astype(np.float64)
-    transform = camera.word2cam
-    local = flat @ transform[:3, :3].T + transform[:3, 3]
-    valid = np.isfinite(local).all(axis=1) & (local[:, 2] > 0)
-    pixels = np.full((len(flat), 2), np.nan, dtype=np.float32)
-    if np.any(valid):
-        projected = cv2.projectPoints(local[valid], np.zeros(3), np.zeros(3), camera.K, camera.dist)[0].reshape(-1, 2)
-        pixels[valid] = projected.astype(np.float32)
-    pixels[~pixels_in_image(pixels, *camera.size)] = np.nan
-    return pixels.reshape(points.shape[0], 133, 2)
+    return projections.project_points(exo_projection_camera(camera), points)
 
 
 def write_projections(
-    recording: rr.RecordingStream, cameras: dict[str, ExoCamera], rows: list[PoseRow], times: Int64[ndarray, "n"], frames: Int64[ndarray, "n"], *, describe: bool = True
+    recording: rr.RecordingStream,
+    targets: tuple[tuple[str, projections.ProjectionCamera], ...],
+    batch: PoseBatch,
+    times: Int64[ndarray, "n"],
+    frames: Int64[ndarray, "n"],
+    *,
+    describe: bool = True,
 ) -> None:
     """Project every exo camera through its eight-coefficient lens with the shared projections writer."""
-    positions = np.stack([row.positions for row in rows])
-    hands.log_projections_property(recording, camera_model=ExoCamera.camera_model)
-    hands.log_projections(
+    if describe:
+        hands.log_projections_property(recording, camera_model=ExoCamera.camera_model)
+    projections.write_projections_layer(
         recording,
-        ((schema.coco133_uv_projected_path(rig, 0), project_keypoints(cameras[name], positions)) for rig, name in enumerate(EXO_CAMERAS)),
+        targets,
+        batch.positions,
         times_ns=times,
         frame_indices=frames,
-        confidence=np.stack([row.confidence for row in rows]),
-
+        confidence=batch.confidence,
         describe=describe,
     )
 

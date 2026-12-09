@@ -80,7 +80,7 @@ def test_hololens_dropout_and_frame_sequence(tmp_path: Path) -> None:
     import csv
     import json
 
-    from dataforge.datasets.epfl_source import holo_batches, pose_batches
+    from dataforge.datasets.epfl_source import holo_batches, pose_column_batches
 
     path = tmp_path / "holo.csv"
     with path.open("w", newline="") as handle:
@@ -101,7 +101,7 @@ def test_hololens_dropout_and_frame_sequence(tmp_path: Path) -> None:
             writer.writerow(row)
             writer.writerow(row)
     with pytest.raises(ValueError, match="consecutive"):
-        list(pose_batches(tmp_path, 2, total=None))
+        list(pose_column_batches(tmp_path, 2, total=None))
 
 
 def test_full_rational_projection_and_visibility() -> None:
@@ -128,10 +128,10 @@ def test_pose_rrd_preserves_residuals_and_layer_ownership(tmp_path: Path) -> Non
 
     from dataforge import writing
     from dataforge.datasets.epfl_layers import start_parameters, write_hand_pose, write_pose
-    from dataforge.datasets.epfl_source import FITS, parse_pose_row
+    from dataforge.datasets.epfl_source import FITS, PoseBatch, parse_pose_row
 
     mano, smpl = pose_cells()
-    row = parse_pose_row(mano, smpl)
+    batch = PoseBatch.from_rows([parse_pose_row(mano, smpl)])
     times = np.array([29300000000], dtype=np.int64)
     frames = np.array([0], dtype=np.int64)
     for body in (False, True):
@@ -139,7 +139,7 @@ def test_pose_rrd_preserves_residuals_and_layer_ownership(tmp_path: Path) -> Non
         with writing.atomic_recording(target, recording_id="epfl-test", send_properties=False) as recording:
             specs = FITS[2:] if body else FITS[:2]
             start_parameters(recording, specs)
-            (write_pose if body else write_hand_pose)(recording, [row], times, frames, specs=specs)
+            (write_pose if body else write_hand_pose)(recording, batch, times, frames, specs=specs)
         chunks = read_chunks(target)
         assert any(c.entity_path == "/world/gt/coco133_xyz" for c in chunks) == (not body)
         residuals = [c.to_record_batch().column("Scalars:scalars").to_pylist()[0][0] for c in chunks if str(c.entity_path).endswith("/l2_dist")]
@@ -218,7 +218,7 @@ def test_calibration_separates_static_and_moving_cameras(tmp_path: Path) -> None
 def test_readers_check_full_count_but_allow_prefix(tmp_path: Path) -> None:
     import csv
 
-    from dataforge.datasets.epfl_source import holo_batches, pose_batches
+    from dataforge.datasets.epfl_source import holo_batches, pose_column_batches
 
     holo = tmp_path / "holo.csv"
     holo.write_text("world2holo\n[]\n[]\n")
@@ -233,12 +233,12 @@ def test_readers_check_full_count_but_allow_prefix(tmp_path: Path) -> None:
             writer.writeheader()
             writer.writerow(row)
             writer.writerow({**row, "rgb_frameid": "871"})
-    assert sum(len(batch) for batch in pose_batches(tmp_path, 1, total=2)) == 1
-    assert sum(len(batch) for batch in pose_batches(tmp_path, 2, total=2)) == 2
+    assert sum(len(batch) for batch in pose_column_batches(tmp_path, 1, total=2)) == 1
+    assert sum(len(batch) for batch in pose_column_batches(tmp_path, 2, total=2)) == 2
     with pytest.raises(ValueError, match="expected count"):
-        list(pose_batches(tmp_path, 1))
+        list(pose_column_batches(tmp_path, 1))
     with pytest.raises(ValueError, match="expected count"):
-        list(pose_batches(tmp_path, 3))
+        list(pose_column_batches(tmp_path, 3))
 
 
 @pytest.mark.parametrize("unsupported", ["shared_strings", "extra_sheet", "formula", "boolean"])
@@ -284,3 +284,104 @@ def test_the_card_never_reads_the_meshes_older_conversions_registered() -> None:
     selected = preview.card_entities(preview.entity_placeholders(entities), card, preview.pane_camera(card) or preview.PreviewCamera(0, 0))
     assert not set(meshes) & selected
     assert {schema.hand_mano_path("left"), "/world/gt/coco133_xyz"} <= selected
+
+
+def test_pose_column_batches_matches_per_row_parser(tmp_path: Path) -> None:
+    """Direct Arrow CSV columnar parsing agrees bit-for-bit with parse_pose_row across NaNs, rejections and errors."""
+    import csv
+
+    from dataforge.datasets.epfl_source import PoseBatch, parse_pose_row, pose_column_batches
+
+    mano0, smpl0 = pose_cells()
+    mano1, smpl1 = pose_cells()
+    mano1["rgb_frameid"] = "871"
+    smpl1["rgb_frameid"] = "871"
+    mano1["l2_dist_left"] = ""  # empty residual rejects left
+    mano1["l2_dist_right"] = "0.06"  # at threshold rejects right
+    smpl1["kp3ds"] = smpl1["kp3ds"].replace("1, 2, 3", "nan, 2, 3", 1)
+    smpl1["kp3ds_conf"] = smpl1["kp3ds_conf"].replace("0.8", "nan", 1)
+
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    expected = PoseBatch.from_rows([parse_pose_row(mano0, smpl0), parse_pose_row(mano1, smpl1)])
+    actual = next(pose_column_batches(tmp_path, 2, total=None))
+    np.testing.assert_array_equal(actual.rgb_frameid, expected.rgb_frameid)
+    np.testing.assert_array_equal(actual.positions, expected.positions)
+    np.testing.assert_array_equal(actual.confidence, expected.confidence)
+    for name in ("left", "right", "body"):
+        a_fit, e_fit = actual.fits[name], expected.fits[name]
+        np.testing.assert_array_equal(a_fit.poses, e_fit.poses)
+        np.testing.assert_array_equal(a_fit.Rh, e_fit.Rh)
+        np.testing.assert_array_equal(a_fit.Th, e_fit.Th)
+        np.testing.assert_array_equal(a_fit.shapes, e_fit.shapes)
+        np.testing.assert_array_equal(a_fit.l2_dist, e_fit.l2_dist)
+
+    # Non-consecutive rgb_frameid must still raise
+    mano1["rgb_frameid"] = "873"
+    smpl1["rgb_frameid"] = "873"
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="consecutive"):
+        list(pose_column_batches(tmp_path, 2, total=None))
+
+
+def test_pose_column_batches_handles_embedded_newlines_and_checks_every_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H4: Arrow parses embedded newlines natively, rejects per-cell nested shifts, and reports exact bad row index."""
+    import csv
+    import json
+
+    from dataforge.datasets import epfl_source
+
+    monkeypatch.setattr(epfl_source, "BATCH_SIZE", 2)
+    mano_rows = []
+    smpl_rows = []
+    for i in range(4):
+        m, s = pose_cells()
+        m["rgb_frameid"] = str(870 + i)
+        s["rgb_frameid"] = str(870 + i)
+        if i == 2:
+            # Valid quoted JSON with embedded newline parses natively in Arrow without fallback or warnings.
+            s["Rh"] = "[0.0,\n 0.0, 0.0]"
+        mano_rows.append(m)
+        smpl_rows.append(s)
+    for model, rows in (("mano", mano_rows), ("smpl", smpl_rows)):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    batches = list(epfl_source.pose_column_batches(tmp_path, 4, total=4))
+    assert [b.rgb_frameid.tolist() for b in batches] == [[870, 871], [872, 873]]
+
+    # Malformed cell on row 2 must raise with exact row index 2 after batch 0 without re-yielding batch 0.
+    smpl_rows[2]["Rh"] = "[0.0, 0.0]"
+    with (tmp_path / "pose3d_smpl.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(smpl_rows[0]))
+        writer.writeheader()
+        writer.writerows(smpl_rows)
+    stream = epfl_source.pose_column_batches(tmp_path, 4, total=4)
+    first = next(stream)
+    assert first.rgb_frameid.tolist() == [870, 871]
+    with pytest.raises(ValueError, match="invalid pose row 2"):
+        next(stream)
+
+    # Shifted nested cell widths (41 triples + 43 triples = same 84-triple total) must fail per-cell check.
+    smpl_rows[2]["Rh"] = "[0.0, 0.0, 0.0]"
+    mano_rows[0]["kp3ds"] = json.dumps([[1, 2, 3]] * 41)
+    mano_rows[1]["kp3ds"] = json.dumps([[1, 2, 3]] * 43)
+    for model, rows in (("mano", mano_rows[:2]), ("smpl", smpl_rows[:2])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="invalid pose row 0"):
+        list(epfl_source.pose_column_batches(tmp_path, 2, total=2))
