@@ -178,9 +178,19 @@ def test_project_frame_params_matches_project_bit_for_bit(entry: dict) -> None:
         fisheye624.project(base, points, frame_params=per_point_params)
 
 
-def test_rotate_cw90_params_batched_matches_rotate_cw90(entry: dict) -> None:
-    """Batched rotate_cw90_params matches scalar rotate_cw90 bit-for-bit."""
+def test_every_row_of_rotate_cw90_params_turns_the_image_a_quarter_clockwise(entry: dict) -> None:
+    """Each row of a batch, checked by geometry, not by the scalar wrapper: the ray ``(x, y, z)`` lands at ``(u, v)`` through
+    the original lens and the turned ray ``(-y, x, z)`` at ``(h - 1 - v, u)`` through the turned one."""
+    from dataclasses import replace
+
     camera: Fisheye624Parameters = camera_of(entry)
     batched: Float64[ndarray, "3 15"] = np.stack([camera.params, camera.params * 1.01, camera.params * 0.99])
     rotated: Float64[ndarray, "3 15"] = fisheye624.rotate_cw90_params(batched, camera.height)
-    np.testing.assert_array_equal(rotated[0], fisheye624.rotate_cw90(camera).params)
+    points: Float64[ndarray, "n 3"] = np.array(entry["points_cam"], dtype=np.float64)
+    points = points[points[:, 2] > 0.1]  # in front: project_no_checks divides by z
+    turned: Float64[ndarray, "n 3"] = np.stack([-points[:, 1], points[:, 0], points[:, 2]], axis=1)
+    for row in range(len(batched)):
+        uv: Float64[ndarray, "n 2"] = fisheye624.project_no_checks(replace(camera, params=batched[row]), points)
+        turned_uv: Float64[ndarray, "n 2"] = fisheye624.project_no_checks(replace(camera, params=rotated[row]), turned)
+        np.testing.assert_allclose(turned_uv, np.stack([camera.height - 1 - uv[:, 1], uv[:, 0]], axis=1), rtol=0.0, atol=1e-9)
+

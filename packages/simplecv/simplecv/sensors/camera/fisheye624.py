@@ -103,16 +103,22 @@ def project_no_checks(camera: Fisheye624Parameters, points_cam: Float64[ndarray,
     return np.stack([px, py], axis=1)
 
 
-def visible_pixels(camera: Fisheye624Parameters, pixels: Float64[ndarray, "n 2"]) -> Bool[ndarray, "n"]:
-    """``isVisible``: inside the image and, when the sensor has one, inside the valid radius."""
-    inside: Bool[ndarray, "n"] = (
-        (pixels[:, 0] >= -0.5) & (pixels[:, 0] <= camera.width - 0.5) & (pixels[:, 1] >= -0.5) & (pixels[:, 1] <= camera.height - 0.5)
-    )
+def _visible_xy(
+    camera: Fisheye624Parameters, px: Float64[ndarray, "n"], py: Float64[ndarray, "n"], cx: float | Float64[ndarray, "*c"], cy: float | Float64[ndarray, "*c"]
+) -> Bool[ndarray, "n"]:
+    """``isVisible`` on pixel coordinates: inside ``camera``'s image and, when the sensor has one, within its valid radius of
+    the principal point ``(cx, cy)`` (one per pixel for per-frame parameters)."""
+    inside: Bool[ndarray, "n"] = (px >= -0.5) & (px <= camera.width - 0.5) & (py >= -0.5) & (py <= camera.height - 0.5)
     if camera.valid_radius is None:
         return inside
-    du: Float64[ndarray, "n"] = pixels[:, 0] - float(camera.params[1])
-    dv: Float64[ndarray, "n"] = pixels[:, 1] - float(camera.params[2])
+    du: Float64[ndarray, "n"] = px - cx
+    dv: Float64[ndarray, "n"] = py - cy
     return inside & (du * du + dv * dv <= camera.valid_radius * camera.valid_radius)
+
+
+def visible_pixels(camera: Fisheye624Parameters, pixels: Float64[ndarray, "n 2"]) -> Bool[ndarray, "n"]:
+    """``isVisible``: inside the image and, when the sensor has one, inside the valid radius."""
+    return _visible_xy(camera, pixels[:, 0], pixels[:, 1], float(camera.params[1]), float(camera.params[2]))
 
 
 def project(
@@ -126,7 +132,7 @@ def project(
 
     A point projects when ``z > 0``, it lies inside the field-of-view cone
     (``atan2(|xy|, z) <= max_solid_angle``), and its pixel is visible.
-    Pass ``frame_params`` (with optional ``frame_indices``) to use per-frame
+    Pass ``frame_params`` and ``frame_indices`` together (each point's row of ``frame_params``) to use per-frame
     15-element parameters while reusing ``camera``'s image size, cone angle and valid radius.
     """
     if (frame_params is None) != (frame_indices is None):
@@ -150,13 +156,7 @@ def project(
     else:
         p_in = camera.params
     px, py = _project_no_checks_params(p_in, pts_in)
-    inside: Bool[ndarray, "m"] = (
-        (px >= -0.5) & (px <= camera.width - 0.5) & (py >= -0.5) & (py <= camera.height - 0.5)
-    )
-    if camera.valid_radius is not None:
-        du: Float64[ndarray, "m"] = px - p_in[..., 1]
-        dv: Float64[ndarray, "m"] = py - p_in[..., 2]
-        inside = inside & (du * du + dv * dv <= camera.valid_radius * camera.valid_radius)
+    inside: Bool[ndarray, "m"] = _visible_xy(camera, px, py, p_in[..., 1], p_in[..., 2])
     pixels: Float64[ndarray, "n 2"] = np.full((n_pts, 2), np.nan, dtype=np.float64)
     dst: Int64[ndarray, "k"] = cone_idx[inside]
     pixels[dst, 0] = px[inside]
