@@ -300,6 +300,8 @@ class FetchJob:
     expected: FileIntegrity
     etag: str | None = None
     """A strong ``ETag`` every ranged GET is bound to (``If-Match``), so the ranges of one file come from one version of it."""
+    resolve_url: Callable[[requests.Session], str] | None = None
+    """Optional lazy URL resolver (e.g. a signed Hub CDN redirect): called once admitted and missing on disk, and again on HTTP 403."""
 
 
 class RemoteChanged(RuntimeError):
@@ -404,7 +406,11 @@ class RangeFetchConfig:
 
 
 HEDGED: RangeFetchConfig = RangeFetchConfig(
-    stall_timeout_s=10.0, min_rate_bytes_per_s=2.0 * 1024 * 1024, min_rate_grace_s=2.0, hedge_delay_s=2.5, retry_backoff_s=(0.2, 0.5, 1.5)
+    stall_timeout_s=10.0,
+    min_rate_bytes_per_s=2.0 * 1024 * 1024,
+    min_rate_grace_s=2.0,
+    hedge_delay_s=2.5,
+    retry_backoff_s=(0.2, 0.5, 1.5),
 )
 """Tuning for a server that caps each connection (TUM 14 MB/s, the ETH research collection 12 MB/s, the Hub's CDN 17 MB/s per
 stream) or has slow streams (GSI's bucket): a range below 2 MB/s for 2 s of its body is cancelled and tried again (not a failure;
@@ -570,6 +576,7 @@ def _download_range_once(
     cancel_event: threading.Event,
     done_event: threading.Event,
     floor: bool,
+    url: str,
 ) -> list[bytes] | None:
     """Fetch one byte range of ``job`` as a list of byte chunks (zero copy), held in memory: a range is at most ``range_bytes``.
     The answer must name the range asked for, of an object of ``job``'s size, and of ``job.etag`` when it has one.
@@ -578,7 +585,6 @@ def _download_range_once(
     Raises ``RemoteChanged``, ``_SlowStreamError``, ``_TruncatedRangeError``, ``_RangeUnsupported`` or
     ``requests.RequestException`` on failure; aborted streams always close their socket so retries get a fresh flow.
     """
-    url: str = job.url
     where: str = url.split("?", 1)[0]  # messages leave out the query: a CDN signature does not belong in a log
     headers: dict[str, str] = {**IDENTITY, "Range": byte_range.header, **({} if job.etag is None else {"If-Match": job.etag})}
     req_timeout: float = min(timeout_s, config.stall_timeout_s)
@@ -634,10 +640,12 @@ class _FileState:
 
     def __init__(self, job: FetchJob, *, dest_exists_hint: bool) -> None:
         self.job: FetchJob = job
+        self.resolved_url: str = job.url
         self.staged: Path = job.dest.with_name(job.dest.name + ".part")
         self.dest_exists_hint: bool = dest_exists_hint
         self.started_s: float = 0.0
         self.lock: threading.Lock = threading.Lock()
+        self.url_lock: threading.Lock = threading.Lock()
         self.writes_cond: threading.Condition = threading.Condition(self.lock)
         self.hash_lock: threading.Lock = threading.Lock()
         self.fd: int | None = None
@@ -652,6 +660,25 @@ class _FileState:
         self.pending_hash: dict[int, tuple[list[bytes], int] | None] = {}
         self.hasher: Hasher | None = None
         self.done: bool = False
+
+    def current_url(self) -> str:
+        """Latest resolved transfer URL for this file."""
+        with self.lock:
+            return self.resolved_url
+
+    def refresh_url(self, session: requests.Session, failed_url: str | None) -> str:
+        """Resolve or refresh ``resolved_url`` via ``job.resolve_url``, coalescing concurrent 403 refreshes."""
+        resolver: Callable[[requests.Session], str] | None = self.job.resolve_url
+        if resolver is None:
+            return self.job.url
+        with self.url_lock:
+            with self.lock:
+                if failed_url is not None and self.resolved_url != failed_url:
+                    return self.resolved_url
+            fresh: str = resolver(session)
+            with self.lock:
+                self.resolved_url = fresh
+                return self.resolved_url
 
     def reset_for_ranges(self, ranges: list[ByteRange]) -> None:
         """Initialize range assembly state."""
@@ -813,6 +840,7 @@ class _RangeScheduler:
         self.lock: threading.Lock = threading.Lock()
         self.cond: threading.Condition = threading.Condition(self.lock)
         self.pending_files: deque[_FileState] = deque(files)
+        self.preparing_file: bool = False
         self.ready_ranges: deque[_RangeTask] = deque()
         self.in_flight: list[_RangeTask] = []
         self.remaining_files: int = len(files)
@@ -888,9 +916,10 @@ class _RangeScheduler:
                     self.in_flight.append(task)
                     return task
                 held_back: bool = False
-                if self.pending_files:
+                if self.pending_files and not self.preparing_file:
                     head: _FileState = self.pending_files[0]
                     if self.admit is None or head.dest_exists_hint or self.admit(head.job):
+                        self.preparing_file = True
                         return self.pending_files.popleft()
                     held_back = True
                 if self.remaining_files == 0:
@@ -898,17 +927,24 @@ class _RangeScheduler:
                 idle_s: float = ADMIT_POLL_S if held_back else 0.5
                 self.cond.wait(timeout=min(next_hedge_wait, idle_s) if next_hedge_wait is not None else idle_s)
 
+    def finish_prepare(self) -> None:
+        """Release the prepare gate when a file returns early or fails before enqueueing ranges."""
+        with self.cond:
+            self.preparing_file = False
+            self.cond.notify_all()
+
     def enqueue_file_ranges(self, file_state: _FileState, tasks: list[_RangeTask]) -> _RangeTask:
-        """Queue ranges 1..k-1 for sibling workers and return range 0 already claimed as in-flight by the caller."""
+        """Queue ranges 1..k-1 for sibling workers, release the prepare gate, and return range 0 claimed in-flight."""
         now: float = time.monotonic()
         first: _RangeTask = tasks[0]
         first.last_launched_s = now
         first.active_attempts = 1
         with self.cond:
+            self.preparing_file = False
             self.in_flight.append(first)
             if len(tasks) > 1:
                 self.ready_ranges.extend(tasks[1:])
-                self.cond.notify_all()
+            self.cond.notify_all()
         return first
 
     def finish_range_success(self, task: _RangeTask, elapsed_s: float) -> None:
@@ -1055,6 +1091,7 @@ def _run_batch(
 
     def execute_range(task: _RangeTask, session: requests.Session) -> None:
         attempt_started: float = time.monotonic()
+        used_url: str = task.file_state.current_url()
         try:
             chunks: list[bytes] | None = _download_range_once(
                 task.file_state.job,
@@ -1065,6 +1102,7 @@ def _run_batch(
                 cancel_event=scheduler.cancel_event,
                 done_event=task.done,
                 floor=task.slow_aborts < SLOW_ABORTS_UNFLOORED,
+                url=used_url,
             )
         except RemoteChanged as changed:  # no retry brings back the version the other ranges came from
             scheduler.finish_range_aborted(task)
@@ -1076,13 +1114,23 @@ def _run_batch(
                 stream_whole(task.file_state, session)
             return
         except (requests.RequestException, _SlowStreamError, _TruncatedRangeError) as failure:
+            if (
+                isinstance(failure, requests.HTTPError)
+                and failure.response is not None
+                and failure.response.status_code == 403
+                and task.file_state.job.resolve_url is not None
+            ):
+                try:
+                    task.file_state.refresh_url(session, used_url)
+                except (requests.RequestException, RuntimeError) as refresh_err:
+                    failure = refresh_err
             should_requeue, delay_s, exhausted = scheduler.handle_range_failure(task, failure)
             if exhausted is not None:
                 scheduler.file_failed(task.file_state, exhausted)
                 return
             if should_requeue:
                 print(
-                    f"  warning: range {task.byte_range.header} of {task.file_state.job.url.split('?', 1)[0]} failed ({type(failure).__name__}: {failure}); "
+                    f"  warning: range {task.byte_range.header} of {used_url.split('?', 1)[0]} failed ({type(failure).__name__}: {failure}); "
                     f"retrying ({task.failures}/{config.attempts} failures, {task.slow_aborts} slow aborts)",
                     file=sys.stderr,
                 )
@@ -1106,12 +1154,21 @@ def _run_batch(
         stays at one block however large the file."""
         job: FetchJob = file_state.job
         try:
-            file_state.staged.unlink(missing_ok=True)  # the ranges written so far are not a prefix to resume
-            digest: str | None = stream_to(
-                job.url, file_state.staged, timeout_s=min(timeout_s, config.stall_timeout_s), attempts=config.attempts, label=None,
-                algorithm=job.expected.algorithm, size_bytes=job.expected.size_bytes, head=False, session=session,
-                backoff=config.retry_backoff_s, cancel=scheduler.cancel_event,
-            )  # fmt: skip
+            used_url: str = file_state.current_url()
+            digest: str | None = None
+            for attempt in range(2):
+                file_state.staged.unlink(missing_ok=True)  # the ranges written so far are not a prefix to resume
+                try:
+                    digest = stream_to(
+                        used_url, file_state.staged, timeout_s=min(timeout_s, config.stall_timeout_s), attempts=config.attempts, label=None,
+                        algorithm=job.expected.algorithm, size_bytes=job.expected.size_bytes, head=False, session=session,
+                        backoff=config.retry_backoff_s, cancel=scheduler.cancel_event,
+                    )  # fmt: skip
+                    break
+                except requests.HTTPError as error:
+                    if attempt == 1 or error.response is None or error.response.status_code != 403 or job.resolve_url is None:
+                        raise
+                    used_url = file_state.refresh_url(session, used_url)
             file_state.staged.chmod(0o644)
             publish_fetched(file_state.staged, job, file_state.staged.stat().st_size, digest)
         except Exception as error:  # noqa: BLE001 — file_failed fails the batch (always for a beartype violation) unless the caller isolates failures
@@ -1120,33 +1177,40 @@ def _run_batch(
         scheduler.complete_file(FetchResult(job=job, fetched=True, elapsed_s=time.perf_counter() - file_state.started_s))
 
     def prepare_file(file_state: _FileState, session: requests.Session) -> None:
-        job: FetchJob = file_state.job
-        if file_state.dest_exists_hint and matches_file(job.dest, job.expected):
-            file_state.done = True
-            scheduler.complete_file(FetchResult(job=job, fetched=False, elapsed_s=0.0))
-            return
-        if scheduler.cancel_event.is_set():
-            return
-        file_state.started_s = time.perf_counter()
-        if job.expected.size_bytes == 0:
-            algorithm: DigestAlgorithm | None = job.expected.algorithm
-            digest: str | None = None if algorithm is None else new_hasher(algorithm, 0).hexdigest()
-            fd: int = os.open(file_state.staged, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-            try:
-                os.fchmod(fd, 0o644)
-            finally:
-                os.close(fd)
-            publish_fetched(file_state.staged, job, 0, digest)
-            file_state.done = True
-            scheduler.complete_file(FetchResult(job=job, fetched=True, elapsed_s=time.perf_counter() - file_state.started_s))
-            return
+        first: _RangeTask | None = None
+        try:
+            job: FetchJob = file_state.job
+            if file_state.dest_exists_hint and matches_file(job.dest, job.expected):
+                file_state.done = True
+                scheduler.complete_file(FetchResult(job=job, fetched=False, elapsed_s=0.0))
+                return
+            if scheduler.cancel_event.is_set():
+                return
+            file_state.started_s = time.perf_counter()
+            if job.expected.size_bytes == 0:
+                algorithm: DigestAlgorithm | None = job.expected.algorithm
+                digest: str | None = None if algorithm is None else new_hasher(algorithm, 0).hexdigest()
+                fd: int = os.open(file_state.staged, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.fchmod(fd, 0o644)
+                finally:
+                    os.close(fd)
+                publish_fetched(file_state.staged, job, 0, digest)
+                file_state.done = True
+                scheduler.complete_file(FetchResult(job=job, fetched=True, elapsed_s=time.perf_counter() - file_state.started_s))
+                return
 
-        ranges: list[ByteRange] = plan_ranges(job.expected.size_bytes, config.range_bytes)
-        with file_state.lock:
-            file_state.reset_for_ranges(ranges)
-            tasks: list[_RangeTask] = [_RangeTask(file_state, idx, byte_range, generation=file_state.generation) for idx, byte_range in enumerate(ranges)]
-            file_state.tasks = tasks
-        first: _RangeTask = scheduler.enqueue_file_ranges(file_state, tasks)
+            if job.resolve_url is not None:
+                file_state.refresh_url(session, None)
+            ranges: list[ByteRange] = plan_ranges(job.expected.size_bytes, config.range_bytes)
+            with file_state.lock:
+                file_state.reset_for_ranges(ranges)
+                tasks: list[_RangeTask] = [_RangeTask(file_state, idx, byte_range, generation=file_state.generation) for idx, byte_range in enumerate(ranges)]
+                file_state.tasks = tasks
+            first = scheduler.enqueue_file_ranges(file_state, tasks)
+        finally:
+            if first is None:
+                scheduler.finish_prepare()
         execute_range(first, session)
 
     def worker_loop() -> None:
@@ -1460,6 +1524,11 @@ def hf_fetch_verified(repo_id: str, file: HfFileInfo, *, local_dir: Path, revisi
     return True
 
 
+def _hf_resolve_url(repo_id: str, revision: str, path: str) -> str:
+    """Hub ``resolve`` URL for ``path`` at ``revision`` in dataset ``repo_id``."""
+    return f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
+
+
 def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str) -> tuple[str, int]:
     """The signed CDN URL a dataset file of a pinned Hub repo redirects to, and its size.
 
@@ -1469,7 +1538,7 @@ def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str
     Raises:
         RuntimeError: The Hub answers anything but a redirect with a size, or every attempt fails.
     """
-    resolve_url: str = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
+    resolve_url: str = _hf_resolve_url(repo_id, revision, path)
     label: str = f"{repo_id}@{revision[:8]}/{path}"
     for _ in attempts_of(label, ATTEMPTS):
         try:
@@ -1489,24 +1558,52 @@ HF_STREAMS: int = 32
 """Parallel range GETs for whole Hub files: 17 MB/s per CDN stream, so 32 fill a 10 GbE link with room for slow streams."""
 
 
+def hf_iter_verified_many(
+    repo_id: str,
+    files: Sequence[HfFileInfo],
+    *,
+    local_dir: Path,
+    revision: str,
+    report: FetchReport,
+    streams: int = HF_STREAMS,
+    largest_first: bool = True,
+    admit: Callable[[FetchJob], bool] | None = None,
+    on_failure: Callable[[FetchFailure], None] | None = None,
+) -> Generator[FetchResult, None, None]:
+    """Stream-fetch every file of ``files`` not already in ``local_dir`` over one shared CDN range pool, yielding each verified file as it lands.
+
+    Each file's signed CDN URL is resolved lazily when the file is admitted and missing on disk (and refreshed on HTTP
+    403 so back-pressured archives never fail on expired signatures). Keeping one keep-alive pool of ``streams`` workers
+    (``HEDGED``) across files avoids per-file TLS cold starts and tail drains, while ``admit`` bounds raw disk usage.
+    """
+    require_commit_sha(revision)
+
+    def make_resolver(path: str) -> Callable[[requests.Session], str]:
+        def resolve(session: requests.Session) -> str:
+            return hf_cdn_url(session, repo_id, revision, path)[0]
+
+        return resolve
+
+    jobs: list[FetchJob] = [
+        FetchJob(
+            _hf_resolve_url(repo_id, revision, file.path),
+            local_dir / file.path,
+            file.integrity,
+            resolve_url=make_resolver(file.path),
+        )
+        for file in files
+    ]
+    yield from iter_verified_many(
+        jobs, workers=streams, report=report, largest_first=largest_first, config=HEDGED, admit=admit, on_failure=on_failure
+    )
+
+
 def hf_fetch_verified_many(
     repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str, report: FetchReport, streams: int = HF_STREAMS
 ) -> None:
-    """Fetch every file of ``files`` that ``local_dir`` does not already hold, as parallel hedged byte ranges from the Hub's CDN.
-
-    ``hf_fetch_verified`` for many large files: each file is resolved to its CDN URL once, split into ranges across one pool of
-    ``streams`` workers (``iter_verified_many`` with ``HEDGED``), hashed on the way in and published only when its size and
-    LFS sha256 (git blob sha1 for a git file) match. A file already in place is counted as such and not fetched.
-    """
-    require_commit_sha(revision)
-    session: requests.Session = requests.Session()
-    try:
-        jobs: list[FetchJob] = [
-            FetchJob(hf_cdn_url(session, repo_id, revision, file.path)[0], local_dir / file.path, file.integrity) for file in files
-        ]
-    finally:
-        session.close()
-    list(iter_verified_many(jobs, workers=streams, report=report, config=HEDGED))
+    """Fetch every file of ``files`` that ``local_dir`` does not already hold, as parallel hedged byte ranges from the Hub's CDN."""
+    for _ in hf_iter_verified_many(repo_id, files, local_dir=local_dir, revision=revision, report=report, streams=streams):
+        pass
 
 
 @dataclass
