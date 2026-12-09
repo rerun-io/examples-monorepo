@@ -109,7 +109,7 @@ def test_gray_transcode_command(
         "-c:v",
         "av1_nvenc",
         "-preset",
-        "p4",
+        nvenc.NVENC_PRESET,
         "-rc",
         "vbr",
         "-cq",

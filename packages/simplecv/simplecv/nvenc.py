@@ -57,8 +57,12 @@ NVENC_SLOT_DIR: Path = Path("/tmp/dataforge-nvenc")
 
 
 def nvenc_slot_count() -> int:
-    """Read the shared encoder capacity, rejecting invalid settings."""
-    value: str = os.environ.get(NVENC_SLOTS_ENV, "6")
+    """Read the shared encoder capacity, rejecting invalid settings.
+
+    Defaults to 8, matching the RTX 5090 driver session cap (leaves no spare slot for external NVENC users on the same
+    GPU; lower via ``DATAFORGE_NVENC_SLOTS`` when sharing the host with another NVENC job).
+    """
+    value: str = os.environ.get(NVENC_SLOTS_ENV, "8")
     try:
         slots: int = int(value)
     except ValueError:
@@ -199,5 +203,9 @@ def encode_raw_to_ivf(
     return samples
 
 
-NVENC_PRESET: str = "p4"
-"""The AV1 NVENC preset of every dataforge encode."""
+NVENC_PRESET: str = "p2"
+"""The AV1 NVENC preset of RGB/grayscale dataforge encodes.
+
+Measured on RTX 5090 (8 sessions, 4K->1080p Harmony4D exo + Aria RGB/SLAM): p2 hits ~2,723 fps
+vs p4's ~2,057 fps (+32%) with -0.22% to -0.72% Y-PSNR (-0.05% to -0.14% Y-SSIM) and -1.9% to +1.8% size.
+"""
