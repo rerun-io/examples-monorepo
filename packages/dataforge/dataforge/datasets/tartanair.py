@@ -311,11 +311,12 @@ class TartanAirDataset(DataforgeDataset[TartanAirConfig, TrajectorySource]):
         ``pose_lcam_front.txt`` ships in every left camera's zip, so every set's first zip carries it.
         """
         report: FetchReport = FetchReport()
+        prefixes: defaultdict[str, list[str]] = defaultdict(list)  # "<Env>/Data_<difficulty>" -> its trajectories' member prefixes
         for trajectory in self.config.trajectories:
             prefix: str = f"{self.trajectory_dir(trajectory).relative_to(self.config.root).as_posix()}/"
-            folder: str = prefix.rsplit("/", 2)[0]
-            zip_paths: list[str] = [f"{folder}/{archive}.zip" for archive in self.archives()]
-            extract_hub_members(HF_REPO, HF_REVISION, zip_paths, prefix, self.config.root, report)
+            prefixes[prefix.rsplit("/", 2)[0]].append(prefix)
+        for folder, chosen in prefixes.items():  # one read of each zip for every trajectory it holds
+            extract_hub_members(HF_REPO, HF_REVISION, [f"{folder}/{archive}.zip" for archive in self.archives()], chosen, self.config.root, report)
         print(f"tartanair: {report.summary()}")
 
     def archives(self) -> tuple[str, ...]:

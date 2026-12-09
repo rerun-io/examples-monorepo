@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import zlib
+from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
+
+import pytest
 
 
 class Unseekable(io.RawIOBase):
@@ -50,3 +53,25 @@ def test_member_spans_hold_every_byte_the_chosen_members_need_and_no_other_membe
         assert zlib.crc32(archive.read(info.filename)) == info.CRC
     merged: list[Span] = member_spans(chosen, sorted(info.header_offset for info in full.infolist()), full.start_dir)
     assert merged == [Span(chosen[0].header_offset, others[-1].header_offset)]  # the default gap fetches small holes rather than split on them
+
+
+def test_a_span_inside_a_longer_fetched_span_counts_as_on_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.hub_zip import HubZip, Span
+
+    monkeypatch.setattr(HubZip, "resolve", lambda self: ("cdn", 1000))
+    hub_zip = HubZip(lambda: None, "org/repo", "0" * 40, "a.zip", tmp_path / "a.ranges")  # pyrefly: ignore[bad-argument-type]
+    try:
+        hub_zip.mark([Span(0, 100)])  # the tail read of a zip smaller than DIRECTORY_READ_BYTES
+        hub_zip.mark([Span(10, 20)])  # a member inside it
+        assert hub_zip.covered(50, 60) and hub_zip.covered(0, 100) and not hub_zip.covered(90, 110)
+        hub_zip.mark([Span(100, 200)])  # touching spans join
+        assert hub_zip.covered(90, 110)
+    finally:
+        hub_zip.close()
+
+
+def test_no_zips_is_nothing_to_fetch(tmp_path: Path) -> None:
+    from dataforge.hub_zip import extract_hub_members
+    from dataforge.transports import FetchReport
+
+    extract_hub_members("org/repo", "0" * 40, [], ["Env/"], tmp_path, FetchReport())

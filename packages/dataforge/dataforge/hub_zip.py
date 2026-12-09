@@ -14,7 +14,7 @@ from __future__ import annotations
 import bisect
 import os
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,8 +23,8 @@ from urllib.parse import urljoin
 from zipfile import ZipFile, ZipInfo
 
 import requests
-from requests.adapters import HTTPAdapter
 
+from dataforge import transports
 from dataforge.transports import ATTEMPTS, STAGING_DIR, FetchReport, FileIntegrity, attempts_of, extract_zip_members, matches_file
 
 STREAMS: int = 32
@@ -83,8 +83,9 @@ class HubZip:
     fetches at least ``DIRECTORY_READ_BYTES`` first. ``fetch`` writes spans from many threads at once.
     """
 
-    def __init__(self, session: requests.Session, repo_id: str, revision: str, path: str, cache: Path) -> None:
-        self.session: requests.Session = session
+    def __init__(self, session_of: Callable[[], requests.Session], repo_id: str, revision: str, path: str, cache: Path) -> None:
+        self.session_of: Callable[[], requests.Session] = session_of
+        """The calling thread's session: ``requests.Session`` is not safe to share between threads."""
         self.label: str = f"{repo_id}@{revision[:8]}/{path}"
         """Names the zip in errors and retry lines; the signed URL stays out of logs."""
         self.resolve_url: str = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
@@ -94,14 +95,16 @@ class HubZip:
         self.cache: Path = cache
         self.fd: int = os.open(cache, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
         self.have: list[Span] = []
-        """Fetched spans, sorted by start; read and extended on the reading thread only."""
+        """Fetched spans, sorted by start, disjoint and not touching; read and extended on the reading thread only."""
+        self.starts: list[int] = []
+        """``start`` of each span of ``have``, for bisection."""
         self.position: int = 0
 
     def resolve(self) -> tuple[str, int]:
         """The CDN URL the Hub redirects to, and the zip's size."""
         for _ in attempts_of(self.label, ATTEMPTS):
             try:
-                response: requests.Response = self.session.head(self.resolve_url, allow_redirects=False, timeout=30)
+                response: requests.Response = self.session_of().head(self.resolve_url, allow_redirects=False, timeout=30)
             except requests.RequestException:
                 continue
             if response.is_redirect and "Location" in response.headers:
@@ -122,7 +125,7 @@ class HubZip:
         for _ in attempts_of(self.label, ATTEMPTS):
             url: str = self.url
             try:
-                response: requests.Response = self.session.get(url, headers={"Range": f"bytes={span.start}-{span.stop - 1}"}, timeout=60)
+                response: requests.Response = self.session_of().get(url, headers={"Range": f"bytes={span.start}-{span.stop - 1}"}, timeout=60)
                 if response.status_code == 206 and len(response.content) == span.stop - span.start:
                     return response.content
                 last = f"HTTP {response.status_code}, {len(response.content)} bytes for {span.stop - span.start}"
@@ -139,12 +142,19 @@ class HubZip:
         os.pwrite(self.fd, self.get(span), span.start)
 
     def mark(self, spans: Sequence[Span]) -> None:
-        """Record ``spans`` as on disk."""
-        self.have = sorted([*self.have, *spans], key=lambda span: span.start)
+        """Record ``spans`` as on disk, joined with the spans they overlap or touch."""
+        merged: list[Span] = []
+        for span in sorted([*self.have, *spans], key=lambda span: span.start):
+            if merged and span.start <= merged[-1].stop:
+                merged[-1] = Span(merged[-1].start, max(merged[-1].stop, span.stop))
+            else:
+                merged.append(span)
+        self.have = merged
+        self.starts = [span.start for span in merged]
 
     def covered(self, start: int, stop: int) -> bool:
-        """Whether one fetched span holds ``[start, stop)``."""
-        index: int = bisect.bisect_right([span.start for span in self.have], start) - 1
+        """Whether the fetched spans hold ``[start, stop)``."""
+        index: int = bisect.bisect_right(self.starts, start) - 1
         return index >= 0 and self.have[index].stop >= stop
 
     def read(self, size: int = -1) -> bytes:
@@ -178,44 +188,69 @@ class HubZip:
         self.cache.unlink(missing_ok=True)
 
 
-def extract_hub_members(repo_id: str, revision: str, zip_paths: Sequence[str], prefix: str, root: Path, report: FetchReport, *, streams: int = STREAMS) -> None:
-    """Write every file member under ``prefix`` of each zip to ``root/<member name>``, fetching only their bytes.
+def extract_hub_members(
+    repo_id: str, revision: str, zip_paths: Sequence[str], prefixes: Sequence[str], root: Path, report: FetchReport, *, streams: int = STREAMS
+) -> None:
+    """Write every file member under any of ``prefixes`` of each zip to ``root/<member name>``, fetching only their bytes.
 
     Members already on disk at their size are skipped and not fetched. The spans of the others, across every zip,
-    go through one pool of ``streams`` range GETs; then each zip's members are extracted (CRC-32 checked, ``.part``
-    then rename). The sparse files live under ``root/.dataforge-staging`` and are deleted at the end.
+    go through one pool of ``streams`` range GETs, each worker thread on its own session; then each zip's members are
+    extracted (CRC-32 checked, ``.part`` then rename). The sparse files live under ``root/.dataforge-staging`` and are
+    deleted at the end.
 
     Raises:
-        FileNotFoundError: A zip holds no file member under ``prefix``.
+        FileNotFoundError: A zip holds no file member under one of ``prefixes``.
         RuntimeError: A zip does not resolve or a range cannot be fetched.
     """
-    session: requests.Session = requests.Session()
-    session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=streams))
+    if not zip_paths:
+        return
+    local: threading.local = threading.local()
+    sessions: list[requests.Session] = []
+    sessions_lock: threading.Lock = threading.Lock()
+
+    def session_of() -> requests.Session:
+        session: requests.Session | None = getattr(local, "session", None)
+        if session is None:
+            session = local.session = transports._make_session(pool_maxsize=streams)
+            with sessions_lock:
+                sessions.append(session)
+        return session
+
     zips: list[HubZip] = []
+    zips_lock: threading.Lock = threading.Lock()
+
+    def open_zip(path: str) -> tuple[HubZip, ZipFile]:  # resolve and read the central directory: a HEAD and a GET or two, side by side
+        hub_zip: HubZip = HubZip(session_of, repo_id, revision, path, root / STAGING_DIR / f"{path.replace('/', '_')}.ranges")
+        with zips_lock:
+            zips.append(hub_zip)
+        return hub_zip, ZipFile(cast(IO[bytes], hub_zip))
+
     try:
-        for path in zip_paths:
-            zips.append(HubZip(session, repo_id, revision, path, root / STAGING_DIR / f"{path.replace('/', '_')}.ranges"))
-        with ThreadPoolExecutor(len(zips)) as pool:  # each central directory is a GET or two; read them side by side
-            archives: list[ZipFile] = list(pool.map(lambda hub_zip: ZipFile(cast(IO[bytes], hub_zip)), zips))
+        with ThreadPoolExecutor(len(zip_paths)) as pool:
+            opened: list[tuple[HubZip, ZipFile]] = list(pool.map(open_zip, zip_paths))
+        ordered: list[HubZip] = [hub_zip for hub_zip, _ in opened]
+        archives: list[ZipFile] = [archive for _, archive in opened]
         chosen: list[list[ZipInfo]] = []
         plans: list[list[Span]] = []
         for path, archive in zip(zip_paths, archives, strict=True):
-            members: list[ZipInfo] = [info for info in archive.infolist() if info.filename.startswith(prefix) and not info.is_dir()]
-            if not members:
-                raise FileNotFoundError(f"{path} at {revision} holds no member under {prefix}")
+            members: list[ZipInfo] = [info for info in archive.infolist() if info.filename.startswith(tuple(prefixes)) and not info.is_dir()]
+            for prefix in prefixes:
+                if not any(info.filename.startswith(prefix) for info in members):
+                    raise FileNotFoundError(f"{path} at {revision} holds no member under {prefix}")
             missing: list[ZipInfo] = [info for info in members if not matches_file(root / info.filename, FileIntegrity(info.file_size, None, None))]
             offsets: list[int] = sorted(info.header_offset for info in archive.infolist())
             chosen.append(members)
             plans.append(member_spans(missing, offsets, archive.start_dir) if missing else [])
-        pieces: list[tuple[HubZip, Span]] = [(hub_zip, piece) for hub_zip, plan in zip(zips, plans, strict=True) for piece in split_spans(plan)]
+        pieces: list[tuple[HubZip, Span]] = [(hub_zip, piece) for hub_zip, plan in zip(ordered, plans, strict=True) for piece in split_spans(plan)]
         pieces.sort(key=lambda job: job[1].stop - job[1].start, reverse=True)  # big pieces first, small ones fill the tail
         with ThreadPoolExecutor(streams) as pool:
             list(pool.map(lambda job: job[0].fetch(job[1]), pieces))
-        for path, hub_zip, archive, members, plan in zip(zip_paths, zips, archives, chosen, plans, strict=True):
+        for path, hub_zip, archive, members, plan in zip(zip_paths, ordered, archives, chosen, plans, strict=True):
             hub_zip.mark(plan)
             extract_zip_members(archive, members, root, report)
-            print(f"{path}: {len(members)} members under {prefix}, {sum(span.stop - span.start for span in plan) / 1e6:.1f} MB fetched")
+            print(f"{path}: {len(members)} members under {', '.join(prefixes)}, {sum(span.stop - span.start for span in plan) / 1e6:.1f} MB fetched")
     finally:
         for hub_zip in zips:
             hub_zip.close()
-        session.close()
+        for session in sessions:
+            session.close()
