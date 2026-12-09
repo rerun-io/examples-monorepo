@@ -129,6 +129,95 @@ def test_split_batches_keeps_small_aria_groups_together_and_splits_exo_contiguou
         [f"c{i:02d}.mp4" for i in range(10)],
         [f"c{i:02d}.mp4" for i in range(10, 20)],
     ]
+def test_hf_iter_verified_many_signs_lazily_and_resigns_on_403(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import hashlib
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    payload = b"0123456789abcdef" * 4
+    digest = hashlib.sha256(payload).hexdigest()
+    files = [
+        transports.HfFileInfo(path="done.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+        transports.HfFileInfo(path="expiring.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+    ]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "done.zip").write_bytes(payload)  # already complete on disk: must never call hf_cdn_url
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "token=expired" in self.path:
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-{len(payload) - 1}/{len(payload)}")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        calls: list[str] = []
+
+        def fake_cdn_url(_session: object, _repo: str, _revision: str, path: str) -> tuple[str, int]:
+            calls.append(path)
+            token = "expired" if len(calls) == 1 else "fresh"
+            return f"http://127.0.0.1:{port}/{path}?token={token}", len(payload)
+
+        monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
+        report = transports.FetchReport()
+        results = list(
+            transports.hf_iter_verified_many(
+                SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION, report=report, streams=2, largest_first=False
+            )
+        )
+        assert [r.job.dest.name for r in results] == ["done.zip", "expiring.zip"]
+        assert [r.fetched for r in results] == [False, True]
+        assert calls == ["expiring.zip", "expiring.zip"]  # never called for done.zip; re-signed once on 403
+        assert (raw / "expiring.zip").read_bytes() == payload
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hf_iter_verified_many_preserves_order_when_first_head_is_slow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A slow lazy HEAD on file 0 must not let sibling workers pop file 1 and enqueue its ranges ahead of file 0."""
+    import hashlib
+    import time
+
+    payload = b"0123456789abcdef" * 4
+    digest = hashlib.sha256(payload).hexdigest()
+    files = [
+        transports.HfFileInfo(path="slow_first.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+        transports.HfFileInfo(path="fast_second.zip", size_bytes=len(payload), lfs_sha256=digest, blob_id="0" * 40),
+    ]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    with serve({"/slow_first.zip": payload, "/fast_second.zip": payload}) as cdn:
+        resolved: list[str] = []
+
+        def fake_cdn_url(_session: object, _repo: str, _revision: str, path: str) -> tuple[str, int]:
+            if path == "slow_first.zip":
+                time.sleep(0.08)
+            resolved.append(path)
+            return f"{cdn.base_url}/{path}", len(payload)
+
+        monkeypatch.setattr(transports, "hf_cdn_url", fake_cdn_url)
+        report = transports.FetchReport()
+        results = list(
+            transports.hf_iter_verified_many(
+                SOURCE_REPO, files, local_dir=raw, revision=SOURCE_REVISION, report=report, streams=4, largest_first=False
+            )
+        )
+        assert len(results) == 2
+        assert resolved == ["slow_first.zip", "fast_second.zip"]
 
 
 @pytest.mark.integration
