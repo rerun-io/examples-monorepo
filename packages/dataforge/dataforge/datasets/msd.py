@@ -440,6 +440,13 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         (and with it ``convert``) runs offline from ``root``. A volume set already complete on disk (by the listed size)
         is not fetched again; the Hub fetch checks what it transfers.
         """
+        selected: list[MsdSource] = self.fetch_listing()
+        for source in selected:
+            self.fetch_archives(source)
+        print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
+
+    def fetch_listing(self) -> list[MsdSource]:
+        """List the device on the Hub, write that listing and fetch the calibration; return the selected sequences."""
         listed: list[tuple[SequenceIdentity, MsdSource]] = [(self.identity(source), source) for source in self.list_hub()]
         selected: list[tuple[SequenceIdentity, MsdSource]] = self.select(listed)
         with writing.atomic_write(self.listing_path) as staged:
@@ -447,9 +454,21 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
         transports.hf_fetch(REPO_ID, allow_patterns=[self.calibration_path], local_dir=self.config.root, revision=self.config.revision)
         total_bytes: int = sum(source.archive_bytes for _, source in selected)
         print(f"{self.config.name}: {len(selected)} of {len(listed)} sequence(s), {total_bytes / 1e9:.1f} GB of archives → {self.config.root}")
-        for _, source in selected:
-            self.fetch_archives(source)
-        print(f"  listing → {self.listing_path}, calibration → {self.config.root / self.calibration_path}")
+        return [source for _, source in selected]
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per sequence: its archive volumes (sha256 from one Hub paths call); the listing and calibration come first."""
+        sources: list[MsdSource] = self.fetch_listing()
+        names: list[str] = [name for source in sources for name in source.archive_paths]
+        files: dict[str, transports.HfFileInfo] = {file.path: file for file in transports.hf_lfs_files(REPO_ID, names, revision=self.config.revision)}
+        return transports.RemoteFiles(
+            {
+                self.identity(source).sequence_key: transports.hf_jobs(
+                    REPO_ID, [files[name] for name in source.archive_paths], local_dir=self.config.root, revision=self.config.revision
+                )
+                for source in sources
+            }
+        )
 
     def sequence_paths(self, identity: SequenceIdentity, source: MsdSource, *, force: bool = False) -> SequencePaths:
         """Everywhere this sequence's conversion touches disk, worked out in one place; layer files by ``self.targets``."""
