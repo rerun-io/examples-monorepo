@@ -1,6 +1,7 @@
 """Unit checks for choosing the ffmpeg decode/rotate chain that feeds the AV1 encoder."""
 
-from dataforge.datasets.arkitscenes_mov import DecodeChain, cuda_decode_chain, parse_cuda_filters
+from dataforge.datasets.arkitscenes_mov import DecodeChain, cuda_decode_chain
+from dataforge.video_encoding import parse_cuda_filters
 
 CUDA_INPUT: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
 HWACCELS_WITH_CUDA: str = "Hardware acceleration methods:\ncuda\nvaapi\nvulkan\n"

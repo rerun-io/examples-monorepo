@@ -16,7 +16,7 @@ from dataforge import video_encoding as video
 @pytest.fixture(name="cuda_filter_available", autouse=True)
 def fixture_cuda_filter_available(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     if request.node.get_closest_marker("integration") is None:
-        monkeypatch.setattr(video, "has_scale_cuda", lambda binary: True)
+        monkeypatch.setattr(video, "ffmpeg_cuda_filters", lambda binary: frozenset({"scale_cuda"}))
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "bad", "1.5"])
@@ -229,7 +229,7 @@ def test_cuda_gray_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: 
     import av
     import numpy as np
 
-    if not video.has_scale_cuda(nvenc_ffmpeg):
+    if "scale_cuda" not in (video.ffmpeg_cuda_filters(nvenc_ffmpeg) or ()):
         pytest.skip("ffmpeg lacks scale_cuda; the NVDEC path is unavailable")
 
     monkeypatch.setenv("DATAFORGE_FFMPEG", str(nvenc_ffmpeg))
@@ -375,7 +375,7 @@ def test_cuda_color_rescale_matches_cpu(tmp_path: Path, nvenc_ffmpeg: Path, monk
     import av
     import numpy as np
 
-    if not video.has_scale_cuda(nvenc_ffmpeg):
+    if "scale_cuda" not in (video.ffmpeg_cuda_filters(nvenc_ffmpeg) or ()):
         pytest.skip("ffmpeg lacks scale_cuda; the NVDEC path is unavailable")
 
     monkeypatch.setenv("DATAFORGE_FFMPEG", str(nvenc_ffmpeg))
