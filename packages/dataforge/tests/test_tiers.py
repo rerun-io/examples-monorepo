@@ -58,18 +58,17 @@ def test_budget_counts_final_bytes_not_raw() -> None:
     assert raw_10gb <= 10e9 < raw_10gb_at_tenth <= 100e9
 
 
-def test_bench_takes_largest_and_four_waves_without_gb_cap() -> None:
-    """bench is sized by worker waves and archive count (including the largest archive), never by GB."""
-    from dataforge.tiers import BENCH_MIN_ARCHIVES, BENCH_SEGMENTS, select
+def test_bench_fits_25_gb_and_32_segments_whatever_the_listing_order() -> None:
+    from dataforge.tiers import BENCH_RAW_BYTES, BENCH_SEGMENTS, select
 
-    rows = listing()
+    rows = listing()  # 40 x 1 GB, 40 x 2 GB, 5 x 60 GB
     picked = select(rows, "bench", 1.0)
-    assert len(picked) == BENCH_SEGMENTS
-    assert picked[0].key == "long0"  # largest archive always included so single-archive tail latency is exercised
-    # Multi-segment archives scale down row count while keeping at least BENCH_MIN_ARCHIVES rows.
-    multi = select(rows, "bench", 1.0, segments_per_row=10.0)
-    assert len(multi) == BENCH_MIN_ARCHIVES
-    assert multi[0].key == "long0"
+    assert sum(row.size_bytes for row in picked) <= BENCH_RAW_BYTES and len(picked) <= BENCH_SEGMENTS
+    assert len(picked) > 12  # 1 and 2 GB rows fill it; a 60 GB row never fits
+    assert [row.key for row in select(random.Random(7).sample(rows, len(rows)), "bench", 1.0)] == [row.key for row in picked]
+    # Archives of ~10 segments: at most 3 whole archives; when every archive passes 25 GB, the smallest one alone.
+    assert len(select(rows, "bench", 1.0, segments_per_row=10.0)) <= 3
+    assert [row.key for row in select(rows[80:], "bench", 1.0)] == ["long4"]
 
 
 def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
