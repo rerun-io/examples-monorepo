@@ -20,7 +20,7 @@ class Config:
     """Dataset to download; the raw-tree location and the selection (``<dataset> --sequences a b``, where the dataset can fetch
     one) live on the dataset config."""
     tier: str = "full"
-    """smoke, small, full, or a final-output budget ``<N>gb`` (``dataforge.tiers``): the segments to fetch."""
+    """smoke, bench, small, full, or a final-output budget ``<N>gb`` (``dataforge.tiers``): the segments to fetch."""
     confirm_over_1tb: bool = False
     """Start a selection whose estimated final output passes 1 TB."""
     list_remote: bool = False

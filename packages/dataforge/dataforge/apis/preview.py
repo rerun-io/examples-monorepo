@@ -37,7 +37,7 @@ class Config:
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Catalog that holds the segments; only read."""
     tier: str = "full"
-    """smoke, small, full or ``<N>gb``: the catalog dataset ``dataforge-register --tier`` named (``dataforge.tiers``)."""
+    """smoke, bench, small, full or ``<N>gb``: the catalog dataset ``dataforge-register --tier`` named (``dataforge.tiers``)."""
     catalog_name: str | None = None
     """Catalog dataset name; defaults to the tier's, as dataforge-register names it."""
     force: bool = False

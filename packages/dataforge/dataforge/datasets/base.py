@@ -276,6 +276,9 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     final_per_raw: ClassVar[float] = 1.0
     """Final layer bytes per raw byte, measured on converted data; tiers estimate a segment's output from its listed raw size."""
 
+    segments_per_row: ClassVar[float] = 1.0
+    """Converted segments per listed ``remote_sequences`` row (1.0 when each row is one segment; higher for multi-segment archive listings)."""
+
     gpu_layers: ClassVar[tuple[str, ...]] = ()
     """Layers ``dataforge-convert`` leaves to the GPU step ``dataforge-soma-x`` (its own environment)."""
 

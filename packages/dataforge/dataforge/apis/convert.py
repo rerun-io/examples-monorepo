@@ -29,7 +29,7 @@ class Config:
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset to convert; the raw-tree location and the selection (``<dataset> --sequences a b``) live on the dataset config."""
     tier: str = "full"
-    """smoke, small, full, or a final-output budget ``<N>gb`` (``dataforge.tiers``): the segments to convert, the same ones
+    """smoke, bench, small, full, or a final-output budget ``<N>gb`` (``dataforge.tiers``): the segments to convert, the same ones
     ``dataforge-download --tier`` fetched."""
     confirm_over_1tb: bool = False
     """Start a budget selection whose estimated final output passes 1 TB (``--tier full`` is checked at download)."""

@@ -93,6 +93,8 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
     final_per_raw = 0.10
     """The full local run of December 2026 (all 9 subject archives, 64 sequences, 107.6 GB of zips -> 11.1 GB over the seven
     layers, ``/home/pablo/data/hocap/rrd/timing/convert.jsonl``; 0.099-0.110 per subject)."""
+    segments_per_row = 64 / 9
+    """64 sequences across 9 subject zips."""
 
     trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
     """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""

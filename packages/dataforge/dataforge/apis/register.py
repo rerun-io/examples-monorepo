@@ -33,7 +33,7 @@ class Config:
     the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
     dataset's own ``discover`` applies."""
     tier: str = "full"
-    """smoke, small, full or ``<N>gb`` (``dataforge.tiers``): registers the tier's output root, every segment in it, into
+    """smoke, bench, small, full or ``<N>gb`` (``dataforge.tiers``): registers the tier's output root, every segment in it, into
     ``dataforge-<name>-<tier>`` (full: ``dataforge-<name>``)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""

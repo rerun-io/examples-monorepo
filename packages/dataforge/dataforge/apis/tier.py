@@ -66,7 +66,7 @@ class Config:
     dataset: AnnotatedDatasetUnion = field(default_factory=RobocapConfig)
     """Dataset to run; the tier selects its segments, so it takes no ``--sequences``."""
     tier: str = "smoke"
-    """smoke, small, full, or a final-output budget ``<N>gb``."""
+    """smoke, bench, small, full, or a final-output budget ``<N>gb``."""
     confirm_over_1tb: bool = False
     """Start a selection whose estimated final output passes 1 TB."""
     keep_raw: bool = False
