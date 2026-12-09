@@ -13,7 +13,7 @@ from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from PIL import Image
 
-from dataforge import aria, hands, objects, schema, writing
+from dataforge import aria, hands, objects, projections, schema, writing
 from dataforge.datasets.hot3d_hands import HandBatch, millimetre_wrists
 from dataforge.datasets.hot3d_source import DEVICES, RELEASE, AssetInfo, pose_array
 from dataforge.datasets.hot3d_vrs import CameraModel, CameraStream, Scene
@@ -194,13 +194,21 @@ def write_hands(recording: rr.RecordingStream, scene: Scene, profile: HandProfil
 def write_projections(recording: rr.RecordingStream, scene: Scene, batch: HandBatch) -> None:
     """Write derived lens-model pixels on the same census as the 3D joints."""
     world_T_device: Float64[ndarray, "n 4 4"] = pose_array(scene.headset, scene.times_ns)
-    hands.log_projections_property(recording, camera_model="FISHEYE624")
-    hands.log_projections(
-        recording,
+    targets: list[tuple[str, projections.ProjectionCamera]] = [
         (
-            (schema.coco133_uv_projected_path(0, cam), aria.project_frames(camera.calibration, world_T_device, batch.positions))
-            for cam, camera in enumerate(scene.cameras)
-        ),
+            schema.coco133_uv_projected_path(0, cam),
+            projections.ProjectionCamera(
+                pose=projections.MovingPose(world_T_cam=world_T_device @ camera.calibration.rig_T_cam.matrix()),
+                lens=projections.Fisheye624Lens(camera.calibration),
+            ),
+        )
+        for cam, camera in enumerate(scene.cameras)
+    ]
+    hands.log_projections_property(recording, camera_model="FISHEYE624")
+    projections.write_projections_layer(
+        recording,
+        targets,
+        batch.positions,
         times_ns=scene.times_ns,
         frame_indices=scene.frame_indices,
         confidence=batch.confidence,

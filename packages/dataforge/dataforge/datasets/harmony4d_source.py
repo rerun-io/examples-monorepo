@@ -194,14 +194,14 @@ class AriaCamera:
         )
         return fisheye624.rotate_cw90(device)
 
-    def project(self, frame: int, points_world: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
-        """World points through frame ``frame``'s full lens, stored (upright) pixels; NaN where the lens does not see them."""
-        upright: Fisheye624Parameters = self.calibration(frame)
-        world_T_upright: Float64[ndarray, "4 4"] = self.world_T_cam[frame] @ upright.rig_T_cam.matrix()
-        cam_T_world: Float64[ndarray, "4 4"] = np.linalg.inv(world_T_upright)
-        points_cam: Float64[ndarray, "n 3"] = points_world @ cam_T_world[:3, :3].T + cam_T_world[:3, 3]
-        # project() keeps a point only inside the lens cone and the image (NaN points fail the cone test).
-        return fisheye624.project(upright, points_cam)
+    def upright_poses_and_params(
+        self, rows: int
+    ) -> tuple[Float64[ndarray, "t 4 4"], Fisheye624Parameters, Float64[ndarray, "t 15"]]:
+        """Vectorised upright poses ``world_T_upright``, template calibration, and rotated per-frame FISHEYE624 params."""
+        base: Fisheye624Parameters = self.calibration(0)
+        upright_params: Float64[ndarray, "t 15"] = fisheye624.rotate_cw90_params(self.intrinsics[:rows], self.height)
+        world_T_upright: Float64[ndarray, "t 4 4"] = self.world_T_cam[:rows] @ base.rig_T_cam.matrix()
+        return world_T_upright, base, upright_params
 
 
 @dataclass(frozen=True, slots=True)

@@ -89,12 +89,15 @@ class MammaCamera:
     def world_T_cam(self) -> Float64[ndarray, "4 4"]:
         return np.linalg.inv(self.cam_T_world)
 
+    def project_cam(self, points_cam: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
+        """Camera-frame points to native image pixels through the pinhole and lens; points behind the camera are NaN."""
+        depth: Float64[ndarray, "n 1"] = points_cam[:, 2:]
+        pinhole: Float64[ndarray, "n 2"] = (points_cam @ self.K.T)[:, :2] / np.where(depth > 0, depth, np.nan)
+        return pinhole if self.lens is None else self.lens.distort(pinhole)
+
     def project(self, points: Float64[ndarray, "n 3"]) -> Float64[ndarray, "n 2"]:
         """World points to native image pixels through the pinhole and the lens; points behind the camera are NaN."""
-        camera: Float64[ndarray, "n 3"] = points @ self.cam_T_world[:3, :3].T + self.cam_T_world[:3, 3]
-        depth: Float64[ndarray, "n 1"] = camera[:, 2:]
-        pinhole: Float64[ndarray, "n 2"] = (camera @ self.K.T)[:, :2] / np.where(depth > 0, depth, np.nan)
-        return pinhole if self.lens is None else self.lens.distort(pinhole)
+        return self.project_cam(points @ self.cam_T_world[:3, :3].T + self.cam_T_world[:3, 3])
 
 
 @serde

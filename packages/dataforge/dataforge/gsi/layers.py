@@ -4,8 +4,6 @@ The hands live in GSI's rig frame; the world-frame layers move them by each fram
 the projections go through each view's shipped pinhole, which needs no SLAM. See docs/gsi-robocap.md.
 """
 
-from collections.abc import Iterator
-
 import numpy as np
 import pyarrow as pa
 import rerun as rr
@@ -15,9 +13,8 @@ from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from rerun.encodings import EntityPathLike
 from simplecv.rerun_walk_path import path_indices
-from simplecv.sensors.camera.base_camera import pixels_in_image
 
-from dataforge import blueprints, hands, schema, writing
+from dataforge import blueprints, hands, projections, schema, writing
 from dataforge.gsi.source import (
     CALIBRATION_IN_ENTITIES,
     FLU_R_RDF,
@@ -46,6 +43,10 @@ from dataforge.logging_toolkit import (
 POSE_LAYER: str = "pose"
 """Hand keypoints, wrists, confidence and MANO records; the name DAS-Ego's pose layer uses."""
 
+_RDF_TURN: Float64[ndarray, "4 4"] = np.eye(4)
+_RDF_TURN[:3, :3] = FLU_R_RDF
+"""4x4 FLU-to-RDF basis turn folded into rig and camera transforms."""
+
 
 def to_world(world_T_rig: Float64[ndarray, "f 4 4"], points: Float32[ndarray, "f k 3"]) -> Float32[ndarray, "f k 3"]:
     """Rig-frame points of every frame in the world frame."""
@@ -55,19 +56,7 @@ def to_world(world_T_rig: Float64[ndarray, "f 4 4"], points: Float32[ndarray, "f
 
 def coco133(joints: Float32[ndarray, "f 2 21 d"]) -> Float32[ndarray, "f 133 d"]:
     """GSI's joints in their COCO-133 hand slots (91-111 left, 112-132 right); nothing derived."""
-    return np.stack([hands.coco133_from_coco_hands(frame) for frame in joints])
-
-
-def project(rig_T_cam: Float64[ndarray, "4 4"], intrinsics: Float64[ndarray, "3 3"], points: Float32[ndarray, "f k 3"]) -> Float32[ndarray, "f k 2"]:
-    """Rig-frame points through one view's shipped pinhole; NaN behind the camera or off the image."""
-    cam_T_rig: Float64[ndarray, "4 4"] = np.linalg.inv(rig_T_cam)
-    in_cam: Float64[ndarray, "f k 3"] = points.astype(np.float64) @ cam_T_rig[:3, :3].T + cam_T_rig[:3, 3]
-    optical: Float64[ndarray, "f k 3"] = in_cam @ FLU_R_RDF
-    with np.errstate(divide="ignore", invalid="ignore"):
-        pixels: Float64[ndarray, "f k 2"] = (optical @ intrinsics.T)[..., :2] / optical[..., 2:]
-    flat: Float64[ndarray, "n 2"] = pixels.reshape(-1, 2)
-    inside: Bool[ndarray, "n"] = pixels_in_image(flat, *SOURCE_SIZE) & (optical.reshape(-1, 3)[:, 2] > 0.0)
-    return np.where(inside[:, None], flat, np.nan).reshape(pixels.shape).astype(np.float32)
+    return hands.coco133_from_coco_hands_batch(joints)
 
 
 def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
@@ -105,14 +94,25 @@ def write_pose_layer(recording: rr.RecordingStream, episode: Episode) -> None:
 def write_projections_layer(recording: rr.RecordingStream, episode: Episode) -> None:
     """The ``projections`` layer: the COCO-133 hand keypoints through each view's shipped pinhole (GSI's videos are undistorted)."""
     rig_coco: Float32[ndarray, "f 133 3"] = coco133(episode.rig_keypoints)
-    confidence: Float32[ndarray, "f 133"] = np.isfinite(rig_coco).all(axis=-1).astype(np.float32)
-
-    def pixels_by_camera() -> Iterator[tuple[str, Float32[ndarray, "f 133 2"]]]:
-        for cam in range(len(VIEWS)):
-            yield schema.coco133_uv_projected_path(RIG, cam), project(episode.rig_T_cams[cam], episode.intrinsics[cam], rig_coco)
-
+    targets: list[tuple[str, projections.ProjectionCamera]] = [
+        (
+            schema.coco133_uv_projected_path(RIG, cam),
+            projections.ProjectionCamera(
+                pose=projections.StaticPose.from_world_T_cam(episode.rig_T_cams[cam] @ _RDF_TURN),
+                lens=projections.BrownConradyLens(K=episode.intrinsics[cam], distortion=None, size=SOURCE_SIZE),
+            ),
+        )
+        for cam in range(len(VIEWS))
+    ]
     hands.log_projections_property(recording, camera_model="pinhole", calibration_source="GSI's Pinhole per view (= /meta/calibration K)")
-    hands.log_projections(recording, pixels_by_camera(), times_ns=episode.times_ns, frame_indices=episode.frames, confidence=confidence)
+    projections.write_projections_layer(
+        recording,
+        targets,
+        rig_coco,
+        times_ns=episode.times_ns,
+        frame_indices=episode.frames,
+        confidence=None,
+    )
 
 
 def trail_overrides() -> dict[EntityPathLike, rrb.VisibleTimeRanges | rr.LineStrips3D]:
@@ -166,9 +166,7 @@ def write_base_layer(
         )
     recording.send_chunks(base_stream(streams, start_ns))  # streamed: no copy of the six videos in memory
     # world_T_rig of the RDF rig frame (GSI's pose · FLU_R_RDF), dense: a SLAM dropout is a NaN row, which hides the rig.
-    rdf_turn: Float64[ndarray, "4 4"] = np.eye(4)
-    rdf_turn[:3, :3] = FLU_R_RDF
-    log_dense_pose_track(recording, schema.rig_path(RIG), times_ns=track.times_ns, frame_indices=track.frames, transforms=track.world_T_rig @ rdf_turn)
+    log_dense_pose_track(recording, schema.rig_path(RIG), times_ns=track.times_ns, frame_indices=track.frames, transforms=track.world_T_rig @ _RDF_TURN)
     # The rig origin is the same in both frames, so the path and trail read GSI's translations; a dropout frame has no point.
     # Both follow the camera-frame rule (``path_indices``, ``log_trail_segments``): GSI's SLAM pose is per video frame, so the
     # whole path keeps every pose and the trail has one row per pose.

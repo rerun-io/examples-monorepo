@@ -23,9 +23,8 @@ from jaxtyping import Bool, Float32, Float64, Int64, UInt32
 from numpy import ndarray
 from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Fisheye624Parameters, Intrinsics, KannalaBrandtDistortion
-from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge import hands, meshes, paths, schema, writing
+from dataforge import hands, meshes, paths, projections, schema, writing
 from dataforge.clocks import frame_times
 from dataforge.datasets.harmony4d_source import (
     ARIA_MODES,
@@ -368,51 +367,56 @@ def write_body_mesh(recording: rr.RecordingStream, sequence: Sequence, clock: Cl
         )
 
 
-def projected(sequence: Sequence, person: PersonTrack, clock: Clock) -> Iterator[tuple[tuple[int, int], Float32[ndarray, "t 133 2"]]]:
-    """``person``'s COCO-133 keypoints through every camera's full lens, in stored pixels, one camera at a time.
-
-    The GoPros project through the very lens base logs (``project_fisheye62``: its fold bound, rear rays and the image edge give
-    NaN); only the 17 shipped COCO slots are projected, the rest stay NaN.
-    """
-    rows: int = len(clock.frames)
-    body: Float64[ndarray, "t 17 3"] = person.coco17[:rows].astype(np.float64)
-    pixels: Float32[ndarray, "t 133 2"] = np.full((rows, 133, 2), np.nan, dtype=np.float32)
-    for camera in sequence.exo:
-        stored: Fisheye62Parameters = exo_camera(camera)
-        cam_T_world: Float64[ndarray, "4 4"] = stored.extrinsics.cam_T_world
-        flat: Float64[ndarray, "n 3"] = body.reshape(-1, 3)
-        pixels[:, :COCO17] = project_fisheye62(flat @ cam_T_world[:3, :3].T + cam_T_world[:3, 3], stored).reshape(rows, COCO17, 2)
-        yield (camera.number, 0), pixels.copy()
-    for glasses in sequence.glasses:
-        for index, aria in enumerate(glasses.cameras):
-            for row in range(rows):  # each frame has its own lens and pose
-                pixels[row, :COCO17] = aria.project(row, body[row])
-            yield (ego_rig(glasses), index), pixels.copy()
-
-
 def write_projections(recording: rr.RecordingStream, sequence: Sequence, clock: Clock) -> None:
     """Each person's COCO-133 keypoints through every lens, and the release's person boxes as shipped."""
-    recording.send_property(
-        paths.PROJECTIONS_LAYER,
-        rr.AnyValues(
-            derived_from="coco133_xyz",
-            camera_model="OPENCV_FISHEYE as Kannala-Brandt (exo, at the stored size), FISHEYE624 per frame (Aria, turned upright)",
-            calibration_source="COLMAP cameras/images.txt and the per-frame Aria calib files",
-        ),
+    rows: int = len(clock.frames)
+    cameras: list[tuple[int, int, projections.ProjectionCamera]] = []
+    for camera in sequence.exo:
+        stored: Fisheye62Parameters = exo_camera(camera)
+        cameras.append(
+            (
+                camera.number,
+                0,
+                projections.ProjectionCamera(
+                    pose=projections.StaticPose(cam_T_world=stored.extrinsics.cam_T_world),
+                    lens=projections.Fisheye62Lens(stored),
+                ),
+            )
+        )
+    for glasses in sequence.glasses:
+        rig: int = ego_rig(glasses)
+        for index, aria in enumerate(glasses.cameras):
+            world_T_upright, upright_base, upright_params = aria.upright_poses_and_params(rows)
+            cameras.append(
+                (
+                    rig,
+                    index,
+                    projections.ProjectionCamera(
+                        pose=projections.MovingPose(world_T_cam=world_T_upright),
+                        lens=projections.Fisheye624Lens(upright_base, frame_params=upright_params),
+                    ),
+                )
+            )
+
+    hands.log_projections_property(
+        recording,
+        camera_model="OPENCV_FISHEYE as Kannala-Brandt (exo, at the stored size), FISHEYE624 per frame (Aria, turned upright)",
+        calibration_source="COLMAP cameras/images.txt and the per-frame Aria calib files",
     )
     for person in sequence.people:
-        for (rig, cam), pixels in projected(sequence, person, clock):
-            hands.log_keypoints2d(
-                recording,
-                schema.person_projection_path(rig, cam, person_index(person)),
-                times_ns=clock.times_ns,
-                frame_indices=clock.frames,
-                positions=pixels,
-                confidence=None,  # 1 where the lens put the point, 0 where it is NaN
-            )
+        p_idx: int = person_index(person)
+        coco133: Float32[ndarray, "t 133 3"] = np.full((rows, 133, 3), np.nan, dtype=np.float32)
+        coco133[:, :COCO17] = person.coco17[:rows]
+        projections.write_projections_layer(
+            recording,
+            [(schema.person_projection_path(rig, cam, p_idx), cam_geom) for rig, cam, cam_geom in cameras],
+            coco133,
+            times_ns=clock.times_ns,
+            frame_indices=clock.frames,
+            confidence=None,  # 1 where the lens put the point, 0 where it is NaN
+        )
     slots: dict[str, tuple[int, int, float]] = {camera.name: (camera.number, 0, exo_scale(camera)) for camera in sequence.exo}
     slots |= {f"{glasses.name}/{mode}": (ego_rig(glasses), index, 1.0) for glasses in sequence.glasses for index, mode in enumerate(ARIA_MODES)}
-    rows: int = len(clock.frames)
     for camera_boxes in sequence.boxes:
         rig, cam, scale = slots[camera_boxes.camera]
         for person in sequence.people:

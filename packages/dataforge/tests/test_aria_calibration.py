@@ -16,7 +16,7 @@ from conftest import vrs_file
 from simplecv.camera_parameters import Fisheye624Parameters
 from simplecv.se3 import SE3
 
-from dataforge import aria, hands
+from dataforge import aria, hands, projections
 from dataforge.vrs import VrsFile
 
 FIXTURES: Path = Path(__file__).parent / "fixtures" / "aria"
@@ -77,6 +77,16 @@ def test_read_device_calibration_needs_the_file_tag(tmp_path: Path) -> None:
         aria.read_device_calibration(VrsFile(bare))
 
 
+def _project_aria(camera: Fisheye624Parameters, world_T_device: np.ndarray, positions: np.ndarray, *, batched: bool) -> np.ndarray:
+    if not batched:
+        return aria.project_to_calibration(camera, world_T_device, positions)
+    proj_cam = projections.ProjectionCamera(
+        pose=projections.MovingPose(world_T_cam=world_T_device @ camera.rig_T_cam.matrix()),
+        lens=projections.Fisheye624Lens(camera),
+    )
+    return projections.project_points(proj_cam, positions)
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("valid_radius,width", [(10.0, 640), (None, 330)])
 def test_projection_rejects_valid_radius_and_image_bounds(valid_radius: float | None, width: int, batched: bool) -> None:
@@ -85,7 +95,7 @@ def test_projection_rejects_valid_radius_and_image_bounds(valid_radius: float | 
     )
     positions = np.full((1, 133, 3), np.nan, dtype=np.float32)
     positions[0, 91] = [0.5, 0.0, 1.0]
-    projected = (aria.project_frames if batched else aria.project_to_calibration)(camera, np.eye(4)[None], positions)
+    projected = _project_aria(camera, np.eye(4)[None], positions, batched=batched)
     assert np.isnan(projected).all()
     _, confidence = hands.confidence_rule(projected.astype(np.float32), np.ones((1, 133), dtype=np.float32))
     assert (confidence == 0.0).all()
@@ -102,7 +112,7 @@ def test_projection_goes_through_the_device_pose_and_skips_missing_poses_and_poi
     positions = np.full((3, 133, 3), np.nan, dtype=np.float32)
     positions[:, 0] = [1.0, 0.0, 3.0]  # 1 m in front of the camera, on its optical axis
     positions[:, 1] = [1.0, 0.0, 1.0]  # 1 m behind it
-    projected = (aria.project_frames if batched else aria.project_to_calibration)(camera, world_T_device, positions)
+    projected = _project_aria(camera, world_T_device, positions, batched=batched)
     np.testing.assert_allclose(projected[:2, 0], [[320.0, 240.0]] * 2, atol=1e-9)
     assert np.isnan(projected[:2, 1:]).all()
     assert np.isnan(projected[2]).all()
