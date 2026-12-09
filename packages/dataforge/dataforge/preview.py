@@ -14,8 +14,8 @@ The card is the dataset's own table card with every path moved under /preview an
 camera (``preview_card``), so the dataset supplies nothing but its card. The window is the whole segment up to
 WINDOW_S, else its middle WINDOW_S, on the segment's ``video_time`` range in the segment table. The segment is
 registered first: its video samples, from the keyframe before the window to its end, come from one windowed catalog
-query (``window_video``), so the read does not grow with the segment's length; the card's other entities and the
-statics are read from the layer files. The file holds no
+query (``window_video``), so the read does not grow with the segment's length; the card's other entities come whole
+from the catalog's segment store. The file holds no
 RecordingInfo: a second one would collide with the base's when the catalog stacks layers.
 """
 
@@ -637,14 +637,15 @@ def build_preview(
     # The segment store fetches only the chunks a filter keeps, through the server's chunk index (no file is scanned).
     # Assets stay out: the preview copies the segment's own layers (an old preview layer's /preview paths are never selected).
     store: LazyStore = entry.segment_store(segment, include_assets=False)
-    statics: list[Chunk] = store.stream().filter(is_static=True).to_chunks()  # rig metadata, pinholes and each video's codec
+    # Without a camera, every static (rig metadata, pinholes, each video's codec) chooses one; with one, its video's codec is enough.
+    statics: list[Chunk] = store.stream().filter(content=None if camera is None else [f"+ {camera.video}"], is_static=True).to_chunks()
     camera = camera or segment_camera(statics)
     # The card's entities come from the store's schema (no payload is read), so only they and the camera's video are read:
     # a segment also holds layers no card draws (HO-Cap's depth video, masks and hand meshes: 3.2 GB per segment, the card 4 MB).
     # The stream has no time filter, so these entities come whole; only the video, by far the largest, is read for the window.
     entities: list[str] = [str(path) for path in store.schema().entity_paths()]
     selected: set[str] = card_entities(entity_placeholders(entities), card, camera)  # never the video: window_video reads it
-    segment_chunks: list[Chunk] = store.stream().filter(content=[f"+ {path}" for path in sorted(selected)]).to_chunks()
+    source: list[Chunk] = store.stream().filter(content=[f"+ {path}" for path in sorted(selected)]).to_chunks()
     lo, hi = window(*span_ns)
     codecs: list[pa.Array] = [
         batch.column("VideoStream:codec")
@@ -654,7 +655,6 @@ def build_preview(
     video: CatalogVideo = window_video(entry, segment, camera.video, catalog_codec(pa.chunked_array(codecs), camera.video), lo, hi)
     chunks: list[Chunk] = []
     pinhole_rows: list[Chunk] = []
-    source: list[Chunk] = [chunk for chunk in segment_chunks if str(chunk.entity_path) in selected]
     seeds: dict[tuple[str, tuple[str, ...]], int] = window_seeds(source, lo)
     for chunk in source:
         path: str = str(chunk.entity_path)
