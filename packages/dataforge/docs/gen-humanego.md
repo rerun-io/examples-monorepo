@@ -132,7 +132,7 @@ Firmware differences seen in the subset run (dataforge handles both):
   `depth_pinhole`, is a median 2.1 degrees from world up (13 frames, 1.4 to 8.0): the depth, camera2's
   `rig_T_cam` and the VIO's gravity agree.
 - Stored as a `DepthVideoStream` (`simplecv.depth_video`, dataforge's one depth encoding, as HO-Cap and
-  ARKitScenes): the float16 metres rounded to millimetres, then to codes of 4 mm (`MM_PER_CODE`, `meter = 250`,
+  ARKitScenes): the float16 metres rounded once to codes of 4 mm (`MM_PER_CODE`, `meter = 250`,
   range 4.092 m; deeper depth saturates at the last code), 0 for no depth, 10-bit AV1 NVENC at `DEPTH_QP` 16,
   GOP 10, 1,000 frames per NVENC session (`ENCODE_FRAMES`; a session start costs 0.55 s on the Spark). Measured 2026-12-09 on the two smoke episodes (1,808 frames)
   against the millimetre PNGs it replaces: 26.7 and 25.3 times smaller (178 MB -> 6.7 MB; 4.4 KB a frame), MAE

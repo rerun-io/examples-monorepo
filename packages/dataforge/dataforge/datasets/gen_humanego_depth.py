@@ -41,7 +41,7 @@ from simplecv.depth_video import (
     DEPTH_GOP,
     DEPTH_QP,
     DepthVideo,
-    codes_from_millimetres,
+    codes_from_meters,
     encode_depth_av1,
     iter_depth_codes,
     log_depth_video,
@@ -78,7 +78,7 @@ IMAGE_PLANE_DISTANCE_M: float = 0.05
 ZSTD_MAGIC: bytes = b"\x28\xb5\x2f\xfd"
 """Start of every zstd frame."""
 UNITS_PER_METRE: float = 1000.0
-"""Millimetres per metre: the shipped float16 metres are rounded to millimetres before they become codes."""
+"""Millimetres per metre: ``MM_PER_CODE`` is in millimetres."""
 MM_PER_CODE: float = 4.0
 """Millimetres per depth-video code: codes reach 4.092 m."""
 DEPTH_METER: float = UNITS_PER_METRE / MM_PER_CODE
@@ -169,23 +169,10 @@ def decode_predz(frame: bytes, *, height: int, width: int) -> UInt8[ndarray, "n"
     return bits.reshape(-1).view(np.uint8)
 
 
-def millimetres(depth: ndarray) -> ndarray:
-    """float16 metres as uint16 millimetres, rounded; NaN and non-positive depth become 0, "no depth".
-
-    Raises:
-        ValueError: A depth is beyond the 65.535 m a uint16 millimetre holds.
-    """
-    metres: ndarray = depth.astype(np.float32)
-    valid = np.isfinite(metres) & (metres > 0)
-    if np.any(metres[valid] * UNITS_PER_METRE > np.iinfo(np.uint16).max):
-        raise ValueError(f"a depth of {metres[valid].max():.1f} m does not fit a uint16 millimetre")
-    return np.where(valid, np.rint(metres * UNITS_PER_METRE), 0).astype(np.uint16)
-
-
 def depth_codes(frame: bytes, info: DepthInfo) -> UInt16[ndarray, "h w"]:
     """One shipped PredZ frame as depth-video codes; the NaN border becomes 0, "no depth"."""
     metres: ndarray = decode_predz(frame, height=info.height, width=info.width).view(np.float16).reshape(info.height, info.width)
-    return codes_from_millimetres(millimetres(metres), DEPTH_METER)
+    return codes_from_meters(metres, DEPTH_METER)
 
 
 def depth_path() -> str:

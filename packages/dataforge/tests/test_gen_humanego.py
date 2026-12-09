@@ -225,6 +225,16 @@ def test_depth_codes_keep_no_depth_at_zero_round_to_a_code_and_saturate() -> Non
     assert np.abs(codes[near] * MM_PER_CODE - depth[near].astype(np.float32) * 1000.0).max() <= MM_PER_CODE / 2 + 0.5
 
 
+def test_depth_past_what_a_uint16_millimetre_holds_saturates_too() -> None:
+    from simplecv.depth_video import CODE_MAX
+
+    from dataforge.datasets.gen_humanego_depth import depth_codes
+
+    depth: ndarray = np.array([[70.0, 0.5]], dtype=np.float16)  # an outlier pixel past 65.535 m
+    info: DepthInfo = DepthInfo(depth_topic=DEPTH_TOPIC, height=1, width=2, count=1, K=[1.0] * 9, xi=0.0, alpha=0.5, codec=CODEC, dtype="float16")
+    assert depth_codes(encode_predz(depth.view(np.uint16)), info).tolist() == [[CODE_MAX, 125]]
+
+
 def depth_fixture() -> tuple[ndarray, DepthInfo, CameraCalibration]:
     """Two float16 depth frames with a NaN border, and the depth stream's ``depth_info`` and calibration."""
     info: DepthInfo = DepthInfo(
@@ -246,7 +256,7 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
         DEPTH_GOP,
         DEPTH_QP,
         DepthVideo,
-        codes_from_millimetres,
+        codes_from_meters,
         encode_depth_av1,
         iter_depth_codes,
         log_depth_video,
@@ -259,7 +269,6 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
         DEPTH_METER,
         PINHOLE_GRID,
         depth_path,
-        millimetres,
         pinhole_depth_path,
         pinhole_lookup,
         resample_depth,
@@ -270,7 +279,7 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
     rows, cols = np.mgrid[0:416, 0:512]
     depth: ndarray = np.stack([0.25 + offset + rows / 1000 + cols / 2000 for offset in (0.0, 0.3)]).astype(np.float16)  # smooth, as a room is
     depth[:, :, :20] = np.nan  # the fisheye border
-    codes: UInt16[ndarray, "2 416 512"] = codes_from_millimetres(millimetres(depth), DEPTH_METER)
+    codes: UInt16[ndarray, "2 416 512"] = codes_from_meters(depth, DEPTH_METER)
     depth_rrd: Path = tmp_path / "depth.rrd"
     with writing.atomic_recording(depth_rrd, recording_id="test", send_properties=False) as recording:
         samples: list[bytes] = encode_depth_av1(list(codes), qp=DEPTH_QP, gop=DEPTH_GOP, scratch=tmp_path)

@@ -24,6 +24,7 @@ compares 1:1 with the upstream file.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
@@ -36,7 +37,7 @@ from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_millimetres, encode_depth_av1, log_depth_video
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_av1, log_depth_video
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -396,7 +397,7 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
             raise ValueError(f"{directory / path} is not a 16-bit grayscale PNG") from error
         if native.dtype != np.uint16 or native.ndim != 2:
             raise ValueError(f"{directory / path} is not a 16-bit grayscale PNG")
-        codes: UInt16[ndarray, "h w"] = codes_from_millimetres(native, 1e6 / (meter * DEPTH_MM_PER_CODE))  # native units as "millimetres" of a 1000x meter
+        codes: UInt16[ndarray, "h w"] = codes_from_units(native, units_per_meter=meter, meter=1000.0 / DEPTH_MM_PER_CODE)
         codes[native == INVALID_DEPTH] = 0
         return codes
 

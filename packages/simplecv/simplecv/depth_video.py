@@ -30,7 +30,7 @@ import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Float32, Int64, UInt8, UInt16
+from jaxtyping import Bool, Float, Float32, Float64, Int64, UInt8, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetSelection
 from rerun.chunk import RrdReader
@@ -151,6 +151,31 @@ def codes_from_millimetres(depth_mm: UInt16[ndarray, "*batch h w"], meter: float
     near points): it saturates, so a reader sees ``CODE_MAX`` as "at or beyond ``CODE_MAX / meter``" (6.138 m at 6 mm per
     code), never as that depth."""
     codes: UInt16[ndarray, "*batch h w"] = np.take(_millimetre_code_lut(meter), depth_mm)
+    return codes
+
+
+def codes_from_meters(depth_m: Float[ndarray, "*batch h w"], meter: float) -> UInt16[ndarray, "*batch h w"]:
+    """Float metres as the depth-video codes of a stream with ``meter`` codes per metre (``code = round(depth_m * meter)``), one
+    rounding; NaN and non-positive depth become 0, "no depth", and depth beyond the last code saturates at ``CODE_MAX``
+    (:func:`codes_from_millimetres`), however far."""
+    metres: Float64[ndarray, "*batch h w"] = depth_m.astype(np.float64)
+    valid: Bool[ndarray, "*batch h w"] = np.isfinite(metres) & (metres > 0)
+    codes: UInt16[ndarray, "*batch h w"] = np.where(valid, np.minimum(np.rint(np.where(valid, metres, 0.0) * meter), CODE_MAX), 0).astype(np.uint16)
+    return codes
+
+
+@functools.cache
+def _unit_code_lut(units_per_meter: float, meter: float) -> UInt16[ndarray, "65536"]:
+    """Every uint16 sensor value's code, for a sensor of ``units_per_meter`` and a stream of ``meter`` codes per metre."""
+    lut: UInt16[ndarray, "65536"] = np.minimum(np.rint(np.arange(65536) / (units_per_meter / meter)), CODE_MAX).astype(np.uint16)
+    lut.flags.writeable = False
+    return lut
+
+
+def codes_from_units(depth: UInt16[ndarray, "*batch h w"], *, units_per_meter: float, meter: float) -> UInt16[ndarray, "*batch h w"]:
+    """uint16 sensor depth of ``units_per_meter`` units per metre (TUM's ``depth_factor`` 5000) as the codes of a stream with
+    ``meter`` codes per metre, rounded, saturating at ``CODE_MAX`` as :func:`codes_from_millimetres` does."""
+    codes: UInt16[ndarray, "*batch h w"] = np.take(_unit_code_lut(units_per_meter, meter), depth)
     return codes
 
 
