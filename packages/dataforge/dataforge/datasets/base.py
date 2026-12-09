@@ -67,8 +67,8 @@ class DataforgeDatasetConfig:
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """The 3 segments ``--tier smoke`` runs, pinned by hand per dataset (``dataforge.tiers``): cheap ones that still carry
-        the variants that break a converter. Each is a ``sequences`` entry; empty for a dataset with no fixed corpus."""
+        """The 2 segments ``--tier smoke`` runs, pinned by hand per dataset (``dataforge.tiers``): cheap ones from
+        different archives that still cover multi-row register, preview and table paths. Empty when there is no fixed corpus."""
         return ()
 
     def with_sequences(self, sequences: tuple[str, ...]) -> Self:

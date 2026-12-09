@@ -232,7 +232,7 @@ class EurocConfig(AslConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """All three sequences of ``vicon_room1``: ETH serves one archive per room, so they cost one download."""
+        """Two sequences from two different room archives (``vicon_room1`` and ``vicon_room2``)."""
         return EUROC_SMOKE_SEGMENTS
 
 

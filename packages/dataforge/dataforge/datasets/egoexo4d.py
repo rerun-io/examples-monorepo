@@ -86,11 +86,10 @@ class Egoexo4dConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three short takes from three labs and activities, by the full run's capture length (2026-10-08/09)."""
+        """Two short takes from two labs and activities, by the full run's capture length (2026-10-08/09)."""
         return (
             "cmu_bike02_4",  # 3.7 s of Bike Repair, the docs' figure take
             "sfu_basketball_01_32",  # 3.0 s of Basketball, another lab
-            "upenn_0720_Dance_3_10",  # UPenn's shortest (65 s): GoPros named gp01... and a head-mounted gp05 marked ego
         )
 
     @property

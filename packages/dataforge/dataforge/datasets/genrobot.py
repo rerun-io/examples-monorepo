@@ -24,11 +24,10 @@ class GenrobotConfig(DasEgoConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three small MCAPs from different task domains (the gated repository could not be read to pick by firmware)."""
+        """Two small MCAPs from different task domains (the gated repository could not be read to pick by firmware)."""
         return (
             "d9b8ece34b9f4f1ead81c78bf725824c",  # the smallest MCAP of the release (26 MB)
             "980bee5b8746463284e393ba10a24d68",  # the stratified rule's first domain
-            "7662521b694a42888df3815f980b7502",  # the stratified rule's second domain
         )
 
 

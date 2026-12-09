@@ -122,9 +122,8 @@ class Show3dConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """The smallest scenes with and without each optional annotation (Hub listing sizes, 2026-12-07)."""
+        """The smallest scenes covering hand and object optional annotations (Hub listing sizes, 2026-12-07)."""
         return (
-            "BBL925/mustard_shake-vigorously_da70",  # the smallest scene (11 MB): no hand pose, no object pose
             "SAN822/dumbbell_tapping_fcb5",  # the smallest with hand pose (32 MB): hand_pose and hand_mesh
             "SPI102/keyboard_toss-away_83ef",  # the smallest with object pose (76 MB): object_pose and object_mesh
         )

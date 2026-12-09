@@ -689,12 +689,12 @@ Every dataset has the same three tiers, and `download`, `convert`, `register` an
 
 | `--tier` | segments | output root (NAS SSD `datasets/`) | catalog dataset |
 | --- | --- | --- | --- |
-| `smoke` | the dataset's 3 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge-<name>-smoke` |
+| `smoke` | the dataset's 2 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge-<name>-smoke` |
 | `small` | the smoke segments, then the stratified order up to 100 GB of final rrds | `dataforge-small/<name>` | `dataforge-<name>-small` |
 | `<N>gb` | the same rule with an N GB budget (`1000gb`: a 1 TB training set) | `dataforge-<N>gb/<name>` | `dataforge-<name>-<N>gb` |
 | `full` (default) | every segment | `dataforge-rrd/<name>` | `dataforge-<name>` |
 
-Each dataset config pins its 3 smoke segments by hand (`smoke_segments`, one reason per id): cheap ones that still carry
+Each dataset config pins its 2 smoke segments by hand (`smoke_segments`, one reason per id): cheap ones from different archives that still carry
 the variants that break a converter, so smoke loops compare like for like and need no listing.
 
 The budget counts the **final** layer rrds, not the raw download: raw is fetched per segment and deleted after convert.

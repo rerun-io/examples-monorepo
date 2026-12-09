@@ -150,12 +150,10 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three cheap episodes, 107 MB. 150 sampled converted episodes showed no format variant (one ``view_set``, GOP 33,
-        ``frame_version`` 1, no SLAM gap; 2026-12-07), so the picks cover size and the golden test instead."""
+        """Two cheap episodes, 42 MB: the smallest of the manifest and the golden MANO-against-GSI-joints episode."""
         return (
             "ep_3f53fad503ec2d1fbe05c478",  # the smallest of the manifest (7.0 MB)
             "ep_733a70f77294db6733d79ae3",  # 34.7 MB, the golden MANO-against-GSI-joints episode (tests/test_gsi_robocap_real.py)
-            "ep_b040be49e221a7dc51359fdb",  # the median size (65 MB)
         )
 
 

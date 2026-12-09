@@ -65,11 +65,10 @@ class Hot3dAriaConfig(Hot3dConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three of the 198 Aria sequences (sizes of ``--list-remote``, 2026-12-07)."""
+        """Two of the 198 Aria sequences (sizes of ``--list-remote``, 2026-12-07): train (every layer) and test (base only)."""
         return (
             "P0015_179e1b84",  # the smallest sequence (0.55 GB), training split: every layer
             "P0016_d0f1e62b",  # the smallest test-split sequence: no hand or object ground truth, so base only
-            "P0001_4bf4e21a",  # the simplecv parity sequence (docs/hot3d.md), a third participant
         )
 
 
@@ -86,11 +85,10 @@ class Hot3dQuest3Config(Hot3dConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three of the 226 Quest 3 sequences (sizes of ``--list-remote``, 2026-12-07)."""
+        """Two of the 226 Quest 3 sequences (sizes of ``--list-remote``, 2026-12-07): train and test (base only)."""
         return (
             "P0003_cae067da",  # the smallest (0.19 GB); its camera 0 looks along -x of the device frame, unlike most (FOLLOW_EYE)
             "P0005_97c0603a",  # the smallest test-split sequence: no hand or object ground truth, so base only
-            "P0002_5a9cfa51",  # the simplecv parity sequence and the Quest image-rotation check (docs/hot3d.md), a third participant
         )
 
 

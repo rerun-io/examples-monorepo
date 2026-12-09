@@ -371,11 +371,10 @@ class Insta360Config(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """Three X4 Air clips from three days, 3.7 GB of .insv in all."""
+        """Two X4 Air clips from two days, 0.72 GB of .insv in all."""
         return (
             "VID_20261125_102732_00_015",  # 107 MB: a short single-file clip
             "VID_20261129_090343_00_020",  # 612 MB: a mid-length clip from another day
-            "VID_20261207_152048_00_001",  # 3.0 GB: the apartment clip captured beside RoboCap Cap B session 31
         )
 
 

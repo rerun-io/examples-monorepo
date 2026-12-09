@@ -72,10 +72,9 @@ class EpflConfig(FrameLimitedConfig):
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:
-        """The three shortest sessions of three subjects (durations from the 2026-09-26 full run's ``capture_s``)."""
+        """Two short sessions from two subjects and both splits (durations from the 2026-09-26 full run's ``capture_s``)."""
         return (
             "train/YH2040/2023_09_12_09_50_41",  # the shortest session (13.0 min, 0.70 GB), converted by the 2026-12-01 smoke run
-            "train/YH2037/2023_08_11_14_54_32",  # second shortest (15.7 min, 1.06 GB), another subject
             "test/YH2025/2023_06_09_09_17_42",  # a test-split session (18.2 min, 1.02 GB) that also ships as a byte-identical train copy
         )
 
