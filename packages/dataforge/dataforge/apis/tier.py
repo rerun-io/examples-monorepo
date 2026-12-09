@@ -191,7 +191,7 @@ class RawBudget:
 def row_segments(row_bytes: dict[str, int], segments_per_row: float) -> dict[str, int]:
     """Each row's segments, estimated: one per row for a dataset of one segment per file; otherwise the dataset's measured mean
     (``segments_per_row``) scaled by the row's size against the mean row of the selection."""
-    if segments_per_row <= 1:
+    if segments_per_row <= 1 or not row_bytes:
         return dict.fromkeys(row_bytes, 1)
     mean: float = sum(row_bytes.values()) / len(row_bytes)
     return {key: max(1, round(segments_per_row * size / mean)) for key, size in row_bytes.items()}
@@ -208,6 +208,8 @@ def raw_budget(row_bytes: dict[str, int], segments: dict[str, int], processes: i
     """Raw bytes streamed rows may hold at once: three of the largest row (one converting, one landed, one downloading) plus
     two waves of segments at the selection's mean bytes per segment (so small files keep every worker fed), but no more than
     the free disk above ``DISK_FLOOR_BYTES``. ``RawBudget`` admits one row when nothing is active, even past it."""
+    if not row_bytes:
+        return 0
     per_segment: float = sum(row_bytes.values()) / sum(segments.values())
     wanted: float = 3 * max(row_bytes.values()) + 2 * processes * per_segment
     return max(0, round(min(wanted, free_bytes - DISK_FLOOR_BYTES)))
@@ -300,6 +302,9 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             overlap.failed.append(key)
 
     def run_streamed(pool: ProcessPoolExecutor, plan: RemoteFiles) -> None:
+        if not plan.rows:
+            print("stream: no row to download", flush=True)
+            return
         row_bytes: dict[str, int] = {key: sum(job.expected.size_bytes for job in jobs) for key, jobs in plan.rows.items()}
         segments: dict[str, int] = row_segments(row_bytes, dataset.segments_per_row)
         order: list[str] = stream_order(row_bytes)
@@ -308,6 +313,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
         row_of: dict[Path, str] = {job.dest: key for key, jobs in plan.rows.items() for job in jobs}
         left: dict[str, int] = {key: len(jobs) for key, jobs in plan.rows.items()}
         failed: set[str] = set()
+        landed: dict[str, list[Path]] = {key: [] for key in plan.rows}
         report: FetchReport = FetchReport()
         started: float = perf_counter()
 
@@ -325,8 +331,16 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 return
             overlap.raw_bytes += row_bytes[key]
             print(f"downloaded {key} ({len(pairs)} segment(s)) at {perf_counter() - started:.1f} s", flush=True)
-            own: tuple[str, ...] = tuple(path.relative_to(dataset.raw_root).as_posix() for path in [*(job.dest for job in plan.rows[key]), *unpacked])
+            # A file outside the raw root (EPFL's --video-root) is the caller's: the run never deletes it.
+            fetched: list[Path] = [*(job.dest for job in plan.rows[key]), *unpacked]
+            own: tuple[str, ...] = tuple(path.relative_to(dataset.raw_root).as_posix() for path in fetched if path.is_relative_to(dataset.raw_root))
             submit_landed(pool, [key], own, narrowed, pairs, lambda: budget.release(key))
+
+        def drop_raw(key: str, paths: list[Path]) -> None:
+            """A failed row's files inside the raw root go as they land: nothing converts them."""
+            for path in paths:
+                if path.is_relative_to(dataset.raw_root):
+                    path.unlink(missing_ok=True)
 
         def failed_file(failure: FetchFailure) -> None:
             key: str = row_of[failure.job.dest]
@@ -334,6 +348,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 failed.add(key)
                 fail(key, failure.error, "download")
                 budget.release(key)
+                drop_raw(key, landed[key])
 
         print(f"stream order {order}, raw budget {budget.budget_bytes / 1e9:.1f} GB", flush=True)
         for key in order:
@@ -346,10 +361,15 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 report=report,
                 largest_first=False,
                 config=plan.config,
-                admit=lambda job: budget.admit(row_of[job.dest], row_bytes[row_of[job.dest]]),
+                # A failed row's other files still pass (the pool would wait on them forever) but hold no budget.
+                admit=lambda job: row_of[job.dest] in failed or budget.admit(row_of[job.dest], row_bytes[row_of[job.dest]]),
                 on_failure=failed_file,
             ):
                 key: str = row_of[result.job.dest]
+                if key in failed:
+                    drop_raw(key, [result.job.dest])
+                    continue
+                landed[key].append(result.job.dest)
                 budget.track(key, row_bytes[key])
                 left[key] -= 1
                 if not left[key] and key not in failed:

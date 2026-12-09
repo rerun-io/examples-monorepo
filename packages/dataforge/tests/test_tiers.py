@@ -267,3 +267,104 @@ def test_the_stream_engine_converts_each_row_as_it_lands_and_isolates_failures(t
     assert not (raw / "rowa").exists() and not (raw / "rowb").exists()  # unlinked after convert, directories pruned at the end
     assert not (raw / "manifest.txt").exists()  # the shared file went after the last row
     assert (raw / "timing/1.bin").is_file()  # a failed timing write keeps its row's raw
+
+
+def test_a_half_failed_row_releases_its_budget_a_file_outside_the_raw_root_lands_and_an_empty_plan_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``broken``'s first file is missing (404) and its second lands: the row fails, its landed file goes and its budget is
+    released, so ``after`` still runs under a one-row budget. ``outside`` fetches a file outside the raw root (EPFL's
+    ``--video-root``): the row converts and that file stays. A selection with no row streams nothing and returns."""
+    import hashlib
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import dataclass, field
+
+    from conftest import serve
+    from simplecv.run_record import start_run
+
+    from dataforge import transports
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset, DataforgeDatasetConfig
+    from dataforge.identity import SequenceIdentity
+    from dataforge.timing import ConvertRecord
+
+    raw, videos = tmp_path / "raw", tmp_path / "videos"
+    raw.mkdir()
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    bodies = {f"/{name}": f"bytes of {name}".encode() * 1000 for name in ("broken/2.bin", "after/1.bin", "outside/1.bin")}
+    converted: list[str] = []
+
+    with serve(bodies) as cdn:
+
+        def job(name: str, root: Path = raw) -> transports.FetchJob:
+            body = bodies.get(f"/{name}", b"missing")
+            return transports.FetchJob(f"{cdn.base_url}/{name}", root / name, transports.FileIntegrity(len(body), "sha256", hashlib.sha256(body).hexdigest()))
+
+        @dataclass
+        class FakeConfig(DataforgeDatasetConfig):
+            command = "fake"
+            _target: type = field(default_factory=lambda: FakeDataset)
+            root: Path = raw
+
+        class FakeDataset(DataforgeDataset[FakeConfig, str]):
+            selects_in_discover = True
+            download_selects = True
+            layers = ("base",)
+
+            def download(self) -> None:
+                raise AssertionError("a streamed dataset never batches")
+
+            def remote_files(self) -> transports.RemoteFiles:
+                plan = {"broken": [job("broken/1.bin"), job("broken/2.bin")], "after": [job("after/1.bin")], "outside": [job("outside/1.bin", videos)]}
+                return transports.RemoteFiles({key: plan[key] for key in self.config.sequences or () if key in plan}, streams=1)
+
+            def discover(self) -> list[tuple[SequenceIdentity, str]]:
+                return [(SequenceIdentity("fake", (key,)), key) for key in self.config.sequences or ()]
+
+            def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+                return tuple(sorted((raw / source).glob("*.bin")))
+
+            def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
+                raise AssertionError("convert_in_batch is replaced")
+
+            def default_blueprint(self) -> object:
+                raise NotImplementedError
+
+            def table_blueprint(self) -> object:
+                raise NotImplementedError
+
+        def fake_convert(narrowed: object, run_start: object, identity: SequenceIdentity, source: str, version: str) -> ConvertRecord:
+            converted.append(source)
+            return ConvertRecord("fake", identity.recording_id, version, "2026-12-09T00:00:00+00:00", {}, 0.01, 1.0, {}, "test", False)
+
+        class InProcessPool(ThreadPoolExecutor):
+            def __init__(self, max_workers: int, **_: object) -> None:
+                super().__init__(max_workers=max_workers)
+
+        monkeypatch.setattr(tier_api, "ProcessPoolExecutor", InProcessPool)
+        monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert)
+        monkeypatch.setattr(tier_api, "stream_order", lambda row_bytes: [key for key in ("broken", "after", "outside") if key in row_bytes])
+        monkeypatch.setattr(tier_api, "raw_budget", lambda *_: 0)  # one row at a time: a leaked row would hang the run
+        cfg = tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", tier="smoke", processes=1)
+        run_start = start_run(cfg, source=Path(__file__), environment=RUN_ENVIRONMENT)
+        outcome: list[object] = []
+
+        def run(sequences: tuple[str, ...]) -> None:
+            try:
+                outcome.append(tier_api.convert_overlapped(FakeConfig(sequences=sequences), [], cfg, run_start))
+            except Exception as error:  # noqa: BLE001 - the assertion below names it
+                outcome.append(error)
+
+        worker = threading.Thread(target=run, args=(("broken", "after", "outside"),), daemon=True)
+        worker.start()
+        worker.join(timeout=60)
+        assert not worker.is_alive(), "the run hung: the failed row's budget was never released"
+        overlap = outcome.pop()
+        assert isinstance(overlap, tier_api.Overlap), overlap
+        run(("unlisted",))  # every selected capture missing upstream (ARKitScenes' MISSING_3DOD_VIDEO_IDS): no row
+        assert isinstance(outcome.pop(), tier_api.Overlap)
+
+    assert overlap.failed == ["broken"] and sorted(converted) == ["after", "outside"]
+    assert not (raw / "broken").exists() or not any((raw / "broken").iterdir())  # the half-landed row left no raw file
+    assert (videos / "outside/1.bin").is_file()  # outside the raw root: not the run's to delete
