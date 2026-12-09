@@ -111,6 +111,26 @@ def test_download_fetches_the_selected_zip_and_the_smpl_model_once(monkeypatch: 
         Harmony4dConfig(root=tmp_path / "raw", sequences=("test/99_nothing",)).setup().download()
 
 
+def test_split_batches_keeps_small_aria_groups_together_and_splits_exo_contiguously(tmp_path: Path) -> None:
+    from dataforge.datasets.harmony4d_layers import _split_batches
+    from dataforge.video_encoding import ClipInput
+
+    def make_clips(n: int) -> list[ClipInput]:
+        return [ClipInput([], tmp_path / f"c{i:02d}.mp4", 1) for i in range(n)]
+
+    # 1-4 clip Aria RGB/SLAM groups stay in one batched session instead of spawning 1-clip sessions.
+    for count in (1, 2, 4):
+        batches = _split_batches(make_clips(count))
+        assert len(batches) == 1 and len(batches[0]) == count
+
+    # 20-camera exo rig splits into two contiguous halves for sequential zip reads.
+    exo_batches = _split_batches(make_clips(20))
+    assert [[c.output.name for c in batch] for batch in exo_batches] == [
+        [f"c{i:02d}.mp4" for i in range(10)],
+        [f"c{i:02d}.mp4" for i in range(10, 20)],
+    ]
+
+
 @pytest.mark.integration
 def test_convert_writes_four_layers_on_the_release_clock(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     raw_asset("official neutral SMPL (dataforge-download harmony4d)", SMPL_ROOT / "smpl/SMPL_NEUTRAL.pkl")

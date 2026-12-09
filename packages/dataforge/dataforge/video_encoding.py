@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import os
 import subprocess
 import tempfile
 import threading
@@ -113,17 +114,24 @@ def encode_concurrently(jobs: Sequence[Callable[[], T]], *, workers: int | None 
 
 
 @contextlib.contextmanager
-def parallel_clips(jobs: list[tuple[Path, Callable[[], None]]], timer: SequenceTimer, *, workers: int = 3) -> Iterator[Iterator[Path]]:
-    """Encode with the requested workers; yield clips in submission order while later jobs run.
+def parallel_clips(
+    jobs: Sequence[tuple[Path | Sequence[Path], Callable[[], object]]],
+    timer: SequenceTimer,
+    *,
+    workers: int = 3,
+) -> Iterator[Iterator[Path]]:
+    """Encode with ``workers`` threads; yield each job's clips in submission order as they finish.
 
+    Each job produces either one ``Path`` or a ``Sequence[Path]`` (for batched ``encode_clips_to_mp4s`` jobs).
     Each clip is deleted when the caller requests the next one, so at most one finished clip waits on disk
     for logging; a job may write no clip (nothing to encode). Cleanup waits for encoders and removes every
-    leftover, including on failure.
+    leftover, including on failure (cancelling unstarted jobs when exiting early).
     Transcode measures first submit to final encode completion, excluding logging.
     """
+    job_outputs: list[tuple[Path, ...]] = [(clips,) if isinstance(clips, Path) else tuple(clips) for clips, _ in jobs]
     finished: list[float] = []
 
-    def encode(job: Callable[[], None]) -> None:
+    def encode(job: Callable[[], object]) -> None:
         try:
             job()
         finally:
@@ -135,17 +143,24 @@ def parallel_clips(jobs: list[tuple[Path, Callable[[], None]]], timer: SequenceT
             futures: list[Future[None]] = [executor.submit(encode, job) for _, job in jobs]
 
             def ready() -> Iterator[Path]:
-                for (clip, _), future in zip(jobs, futures, strict=True):
-                    future.result()
-                    yield clip
-                    clip.unlink(missing_ok=True)
+                try:
+                    for outputs, future in zip(job_outputs, futures, strict=True):
+                        future.result()
+                        for clip in outputs:
+                            yield clip
+                            clip.unlink(missing_ok=True)
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
 
             yield ready()
     finally:
         if finished:
             timer.add("transcode", max(finished) - started)
-        for clip, _ in jobs:
-            clip.unlink(missing_ok=True)
+        for outputs in job_outputs:
+            for clip in outputs:
+                clip.unlink(missing_ok=True)
 
 
 FrameKind: TypeAlias = Literal["hevc", "png", "jpeg", "gray8", "rgb24"]
@@ -235,8 +250,8 @@ def nvenc_av1_options(*, gop: int, cq: int) -> dict[str, int]:
     return {"rc": 1, "cq": cq, "bf": 0, "g": gop}
 
 
-def _nvenc_args(*, gop: int, cq: int) -> list[str]:
-    """Shared output options for pipe and file inputs; never emit B-frames."""
+def nvenc_codec_args(*, gop: int, cq: int) -> list[str]:
+    """Shared AV1 NVENC codec and rate-control options; never emit B-frames."""
     return [
         "-c:v",
         "av1_nvenc",
@@ -250,8 +265,27 @@ def _nvenc_args(*, gop: int, cq: int) -> list[str]:
         "0",
         "-g",
         str(gop),
-        "-movflags",
-        "+faststart",
+    ]
+
+
+def _nvenc_args(*, gop: int, cq: int) -> list[str]:
+    """Shared output options for pipe and file inputs; never emit B-frames."""
+    return [*nvenc_codec_args(gop=gop, cq=cq), "-movflags", "+faststart"]
+
+
+def _encode_filters(source: FrameSource, *, rotate_cw_quarter_turns: int, size: tuple[int, int] | None) -> list[str]:
+    """Filter chain shared by single-clip and multi-clip pipe encoders."""
+    if source.kind == "jpeg":
+        return [
+            # A gray JPEG keeps its range: its samples go into Y as they are, as the 4:2:0 conversion of gray8 frames does.
+            f"scale_cuda={'' if size is None else f'{size[0]}:{size[1]}:'}format=nv12",
+            "colorspace_cuda=range=tv",
+            "setparams=range=tv",
+            *CUDA_TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+        ]
+    return [
+        *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
+        EVEN_DIMENSION_AND_PIXEL_FORMAT,
     ]
 
 
@@ -485,29 +519,53 @@ def encode_frames_to_mp4(
     Raises:
         ValueError: ``rotate_cw_quarter_turns`` is not one of 0, 1, 2, 3.
     """
+    command: list[str] = [
+        *_pipe_encode_prefix(
+            source,
+            fps=fps,
+            gop=gop,
+            cq=cq,
+            rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+            ffmpeg=ffmpeg,
+            filter_threads=filter_threads,
+            size=size,
+        ),
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    fed, returncode, stderr_text = _run_pipe_encode(command, frames)
+    if returncode != 0:
+        raise RuntimeError(f"ffmpeg exited {returncode} while encoding {output.name} after {fed} frames:\n{stderr_text}")
+
+    written: int = mp4_frame_count(output)
+    if written != fed:
+        raise ValueError(f"{output} holds {written} samples but {fed} frames were fed; the pipe lost data")
+    return fed
+
+
+def _pipe_encode_prefix(
+    source: FrameSource,
+    *,
+    fps: int,
+    gop: int,
+    cq: int,
+    rotate_cw_quarter_turns: int,
+    ffmpeg: Path | None,
+    filter_threads: int | None,
+    size: tuple[int, int] | None,
+) -> list[str]:
+    """Validate pipe-encode options and build the shared ffmpeg prefix through ``nvenc_codec_args``."""
     if rotate_cw_quarter_turns not in TRANSPOSE_FILTERS:
         raise ValueError(f"{rotate_cw_quarter_turns} is not a clockwise quarter turn count; it must be one of {sorted(TRANSPOSE_FILTERS)}")
     if filter_threads is not None and filter_threads < 1:
         raise ValueError("filter_threads must be positive")
     if size is not None and source.kind != "jpeg":
         raise ValueError(f"size scales JPEG frames on the GPU, not {source.kind} frames")
-    filters: list[str] = (
-        [
-            # A gray JPEG keeps its range: its samples go into Y as they are, as the 4:2:0 conversion of gray8 frames does.
-            f"scale_cuda={'' if size is None else f'{size[0]}:{size[1]}:'}format=nv12",
-            "colorspace_cuda=range=tv",
-            "setparams=range=tv",
-            *CUDA_TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
-        ]
-        if source.kind == "jpeg"
-        else [
-            *TRANSPOSE_FILTERS[rotate_cw_quarter_turns],
-            EVEN_DIMENSION_AND_PIXEL_FORMAT,
-        ]
-    )
+    filters: list[str] = _encode_filters(source, rotate_cw_quarter_turns=rotate_cw_quarter_turns, size=size)
     binary: Path = resolve_ffmpeg() if ffmpeg is None else ffmpeg
     require_av1_nvenc(binary)
-    command: list[str] = [
+    return [
         str(binary),
         "-hide_banner",
         "-loglevel",
@@ -517,12 +575,17 @@ def encode_frames_to_mp4(
         *source.input_args(fps=fps),
         "-vf",
         ",".join(filters),
-        *_nvenc_args(gop=gop, cq=cq),
-        str(output),
+        *nvenc_codec_args(gop=gop, cq=cq),
     ]
+
+
+def _run_pipe_encode(command: list[str], frames: Iterable[bytes | memoryview]) -> tuple[int, int, str]:
+    """Pipe ``frames`` into ``command`` inside one NVENC slot, draining stderr on a helper thread.
+
+    Returns ``(fed, returncode, stderr_text)``. One slot, no retry: a pipe consumes its frames once.
+    """
     complaints: list[bytes] = []
     fed: int = 0
-    # One slot, no retry: a pipe consumes its frames once, so a session refused by an outside process fails the sequence.
     with nvenc_slot() as fds:
         process: subprocess.Popen[bytes] = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         assert process.stdin is not None and process.stderr is not None
@@ -536,19 +599,149 @@ def encode_frames_to_mp4(
             pass  # ffmpeg already died; its stderr below says why
         finally:
             # Closing flushes, so an encoder that already died would raise here and
-            # mask the RuntimeError below that carries its stderr.
+            # mask the caller's error that carries its stderr.
             with contextlib.suppress(BrokenPipeError):
                 process.stdin.close()
             returncode: int = process.wait()
             drain.join()
-    if returncode != 0:
-        stderr_text: str = b"".join(complaints).decode(errors="replace").strip()
-        raise RuntimeError(f"ffmpeg exited {returncode} while encoding {output.name} after {fed} frames:\n{stderr_text}")
+    return fed, returncode, b"".join(complaints).decode(errors="replace").strip()
 
-    written: int = mp4_frame_count(output)
-    if written != fed:
-        raise ValueError(f"{output} holds {written} samples but {fed} frames were fed; the pipe lost data")
-    return fed
+
+@dataclass(frozen=True, slots=True)
+class ClipInput:
+    """One clip in a multi-clip batch encoded through a single shared ffmpeg + NVENC session."""
+
+    frames: Iterable[bytes | memoryview]
+    """Encoded image or raw-plane iterable yielding exactly ``count`` frames."""
+    output: Path
+    """Destination mp4 path; its parent directory must exist."""
+    count: int
+    """Exact number of frames in this clip (positive)."""
+
+    def __post_init__(self) -> None:
+        if self.count <= 0:
+            raise ValueError(f"{self.output.name}: clip count must be positive, got {self.count}")
+
+
+def _batch_keyframe_expr(counts: Sequence[int], gop: int) -> str:
+    """ffmpeg ``-force_key_frames`` expression placing a keyframe at offset 0, gop, 2*gop... of every clip."""
+    if len(set(counts)) == 1:
+        return f"expr:not(mod(mod(n,{counts[0]}),{gop}))"
+    terms: list[str] = []
+    offset: int = 0
+    for count in counts:
+        terms.append(f"between(n,{offset},{offset + count - 1})*not(mod(n-{offset},{gop}))")
+        offset += count
+    return "expr:" + "+".join(terms)
+
+
+def encode_clips_to_mp4s(
+    clips: Sequence[ClipInput],
+    *,
+    source: FrameSource,
+    fps: int,
+    gop: int = 30,
+    cq: int = 32,
+    rotate_cw_quarter_turns: int = 0,
+    ffmpeg: Path | None = None,
+    filter_threads: int | None = None,
+    size: tuple[int, int] | None = None,
+) -> None:
+    """Encode multiple same-geometry clips through one ffmpeg + NVENC session, splitting at forced IDR keyframes.
+
+    Amortizes CUDA context (~204 ms) and NVENC session (~261 ms) startup across every clip in ``clips``. Each clip
+    starts on a forced IDR keyframe (``-forced-idr 1``) and keeps its own ``gop`` cadence from frame 0, so every
+    output mp4 decodes standalone with zero cross-clip reference frames and exact sample count verified.
+
+    Args:
+        clips: Sequence of clips sharing ``source``, ``size``, ``rotate_cw_quarter_turns``, ``fps``, ``gop`` and ``cq``.
+        source: Layout of every clip's frames on ``pipe:0``.
+        fps: Nominal frame rate stamped into every container.
+        gop: Per-clip keyframe interval in frames.
+        cq: NVENC constant-quality target.
+        rotate_cw_quarter_turns: Clockwise quarter turns (0 to 3).
+        ffmpeg: Binary to use; ``None`` resolves via ``resolve_ffmpeg()``.
+        filter_threads: Optional CPU filter thread cap.
+        size: Optional ``(width, height)`` GPU rescale target for JPEG frames.
+    """
+    if not clips:
+        return
+    if len(clips) == 1:
+        clip: ClipInput = clips[0]
+        fed_single: int = encode_frames_to_mp4(
+            clip.frames,
+            clip.output,
+            source=source,
+            fps=fps,
+            gop=gop,
+            cq=cq,
+            rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+            ffmpeg=ffmpeg,
+            filter_threads=filter_threads,
+            size=size,
+        )
+        if fed_single != clip.count:
+            raise ValueError(f"{clip.output.name}: yielded {fed_single} frames, expected {clip.count}")
+        return
+
+    prefix: list[str] = _pipe_encode_prefix(
+        source,
+        fps=fps,
+        gop=gop,
+        cq=cq,
+        rotate_cw_quarter_turns=rotate_cw_quarter_turns,
+        ffmpeg=ffmpeg,
+        filter_threads=filter_threads,
+        size=size,
+    )
+    counts: list[int] = [clip.count for clip in clips]
+    boundaries: list[int] = []
+    running: int = 0
+    for count in counts[:-1]:
+        running += count
+        boundaries.append(running)
+
+    with tempfile.TemporaryDirectory(prefix="seg-", dir=clips[0].output.parent) as seg_root:
+        seg_dir: Path = Path(seg_root)
+        # Segment MP4s are read locally once and unlinked, so skip the +faststart second-pass rewrite.
+        command: list[str] = [
+            *prefix,
+            "-forced-idr",
+            "1",
+            "-force_key_frames",
+            _batch_keyframe_expr(counts, gop),
+            "-f",
+            "segment",
+            "-segment_frames",
+            ",".join(str(b) for b in boundaries),
+            "-segment_format",
+            "mp4",
+            "-reset_timestamps",
+            "1",
+            str(seg_dir / "clip_%06d.mp4"),
+        ]
+
+        def checked_frames() -> Iterator[bytes | memoryview]:
+            for clip in clips:
+                fed_clip: int = 0
+                for frame in clip.frames:
+                    yield frame
+                    fed_clip += 1
+                if fed_clip != clip.count:
+                    raise ValueError(f"{clip.output.name}: yielded {fed_clip} frames, expected {clip.count}")
+
+        fed_total, returncode, stderr_text = _run_pipe_encode(command, checked_frames())
+        if returncode != 0:
+            raise RuntimeError(f"ffmpeg exited {returncode} while encoding batch of {len(clips)} clips after {fed_total} frames:\n{stderr_text}")
+
+        produced: list[Path] = sorted(seg_dir.glob("clip_*.mp4"))
+        if len(produced) != len(clips):
+            raise ValueError(f"segment encoder produced {len(produced)} clips for {len(clips)} inputs")
+        for seg_path, clip in zip(produced, clips, strict=True):
+            os.replace(seg_path, clip.output)
+            written: int = mp4_frame_count(clip.output)
+            if written != clip.count:
+                raise ValueError(f"{clip.output} holds {written} samples, expected {clip.count}")
 
 
 def read_video_start_ns(video_path: Path) -> int:

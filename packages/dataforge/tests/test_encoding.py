@@ -24,7 +24,9 @@ from PIL import Image
 from dataforge import writing
 from dataforge.logging_toolkit import log_video_stream
 from dataforge.video_encoding import (
+    ClipInput,
     FrameSource,
+    encode_clips_to_mp4s,
     encode_frames_to_mp4,
     remux_prefix,
     require_av1_nvenc,
@@ -400,3 +402,48 @@ def test_work_dir_is_private_under_the_work_root_and_removed_on_exit(tmp_path: P
         assert first.name.startswith("clips-")
         (first / "a.mp4").write_bytes(b"clip")
     assert list((tmp_path / "rrd/work").iterdir()) == []
+
+
+# ── encode_clips_to_mp4s ──────────────────────────────────────────────────
+
+
+def test_encode_clips_rejects_short_clip_iterator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from simplecv import nvenc
+
+    monkeypatch.setattr(nvenc, "NVENC_SLOT_DIR", tmp_path / "slots")
+    fake: Path = tmp_path / "ffmpeg"
+    fake.write_text('#!/bin/sh\ncase "$*" in *-encoders*) echo " V....D av1_nvenc";; *) cat >/dev/null;; esac\n')
+    fake.chmod(0o755)
+    clips: list[ClipInput] = [
+        ClipInput([b"a", b"b"], tmp_path / "c0.mp4", 2),
+        ClipInput([b"c"], tmp_path / "c1.mp4", 2),
+    ]
+    with pytest.raises(ValueError, match="yielded 1 frames, expected 2"):
+        encode_clips_to_mp4s(clips, source=FrameSource("png"), fps=FPS, gop=60, ffmpeg=fake)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("counts", [[NUM_FRAMES, NUM_FRAMES, NUM_FRAMES], [NUM_FRAMES, NUM_FRAMES - 1, NUM_FRAMES]], ids=["equal", "unequal"])
+def test_encode_clips_to_mp4s_splits_at_forced_idr_keyframes(tmp_path: Path, nvenc_ffmpeg: Path, counts: list[int]) -> None:
+    """Multiple clips encoded in one NVENC session each land in the right output, start on an IDR keyframe, keep per-clip GOPs, and decode standalone."""
+    levels: tuple[int, ...] = (32, 128, 224)
+
+    def solid_png(level: int) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(np.full((HEIGHT, WIDTH, 3), level, dtype=np.uint8)).save(buf, format="PNG")
+        return buf.getvalue()
+
+    clips: list[ClipInput] = [
+        ClipInput([solid_png(level)] * count, tmp_path / f"clip_{i}.mp4", count) for i, (count, level) in enumerate(zip(counts, levels, strict=True))
+    ]
+    encode_clips_to_mp4s(clips, source=FrameSource("png"), fps=FPS, gop=4, cq=32, ffmpeg=nvenc_ffmpeg)
+    for clip, expected_level in zip(clips, levels, strict=True):
+        assert video_stream_facts(clip.output)[:2] == ("av1", clip.count)
+        with av.open(str(clip.output)) as container:
+            keyframes: list[int] = [
+                idx for idx, pkt in enumerate(p for p in container.demux(container.streams.video[0]) if p.pts is not None) if pkt.is_keyframe
+            ]
+        assert keyframes == list(range(0, clip.count, 4))
+        with av.open(str(clip.output)) as container:
+            first_rgb: UInt8[ndarray, "h w 3"] = next(container.decode(video=0)).to_ndarray(format="rgb24")
+        assert abs(float(first_rgb.mean()) - expected_level) < 10.0
