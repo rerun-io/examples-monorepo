@@ -167,6 +167,21 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         )
         print("  convert fetches one scene bundle at a time; calibration and annotations are retained")
 
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per selected scene: every file under ``scenes/<key>/`` and its hand pose, caption and object pose; the indexes,
+        hand profiles and object meshes (``download``) come first. Convert then finds its inputs on disk (``fetch_missing``)."""
+        self.download()
+        rows: dict[str, list[transports.HfFileInfo]] = {identity.sequence_key: [] for identity, _ in self.discover()}
+        annotation: dict[str, str] = {name: key for key in rows for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))}
+        for file in transports.hf_list_files(REPO_ID, self.config.revision):
+            parts: list[str] = file.path.split("/")
+            key: str | None = "/".join(parts[1:3]) if parts[0] == "scenes" and len(parts) > 3 else annotation.get(file.path)
+            if key in rows:
+                rows[key].append(file)
+        return transports.RemoteFiles(
+            {key: transports.hf_jobs(REPO_ID, files, local_dir=self.config.root, revision=self.config.revision) for key, files in rows.items()}
+        )
+
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every scene of the indexes (``subject/scene``, grouped by subject: one person's hands and objects), sized from one Hub
         listing: its ``scenes/`` files plus its hand pose, caption and object pose; the two index parquets come from the Hub cache."""
