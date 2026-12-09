@@ -298,3 +298,15 @@ def test_closing_stream_frames_lets_go_of_the_decoder_and_a_later_read_builds_on
         gc.enable()
     assert len(frames.rgb_at([3])) == 1 and frames._decoder is not None
     frames.close()
+
+
+def test_sequence_header_reads_only_the_units_before_the_first_slice() -> None:
+    from simplecv.packet_decode import sequence_header
+
+    sps, pps = b"\x67\x42\x00\x1f\xaa", b"\x68\xce\x3c\x80"
+    slice_payload: bytes = b"\x65\x88" + b"\x11" * 100_000
+    access_unit: bytes = b"\x00\x00\x00\x01" + sps + b"\x00\x00\x00\x01" + pps + b"\x00\x00\x01" + slice_payload
+    assert sequence_header("h264", access_unit) == sps
+    assert sequence_header("h264", access_unit + b"\x00\x00\x01\x67\xff") == sps  # nothing after the slice counts
+    assert sequence_header("h264", b"\x00\x00\x01" + slice_payload) is None
+    assert sequence_header("hevc", b"\x00\x00\x01\x40\x01\x0c" + b"\x00\x00\x01\x42\x01\x01" + b"\x00\x00\x01\x26\x01" + b"\x22" * 10) == b"\x40\x01\x0c\x42\x01\x01"

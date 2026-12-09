@@ -63,9 +63,17 @@ def sequence_header(codec: CatalogCodecName, sample: EncodedSample) -> bytes | N
     types: frozenset[int] | None = SEQUENCE_NAL_TYPES.get(codec)
     if types is None:
         return None
-    shift, mask = (0, 0x1F) if codec == "h264" else (1, 0x3F)
-    units: list[bytes] = [unit.rstrip(b"\x00") for unit in bytes(sample).split(b"\x00\x00\x01")[1:] if unit]
-    return b"".join(unit for unit in units if (unit[0] >> shift) & mask in types) or None
+    shift, mask, first_vcl, last_vcl = (0, 0x1F, 1, 5) if codec == "h264" else (1, 0x3F, 0, 31)
+    view: memoryview = memoryview(sample).cast("B")
+    limit: int = 4096  # the parameter sets precede the first slice: read a prefix, widened until it holds that slice's start
+    while True:
+        units: list[bytes] = [unit for unit in view[:limit].tobytes().split(b"\x00\x00\x01")[1:] if unit]
+        kinds: list[int] = [(unit[0] >> shift) & mask for unit in units]
+        first_slice: int | None = next((index for index, kind in enumerate(kinds) if first_vcl <= kind <= last_vcl), None)
+        if first_slice is not None or limit >= len(view):
+            header: list[bytes] = [unit.rstrip(b"\x00") for unit, kind in zip(units[:first_slice], kinds, strict=False) if kind in types]
+            return b"".join(header) or None
+        limit *= 4
 
 
 class PacketWindow:
