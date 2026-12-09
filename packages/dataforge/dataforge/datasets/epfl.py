@@ -34,7 +34,7 @@ from dataforge.datasets.epfl_source import (
     read_timestamps,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.transports import FetchReport, hf_list_files
+from dataforge.transports import FetchReport, RemoteFiles, hf_jobs, hf_list_files
 
 KITCHEN_UP: tuple[float, float, float] = (-0.03, -0.81, -0.58)
 """World up in output0's camera frame. The world frame moves between sessions, but the nine
@@ -140,6 +140,17 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         print(f"epfl download: {len(keys)} sessions; {report.summary()}")
         if failures:
             raise ValueError(f"epfl download: {len(failures)} failed, rerun to retry:\n" + "\n".join(failures))
+
+    def remote_files(self) -> RemoteFiles:
+        """One row per session: its pose, label and video files, each under its local root."""
+        sessions = complete_sessions(hf_list_files(SOURCE_REPO, SOURCE_REVISION))
+        keys = list(sessions) if self.config.sequences is None else list(self.config.sequences)
+        unknown = sorted(set(keys) - set(sessions))
+        if unknown:
+            raise ValueError(f"{self.config.command}: unknown sequence(s) {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}")
+        return RemoteFiles(
+            {key: [job for file in sessions[key] for job in hf_jobs(SOURCE_REPO, [file], local_dir=self.config.local_root(file.path), revision=SOURCE_REVISION)] for key in keys}
+        )
 
     def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
         """The session's files under ``root``; videos under a separate ``--video-root``."""
