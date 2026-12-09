@@ -13,6 +13,7 @@ whether a partial resumes stay with each dataset.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import queue
@@ -1481,9 +1482,19 @@ def hf_file_info(entry: RepoFile) -> HfFileInfo:
 
 
 def hf_list_files(repo_id: str, revision: str, path_in_repo: str | None = None) -> list[HfFileInfo]:
-    """Every dataset file under ``path_in_repo`` at a pinned revision, in one recursive listing call."""
+    """Every dataset file under ``path_in_repo`` at a pinned revision, in one recursive listing call. A commit's listing never
+    changes, so this process lists it once (a tier run lists the repo to pick its rows, then again for their files)."""
+    if re.fullmatch(r"[0-9a-f]{40}", revision) is not None:
+        return list(_commit_listing(repo_id, revision, path_in_repo))
     entries = HfApi().list_repo_tree(repo_id, repo_type="dataset", revision=revision, path_in_repo=path_in_repo, recursive=True)
     return [hf_file_info(entry) for entry in entries if isinstance(entry, RepoFile)]
+
+
+@functools.cache
+def _commit_listing(repo_id: str, revision: str, path_in_repo: str | None) -> tuple[HfFileInfo, ...]:
+    """``hf_list_files`` at a commit, once per process."""
+    entries = HfApi().list_repo_tree(repo_id, repo_type="dataset", revision=revision, path_in_repo=path_in_repo, recursive=True)
+    return tuple(hf_file_info(entry) for entry in entries if isinstance(entry, RepoFile))
 
 
 def hf_lfs_files(repo_id: str, names: Sequence[str], *, revision: str, repo_type: HfRepoType = "dataset") -> list[HfFileInfo]:
@@ -1569,20 +1580,18 @@ def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str
     """The signed CDN URL a dataset file of a pinned Hub repo redirects to, and its size.
 
     A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (paced by ``HF_RESOLVES``; the CDN, which serves ranged
-    ``GET``s at about 17 MB/s per stream, has no such limit). The local Hub token, when there is one, goes with it, so a gated
-    repo the account may read signs like a public one.
+    ``GET``s at about 17 MB/s per stream, has no such limit). A ``session`` from ``_make_session`` carries the local Hub token,
+    when there is one, so a gated repo the account may read signs like a public one.
 
     Raises:
         RuntimeError: The Hub answers anything but a redirect with a size, or every attempt fails.
     """
     resolve_url: str = _hf_resolve_url(repo_id, revision, path)
     label: str = f"{repo_id}@{revision[:8]}/{path}"
-    token: str | None = get_token()
-    headers: dict[str, str] = {} if token is None else {"Authorization": f"Bearer {token}"}
     for _ in attempts_of(label, ATTEMPTS):
         HF_RESOLVES.wait()
         try:
-            response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30, headers=headers)
+            response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30)
         except requests.RequestException:
             continue
         if response.is_redirect and "Location" in response.headers:
@@ -1600,17 +1609,18 @@ HF_STREAMS: int = 32
 """Parallel range GETs for whole Hub files: 17 MB/s per CDN stream, so 32 fill a 10 GbE link with room for slow streams."""
 
 
-def hf_jobs(repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str) -> list[FetchJob]:
-    """One ``FetchJob`` per Hub file, into ``local_dir`` under its repo path. Each signs its CDN URL lazily (``hf_cdn_url``):
-    when the pool starts it, and again on HTTP 403, so a file held back by a raw budget never starts on an expired signature."""
+def hf_job(repo_id: str, path: str, dest: Path, integrity: FileIntegrity, *, revision: str) -> FetchJob:
+    """A ``FetchJob`` for one Hub file at ``dest``. It signs its CDN URL lazily (``hf_cdn_url``): when the pool starts it, and
+    again on HTTP 403, so a file held back by a raw budget never starts on an expired signature."""
     require_commit_sha(revision)
+    return FetchJob(
+        _hf_resolve_url(repo_id, revision, path), dest, integrity, resolve_url=lambda session: hf_cdn_url(session, repo_id, revision, path)[0]
+    )
 
-    def resolver(path: str) -> Callable[[requests.Session], str]:
-        return lambda session: hf_cdn_url(session, repo_id, revision, path)[0]
 
-    return [
-        FetchJob(_hf_resolve_url(repo_id, revision, file.path), local_dir / file.path, file.integrity, resolve_url=resolver(file.path)) for file in files
-    ]
+def hf_jobs(repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str) -> list[FetchJob]:
+    """One :func:`hf_job` per Hub file, into ``local_dir`` under its repo path."""
+    return [hf_job(repo_id, file.path, local_dir / file.path, file.integrity, revision=revision) for file in files]
 
 
 def hf_fetch_verified_many(

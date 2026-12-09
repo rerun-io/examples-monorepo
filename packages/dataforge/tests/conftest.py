@@ -556,3 +556,13 @@ def content_rules(view: rrb.View) -> list[str]:
         return [contents]
     assert isinstance(contents, list) and all(isinstance(rule, str) for rule in contents), f"{view.name}: contents {contents!r}"
     return [str(rule) for rule in contents]
+
+
+@pytest.fixture(autouse=True)
+def fresh_hub_listings() -> Iterator[None]:
+    """Each test lists its own (fake) Hub: ``transports`` keeps a commit's listing for the process."""
+    from dataforge import transports
+
+    transports._commit_listing.cache_clear()
+    yield
+    transports._commit_listing.cache_clear()
