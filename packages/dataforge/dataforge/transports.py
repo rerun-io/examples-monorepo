@@ -36,7 +36,7 @@ from zipfile import ZipFile, ZipInfo
 import httpx
 import requests
 import urllib3
-from huggingface_hub import HfApi, HfFileSystem, hf_hub_download, snapshot_download
+from huggingface_hub import HfApi, HfFileSystem, get_token, hf_hub_download, snapshot_download
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import RepoFile
 from requests.adapters import HTTPAdapter
@@ -1529,20 +1529,48 @@ def _hf_resolve_url(repo_id: str, revision: str, path: str) -> str:
     return f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
 
 
+class _Pacer:
+    """At most ``limit`` calls in any ``window_s``: a caller past the limit sleeps until the oldest call leaves the window."""
+
+    def __init__(self, limit: int, window_s: float) -> None:
+        self.limit: int = limit
+        self.window_s: float = window_s
+        self.calls: deque[float] = deque()
+        self.lock: threading.Lock = threading.Lock()
+
+    def wait(self) -> None:
+        with self.lock:
+            now: float = time.monotonic()
+            while self.calls and now - self.calls[0] >= self.window_s:
+                self.calls.popleft()
+            if len(self.calls) >= self.limit:
+                time.sleep(self.calls[0] + self.window_s - now)
+                self.calls.popleft()
+            self.calls.append(time.monotonic())
+
+
+HF_RESOLVES: _Pacer = _Pacer(2_700, 300.0)
+"""The Hub allows about 3,000 ``resolve`` calls per 5 min per IP; every signing in this process shares one pace below it."""
+
+
 def hf_cdn_url(session: requests.Session, repo_id: str, revision: str, path: str) -> tuple[str, int]:
     """The signed CDN URL a dataset file of a pinned Hub repo redirects to, and its size.
 
-    A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (the Hub allows about 3,000 ``resolve`` calls per 5 min per
-    IP; the CDN, which serves ranged ``GET``s at about 17 MB/s per stream, has no such limit).
+    A ``HEAD`` on the Hub's ``resolve`` URL answers 302 to the CDN (paced by ``HF_RESOLVES``; the CDN, which serves ranged
+    ``GET``s at about 17 MB/s per stream, has no such limit). The local Hub token, when there is one, goes with it, so a gated
+    repo the account may read signs like a public one.
 
     Raises:
         RuntimeError: The Hub answers anything but a redirect with a size, or every attempt fails.
     """
     resolve_url: str = _hf_resolve_url(repo_id, revision, path)
     label: str = f"{repo_id}@{revision[:8]}/{path}"
+    token: str | None = get_token()
+    headers: dict[str, str] = {} if token is None else {"Authorization": f"Bearer {token}"}
     for _ in attempts_of(label, ATTEMPTS):
+        HF_RESOLVES.wait()
         try:
-            response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30)
+            response: requests.Response = session.head(resolve_url, allow_redirects=False, timeout=30, headers=headers)
         except requests.RequestException:
             continue
         if response.is_redirect and "Location" in response.headers:

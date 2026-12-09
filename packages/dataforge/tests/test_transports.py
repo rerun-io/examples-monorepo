@@ -1,8 +1,10 @@
 import hashlib
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from conftest import serve, zip_bytes  # pyrefly: ignore[missing-import]
 from hub_fake import HubStore
 
@@ -499,3 +501,43 @@ def test_extract_zip_members_refuses_a_path_outside_the_root(tmp_path: Path, hub
     with hf_zip(transports.HfFileSystem(), HUB_REPO, HUB_REVISION, "evil.zip") as archive, pytest.raises(ValueError, match="outside"):
         extract_zip_members(archive, archive.infolist(), tmp_path / "root", FetchReport())
     assert not list(tmp_path.rglob("evil.txt"))
+
+
+def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Hub's ~3,000 resolves per 5 min: a call past the pacer's limit waits for the window; a gated repo answers only a
+    resolve that carries the account's token."""
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pacer = transports._Pacer(2, 0.3)
+    started = time.monotonic()
+    for _ in range(3):
+        pacer.wait()
+    assert time.monotonic() - started >= 0.29
+
+    class Gated(BaseHTTPRequestHandler):
+        def do_HEAD(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+            else:
+                self.send_response(302)
+                self.send_header("Location", "https://cdn.example/signed")
+                self.send_header("X-Linked-Size", "42")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Gated)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(transports, "_hf_resolve_url", lambda repo, revision, path: f"http://127.0.0.1:{server.server_port}/{path}")
+        monkeypatch.setattr(transports, "get_token", lambda: "hf_test")
+        assert transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip") == ("https://cdn.example/signed", 42)
+        monkeypatch.setattr(transports, "get_token", lambda: None)
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip")
+    finally:
+        server.shutdown()
+        server.server_close()
