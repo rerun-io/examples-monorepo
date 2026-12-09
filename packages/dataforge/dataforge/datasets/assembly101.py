@@ -1,5 +1,6 @@
 """Assembly101 download, discovery and three-layer conversion from the extracted mirror."""
 
+import re
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -60,15 +61,18 @@ class Assembly101Config(FrameLimitedConfig):
     """Official annotations directory (ends in ``annotations/``); defaults to root/official/annotations."""
 
     @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Two small nimble calibration sessions, where all 12 cameras resolve a lens, and one session that is not."""
+        return (
+            "nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458",  # a calibration session (0.59 GB, toy c10a)
+            "nusar-2021_action_both_9062-a21_9062_user_id_2021-02-09_151231",  # a calibration session (0.61 GB, toy a21)
+            "nusar-2021_action_both_9086-c10a_9086_user_id_2021-02-16_160311",  # not a calibration session: exo lenses only by matching extrinsics (0.12 GB)
+        )
+
+    @property
     def annotations(self) -> Path:
         """annotations_root, falling back to root/official/annotations (where download() puts them)."""
         return self.annotations_root or self.root / "official/annotations"
-
-    @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The two smallest sequences (0.59, 0.61 GB; toys c10a and a21) that are nimble calibration sessions themselves, so
-        all 12 cameras resolve a lens: an exo camera of any other session has intrinsics only if its fixed extrinsics match one."""
-        return ("nusar-2021_action_both_9021-c10a_9021_user_id_2021-02-23_100458", "nusar-2021_action_both_9062-a21_9062_user_id_2021-02-09_151231")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +99,10 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.HAND_POSE_LAYER, paths.ACTIONS_LAYER)
 
     optimized_layers = (paths.HAND_POSE_LAYER,)
+
+    final_per_raw = 0.74
+    """The full run of 2026-09-26 (all 354 sequences, 579.5 GB -> 426.0 GB, ``dataforge-assembly101-rrd/timing``); 0.74 again on
+    the 2026-12-01 smoke run (2 sequences)."""
 
     def __init__(self, config: Assembly101Config) -> None:
         super().__init__(config)
@@ -131,7 +139,8 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         """Each sequence's 12 videos and 5 pose members (on-disk bytes); shared files are listed by download() only."""
         index: RemoteIndex = remote_index(HfApi(), HfFileSystem())
         return [
-            RemoteSequence(key, sum(remote.integrity.size_bytes for remote in files), tuple(remote.path for remote in files))
+            # Grouped by toy (``c10a`` in ``nusar-2021_action_both_9021-c10a_9021_user_id_...``): each toy is its own assembly task.
+            RemoteSequence(key, sum(remote.integrity.size_bytes for remote in files), tuple(remote.path for remote in files), group=toy[1] if (toy := re.search(r"\d-([a-z0-9]+)_", key)) else "")
             for key, files in index.sequences.items()
         ]
 

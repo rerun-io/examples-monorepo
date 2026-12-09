@@ -126,9 +126,13 @@ class GenHumanEgoConfig(DasEgoConfig):
     """Pinned Hub commit; an override must be a full commit sha."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (92 MB) and median (1.55 GB) of the manifest's 44,632 MCAPs by ``size_bytes`` (2026-11-30)."""
-        return ("ee7adccdba994d8fbc1405d6e3f04edf", "8f10fc8c056e4616ba22d5b3caa51f75")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three small MCAPs over the firmware range; the left-root convention follows the firmware (docs/gen-humanego.md)."""
+        return (
+            "ee7adccdba994d8fbc1405d6e3f04edf",  # the smallest MCAP of the release (92 MB)
+            "000b065b417e44e2b801797e34586c62",  # firmware 2.1.19, left root as shipped; converted 2026-12-01
+            "01716efb1d4a43098fdbedc8ebd2eec6",  # firmware 2.1.26, the newest seen; converted 2026-12-01
+        )
 
 
 class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
@@ -136,6 +140,11 @@ class GenHumanEgoDataset(DasEgoDataset[GenHumanEgoConfig]):
 
     path_sources: ClassVar[tuple[str, ...]] = (VIO_RUN_SOURCE,)
     """The pose layer's VIO path (``write_trajectory``); the card excludes it."""
+
+    final_per_raw: ClassVar[float] = 0.93
+    """Measured 2026-12-01 on the smoke run (``dataforge-rrd/smoke/gen-humanego/timing/convert.jsonl``): 2 episodes,
+    1.646 GB of MCAP (92 MB and 1.55 GB, the smallest and the median of 44,632) -> 1.530 GB over the 7 convert layers
+    (0.89 and 0.93). The 2026-11-07 scratch run (4 episodes, converter 347c6208) wrote 1.7x: its depth layer was ~2.7x larger."""
 
     repo_id: ClassVar[str] = REPO_ID
     with_body: ClassVar[bool] = False

@@ -78,14 +78,18 @@ class EpflConfig(FrameLimitedConfig):
         """smpl_model_root, falling back to root/body_models (where download() puts the model)."""
         return self.smpl_model_root or self.root / "body_models"
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The three shortest sessions of three subjects (durations from the 2026-09-26 full run's ``capture_s``)."""
+        return (
+            "train/YH2040/2023_09_12_09_50_41",  # the shortest session (13.0 min, 0.70 GB), converted by the 2026-12-01 smoke run
+            "train/YH2037/2023_08_11_14_54_32",  # second shortest (15.7 min, 1.06 GB), another subject
+            "test/YH2025/2023_06_09_09_17_42",  # a test-split session (18.2 min, 1.02 GB) that also ships as a byte-identical train copy
+        )
+
     def local_root(self, repo_path: str) -> Path:
         """Directory a mirror path lives under: video_root for videos, root for everything else."""
         return (self.video_root or self.root) if repo_path.startswith(f"{VIDEO_DIR}/") else self.root
-
-    @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (0.70 GB) and median (1.87 GB) of the 51 sessions by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("train/YH2040/2023_09_12_09_50_41", "test/YH2011/2023_07_03_15_02_04")
 
 
 class EpflDataset(DataforgeDataset[EpflConfig, str]):
@@ -109,12 +113,19 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
         paths.ACTIONS_LAYER,
     )
 
-    optimized_layers = (paths.HAND_POSE_LAYER, paths.BODY_POSE_LAYER)
+    final_per_raw = 2.5
+    """2.51 on the 2026-12-01 smoke run (2 sessions, 2.57 GB raw -> 6.46 GB, ``dataforge-rrd/smoke/epfl/timing``); 2.39 on the
+    full run of 2026-09-26 (51 sessions, 100.2 GB -> 239.5 GB, ``dataforge-epfl-rrd/timing``). The 10 Hz SMPL and full-rate MANO
+    meshes outweigh the AV1 videos."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per session the pinned mirror ships complete; one Hub listing call, nothing downloaded."""
         sessions = complete_sessions(hf_list_files(SOURCE_REPO, SOURCE_REVISION))
-        return [RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files)) for key, files in sessions.items()]
+        # Grouped by subject (``<split>/<subject>/<session>``): a smoke run sees three people and kitchens' set-ups.
+        return [
+            RemoteSequence(key, sum(file.size_bytes for file in files), tuple(file.path for file in files), group=key.split("/")[1])
+            for key, files in sessions.items()
+        ]
 
     def download(self) -> None:
         """Fetch the selected sessions' files, then the SMPL model unless it is in place; never deletes a raw file.

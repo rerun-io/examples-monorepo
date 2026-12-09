@@ -15,7 +15,7 @@ from time import perf_counter
 
 from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 
-from dataforge import paths, preview
+from dataforge import paths, preview, tiers
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
@@ -32,10 +32,16 @@ class Config:
     """Dataset whose rrds get registered, into the catalog dataset ``dataforge-<name>``. ``<dataset> --sequences a b`` registers only
     the files those entries name by the generic rule (``select_recordings``: recording id, key or one part), whatever rule the
     dataset's own ``discover`` applies."""
+    tier: str = "full"
+    """smoke, small, full or ``<N>gb`` (``dataforge.tiers``): registers the tier's output root, every segment in it, into
+    ``dataforge-<name>-<tier>`` (full: ``dataforge-<name>``)."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """gRPC URL of a locally running ``rerun server`` catalog."""
     catalog_name: str | None = None
-    """Override the catalog name (default ``dataforge-<dataset name>``) without changing file identities."""
+    """Override the catalog name (default from ``--tier``) without changing file identities."""
+    blueprints: bool = True
+    """Publish the segment and card blueprints. ``--no-blueprints`` before a ``dataforge-preview`` step: a viewer keeps the card it
+    first loads, so the card is published once, by the register after the preview layer exists."""
     replace: bool = False
     """Re-register a layer the catalog already holds for a segment, instead of skipping it.
 
@@ -56,6 +62,7 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = dataset_config.setup()
     name: str = dataset_config.name
     output_root: Path = paths.output_root()
+    tiers.require_tier_root(config.tier, output_root)
     # dataforge-trail and dataforge-preview write the derived trail and preview layers
     layers: tuple[str, ...] = tuple(dict.fromkeys((*dataset.layers, TRAIL_LAYER, preview.PREVIEW_LAYER)))
     paths_by_layer: dict[str, list[Path]] = {layer: paths.layer_files(output_root / layer, name) for layer in layers}
@@ -65,7 +72,7 @@ def main(config: Config) -> None:
     if not paths_by_layer[paths.BASE_LAYER]:
         raise FileNotFoundError(f"no {paths.BASE_LAYER}-layer rrds for {name} under {output_root / paths.BASE_LAYER}")
 
-    catalog_name: str = config.catalog_name or f"dataforge-{name}"
+    catalog_name: str = config.catalog_name or tiers.catalog_name(name, config.tier)
     client: CatalogClient = CatalogClient(config.catalog_url)
     entry: DatasetEntry = client.create_dataset(catalog_name, exist_ok=True)
     on_duplicate: OnDuplicateSegmentLayer = OnDuplicateSegmentLayer.REPLACE if config.replace else OnDuplicateSegmentLayer.SKIP
@@ -75,9 +82,10 @@ def main(config: Config) -> None:
         with timer.stage(layer):
             entry.register([path.resolve().as_uri() for path in rrd_paths], layer_name=layer, on_duplicate=on_duplicate).wait()
 
-    dataset.register_assets(entry, output_root)
     started: float = perf_counter()
-    republish_blueprints(entry, dataset, catalog_name, output_root)
+    if config.blueprints:
+        dataset.register_assets(entry, output_root)
+        republish_blueprints(entry, dataset, catalog_name, output_root)
     blueprint_s: float = perf_counter() - started
     counted: str = ", ".join(f"{len(found)} {layer}" for layer, found in paths_by_layer.items() if found)
     how: str = "replacing duplicates" if config.replace else "skipping duplicates"

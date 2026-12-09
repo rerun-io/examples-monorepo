@@ -25,7 +25,7 @@ from numpy import ndarray
 
 from dataforge import blueprints, hands, paths, schema, transports, writing
 from dataforge.clocks import frame_times
-from dataforge.datasets.base import DataforgeDataset
+from dataforge.datasets.base import DataforgeDataset, RemoteSequence
 from dataforge.datasets.mamma import MammaConfig, layout, refuse_selection_without_fetch_into, scene_view, select_sequences
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_layers import (
@@ -48,7 +48,7 @@ from dataforge.datasets.mamma_layers import (
     write_visibility,
 )
 from dataforge.datasets.mamma_source import VERTICES, PersonFit, SmplxModel
-from dataforge.datasets.mamma_syn_download import MAMMASYN_REPO, MAMMASYN_REVISION, fetch_proof, verify_syn
+from dataforge.datasets.mamma_syn_download import MAMMASYN_REPO, MAMMASYN_REVISION, family_files, fetch_proof, verify_syn
 from dataforge.datasets.mamma_syn_source import (
     BEDLAM_DATASET,
     BEDLAM_NUMBERING_FPS,
@@ -560,6 +560,22 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     def raw_files(self, identity: SequenceIdentity, source: SynSequence) -> tuple[Path, ...]:
         """The sequence's shards and its metadata.json, as the Hub ships them."""
         return (*source.shards, source.metadata)
+
+    final_per_raw = 0.0104
+    """The full renders run (2,112 sequences, ``docs/mamma-syn.md`` Timing): 5.68 TB of shards became 58.8 GB of rrds (97x)."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every render sequence of the pinned Hub listing (``<dataset>/<sequence>``, its shards and ``metadata.json``), grouped by
+        dataset directory (motion source, rig spread, render batch). A directory without ``metadata.json`` or under 1 MB of
+        shards (the release's three broken ones, which discovery skips) is left out."""
+        directories: dict[str, list[HfFileInfo]] = defaultdict(list)
+        for info in family_files(transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION), "syn"):
+            directories[info.path.rsplit("/", 1)[0]].append(info)
+        return [
+            RemoteSequence(directory.split("/", 1)[1], sum(info.size_bytes for info in files), tuple(f"{SYN_DIR}/{info.path}" for info in files), group=directory.split("/")[1])
+            for directory, files in sorted(directories.items())
+            if any(info.path.endswith("/metadata.json") for info in files) and sum(info.size_bytes for info in files if info.path.endswith(".tar")) > 1_000_000
+        ]
 
     def download(self) -> None:
         syn_download(self.config, "syn", lambda: [(sequence.directory, [shard.name for shard in sequence.shards]) for _, sequence in self.discover()])

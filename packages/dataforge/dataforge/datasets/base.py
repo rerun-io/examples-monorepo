@@ -66,21 +66,14 @@ class DataforgeDatasetConfig:
         self.sequences = tuple(dict.fromkeys(self.sequences))
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The ``sequences`` entries ``dataforge-smoke`` runs: the smallest sequence and one near the median size, within about
-        5 GB of download (only the smallest when the pair is larger). Empty for a dataset whose data needs a person
-        (a licence form, signed links, a sign-in) or that has no public source. Each dataset says how it picked them."""
+    def smoke_segments(self) -> tuple[str, ...]:
+        """The 3 segments ``--tier smoke`` runs, pinned by hand per dataset (``dataforge.tiers``): cheap ones that still carry
+        the variants that break a converter. Each is a ``sequences`` entry; empty for a dataset with no fixed corpus."""
         return ()
 
-    def smoke(self) -> Self:
-        """This config narrowed to its smoke sample.
-
-        Raises:
-            ValueError: The dataset has no smoke sample.
-        """
-        if not self.smoke_sequences:
-            raise ValueError(f"{self.command} has no smoke sample: its raw data needs a person or has no public source")
-        return replace(self, sequences=self.smoke_sequences)
+    def with_sequences(self, sequences: tuple[str, ...]) -> Self:
+        """This config narrowed to ``sequences``, the keys a tier selected from ``remote_sequences`` (``dataforge.tiers``)."""
+        return replace(self, sequences=sequences)
 
     @property
     def name(self) -> str:
@@ -121,6 +114,8 @@ class RemoteSequence:
     files: tuple[str, ...]
     """Raw-root-relative paths only this sequence uses, safe to delete once it is converted; empty when the
     source packs several sequences into one archive."""
+    group: str = ""
+    """The dataset's natural group the sequence belongs to (task, scene, subject, split); tiers stratify over it."""
 
 
 ConfigT = TypeVar("ConfigT", bound=DataforgeDatasetConfig)
@@ -274,6 +269,9 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             raise ValueError(f"no writer for pending layers {rest}")
         with ExitStack() as stack:
             together({layer: stack.enter_context(self.layer_recording(identity, layer, targets[layer])) for layer in rest})
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Final layer bytes per raw byte, measured on converted data; tiers estimate a segment's output from its listed raw size."""
 
     gpu_layers: ClassVar[tuple[str, ...]] = ()
     """Layers ``dataforge-convert`` leaves to the GPU step ``dataforge-soma-x`` (its own environment)."""

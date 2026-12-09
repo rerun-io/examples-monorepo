@@ -66,7 +66,7 @@ from simplecv.rig import CameraKind
 from dataforge import aria, blueprints, paths, schema, transports, writing
 from dataforge.archives import remove_tree
 from dataforge.datasets import lamaria_source
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     FrameKind,
@@ -360,9 +360,13 @@ class LamariaConfig(DataforgeDatasetConfig):
     """Archive root; every index page and every file hangs off it."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The smallest VRS of the archive's index, 0.9 GB (2026-11-30); with the median (about 8 GB) the pair exceeds 5 GB."""
-        return ("R_01_easy",)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three VRS, 7.2 GB, one per ground-truth shape (index sizes, 2026-12-07)."""
+        return (
+            "R_01_easy",  # the smallest VRS (0.94 GB): pseudo ground truth alone
+            "R_11_5cp",  # 2.79 GB: pseudo ground truth with 5 surveyed control points
+            "sequence_1_18",  # the smallest test-split VRS (3.44 GB): no ground truth at all, so base only
+        )
 
 
 def sequence_set(sequence: str) -> LamariaSet:
@@ -665,6 +669,27 @@ class LamariaDataset(DataforgeDataset[LamariaConfig, LamariaSource]):
     """``discover()`` keeps the manifest's sequences whose name is selected; one without its ground truth on disk drops out."""
     download_selects = True
     """``download()`` resolves the selection, ``DEFAULT_SEQUENCES`` when unset."""
+
+    final_per_raw: ClassVar[float] = 0.104
+    """Measured 2026-12-07 on the 23 training sequences (``~/exoego-data/lamaria/out/timing/convert.jsonl``, 2026-10-07; the
+    2026-12-01 smoke of R_01_easy wrote the same bytes): 12.9 GB of base + gt from 124.2 GB of VRS, by the index's sizes."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every VRS both ``raw_data/<split>/`` index pages list, at the index's display size; the small files are not counted.
+
+        Grouped by capture session: the controlled set (``R_*``) is one, each ``sequence_<n>_*`` of the additional set another.
+        """
+        return [
+            RemoteSequence(
+                key=(sequence := name.removesuffix(".vrs")),
+                size_bytes=display_bytes,
+                files=(f"{split}/{sequence}/{RAW_DATA_DIR}/{name}",),
+                group="R" if sequence_set(sequence) == "controlled" else sequence.rsplit("_", 1)[0],
+            )
+            for split in SPLITS
+            for name, display_bytes in transports.http_index(f"{self.archive_url(RAW_DATA_DIR, split)}/")
+            if name.endswith(".vrs")
+        ]
 
     def raw_files(self, identity: SequenceIdentity, source: LamariaSource) -> tuple[Path, ...]:
         """The VRS only: the gt layer rebuilds from the calibration and ground-truth files in place, so they stay."""

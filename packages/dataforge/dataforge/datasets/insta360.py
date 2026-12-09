@@ -87,7 +87,7 @@ from torch import Tensor
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets import insta360_cube as cube
 from dataforge.datasets import insta360_panorama
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.insta360_blueprint import FACE_CAMS, FIRST_FACE_CAM, PANO_ENTITY, RIG, colsfm_view_rig, segment_layout, segment_walk
 from dataforge.datasets.insta360_lens_video import LENS_FPS, LENS_MAX_SIZE, BaseLensVideos, lens_pictures, read_base_lens_videos
 from dataforge.identity import SequenceIdentity
@@ -363,6 +363,15 @@ class Insta360Config(FrameLimitedConfig):
     """Where the faces are decoded and joined: ``cuda`` (NVDEC, CUDA remap, NVENC from device memory, or SVT-AV1 where NVENC
     does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three X4 Air clips from three days, 3.7 GB of .insv in all."""
+        return (
+            "VID_20261125_102732_00_015",  # 107 MB: a short single-file clip
+            "VID_20261129_090343_00_020",  # 612 MB: a mid-length clip from another day
+            "VID_20261207_152048_00_001",  # 3.0 GB: the apartment clip captured beside RoboCap Cap B session 31
+        )
+
 
 def write_sensor_metadata(recording: rr.RecordingStream, noise: insta360_io.ImuNoise) -> None:
     """The sensor_metadata layer: the device profile's IMU noise model and the zero time shift on the IMU."""
@@ -388,10 +397,29 @@ class Insta360Dataset(DataforgeDataset[Insta360Config, ClipSource]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.SENSOR_METADATA_LAYER, PANORAMA_LAYER, CUBE_LAYER, CUBE_VIEW_LAYER)
 
+
     def download(self) -> None:
         """Local device captures: check that the clip directory holds a clip."""
         if not any(self.config.root.glob("*.insv")):
             raise FileNotFoundError(f"no .insv clip in {self.config.root}: copy the camera's clips there")
+
+    final_per_raw: ClassVar[float] = 0.28
+    """Measured 2026-12-07 on the base (AV1 lenses at 1920, since 2026-11-23), the default convert's only sizeable layer: X4 Air
+    clip ``VID_20261118_073341_00_007``, 470.8 MB of base for its first 180.1 s of 1068.6 s (1.67 GB of its 9.92 GB clip),
+    0.28 (``scratch/pipelines-package/proof/local-pr1-pr8/df/timing/convert.jsonl``, 2026-11-27); the X5 clip
+    ``VID_20261113_145021_00_003`` gave 276.6 MB from 1.98 GB, 0.14 (``scratch/slam-blueprints/x5-dataforge``,
+    2026-11-30). The corpus is X4 Air clips, so the X4 Air figure. ``--panorama``, ``--cube`` and ``--cube-view`` add to it."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every discovered clip with the bytes of its ``.insv`` file(s); the clips are local and nothing is deleted after convert."""
+        rows: list[RemoteSequence] = []
+        for identity, source in self.discover():
+            lens_1: Path = source.path.with_name(source.path.name.replace("_00_", "_10_", 1))
+            files: list[Path] = [source.path, lens_1] if lens_1 != source.path and lens_1.is_file() else [source.path]
+            day: str = source.path.name.split("_")[1] if source.path.name.count("_") >= 2 else ""
+            # Group by capture day (``VID_<YYYYMMDD>_...``): one day is one outing, one place and its light.
+            rows.append(RemoteSequence(key=identity.sequence_key, size_bytes=sum(path.stat().st_size for path in files), files=(), group=day))
+        return rows
 
     def discover(self) -> list[tuple[SequenceIdentity, ClipSource]]:
         """Every ``.insv`` clip directly in the root, named by its file stem; a two-file clip (``…_00_…`` holds lens 0

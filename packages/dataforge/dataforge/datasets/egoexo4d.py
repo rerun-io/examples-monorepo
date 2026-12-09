@@ -85,6 +85,15 @@ class Egoexo4dConfig(FrameLimitedConfig):
     """Directory holding body_models/smplh/SMPLH_MALE.npz and body_models/smplx/SMPLX_NEUTRAL.npz; defaults to root."""
 
     @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three short takes from three labs and activities, by the full run's capture length (2026-10-08/09)."""
+        return (
+            "cmu_bike02_4",  # 3.7 s of Bike Repair, the docs' figure take
+            "sfu_basketball_01_32",  # 3.0 s of Basketball, another lab
+            "upenn_0720_Dance_3_10",  # UPenn's shortest (65 s): GoPros named gp01... and a head-mounted gp05 marked ego
+        )
+
+    @property
     def models(self) -> Path:
         """model_root, falling back to root."""
         return self.model_root or self.root
@@ -123,15 +132,28 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
         videos: list[ManifestPath] = [path for path in self.release.manifest("takes")[take.take_uid].paths if path.relative_path in wanted]
         return [*videos, *self.trajectory_files(take), self.vrs_file(take)]
 
+    final_per_raw: ClassVar[float] = 0.26
+    """Measured on the full run (2026-10-08/09, docs/egoexo4d.md "Timing"): 1,286 GB of layers for all 2,649 fitted takes
+    (``~/exoego-data/egoexo4d-full-out/timing/convert.jsonl``) from 4.97 TB of raw take files."""
+
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Every take with an HM fit, sized by its fit and its take files; needs the metadata and the keys."""
+        """Every take with an HM fit, sized by its fit and its take files; needs the metadata and the keys.
+
+        Grouped by activity (``parent_task_name``: cooking, bike repair, basketball, ...), the axis that changes the scene and the
+        motion most; every one of the 2,649 fitted takes names one of 8 (2026-12-07); an empty one would be its own group.
+        """
         fits: dict[str, HfFileInfo] = hm_fits()
         takes: dict[str, Take] = read_takes(self.config.root / "takes.json")
         result: list[RemoteSequence] = []
         for name in sorted(set(fits) & set(takes)):  # every exo camera's video: the localized ones are known only after a fetch
             files: list[ManifestPath] = self.take_files(takes[name], takes[name].exo_cameras)
             result.append(
-                RemoteSequence(name, fits[name].size_bytes + sum(path.size or 0 for path in files), tuple(path.relative_path for path in files))
+                RemoteSequence(
+                    name,
+                    fits[name].size_bytes + sum(path.size or 0 for path in files),
+                    tuple(path.relative_path for path in files),
+                    group=takes[name].parent_task_name or "",
+                )
             )
         return result
 

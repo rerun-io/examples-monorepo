@@ -15,7 +15,7 @@ from typing import ClassVar, TypeVar
 import rerun.blueprint as rrb
 
 from dataforge import blueprints, paths, schema, writing
-from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig
+from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.datasets.mamma_body import PosedPerson, SmplxBody, fetch_models
 from dataforge.datasets.mamma_download import fetch_sequence, verify_release
 from dataforge.datasets.mamma_layers import (
@@ -114,6 +114,43 @@ class MammaConfig(FrameLimitedConfig):
         """Identity ``dataset`` part, and the catalog dataset after the ``dataforge-`` prefix: one per family."""
         return f"{self.command}-{self.family}"
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Per family, three of its smallest sequences that differ in what they ship."""
+        smoke: dict[Family | SynFamily, tuple[str, ...]] = {
+            "eval": (
+                "singles/230929_WhiteRabbit_CatchBall_50048_1",  # Singles: 16 cameras (0.49 GB)
+                "extra/070525_BedlamLab_Eval_WarmUp_00202_1",  # Extra: the only set with markers (0.38 GB)
+                "dance/250225_WestCoastSwing_Improv22_03675_03676_1",  # Dance: 32 cameras, per-vertex visibility, two people (0.45 GB)
+            ),
+            "markerless-dance": (
+                "140725_Breakdancemarkers_Improv_2_03686_1_1_1",  # the smallest (0.29 GB), one dancer
+                "050825_WestCoastSwing_UnderArmTurn_03688_03689_1",  # a couple dance (0.36 GB)
+                "140725_Breakdancemarkers_Improv_3_03684_03686_1_2",  # two breakdancers (0.36 GB)
+            ),
+            "markerless-multiple-people": (
+                "260216_MultiMama_3_hands_stack_huddle_110001_1",  # the smallest (0.25 GB), 3 people
+                "260216_MultiMama_4_pass_clap_111010_1",  # 4 people (0.29 GB)
+                "260216_MultiMama_6_pass_clap_111111_1",  # 6 people, the most a sequence holds (0.35 GB)
+            ),
+            "markerless-iphones": (
+                "indoors/crossing_arms",  # converted by the 2026-12-01 smoke run
+                "indoors/squatting",  # small indoor one (0.30 GB)
+                "outdoors/tapping_on_shoulder",  # the smallest outdoor one (0.26 GB)
+            ),
+            "syn": (
+                "harmony4d_train_1_NC_200_00_contact/be_HsuS3iLSSWWZ_seq_000129",  # Interactions with contact labels (0.31 GB), converted 2026-12-01
+                "inter-x_train_close_1_NC_200_01_contact/be_af61iKDVT4Gi_seq_000119",  # a close couple, converted 2026-12-01
+                "interhand_2-6_NC_200_01/be_LGVHtwB-Rwek_seq_000108",  # Hands: the smallest of its dataset directory (0.96 GB)
+            ),
+            "syn-bedlam": (
+                "20221024_10_100_batch01handhair_zoom_suburb_d/seq_000000",  # the clip the download proof fetched (zoom camera)
+                "20221019_1_250_highbmihand_closeup_suburb_c/seq_000000",  # a closeup batch: shipped turned a quarter, turned back
+                "20221024_3-10_100_batch01handhair_static_highSchoolGym/seq_000000",  # static camera, 3-10 people (the smallest batch)
+            ),
+        }
+        return smoke[self.family]
+
     def setup(self) -> DataforgeDataset:
         """The MPI families' dataset, or MammaSyn's for ``syn`` and ``syn-bedlam``."""
         from dataforge.datasets.mamma_syn import MammaBedlamDataset, MammaSynDataset  # imports this module
@@ -199,6 +236,25 @@ class MammaDataset(DataforgeDataset[MammaConfig, MammaSequence]):
                 print(f"  fetched {identity.sequence_key} from the MPI server: {mismatches or 'identical to the release copy'}")
         if problems:
             raise ValueError(f"{self.config.name}: {len(problems)} problem(s) in the release, listed above")
+
+    final_per_raw = 0.35
+    """The full run of 2026-10-11 (all 251 sequences, ``docs/mamma.md`` Timing): 220 GB of release files became 77 GB of rrds.
+    Per family it spreads from 0.11 (eval, iPhones) to 0.50 (Dance) and 0.72 (multiple people)."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """The family's sequences in the release under ``root``, sized from the files on disk: the release is read in place (the
+        MPI server needs a sign-in), so its local tree is the listing. Grouped by the path above the sequence (``singles``,
+        ``indoors``), else by collection; ``files`` is empty, since the release is never deleted."""
+        found, _ = discover_sequences(self.config.root, self.family)
+        return [
+            RemoteSequence(
+                "/".join(sequence.parts),
+                sum(path.stat().st_size for path in sequence.directory.rglob("*") if path.is_file()),
+                (),
+                group="/".join(sequence.parts[:-1]) or sequence.collection,
+            )
+            for sequence in found
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, MammaSequence]]:
         found, skipped = discover_sequences(self.config.root, self.family)

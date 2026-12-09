@@ -67,10 +67,14 @@ class HocapConfig(FrameLimitedConfig):
     """``subject_<n>/<sequence>`` keys or whole ``subject_<n>`` archives to download and convert; None = every sequence."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Two sequences of the smallest subject archive, ``subject_5`` (3.43 GB plus 1.65 GB of shared archives; with the median
-        archive, ``subject_7`` at 10.3 GB, the pair exceeds 5 GB): its smallest and median sequence by zip member bytes (2026-11-30)."""
-        return ("subject_5/20231027_112303", "subject_5/20231027_113202")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three sequences of the smallest subject archive, ``subject_5`` (3.43 GB, one download for all three); every HO-Cap
+        sequence carries all seven layers (depth and masks included), so one archive covers each code path."""
+        return (
+            "subject_5/20231027_112303",  # the archive's smallest sequence, converted by the 2026-12-01 smoke run
+            "subject_5/20231027_113202",  # its median sequence, also converted then
+            "subject_5/20231027_113535",  # a third sequence of the same archive: no extra download
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,10 @@ class Archive:
 
 class HocapDataset(DataforgeDataset[HocapConfig, str]):
     """Seven layers sharing one source frame clock and recording identity."""
+
+    final_per_raw = 0.10
+    """The full local run of December 2026 (all 9 subject archives, 64 sequences, 107.6 GB of zips -> 11.1 GB over the seven
+    layers, ``/home/pablo/data/hocap/rrd/timing/convert.jsonl``; 0.099-0.110 per subject)."""
 
     trail_rigs: ClassVar[tuple[int, ...]] = (EGO_RIG,)
     """The HoloLens: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
@@ -145,6 +153,7 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
         """
         tree = HfApi().list_repo_tree(SOURCE_REPO, repo_type="dataset", revision=SOURCE_REVISION)
         subjects: list[RepoFile] = [info for info in tree if isinstance(info, RepoFile) and info.path.startswith("subject_") and info.path.endswith(".zip")]
+        # One group: every row is already a whole subject (the natural stratum), so smoke takes the three smallest subjects.
         return [RemoteSequence(info.path.removesuffix(".zip"), info.size, (info.path,)) for info in sorted(subjects, key=lambda info: int(info.path[8:-4]))]
 
     def sequence_keys(self) -> list[str]:

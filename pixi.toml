@@ -3541,11 +3541,11 @@ cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
 description = "Register every layer's rrds into a local Rerun catalog (<dataset> --sequences <key> ... for a subset)"
 
-[feature.dataforge.tasks.dataforge-smoke]
-cmd = "python tools/apps/smoke.py"
+[feature.dataforge.tasks.dataforge-tier]
+cmd = "python tools/apps/tier.py"
 cwd = "packages/dataforge"
 env = { RERUN_INSECURE_SKIP_HOST_CHECK = "1" }
-description = "Download, convert and register a dataset's smoke sample (--catalog-url <own catalog> <dataset>; set fresh DATAFORGE_RAW_ROOT and DATAFORGE_OUTPUT_ROOT)"
+description = "Download, convert and register one size tier of a dataset (--catalog-url <own catalog> --tier smoke|small|<N>gb <dataset>; DATAFORGE_OUTPUT_ROOT=.../dataforge-<tier>/<name>)"
 
 [feature.dataforge.tasks.dataforge-swap-layer]
 cmd = "python tools/apps/swap_layer.py"

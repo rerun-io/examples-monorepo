@@ -191,10 +191,12 @@ five cameras in yaw order. The table card is the whole-body one without the body
 
 ## Subset
 
-The release is 62 TB; the NAS SSD holds a subset. `--budget-tb 1.0` selects it (`das_ego.dataset.stratified_subset`):
-every one of the 236 task folders in turn, the next episode in uuid order (random hex, so a random draw), task
-order within a round fixed by a hash of the path, until the next episode would pass 1 TB. Every task gets an
-episode before any task gets a second.
+The release is 62 TB; the NAS SSD holds a subset. `--tier <N>gb` selects one by the shared tier rule
+(`dataforge.tiers`; e.g. `dataforge-convert --tier 1000gb gen-humanego`): the groups are the 236 task folders (the
+full domain path), every task in turn, the next episode by a hash of its uuid (a random draw), task order fixed by
+a hash of the path, until the next episode's estimated output (MCAP bytes x `final_per_raw`, 0.93) would pass the
+budget. Every task gets an episode before any task gets a second. The table is the 1 TB-of-MCAP sample taken this
+way before the tier rule (same strata, uuid order within a task):
 
 | | Subset | Release |
 | --- | --- | --- |
@@ -215,7 +217,7 @@ pixi run -e dataforge --frozen dataforge-download gen-humanego   # raw data: dat
 export HF_XET_CHUNK_CACHE_SIZE_BYTES=0     # no hf_xet chunk cache under ~/.cache/huggingface
 for i in 0 1 2 3 4 5 6 7; do              # one transient user unit per shard, each with MemoryMax=24G
   pixi run -e dataforge --frozen dataforge-convert gen-humanego \
-    --budget-tb 1.0 --shard-index $i --num-shards 8
+    --tier 1000gb --shard-index $i --num-shards 8
 done
 pixi run -e dataforge --frozen dataforge-register --catalog-url <catalog-url> --catalog-name dataforge-gen-humanego-subset gen-humanego
 ```

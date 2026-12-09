@@ -23,9 +23,13 @@ class GenrobotConfig(DasEgoConfig):
     """Dataset instantiated by setup."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (26 MB) and median (590 MB) of the manifest's 15,943 MCAPs by ``size_bytes`` (2026-11-30)."""
-        return ("d9b8ece34b9f4f1ead81c78bf725824c", "a51ae3bb93d24d9aa353cc20296d1c61")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three small MCAPs from different task domains (the gated repository could not be read to pick by firmware)."""
+        return (
+            "d9b8ece34b9f4f1ead81c78bf725824c",  # the smallest MCAP of the release (26 MB)
+            "980bee5b8746463284e393ba10a24d68",  # the stratified rule's first domain
+            "7662521b694a42888df3815f980b7502",  # the stratified rule's second domain
+        )
 
 
 class GenrobotDataset(DasEgoDataset[GenrobotConfig]):
@@ -33,3 +37,6 @@ class GenrobotDataset(DasEgoDataset[GenrobotConfig]):
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, POSE_LAYER, paths.ACTIONS_LAYER, paths.PROJECTIONS_LAYER, paths.HAND_MESH_LAYER)
     """Publication and loading order."""
+
+    final_per_raw: ClassVar[float] = 1.0
+    """Unmeasured: no episode has been converted (the 2026-12-01 smoke run got 403 from the gated repo); Gen-HumanEgo's 0.93 is the nearest guide."""

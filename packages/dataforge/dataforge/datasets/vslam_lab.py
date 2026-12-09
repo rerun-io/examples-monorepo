@@ -39,7 +39,7 @@ from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
 from dataforge.archives import ZipMemberReader
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.vslam_lab_source import (
     EUROC_GT_FILE,
     EUROC_GT_MEMBER,
@@ -55,6 +55,7 @@ from dataforge.datasets.vslam_lab_source import (
     read_poses,
 )
 from dataforge.euroc import nominal_fps
+from dataforge.euroc_archives import EUROC_FINAL_PER_RAW, EUROC_SEQUENCES, EUROC_SMOKE_SEGMENTS, ROOMS, room_url
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import (
     GtTrajectory,
@@ -160,6 +161,62 @@ class GroundTruth:
     when VSLAM-LAB writes ``file`` itself."""
 
 
+RGBDTUM_URL: str = "https://cvg.cit.tum.de/rgbd/dataset"
+"""TUM's server: one ``<camera>/rgbd_dataset_<sequence>.tgz`` per sequence (VSLAM-LAB's ``url_download_root``)."""
+RGBDTUM_SEQUENCES: tuple[str, ...] = (
+    "freiburg1_xyz", "freiburg1_rpy", "freiburg2_xyz", "freiburg2_rpy",
+    "freiburg1_360", "freiburg1_floor", "freiburg1_desk", "freiburg1_desk2",
+    "freiburg1_room", "freiburg2_360_hemisphere", "freiburg2_360_kidnap", "freiburg2_desk",
+    "freiburg2_large_no_loop", "freiburg2_large_with_loop", "freiburg3_long_office_household", "freiburg2_pioneer_360",
+    "freiburg2_pioneer_slam", "freiburg2_pioneer_slam2", "freiburg2_pioneer_slam3", "freiburg3_nostructure_notexture_far",
+    "freiburg3_nostructure_notexture_near_withloop", "freiburg3_nostructure_texture_far", "freiburg3_nostructure_texture_near_withloop", "freiburg3_structure_notexture_far",
+    "freiburg3_structure_notexture_near", "freiburg3_structure_texture_far", "freiburg3_structure_texture_near", "freiburg2_desk_with_person",
+    "freiburg3_sitting_static", "freiburg3_sitting_xyz", "freiburg3_sitting_halfsphere", "freiburg3_sitting_rpy",
+    "freiburg3_walking_static", "freiburg3_walking_xyz", "freiburg3_walking_halfsphere", "freiburg3_walking_rpy",
+    "freiburg1_plant", "freiburg1_teddy", "freiburg2_coke", "freiburg2_dishes",
+    "freiburg2_flowerbouquet", "freiburg2_flowerbouquet_brownbackground", "freiburg2_metallic_sphere", "freiburg2_metallic_sphere2",
+    "freiburg3_cabinet", "freiburg3_large_cabinet", "freiburg3_teddy",
+)
+"""The 47 RGB-D TUM sequences VSLAM-LAB's ``dataset_rgbdtum.yaml`` lists without ``_validation`` (those ship no ground
+truth), after the ``rgbd_dataset_`` prefix."""
+SEVEN_SCENES_URL: str = "https://download.microsoft.com/download/2/8/5/28564B23-0828-408F-8631-23B1EFF1DAC8"
+"""Microsoft's server: one ``<scene>.zip`` per scene, holding a zip per sequence (VSLAM-LAB's ``url_download_root``)."""
+SEVEN_SCENES_SEQUENCES: dict[str, tuple[int, ...]] = {
+    "chess": (1, 2, 3, 4, 5, 6),
+    "fire": (1, 2, 3, 4),
+    "heads": (1, 2),
+    "office": (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+    "pumpkin": (1, 2, 3, 6, 7, 8),
+    "redkitchen": (1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14),
+    "stairs": (1, 2, 3, 4, 5, 6),
+}
+"""The sequences VSLAM-LAB's ``dataset_7scenes.yaml`` lists, per scene."""
+KITTI_URL: str = "https://s3.eu-central-1.amazonaws.com/avg-kitti/data_odometry_gray.zip"
+"""KITTI odometry's one grayscale archive, holding all 22 sequences."""
+KITTI_SEQUENCES: tuple[str, ...] = tuple(f"{index:02d}" for index in range(11))
+"""The sequences with published poses, 00..10; 11..21 ship none, so they make no gt layer."""
+
+
+def benchmark_archives(benchmark: BenchmarkChoice) -> dict[str, list[tuple[str, str]]]:
+    """Each archive URL VSLAM-LAB fetches for ``benchmark`` → the ``(sequence directory, group)`` pairs it holds.
+
+    The group is the scene, the one thing a 3-segment sample should vary: the camera (freiburg1/2/3) on RGB-D TUM, the room on
+    EuRoC, the scene on 7-Scenes; KITTI's drives are each their own.
+    """
+    match benchmark:
+        case "rgbdtum":
+            return {f"{RGBDTUM_URL}/{name.split('_')[0]}/rgbd_dataset_{name}.tgz": [(f"rgbd_dataset_{name}", name.split("_")[0])] for name in RGBDTUM_SEQUENCES}
+        case "euroc":
+            rooms: dict[str, list[tuple[str, str]]] = {}
+            for name, room in EUROC_SEQUENCES.items():
+                rooms.setdefault(room_url(room), []).append((name, room))
+            return rooms
+        case "7scenes":
+            return {f"{SEVEN_SCENES_URL}/{scene}.zip": [(f"{scene}_seq-{index:02d}", scene) for index in indexes] for scene, indexes in SEVEN_SCENES_SEQUENCES.items()}
+        case "kitti":
+            return {KITTI_URL: [(name, name) for name in KITTI_SEQUENCES]}
+
+
 @dataclass(frozen=True, slots=True)
 class Benchmark:
     """What one VSLAM-LAB benchmark looks like, and the two claims its files do not make."""
@@ -178,6 +235,8 @@ class Benchmark:
     """The gt world's up axis; the root ``ViewCoordinates`` of every gt layer."""
     gt: GroundTruth
     """The ground truth the gt layer reads."""
+    final_per_raw: float
+    """Final layer bytes per raw archive byte, measured; ``VslamLabDataset.final_per_raw`` for this benchmark."""
 
 
 BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
@@ -192,6 +251,8 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         world_up="+z",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="motion capture (camera optical centre)"),
+        # 2026-12-07: 1.07 GB of layers from the 5.06 GB of tgz of the nine freiburg1 sequences (~/exoego-data/slam-bench, 2026-10-14).
+        final_per_raw=0.212,
     ),
     "euroc": Benchmark(
         directory="EUROC",
@@ -209,6 +270,7 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
             source="state_groundtruth_estimate0 (Vicon / Leica MS50, world_T_imu0)",
             zip_member=EUROC_GT_MEMBER,
         ),
+        final_per_raw=EUROC_FINAL_PER_RAW,
     ),
     "7scenes": Benchmark(
         directory="7SCENES",
@@ -221,6 +283,8 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         world_up="-y",
         # The body is the RGB camera itself (T_BS identity): it looks along +z, image-up is -y.
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KinectFusion camera poses (7-Scenes pose.txt)"),
+        # 2026-12-07: 1.58 GB of layers from 8.56 GB, the 18 sequences' shares of their scene zips (~/exoego-data/slam-bench-metrictrail, 2026-11-06).
+        final_per_raw=0.185,
     ),
     "kitti": Benchmark(
         directory="KITTI",
@@ -232,6 +296,8 @@ BENCHMARKS: dict[BenchmarkChoice, Benchmark] = {
         world_up="-y",
         # The body is cam0 (T_BS identity): it looks along +z, image-up is -y.
         gt=GroundTruth(file="groundtruth.csv", read=read_poses, source="KITTI odometry poses/NN.txt (cam0)"),
+        # 2026-12-07: 0.63 GB of layers from the 23.2 GB zip, sequences 00..10 (~/exoego-data/slam-bench-metrictrail, 2026-11-06).
+        final_per_raw=0.0272,
     ),
 }
 """Every benchmark this converter knows; a new one is one entry once its world up is measured."""
@@ -257,10 +323,29 @@ class VslamLabConfig(DataforgeDatasetConfig):
         return f"{self.command}-{self.benchmark}"
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """RGB-D TUM's smallest (194 MB) and median (735 MB) of the 47 sequences VSLAM-LAB lists without ``_validation``,
-        by the size of TUM's ``.tgz`` (2026-11-30); the other benchmarks have none yet."""
-        return ("rgbd_dataset_freiburg3_nostructure_notexture_far", "rgbd_dataset_freiburg1_floor") if self.benchmark == "rgbdtum" else ()
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three sequences per benchmark (archive sizes, 2026-12-07)."""
+        match self.benchmark:
+            case "rgbdtum":
+                return (
+                    "rgbd_dataset_freiburg3_nostructure_notexture_far",  # the smallest (0.19 GB), freiburg3: a textureless scene
+                    "rgbd_dataset_freiburg1_desk",  # freiburg1's smallest (0.34 GB): fast hand-held motion
+                    "rgbd_dataset_freiburg2_pioneer_360",  # freiburg2's smallest (0.66 GB): the camera on a robot base
+                )
+            case "euroc":
+                return EUROC_SMOKE_SEGMENTS
+            case "7scenes":
+                return (
+                    "stairs_seq-01",  # stairs: the smallest scene zip (1.49 GB) and repetitive texture
+                    "stairs_seq-02",  # the same zip, no extra download
+                    "heads_seq-01",  # heads: the next smallest zip (0.96 GB), a small desk scene
+                )
+            case "kitti":
+                return (
+                    "04",  # the shortest drive; KITTI ships every sequence in one 23 GB zip, so the picks cost the same
+                    "01",  # the highway: fast and few features
+                    "00",  # urban, with loop closures
+                )
 
 
 def camera_parameters(camera: CameraEntry) -> PinholeParameters:
@@ -327,6 +412,33 @@ class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):
         self.layers: tuple[str, ...] = (
             (paths.BASE_LAYER, paths.GT_LAYER, paths.SENSOR_METADATA_LAYER) if self.benchmark.has_imu else (paths.BASE_LAYER, paths.GT_LAYER)
         )
+
+    @property
+    def final_per_raw(self) -> float:  # pyrefly: ignore[bad-override]  # the base ClassVar, measured per benchmark
+        """The benchmark's ``Benchmark.final_per_raw``."""
+        return self.benchmark.final_per_raw
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence of the benchmark with the archive VSLAM-LAB fetches it from, sized by ``HEAD``.
+
+        An archive that holds several sequences (EuRoC's rooms, 7-Scenes' scenes, KITTI's one zip) counts an equal share for
+        each and lists no files of its own; RGB-D TUM's per-sequence ``.tgz`` lists the tgz and the directory it unpacks to.
+        Keys are the sequence directory names, which convert selects; VSLAM-LAB's ``download-sequence`` fetches them.
+        """
+        archives: dict[str, list[tuple[str, str]]] = benchmark_archives(self.config.benchmark)
+        listed: dict[str, int] = {room_url(room): integrity.size_bytes for room, (_, integrity) in ROOMS.items()}  # ETH's HEAD has no size
+        unlisted: list[str] = [url for url in archives if url not in listed]
+        heads: dict[str, int | None] = {url: meta.size_bytes for url, meta in zip(unlisted, transports.http_head_many(unlisted, workers=8), strict=True)}
+        sizes: list[int | None] = [listed[url] if url in listed else heads[url] for url in archives]
+        rows: list[RemoteSequence] = []
+        for (url, members), size in zip(archives.items(), sizes, strict=True):
+            if size is None:
+                raise ValueError(f"{url} announces no Content-Length")
+            single: bool = len(members) == 1
+            for key, group in members:
+                files: tuple[str, ...] = (f"{self.benchmark.directory}/{key}.tgz", f"{self.benchmark.directory}/{key}") if single else ()
+                rows.append(RemoteSequence(key=key, size_bytes=size // len(members), files=files, group=group))
+        return rows
 
     @property
     def benchmark_dir(self) -> Path:

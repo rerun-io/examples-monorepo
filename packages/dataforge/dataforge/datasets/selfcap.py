@@ -57,7 +57,7 @@ from simplecv.rerun_custom_types import CameraDistortion, PinholeWithDistortion
 
 from dataforge import paths, schema, transports, writing
 from dataforge.datasets import selfcap_blueprint
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.selfcap_blueprint import CameraPane, build_blueprint, segment_rig_kinds
 from dataforge.datasets.selfcap_raw import (
     QUEST_HAND_SIDES,
@@ -386,6 +386,15 @@ class SelfcapConfig(DataforgeDatasetConfig):
     revision: str = REVISION
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
+    @property
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three episodes of the Hub mirror (``download`` fetches it), the first, a middle and a late capture week: 0.5 GB."""
+        return (
+            "2025-11-25/ca1c402b/ep001",  # the earliest capture day (166 MB)
+            "2025-12-11/21aa7041/ep001",  # mid-December (159 MB)
+            "2026-01-05/ecfeb965/ep001",  # January, the latest phone and Quest setup (186 MB)
+        )
+
     def __post_init__(self) -> None:
         super().__post_init__()
         transports.require_commit_sha(self.revision)
@@ -600,6 +609,24 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
         sessions: list[tuple[str, Path]] = self.session_dirs()
         dates: set[str] = {date for date, _ in sessions}
         print(f"selfcap: {self.subset_root()} — {len(dates)} days, {len(sessions)} sessions, {len(self.sequences())} readable episodes")
+
+    final_per_raw: ClassVar[float] = 0.88
+    """Measured 2026-12-07: 60 random episodes of ``/mnt/nas/datasets/dataforge-selfcap-rrd/base`` (converted 2026-10),
+    10.7 GB of base against 12.2 GB of raw episode files under ``exoego-self-collected/main/cut`` (0.86-0.91 each). The
+    gt layer (Quest hands) is not in that run; it adds little."""
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every readable episode with the bytes of its folder; the corpus is local and nothing is deleted after convert."""
+        return [
+            # Group by capture day: one day is one place, one collector setup and one phone layout.
+            RemoteSequence(
+                key=identity.sequence_key,
+                size_bytes=sum((Path(folder) / name).stat().st_size for folder, _, names in os.walk(episode_dir) for name in names),
+                files=(),
+                group=identity.parts[0],
+            )
+            for identity, episode_dir in self.discover()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every readable episode with its directory; unreadable ones are dropped, not raised on."""

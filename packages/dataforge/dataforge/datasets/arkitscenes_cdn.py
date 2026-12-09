@@ -213,10 +213,14 @@ def asset_to_filename(video_id: str, asset: RawAsset, metadata: VideoMetadata) -
     raise ValueError(f"Unknown raw asset: {asset!r}")
 
 
+def asset_url(metadata: VideoMetadata, filename: str) -> str:
+    """Apple CDN URL of one capture's asset file (``filename`` from :func:`asset_to_filename`)."""
+    return f"{ARKITSCENES_URL}/raw/{metadata.fold}/{metadata.video_id}/{filename}"
+
+
 def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], root: Path) -> list[PlannedDownload]:
     """Plan the still-pending applicable assets for one sequence under the raw ``root``."""
     video_dir: Path = root / metadata.fold / metadata.video_id
-    url_prefix: str = f"{ARKITSCENES_URL}/raw/{metadata.fold}/{metadata.video_id}"
     plans: list[PlannedDownload] = []
     for asset in dict.fromkeys(assets):
         filename: str | None = asset_to_filename(metadata.video_id, asset, metadata)
@@ -227,7 +231,7 @@ def plan_video_downloads(metadata: VideoMetadata, assets: tuple[RawAsset, ...], 
         extracted_path: Path = video_dir / filename.removesuffix(".zip")
         if (is_zip and extracted_path.is_dir()) or (not is_zip and dst_path.exists()):
             continue
-        plans.append(PlannedDownload(metadata.video_id, asset, filename, f"{url_prefix}/{filename}", dst_path, is_zip))
+        plans.append(PlannedDownload(metadata.video_id, asset, filename, asset_url(metadata, filename), dst_path, is_zip))
     return plans
 
 

@@ -9,8 +9,7 @@ that need the MCAP, and deletes it again. The derived layers read only the sidec
 
 from __future__ import annotations
 
-import hashlib
-from collections import Counter, defaultdict
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -48,7 +47,7 @@ from dataforge.das_ego.source import (
     parse_hub_path,
     read_episode,
 )
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_sequences
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence, select_sequences
 from dataforge.identity import SequenceIdentity
 from dataforge.records import read_json
 from dataforge.writing import TableField, TableFields
@@ -118,35 +117,6 @@ def list_hub_episodes(repo_id: str, revision: str) -> Manifest:
     return Manifest(revision=revision, episodes=episodes)
 
 
-def stratified_subset(episodes: Sequence[HubEpisode], budget_bytes: int) -> list[HubEpisode]:
-    """A task-stratified sample that fits ``budget_bytes``: every task once before any task twice.
-
-    The task is the full domain path (four levels on Gen-HumanEgo). Each round takes the next episode, in
-    uuid order (uuids are random hex, so this is a random draw), of every task that has one left; tasks
-    within a round go in the order of a hash of their path, so no domain is favoured by its name. The
-    sample stops at the first episode that would pass the budget.
-
-    Returns:
-        The chosen episodes, in path order.
-    """
-    by_task: dict[tuple[str, ...], list[HubEpisode]] = defaultdict(list)
-    for item in sorted(episodes, key=lambda item: item.uuid):
-        by_task[item.domain].append(item)
-    order: list[tuple[str, ...]] = sorted(by_task, key=lambda task: hashlib.sha256("/".join(task).encode()).hexdigest())
-    chosen: list[HubEpisode] = []
-    total: int = 0
-    for round_index in range(max(len(items) for items in by_task.values())):
-        for task in order:
-            if round_index >= len(by_task[task]):
-                continue
-            item: HubEpisode = by_task[task][round_index]
-            if total + item.size_bytes > budget_bytes:
-                return sorted(chosen, key=lambda item: item.path)
-            chosen.append(item)
-            total += item.size_bytes
-    return sorted(chosen, key=lambda item: item.path)
-
-
 def shard(items: Sequence[T], index: int, count: int) -> list[T]:  # noqa: UP047 — beartype requires legacy generics
     """Every ``count``-th item from ``index``: ``count`` processes split a selection without overlap."""
     if not 0 <= index < count:
@@ -192,12 +162,6 @@ class DasEgoConfig(DataforgeDatasetConfig):
 
     root: Path = field(default_factory=lambda: paths.raw_root() / "genrobot")
     """Local scratch: the manifest and the MCAPs being converted. Never the NAS."""
-    extra_episodes: tuple[str, ...] | None = None
-    """Episode uuids added to the samples below (``--sequences`` instead takes only the named episodes); an empty list is refused."""
-    per_domain: int | None = None
-    """Sample this many episodes of every top-level domain, in uuid order (uuids are random hex)."""
-    budget_tb: float | None = None
-    """Sample every task in turn until the MCAPs reach this many terabytes (``stratified_subset``)."""
     shard_index: int = 0
     """Convert only this shard of the selection, so ``num_shards`` processes split it."""
     num_shards: int = 1
@@ -209,8 +173,6 @@ class DasEgoConfig(DataforgeDatasetConfig):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.extra_episodes is not None and not self.extra_episodes:
-            raise ValueError("--extra-episodes names no episode: drop it, or it would leave every episode of the release eligible")
         transports.require_commit_sha(self.revision)
         shard([], self.shard_index, self.num_shards)
 
@@ -226,7 +188,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
     """The DAS-Ego head rig: the moving rig(s) whose head trail ``dataforge-trail`` derives."""
 
     selects_in_discover = True
-    """``discover()`` narrows the sample by the generic rule before sharding, so a shard never fails on another shard's episode."""
+    """``discover()`` applies ``--sequences`` before sharding, so a shard never fails on another shard's episode."""
 
     repo_id: ClassVar[str] = REPO_ID
     """Hugging Face dataset repository."""
@@ -257,29 +219,24 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
         print(f"{self.config.command}: {len(manifest.episodes)} episodes, {total_tb:.2f} TB, {len(domains)} top-level domains")
         print("  convert fetches one MCAP at a time (the next in the background) and deletes it once its layers are published")
 
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """The pinned Hub listing (no manifest needed), one row per episode: key = uuid, group = the task (full domain path).
+
+        The task is the release's natural stratum (four domain levels on Gen-HumanEgo), the one the old ``--budget-tb``
+        sample drew from; ``files`` is the MCAP, which convert fetches and deletes itself.
+        """
+        return [
+            RemoteSequence(episode.uuid, episode.size_bytes, (episode.path,), group="/".join(episode.domain))
+            for episode in list_hub_episodes(self.repo_id, self.config.revision).episodes
+        ]
+
     def discover(self) -> list[tuple[SequenceIdentity, HubEpisode]]:
         episodes: list[HubEpisode] = self.manifest().episodes
         config: DasEgoConfig = self.config
-        chosen: list[HubEpisode] = episodes
-        if config.per_domain is not None or config.extra_episodes is not None or config.budget_tb is not None:
-            wanted: set[str] = set(config.extra_episodes or ())
-            unknown: set[str] = wanted - {episode.uuid for episode in episodes}
-            if unknown:
-                raise ValueError(f"episodes absent from {config.revision}: {sorted(unknown)}")
-            taken: Counter[str] = Counter()
-            picked: dict[str, HubEpisode] = {}
-            for episode in sorted(episodes, key=lambda episode: (episode.domain[0], episode.uuid)):
-                in_sample: bool = config.per_domain is not None and taken[episode.domain[0]] < config.per_domain
-                if in_sample or episode.uuid in wanted:
-                    taken[episode.domain[0]] += in_sample
-                    picked[episode.path] = episode
-            if config.budget_tb is not None:
-                picked.update((episode.path, episode) for episode in stratified_subset(episodes, int(config.budget_tb * 1e12)))
-            chosen = sorted(picked.values(), key=lambda episode: episode.path)
         if config.sequences is None:  # shard first: a worker builds identities for its own episodes only
-            return [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in shard(chosen, config.shard_index, config.num_shards)]
+            return [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in shard(episodes, config.shard_index, config.num_shards)]
         # Select first, so an entry another shard converts still counts as matched.
-        pairs: list[tuple[SequenceIdentity, HubEpisode]] = [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in chosen]
+        pairs: list[tuple[SequenceIdentity, HubEpisode]] = [(SequenceIdentity(config.name, (episode.uuid,)), episode) for episode in episodes]
         return shard(select_sequences(pairs, config.sequences), config.shard_index, config.num_shards)
 
     def sidecar(self, identity: SequenceIdentity) -> Path:

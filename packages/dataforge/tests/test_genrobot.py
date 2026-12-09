@@ -337,7 +337,7 @@ def write_manifest(root: Path, uuid_heads: list[str]) -> None:
     (root / MANIFEST_NAME).write_text(to_json(Manifest(revision=REVISION, episodes=episodes)))
 
 
-def test_extra_episodes_add_to_the_sample_and_sequences_take_only_these(tmp_path: Path) -> None:
+def test_sequences_take_only_the_named_episodes_across_shards(tmp_path: Path) -> None:
     from dataforge.datasets.genrobot import GenrobotConfig
 
     write_manifest(tmp_path, ["a1", "a2", "b1", "b2"])
@@ -349,25 +349,7 @@ def test_extra_episodes_add_to_the_sample_and_sequences_take_only_these(tmp_path
     def uuid(head: str) -> str:
         return head.ljust(32, "0")
 
-    assert heads(GenrobotConfig(root=tmp_path, per_domain=1)) == ["a1", "b1"]
-    assert heads(GenrobotConfig(root=tmp_path, per_domain=1, extra_episodes=(uuid("a2"),))) == ["a1", "a2", "b1"]
     assert heads(GenrobotConfig(root=tmp_path, sequences=(uuid("b2"), uuid("a1")))) == ["a1", "b2"]
     # Shards split the selection, so naming an episode another shard converts is no error.
     shards = [heads(GenrobotConfig(root=tmp_path, sequences=(uuid("b2"),), shard_index=index, num_shards=2)) for index in range(2)]
     assert shards == [["b2"], []]
-
-
-def test_a_bare_extra_episodes_flag_is_refused_before_the_manifest_is_read(tmp_path: Path) -> None:
-    # Parsed to (), it would skip the sampling branch and leave all ~16k episodes eligible for one run.
-    import tyro
-
-    from dataforge.apis import convert
-    from dataforge.datasets.genrobot import GenrobotConfig
-
-    omitted = tyro.cli(convert.Config, args=["genrobot", "--root", str(tmp_path)])
-    assert isinstance(omitted.dataset, GenrobotConfig)
-    assert omitted.dataset.extra_episodes is None
-    with pytest.raises((ValueError, SystemExit)):
-        tyro.cli(convert.Config, args=["genrobot", "--root", str(tmp_path), "--extra-episodes"], console_outputs=False)
-    with pytest.raises(ValueError, match="--extra-episodes names no episode"):
-        GenrobotConfig(root=tmp_path, extra_episodes=())

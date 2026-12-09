@@ -17,7 +17,7 @@ import pyarrow as pa
 import rerun.blueprint as rrb
 from rerun.catalog import CatalogClient, DatasetEntry
 
-from dataforge import paths, preview
+from dataforge import paths, preview, tiers
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, select_recordings
 from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
@@ -35,8 +35,10 @@ class Config:
     """Dataset whose segments get a preview; its card decides what the preview copies."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Catalog that holds the segments; only read."""
+    tier: str = "full"
+    """smoke, small, full or ``<N>gb``: the catalog dataset ``dataforge-register --tier`` named (``dataforge.tiers``)."""
     catalog_name: str | None = None
-    """Catalog dataset name; defaults to dataforge-<name>, as dataforge-register names it."""
+    """Catalog dataset name; defaults to the tier's, as dataforge-register names it."""
     force: bool = False
     """Build a new version of existing previews (``preview/v<stamp>/``; register it with ``dataforge-register --replace``)."""
     workers: int = 16
@@ -51,9 +53,10 @@ def main(config: Config) -> None:
     """
     if config.workers < 1:
         raise ValueError("workers must be at least 1")
+    tiers.require_tier_root(config.tier, paths.output_root())
     dataset_config: DataforgeDatasetConfig = config.dataset
     dataset: DataforgeDataset = dataset_config.setup()
-    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or f"dataforge-{dataset_config.name}")
+    entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or tiers.catalog_name(dataset_config.name, config.tier))
     card: rrb.Blueprint | rrb.table.TableBlueprint = published_layouts(entry, dataset)[1]
     if not isinstance(card, rrb.Blueprint):
         raise TypeError(f"{dataset_config.name} publishes its own table blueprint; a preview needs its card views")
@@ -81,7 +84,7 @@ def main(config: Config) -> None:
         except BeartypeException:
             raise
         except Exception as error:
-            print(f"preview FAIL {segment}: {' '.join(str(error).split())} ({perf_counter() - started:.0f} s)", flush=True)
+            print(f"preview FAIL {segment}: {type(error).__name__}: {' '.join(str(error).split())} ({perf_counter() - started:.0f} s)", flush=True)
             return False
         print(
             f"preview ok   {segment}: {result.camera.video}, window {result.lo_ns / 1e9:.1f}-{result.hi_ns / 1e9:.1f} s, {result.frames} frames "

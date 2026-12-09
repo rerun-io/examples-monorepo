@@ -38,14 +38,7 @@ pixi run -e dataforge --frozen dataforge-register <dataset>              # --cat
 pixi run -e dataforge --frozen dataforge-view --rr-config.headless <dataset>   # <dataset> --sequences <key>: exactly one recording
 ```
 
-To check a dataset end to end on a small sample, `dataforge-smoke` runs steps 2-4 on the dataset's `smoke_sequences`
-(its smallest sequence and one near the median size, within about 5 GB of download). Give it fresh roots and a
-catalog of its own, never the shared one:
-
-```bash
-DATAFORGE_RAW_ROOT=<fresh raw dir> DATAFORGE_OUTPUT_ROOT=<fresh rrd dir> \
-  pixi run -e dataforge --frozen dataforge-smoke --catalog-url rerun+http://127.0.0.1:<own port> <dataset>
-```
+Steps 2-4 take `--tier smoke|small|full|<N>gb` before the dataset; iterate on `smoke` ([Tiers](#tiers)).
 
 Open the catalog with `rerun rerun+http://127.0.0.1:51235`, or a web viewer
 with `?url=rerun+http://<host>:51235`. Reload the viewer after re-registering;
@@ -348,8 +341,8 @@ cleared), so the base layer is about the size of the MCAP.
 ```bash
 # rrds go to data/dataforge/rrd in the package, on local disk (DATAFORGE_OUTPUT_ROOT overrides it); copy them to shared storage afterwards
 pixi run -e dataforge --frozen dataforge-download genrobot
-pixi run -e dataforge --frozen dataforge-convert genrobot --per-domain 2   # a stratified sample; --extra-episodes <uuid> adds episodes
-pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-genrobot-sample genrobot
+pixi run -e dataforge --frozen dataforge-convert --tier small genrobot   # 100 GB of rrds, stratified over the task domains (Tiers)
+pixi run -e dataforge --frozen dataforge-register --tier small genrobot   # dataforge-genrobot-small
 ```
 
 | Layer | Contents |
@@ -373,9 +366,9 @@ The hands release of the same DAS-Ego corpus (`genrobot2025/Gen-HumanEgo`, pinne
 RAW="$HOME/datasets/gen-humanego/raw"                           # raw MCAPs: fast storage with room
 export DATAFORGE_OUTPUT_ROOT="$HOME/datasets/gen-humanego/rrd"   # pipeline output, same rule
 pixi run -e dataforge --frozen dataforge-download gen-humanego --root "$RAW"
-pixi run -e dataforge --frozen dataforge-convert gen-humanego --root "$RAW" \
-  --budget-tb 1.0 --shard-index 0 --num-shards 8   # one process per shard
-pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-gen-humanego-subset gen-humanego   # --catalog-url for a remote catalog
+pixi run -e dataforge --frozen dataforge-convert --tier 1000gb gen-humanego --root "$RAW" \
+  --shard-index 0 --num-shards 8   # one process per shard
+pixi run -e dataforge --frozen dataforge-register --tier 1000gb gen-humanego   # dataforge-gen-humanego-1000gb; --catalog-url for a remote catalog
 ```
 
 | Layer | Contents |
@@ -388,9 +381,9 @@ pixi run -e dataforge --frozen dataforge-register --catalog-name dataforge-gen-h
 | `projections` | The hands projected through each camera's double-sphere lens |
 | `hand_mesh` | MANO meshes per hand within 2 mm of the shipped bones; the left root convention is found per episode |
 
-**The subset.** The release does not fit the NAS, so `--budget-tb 1.0` takes a task-stratified sample:
-each of the 236 task folders in turn gives its next episode (uuid order, which is random) until the MCAPs reach
-1 TB. That is 838 episodes covering all 4 domains, 38 scenes, 91 categories and 236 tasks, 1 to 4 episodes per
+**The 1 TB set.** The release does not fit the NAS, so `--tier 1000gb` takes a task-stratified selection ([Tiers](#tiers)):
+each of the 236 task folders in turn gives its next episode until the estimated rrds reach 1 TB. The run of
+2026-11 used the retired `--budget-tb 1.0`, which counted MCAP bytes: 838 episodes covering all 4 domains, 38 scenes, 91 categories and 236 tasks, 1 to 4 episodes per
 task (domestic_services 633, business 166, industry 35, agriculture 4). Tasks, not episodes, are the unit of
 diversity: one task folder alone holds 11,297 episodes of the release, and an episode-proportional sample
 would be a quarter "random daily work". Each MCAP is deleted once its layers are written and checked; only the
@@ -684,6 +677,41 @@ pixi run -e dataforge --frozen dataforge-register tum-vi --root <dir>
 
 Paths in `--root` and the defaults above are relative to
 `packages/dataforge/` (the tasks run there).
+
+## Tiers
+
+Every dataset has the same three tiers, and `download`, `convert`, `register` and `ingest` take the same flag:
+
+| `--tier` | segments | output root (NAS SSD `datasets/`) | catalog dataset |
+| --- | --- | --- | --- |
+| `smoke` | the dataset's 3 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge-<name>-smoke` |
+| `small` | the smoke segments, then the stratified order up to 100 GB of final rrds | `dataforge-small/<name>` | `dataforge-<name>-small` |
+| `<N>gb` | the same rule with an N GB budget (`1000gb`: a 1 TB training set) | `dataforge-<N>gb/<name>` | `dataforge-<name>-<N>gb` |
+| `full` (default) | every segment | `dataforge-rrd/<name>` | `dataforge-<name>` |
+
+Each dataset config pins its 3 smoke segments by hand (`smoke_segments`, one reason per id): cheap ones that still carry
+the variants that break a converter, so smoke loops compare like for like and need no listing.
+
+The budget counts the **final** layer rrds, not the raw download: raw is fetched per segment and deleted after convert.
+A budget tier (`dataforge.tiers`) starts with the smoke segments, then reads the source's listing before downloading (`dataforge-download --list-remote`
+prints it), estimates each segment's final bytes as its raw bytes times the dataset's measured `final_per_raw`, and
+stratifies over the dataset's natural group (task, scene, subject, split): groups in hash order, segments in hash
+order within a group, every group once before any group twice. It is deterministic, and each tier contains the
+smaller ones. A selection estimated above 1 TB (GSI RoboCap full is ~128 TB raw) stops unless
+`--confirm-over-1tb` is given. A dataset that cannot list its source before downloading has only `--tier smoke` and `--tier full`.
+
+Iterate on the smoke tier: blueprint, download, convert, layer and preview changes each take a smoke loop of minutes.
+Use small for performance tests of the batched pipelines and full only for the real corpus.
+
+A verb refuses an output root inside another tier's folder, so tiers never mix. `dataforge-tier` runs steps 2-4 on
+one tier (default `smoke`). Keep the transient raw scratch on local disk: convert deletes it per segment, and over
+NFS that costs minutes on small-file datasets (ARKitScenes' 41,616 depth PNGs for 3 scenes):
+
+```bash
+DATAFORGE_RAW_ROOT=$HOME/data/dataforge-scratch/smoke \
+DATAFORGE_OUTPUT_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge-smoke/<name> \
+  pixi run -e dataforge --frozen dataforge-tier --catalog-url rerun+http://127.0.0.1:51235 --tier smoke <dataset>
+```
 
 ## What exists
 

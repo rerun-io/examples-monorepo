@@ -155,9 +155,14 @@ class GsiRobocapConfig(DataforgeDatasetConfig):
         return tuple(dict.fromkeys((*(self.sequences or ()), *listed)))
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Smallest (7.0 MB) and median (65 MB) of the manifest's 1,378,462 episodes by ``--list-remote`` ``size_bytes`` (2026-11-30)."""
-        return ("ep_3f53fad503ec2d1fbe05c478", "ep_b040be49e221a7dc51359fdb")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three cheap episodes, 107 MB. 150 sampled converted episodes showed no format variant (one ``view_set``, GOP 33,
+        ``frame_version`` 1, no SLAM gap; 2026-12-07), so the picks cover size and the golden test instead."""
+        return (
+            "ep_3f53fad503ec2d1fbe05c478",  # the smallest of the manifest (7.0 MB)
+            "ep_733a70f77294db6733d79ae3",  # 34.7 MB, the golden MANO-against-GSI-joints episode (tests/test_gsi_robocap_real.py)
+            "ep_b040be49e221a7dc51359fdb",  # the median size (65 MB)
+        )
 
 
 class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
@@ -248,9 +253,17 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
             pass
         print(f"{self.config.command}: {report.summary()}")
 
+    final_per_raw: ClassVar[float] = 1.06
+    """Measured 2026-12-07 on NAS ``dataforge-rrd/gsi-robocap`` (timing of 2026-11-30) against the manifest's ``rrd_bytes``:
+    the CPU layers wrote 1,010.8 GB for 11,231 episodes of 1,000.6 GB (x1.010), and ``hand_mesh`` 9.4 GB for 2,010 episodes
+    of 176.7 GB (x0.053)."""
+
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Every episode of the manifest, fetched first when it is not on disk."""
-        return [RemoteSequence(row.episode_id, row.rrd_bytes, (f"episodes/{row.episode_id}.rrd",)) for row in self.load_manifest(None).values()]
+        """Every episode of the manifest, fetched first when it is not on disk, grouped by the manifest's ``task``: free text
+        with 714,554 distinct values (2026-12-07), so a tier draws episodes across tasks instead of from one activity."""
+        return [
+            RemoteSequence(row.episode_id, row.rrd_bytes, (f"episodes/{row.episode_id}.rrd",), group=row.task) for row in self.load_manifest(None).values()
+        ]
 
     def identity(self, episode_id: str) -> SequenceIdentity:
         return SequenceIdentity(self.config.name, (episode_id,))

@@ -13,6 +13,8 @@ videos only, no calibration.*
 - One corpus is one topology family. `--corpus <corpus>` names the catalog dataset `dataforge-wildcap-<corpus>`. The default
   root is `data/raw/wildcap-<corpus>`.
 - Recording identity: `(wildcap-<corpus>, <capture-name>)`. One capture directory is one segment.
+- `--tier smoke|small|<N>gb` (`dataforge.tiers`) lists the captures with the bytes of their mp4s, one group per corpus
+  (the tree names no day or device), so smoke takes the three smallest captures. `final_per_raw` is unmeasured (1.0).
 - The converter writes the `base` layer only. Each exo video becomes a single-camera rig (`rig_00..`, in stem order).
   All ego videos go on one final rig, named `ego`, as `cam_00..` (in stem order).
 - The base layer logs no `Pinhole`, no `ViewCoordinates` and no transforms. Calibration, sync and localization are

@@ -108,10 +108,13 @@ class AriaGen2PilotConfig(FrameLimitedConfig):
     convert never need it."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """The smallest of the 12 sequences by ``--list-remote`` ``size_bytes``, 2.3 GB (2026-11-30); with the median (``eat_2``,
-        2.8 GB) the pair exceeds 5 GB."""
-        return ("cook_0",)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Three of the 12 sequences, 7.4 GB of download (sizes of ``--list-remote``, 2026-12-07)."""
+        return (
+            "cook_0",  # the smallest (2.30 GB); the simplecv parity and timing reference
+            "eat_0",  # the second smallest (2.32 GB), another activity: hands on food at the table
+            "walk_0",  # walking (2.82 GB): the only activity where the wearer moves through the room, so the trail and the world matter
+        )
 
 
 class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
@@ -134,14 +137,20 @@ class AriaGen2PilotDataset(DataforgeDataset[AriaGen2PilotConfig, Path]):
             raise FileNotFoundError(f"no {MANIFEST_FILE} in {self.config.root}; run `dataforge-download aria_gen2_pilot --url-file <URL file>` first")
         return read_json(path, Manifest)
 
+    final_per_raw: ClassVar[float] = 0.108
+    """Measured 2026-12-07 on all 12 sequences (``/mnt/nas/datasets/dataforge-aria_gen2_pilot-rrd``, written 2026-10-05):
+    3.82 GB of base + hand_pose + projections from 35.3 GB of download."""
+
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Each release sequence with the bytes ``download`` fetches for it and the files it leaves."""
+        """Each release sequence with the bytes ``download`` fetches for it and the files it leaves, grouped by activity
+        (``clean``, ``cook``, ``eat``, ``play``, ``walk``: the name before the take number)."""
         manifest: Manifest = manifest_of(read_url_file(self.config.url_file)) if self.config.url_file is not None else self.manifest()
         return [
             RemoteSequence(
                 key=name,
                 size_bytes=sum(getattr(files, kind).file_size_bytes for kind in FETCHED),
                 files=tuple(f"{name}/{relative}" for relative in FETCHED.values()),
+                group=name.rsplit("_", 1)[0],
             )
             for name, files in manifest.sequences.items()
         ]

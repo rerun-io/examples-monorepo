@@ -70,7 +70,7 @@ from simplecv.imu_calibration import ImuCalibration
 from dataforge import blueprints, paths, records, schema, transports, writing
 from dataforge.archives import group_archives, open_member_reader, remove_tree, resolve_seven_zip
 from dataforge.basalt import CalibratedCamera, FollowFrame, follow_frame, parse_calibration, parse_imu_noise
-from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig
+from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.msd_layers import (
     GT_SIDECAR_NAME,
     IMU,
@@ -184,9 +184,6 @@ FLOOR_M: float = -2.8
 The headset's median height in the *09_short_1_updown smoke segments is -1.17 (G2), -1.21 (Index) and -1.19 m (Odyssey);
 less a 1.6 m standing eye height, that is -2.8 m. An estimate: the release ships no floor."""
 
-SMOKE_SEQUENCES: dict[MsdDeviceChoice, str] = {"index": "MIO09_short_1_updown", "g2": "MGO09_short_1_updown", "odyssey": "MOO09_short_1_updown"}
-"""Each headset's smoke sequence (``MsdConfig.smoke_sequences``)."""
-
 
 @serde.serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
@@ -243,10 +240,16 @@ class MsdConfig(DataforgeDatasetConfig):
         return f"{self.command}-{self.device}"
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """One sequence of the chosen headset: its smallest archive (Index 100 MB, G2 78 MB, Odyssey+ 50 MB by the Hub listing
-        ``discover`` reads, 2026-11-30)."""
-        return (SMOKE_SEQUENCES[self.device],)
+    def smoke_segments(self) -> tuple[str, ...]:
+        """Per headset: its two shortest sequences (``*09_short_1_updown``, ``*10_short_2_panorama``) and one that stresses tracking."""
+        if self.device == "index":
+            # MIO09 0.10 GB, MIO10 0.22 GB; MIPB07, the smallest game session (4.6 GB): fast Beat Saber motion
+            return ("MIO_others/MIO09_short_1_updown", "MIO_others/MIO10_short_2_panorama", "MIPB_beat_saber/MIPB07_beatsaber_fitbeat_expertplus_2")
+        if self.device == "g2":
+            # MGO09 0.08 GB, MGO10 0.29 GB; MGO14 (2.0 GB): flickering light
+            return ("MGO_others/MGO09_short_1_updown", "MGO_others/MGO10_short_2_panorama", "MGO_others/MGO14_flickering_light")
+        # MOO09 0.05 GB, MOO10 0.09 GB; MOO14 (1.9 GB): flickering light
+        return ("MOO_others/MOO09_short_1_updown", "MOO_others/MOO10_short_2_panorama", "MOO_others/MOO14_flickering_light")
 
 
 def list_collection_files(repo_id: str, collection_path: str, revision: str) -> list[tuple[str, int]]:
@@ -342,6 +345,10 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
     download_selects = True
     """``download()`` fetches the archives of the selected sequences, every sequence of the device when unset."""
 
+    final_per_raw = 0.037
+    """G2: 0.037 over 7 sequences (27.0 GB of archives -> 0.99 GB, ``dataforge-rrd/msd-g2-*/timing`` and the 2026-12-01 smoke);
+    the smoke run's Index and Odyssey+ sequences wrote 0.032 and 0.046. The archives hold raw PNGs; the rrds AV1."""
+
     @property
     def listing_path(self) -> Path:
         """Where ``download`` writes the device's ``MsdListing``."""
@@ -372,6 +379,14 @@ class MsdDataset(DataforgeDataset[MsdConfig, MsdSource]):
                     )
                 )
         return sources
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """The device's sequences from the Hub listing, keyed ``<collection>/<sequence>`` (the sequence key ``select`` matches),
+        grouped by collection (``MIO_others``, ``MIO_tracking`` ...): the recording kind."""
+        return [
+            RemoteSequence(self.identity(source).sequence_key, source.archive_bytes, source.archive_paths, group=source.collection)
+            for source in self.list_hub()
+        ]
 
     def discover(self) -> list[tuple[SequenceIdentity, MsdSource]]:
         """Every sequence of the device, read from the listing ``download`` wrote: no network.

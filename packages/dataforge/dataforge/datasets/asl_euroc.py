@@ -24,7 +24,9 @@ from yaml import YAMLError
 
 from dataforge import paths, transports
 from dataforge.basalt import CalibratedCamera, Radtan8Intrinsics, rig_pose
-from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslLayout
+from dataforge.datasets.asl import NUM_CAMERAS, AslConfig, AslDataset, AslLayout
+from dataforge.datasets.base import RemoteSequence
+from dataforge.euroc_archives import EUROC_FINAL_PER_RAW, EUROC_SEQUENCES, EUROC_SMOKE_SEGMENTS, ROOMS, room_url
 
 GT_CSV: str = "mav0/state_groundtruth_estimate0/data.csv"
 """EuRoC's ground truth, relative to a sequence."""
@@ -156,24 +158,6 @@ def imu_calibration(sequence: Path) -> ImuCalibration:
     return BASALT_IMU
 
 
-BITSTREAMS: str = "https://www.research-collection.ethz.ch/server/api/core/bitstreams"
-"""The ETH research collection's file endpoint: ``<BITSTREAMS>/<uuid>/content``."""
-
-ROOMS: dict[str, tuple[str, transports.FileIntegrity]] = {
-    "machine_hall": ("7b2419c1-62b5-4714-b7f8-485e5fe3e5fe", transports.FileIntegrity(12_683_729_426, "md5", "363f5c2502b469cdd97ef85997714806")),
-    "vicon_room1": ("02ecda9a-298f-498b-970c-b7c44334d880", transports.FileIntegrity(6_042_263_426, "md5", "5ce06b405827e453a82523d3ca9c2fd0")),
-    "vicon_room2": ("ea12bc01-3677-4b4c-853d-87c7870b8c44", transports.FileIntegrity(6_013_384_949, "md5", "c6347f4e0476aaa9a43a919c163c49c5")),
-}
-"""EuRoC's smallest download units: one zip per room, holding a ROS bag and an ASL zip (``<room>/<seq>/<seq>.zip``) per
-sequence; bitstream uuid, size and the MD5 the collection's API lists (``<BITSTREAMS>/<uuid>``, 2026-11-30)."""
-
-EUROC_SEQUENCES: dict[str, str] = {
-    **{name: "machine_hall" for name in ("MH_01_easy", "MH_02_easy", "MH_03_medium", "MH_04_difficult", "MH_05_difficult")},
-    **{name: "vicon_room1" for name in ("V1_01_easy", "V1_02_medium", "V1_03_difficult")},
-    **{name: "vicon_room2" for name in ("V2_01_easy", "V2_02_medium", "V2_03_difficult")},
-}
-"""Every sequence and the room archive that holds it."""
-
 CONVERTED_DIRS: tuple[str, ...] = ("mav0/cam0/", "mav0/cam1/", "mav0/imu0/", "mav0/state_groundtruth_estimate0/")
 """What convert reads of a sequence's ASL zip; ``leica0``/``vicon0``, ``pointcloud0`` and ``body.yaml`` are not extracted."""
 
@@ -187,7 +171,7 @@ def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
     rooms: list[str] = sorted({EUROC_SEQUENCES[name] for name in names})
     report: transports.FetchReport = transports.FetchReport()
     jobs: list[transports.FetchJob] = [
-        transports.FetchJob(f"{BITSTREAMS}/{ROOMS[room][0]}/content", root / f"{room}.zip", ROOMS[room][1]) for room in rooms
+        transports.FetchJob(room_url(room), root / f"{room}.zip", ROOMS[room][1]) for room in rooms
     ]
     transports.fetch_verified_many(jobs, workers=len(jobs), report=report)
     extracted: transports.FetchReport = transports.FetchReport()
@@ -235,11 +219,29 @@ class EurocConfig(AslConfig):
     """Registry key and CLI subcommand."""
     layout: ClassVar[AslLayout] = EUROC
     """EuRoC's calibration, ground truth and world."""
+    _target: type = field(default_factory=lambda: EurocDataset)
+    """Dataset class instantiated by ``setup()``."""
     root: Path = field(default_factory=lambda: paths.raw_root() / "euroc")
     """The raw tree holding one directory per sequence (``MH_01_easy`` ...); only read."""
 
     @property
-    def smoke_sequences(self) -> tuple[str, ...]:
-        """Two sequences of ``vicon_room1`` (6.04 GB; ETH serves one archive per room, ``vicon_room2`` is 6.01 GB and
-        ``machine_hall`` 12.7 GB): its smallest and median sequence by the size of their ASL zips, 668 and 801 MB (2026-11-30)."""
-        return ("V1_02_medium", "V1_03_difficult")
+    def smoke_segments(self) -> tuple[str, ...]:
+        """All three sequences of ``vicon_room1``: ETH serves one archive per room, so they cost one download."""
+        return EUROC_SMOKE_SEGMENTS
+
+
+class EurocDataset(AslDataset):
+    """EuRoC: the shared ASL converter, plus the listing of ETH's room archives."""
+
+    final_per_raw: ClassVar[float] = EUROC_FINAL_PER_RAW
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence, grouped by room (machine hall, vicon room 1, vicon room 2: the scene and its ground-truth system).
+
+        ETH serves one archive per room, so each sequence counts an equal share of its room's archive and lists no files of its own.
+        """
+        rooms: list[str] = list(EUROC_SEQUENCES.values())
+        return [
+            RemoteSequence(key=name, size_bytes=ROOMS[room][1].size_bytes // rooms.count(room), files=(), group=room)
+            for name, room in EUROC_SEQUENCES.items()
+        ]
