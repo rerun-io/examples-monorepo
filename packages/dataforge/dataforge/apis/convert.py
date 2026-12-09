@@ -66,16 +66,33 @@ class RawCleanup:
             if self.root is None or not path.resolve().is_relative_to(self.root.resolve()):
                 raise ValueError(f"raw file {path} is outside the raw root {self.root}")
         self.deleted: int = 0
+        self.unlinked: set[Path] = set()
 
-    def converted(self, record: ConvertRecord) -> None:
-        """Release a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one."""
+    def converted(self, record: ConvertRecord) -> list[Path]:
+        """Unlink a sequence's raw files once it converted cleanly; a failed one keeps its own and every shared one.
+
+        Empty parent directories are deferred until :meth:`prune` (or a caller's end-of-run ``paths.remove_raw`` sweep)
+        so concurrent downloads never collide with a pruned parent directory. Returns the paths unlinked by this call.
+        """
         if record.error is not None or self.root is None:
-            return
+            return []
+        unlinked: list[Path] = []
         for path in self.files[record.recording_id]:
             self.users[path] -= 1
             if self.users[path] == 0:
-                paths.remove_raw(path, root=self.root)
+                paths.unlink_raw(path, root=self.root)
                 self.deleted += 1
+                self.unlinked.add(path)
+                unlinked.append(path)
+        return unlinked
+
+    def prune(self) -> None:
+        """Prune empty parent directories left behind by :meth:`converted`."""
+        if self.root is None:
+            return
+        for path in sorted(self.unlinked):
+            paths.remove_raw(path, root=self.root)
+        self.unlinked.clear()
 
 
 def main(config: Config) -> None:
@@ -129,6 +146,7 @@ def main(config: Config) -> None:
                 if record.error is not None:
                     print(f"FAILED {futures[future].sequence_key}: {record.error}")
                     failed.append(futures[future].sequence_key)
+        cleanup.prune()
         print(f"deleted {cleanup.deleted} raw file(s) of the converted sequences" + (" (--keep-raw)" if config.keep_raw else ""))
         if failed:
             raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")
@@ -153,6 +171,7 @@ def main(config: Config) -> None:
             if record.error is not None:
                 print(f"FAILED {identity.sequence_key}: {record.error}")
                 failed.append(identity.sequence_key)
+    cleanup.prune()
     print(f"deleted {cleanup.deleted} raw file(s) of the converted sequences" + (" (--keep-raw)" if config.keep_raw else ""))
     if failed:
         raise SystemExit(f"{len(failed)} of {len(selected)} sequence(s) failed: {', '.join(failed)}")
