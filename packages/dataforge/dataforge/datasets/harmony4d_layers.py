@@ -8,6 +8,7 @@ release frame number as ``frame_index``.
 
 from __future__ import annotations
 
+import io
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import chain
@@ -19,6 +20,7 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64, UInt32
 from numpy import ndarray
+from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Fisheye624Parameters, Intrinsics, KannalaBrandtDistortion
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
@@ -56,7 +58,7 @@ EGO_RIG_OFFSET: int = 90
 MESH_STRIDE: int = FPS // 10
 """body_mesh keeps every second 20 fps frame (10 Hz), the display rate of every dataforge body mesh (``meshes.BODY_MESH_STRIDE``)."""
 ENCODE_WORKERS: int = 4
-"""Cameras encoded at once; each decodes its JPEGs on 8 threads and holds one NVENC session."""
+"""Cameras encoded at once; each pipes its JPEG bytes to one ffmpeg that decodes on NVDEC and holds one NVENC session."""
 BODY_SOURCE: str = "release SMPL fit (neutral, 10 betas); vertices and joints as shipped"
 LAYERS: tuple[str, ...] = (paths.BASE_LAYER, paths.BODY_POSE_LAYER, paths.BODY_MESH_LAYER, paths.PROJECTIONS_LAYER)
 WORLD_FRAMES: dict[WorldSource, str] = {
@@ -129,29 +131,17 @@ def aria_camera(glasses: AriaGlasses, index: int) -> Fisheye62Parameters:
     return upright.to_fisheye62(rig_T_upright)
 
 
-def encode_job(
-    files: ZipSequenceFiles, directory: str, frames: Int64[ndarray, "t"], clip: Path, scaling: tuple[int, int], logged: Fisheye62Parameters
-) -> Callable[[], None]:
-    """Encode ``directory/NNNNN.jpg`` of ``frames`` into ``clip`` (AV1, 20 fps), decoding at ``scaling`` to the ``logged`` lens's size."""
+def encode_job(files: ZipSequenceFiles, directory: str, frames: Int64[ndarray, "t"], clip: Path, halved: int, logged: Fisheye62Parameters) -> Callable[[], None]:
+    """Encode ``directory/NNNNN.jpg`` of ``frames`` into ``clip`` (AV1, 20 fps), halved ``halved`` times to the ``logged`` lens's size."""
 
     def encode() -> None:
-        # Imported here: PyTurboJPEG is a dataforge-env dependency, and the registry imports this module everywhere.
-        from dataforge.jpeg import decode_jpeg_frames, jpeg_frame_source
-
         images: Iterator[bytes] = (files.read(f"{directory}/{frame:05d}.jpg") for frame in frames)
         first: bytes = next(images)
-        source: FrameSource = jpeg_frame_source(first, scaling_factor=scaling)
-        if (source.width, source.height) != (logged.intrinsics.width, logged.intrinsics.height):
-            raise ValueError(f"{directory}: frames decode to {source.width}x{source.height}, the logged lens is {logged.intrinsics.width}x{logged.intrinsics.height}")
-        encode_frames_to_mp4(
-            decode_jpeg_frames(chain([first], images), source=source, scaling_factor=scaling),
-            clip,
-            source=source,
-            fps=FPS,
-            gop=AV1_GOP,
-            cq=AV1_CQ,
-            filter_threads=1,
-        )
+        width, height = Image.open(io.BytesIO(first)).size  # the header only
+        size: tuple[int, int] = (logged.intrinsics.width, logged.intrinsics.height)
+        if (width >> halved, height >> halved) != size:
+            raise ValueError(f"{directory}: {width}x{height} frames halved {halved} times are not the logged lens's {size[0]}x{size[1]}")
+        encode_frames_to_mp4(chain([first], images), clip, source=FrameSource("jpeg"), fps=FPS, gop=AV1_GOP, cq=AV1_CQ, size=size)
 
     return encode
 
@@ -196,7 +186,7 @@ def write_base(
                 )
             )
             clip: Path = work / f"{camera.name}.mp4"
-            jobs.append((clip, encode_job(files, f"exo/{camera.name}/images", clock.frames, clip, (1, 1 << halvings(camera.width, camera.height)), stored)))
+            jobs.append((clip, encode_job(files, f"exo/{camera.name}/images", clock.frames, clip, halvings(camera.width, camera.height), stored)))
             slots.append((rig, 0))
         for glasses in sequence.glasses:
             rig = ego_rig(glasses)
@@ -229,7 +219,7 @@ def write_base(
                     )
                 )
                 clip = work / f"{glasses.name}-{mode}.mp4"
-                jobs.append((clip, encode_job(files, f"ego/{glasses.name}/images/{mode}", clock.frames, clip, (1, 1), stored_aria)))
+                jobs.append((clip, encode_job(files, f"ego/{glasses.name}/images/{mode}", clock.frames, clip, 0, stored_aria)))
                 slots.append((rig, index))
             log_dense_pose_track(
                 recording, schema.rig_path(rig), times_ns=clock.times_ns, frame_indices=clock.frames, transforms=glasses.world_T_rig[: len(clock.frames)]

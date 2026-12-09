@@ -1,6 +1,5 @@
 """MOV track remuxing and QuickTime timed-metadata framing."""
 
-import functools
 import struct
 import subprocess
 import time
@@ -14,7 +13,16 @@ import rerun as rr
 from jaxtyping import Float64
 from rerun.experimental import Mp4Reader
 
-from dataforge.video_encoding import AV1_GOP, _nvenc_args, require_av1_nvenc, resolve_ffmpeg, run_nvenc
+from dataforge.video_encoding import (
+    AV1_GOP,
+    CUDA_INPUT_ARGS,
+    CUDA_TRANSPOSE_FILTERS,
+    _nvenc_args,
+    ffmpeg_cuda_filters,
+    require_av1_nvenc,
+    resolve_ffmpeg,
+    run_nvenc,
+)
 
 AV1_CQ: int = 30
 """The video encode's constant quality (``-cq``), also logged as ``property:camera_source:cq``."""
@@ -121,10 +129,6 @@ class DecodeChain:
     """The ``-vf`` graph: optional leading-frame trim, rotation, then PTS rebase."""
 
 
-CUDA_ROTATIONS: dict[int, str] = {0: "", 1: "transpose_cuda=dir=cclock,", 2: "transpose_cuda=dir=reversal,", 3: "transpose_cuda=dir=clock,"}
-CUDA_INPUT_ARGS: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
-
-
 def _trim_filter(drop_leading: int) -> str:
     """Drop leading frames post-decode in presentation order, so the encoder opens the kept range on a fresh keyframe."""
     return f"select='gte(n\\,{drop_leading})'," if drop_leading else ""
@@ -138,26 +142,10 @@ def cuda_decode_chain(quarter_turns: int, drop_leading: int, cuda_filters: froze
         drop_leading: Leading frames dropped after decode.
         cuda_filters: The build's ``*_cuda`` filter names, or None without the cuda hwaccel.
     """
-    rotation: str = CUDA_ROTATIONS[quarter_turns % 4]
+    rotation: str = "".join(f"{stage}," for stage in CUDA_TRANSPOSE_FILTERS[-quarter_turns % 4])  # clockwise quarters
     if cuda_filters is None or (rotation and "transpose_cuda" not in cuda_filters):
         return None
     return DecodeChain(CUDA_INPUT_ARGS, _trim_filter(drop_leading) + rotation + "setpts=PTS-STARTPTS")
-
-
-def parse_cuda_filters(hwaccels: str, filters: str) -> frozenset[str] | None:
-    """The ``*_cuda`` filter names from ``ffmpeg -filters``, or None when ``ffmpeg -hwaccels`` has no cuda."""
-    if "cuda" not in hwaccels.split():
-        return None
-    rows: list[list[str]] = [line.split() for line in filters.splitlines()]
-    return frozenset(row[1] for row in rows if len(row) >= 3 and row[1].endswith("_cuda"))
-
-
-@functools.cache
-def ffmpeg_cuda_filters(ffmpeg_path: Path) -> frozenset[str] | None:
-    """Probe one ffmpeg build for NVDEC decode and its ``*_cuda`` filters (conda-forge linux-aarch64 has none)."""
-    hwaccels: str = subprocess.run([str(ffmpeg_path), "-hide_banner", "-hwaccels"], check=True, capture_output=True, text=True).stdout
-    filters: str = subprocess.run([str(ffmpeg_path), "-hide_banner", "-filters"], check=True, capture_output=True, text=True).stdout
-    return parse_cuda_filters(hwaccels, filters)
 
 
 def prepare_video_track(path: Path, stream_index: int, output: Path, quarter_turns: int = 0, drop_leading: int = 0) -> VideoSamples:

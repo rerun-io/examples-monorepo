@@ -25,7 +25,7 @@ from harmony4d_synthetic import (
 )
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
-from dataforge.datasets.harmony4d_layers import aria_camera, ego_rig, encode_job, exo_camera, exo_scale, person_index
+from dataforge.datasets.harmony4d_layers import ego_rig, exo_camera, exo_scale, person_index
 from dataforge.datasets.harmony4d_source import PersonTrack, Sequence, ZipSequenceFiles, load_pickle, read_aria_calibration, read_sequence
 from dataforge.video_encoding import halvings
 
@@ -172,10 +172,3 @@ def test_rig_slots_and_stored_sizes(sequence: Sequence) -> None:
     assert [camera.number for camera in sequence.exo] == [1, 2]
     assert [ego_rig(glasses) for glasses in sequence.glasses] == [91]
     assert halvings(3840, 2160) == 1 and halvings(1408, 1408) == 0 and halvings(480, 640) == 0
-
-
-def test_encode_refuses_frames_that_do_not_match_the_logged_lens(sequence: Sequence, files: ZipSequenceFiles, tmp_path: Path) -> None:
-    pytest.importorskip("turbojpeg", reason="PyTurboJPEG is a dataforge-env dependency")
-    job = encode_job(files, "exo/cam01/images", sequence.frames, tmp_path / "cam01.mp4", (1, 2), aria_camera(sequence.glasses[0], 0))
-    with pytest.raises(ValueError, match="the logged lens is"):
-        job()

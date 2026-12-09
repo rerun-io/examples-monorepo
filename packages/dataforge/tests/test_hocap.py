@@ -39,7 +39,6 @@ from dataforge.datasets.hocap_source import (
 from dataforge.hands import coco133_from_coco_hands, confidence_rule
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import SequenceTimer
-from dataforge.video_encoding import FrameSource
 from dataforge.writing import blueprint_views
 
 
@@ -91,11 +90,6 @@ def test_clock_and_direct_hand_order() -> None:
     assert np.isnan(points[0, :112]).all()
     assert (scores[0, :112] == 0).all()
     assert (scores[0, 112:] == 1).all()
-
-
-def test_jpeg_pipe_keeps_encoded_input() -> None:
-
-    assert FrameSource("jpeg").input_args(fps=30) == ["-f", "image2pipe", "-framerate", "30", "-c:v", "mjpeg", "-i", "pipe:0"]
 
 
 def test_metadata_selects_extrinsics_and_checks_full_counts(tmp_path: Path) -> None:

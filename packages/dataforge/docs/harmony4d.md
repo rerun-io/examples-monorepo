@@ -17,7 +17,7 @@ Aria RGB cameras (right); eight of the GoPros with the projected keypoints and b
   29 takes whose glasses are not placed (see Glasses below);
   `property:capture:{fps,source_revision,clock_source,world_frame,source_num_frames,source_resolution,video_source}`.
 - Camera-source metadata: GoPros `source_width/height` 3840×2160, `stored_width/height` 1920×1080 (videos above 3.2 MP are
-  stored at half size, decoded straight to it by libjpeg's DCT scaling); Aria cameras native (rgb 1408×1408, slam 640×480 in
+  stored at half size, scaled on the GPU by `scale_cuda`); Aria cameras native (rgb 1408×1408, slam 640×480 in
   device orientation) with `stream_id` 214-1 / 1201-1 / 1201-2. Every video is re-encoded (`cq` 36, `gop` 60) from the
   release's JPEG frames.
 
@@ -131,9 +131,11 @@ shipped vertices within 0.01 mm (measured 0.0007 mm).
 
 ## Timing
 
-`test/01_hugging/002_hugging` (301 frames, 15.05 s, 22 GoPros + 2 glasses), prod env: 44.7 s total, of which 38.8 s transcode
-of 28 streams, four at a time (JPEG decode, ffmpeg's range conversion and NVENC per camera; which one limits is not yet
-profiled on an idle host), 4.0 s projections; 183 MB of rrds from 1.7 GB of JPEG frames (~9×). Full-run figures: see the PR body.
+`test/01_hugging/002_hugging` (301 frames, 15.05 s, 22 GoPros + 2 glasses), RTX 5090, 2026-12-08: 10.9 s total, of which
+9.8 s transcode of 28 streams, four at a time (each an ffmpeg that decodes the JPEGs on NVDEC, scales on the GPU and encodes
+on NVENC; with the earlier CPU JPEG decode, 13.4 s and 12.3 s). Six such conversions at once take 47 s (CPU decode: 67 s):
+the six shared NVENC slots are full, and about 0.5 s of each clip's slot time is ffmpeg's CUDA and NVENC start-up.
+183 MB of rrds from 1.7 GB of JPEG frames (~9×). Full-run figures: see the PR body.
 
 ## Known gaps
 
