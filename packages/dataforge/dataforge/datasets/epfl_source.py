@@ -276,28 +276,6 @@ class PoseBatch:
     def __len__(self) -> int:
         return int(self.rgb_frameid.shape[0])
 
-    @classmethod
-    def from_rows(cls, rows: list[PoseRow]) -> "PoseBatch":
-        """Pack per-row ``PoseRow`` objects into a columnar ``PoseBatch`` (for test comparisons)."""
-        def pack(fits: list[Fit]) -> FitBatch:
-            return FitBatch(
-                poses=np.stack([fit.parameters.poses for fit in fits]),
-                Rh=np.stack([fit.parameters.Rh for fit in fits]),
-                Th=np.stack([fit.parameters.Th for fit in fits]),
-                shapes=np.stack([fit.parameters.shapes for fit in fits]),
-                l2_dist=np.array([fit.parameters.l2_dist for fit in fits], dtype=np.float64),
-            )
-
-        return cls(
-            rgb_frameid=np.array([row.rgb_frameid for row in rows], dtype=np.int64),
-            positions=np.stack([row.positions for row in rows]),
-            confidence=np.stack([row.confidence for row in rows]),
-            fits={
-                "left": pack([row.left for row in rows]),
-                "right": pack([row.right for row in rows]),
-                "body": pack([row.body for row in rows]),
-            },
-        )
 
 
 def array_cell(value: str) -> list:

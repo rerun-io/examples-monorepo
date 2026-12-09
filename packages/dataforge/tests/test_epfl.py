@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from conftest import assert_raw_root_guarded
 
-from dataforge.datasets.epfl_source import CAMERA_NAMES, read_timestamps
+from dataforge.datasets.epfl_source import CAMERA_NAMES, Fit, FitBatch, PoseBatch, PoseRow, read_timestamps
 
 
 def test_camera_order_and_device_clock(tmp_path: Path) -> None:
@@ -105,7 +105,8 @@ def test_hololens_dropout_and_frame_sequence(tmp_path: Path) -> None:
 
 
 def test_full_rational_projection_and_visibility() -> None:
-    from dataforge.datasets.epfl_layers import project_keypoints
+    from dataforge import projections
+    from dataforge.datasets.epfl_layers import exo_projection_camera
     from dataforge.datasets.epfl_source import ExoCamera
 
     camera = ExoCamera(
@@ -115,7 +116,7 @@ def test_full_rational_projection_and_visibility() -> None:
     )
     points = np.full((1, 133, 3), np.nan, dtype=np.float32)
     points[0, :3] = [[1, 0, 1], [0, 0, -1], [0, 0, 1]]
-    pixels = project_keypoints(camera, points)
+    pixels = projections.project_points(exo_projection_camera(camera), points)
     # k4=1 divides x=1 by two: ignoring the rational denominator gives 740.
     np.testing.assert_allclose(pixels[0, 0], [690, 360])
     assert np.isnan(pixels[0, 1]).all()
@@ -128,10 +129,10 @@ def test_pose_rrd_preserves_residuals_and_layer_ownership(tmp_path: Path) -> Non
 
     from dataforge import writing
     from dataforge.datasets.epfl_layers import start_parameters, write_hand_pose, write_pose
-    from dataforge.datasets.epfl_source import FITS, PoseBatch, parse_pose_row
+    from dataforge.datasets.epfl_source import FITS, parse_pose_row
 
     mano, smpl = pose_cells()
-    batch = PoseBatch.from_rows([parse_pose_row(mano, smpl)])
+    batch = pose_batch([parse_pose_row(mano, smpl)])
     times = np.array([29300000000], dtype=np.int64)
     frames = np.array([0], dtype=np.int64)
     for body in (False, True):
@@ -290,7 +291,7 @@ def test_pose_column_batches_matches_per_row_parser(tmp_path: Path) -> None:
     """Direct Arrow CSV columnar parsing agrees bit-for-bit with parse_pose_row across NaNs, rejections and errors."""
     import csv
 
-    from dataforge.datasets.epfl_source import PoseBatch, parse_pose_row, pose_column_batches
+    from dataforge.datasets.epfl_source import parse_pose_row, pose_column_batches
 
     mano0, smpl0 = pose_cells()
     mano1, smpl1 = pose_cells()
@@ -307,7 +308,7 @@ def test_pose_column_batches_matches_per_row_parser(tmp_path: Path) -> None:
             writer.writeheader()
             writer.writerows(rows)
 
-    expected = PoseBatch.from_rows([parse_pose_row(mano0, smpl0), parse_pose_row(mano1, smpl1)])
+    expected = pose_batch([parse_pose_row(mano0, smpl0), parse_pose_row(mano1, smpl1)])
     actual = next(pose_column_batches(tmp_path, 2, total=None))
     np.testing.assert_array_equal(actual.rgb_frameid, expected.rgb_frameid)
     np.testing.assert_array_equal(actual.positions, expected.positions)
@@ -402,3 +403,23 @@ def test_an_empty_rgb_frameid_is_the_named_row_error_not_a_nan(tmp_path: Path) -
             writer.writerows(rows)
     with pytest.raises(ValueError, match="invalid pose row 1: empty rgb_frameid"):
         list(pose_column_batches(tmp_path, 2, total=None))
+
+
+def pose_batch(rows: list[PoseRow]) -> PoseBatch:
+    """Pack per-row ``parse_pose_row`` results into the columnar ``PoseBatch`` the Arrow reader returns."""
+
+    def pack(fits: list[Fit]) -> FitBatch:
+        return FitBatch(
+            poses=np.stack([fit.parameters.poses for fit in fits]),
+            Rh=np.stack([fit.parameters.Rh for fit in fits]),
+            Th=np.stack([fit.parameters.Th for fit in fits]),
+            shapes=np.stack([fit.parameters.shapes for fit in fits]),
+            l2_dist=np.array([fit.parameters.l2_dist for fit in fits], dtype=np.float64),
+        )
+
+    return PoseBatch(
+        rgb_frameid=np.array([row.rgb_frameid for row in rows], dtype=np.int64),
+        positions=np.stack([row.positions for row in rows]),
+        confidence=np.stack([row.confidence for row in rows]),
+        fits={"left": pack([row.left for row in rows]), "right": pack([row.right for row in rows]), "body": pack([row.body for row in rows])},
+    )

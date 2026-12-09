@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Float32, Float64, Int64
+from jaxtyping import Float64, Int64
 from numpy import ndarray
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
 
@@ -204,11 +204,6 @@ def exo_projection_targets(cameras: dict[str, ExoCamera]) -> tuple[tuple[str, pr
         (schema.coco133_uv_projected_path(rig, 0), exo_projection_camera(cameras[name]))
         for rig, name in enumerate(EXO_CAMERAS)
     )
-
-
-def project_keypoints(camera: ExoCamera, points: Float32[ndarray, "n 133 3"]) -> Float32[ndarray, "n 133 2"]:
-    """Project through all eight coefficients; reject missing, behind and offscreen points."""
-    return projections.project_points(exo_projection_camera(camera), points)
 
 
 def write_projections(
