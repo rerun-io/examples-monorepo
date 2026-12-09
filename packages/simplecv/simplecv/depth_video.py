@@ -38,7 +38,7 @@ from rerun.experimental.video import detect_gop_start
 
 from simplecv.catalog_video import packet_views
 from simplecv.catalog_video_codec import decode_on_cpu
-from simplecv.nvenc import NVENC_PRESET, encode_raw_to_ivf, require_av1_nvenc, resolve_ffmpeg
+from simplecv.nvenc import encode_raw_to_ivf, require_av1_nvenc, resolve_ffmpeg
 
 ARCHETYPE: str = "rerun.archetypes.DepthVideoStream"
 """Archetype name of every descriptor, as the viewer extension queries it."""
@@ -54,6 +54,13 @@ DEPTH_GOP: int = 10
 """Keyframe interval of the depth videos: a seek decodes at most 10 frames."""
 DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
 """Depth frames per chunk: 20 whole GOPs (about 2 MB for HO-Cap, the size of a colour video's chunks)."""
+DEPTH_NVENC_PRESET: str = "p4"
+"""AV1 NVENC preset for 10-bit ``DepthVideoStream`` encodes.
+
+Pinned to p4 instead of RGB's p2 (``simplecv.nvenc.NVENC_PRESET``): on ARKitScenes (256x192) and HO-Cap (640x480)
+at QP 16, p2 gives no speed gain (~1,064-1,088 fps across p4/p2/p1; small depth frames are bound by pipe and ffmpeg
+overhead) while costing +3-5% size, +4-5% MAE, and +20% false-nonzero points in HO-Cap holes (11.14M vs 9.30M).
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,7 +354,7 @@ def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int = DEPTH
     chroma: bytes = (b"\x00\x02" * (height // 2 * width // 2)) * 2  # 512 = neutral 10-bit chroma, little-endian
     command: list[str] = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-color_range", "pc",
-        "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0", "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-preset", NVENC_PRESET,
+        "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0", "-pix_fmt", "p010le", "-c:v", "av1_nvenc", "-preset", DEPTH_NVENC_PRESET,
         "-g", str(gop), "-bf", "0", "-rc", "constqp", "-qp", str(qp), "-color_range", "pc", "-f", "ivf", "-y",
     ]  # fmt: skip
     return encode_raw_to_ivf(
