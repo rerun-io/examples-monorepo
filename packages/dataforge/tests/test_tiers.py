@@ -368,3 +368,26 @@ def test_a_half_failed_row_releases_its_budget_a_file_outside_the_raw_root_lands
     assert overlap.failed == ["broken"] and sorted(converted) == ["after", "outside"]
     assert not (raw / "broken").exists() or not any((raw / "broken").iterdir())  # the half-landed row left no raw file
     assert (videos / "outside/1.bin").is_file()  # outside the raw root: not the run's to delete
+
+
+def test_lazy_sizing_selects_what_eager_sizing_selects_and_sizes_only_the_rows_it_reaches() -> None:
+    from dataclasses import replace
+
+    from dataforge.datasets.base import RemoteSequence
+    from dataforge.tiers import select
+
+    eager = listing()
+    lazy = [replace(row, size_bytes=None) for row in eager]
+    sizes = {row.key: row.size_bytes for row in eager}
+    asked: list[str] = []
+
+    def size(row: RemoteSequence) -> int:
+        asked.append(row.key)
+        return sizes[row.key]
+
+    for tier, smoke in (("bench", ()), ("small", ("a3", "long1"))):
+        asked.clear()
+        picked = select(lazy, tier, 0.5, smoke, size=size)
+        assert [(row.key, row.size_bytes) for row in picked] == [(row.key, row.size_bytes) for row in select(eager, tier, 0.5, smoke)]
+        assert len(asked) <= len(picked) + 1 < len(eager)  # the picked rows and the one that stopped the walk, never the listing
+    assert all(row.size_bytes is None for row in select(lazy, "full", 0.5))  # full sizes nothing

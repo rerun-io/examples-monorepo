@@ -108,6 +108,9 @@ class ArkitscenesConfig(DataforgeDatasetConfig):
 class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
     """Converts ARKitScenes captures into a base, two video, a depth and a gt layer each."""
 
+    _asset_urls: dict[str, list[str]]
+    """Each listed capture's asset URLs, set by ``remote_sequences``; ``row_size`` ``HEAD``s them."""
+
     layers: tuple[str, ...] = (paths.BASE_LAYER, VIDEO_LAYERS[WIDE], VIDEO_LAYERS[ULTRAWIDE], paths.DEPTH_LAYER, paths.GT_LAYER)
     trail_rigs: ClassVar[tuple[int, ...]] = (0,)
     """The iPad: its head trail comes from ``dataforge-trail``."""
@@ -127,25 +130,28 @@ class ArkitscenesDataset(DataforgeDataset[ArkitscenesConfig, Path]):
     base + depth + gt, video still in base) against the ``HEAD`` sizes of their ``ASSETS``: 2.17 GB of layers from 7.58 GB."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Every capture of ``metadata.csv`` (fetched when absent) that download fetches, sized by ``HEAD`` of its ``ASSETS``.
+        """Every capture of ``metadata.csv`` (fetched when absent) that download fetches, without sizes: ``row_size`` ``HEAD``s
+        one capture's ``ASSETS`` when a tier reaches it (the whole release is about 40,000 ``HEAD`` requests, 4 min).
 
         Grouped by ``visit_id``, the venue (one room, several captures): a tier spreads over rooms, not over captures of one room.
-        Apple's CDN answers about 40,000 ``HEAD`` requests for the whole release, so a listing takes a few minutes.
         """
         metadata: dict[str, VideoMetadata] = load_metadata(fetch_metadata(self.config.root))
         captures: list[VideoMetadata] = [row for row in metadata.values() if row.video_id not in MISSING_3DOD_VIDEO_IDS]
         names: list[list[str]] = [[name for asset in ASSETS if (name := asset_to_filename(row.video_id, asset, row)) is not None] for row in captures]
-        urls: list[str] = [asset_url(row, name) for row, files in zip(captures, names, strict=True) for name in files]
-        sizes: dict[str, int | None] = {url: meta.size_bytes for url, meta in zip(urls, transports.http_head_many(urls), strict=True)}
+        self._asset_urls = {row.video_id: [asset_url(row, name) for name in files] for row, files in zip(captures, names, strict=True)}
         return [
             RemoteSequence(
                 key=row.video_id,
-                size_bytes=sum(sizes[asset_url(row, name)] or 0 for name in files),
+                size_bytes=None,
                 files=tuple(f"{row.fold}/{row.video_id}/{name.removesuffix('.zip')}" for name in files),
                 group=row.visit_id,
             )
             for row, files in zip(captures, names, strict=True)
         ]
+
+    def row_size(self, row: RemoteSequence) -> int:
+        """One capture's bytes: its assets ``HEAD``ed together."""
+        return sum(meta.size_bytes or 0 for meta in transports.http_head_many(self._asset_urls[row.key]))
 
     def planned(self) -> dict[str, list[PlannedDownload]]:
         """``metadata.csv`` (fetched when absent), then each selected capture's pending ``ASSETS`` by video id (every capture

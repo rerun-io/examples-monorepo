@@ -22,7 +22,8 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from dataforge import paths
@@ -95,6 +96,13 @@ def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def listed_size(row: RemoteSequence) -> int:
+    """``row``'s listed bytes (``DataforgeDataset.row_size`` without a dataset)."""
+    if row.size_bytes is None:
+        raise ValueError(f"{row.key} is listed without a size")
+    return row.size_bytes
+
+
 def select(
     rows: Sequence[RemoteSequence],
     tier: str,
@@ -102,12 +110,15 @@ def select(
     smoke: Sequence[str] = (),
     *,
     segments_per_row: float = 1.0,
+    size: Callable[[RemoteSequence], int] = listed_size,
 ) -> list[RemoteSequence]:
     """The rows a tier takes: ``bench`` takes the stratified order up to the first row that would pass ``BENCH_RAW_BYTES`` of
     listed raw or ``BENCH_SEGMENTS`` segments (a row is a whole archive), or the smallest row when the first already does; a budget tier takes the rows holding ``smoke``, then the stratified order up
     to the first row that would pass the budget; ``full`` takes every row.
 
     A smoke id is a row's key, or names a segment inside one (``<key>/...``, a listed archive of several segments).
+    ``size`` gives a row's bytes and is asked only for the rows the walk reaches (a lazily sized source pays for those
+    alone); each row returned carries its size. ``full`` sizes nothing.
     """
     if check_tier(tier) == "full":
         return list(rows)
@@ -116,21 +127,23 @@ def select(
     if tier == "bench":
         picked: list[RemoteSequence] = []
         for row in stratified_order(rows):
-            if sum(row.size_bytes for row in picked) + row.size_bytes > BENCH_RAW_BYTES or (len(picked) + 1) * segments_per_row > BENCH_SEGMENTS:
+            row = replace(row, size_bytes=size(row))
+            if sum(listed_size(kept) for kept in picked) + listed_size(row) > BENCH_RAW_BYTES or (len(picked) + 1) * segments_per_row > BENCH_SEGMENTS:
                 break
             picked.append(row)
-        return picked or sorted(rows, key=lambda row: (row.size_bytes, row.key))[:1]
+        return picked or sorted((replace(row, size_bytes=size(row)) for row in rows), key=lambda row: (listed_size(row), row.key))[:1]
     budget: float = (SMALL_GB if tier == "small" else float(tier.removesuffix("gb"))) * 1e9
-    chosen: list[RemoteSequence] = [row for row in rows if any(segment == row.key or segment.startswith(f"{row.key}/") for segment in smoke)]
-    total: float = sum(row.size_bytes for row in chosen) * final_per_raw
+    chosen: list[RemoteSequence] = [replace(row, size_bytes=size(row)) for row in rows if any(segment == row.key or segment.startswith(f"{row.key}/") for segment in smoke)]
+    total: float = sum(listed_size(row) for row in chosen) * final_per_raw
     keys: set[str] = {row.key for row in chosen}
     for row in stratified_order(rows):
         if row.key in keys:
             continue
-        if total + row.size_bytes * final_per_raw > budget:
+        row = replace(row, size_bytes=size(row))
+        if total + listed_size(row) * final_per_raw > budget:
             break
         chosen.append(row)
-        total += row.size_bytes * final_per_raw
+        total += listed_size(row) * final_per_raw
     return chosen
 
 
@@ -169,8 +182,8 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
             raise ValueError(f"{config.command} cannot list its source before downloading, so it has only --tier smoke and full") from None
         print(f"{config.command}: cannot list its source; no size estimate for --tier full")
         return config, []
-    picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments, segments_per_row=dataset.segments_per_row)
-    raw: int = sum(row.size_bytes for row in picked)
+    picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments, segments_per_row=dataset.segments_per_row, size=dataset.row_size)
+    raw: int = sum(row.size_bytes or 0 for row in picked)  # full of a lazily sized source: unknown, so no estimate
     final: float = raw * dataset.final_per_raw
     print(f"{config.command} --tier {tier}: {len(picked)} of {len(rows)} listed segments, {raw / 1e9:.1f} GB raw, ~{final / 1e9:.1f} GB final (x{dataset.final_per_raw:g})")
     if final > CONFIRM_GB * 1e9 and not confirm:
