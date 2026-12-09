@@ -21,7 +21,15 @@ from dataforge.datasets.epfl_download import (
     fetch,
     session_files,
 )
-from dataforge.datasets.epfl_layers import start_parameters, write_actions, write_base, write_hand_pose, write_pose, write_projections
+from dataforge.datasets.epfl_layers import (
+    exo_projection_targets,
+    start_parameters,
+    write_actions,
+    write_base,
+    write_hand_pose,
+    write_pose,
+    write_projections,
+)
 from dataforge.datasets.epfl_source import (
     EGO_RIG,
     EXO_CAMERAS,
@@ -29,7 +37,7 @@ from dataforge.datasets.epfl_source import (
     FITS,
     SOURCE_REVISION,
     FitSpec,
-    pose_batches,
+    pose_column_batches,
     read_cameras,
     read_timestamps,
 )
@@ -205,8 +213,8 @@ class EpflDataset(DataforgeDataset[EpflConfig, str]):
                         start_parameters(recording, layer_specs[layer])
                         layer_writers[layer] = partial(write_hand_pose if layer == paths.HAND_POSE_LAYER else write_pose, recording, specs=layer_specs[layer])
                     case _:
-                        layer_writers[layer] = partial(write_projections, recording, cameras)
-            batches = iter(pose_batches(pose / "pose_3d", len(times), total=source_count))
+                        layer_writers[layer] = partial(write_projections, recording, exo_projection_targets(cameras))
+            batches = iter(pose_column_batches(pose / "pose_3d", len(times), total=source_count))
             start: int = 0
             while True:
                 with self.timer.stage("fetch:poses"):
