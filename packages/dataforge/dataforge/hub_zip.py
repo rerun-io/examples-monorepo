@@ -19,13 +19,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, cast
-from urllib.parse import urljoin
 from zipfile import ZipFile, ZipInfo
 
 import requests
 
 from dataforge import transports
-from dataforge.transports import ATTEMPTS, STAGING_DIR, FetchReport, FileIntegrity, attempts_of, extract_zip_members, matches_file
+from dataforge.transports import ATTEMPTS, STAGING_DIR, FetchReport, FileIntegrity, attempts_of, extract_zip_members, hf_cdn_url, matches_file
 
 STREAMS: int = 32
 """Parallel range GETs across every zip of one call. A trajectory's members are interleaved with other trajectories', so
@@ -88,7 +87,9 @@ class HubZip:
         """The calling thread's session: ``requests.Session`` is not safe to share between threads."""
         self.label: str = f"{repo_id}@{revision[:8]}/{path}"
         """Names the zip in errors and retry lines; the signed URL stays out of logs."""
-        self.resolve_url: str = f"https://huggingface.co/datasets/{repo_id}/resolve/{revision}/{path}"
+        self.repo_id: str = repo_id
+        self.revision: str = revision
+        self.path: str = path
         self.lock: threading.Lock = threading.Lock()
         self.url, self.size = self.resolve()
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -102,18 +103,7 @@ class HubZip:
 
     def resolve(self) -> tuple[str, int]:
         """The CDN URL the Hub redirects to, and the zip's size."""
-        for _ in attempts_of(self.label, ATTEMPTS):
-            try:
-                response: requests.Response = self.session_of().head(self.resolve_url, allow_redirects=False, timeout=30)
-            except requests.RequestException:
-                continue
-            if response.is_redirect and "Location" in response.headers:
-                size: str | None = response.headers.get("X-Linked-Size") or response.headers.get("Content-Length")
-                if size is not None:
-                    return urljoin(self.resolve_url, response.headers["Location"]), int(size)
-            if response.status_code < 500 and response.status_code != 429:
-                raise RuntimeError(f"{self.label}: resolve answered HTTP {response.status_code}, not a redirect to the CDN")
-        raise RuntimeError(f"{self.label}: {ATTEMPTS} resolve attempts failed")
+        return hf_cdn_url(self.session_of(), self.repo_id, self.revision, self.path)
 
     def get(self, span: Span) -> bytes:
         """The bytes of ``span``, resolving the zip again when the CDN refuses an expired signature.

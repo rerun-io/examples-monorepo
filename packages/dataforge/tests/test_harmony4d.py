@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from conftest import column_rows, content_rules, raw_asset, read_back, read_chunks, recording_properties, static_values
+from conftest import column_rows, content_rules, raw_asset, read_back, read_chunks, recording_properties, serve, static_values
 from harmony4d_synthetic import FRAMES, write_sequence
 from hub_fake import HubStore
 
@@ -92,14 +92,21 @@ def test_remote_sequences_are_the_release_zips(monkeypatch: pytest.MonkeyPatch) 
 
 def test_download_fetches_the_selected_zip_and_the_smpl_model_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     hub = harmony_hub(monkeypatch)
-    dataset = Harmony4dConfig(root=tmp_path / "raw", sequences=("test/01_hugging",)).setup()
-    dataset.download()
-    assert (tmp_path / "raw/test/01_hugging.zip").read_bytes() == b"bytes of test/01_hugging.zip"
-    assert not (tmp_path / "raw/train").exists()
-    assert (tmp_path / "raw/body_models/smpl/SMPL_NEUTRAL.pkl").read_bytes() == b"smpl"
-    fetched = [call for call in hub.calls if call.kind == "fetch"]
-    dataset.download()
-    assert [call for call in hub.calls if call.kind == "fetch"] == fetched  # complete files are not fetched again
+    zips: dict[str, bytes] = {f"/{path}": data for (repo, path), data in hub.files.items() if repo == SOURCE_REPO and path.endswith(".zip")}
+    with serve(zips) as cdn:
+        # The zips come as ranges from the CDN the Hub redirects to; the listing and the SMPL model stay on the fake Hub.
+        monkeypatch.setattr(transports, "hf_cdn_url", lambda _session, _repo, _revision, path: (f"{cdn.base_url}/{path}", len(zips[f"/{path}"])))
+        dataset = Harmony4dConfig(root=tmp_path / "raw", sequences=("test/01_hugging",)).setup()
+        dataset.download()
+        assert (tmp_path / "raw/test/01_hugging.zip").read_bytes() == b"bytes of test/01_hugging.zip"
+        assert not (tmp_path / "raw/train").exists()
+        assert (tmp_path / "raw/body_models/smpl/SMPL_NEUTRAL.pkl").read_bytes() == b"smpl"
+        gets = [request for request in cdn.served if request.method == "GET"]
+        assert {request.path for request in gets} == {"/test/01_hugging.zip"}
+        fetched = [call for call in hub.calls if call.kind == "fetch"]
+        dataset.download()
+        assert [request for request in cdn.served if request.method == "GET"] == gets  # complete files are not fetched again
+        assert [call for call in hub.calls if call.kind == "fetch"] == fetched
     with pytest.raises(ValueError, match="no archive"):
         Harmony4dConfig(root=tmp_path / "raw", sequences=("test/99_nothing",)).setup().download()
 

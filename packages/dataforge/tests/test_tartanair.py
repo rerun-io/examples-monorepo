@@ -26,7 +26,7 @@ def test_download_lands_only_the_camera_set_members_from_the_pinned_zips_and_res
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from dataforge import hub_zip
-    from dataforge.datasets.tartanair import HF_REPO, HF_REVISION, TartanAirConfig
+    from dataforge.datasets.tartanair import TartanAirConfig
 
     zips: dict[str, bytes] = {}
     for archive in ("imu", "image_lcam_fish", "image_rcam_fish", "image_lcam_front"):
@@ -35,7 +35,7 @@ def test_download_lands_only_the_camera_set_members_from_the_pinned_zips_and_res
     resolved: list[str] = []
 
     def resolve(self: hub_zip.HubZip) -> tuple[str, int]:  # the CDN URL is the zip's repo path in this fake
-        path: str = self.resolve_url.removeprefix(f"https://huggingface.co/datasets/{HF_REPO}/resolve/{HF_REVISION}/")
+        path: str = self.path
         resolved.append(path)
         if path not in zips:
             raise RuntimeError(f"{path}: resolve answered HTTP 404, not a redirect to the CDN")
@@ -62,7 +62,7 @@ def test_download_gives_every_worker_thread_its_own_session_and_reads_each_zip_o
     import threading
 
     from dataforge import hub_zip
-    from dataforge.datasets.tartanair import HF_REPO, HF_REVISION, TartanAirConfig
+    from dataforge.datasets.tartanair import TartanAirConfig
 
     zips: dict[str, bytes] = {}
     for archive in ("imu", "image_lcam_fish", "image_rcam_fish"):
@@ -72,7 +72,7 @@ def test_download_gives_every_worker_thread_its_own_session_and_reads_each_zip_o
     sessions: dict[threading.Thread, set[int]] = {}  # thread objects, not idents: a finished pool's idents are reused
 
     def resolve(self: hub_zip.HubZip) -> tuple[str, int]:
-        path: str = self.resolve_url.removeprefix(f"https://huggingface.co/datasets/{HF_REPO}/resolve/{HF_REVISION}/")
+        path: str = self.path
         resolved.append(path)
         return path, len(zips[path])
 
