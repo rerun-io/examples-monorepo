@@ -58,7 +58,7 @@ def gradient_jpeg(width: int, height: int, value: int) -> bytes:
     pixels[..., 0] = (np.arange(width, dtype=np.int64)[None, :] * 255 // max(width - 1, 1)).astype(np.uint8)
     pixels[..., 1] = (np.arange(height, dtype=np.int64)[:, None] * 255 // max(height - 1, 1)).astype(np.uint8)
     pixels[..., 2] = value
-    encoded = turbojpeg.TurboJPEG().encode(pixels, quality=60)
+    encoded = turbojpeg.TurboJPEG().encode(pixels, quality=60, jpeg_subsample=turbojpeg.TJSAMP_420)
     assert isinstance(encoded, bytes)
     return encoded
 

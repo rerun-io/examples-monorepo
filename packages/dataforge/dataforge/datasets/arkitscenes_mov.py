@@ -17,8 +17,8 @@ from dataforge.video_encoding import (
     AV1_GOP,
     CUDA_INPUT_ARGS,
     CUDA_TRANSPOSE_FILTERS,
-    _nvenc_args,
     ffmpeg_cuda_filters,
+    nvenc_codec_args,
     require_av1_nvenc,
     resolve_ffmpeg,
     run_nvenc,
@@ -26,7 +26,7 @@ from dataforge.video_encoding import (
 
 AV1_CQ: int = 30
 """The video encode's constant quality (``-cq``), also logged as ``property:camera_source:cq``."""
-AV1_SETTINGS: tuple[str, ...] = tuple(_nvenc_args(gop=AV1_GOP, cq=AV1_CQ))
+AV1_SETTINGS: tuple[str, ...] = tuple(nvenc_codec_args(gop=AV1_GOP, cq=AV1_CQ))
 """The video encode, dataforge's: NVENC preset p4, no B-frames, a keyframe every ``AV1_GOP`` frames (1 s wide, 6 s
 ultrawide; NVENC's default was 250). On 47670311's wide track p4/p5/p7 scored the same SSIM (0.95589) and PSNR
 (28.4995 dB) at ~100 MB; p4 encodes 42% faster. dataforge has no software AV1 fallback (``video_encoding.require_av1_nvenc``)."""

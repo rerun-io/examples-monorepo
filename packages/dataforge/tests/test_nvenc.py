@@ -118,8 +118,6 @@ def test_gray_transcode_command(
         "0",
         "-g",
         "60",
-        "-movflags",
-        "+faststart",
         "-frames:v",
         "4",
         "out.mp4",
