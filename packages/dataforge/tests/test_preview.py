@@ -297,3 +297,11 @@ def test_the_preview_plays_the_camera_the_card_pane_shows() -> None:
     """An exo-only dataset (MAMMA) has no rig_00 camera; its card's pane names the camera the preview plays."""
     exo_card: rrb.Blueprint = blueprints.exoego_table_blueprint(rrb.Spatial3DView(origin="/world"), blueprints.camera_view("Camera 1", 1, 0))
     assert preview.pane_camera(exo_card) == preview.PreviewCamera(rig=1, cam=0)
+
+
+def test_preview_refuses_another_tiers_output_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataforge.apis import preview as preview_api
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "dataforge-rrd" / "robocap"))
+    with pytest.raises(ValueError, match="dataforge-rrd"):  # before any catalog call: the URL below has no server
+        preview_api.main(preview_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1"))

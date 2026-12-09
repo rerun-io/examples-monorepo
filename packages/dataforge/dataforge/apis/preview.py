@@ -53,6 +53,7 @@ def main(config: Config) -> None:
     """
     if config.workers < 1:
         raise ValueError("workers must be at least 1")
+    tiers.require_tier_root(config.tier, paths.output_root())
     dataset_config: DataforgeDatasetConfig = config.dataset
     dataset: DataforgeDataset = dataset_config.setup()
     entry: DatasetEntry = CatalogClient(config.catalog_url).get_dataset(config.catalog_name or tiers.catalog_name(dataset_config.name, config.tier))
