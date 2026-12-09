@@ -439,8 +439,12 @@ def pose_column_batches(root: Path, count: int, *, total: int | None = None) -> 
     if count == 0:
         return
 
-    mano_ids: Int64[ndarray, "c"] = mano_tbl["rgb_frameid"].chunk(0).slice(0, count).to_numpy(zero_copy_only=False)
-    smpl_ids: Int64[ndarray, "c"] = smpl_tbl["rgb_frameid"].chunk(0).slice(0, count).to_numpy(zero_copy_only=False)
+    id_columns: list[pa.Array] = [table["rgb_frameid"].chunk(0).slice(0, count) for table in (mano_tbl, smpl_tbl)]
+    for column in id_columns:  # an empty cell is a null, which to_numpy would turn into a float NaN
+        if column.null_count:
+            raise ValueError(f"{root}: invalid pose row {column.is_null().index(True).as_py()}: empty rgb_frameid")
+    mano_ids: Int64[ndarray, "c"] = id_columns[0].to_numpy(zero_copy_only=False)
+    smpl_ids: Int64[ndarray, "c"] = id_columns[1].to_numpy(zero_copy_only=False)
     mismatch_idx: Int64[ndarray, "m"] = np.flatnonzero(mano_ids != smpl_ids)
     if mismatch_idx.size:
         bad: int = int(mismatch_idx[0])

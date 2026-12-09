@@ -385,3 +385,20 @@ def test_pose_column_batches_handles_embedded_newlines_and_checks_every_cell(
             writer.writerows(rows)
     with pytest.raises(ValueError, match="invalid pose row 0"):
         list(epfl_source.pose_column_batches(tmp_path, 2, total=2))
+
+
+def test_an_empty_rgb_frameid_is_the_named_row_error_not_a_nan(tmp_path: Path) -> None:
+    import csv
+
+    from dataforge.datasets.epfl_source import pose_column_batches
+
+    mano0, smpl0 = pose_cells()
+    mano1, smpl1 = pose_cells()
+    mano1["rgb_frameid"] = smpl1["rgb_frameid"] = ""
+    for model, rows in (("mano", [mano0, mano1]), ("smpl", [smpl0, smpl1])):
+        with (tmp_path / f"pose3d_{model}.csv").open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    with pytest.raises(ValueError, match="invalid pose row 1: empty rgb_frameid"):
+        list(pose_column_batches(tmp_path, 2, total=None))
