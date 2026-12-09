@@ -690,7 +690,7 @@ Every dataset shares the same tiers, and `download`, `convert`, `register` and `
 | `--tier` | segments | output root (NAS SSD `datasets/`) | catalog dataset |
 | --- | --- | --- | --- |
 | `smoke` | the dataset's 2 pinned `smoke_segments`, the same every run | `dataforge-smoke/<name>` | `dataforge-<name>-smoke` |
-| `bench` | Up to 25 GB of listed raw and 32 segments, in the stratified order; whole archives, or the smallest archive alone when every one passes 25 GB | `dataforge-bench/<name>` | `dataforge-<name>-bench` |
+| `bench` | The stratified order up to the first row that would pass 25 GB of listed raw or 32 segments (whole archives); the smallest archive alone when the first already does | `dataforge-bench/<name>` | `dataforge-<name>-bench` |
 | `small` | the smoke segments, then the stratified order up to 100 GB of final rrds | `dataforge-small/<name>` | `dataforge-<name>-small` |
 | `<N>gb` | the same rule with an N GB budget (`1000gb`: a 1 TB training set) | `dataforge-<N>gb/<name>` | `dataforge-<name>-<N>gb` |
 | `full` (default) | every segment | `dataforge-rrd/<name>` | `dataforge-<name>` |

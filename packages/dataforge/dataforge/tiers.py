@@ -103,8 +103,8 @@ def select(
     *,
     segments_per_row: float = 1.0,
 ) -> list[RemoteSequence]:
-    """The rows a tier takes: ``bench`` takes each row of the stratified order that still fits in ``BENCH_RAW_BYTES`` of
-    listed raw and ``BENCH_SEGMENTS`` segments (a row is a whole archive), or the smallest row when none fits; a budget tier takes the rows holding ``smoke``, then the stratified order up
+    """The rows a tier takes: ``bench`` takes the stratified order up to the first row that would pass ``BENCH_RAW_BYTES`` of
+    listed raw or ``BENCH_SEGMENTS`` segments (a row is a whole archive), or the smallest row when the first already does; a budget tier takes the rows holding ``smoke``, then the stratified order up
     to the first row that would pass the budget; ``full`` takes every row.
 
     A smoke id is a row's key, or names a segment inside one (``<key>/...``, a listed archive of several segments).
@@ -116,8 +116,9 @@ def select(
     if tier == "bench":
         picked: list[RemoteSequence] = []
         for row in stratified_order(rows):
-            if sum(row.size_bytes for row in picked) + row.size_bytes <= BENCH_RAW_BYTES and (len(picked) + 1) * segments_per_row <= BENCH_SEGMENTS:
-                picked.append(row)
+            if sum(row.size_bytes for row in picked) + row.size_bytes > BENCH_RAW_BYTES or (len(picked) + 1) * segments_per_row > BENCH_SEGMENTS:
+                break
+            picked.append(row)
         return picked or sorted(rows, key=lambda row: (row.size_bytes, row.key))[:1]
     budget: float = (SMALL_GB if tier == "small" else float(tier.removesuffix("gb"))) * 1e9
     chosen: list[RemoteSequence] = [row for row in rows if any(segment == row.key or segment.startswith(f"{row.key}/") for segment in smoke)]

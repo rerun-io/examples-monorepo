@@ -58,17 +58,19 @@ def test_budget_counts_final_bytes_not_raw() -> None:
     assert raw_10gb <= 10e9 < raw_10gb_at_tenth <= 100e9
 
 
-def test_bench_fits_25_gb_and_32_segments_whatever_the_listing_order() -> None:
-    from dataforge.tiers import BENCH_RAW_BYTES, BENCH_SEGMENTS, select
+def test_bench_takes_the_stratified_order_up_to_the_first_row_past_25_gb_or_32_segments() -> None:
+    from dataforge.tiers import BENCH_RAW_BYTES, BENCH_SEGMENTS, select, stratified_order
 
-    rows = listing()  # 40 x 1 GB, 40 x 2 GB, 5 x 60 GB
+    rows = [*listing()[:80], *listing()[80:81]]  # 40 x 1 GB, 40 x 2 GB, one 60 GB row
     picked = select(rows, "bench", 1.0)
-    assert sum(row.size_bytes for row in picked) <= BENCH_RAW_BYTES and len(picked) <= BENCH_SEGMENTS
-    assert len(picked) > 12  # 1 and 2 GB rows fill it; a 60 GB row never fits
+    order = stratified_order(rows)
+    assert [row.key for row in picked] == [row.key for row in order[: len(picked)]]  # a prefix: no row skipped
+    after = order[len(picked)]
+    assert sum(row.size_bytes for row in picked) + after.size_bytes > BENCH_RAW_BYTES or len(picked) + 1 > BENCH_SEGMENTS
     assert [row.key for row in select(random.Random(7).sample(rows, len(rows)), "bench", 1.0)] == [row.key for row in picked]
-    # Archives of ~10 segments: at most 3 whole archives; when every archive passes 25 GB, the smallest one alone.
+    # Archives of ~10 segments: at most 3 whole archives; when the first archive already passes 25 GB, the smallest one alone.
     assert len(select(rows, "bench", 1.0, segments_per_row=10.0)) <= 3
-    assert [row.key for row in select(rows[80:], "bench", 1.0)] == ["long4"]
+    assert [row.key for row in select(listing()[80:], "bench", 1.0)] == ["long4"]
 
 
 def test_a_tier_refuses_another_tiers_output_root(tmp_path: Path) -> None:
