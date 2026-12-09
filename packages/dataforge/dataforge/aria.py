@@ -6,8 +6,8 @@
   rescale included), so every parameter and pose has the SDK's bits.
 * **The streams.** Frames and IMU samples in VRS record order, read by
   ``dataforge.vrs``, on Aria's DEVICE clock in nanoseconds.
-* **The projection.** ``project_frames`` sends world points through the full FISHEYE624
-  model in production; ``project_to_calibration`` is the float64 reference for tests and docs.
+* **The projection.** Production layers project through ``dataforge.projections``
+  with ``Fisheye624Lens``; ``project_to_calibration`` is the float64 reference for tests and docs.
 
 LaMAria's rig convention (imu-right as the body frame) and its ground-truth
 formats live in ``datasets/lamaria_source.py``.
@@ -323,34 +323,6 @@ def project_to_calibration(
         pixels[index, joints[in_front]] = fisheye624.project(calibration, points[in_front])
     pixels[~np.isfinite(pixels).all(axis=-1)] = np.nan
     return pixels
-
-
-def project_frames(
-    calibration: Fisheye624Parameters,
-    world_T_device: Float64[ndarray, "n 4 4"],
-    positions: Float32[ndarray, "n 133 3"],
-) -> Float32[ndarray, "n 133 2"]:
-    """Project every frame at once, the production path for corpus-scale layers.
-
-    Transforms and lens calculations use float64; stored pixels are rounded to float32. The scalar
-    ``project_to_calibration`` is the float64 reference for tests and docs; its transform sums in a different order.
-
-    Args:
-        calibration: Full lens model in the logged image orientation; ``rig_T_cam`` is ``device_T_camera``.
-        world_T_device: Float64[ndarray, "n 4 4"] poses, NaN when missing.
-        positions: Float32[ndarray, "n 133 3"] world metres, NaN when missing.
-
-    Returns:
-        Float32[ndarray, "n 133 2"] pixels, NaN for missing, rear and out-of-view joints.
-    """
-    cam_T_world: Float64[ndarray, "n 4 4"] = np.linalg.inv(world_T_device @ calibration.rig_T_cam.matrix())
-    local: Float64[ndarray, "p 3"] = (
-        np.einsum("nij,nkj->nki", cam_T_world[:, :3, :3], positions.astype(np.float64)) + cam_T_world[:, None, :3, 3]
-    ).reshape(-1, 3)
-    pixels: Float64[ndarray, "p 2"] = np.full((len(local), 2), np.nan)
-    usable: Bool[ndarray, "p"] = np.isfinite(local).all(axis=1) & (local[:, 2] > 0.0)
-    pixels[usable] = fisheye624.project(calibration, local[usable])
-    return pixels.reshape(*positions.shape[:2], 2).astype(np.float32)
 
 
 # ── streams ───────────────────────────────────────────────────────────────

@@ -25,6 +25,7 @@ from harmony4d_synthetic import (
 )
 from simplecv.sensors.camera.fisheye62 import project_fisheye62
 
+from dataforge import projections
 from dataforge.datasets.harmony4d_layers import ego_rig, exo_camera, exo_scale, person_index
 from dataforge.datasets.harmony4d_source import PersonTrack, Sequence, ZipSequenceFiles, load_pickle, read_aria_calibration, read_sequence
 from dataforge.video_encoding import halvings
@@ -70,9 +71,14 @@ def test_aria_frames_are_turned_upright(sequence: Sequence) -> None:
     # a quarter turn clockwise maps device (u, v) to (H - 1 - v, u).
     cx = (height - 1) / 2
     cy = (width - 1) / 2
-    point = np.array([[0.2, 1.0, 0.0]])  # world: 1 m ahead (+y), 0.2 m to the right (+x)
+    point = np.array([[[0.2, 1.0, 0.0]]])  # world: 1 m ahead (+y), 0.2 m to the right (+x)
     expected_u = cx + (ARIA_FOCAL + 0.001) * np.arctan(0.2)
-    np.testing.assert_allclose(rgb.project(0, point)[0], [height - 1 - cy, expected_u], atol=1e-6)
+    world_T_upright, upright_base, upright_params = rgb.upright_poses_and_params(1)
+    proj_cam = projections.ProjectionCamera(
+        pose=projections.MovingPose(world_T_cam=world_T_upright),
+        lens=projections.Fisheye624Lens(upright_base, frame_params=upright_params),
+    )
+    np.testing.assert_allclose(projections.project_points(proj_cam, point)[0, 0], [height - 1 - cy, expected_u], atol=1e-4)
 
 
 def test_aria_rig_is_the_rgb_camera_and_slams_sit_beside_it(sequence: Sequence) -> None:

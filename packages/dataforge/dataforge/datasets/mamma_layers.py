@@ -21,7 +21,7 @@ from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL
 
-from dataforge import hands, meshes, paths, schema, writing
+from dataforge import hands, meshes, paths, projections, schema, writing
 from dataforge.clocks import frame_times
 from dataforge.datasets.mamma_body import MODEL_FILES, PosedPerson
 from dataforge.datasets.mamma_source import (
@@ -313,6 +313,12 @@ def write_body_mesh(recording: rr.RecordingStream, posed: list[PosedPerson], clo
         )
 
 
+def _mamma_stored_lens(camera: MammaCamera) -> projections.Lens:
+    """Camera-frame pinhole + optional Vicon radial lens scaled to stored pixels (no image-bounds clip)."""
+    scale: float = stored_size(camera.width, camera.height)[0] / camera.width
+    return projections.CallableLens(lambda points_cam: camera.project_cam(points_cam) * scale, size=None)
+
+
 def write_projections(
     recording: rr.RecordingStream,
     cameras: list[MammaCamera],
@@ -325,17 +331,26 @@ def write_projections(
 ) -> None:
     """Every person's COCO-133 keypoints through every camera's lens (Vicon radial, or pinhole), in stored pixels (under ``pred``,
     see PREDICTIONS)."""
-    recording.send_property(paths.PROJECTIONS_LAYER, rr.AnyValues(derived_from="coco133_xyz", camera_model=camera_model, calibration_source=calibration_source))
-    for rig, camera in enumerate(cameras, start=1):
-        for pose in posed:
-            hands.log_keypoints2d(
-                recording,
-                schema.person_projection_path(rig, 0, pose.index, pred=pred),
-                times_ns=clock.times_ns,
-                frame_indices=clock.frames,
-                positions=stored_pixels(camera, pose.coco133),
-                confidence=None,  # 1 where the lens put the point, 0 where it is NaN
-            )
+    hands.log_projections_property(recording, camera_model=camera_model, calibration_source=calibration_source)
+    proj_cameras: list[tuple[int, projections.ProjectionCamera]] = [
+        (
+            rig,
+            projections.ProjectionCamera(
+                pose=projections.StaticPose(cam_T_world=camera.cam_T_world),
+                lens=_mamma_stored_lens(camera),
+            ),
+        )
+        for rig, camera in enumerate(cameras, start=1)
+    ]
+    for pose in posed:
+        projections.write_projections_layer(
+            recording,
+            [(schema.person_projection_path(rig, 0, pose.index, pred=pred), cam_geom) for rig, cam_geom in proj_cameras],
+            pose.coco133,
+            times_ns=clock.times_ns,
+            frame_indices=clock.frames,
+            confidence=None,  # 1 where the lens put the point, 0 where it is NaN
+        )
 
 
 def palette_png(gray: ndarray, size: tuple[int, int], colour: tuple[int, int, int]) -> bytes:
@@ -439,9 +454,11 @@ def write_markers(recording: rr.RecordingStream, sequence: MammaSequence, clock:
 
 def stored_pixels(camera: MammaCamera, points: Float32[ndarray, "t n 3"]) -> Float32[ndarray, "t n 2"]:
     """World points through a camera's full lens model, in stored-image pixels; NaN where a point is NaN or behind the camera."""
-    scale: float = stored_size(camera.width, camera.height)[0] / camera.width
-    pixels: Float64[ndarray, "m 2"] = camera.project(points.reshape(-1, 3).astype(np.float64)) * scale
-    return pixels.reshape(*points.shape[:2], 2).astype(np.float32)
+    proj_camera: projections.ProjectionCamera = projections.ProjectionCamera(
+        pose=projections.StaticPose(cam_T_world=camera.cam_T_world),
+        lens=_mamma_stored_lens(camera),
+    )
+    return projections.project_points(proj_camera, points)
 
 
 def write_eval_visibility(

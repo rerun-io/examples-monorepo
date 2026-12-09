@@ -13,7 +13,7 @@ shipped bones (``MANO_GATE_M``).
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -24,9 +24,8 @@ from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from simplecv.ops.mano.mano_np import MANOLayerNP
 from simplecv.ops.smplx.smplx_coco133 import smplx_joints_to_coco133_xyzc
-from simplecv.sensors.camera.base_camera import pixels_in_image
 
-from dataforge import actions, hands, meshes, paths, schema
+from dataforge import actions, hands, meshes, paths, projections, schema
 from dataforge.das_ego.source import (
     BODY_TOPIC,
     EEF_POSE_TOPIC,
@@ -273,12 +272,17 @@ def read_rig_poses(file: EpisodeFile, clock: EpisodeClock, frames: Int64[ndarray
 
 
 def log_points(
-    recording: rr.RecordingStream, path: str, *, times_ns: Int64[ndarray, "f"], frame_indices: Int64[ndarray, "f"], positions: Float64[ndarray, "f k d"]
+    recording: rr.RecordingStream,
+    path: str,
+    *,
+    times_ns: Int64[ndarray, "f"],
+    frame_indices: Int64[ndarray, "f"],
+    positions: Float32[ndarray, "f k d"] | Float64[ndarray, "f k d"],
 ) -> None:
     """Dense keypoint rows of one skeleton, NaN where absent, so the viewer never holds a stale skeleton."""
     rows: int = positions.shape[0]
     count: int = positions.shape[1]
-    points: Float32[ndarray, "n d"] = positions.reshape(-1, positions.shape[2]).astype(np.float32)
+    points: Float32[ndarray, "n d"] = positions.reshape(-1, positions.shape[2]).astype(np.float32, copy=False)
     columns = (rr.Points3D if positions.shape[2] == 3 else rr.Points2D).columns(positions=points).partition([count] * rows)
     rr.send_columns(path, indexes=[time_column(times_ns), frame_index_column(frame_indices)], columns=columns, recording=recording)
 
@@ -348,17 +352,6 @@ def world_T_cams(rig_poses: Float64[ndarray, "f 4 4"], calibrations: Sequence[Ca
     return np.stack([rig_poses @ rig_T_cam(calibration.T_b_c) for calibration in calibrations])
 
 
-def project(world_T_cam: Float64[ndarray, "f 4 4"], calibration: CameraCalibration, points: Float64[ndarray, "f k 3"]) -> Float64[ndarray, "f k 2"]:
-    """World points into one camera through its double-sphere lens; NaN off the image or without a rig pose."""
-    cam_T_world: Float64[ndarray, "f 4 4"] = np.full_like(world_T_cam, np.nan)
-    posed: Bool[ndarray, "f"] = np.isfinite(world_T_cam).all(axis=(1, 2))
-    cam_T_world[posed] = np.linalg.inv(world_T_cam[posed])
-    in_cam: Float64[ndarray, "f k 3"] = np.einsum("fij,fkj->fki", cam_T_world[:, :3, :3], points) + cam_T_world[:, None, :3, 3]
-    pixels: Float64[ndarray, "n 2"] = calibration.lens.project(in_cam.reshape(-1, 3))
-    inside: Bool[ndarray, "n"] = pixels_in_image(pixels, SOURCE_WIDTH, SOURCE_HEIGHT)
-    return np.where(inside[:, None], pixels, np.nan).reshape(points.shape[0], points.shape[1], 2)
-
-
 def smplx22_uv_projected_path(cam: int) -> str:
     """The body22 skeleton projected into one camera, beside its ``coco133_uv_projected``."""
     return f"{schema.pinhole_path(0, cam)}/smplx22_uv_projected"
@@ -372,25 +365,31 @@ def write_projections_layer(
     A Rerun ``Pinhole`` cannot draw 3D through this lens, so these 2D points are what the fisheye panes show.
     """
     poses: Float64[ndarray, "c f 4 4"] = world_T_cams(rig_poses, calibrations)
-    coco: Float64[ndarray, "f 133 3"] = track.coco133.astype(np.float64)
-    confidence: Float32[ndarray, "f 133"] = np.isfinite(coco).all(axis=-1).astype(np.float32)
-
-    def pixels_by_camera() -> Iterator[tuple[str, Float32[ndarray, "f 133 2"]]]:
-        for cam, calibration in enumerate(calibrations):
-            yield schema.coco133_uv_projected_path(0, cam), project(poses[cam], calibration, coco).astype(np.float32)
-
+    cameras: list[projections.ProjectionCamera] = [
+        projections.ProjectionCamera(
+            pose=projections.MovingPose(world_T_cam=poses[cam]),
+            lens=projections.CallableLens(calibration.lens.project, size=(SOURCE_WIDTH, SOURCE_HEIGHT)),
+        )
+        for cam, calibration in enumerate(calibrations)
+    ]
     hands.log_projections_property(recording, camera_model="ds", calibration_source="camera_info (double sphere) per episode")
-    hands.log_projections(
-        recording, pixels_by_camera(), times_ns=track.times_ns, frame_indices=track.frame_indices, confidence=confidence,
-    )  # fmt: skip
+    projections.write_projections_layer(
+        recording,
+        [(schema.coco133_uv_projected_path(0, cam), camera) for cam, camera in enumerate(cameras)],
+        track.coco133,
+        times_ns=track.times_ns,
+        frame_indices=track.frame_indices,
+        confidence=None,
+    )
     if not with_body:
         return
     count: int = len(BODY_NAMES)
-    for cam, calibration in enumerate(calibrations):
+    for cam, camera in enumerate(cameras):
         path: str = smplx22_uv_projected_path(cam)
         rr.log(path, body_context(), static=True, recording=recording)
         rr.log(path, rr.Points2D.from_fields(keypoint_ids=range(count), class_ids=[BODY_CLASS] * count, radii=3.0, show_labels=False), static=True, recording=recording)
-        log_points(recording, path, times_ns=track.times_ns, frame_indices=track.frame_indices, positions=project(poses[cam], calibration, track.body))
+        body_uv: Float32[ndarray, "f 22 2"] = projections.project_points(camera, track.body)
+        log_points(recording, path, times_ns=track.times_ns, frame_indices=track.frame_indices, positions=body_uv)
 
 
 def mano_parameters(

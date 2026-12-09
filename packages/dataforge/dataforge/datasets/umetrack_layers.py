@@ -1,6 +1,5 @@
 """UmeTrack sensors, hand parameters, skinned meshes and lens-model projections."""
 
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,10 +10,9 @@ from jaxtyping import Bool, Float32, Float64
 from numpy import ndarray
 from scipy.spatial.transform import Rotation
 from simplecv.camera_parameters import Extrinsics, Fisheye62Parameters, Intrinsics
-from simplecv.sensors.camera.fisheye62 import project_fisheye62
 from simplecv.umetrack_temp.generic_hand_model_numpy import skin_landmarks, wrist_for_hand
 
-from dataforge import hands, logging_toolkit, schema, writing
+from dataforge import hands, logging_toolkit, projections, schema, writing
 from dataforge.datasets.umetrack_remote import REPOSITORY, REVISION
 from dataforge.datasets.umetrack_source import FISHEYE62, Camera, SequenceData
 from dataforge.identity import SequenceIdentity
@@ -214,22 +212,21 @@ def write_meshes(recording: rr.RecordingStream, scene: SequenceData) -> None:
 
 def write_projections(recording: rr.RecordingStream, scene: SequenceData, keypoints: HandKeypoints) -> None:
     """Write lens-model projections on the hand-pose clock, clearing untracked frames."""
-
-    def pixels_by_camera() -> Iterator[tuple[str, Float32[ndarray, "n 133 2"]]]:
-        """Project one camera at a time, as the writer logs it."""
-        for index, camera in enumerate(rig_cameras(scene)):
-            world_T_cam: Float64[ndarray, "n 4 4"] = scene.world_T_rig @ scene.rig_T_cam[index]
-            # Invert the rigid pose: R transpose times (world point minus camera origin).
-            xyz_cam: Float64[ndarray, "n 133 3"] = np.einsum(
-                "nji,nkj->nki", world_T_cam[:, :3, :3], keypoints.positions - world_T_cam[:, None, :3, 3]
-            )
-            projected: Float64[ndarray, "p 2"] = project_fisheye62(xyz_cam.reshape(-1, 3), camera)
-            yield schema.coco133_uv_projected_path(0, index), projected.reshape(scene.count, 133, 2).astype(np.float32)
-
+    targets: list[tuple[str, projections.ProjectionCamera]] = [
+        (
+            schema.coco133_uv_projected_path(0, index),
+            projections.ProjectionCamera(
+                pose=projections.MovingPose(world_T_cam=scene.world_T_rig @ scene.rig_T_cam[index]),
+                lens=projections.Fisheye62Lens(camera),
+            ),
+        )
+        for index, camera in enumerate(rig_cameras(scene))
+    ]
     hands.log_projections_property(recording, camera_model=FISHEYE62)
-    hands.log_projections(
+    projections.write_projections_layer(
         recording,
-        pixels_by_camera(),
+        targets,
+        keypoints.positions,
         times_ns=scene.times_ns,
         frame_indices=scene.frame_indices,
         confidence=keypoints.confidence,

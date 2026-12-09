@@ -805,7 +805,7 @@ def frame_pixels(K: Float64[ndarray, "t 3 3"], points: Float32[ndarray, "t n 3"]
 
 def write_bedlam_projections(recording: rr.RecordingStream, labels: BedlamLabels, posed: list[PosedPerson], clock: Clock) -> None:
     """Every person's camera-frame keypoints through the camera's K at each frame."""
-    recording.send_property(paths.PROJECTIONS_LAYER, rr.AnyValues(derived_from="coco133_xyz", camera_model="pinhole", calibration_source="each frame's label cam_int"))
+    hands.log_projections_property(recording, camera_model="pinhole", calibration_source="each frame's label cam_int")
     for pose in posed:
         hands.log_keypoints2d(
             recording,
