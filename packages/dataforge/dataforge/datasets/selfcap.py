@@ -615,7 +615,13 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
     gt layer (Quest hands) is not in that run; it adds little."""
 
     def remote_sequences(self) -> list[RemoteSequence]:
-        """Every readable episode with the bytes of its folder; the corpus is local and nothing is deleted after convert."""
+        """Every readable episode with the bytes of its folder; the corpus is local and nothing is deleted after convert.
+
+        A root that holds no episode yet (a fresh machine, before ``download``) lists the pinned Hub mirror ``download``
+        fetches instead, sized from the Hub, so a budget tier can start from scratch.
+        """
+        if not self.session_dirs():
+            return self.mirror_sequences()
         return [
             # Group by capture day: one day is one place, one collector setup and one phone layout.
             RemoteSequence(
@@ -626,6 +632,19 @@ class SelfcapDataset(DataforgeDataset[SelfcapConfig, Path]):
             )
             for identity, episode_dir in self.discover()
         ]
+
+    def mirror_sequences(self) -> list[RemoteSequence]:
+        """Every episode of the pinned Hub mirror (``<subset>/<date>/<session>/episodes/episode-<NNN>/...``), keyed as ``discover``
+        keys it, with the bytes of its files, grouped by capture day."""
+        sizes: dict[tuple[str, str, str], int] = {}
+        for file in transports.hf_list_files(self.config.repo_id, self.config.revision, path_in_repo=self.config.subset):
+            parts: list[str] = file.path.split("/")
+            match: re.Match[str] | None = EPISODE_DIR_RE.match(parts[4]) if len(parts) > 5 and parts[3] == "episodes" else None
+            if match is None or not DATE_DIR_RE.match(parts[1]):
+                continue
+            episode: tuple[str, str, str] = (parts[1], parts[2][:SESSION_KEY_LENGTH], f"ep{int(match['number']):03d}")
+            sizes[episode] = sizes.get(episode, 0) + file.size_bytes
+        return [RemoteSequence(key="/".join(episode), size_bytes=size, files=(), group=episode[0]) for episode, size in sorted(sizes.items())]
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         """Pair every readable episode with its directory; unreadable ones are dropped, not raised on."""
