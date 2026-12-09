@@ -200,3 +200,23 @@ def test_write_projections_layer_mixed_static_moving_and_per_frame_fisheye(tmp_p
                 expected = fisheye624.project(cam_t, points[t, 91:92].astype(np.float64)).astype(np.float32)[0]
                 np.testing.assert_array_equal(pos_rows[t, 91], expected)
                 assert conf_rows[t, 91] == 1.0
+
+
+def test_a_moving_pose_transforms_each_point_by_its_own_frame_across_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chunks of 7 points, a frame that comes back after another and an unposed frame: every kept point is the reference
+    ``inv(world_T_cam[frame])`` transform of itself, bit for bit."""
+    from dataforge import projections
+
+    rng = np.random.default_rng(3)
+    world_T_cam = np.tile(np.eye(4), (5, 1, 1))
+    world_T_cam[:, :3, 3] = rng.normal(size=(5, 3))
+    world_T_cam[:, :3, :3] = np.linalg.qr(rng.normal(size=(5, 3, 3)))[0]
+    world_T_cam[3] = np.nan  # frame 3 has no pose
+    frames = np.array([0] * 9 + [1] * 8 + [3] * 4 + [2] * 10 + [0] * 6, dtype=np.int64)
+    points = rng.normal(size=(len(frames), 3))
+    monkeypatch.setattr(projections, "MOVING_CHUNK_POINTS", 7)
+    got, keep = projections._to_camera(projections.MovingPose(world_T_cam=world_T_cam), points, frames)
+    assert keep is not None and np.array_equal(keep, np.flatnonzero(frames != 3))
+    cam_T_world = np.linalg.inv(world_T_cam[[0, 1, 2]])
+    expected = np.stack([(points[i][None, None, :] @ cam_T_world[frames[i], :3, :3].swapaxes(-1, -2))[0, 0] + cam_T_world[frames[i], :3, 3] for i in keep])
+    np.testing.assert_array_equal(got, expected)

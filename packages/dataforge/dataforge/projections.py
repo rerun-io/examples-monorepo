@@ -163,6 +163,10 @@ def _extract_finite_points(
     return flat_idx, pts_world, frames
 
 
+MOVING_CHUNK_POINTS: int = 65_536
+"""Points a moving pose transforms at once: their per-point rotations stay a few MB however long the episode."""
+
+
 def _to_camera(
     pose: CameraPose,
     pts_world: Float64[ndarray, "m 3"],
@@ -181,12 +185,17 @@ def _to_camera(
         return np.empty((0, 3), dtype=np.float64), keep
     pts_k: Float64[ndarray, "p 3"] = pts_world[keep]
     frames_k: Int64[ndarray, "p"] = frames[keep]
-    # Invert each unique posed frame once (preserves np.linalg.inv parity on text-rounded/Sim(3) poses like Harmony4D).
-    unique_frames, inverse_idx = np.unique(frames_k, return_inverse=True)
-    cam_T_world_u: Float64[ndarray, "u 4 4"] = np.linalg.inv(world_T_cam[unique_frames])
-    pts_cam_k: Float64[ndarray, "p 3"] = (
-        pts_k[:, None, :] @ cam_T_world_u[inverse_idx, :3, :3].swapaxes(-1, -2)
-    )[:, 0, :] + cam_T_world_u[inverse_idx, :3, 3]
+    # Invert each run of one frame once (preserves np.linalg.inv parity on text-rounded/Sim(3) poses like Harmony4D). The points
+    # come frame by frame, so runs are found in O(p); a frame that came back would only be inverted twice, never wrongly.
+    starts: Bool[ndarray, "p"] = np.concatenate([[True], frames_k[1:] != frames_k[:-1]])
+    run_of: Int64[ndarray, "p"] = np.cumsum(starts) - 1
+    cam_T_world_u: Float64[ndarray, "u 4 4"] = np.linalg.inv(world_T_cam[frames_k[starts]])
+    pts_cam_k: Float64[ndarray, "p 3"] = np.empty_like(pts_k)
+    for lo in range(0, len(pts_k), MOVING_CHUNK_POINTS):  # bounded temporaries: one 3x3 per point of the chunk, not of the episode
+        runs: Int64[ndarray, "c"] = run_of[lo : lo + MOVING_CHUNK_POINTS]
+        pts_cam_k[lo : lo + MOVING_CHUNK_POINTS] = (
+            pts_k[lo : lo + MOVING_CHUNK_POINTS, None, :] @ cam_T_world_u[runs, :3, :3].swapaxes(-1, -2)
+        )[:, 0, :] + cam_T_world_u[runs, :3, 3]
     return pts_cam_k, keep
 
 
