@@ -267,7 +267,7 @@ def transcode_mp4(
     gray: bool,
     size: tuple[int, int] | None = None,
     keep: list[range] | None = None,
-    decode: Literal["cpu", "cuda"] = "cpu",
+    decode: Literal["cpu", "cuda"],
 ) -> int:
     """Decode a file and encode AV1 directly in ffmpeg, checking sample count.
 
@@ -276,10 +276,11 @@ def transcode_mp4(
     filter, for a stream whose real samples are padded to a higher frame rate.
     The input -r assigns nominal timestamps without dropping or duplicating frames.
     gray drops chroma on the CPU path; the CUDA path encodes the decoded planes as they are,
-    which for a gray source carry neutral chroma, converted to 4:2:0. size (width, height) rescales on the GPU
-    when scale_cuda is available; builds without it use CPU decode directly.
-    Other NVDEC failures fall back to CPU; session failures retry the same
-    command and never trigger that fallback.
+    which for a gray source carry neutral chroma, converted to 4:2:0. size (width, height) rescales on the GPU.
+    decode picks the path explicitly: ``cuda`` never falls back to the CPU. NVENC session failures retry the same command.
+
+    Raises:
+        RuntimeError: If ``cuda`` is asked of an ffmpeg without ``scale_cuda``, if NVDEC fails, or if ffmpeg fails.
     """
     if frames <= 0:
         raise ValueError("frames must be positive")
@@ -308,14 +309,13 @@ def transcode_mp4(
         ]
         return run_nvenc(lambda fds: subprocess.run(command, pass_fds=fds, capture_output=True, text=True, check=False))
 
-    cuda: bool = decode == "cuda" and has_scale_cuda(binary)
+    cuda: bool = decode == "cuda"
+    if cuda and not has_scale_cuda(binary):
+        raise RuntimeError(f"cannot decode {source} on NVDEC: {binary} has no scale_cuda filter")
     result: subprocess.CompletedProcess[str] = run(cuda=cuda)
-    if cuda and result.returncode and not nvenc_session_failure(result.stderr):
-        tail: str = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "no stderr"
-        print(f"{source}: NVDEC path failed ({tail}); CPU decode")
-        result = run(cuda=False)
     if result.returncode:
-        raise RuntimeError(f"ffmpeg exited {result.returncode} while transcoding {source}:\n{result.stderr[-4000:]}")
+        stage: str = "NVDEC decode" if cuda else "CPU decode"
+        raise RuntimeError(f"{stage} of {source} failed: ffmpeg exited {result.returncode} while transcoding:\n{result.stderr[-4000:]}")
     written: int = mp4_frame_count(output)
     if written != frames:
         raise ValueError(f"{output} holds {written} samples, expected {frames}")

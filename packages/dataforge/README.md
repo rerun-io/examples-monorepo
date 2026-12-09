@@ -12,6 +12,11 @@ Every dataset dataforge converts, what its source ships and what we log from it,
 
 ## Run it
 
+dataforge runs in one env, `dataforge` (`dataforge-dev` for tests), with CUDA torch on `linux-64` and `linux-aarch64`;
+there is no CPU-only env and no macOS lane. Decoding is on NVDEC: without it a step stops with an error that names the
+cause (no torchcodec, torch sees no CUDA device, an ffmpeg without `scale_cuda`/`transpose_cuda`, NVDEC failed). Only
+steps that are CPU by design (gray tiles, JPEG, an Insta360 layer configured `cpu`) decode on the CPU.
+
 From the repo root, with `<dataset>` one of `robocap`, `selfcap`, `wildcap`, `msd`, `lamaria`, `show3d`, `vslam-lab`, `euroc`, `tum-vi`, `arkitscenes`:
 
 ```bash

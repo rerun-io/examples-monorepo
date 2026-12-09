@@ -128,7 +128,7 @@ def main(config: Config) -> None:
                     for entity, source in videos.items():
                         clip: Path = work / f"{source.stem}-{mode}.mp4"
                         try:
-                            transcode_mp4(source, clip, fps=int(info.fps), gop=AV1_GOP, cq=cq, frames=info.num_frames, gray=True)
+                            transcode_mp4(source, clip, fps=int(info.fps), gop=AV1_GOP, cq=cq, frames=info.num_frames, gray=True, decode="cuda")
                             log_video_stream(recording, clip, entity)
                         finally:
                             clip.unlink(missing_ok=True)

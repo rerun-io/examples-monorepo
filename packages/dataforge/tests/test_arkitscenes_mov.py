@@ -1,6 +1,6 @@
 """Unit checks for choosing the ffmpeg decode/rotate chain that feeds the AV1 encoder."""
 
-from dataforge.datasets.arkitscenes_mov import DecodeChain, cpu_decode_chain, cuda_decode_chain, parse_cuda_filters
+from dataforge.datasets.arkitscenes_mov import DecodeChain, cuda_decode_chain, parse_cuda_filters
 
 CUDA_INPUT: tuple[str, ...] = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
 HWACCELS_WITH_CUDA: str = "Hardware acceleration methods:\ncuda\nvaapi\nvulkan\n"
@@ -23,14 +23,6 @@ def test_parse_cuda_filters_lists_only_cuda_filters() -> None:
 def test_parse_cuda_filters_without_cuda_hwaccel_is_none() -> None:
     """A build without the cuda hwaccel cannot decode on NVDEC at all."""
     assert parse_cuda_filters("Hardware acceleration methods:\nvaapi\n", FILTER_LISTING) is None
-
-
-def test_cpu_chain_keeps_the_software_rotation_and_trim() -> None:
-    """The CPU chain is the original software decode, rotate and PTS rebase."""
-    assert cpu_decode_chain(0, 0) == DecodeChain((), "setpts=PTS-STARTPTS")
-    assert cpu_decode_chain(1, 0) == DecodeChain((), "transpose=2,setpts=PTS-STARTPTS")
-    assert cpu_decode_chain(2, 0) == DecodeChain((), "hflip,vflip,setpts=PTS-STARTPTS")
-    assert cpu_decode_chain(7, 4) == DecodeChain((), "select='gte(n\\,4)',transpose=1,setpts=PTS-STARTPTS")
 
 
 def test_cuda_chain_rotates_with_transpose_cuda() -> None:

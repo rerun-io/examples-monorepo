@@ -13,7 +13,7 @@ Panorama layer (``--panorama``; off by default). ``panorama`` holds the RGB equi
 frameset at ``/world/rig_00/pano`` (``insta360_panorama``: ``W x W/2``, by default ``W`` = twice the lens width, 3840x1920
 at 1920), encoded AV1 (NVENC, else SVT-AV1), on the frame times. Each pixel reads its own lens; in a seam band
 (``pano_band_deg``, default 5 deg either side of the seam plane) the two lenses are blended, on ``pano_device`` ``cuda``
-(the default when torch sees a GPU; the dataforge-cuda env) across an optical-flow seam (NVIDIA's flow engine) so near
+(the default when torch sees a GPU; the dataforge env) across an optical-flow seam (NVIDIA's flow engine) so near
 objects do not ghost, and on ``cpu`` with the plain feather. On ``cuda`` the stage stays on the GPU: NVDEC decode,
 remap, flow, blend, NVENC from device memory. It is a derived
 output: nothing reads it as input, slam-rs tracks the two lens cameras of the base, and the lens brightness is not
@@ -27,7 +27,7 @@ Cube layer (``--cube``; off by default). ``cube`` holds the six-face cubemap of 
 the node, a static face-from-IMU ``Transform3D`` (``ChildFromParent``), a plain ``Pinhole`` (RDF) and an RGB AV1
 ``VideoStream`` on the source frameset's stamp. The tables come from the base recording's two cameras through
 ``MeiCamera.project`` and the pictures from its lens videos, so the layer can be added beside an existing base. On ``cube_device`` ``cuda`` (the default when torch sees a GPU) the
-stage stays on the GPU (the dataforge-cuda env): NVDEC decode, one remap per face, NVENC from device memory (SVT-AV1 from
+stage stays on the GPU (the dataforge env): NVDEC decode, one remap per face, NVENC from device memory (SVT-AV1 from
 host memory where NVENC does not encode AV1, e.g. Ampere); ``cpu`` decodes with PyAV and remaps with OpenCV behind the
 same API, and encodes on NVENC when the host has it, else SVT-AV1.
 
@@ -183,8 +183,14 @@ def log_face_cameras(recording: rr.RecordingStream, rig: FaceRig) -> None:
 
 
 def layer_device(choice: Literal["cuda", "cpu"] | None) -> torch.device:
-    """A layer's device: the configured one, else ``cuda`` when torch sees a GPU."""
-    return torch.device(choice or ("cuda" if torch.cuda.is_available() else "cpu"))
+    """A layer's device: the configured one, else ``cuda``; the CPU only when configured, never as a fallback.
+
+    Raises:
+        ValueError: If ``cuda`` is the device and NVDEC is unavailable (no torchcodec, or torch sees no CUDA device).
+    """
+    from simplecv.catalog_video_reader import select_decode_device
+
+    return torch.device("cpu") if choice == "cpu" else torch.device(select_decode_device("cuda"))
 
 
 def cube_indices(frames: int, stride: int, limit: int | None) -> Int64[ndarray, " k"]:
@@ -327,7 +333,7 @@ class Insta360Config(FrameLimitedConfig):
     """Half-width of the seam band, degrees either side of the seam plane, where the two lenses are blended."""
     pano_device: Literal["cuda", "cpu"] | None = None
     """Where the panorama is decoded and joined: ``cuda`` (NVDEC, CUDA remap, flow seam on NVOF, NVENC from device
-    memory; the dataforge-cuda env) or ``cpu`` (PyAV, ``cv2.remap``; no NVOF there, so the band is the plain feather;
+    memory; the dataforge env) or ``cpu`` (PyAV, ``cv2.remap``; no NVOF there, so the band is the plain feather;
     NVENC when the host has it, else SVT-AV1). None = ``cuda`` when torch sees a GPU, else ``cpu``."""
     decode_threads: int = 4
     """PyAV threads per lens decoder of the panorama and cube layers on ``cpu``."""
@@ -357,11 +363,11 @@ class Insta360Config(FrameLimitedConfig):
     """Viewing face keyframe interval in sampled framesets, about one second at stride 1."""
     lens_device: Literal["cuda", "cpu"] | None = None
     """Where the base's lens videos are decoded, halved and encoded: ``cuda`` (NVDEC, CUDA box filter, NVENC from device
-    memory, or SVT-AV1 where NVENC does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, torch on the host,
+    memory, or SVT-AV1 where NVENC does not encode AV1; the dataforge env) or ``cpu`` (PyAV, torch on the host,
     NVENC when the host has it, else SVT-AV1). None: ``cuda`` when torch sees a GPU."""
     cube_device: Literal["cuda", "cpu"] | None = None
     """Where the faces are decoded and joined: ``cuda`` (NVDEC, CUDA remap, NVENC from device memory, or SVT-AV1 where NVENC
-    does not encode AV1; the dataforge-cuda env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
+    does not encode AV1; the dataforge env) or ``cpu`` (PyAV, OpenCV remap; NVENC when the host has it, else software AV1). None: ``cuda`` when torch sees a GPU."""
 
     @property
     def smoke_segments(self) -> tuple[str, ...]:

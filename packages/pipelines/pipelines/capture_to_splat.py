@@ -59,7 +59,7 @@ def flow_steps(profile: InputProfile, *, segment: str, catalog_url: str, output_
         Step("lens_masks", "lens_mask", dataset, segment, (Task("posekit", "posekit-lens-masks", lens_masks),)),
         # The lens masks are the cameras' people_mask entities in the lens_mask layer; the face masks, the faces' in masks.
         Step("slam", "slam_rs", dataset, segment, (Task("slam-rs-cuda", "slam-rs-catalog-layer", (*slam, "--mask-entity", "people_mask")),)),
-        Step("face_masks", "masks", dataset, segment, (Task("dataforge-cuda", "dataforge-insta360-face-masks",
+        Step("face_masks", "masks", dataset, segment, (Task("dataforge", "dataforge-insta360-face-masks",
              ("--segment", segment, "--catalog-url", catalog_url, "--output-dir", str(root / "masks"))),)),
         Step("colsfm", "colsfm", dataset, segment, (Task("colsfm", "colsfm-catalog", (
             *colsfm, "--source.cameras", "cube6_front0", "cube6_front1", "cube6_left", "cube6_right", "cube6_up", "cube6_down",

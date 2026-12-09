@@ -257,7 +257,7 @@ Pixel evidence (dataforge sample files, headless 0.38.1 viewer, default blueprin
 **Whole dataset** (64 sequences, 40.5 min of capture; RTX 5090, 32 threads, raw on local NVMe), 2026-12-06:
 `dataforge-convert --processes 7` per subject archive, the next archive downloading meanwhile: 10.4 min of conversion
 (11.4 min wall), against 17.2 min with three threads in one process (`--jobs 3`), where the GIL capped the Python work.
-`dataforge-register`: under a minute. `dataforge-preview` in `dataforge-cuda` (NVDEC decode): 47 s for the 64 previews;
+`dataforge-register`: under a minute. `dataforge-preview` (NVDEC decode): 47 s for the 64 previews;
 in `dataforge` (CPU decode) 2:48.
 
 Read `<output_root>/timing/convert.jsonl` with `dataforge.timing.load_records(path, ConvertRecord)`

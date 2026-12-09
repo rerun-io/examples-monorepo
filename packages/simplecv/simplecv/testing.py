@@ -20,12 +20,13 @@ from simplecv.catalog_video import CatalogVideo, catalog_video_from_table
 from simplecv.rrd_query_utils import RRDQuerySession, first_valid_value
 
 
-def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height: int = 64) -> list[tuple[bytes, bool]]:
-    """Moving noise (every frame distinct), closed GOPs of ``gop`` frames, no B-frames: one ``(sample, is_keyframe)`` a frame."""
+def encode_h264(frames: int, gop: int, seed: int = 0, *, width: int = 96, height: int = 64, refs: int | None = None) -> list[tuple[bytes, bool]]:
+    """Moving noise (every frame distinct), closed GOPs of ``gop`` frames, no B-frames: one ``(sample, is_keyframe)`` a frame.
+    ``refs`` sets the SPS's reference frames (libx264's default otherwise)."""
     codec = av.CodecContext.create("libx264", "w")
     codec.width, codec.height, codec.pix_fmt = width, height, "yuv420p"
     codec.time_base = Fraction(1, 30)
-    codec.options = {"g": str(gop), "keyint_min": str(gop), "bf": "0", "sc_threshold": "0"}
+    codec.options = {"g": str(gop), "keyint_min": str(gop), "bf": "0", "sc_threshold": "0", **({"refs": str(refs)} if refs else {})}
     base: UInt8[ndarray, "h w 3"] = np.random.default_rng(seed).integers(0, 255, (height, width, 3), dtype=np.uint8)
     samples: list[tuple[bytes, bool]] = []
     for index in range(frames):

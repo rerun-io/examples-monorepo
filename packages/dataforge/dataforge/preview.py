@@ -578,7 +578,7 @@ def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo
 def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: ImageMap) -> tuple[Int64[ndarray, "k"], list[bytes]]:
     """The [lo, hi) window as AV1 of ``image.size``, one frame per sample; decoding starts at the keyframe before it.
 
-    The frames are decoded by ``simplecv.packet_decode`` (NVDEC when CUDA is available), area-resampled (``image``) on the
+    The frames are decoded on NVDEC by ``simplecv.packet_decode`` (an error without it), area-resampled (``image``) on the
     decode device, and piped to ffmpeg as raw RGB, which converts them to BT.709 limited-range YUV
     (tagged so) and encodes them on NVENC through ``video_encoding.encode_raw_to_ivf``. The stream is probed before ffmpeg
     starts.
@@ -592,6 +592,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     from simplecv.nvdec_color import StreamFormat, rgb_from_frame
     from simplecv.ops.gpu_image import area_downscale_uint8
     from simplecv.packet_decode import PacketWindow, open_stream, probe_run
+    from torchcodec.decoders import VideoPacketDecoder
 
     t_ns: Int64[ndarray, "n"] = source_video.t_ns
     first: int = int(np.searchsorted(t_ns, lo))
@@ -604,7 +605,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     key: int = int(keyframes[-1])
     samples: list[UInt8[ndarray, "b"]] = source_video.samples[key:last]
     stream: StreamFormat = probe_run(source_video.codec, [s for s, k in zip(samples, source_video.keyframes[key:last], strict=True) if k]).stream
-    device: torch.device = torch.device(select_decode_device())
+    device: torch.device = torch.device(select_decode_device("cuda"))  # never the CPU: it decodes ~10x slower
     width, height = image.size
     command: list[str] = [
         str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
@@ -612,9 +613,12 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
         "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf",
     ]  # fmt: skip
 
+    def decoder() -> VideoPacketDecoder:
+        return open_stream(source_video.codec, device, stream)
+
     def frames() -> Iterator[bytes]:
-        """A fresh decode of the window per encode attempt, resampled on the decode device."""
-        with PacketWindow(open_stream(source_video.codec, device, stream), samples) as window:
+        """A fresh decode of the window per encode attempt, resampled on the decode device; a fresh decoder at each new SPS."""
+        with PacketWindow(decoder(), samples, codec=source_video.codec, reopen=decoder) as window:
             for _, raw in window.frames(list(range(first - key, len(samples)))):
                 fitted: UInt8[torch.Tensor, "1 3 fh fw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], (height, width))
                 yield fitted[0].permute(1, 2, 0).contiguous().cpu().numpy().tobytes()
