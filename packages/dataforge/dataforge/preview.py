@@ -38,7 +38,7 @@ from simplecv.catalog_video import CatalogVideo, catalog_codec, catalog_keyframe
 from simplecv.catalog_video_codec import CatalogCodecName
 
 from dataforge import paths, schema
-from dataforge.video_encoding import encode_raw_to_ivf, resolve_ffmpeg
+from dataforge.video_encoding import encode_raw_to_ivf, nvenc_codec_args, resolve_ffmpeg
 from dataforge.writing import APPLICATION_ID, blueprint_views, view_rules
 
 PREVIEW_LAYER: str = "preview"
@@ -598,7 +598,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     command: list[str] = [
         str(resolve_ffmpeg()), "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
         "-r", "30", "-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-fps_mode", "passthrough",
-        "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf",
+        *nvenc_codec_args(gop=GOP, cq=CQ), "-tune", "ll", "-f", "ivf",
     ]  # fmt: skip
 
     def decoder() -> VideoPacketDecoder:
