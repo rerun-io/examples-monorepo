@@ -592,6 +592,7 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
     from simplecv.nvdec_color import StreamFormat, rgb_from_frame
     from simplecv.ops.gpu_image import area_downscale_uint8
     from simplecv.packet_decode import PacketWindow, open_stream, probe_run
+    from torchcodec.decoders import VideoPacketDecoder
 
     t_ns: Int64[ndarray, "n"] = source_video.t_ns
     first: int = int(np.searchsorted(t_ns, lo))
@@ -612,9 +613,12 @@ def reencode(source_video: CatalogVideo, entity: str, lo: int, hi: int, image: I
         "-c:v", "av1_nvenc", "-tune", "ll", "-rc", "vbr", "-cq", str(CQ), "-bf", "0", "-g", str(GOP), "-f", "ivf",
     ]  # fmt: skip
 
+    def decoder() -> VideoPacketDecoder:
+        return open_stream(source_video.codec, device, stream)
+
     def frames() -> Iterator[bytes]:
-        """A fresh decode of the window per encode attempt, resampled on the decode device."""
-        with PacketWindow(open_stream(source_video.codec, device, stream), samples) as window:
+        """A fresh decode of the window per encode attempt, resampled on the decode device; a fresh decoder at each new SPS."""
+        with PacketWindow(decoder(), samples, codec=source_video.codec, reopen=decoder) as window:
             for _, raw in window.frames(list(range(first - key, len(samples)))):
                 fitted: UInt8[torch.Tensor, "1 3 fh fw"] = area_downscale_uint8(rgb_from_frame(raw, stream)[None], (height, width))
                 yield fitted[0].permute(1, 2, 0).contiguous().cpu().numpy().tobytes()

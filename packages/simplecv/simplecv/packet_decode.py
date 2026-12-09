@@ -20,6 +20,11 @@ The torchcodec 1.0 NVDEC facts that shape it:
   :meth:`StreamFrames.rgb_at` bind the device on the calling thread.
 * H.264 on NVDEC returns a frame one packet late (AV1 and the CPU decoders return it at once): :class:`PacketWindow` feeds
   on until each wanted frame is out, so a window read piece by piece is never drained in between.
+* NVDEC sizes its decode surfaces from the first SPS a packet decoder meets and keeps that session for good (``reset``
+  included). A later SPS that needs more surfaces (GenRobot switches encoders mid-segment: 1 reference frame to 3) makes
+  NVDEC fail pictures, whose frames never come out, with no error. Given ``reopen``, :class:`PacketWindow` drains the
+  decoder at a keyframe whose SPS differs and goes on with a fresh one (:func:`sequence_header`). The old decoder must
+  never see the new SPS: torchcodec then caches its undersized session under the new SPS's format, for the next decoder.
 
 Needs torchcodec >= 1.0.
 """
@@ -48,15 +53,45 @@ DISCARD: int = 4
 Without it every lead-in frame is copied out of the NVDEC surface: GSI DetNet loads 19 % fewer images per second (2026-12-02)."""
 
 
+SEQUENCE_NAL_TYPES: dict[CatalogCodecName, frozenset[int]] = {"h264": frozenset({7}), "hevc": frozenset({32, 33})}
+"""The NAL unit types that start a new coded sequence: H.264's SPS, HEVC's VPS and SPS."""
+
+
+def sequence_header(codec: CatalogCodecName, sample: EncodedSample) -> bytes | None:
+    """The sequence parameter sets an Annex B access unit carries (:data:`SEQUENCE_NAL_TYPES`), None when it carries none
+    or the codec is AV1 (not checked)."""
+    types: frozenset[int] | None = SEQUENCE_NAL_TYPES.get(codec)
+    if types is None:
+        return None
+    shift, mask = (0, 0x1F) if codec == "h264" else (1, 0x3F)
+    units: list[bytes] = [unit.rstrip(b"\x00") for unit in bytes(sample).split(b"\x00\x00\x01")[1:] if unit]
+    return b"".join(unit for unit in units if (unit[0] >> shift) & mask in types) or None
+
+
 class PacketWindow:
     """One window of a stream's samples from a keyframe, decoded front to back in as many steps as the caller likes, frames
     addressed by position in ``packets``. As a context manager (or :meth:`close`) it resets the decoder and lets go of the
     packets and the frames not asked for."""
 
-    def __init__(self, decoder: VideoPacketDecoder, packets: Sequence[EncodedSample]) -> None:
-        """``decoder``: a reset decoder of the window's stream. ``packets``: access units in decode order, the first a keyframe."""
+    def __init__(
+        self,
+        decoder: VideoPacketDecoder,
+        packets: Sequence[EncodedSample],
+        *,
+        codec: CatalogCodecName | None = None,
+        reopen: Callable[[], VideoPacketDecoder] | None = None,
+    ) -> None:
+        """``decoder``: a reset decoder of the window's stream. ``packets``: access units in decode order, the first a keyframe.
+        ``codec`` and ``reopen`` (a fresh decoder of the stream), both or neither: at a keyframe whose SPS differs from the one
+        before, the decoder is drained and reset, and the window goes on with ``reopen()``."""
+        if (codec is None) != (reopen is None):
+            raise ValueError("a packet window takes codec and reopen together")
         self.decoder: VideoPacketDecoder = decoder
         self.packets: Sequence[EncodedSample] = packets
+        self.codec: CatalogCodecName | None = codec
+        self.reopen: Callable[[], VideoPacketDecoder] | None = reopen
+        self._sequence: bytes | None = None
+        """The SPS fed last, while ``reopen`` is set."""
         self.fed: int = 0
         """Packets fed so far: the next step may ask for this position or later."""
         self._out: dict[int, RawFrame] = {}
@@ -81,6 +116,12 @@ class PacketWindow:
 
     def _feed(self, position: int, keep: bool) -> None:
         sample: EncodedSample = self.packets[position]
+        if self.codec is not None and self.reopen is not None and (header := sequence_header(self.codec, sample)) is not None:
+            if self._sequence is not None and header != self._sequence:
+                self._take(self.decoder.drain())  # the frames of the sequence before
+                self.decoder.reset()
+                self.decoder = self.reopen()
+            self._sequence = header
         if keep:
             self._inside.add(position)
         self.fed = position + 1

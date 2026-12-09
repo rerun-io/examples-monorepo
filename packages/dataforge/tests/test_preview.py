@@ -9,6 +9,8 @@ from typing import cast
 import numpy as np
 import pyarrow as pa
 import pytest
+from jaxtyping import Int64
+from numpy import ndarray
 
 pytest.importorskip("rerun.catalog", reason="catalog dependencies are optional outside the dataforge catalog environment")
 
@@ -291,6 +293,23 @@ def test_one_segment_end_to_end(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
     # The card's 3D view and its 2D pane both select these entities; each row is copied once.
     rows: dict[str, int] = {path: sum(c.num_rows for c in chunks if str(c.entity_path) == path and not c.is_static) for path in (f"{preview.PINHOLE}/keypoints", "/preview/world/hands")}
     assert rows == {f"{preview.PINHOLE}/keypoints": SAMPLES, "/preview/world/hands": SAMPLES}
+
+
+@pytest.mark.integration
+def test_a_source_video_that_switches_its_sps_mid_window_reencodes_every_sample(nvenc_ffmpeg: Path) -> None:
+    """GenRobot's source video switches encoders mid-segment (an SPS with 1 reference frame, then one with 3). NVDEC lost the
+    frames after the switch, and the preview failed with "the decoder returned no frame for packet 300 of 340"."""
+    from simplecv.catalog_video import CatalogVideo
+    from simplecv.testing import encode_h264
+
+    coded: list[tuple[bytes, bool]] = [
+        *encode_h264(16, gop=8, seed=1, width=480, height=270, refs=1),
+        *encode_h264(16, gop=8, seed=2, width=480, height=270, refs=3),
+    ]
+    t_ns: Int64[ndarray, "n"] = np.arange(len(coded), dtype=np.int64) * FRAME_NS
+    video: CatalogVideo = CatalogVideo(t_ns, [np.frombuffer(sample, np.uint8) for sample, _ in coded], [key for _, key in coded], "h264")
+    kept, frames = preview.reencode(video, schema.video_path(0, 0), 0, int(t_ns[-1]) + 1, preview.ImageMap.fit(480.0, 270.0))
+    assert np.array_equal(kept, t_ns) and len(frames) == len(coded)
 
 
 def test_the_preview_plays_the_camera_the_card_pane_shows() -> None:

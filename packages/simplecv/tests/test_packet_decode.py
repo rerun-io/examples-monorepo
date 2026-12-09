@@ -188,6 +188,31 @@ def test_each_kept_frame_is_the_picture_its_packet_carries(device: str) -> None:
             assert nearest == first + position, f"packet {first + position} decoded as picture {nearest}"
 
 
+@pytest.mark.integration
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device (NVDEC)")
+def test_a_window_across_a_new_sps_gets_every_frame_on_nvdec() -> None:
+    """GenRobot switches encoders mid-segment: a keyframe brings an SPS with more reference frames (1 to 3). torchcodec keeps
+    the NVDEC decoder sized for the first SPS, and NVDEC silently drops pictures after the switch. The window reopens a
+    decoder at the new SPS, and every frame is the picture its packet carries."""
+    from simplecv.catalog_video_codec import decode_on_cpu
+    from simplecv.nvdec_color import rgb_from_frame
+    from simplecv.packet_decode import PacketWindow, open_stream, probe_run, sequence_header
+
+    samples: list[bytes] = [sample for sample, _ in encode_h264(16, gop=8, seed=1, refs=1) + encode_h264(16, gop=8, seed=2, refs=3)]
+    assert sequence_header("h264", samples[16]) not in (None, sequence_header("h264", samples[0])), "the second half has its own SPS"
+    reference: Float32[ndarray, "n h w 3"] = np.stack([frame.to_ndarray(format="rgb24") for frame in decode_on_cpu(samples, "h264")]).astype(np.float32)
+    stream = probe_run("h264", [samples[0]]).stream
+
+    def decoder() -> VideoPacketDecoder:
+        return open_stream("h264", torch.device("cuda"), stream)
+
+    with PacketWindow(decoder(), samples, codec="h264", reopen=decoder) as window:
+        for position, frame in window.frames(list(range(len(samples)))):
+            rgb: Float32[ndarray, "h w 3"] = rgb_from_frame(frame, stream).permute(1, 2, 0).cpu().numpy().astype(np.float32)
+            nearest: int = int(np.abs(reference - rgb).mean(axis=(1, 2, 3)).argmin())
+            assert nearest == position, f"packet {position} decoded as picture {nearest}"
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_a_repeated_position_converts_its_frame_once(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """NVDEC full-range frames are corrected in place on conversion: a second conversion of the same frame would compress
