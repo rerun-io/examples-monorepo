@@ -15,7 +15,7 @@ discovery to conversion (a directory, or a small record of parsed path parts).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -323,6 +323,21 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     @abstractmethod
     def download(self) -> None:
         """Fetch (or verify) the raw corpus this dataset converts from."""
+
+    def download_stream(
+        self,
+        *,
+        admit: Callable[[str], bool] | None = None,
+        on_failure: Callable[[str, Exception], None] | None = None,
+    ) -> Generator[tuple[str, float], None, None] | None:
+        """Optionally yield ``(row_key, elapsed_s)`` as each selected row lands from one continuous transfer pool.
+
+        ``admit(row_key)`` is polled before starting each row not yet on disk; returning False holds further rows back for
+        disk back-pressure while already-started rows finish. When ``on_failure`` is supplied, a failed row is reported
+        to ``on_failure(row_key, error)`` on the iterating thread and remaining rows proceed. Returning ``None`` (the
+        default) tells ``dataforge-tier`` to download batch by batch through ``download()``.
+        """
+        return None
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence the source offers, without downloading it; see ``RemoteSequence``."""

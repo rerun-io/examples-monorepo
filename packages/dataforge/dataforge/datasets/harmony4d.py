@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import zipfile
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
@@ -22,7 +23,7 @@ from dataforge.datasets.harmony4d_layers import EGO_RIG_OFFSET, LAYERS, Clock, w
 from dataforge.datasets.harmony4d_source import ARIA_MODES, FPS, ZipSequenceFiles, read_sequence, sequences_in
 from dataforge.identity import SequenceIdentity
 from dataforge.smpl import fetch_smpl_neutral, smpl_faces
-from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified_many, hf_list_files
+from dataforge.transports import FetchFailure, FetchJob, FetchReport, HfFileInfo, hf_fetch_verified_many, hf_iter_verified_many, hf_list_files
 
 SOURCE_REPO: str = "Jyun-Ting/Harmony4D"
 SOURCE_REVISION: str = "3fedb23fd9d1a92541d98ccbce025c695bd752e4"
@@ -138,18 +139,52 @@ class Harmony4dDataset(DataforgeDataset[Harmony4dConfig, Harmony4dSequence]):
             for file in self.archives()
         ]
 
+    def _selected_archives(self) -> list[HfFileInfo]:
+        """Selected release zips, in ``config.sequences`` order when explicitly named."""
+        archives: list[HfFileInfo] = self.archives()
+        by_key: dict[str, HfFileInfo] = {archive_key(file.path): file for file in archives}
+        if self.config.sequences is None:
+            return archives
+        unknown: list[str] = [key for key in self.config.sequences if "/".join(key.split("/")[:2]) not in by_key]
+        if unknown:
+            raise ValueError(f"harmony4d: no archive for {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}; see `dataforge-download harmony4d --list-remote`")
+        ordered_keys: list[str] = list(dict.fromkeys("/".join(key.split("/")[:2]) for key in self.config.sequences))
+        return [by_key[key] for key in ordered_keys]
+
     def download(self) -> None:
         """Fetch the selected zips (size and LFS sha256 checked) and the SMPL model unless in place; never deletes a raw file."""
-        archives: list[HfFileInfo] = self.archives()
-        known: set[str] = {archive_key(file.path) for file in archives}
-        if self.config.sequences is not None:
-            unknown: list[str] = [key for key in self.config.sequences if "/".join(key.split("/")[:2]) not in known]
-            if unknown:
-                raise ValueError(f"harmony4d: no archive for {unknown} at {SOURCE_REPO}@{SOURCE_REVISION[:8]}; see `dataforge-download harmony4d --list-remote`")
+        selected: list[HfFileInfo] = self._selected_archives()
         report: FetchReport = FetchReport()
-        selected: list[HfFileInfo] = [file for file in archives if self.config.selects(archive_key(file.path))]
         hf_fetch_verified_many(SOURCE_REPO, selected, local_dir=self.config.root, revision=SOURCE_REVISION, report=report)
         fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
+        print(f"harmony4d download: {report.summary()}")
+
+    def download_stream(
+        self,
+        *,
+        admit: Callable[[str], bool] | None = None,
+        on_failure: Callable[[str, Exception], None] | None = None,
+    ) -> Generator[tuple[str, float], None, None]:
+        """Stream all selected zips through one shared CDN pool in ``config.sequences`` order, yielding ``(archive_key, elapsed_s)`` as each lands."""
+        selected: list[HfFileInfo] = self._selected_archives()
+        fetch_smpl_neutral(self.config.root, self.config.smpl_model_root)
+        key_by_dest: dict[Path, str] = {self.config.root / file.path: archive_key(file.path) for file in selected}
+        report: FetchReport = FetchReport()
+        admit_job: Callable[[FetchJob], bool] | None = (lambda job: admit(key_by_dest[job.dest])) if admit is not None else None
+        fail_job: Callable[[FetchFailure], None] | None = (
+            (lambda failure: on_failure(key_by_dest[failure.job.dest], failure.error)) if on_failure is not None else None
+        )
+        for result in hf_iter_verified_many(
+            SOURCE_REPO,
+            selected,
+            local_dir=self.config.root,
+            revision=SOURCE_REVISION,
+            report=report,
+            largest_first=False,
+            admit=admit_job,
+            on_failure=fail_job,
+        ):
+            yield key_by_dest[result.job.dest], result.elapsed_s
         print(f"harmony4d download: {report.summary()}")
 
     def discover(self) -> list[tuple[SequenceIdentity, Harmony4dSequence]]:

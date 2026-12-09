@@ -223,18 +223,28 @@ def sidecar_path(root: Path, identity: SequenceIdentity, name: str) -> Path:
     return root / SIDECAR_DIR / identity.recording_id / name
 
 
-def remove_raw(path: Path, *, root: Path) -> None:
-    """Delete one raw file below ``root`` and every directory that leaves empty, up to but never ``root`` itself.
+def unlink_raw(path: Path, *, root: Path) -> Path:
+    """Delete one raw file below ``root`` without pruning parent directories; return its resolved path.
 
     Raises:
         ValueError: ``path`` is not below ``root``.
     """
     base: Path = root.resolve()
-    real: Path = path.resolve()  # unlink and prune the resolved file only, so no symlink leads the deletion outside
+    real: Path = path.resolve()  # unlink the resolved file only, so no symlink leads the deletion outside
     if not real.is_relative_to(base) or real == base:
         raise ValueError(f"raw file {path} is outside the raw root {root}")
     real.unlink(missing_ok=True)
-    parent: Path = real.parent
+    return real
+
+
+def remove_raw(path: Path, *, root: Path) -> None:
+    """Delete one raw file below ``root`` and every directory that leaves empty up to ``root``.
+
+    Raises:
+        ValueError: ``path`` is not below ``root``.
+    """
+    base: Path = root.resolve()
+    parent: Path = unlink_raw(path, root=root).parent
     while parent != base and parent.is_dir() and not any(parent.iterdir()):
         parent.rmdir()
         parent = parent.parent
