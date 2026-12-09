@@ -566,10 +566,10 @@ def camera_video(chunks: Sequence[Chunk], camera: PreviewCamera) -> CatalogVideo
     all_times = all_times[order]
     if np.any(np.diff(all_times) <= 0):
         raise ValueError(f"{camera.video}: expected strictly increasing sample times")
-    ordered: pa.Array = pa.concat_arrays(samples).take(pa.array(order))
+    views: list[UInt8[ndarray, " n_bytes"]] = packet_views(pa.chunked_array(samples))  # chunk by chunk: a joined column overflows past 2 GiB
     return CatalogVideo(
         all_times,
-        packet_views(pa.chunked_array([ordered])),
+        [views[index] for index in order],
         [int(s) in keyframe_times for s in all_times],
         catalog_codec(pa.chunked_array(codecs), camera.video),
     )
