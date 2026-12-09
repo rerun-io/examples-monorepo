@@ -113,9 +113,9 @@ against that scene before continuing. Prefetch uses the same plan and force flag
 as conversion. Index camera and annotation flags select the
 files; scene metadata validates the census at the read boundary. `--force`
 rebuilds layers but never downloads raw files that are already present.
-Only a call that writes base removes source MP4s after all requested layers publish successfully unless
-`--keep-raw` is set. JSON, profiles, indexes, and annotations remain available
-for later layer builders. Temporary encoded MP4s live beneath `<root>/work/`
+Once a scene converts cleanly, `dataforge-convert` and `dataforge-tier` delete every file of its row (`raw_files`: the
+scene's videos, sidecars and calibration, and its hand pose, caption and object pose) unless `--keep-raw`; a later layer
+build fetches them again. Indexes, hand profiles and object meshes, which scenes share, remain. Temporary encoded MP4s live beneath `<root>/work/`
 and are removed even after failure. Each layer skips its own existing file unless
 `--force` is set. Missing annotation layers rebuild from retained JSON without
 fetching MP4s or reading the base recording. A hand-only rebuild reads metadata,

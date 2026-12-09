@@ -166,8 +166,6 @@ class DasEgoConfig(DataforgeDatasetConfig):
     """Convert only this shard of the selection, so ``num_shards`` processes split it."""
     num_shards: int = 1
     """Processes the selection is split across."""
-    keep_raw: bool = False
-    """Keep each MCAP after its layers are published; by default it is deleted once every layer file is checked."""
     revision: str = REVISION
     """Pinned Hub commit; an override must be a full commit sha."""
 
@@ -282,7 +280,7 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
         return partial(write_pose_layer, track=track, with_body=self.with_body)
 
     def convert(self, identity: SequenceIdentity, source: HubEpisode, *, force: bool) -> Path:
-        """Convert one episode; the MCAP is deleted only once every layer is published and checked.
+        """Convert one episode; its MCAP (``raw_files``) goes once the episode converted cleanly, unless ``--keep-raw``.
 
         A failure after the fetch deletes the episode's layers and sidecar, so nothing partial is registered,
         and keeps the MCAP for the retry.
@@ -290,12 +288,9 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
         sidecar: Path = self.sidecar(identity)
         if not pending and sidecar.is_file():
-            self.drop_stale_raw(source, targets, sidecar)
             return targets[paths.BASE_LAYER]
         if not self.needs_mcap(identity, force=force):
-            base: Path = self.convert_fetched(identity, source, None, targets, pending, force=force)
-            self.drop_stale_raw(source, targets, sidecar)
-            return base
+            return self.convert_fetched(identity, source, None, targets, pending, force=force)
         with self.timer.stage("fetch"):
             mcap: Path = self.fetch(source)
         try:
@@ -304,21 +299,11 @@ class DasEgoDataset(DataforgeDataset[DasEgoConfigT, HubEpisode]):
             for target in (*targets.values(), sidecar):
                 target.unlink(missing_ok=True)
             raise
-        if not self.config.keep_raw:
-            mcap.unlink()
         return base
 
-    def drop_stale_raw(self, source: HubEpisode, targets: dict[str, Path], sidecar: Path) -> None:
-        """Delete an MCAP an interrupted run left behind, once the episode's base and sidecar are checked.
-
-        A resumed episode whose MCAP layers were already published never fetches, so the fetch path's deletion
-        does not see the file.
-        """
-        raw: Path = self.config.root / source.path
-        if self.config.keep_raw or not raw.is_file():
-            return
-        require_published({**targets, "sidecar": sidecar}, [paths.BASE_LAYER, "sidecar"])
-        raw.unlink()
+    def raw_files(self, identity: SequenceIdentity, source: HubEpisode) -> tuple[Path, ...]:
+        """The episode's MCAP; ``RawCleanup`` deletes it once every layer is published (a failed episode keeps it for the retry)."""
+        return (self.config.root / source.path,)
 
     def convert_fetched(
         self, identity: SequenceIdentity, source: HubEpisode, mcap: Path | None, targets: dict[str, Path], pending: list[str], *, force: bool

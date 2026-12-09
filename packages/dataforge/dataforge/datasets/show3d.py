@@ -111,8 +111,6 @@ class Show3dConfig(DataforgeDatasetConfig):
     """Split to discover from the union of both indexes."""
     object_scenes_first: bool = True
     """Prioritize scenes with an object-pose annotation."""
-    keep_raw: bool = False
-    """Keep source MP4s after success; small sidecars are always kept."""
     revision: str = REVISION
     """Pinned Hub commit; a deliberate override must be a full lowercase commit SHA."""
 
@@ -176,6 +174,13 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
         return transports.RemoteFiles(
             {key: transports.hf_jobs(REPO_ID, files, local_dir=self.config.root, revision=self.config.revision) for key, files in rows.items()}
         )
+
+    def raw_files(self, identity: SequenceIdentity, source: IndexRow) -> tuple[Path, ...]:
+        """Every file of the scene's streamed row: what is under ``scenes/<key>/`` and its hand pose, caption and object pose.
+        The indexes, hand profiles and object meshes other scenes share stay."""
+        key: str = identity.sequence_key
+        scene: list[Path] = [path for path in (self.config.root / "scenes" / key).rglob("*") if path.is_file()]
+        return (*scene, *(self.config.root / name for name in (hand_pose_file(key), caption_file(key), object_pose_file(key))))
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every scene of the indexes (``subject/scene``, grouped by subject: one person's hands and objects), sized from one Hub
@@ -353,9 +358,6 @@ class Show3dDataset(DataforgeDataset[Show3dConfig, IndexRow]):
             written.append(paths.HAND_MESH_LAYER)
         if clock is not None:  # a captions-only rebuild reads no frame clock and reports no capture length
             self.timer.capture_s = float(clock.times_ns[-1] - clock.times_ns[0]) / 1e9
-        if wants[paths.BASE_LAYER] and not self.config.keep_raw:
-            for video in scene_dir.glob("*.mp4"):
-                video.unlink()
         print(f"done {identity.sequence_key}: {', '.join(written)}")
         return targets[paths.BASE_LAYER]
 
