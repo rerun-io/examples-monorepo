@@ -251,7 +251,7 @@ def depth_fixture() -> tuple[ndarray, DepthInfo, CameraCalibration]:
 
 
 @pytest.mark.integration
-def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_path: Path, nvenc_ffmpeg: Path) -> None:
+def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from simplecv.depth_video import (
         DEPTH_GOP,
         DEPTH_QP,
@@ -265,6 +265,7 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
 
     from dataforge import writing
     from dataforge.das_ego.source import DoubleSphere
+    from dataforge.datasets import gen_humanego_depth
     from dataforge.datasets.gen_humanego_depth import (
         DEPTH_METER,
         PINHOLE_GRID,
@@ -275,6 +276,7 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
         write_depth_pinhole_layer,
     )
 
+    monkeypatch.setattr(gen_humanego_depth, "ENCODE_FRAMES", 1)  # two frames, two encode batches: the batch boundary is covered
     _, info, calibration = depth_fixture()
     rows, cols = np.mgrid[0:416, 0:512]
     depth: ndarray = np.stack([0.25 + offset + rows / 1000 + cols / 2000 for offset in (0.0, 0.3)]).astype(np.float16)  # smooth, as a room is

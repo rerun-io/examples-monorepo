@@ -27,6 +27,7 @@ from __future__ import annotations
 import struct
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
@@ -336,16 +337,20 @@ def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *,
     video: DepthVideo = read_depth_video(depth_rrd, depth_path())
     if video.frame_indices is None:
         raise ValueError(f"{depth_rrd}: the depth video has no frame_index")
-    resampled: list[UInt16[ndarray, "gh gw"]] = []  # 60 KB a frame, so one encode for the whole layer
-    for depth in iter_depth_codes(video.samples):
-        if depth.shape != (info.height, info.width):
-            raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
-        resampled.append(resample_depth(depth, grid_rows, grid_cols))
-    log_depth_video(
-        recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
-        times_ns=video.times_ns, frame_indices=video.frame_indices, meter=video.meter, color_reference=None,
-        chunk_frames=DEPTH_CHUNK_FRAMES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
-    )  # fmt: skip
+    frame_indices: Int64[ndarray, "n"] = video.frame_indices
+    for batch, depths in enumerate(batched(iter_depth_codes(video.samples), ENCODE_FRAMES)):  # memory: one batch, not the episode
+        resampled: list[UInt16[ndarray, "gh gw"]] = []
+        for depth in depths:
+            if depth.shape != (info.height, info.width):
+                raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
+            resampled.append(resample_depth(depth, grid_rows, grid_cols))
+        rows: slice = slice(batch * ENCODE_FRAMES, batch * ENCODE_FRAMES + len(resampled))
+        log_depth_video(
+            recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
+            times_ns=video.times_ns[rows], frame_indices=frame_indices[rows], meter=video.meter, color_reference=None,
+            chunk_frames=DEPTH_CHUNK_FRAMES, point_fill_ratio=0.35,  # sparse enough to see the hand meshes inside the cloud
+            with_static=batch == 0,
+        )  # fmt: skip
     recording.send_property(
         DEPTH_PINHOLE_LAYER,
         rr.AnyValues(
