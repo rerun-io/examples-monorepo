@@ -35,7 +35,7 @@ from dataforge.datasets.hocap_source import (
     segmentation_classes,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.transports import FetchReport, HfFileInfo, hf_fetch_verified, hf_lfs_files
+from dataforge.transports import FetchReport, HfFileInfo, RemoteFiles, hf_fetch_verified, hf_fetch_verified_many, hf_jobs, hf_lfs_files
 
 SHARED_ARCHIVES: tuple[str, ...] = ("calibration.zip", "models.zip", "poses.zip", "labels.zip")
 """Archives every sequence reads (1.65 GB); each ``subject_<n>.zip`` holds only that subject's images."""
@@ -144,6 +144,14 @@ class HocapDataset(DataforgeDataset[HocapConfig, str]):
                 print(f"hocap: fetched {remote.path} ({remote.size_bytes / 1e9:.2f} GB)")
             report.count(fetched, remote.size_bytes)
         print(f"hocap: {len(keys)} sequence(s); {report.summary()} under {root}")
+
+    def remote_files(self) -> RemoteFiles:
+        """One row per subject archive; the shared archives (poses, calibration, models, labels: 1.65 GB) come first."""
+        report: FetchReport = FetchReport()
+        hf_fetch_verified_many(SOURCE_REPO, hf_lfs_files(SOURCE_REPO, list(SHARED_ARCHIVES), revision=SOURCE_REVISION), local_dir=self.config.root, revision=SOURCE_REVISION, report=report)
+        subjects: list[str] = sorted({f"{key.split('/')[0]}.zip" for key in self.sequence_keys()})
+        files: list[HfFileInfo] = hf_lfs_files(SOURCE_REPO, subjects, revision=SOURCE_REVISION)
+        return RemoteFiles({file.path.removesuffix(".zip"): hf_jobs(SOURCE_REPO, [file], local_dir=self.config.root, revision=SOURCE_REVISION) for file in files})
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """One entry per ``subject_<n>.zip`` in the pinned tree; nothing is fetched.
