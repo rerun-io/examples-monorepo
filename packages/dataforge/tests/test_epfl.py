@@ -423,3 +423,23 @@ def pose_batch(rows: list[PoseRow]) -> PoseBatch:
         confidence=np.stack([row.confidence for row in rows]),
         fits={"left": pack([row.left for row in rows]), "right": pack([row.right for row in rows]), "body": pack([row.body for row in rows])},
     )
+
+
+def test_a_spaced_empty_holo_cell_is_an_absent_pose_and_an_empty_cell_is_the_named_row_error(tmp_path: Path) -> None:
+    import csv
+    import json
+
+    from dataforge.datasets.epfl_source import holo_batches
+
+    def holo(path: Path, cells: list[str]) -> Path:
+        with path.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["world2holo"])
+            writer.writerows([cell] for cell in cells)
+        return path
+
+    matrix: str = json.dumps(np.eye(4).tolist())
+    transforms = next(holo_batches(holo(tmp_path / "spaced.csv", [matrix, "[ ]"]), 2, total=None))
+    assert np.array_equal(transforms[0], np.eye(4)) and np.isnan(transforms[1]).all()
+    with pytest.raises(ValueError, match="row 1: empty world2holo cell"):
+        next(holo_batches(holo(tmp_path / "empty.csv", [matrix, ""]), 2, total=None))

@@ -510,9 +510,10 @@ def holo_batches(path: Path, count: int, *, total: int | None = None) -> Iterato
     if count == 0:
         return
     col: pa.LargeStringArray = tbl["world2holo"].chunk(0).slice(0, count)
-    offsets: Int64[ndarray, "o"] = np.frombuffer(col.buffers()[1], dtype=np.int64, count=count + 1, offset=col.offset * 8)
-    lengths: Int64[ndarray, "c"] = np.diff(offsets)
-    present_mask: Bool[ndarray, "c"] = lengths > 2  # "[]" has length 2
+    compact: list[str] = ["".join(cell.split()) for cell in col.to_pylist()]
+    if "" in compact:
+        raise ValueError(f"{path}: HoloLens row {compact.index('')}: empty world2holo cell")
+    present_mask: Bool[ndarray, "c"] = np.array([cell != "[]" for cell in compact])  # "[]", spaced or not: no pose
     transforms: Float64[ndarray, "c 4 4"] = np.full((count, 4, 4), np.nan, dtype=np.float64)
     if np.any(present_mask):
         present_col: pa.LargeStringArray = col.filter(pa.array(present_mask))
