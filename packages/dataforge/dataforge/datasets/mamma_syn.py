@@ -577,6 +577,19 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
             if any(info.path.endswith("/metadata.json") for info in files) and sum(info.size_bytes for info in files if info.path.endswith(".tar")) > 1_000_000
         ]
 
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per selected render sequence: its shards and ``metadata.json`` from the gated Hub repo (the local token signs
+        them); the SMPL-X models come first."""
+        fetch_models(self.config.model_root)
+        rows: dict[str, list[HfFileInfo]] = defaultdict(list)
+        for info in family_files(transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION), "syn"):
+            key: str = info.path.rsplit("/", 1)[0].split("/", 1)[1]
+            if self.config.sequences is None or key in self.config.sequences:
+                rows[key].append(info)
+        return transports.RemoteFiles(
+            {key: transports.hf_jobs(MAMMASYN_REPO, files, local_dir=self.config.root / SYN_DIR, revision=MAMMASYN_REVISION) for key, files in rows.items()}
+        )
+
     def download(self) -> None:
         syn_download(self.config, "syn", lambda: [(sequence.directory, [shard.name for shard in sequence.shards]) for _, sequence in self.discover()])
 
