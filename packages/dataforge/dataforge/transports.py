@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import IO, Literal, NamedTuple, Protocol, cast, overload, runtime_checkable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from zipfile import ZipFile, ZipInfo
 
 import httpx
@@ -503,9 +503,21 @@ class _RateFloor:
             self.window_t, self.window_bytes = now, 0
 
 
+HF_HOST: str = "huggingface.co"
+"""The Hub host: the only host the pool sends the local Hub token to."""
+
+
+def _hub_token(request: requests.PreparedRequest) -> requests.PreparedRequest:
+    """Add the local Hub token to a request for the Hub itself (a gated repo's small git file is served there, not on the CDN)."""
+    if urlparse(request.url or "").hostname == HF_HOST and (token := get_token()) is not None:
+        request.headers["Authorization"] = f"Bearer {token}"
+    return request
+
+
 def _make_session(pool_maxsize: int = 4) -> requests.Session:
-    """One keep-alive ``requests.Session`` for a single worker thread."""
+    """One keep-alive ``requests.Session`` for a single worker thread; requests to the Hub carry the local token."""
     session: requests.Session = requests.Session()
+    session.auth = _hub_token
     adapter: HTTPAdapter = HTTPAdapter(pool_connections=4, pool_maxsize=pool_maxsize)
     session.mount("http://", adapter)
     session.mount("https://", adapter)

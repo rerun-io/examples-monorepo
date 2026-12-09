@@ -503,7 +503,7 @@ def test_extract_zip_members_refuses_a_path_outside_the_root(tmp_path: Path, hub
     assert not list(tmp_path.rglob("evil.txt"))
 
 
-def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """The Hub's ~3,000 resolves per 5 min: a call past the pacer's limit waits for the window; a gated repo answers only a
     resolve that carries the account's token."""
     import time
@@ -531,6 +531,18 @@ def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != "Bearer hf_test":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes 0-6/7")
+            self.send_header("Content-Length", "7")
+            self.end_headers()
+            self.wfile.write(b"7 bytes")
+
         def log_message(self, format: str, *args: object) -> None:
             return
 
@@ -541,6 +553,12 @@ def test_hub_resolves_pace_past_the_limit_and_a_gated_repo_signs_with_the_local_
         monkeypatch.setattr(transports, "get_token", lambda: "hf_test")
         assert transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip") == ("https://cdn.example/signed", 42)
         assert transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.txt") == (f"http://127.0.0.1:{server.server_port}/a.txt", 7)
+        # A small git file of the gated repo is served in place: its ranged GET goes to the Hub and needs the token too.
+        monkeypatch.setattr(transports, "HF_HOST", "127.0.0.1")
+        body = b"7 bytes"
+        job = transports.FetchJob(f"http://127.0.0.1:{server.server_port}/meta.json", tmp_path / "meta.json", transports.FileIntegrity(7, "sha256", hashlib.sha256(body).hexdigest()))
+        assert [r.fetched for r in transports.iter_verified_many([job], workers=1)] == [True]
+        assert (tmp_path / "meta.json").read_bytes() == body
         monkeypatch.setattr(transports, "get_token", lambda: None)
         with pytest.raises(RuntimeError, match="HTTP 401"):
             transports.hf_cdn_url(requests.Session(), "org/gated", "0" * 40, "a.zip")
