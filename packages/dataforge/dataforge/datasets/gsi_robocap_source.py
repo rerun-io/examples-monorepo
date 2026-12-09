@@ -60,7 +60,7 @@ class ManifestRow:
 @dataclass(frozen=True, slots=True)
 class DownloadedEpisode:
     """One verified episode on disk and its manifest row: what download yields and convert takes. The manifest is read
-    once per run (``discover``, ``iter_download``) and each worker gets its rows, so no worker opens the 200 MB manifest."""
+    once per run (``discover``, ``selected_rows``) and each worker gets its rows, so no worker opens the 200 MB manifest."""
 
     rrd: Path
     """The episode as shipped: ``<raw root>/episodes/<episode_id>.rrd``, or a staging directory's copy."""

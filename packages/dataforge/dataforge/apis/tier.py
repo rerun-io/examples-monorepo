@@ -1,7 +1,9 @@
 """``dataforge-tier``: download, convert and register one size tier of a dataset (``dataforge.tiers``) into a catalog.
 
-Download and convert overlap, for every dataset: the tier's listed rows are packed into batches of about ``--batch-gb`` raw
-bytes; one thread downloads batch after batch (the dataset's own ``download()``, narrowed to the batch), each segment of a
+Download and convert overlap, for every dataset. A dataset that declares its remote files (``remote_files``) streams: one hedged
+pool fetches every selected row's files, the smallest row first, then the largest first (``stream_order``); a raw budget derived from the largest row, the worker count and the free disk holds new rows back
+(``raw_budget``); each row converts as soon as all its files land, and its raw goes once its segments are converted. Any other
+dataset batches: the tier's listed rows are packed into batches of about ``--batch-gb`` raw bytes; one thread downloads batch after batch (the dataset's own ``download()``, narrowed to the batch), each segment of a
 landed batch converts at once in a pool of ``--processes`` worker processes, and the batch's raw files go as soon as its
 segments are converted. At most ``--ahead`` batches wait downloaded and unconverted, so the raw scratch stays near
 ``(ahead + 1) x batch-gb`` whatever the tier's size (a small tier of MSD or TartanAir is TBs of raw for 100 GB of layers).
@@ -15,13 +17,13 @@ and ``--catalog-url`` at a catalog of its own for a smoke run.
 
 from __future__ import annotations
 
-import contextlib
 import os
+import shutil
 import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field, fields, replace
 from multiprocessing import get_context
@@ -39,22 +41,13 @@ from dataforge.datasets.registry import AnnotatedDatasetUnion
 from dataforge.datasets.robocap import RobocapConfig
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import ConvertRecord, append_record
+from dataforge.transports import FetchFailure, FetchReport, RemoteFiles, iter_verified_many
 
 # Beartype runs only under pytest (pytest-beartype imports it); its violations must escape broad handlers then.
 BeartypeException: tuple[type[Exception], ...] = (sys.modules["beartype.roar"].BeartypeException,) if "beartype.roar" in sys.modules else ()
 
-STREAM_RAW_BUDGET_BYTES: int = 140_000_000_000
-"""Default raw-byte floor for streamed datasets (``download_stream``).
-
-Measured on Harmony4D small (2-44 GB zips, RTX 5090, 8 workers): 80 GB stalled the CDN pool behind 44 GB zips, while
-140 GB kept download busy without crossing the 100 GB disk guard. Counts admitted rows' listed bytes rather than live
-disk blocks (an unlinked zip can remain pinned by an idle worker until its next batch, and a failed row stays on disk).
-"""
-
-STREAM_MAX_ACTIVE_ARCHIVES: int = 6
-"""Maximum active archives on the streamed path (measured on Harmony4D small: 6 multi-segment zips keep 8 convert
-workers saturated). Do not adopt ``download_stream`` for a 1-segment-per-row dataset before the shared streaming engine
-replaces this cap, or 6 rows would starve 2 of 8 workers."""
+DISK_FLOOR_BYTES: int = 100_000_000_000
+"""Free space the streamed raw budget leaves on the raw root's disk (Pablo's rule: keep ``/`` above 100 GB)."""
 
 
 @dataclass
@@ -79,13 +72,9 @@ class Config:
     """
     batch_gb: float = 8.0
     """Target raw size of one download batch on the batched path (at least one listed row; rows sharing an archive stay
-    in one batch when they share a group). Streamed datasets use ``STREAM_RAW_BUDGET_BYTES`` instead unless
-    ``(ahead + 1) * batch_gb`` is larger."""
+    in one batch when they share a group). A streamed dataset sizes its raw budget itself (``raw_budget``)."""
     ahead: int = 2
-    """Batches downloaded ahead of convert on the batched path (raw scratch holds at most ``ahead + 1`` batches). On
-    the streamed path, ``ahead == 0`` limits scratch to one archive at a time; otherwise the active raw budget is
-    ``max(STREAM_RAW_BUDGET_BYTES, (ahead + 1) * batch_gb * 1e9)`` and up to ``max(STREAM_MAX_ACTIVE_ARCHIVES, ahead + 4)``
-    archives."""
+    """Batches downloaded ahead of convert on the batched path (raw scratch holds at most ``ahead + 1`` batches)."""
 
     def __post_init__(self) -> None:
         if self.processes < 1 or self.ahead < 0 or self.batch_gb <= 0:
@@ -114,13 +103,13 @@ def batches(rows: list[RemoteSequence], batch_bytes: float) -> list[list[RemoteS
     return packed
 
 
-def defer_shared(cleanup: RawCleanup, rows: list[RemoteSequence]) -> set[Path]:
-    """Narrow ``cleanup`` to the raw files under ``rows``' own files (``RemoteSequence.files``: only that row uses them) and
-    return the others, shared with rows of other batches (HO-Cap's ``poses.zip``), for deletion after the last batch.
+def defer_shared(cleanup: RawCleanup, own: tuple[str, ...]) -> set[Path]:
+    """Narrow ``cleanup`` to the raw files under ``own`` (raw-root-relative names only the landed rows use:
+    ``RemoteSequence.files``, or a streamed row's files) and return the others, shared with rows still to come (HO-Cap's
+    ``poses.zip``, GSI's manifest), for deletion after the last row.
 
     Rows that name no files keep every raw file: ``batches`` kept their groups whole.
     """
-    own: tuple[str, ...] = tuple(name for row in rows for name in row.files)
     if not own or cleanup.root is None:
         return set()
     root: Path = cleanup.root
@@ -145,6 +134,8 @@ class Overlap:
     """Listed raw bytes of the batches downloaded."""
     failed: list[str] = field(default_factory=list)
     """Batches and segments that failed, by key."""
+    held_s: float = 0.0
+    """Seconds the streamed pool held a row back for the raw budget."""
 
 
 BATCH_DATASET: list[tuple[DataforgeDatasetConfig, DataforgeDataset]] = []
@@ -162,65 +153,71 @@ def convert_in_batch(narrowed: DataforgeDatasetConfig, run_start: RunStart, iden
 
 
 class RawBudget:
-    """Thread-safe admission controller bounding active streamed rows by listed bytes and archive count.
+    """Thread-safe admission of streamed rows by listed bytes: a row starts when the active rows' bytes plus its own fit, or
+    when nothing is active (so a row larger than the budget still runs, alone). ``held_s`` is how long some row was held back."""
 
-    Admits one row even above ``budget_bytes`` when nothing is active so an archive larger than the budget can still
-    run. Counts listed row sizes rather than live disk blocks.
-    """
-
-    def __init__(self, budget_bytes: int, max_active: int) -> None:
-        self._budget_bytes: int = budget_bytes
-        self._max_active: int = max_active
+    def __init__(self, budget_bytes: int) -> None:
+        self.budget_bytes: int = budget_bytes
+        self.held_s: float = 0.0
+        self._held_since: float | None = None
         self._lock: threading.Lock = threading.Lock()
         self._active: dict[str, int] = {}
 
     def admit(self, key: str, size_bytes: int) -> bool:
-        """Admit ``key`` of ``size_bytes`` if idle or within both byte and count caps; idempotent for active keys."""
+        """Admit ``key`` of ``size_bytes`` if idle or within the budget; idempotent for active keys."""
         with self._lock:
             if key in self._active:
                 return True
-            if not self._active or (sum(self._active.values()) + size_bytes <= self._budget_bytes and len(self._active) < self._max_active):
-                self._active[key] = size_bytes
-                return True
-            return False
+            if self._active and sum(self._active.values()) + size_bytes > self.budget_bytes:
+                self._held_since = self._held_since or perf_counter()
+                return False
+            self._active[key] = size_bytes
+            if self._held_since is not None:
+                self.held_s += perf_counter() - self._held_since
+                self._held_since = None
+            return True
 
     def track(self, key: str, size_bytes: int) -> None:
-        """Record ``key`` as active when yielded from disk without an ``admit`` call."""
+        """Record ``key`` as active when its files were on disk already (the pool skips ``admit`` for those)."""
         with self._lock:
             self._active.setdefault(key, size_bytes)
 
     def release(self, key: str) -> None:
-        """Release ``key`` once its segments finish or the archive fails."""
+        """Release ``key`` once its segments finish or its download fails."""
         with self._lock:
             self._active.pop(key, None)
 
 
-def stream_order(rows: list[RemoteSequence]) -> list[RemoteSequence]:
-    """Order ``rows`` for continuous streaming download + convert: ramp from a fast-landing archive
-    (the smallest archive ``>= max / 4`` when it is ``<= max / 2``, otherwise the largest smaller archive)
-    so convert workers fill quickly without starving behind a giant archive on skewed sets, then finish
-    with the remaining smaller archives descending so convert ends without a large post-download tail.
+def row_segments(row_bytes: dict[str, int], segments_per_row: float) -> dict[str, int]:
+    """Each row's segments, estimated: one per row for a dataset of one segment per file; otherwise the dataset's measured mean
+    (``segments_per_row``) scaled by the row's size against the mean row of the selection."""
+    if segments_per_row <= 1:
+        return dict.fromkeys(row_bytes, 1)
+    mean: float = sum(row_bytes.values()) / len(row_bytes)
+    return {key: max(1, round(segments_per_row * size / mean)) for key, size in row_bytes.items()}
 
-    This two-threshold histogram heuristic is tuned on Harmony4D's 2-44 GB multi-segment zips (row size stands in for
-    segment count) and will be replaced when the shared streaming engine lands.
-    """
-    if len(rows) <= 2:
-        return sorted(rows, key=lambda row: (row.size_bytes, row.key))
-    max_bytes: int = max(row.size_bytes for row in rows)
-    threshold: float = max_bytes / 4
-    medium_up: list[RemoteSequence] = sorted((row for row in rows if row.size_bytes >= threshold), key=lambda row: (row.size_bytes, row.key))
-    small_tail: list[RemoteSequence] = sorted((row for row in rows if row.size_bytes < threshold), key=lambda row: (-row.size_bytes, row.key))
-    if small_tail and medium_up[0].size_bytes > max_bytes / 2:
-        return [small_tail[0], *medium_up, *small_tail[1:]]
-    return [*medium_up, *small_tail]
+
+def stream_order(row_bytes: dict[str, int]) -> list[str]:
+    """Download order: the smallest row first, so convert starts as early as possible; then the rest largest first, so the
+    row with the most convert work lands early and the run ends on small rows, keeping the convert tail after the last byte short."""
+    ascending: list[str] = sorted(row_bytes, key=lambda key: (row_bytes[key], key))
+    return ascending[:1] + ascending[1:][::-1]
+
+
+def raw_budget(row_bytes: dict[str, int], segments: dict[str, int], processes: int, free_bytes: int) -> int:
+    """Raw bytes streamed rows may hold at once: three of the largest row (one converting, one landed, one downloading) plus
+    two waves of segments at the selection's mean bytes per segment (so small files keep every worker fed), but no more than
+    the free disk above ``DISK_FLOOR_BYTES``. ``RawBudget`` admits one row when nothing is active, even past it."""
+    per_segment: float = sum(row_bytes.values()) / sum(segments.values())
+    wanted: float = 3 * max(row_bytes.values()) + 2 * processes * per_segment
+    return max(0, round(min(wanted, free_bytes - DISK_FLOOR_BYTES)))
 
 
 def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequence], config: Config, run_start: RunStart) -> Overlap:
     """Download the tier while a process pool converts each landed archive/batch; return the totals.
 
-    When the dataset implements ``download_stream``, every selected row is fetched over one continuous transfer pool
-    (ordered by ``stream_order``) with back-pressure bounded by :class:`RawBudget`. Otherwise it downloads batch by
-    batch via ``download()``.
+    When the dataset declares its files (``remote_files``), every selected row streams through one hedged pool (``stream_order``,
+    ``raw_budget``). Otherwise it downloads batch by batch via ``download()``.
 
     One failed batch download or segment fails alone: it is printed and recorded, the rest go on. Both paths follow one
     raw-cleanup rule: unlink each batch's raw files as soon as all its segments finish converting, and prune empty raw
@@ -240,14 +237,14 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     def submit_landed(
         pool: ProcessPoolExecutor,
         keys: list[str],
+        own: tuple[str, ...],
         narrowed: DataforgeDatasetConfig,
         pairs: list[tuple[SequenceIdentity, object]],
         on_batch_done: Callable[[], None],
     ) -> None:
         nonlocal shared
-        key_set: set[str] = set(keys)
         cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw)
-        shared |= defer_shared(cleanup, [row for row in rows if row.key in key_set])
+        shared |= defer_shared(cleanup, own)
         left: list[int] = [len(pairs)]
         done: list[ConvertRecord] = []
 
@@ -297,48 +294,69 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             future.add_done_callback(converted)
             pending.append(future)
 
-    streamed: Generator[tuple[str, float], None, None] | None = None
-    ordered_rows: list[RemoteSequence] = stream_order(rows) if rows and dataset.download_selects else []
-    row_by_key: dict[str, RemoteSequence] = {row.key: row for row in ordered_rows}
-    budget: RawBudget | None = None
-
-    def on_stream_failure(key: str, error: Exception) -> None:
-        print(f"FAILED download of {key}: {type(error).__name__}: {error}")
+    def fail(key: str, error: Exception, what: str) -> None:
+        print(f"FAILED {what} of {key}: {type(error).__name__}: {error}", flush=True)
         with lock:
             overlap.failed.append(key)
-        if budget is not None:
-            budget.release(key)
 
-    if ordered_rows:
-        raw_budget: int = 0 if config.ahead == 0 else max(STREAM_RAW_BUDGET_BYTES, round((config.ahead + 1) * config.batch_gb * 1e9))
-        max_active: int = 1 if config.ahead == 0 else max(STREAM_MAX_ACTIVE_ARCHIVES, config.ahead + 4)
-        active_budget: RawBudget = RawBudget(raw_budget, max_active)
-        budget = active_budget
-        stream_config: DataforgeDatasetConfig = selected.with_sequences(tuple(row.key for row in ordered_rows))
-        streamed = stream_config.setup().download_stream(
-            admit=lambda key: active_budget.admit(key, row_by_key[key].size_bytes),
-            on_failure=on_stream_failure,
-        )
+    def run_streamed(pool: ProcessPoolExecutor, plan: RemoteFiles) -> None:
+        row_bytes: dict[str, int] = {key: sum(job.expected.size_bytes for job in jobs) for key, jobs in plan.rows.items()}
+        segments: dict[str, int] = row_segments(row_bytes, dataset.segments_per_row)
+        order: list[str] = stream_order(row_bytes)
+        dataset.raw_root.mkdir(parents=True, exist_ok=True)  # a dataset that fetches no shared file first has no raw root yet
+        budget: RawBudget = RawBudget(raw_budget(row_bytes, segments, config.processes, shutil.disk_usage(dataset.raw_root).free))
+        row_of: dict[Path, str] = {job.dest: key for key, jobs in plan.rows.items() for job in jobs}
+        left: dict[str, int] = {key: len(jobs) for key, jobs in plan.rows.items()}
+        failed: set[str] = set()
+        report: FetchReport = FetchReport()
+        started: float = perf_counter()
 
-    def run_streamed(pool: ProcessPoolExecutor, stream: Generator[tuple[str, float], None, None], active: RawBudget) -> None:
-        stream_started: float = perf_counter()
+        def land(key: str) -> None:
+            inside: tuple[str, ...] = tuple(wanted for wanted in selected.sequences or () if wanted == key or wanted.startswith(f"{key}/"))
+            narrowed: DataforgeDatasetConfig = selected.with_sequences(inside or (key,))
+            try:
+                pairs: list[tuple[SequenceIdentity, object]] = narrowed.setup().selected()
+            except BeartypeException:
+                raise
+            except Exception as error:
+                fail(key, error, "discover")
+                budget.release(key)
+                return
+            overlap.raw_bytes += row_bytes[key]
+            print(f"downloaded {key} ({len(pairs)} segment(s)) at {perf_counter() - started:.1f} s", flush=True)
+            own: tuple[str, ...] = tuple(job.dest.relative_to(dataset.raw_root).as_posix() for job in plan.rows[key])
+            submit_landed(pool, [key], own, narrowed, pairs, lambda: budget.release(key))
+
+        def failed_file(failure: FetchFailure) -> None:
+            key: str = row_of[failure.job.dest]
+            if key not in failed:
+                failed.add(key)
+                fail(key, failure.error, "download")
+                budget.release(key)
+
+        print(f"stream order {order}, raw budget {budget.budget_bytes / 1e9:.1f} GB", flush=True)
+        for key in order:
+            if not left[key]:
+                land(key)
         try:
-            with contextlib.closing(stream):
-                for key, elapsed_s in stream:
-                    active.track(key, row_by_key[key].size_bytes)
-                    narrowed: DataforgeDatasetConfig = selected.with_sequences((key,))
-                    try:
-                        pairs: list[tuple[SequenceIdentity, object]] = narrowed.setup().selected()
-                    except BeartypeException:
-                        raise
-                    except Exception as error:
-                        on_stream_failure(key, error)
-                        continue
-                    overlap.raw_bytes += row_by_key[key].size_bytes
-                    print(f"downloaded {key} ({len(pairs)} segment(s)) in {elapsed_s:.1f} s", flush=True)
-                    submit_landed(pool, [key], narrowed, pairs, lambda k=key: active.release(k))
+            for result in iter_verified_many(
+                [job for key in order for job in plan.rows[key]],
+                workers=plan.streams,
+                report=report,
+                largest_first=False,
+                config=plan.config,
+                admit=lambda job: budget.admit(row_of[job.dest], row_bytes[row_of[job.dest]]),
+                on_failure=failed_file,
+            ):
+                key: str = row_of[result.job.dest]
+                budget.track(key, row_bytes[key])
+                left[key] -= 1
+                if not left[key] and key not in failed:
+                    land(key)
         finally:
-            overlap.download_s += perf_counter() - stream_started
+            overlap.download_s += perf_counter() - started
+            overlap.held_s = budget.held_s
+        print(f"stream: {report.summary()}, held back by the raw budget {budget.held_s:.1f} s", flush=True)
 
     def run_batched(pool: ProcessPoolExecutor) -> None:
         plan: list[list[str]] = [[row.key for row in batch] for batch in batches(rows, config.batch_gb * 1e9)] if rows else [list(selected.sequences or ())]
@@ -356,7 +374,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             except BeartypeException:
                 raise
             except Exception as error:
-                print(f"FAILED download of batch {keys[:3]}{'...' if len(keys) > 3 else ''}: {type(error).__name__}: {error}")
+                print(f"FAILED download of batch {keys[:3]}{'...' if len(keys) > 3 else ''}: {type(error).__name__}: {error}", flush=True)
                 overlap.failed.extend(keys)
                 in_flight.release()
                 continue
@@ -365,11 +383,11 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
             key_set: set[str] = set(keys)
             overlap.raw_bytes += sum(row.size_bytes for row in rows if row.key in key_set)
             print(f"downloaded batch of {len(keys)} row(s), {len(pairs)} segment(s) in {perf_counter() - started:.1f} s")
-            submit_landed(pool, keys, narrowed, pairs, in_flight.release)
+            submit_landed(pool, keys, tuple(name for row in rows if row.key in set(keys) for name in row.files), narrowed, pairs, in_flight.release)
 
     with ProcessPoolExecutor(config.processes, mp_context=get_context("spawn")) as pool:
-        if streamed is not None and budget is not None:
-            run_streamed(pool, streamed, budget)
+        if (plan := dataset.remote_files()) is not None:
+            run_streamed(pool, plan)
         else:
             run_batched(pool)
         for future in pending:
@@ -395,7 +413,7 @@ def main(config: Config) -> None:
     def ingest() -> None:
         overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
         rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
-        print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}")
+        print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}, held back {overlap.held_s:.1f} s")
         if overlap.failed:
             raise SystemExit(f"{len(overlap.failed)} failed: {', '.join(overlap.failed)}")
 

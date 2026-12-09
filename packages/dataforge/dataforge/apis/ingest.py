@@ -6,7 +6,7 @@ its own processes. Here each episode goes to the next stage as soon as it leaves
 
 1. The manifest is fetched once (``GsiRobocapDataset.load_manifest``: ranged, cached by ETag) and parsed once; each convert
    task carries its episode's row, so no worker opens the manifest. The selected episodes are queued largest first.
-2. The dataset's own downloader (``GsiRobocapDataset.iter_download``: ``download_jobs`` keep-alive streams over parallel
+2. The shared hedged pool (``transports.iter_verified_many`` on ``GsiRobocapDataset.episode_jobs``: ``download_jobs`` keep-alive streams over parallel
    32 MiB ranges, hedged retries, sha256 on the way in) lands each verified episode in a RAM staging tree (``staging_root``,
    tmpfs), never on the NAS. A byte budget (``staging_budget_gb``) holds back new episodes until earlier ones leave RAM.
 3. Convert workers run the dataset's own conversion (``dataforge.apis.ingest_worker``: footer-indexed reads, one open per
@@ -59,7 +59,7 @@ from rerun.catalog import CatalogClient, DatasetEntry, OnDuplicateSegmentLayer
 from simplecv.catalog_layers import atomic_write
 from simplecv.run_record import RunStart, start_run
 
-from dataforge import forkserver, paths, registration, soma_x, tiers
+from dataforge import forkserver, paths, registration, soma_x, tiers, transports
 from dataforge.apis import ingest_worker
 from dataforge.conversion import converter_version, start_worker
 from dataforge.datasets.base import RUN_ENVIRONMENT, DataforgeDataset
@@ -95,7 +95,7 @@ INGEST_DATASETS: tuple[str, ...] = (GsiRobocapConfig.command,)
 conversion of chosen layers to given paths and a SOMA-X fit. GSI RoboCap-10k only, today."""
 INGEST_NEEDS: dict[str, str] = {
     "load_manifest": "a manifest of its episodes with their sizes and sha256 (load_manifest)",
-    "iter_download": "a download that lands each episode as it is verified (iter_download)",
+    "episode_jobs": "a fetch per episode for the shared hedged pool (episode_jobs)",
     "convert_layers": "a conversion of chosen layers to given paths (convert_layers)",
 }
 """What a dataset needs for dataforge-ingest, by the dataset method that provides it."""
@@ -210,8 +210,8 @@ class EpisodeDownload(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class HedgedDownload:
-    """The dataset's own download (``GsiRobocapDataset.iter_download``) from the rows the command parsed: its
-    ``download_jobs`` keep-alive streams, parallel 32 MiB ranges, hedged retries and in-flight sha256."""
+    """The shared hedged pool on the dataset's episode fetches (``GsiRobocapDataset.episode_jobs``) from the rows the command
+    parsed: ``download_jobs`` keep-alive streams, parallel 32 MiB ranges, hedged retries and in-flight sha256."""
 
     dataset: GsiRobocapDataset
 
@@ -224,9 +224,17 @@ class HedgedDownload:
         landed: Callable[[DownloadedEpisode], None],
         failed: Callable[[ManifestRow, Exception], None],
     ) -> None:
-        with closing(self.dataset.iter_download(rows, dest_dir, admit=admit, on_failure=failed)) as episodes:  # closed here, on any exit
-            for episode in episodes:
-                landed(episode)
+        row_by_dest: dict[Path, ManifestRow] = {dest_dir / f"{row.episode_id}.rrd": row for row in rows}
+        results = transports.iter_verified_many(
+            self.dataset.episode_jobs(rows, dest_dir),
+            workers=self.dataset.config.download_jobs,
+            config=transports.HEDGED,
+            admit=lambda job: admit(row_by_dest[job.dest]),
+            on_failure=lambda failure: failed(row_by_dest[failure.job.dest], failure.error),
+        )
+        with closing(results):  # closed here, on any exit
+            for result in results:
+                landed(DownloadedEpisode(result.job.dest, row_by_dest[result.job.dest]))
 
 
 FitSubmit = Callable[[SequenceIdentity, Path, Path], "Future[ConvertRecord]"]

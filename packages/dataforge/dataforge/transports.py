@@ -1586,52 +1586,38 @@ HF_STREAMS: int = 32
 """Parallel range GETs for whole Hub files: 17 MB/s per CDN stream, so 32 fill a 10 GbE link with room for slow streams."""
 
 
-def hf_iter_verified_many(
-    repo_id: str,
-    files: Sequence[HfFileInfo],
-    *,
-    local_dir: Path,
-    revision: str,
-    report: FetchReport,
-    streams: int = HF_STREAMS,
-    largest_first: bool = True,
-    admit: Callable[[FetchJob], bool] | None = None,
-    on_failure: Callable[[FetchFailure], None] | None = None,
-) -> Generator[FetchResult, None, None]:
-    """Stream-fetch every file of ``files`` not already in ``local_dir`` over one shared CDN range pool, yielding each verified file as it lands.
-
-    Each file's signed CDN URL is resolved lazily when the file is admitted and missing on disk (and refreshed on HTTP
-    403 so back-pressured archives never fail on expired signatures). Keeping one keep-alive pool of ``streams`` workers
-    (``HEDGED``) across files avoids per-file TLS cold starts and tail drains, while ``admit`` bounds raw disk usage.
-    """
+def hf_jobs(repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str) -> list[FetchJob]:
+    """One ``FetchJob`` per Hub file, into ``local_dir`` under its repo path. Each signs its CDN URL lazily (``hf_cdn_url``):
+    when the pool starts it, and again on HTTP 403, so a file held back by a raw budget never starts on an expired signature."""
     require_commit_sha(revision)
 
-    def make_resolver(path: str) -> Callable[[requests.Session], str]:
-        def resolve(session: requests.Session) -> str:
-            return hf_cdn_url(session, repo_id, revision, path)[0]
+    def resolver(path: str) -> Callable[[requests.Session], str]:
+        return lambda session: hf_cdn_url(session, repo_id, revision, path)[0]
 
-        return resolve
-
-    jobs: list[FetchJob] = [
-        FetchJob(
-            _hf_resolve_url(repo_id, revision, file.path),
-            local_dir / file.path,
-            file.integrity,
-            resolve_url=make_resolver(file.path),
-        )
-        for file in files
+    return [
+        FetchJob(_hf_resolve_url(repo_id, revision, file.path), local_dir / file.path, file.integrity, resolve_url=resolver(file.path)) for file in files
     ]
-    yield from iter_verified_many(
-        jobs, workers=streams, report=report, largest_first=largest_first, config=HEDGED, admit=admit, on_failure=on_failure
-    )
 
 
 def hf_fetch_verified_many(
     repo_id: str, files: Sequence[HfFileInfo], *, local_dir: Path, revision: str, report: FetchReport, streams: int = HF_STREAMS
 ) -> None:
     """Fetch every file of ``files`` that ``local_dir`` does not already hold, as parallel hedged byte ranges from the Hub's CDN."""
-    for _ in hf_iter_verified_many(repo_id, files, local_dir=local_dir, revision=revision, report=report, streams=streams):
+    for _ in iter_verified_many(hf_jobs(repo_id, files, local_dir=local_dir, revision=revision), workers=streams, report=report, config=HEDGED):
         pass
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteFiles:
+    """What a dataset's selected rows fetch, for ``dataforge-tier``'s streaming engine: each row's files by row key (a row lands
+    once all of its files have), and the pool to fetch them with."""
+
+    rows: dict[str, list[FetchJob]]
+    """``RemoteSequence.key`` -> the files only that row needs; files the rows share are fetched before ``remote_files`` returns."""
+    streams: int = HF_STREAMS
+    """Parallel range GETs across every file."""
+    config: RangeFetchConfig = HEDGED
+    """Range, floor and hedge tuning for the server."""
 
 
 @dataclass

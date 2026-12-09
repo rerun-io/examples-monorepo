@@ -12,7 +12,7 @@ import hashlib
 import os
 import re
 import shutil
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -195,55 +195,42 @@ class GsiRobocapDataset(DataforgeDataset[GsiRobocapConfig, DownloadedEpisode]):
             path.unlink()
         return rows
 
-    def iter_download(
-        self,
-        rows: Sequence[ManifestRow],
-        dest_dir: Path,
-        *,
-        admit: Callable[[ManifestRow], bool] | None = None,
-        on_failure: Callable[[ManifestRow, Exception], None] | None = None,
-        report: transports.FetchReport | None = None,
-    ) -> Generator[DownloadedEpisode, None, None]:
-        """Download the episodes of ``rows`` into ``dest_dir`` as ``<episode_id>.rrd`` and yield each one as it lands.
-
-        Episodes go largest first over ``download_jobs`` keep-alive HTTP streams, in parallel byte ranges with hedged retries;
-        each is checked against its row's size and sha256 on the way in, then takes its name (mode 644). An episode already
-        there with its row's bytes is yielded without a transfer.
-
-        * ``admit(row)`` is asked (never blocking) before each episode starts; False holds it back for now while the started
-          episodes go on (back-pressure for a staging byte budget).
-        * Without ``on_failure`` the first episode that fails for good stops the download and raises; with it, that episode
-          goes to ``on_failure(row, error)`` and the others go on.
-        """
-        row_by_dest: dict[Path, ManifestRow] = {dest_dir / f"{row.episode_id}.rrd": row for row in rows}
-        jobs: list[transports.FetchJob] = [
-            transports.FetchJob(f"{self.config.url}/{row.rrd_key}", dest, transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256))
-            for dest, row in row_by_dest.items()
+    def episode_jobs(self, rows: Sequence[ManifestRow], dest_dir: Path) -> list[transports.FetchJob]:
+        """One fetch per episode of ``rows`` into ``dest_dir`` as ``<episode_id>.rrd``, checked against the row's size and sha256."""
+        return [
+            transports.FetchJob(f"{self.config.url}/{row.rrd_key}", dest_dir / f"{row.episode_id}.rrd", transports.FileIntegrity(row.rrd_bytes, "sha256", row.rrd_sha256))
+            for row in rows
         ]
-        for result in transports.iter_verified_many(
-            jobs,
-            workers=self.config.download_jobs,
-            report=report,
-            config=transports.HEDGED,
-            admit=None if admit is None else lambda job: admit(row_by_dest[job.dest]),
-            on_failure=None if on_failure is None else lambda failed: on_failure(row_by_dest[failed.job.dest], failed.error),
-        ):
-            yield DownloadedEpisode(result.job.dest, row_by_dest[result.job.dest])
 
-    def download(self) -> None:
-        """Fetch the manifest, then every selected episode not already on disk with the manifest's size and sha256."""
+    def selected_rows(self) -> list[ManifestRow]:
+        """The manifest rows of the named episodes, in order; the manifest stays at ``manifest_path`` for ``discover``.
+
+        Raises:
+            ValueError: No episode is named (the whole release is ~128 TB), or the manifest lacks one.
+        """
         named: tuple[str, ...] | None = self.config.episodes()
         if not named:
             raise ValueError(f"{self.config.command}: name the episodes with --sequences or --episodes-file; the whole release is ~128 TB")
-        selected: list[str] = list(named)
-        rows: dict[str, ManifestRow] = self.load_manifest(selected)
-        unknown: list[str] = sorted(set(selected) - set(rows))
+        rows: dict[str, ManifestRow] = self.load_manifest(named)
+        unknown: list[str] = sorted(set(named) - set(rows))
         if unknown:
             raise ValueError(f"{self.config.command}: the manifest has no episode(s) {unknown}")
+        return [rows[episode] for episode in named]
+
+    def download(self) -> None:
+        """Fetch the manifest, then every selected episode not already on disk with the manifest's size and sha256, over
+        ``download_jobs`` keep-alive streams in parallel hedged byte ranges."""
         report: transports.FetchReport = transports.FetchReport()
-        for _ in self.iter_download([rows[episode] for episode in selected], self.config.root / "episodes", report=report):
+        jobs: list[transports.FetchJob] = self.episode_jobs(self.selected_rows(), self.config.root / "episodes")
+        for _ in transports.iter_verified_many(jobs, workers=self.config.download_jobs, report=report, config=transports.HEDGED):
             pass
         print(f"{self.config.command}: {report.summary()}")
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per episode (its one rrd); the manifest, which every row's ``discover`` reads, is fetched first."""
+        rows: list[ManifestRow] = self.selected_rows()
+        jobs: list[transports.FetchJob] = self.episode_jobs(rows, self.config.root / "episodes")
+        return transports.RemoteFiles({row.episode_id: [job] for row, job in zip(rows, jobs, strict=True)}, streams=self.config.download_jobs)
 
     final_per_raw: ClassVar[float] = 1.06
     """Measured 2026-12-07 on NAS ``dataforge-rrd/gsi-robocap`` (timing of 2026-11-30) against the manifest's ``rrd_bytes``:
