@@ -39,6 +39,7 @@ from serde import serde
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.depth_video import (
     DEPTH_CHUNK_FRAMES,
+    DEPTH_ENCODE_FRAMES,
     DEPTH_GOP,
     DEPTH_QP,
     DepthVideo,
@@ -86,9 +87,6 @@ DEPTH_METER: float = UNITS_PER_METRE / MM_PER_CODE
 """Codes per metre (``DepthVideoStream:meter``)."""
 DECODE_THREADS: int = 8
 """PredZ-decoding threads (zstd and numpy release the GIL)."""
-ENCODE_FRAMES: int = 5 * DEPTH_CHUNK_FRAMES
-"""Depth frames per NVENC encode, whole chunks: each encode starts a session (0.55 s on the Spark; one 1,495-frame encode
-took 1.3 s, eight of 200 frames 5.5 s), and 1,000 frames of codes take 426 MB."""
 
 
 @serde
@@ -224,7 +222,7 @@ def send_depth_property(recording: rr.RecordingStream, *, info: DepthInfo, frame
 
 def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: EpisodeClock, calibration: CameraCalibration, info: DepthInfo) -> int:
     """The ``depth`` layer: the depth camera node and the shipped frames as a depth video on the episode clock, encoded
-    ``ENCODE_FRAMES`` at a time so memory stays at two batches of codes.
+    ``DEPTH_ENCODE_FRAMES`` at a time so memory stays at two batches of codes.
 
     Returns:
         Depth frames written.
@@ -249,8 +247,8 @@ def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: Episo
 
     pending: tuple[slice, Future[list[bytes]]] | None = None
     with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=1) as encoder:
-        for start in range(0, len(frames), ENCODE_FRAMES):  # a batch decodes while the last one encodes
-            rows: slice = slice(start, start + ENCODE_FRAMES)
+        for start in range(0, len(frames), DEPTH_ENCODE_FRAMES):  # a batch decodes while the last one encodes
+            rows: slice = slice(start, start + DEPTH_ENCODE_FRAMES)
             codes: list[UInt16[ndarray, "h w"]] = list(pool.map(lambda frame: depth_codes(frame, info), frames[rows]))
             if pending is not None:
                 send(*pending)
@@ -338,13 +336,13 @@ def write_depth_pinhole_layer(recording: rr.RecordingStream, depth_rrd: Path, *,
     if video.frame_indices is None:
         raise ValueError(f"{depth_rrd}: the depth video has no frame_index")
     frame_indices: Int64[ndarray, "n"] = video.frame_indices
-    for batch, depths in enumerate(batched(iter_depth_codes(video.samples), ENCODE_FRAMES)):  # memory: one batch, not the episode
+    for batch, depths in enumerate(batched(iter_depth_codes(video.samples), DEPTH_ENCODE_FRAMES)):  # memory: one batch, not the episode
         resampled: list[UInt16[ndarray, "gh gw"]] = []
         for depth in depths:
             if depth.shape != (info.height, info.width):
                 raise ValueError(f"{depth_rrd}: a depth frame is {depth.shape[1]}x{depth.shape[0]}, not {info.width}x{info.height}")
             resampled.append(resample_depth(depth, grid_rows, grid_cols))
-        rows: slice = slice(batch * ENCODE_FRAMES, batch * ENCODE_FRAMES + len(resampled))
+        rows: slice = slice(batch * DEPTH_ENCODE_FRAMES, batch * DEPTH_ENCODE_FRAMES + len(resampled))
         log_depth_video(
             recording, pinhole_depth_path(), encode_depth_av1(resampled, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
             times_ns=video.times_ns[rows], frame_indices=frame_indices[rows], meter=video.meter, color_reference=None,

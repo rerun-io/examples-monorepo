@@ -54,6 +54,9 @@ DEPTH_GOP: int = 10
 """Keyframe interval of the depth videos: a seek decodes at most 10 frames."""
 DEPTH_CHUNK_FRAMES: int = 20 * DEPTH_GOP
 """Depth frames per chunk: 20 whole GOPs (about 2 MB for HO-Cap, the size of a colour video's chunks)."""
+DEPTH_ENCODE_FRAMES: int = 5 * DEPTH_CHUNK_FRAMES
+"""Depth frames per NVENC encode, whole chunks: each encode starts a session (0.55 s on the Spark; one 1,495-frame Gen-HumanEgo
+encode took 1.3 s, eight of 200 frames 5.5 s), and 1,000 frames of 512x416 codes take 426 MB."""
 DEPTH_NVENC_PRESET: str = "p4"
 """AV1 NVENC preset for 10-bit ``DepthVideoStream`` encodes.
 

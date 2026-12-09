@@ -24,7 +24,7 @@ compares 1:1 with the upstream file.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
@@ -37,7 +37,7 @@ from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_av1, log_depth_video
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_ENCODE_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_av1, log_depth_video
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -383,8 +383,8 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
     The sensor's 16-bit PNGs hold ``meter`` native units per metre (the benchmark's ``depth_factor``, 5000 on TUM);
     they become codes of ``DEPTH_MM_PER_CODE`` mm, 0 and ``INVALID_DEPTH`` becoming "no depth" and depth past the last
     code saturating. The pinhole is the RGB camera's because VSLAM-LAB depth is registered to it (``cam_type:
-    rgb+depth``), so a pixel of one is the same ray as the pixel of the other. Encoded and sent ``DEPTH_CHUNK_FRAMES``
-    at a time on the two capture clocks, so no wall clock enters the recording.
+    rgb+depth``), so a pixel of one is the same ray as the pixel of the other. Encoded ``DEPTH_ENCODE_FRAMES`` at a time
+    (the next batch decodes while the last encodes) and sent on the two capture clocks, so no wall clock enters the recording.
 
     Raises:
         ValueError: A frame is not a 16-bit grayscale PNG, the one encoding ``meter`` describes.
@@ -401,16 +401,25 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
         codes[native == INVALID_DEPTH] = 0
         return codes
 
-    with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool:
-        for start in range(0, frames.times_ns.size, DEPTH_CHUNK_FRAMES):
-            rows: slice = slice(start, start + DEPTH_CHUNK_FRAMES)
-            log_depth_video(
-                recording, schema.depth_path(RIG, camera),
-                encode_depth_av1(list(pool.map(codes, frames.paths[rows])), qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
-                times_ns=frames.times_ns[rows], frame_indices=np.arange(frames.times_ns.size, dtype=np.int64)[rows],
-                meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
-                chunk_frames=DEPTH_CHUNK_FRAMES, with_static=start == 0,
-            )  # fmt: skip
+    frame_indices: Int64[ndarray, "n"] = np.arange(frames.times_ns.size, dtype=np.int64)
+
+    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
+        log_depth_video(
+            recording, schema.depth_path(RIG, camera), encoded.result(), times_ns=frames.times_ns[rows], frame_indices=frame_indices[rows],
+            meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
+            chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0,
+        )  # fmt: skip
+
+    pending: tuple[slice, Future[list[bytes]]] | None = None
+    with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=1) as encoder:
+        for start in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES):  # a batch decodes while the last one encodes
+            rows: slice = slice(start, start + DEPTH_ENCODE_FRAMES)
+            codes_batch: list[UInt16[ndarray, "h w"]] = list(pool.map(codes, frames.paths[rows]))
+            if pending is not None:
+                send(*pending)
+            pending = (rows, encoder.submit(encode_depth_av1, codes_batch, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()))
+        if pending is not None:
+            send(*pending)
 
 
 class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):

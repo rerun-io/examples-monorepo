@@ -276,7 +276,7 @@ def test_the_pinhole_layer_resamples_the_depth_video_and_keeps_its_holes(tmp_pat
         write_depth_pinhole_layer,
     )
 
-    monkeypatch.setattr(gen_humanego_depth, "ENCODE_FRAMES", 1)  # two frames, two encode batches: the batch boundary is covered
+    monkeypatch.setattr(gen_humanego_depth, "DEPTH_ENCODE_FRAMES", 1)  # two frames, two encode batches: the batch boundary is covered
     _, info, calibration = depth_fixture()
     rows, cols = np.mgrid[0:416, 0:512]
     depth: ndarray = np.stack([0.25 + offset + rows / 1000 + cols / 2000 for offset in (0.0, 0.3)]).astype(np.float16)  # smooth, as a room is
