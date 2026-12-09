@@ -25,7 +25,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
 from time import perf_counter
@@ -426,9 +426,6 @@ def main(config: Config) -> None:
     preview and publish the blueprints, stopping at the first failed step."""
     selected, rows = tiers.pick(config.dataset, config.tier, confirm=config.confirm_over_1tb)
     dataset: DataforgeDataset = selected.setup()
-    # SHOW3D, EgoExo4D and the DAS-Ego datasets delete their raw files by their own keep_raw, not convert's.
-    if config.keep_raw and any(f.name == "keep_raw" for f in fields(selected)):
-        selected = replace(selected, keep_raw=True)  # pyrefly: ignore[unexpected-keyword]
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
     def ingest() -> None:

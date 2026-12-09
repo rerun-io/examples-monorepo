@@ -84,29 +84,49 @@ CONVERTED: tuple[str, ...] = ("mav0/cam0/", "mav0/cam1/", "mav0/imu0/", "mav0/mo
 """What convert reads of a sequence, relative to its directory; the rest of ``dso/`` is not extracted."""
 
 
-def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
-    """Fetch the tars of ``sequences`` (all 28 for None) and extract each one's ``CONVERTED`` members not yet on disk at their size."""
+def sequence_names(sequences: tuple[str, ...] | None) -> list[str]:
+    """``sequences`` (all 28 for None), each checked against TUM's tars.
+
+    Raises:
+        ValueError: A name TUM ships no tar for.
+    """
     names: list[str] = list(TARS) if sequences is None else list(sequences)
     unknown: list[str] = [name for name in names if name not in TARS]
     if unknown:
         raise ValueError(f"tum-vi ships no sequence {', '.join(unknown)}; it has {', '.join(TARS)}")
+    return names
+
+
+def fetch_sequences(root: Path, sequences: tuple[str, ...] | None) -> None:
+    """Fetch the tars of ``sequences`` (all 28 for None) and extract each one's ``CONVERTED`` members not yet on disk at their size."""
+    names: list[str] = sequence_names(sequences)
     report: transports.FetchReport = transports.FetchReport()
-    jobs: list[transports.FetchJob] = [
-        transports.FetchJob(f"{TARS_URL}/dataset-{name}_512_16.tar", root / f"dataset-{name}_512_16.tar", TARS[name]) for name in names
-    ]
-    # TUM caps each connection near 14 MB/s: 16 ranged streams move ~100 MB/s (8: 104, 32: 100; 2026-12-08)
-    list(transports.iter_verified_many(jobs, workers=16, report=report, config=transports.HEDGED))
-    extracted: int = 0
-    for job in jobs:
-        with tarfile.open(job.dest) as archive:
-            members: list[tarfile.TarInfo] = [
-                member for member in archive
-                if member.isfile() and member.name.partition("/")[2].startswith(CONVERTED)
-                and not ((target := root / member.name).is_file() and target.stat().st_size == member.size)
-            ]
-            archive.extractall(root, members=members, filter="data")
-            extracted += len(members)
-    print(f"tum-vi download: {report.summary()}; extracted {extracted} file(s) of {len(names)} sequence(s)")
+    jobs: list[transports.FetchJob] = [tar_job(root, name) for name in names]
+    list(transports.iter_verified_many(jobs, workers=STREAMS, report=report, config=transports.HEDGED))
+    for name in names:
+        extract(root, name)
+    print(f"tum-vi download: {report.summary()}; extracted {len(names)} sequence(s)")
+
+
+STREAMS: int = 16
+"""TUM caps each connection near 14 MB/s: 16 ranged streams move ~100 MB/s (8: 104, 32: 100; 2026-12-08)."""
+
+
+def tar_job(root: Path, name: str) -> transports.FetchJob:
+    """The fetch of sequence ``name``'s tar into ``root``, checked against TUM's size and MD5."""
+    return transports.FetchJob(f"{TARS_URL}/dataset-{name}_512_16.tar", root / f"dataset-{name}_512_16.tar", TARS[name])
+
+
+def extract(root: Path, name: str) -> Path:
+    """Extract the ``CONVERTED`` members of sequence ``name``'s tar not yet on disk at their size; returns the sequence directory."""
+    with tarfile.open(root / f"dataset-{name}_512_16.tar") as archive:
+        members: list[tarfile.TarInfo] = [
+            member for member in archive
+            if member.isfile() and member.name.partition("/")[2].startswith(CONVERTED)
+            and not ((target := root / member.name).is_file() and target.stat().st_size == member.size)
+        ]  # fmt: skip
+        archive.extractall(root, members=members, filter="data")
+    return root / f"dataset-{name}_512_16"
 
 
 TUMVI: AslLayout = AslLayout(
@@ -164,6 +184,11 @@ class TumViDataset(AslDataset):
     final_per_raw: ClassVar[float] = 0.0150
     """Measured 2026-12-07 on 20 of the 28 sequences, every one but outdoors (NAS ``dataforge-rrd/tum-vi``,
     timing/convert.jsonl of 2026-11-30): 1.22 GB of layers from 81.0 GB of tars."""
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per sequence: its tar, extracted as it lands."""
+        root: Path = self.config.root
+        return transports.RemoteFiles({name: [tar_job(root, name)] for name in sequence_names(self.config.sequences)}, streams=STREAMS, unpack=lambda name: [extract(root, name)])
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence's tar, grouped by environment (``corridor``, ``magistrale``, ``outdoors``, ``room``, ``slides``):

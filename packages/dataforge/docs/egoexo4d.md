@@ -56,7 +56,7 @@ pixi run -e dataforge dataforge-convert egoexo4d --sequences cmu_bike02_4
   manifest), and the capture's `timesync.csv` (`captures`). A take without a localized GoPro is refused before its videos.
   `prefetch` fetches the next take while one converts. A file lands under `<root>/.dataforge-staging` and is renamed into place
   only at the manifest's size.
-- Right after base is written the take files are deleted (`--keep-raw` keeps them). The fits, models, metadata and base's
+- Once the take converts cleanly its take files are deleted (`raw_files`; `--keep-raw` keeps them). The fits, models, metadata and base's
   sidecars stay, so the derived layers rebuild without the release; `timesync.csv` stays because other takes of the capture share it.
 - Default raw root `$DATAFORGE_RAW_ROOT/egoexo4d`; `--model-root` moves the body models.
 

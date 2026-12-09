@@ -147,7 +147,6 @@ def staged_take(
     monkeypatch: pytest.MonkeyPatch,
     *,
     slam_size: str = "480x640",
-    keep_raw: bool = False,
     frame_limit: int | None = None,
 ) -> tuple[Egoexo4dDataset, Path, list[str]]:
     """The synthetic take under ``tmp_path/raw`` and its dataset, converting into ``tmp_path/out``.
@@ -160,7 +159,7 @@ def staged_take(
     root: Path = tmp_path / "raw"
     take_files: list[str] = synthetic_take(root, ffmpeg, slam_size=slam_size)
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    dataset = Egoexo4dConfig(root=root, keep_raw=keep_raw, frame_limit=frame_limit).setup()
+    dataset = Egoexo4dConfig(root=root, frame_limit=frame_limit).setup()
     assert isinstance(dataset, Egoexo4dDataset)
     parts: dict[str, list[str]] = {
         "takes": [path for path in take_files if "/frame_aligned_videos/" in path],
@@ -211,7 +210,7 @@ def test_convert_writes_four_layers_and_prunes_the_take(slam_size: str, tmp_path
 @pytest.mark.integration
 def test_a_preview_that_ends_before_the_first_eye_image_converts(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Frame 0 of the eye video is padding, so a one-frame preview holds no eye image: no fault of the take."""
-    dataset, _, _ = staged_take(tmp_path, nvenc_ffmpeg, monkeypatch, keep_raw=True, frame_limit=1)
+    dataset, _, _ = staged_take(tmp_path, nvenc_ffmpeg, monkeypatch, frame_limit=1)
     ((identity, take),) = dataset.discover()
     dataset.convert(identity, take, force=False)
     base = read_chunks(dataset.targets(identity)["base"])
@@ -259,7 +258,7 @@ def test_the_sidecar_reads_back_what_was_written(tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_a_base_without_its_sidecar_redoes_the_take(tmp_path: Path, nvenc_ffmpeg: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Base and its sidecar are published together; a base found alone (a copy that left the sidecars out) is redone with every layer."""
-    dataset, _, _ = staged_take(tmp_path, nvenc_ffmpeg, monkeypatch, keep_raw=True)
+    dataset, _, _ = staged_take(tmp_path, nvenc_ffmpeg, monkeypatch)
     ((identity, take),) = dataset.discover()
     dataset.convert(identity, take, force=False)
     targets = dataset.targets(identity)

@@ -564,18 +564,38 @@ class MammaSynDataset(DataforgeDataset[MammaConfig, SynSequence]):
     final_per_raw = 0.0104
     """The full renders run (2,112 sequences, ``docs/mamma-syn.md`` Timing): 5.68 TB of shards became 58.8 GB of rrds (97x)."""
 
-    def remote_sequences(self) -> list[RemoteSequence]:
-        """Every render sequence of the pinned Hub listing (``<dataset>/<sequence>``, its shards and ``metadata.json``), grouped by
-        dataset directory (motion source, rig spread, render batch). A directory without ``metadata.json`` or under 1 MB of
-        shards (the release's three broken ones, which discovery skips) is left out."""
+    def listed_sequences(self) -> dict[str, list[HfFileInfo]]:
+        """Every render sequence of the pinned Hub listing (``<dataset>/<sequence>``: its shards and ``metadata.json``), by key.
+        A directory without ``metadata.json`` or under 1 MB of shards (the release's three broken ones, which discovery skips)
+        is left out."""
         directories: dict[str, list[HfFileInfo]] = defaultdict(list)
         for info in family_files(transports.hf_list_files(MAMMASYN_REPO, MAMMASYN_REVISION), "syn"):
-            directories[info.path.rsplit("/", 1)[0]].append(info)
-        return [
-            RemoteSequence(directory.split("/", 1)[1], sum(info.size_bytes for info in files), tuple(f"{SYN_DIR}/{info.path}" for info in files), group=directory.split("/")[1])
-            for directory, files in sorted(directories.items())
+            directories[info.path.rsplit("/", 1)[0].split("/", 1)[1]].append(info)
+        return {
+            key: files
+            for key, files in sorted(directories.items())
             if any(info.path.endswith("/metadata.json") for info in files) and sum(info.size_bytes for info in files if info.path.endswith(".tar")) > 1_000_000
+        }
+
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every listed render sequence (``listed_sequences``), grouped by dataset directory (motion source, rig spread, render batch)."""
+        return [
+            RemoteSequence(key, sum(info.size_bytes for info in files), tuple(f"{SYN_DIR}/{info.path}" for info in files), group=key.split("/")[0])
+            for key, files in self.listed_sequences().items()
         ]
+
+    def remote_files(self) -> transports.RemoteFiles:
+        """One row per selected render sequence: its shards and ``metadata.json`` from the gated Hub repo (the local token signs
+        them); the SMPL-X models come first."""
+        listed: dict[str, list[HfFileInfo]] = self.listed_sequences()
+        unknown: list[str] = [key for key in self.config.sequences or () if key not in listed]
+        if unknown:
+            raise ValueError(f"mamma-syn: {unknown} are not render sequences of the pinned Hub listing")
+        fetch_models(self.config.model_root)
+        rows: dict[str, list[HfFileInfo]] = listed if self.config.sequences is None else {key: listed[key] for key in self.config.sequences}
+        return transports.RemoteFiles(
+            {key: transports.hf_jobs(MAMMASYN_REPO, files, local_dir=self.config.root / SYN_DIR, revision=MAMMASYN_REVISION) for key, files in rows.items()}
+        )
 
     def download(self) -> None:
         syn_download(self.config, "syn", lambda: [(sequence.directory, [shard.name for shard in sequence.shards]) for _, sequence in self.discover()])

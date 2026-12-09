@@ -39,7 +39,7 @@ from dataforge.datasets.assembly101_source import (
 )
 from dataforge.datasets.base import DataforgeDataset, FrameLimitedConfig, RemoteSequence
 from dataforge.identity import SequenceIdentity
-from dataforge.transports import FetchReport
+from dataforge.transports import FetchReport, RemoteFiles, hf_job
 
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((1.17, 1.57, -0.62), (0.29, 0.6, 0.13), (0.0, 1.0, 0.0))
 """Tightest oblique eye with the exo cameras and the table in a 2:1 card (+Y up); default and table layouts.
@@ -145,6 +145,22 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
 
     def download(self) -> None:
         """Fetch the selected sequences and the shared files at the pinned revisions; resumable, never deletes."""
+        self.fetch(videos=True)
+
+    def remote_files(self) -> RemoteFiles:
+        """One row per sequence: its 12 mirror videos. The shared files, the annotations and the sequences' pose members (read
+        out of the remote zip over ranges, which a fetch job cannot express) are fetched first."""
+        videos: dict[str, list[RemoteFile]] = self.fetch(videos=False)
+        return RemoteFiles(
+            {
+                key: [hf_job(MIRROR_REPO, file.path, self.config.root / file.path, file.integrity, revision=MIRROR_REVISION) for file in files]
+                for key, files in videos.items()
+            }
+        )
+
+    def fetch(self, *, videos: bool) -> dict[str, list[RemoteFile]]:
+        """Fetch the shared files, the annotations and the selected sequences' pose members, and their videos when ``videos``;
+        return each selected sequence's mirror videos."""
         for root in (self.config.root, self.config.annotations):
             if any(root.resolve().is_relative_to(share) for share in paths.NAS_RAW_ROOTS):
                 raise ValueError(f"Assembly101 downloads go to local disk or the NAS SSD tier, never an HDD share: {root}")
@@ -167,7 +183,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
             annotations = []
         folders: dict[str, Path] = {"mirror": self.config.root, "zip": self.config.root, "official": self.config.annotations.parent}
         pending: dict[str, list[RemoteFile]] = {source: [] for source in folders}
-        for remote in [*index.shared, *annotations, *(remote for key in keys for remote in index.sequences[key])]:
+        for remote in [*index.shared, *annotations, *(remote for key in keys for remote in index.sequences[key] if videos or remote.source != "mirror")]:
             target: Path = folders[remote.source] / remote.path
             # Every write lands by rename, so a file of the listed size is complete.
             if target.is_file() and target.stat().st_size == remote.integrity.size_bytes:
@@ -184,6 +200,7 @@ class Assembly101Dataset(DataforgeDataset[Assembly101Config, Assembly101Source])
         report.fetched += zip_report.fetched
         report.fetched_bytes += zip_report.fetched_bytes
         print(f"assembly101: {len(keys)} sequence(s); {report.summary()}" + ("" if annotations else "; no annotations"))
+        return {key: [remote for remote in index.sequences[key] if remote.source == "mirror"] for key in keys}
 
     def raw_files(self, identity: SequenceIdentity, source: Assembly101Source) -> tuple[Path, ...]:
         """The sequence's 12 videos and pose members; the shared files stay (calibration matches every sequence against them)."""

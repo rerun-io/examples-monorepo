@@ -3,7 +3,7 @@
 ``base`` is the raw take (localized GoPros at 1080p, the Aria's RGB, SLAM and eye cameras, the Aria
 trajectory); ``body_pose``, ``body_mesh`` and ``projections`` come from the take's HM fit. Only takes the HM
 release covers (2,649) are converted. Take files are fetched on demand from the Ego-Exo4D release (licence keys
-as an AWS profile) and deleted once base is written, unless ``keep_raw``; the fits, the body models, the
+as an AWS profile) and deleted once the take converted (``raw_files``), unless ``--keep-raw``; the fits, the body models, the
 release metadata and base's small sidecars stay. See ``docs/egoexo4d.md``.
 """
 
@@ -77,8 +77,6 @@ class Egoexo4dConfig(FrameLimitedConfig):
     """Raw root: takes.json, takes/, captures/, hm/, body_models/."""
     aws_profile: str = "egoexo4d"
     """AWS profile holding the Ego-Exo4D licence keys (they expire 14 days after issue)."""
-    keep_raw: bool = False
-    """Keep a take's videos, VRS and trajectory files after base; the fit, models, metadata and sidecars always stay."""
     prefetch_budget_gb: float = 32.0
     """Maximum raw GB to prefetch for the next take; larger takes fetch in the foreground."""
     model_root: Path | None = None
@@ -130,6 +128,11 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
         wanted: set[str] = {take.video(take.aria, stream.readable) for stream in ARIA_STREAMS} | {take.video(cam_id, "0") for cam_id in gopros}
         videos: list[ManifestPath] = [path for path in self.release.manifest("takes")[take.take_uid].paths if path.relative_path in wanted]
         return [*videos, *self.trajectory_files(take), self.vrs_file(take)]
+
+    def raw_files(self, identity: SequenceIdentity, source: Take) -> tuple[Path, ...]:
+        """The take's videos (every exo camera's: the ones base did not localize were never fetched), VRS and trajectory files;
+        the fit, the models, the metadata and the sidecars stay."""
+        return tuple(self.config.root / path.relative_path for path in self.take_files(source, source.exo_cameras))
 
     final_per_raw: ClassVar[float] = 0.26
     """Measured on the full run (2026-10-08/09, docs/egoexo4d.md "Timing"): 1,286 GB of layers for all 2,649 fitted takes
@@ -262,9 +265,6 @@ class Egoexo4dDataset(DataforgeDataset[Egoexo4dConfig, Take]):
                 self.layer_recording(identity, paths.BASE_LAYER, base) as recording,
             ):
                 write_sidecar(staged, write_base(recording, identity, inputs, self.timer), inputs.frames)
-            if not self.config.keep_raw:
-                for path in self.take_files(source, [calib.cam_uid for calib in inputs.gopros]):
-                    (self.config.root / path.relative_path).unlink(missing_ok=True)
 
         frames, cameras = read_sidecar(sidecar)
         fit: HmFit = read_fit(fit_path(self.config.root, source.take_name))

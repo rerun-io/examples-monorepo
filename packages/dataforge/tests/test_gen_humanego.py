@@ -194,7 +194,7 @@ def test_exposure_is_read_only_from_fields_the_camera_schema_carries() -> None:
     assert exposure_fields(new) == EXPOSURE_FIELDS
 
 
-def test_a_finished_episode_drops_an_mcap_left_by_an_interrupted_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_finished_episode_names_an_mcap_left_by_an_interrupted_run_as_its_raw_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from dataforge import paths
 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
@@ -208,7 +208,7 @@ def test_a_finished_episode_drops_an_mcap_left_by_an_interrupted_run(tmp_path: P
     stale.parent.mkdir(parents=True)
     stale.write_bytes(b"mcap")
     assert dataset.convert(identity, item, force=False) == dataset.targets(identity)[paths.BASE_LAYER]
-    assert not stale.exists(), "every layer is published, so the raw MCAP goes"
+    assert stale.exists() and dataset.raw_files(identity, item) == (stale,), "convert keeps the MCAP; RawCleanup deletes it"
 
 
 def test_depth_is_stored_as_millimetre_png_with_zero_for_no_depth() -> None:

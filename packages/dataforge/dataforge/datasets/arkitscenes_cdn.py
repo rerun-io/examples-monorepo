@@ -231,19 +231,12 @@ STREAMS: Final = 32
 (2026-12-08); the assets are mostly small files, which one ``curl`` after another fetched at 39 MB/s."""
 
 
-def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
-    """Fetch every planned asset at once over ``STREAMS`` streams and extract each zip as it lands (then delete it).
-
-    Each asset gets a ``HEAD`` first (size and ``ETag``, 32 at a time), so its ranges come from one version of it and its
-    size is checked before it takes its name. An asset whose ``HEAD`` or transfer fails is reported, the others go on.
-
-    Returns:
-        The failed assets by capture; empty when every asset is on disk.
-    """
+def asset_jobs(plans: list[PlannedDownload]) -> tuple[list[transports.FetchJob], dict[str, list[str]]]:
+    """A fetch per planned asset, sized and bound to its ``ETag`` by a ``HEAD`` (32 at a time), so its ranges come from one
+    version of it and its size is checked before it takes its name; and the assets whose ``HEAD`` failed, by capture."""
 
     failed: defaultdict[str, list[str]] = defaultdict(list)
     metas: list[transports.RemoteFileMeta | None] = transports.http_head_many([plan.url for plan in plans], workers=STREAMS, missing_ok=True)
-    by_dest: dict[Path, PlannedDownload] = {}
     jobs: list[transports.FetchJob] = []
     for plan, meta in zip(plans, metas, strict=True):
         if meta is None or meta.size_bytes is None:
@@ -251,16 +244,34 @@ def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
             continue
         strong: bool = meta.etag is not None and not meta.etag.startswith("W/")
         jobs.append(transports.FetchJob(plan.url, plan.dst_path, transports.FileIntegrity(meta.size_bytes, None, None), etag=meta.etag if strong else None))
-        by_dest[plan.dst_path] = plan
         plan.dst_path.parent.mkdir(parents=True, exist_ok=True)
+    return jobs, failed
+
+
+def unpack(plan: PlannedDownload) -> Path:
+    """Extract a landed zip asset into its folder and delete the zip; a plain asset stays as it is. Returns the asset's path."""
+    if not plan.is_zip:
+        return plan.dst_path
+    extract_zip(plan.dst_path, plan.dst_path.parent, plan.filename.removesuffix(".zip"))
+    plan.dst_path.unlink(missing_ok=True)
+    return plan.dst_path.parent / plan.filename.removesuffix(".zip")
+
+
+def fetch_assets(plans: list[PlannedDownload]) -> dict[str, list[str]]:
+    """Fetch every planned asset at once over ``STREAMS`` streams (``asset_jobs``) and extract each zip as it lands.
+
+    An asset whose ``HEAD`` or transfer fails is reported, the others go on.
+
+    Returns:
+        The failed assets by capture; empty when every asset is on disk.
+    """
+    jobs, failed = asset_jobs(plans)
+    by_dest: dict[Path, PlannedDownload] = {plan.dst_path: plan for plan in plans}
 
     def failure(lost: transports.FetchFailure) -> None:
         print(f"    transfer failed: {lost.job.url} ({type(lost.error).__name__}: {lost.error})")
         failed[by_dest[lost.job.dest].video_id].append(by_dest[lost.job.dest].asset)
 
     for result in transports.iter_verified_many(jobs, workers=STREAMS, config=transports.HEDGED, on_failure=failure):
-        plan: PlannedDownload = by_dest[result.job.dest]
-        if plan.is_zip:
-            extract_zip(plan.dst_path, plan.dst_path.parent, plan.filename.removesuffix(".zip"))
-            plan.dst_path.unlink(missing_ok=True)
+        unpack(by_dest[result.job.dest])
     return dict(failed)
