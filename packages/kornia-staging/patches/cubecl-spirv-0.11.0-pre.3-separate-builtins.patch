@@ -1,30 +1,105 @@
+# Backport of tracel-ai/cubecl#1872 (in cubecl 0.12.0-pre.1); drop at >= 0.12.0-pre.1.
 # Declare each compute BuiltIn input as its own `OpVariable ... Input` instead of one `Input` Block struct, which
 # Qualcomm's QGLC shader compiler (Adreno 740, Vulkan 1.1.128 driver) rejects. Valid SPIR-V on every target.
+# Port to 0.11.0-pre.3: same change; pre.3 has no uniformity decorations, so the `decorate_uniform` calls are left out.
+# Apply after cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch.
 
+diff --git a/src/compiler.rs b/src/compiler.rs
+index 435a082..bcb5fdc 100644
+--- a/src/compiler.rs
++++ b/src/compiler.rs
+@@ -2,9 +2,7 @@ use crate::{
+     CollectVerCapExtPass, ConvertArgsPass, PARAMS_NAME, SpirvKernel,
+     lower::LowerOpsSpirvPass,
+     ops::{
+-        branch::BranchToSpirvConversionPass,
+-        builtin::{BUILTINS_NAME, LowerBuiltinsPass},
+-        memory::lower_shared,
++        branch::BranchToSpirvConversionPass, builtin::LowerBuiltinsPass, memory::lower_shared,
+         to_spirv_dialect::ToSpirvDialectPass,
+     },
+     params_storage_class,
+@@ -32,7 +30,7 @@ use cubecl_ir::{
+     attributes::{ATTR_BUFFER_IO, BufferIOAttr, EntrypointInterface},
+     dialect::{scf::BranchToSCFPass, ssa_matrix::MatrixToSSAPass},
+     prelude::{SingleBlockRegionInterface, SymbolOpInterface},
+-    rewrite::{CanonicalizePass, visit_all_ops_of_type_mut},
++    rewrite::{CanonicalizePass, visit_all_ops_of_type, visit_all_ops_of_type_mut},
+     settings::{Dim3, KernelSettings},
+ };
+ use cubecl_opt::passes::{
+@@ -62,7 +60,7 @@ use pliron::{
+ use pliron_spirv::{
+     PlironBuilder, ToSpirvOp,
+     attrs::VerCapExtAttr,
+-    ops::{EntryPointOp, ExecutionModeOp, SpirvModuleOp},
++    ops::{EntryPointOp, ExecutionModeOp, GlobalVariableOp, SpirvModuleOp},
+ };
+ use rspirv::{
+     binary::Assemble,
+@@ -333,17 +331,26 @@ fn insert_spirv_module(ctx: &mut Context, module: ModuleOp) -> SpirvModuleOp {
+ 
+ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Vec<Identifier>) {
+     let op = module.get_operation();
++    // The builtins are the `Input` variables (see `LowerBuiltinsPass`).
++    let mut inputs = vec![];
++    visit_all_ops_of_type::<GlobalVariableOp, _>(ctx, &mut inputs, op, |ctx, inputs, var| {
++        let storage_class = var.get_attr_spirv_global_variable_storage_class(ctx);
++        if storage_class.is_some_and(|class| class.0 == StorageClass::Input) {
++            inputs.push(var.get_symbol_name(ctx));
++        }
++    });
+     visit_all_ops_of_type_mut::<FuncOp, _>(
+         ctx,
+-        &mut (module, shared_args),
++        &mut (module, shared_args, inputs),
+         op,
+-        |ctx, (module, shared_args), func| {
++        |ctx, (module, shared_args, inputs), func| {
+             let Some(entry) = func.get_entrypoint_abi(ctx) else {
+                 return;
+             };
+             let block = module.get_body(ctx, 0);
+             let func_name = func.get_symbol_name(ctx);
+-            let mut interface = vec![PARAMS_NAME.clone(), BUILTINS_NAME.clone()];
++            let mut interface = vec![PARAMS_NAME.clone()];
++            interface.extend(inputs.clone());
+             interface.extend(shared_args.clone());
+             let entry_point = EntryPointOp::new(
+                 ctx,
 diff --git a/src/ops/builtin.rs b/src/ops/builtin.rs
-index f7e9b86..9879654 100644
+index f7e9b86..a6a50a0 100644
 --- a/src/ops/builtin.rs
 +++ b/src/ops/builtin.rs
-@@ -7,9 +7,8 @@ use cubecl_ir::{
-         OperationPtrExt, PassResult, Ptr, Result, Rewriter, SingleBlockRegionInterface, pass_name,
+@@ -2,22 +2,22 @@ use cubecl_core::{self as cubecl, prelude::*};
+ use cubecl_ir::{
+     Builtin, ContextExt,
+     dialect::general::ReadBuiltinOp,
++    ident,
+     prelude::{
+         AnalysisManager, Context, MatchRewrite, MatchRewriter, OneResultInterface, Operation,
+-        OperationPtrExt, PassResult, Ptr, Result, Rewriter, SingleBlockRegionInterface, pass_name,
++        OperationPtrExt, PassResult, Ptr, Result, Rewriter, SingleBlockRegionInterface,
++        op_interface_impl, pass_name,
      },
      rewrite::visit_all_ops_of_type_mut,
 -    types::scalar::PoisonType,
  };
 -use hashbrown::HashMap;
-+use hashbrown::HashSet;
  use pliron::{
      builtin::{
          attributes::IntegerAttr,
-@@ -17,6 +16,7 @@ use pliron::{
+         ops::{ConstantOp, FuncOp, ModuleOp},
          types::{IntegerType, Signedness},
      },
-     dict_key,
+-    dict_key,
+-    irbuild::match_rewrite::apply_match_rewrite,
 +    identifier::Identifier,
-     irbuild::match_rewrite::apply_match_rewrite,
++    irbuild::match_rewrite::{RewriterOrder, apply_match_rewrite},
      op::Op,
      pass::Pass,
-@@ -26,15 +26,38 @@ use pliron::{
+     r#type::{TypeHandle, Typed},
+@@ -26,16 +26,22 @@ use pliron::{
  };
  use pliron_spirv::{
      attrs::BuiltInAttr,
@@ -35,78 +110,62 @@ index f7e9b86..9879654 100644
 +    types::{PointerType, VectorType},
  };
 -use rspirv::spirv::{BuiltIn, Decoration, MemoryAccess, StorageClass};
-+use rspirv::spirv::{BuiltIn, MemoryAccess, StorageClass};
++use rspirv::spirv::{BuiltIn, Capability, MemoryAccess, StorageClass};
  
- use crate::KernelInfo;
+-use crate::KernelInfo;
++use crate::{CustomCapabilitiesOp, KernelInfo};
  
 -dict_key!(BUILTINS_NAME, "_spirv_builtins");
-+dict_key!(BUILTIN_NUM_WORKGROUPS, "_spirv_builtin_num_workgroups");
-+dict_key!(BUILTIN_WORKGROUP_ID, "_spirv_builtin_workgroup_id");
-+dict_key!(BUILTIN_LOCAL_INVOCATION_ID, "_spirv_builtin_local_invocation_id");
-+dict_key!(BUILTIN_GLOBAL_INVOCATION_ID, "_spirv_builtin_global_invocation_id");
-+dict_key!(BUILTIN_LOCAL_INVOCATION_INDEX, "_spirv_builtin_local_invocation_index");
-+dict_key!(BUILTIN_SUBGROUP_SIZE, "_spirv_builtin_subgroup_size");
-+dict_key!(BUILTIN_SUBGROUP_ID, "_spirv_builtin_subgroup_id");
-+dict_key!(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, "_spirv_builtin_subgroup_local_invocation_id");
-+
-+pub struct BuiltinInterface(pub Vec<Identifier>);
-+
-+fn builtin_name(builtin: BuiltIn) -> Identifier {
-+    match builtin {
-+        BuiltIn::NumWorkgroups => BUILTIN_NUM_WORKGROUPS.clone(),
-+        BuiltIn::WorkgroupId => BUILTIN_WORKGROUP_ID.clone(),
-+        BuiltIn::LocalInvocationId => BUILTIN_LOCAL_INVOCATION_ID.clone(),
-+        BuiltIn::GlobalInvocationId => BUILTIN_GLOBAL_INVOCATION_ID.clone(),
-+        BuiltIn::LocalInvocationIndex => BUILTIN_LOCAL_INVOCATION_INDEX.clone(),
-+        BuiltIn::SubgroupSize => BUILTIN_SUBGROUP_SIZE.clone(),
-+        BuiltIn::SubgroupId => BUILTIN_SUBGROUP_ID.clone(),
-+        BuiltIn::SubgroupLocalInvocationId => BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID.clone(),
-+        _ => unreachable!("Unsupported builtin"),
-+    }
++/// The name of the `Input` variable that holds `builtin`.
++fn builtin_var_name(builtin: BuiltIn) -> Identifier {
++    ident(format!("_spirv_builtin_{builtin:?}"))
 +}
  
++/// Gives each builtin that a kernel reads its own `Input` variable with a `BuiltIn` decoration.
++/// Vulkan does not allow compute builtins as members of an `Input` block: spirv-val rejects
++/// `BuiltIn SubgroupLocalInvocationId cannot be used as a member decoration`.
  pub struct LowerBuiltinsPass;
  
-@@ -50,62 +73,33 @@ impl Pass for LowerBuiltinsPass {
+ #[pass_name]
+@@ -50,64 +56,46 @@ impl Pass for LowerBuiltinsPass {
          let module = op.as_op::<ModuleOp>(ctx).expect("Should run on module");
          let module = module.get_body(ctx, 0);
  
 -        let mut offsets = HashMap::new();
 -
-+        let mut used = HashSet::new();
          let mut funcs = vec![];
- 
+-
 -        visit_all_ops_of_type_mut::<FuncOp, _>(ctx, &mut funcs, op, |ctx, funcs, func| {
 -            let entry = func.get_entry_block(ctx);
 -            let dummy_ty = PoisonType::get(ctx).to_handle();
 -            let tmp_builtins = AddressOfOp::new(ctx, dummy_ty, BUILTINS_NAME.clone());
 -            tmp_builtins.get_operation().insert_at_front(entry, ctx);
 -            funcs.push((func, tmp_builtins.get_result(ctx)))
-+        visit_all_ops_of_type_mut::<FuncOp, _>(ctx, &mut funcs, op, |_ctx, funcs, func| {
++        visit_all_ops_of_type_mut::<FuncOp, _>(ctx, &mut funcs, op, |_, funcs, func| {
 +            funcs.push(func);
          });
  
 -        for (func, struct_val) in funcs.iter().copied() {
++        let mut rewriter = RewriteBuiltins { used: vec![] };
 +        for func in funcs {
              let op = func.get_operation();
 -            let mut rewriter = RewriteBuiltins {
 -                struct_val,
 -                offsets: &mut offsets,
 -            };
-+            let mut rewriter = RewriteBuiltins { used: &mut used };
-             res.ir_changed |= apply_match_rewrite(ctx, &mut rewriter, Default::default(), op)?;
-         }
- 
+-            res.ir_changed |= apply_match_rewrite(ctx, &mut rewriter, Default::default(), op)?;
+-        }
+-
 -        if offsets.is_empty() {
 -            // Just keep builtins struct around with a dummy builtin to make entrypoint logic simpler
 -            offsets.insert(BuiltIn::LocalInvocationIndex, 0);
--        }
--
++            res.ir_changed |=
++                apply_match_rewrite(ctx, &mut rewriter, RewriterOrder::default(), op)?;
+         }
+ 
 -        let mut used_builtins = offsets.into_iter().collect::<Vec<_>>();
 -        used_builtins.sort_by_key(|(_, offset)| *offset);
-+        let mut used_builtins = used.into_iter().collect::<Vec<_>>();
-+        used_builtins.sort_by_key(|b| *b as u32);
- 
+-
 -        let mut field_types = vec![];
 -        let mut member_dec = vec![];
 -        let type_dec = vec![DecorationInfo::unit(Decoration::Block)];
@@ -116,14 +175,17 @@ index f7e9b86..9879654 100644
 -                DecorationInfo::new(Decoration::BuiltIn, Box::new(BuiltInAttr::new(builtin)));
 -            field_types.push(builtin_ty(ctx, builtin));
 -            member_dec.push(MemberDecorationInfo::new(id, decoration));
-+        let mut interface_names = Vec::with_capacity(used_builtins.len());
-+        for builtin in used_builtins {
-+            let name = builtin_name(builtin);
++        for builtin in rewriter.used.into_iter().rev() {
 +            let ty = builtin_ty(ctx, builtin);
-+            let var = GlobalVariableOp::new(ctx, ty, StorageClass::Input, name.clone(), None);
++            let var = GlobalVariableOp::new(
++                ctx,
++                ty,
++                StorageClass::Input,
++                builtin_var_name(builtin),
++                None,
++            );
 +            var.set_decoration_built_in(ctx, BuiltInAttr::new(builtin));
 +            var.get_operation().insert_at_front(module, ctx);
-+            interface_names.push(name);
          }
  
 -        let builtins_struct =
@@ -138,22 +200,40 @@ index f7e9b86..9879654 100644
 -            None,
 -        );
 -        builtins_var.get_operation().insert_at_front(module, ctx);
--
++        Ok(res)
++    }
++}
+ 
 -        for (_, struct_val) in funcs.iter() {
 -            struct_val.set_type(ctx, builtins_struct_ptr);
--        }
-+        ctx.set_aux_ty::<BuiltinInterface>(BuiltinInterface(interface_names));
- 
-         Ok(res)
++// The capability collection reads ops and types, not decorations, so the variable declares the
++// capability its builtin needs.
++#[op_interface_impl]
++impl CustomCapabilitiesOp for GlobalVariableOp {
++    fn custom_capabilities(&self, ctx: &Context) -> Vec<Capability> {
++        match self.get_decoration_built_in(ctx).map(|builtin| builtin.0) {
++            Some(
++                BuiltIn::SubgroupSize | BuiltIn::SubgroupId | BuiltIn::SubgroupLocalInvocationId,
++            ) => vec![Capability::GroupNonUniform],
++            _ => vec![],
+         }
+-
+-        Ok(res)
      }
-@@ -128,21 +122,7 @@ fn builtin_ty(ctx: &Context, builtin: BuiltIn) -> TypeHandle {
  }
  
- struct RewriteBuiltins<'a> {
+@@ -127,25 +115,24 @@ fn builtin_ty(ctx: &Context, builtin: BuiltIn) -> TypeHandle {
+     }
+ }
+ 
+-struct RewriteBuiltins<'a> {
 -    struct_val: Value,
 -    offsets: &'a mut HashMap<BuiltIn, u32>,
--}
--
++struct RewriteBuiltins {
++    /// The builtins read so far, in the order of the first read.
++    used: Vec<BuiltIn>,
+ }
+ 
 -impl RewriteBuiltins<'_> {
 -    fn get_offset(&mut self, scope: &Scope, builtin: BuiltIn) -> Value {
 -        let value = if let Some(&existing) = self.offsets.get(&builtin) {
@@ -164,68 +244,61 @@ index f7e9b86..9879654 100644
 -            offset
 -        };
 -        const_int32(scope, value)
--    }
-+    used: &'a mut HashSet<BuiltIn>,
++impl RewriteBuiltins {
++    /// A pointer to the variable of `builtin`.
++    fn builtin_ptr(&mut self, scope: &Scope, builtin: BuiltIn) -> Value {
++        if !self.used.contains(&builtin) {
++            self.used.push(builtin);
++        }
++        let ctx = scope.ctx_mut();
++        let ptr_ty = PointerType::get(ctx, builtin_ty(ctx, builtin), StorageClass::Input).into();
++        scope.register_with_result(&AddressOfOp::new(ctx, ptr_ty, builtin_var_name(builtin)))
+     }
  }
  
- impl MatchRewrite for RewriteBuiltins<'_> {
-@@ -247,12 +227,12 @@ impl RewriteBuiltins<'_> {
+-impl MatchRewrite for RewriteBuiltins<'_> {
++impl MatchRewrite for RewriteBuiltins {
+     fn r#match(&mut self, ctx: &Context, op: Ptr<Operation>) -> bool {
+         op.is_op::<ReadBuiltinOp>(ctx)
+     }
+@@ -194,7 +181,7 @@ fn constant(#[comptime] value: u32) -> u32 {
+     value
+ }
+ 
+-impl RewriteBuiltins<'_> {
++impl RewriteBuiltins {
+     fn lower_builtin(&mut self, scope: &Scope, ty: TypeHandle, builtin: Builtin) -> Value {
+         let cube_dim = scope.ctx().aux_ty::<KernelInfo>().cube_dim;
+         match builtin {
+@@ -247,12 +234,9 @@ impl RewriteBuiltins<'_> {
      }
  
      fn read_scalar_builtin(&mut self, scope: &Scope, ty: TypeHandle, builtin: BuiltIn) -> Value {
-+        self.used.insert(builtin);
++        let ptr = self.builtin_ptr(scope, builtin);
          let ctx = scope.ctx_mut();
 -        let offset = self.get_offset(scope, builtin);
-         let ptr_ty = PointerType::get(ctx, ty, StorageClass::Input).to_handle();
+-        let ptr_ty = PointerType::get(ctx, ty, StorageClass::Input).to_handle();
 -        let access_chain = InBoundsAccessChainOp::new(ctx, ptr_ty, self.struct_val, vec![offset]);
 -        let offset_ptr = scope.register_with_result(&access_chain);
 -        let load = LoadOp::new(ctx, ty, offset_ptr, MemoryAccess::NONE, None);
-+        let addr = AddressOfOp::new(ctx, ptr_ty, builtin_name(builtin));
-+        let ptr = scope.register_with_result(&addr);
 +        let load = LoadOp::new(ctx, ty, ptr, MemoryAccess::NONE, None);
          scope.register_with_result(&load)
      }
  
-@@ -263,13 +243,17 @@ impl RewriteBuiltins<'_> {
+@@ -263,13 +247,12 @@ impl RewriteBuiltins<'_> {
          builtin: BuiltIn,
          dim: u32,
      ) -> Value {
-+        self.used.insert(builtin);
-         let ctx = scope.ctx_mut();
+-        let ctx = scope.ctx_mut();
 -        let offset = self.get_offset(scope, builtin);
-+        let vec_ty = builtin_ty(ctx, builtin);
-+        let vec_ptr_ty = PointerType::get(ctx, vec_ty, StorageClass::Input).to_handle();
-+        let addr = AddressOfOp::new(ctx, vec_ptr_ty, builtin_name(builtin));
-+        let vec_ptr = scope.register_with_result(&addr);
++        let ptr = self.builtin_ptr(scope, builtin);
          let dim_const = const_int32(scope, dim);
  
++        let ctx = scope.ctx_mut();
          let ptr_ty = PointerType::get(ctx, ty, StorageClass::Input).to_handle();
-         let access_chain =
+-        let access_chain =
 -            InBoundsAccessChainOp::new(ctx, ptr_ty, self.struct_val, vec![offset, dim_const]);
-+            InBoundsAccessChainOp::new(ctx, ptr_ty, vec_ptr, vec![dim_const]);
++        let access_chain = InBoundsAccessChainOp::new(ctx, ptr_ty, ptr, vec![dim_const]);
          let offset_ptr = scope.register_with_result(&access_chain);
          let load = LoadOp::new(ctx, ty, offset_ptr, MemoryAccess::NONE, None);
          scope.register_with_result(&load)
-diff --git a/src/compiler.rs b/src/compiler.rs
-index 435a082..e34b6d2 100644
---- a/src/compiler.rs
-+++ b/src/compiler.rs
-@@ -3,7 +3,7 @@ use crate::{
-     lower::LowerOpsSpirvPass,
-     ops::{
-         branch::BranchToSpirvConversionPass,
--        builtin::{BUILTINS_NAME, LowerBuiltinsPass},
-+        builtin::{BuiltinInterface, LowerBuiltinsPass},
-         memory::lower_shared,
-         to_spirv_dialect::ToSpirvDialectPass,
-     },
-@@ -343,7 +343,8 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
-             };
-             let block = module.get_body(ctx, 0);
-             let func_name = func.get_symbol_name(ctx);
--            let mut interface = vec![PARAMS_NAME.clone(), BUILTINS_NAME.clone()];
-+            let mut interface = vec![PARAMS_NAME.clone()];
-+            interface.extend(ctx.aux_ty::<BuiltinInterface>().0.clone());
-             interface.extend(shared_args.clone());
-             let entry_point = EntryPointOp::new(
-                 ctx,

@@ -40,6 +40,7 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
         (
             'patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch',
             # Qualcomm's Adreno compiler rejects compute builtins declared as one Input block.
+            # Backport of tracel-ai/cubecl#1872; drop at >= 0.12.0-pre.1.
             'patches/cubecl-spirv-0.11.0-pre.3-separate-builtins.patch',
         ),
     ),
