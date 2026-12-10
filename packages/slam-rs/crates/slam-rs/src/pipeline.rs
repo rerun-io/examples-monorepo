@@ -11,8 +11,8 @@ mod select;
 mod tests;
 
 pub use boundary::{
-    Backend, FrontendTimings, ImageView, VioError, VioPose, VioResult, VioStatus, pose_from_xyzw,
-    pose_to_xyzw,
+    Backend, Divergence, DivergenceLimits, FrontendTimings, ImageView, VioError, VioPose,
+    VioResult, VioStatus, pose_from_xyzw, pose_to_xyzw,
 };
 pub use lane::FrontendLane;
 use lane::build_frontend;
@@ -103,6 +103,17 @@ pub struct Vio<S: Scalar = f32> {
     image_slots: crate::estimator::ImageSlots,
     /// Where the global BA's PCG runs.
     gba_lane: Backend,
+    /// What [`Self::with_backends`] was given, for [`Self::reset`].
+    inputs: Box<VioInputs>,
+}
+
+/// The construction inputs of a [`Vio`], kept so [`Vio::reset`] can build it again.
+#[derive(Debug, Clone)]
+struct VioInputs {
+    config: config::VioConfig,
+    calibration: calib::Calibration<f64>,
+    options: frontend::flow::FrontendOptions,
+    backends: Backends,
 }
 
 pub use lag::OverlapTimings;
@@ -188,6 +199,12 @@ impl<S: Scalar> Vio<S> {
         options: frontend::flow::FrontendOptions,
         backends: Backends,
     ) -> Result<Self, VioError> {
+        let inputs = Box::new(VioInputs {
+            config: config.clone(),
+            calibration: calibration.clone(),
+            options,
+            backends,
+        });
         let backend: Backend = backends.frontend;
         let camera_count: usize = calibration.t_i_c.len();
         let half: bool = !calibration.resolution.is_empty()
@@ -258,7 +275,69 @@ impl<S: Scalar> Vio<S> {
             #[cfg(feature = "backend")]
             image_slots: crate::estimator::ImageSlots::new(query_cap),
             gba_lane: backends.gba,
+            inputs,
         })
+    }
+
+    /// Start over as if just built: an empty window, no IMU, no tracks, new keypoint IDs and a new world frame.
+    ///
+    /// For callers that detect a diverged estimate (see [`VioPose::divergence`]). The GPU lane keeps its compiled
+    /// kernels: CubeCL caches them on the shared device client, so only the buffers are allocated again.
+    ///
+    /// # Errors
+    /// As [`Self::with_backends`] with the same inputs.
+    pub fn reset(&mut self) -> Result<(), VioError> {
+        let VioInputs {
+            config,
+            calibration,
+            options,
+            backends,
+        } = (*self.inputs).clone();
+        *self = Self::with_backends(config, calibration, options, backends)?;
+        Ok(())
+    }
+
+    /// Track a few synthetic framesets, then [`Self::reset`], so the first real frameset does not wait for the GPU
+    /// lane's kernels to compile (a few hundred ms on a mobile GPU, enough to drop live frames).
+    ///
+    /// # Errors
+    /// As [`Self::reset`]; the synthetic framesets' own tracking results are ignored.
+    pub fn warm_up(&mut self) -> Result<(), VioError> {
+        const FRAME_NS: i64 = 16_666_667;
+        let rasters: Vec<(usize, usize, Vec<u8>)> = self
+            .inputs
+            .calibration
+            .resolution
+            .iter()
+            .map(|&[width, height]| {
+                let (width, height) = (width as usize, height as usize);
+                let texture = (0..width * height)
+                    .map(|i| ((i % width) ^ (i / width)) as u8)
+                    .collect();
+                (width, height, texture)
+            })
+            .collect();
+        let views: Vec<ImageView<'_>> = rasters
+            .iter()
+            .map(|(width, height, data)| ImageView {
+                width: *width,
+                height: *height,
+                stride: *width,
+                data,
+            })
+            .collect();
+        let gravity: [f64; 3] = [0.0, 0.0, self.inputs.calibration.gravity_ms2];
+        for frame in 1..=3 {
+            for sample in 0..10 {
+                let _ = self.push_imu(
+                    (frame - 1) * FRAME_NS + sample * FRAME_NS / 10,
+                    [0.0; 3],
+                    gravity,
+                );
+            }
+            let _ = self.track(frame * FRAME_NS, &views);
+        }
+        self.reset()
     }
 
     /// The rig's calibration, as the frontend and the estimator read it.
