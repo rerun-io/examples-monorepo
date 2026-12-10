@@ -14,7 +14,7 @@ from pathlib import Path
 
 @dataclass(frozen=True, slots=True)
 class PatchedCrate:
-    """Pinned archive and its crate-relative patch."""
+    """Pinned archive and its crate-relative patches."""
 
     name: str
     """Crates.io package name."""
@@ -22,8 +22,8 @@ class PatchedCrate:
     """Exact published version."""
     sha256: str
     """Expected archive digest."""
-    patch: str
-    """Patch path relative to the staging package."""
+    patches: tuple[str, ...]
+    """Patch paths relative to the staging package, applied in order."""
 
 
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
@@ -31,19 +31,27 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
         'cubecl-common',
         '0.11.0-pre.3',
         '4d40f7451ab096a127c58b03d76b6d30f4fc757ac13d8e2f17ed5bb20ffda4bc',
-        'patches/cubecl-common-0.11.0-pre.3-channel-park.patch',
+        ('patches/cubecl-common-0.11.0-pre.3-channel-park.patch',),
     ),
     PatchedCrate(
         'cubecl-spirv',
         '0.11.0-pre.3',
         'a4763912d17cbdd93c63b7e0d5450ffa1881bbcfbba4576adbb94a23854cccaf',
-        'patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch',
+        (
+            'patches/cubecl-spirv-0.11.0-pre.3-shared-implicit-pointer.patch',
+            # Qualcomm's Adreno compiler rejects compute builtins declared as one Input block.
+            'patches/cubecl-spirv-0.11.0-pre.3-separate-builtins.patch',
+        ),
     ),
     PatchedCrate(
         'cubecl-wgpu',
         '0.11.0-pre.3',
         '68a70096df8a1a1a327ffcc3327bbc4a9b2ba461c25e0e7863806721f8601664',
-        'patches/cubecl-wgpu-0.11.0-pre.3-poll-on-request.patch',
+        (
+            'patches/cubecl-wgpu-0.11.0-pre.3-poll-on-request.patch',
+            # Vulkan 1.1 drivers (Adreno 740) lack the core 1.2 buffer-device-address entry point.
+            'patches/cubecl-wgpu-0.11.0-pre.3-vk11-bda-khr.patch',
+        ),
     ),
 )
 
@@ -52,12 +60,13 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
 CHANNEL_SHA256: str = '75e4b83cb12ad4bfa07b2e72c8e7fafdb363c00f98682174f03dafc8f5e849d7'
 
 
-def content_fingerprint(tree: Path, patch: Path) -> str:
-    """Hash the manifest and every old/new file named by the shipped diff."""
+def content_fingerprint(tree: Path, patches: tuple[Path, ...]) -> str:
+    """Hash the manifest and every old/new file named by the shipped diffs."""
     paths: set[str] = {'Cargo.toml'}
-    for line in patch.read_text().splitlines():
-        if line.startswith(('--- a/', '+++ b/')):
-            paths.add(line[6:])
+    for patch in patches:
+        for line in patch.read_text().splitlines():
+            if line.startswith(('--- a/', '+++ b/')):
+                paths.add(line[6:])
     entries: list[str] = []
     for name in sorted(paths):
         path: Path = tree / name
@@ -78,12 +87,12 @@ def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (destination.parent / f'.{stem}.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        patch: Path = package_dir / crate.patch
+        patches: tuple[Path, ...] = tuple(package_dir / patch for patch in crate.patches)
         # An opaque fingerprint avoids parsing a marker schema: compare exact bytes.
-        fingerprint: str = f'{crate.sha256}\n{hashlib.sha256(patch.read_bytes()).hexdigest()}\n'
+        fingerprint: str = crate.sha256 + '\n' + ''.join(f'{hashlib.sha256(patch.read_bytes()).hexdigest()}\n' for patch in patches)
         marker: Path = destination / '.prepared-sha256'
         if marker.is_file():
-            if marker.read_text() == fingerprint + content_fingerprint(destination, patch):
+            if marker.read_text() == fingerprint + content_fingerprint(destination, patches):
                 print(f'{stem}: unchanged')
                 return
             print(f'{stem}: inputs or prepared content mismatch; re-preparing')
@@ -103,13 +112,14 @@ def prepare(crate: PatchedCrate, package_dir: Path, cargo_home: Path) -> None:
             extracted: Path = staging / stem
             # Do not discover the enclosing worktree: git otherwise skips paths
             # beneath its ignored target directory while returning success.
-            subprocess.run(
-                ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
-                cwd=staging,
-                env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent)),
-                check=True,
-            )
-            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patch))
+            for patch in patches:
+                subprocess.run(
+                    ['git', 'apply', '-p1', f'--directory={stem}', str(patch)],
+                    cwd=staging,
+                    env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging.parent)),
+                    check=True,
+                )
+            (extracted / '.prepared-sha256').write_text(fingerprint + content_fingerprint(extracted, patches))
             if destination.exists():
                 destination.rename(staging / "previous")
             extracted.rename(destination)

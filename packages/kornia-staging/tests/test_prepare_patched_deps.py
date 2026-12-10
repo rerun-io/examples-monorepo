@@ -28,7 +28,7 @@ def crate(tmp_path: Path) -> PatchedCrate:
             tar.addfile(entry, io.BytesIO(content.encode()))
     patch: Path = tmp_path / 'change.patch'
     patch.write_text('diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-before\n+after\n')
-    crate: PatchedCrate = PatchedCrate('example', '1.0', hashlib.sha256(archive.read_bytes()).hexdigest(), 'change.patch')
+    crate: PatchedCrate = PatchedCrate('example', '1.0', hashlib.sha256(archive.read_bytes()).hexdigest(), ('change.patch',))
     return crate
 
 
@@ -47,10 +47,23 @@ def test_matching_inputs_are_a_noop(tmp_path: Path, crate: PatchedCrate) -> None
 
 def test_patch_change_reextracts_archive(tmp_path: Path, crate: PatchedCrate) -> None:
     prepare(crate, tmp_path, tmp_path / 'cargo')
-    patch: Path = tmp_path / crate.patch
+    patch: Path = tmp_path / crate.patches[0]
     patch.write_text(patch.read_text().replace('+after', '+changed'))
     prepare(crate, tmp_path, tmp_path / 'cargo')
     assert (tmp_path / 'target/patch/example-1.0/hello.txt').read_text() == 'changed\n'
+
+
+def test_patches_apply_in_order_and_each_is_fingerprinted(tmp_path: Path, crate: PatchedCrate) -> None:
+    """A second patch edits the first one's output, and editing it alone re-prepares the crate."""
+    second: Path = tmp_path / 'second.patch'
+    second.write_text('diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-after\n+second\n')
+    crate = replace(crate, patches=(*crate.patches, 'second.patch'))
+    prepare(crate, tmp_path, tmp_path / 'cargo')
+    output: Path = tmp_path / 'target/patch/example-1.0/hello.txt'
+    assert output.read_text() == 'second\n'
+    second.write_text(second.read_text().replace('+second', '+third'))
+    prepare(crate, tmp_path, tmp_path / 'cargo')
+    assert output.read_text() == 'third\n'
 
 
 def test_bad_archive_digest_is_refused(tmp_path: Path, crate: PatchedCrate) -> None:
@@ -73,9 +86,10 @@ def test_real_patch_and_locked_cargo_resolution(tmp_path: Path, crate: PatchedCr
     """The shipped patch matches the fork and Cargo uses the prepared crate."""
     package_dir: Path = Path(__file__).resolve().parents[1]
     cargo_home: Path = Path(os.environ.get('CARGO_HOME', str(Path.home() / '.cargo')))
-    patch: Path = tmp_path / crate.patch
-    patch.parent.mkdir(parents=True)
-    shutil.copyfile(package_dir / crate.patch, patch)
+    for name in crate.patches:
+        patch: Path = tmp_path / name
+        patch.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(package_dir / name, patch)
     try:
         # A fresh destination exercises extraction and the real patch even when
         # the checkout already has a matching preparation marker.
