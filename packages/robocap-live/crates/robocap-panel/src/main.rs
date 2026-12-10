@@ -140,6 +140,8 @@ fn main() {
         wifi_link: Cached::new(Duration::from_secs(5)),
         wpa: wifi::Wpa::new(WPA_CTRL),
     });
+    let state_root = panel.root.clone();
+    std::thread::spawn(move || handoff::cache_vendor_state(&state_root));
     for stream in listener.incoming().flatten() {
         let panel = panel.clone();
         std::thread::spawn(move || {
