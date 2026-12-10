@@ -1,0 +1,24 @@
+# On Vulkan 1.1 devices (the Adreno 740 driver reports 1.1.128), get buffer device addresses through
+# VK_KHR_buffer_device_address: the core 1.2 entry point is not available there.
+
+diff --git a/src/backend/vulkan.rs b/src/backend/vulkan.rs
+index fa34a58..5ab39cc 100644
+--- a/src/backend/vulkan.rs
++++ b/src/backend/vulkan.rs
+@@ -245,7 +245,15 @@ pub(crate) fn create_storage_buffer(
+     };
+ 
+     let addr_info = BufferDeviceAddressInfo::default().buffer(buffer);
+-    let device_address = unsafe { device.get_buffer_device_address(&addr_info) };
++    let device_address = unsafe {
++        let props = instance.get_physical_device_properties(phys_device);
++        if props.api_version >= vk::API_VERSION_1_2 {
++            device.get_buffer_device_address(&addr_info)
++        } else {
++            ash::khr::buffer_device_address::Device::new(instance, device)
++                .get_buffer_device_address(&addr_info)
++        }
++    };
+ 
+     let buffer = unsafe {
+         wgpu::hal::vulkan::Buffer::from_raw_managed(buffer, memory, 0, requirements.size)
