@@ -5,7 +5,7 @@ use crate::clip::ReplayInput;
 use slam_rs::backend::MapResult;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
-use slam_rs::replay::{feed_imu_through, percentile};
+use slam_rs::replay::{DriftStats, feed_imu_through, percentile};
 use slam_rs::{
     Backend, BackendRequest, Backends, GbaRequest, ImageView, Vio, VioResult, select_backend,
 };
@@ -172,6 +172,10 @@ pub(super) fn replay(
         "gpu_path_frames": {"lookahead": counters.gpu_lookahead_frames, "one_wait": counters.gpu_one_wait_frames},
         "overlap_ms_mean": {"estimator": per_frame(counters.overlap_estimator_ns), "wait": per_frame(counters.overlap_wait_ns)},
         "flush_ms": flush_ms,
+        "drift": raw.iter().fold(DriftStats::default(), |mut drift, (t_ns, pose)| {
+            drift.push(*t_ns, pose);
+            drift
+        }).summary(),
         "track_ms_per_frame": track_ms,
     });
     write_outputs(outputs, &raw, report, || vio.finish_map(run_gba))?;
