@@ -175,6 +175,29 @@ fn check_pipeline<S: Scalar>() {
     );
 }
 
+/// `reset` and `warm_up` leave nothing behind: the next run is bit-identical to a new pipeline's.
+#[test]
+fn a_reset_or_warmed_up_pipeline_tracks_like_a_new_one() {
+    let fresh: Vec<VioResult> = drive_the_committed_framesets(&mut pipeline::<f32>());
+
+    let mut vio: Vio<f32> = pipeline();
+    drive_the_committed_framesets(&mut vio);
+    vio.reset().unwrap();
+    assert_eq!(
+        drive_the_committed_framesets(&mut vio),
+        fresh,
+        "after reset"
+    );
+
+    let mut vio: Vio<f32> = pipeline();
+    vio.warm_up().unwrap();
+    assert_eq!(
+        drive_the_committed_framesets(&mut vio),
+        fresh,
+        "after warm_up"
+    );
+}
+
 #[test]
 fn frontend_lag_returns_estimates_one_call_late() {
     let mut config = common::config();
