@@ -254,8 +254,11 @@ fn device() -> Result<String, String> {
 pub fn cache_vendor_state(root: &Path) {
     let Ok(device) = device() else { return };
     loop {
-        let child = Command::new("mosquitto_sub").args(["-h", "127.0.0.1", "-t", &format!("robocap/{device}/prop/all")])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+        let mut command = Command::new("mosquitto_sub");
+        command.args(["-h", "127.0.0.1", "-t", &format!("robocap/{device}/prop/all")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // `robocap-panel stop` signals the panel alone: without this the subscriber outlives it (and one more joins every restart).
+        unsafe { command.pre_exec(|| if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
+        let child = command.spawn();
         if let Ok(mut child) = child {
             for line in child.stdout.take().map(std::io::BufReader::new).into_iter().flat_map(std::io::BufRead::lines).map_while(Result::ok) {
                 if let Err(error) = store_state(root, &line) { eprintln!("robocap-panel: {error}"); }
