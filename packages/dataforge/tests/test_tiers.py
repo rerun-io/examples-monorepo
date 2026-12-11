@@ -501,5 +501,5 @@ def test_a_tier_of_a_dataset_that_lists_nothing_names_the_root_it_listed(tmp_pat
     from dataforge.tiers import pick
 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    with pytest.raises(ValueError, match=rf"no segment listed under {tmp_path / 'empty'}; pass --root\?"):
+    with pytest.raises(ValueError, match=rf"lists no segment \(raw root {tmp_path / 'empty'}; a local source takes --root\)"):
         pick(Insta360Config(root=tmp_path / "empty"), "small")
