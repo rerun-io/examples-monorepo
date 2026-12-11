@@ -316,10 +316,6 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
         dataset.raw_root.mkdir(parents=True, exist_ok=True)  # a dataset that fetches no shared file first has no raw root yet
         budget: RawBudget = RawBudget(raw_budget(row_bytes, segments, config.processes, shutil.disk_usage(dataset.raw_root).free))
         row_of: dict[Path, str] = {job.dest: key for key, jobs in plan.rows.items() for job in jobs}
-        left: dict[str, int] = {key: len(jobs) for key, jobs in plan.rows.items()}
-        failed: set[str] = set()
-        last_pass: bool = False  # a row whose download fails on the first pass is fetched once more after the other rows
-        landed: dict[str, list[Path]] = {key: [] for key in plan.rows}
         report: FetchReport = FetchReport()
         started: float = perf_counter()
 
@@ -348,23 +344,24 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 if path.is_relative_to(dataset.raw_root):
                     path.unlink(missing_ok=True)
 
-        def failed_file(failure: FetchFailure) -> None:
-            key: str = row_of[failure.job.dest]
-            if key not in failed:
-                failed.add(key)
-                if last_pass:
-                    fail(key, failure.error, "download")
-                else:
-                    print(f"download of {key} failed ({type(failure.error).__name__}: {failure.error}); trying it again after the other rows", flush=True)
-                budget.release(key)
-                drop_raw(key, landed[key])
-
         print(f"stream order {order}, raw budget {budget.budget_bytes / 1e9:.1f} GB", flush=True)
         for key in order:
-            if not left[key]:
+            if not plan.rows[key]:  # a row with no file of its own lands at once
                 land(key)
 
-        def fetch(keys: list[str]) -> None:
+        def fetch(keys: list[str]) -> dict[str, Exception]:
+            """One pass over ``keys``; returns the rows whose download failed, each with its first error."""
+            left: dict[str, int] = {key: len(plan.rows[key]) for key in keys}
+            landed: dict[str, list[Path]] = {key: [] for key in keys}
+            failed: dict[str, Exception] = {}
+
+            def failed_file(failure: FetchFailure) -> None:
+                key: str = row_of[failure.job.dest]
+                if key not in failed:
+                    failed[key] = failure.error
+                    budget.release(key)
+                    drop_raw(key, landed[key])
+
             for result in iter_verified_many(
                 [job for key in keys for job in plan.rows[key]],
                 workers=plan.streams,
@@ -382,18 +379,17 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 landed[key].append(result.job.dest)
                 budget.track(key, row_bytes[key])
                 left[key] -= 1
-                if not left[key] and key not in failed:
+                if not left[key]:
                     land(key)
+            return failed
 
         try:
-            fetch(order)
-            if again := [key for key in order if key in failed]:
-                print(f"stream: trying {len(again)} failed row(s) again: {', '.join(again)}", flush=True)
-                last_pass = True
-                failed.difference_update(again)
-                for key in again:
-                    left[key], landed[key] = len(plan.rows[key]), []
-                fetch(again)
+            if failed := fetch(order):  # a failed row is fetched once more, after the other rows
+                for key, error in failed.items():
+                    print(f"download of {key} failed ({type(error).__name__}: {error}); trying it again after the other rows", flush=True)
+                failed = fetch([key for key in order if key in failed])
+            for key, error in failed.items():
+                fail(key, error, "download")
         finally:
             overlap.download_s += perf_counter() - started
             overlap.held_s = budget.held_s
@@ -459,8 +455,9 @@ def main(config: Config) -> None:
     print(f"{config.tier} {selected.name} download + convert: {perf_counter() - started:.1f} s")
     if not overlap.converted:
         raise SystemExit(f"nothing converted; {len(overlap.failed)} failed: {', '.join(overlap.failed)}")
-    # An explicit selection narrows to what converted: a failed name would match no layer file in the steps after.
-    done: DataforgeDatasetConfig = config.dataset if config.dataset.sequences is None else config.dataset.with_sequences(tuple(overlap.converted))
+    # An explicit selection narrows to the recording ids that converted (not with_sequences: its entries are row keys); a failed
+    # name would match no layer file in the steps after.
+    done: DataforgeDatasetConfig = config.dataset if config.dataset.sequences is None else replace(config.dataset, sequences=tuple(overlap.converted))
 
     steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
