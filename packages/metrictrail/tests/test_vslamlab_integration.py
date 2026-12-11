@@ -9,7 +9,7 @@ from metrictrail.apis.vslamlab_eval import Config, Report, main
 RUN_DIR: Path = Path("/mnt/nas/ssd-8tb/metrictrail/results/upstream/tum/seed1234")
 FRAME_ROOT: Path = Path("/mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb")
 VSLAMLAB_DIR: Path = Path("/tmp/metrictrail-scratch/vslamlab/VSLAM-LAB")
-BENCHMARK: Path = Path("/mnt/nas/ssd-8tb/datasets/VSLAM-LAB-Benchmark")
+BENCHMARK: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/VSLAM-LAB-Benchmark")
 
 pytestmark = pytest.mark.integration
 
