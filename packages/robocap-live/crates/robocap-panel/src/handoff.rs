@@ -257,10 +257,13 @@ pub fn cache_vendor_state(root: &Path) {
         let mut command = Command::new("mosquitto_sub");
         command.args(["-h", "127.0.0.1", "-t", &format!("robocap/{device}/prop/all")]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         // `robocap-panel stop` signals the panel alone: without this the subscriber outlives it (and one more joins every restart).
+        // SAFETY: prctl(2) with integer arguments only, between fork and exec; it allocates nothing.
         unsafe { command.pre_exec(|| if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }); }
         let child = command.spawn();
         if let Ok(mut child) = child {
             for line in child.stdout.take().map(std::io::BufReader::new).into_iter().flat_map(std::io::BufRead::lines).map_while(Result::ok) {
+                // Only a whole message: a fresh cache that does not parse would refuse every Start until the next one.
+                if serde_json::from_str::<Value>(&line).is_err() { continue; }
                 if let Err(error) = store_state(root, &line) { eprintln!("robocap-panel: {error}"); }
             }
             let _ = child.wait();
