@@ -18,7 +18,7 @@ class Config:
     """Destination recording path; must not already exist."""
     source_device: str = "f408193e6447b3b0"
     """Device identifier whose factory calibration supplies the display geometry."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/robocap")
+    root: Path = RobocapConfig.root
     """RoboCap dataset root containing factory calibration and mesh assets."""
 
 

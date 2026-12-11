@@ -8,13 +8,14 @@ import pytest
 from rerun.chunk import RrdReader
 
 from metrictrail import entities
+from metrictrail.apis import vslamlab_eval
 
 pytestmark = pytest.mark.integration
 
 UPSTREAM_TUM: Path = Path("/mnt/nas/ssd-8tb/metrictrail/results/upstream/tum/seed1234")
 """Unmodified upstream ViPE @ ead2e00, seed 1234, on the paper's prepared TUM frames (the baseline sweep)."""
 TUM_FRAMES: Path = Path("/mnt/nas/ssd-8tb/metrictrail/data/TUM/rgb/desk")
-BENCHMARK: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-raw/VSLAM-LAB-Benchmark")
+BENCHMARK: Path = vslamlab_eval.Config.benchmark_root
 DESK: Path = BENCHMARK / "RGBDTUM" / "rgbd_dataset_freiburg1_desk"
 STAIRS: Path = BENCHMARK / "7SCENES" / "stairs_seq-01"
 WEIGHTS: Path = Path("/mnt/nas/ssd-8tb/metrictrail/weights")
