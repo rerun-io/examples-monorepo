@@ -183,7 +183,7 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
         print(f"{config.command}: cannot list its source; no size estimate for --tier full")
         return config, []
     if not rows:
-        raise ValueError(f"{config.command}: no segment listed under {getattr(config, 'root', None)}; pass --root?")
+        raise ValueError(f"{config.command}: no segment listed under {dataset.raw_root}; pass --root?")
     picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments, segments_per_row=dataset.segments_per_row, size=dataset.row_size)
     raw: int = sum(row.size_bytes or 0 for row in picked)  # full of a lazily sized source: unknown, so no estimate
     final: float = raw * dataset.final_per_raw
