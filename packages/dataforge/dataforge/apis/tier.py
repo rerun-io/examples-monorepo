@@ -452,25 +452,25 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = selected.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
-    overlap: Overlap = Overlap()
+    started: float = perf_counter()
+    overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
+    rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
+    print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}, held back {overlap.held_s:.1f} s")
+    print(f"{config.tier} {selected.name} download + convert: {perf_counter() - started:.1f} s")
+    if not overlap.converted:
+        raise SystemExit(f"nothing converted; {len(overlap.failed)} failed: {', '.join(overlap.failed)}")
+    # An explicit selection narrows to what converted: a failed name would match no layer file in the steps after.
+    done: DataforgeDatasetConfig = config.dataset if config.dataset.sequences is None else config.dataset.with_sequences(tuple(overlap.converted))
 
-    def ingest() -> None:
-        nonlocal overlap
-        overlap = convert_overlapped(selected, rows, config, run_start)
-        rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
-        print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}, held back {overlap.held_s:.1f} s")
-        if not overlap.converted:
-            raise SystemExit(f"nothing converted; {len(overlap.failed)} failed: {', '.join(overlap.failed)}")
-
-    steps: list[tuple[str, Callable[[], object]]] = [("download + convert", ingest)]
-    if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment; it fits the segments that converted
-        command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", selected.name, "--sequences"]
-        steps.append(("dataforge-soma-x", lambda: subprocess.run([*command, *overlap.converted], check=True)))
+    steps: list[tuple[str, Callable[[], object]]] = []
+    if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
+        command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", selected.name]
+        steps.append(("dataforge-soma-x", lambda: subprocess.run([*command, *(("--sequences", *done.sequences) if done.sequences else ())], check=True)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
-    layers = register.Config(dataset=config.dataset, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
+    layers = register.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
     steps += [
         ("register", lambda: register.main(layers)),
-        ("preview", lambda: preview.main(preview.Config(dataset=config.dataset, tier=config.tier, catalog_url=config.catalog_url))),
+        ("preview", lambda: preview.main(preview.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url))),
         ("register preview and blueprints", lambda: register.main(replace(layers, blueprints=True))),
     ]
     for name, run in steps:

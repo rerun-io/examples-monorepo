@@ -433,7 +433,11 @@ def test_a_tier_retries_failed_downloads_once_then_registers_what_converted_and_
 
             def remote_files(self) -> transports.RemoteFiles:
                 keys = self.config.sequences or ()
-                return transports.RemoteFiles({key: [transports.FetchJob(f"{cdn.base_url}/{key}.tar", raw / f"{key}.tar", integrity)] for key in keys}, streams=1)
+                return transports.RemoteFiles(
+                    {key: [transports.FetchJob(f"{cdn.base_url}/{key}.tar", raw / f"{key}.tar", integrity)] for key in keys},
+                    streams=1,
+                    config=transports.RangeFetchConfig(attempts=1),  # a 404 fails at once, not after the hedged retry waits
+                )
 
             def discover(self) -> list[tuple[SequenceIdentity, str]]:
                 return [(SequenceIdentity(self.config.name, (key,)), key) for key in self.config.sequences or ()]
@@ -466,7 +470,13 @@ def test_a_tier_retries_failed_downloads_once_then_registers_what_converted_and_
         monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert)
         monkeypatch.setattr(tier_api, "stream_order", lambda row_bytes: [key for key in ("flaky", "good", "gone") if key in row_bytes])
         monkeypatch.setattr(tier_api, "raw_budget", lambda *_: 0)  # one row at a time: flaky fails before good starts
-        monkeypatch.setattr(tier_api.register, "main", lambda config: steps.append("register blueprints" if config.blueprints else "register"))
+        registered: list[tuple[str, ...] | None] = []
+
+        def fake_register(config: tier_api.register.Config) -> None:
+            steps.append("register blueprints" if config.blueprints else "register")
+            registered.append(config.dataset.sequences)
+
+        monkeypatch.setattr(tier_api.register, "main", fake_register)
         monkeypatch.setattr(tier_api.preview, "main", lambda config: steps.append("preview"))
 
         def run(sequences: tuple[str, ...]) -> None:
@@ -474,6 +484,7 @@ def test_a_tier_retries_failed_downloads_once_then_registers_what_converted_and_
 
         run(("flaky", "good", "gone"))
         assert converted == ["good", "flaky"] and steps == ["register", "preview", "register blueprints"]
+        assert set(registered) == {("tum-vi__good", "tum-vi__flaky")}  # gone would match no layer file
         warning: str = capsys.readouterr().out.split("WARNING")[-1]
         assert "gone" in warning and "flaky" not in warning and "Rerun the same command" in warning
 
