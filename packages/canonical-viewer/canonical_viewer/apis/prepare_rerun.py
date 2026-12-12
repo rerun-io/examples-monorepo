@@ -31,6 +31,9 @@ RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_renderer-0.44.0-remapped-shader-path.patch",
     # iPadOS and iOS WebKit on WebGPU again (0.44 sent every WebKit browser to WebGL; gsplat's kernels need WebGPU).
     "patches/re_renderer-0.44.0-webkit-webgpu.patch",
+    # WebCodecs frames reach their texture through importExternalTexture + one render pass, not WebKit's blocking
+    # copyExternalImageToTexture (~3 ms per 1080p frame on the page thread; six 1080p30 streams: 25 -> 60 fps).
+    "patches/re_renderer-0.44.0-zero-copy-video-frame.patch",
     # From ai-demos .github/rerun-source-build/ (main acaa65f), which builds the same fixes into its rerun-sdk wheels:
     # native AV1 decoding on Linux arm64 (rerun-io/rerun#7755; re_rav1d 0.1.4 from a pinned git revision) and a stalled
     # live-proxy reader that no longer blocks the logger and every other viewer.
