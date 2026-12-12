@@ -175,3 +175,45 @@ def test_form_hoi_runs_its_own_gpu_step_and_gsi_keeps_dataforge_soma_x() -> None
     gsi = GsiRobocapConfig().setup()
     assert not gsi.gpu_reads_raw
     assert gsi.gpu_command(None) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", gsi.config.name]
+
+
+def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_failed_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the tier deleting the raw before the GPU step read it, or after the step failed (N-P2-4): the order is convert,
+    GPU step, raw cleanup, register; a failed step stops the tier with the raw in place; ``--keep-raw`` skips the cleanup."""
+    import subprocess
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    steps: list[str] = []
+    failing: list[bool] = [False]
+
+    real_run = subprocess.run
+
+    def gpu_step(command: list[str], **kwargs: object) -> object:
+        if command[0] != "pixi":  # the run record's git calls
+            return real_run(command, **kwargs)  # pyrefly: ignore[no-matching-overload]
+        steps.append(command[5])
+        if failing[0]:
+            raise subprocess.CalledProcessError(1, command)
+        return None
+
+    monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (dataset, []))
+    monkeypatch.setattr(tier_api, "convert_overlapped", lambda *args: (steps.append("convert"), tier_api.Overlap(converted=["form-hoi__a"]))[1])
+    monkeypatch.setattr(tier_api.subprocess, "run", gpu_step)
+    monkeypatch.setattr(tier_api, "remove_converted_raw", lambda dataset, converted: steps.append(f"raw cleanup {converted}"))
+    monkeypatch.setattr(tier_api.register, "main", lambda config: steps.append("register"))
+    monkeypatch.setattr(tier_api.preview, "main", lambda config: steps.append("preview"))
+
+    def run(*, keep_raw: bool = False) -> None:
+        steps.clear()
+        tier_api.main(tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw"), keep_raw=keep_raw))
+
+    run()
+    assert steps == ["convert", "dataforge-form-hoi-body", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
+    run(keep_raw=True)
+    assert steps == ["convert", "dataforge-form-hoi-body", "register", "preview", "register"]
+    failing[0] = True
+    with pytest.raises(subprocess.CalledProcessError):
+        run()
+    assert steps == ["convert", "dataforge-form-hoi-body"]
