@@ -126,6 +126,51 @@ pub fn accumulate_to<S: Scalar>(
     Ok(pending)
 }
 
+/// Kinematic-only counterpart to [`accumulate_to`] for frontend pose prediction,
+/// skipping 9x9 covariance and bias-Jacobian updates while remaining bit-identical in `predict_state`.
+pub fn accumulate_state_to<S: Scalar>(
+    measurement: &mut IntegratedImuMeasurement<S>,
+    pending: Option<Popped<S>>,
+    mut pop: impl FnMut() -> Option<Popped<S>>,
+    skip_past_ns: i64,
+    until_ns: i64,
+) -> Result<Option<Popped<S>>, AccumulateError> {
+    if until_ns <= skip_past_ns {
+        return Err(AccumulateError::NonMonotonicFrames {
+            t0_ns: skip_past_ns,
+            t1_ns: until_ns,
+        });
+    }
+    if skip_past_ns != measurement.start_timestamp_ns() {
+        return Err(AccumulateError::StartTimeMismatch {
+            start_timestamp_ns: measurement.start_timestamp_ns(),
+            t0_ns: skip_past_ns,
+        });
+    }
+
+    let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
+    while let Some((t_ns, _, _)) = pending {
+        if t_ns > skip_past_ns {
+            break;
+        }
+        pending = pop();
+    }
+    while let Some((t_ns, gyro, accel)) = pending {
+        if t_ns > until_ns {
+            break;
+        }
+        measurement.integrate_calibrated_state_only(t_ns, &accel, &gyro)?;
+        pending = pop();
+    }
+    if measurement.start_timestamp_ns() + measurement.dt_ns() < until_ns {
+        let Some((_, gyro, accel)) = pending else {
+            return Err(AccumulateError::MissingSampleAfterFrame { t1_ns: until_ns });
+        };
+        measurement.integrate_calibrated_state_only(until_ns, &accel, &gyro)?;
+    }
+    Ok(pending)
+}
+
 fn eigen_dummy_precision<S: Scalar>() -> S {
     S::from_literal(if std::mem::size_of::<S>() == 4 { 1e-5 } else { 1e-12 })
 }

@@ -151,6 +151,20 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         t_ns: i64,
         pool: Option<&WorkPool>,
     ) -> Result<SolveOutcome<S>, EstimatorError> {
+        // Enter the estimator pool once for the whole LM solve so each iteration's parallel
+        // linearize/QR, SYRK, and error passes run inline without cross-thread futex wakeups.
+        if let Some(tp) = pool.and_then(WorkPool::thread_pool) {
+            tp.install(|| self.optimize_inner(t_ns, pool))
+        } else {
+            self.optimize_inner(t_ns, pool)
+        }
+    }
+
+    fn optimize_inner(
+        &mut self,
+        t_ns: i64,
+        pool: Option<&WorkPool>,
+    ) -> Result<SolveOutcome<S>, EstimatorError> {
         let mut lm: Vec<LmIteration<S>> = Vec::new();
         let mut timings: StageTimings = StageTimings::default();
         // five states have to accumulate before the first
@@ -238,17 +252,16 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         while it <= config.vio_max_iterations && termination.is_none() {
             let mark: std::time::Instant = std::time::Instant::now();
-            let (error_total, numerically_valid) = lqr.linearize_problem(ba, &inputs, pool)?;
+            let (error_total, numerically_valid) = lqr.linearize_and_qr(ba, &inputs, pool)?;
             if !numerically_valid {
                 return Err(EstimatorError::NumericallyInvalid { t_ns });
             }
-            lqr.perform_qr(pool)?;
             timings.linearize_ns += duration_ns(mark);
 
             // A rejected trial restores the state and leaves the factors unchanged.
             // Assemble once; retries change only damping and solve scratch.
             let mark: std::time::Instant = std::time::Instant::now();
-            let (h, b) = lqr.get_dense_h_b_into(ba, &inputs, dense)?;
+            let (h, b) = lqr.get_dense_h_b_into_with_pool(ba, &inputs, dense, pool)?;
             // The reduced system is the ordering's: every `(idx, size)` in
             // `aom` is a block of it, and every frame of the two maps has
             // an entry, because `aom` was built from those maps above and
@@ -330,7 +343,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                 // the true cost at the new state.
                 let mark: std::time::Instant = std::time::Instant::now();
-                let (vision_error, _) = ba.compute_error(None, S::zero(), pool)?;
+                let (vision_error, _) = lqr.compute_error(ba, pool)?;
                 let marg_prior_error: S = ba.compute_marg_prior_error(marg_data)?;
                 let (imu_error, bias_gyro_error, bias_accel_error) = compute_imu_error(
                     &aom,

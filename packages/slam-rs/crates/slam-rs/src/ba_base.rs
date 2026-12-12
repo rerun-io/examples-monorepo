@@ -213,7 +213,7 @@ impl<S: Scalar> BundleAdjustmentBase<S> {
     ///
     /// The identity when host and target are the same image, which is why a
     /// landmark hosted and observed in the same frame costs nothing.
-    fn rel_pose_matrix(&self, tcid_h: TimeCamId, tcid_t: TimeCamId) -> Result<Matrix4<S>, BaError> {
+    pub(crate) fn rel_pose_matrix(&self, tcid_h: TimeCamId, tcid_t: TimeCamId) -> Result<Matrix4<S>, BaError> {
         if tcid_h == tcid_t {
             return Ok(Matrix4::identity());
         }

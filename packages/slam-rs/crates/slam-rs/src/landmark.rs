@@ -250,6 +250,11 @@ impl<S: Scalar> LandmarkDatabase<S> {
         &self.kpts
     }
 
+    /// Mutable dense slice of all landmarks in sorted id order (parameters only).
+    pub(crate) fn landmarks_mut(&mut self) -> &mut [Landmark<S>] {
+        &mut self.kpts
+    }
+
     /// The host -> target -> landmark-set adjacency, `getObservations`
     pub fn observations(&self) -> &BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> {
         &self.observations
@@ -314,6 +319,19 @@ impl<S: Scalar> LandmarkDatabase<S> {
         poses_to_marg: &BTreeSet<FrameId>,
         states_to_marg_all: &BTreeSet<FrameId>,
     ) {
+        self.remove_keyframes_and_landmarks(kfs_to_marg, poses_to_marg, states_to_marg_all, None);
+    }
+
+    /// Single-pass marginalization sweep: drops marginalized hosts, observations in removed
+    /// frames, under-observed landmarks, and any explicitly lost landmarks with one `retain_mut`
+    /// and one `reindex_from(0)` instead of O(N * lost) repeated vector shifts and reindexes.
+    pub(crate) fn remove_keyframes_and_landmarks(
+        &mut self,
+        kfs_to_marg: &BTreeSet<FrameId>,
+        poses_to_marg: &BTreeSet<FrameId>,
+        states_to_marg_all: &BTreeSet<FrameId>,
+        lost_landmarks: Option<&BTreeSet<LandmarkId>>,
+    ) {
         self.retain_observations(
             |target| {
                 let fid: FrameId = target.frame_id;
@@ -321,7 +339,10 @@ impl<S: Scalar> LandmarkDatabase<S> {
                     || states_to_marg_all.contains(&fid)
                     || kfs_to_marg.contains(&fid))
             },
-            |host| kfs_to_marg.contains(&host.frame_id),
+            |host, lm_id| {
+                kfs_to_marg.contains(&host.frame_id)
+                    || lost_landmarks.is_some_and(|lost| lost.contains(&lm_id))
+            },
         );
     }
 
@@ -346,26 +367,25 @@ impl<S: Scalar> LandmarkDatabase<S> {
     fn retain_observations(
         &mut self,
         keep_obs: impl Fn(TimeCamId) -> bool,
-        drop_host: impl Fn(TimeCamId) -> bool,
+        drop_lm: impl Fn(TimeCamId, LandmarkId) -> bool,
     ) {
         let observations: &mut BTreeMap<TimeCamId, BTreeMap<TimeCamId, BTreeSet<LandmarkId>>> =
             &mut self.observations;
         self.kpts.retain_mut(|kpt| {
             let host: TimeCamId = kpt.host_kf_id;
-            if drop_host(host) {
+            if drop_lm(host, kpt.id) {
                 detach_landmark(observations, host, &kpt.obs, kpt.id);
                 return false;
             }
-            let dropped: Vec<TimeCamId> = kpt
-                .obs
-                .keys()
-                .copied()
-                .filter(|target| !keep_obs(*target))
-                .collect();
-            for target in dropped {
-                kpt.obs.remove(&target);
-                detach_one(observations, host, target, kpt.id);
-            }
+            let id = kpt.id;
+            kpt.obs.retain(|&target, _| {
+                if keep_obs(target) {
+                    true
+                } else {
+                    detach_one(observations, host, target, id);
+                    false
+                }
+            });
             if kpt.obs.len() < MIN_NUM_OBS {
                 detach_landmark(observations, host, &kpt.obs, kpt.id);
                 return false;
