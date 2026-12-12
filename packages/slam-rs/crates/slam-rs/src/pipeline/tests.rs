@@ -459,3 +459,153 @@ fn gpu_kb4_rig_takes_one_wait() {
 fn gpu_kb4_rig_skips_one_wait_by_default() {
     assert_eq!(kb4_rig_one_wait_framesets(false), 0, "KB4 took one-wait by default");
 }
+
+#[cfg(feature = "backend")]
+fn run_stalled_backend(
+    mode: crate::config::BackendMode,
+    queued: usize,
+) -> (Vio<f32>, crate::backend::LoopCounts) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use crate::estimator::{KeyframeImages, KeyframeStamp, MapStamp};
+    use crate::lie::Se3;
+
+    let mut config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    config.backend_enabled = true;
+    config.backend_mode = mode;
+    config.backend_loop_closing.enabled = true;
+    assert_eq!(config.backend_realtime_max_queued_queries.get(), 4);
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let mut vio: Vio<f32> = Vio::new(
+        config,
+        calibration,
+        frontend::flow::FrontendOptions {
+            threads: 1,
+            ..frontend::flow::FrontendOptions::default()
+        },
+    )
+    .unwrap();
+
+    let stall_handle = vio.map_runner.as_ref().unwrap().stall_handle_for_test();
+    {
+        let _stall = stall_handle.stall();
+        for i in 1..=(queued as i64) {
+            let t_ns = i * 1_000_000_000;
+            let images = KeyframeImages::dense(Arc::new(vec![
+                kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
+                kornia_image::Image::from_size_val([16, 16].into(), 128u16).unwrap(),
+            ]));
+            vio.keyframe_images.insert(t_ns, images);
+            let mut keyframe_poses = BTreeMap::new();
+            keyframe_poses.insert(t_ns, Se3::identity());
+            let stamp = MapStamp::Keyframe(Box::new(KeyframeStamp {
+                t_ns,
+                keyframe_poses,
+                landmarks: Vec::new(),
+                keypoints: vec![Vec::new(), Vec::new()],
+                images: None,
+            }));
+            vio.submit_map_stamp(stamp);
+        }
+    }
+    vio.flush_backend();
+    let counts = vio
+        .read_map(|map_backend| {
+            let loops = map_backend.loop_closing().unwrap();
+            assert_eq!(loops.held_images(), 0);
+            loops.counts()
+        })
+        .unwrap();
+    (vio, counts)
+}
+
+/// Regression test for #1024: a stalled Offline worker with more than
+/// `backend_realtime_max_queued_queries` (default 4) queued keyframe stamps
+/// must not lose any keyframe images (`images_stripped == 0`, `without_images == 0`).
+#[cfg(feature = "backend")]
+#[test]
+fn a_stalled_offline_worker_loses_no_keyframe_images() {
+    let queued: usize = 10; // strictly > 4 (query_cap) and <= OFFLINE_QUEUE_BOUND (32)
+    let (vio, counts) = run_stalled_backend(crate::config::BackendMode::Offline, queued);
+    assert_eq!(
+        counts.images_stripped, 0,
+        "Offline mode must never strip keyframe images: {counts:?}"
+    );
+    assert_eq!(
+        counts.without_images, 0,
+        "Offline mode must never run a query without images: {counts:?}"
+    );
+    assert_eq!(
+        counts.indexed, queued as u64,
+        "every Offline keyframe must be indexed: {counts:?}"
+    );
+    assert_eq!(vio.offline_unexpected_without_images(), 0);
+}
+
+/// Companion check: Realtime mode keeps `ImageSlots` capped at
+/// `backend_realtime_max_queued_queries` so an unbounded Realtime queue bounds RAM.
+#[cfg(feature = "backend")]
+#[test]
+fn a_stalled_realtime_worker_still_evicts_images_past_query_cap() {
+    let queued: usize = 10;
+    let (_vio, counts) = run_stalled_backend(crate::config::BackendMode::Realtime, queued);
+    assert_eq!(
+        counts.images_stripped,
+        (queued - 4) as u64,
+        "Realtime mode must still strip queued images past query_cap: {counts:?}"
+    );
+}
+
+/// Inertial-bootstrap keyframes replayed before the bootstrap commit timestamp
+/// intentionally carry no images and must not trigger `offline_unexpected_without_images`;
+/// post-bootstrap keyframes without images must.
+#[cfg(feature = "backend")]
+#[test]
+fn offline_unexpected_without_images_excludes_bootstrap_replay_only() {
+    use std::collections::BTreeMap;
+
+    use crate::config::BackendMode;
+    use crate::estimator::{KeyframeStamp, MapStamp};
+    use crate::lie::Se3;
+
+    let mut config: config::VioConfig = config::VioConfig::from_json_str(MSDMI_CONFIG).unwrap();
+    config.backend_enabled = true;
+    config.backend_mode = BackendMode::Offline;
+    config.backend_loop_closing.enabled = true;
+    let calibration: calib::Calibration<f64> =
+        calib::Calibration::from_json_str(MSDMI_CALIB).unwrap();
+    let mut vio: Vio<f32> = Vio::new(
+        config,
+        calibration,
+        frontend::flow::FrontendOptions {
+            threads: 1,
+            ..frontend::flow::FrontendOptions::default()
+        },
+    )
+    .unwrap();
+
+    let commit_t_ns: i64 = 5_000_000_000;
+    vio.bootstrap_unimaged_before_t_ns = Some(commit_t_ns);
+    let submit_unimaged = |vio: &mut Vio<f32>, t_ns: i64| {
+        let mut keyframe_poses = BTreeMap::new();
+        keyframe_poses.insert(t_ns, Se3::identity());
+        vio.submit_map_stamp(MapStamp::Keyframe(Box::new(KeyframeStamp {
+            t_ns,
+            keyframe_poses,
+            landmarks: Vec::new(),
+            keypoints: vec![Vec::new(), Vec::new()],
+            images: None,
+        })));
+    };
+    submit_unimaged(&mut vio, 1_000_000_000);
+    submit_unimaged(&mut vio, 2_000_000_000);
+    vio.flush_backend();
+    assert_eq!(vio.offline_unexpected_without_images(), 0);
+
+    // A post-bootstrap keyframe without images is unexpected.
+    submit_unimaged(&mut vio, commit_t_ns);
+    vio.flush_backend();
+    assert_eq!(vio.offline_unexpected_without_images(), 1);
+}

@@ -92,10 +92,19 @@ pub struct Vio<S: Scalar = f32> {
     /// frontend of the next. Swapped with `frames`, never copied.
     #[cfg(feature = "backend")]
     lagged_frames: Option<(i64, frontend::input::FrameStorage)>,
-    /// The image slots of the keyframe stamps sent to the back end, bounded
-    /// by the Realtime query cap.
+    /// Eviction ring for Realtime keyframe image slots (`Some` in Realtime, bounded by
+    /// `backend_realtime_max_queued_queries`). `None` in Offline: Offline stamps own their
+    /// `ImageSlot` directly and backpressure on `sync_channel(OFFLINE_QUEUE_BOUND)` blocks
+    /// the producer instead of ever evicting keyframe images.
     #[cfg(feature = "backend")]
-    image_slots: crate::estimator::ImageSlots,
+    image_slots: Option<crate::estimator::ImageSlots>,
+    /// Timestamp threshold set when an inertial bootstrap commits: keyframes strictly before
+    /// this timestamp were replayed without historical images and are expected to lack images.
+    #[cfg(feature = "backend")]
+    bootstrap_unimaged_before_t_ns: Option<i64>,
+    /// Number of replayed inertial-bootstrap keyframes submitted intentionally without images.
+    #[cfg(feature = "backend")]
+    bootstrap_unimaged_keyframes: u64,
     /// Shared CPU pool for estimator linearization and QR (multi-threaded even on the GPU lane).
     estimator_pool: Option<frontend::parallel::WorkPool>,
     /// Persistent single-thread pool that runs the estimator beside the frontend without per-frame OS spawns.
@@ -221,6 +230,8 @@ impl<S: Scalar> Vio<S> {
         #[cfg(feature = "backend")]
         let query_cap: usize = config.backend_realtime_max_queued_queries.get();
         #[cfg(feature = "backend")]
+        let backend_mode: config::BackendMode = config.backend_mode;
+        #[cfg(feature = "backend")]
         let map_runner = config
             .backend_enabled
             .then(|| {
@@ -228,7 +239,7 @@ impl<S: Scalar> Vio<S> {
                     .map_err(|error| VioError::BackendRig(error.to_string()))?;
                 crate::backend::BackendRunner::new(
                     crate::backend::MapBackend::new(&config, rig),
-                    config.backend_mode,
+                    backend_mode,
                     query_cap,
                 )
                 .map_err(|error| VioError::BackendThread(error.to_string()))
@@ -266,7 +277,12 @@ impl<S: Scalar> Vio<S> {
             #[cfg(feature = "backend")]
             lagged_frames: None,
             #[cfg(feature = "backend")]
-            image_slots: crate::estimator::ImageSlots::new(query_cap),
+            image_slots: (backend_mode == config::BackendMode::Realtime)
+                .then(|| crate::estimator::ImageSlots::new(query_cap)),
+            #[cfg(feature = "backend")]
+            bootstrap_unimaged_before_t_ns: None,
+            #[cfg(feature = "backend")]
+            bootstrap_unimaged_keyframes: 0,
             estimator_pool,
             lag_worker,
             inputs,
@@ -436,8 +452,27 @@ impl<S: Scalar> Vio<S> {
         self.map_runner.as_ref().map(|runner| runner.mode())
     }
 
+    /// Keyframes whose Offline loop-closing query unexpectedly lacked images
+    /// (excluding keyframes replayed from an inertial bootstrap window, which
+    /// intentionally carry no images). Always `0` in a healthy Offline run.
+    #[cfg(feature = "backend")]
+    pub fn offline_unexpected_without_images(&self) -> u64 {
+        if self.backend_mode() != Some(config::BackendMode::Offline) {
+            return 0;
+        }
+        self.read_map(|map| map.loop_closing().map(|loops| loops.counts()))
+            .flatten()
+            .map_or(0, |counts| {
+                counts
+                    .without_images
+                    .saturating_sub(self.bootstrap_unimaged_keyframes)
+                    .max(counts.images_stripped)
+            })
+    }
+
     /// Wait until the back end has taken every stamp the window has handed it.
-    /// Immediate in Offline or with the back end off. [`Self::flush`] calls it.
+    /// [`Self::flush`] calls it. In Offline mode, warns if any non-bootstrap
+    /// keyframe lost its images.
     ///
     /// # Panics
     ///
@@ -447,6 +482,20 @@ impl<S: Scalar> Vio<S> {
         #[cfg(feature = "backend")]
         if let Some(runner) = self.map_runner.as_mut() {
             runner.flush();
+            if runner.mode() == config::BackendMode::Offline {
+                let unexpected = self.offline_unexpected_without_images();
+                if unexpected > 0 {
+                    let counts = self
+                        .read_map(|map| map.loop_closing().map(|loops| loops.counts()))
+                        .flatten()
+                        .unwrap_or_default();
+                    log::warn!(
+                        "loop closing (Offline): {unexpected} non-bootstrap keyframe(s) lacked images (without_images={}, images_stripped={}); this is a bug",
+                        counts.without_images,
+                        counts.images_stripped,
+                    );
+                }
+            }
         }
     }
 
@@ -455,17 +504,31 @@ impl<S: Scalar> Vio<S> {
     /// sends them: tracking never waits for the back end.
     fn step_map(&mut self) {
         #[cfg(feature = "backend")]
+        for stamp in self.estimator.take_map_stamps() {
+            self.submit_map_stamp(stamp);
+        }
+    }
+
+    /// Attach any retained keyframe images and hand one stamp to the back end.
+    #[cfg(feature = "backend")]
+    fn submit_map_stamp(&mut self, mut stamp: crate::estimator::MapStamp) {
         if let Some(runner) = self.map_runner.as_mut() {
-            for mut stamp in self.estimator.take_map_stamps() {
-                if let crate::estimator::MapStamp::Keyframe(keyframe) = &mut stamp {
-                    keyframe.images = self
-                        .keyframe_images
-                        .remove(&keyframe.t_ns)
-                        .map(|images| self.image_slots.hold(images));
-                    self.keyframe_images.retain(|&t_ns, _| t_ns > keyframe.t_ns);
+            if let crate::estimator::MapStamp::Keyframe(keyframe) = &mut stamp {
+                let images = self.keyframe_images.remove(&keyframe.t_ns);
+                if images.is_none()
+                    && self
+                        .bootstrap_unimaged_before_t_ns
+                        .is_some_and(|limit| keyframe.t_ns < limit)
+                {
+                    self.bootstrap_unimaged_keyframes += 1;
                 }
-                runner.submit(stamp);
+                keyframe.images = images.map(|images| match self.image_slots.as_mut() {
+                    Some(slots) => slots.hold(images),
+                    None => crate::estimator::ImageSlot::new(images),
+                });
+                self.keyframe_images.retain(|&t_ns, _| t_ns > keyframe.t_ns);
             }
+            runner.submit(stamp);
         }
     }
 

@@ -250,8 +250,12 @@ enum Message {
 }
 
 /// Maximum queued stamps in async Offline mode before applying deterministic backpressure.
-/// Bounds peak RAM on long replays on memory-constrained devices while keeping A55 cores fed.
-const OFFLINE_QUEUE_BOUND: usize = 32;
+/// Bounds peak RAM on long replays on memory-constrained devices while keeping A55 cores fed:
+/// Offline does not evict `ImageSlots` and instead blocks the producer here, capping in-flight
+/// keyframe image sets at `OFFLINE_QUEUE_BOUND + 2` (34: 32 queued + 1 active + 1 blocked in
+/// `send`; packed u8 GPU frames: ~30 MiB on RoboCap 4x640x360 or ~40 MiB on MSD-g2 4x640x480;
+/// dense u16 CPU frames: ~60 MiB / ~80 MiB).
+pub(crate) const OFFLINE_QUEUE_BOUND: usize = 32;
 
 enum QueueSender {
     Unbounded(Sender<Message>),
@@ -281,7 +285,7 @@ struct Thread<B: BackendWork> {
 pub struct BackendRunner<B: BackendWork> {
     mode: BackendMode,
     state: Arc<Mutex<State<B>>>,
-    /// `Some` in Realtime.
+    /// `Some` whenever the worker thread is running (both Offline and Realtime).
     thread: Option<Thread<B>>,
 }
 
@@ -368,8 +372,8 @@ impl<B: BackendWork> BackendRunner<B> {
         self.mode
     }
 
-    /// Hand the back end one stamp. Offline steps it and runs its queries
-    /// before returning. Realtime sends it and returns at once.
+    /// Hand the back end one stamp. Offline enqueues it on the bounded zero-drop
+    /// worker channel (blocking when full); Realtime sends it without waiting.
     pub fn submit(&mut self, stamp: MapStamp) {
         let Some(thread) = self.thread.as_mut() else {
             let mut state = lock(&self.state);
@@ -399,7 +403,7 @@ impl<B: BackendWork> BackendRunner<B> {
     }
 
     /// Wait until the back end has taken every stamp submitted so far and run
-    /// every query still queued. Immediate in Offline.
+    /// every query still queued.
     ///
     /// # Panics
     ///
@@ -525,6 +529,23 @@ impl<B: BackendWork> BackendRunner<B> {
             counters.max_pending_stamps = thread.max_pending;
         }
         read(&state.work, &counters)
+    }
+
+    /// Return a handle whose lock deterministically stalls the worker thread in unit tests.
+    #[cfg(test)]
+    pub(crate) fn stall_handle_for_test(&self) -> StallHandle<B> {
+        StallHandle(Arc::clone(&self.state))
+    }
+}
+
+/// Owned handle to a runner's state mutex for deterministic stall tests.
+#[cfg(test)]
+pub(crate) struct StallHandle<B>(Arc<Mutex<State<B>>>);
+
+#[cfg(test)]
+impl<B> StallHandle<B> {
+    pub(crate) fn stall(&self) -> impl Drop + '_ {
+        lock(&self.0)
     }
 }
 
@@ -945,5 +966,110 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(message, "step failed");
         drop(runner);
+    }
+
+    #[test]
+    fn a_stalled_offline_back_end_blocks_producer_and_preserves_every_image() {
+        use std::sync::atomic::AtomicUsize;
+
+        use kornia_image::Image;
+
+        use crate::estimator::{ImageSlot, KeyframeImages, KeyframeStamp};
+        use crate::lie::Se3;
+
+        struct ImageRecorder {
+            gate: Arc<AtomicBool>,
+            received: Vec<bool>,
+        }
+
+        impl BackendWork for ImageRecorder {
+            type View = Vec<bool>;
+            type Delta = Vec<bool>;
+
+            fn step(&mut self, stamp: MapStamp) -> Vec<MapEvent> {
+                while !self.gate.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if let MapStamp::Keyframe(kf) = stamp {
+                    self.received
+                        .push(kf.images.as_ref().and_then(ImageSlot::take).is_some());
+                }
+                Vec::new()
+            }
+
+            fn query(&mut self, _keyframe: FrameId) -> Vec<MapEvent> {
+                Vec::new()
+            }
+
+            fn view(&self) -> Self::View {
+                self.received.clone()
+            }
+
+            fn delta(&self, _since: u64) -> Self::Delta {
+                self.received.clone()
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let gate = Arc::new(AtomicBool::new(false));
+        let release_gate = ReleaseOnDrop(Arc::clone(&gate));
+        let work = ImageRecorder {
+            gate: Arc::clone(&gate),
+            received: Vec::new(),
+        };
+        let mut runner = BackendRunner::new(work, BackendMode::Offline, 4).unwrap();
+        let total = OFFLINE_QUEUE_BOUND + 8;
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let submitted_bg = Arc::clone(&submitted);
+        let producer = std::thread::spawn(move || {
+            for i in 0..total {
+                let images = KeyframeImages::dense(Arc::new(vec![
+                    Image::from_size_val([4, 4].into(), 1u16).unwrap(),
+                ]));
+                let kf = MapStamp::Keyframe(Box::new(KeyframeStamp {
+                    t_ns: i as i64,
+                    keyframe_poses: BTreeMap::from([(i as i64, Se3::identity())]),
+                    landmarks: Vec::new(),
+                    keypoints: Vec::new(),
+                    images: Some(ImageSlot::new(images)),
+                }));
+                runner.submit(kf);
+                submitted_bg.fetch_add(1, Ordering::Release);
+            }
+            runner
+        });
+
+        let started = std::time::Instant::now();
+        while submitted.load(Ordering::Acquire) < OFFLINE_QUEUE_BOUND {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "producer never filled Offline queue"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            submitted.load(Ordering::Acquire) < total,
+            "producer must block on OFFLINE_QUEUE_BOUND instead of queuing unboundedly"
+        );
+
+        drop(release_gate);
+        let mut runner = producer.join().unwrap();
+        runner.flush();
+        runner.read(|work, counters| {
+            assert_eq!(counters.stamps, total as u64);
+            assert_eq!(counters.queries_dropped, 0);
+            assert_eq!(work.received.len(), total);
+            assert!(
+                work.received.iter().all(|&has_image| has_image),
+                "every Offline stamp must keep its images"
+            );
+        });
     }
 }

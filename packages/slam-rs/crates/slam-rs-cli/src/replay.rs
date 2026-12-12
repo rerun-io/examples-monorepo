@@ -2,7 +2,7 @@
 
 use crate::ReplayOutputs;
 use crate::clip::ReplayInput;
-use slam_rs::backend::{BackendCounters, MapResult, StepTiming};
+use slam_rs::backend::{BackendCounters, LoopCounts, MapResult, StepTiming};
 use slam_rs::config::VioConfig;
 use slam_rs::estimator::{FrameUpdateOutcome, StageTimings};
 use slam_rs::frontend::flow::FrontendOptions;
@@ -125,19 +125,29 @@ fn step_json(t: StepTiming) -> serde_json::Value {
     })
 }
 
-fn backend_json(counters: Option<BackendCounters>) -> serde_json::Value {
+fn backend_json(
+    counters: Option<BackendCounters>,
+    loop_counts: Option<LoopCounts>,
+) -> serde_json::Value {
     match counters {
         None => serde_json::Value::Null,
-        Some(c) => serde_json::json!({
-            "stamps": c.stamps,
-            "queries_run": c.queries_run,
-            "queries_dropped": c.queries_dropped,
-            "max_pending_stamps": c.max_pending_stamps,
-            "step": step_json(c.step),
-            "query": step_json(c.query),
-            "publish": step_json(c.publish),
-            "pgo": step_json(c.pgo),
-        }),
+        Some(c) => {
+            let mut obj = serde_json::json!({
+                "stamps": c.stamps,
+                "queries_run": c.queries_run,
+                "queries_dropped": c.queries_dropped,
+                "max_pending_stamps": c.max_pending_stamps,
+                "step": step_json(c.step),
+                "query": step_json(c.query),
+                "publish": step_json(c.publish),
+                "pgo": step_json(c.pgo),
+            });
+            if let Some(loops) = loop_counts {
+                obj["without_images"] = loops.without_images.into();
+                obj["images_stripped"] = loops.images_stripped.into();
+            }
+            obj
+        }
     }
 }
 
@@ -353,6 +363,18 @@ pub(super) fn replay(
         est_totals.observe(&vio);
     }
     let backend_post_flush = vio.backend_counters();
+    let loop_counts_post: Option<LoopCounts> = vio
+        .read_map(|map| map.loop_closing().map(|loops| loops.counts()))
+        .flatten();
+    let unexpected_without_images = vio.offline_unexpected_without_images();
+    if unexpected_without_images > 0 {
+        let counts = loop_counts_post.unwrap_or_default();
+        eprintln!(
+            "slam-rs: warning: Offline loop closing unexpectedly lost images on {unexpected_without_images} keyframe(s) (without_images={}, images_stripped={}); this is a bug",
+            counts.without_images,
+            counts.images_stripped,
+        );
+    }
     let flush_ms = flush_started.elapsed().as_secs_f64() * 1e3;
     let total_wall_s: f64 = started.elapsed().as_secs_f64();
     let io_read_s: f64 = pixels.read_s();
@@ -401,8 +423,8 @@ pub(super) fn replay(
         "frontend_ms_total": {"pyramid": total_ms(counters.pyramid_ns), "detect": total_ms(counters.detect_ns), "track": total_ms(counters.track_ns),
                               "stereo": total_ms(counters.stereo_ns), "imu": total_ms(counters.imu_ns)},
         "estimator": est_totals.summary(denom),
-        "backend_pre_flush": backend_json(backend_pre_flush),
-        "backend": backend_json(backend_post_flush),
+        "backend_pre_flush": backend_json(backend_pre_flush, None),
+        "backend": backend_json(backend_post_flush, Some(loop_counts_post.unwrap_or_default())),
         "online": online,
         "gpu_path_frames": {"lookahead": counters.gpu_lookahead_frames, "one_wait": counters.gpu_one_wait_frames},
         "overlap_ms_mean": {"estimator": per_frame(counters.overlap_estimator_ns), "wait": per_frame(counters.overlap_wait_ns)},
@@ -611,5 +633,25 @@ mod tests {
         let outputs = outputs("no-gba");
         write_outputs(&outputs, &RAW, serde_json::json!({}), || Some(lc_map())).unwrap();
         assert!(summary(&outputs.summary)["gba"].is_null());
+    }
+
+    #[test]
+    fn backend_json_reports_without_images_and_images_stripped() {
+        let counters = slam_rs::backend::BackendCounters {
+            stamps: 10,
+            queries_run: 5,
+            ..slam_rs::backend::BackendCounters::default()
+        };
+        let loops = slam_rs::backend::LoopCounts {
+            without_images: 3,
+            images_stripped: 2,
+            ..slam_rs::backend::LoopCounts::default()
+        };
+        let val = super::backend_json(Some(counters), Some(loops));
+        assert_eq!(val["without_images"], 3);
+        assert_eq!(val["images_stripped"], 2);
+        let pre = super::backend_json(Some(counters), None);
+        assert!(pre.get("without_images").is_none());
+        assert!(pre.get("images_stripped").is_none());
     }
 }
