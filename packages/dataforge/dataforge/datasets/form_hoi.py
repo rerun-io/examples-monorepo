@@ -17,7 +17,7 @@ from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.form_hoi_body import MHR_LAYER, SOMA_LAYER, BodyModel, mhr_track, read_mhr_mesh, read_mhr_params, write_body_layer
 from dataforge.datasets.form_hoi_depth import DEPTH_CAM, DEPTH_LAYER, write_depth_layer
-from dataforge.datasets.form_hoi_layers import GROUND_PATH, write_base, write_object_mesh, write_object_pose
+from dataforge.datasets.form_hoi_layers import FLOOR_LAYER, FLOOR_PATH, GROUND_PATH, write_base, write_floor, write_object_mesh, write_object_pose
 from dataforge.datasets.form_hoi_masks import MASKS_LAYER, write_masks_layer
 from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FRAME_RATE, SOURCE_REPO, SOURCE_REVISION, VIEWS, FormHoiEpisode, read_episode
 from dataforge.identity import SequenceIdentity
@@ -84,7 +84,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     download_selects = True
     """``download()`` fetches only the selected sequences' tars."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER, MASKS_LAYER, SOMA_LAYER, MHR_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER, MASKS_LAYER, SOMA_LAYER, MHR_LAYER, FLOOR_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     """Written by ``dataforge-form-hoi-body`` (the SOMA forward, CUDA environment ``dataforge-soma-x``)."""
 
@@ -156,6 +156,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
+            FLOOR_LAYER: lambda recording: write_floor(recording, episode),
             MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
             DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda recording: write_body_layer(
@@ -253,10 +254,11 @@ def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
 
 
 def world_contents(models: tuple[BodyModel, ...], *, clouds: bool = False) -> list[str]:
-    """Everything under the world except the masks, the body models not in ``models`` and, unless ``clouds``, the depth
-    images (a 3D view draws them as clouds)."""
+    """Everything under the world except the masks, the body models not in ``models``, the base layer's floor grid (the
+    ``floor`` layer's solid quad replaces it) and, unless ``clouds``, the depth images (a 3D view draws them as clouds)."""
     return [
         "+ /world/**",
+        f"- {GROUND_PATH}",
         *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)) if not clouds),
         *(f"- {schema.segmentation_path(rig, 0)}/**" for rig in range(len(VIEWS))),
         *body_exclusions(models),
@@ -265,11 +267,12 @@ def world_contents(models: tuple[BodyModel, ...], *, clouds: bool = False) -> li
 
 def pane_contents(rig: int, models: tuple[BodyModel, ...]) -> list[str]:
     """One camera's pane: its video, masks and the world's geometry projected into it, without the other cameras, the
-    floor grid or the body models not in ``models``."""
+    floor (grid and quad) or the body models not in ``models``."""
     return [
         "+ /world/**",
         *(f"- {schema.cam_path(other, cam)}/**" for other in range(len(VIEWS)) for cam in (0, DEPTH_CAM) if (other, cam) != (rig, 0)),
         f"- {GROUND_PATH}",
+        f"- {FLOOR_PATH}",
         *body_exclusions(models),
     ]
 
