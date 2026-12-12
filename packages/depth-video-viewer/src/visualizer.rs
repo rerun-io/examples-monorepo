@@ -1,20 +1,19 @@
 use crate::archetype::{self, Field};
 use crate::codes::DepthMapping;
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
-use crate::decoder::DecodeError;
 use crate::segmentation_archetype::Mask;
-use crate::segmentation_visualizer::{MASK_PALETTE, MaskCache, image_bounds, rank_masks};
+use crate::segmentation_visualizer::{MASK_PALETTE, image_bounds, rank_masks};
 use crate::stream_cache::{Decoded, Shown, StreamCache};
 use anyhow::Context as _;
 use re_renderer::renderer::{
     ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleOptions,
     TextureFilterMag as Mag, TextureFilterMin as Min, TexturedRect,
 };
-use re_sdk_types::archetypes::VideoStream;
+use re_sdk_types::archetypes::{SegmentationImage, VideoStream};
 use re_sdk_types::blueprint::views::{Spatial2DView, Spatial3DView};
 use re_sdk_types::components::{
     Blob as ImageBlob, Bool, Colormap, DepthMeter, DrawOrder, FillRatio, MagnificationFilter,
-    Opacity, Scalar, ValueRange, VideoCodec,
+    MediaType, Opacity, Scalar, ValueRange, VideoCodec,
 };
 use re_sdk_types::encodings::{Blob, ChannelDatatype};
 use re_sdk_types::{ComponentDescriptor, ComponentIdentifier, View as _};
@@ -25,9 +24,8 @@ use re_view_spatial::{
 };
 use re_viewer::external::{
     egui,
-    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery},
-    re_entity_db::EntityDb,
-    re_log_types::{EntityPath, TimeInt, TimelineName, hash::Hash64},
+    re_chunk_store::{ChunkTrackingMode, LatestAtQuery},
+    re_log_types::{EntityPath, TimeInt, hash::Hash64},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
@@ -36,7 +34,7 @@ use re_viewer_context::{
     TimeControlCommand, VideoStoreSource, VideoStreamCache, ViewContext, ViewContextCollection,
     ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator,
     ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem,
-    gpu_bridge, video_stream_time_from_query,
+    gpu_bridge, typed_fallback_for, video_stream_time_from_query,
 };
 use std::sync::Arc;
 
@@ -54,9 +52,9 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::DepthRange.component(), |ctx| {
         let code_range = |bits: u8| ValueRange::from([0.0, f64::from((1_u32 << bits) - 1)]);
         ctx.store_ctx()
-            .memoizer_read::<DecoderCache, _>(|cache| {
-                let key = (ctx.target_entity_path.hash(), ctx.query.timeline()?);
-                let (frame, metres) = cache.streams.last(key)?;
+            .memoizer_read::<StreamCache, _>(|cache| {
+                let (frame, metres) =
+                    cache.last_depth(ctx.target_entity_path.hash(), ctx.query.timeline()?)?;
                 if let Some((_, mapping, _)) = metres {
                     return Some(ValueRange::from([mapping.depth_min, mapping.depth_max]));
                 }
@@ -68,6 +66,18 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::ColorReference.component(), |_| {
         re_sdk_types::components::EntityPath::from("")
     });
+    registrator.register_fallback_provider(Mask::Png.component("media_type"), |_| {
+        MediaType::from(MediaType::PNG)
+    });
+    for mask in Mask::ALL {
+        // Stock opacity depends on the other images in this view.
+        registrator.register_fallback_provider(mask.component("opacity"), |ctx| {
+            typed_fallback_for::<Opacity>(ctx, SegmentationImage::descriptor_opacity().component)
+        });
+        registrator.register_fallback_provider(mask.component("draw_order"), |_| {
+            DrawOrder::DEFAULT_SEGMENTATION_IMAGE
+        });
+    }
 }
 
 pub fn color_reference_ui(
@@ -247,13 +257,13 @@ fn execute(
             let mut order = None;
             let mut depth_meter = None;
             let (image, texture, world, [width, height]) = if let Some(mask) = mask {
-                let image = store.memoizer(|cache: &mut MaskCache| match mask {
-                    Mask::Png => cache.png(&props),
+                let image = store.memoizer(|cache: &mut StreamCache| match mask {
+                    Mask::Png => cache.mask_png(&props),
                     Mask::Video => {
                         let codec = props
                             .get_mono(mask.component("codec"))
                             .context("missing segmentation video codec")?;
-                        cache.video(ctx.recording(), path, timeline, time, codec, &output)
+                        cache.mask_video(ctx.recording(), path, timeline, time, codec, &output)
                     }
                 })?;
                 let Some(image) = image else { return Ok(()) };
@@ -448,8 +458,8 @@ fn depth_texture(
     let store = ctx.viewer_ctx.store_context;
     let (timeline, time) = (query.timeline, query.latest_at);
     let shown = store
-        .memoizer(|cache: &mut DecoderCache| {
-            cache.frame(ctx.recording(), entity_path, timeline, time, codec, mapping)
+        .memoizer(|cache: &mut StreamCache| {
+            cache.depth(ctx.recording(), entity_path, timeline, time, codec, mapping)
         })
         .context("Failed to decode depth video")?;
     let (decoded, metres) = match shown {
@@ -618,79 +628,6 @@ fn depth_image(decoded: &Decoded, mapped: Option<(DepthMapping, Blob)>) -> Image
     }
 }
 
-type Metres = Option<(StoredBlobCacheKey, DepthMapping, Blob)>;
-
-struct DecoderCache {
-    streams: StreamCache<Metres>,
-}
-
-impl Default for DecoderCache {
-    fn default() -> Self {
-        Self {
-            streams: StreamCache::new(Field::Sample.component()),
-        }
-    }
-}
-
-impl DecoderCache {
-    fn frame(
-        &mut self,
-        db: &EntityDb,
-        path: &EntityPath,
-        timeline: TimelineName,
-        time: TimeInt,
-        codec: VideoCodec,
-        mapping: Option<DepthMapping>,
-    ) -> Result<Shown<Option<Blob>>, DecodeError> {
-        let (decoded, metres) = match self.streams.frame(db, path, timeline, time, codec)? {
-            Shown::Nothing => return Ok(Shown::Nothing),
-            Shown::Loading => return Ok(Shown::Loading),
-            Shown::Frame(decoded, metres) => (decoded, metres),
-        };
-        if let Some(mapping) = mapping {
-            if metres
-                .as_ref()
-                .is_none_or(|(key, range, _)| (*key, *range) != (decoded.content, mapping))
-            {
-                let buffer = mapping
-                    .to_metres(&decoded.frame)
-                    .map_err(DecodeError::Mapping)?;
-                *metres = Some((decoded.content, mapping, buffer));
-            }
-        } else {
-            *metres = None;
-        }
-        Ok(Shown::Frame(
-            decoded,
-            metres.as_ref().map(|(_, _, buffer)| buffer.clone()),
-        ))
-    }
-}
-
-impl re_viewer_context::Cache for DecoderCache {
-    fn name(&self) -> &'static str {
-        "DepthVideoStream decoders"
-    }
-    fn begin_frame(&mut self) {
-        self.streams.begin_frame();
-    }
-    fn purge_memory(&mut self) {
-        self.streams.purge_memory();
-    }
-    fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
-        self.streams.on_store_events(events);
-    }
-}
-
-impl re_byte_size::MemUsageTreeCapture for DecoderCache {
-    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        let bytes = self
-            .streams
-            .bytes(|m| m.as_ref().map_or(0, |(_, _, b)| b.len()));
-        re_byte_size::MemUsageTree::Bytes(bytes as u64)
-    }
-}
-
 #[cfg(test)]
 #[expect(
     clippy::cast_possible_wrap,
@@ -698,6 +635,9 @@ impl re_byte_size::MemUsageTreeCapture for DecoderCache {
 )]
 mod tests {
     use super::*;
+    use crate::decoder::DecodeError;
+    use re_viewer::external::re_entity_db::EntityDb;
+    type DecoderCache = StreamCache;
     use crate::decoder::testdata::{FRAMES, codes, expected, units};
     use re_sdk_types::{RowId, components::VideoSample};
     use re_viewer::external::re_chunk::{Chunk, ChunkBuilder, ChunkId, TimePoint, Timeline};
@@ -746,7 +686,7 @@ mod tests {
         cache: &mut DecoderCache,
         time: i64,
     ) -> Result<Shown<Option<Blob>>, DecodeError> {
-        cache.frame(
+        cache.depth(
             db,
             &ENTITY.into(),
             *timeline().name(),
@@ -778,7 +718,7 @@ mod tests {
             add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
             let draw = |db: &EntityDb, cache: &mut DecoderCache| {
                 let Shown::Frame(decoded, metres) = cache
-                    .frame(
+                    .depth(
                         db,
                         &ENTITY.into(),
                         *timeline().name(),
@@ -851,8 +791,7 @@ mod tests {
         add(&mut db, &mut cache, &chunk(&frame_rows(5..8, |f| f as i64)));
         assert!(
             cache
-                .streams
-                .last((EntityPath::from(ENTITY).hash(), *timeline().name()))
+                .last_depth(EntityPath::from(ENTITY).hash(), *timeline().name())
                 .is_none()
         );
         assert_frame(&db, &mut cache, 4, 4);
@@ -871,7 +810,7 @@ mod tests {
             DepthMapping::new(0.5, 4.0, None, true).unwrap(),
         ] {
             let time = TimeInt::new_temporal(2);
-            let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) = cache.frame(
+            let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) = cache.depth(
                 &db,
                 &ENTITY.into(),
                 *timeline().name(),
@@ -937,7 +876,7 @@ mod tests {
         let mut cache = DecoderCache::default();
         add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
         assert_frame(&db, &mut cache, 1, 1);
-        let changed = cache.frame(
+        let changed = cache.depth(
             &db,
             &ENTITY.into(),
             *timeline().name(),

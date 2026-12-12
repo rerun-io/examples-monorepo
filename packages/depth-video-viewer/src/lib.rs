@@ -54,7 +54,6 @@ fn register_visualizer(
     registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
     registrator.register_visualizer::<visualizer::PngMaskVisualizer>()?;
     registrator.register_visualizer::<visualizer::VideoMaskVisualizer>()?;
-    segmentation_visualizer::register_fallbacks(registrator);
     visualizer::register_fallbacks(registrator);
     Ok(())
 }
