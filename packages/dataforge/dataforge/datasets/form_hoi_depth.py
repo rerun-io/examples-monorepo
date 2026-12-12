@@ -112,14 +112,6 @@ def iter_depth_pixels(path: Path) -> Iterator[UInt16[ndarray, "h w"]]:
             yield frame.to_ndarray()
 
 
-def sidecar_frame_pts_ms(path: Path) -> Int64[ndarray, "n"]:
-    """``frame_pts`` (milliseconds) of a depth ``.h5`` sidecar, read through ``Hdf5Reader``."""
-    stream = Hdf5Reader(path).stream(ignore_datasets=["/keyframe_indices"]).drop(content="/__hdf5_properties/**")
-    parts: list[Int64[ndarray, "k"]] = [chunk.to_record_batch().column("frame_pts").flatten().to_numpy() for chunk in stream.to_chunks()]
-    values: Int64[ndarray, "n"] = np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
-    return values
-
-
 def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
     """The sidecar's ``frame_pts`` are the nominal clock rounded to milliseconds, so ``episode.times_ns`` (``i / 30`` s) is
     the depth's own timing, not an assumption.
@@ -128,7 +120,9 @@ def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
         ValueError: The sidecar counts other frames, or a stamp is more than a millisecond off ``i / 30`` s.
     """
     path: Path = episode.depth_video_path(camera.view).parent / f"{camera.name}.h5"
-    pts_ms: Int64[ndarray, "n"] = sidecar_frame_pts_ms(path)
+    stream = Hdf5Reader(path).stream(ignore_datasets=["/keyframe_indices"]).drop(content="/__hdf5_properties/**")
+    parts: list[Int64[ndarray, "k"]] = [chunk.to_record_batch().column("frame_pts").flatten().to_numpy() for chunk in stream.to_chunks()]
+    pts_ms: Int64[ndarray, "n"] = np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
     if pts_ms.shape != (episode.count,):
         raise ValueError(f"{path}: {pts_ms.size} frame_pts for {episode.count} frames")
     if np.abs(pts_ms * 1_000_000 - episode.times_ns).max(initial=0) > 1_000_000:
@@ -137,20 +131,13 @@ def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
 
 def depth_camera(camera: FormHoiCamera) -> PinholeParameters:
     """The depth grid's pinhole: ``depth_K`` at the colour camera's pose."""
-    K: Float64[ndarray, "3 3"] = camera.depth_K
     return PinholeParameters(
         name=f"{camera.name}_depth",
         extrinsics=Extrinsics(world_R_cam=camera.world_T_cam[:3, :3], world_t_cam=camera.world_T_cam[:3, 3]),
-        intrinsics=Intrinsics.from_focal_principal_point(
-            camera_conventions="RDF", fl_x=float(K[0, 0]), fl_y=float(K[1, 1]), cx=float(K[0, 2]), cy=float(K[1, 2]),
-            width=camera.width // DEPTH_SCALE, height=camera.height // DEPTH_SCALE,
+        intrinsics=Intrinsics.from_k_matrix(
+            camera_conventions="RDF", k_matrix=camera.depth_K, width=camera.width // DEPTH_SCALE, height=camera.height // DEPTH_SCALE
         ),
-    )  # fmt: skip
-
-
-def depth_path(camera: FormHoiCamera) -> str:
-    """``/world/rig_NN/cam_01/pinhole/depth``."""
-    return schema.depth_path(camera.rig, DEPTH_CAM)
+    )
 
 
 def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, camera: FormHoiCamera) -> int:
@@ -176,7 +163,7 @@ def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, c
         if rows.stop > episode.count:
             raise ValueError(f"{episode.sequence_id}/{camera.name}: the depth MKV holds more than {episode.count} frames")
         log_depth_video(
-            recording, depth_path(camera), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows], meter=DEPTH_METER,
+            recording, schema.depth_path(camera.rig, DEPTH_CAM), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows], meter=DEPTH_METER,
             color_reference=schema.video_path(camera.rig, 0), chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, with_static=rows.start == 0,
         )  # fmt: skip
 
