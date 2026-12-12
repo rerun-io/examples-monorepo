@@ -10,7 +10,7 @@ ship the 256x192 ARKit depth and confidence PNGs, per-frame intrinsics, the 10 H
 * ``video_wide``, ``video_ultrawide``: each camera's AV1 video at its ``pinhole/video`` path. Video is most of the bytes
   and rarely changes, so rewrites of the base's metadata don't move it.
 * ``depth``: the ARKit depth camera ``cam_02`` (exoego §4 ``kind = "depth"``): depth as a 10-bit ``DepthVideoStream``
-  and confidence as a ``SegmentationImage``.
+  and confidence as an ``EncodedSegmentationImage`` (lossless indexed PNG).
 * ``gt``: the ARKit mesh (``/world/gt/env_mesh``) and the 3DOD boxes (``/world/gt/boxes``, exoego §17).
 
 Every image is turned upright by the quarter turns gravity measures, and so are its calibration and the poses. What was

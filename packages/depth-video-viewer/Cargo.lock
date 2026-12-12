@@ -2544,6 +2544,7 @@ dependencies = [
  "anyhow",
  "canonical-viewer-extension",
  "glam",
+ "png",
  "re_byte_size",
  "re_chunk_index",
  "re_rav1d",

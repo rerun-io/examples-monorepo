@@ -1,80 +1,47 @@
-//! The `DepthVideoStream` visualizer: decode the sample at the time cursor, then draw it like a depth image.
-//!
-//! Out-of-tree scaffolding, deleted once `DepthVideoStream` ships in Rerun; there the visualizer would be a thin
-//! adapter over the built-in video stream path instead of this per-entity decoder cache.
-//!
-//! The decoded codes become an `ImageInfo` of kind depth and go through the same public upload as
-//! `DepthImage` (`gpu_bridge::image_to_gpu`, an `R16Uint` texture with the colormap), so the pixels match
-//! a PNG `EncodedDepthImage` of the same codes. In 2D the texture is a colormapped rectangle, handed to the view as a
-//! stock pickable rect with the CPU codes, so hover readout, selection and bounds work as for a depth image; in 3D a
-//! `DepthCloud` under the entity's pinhole (copy of `re_view_spatial`'s private
-//! `process_entity_view_as_depth_cloud`). With a `color_reference`, the 3D cloud is coloured from that entity's video
-//! frame at the depth sample's time instead (`crate::color_cloud`); the frame comes from the viewer's `VideoStreamCache`,
-//! through a player of the cloud's own, since it follows the depth samples rather than the cursor.
-//!
-//! The optional fields read through viewer fallbacks (`register_fallbacks`), as the built-in depth archetypes do, so the
-//! selection panel shows the values in effect.
-
 use crate::archetype::{self, Field};
+use crate::codes::DepthMapping;
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
-use crate::decoder::{DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, latest_at};
+use crate::segmentation_archetype::Mask;
+use crate::segmentation_visualizer::{image_bounds, mask_palette, rank_masks};
+use crate::stream_cache::{Decoded, Shown, StreamCache};
+use anyhow::Context as _;
 use re_renderer::renderer::{
     ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleOptions,
-    TextureFilterMag, TextureFilterMin, TexturedRect,
+    TextureFilterMag as Mag, TextureFilterMin as Min, TexturedRect,
 };
-use re_sdk_types::archetypes::VideoStream;
+use re_sdk_types::archetypes::{SegmentationImage, VideoStream};
+use re_sdk_types::blueprint::views::{Spatial2DView, Spatial3DView};
 use re_sdk_types::components::{
-    Colormap, DepthMeter, FillRatio, MagnificationFilter, ValueRange, VideoCodec, VideoSample,
+    Blob as ImageBlob, Bool, Colormap, DepthMeter, DrawOrder, FillRatio, MagnificationFilter,
+    MediaType, Opacity, Scalar, ValueRange, VideoCodec,
 };
-use re_sdk_types::{ComponentDescriptor, RowId, View as _};
+use re_sdk_types::encodings::{Blob, ChannelDatatype};
+use re_sdk_types::{ComponentDescriptor, ComponentIdentifier, View as _};
 use re_video::player::{DecoderDelayState, VideoPlaybackIssueSeverity};
 use re_view_spatial::{
     EntityDepthOffsets, PickableRectSourceData, PickableTexturedRect, SpaceKind,
     SpatialViewVisualizerData, TransformTreeContext,
 };
 use re_viewer::external::{
-    arrow::buffer::ScalarBuffer,
     egui,
-    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
-    re_entity_db::EntityDb,
-    re_log_types::{AbsoluteTimeRange, EntityPath, EntityPathHash, TimeInt, TimelineName},
+    re_chunk_store::{ChunkTrackingMode, LatestAtQuery},
+    re_log_types::{EntityPath, TimeInt, hash::Hash64},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
-    AppContext, ColormapWithRange, DataResult, IdentifiedViewSystem, ImageInfo, ImageStats,
-    MaybeMutRef, StoreViewContext, SystemCommand, SystemCommandSender as _, TimeControlCommand,
-    VideoStoreSource, VideoStreamCache, ViewContext, ViewContextCollection, ViewQuery,
-    ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator, ViewerReportSeverity,
-    VisualizerExecutionOutput, VisualizerInstruction, VisualizerQueryInfo, VisualizerSystem,
-    gpu_bridge, video_stream_time_from_query,
+    Annotations, AppContext, ColormapWithRange, IdentifiedViewSystem, ImageInfo, ImageStats,
+    MaybeMutRef, StoreViewContext, StoredBlobCacheKey, SystemCommand, SystemCommandSender as _,
+    TimeControlCommand, VideoStoreSource, VideoStreamCache, ViewContext, ViewContextCollection,
+    ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator,
+    ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem,
+    gpu_bridge, typed_fallback_for, video_stream_time_from_query,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// (time, row id) of a sample on the queried timeline: the order samples decode in.
-type SampleKey = (TimeInt, RowId);
-
-/// A row of the sample component as stored: its blob, which shares the store's buffer, or `None` for an empty
-/// batch, which clears the entity from that time on.
-type StoredRow = Sample<SampleKey, Option<ScalarBuffer<u8>>>;
-
-/// What a loaded row holds. The index keeps only this, no sample bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RowKind {
-    Clear,
-    Keyframe,
-    Frame,
-}
-
-/// Bit depth assumed before the first frame of an entity has decoded: our encoder writes AV1 Main 10-bit.
 const DEFAULT_BIT_DEPTH: u8 = 10;
 
-/// Salt of the colour clouds' video players (hashed with the colour entity and the sample component).
 const COLOR_CLOUD_PLAYER_SALT: u64 = 0x6465_7074_685f_7276;
 
-/// Register the viewer fallbacks of the optional fields for the view being extended, as the built-in depth archetypes
-/// do (`re_component_fallbacks`): the selection panel shows them, and the visualizer reads them back. As for
-/// `DepthImage`, `point_fill_ratio` (1) and `magnification_filter` (nearest) take their component types' defaults.
 pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::Colormap.component(), |_| {
         ColormapWithRange::DEFAULT_DEPTH_COLORMAP
@@ -82,38 +49,44 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::Meter.component(), |_| {
         DepthMeter::from(archetype::DEFAULT_METER)
     });
-    // The full code range of the stream's bit depth, known once a frame has decoded.
     registrator.register_fallback_provider(Field::DepthRange.component(), |ctx| {
-        let bit_depth = ctx
-            .store_ctx()
-            .memoizer_read::<DecoderCache, _>(|cache| {
-                cache.bit_depth(ctx.target_entity_path, ctx.query.timeline()?)
+        let code_range = |bits: u8| ValueRange::from([0.0, f64::from((1_u32 << bits) - 1)]);
+        ctx.store_ctx()
+            .memoizer_read::<StreamCache, _>(|cache| {
+                let (frame, metres) =
+                    cache.last_depth(ctx.target_entity_path.hash(), ctx.query.timeline()?)?;
+                if let Some((_, mapping, _)) = metres {
+                    return Some(ValueRange::from([mapping.depth_min, mapping.depth_max]));
+                }
+                Some(code_range(frame.bit_depth))
             })
             .flatten()
-            .unwrap_or(DEFAULT_BIT_DEPTH);
-        ValueRange::from([0.0, f64::from((1_u32 << bit_depth) - 1)])
+            .unwrap_or_else(|| code_range(DEFAULT_BIT_DEPTH))
     });
-    // No reference: the colormap.
     registrator.register_fallback_provider(Field::ColorReference.component(), |_| {
         re_sdk_types::components::EntityPath::from("")
     });
+    registrator.register_fallback_provider(Mask::Png.component("media_type"), |_| {
+        MediaType::from(MediaType::PNG)
+    });
+    for mask in Mask::ALL {
+        // Stock opacity depends on the other images in this view.
+        registrator.register_fallback_provider(mask.component("opacity"), |ctx| {
+            typed_fallback_for::<Opacity>(ctx, SegmentationImage::descriptor_opacity().component)
+        });
+        registrator.register_fallback_provider(mask.component("draw_order"), |_| {
+            DrawOrder::DEFAULT_SEGMENTATION_IMAGE
+        });
+    }
 }
 
-/// The selection panel's editor of `color_reference`: "Colormap" (an empty path) or one of the recording's
-/// `VideoStream` entities. A choice becomes a blueprint override, so it switches the cloud's colours per view.
 pub fn color_reference_ui(
     ctx: &AppContext<'_>,
     ui: &mut egui::Ui,
     _descriptor: &ComponentDescriptor,
     value: &mut MaybeMutRef<'_, re_sdk_types::components::EntityPath>,
 ) -> egui::Response {
-    let label = |path: &str| {
-        if path.is_empty() {
-            "Colormap".to_owned()
-        } else {
-            path.to_owned()
-        }
-    };
+    let label = |path: &str| if path.is_empty() { "Colormap" } else { path }.to_owned();
     let value = match value {
         MaybeMutRef::Ref(value) => return ui.label(label(value.0.as_str())),
         MaybeMutRef::MutRef(value) => value,
@@ -125,13 +98,11 @@ pub fn color_reference_ui(
         let storage = store_view.db.storage_engine();
         let store = storage.store();
         let sample = VideoStream::descriptor_sample().component;
-        choices.extend(
-            store
-                .all_entities_sorted()
-                .into_iter()
-                .filter(|entity| store.entity_has_component(entity, sample))
-                .map(|entity| entity.to_string()),
-        );
+        for entity in store.all_entities_sorted() {
+            if store.entity_has_component(&entity, sample) {
+                choices.insert(entity.to_string());
+            }
+        }
     }
     let mut selected = previous.clone();
     let mut response = egui::ComboBox::from_id_salt("depth_video_color_reference")
@@ -149,320 +120,351 @@ pub fn color_reference_ui(
     response
 }
 
-#[derive(Default)]
-pub struct DepthVideoStreamVisualizer;
+// Each source needs a distinct system ID and required component for Rerun's automatic matching.
+macro_rules! visualizer {
+    ($name:ident, $mask:expr, $required:ty) => {
+        #[derive(Default)]
+        pub struct $name;
 
-impl IdentifiedViewSystem for DepthVideoStreamVisualizer {
-    fn identifier() -> ViewSystemIdentifier {
-        "DepthVideoStream".into()
-    }
-}
-
-impl VisualizerSystem for DepthVideoStreamVisualizer {
-    fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
-        Some(re_sdk_types::blueprint::views::Spatial2DView::identifier())
-    }
-
-    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
-        VisualizerQueryInfo::single_required_component::<VideoCodec>(
-            &Field::Codec.descriptor(),
-            &archetype::all_components(),
-        )
-    }
-
-    fn execute(
-        &self,
-        ctx: &ViewContext<'_>,
-        query: &ViewQuery<'_>,
-        systems: &ViewContextCollection,
-    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-        re_tracing::profile_function!();
-        let output = VisualizerExecutionOutput::default();
-        let transforms = systems.get::<TransformTreeContext>(&output)?;
-        // An out-of-tree visualizer cannot join re_view_spatial's draw-order ranking (README "What is lost"); like
-        // `DepthImage`'s default draw order, the 2D depth sits behind every layer that ranking placed.
-        let behind_built_in_layers = systems
-            .get::<EntityDepthOffsets>(&output)?
-            .per_entity_and_visualizer
-            .values()
-            .min()
-            .map_or(0, |offset| offset.saturating_sub(1));
-        let is_3d = ctx.view_class_identifier
-            == re_sdk_types::blueprint::views::Spatial3DView::identifier();
-
-        let mut clouds = Vec::new();
-        let mut color_clouds = Vec::new();
-        // The 2D rects go in as stock pickable rects: the view reads them for the hover readout, selection and bounds.
-        let mut spatial = SpatialViewVisualizerData::default();
-        for (data, instruction) in query.iter_visualizer_instruction_for(Self::identifier()) {
-            let entity = data.entity_path.hash();
-            let report = |message: String| {
-                output.report_unspecified_source(
-                    instruction.id,
-                    ViewerReportSeverity::Error,
-                    message,
-                );
-            };
-
-            // Where to draw comes first: nothing is decoded for an entity that cannot be placed.
-            let transform = match transforms.target_from_entity_path(entity) {
-                Some(Ok(transform)) => transform,
-                Some(Err(err)) => {
-                    report(format!("Invalid transform: {err}"));
-                    continue;
-                }
-                None => {
-                    report("No transform from this entity to the view's origin.".to_owned());
-                    continue;
-                }
-            };
-            // A depth cloud needs a pinhole at or above the entity.
-            let pinhole = if is_3d {
-                let root = transform.tree_root();
-                let (Some(pinhole), Some(world_from_view)) = (
-                    transforms.pinhole_tree_root_info(root),
-                    transforms.target_from_pinhole_root(root),
-                ) else {
-                    report(
-                        "Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera."
-                            .to_owned(),
-                    );
-                    continue;
-                };
-                Some((&pinhole.pinhole_projection, world_from_view))
-            } else {
-                None
-            };
-
-            let drawn = match depth_texture(ctx, query, data, instruction, &output) {
-                Ok(Some(drawn)) => drawn,
-                Ok(None) => continue, // Nothing at or before the time cursor, or chunks still loading.
-                Err(message) => {
-                    report(message);
-                    continue;
-                }
-            };
-            let outline_mask = query.highlights.entity_outline_mask(entity).overall;
-            if let Some((pinhole, world_from_view)) = pinhole {
-                let world_from_rdf = world_from_view.as_affine3a()
-                    * glam::Affine3A::from_mat3(pinhole.view_coordinates.from_rdf());
-                let texture = &drawn.texture;
-                let dimensions = glam::UVec2::from_array(texture.texture.width_height());
-                let world_depth_from_texture_depth = 1.0 / *drawn.meter.0;
-                let fov_y = pinhole
-                    .image_from_camera
-                    .fov_y(pinhole.resolution.unwrap_or_else(|| [1.0, 1.0].into()));
-                let pixel_width_from_depth = (0.5 * fov_y).tan() / (0.5 * dimensions.y as f32);
-                let cloud = DepthCloud {
-                    world_from_rdf,
-                    depth_camera_intrinsics: pinhole.image_from_camera.0.into(),
-                    world_depth_from_texture_depth,
-                    point_radius_from_world_depth: drawn.fill_ratio * pixel_width_from_depth,
-                    min_max_depth_in_world: texture
-                        .range
-                        .map(|d| world_depth_from_texture_depth * d),
-                    depth_dimensions: dimensions,
-                    depth_texture: texture.texture.clone(),
-                    colormap: match texture.color_mapper {
-                        re_renderer::renderer::ColorMapper::Function(colormap) => colormap,
-                        _ => re_renderer::Colormap::Grayscale,
-                    },
-                    outline_mask_id: outline_mask,
-                    picking_object_id: re_renderer::PickingLayerObjectId(data.entity_path.hash64()),
-                };
-                // Until the colour frame has decoded (or without a reference), the cloud keeps its colormap.
-                let color_texture = color_reference(ctx, query, data, instruction, &output)
-                    .and_then(|color_path| {
-                        color_frame(
-                            ctx,
-                            query,
-                            &data.entity_path,
-                            &color_path,
-                            drawn.sample_time,
-                            &output,
-                        )
-                        .unwrap_or_else(|message| {
-                            report(message);
-                            None
-                        })
-                    });
-                match color_texture {
-                    Some(color_texture) => color_clouds.push(ColorDepthCloud {
-                        cloud,
-                        color_texture,
-                    }),
-                    None => clouds.push(cloud),
-                }
-            } else {
-                let world_from_entity = transform.target_from_instances().first().as_affine3a();
-                let [width, height] = drawn.texture.texture.width_height();
-                // `DepthImage`'s mapping (re_view_spatial `textured_rect_from_image`): nearest by default, both ways,
-                // since interpolating codes before the colormap invents depths.
-                let (texture_filter_magnification, texture_filter_minification) =
-                    match drawn.magnification_filter {
-                        MagnificationFilter::Nearest => {
-                            (TextureFilterMag::Nearest, TextureFilterMin::Nearest)
-                        }
-                        MagnificationFilter::Linear => {
-                            (TextureFilterMag::Linear, TextureFilterMin::Linear)
-                        }
-                        MagnificationFilter::Bicubic => {
-                            (TextureFilterMag::Bicubic, TextureFilterMin::Linear)
-                        }
-                    };
-                let textured_rect = TexturedRect {
-                    top_left_corner_position: world_from_entity.transform_point3(glam::Vec3::ZERO),
-                    extent_u: world_from_entity.transform_vector3(glam::Vec3::X * width as f32),
-                    extent_v: world_from_entity.transform_vector3(glam::Vec3::Y * height as f32),
-                    colormapped_texture: drawn.texture,
-                    options: RectangleOptions {
-                        texture_filter_magnification,
-                        texture_filter_minification,
-                        multiplicative_tint: re_renderer::Rgba::WHITE,
-                        depth_offset: behind_built_in_layers,
-                        outline_mask,
-                    },
-                };
-                // As `DepthImage` does (re_view_spatial `process_depth_image_data`): the tooltip reads the codes from
-                // the CPU image, "Depth" = code / meter.
-                spatial.add_pickable_rect(
-                    PickableTexturedRect {
-                        ent_path: data.entity_path.clone(),
-                        textured_rect,
-                        source_data: PickableRectSourceData::Image {
-                            image: drawn.image,
-                            depth_meter: Some(drawn.meter),
-                        },
-                    },
-                    SpaceKind::TwoD,
-                );
+        impl IdentifiedViewSystem for $name {
+            fn identifier() -> ViewSystemIdentifier {
+                $mask
+                    .map_or("DepthVideoStream", |mask: Mask| mask.name().short_name())
+                    .into()
             }
         }
 
-        let render_ctx = ctx.render_ctx();
-        let mut draw_data: Vec<re_renderer::QueueableDrawData> = Vec::new();
-        if !clouds.is_empty() {
-            let clouds = DepthClouds {
-                clouds,
-                radius_boost_in_ui_points_for_outlines:
-                    re_view::SIZE_BOOST_IN_POINTS_FOR_POINT_OUTLINES,
-            };
-            let cloud = DepthCloudDrawData::new(render_ctx, &clouds)
-                .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
-            draw_data.push(cloud.into());
+        impl VisualizerSystem for $name {
+            fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
+                Some(Spatial2DView::identifier())
+            }
+
+            fn visualizer_query_info(
+                &self,
+                _: &re_viewer_context::AppOptions,
+            ) -> VisualizerQueryInfo {
+                let fields = $mask.map_or_else(archetype::all_components, Mask::descriptors);
+                VisualizerQueryInfo::single_required_component::<$required>(&fields[0], &fields)
+            }
+
+            fn execute(
+                &self,
+                ctx: &ViewContext<'_>,
+                query: &ViewQuery<'_>,
+                systems: &ViewContextCollection,
+            ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+                execute(ctx, query, systems, Self::identifier(), $mask)
+            }
         }
-        if !color_clouds.is_empty() {
-            let cloud = ColorDepthCloudDrawData::new(
-                render_ctx,
-                &color_clouds,
-                re_view::SIZE_BOOST_IN_POINTS_FOR_POINT_OUTLINES,
-            )
-            .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
-            draw_data.push(cloud.into());
-        }
-        if !spatial.pickable_rects.is_empty() {
-            draw_data.push(PickableTexturedRect::to_draw_data(
-                render_ctx,
-                &spatial.pickable_rects,
-            )?);
-        }
-        Ok(output
-            .with_draw_data(draw_data)
-            .with_visualizer_data(spatial))
-    }
+    };
 }
 
-/// The decoded frame at the time cursor as a colormapped GPU texture, with the cloud parameters.
+visualizer!(DepthVideoStreamVisualizer, None, VideoCodec);
+visualizer!(VideoMaskVisualizer, Some(Mask::Video), VideoCodec);
+visualizer!(PngMaskVisualizer, Some(Mask::Png), ImageBlob);
+
+fn execute(
+    ctx: &ViewContext<'_>,
+    query: &ViewQuery<'_>,
+    systems: &ViewContextCollection,
+    id: ViewSystemIdentifier,
+    mask: Option<Mask>,
+) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
+    re_tracing::profile_function!();
+    let output = VisualizerExecutionOutput::default();
+    let transforms = systems.get::<TransformTreeContext>(&output)?;
+    let offsets = systems.get::<EntityDepthOffsets>(&output)?;
+    let is_3d = ctx.view_class_identifier == Spatial3DView::identifier();
+    let mut clouds = Vec::new();
+    let mut color_clouds = Vec::new();
+    let mut layers = Vec::new();
+    let mut spatial = SpatialViewVisualizerData::default();
+    let latest = query.latest_at_query();
+    let annotations = mask.map(|_| re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest));
+    // A separate color query lets the cloud keep its colormap until the video arrives.
+    let fields = mask.map_or_else(archetype::all_components, Mask::descriptors);
+    let separate = [Field::Sample.component(), Field::ColorReference.component()];
+    let components: Vec<_> = fields
+        .iter()
+        .map(|d| d.component)
+        .filter(|c| mask.is_some() || !separate.contains(c))
+        .collect();
+    let behind = offsets
+        .per_entity_and_visualizer
+        .values()
+        .min()
+        .map_or(0, |z| z.saturating_sub(1));
+    let render_ctx = ctx.render_ctx();
+    let (timeline, time) = (query.timeline, query.latest_at);
+    for (data, instruction) in query.iter_visualizer_instruction_for(id) {
+        let path = &data.entity_path;
+        let report = |message: String| {
+            output.report_unspecified_source(instruction.id, ViewerReportSeverity::Error, message);
+        };
+        let mut draw = || -> anyhow::Result<()> {
+            let transform = transforms
+                .target_from_entity_path(path.hash())
+                .context("No transform to the view origin.")?
+                .as_ref()
+                .map_err(|err| anyhow::anyhow!("Invalid transform: {err}"))?;
+            let root = transform.tree_root();
+            let pinhole = transforms.pinhole_tree_root_info(root);
+            if mask.is_some() {
+                if is_3d && pinhole.is_none() {
+                    anyhow::bail!("A segmentation image in 3D needs a pinhole ancestor.");
+                }
+                if !is_3d
+                    && pinhole.is_some()
+                    && transforms.target_frame_pinhole_root() != Some(root)
+                {
+                    anyhow::bail!("The segmentation image and the 2D view must share a pinhole.");
+                }
+            }
+            let cloud_camera = if mask.is_none() && is_3d {
+                let camera = pinhole.zip(transforms.target_from_pinhole_root(root));
+                Some(camera.context("Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera.")?)
+            } else {
+                None
+            };
+            let classes = annotations.as_ref().and_then(|map| map.find(path));
+            let resolve = |fields: &[ComponentIdentifier]| {
+                let fields = fields.iter().copied();
+                let results = re_view::latest_at_with_blueprint_resolved_data(
+                    ctx,
+                    classes,
+                    &latest,
+                    data,
+                    fields,
+                    Some(instruction),
+                );
+                if results.any_missing_chunks() {
+                    output.set_missing_chunks();
+                    return None;
+                }
+                Some(results)
+            };
+            let Some(props) = resolve(&components) else {
+                return Ok(());
+            };
+            let outline_mask = query.highlights.entity_outline_mask(path.hash()).overall;
+            let store = ctx.viewer_ctx.store_context;
+            let mut options = RectangleOptions {
+                texture_filter_magnification: Mag::Nearest,
+                texture_filter_minification: Min::Nearest,
+                outline_mask,
+                ..Default::default()
+            };
+            let mut order = None;
+            let mut depth_meter = None;
+            let (image, texture, world, [width, height]) = if let Some(mask) = mask {
+                let image = store.memoizer(|cache: &mut StreamCache| match mask {
+                    Mask::Png => cache.mask_png(&props, &output),
+                    Mask::Video => {
+                        let codec = props
+                            .get_mono(mask.component("codec"))
+                            .context("missing segmentation video codec")?;
+                        cache.mask_video(ctx.recording(), path, timeline, time, codec, &output)
+                    }
+                })?;
+                let Some(image) = image else { return Ok(()) };
+                let classes = classes.unwrap_or_else(|| Annotations::missing_ref());
+                let palette = mask_palette(&image);
+                let texture = gpu_bridge::image_to_gpu(
+                    render_ctx,
+                    &path.to_string(),
+                    &image,
+                    &palette,
+                    Some(classes),
+                    None,
+                )?;
+                let opacity = props.get_mono_with_fallback::<Opacity>(mask.component("opacity"));
+                order =
+                    Some(props.get_mono_with_fallback::<DrawOrder>(mask.component("draw_order")));
+                options.multiplicative_tint =
+                    re_renderer::Rgba::from_white_alpha(opacity.0.clamp(0.0, 1.0));
+                let world = transform.single_transform_required_for_entity(path, mask.name());
+                let size = [image.width(), image.height()];
+                (image, texture, world.as_affine3a(), size)
+            } else {
+                let Some(drawn) = depth_texture(ctx, query, &props, &output)? else {
+                    return Ok(());
+                };
+                if let Some((camera, world_from_view)) = cloud_camera {
+                    let cloud = drawn.cloud(
+                        &camera.pinhole_projection,
+                        world_from_view.as_affine3a(),
+                        path,
+                        outline_mask,
+                    );
+                    let component = Field::ColorReference.component();
+                    let color = resolve(&[component])
+                        .and_then(|r| r.get_mono::<re_sdk_types::components::EntityPath>(component))
+                        .filter(|path| !path.0.as_str().is_empty())
+                        .map(|path| EntityPath::from(path.0.as_str()));
+                    let texture = color.as_ref().and_then(|color| {
+                        color_frame(ctx, query, path, color, drawn.sample_time, &output)
+                            .unwrap_or_else(|err| {
+                                report(err);
+                                None
+                            })
+                    });
+                    match texture {
+                        Some(color_texture) => color_clouds.push(ColorDepthCloud {
+                            cloud,
+                            color_texture,
+                        }),
+                        None => clouds.push(cloud),
+                    }
+                    return Ok(());
+                }
+                let world = transform.target_from_instances().first().as_affine3a();
+                depth_meter = Some(drawn.meter);
+                options.depth_offset = behind;
+                (
+                    options.texture_filter_magnification,
+                    options.texture_filter_minification,
+                ) = match drawn.magnification_filter {
+                    MagnificationFilter::Nearest => (Mag::Nearest, Min::Nearest),
+                    MagnificationFilter::Linear => (Mag::Linear, Min::Linear),
+                    MagnificationFilter::Bicubic => (Mag::Bicubic, Min::Linear),
+                };
+                let size = drawn.texture.texture.width_height();
+                (drawn.image, drawn.texture, world, size)
+            };
+            let textured_rect = TexturedRect {
+                top_left_corner_position: world.transform_point3(glam::Vec3::ZERO),
+                extent_u: world.transform_vector3(glam::Vec3::X * width as f32),
+                extent_v: world.transform_vector3(glam::Vec3::Y * height as f32),
+                colormapped_texture: texture,
+                options,
+            };
+            let rect = PickableTexturedRect {
+                ent_path: path.clone(),
+                textured_rect,
+                source_data: PickableRectSourceData::Image { image, depth_meter },
+            };
+            if let Some(order) = order {
+                layers.push((order, path.clone(), rect));
+            } else {
+                spatial.add_pickable_rect(rect, SpaceKind::TwoD);
+            }
+            Ok(())
+        };
+        if let Err(err) = draw() {
+            report(format!("{err:#}"));
+        }
+    }
+    if mask.is_some() {
+        let (bottom, top) = image_bounds(offsets);
+        for (_, mut rect, offset) in rank_masks(layers, bottom, top) {
+            rect.textured_rect.options.depth_offset = offset;
+            spatial.add_pickable_rect(rect, SpaceKind::TwoD);
+        }
+    }
+    let radius = re_view::SIZE_BOOST_IN_POINTS_FOR_POINT_OUTLINES;
+    let mut draw_data = Vec::new();
+    if !clouds.is_empty() {
+        let clouds = DepthClouds {
+            clouds,
+            radius_boost_in_ui_points_for_outlines: radius,
+        };
+        let cloud = DepthCloudDrawData::new(render_ctx, &clouds)
+            .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
+        draw_data.push(cloud.into());
+    }
+    if !color_clouds.is_empty() {
+        let cloud = ColorDepthCloudDrawData::new(render_ctx, &color_clouds, radius)
+            .map_err(|err| ViewSystemExecutionError::DrawDataCreationError(Arc::new(err)))?;
+        draw_data.push(cloud.into());
+    }
+    if mask.is_some() || !spatial.pickable_rects.is_empty() {
+        draw_data.push(PickableTexturedRect::to_draw_data(
+            render_ctx,
+            &spatial.pickable_rects,
+        )?);
+    }
+    Ok(output
+        .with_draw_data(draw_data)
+        .with_visualizer_data(spatial))
+}
+
 struct DrawnDepth {
     texture: ColormappedTexture,
-    /// The decoded codes on the CPU (shares the frame's buffer), for the 2D hover readout.
     image: ImageInfo,
-    /// Time of the depth sample shown: the colour frame is taken at this time, not at the cursor.
     sample_time: TimeInt,
     meter: DepthMeter,
     fill_ratio: f32,
     magnification_filter: MagnificationFilter,
 }
 
-/// The entity whose `VideoStream` colours the 3D cloud, if one is set. Its own query: while its chunks load, the cloud
-/// keeps its colormap instead of disappearing, and the 2D image never waits for it.
-fn color_reference(
-    ctx: &ViewContext<'_>,
-    query: &ViewQuery<'_>,
-    data: &DataResult,
-    instruction: &VisualizerInstruction,
-    output: &VisualizerExecutionOutput,
-) -> Option<EntityPath> {
-    let component = Field::ColorReference.component();
-    let results = re_view::latest_at_with_blueprint_resolved_data(
-        ctx,
-        None,
-        &query.latest_at_query(),
-        data,
-        [component],
-        Some(instruction),
-    );
-    if results.any_missing_chunks() {
-        output.set_missing_chunks();
-        return None;
+impl DrawnDepth {
+    fn cloud(
+        &self,
+        pinhole: &re_viewer_context::external::re_tf::ResolvedPinholeProjection,
+        world_from_view: glam::Affine3A,
+        path: &EntityPath,
+        outline_mask: re_renderer::OutlineMaskPreference,
+    ) -> DepthCloud {
+        let world_from_rdf =
+            world_from_view * glam::Affine3A::from_mat3(pinhole.view_coordinates.from_rdf());
+        let texture = &self.texture;
+        let dimensions = glam::UVec2::from_array(texture.texture.width_height());
+        let world_depth_from_texture_depth = 1.0 / *self.meter.0;
+        let fov_y = pinhole
+            .image_from_camera
+            .fov_y(pinhole.resolution.unwrap_or_else(|| [1.0, 1.0].into()));
+        let pixel_width_from_depth = (0.5 * fov_y).tan() / (0.5 * dimensions.y as f32);
+        DepthCloud {
+            world_from_rdf,
+            depth_camera_intrinsics: pinhole.image_from_camera.0.into(),
+            world_depth_from_texture_depth,
+            point_radius_from_world_depth: self.fill_ratio * pixel_width_from_depth,
+            min_max_depth_in_world: texture.range.map(|d| world_depth_from_texture_depth * d),
+            depth_dimensions: dimensions,
+            depth_texture: texture.texture.clone(),
+            colormap: match texture.color_mapper {
+                re_renderer::renderer::ColorMapper::Function(colormap) => colormap,
+                _ => re_renderer::Colormap::Grayscale,
+            },
+            outline_mask_id: outline_mask,
+            picking_object_id: re_renderer::PickingLayerObjectId(path.hash64()),
+        }
     }
-    results
-        .get_mono::<re_sdk_types::components::EntityPath>(component)
-        .filter(|path| !path.0.as_str().is_empty())
-        .map(|path| EntityPath::from(path.0.as_str()))
 }
 
 fn depth_texture(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
-    data: &DataResult,
-    instruction: &VisualizerInstruction,
+    properties: &re_view::BlueprintResolvedLatestAtResults<'_>,
     output: &VisualizerExecutionOutput,
-) -> Result<Option<DrawnDepth>, String> {
-    let components = [
-        Field::Codec,
-        Field::Meter,
-        Field::Colormap,
-        Field::DepthRange,
-        Field::PointFillRatio,
-        Field::MagnificationFilter,
-    ]
-    .map(Field::component);
+) -> anyhow::Result<Option<DrawnDepth>> {
+    let codec = properties
+        .get_mono::<VideoCodec>(Field::Codec.component())
+        .context("DepthVideoStream has no codec")?;
+    let scalar = |f: Field| properties.get_mono::<Scalar>(f.component()).map(|s| s.0.0);
+    let shift = scalar(Field::Shift);
+    let use_log = properties
+        .get_mono::<Bool>(Field::UseLog.component())
+        .is_some_and(|b| b.0.0);
+    let mapping = if use_log || shift.is_some() {
+        let (min, max) = scalar(Field::DepthMin)
+            .zip(scalar(Field::DepthMax))
+            .context("DepthVideoStream with use_log or shift needs depth_min and depth_max")?;
+        Some(DepthMapping::new(min, max, shift, use_log).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
 
-    // Properties may be overridden in the blueprint; samples are read straight from the store.
-    let properties = re_view::latest_at_with_blueprint_resolved_data(
-        ctx,
-        None,
-        &query.latest_at_query(),
-        data,
-        components,
-        Some(instruction),
-    );
-    if properties.any_missing_chunks() {
-        output.set_missing_chunks();
-        return Ok(None);
-    }
-    match properties.get_mono::<VideoCodec>(Field::Codec.component()) {
-        Some(VideoCodec::AV1) => {}
-        Some(codec) => return Err(format!("DepthVideoStream supports AV1 only, got {codec:?}")),
-        None => return Err("DepthVideoStream has no codec".to_owned()),
-    }
-
-    let entity_path = &data.entity_path;
-    let shown = ctx
-        .viewer_ctx
-        .store_context
-        .memoizer::<DecoderCache, _>(|cache| {
-            cache.frame(
-                ctx.recording(),
-                entity_path,
-                query.timeline,
-                query.latest_at,
-            )
+    let entity_path = properties.entity_path();
+    let store = ctx.viewer_ctx.store_context;
+    let (timeline, time) = (query.timeline, query.latest_at);
+    let shown = store
+        .memoizer(|cache: &mut StreamCache| {
+            cache.depth(ctx.recording(), entity_path, timeline, time, codec, mapping)
         })
-        .map_err(|err| format!("Failed to decode depth video: {err}"))?;
-    let ((sample_time, row_id), frame) = match shown {
-        Shown::Frame(key, frame) => (key, frame),
+        .context("Failed to decode depth video")?;
+    let (decoded, metres) = match shown {
+        Shown::Frame(decoded, metres) => (decoded, metres),
         Shown::Nothing => return Ok(None),
         Shown::Loading => {
             output.set_missing_chunks();
@@ -470,46 +472,35 @@ fn depth_texture(
         }
     };
 
-    // Logged values or blueprint overrides first, then the registered fallbacks (`register_fallbacks`). The decode
-    // above has run, so the depth range fallback already knows this stream's bit depth.
-    let meter = properties.get_mono_with_fallback::<DepthMeter>(Field::Meter.component());
+    // The range fallback needs the bit depth of the frame we just decoded.
     let colormap = properties.get_mono_with_fallback::<Colormap>(Field::Colormap.component());
     let range = properties.get_mono_with_fallback::<ValueRange>(Field::DepthRange.component());
-    let value_range = [range.0.0[0] as f32, range.0.0[1] as f32];
+    let value_range = range.0.0.map(|v| v as f32);
     let fill_ratio = *properties
         .get_mono_with_fallback::<FillRatio>(Field::PointFillRatio.component())
         .0;
     let magnification_filter = properties
         .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
-    // Keyed by the sample's row id, so the texture manager uploads each decoded frame once.
-    let image = ImageInfo::from_stored_blob(
-        row_id,
-        Field::Sample.component(),
-        frame.data.clone(),
-        re_sdk_types::components::ImageFormat::depth(
-            [frame.width, frame.height],
-            re_sdk_types::datatypes::ChannelDatatype::U16,
-        )
-        .0,
-        re_sdk_types::image::ImageKind::Depth,
-    );
+    let (sample_time, row_id) = decoded.key;
+    let image = depth_image(&decoded, mapping.zip(metres));
+    let meter = if mapping.is_some() {
+        DepthMeter::from(1.0)
+    } else {
+        properties.get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
+    };
     // With an explicit colormap range the depth upload never reads the image statistics.
     let no_stats = ImageStats {
         range: None,
         finite_range: (0.0, 0.0),
     };
-    let texture = gpu_bridge::image_to_gpu(
-        ctx.render_ctx(),
-        &format!("{entity_path} @ {row_id}"),
-        &image,
-        &no_stats,
-        None,
-        Some(&ColormapWithRange {
-            colormap,
-            value_range,
-        }),
-    )
-    .map_err(|err| format!("{err:#}"))?;
+    let label = format!("{entity_path} @ {row_id}");
+    let palette = ColormapWithRange {
+        colormap,
+        value_range,
+    };
+    let render = ctx.render_ctx();
+    let texture =
+        gpu_bridge::image_to_gpu(render, &label, &image, &no_stats, None, Some(&palette))?;
     Ok(Some(DrawnDepth {
         texture,
         image,
@@ -520,10 +511,6 @@ fn depth_texture(
     }))
 }
 
-/// The frame of `color_path`'s `VideoStream` at `sample_time` (the depth sample's time, not the cursor), as a GPU
-/// texture. Loading, retries and buffering follow Rerun's video visualizer (`re_view_spatial` `video::show_video_frame`).
-/// Returns `None`, and the cloud keeps its colormap, while the stream loads, has nothing at that time, or its decoder is
-/// still behind (the texture would be an older frame); only a real playback error is an error.
 fn color_frame(
     ctx: &ViewContext<'_>,
     query: &ViewQuery<'_>,
@@ -542,16 +529,14 @@ fn color_frame(
                 time_commands: vec![TimeControlCommand::Buffer],
             });
     };
+    let settings = viewer_ctx.app_options().video_decoder_settings();
+    let timeline = query.timeline;
+    let tracking = ChunkTrackingMode::Report;
+    let db = viewer_ctx.recording();
     let video = match viewer_ctx
         .store_context
         .memoizer(|cache: &mut VideoStreamCache| {
-            cache.video_entry(
-                viewer_ctx.recording(),
-                color_path,
-                query.timeline,
-                viewer_ctx.app_options().video_decoder_settings(),
-                ChunkTrackingMode::Report,
-            )
+            cache.video_entry(db, color_path, timeline, settings, tracking)
         }) {
         Ok(video) => video,
         Err(re_viewer_context::VideoStreamProcessingError::UnloadedCodec) => {
@@ -561,19 +546,15 @@ fn color_frame(
         Err(err) => return Err(format!("color_reference {color_path}: {err}")),
     };
     let sample_component = VideoStream::descriptor_sample().component;
-    // This cloud's own player: it follows its depth stream's samples, which differ from the cursor a 2D view of the same
-    // video follows and from the samples of another depth stream coloured by the same video; a shared player would make
-    // them seek each other.
-    let player = re_video::player::VideoPlayerStreamId(
-        re_viewer::external::re_log_types::hash::Hash64::hash((
-            depth_path.hash(),
-            color_path.hash(),
-            sample_component,
-            COLOR_CLOUD_PLAYER_SALT,
-        ))
-        .hash64(),
+    // A shared player would seek to the cursor instead of the depth sample.
+    let key = (
+        depth_path.hash(),
+        color_path.hash(),
+        sample_component,
+        COLOR_CLOUD_PLAYER_SALT,
     );
-    let storage = viewer_ctx.store_context.recording.storage_engine();
+    let player = re_video::player::VideoPlayerStreamId(Hash64::hash(key).hash64());
+    let storage = db.storage_engine();
     let decoded = video.read().video_renderer.frame_at(
         viewer_ctx.render_ctx(),
         player,
@@ -601,12 +582,10 @@ fn color_frame(
             VideoPlaybackIssueSeverity::Error => {
                 return Err(format!("color_reference {color_path}: {err}"));
             }
-            VideoPlaybackIssueSeverity::Informational => return Ok(None),
-            VideoPlaybackIssueSeverity::Loading => {
-                buffer();
-                return Ok(None);
-            }
+            VideoPlaybackIssueSeverity::Informational => {}
+            VideoPlaybackIssueSeverity::Loading => buffer(),
         }
+        return Ok(None);
     }
     let Some(frame) = decoded.output else {
         return Ok(None);
@@ -614,239 +593,39 @@ fn color_frame(
     if frame.show_loading_indicator {
         buffer();
     }
-    // Which decoded frames colour the cloud. A tolerance state shows a frame at most a few frames from the requested one
-    // (Rerun's `tolerated_output_delay_in_num_frames`) while the decoder catches up, and a repaint is already requested
-    // above: it converges to the exact frame. Rejecting it would flash the whole cloud to the colormap on every lag
-    // during playback; Rerun's video visualizer shows those frames too. `Behind` is an older frame (after a seek).
-    match frame.decoder_delay_state {
-        DecoderDelayState::UpToDate
-        | DecoderDelayState::UpToDateWithinTolerance
-        | DecoderDelayState::UpToDateToleratedEdgeOfLiveStream => {}
-        DecoderDelayState::Behind => return Ok(None),
-    }
-    let Some(texture) = frame.texture else {
+    // Show tolerated delay during playback, but never a stale frame after a seek.
+    if matches!(frame.decoder_delay_state, DecoderDelayState::Behind) {
         return Ok(None);
-    };
-    // The shader decodes sRGB-encoded `Rgba8Unorm`, the format of Rerun's decoded video frames.
-    if texture.format() != re_renderer::external::wgpu::TextureFormat::Rgba8Unorm {
+    }
+    // The shader decodes sRGB-encoded Rgba8Unorm frames.
+    if let Some(texture) = &frame.texture
+        && texture.format() != re_renderer::external::wgpu::TextureFormat::Rgba8Unorm
+    {
+        let format = texture.format();
         return Err(format!(
-            "color_reference {color_path}: expected an Rgba8Unorm video frame, got {:?}",
-            texture.format()
+            "color_reference {color_path}: expected an Rgba8Unorm video frame, got {format:?}"
         ));
     }
-    Ok(Some(texture))
+    Ok(frame.texture)
 }
 
-/// The rows of the sample component in `range`, in decode order, and whether some of their chunks are not loaded.
-fn read_rows(
-    recording: &EntityDb,
-    entity_path: &EntityPath,
-    timeline: TimelineName,
-    range: AbsoluteTimeRange,
-    tracking: ChunkTrackingMode,
-) -> (Vec<StoredRow>, bool) {
-    re_tracing::profile_function!();
-    let component = Field::Sample.component();
-    let results = recording.storage_engine().cache().range(
-        tracking,
-        &RangeQuery::new(timeline, range),
-        entity_path,
-        [component],
-    );
-    let mut rows: Vec<_> = results
-        .get(component)
-        .unwrap_or(&[])
-        .iter()
-        .flat_map(|chunk| {
-            chunk
-                .iter_component_indices(timeline, component)
-                .zip(chunk.iter_component::<VideoSample>(component))
-                .map(|(key, batch)| Sample {
-                    key,
-                    data: batch.first().map(|sample| sample.0.0.clone()),
-                })
-        })
-        .collect();
-    rows.sort_by_key(|row| row.key);
-    (rows, results.is_partial())
-}
-
-/// The loaded rows of the sample component on a timeline, without their bytes.
-fn read_index(
-    recording: &EntityDb,
-    entity_path: &EntityPath,
-    timeline: TimelineName,
-) -> Vec<Sample<SampleKey, RowKind>> {
-    // Ignore: the index only bounds the span a decode reads, and that read reports what is missing.
-    let (rows, _) = read_rows(
-        recording,
-        entity_path,
-        timeline,
-        AbsoluteTimeRange::EVERYTHING,
-        ChunkTrackingMode::Ignore,
-    );
-    rows.into_iter()
-        .map(|row| Sample {
-            key: row.key,
-            data: match row.data {
-                None => RowKind::Clear,
-                Some(blob)
-                    if re_video::is_start_of_gop(&blob, re_video::VideoCodec::AV1)
-                        .unwrap_or(false) =>
-                {
-                    RowKind::Keyframe
-                }
-                Some(_) => RowKind::Frame,
-            },
-        })
-        .collect()
-}
-
-/// The first time a decode for `time` reads: the keyframe before the loaded row shown at `time`, or that row if it is
-/// a clear. Without either among the loaded rows, the start of the timeline: the read then reports what to load.
-fn span_start(index: &[Sample<SampleKey, RowKind>], time: TimeInt) -> TimeInt {
-    let Some(target) = latest_at(index, time) else {
-        return TimeInt::MIN;
+fn depth_image(decoded: &Decoded, mapped: Option<(DepthMapping, Blob)>) -> ImageInfo {
+    let frame = &decoded.frame;
+    let (buffer_content_hash, buffer, datatype) = if let Some((mapping, metres)) = mapped {
+        let range = [mapping.depth_min, mapping.depth_max].map(f64::to_bits);
+        let shift = mapping.shift.map(f64::to_bits);
+        let key = Hash64::hash((decoded.content, mapping.use_log, shift, range));
+        (StoredBlobCacheKey(key), metres, ChannelDatatype::F32)
+    } else {
+        use ChannelDatatype::{U8, U16};
+        let datatype = if frame.bit_depth == 8 { U8 } else { U16 };
+        (decoded.content, frame.data.clone(), datatype)
     };
-    if index[target].data == RowKind::Clear {
-        return index[target].key.0;
-    }
-    index[..=target]
-        .iter()
-        .rev()
-        .filter(|row| row.data != RowKind::Clear)
-        .take(MAX_GOP)
-        .find(|row| row.data == RowKind::Keyframe)
-        .map_or(TimeInt::MIN, |row| row.key.0)
-}
-
-/// What an entity shows at the time cursor.
-enum Shown {
-    /// Chunks the decode needs are not loaded yet; they have been requested.
-    Loading,
-    /// No sample at or before the cursor, or a clear.
-    Nothing,
-    /// The decoded frame and its sample's key (time on the queried timeline, row id).
-    Frame(SampleKey, Arc<LumaFrame>),
-}
-
-/// Per-recording decoder state: a loaded-row index and a decoder per entity and timeline.
-#[derive(Default)]
-struct DecoderCache {
-    streams: BTreeMap<(EntityPathHash, TimelineName), CachedStream>,
-}
-
-struct CachedStream {
-    /// Rebuilt after the entity's sample chunks change.
-    index: Option<Vec<Sample<SampleKey, RowKind>>>,
-    decoder: StreamDecoder<SampleKey>,
-    used: bool,
-}
-
-impl DecoderCache {
-    /// The bit depth of the frame last decoded for `entity` on `timeline`.
-    fn bit_depth(&self, entity: &EntityPath, timeline: TimelineName) -> Option<u8> {
-        self.streams
-            .get(&(entity.hash(), timeline))
-            .and_then(|stream| stream.decoder.last())
-            .map(|frame| frame.bit_depth)
-    }
-
-    /// The frame `entity_path` shows at `time`. Only the rows from the keyframe to `time` are read (and their chunks
-    /// requested); clears never reach the decoder, which keeps its reference state across them.
-    fn frame(
-        &mut self,
-        recording: &EntityDb,
-        entity_path: &EntityPath,
-        timeline: TimelineName,
-        time: TimeInt,
-    ) -> Result<Shown, DecodeError> {
-        let stream = match self.streams.entry((entity_path.hash(), timeline)) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(CachedStream {
-                index: None,
-                decoder: StreamDecoder::new()?,
-                used: false,
-            }),
-        };
-        stream.used = true;
-        let index = stream
-            .index
-            .get_or_insert_with(|| read_index(recording, entity_path, timeline));
-        let span = AbsoluteTimeRange::new(span_start(index, time), time);
-        let (rows, partial) = read_rows(
-            recording,
-            entity_path,
-            timeline,
-            span,
-            ChunkTrackingMode::Report,
-        );
-        if partial {
-            return Ok(Shown::Loading);
-        }
-        if rows.last().is_none_or(|row| row.data.is_none()) {
-            return Ok(Shown::Nothing);
-        }
-        let samples: Vec<_> = rows
-            .into_iter()
-            .filter_map(|row| {
-                Some(Sample {
-                    key: row.key,
-                    data: row.data?,
-                })
-            })
-            .collect();
-        let target = samples.len() - 1;
-        let frame = stream.decoder.frame(&samples, target)?;
-        Ok(Shown::Frame(samples[target].key, frame))
-    }
-}
-
-impl re_viewer_context::Cache for DecoderCache {
-    fn name(&self) -> &'static str {
-        "DepthVideoStream decoders"
-    }
-
-    fn begin_frame(&mut self) {
-        for stream in self.streams.values_mut() {
-            stream.used = false;
-        }
-    }
-
-    fn purge_memory(&mut self) {
-        // Called before `begin_frame`: keep what the last frame drew.
-        self.streams.retain(|_, stream| stream.used);
-    }
-
-    fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
-        let component = Field::Sample.component();
-        for event in events {
-            if event.is_virtual_addition() {
-                self.streams.clear();
-            } else if let Some(chunk) = event.delta_chunk()
-                && chunk.components().contains_component(component)
-            {
-                let entity = chunk.entity_path().hash();
-                for ((stream_entity, _), stream) in &mut self.streams {
-                    if *stream_entity == entity {
-                        stream.index = None;
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl re_byte_size::MemUsageTreeCapture for DecoderCache {
-    fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        // The index holds no sample bytes; the decoded frame is ours.
-        let bytes = self
-            .streams
-            .values()
-            .filter_map(|stream| stream.decoder.last())
-            .map(|frame| frame.data.len() as u64)
-            .sum();
-        re_byte_size::MemUsageTree::Bytes(bytes)
+    ImageInfo {
+        buffer_content_hash,
+        buffer,
+        format: re_sdk_types::encodings::ImageFormat::depth([frame.width, frame.height], datatype),
+        kind: re_sdk_types::image::ImageKind::Depth,
     }
 }
 
@@ -857,11 +636,15 @@ impl re_byte_size::MemUsageTreeCapture for DecoderCache {
 )]
 mod tests {
     use super::*;
+    use crate::decoder::DecodeError;
+    use re_viewer::external::re_entity_db::EntityDb;
+    type DecoderCache = StreamCache;
     use crate::decoder::testdata::{FRAMES, codes, expected, units};
+    use re_sdk_types::{RowId, components::VideoSample};
     use re_viewer::external::re_chunk::{Chunk, ChunkBuilder, ChunkId, TimePoint, Timeline};
     use re_viewer::external::re_log_types::{StoreId, StoreKind};
 
-    const ENTITY: &str = "depth";
+    const ENTITY: &str = "camera/depth";
 
     fn timeline() -> Timeline {
         Timeline::new_sequence("frame")
@@ -899,21 +682,67 @@ mod tests {
         re_viewer_context::Cache::on_store_events(cache, &events.iter().collect::<Vec<_>>(), db);
     }
 
-    fn shown(db: &EntityDb, cache: &mut DecoderCache, time: i64) -> Result<Shown, DecodeError> {
-        cache.frame(
+    fn shown(
+        db: &EntityDb,
+        cache: &mut DecoderCache,
+        time: i64,
+    ) -> Result<Shown<Option<Blob>>, DecodeError> {
+        cache.depth(
             db,
             &ENTITY.into(),
             *timeline().name(),
             TimeInt::new_temporal(time),
+            VideoCodec::AV1,
+            None,
         )
     }
 
     fn assert_frame(db: &EntityDb, cache: &mut DecoderCache, time: i64, f: usize) {
         match shown(db, cache, time) {
-            Ok(Shown::Frame(_, frame)) => assert_eq!(codes(&frame), expected(f), "time {time}"),
+            Ok(Shown::Frame(Decoded { frame, .. }, _)) => {
+                assert_eq!(codes(&frame), expected(f), "time {time}");
+            }
             Ok(Shown::Loading) => panic!("time {time}: loading, expected frame {f}"),
             Ok(Shown::Nothing) => panic!("time {time}: nothing, expected frame {f}"),
             Err(err) => panic!("time {time}: {err}, expected frame {f}"),
+        }
+    }
+
+    #[test]
+    fn changed_preroll_refreshes_linear_and_mapped_textures_for_same_target() {
+        for mapping in [
+            None,
+            Some(DepthMapping::new(0.1, 10.0, None, true).unwrap()),
+        ] {
+            let mut db = new_db();
+            let mut cache = DecoderCache::default();
+            add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
+            let draw = |db: &EntityDb, cache: &mut DecoderCache| {
+                let Shown::Frame(decoded, metres) = cache
+                    .depth(
+                        db,
+                        &ENTITY.into(),
+                        *timeline().name(),
+                        TimeInt::new_temporal(1),
+                        VideoCodec::AV1,
+                        mapping,
+                    )
+                    .unwrap()
+                else {
+                    panic!("missing delta")
+                };
+                (decoded.key, depth_image(&decoded, mapping.zip(metres)))
+            };
+            let (key, before) = draw(&db, &mut cache);
+            assert_eq!(
+                before.buffer_content_hash,
+                draw(&db, &mut cache).1.buffer_content_hash
+            );
+            add(&mut db, &mut cache, &chunk(&frame_rows(10..11, |_| 0)));
+            let (same_key, after) = draw(&db, &mut cache);
+            assert_eq!(key, same_key);
+            assert_ne!(before.buffer_content_hash, after.buffer_content_hash);
+            assert_ne!(&before.buffer[..], &after.buffer[..]);
         }
     }
 
@@ -953,6 +782,55 @@ mod tests {
         assert_frame(&db, &mut cache, 1, 1);
     }
 
+    /// New sample rows may change the decode history of a frame already drawn: the next draw restarts at a keyframe.
+    #[test]
+    fn new_sample_rows_restart_the_decode() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..5, |f| f as i64)));
+        assert_frame(&db, &mut cache, 4, 4);
+        add(&mut db, &mut cache, &chunk(&frame_rows(5..8, |f| f as i64)));
+        assert!(
+            cache
+                .last_depth(EntityPath::from(ENTITY).hash(), *timeline().name())
+                .is_none()
+        );
+        assert_frame(&db, &mut cache, 4, 4);
+        assert_frame(&db, &mut cache, 7, 7);
+    }
+
+    /// With a mapping range the frame also comes back in metres; another range for the same row gives other metres.
+    #[test]
+    fn log_codes_come_back_in_metres() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..3, |f| f as i64)));
+        let mut seen = Vec::new();
+        for mapping in [
+            DepthMapping::new(0.1, 10.0, None, true).unwrap(),
+            DepthMapping::new(0.5, 4.0, None, true).unwrap(),
+        ] {
+            let time = TimeInt::new_temporal(2);
+            let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) = cache.depth(
+                &db,
+                &ENTITY.into(),
+                *timeline().name(),
+                time,
+                VideoCodec::AV1,
+                Some(mapping),
+            ) else {
+                panic!("{mapping:?}: no frame in metres");
+            };
+            assert_eq!(codes(&frame), expected(2));
+            assert_eq!(
+                metres.as_ref() as &[u8],
+                mapping.to_metres(&frame).unwrap().as_ref() as &[u8]
+            );
+            seen.push(metres);
+        }
+        assert_ne!(seen[0].as_ref() as &[u8], seen[1].as_ref() as &[u8]);
+    }
+
     /// Both chunks are in the manifest, only the first GOP is loaded: its frames draw, a later time waits for its
     /// chunk, and draws once that chunk arrives.
     #[test]
@@ -989,5 +867,25 @@ mod tests {
         add(&mut db, &mut cache, &later);
         assert_frame(&db, &mut cache, 15, 15);
         assert_frame(&db, &mut cache, 3, 3);
+    }
+
+    /// Switching codec at the same cursor must not return the cached AV1 frame or its metres.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn codec_changes_invalidate_the_decoder_and_index() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
+        assert_frame(&db, &mut cache, 1, 1);
+        let changed = cache.depth(
+            &db,
+            &ENTITY.into(),
+            *timeline().name(),
+            TimeInt::new_temporal(1),
+            VideoCodec::H265,
+            None,
+        );
+        assert!(matches!(changed, Err(DecodeError::NoKeyframe(2))));
+        assert_frame(&db, &mut cache, 1, 1);
     }
 }

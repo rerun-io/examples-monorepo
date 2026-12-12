@@ -1,23 +1,11 @@
-//! AV1 → full-bit-depth luma, and seeking within a stream of samples.
-//!
-//! Out-of-tree scaffolding: deleted once `DepthVideoStream` ships in Rerun, where `re_video` would gain a raw-luma
-//! decode output instead.
-//!
-//! rav1d decodes 10-bit streams in every build; stock `re_video` then right-shifts the samples to 8 bits
-//! (`decode/av1.rs:295-297`, TODO #7594). Here the Y plane is copied as is, so every 10-bit code comes back exact.
-//! Decoding is synchronous: a seek decodes from the nearest keyframe, and playing forward continues from the last
-//! decoded sample. The canonical web viewer runs the same decoder in wasm32 (one thread, no asm), so depth codes are
-//! exact there too.
-
+//! Stock video decoding shifts samples to 8 bits, losing depth codes.
 use re_rav1d::dav1d;
 use re_viewer::external::re_sdk_types::encodings::Blob;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // rav1d's 16-bit planes are native-endian and `L16` textures are little-endian, so the rows are copied unchanged.
-const _: () = assert!(
-    cfg!(target_endian = "little"),
-    "needs a little-endian target"
-);
+const _: () = assert!(cfg!(target_endian = "little"));
 
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -29,24 +17,31 @@ pub enum DecodeError {
     EmptySample,
     #[error("unsupported luma bit depth {0}")]
     BitDepth(usize),
-    #[error("no AV1 keyframe within {0} samples before this one")]
+    #[error("no keyframe within {0} samples before this one")]
     NoKeyframe(usize),
+    #[error("{0}")]
+    Mapping(String),
+    #[cfg(target_arch = "wasm32")]
+    #[error("H.265 is native-only: the web viewer cannot decode raw H.265 luma")]
+    NativeOnly,
+    #[error("unsupported luma codec {0:?}")]
+    Unsupported(Codec),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("H.265 decoder: {0}")]
+    Ffmpeg(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    #[error("H.265 decoder: cannot run ffmpeg: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-/// One decoded depth frame: the coded luma values as packed little-endian `u16` rows (an `L16` image).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LumaFrame {
     pub width: u32,
     pub height: u32,
-    /// Coded bits per sample (8, 10 or 12).
     pub bit_depth: u8,
     pub data: Blob,
 }
 
-/// rav1d with 16-bit pixels, handing back the Y plane of each picture.
-pub struct LumaDecoder {
-    decoder: dav1d::Decoder,
-}
+struct LumaDecoder(dav1d::Decoder);
 
 impl LumaDecoder {
     pub fn new() -> Result<Self, DecodeError> {
@@ -54,20 +49,16 @@ impl LumaDecoder {
         // Like re_video: prefer frames over error messages, and output each picture right away.
         settings.set_strict_std_compliance(false);
         settings.set_max_frame_delay(1);
-        // wasm32 has no threads (spawning one panics); natively rav1d picks its own count.
+        settings.set_apply_grain(false);
+        settings.set_frame_size_limit(128 * 1024 * 1024);
+        // wasm32 has no threads; cap native threads so multi-stream sessions stay bounded.
         #[cfg(target_arch = "wasm32")]
         settings.set_n_threads(1);
-        Ok(Self {
-            decoder: dav1d::Decoder::with_settings(&settings)?,
-        })
+        #[cfg(not(target_arch = "wasm32"))]
+        settings.set_n_threads(4);
+        Ok(Self(dav1d::Decoder::with_settings(&settings)?))
     }
 
-    /// Drop all decoder state; the next sample must be a keyframe.
-    pub fn reset(&mut self) {
-        self.decoder.flush();
-    }
-
-    /// Decode one temporal unit and return the picture it shows.
     pub fn decode<D: AsRef<[u8]> + Send + Sync + 'static>(
         &mut self,
         sample: D,
@@ -78,35 +69,35 @@ impl LumaDecoder {
             return Err(DecodeError::EmptySample);
         }
         let mut shown = None;
-        match self.decoder.send_data(sample, None, None, None) {
-            Ok(()) => {}
-            Err(dav1d::Error::Again) => loop {
-                // The decoder is full: drain pictures until it takes the rest of the data.
-                self.drain(&mut shown)?;
-                match self.decoder.send_pending_data() {
-                    Ok(()) => break,
-                    Err(dav1d::Error::Again) => {}
+        let mut result = self.0.send_data(sample, None, None, None);
+        loop {
+            let pending = match result {
+                Ok(()) => false,
+                Err(dav1d::Error::Again) => true,
+                Err(err) => return Err(err.into()),
+            };
+            loop {
+                match self.0.get_picture() {
+                    Ok(picture) => {
+                        if shown.replace(picture).is_some() {
+                            return Err(DecodeError::Mapping(
+                                "AV1 sample produced multiple pictures".into(),
+                            ));
+                        }
+                    }
+                    Err(dav1d::Error::Again) => break,
                     Err(err) => return Err(err.into()),
                 }
-            },
-            Err(err) => return Err(err.into()),
-        }
-        self.drain(&mut shown)?;
-        shown.ok_or(DecodeError::NoPicture)
-    }
-
-    fn drain(&mut self, shown: &mut Option<dav1d::Picture>) -> Result<(), DecodeError> {
-        loop {
-            match self.decoder.get_picture() {
-                Ok(picture) => *shown = Some(picture),
-                Err(dav1d::Error::Again) => return Ok(()),
-                Err(err) => return Err(err.into()),
             }
+            if !pending {
+                break;
+            }
+            result = self.0.send_pending_data();
         }
+        shown.ok_or(DecodeError::NoPicture)
     }
 }
 
-/// Copy the Y plane without its row padding; 8-bit values are widened to `u16`.
 pub fn luma_frame(picture: &dav1d::Picture) -> Result<LumaFrame, DecodeError> {
     let bits = picture
         .bits_per_component()
@@ -118,17 +109,10 @@ pub fn luma_frame(picture: &dav1d::Picture) -> Result<LumaFrame, DecodeError> {
     let height = picture.height() as usize;
     let stride = picture.stride(dav1d::PlanarImageComponent::Y) as usize;
     let plane = picture.plane(dav1d::PlanarImageComponent::Y);
-    let mut data = Vec::with_capacity(2 * width * height);
+    let row_bytes = width * if bits == 8 { 1 } else { 2 };
+    let mut data = Vec::with_capacity(row_bytes * height);
     for row in plane.chunks(stride).take(height) {
-        if bits == 8 {
-            data.extend(
-                row[..width]
-                    .iter()
-                    .flat_map(|&v| u16::from(v).to_le_bytes()),
-            );
-        } else {
-            data.extend_from_slice(&row[..2 * width]);
-        }
+        data.extend_from_slice(&row[..row_bytes]);
     }
     Ok(LumaFrame {
         width: picture.width(),
@@ -138,97 +122,125 @@ pub fn luma_frame(picture: &dav1d::Picture) -> Result<LumaFrame, DecodeError> {
     })
 }
 
-/// One encoded sample of a stream. A stream is a slice of these in decode order: sorted by time, then row id.
+pub use re_viewer::external::re_sdk_types::components::VideoCodec as Codec;
+
+pub fn is_keyframe(codec: Codec, sample: &[u8]) -> bool {
+    match codec {
+        Codec::AV1 => re_video::is_start_of_gop(sample, re_video::VideoCodec::AV1).unwrap_or(false),
+        // Rerun 0.44 misses x265 random access points. Both lengths of Annex B start code end in 00 00 01.
+        Codec::H265 => sample
+            .windows(5)
+            .any(|nal| nal[..3] == [0, 0, 1] && (16..=21).contains(&(nal[3] >> 1))),
+        _ => false,
+    }
+}
+
 pub struct Sample<K, D> {
     pub key: K,
     pub data: D,
 }
 
-/// The sample that shows at `time`: the last one at or before it. Several samples may share a time point.
-pub fn latest_at<T: Ord + Copy, R, D>(samples: &[Sample<(T, R), D>], time: T) -> Option<usize> {
-    samples
-        .partition_point(|sample| sample.key.0 <= time)
-        .checked_sub(1)
-}
-
-/// The longest run of samples a seek may decode before it gives up looking for a keyframe.
 pub const MAX_GOP: usize = 1000;
 
-/// A decoder that shows any sample of one stream: it remembers the last decoded sample, so playing
-/// forward decodes one sample per frame, and a seek decodes from the keyframe at or before the target.
 pub struct StreamDecoder<K> {
-    decoder: LumaDecoder,
+    pub codec: Codec,
+    av1: Option<LumaDecoder>,
+    pub generation: u64,
     last: Option<(K, Arc<LumaFrame>)>,
+    failed: Option<(K, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    checked_sps: Vec<u8>,
 }
 
 impl<K: Copy + Eq> StreamDecoder<K> {
-    pub fn new() -> Result<Self, DecodeError> {
+    pub fn new(codec: Codec) -> Result<Self, DecodeError> {
+        let av1 = match codec {
+            Codec::AV1 => Some(LumaDecoder::new()?),
+            #[cfg(not(target_arch = "wasm32"))]
+            Codec::H265 => None,
+            #[cfg(target_arch = "wasm32")]
+            Codec::H265 => return Err(DecodeError::NativeOnly),
+            _ => return Err(DecodeError::Unsupported(codec)),
+        };
         Ok(Self {
-            decoder: LumaDecoder::new()?,
+            codec,
+            av1,
             last: None,
+            failed: None,
+            generation: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            checked_sps: Vec::new(),
         })
     }
 
-    /// The last decoded frame, the one `frame` returns again for the same sample.
     pub fn last(&self) -> Option<&LumaFrame> {
         self.last.as_ref().map(|(_, frame)| frame.as_ref())
     }
 
-    /// The frame that `samples[target]` shows.
     pub fn frame<D: AsRef<[u8]> + Clone + Send + Sync + 'static>(
         &mut self,
         samples: &[Sample<K, D>],
         target: usize,
     ) -> Result<Arc<LumaFrame>, DecodeError> {
+        let target_key = samples[target].key;
         if let Some((key, frame)) = &self.last
-            && *key == samples[target].key
+            && *key == target_key
         {
             return Ok(frame.clone());
         }
+        if let Some((key, msg)) = &self.failed
+            && *key == target_key
+        {
+            return Err(DecodeError::Mapping(msg.clone()));
+        }
+        self.failed = None;
+        static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let last_key = self.last.take().map(|(key, _)| key);
 
         // Walk back to the first sample that can start the decode: a keyframe (restart there),
         // or the sample after the one decoded last (continue from the decoder's state).
         let mut start = target;
         let restart = loop {
-            let is_keyframe =
-                re_video::is_start_of_gop(samples[start].data.as_ref(), re_video::VideoCodec::AV1)
-                    .unwrap_or(false);
-            if is_keyframe {
+            if is_keyframe(self.codec, samples[start].data.as_ref()) {
                 break true;
             }
             if start == 0 || target - start + 1 >= MAX_GOP {
                 return Err(DecodeError::NoKeyframe(target - start + 1));
             }
-            if Some(samples[start - 1].key) == last_key {
+            if self.av1.is_some() && Some(samples[start - 1].key) == last_key {
                 break false;
             }
             start -= 1;
         };
 
-        if restart {
-            self.decoder.reset();
-        }
-        // Only the target's picture is copied out; the samples before it only build the reference state.
-        let mut picture = None;
-        for sample in &samples[start..=target] {
-            match self.decoder.decode(sample.data.clone()) {
-                Ok(decoded) => picture = Some(decoded),
-                Err(err) => {
-                    // Unknown reference state: the next request restarts at a keyframe.
-                    self.decoder.reset();
-                    return Err(err);
-                }
+        let prefix = &samples[start..=target];
+        let decoded = if let Some(decoder) = &mut self.av1 {
+            if restart {
+                decoder.0.flush();
             }
-        }
-        let frame = Arc::new(luma_frame(&picture.ok_or(DecodeError::NoPicture)?)?);
-        self.last = Some((samples[target].key, frame.clone()));
+            // Preroll builds references. Only copy the target's plane.
+            let mut pictures = prefix.iter().map(|s| decoder.decode(s.data.clone()));
+            pictures
+                .try_fold(None, |_, picture| picture.map(Some))
+                .inspect_err(|_| decoder.0.flush())
+                .and_then(|p| luma_frame(&p.ok_or(DecodeError::NoPicture)?))
+        } else {
+            #[cfg(target_arch = "wasm32")]
+            {
+                Err(DecodeError::NativeOnly)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::hevc::decode(prefix, &mut self.checked_sps)
+        };
+        let frame = Arc::new(decoded.inspect_err(|err| {
+            self.failed = Some((target_key, err.to_string()));
+        })?);
+        self.last = Some((target_key, frame.clone()));
         Ok(frame)
     }
 }
 
-/// The test stream: 24 frames of 32x16 AV1 Main 10-bit monochrome lossless, keyframes at 0, 10 and 20, made with
-/// `depth_video_viewer.encode.encode_av1` (libaom); the codes are `(37 x + 101 y + 53 f) % 1024`.
 #[cfg(test)]
 pub mod testdata {
     use super::LumaFrame;
@@ -269,6 +281,8 @@ pub mod testdata {
 mod tests {
     use super::testdata::{FRAMES, codes, expected, units};
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::hevc::y4m_luma;
 
     /// The fixture's samples with `key(frame index)` as keys.
     fn samples<K>(key: impl Fn(usize) -> K) -> Vec<Sample<K, Vec<u8>>> {
@@ -279,6 +293,7 @@ mod tests {
             .collect()
     }
 
+    /// An eight-bit decode would truncate the high bits of these codes.
     #[test]
     fn decodes_the_exact_10_bit_codes() {
         let samples = samples(|f| f);
@@ -295,34 +310,184 @@ mod tests {
     #[test]
     fn seeks_show_the_requested_frame() {
         let samples = samples(|f| f);
-        let mut decoder = StreamDecoder::new().unwrap();
+        let mut decoder = StreamDecoder::new(Codec::AV1).unwrap();
         for target in [15, 16, 19, 23, 3, 3, 12, 0, 9] {
             let frame = decoder.frame(&samples, target).unwrap();
             assert_eq!(codes(&frame), expected(target), "frame {target}");
         }
     }
 
-    /// Two samples per time point, keyframes sharing their time with the next frame: the time cursor
-    /// shows the later row, and decoding it still starts at the keyframe of the same time.
-    #[test]
-    fn samples_sharing_a_time_point() {
-        let samples = samples(|f| (f / 2, f));
-        let mut decoder = StreamDecoder::new().unwrap();
-        for (time, frame) in [(5, 11), (0, 1), (10, 21), (6, 13)] {
-            let target = latest_at(&samples, time).unwrap();
-            assert_eq!(target, frame);
-            let decoded = decoder.frame(&samples, target).unwrap();
-            assert_eq!(codes(&decoded), expected(frame), "time {time}");
-        }
-        assert_eq!(latest_at(&samples[1..], 0), Some(0));
-        assert!(latest_at(&samples[2..], 0).is_none());
-    }
-
+    /// Seeking before the first keyframe must not use uninitialized reference pictures.
     #[test]
     fn a_stream_without_keyframe_is_an_error() {
         let samples = samples(|f| f);
-        let mut decoder = StreamDecoder::new().unwrap();
+        let mut decoder = StreamDecoder::new(Codec::AV1).unwrap();
         let result = decoder.frame(&samples[1..], 4);
         assert!(matches!(result, Err(DecodeError::NoKeyframe(5))));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hevc_samples(bframes: u8) -> Vec<Sample<usize, Vec<u8>>> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut encoder = Command::new("ffmpeg")
+            .args(["-v","error","-f","rawvideo","-pix_fmt","gray","-s","64x64","-i","-",
+                "-c:v","libx265","-x265-params",
+                &format!("lossless=1:bframes={bframes}:b-adapt=0:scenecut=0:aud=1:pools=1:log-level=error"),
+                "-f","hevc","-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        for n in 0..8 {
+            encoder
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(&[n; 4096])
+                .unwrap();
+        }
+        let output = encoder.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let bytes = output.stdout;
+        let boundaries: Vec<_> = bytes
+            .windows(6)
+            .enumerate()
+            .filter_map(|(i, w)| (w == [0, 0, 0, 1, 70, 1]).then_some(i))
+            .chain([bytes.len()])
+            .collect();
+        assert_eq!(boundaries.len(), 9);
+        boundaries
+            .windows(2)
+            .enumerate()
+            .map(|(key, pair)| Sample {
+                key,
+                data: bytes[pair[0]..pair[1]].to_vec(),
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rejects_reordering_even_after_an_ordered_sequence() {
+        let mut decoder = StreamDecoder::new(Codec::H265).unwrap();
+        let ordered = hevc_samples(0);
+        let frame = decoder.frame(&ordered, 4).unwrap();
+        assert_eq!(&frame.data[..], &[4; 4096]);
+        let reordered = hevc_samples(3);
+        let err = decoder.frame(&reordered, 1).err().unwrap().to_string();
+        assert!(
+            err.contains("reordering") && err.contains("bframes=0"),
+            "{err}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rejects_many_pictures_in_one_row() {
+        let data: Vec<_> = hevc_samples(0).into_iter().flat_map(|s| s.data).collect();
+        let mut decoder = StreamDecoder::new(Codec::H265).unwrap();
+        let err = decoder
+            .frame(&[Sample { key: 0, data }], 0)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("one complete Y4M"), "{err}");
+    }
+
+    /// A decoder that scales limited-range values or strips high bits corrupts lossless class IDs and depth.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hevc_returns_native_luma() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        for (format, bits) in [
+            ("gray", 8),
+            ("gray10le", 10),
+            ("gray12le", 12),
+            ("yuv420p", 8),
+            ("yuvj420p", 8),
+            ("yuv420p10le", 10),
+            ("yuv420p12le", 12),
+        ] {
+            let mut child = Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    format,
+                    "-s",
+                    "64x64",
+                    "-i",
+                    "-",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "lossless=1:bframes=0:aud=1:pools=1:log-level=error",
+                    "-f",
+                    "hevc",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = Vec::new();
+            for i in 0..4096_u16 {
+                if bits == 8 {
+                    input.push(i as u8);
+                } else {
+                    input.extend_from_slice(&(i % (1 << bits)).to_le_bytes());
+                }
+            }
+            let expected = input.clone();
+            if format.starts_with("yuv") {
+                input.resize(input.len() * 3 / 2, 0);
+            }
+            // A second picture forces a seek to decode a reference frame before the requested luma.
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&input).unwrap();
+            input[0] = 77;
+            stdin.write_all(&input).unwrap();
+            drop(stdin);
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let mut decoder = StreamDecoder::new(Codec::H265).unwrap();
+            let split = output
+                .stdout
+                .windows(6)
+                .rposition(|w| w == [0, 0, 0, 1, 70, 1])
+                .unwrap();
+            let samples = [
+                Sample {
+                    key: 0,
+                    data: output.stdout[..split].to_vec(),
+                },
+                Sample {
+                    key: 1,
+                    data: output.stdout[split..].to_vec(),
+                },
+            ];
+            let mut second = expected.clone();
+            second[0] = 77;
+            for (target, pixels) in [(1, &second), (0, &expected), (1, &second)] {
+                let frame = decoder.frame(&samples, target).unwrap();
+                assert_eq!(frame.bit_depth, bits);
+                assert_eq!(frame.data.as_ref() as &[u8], pixels, "{format}");
+            }
+        }
+    }
+
+    /// Truncating chroma or accepting two frames as one would silently select the wrong luma.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn rejects_partial_and_extra_frames() {
+        assert!(y4m_luma(b"junk W1 H1 Cmono\nFRAME\nx").is_err());
+        assert!(y4m_luma(b"YUV4MPEG2 W4294967295 H4294967295 Cmono12\nFRAME\n").is_err());
+        let mut output = b"YUV4MPEG2 W2 H2 C420jpeg\nFRAME\n12345".to_vec();
+        assert!(y4m_luma(&output).is_err());
+        output.push(6);
+        assert_eq!(y4m_luma(&output).unwrap().data.as_ref() as &[u8], b"1234");
+        output.extend_from_slice(b"FRAME\n654321");
+        assert!(y4m_luma(&output).is_err());
     }
 }

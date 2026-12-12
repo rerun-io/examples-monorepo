@@ -184,13 +184,18 @@ def test_each_video_is_its_own_layer_at_the_camera_s_video_path_and_the_base_hol
 
 
 def test_the_depth_and_gt_layers_write_the_depth_camera_mesh_and_boxes(layers: dict[str, dict[tuple[str, str], Written]]) -> None:
+    """A dropped confidence column, timeline or static context leaves depth frames without labelled masks."""
     depth, gt = layers["depth"], layers["gt"]
     assert depth["/world/rig_00/cam_02", "kind"].static and depth["/world/rig_00/cam_02", "Transform3D:translation"].static
     assert depth["/world/rig_00/cam_02/pinhole", "Pinhole:image_from_camera"].timelines == BOTH
     samples: Written = depth["/world/rig_00/cam_02/pinhole/depth", "DepthVideoStream:sample"]
     assert samples.timelines == BOTH and depth["/world/rig_00/cam_02/pinhole/depth", "DepthVideoStream:is_keyframe"].rows == samples.rows
     assert depth["/world/rig_00/cam_02/pinhole/depth", "DepthVideoStream:meter"].static
-    assert depth["/world/rig_00/cam_02/pinhole/confidence", "SegmentationImage:buffer"].rows == samples.rows
+    confidence: str = "/world/rig_00/cam_02/pinhole/confidence"
+    assert depth[confidence, "AnnotationContext:context"].static
+    for field_name in ("EncodedSegmentationImage:blob", "EncodedSegmentationImage:media_type"):
+        assert depth[confidence, field_name].rows == samples.rows
+        assert depth[confidence, field_name].timelines == BOTH
     assert gt["/world/gt/env_mesh", "Mesh3D:vertex_positions"].static
     assert gt["/world/gt/boxes", "Boxes3D:centers"].static and gt["/world/gt/boxes", "instance_id"].static
 

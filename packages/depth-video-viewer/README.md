@@ -1,11 +1,11 @@
 # depth-video-viewer
 
-A canonical-viewer extension that shows depth stored as AV1 10-bit monochrome lossless video (`DepthVideoStream`) in the
+A canonical-viewer extension that shows depth stored as AV1 or H.265 video (`DepthVideoStream`) in the
 built-in 2D and 3D spatial views. In 2D the depth is a colormapped image; under a `Pinhole` in 3D it is a depth cloud,
 exactly as for `DepthImage`/`EncodedDepthImage`.
 
 It is an out-of-tree extension of the canonical viewer (`packages/canonical-viewer`): the library exports
-`EXTENSION`, which adds one visualizer to `Spatial2DView` and `Spatial3DView` through `App::extend_view_class`, and
+`EXTENSION`, which adds visualizers to `Spatial2DView` and `Spatial3DView` through `App::extend_view_class`, and
 `rerun-canonical` lists it beside gsplat; there is no standalone binary. Rerun's crates come from git tag `0.44.0`
 (not on crates.io), redirected to the canonical viewer's patched checkout (`canonical-viewer-prepare`), with a
 `[patch.crates-io]` for its unreleased egui. It relies on one of those patches,
@@ -32,12 +32,12 @@ video pixel-identical to a PNG `EncodedDepthImage` of the same codes, in 2D, as 
 Log from Python with the stock rerun-sdk (`depth_video_viewer/log.py`, `encode.py`):
 
 ```python
-from depth_video_viewer.encode import encode_av1, to_codes
+from depth_video_viewer.encode import LinearCodes, encode_av1, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 codes, unit_mm = to_codes(depth_mm)  # (n, h, w) uint16 mm -> linear 10-bit codes and their unit
 samples = encode_av1(codes, gop=10)  # one AV1 temporal unit per frame
-log_depth_video("world/cam/pinhole/depth_video", samples, times_ns, DepthVideoProperties(meter=1000.0 / unit_mm))
+log_depth_video("world/cam/pinhole/depth_video", samples, times_ns, DepthVideoProperties(LinearCodes(meter=1000.0 / unit_mm)))
 ```
 
 `tools/make_comparison_rrd.py` builds a test recording from a published millimetre depth layer: raw uint16 mm
@@ -48,9 +48,14 @@ as 16-bit PNG (`depth_codes_png`), which the viewer must draw pixel-identical to
 
 ## The archetype
 
-`DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 only), `sample`
-(`VideoSample`, one temporal unit per frame), `meter` (`DepthMeter`, codes per meter; default 1000), `colormap`
-(default: Rerun's depth colormap), `depth_range` (`ValueRange` in codes; default `[0, 2^bit_depth - 1]`), `point_fill_ratio`
+For H.265, set `codec=rr.components.VideoCodec.H265` and supply Annex B access units without B-frames. Playback requires native FFmpeg.
+`LinearCodes` and `LogCodes` reserve zero for missing depth. `LeRobotCodes` maps zero to the minimum and requires `shift` even when zero.
+Log and LeRobot ranges use metres. For class IDs use `EncodedSegmentationImage` (PNG) or `SegmentationVideoStream` (lossless AV1 or H.265)
+with an annotation context for colours.
+
+`DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 or H265), `sample`
+(`VideoSample`, one sample per frame), `meter` (`DepthMeter`, defaults to 1000 codes per metre for linear streams), `colormap`
+(default: Rerun's depth colormap), `depth_range` (`ValueRange` in codes for linear depth, default `[0, 2^bit_depth - 1]`), `point_fill_ratio`
 (`FillRatio`; default 1), `magnification_filter` (`MagnificationFilter`; default nearest, as for `DepthImage`) and
 `color_reference` (`EntityPath`, below). The descriptors are those of the in-tree prototype,
 `rerun.archetypes.DepthVideoStream` / `DepthVideoStream:<field>`, so one recording works in both viewers.
@@ -86,8 +91,7 @@ code 0 means no depth, so depths below half a unit are rejected (`to_codes`).
 Decoding is synchronous in the visualizer (`src/decoder.rs`). Each entity keeps an index of its loaded rows in
 decode order (sorted by time then row id, without their bytes, rebuilt when its sample chunks change), one rav1d
 decoder, and the last decoded sample. Each draw reads only the rows from the keyframe before the cursor to the cursor,
-and waits only for those chunks when the recording loads lazily. Playing forward decodes one sample per frame; a seek
-decodes from that keyframe (at most one GOP). Samples may share a time point. An empty sample batch is a clear: the
+and waits only for those chunks when the recording loads lazily. Playing AV1 forward decodes one sample per frame; a seek (or each native H.265 target via FFmpeg) decodes from that keyframe (at most one GOP). Samples may share a time point. An empty sample batch is a clear: the
 entity shows nothing from there until its next sample, which still decodes from the history before the clear.
 
 ## What is lost compared with the in-tree route
@@ -171,15 +175,16 @@ Decode time per frame, steady state:
 
 Every web run decoded exact codes.
 
-## TODO: 12-bit and log codes (LeRobot depth)
+## 12-bit and log codes (LeRobot depth)
 
 LeRobot (v0.6.0+) stores depth as lossless 12-bit gray video (`gray12le`, HEVC by default, AV1 optional) with log
-codes: `log(d + 3.5 m)` over 0.01-10 m, parameters in `meta/info.json`. Reading it needs:
+codes: `log(d + 3.5 m)` over 0.01-10 m, parameters in `meta/info.json`. Native import and remaining work:
 
 - [ ] Prove `re_rav1d` decodes 12-bit gray AV1 (profile 2) with exact codes, native and wasm.
-- [ ] Add a code mode to the archetype: linear (`meter`, today) or log (`min`, `max`, `shift`), decoded in the shader.
-- [ ] A LeRobot reader: `videos/observation.images.*_depth` + `info.json` to `DepthVideoStream`. HEVC is transcoded
-      at ingest to AV1 12-bit lossless with the same codes (no exact HEVC decode on the web).
+- [x] Read linear and log mappings with `tools/import_lerobot_depth.py --dataset DIR --output depth.rrd`. Add `--reference` for F32 metres.
+      Lossless HEVC re-encoding removes B-frames. Copy mode requires a keyframe first and GOPs of at most 1,000 samples.
+      The importer verifies every code and reports float32 versus float64 error over all 4,096 codes. RGB requires both first files
+      to cover one declared episode with matching rates and presentation times. Exact HEVC playback is native only.
 - [ ] Measure 10-bit linear, 12-bit linear and 12-bit log on the same frames (size, error in mm, decode time; native
       and iPad), then choose the default for our own encodes. `encode.py` already uses libaom, which writes 12-bit.
 
