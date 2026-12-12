@@ -219,7 +219,7 @@ def mhr_layer_track(episode: FormHoiEpisode) -> BodyTrack:
     params: MhrParams = read_mhr_params(episode.mhr_params_path)
     if len(params.model_params) != episode.count:
         raise ValueError(f"{episode.mhr_params_path}: {len(params.model_params)} frames, the episode has {episode.count}")
-    return mhr_track(params, read_mhr_mesh(episode.mhr_mesh_path) if BODY_GEOMETRY[MHR_LAYER] else None)
+    return mhr_track(params, read_mhr_mesh(episode.mhr_mesh_path) if BODY_GEOMETRY["mhr"] else None)
 
 
 def require_frames(written: int, expected: int, kind: str) -> None:
