@@ -27,12 +27,12 @@ MANIFEST: str = "manifest/archives.parquet"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 """Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
+"""The two body layers, each at ``schema.body_path(model)``."""
 MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
 """Tab names of the body models."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.3), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
 """Above and behind the front camera, looking down into the capture volume (the four cameras stand about 3 m around
 (0, 0, 3); the world's y axis points down), so the person fills a good part of the view."""
-"""The two body layers, each at ``schema.body_path(model)``."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
 STAMP_PREFIX: re.Pattern[str] = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_")

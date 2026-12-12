@@ -26,6 +26,7 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 from dataforge import form_hoi_alignment as align
 from dataforge import paths, writing
 from dataforge.datasets.base import RUN_ENVIRONMENT
+from dataforge.datasets.form_hoi import DATASET
 from dataforge.datasets.form_hoi_body import (
     MHR_LAYER,
     MHR_LOD,
@@ -44,8 +45,6 @@ from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormH
 from dataforge.form_hoi_forward import mhr_track, soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
 
-DATASET: str = "form-hoi"
-"""Dataset name of the recording ids (``form-hoi__<sequence_id>``)."""
 LAYERS: dict[BodyModel, str] = {"soma": SOMA_LAYER, "mhr": MHR_LAYER}
 """Layer of each model."""
 
