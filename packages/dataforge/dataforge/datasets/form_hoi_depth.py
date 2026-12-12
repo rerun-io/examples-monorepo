@@ -1,10 +1,9 @@
 """FORM-HOI ``depth`` layer: each view's FFV1 inverse-depth MKV as a metric 10-bit AV1 ``DepthVideoStream``.
 
 The release stores depth as lossless FFV1 ``gray16le`` (768x576, half the colour grid) of inverse depth,
-``depth_m = 65535 / pixel - 1``, with pixel 0 meaning no depth. The decode comes from NVIDIA's public pipeline
-(github.com/AlexWUrobot/v2d-track1, ``reconstruction/modules/v2d_common/datatypes.py`` at 04fba1fa); W1 checked it
-against the shipped floor plane and the object mesh (``reports/W1-DEPTH-CHECKS.md``). It stays ``provisional`` until
-NVIDIA documents it.
+``depth_m = 65535 / pixel - 1``, with pixel 0 meaning no depth. The decode comes from public pipeline code
+(github.com/AlexWUrobot/v2d-track1, ``reconstruction/modules/v2d_common/datatypes.py`` at 04fba1fa), not from the
+dataset card; it has no free parameter and was verified on the smoke segments (``DECODE_CHECKS``, docs/form-hoi.md).
 
 No Rerun reader opens the MKV (``Mp4Reader`` stops at "MP4 demux: ftyp not found"), so the pixels come through PyAV
 and go straight into the shared depth encoder: one lookup table maps every uint16 pixel to its code. The ``.h5``
@@ -53,7 +52,16 @@ INVERSE_DEPTH_SCALE: float = 65535.0
 DECODE: str = "depth_m = 65535 / pixel - 1; pixel 0 = no depth"
 """The decode as the layer property states it."""
 DECODE_SOURCE: str = "github.com/AlexWUrobot/v2d-track1 reconstruction/modules/v2d_common/datatypes.py @ 04fba1fa"
-"""Where the decode comes from: NVIDIA's public pipeline code, not the dataset card."""
+"""Where the decode comes from: public pipeline code, not the dataset card."""
+DECODE_STATUS: str = "verified on smoke (floor, cross-camera, body and object mesh)"
+"""The decode's standing: the checks of ``DECODE_CHECKS`` hold with no free parameter."""
+DECODE_CHECKS: str = (
+    "smoke segments, median mm per view front/back/left/right: floor plane 2.7/11.5/5.2/46.7 (hook frame 0); "
+    "object mesh at its pose 5.9/8.5/8.7/9.4 (hook) and 12.6/9.1/27.6/6.7 (trash can); "
+    "SOMA body signed -9.5/-3.0/-3.8/-3.3 (hook); static background vs the other three clouds along the ray "
+    "+3..+19 (back), 0..-3 (left), -9..-13 (right, about 3 cm across the ray, cause open)"
+)
+"""The residuals the decode was verified with (docs/form-hoi.md, "Layers and entities")."""
 MM_PER_CODE: float = 10.0
 """Millimetres per depth-video code: codes reach 10.23 m, past the probes' farthest floor (9.55 m)."""
 DEPTH_METER: float = 1000.0 / MM_PER_CODE
@@ -197,7 +205,8 @@ def send_depth_property(recording: rr.RecordingStream, *, frames: int) -> None:
         rr.AnyValues(
             decode=pa.array([DECODE], type=pa.string()),
             decode_source=pa.array([DECODE_SOURCE], type=pa.string()),
-            decode_status=pa.array(["provisional"], type=pa.string()),
+            decode_status=pa.array([DECODE_STATUS], type=pa.string()),
+            decode_checks=pa.array([DECODE_CHECKS], type=pa.string()),
             num_frames=pa.array([frames], type=pa.int64()),
             mm_per_code=pa.array([MM_PER_CODE], type=pa.float64()),
             range_m=pa.array([[MM_PER_CODE / 1000.0, CODE_MAX / DEPTH_METER]], type=pa.list_(pa.float64())),
