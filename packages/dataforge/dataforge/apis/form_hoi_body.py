@@ -10,6 +10,7 @@ alignment table, the layer bytes per frame, the seconds per segment and the peak
 
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -68,8 +69,8 @@ class Config:
     """Where both forwards run."""
     assets: Path | None = None
     """Local SOMA-X directory; None takes the pinned snapshot."""
-    alignment_stride: int = 3
-    """Measure alignment on every n-th frame (3: 10 Hz). The layers keep every frame."""
+    alignment_stride: int = 10
+    """Measure alignment on every n-th frame (10: 3 Hz; stride 3 took 258 s on a 1,071-frame episode). The layers keep every frame."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,44 +106,50 @@ class Alignment:
     """Mask agreement per model and view."""
 
 
+def measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], camera: FormHoiCamera, frames: Int64[ndarray, "k"]) -> dict[BodyModel, ViewAgreement]:
+    """Each model against one view's human mask and depth on the measured ``frames``."""
+    measured: set[int] = set(frames.tolist())
+    scores: dict[BodyModel, list[align.MaskAgreement]] = {"soma": [], "mhr": []}
+    residuals: dict[BodyModel, list[Float64[ndarray, "n"]]] = {"soma": [], "mhr": []}
+    ranges: list[Float64[ndarray, "n"]] = []
+    size_wh: tuple[int, int] = (camera.width, camera.height)
+    depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
+    camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
+    streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), align.depth_codes(episode.depth_video_path(camera.view)), strict=True)
+    for index, (mask, codes) in enumerate(streams):
+        if index not in measured:
+            continue
+        points: Float32[ndarray, "n 3"] = align.depth_points_world(
+            align.decode_depth_m(codes), align.depth_grid_mask(mask, depth_wh), camera.depth_K, camera.world_T_cam
+        )
+        ranges.append(np.linalg.norm(points.astype(np.float64) - camera_world, axis=1))
+        for model, track in tracks.items():
+            rendered: Bool[ndarray, "h w"] = align.silhouette(track.vertices[index], track.faces, camera.K, camera.cam_T_world, size_wh)
+            scores[model].append(align.mask_agreement(rendered, mask))
+            residuals[model].append(align.signed_depth_residual_mm(track.vertices[index], track.faces, points, camera_world))
+    if len(ranges) != len(frames):
+        raise ValueError(f"{episode.human_mask_path(camera.view)}: {len(ranges)} measured frames of {len(frames)}")
+    return {
+        model: ViewAgreement(np.array([a.iou for a in agreements]), np.array([a.boundary_px for a in agreements]), residuals[model], ranges)
+        for model, agreements in scores.items()
+    }
+
+
 def measure(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], stride: int) -> Alignment:
-    """SOMA vs MHR and each model vs each view's human mask on every ``stride``-th frame."""
+    """SOMA vs MHR, and each model vs each view's human mask and depth, on every ``stride``-th frame; one thread per view
+    (mask and depth decoding and the KD-tree queries run outside the GIL)."""
     frames: Int64[ndarray, "k"] = np.arange(0, episode.count, stride)
     soma, mhr = tracks["soma"], tracks["mhr"]
     pairs: tuple[list[int], list[int]] = align.joint_pairs_index(soma.joint_names, mhr.joint_names)
     joint_mm: Float64[ndarray, "k p"] = align.joint_distances_mm(soma.joints[frames], mhr.joints[frames], pairs)
     offset: Float64[ndarray, "k p 3"] = soma.joints[frames][:, pairs[0]].astype(np.float64) - mhr.joints[frames][:, pairs[1]]
-    surface_mm: list[Float64[ndarray, "n"]] = [align.surface_distance_mm(soma.vertices[i], soma.faces, mhr.vertices[i], mhr.faces) for i in frames]
-    views: dict[tuple[BodyModel, str], ViewAgreement] = {}
-    measured: set[int] = set(frames.tolist())
-    camera: FormHoiCamera
-    for camera in episode.cameras:
-        scores: dict[BodyModel, list[align.MaskAgreement]] = {"soma": [], "mhr": []}
-        residuals: dict[BodyModel, list[Float64[ndarray, "n"]]] = {"soma": [], "mhr": []}
-        ranges: list[Float64[ndarray, "n"]] = []
-        size_wh: tuple[int, int] = (camera.width, camera.height)
-        depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
-        camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
-        streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), align.depth_codes(episode.depth_video_path(camera.view)), strict=True)
-        for index, (mask, codes) in enumerate(streams):
-            if index not in measured:
-                continue
-            points: Float32[ndarray, "n 3"] = align.depth_points_world(
-                align.decode_depth_m(codes), align.depth_grid_mask(mask, depth_wh), camera.depth_K, camera.world_T_cam
-            )
-            ranges.append(np.linalg.norm(points.astype(np.float64) - camera_world, axis=1))
-            for model, track in tracks.items():
-                rendered: Bool[ndarray, "h w"] = align.silhouette(track.vertices[index], track.faces, camera.K, camera.cam_T_world, size_wh)
-                scores[model].append(align.mask_agreement(rendered, mask))
-                residuals[model].append(align.signed_depth_residual_mm(track.vertices[index], track.faces, points, camera_world))
-        for model, agreements in scores.items():
-            if len(agreements) != len(frames):
-                raise ValueError(f"{episode.human_mask_path(camera.view)}: {len(agreements)} measured masks for {len(frames)} frames")
-            views[(model, camera.view)] = ViewAgreement(
-                np.array([a.iou for a in agreements]), np.array([a.boundary_px for a in agreements]), residuals[model], ranges
-            )
+    with ThreadPoolExecutor(max_workers=len(episode.cameras)) as pool:
+        per_view: list[Future[dict[BodyModel, ViewAgreement]]] = [pool.submit(measure_view, episode, tracks, camera, frames) for camera in episode.cameras]
+        surface_mm: list[Float64[ndarray, "n"]] = [align.surface_distance_mm(soma.vertices[i], soma.faces, mhr.vertices[i], mhr.faces) for i in frames]
+        views: dict[tuple[BodyModel, str], ViewAgreement] = {
+            (model, camera.view): agreement for camera, future in zip(episode.cameras, per_view, strict=True) for model, agreement in future.result().items()
+        }
     return Alignment(frames, episode.failure_mask()[frames], joint_mm, offset.reshape(-1, 3).mean(axis=0) * 1000.0, surface_mm, views)
-
 
 RANGE_BINS_M: tuple[float, ...] = (0.0, 2.0, 3.0, 4.0, 5.0, float("inf"))
 """Camera-distance bins of the depth residual trend: a wrong depth decode shows as a signed bias that grows with distance."""
