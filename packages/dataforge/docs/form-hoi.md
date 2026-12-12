@@ -138,7 +138,7 @@ Not applicable.
 ## Timing
 
 Smoke on pablo-dl-server (RTX 5090), December 2026: base 2.4 s and 7.2 s per segment (5.4 s and 35.7 s of capture),
-depth + masks 57 s for both, body step 238 s for the 1,071-frame segment with alignment (about 3 s without); the `mhr` layer in convert: about 30 s for the 1,071 frames, CPU.
+depth + masks 57 s for both, body step 238 s for the 1,071-frame segment with alignment (about 3 s without); the `mhr` layer in convert: 20 s and 1.3 GB RSS for the 1,071 frames on the CPU (whole process, host at load 66).
 `final_per_raw` = 0.32 (1.716 GB of tars -> 0.555 GB of layers; mhr is half of it).
 
 ## Known gaps
