@@ -16,7 +16,6 @@ The node shares the colour camera's pose, and the cloud takes its colour from th
 
 import functools
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import batched
 from pathlib import Path
 
@@ -35,7 +34,7 @@ from simplecv.depth_video import (
     DEPTH_GOP,
     DEPTH_QP,
     codes_from_meters,
-    encode_depth_av1,
+    encode_depth_batches,
     log_depth_video,
 )
 
@@ -141,8 +140,8 @@ def depth_camera(camera: FormHoiCamera) -> PinholeParameters:
 
 
 def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, camera: FormHoiCamera) -> int:
-    """One view's depth node and depth video, decoded and encoded ``DEPTH_ENCODE_FRAMES`` at a time (a batch decodes while
-    the last one encodes), so memory stays at two batches of codes.
+    """One view's depth node and depth video, decoded and encoded ``DEPTH_ENCODE_FRAMES`` at a time
+    (``encode_depth_batches``), so memory stays at two batches of codes.
 
     Returns:
         Depth frames written.
@@ -157,29 +156,15 @@ def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, c
     times_ns: Int64[ndarray, "n"] = episode.times_ns
     frame_indices: Int64[ndarray, "n"] = episode.frame_indices
     written: int = 0
-
-    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
-        samples: list[bytes] = encoded.result()
+    batches = ([depth_codes(pixels) for pixels in batch] for batch in batched(iter_depth_pixels(episode.depth_video_path(camera.view)), DEPTH_ENCODE_FRAMES))
+    for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
         if rows.stop > episode.count:
             raise ValueError(f"{episode.sequence_id}/{camera.name}: the depth MKV holds more than {episode.count} frames")
         log_depth_video(
             recording, schema.depth_path(camera.rig, DEPTH_CAM), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows], meter=DEPTH_METER,
             color_reference=schema.video_path(camera.rig, 0), chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, with_static=rows.start == 0,
         )  # fmt: skip
-
-    pending: tuple[slice, Future[list[bytes]]] | None = None
-    with ThreadPoolExecutor(max_workers=1) as encoder:
-        for batch in batched(iter_depth_pixels(episode.depth_video_path(camera.view)), DEPTH_ENCODE_FRAMES):
-            codes: list[UInt16[ndarray, "h w"]] = [depth_codes(pixels) for pixels in batch]
-            if pending is not None:
-                send(*pending)
-            pending = (
-                slice(written, written + len(codes)),
-                encoder.submit(encode_depth_av1, codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
-            )
-            written += len(codes)
-        if pending is not None:
-            send(*pending)
+        written = rows.stop
     if written != episode.count:
         raise ValueError(f"{episode.sequence_id}/{camera.name}: {written} depth frames, expected {episode.count}")
     return written
