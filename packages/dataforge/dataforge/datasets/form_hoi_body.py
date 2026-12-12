@@ -41,6 +41,7 @@ from serde import serde
 from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
 
 from dataforge import meshes, schema
+from dataforge.datasets.form_hoi_source import SOURCE_REPO, SOURCE_REVISION
 from dataforge.logging_toolkit import frame_index_column, time_column
 from dataforge.records import decode_values
 from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION, fixed_rows
@@ -53,15 +54,24 @@ SOMA_LAYER: str = "soma"
 """Layer of the SOMA body."""
 MHR_LAYER: str = "mhr"
 """Layer of the MHR body."""
-SOMA_LOD: SomaLod = "low"
-"""SOMA's default level of detail (4,505 vertices, 54 KB per frame). ``mid`` (18,056) matches MHR's lod1 density, but the
-two layers together then pass the ~300 MB budget of a 25 s episode."""
+SOMA_LOD: SomaLod = "xlo"
+"""SOMA's default level of detail: xlo (612 vertices, 9.3 KB per frame), Pablo's decision of 2026-12-12, for easy viewing
+and download (``low``, 4,505 vertices, was 6x the bytes)."""
 MHR_LOD: MhrLod = "lod1"
 """The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame)."""
 WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
 """Rotation from both models' Y-up output frame to the calibration's world (OpenCV, y down, z forward)."""
-FRAME_CONVENTION: str = "world = diag(1,-1,-1) @ model output (Y-up model frame to the OpenCV frame of edex camera 0); MHR output / 100 (cm)"
-"""How the logged vertices and joints relate to the model output; a static params value."""
+BODY_GEOMETRY: dict[BodyModel, bool] = {"soma": True, "mhr": False}
+"""Which body layers carry a posed mesh and joints (Pablo's decision of 2026-12-12, for easy viewing and download): SOMA
+its mesh, joints and parameters; MHR its parameters only. The release's MHR mesh stays in ``mhr_mesh_mv.pt``, where
+``dataforge-form-hoi-check`` reads it."""
+FRAME_CONVENTION: dict[BodyModel, str] = {
+    "soma": "mesh and joints: world = diag(1,-1,-1) @ SOMA output (Y-up model frame, metres), the OpenCV frame of edex camera 0; "
+    "parameters as shipped in soma_params.npz",
+    "mhr": "parameters as shipped in mhr_params_mv.pt (MHR TorchScript model parameters, Y-up model frame); "
+    "their posed mesh in the world = diag(1,-1,-1) @ MHR output / 100 (centimetres to metres), the OpenCV frame of edex camera 0",
+}
+"""How each body layer's values relate to the world; a static params value."""
 MESH_ALPHA: float = 0.6
 """Mesh opacity: the video and the joints show through, and the other model's mesh stays visible."""
 MESH_ALBEDO: dict[BodyModel, tuple[float, float, float, float]] = {"soma": (0.8, 0.4, 0.2, MESH_ALPHA), "mhr": (0.2, 0.6, 1.0, MESH_ALPHA)}
@@ -261,19 +271,26 @@ def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
     )
 
 
-def body_fields(track: BodyTrack, *, geometry: bool = True) -> dict[str, float | int | str | bool]:
+def body_fields(track: BodyTrack, *, geometry: bool) -> dict[str, float | int | str | bool]:
     """A body layer's properties (group ``track.model``): what it holds. ``alignment_measured`` is False: alignment is a
     separate check of the release, not part of the conversion. A parameters-only layer says ``geometry=False`` in place of
-    its mesh sizes."""
-    sizes: dict[str, int | bool] = {"num_vertices": track.vertices.shape[1], "num_faces": len(track.faces)} if geometry else {"geometry": False}
-    return {"model": track.model, "lod": track.lod, **sizes, "alignment_measured": False}
+    its level of detail and mesh sizes."""
+    if not geometry:
+        return {"model": track.model, "geometry": False, "alignment_measured": False}
+    return {"model": track.model, "lod": track.lod, "num_vertices": track.vertices.shape[1], "num_faces": len(track.faces), "alignment_measured": False}
 
 
 def write_body_layer(
-    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], geometry: bool = True
+    recording: rr.RecordingStream,
+    track: BodyTrack,
+    *,
+    times_ns: Int64[ndarray, "t"],
+    frame_indices: Int64[ndarray, "t"],
+    geometry: bool | None = None,
 ) -> None:
-    """One body layer: its entities (``log_body``) and its properties (``body_fields``); ``geometry=False`` writes the
-    parameters only."""
+    """One body layer: its entities (``log_body``) and its properties (``body_fields``); ``geometry`` (default
+    ``BODY_GEOMETRY`` of the model) False writes the parameters only."""
+    geometry = BODY_GEOMETRY[track.model] if geometry is None else geometry
     log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices, geometry=geometry)
     recording.send_property(track.model, rr.AnyValues(**body_fields(track, geometry=geometry)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
@@ -322,12 +339,12 @@ def log_body(
         params_path,
         rr.AnyValues(
             model=model,
-            lod=track.lod,
-            assets_repo=SOMA_X_REPO_ID,
-            assets_revision=SOMA_X_REVISION,
-            frame_convention=FRAME_CONVENTION,
+            source_repo=SOURCE_REPO,
+            source_revision=SOURCE_REVISION,
+            frame_convention=FRAME_CONVENTION[model],
             encoding=track.encoding,
-            joint_names=pa.array(track.joint_names),
+            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),
+            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # the model that posed it
             **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
         ),
         static=True,
