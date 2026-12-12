@@ -403,7 +403,8 @@ FLOOR_MARGIN_M: float = 2.0
 def floor_quad(
     plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M
 ) -> Float32[ndarray, "4 3"]:
-    """Corners of a square floor on ``A x + B y + C z + D = 0``, counter-clockwise about the plane normal (A, B, C).
+    """Corners of a square floor on ``A x + B y + C z + D = 0``, counter-clockwise about the plane normal that points
+    toward the cameras (``(A, B, C)`` or its negation, whichever has the cameras on its side).
 
     TODO(simplecv): merge its twin into this: ``mamma.viz.stream_logger.StreamLogger.setup``'s inline ground quad (z = 0,
     same square, pinned by ``test_floor_on_z0_is_mammas_square``), once mamma's gate can run beside the change.
@@ -418,6 +419,8 @@ def floor_quad(
     normal = normal / scale
     offset: float = plane[3] / scale
     centroid: Float64[ndarray, "3"] = camera_centres.mean(axis=0)
+    if normal @ centroid + offset < 0.0:  # a plane fit's sign is arbitrary: face the rig, so every floor winds the same way
+        normal, offset = -normal, -offset
     centre: Float64[ndarray, "3"] = centroid - (normal @ centroid + offset) * normal
     reference: Float64[ndarray, "3"] = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
     u: Float64[ndarray, "3"] = reference - (reference @ normal) * normal
