@@ -80,8 +80,15 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     """``download()`` fetches only the selected sequences' tars."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER, MASKS_LAYER, SOMA_LAYER, MHR_LAYER)
-    body_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
-    """Written by ``dataforge-form-hoi-body`` (its own GPU environment), not by ``convert``; listed so register finds them."""
+    gpu_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
+    """Written by ``dataforge-form-hoi-body`` (the SOMA forward, CUDA environment ``dataforge-soma-x``)."""
+
+    gpu_reads_raw: ClassVar[bool] = True
+    """The SOMA forward reads ``soma_params.npz`` from the raw episode."""
+
+    def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
+        """``dataforge-form-hoi-body`` over the selected episodes."""
+        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", *(("--sequences", *sequences) if sequences else ())]
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence of the release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``), one
@@ -130,7 +137,8 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
 
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
-        if not [layer for layer in pending if layer not in self.body_layers]:
+        pending = [layer for layer in pending if layer not in self.gpu_layers]
+        if not pending:
             return targets[paths.BASE_LAYER]
         with self.timer.stage("fetch"):
             episode: FormHoiEpisode = read_episode(source)
@@ -148,7 +156,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                 frame_indices=episode.frame_indices,
             ),
         }
-        self.write_layers(identity, targets, [layer for layer in pending if layer not in self.body_layers], writers)
+        self.write_layers(identity, targets, pending, writers)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:

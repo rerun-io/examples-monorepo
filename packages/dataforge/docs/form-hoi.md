@@ -36,8 +36,10 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
   the object id alone is only inside the tar). Smoke pins `2026-04-07_13-27-49_big_fish_hook_rotate_01` (smallest tar,
   163 frames, no failure segments) and `2026-02-20_17-04-41_blue_trash_can_drag_003` (1,071 frames, 4 failure
   segments, a February session).
-- `dataforge-convert` deletes an episode's extracted files after convert unless `--keep-raw`. The `soma` layer
-  (`dataforge-form-hoi-body`) reads the raw too, so a run that writes it keeps the raw until it is written.
+- The `soma` layer is the dataset's GPU layer (`gpu_layers`): `dataforge-convert` leaves it to
+  `dataforge-form-hoi-body`, which reads `soma_params.npz` from the raw. So convert keeps the raw (`gpu_reads_raw`), and
+  `dataforge-tier` runs the step after convert and deletes the converted episodes' raw after it (unless `--keep-raw`).
+  The tier therefore holds the whole selection's raw until the step has run.
 
 ## Raw inventory
 

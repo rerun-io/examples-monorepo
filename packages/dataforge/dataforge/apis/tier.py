@@ -248,7 +248,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
         on_batch_done: Callable[[], None],
     ) -> None:
         nonlocal shared
-        cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw)
+        cleanup: RawCleanup = RawCleanup(narrowed.setup(), pairs, keep=config.keep_raw or dataset.gpu_reads_raw)  # the GPU step's raw goes after it ran
         shared |= defer_shared(cleanup, own)
         left: list[int] = [len(pairs)]
         done: list[ConvertRecord] = []
@@ -437,6 +437,18 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     return overlap
 
 
+def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
+    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them; a file
+    a failed segment shares stays."""
+    selected: list[tuple[SequenceIdentity, object]] = dataset.selected()
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
+    removed: list[str] = [identity.recording_id for identity, _ in selected if identity.recording_id in set(converted)]
+    for recording_id in removed:
+        cleanup.remove(recording_id)
+    cleanup.prune()
+    print(f"deleted {cleanup.deleted} raw file(s) of {len(removed)} segment(s)")
+
+
 def main(config: Config) -> None:
     """download + convert overlapped → (``dataforge-soma-x`` for a dataset with GPU layers) → register → preview → register the
     preview and publish the blueprints, stopping at the first failed step.
@@ -461,8 +473,10 @@ def main(config: Config) -> None:
 
     steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
-        command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", selected.name]
-        steps.append(("dataforge-soma-x", lambda: subprocess.run([*command, *(("--sequences", *done.sequences) if done.sequences else ())], check=True)))
+        command: list[str] = dataset.gpu_command(done.sequences)
+        steps.append((command[5], lambda: subprocess.run(command, check=True)))
+        if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
+            steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
     layers = register.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
     steps += [

@@ -13,7 +13,9 @@ from dataforge.datasets.robocap import RobocapConfig, RobocapDataset
 from dataforge.identity import SequenceIdentity
 
 
-def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, keep_raw: bool = False, failing: str | None = None, outside: bool = False) -> list[str]:
+def run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, keep_raw: bool = False, failing: str | None = None, outside: bool = False, gpu_reads_raw: bool = False
+) -> list[str]:
     """Convert sequences ``s0`` and ``s1``: each has its own raw file, both share ``shared.bin``. Returns what each convert saw."""
     raw: Path = tmp_path / "raw"
     for name in ("s0/own.bin", "s1/own.bin", "shared.bin"):
@@ -39,6 +41,7 @@ def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, keep_raw: bool = Fal
 
     monkeypatch.setattr(RobocapDataset, "raw_files", raw_files)
     monkeypatch.setattr(RobocapDataset, "convert", fake_convert)
+    monkeypatch.setattr(RobocapDataset, "gpu_reads_raw", gpu_reads_raw)
     convert.main(convert.Config(dataset=RobocapConfig(root=raw), keep_raw=keep_raw))
     return seen
 
@@ -101,3 +104,36 @@ def test_epfl_names_only_the_raw_files_under_its_root(tmp_path: Path) -> None:
     dataset = EpflConfig(root=tmp_path / "raw", video_root=tmp_path / "videos").setup()
     files = dataset.raw_files(SequenceIdentity("epfl", ("train", "YH2040", "s")), "train/YH2040/s")
     assert files and all(path.is_relative_to(tmp_path / "raw") for path in files)
+
+
+def raw_left(tmp_path: Path) -> list[str]:
+    return sorted(path.relative_to(tmp_path / "raw").as_posix() for path in (tmp_path / "raw").rglob("*") if path.is_file())
+
+
+def test_a_dataset_whose_gpu_step_reads_the_raw_keeps_it_through_convert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches convert deleting FORM-HOI's extracted episodes before ``dataforge-form-hoi-body`` reads their SOMA parameters:
+    the tier then registered the episodes without a ``soma`` layer, and writing it later meant downloading the raw again."""
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+
+
+def test_the_tier_deletes_the_raw_after_the_gpu_step_but_not_a_failed_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the raw kept for the GPU step never deleted, and a file a failed segment shares deleted with the others."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
+
+
+def test_form_hoi_runs_its_own_gpu_step_and_gsi_keeps_dataforge_soma_x() -> None:
+    """Catches the tier running ``dataforge-soma-x --dataset form-hoi`` (it has no FORM-HOI reader) instead of the body step."""
+    from dataforge.datasets.form_hoi import FormHoiConfig
+    from dataforge.datasets.gsi_robocap import GsiRobocapConfig
+
+    form_hoi = FormHoiConfig().setup()
+    assert form_hoi.gpu_layers == ("soma",) and form_hoi.gpu_reads_raw
+    assert form_hoi.gpu_command(("a",)) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", "--sequences", "a"]
+    gsi = GsiRobocapConfig().setup()
+    assert not gsi.gpu_reads_raw
+    assert gsi.gpu_command(None) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", gsi.config.name]

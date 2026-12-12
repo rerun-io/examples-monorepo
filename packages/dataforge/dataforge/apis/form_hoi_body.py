@@ -11,7 +11,7 @@ bytes per frame, the seconds per segment and the peak GPU memory.
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -20,12 +20,12 @@ import rerun as rr
 import torch
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
-from simplecv.run_record import RunStart, start_run, write_run_record
+from simplecv.run_record import start_run
 
 from dataforge import form_hoi_alignment as align
-from dataforge import paths, writing
+from dataforge import paths
 from dataforge.datasets.base import RUN_ENVIRONMENT
-from dataforge.datasets.form_hoi import FormHoiConfig
+from dataforge.datasets.form_hoi import FormHoiConfig, FormHoiDataset
 from dataforge.datasets.form_hoi_body import (
     SOMA_LAYER,
     SOMA_LOD,
@@ -42,25 +42,18 @@ from dataforge.datasets.form_hoi_body import (
 from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormHoiEpisode, read_episode
 from dataforge.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
-
-DATASET: str = "form-hoi"
-"""Dataset name of the recording ids (``form-hoi__<sequence_id>``)."""
-LAYERS: dict[BodyModel, str] = {"soma": SOMA_LAYER}
-"""Layer of each model this step writes."""
+from dataforge.timing import SequenceTimer
 
 
 @dataclass
 class Config:
     """Write the ``soma`` layer of extracted FORM-HOI episodes."""
 
-    episodes_root: Path = field(default_factory=lambda: paths.raw_root() / DATASET)
-    """Directory of extracted episodes, one ``<sequence_id>/`` each."""
     sequences: tuple[str, ...] | None = None
-    """Sequence ids to write; None writes every episode under ``episodes_root``."""
-    output_root: Path = field(default_factory=paths.output_root)
-    """The converted tree: writes ``soma/``."""
+    """Episodes to write, named as every verb names them (a key, a recording id or a part); None writes every extracted
+    episode under the raw root (``FormHoiConfig.root``) into the converted tree (``paths.output_root()``)."""
     force: bool = False
-    """Write a new version of layers that already exist (``paths.write_target``)."""
+    """Write a new version of a layer that already exists (``paths.write_target``)."""
     soma_lod: SomaLod = SOMA_LOD
     """SOMA's level of detail."""
     device: Literal["cuda", "cpu"] = "cuda"
@@ -262,51 +255,43 @@ def timed_forward(build: Callable[[], BodyTrack], device: str) -> tuple[BodyTrac
     return track, seconds, torch.cuda.max_memory_allocated() / 1e6 if device == "cuda" else 0.0
 
 
-def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets: dict[BodyModel, Path], assets: Path) -> None:
-    """Pose, measure and write the layers in ``targets`` (the pending ones) of one episode; alignment also reads the release's MHR mesh."""
-    identity: SequenceIdentity = SequenceIdentity(DATASET, (episode.sequence_id,))
+def write_soma(config: Config, dataset: FormHoiDataset, identity: SequenceIdentity, episode: FormHoiEpisode, target: Path, assets: Path) -> None:
+    """Pose SOMA on one episode, optionally measure it against the release's MHR mesh and the masks, and write its layer."""
     started: float = time.perf_counter()
-    forwards: dict[BodyModel, Callable[[], BodyTrack]] = {
-        "soma": lambda: soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device),
-    }
-    timed: dict[BodyModel, tuple[BodyTrack, float, float]] = {model: timed_forward(forwards[model], config.device) for model in targets}
-    tracks: dict[BodyModel, BodyTrack] = {model: track for model, (track, _, _) in timed.items()}
+    soma, seconds, peak = timed_forward(
+        lambda: soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device), config.device
+    )
     measured: float = time.perf_counter()
     alignment: Alignment | None = None
     if config.alignment_stride > 0:
         shipped: BodyTrack = mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path))
-        alignment = measure(episode, {"soma": tracks["soma"], "mhr": shipped}, config.alignment_stride)
+        alignment = measure(episode, {"soma": soma, "mhr": shipped}, config.alignment_stride)
     measure_s: float = time.perf_counter() - measured
-    for model, track in tracks.items():
-        targets[model].parent.mkdir(parents=True, exist_ok=True)
-        with writing.atomic_recording(targets[model], recording_id=identity.recording_id, send_properties=False) as recording:
-            log_body(recording, track, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
-            recording.send_property(LAYERS[model], rr.AnyValues(**layer_fields(track, alignment, config.alignment_stride)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
-            write_run_record(recording, run.finish(LAYERS[model], identity.recording_id))
+    with dataset.layer_recording(identity, SOMA_LAYER, target) as recording:
+        log_body(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
+        recording.send_property(SOMA_LAYER, rr.AnyValues(**layer_fields(soma, alignment, config.alignment_stride)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
     total_s: float = time.perf_counter() - started
     if alignment is not None:
         print_table(identity, alignment)
-    for model, (_, seconds, peak) in timed.items():
-        size: int = targets[model].stat().st_size
-        print(f"    {model:4s} layer {size / 1e6:.1f} MB = {size / episode.count / 1e3:.1f} KB/frame; forward {seconds:.2f} s, peak GPU {peak:.0f} MB")
+    size: int = target.stat().st_size
+    print(f"    soma layer {size / 1e6:.1f} MB = {size / episode.count / 1e3:.1f} KB/frame; forward {seconds:.2f} s, peak GPU {peak:.0f} MB")
     print(f"    alignment {f'{measure_s:.1f} s' if alignment is not None else 'not measured'}; segment total {total_s:.1f} s for {episode.count} frames")
 
 
 def main(config: Config) -> None:
-    """Write the missing body layers of every selected episode (or a new version of each with ``force``), one layer at a time:
-    an existing layer is never rewritten in place, so a registered file keeps its bytes."""
+    """Write the dataset's GPU layer (``soma``) of every selected episode that lacks it (or a new version with ``force``);
+    an existing layer file is never rewritten in place, so a registered file keeps its bytes."""
     if config.alignment_stride < 0:
         raise ValueError(f"alignment_stride must be 0 (not measured) or positive, got {config.alignment_stride}")
-    episodes: list[tuple[SequenceIdentity, Path]] = FormHoiConfig(sequences=config.sequences, root=config.episodes_root).setup().selected()
+    dataset: FormHoiDataset = FormHoiDataset(FormHoiConfig(sequences=config.sequences))
+    dataset.run = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
+    episodes: list[tuple[SequenceIdentity, Path]] = dataset.selected()
     assets: Path = soma_x_assets(config.assets)
-    run: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
-    print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {config.episodes_root} -> {config.output_root}")
+    print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {dataset.config.root} -> {paths.output_root()}")
     for identity, source in episodes:
-        targets: dict[BodyModel, Path] = {
-            model: paths.write_target(paths.rrd_path(config.output_root, layer=layer, identity=identity), force=config.force) for model, layer in LAYERS.items()
-        }
-        pending: dict[BodyModel, Path] = {model: target for model, target in targets.items() if not writing.should_skip(target, force=config.force)}
-        if not pending:
-            print(f"  {identity.recording_id}: both layers exist, skipped")
+        targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
+        if SOMA_LAYER not in pending:
+            print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
             continue
-        write_layers(config, run, read_episode(source), pending, assets)
+        dataset.timer = SequenceTimer()
+        write_soma(config, dataset, identity, read_episode(source), targets[SOMA_LAYER], assets)

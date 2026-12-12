@@ -304,45 +304,45 @@ def test_unmeasured_alignment_writes_no_numbers() -> None:
     assert fields == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
 
 
-def run_body_step(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
-    """``dataforge-form-hoi-body`` over ``root`` with stand-in forwards (5-frame tetrahedra); returns the models posed."""
+def run_body_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
+    """``dataforge-form-hoi-body`` over ``tmp_path/raw/form-hoi`` into ``tmp_path/rrd`` with a stand-in SOMA forward (5-frame
+    tetrahedra); returns the models posed."""
     pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
     from dataforge.apis import form_hoi_body as step
 
     posed: list[str] = []
 
-    def fake(model: BodyModel) -> object:
-        def forward(_params: object, **_options: object) -> BodyTrack:
-            posed.append(model)
-            return tetra_track(5, model)
+    def forward(_params: object, **_options: object) -> BodyTrack:
+        posed.append("soma")
+        return tetra_track(5, "soma")
 
-        return forward
-
-    monkeypatch.setattr(step, "soma_x_assets", lambda assets: root)
+    monkeypatch.setenv("DATAFORGE_RAW_ROOT", str(tmp_path / "raw"))
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "rrd"))
+    monkeypatch.setattr(step, "soma_x_assets", lambda assets: tmp_path)
     monkeypatch.setattr(step, "read_soma_params", lambda path: None)
-    monkeypatch.setattr(step, "soma_track", fake("soma"))
-    step.main(step.Config(episodes_root=root, output_root=output, device="cpu", alignment_stride=0, **overrides))  # pyrefly: ignore[bad-argument-type]
+    monkeypatch.setattr(step, "soma_track", forward)
+    step.main(step.Config(device="cpu", alignment_stride=0, **overrides))  # pyrefly: ignore[bad-argument-type]
     return posed
 
 
 def test_body_step_lists_episodes_not_download_leftovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches the step listing every directory under the raw root: the download leaves ``manifest/``, ``data/`` and
     ``.cache/`` beside the episodes, and ``.cache`` sorted first and stopped the run before any episode."""
-    episode: Path = make_episode(tmp_path / "raw")
+    episode: Path = make_episode(tmp_path / "raw" / "form-hoi")
     for leftover in ("manifest", "data", ".cache/huggingface"):
-        (tmp_path / "raw" / leftover).mkdir(parents=True)
-    (tmp_path / "raw" / "manifest" / "archives.parquet").write_bytes(b"")
-    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == ["soma"]
+        (tmp_path / "raw" / "form-hoi" / leftover).mkdir(parents=True)
+    (tmp_path / "raw" / "form-hoi" / "manifest" / "archives.parquet").write_bytes(b"")
+    assert run_body_step(tmp_path, monkeypatch) == ["soma"]
     assert [path.relative_to(tmp_path / "rrd").as_posix() for path in (tmp_path / "rrd").rglob("*.rrd")] == [f"soma/form-hoi__{episode.name}.rrd"]
 
 
 def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches an existing layer rewritten in place: a re-run after a half-written pair renamed a new ``soma`` over the
     existing file, which a catalog server may hold open. Each layer is skipped on its own."""
-    episode: Path = make_episode(tmp_path / "raw")
+    episode: Path = make_episode(tmp_path / "raw" / "form-hoi")
     soma: Path = tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd"
     soma.parent.mkdir(parents=True)
     soma.write_bytes(b"registered")
     inode: int = soma.stat().st_ino
-    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == []
+    assert run_body_step(tmp_path, monkeypatch) == []
     assert soma.read_bytes() == b"registered" and soma.stat().st_ino == inode
