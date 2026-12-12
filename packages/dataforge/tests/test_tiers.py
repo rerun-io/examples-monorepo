@@ -365,7 +365,7 @@ def test_a_half_failed_row_releases_its_budget_a_file_outside_the_raw_root_lands
         run(("unlisted",))  # every selected capture missing upstream (ARKitScenes' MISSING_3DOD_VIDEO_IDS): no row
         assert isinstance(outcome.pop(), tier_api.Overlap)
 
-    assert overlap.failed == ["broken"] and sorted(converted) == ["after", "outside"]
+    assert list(overlap.failed) == ["broken"] and sorted(converted) == ["after", "outside"]
     assert not (raw / "broken").exists() or not any((raw / "broken").iterdir())  # the half-landed row left no raw file
     assert (videos / "outside/1.bin").is_file()  # outside the raw root: not the run's to delete
 
@@ -391,3 +391,104 @@ def test_lazy_sizing_selects_what_eager_sizing_selects_and_sizes_only_the_rows_i
         assert [(row.key, row.size_bytes) for row in picked] == [(row.key, row.size_bytes) for row in select(eager, tier, 0.5, smoke)]
         assert len(asked) <= len(picked) + 1 < len(eager)  # the picked rows and the one that stopped the walk, never the listing
     assert all(row.size_bytes is None for row in select(lazy, "full", 0.5))  # full sizes nothing
+
+
+def test_a_tier_retries_failed_downloads_once_then_registers_what_converted_and_warns_about_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """TUM-VI small, 2026-12-09: 3 of 28 tars timed out and the tier registered nothing. Now ``flaky``, whose server recovers
+    while ``good`` converts, lands on the retry after the other rows; ``gone`` stays missing and is a warning at the end, not a
+    failure; the rows that converted are registered and previewed. A tier where no row converts still stops before register."""
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import dataclass, field
+
+    from conftest import serve
+
+    from dataforge import transports
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.asl_tumvi import TumViConfig
+    from dataforge.datasets.base import DataforgeDataset
+    from dataforge.identity import SequenceIdentity
+    from dataforge.timing import ConvertRecord
+
+    raw = tmp_path / "raw"
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    body: bytes = b"tar bytes" * 1000
+    bodies: dict[str, bytes] = {"/good.tar": body}  # flaky.tar is served once good converts; gone.tar never
+    converted: list[str] = []
+    steps: list[str] = []
+
+    with serve(bodies) as cdn:
+        integrity = transports.FileIntegrity(len(body), "sha256", hashlib.sha256(body).hexdigest())
+
+        @dataclass
+        class FakeConfig(TumViConfig):  # a registered config, so register's and preview's configs take it
+            _target: type = field(default_factory=lambda: FakeDataset)
+            root: Path = raw
+
+        class FakeDataset(DataforgeDataset[FakeConfig, str]):
+            selects_in_discover = True
+            layers = ("base",)
+
+            def remote_files(self) -> transports.RemoteFiles:
+                keys = self.config.sequences or ()
+                return transports.RemoteFiles(
+                    {key: [transports.FetchJob(f"{cdn.base_url}/{key}.tar", raw / f"{key}.tar", integrity)] for key in keys},
+                    streams=1,
+                    config=transports.RangeFetchConfig(attempts=1),  # a 404 fails at once, not after the hedged retry waits
+                )
+
+            def discover(self) -> list[tuple[SequenceIdentity, str]]:
+                return [(SequenceIdentity(self.config.name, (key,)), key) for key in self.config.sequences or ()]
+
+            def raw_files(self, identity: SequenceIdentity, source: str) -> tuple[Path, ...]:
+                return (raw / f"{source}.tar",)
+
+            def download(self) -> None:
+                raise AssertionError("a streamed dataset never batches")
+
+            def convert(self, identity: SequenceIdentity, source: str, *, force: bool) -> Path:
+                raise AssertionError("convert_in_batch is replaced")
+
+            def default_blueprint(self) -> object:
+                raise NotImplementedError
+
+            def table_blueprint(self) -> object:
+                raise NotImplementedError
+
+        def fake_convert(narrowed: object, run_start: object, identity: SequenceIdentity, source: str, version: str) -> ConvertRecord:
+            converted.append(source)
+            bodies["/flaky.tar"] = body  # the server recovers
+            return ConvertRecord(identity.dataset, identity.recording_id, version, "2026-12-09T00:00:00+00:00", {}, 0.01, 1.0, {}, "test", False)
+
+        class InProcessPool(ThreadPoolExecutor):
+            def __init__(self, max_workers: int, **_: object) -> None:
+                super().__init__(max_workers=max_workers)
+
+        monkeypatch.setattr(tier_api, "ProcessPoolExecutor", InProcessPool)
+        monkeypatch.setattr(tier_api, "convert_in_batch", fake_convert)
+        monkeypatch.setattr(tier_api, "stream_order", lambda row_bytes: [key for key in ("flaky", "good", "gone") if key in row_bytes])
+        monkeypatch.setattr(tier_api, "raw_budget", lambda *_: 0)  # one row at a time: flaky fails before good starts
+        registered: list[tuple[str, ...] | None] = []
+
+        def fake_register(config: tier_api.register.Config) -> None:
+            steps.append("register blueprints" if config.blueprints else "register")
+            registered.append(config.dataset.sequences)
+
+        monkeypatch.setattr(tier_api.register, "main", fake_register)
+        monkeypatch.setattr(tier_api.preview, "main", lambda config: steps.append("preview"))
+
+        def run(sequences: tuple[str, ...]) -> None:
+            tier_api.main(tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", dataset=FakeConfig(sequences=sequences), tier="full", processes=1))
+
+        run(("flaky", "good", "gone"))
+        assert converted == ["good", "flaky"] and steps == ["register", "preview", "register blueprints"]
+        assert set(registered) == {("tum-vi__good", "tum-vi__flaky")}  # gone would match no layer file
+        warning: str = capsys.readouterr().out.split("WARNING")[-1]
+        assert "gone" in warning and "flaky" not in warning and "Rerun the same command" in warning
+
+        steps.clear()
+        with pytest.raises(SystemExit, match="gone"):
+            run(("gone",))
+        assert steps == []

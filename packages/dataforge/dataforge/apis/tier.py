@@ -132,8 +132,10 @@ class Overlap:
     """Seconds the download thread spent inside ``download()`` (its busy time, not its wall span)."""
     raw_bytes: int = 0
     """Listed raw bytes of the batches downloaded."""
-    failed: list[str] = field(default_factory=list)
-    """Batches and segments that failed, by key."""
+    failed: dict[str, str] = field(default_factory=dict)
+    """Rows, batches and segments that failed, by key, and why."""
+    converted: list[str] = field(default_factory=list)
+    """Recording ids of the segments converted (or converted already by an earlier run)."""
     held_s: float = 0.0
     """Seconds the streamed pool held a row back for the raw budget."""
 
@@ -221,7 +223,8 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     When the dataset declares its files (``remote_files``), every selected row streams through one hedged pool (``stream_order``,
     ``raw_budget``). Otherwise it downloads batch by batch via ``download()``.
 
-    One failed batch download or segment fails alone: it is printed and recorded, the rest go on. Both paths follow one
+    One failed batch download or segment fails alone: it is printed and recorded, the rest go on. A streamed row whose download
+    fails is fetched once more after the other rows, through the same hedged pool. Both paths follow one
     raw-cleanup rule: unlink each batch's raw files as soon as all its segments finish converting, and prune empty raw
     parent directories once after all downloads and workers finish so a running download never meets a pruned directory.
     """
@@ -263,12 +266,14 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                                 raise
                             except Exception as error:
                                 print(f"FAILED timing write for {record.recording_id}: {type(error).__name__}: {error}")
-                                overlap.failed.append(record.recording_id)
+                                overlap.failed[record.recording_id] = f"timing write: {type(error).__name__}: {error}"
                             else:
                                 done.append(record)
                                 if record.error is not None:
                                     print(f"FAILED {record.recording_id}: {record.error}")
-                                    overlap.failed.append(record.recording_id)
+                                    overlap.failed[record.recording_id] = f"convert: {record.error}"
+                                else:
+                                    overlap.converted.append(record.recording_id)
                     finally:
                         left[0] -= 1
                         if left[0] == 0:  # the batch's raw goes once all its segments are converted: a dataset narrowed to the
@@ -285,7 +290,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                     except Exception as error:
                         print(f"FAILED raw cleanup of {keys[:3]}{'...' if len(keys) > 3 else ''}: {type(error).__name__}: {error}")
                         with lock:
-                            overlap.failed.extend(keys)
+                            overlap.failed.update(dict.fromkeys(keys, f"raw cleanup: {type(error).__name__}: {error}"))
                     finally:
                         on_batch_done()
 
@@ -299,7 +304,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     def fail(key: str, error: Exception, what: str) -> None:
         print(f"FAILED {what} of {key}: {type(error).__name__}: {error}", flush=True)
         with lock:
-            overlap.failed.append(key)
+            overlap.failed[key] = f"{what}: {type(error).__name__}: {error}"
 
     def run_streamed(pool: ProcessPoolExecutor, plan: RemoteFiles) -> None:
         if not plan.rows:
@@ -311,9 +316,6 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
         dataset.raw_root.mkdir(parents=True, exist_ok=True)  # a dataset that fetches no shared file first has no raw root yet
         budget: RawBudget = RawBudget(raw_budget(row_bytes, segments, config.processes, shutil.disk_usage(dataset.raw_root).free))
         row_of: dict[Path, str] = {job.dest: key for key, jobs in plan.rows.items() for job in jobs}
-        left: dict[str, int] = {key: len(jobs) for key, jobs in plan.rows.items()}
-        failed: set[str] = set()
-        landed: dict[str, list[Path]] = {key: [] for key in plan.rows}
         report: FetchReport = FetchReport()
         started: float = perf_counter()
 
@@ -342,21 +344,26 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 if path.is_relative_to(dataset.raw_root):
                     path.unlink(missing_ok=True)
 
-        def failed_file(failure: FetchFailure) -> None:
-            key: str = row_of[failure.job.dest]
-            if key not in failed:
-                failed.add(key)
-                fail(key, failure.error, "download")
-                budget.release(key)
-                drop_raw(key, landed[key])
-
         print(f"stream order {order}, raw budget {budget.budget_bytes / 1e9:.1f} GB", flush=True)
         for key in order:
-            if not left[key]:
+            if not plan.rows[key]:  # a row with no file of its own lands at once
                 land(key)
-        try:
+
+        def fetch(keys: list[str]) -> dict[str, Exception]:
+            """One pass over ``keys``; returns the rows whose download failed, each with its first error."""
+            left: dict[str, int] = {key: len(plan.rows[key]) for key in keys}
+            landed: dict[str, list[Path]] = {key: [] for key in keys}
+            failed: dict[str, Exception] = {}
+
+            def failed_file(failure: FetchFailure) -> None:
+                key: str = row_of[failure.job.dest]
+                if key not in failed:
+                    failed[key] = failure.error
+                    budget.release(key)
+                    drop_raw(key, landed[key])
+
             for result in iter_verified_many(
-                [job for key in order for job in plan.rows[key]],
+                [job for key in keys for job in plan.rows[key]],
                 workers=plan.streams,
                 report=report,
                 largest_first=False,
@@ -372,8 +379,17 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 landed[key].append(result.job.dest)
                 budget.track(key, row_bytes[key])
                 left[key] -= 1
-                if not left[key] and key not in failed:
+                if not left[key]:
                     land(key)
+            return failed
+
+        try:
+            if failed := fetch(order):  # a failed row is fetched once more, after the other rows
+                for key, error in failed.items():
+                    print(f"download of {key} failed ({type(error).__name__}: {error}); trying it again after the other rows", flush=True)
+                failed = fetch([key for key in order if key in failed])
+            for key, error in failed.items():
+                fail(key, error, "download")
         finally:
             overlap.download_s += perf_counter() - started
             overlap.held_s = budget.held_s
@@ -396,7 +412,7 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
                 raise
             except Exception as error:
                 print(f"FAILED download of batch {keys[:3]}{'...' if len(keys) > 3 else ''}: {type(error).__name__}: {error}", flush=True)
-                overlap.failed.extend(keys)
+                overlap.failed.update(dict.fromkeys(keys, f"download: {type(error).__name__}: {error}"))
                 in_flight.release()
                 continue
             finally:
@@ -423,31 +439,44 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
 
 def main(config: Config) -> None:
     """download + convert overlapped → (``dataforge-soma-x`` for a dataset with GPU layers) → register → preview → register the
-    preview and publish the blueprints, stopping at the first failed step."""
+    preview and publish the blueprints, stopping at the first failed step.
+
+    Rows and segments that fail to download or convert do not stop the run: the steps after go on with what converted, and a
+    warning at the end names each failed one. Only a run where nothing converted stops before register.
+    """
     selected, rows = tiers.pick(config.dataset, config.tier, confirm=config.confirm_over_1tb)
     dataset: DataforgeDataset = selected.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
-    def ingest() -> None:
-        overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
-        rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
-        print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}, held back {overlap.held_s:.1f} s")
-        if overlap.failed:
-            raise SystemExit(f"{len(overlap.failed)} failed: {', '.join(overlap.failed)}")
+    started: float = perf_counter()
+    overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
+    rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
+    print(f"{config.tier} {selected.name} download busy {overlap.download_s:.1f} s{rate}, held back {overlap.held_s:.1f} s")
+    print(f"{config.tier} {selected.name} download + convert: {perf_counter() - started:.1f} s")
+    if not overlap.converted:
+        raise SystemExit(f"nothing converted; {len(overlap.failed)} failed: {', '.join(overlap.failed)}")
+    # An explicit selection narrows to the recording ids that converted (not with_sequences: its entries are row keys); a failed
+    # name would match no layer file in the steps after.
+    done: DataforgeDatasetConfig = config.dataset if config.dataset.sequences is None else replace(config.dataset, sequences=tuple(overlap.converted))
 
-    steps: list[tuple[str, Callable[[], object]]] = [("download + convert", ingest)]
+    steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
-        command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", selected.name, "--sequences", *(selected.sequences or ())]
-        steps.append(("dataforge-soma-x", lambda: subprocess.run(command, check=True)))
+        command: list[str] = ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", selected.name]
+        steps.append(("dataforge-soma-x", lambda: subprocess.run([*command, *(("--sequences", *done.sequences) if done.sequences else ())], check=True)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
-    layers = register.Config(dataset=config.dataset, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
+    layers = register.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
     steps += [
         ("register", lambda: register.main(layers)),
-        ("preview", lambda: preview.main(preview.Config(dataset=config.dataset, tier=config.tier, catalog_url=config.catalog_url))),
+        ("preview", lambda: preview.main(preview.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url))),
         ("register preview and blueprints", lambda: register.main(replace(layers, blueprints=True))),
     ]
     for name, run in steps:
         started: float = perf_counter()
         run()
         print(f"{config.tier} {selected.name} {name}: {perf_counter() - started:.1f} s")
+    if overlap.failed:
+        print(f"WARNING: {len(overlap.failed)} failed; the rest of {config.tier} {selected.name} is registered, previewed and has its blueprints:")
+        for key, why in overlap.failed.items():
+            print(f"  {key}: {why}")
+        print("Rerun the same command to retry them: segments converted already are skipped (every row's raw is downloaded again).")
 
