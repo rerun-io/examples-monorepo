@@ -1,0 +1,154 @@
+"""FORM-HOI episode reader on a synthetic episode directory shaped like the release (``docs/form-hoi.md``)."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def edex(order: list[str]) -> list[object]:
+    """An edex list whose camera k has translation x = k metres, in the given camera order."""
+    cameras: list[dict[str, object]] = []
+    for index, name in enumerate(order):
+        transform: list[list[float]] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+        if name != "front_stereo_camera_left":
+            transform[0][3] = float(index)
+        intrinsics: dict[str, object] = {
+            "distortion_model": "pinhole",
+            "distortion_params": [],
+            "focal": [850.0, 850.0],
+            "principal": [720.0, 530.0],
+            "resolution": [1536, 1152],
+            "projection": [[850.0, 0.0, 720.0, 0.0], [0.0, 850.0, 530.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            "rectification": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+        cameras.append({"intrinsics": intrinsics, "transform": transform})
+    paths: list[str] = [f"images/{name.rsplit('_', 1)[0]}/{name.rsplit('_', 1)[1]}/image_compressed/000000.png" for name in order]
+    return [{"version": "0.9", "frame_start": 0, "frame_end": 5, "cameras": cameras}, {"frame_metadata": "frame_metadata.jsonl", "sequence": paths}]
+
+
+RELEASE_ORDER: list[str] = [f"{view}_stereo_camera_{side}" for view in ("front", "back", "left", "right") for side in ("left", "right")]
+
+
+def make_episode(root: Path, *, frames: int = 5, order: list[str] = RELEASE_ORDER, segments: list[dict[str, object]] | None = None) -> Path:
+    """A release-shaped episode directory with empty stream files."""
+    episode: Path = root / "2026-04-07_13-27-49_big_fish_hook_rotate_01"
+    for sub in ("videos", "depth", "human_masks", "object_masks", "object_mesh"):
+        (episode / sub).mkdir(parents=True)
+    (episode / "hoi_metadata.yaml").write_text(
+        "action_desc: rotate the hook\ncalib_seq_name: calib\nobject:\n  id: big_fish_hook\n  prompt: a hook\nperson:\n  id: 003\n"
+        "record_datetime: 2026-04-07 20:27:50.578773+00:00\nrig: nova_hawk\nrig_name: sc_office_4exo_1\n"
+        f"session_id: {episode.name}\nframe_count: {frames}\ninteraction_trim:\n  reason: keep\n"
+    )
+    (episode / "edex").write_text(json.dumps(edex(order)))
+    poses: np.ndarray = np.tile(np.eye(4), (frames, 1, 1))
+    np.save(episode / "poses.npy", poses)
+    np.save(episode / "pose_valid_mask.npy", np.ones(frames, dtype=bool))
+    (episode / "failure_segments.json").write_text(json.dumps(segments or []))
+    plane: dict[str, object] = {
+        "plane": [0.0, -1.0, 0.0, 1.4],
+        "n_inliers": 1,
+        "n_candidates": 2,
+        "n_total_points": 3,
+        "foot_plane_dist_stats": dict.fromkeys(("mean", "std", "min", "max", "median"), 0.03),
+    }
+    (episode / "ground_plane.json").write_text(json.dumps(plane))
+    for name in ("soma_params.npz", "mhr_params_mv.pt", "mhr_mesh_mv.pt", "object_mesh/output_aligned.glb"):
+        (episode / name).write_bytes(b"")
+    for view in ("front", "back", "left", "right"):
+        camera: str = f"{view}_stereo_camera_left"
+        for name in (
+            f"videos/{camera}.mp4",
+            f"depth/{camera}.ffv1.abc.mkv",
+            f"depth/{camera}.h5",
+            f"human_masks/{camera}.h5",
+            f"object_masks/{camera}.h5",
+        ):
+            (episode / name).write_bytes(b"")
+    return episode
+
+
+def segment(start: int, end: int) -> dict[str, object]:
+    return {
+        "id": "s",
+        "failure_category": "Chamfer distance",
+        "reason": "r",
+        "start_frame": start,
+        "end_frame": end,
+        "source_start_frame": start,
+        "source_end_frame": end,
+    }
+
+
+def test_views_are_found_by_name_not_position(tmp_path: Path) -> None:
+    """Catches taking edex cameras 0/2/4/6 by position: a reordered edex must still give each view its own transform."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    order: list[str] = [RELEASE_ORDER[i] for i in (0, 7, 6, 5, 4, 3, 2, 1)]
+    episode = read_episode(make_episode(tmp_path, order=order))
+    assert [(camera.view, camera.edex_index) for camera in episode.cameras] == [("front", 0), ("back", 6), ("left", 4), ("right", 2)]
+    assert episode.cameras[1].world_T_cam[0, 3] == 6.0
+
+
+def test_person_id_stays_zero_padded(tmp_path: Path) -> None:
+    """Catches YAML reading an unquoted ``id: 003`` as YAML 1.1 octal 3, which would drop the release's zero-padded person id."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    assert read_episode(make_episode(tmp_path)).metadata.person.id == "003"
+
+
+def test_depth_intrinsics_halve_on_pixel_centres(tmp_path: Path) -> None:
+    """Catches scaling the principal point as cx / 2, which shifts the half-resolution depth grid by a quarter pixel."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    K = read_episode(make_episode(tmp_path)).cameras[0].depth_K
+    np.testing.assert_allclose(K, [[425.0, 0.0, 359.75], [0.0, 425.0, 264.75], [0.0, 0.0, 1.0]])
+
+
+def test_failure_mask_is_half_open(tmp_path: Path) -> None:
+    """Catches flagging ``end_frame`` itself: the release's failure intervals are half-open."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    episode = read_episode(make_episode(tmp_path, segments=[segment(1, 3)]))
+    assert episode.failure_mask().tolist() == [False, True, True, False, False]
+
+
+def test_frame_count_disagreement_is_refused(tmp_path: Path) -> None:
+    """Catches a pose table shorter than ``frame_count`` being logged against the wrong frames."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    root: Path = make_episode(tmp_path)
+    np.save(root / "poses.npy", np.tile(np.eye(4), (4, 1, 1)))
+    with pytest.raises(ValueError, match="frame_count=5"):
+        read_episode(root)
+
+
+def test_failure_segment_past_the_end_is_refused(tmp_path: Path) -> None:
+    """Catches a failure interval beyond the episode, which would flag frames that do not exist."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    with pytest.raises(ValueError, match="after frame_count"):
+        read_episode(make_episode(tmp_path, segments=[segment(3, 9)]))
+
+
+def test_missing_stream_is_named(tmp_path: Path) -> None:
+    """Catches a half-extracted tar passing validation and failing later inside a layer writer."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    root: Path = make_episode(tmp_path)
+    (root / "object_masks" / "left_stereo_camera_left.h5").unlink()
+    with pytest.raises(FileNotFoundError, match="object_masks/left_stereo_camera_left.h5"):
+        read_episode(root)
+
+
+def test_front_camera_must_be_the_world(tmp_path: Path) -> None:
+    """Catches an edex whose front camera is not the identity: the body models' world is camera 0's frame."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    root: Path = make_episode(tmp_path)
+    document = json.loads((root / "edex").read_text())
+    document[0]["cameras"][0]["transform"][0][3] = 0.5
+    (root / "edex").write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="not the world frame"):
+        read_episode(root)
