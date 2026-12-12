@@ -7,7 +7,7 @@ import pytest
 
 
 def test_floor_on_z0_is_mammas_square() -> None:
-    """Catches the shared helper drifting from mamma's floor (its twin before the move): centred on the camera XY centroid
+    """Catches the helper drifting from mamma's floor (its twin in mamma.viz.stream_logger, to merge into this): centred on the camera XY centroid
     at z = 0, half size = the largest |dx| or |dy| + 2 m, corners (-,-), (+,-), (+,+), (-,+)."""
     from simplecv.rerun_log_utils import floor_quad
 
