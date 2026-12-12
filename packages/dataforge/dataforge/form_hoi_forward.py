@@ -9,7 +9,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from huggingface_hub import snapshot_download
 from jaxtyping import Float32
 from numpy import ndarray
 from soma.body import SOMALayer, SOMAPoseOutput
@@ -21,7 +20,7 @@ from dataforge.datasets.form_hoi_body import (
     SomaParams,
     world_from_model,
 )
-from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
+from dataforge.soma_x import soma_x_snapshot
 
 SOMA_X_FILES: tuple[str, ...] = (
     "SOMA_neutral.npz",
@@ -38,9 +37,7 @@ FORWARD_FRAMES: int = 256
 
 def soma_x_assets(assets: Path | None) -> Path:
     """``assets``, or the pinned SOMA-X snapshot in the Hugging Face cache."""
-    if assets is not None:
-        return assets
-    return Path(snapshot_download(repo_id=SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES)))
+    return assets if assets is not None else soma_x_snapshot(list(SOMA_X_FILES))
 
 
 @dataclass(frozen=True, slots=True)

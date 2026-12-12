@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import simplecv
 import somafit
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 from somafit import Device, HandTables, Side
 from somafit.tables import TABLES_FILENAME, TABLES_REPO_ID, TABLES_REVISION
@@ -50,11 +50,7 @@ def soma_tables() -> Path:
 
 def soma_assets() -> Path:
     """The pinned raw SOMA-X model directory (used only by ``dataforge-soma-x-bench`` and upstream oracle tests)."""
-    pinned: dict[str, object] = {"repo_id": soma_x.SOMA_X_REPO_ID, "revision": soma_x.SOMA_X_REVISION, "allow_patterns": list(SOMA_X_FILES)}
-    try:
-        return Path(snapshot_download(**pinned, local_files_only=True))  # type: ignore[arg-type]
-    except LocalEntryNotFoundError:
-        return Path(snapshot_download(**pinned))  # type: ignore[arg-type]
+    return soma_x.soma_x_snapshot(list(SOMA_X_FILES))
 
 
 class HandFitter(somafit.HandFitter):

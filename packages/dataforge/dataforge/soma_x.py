@@ -19,12 +19,15 @@ produces parameters.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 from socket import gethostname
 from typing import Literal
 
 import numpy as np
 import pyarrow as pa
 import rerun as rr
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
 from jaxtyping import Bool, Float32, Int64, UInt32
 from numpy import ndarray
 
@@ -62,6 +65,14 @@ JOINT_CLASS: int = 0
 MESH_ROWS: int = 256
 """Mesh rows per chunk: ~0.4 MB of XLO vertices, so the viewer streams a segment in small pieces."""
 ROTATION_ENCODING: str = "axis-angle, absolute local joint rotations (SOMA-X pose input), one row per joint"
+
+
+def soma_x_snapshot(allow_patterns: list[str]) -> Path:
+    """The pinned SOMA-X files matching ``allow_patterns``: from the Hugging Face cache, downloaded only on a miss."""
+    try:
+        return Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=allow_patterns, local_files_only=True))
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=allow_patterns))
 
 
 def soma_x_path(side: str) -> str:
