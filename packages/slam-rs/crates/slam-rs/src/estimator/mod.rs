@@ -41,8 +41,8 @@ mod triangulation;
 
 pub use snapshot::{SnapshotLandmark, VelBias, WindowSnapshot, WindowState};
 pub use stamp::{
-    ImageSlot, ImageSlots, KeyframeImages, KeyframeStamp, Keypoints, MapStamp, MargStamp,
-    StampLandmark,
+    ImageSlot, ImageSlots, KeyframeImageRef, KeyframeImages, KeyframeStamp, Keypoints, MapStamp,
+    MargStamp, StampLandmark,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

@@ -6748,6 +6748,7 @@ dependencies = [
  "kornia-staging-imgproc",
  "kornia-staging-sensors",
  "kornia-staging-slam",
+ "libc",
  "log",
  "nalgebra",
  "proptest",

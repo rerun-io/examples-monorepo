@@ -290,7 +290,7 @@ fn scene_with(setup: Setup) -> Scene {
     let calib = calibration(cameras);
     let mut rng = Rng::new(7 + cameras as u64);
     let views: Vec<View> = (0..cameras).map(|_| view(&mut rng)).collect();
-    let images = KeyframeImages(Arc::new(views.iter().map(|v| v.image.clone()).collect()));
+    let images = KeyframeImages::dense(Arc::new(views.iter().map(|v| v.image.clone()).collect()));
     let config = VioConfig {
         backend_loop_closing: loops,
         ..VioConfig::default()
@@ -1147,12 +1147,34 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     let keypoints = s.backend.map().keyframe(C).unwrap().keypoints.clone();
     let loops = s.backend.loops.as_mut().unwrap();
     let images = loops.images.remove(&C).unwrap();
-    loops.index(C, &keypoints, &images);
+    let (_, box_sums) = loops.index(C, &keypoints, &images);
     let validate = |backend: &mut MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
-        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images);
+        let ours = &loops.descriptors[&C];
+        let mut query = LoopQuery::new(C, ours, &keypoints, &images, &box_sums);
         let initial = loops.initial_matches(&query, A).unwrap();
-        backend.validate(&mut query, A, initial).unwrap()
+        let island: Vec<FrameId> = std::iter::once(A)
+            .chain(backend.graph.top_covisible(A, loops.config.island_size))
+            .collect();
+        let matching = loops.matching();
+        for &kf in &island {
+            if let Some(described) = loops.descriptors.get(&kf) {
+                let sets: Vec<DescriptorSet> = described
+                    .iter()
+                    .enumerate()
+                    .map(|(cam, by_id)| {
+                        let ids = backend.map.landmarks_in_image(TimeCamId::new(kf, cam));
+                        DescriptorSet::from_ordered(
+                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
+                        )
+                    })
+                    .collect();
+                query
+                    .island_matches
+                    .insert(kf, match_cameras(ours, &sets, matching));
+            }
+        }
+        backend.validate_readonly(&query, A, initial, &island).0.unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();
@@ -1214,7 +1236,7 @@ fn a_candidate_that_failed_after_its_reprojection_pass_leaves_the_next_one_as_it
 fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_them() {
     // Realtime, behind: only the newest `cap` stamps keep their images.
     let image = || {
-        KeyframeImages(Arc::new(vec![
+        KeyframeImages::dense(Arc::new(vec![
             Image::from_size_val([4, 4].into(), 0u16).unwrap(),
         ]))
     };

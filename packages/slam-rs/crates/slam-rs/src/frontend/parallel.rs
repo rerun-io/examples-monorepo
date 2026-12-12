@@ -43,7 +43,10 @@ impl WorkPool {
             None
         } else {
             Some(Arc::new(
-                ThreadPoolBuilder::new().num_threads(threads).build()?,
+                ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .start_handler(|_| crate::sched::tune_worker_thread())
+                    .build()?,
             ))
         };
         Ok(Self { threads, pool })

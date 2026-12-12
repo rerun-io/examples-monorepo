@@ -167,6 +167,9 @@ impl std::fmt::Display for NoGpuFeature {
 fn device_probe() -> Result<(), ProbeError> {
     #[cfg(feature = "gpu-wgpu")]
     {
+        // Pin the main thread to big A76 cores before Vulkan initialization so libmali's
+        // internal driver threads inherit the big-core mask instead of landing on A55 cores.
+        crate::sched::tune_worker_thread();
         kornia_staging_gpu::runtime::default_capabilities().map(|_| ())
     }
     #[cfg(not(feature = "gpu-wgpu"))]

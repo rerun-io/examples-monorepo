@@ -44,6 +44,7 @@ pub mod linearize;
 pub mod marg;
 pub mod pyramid;
 pub mod replay;
+pub(crate) mod sched;
 pub mod types;
 
 /// Version of the core, as declared in `crates/slam-rs/Cargo.toml`.

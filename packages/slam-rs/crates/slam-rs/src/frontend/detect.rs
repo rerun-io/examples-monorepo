@@ -39,4 +39,22 @@ pub trait FrameCornerScan: CornerScan<Error: Into<FrontendError>> {
 
 impl FrameCornerScan for kornia_staging_imgproc::features::CpuCornerScan {
     fn fork_frame(&self) -> Option<Box<Self>> { Some(Box::new(self.fresh())) }
+    fn select_frame(
+        &mut self,
+        camera: usize,
+        image: FrameImage<'_>,
+        select: &CellSelect,
+        eligibility: Option<(&Occupancy<'_>, &[bool])>,
+        out: &mut Vec<Option<FastCorner>>,
+    ) -> Result<SelectionStatus, FrontendError> {
+        if let Some((bytes, width, height)) = image.as_u8_slice() {
+            return self
+                .select_cells_u8(bytes, width, height, select, eligibility, out)
+                .map_err(Into::into);
+        }
+        image
+            .with_dense(|image| self.select_cells(camera, image, select, eligibility, out))
+            .map_err(FrontendError::Image)?
+            .map_err(Into::into)
+    }
 }
