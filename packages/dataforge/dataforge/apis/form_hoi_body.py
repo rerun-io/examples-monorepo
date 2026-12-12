@@ -26,6 +26,7 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 from dataforge import form_hoi_alignment as align
 from dataforge import paths, writing
 from dataforge.datasets.base import RUN_ENVIRONMENT
+from dataforge.datasets.form_hoi import FormHoiConfig
 from dataforge.datasets.form_hoi_body import (
     MHR_LAYER,
     MHR_LOD,
@@ -271,19 +272,19 @@ def timed_forward(build: Callable[[], BodyTrack], device: str) -> tuple[BodyTrac
 
 
 def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets: dict[BodyModel, Path], assets: Path) -> None:
-    """Pose, measure and write one episode's two layers."""
+    """Pose, measure and write the layers in ``targets`` (the pending ones) of one episode; alignment needs both models."""
     identity: SequenceIdentity = SequenceIdentity(DATASET, (episode.sequence_id,))
     started: float = time.perf_counter()
-    soma, soma_s, soma_mb = timed_forward(lambda: soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device), config.device)
-    mhr, mhr_s, mhr_mb = timed_forward(
-        lambda: mhr_track(
+    forwards: dict[BodyModel, Callable[[], BodyTrack]] = {
+        "soma": lambda: soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device),
+        "mhr": lambda: mhr_track(
             read_mhr_params(episode.mhr_params_path), assets=assets, lod=config.mhr_lod, device=config.device, joint_names=MHR70_NAMES, links=MHR70_LINKS
         ),
-        config.device,
-    )
-    tracks: dict[BodyModel, BodyTrack] = {"soma": soma, "mhr": mhr}
+    }
+    timed: dict[BodyModel, tuple[BodyTrack, float, float]] = {model: timed_forward(forwards[model], config.device) for model in targets}
+    tracks: dict[BodyModel, BodyTrack] = {model: track for model, (track, _, _) in timed.items()}
     measured: float = time.perf_counter()
-    alignment: Alignment | None = measure(episode, tracks, config.alignment_stride) if config.alignment_stride > 0 else None
+    alignment: Alignment | None = measure(episode, tracks, config.alignment_stride) if config.alignment_stride > 0 and len(tracks) == 2 else None
     measure_s: float = time.perf_counter() - measured
     for model, track in tracks.items():
         targets[model].parent.mkdir(parents=True, exist_ok=True)
@@ -294,26 +295,27 @@ def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets
     total_s: float = time.perf_counter() - started
     if alignment is not None:
         print_table(identity, alignment)
-    for model, seconds, peak in (("soma", soma_s, soma_mb), ("mhr", mhr_s, mhr_mb)):
+    for model, (_, seconds, peak) in timed.items():
         size: int = targets[model].stat().st_size
         print(f"    {model:4s} layer {size / 1e6:.1f} MB = {size / episode.count / 1e3:.1f} KB/frame; forward {seconds:.2f} s, peak GPU {peak:.0f} MB")
     print(f"    alignment {f'{measure_s:.1f} s' if alignment is not None else 'not measured'}; segment total {total_s:.1f} s for {episode.count} frames")
 
 
 def main(config: Config) -> None:
-    """Write both layers of every selected episode that has none yet (or a new version of each with ``force``)."""
+    """Write the missing body layers of every selected episode (or a new version of each with ``force``), one layer at a time:
+    an existing layer is never rewritten in place, so a registered file keeps its bytes."""
     if config.alignment_stride < 0:
         raise ValueError(f"alignment_stride must be 0 (not measured) or positive, got {config.alignment_stride}")
-    sequences: list[str] = list(config.sequences) if config.sequences is not None else sorted(d.name for d in config.episodes_root.iterdir() if d.is_dir())
+    episodes: list[tuple[SequenceIdentity, Path]] = FormHoiConfig(sequences=config.sequences, root=config.episodes_root).setup().selected()
     assets: Path = soma_x_assets(config.assets)
     run: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
-    print(f"dataforge-form-hoi-body: {len(sequences)} episode(s) under {config.episodes_root} -> {config.output_root}")
-    for sequence in sequences:
-        identity: SequenceIdentity = SequenceIdentity(DATASET, (sequence,))
+    print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {config.episodes_root} -> {config.output_root}")
+    for identity, source in episodes:
         targets: dict[BodyModel, Path] = {
             model: paths.write_target(paths.rrd_path(config.output_root, layer=layer, identity=identity), force=config.force) for model, layer in LAYERS.items()
         }
-        if all(target.is_file() for target in targets.values()):
+        pending: dict[BodyModel, Path] = {model: target for model, target in targets.items() if not writing.should_skip(target, force=config.force)}
+        if not pending:
             print(f"  {identity.recording_id}: both layers exist, skipped")
             continue
-        write_layers(config, run, read_episode(config.episodes_root / sequence), targets, assets)
+        write_layers(config, run, read_episode(source), pending, assets)

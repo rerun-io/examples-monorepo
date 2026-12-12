@@ -11,9 +11,10 @@ import pytest
 import rerun as rr
 import torch
 from conftest import column_rows, read_back, recording_properties
+from test_form_hoi_source import make_episode
 
 if TYPE_CHECKING:
-    from dataforge.datasets.form_hoi_body import BodyTrack
+    from dataforge.datasets.form_hoi_body import BodyModel, BodyTrack
 
 PROBE: Path = Path(os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01"))
 """An extracted FORM-HOI episode for the integration test."""
@@ -109,14 +110,14 @@ def test_mhr_params_refuse_a_row_count_mismatch(tmp_path: Path) -> None:
         read_mhr_params(mhr_pt(tmp_path / "mhr_params_mv.pt", 5, keypoint_frames=4))
 
 
-def tetra_track(frames: int) -> BodyTrack:
+def tetra_track(frames: int, model: BodyModel = "mhr") -> BodyTrack:
     """A tetrahedron body moving along x, two joints."""
     from dataforge.datasets.form_hoi_body import BodyTrack
 
     base: np.ndarray = np.array([[0, 0, 3], [0.1, 0, 3], [0, 0.1, 3], [0, 0, 3.1]], dtype=np.float32)
     vertices: np.ndarray = np.stack([base + np.array([0.01 * i, 0, 0], dtype=np.float32) for i in range(frames)])
     return BodyTrack(
-        model="mhr",
+        model=model,
         lod="lod1",
         faces=np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], dtype=np.uint32),
         vertices=vertices,
@@ -270,3 +271,52 @@ def test_unmeasured_alignment_writes_no_numbers() -> None:
 
     fields = layer_fields(tetra_track(3), None, 0)
     assert fields == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
+
+
+def run_body_step(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
+    """``dataforge-form-hoi-body`` over ``root`` with stand-in forwards (5-frame tetrahedra); returns the models posed."""
+    from dataforge.apis import form_hoi_body as step
+
+    posed: list[str] = []
+
+    def fake(model: BodyModel) -> object:
+        def forward(_params: object, **_options: object) -> BodyTrack:
+            posed.append(model)
+            return tetra_track(5, model)
+
+        return forward
+
+    monkeypatch.setattr(step, "soma_x_assets", lambda assets: root)
+    monkeypatch.setattr(step, "read_soma_params", lambda path: None)
+    monkeypatch.setattr(step, "read_mhr_params", lambda path: None)
+    monkeypatch.setattr(step, "soma_track", fake("soma"))
+    monkeypatch.setattr(step, "mhr_track", fake("mhr"))
+    step.main(step.Config(episodes_root=root, output_root=output, device="cpu", alignment_stride=0, **overrides))  # pyrefly: ignore[bad-argument-type]
+    return posed
+
+
+def test_body_step_lists_episodes_not_download_leftovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the step listing every directory under the raw root: the download leaves ``manifest/``, ``data/`` and
+    ``.cache/`` beside the episodes, and ``.cache`` sorted first and stopped the run before any episode."""
+    episode: Path = make_episode(tmp_path / "raw")
+    for leftover in ("manifest", "data", ".cache/huggingface"):
+        (tmp_path / "raw" / leftover).mkdir(parents=True)
+    (tmp_path / "raw" / "manifest" / "archives.parquet").write_bytes(b"")
+    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == ["soma", "mhr"]
+    assert sorted(path.relative_to(tmp_path / "rrd").as_posix() for path in (tmp_path / "rrd").rglob("*.rrd")) == [
+        f"mhr/form-hoi__{episode.name}.rrd",
+        f"soma/form-hoi__{episode.name}.rrd",
+    ]
+
+
+def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a half-written pair rewritten in place: with ``soma`` written and ``mhr`` missing (a run that died between
+    them), the re-run renamed a new ``soma`` over the existing file, which a catalog server may hold open."""
+    episode: Path = make_episode(tmp_path / "raw")
+    soma: Path = tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd"
+    soma.parent.mkdir(parents=True)
+    soma.write_bytes(b"registered")
+    inode: int = soma.stat().st_ino
+    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == ["mhr"]
+    assert soma.read_bytes() == b"registered" and soma.stat().st_ino == inode
+    assert (tmp_path / "rrd" / "mhr" / f"form-hoi__{episode.name}.rrd").is_file()
