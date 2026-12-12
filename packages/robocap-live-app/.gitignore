@@ -1,0 +1,5 @@
+bin/
+ios/build/
+ios/*.xcodeproj/
+ios/Signing.local.xcconfig
+ios/Resources/viewer/npm/

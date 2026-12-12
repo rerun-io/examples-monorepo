@@ -1,0 +1,39 @@
+name: RoboCapLive
+options:
+  bundleIdPrefix: com.emve
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  RoboCapLive:
+    type: application
+    platform: iOS
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    sources:
+      - path: Sources
+      - path: Resources/viewer
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: RoboCapLive
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        SWIFT_STRICT_CONCURRENCY: minimal
+schemes:
+  RoboCapLive:
+    build:
+      targets:
+        RoboCapLive: all
+    run:
+      config: Release
