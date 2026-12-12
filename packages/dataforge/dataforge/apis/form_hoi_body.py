@@ -288,7 +288,7 @@ def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets
     for model, track in tracks.items():
         targets[model].parent.mkdir(parents=True, exist_ok=True)
         with writing.atomic_recording(targets[model], recording_id=identity.recording_id, send_properties=False) as recording:
-            log_body(recording, track, times_ns=episode.times_ns, frame_indices=episode.frame_indices, valid=episode.pose_valid)
+            log_body(recording, track, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
             recording.send_property(LAYERS[model], rr.AnyValues(**layer_fields(track, alignment, config.alignment_stride)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
             write_run_record(recording, run.finish(LAYERS[model], identity.recording_id))
     total_s: float = time.perf_counter() - started

@@ -129,27 +129,30 @@ def tetra_track(frames: int) -> BodyTrack:
     )
 
 
-def test_layer_keeps_every_frame_and_clears_invalid_ones(tmp_path: Path) -> None:
-    """Catches frames dropped or shifted by one (rows must stay on their own frame index) and invalid poses still drawn."""
+def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
+    """Catches the body hidden by the object's ``pose_valid`` mask (an object-tracker failure is not a missing body:
+    the release ships a valid body row on those frames), and frames dropped or shifted by one."""
     from dataforge import schema
     from dataforge.datasets.form_hoi_body import joints_path, log_body, mesh_path
 
     frames: int = 5
-    valid: np.ndarray = np.array([True, True, False, True, True])
     target: Path = tmp_path / "mhr.rrd"
     with rr.RecordingStream("test", recording_id="r") as recording:
         recording.save(target)
-        log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64), valid=valid)
+        log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64))
     store = read_back(target)
     positions = column_rows(store, f"{mesh_path('mhr')}:Mesh3D:vertex_positions")
     drawn: dict[int, list[list[float]]] = {
         row[schema.TIMELINE].value: row[f"{mesh_path('mhr')}:Mesh3D:vertex_positions"] for row in positions.to_pylist()
     }
-    assert [time for time, vertices in drawn.items() if vertices] == [0, 33_333_333, 99_999_999, 133_333_332]
-    assert drawn[66_666_666] == []  # the Clear hides the invalid frame's mesh
-    assert [drawn[time][0][0] for time in (0, 33_333_333, 99_999_999, 133_333_332)] == pytest.approx([0.0, 0.01, 0.03, 0.04])
+    times: list[int] = [0, 33_333_333, 66_666_666, 99_999_999, 133_333_332]
+    assert [time for time, vertices in drawn.items() if vertices] == times
+    assert [drawn[time][0][0] for time in times] == pytest.approx([0.0, 0.01, 0.02, 0.03, 0.04])
+    table = store.reader(index=schema.TIMELINE).to_arrow_table()
+    clear: str = f"{mesh_path('mhr')}:Clear:is_recursive"
+    assert clear not in table.column_names or table.column(clear).null_count == len(table)  # no frame cleared
     joints = column_rows(store, f"{joints_path('mhr')}:Points3D:positions")
-    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist() if row] == [2, 2, 2, 2]
+    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist()] == [2] * frames
 
 
 def test_layer_property_round_trip(tmp_path: Path) -> None:

@@ -3,8 +3,10 @@
 FORM-HOI ships every frame's body twice: SOMA parameters (``soma_params.npz``, SOMA on MHR's identity) and MHR parameters
 (``mhr_params_mv.pt``, SAM 3D Body's field names). Each becomes its own layer under ``schema.body_path(<model>)``:
 
-- ``mesh``: the posed surface in the world frame of the calibration. The triangle list and albedo are static; each row
-  holds the vertices, or a ``Clear`` where ``pose_valid_mask.npy`` marks the pose invalid (``meshes.log_mesh_frames``).
+- ``mesh``: the posed surface in the world frame of the calibration. The triangle list and albedo are static; every
+  frame holds its vertices. ``pose_valid_mask.npy`` is the object pose's mask and does not hide the body: the release
+  ships a body row on every frame, and on the object's invalid frames those rows are as finite, continuous and
+  mask-aligned as on the others.
 - ``joints``: the model's joints (SOMA's 77, MHR's 70 SAM 3D Body keypoints) with an ``AnnotationContext`` on the body
   root that links them.
 - ``params``: what generates the mesh, as the source ships it: the identity statically, the per-frame pose parameters on
@@ -29,7 +31,7 @@ import numpy as np
 import pyarrow as pa
 import rerun as rr
 import torch
-from jaxtyping import Bool, Float32, Int64, UInt32
+from jaxtyping import Float32, Int64, UInt32
 from numpy import ndarray
 from serde import serde
 
@@ -230,11 +232,11 @@ def params_path(model: BodyModel) -> str:
 
 
 def log_body(
-    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], valid: Bool[ndarray, "t"]
+    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]
 ) -> None:
     """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``)."""
-    if not len(times_ns) == len(frame_indices) == len(valid) == len(track.vertices):
-        raise ValueError(f"{len(times_ns)} times, {len(frame_indices)} frame indices, {len(valid)} flags for {len(track.vertices)} rows")
+    if not len(times_ns) == len(frame_indices) == len(track.vertices):
+        raise ValueError(f"{len(times_ns)} times and {len(frame_indices)} frame indices for {len(track.vertices)} rows")
     model: BodyModel = track.model
     meshes.log_mesh_topology(recording, mesh_path(model), topology=track.faces, albedo_factor=MESH_ALBEDO[model])
     rr.log(
@@ -278,26 +280,22 @@ def log_body(
         static=True,
         recording=recording,
     )
-    trusted: list[bool] = valid.tolist()
-    before: Int64[ndarray, "t"] = np.cumsum(valid) - valid  # valid rows ahead of each row
-    kept: Float32[ndarray, "k v 3"] = track.vertices[valid]
-    for start in range(0, len(trusted), MESH_ROWS):
-        rows: list[bool] = trusted[start : start + MESH_ROWS]
-        first: int = int(before[start])
+    for start in range(0, len(times_ns), MESH_ROWS):
+        rows: slice = slice(start, start + MESH_ROWS)
         meshes.log_mesh_frames(
             recording,
             mesh_path(model),
-            times_ns=times_ns[start : start + MESH_ROWS],
-            frame_indices=frame_indices[start : start + MESH_ROWS],
-            vertices=kept[first : first + sum(rows)],
-            trusted=rows,
+            times_ns=times_ns[rows],
+            frame_indices=frame_indices[rows],
+            vertices=track.vertices[rows],
+            trusted=[True] * len(times_ns[rows]),
         )
     indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
     joint_count: int = len(track.joint_names)
     rr.send_columns(
         joints_path(model),
         indexes=indexes,
-        columns=rr.Points3D.columns(positions=track.joints[valid].reshape(-1, 3)).partition([joint_count if ok else 0 for ok in trusted]),
+        columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
         recording=recording,
     )
     rr.send_columns(
