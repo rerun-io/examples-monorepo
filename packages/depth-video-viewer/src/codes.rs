@@ -20,12 +20,9 @@ impl DepthMapping {
         use_log: bool,
     ) -> Result<Self, String> {
         let offset = shift.unwrap_or_default();
-        if !(0.0 <= depth_min
-            && depth_min < depth_max
-            && depth_max.is_finite()
-            && offset.is_finite())
-            || (use_log && (depth_min + offset <= 0.0 || !(depth_max + offset).is_finite()))
-        {
+        let valid = 0.0 <= depth_min && depth_min < depth_max && depth_max.is_finite();
+        let log_valid = depth_min + offset > 0.0 && (depth_max + offset).is_finite();
+        if !valid || !offset.is_finite() || (use_log && !log_valid) {
             return Err(format!(
                 "invalid depth range {depth_min}..{depth_max} with shift {shift:?}"
             ));
@@ -47,16 +44,12 @@ impl DepthMapping {
         let last = (1_usize << bits) - 1;
         let offset = self.shift.unwrap_or_default();
         let transform = |d: f64| if self.use_log { (d + offset).ln() } else { d };
+        let inverse = |v: f64| if self.use_log { v.exp() - offset } else { v };
         let lo = transform(self.depth_min);
         let step = (transform(self.depth_max) - lo) / (last - first) as f64;
         let mut table = vec![0.0; last + 1];
         for (i, depth) in table[first..].iter_mut().enumerate() {
-            let value = lo + i as f64 * step;
-            *depth = if self.use_log {
-                value.exp() - offset
-            } else {
-                value
-            } as f32;
+            *depth = inverse(lo + i as f64 * step) as f32;
         }
         table[first] = self.depth_min as f32;
         table[last] = self.depth_max as f32;
@@ -65,16 +58,11 @@ impl DepthMapping {
 
     pub fn to_metres(self, frame: &LumaFrame) -> Result<Blob, String> {
         let table = self.metres_per_code(frame.bit_depth)?;
-        let mut metres = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
-        if frame.bit_depth == 8 {
-            for &code in frame.data.iter() {
-                metres.extend_from_slice(&table[usize::from(code)].to_le_bytes());
-            }
-        } else {
-            for &bytes in frame.data.as_chunks::<2>().0 {
-                let code = usize::from(u16::from_le_bytes(bytes));
-                metres.extend_from_slice(&table[code].to_le_bytes());
-            }
+        let width = if frame.bit_depth == 8 { 1 } else { 2 };
+        let mut metres = Vec::with_capacity(frame.data.len() / width * 4);
+        for bytes in frame.data.chunks_exact(width) {
+            let code = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or(0)]);
+            metres.extend_from_slice(&table[usize::from(code)].to_le_bytes());
         }
         Ok(metres.into())
     }

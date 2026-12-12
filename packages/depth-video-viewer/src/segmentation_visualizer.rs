@@ -1,38 +1,27 @@
-use std::collections::HashMap;
-use std::io::Cursor;
-
+use crate::decoder::LumaFrame;
+use crate::segmentation_archetype::Mask;
+use crate::stream_cache::{Shown, StreamCache};
 use anyhow::{Context as _, ensure};
-use re_renderer::renderer::{RectangleOptions, TextureFilterMag, TextureFilterMin, TexturedRect};
 use re_sdk_types::{
-    RowId, View as _,
+    RowId,
     archetypes::SegmentationImage,
-    blueprint::views::{Spatial2DView, Spatial3DView},
     components::{Blob, DrawOrder, MediaType, Opacity, VideoCodec},
-    datatypes::ChannelDatatype,
-    encodings::ImageFormat,
+    encodings::{ChannelDatatype, ImageFormat},
     image::ImageKind,
-};
-use re_view_spatial::{
-    EntityDepthOffsets, PickableRectSourceData, PickableTexturedRect, SpaceKind,
-    SpatialViewVisualizerData, TransformTreeContext,
 };
 use re_viewer::external::{
     re_chunk_store::ChunkStoreEvent,
     re_entity_db::EntityDb,
     re_log_types::{EntityPath, TimeInt, TimelineName},
-    re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
+    re_sdk_types, re_view,
+    re_view_spatial::EntityDepthOffsets,
+    re_viewer_context,
 };
 use re_viewer_context::{
-    Annotations, IdentifiedViewSystem, ImageInfo, ImageStats, ViewContext, ViewContextCollection,
-    ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator,
-    ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem,
-    gpu_bridge, typed_fallback_for,
+    ImageInfo, ImageStats, StoredBlobCacheKey, ViewSystemRegistrator, VisualizerExecutionOutput,
+    typed_fallback_for,
 };
-
-use crate::decoder::LumaFrame;
-use crate::segmentation_archetype::Mask;
-use crate::stream_cache::{Shown, StreamCache};
-use re_viewer_context::StoredBlobCacheKey;
+use std::{collections::HashMap, io::Cursor};
 
 pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Mask::Png.component("media_type"), |_| {
@@ -49,203 +38,14 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     }
 }
 
-#[derive(Default)]
-pub struct EncodedSegmentationImageVisualizer;
-
-impl IdentifiedViewSystem for EncodedSegmentationImageVisualizer {
-    fn identifier() -> ViewSystemIdentifier {
-        Mask::Png.name().short_name().into()
-    }
-}
-
-impl VisualizerSystem for EncodedSegmentationImageVisualizer {
-    fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
-        Some(Spatial2DView::identifier())
-    }
-
-    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
-        let fields = Mask::Png.descriptors();
-        VisualizerQueryInfo::single_required_component::<Blob>(&fields[0], &fields)
-    }
-
-    fn execute(
-        &self,
-        ctx: &ViewContext<'_>,
-        query: &ViewQuery<'_>,
-        systems: &ViewContextCollection,
-    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-        execute(Mask::Png, ctx, query, systems)
-    }
-}
-
-#[derive(Default)]
-pub struct SegmentationVideoStreamVisualizer;
-
-impl IdentifiedViewSystem for SegmentationVideoStreamVisualizer {
-    fn identifier() -> ViewSystemIdentifier {
-        Mask::Video.name().short_name().into()
-    }
-}
-
-impl VisualizerSystem for SegmentationVideoStreamVisualizer {
-    fn affinity(&self) -> Option<re_sdk_types::ViewClassIdentifier> {
-        Some(Spatial2DView::identifier())
-    }
-
-    fn visualizer_query_info(&self, _: &re_viewer_context::AppOptions) -> VisualizerQueryInfo {
-        let fields = Mask::Video.descriptors();
-        VisualizerQueryInfo::single_required_component::<VideoCodec>(&fields[0], &fields)
-    }
-
-    fn execute(
-        &self,
-        ctx: &ViewContext<'_>,
-        query: &ViewQuery<'_>,
-        systems: &ViewContextCollection,
-    ) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-        execute(Mask::Video, ctx, query, systems)
-    }
-}
-
-fn execute(
-    mask: Mask,
-    ctx: &ViewContext<'_>,
-    query: &ViewQuery<'_>,
-    systems: &ViewContextCollection,
-) -> Result<VisualizerExecutionOutput, ViewSystemExecutionError> {
-    let output = VisualizerExecutionOutput::default();
-    let mut spatial = SpatialViewVisualizerData::default();
-    let transforms = systems.get::<TransformTreeContext>(&output)?;
-    let offsets = systems.get::<EntityDepthOffsets>(&output)?;
-    let mut layers = Vec::new();
-    let latest = query.latest_at_query();
-    let annotations = re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest);
-    let fields = mask.descriptors();
-    let id = mask.name().short_name().into();
-
-    for (data, instruction) in query.iter_visualizer_instruction_for(id) {
-        let path = &data.entity_path;
-        let report = |message| {
-            output.report_unspecified_source(instruction.id, ViewerReportSeverity::Error, message);
-        };
-        let transform = match transforms.target_from_entity_path(path.hash()) {
-            Some(Ok(transform)) => transform,
-            Some(Err(err)) => {
-                report(format!("Invalid transform: {err}"));
-                continue;
-            }
-            None => {
-                report("No transform to the view origin.".to_owned());
-                continue;
-            }
-        };
-        let root = transform.tree_root();
-        let has_pinhole = transforms.pinhole_tree_root_info(root).is_some();
-        if ctx.view_class_identifier == Spatial3DView::identifier() && !has_pinhole {
-            report("A segmentation image in 3D needs a pinhole ancestor.".to_owned());
-            continue;
-        }
-        if ctx.view_class_identifier == Spatial2DView::identifier()
-            && has_pinhole
-            && transforms.target_frame_pinhole_root() != Some(root)
-        {
-            report("The segmentation image and the 2D view must share a pinhole.".to_owned());
-            continue;
-        }
-
-        let annotation_context = annotations.find(path);
-        let results = re_view::latest_at_with_blueprint_resolved_data(
-            ctx,
-            annotation_context,
-            &latest,
-            data,
-            fields.iter().map(|d| d.component),
-            Some(instruction),
-        );
-        if results.any_missing_chunks() {
-            output.set_missing_chunks();
-            continue;
-        }
-        let image = ctx
-            .viewer_ctx
-            .store_context
-            .memoizer::<MaskCache, _>(|cache| {
-                cache.image(mask, &results, ctx.recording(), query, &output)
-            });
-        let image = match image {
-            Ok(Some(image)) => image,
-            Ok(None) => continue,
-            Err(err) => {
-                report(format!("{err:#}"));
-                continue;
-            }
-        };
-        let classes = annotation_context.unwrap_or_else(|| Annotations::missing_ref());
-        let texture = match gpu_bridge::image_to_gpu(
-            ctx.viewer_ctx.render_ctx(),
-            &path.to_string(),
-            &image,
-            &MASK_PALETTE,
-            Some(classes),
-            None,
-        ) {
-            Ok(texture) => texture,
-            Err(err) => {
-                report(err.to_string());
-                continue;
-            }
-        };
-        let opacity = results.get_mono_with_fallback::<Opacity>(mask.component("opacity"));
-        let order = results.get_mono_with_fallback::<DrawOrder>(mask.component("draw_order"));
-        let world = transform
-            .single_transform_required_for_entity(path, mask.name())
-            .as_affine3a();
-        let textured_rect = TexturedRect {
-            top_left_corner_position: world.transform_point3(glam::Vec3::ZERO),
-            extent_u: world.transform_vector3(glam::Vec3::X * image.width() as f32),
-            extent_v: world.transform_vector3(glam::Vec3::Y * image.height() as f32),
-            colormapped_texture: texture,
-            options: RectangleOptions {
-                texture_filter_magnification: TextureFilterMag::Nearest,
-                texture_filter_minification: TextureFilterMin::Nearest,
-                multiplicative_tint: re_renderer::Rgba::from_white_alpha(opacity.0.clamp(0.0, 1.0)),
-                depth_offset: 0, // assigned after sorting all visible masks
-                outline_mask: query.highlights.entity_outline_mask(path.hash()).overall,
-            },
-        };
-        layers.push((order, path.clone(), (textured_rect, image)));
-    }
-    let (bottom, top) = image_bounds(offsets);
-    for (path, (mut textured_rect, image), offset) in rank_masks(layers, bottom, top) {
-        textured_rect.options.depth_offset = offset;
-        spatial.add_pickable_rect(
-            PickableTexturedRect {
-                ent_path: path,
-                textured_rect,
-                source_data: PickableRectSourceData::Image {
-                    image,
-                    depth_meter: None,
-                },
-            },
-            SpaceKind::TwoD,
-        );
-    }
-    Ok(output
-        .with_draw_data([PickableTexturedRect::to_draw_data(
-            ctx.viewer_ctx.render_ctx(),
-            &spatial.pickable_rects,
-        )?])
-        .with_visualizer_data(spatial))
-}
-
 // Rerun caches the palette by annotation row alone, but derives its height AND sampling
 // range from these stats. Keep both fixed even when PNG and video share annotations.
-const MASK_PALETTE: ImageStats = ImageStats {
+pub const MASK_PALETTE: ImageStats = ImageStats {
     range: Some((0.0, u16::MAX as f64)),
     finite_range: (0.0, u16::MAX as f64),
 };
 
-fn image_bounds(offsets: &EntityDepthOffsets) -> (i16, i16) {
+pub fn image_bounds(offsets: &EntityDepthOffsets) -> (i16, i16) {
     use re_sdk_types::{Archetype as _, archetypes};
     // Rerun assigns offsets to shapes too. Only image layers anchor mask placement.
     let images = [
@@ -269,7 +69,7 @@ fn image_bounds(offsets: &EntityDepthOffsets) -> (i16, i16) {
     })
 }
 
-fn rank_masks<T>(
+pub fn rank_masks<T>(
     mut layers: Vec<(DrawOrder, EntityPath, T)>,
     bottom: i16,
     top: i16,
@@ -277,9 +77,8 @@ fn rank_masks<T>(
     layers.sort_by(|(a, path_a, _), (b, path_b, _)| {
         a.0.0.total_cmp(&b.0.0).then_with(|| path_a.cmp(path_b))
     });
-    let below = layers.partition_point(|(order, _, _)| {
-        order.0.0.total_cmp(&DrawOrder::DEFAULT_IMAGE.0.0).is_lt()
-    });
+    let base = DrawOrder::DEFAULT_IMAGE.0.0;
+    let below = layers.partition_point(|(order, _, _)| order.0.0.total_cmp(&base).is_lt());
     layers
         .into_iter()
         .enumerate()
@@ -293,7 +92,7 @@ fn rank_masks<T>(
         })
 }
 
-struct MaskCache {
+pub struct MaskCache {
     images: HashMap<StoredBlobCacheKey, (ImageInfo, bool)>,
     streams: StreamCache<()>,
 }
@@ -308,7 +107,7 @@ impl Default for MaskCache {
 }
 
 impl MaskCache {
-    fn video(
+    pub fn video(
         &mut self,
         db: &EntityDb,
         path: &EntityPath,
@@ -327,44 +126,27 @@ impl MaskCache {
         }
     }
 
-    fn image(
+    pub fn png(
         &mut self,
-        mask: Mask,
         results: &re_view::BlueprintResolvedLatestAtResults<'_>,
-        db: &EntityDb,
-        query: &ViewQuery<'_>,
-        output: &VisualizerExecutionOutput,
     ) -> anyhow::Result<Option<ImageInfo>> {
-        if matches!(mask, Mask::Video) {
-            let codec = results
-                .get_mono::<VideoCodec>(mask.component("codec"))
-                .context("missing segmentation video codec")?;
-            return self.video(
-                db,
-                results.entity_path(),
-                query.timeline,
-                query.latest_at,
-                codec,
-                output,
-            );
-        }
+        let mask = Mask::Png;
         let media_type = results.get_mono_with_fallback::<MediaType>(mask.component("media_type"));
         ensure!(
             media_type.as_str() == MediaType::PNG,
             "Segmentation requires a PNG, got {media_type}"
         );
         let component = mask.component("blob");
-        let Some((_, resolved)) = results.get_unit_chunk_with_source(component, true) else {
+        let Some(chunk) = results
+            .get_unit_chunk_with_source(component, true)
+            .map_or(Ok(None), |(_, result)| result)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .filter(|c| c.num_instances(component) > 0)
+        else {
             return Ok(None);
         };
-        let Some(chunk) = resolved.map_err(|e| anyhow::anyhow!("{e}"))? else {
-            return Ok(None);
-        };
-        if chunk.num_instances(component) == 0 {
-            return Ok(None);
-        }
         let row = chunk.row_id().context("missing segmentation row ID")?;
-        let key = re_viewer_context::StoredBlobCacheKey::new(row, component);
+        let key = StoredBlobCacheKey::new(row, component);
         if let Some((image, used)) = self.images.get_mut(&key) {
             *used = true;
             return Ok(Some(image.clone()));
@@ -400,11 +182,7 @@ impl re_viewer_context::Cache for MaskCache {
 
 impl re_byte_size::MemUsageTreeCapture for MaskCache {
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        let images = self
-            .images
-            .values()
-            .map(|(image, _)| image.buffer.len())
-            .sum::<usize>();
+        let images: usize = self.images.values().map(|(i, _)| i.buffer.len()).sum();
         let frames = self.streams.bytes(|()| 0);
         re_byte_size::MemUsageTree::Bytes((images + frames) as u64)
     }
@@ -414,25 +192,18 @@ fn luma_image(
     buffer_content_hash: StoredBlobCacheKey,
     frame: &LumaFrame,
 ) -> anyhow::Result<ImageInfo> {
+    let (width, height, bits) = (frame.width, frame.height, frame.bit_depth);
+    let expected = u64::from(width) * u64::from(height);
+    let size = frame.data.len() as u64;
+    ensure!(bits == 8, "Segmentation needs 8-bit luma, got {bits} bits");
     ensure!(
-        frame.bit_depth == 8,
-        "Segmentation needs 8-bit luma, got {} bits",
-        frame.bit_depth
-    );
-    let expected_bytes = usize::try_from(frame.width)
-        .ok()
-        .zip(usize::try_from(frame.height).ok())
-        .and_then(|(w, h)| w.checked_mul(h))
-        .context("segmentation dimensions overflow")?;
-    ensure!(
-        frame.data.len() == expected_bytes,
-        "expected {expected_bytes} bytes of 8-bit luma, got {}",
-        frame.data.len()
+        size == expected,
+        "expected {expected} bytes of 8-bit luma, got {size}"
     );
     Ok(ImageInfo {
         buffer_content_hash,
         buffer: frame.data.clone(),
-        format: ImageFormat::segmentation([frame.width, frame.height], ChannelDatatype::U8),
+        format: ImageFormat::segmentation([width, height], ChannelDatatype::U8),
         kind: ImageKind::Segmentation,
     })
 }
@@ -443,29 +214,18 @@ fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
     decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info()?;
     let info = reader.info();
+    use png::ColorType::{Grayscale, Indexed};
+    let color = info.color_type;
+    ensure!(info.animation_control.is_none(), "Animated mask PNG");
     ensure!(
-        info.animation_control.is_none(),
-        "Expected a single PNG mask"
+        matches!(color, Grayscale | Indexed),
+        "Class IDs require grayscale or indexed PNG, got {color:?}"
     );
-    ensure!(
-        matches!(
-            info.color_type,
-            png::ColorType::Grayscale | png::ColorType::Indexed
-        ),
-        "Class IDs require grayscale or indexed PNG, got {:?}",
-        info.color_type
-    );
-    // The decoder's own allocation limit excludes the caller's unpacked output buffer.
-    ensure!(
-        u64::from(info.width) * u64::from(info.height) <= 128 * 1024 * 1024,
-        "Segmentation PNG exceeds 128 megapixels"
-    );
-    let mut buffer = vec![
-        0;
-        reader
-            .output_buffer_size()
-            .context("PNG dimensions overflow")?
-    ];
+    // The decoder's allocation limit excludes the unpacked output.
+    let pixels = u64::from(info.width) * u64::from(info.height);
+    ensure!(pixels <= 128 * 1024 * 1024, "Mask exceeds 128 MP");
+    let size = reader.output_buffer_size().context("PNG size overflow")?;
+    let mut buffer = vec![0; size];
     let frame = reader.next_frame(&mut buffer)?;
     reader.finish()?;
     buffer.truncate(frame.buffer_size());
@@ -480,7 +240,7 @@ fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
         packed => {
             let bits = packed as usize;
             let mask = (1_u8 << bits) - 1;
-            let mut ids = Vec::with_capacity(frame.width as usize * frame.height as usize);
+            let mut ids = Vec::with_capacity(pixels as usize);
             for line in buffer.chunks_exact(frame.line_size) {
                 // Each row starts on a byte boundary, with the first ID in the high bits.
                 for x in 0..frame.width as usize {

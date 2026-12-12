@@ -16,63 +16,40 @@ pub fn decode<K, D: AsRef<[u8]>>(
         check_sequence_headers(unit, checked_sps)?;
     }
 
-    // Y4M carries the native plane layout in a header, so we never parse diagnostics or ask for a pixel conversion.
-    // Drop preroll inside FFmpeg to bound memory even for a long GOP. Extra frames must still fail the size check.
+    // Drop preroll in FFmpeg. Allow a second frame so the size check catches extra pictures.
+    let skip = samples.len() - 1;
+    let args = format!(
+        "-v error -nostdin -xerror -noauto_conversion_filters -max_pixels {MAX_PIXELS} \
+         -threads 2 -f hevc -i pipe:0 -vf select=gte(n\\,{skip}) -frames:v 2 \
+         -fps_mode passthrough -strict -1 -f yuv4mpegpipe pipe:1"
+    );
     let mut command = Command::new("ffmpeg");
-    command.args([
-        "-v",
-        "error",
-        "-nostdin",
-        "-xerror",
-        "-noauto_conversion_filters",
-        "-max_pixels",
-        &MAX_PIXELS.to_string(),
-        "-threads",
-        "2",
-        "-f",
-        "hevc",
-        "-i",
-        "pipe:0",
-        "-vf",
-        &format!("select=gte(n\\,{})", samples.len() - 1),
-        "-frames:v",
-        "2",
-        "-fps_mode",
-        "passthrough",
-        "-strict",
-        "-1",
-        "-f",
-        "yuv4mpegpipe",
-        "pipe:1",
-    ]);
-    let output = run(
-        &mut command,
-        input,
-        Duration::from_secs(30),
-        MAX_PIXELS * 6 + 65536,
-    )?;
-    y4m_luma(&output)
+    command.args(args.split_whitespace());
+    let timeout = Duration::from_secs(30);
+    y4m_luma(&run(&mut command, input, timeout, MAX_PIXELS * 6 + 65536)?)
 }
 
 pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
     let invalid = || DecodeError::Ffmpeg("expected one complete Y4M frame".into());
-    let end = output
-        .iter()
-        .position(|&b| b == b'\n')
+    let mut parts = output.splitn(2, |&b| b == b'\n');
+    let header =
+        std::str::from_utf8(parts.next().ok_or_else(invalid)?).map_err(|_err| invalid())?;
+    let data = parts
+        .next()
+        .and_then(|p| p.strip_prefix(b"FRAME\n"))
         .ok_or_else(invalid)?;
-    let header = std::str::from_utf8(&output[..end]).map_err(|_err| invalid())?;
-    if header.split_whitespace().next() != Some("YUV4MPEG2") {
+    let mut fields = header.split_whitespace();
+    if fields.next() != Some("YUV4MPEG2") {
         return Err(invalid());
     }
-    let field = |tag| {
-        header
-            .split_whitespace()
-            .find_map(|s| s.strip_prefix(tag))
+    let field = |tag| fields.clone().find_map(|s| s.strip_prefix(tag));
+    let size = |tag| {
+        field(tag)
+            .and_then(|s| s.parse::<u32>().ok())
             .ok_or_else(invalid)
     };
-    let width = field('W')?.parse::<u32>().map_err(|_err| invalid())?;
-    let height = field('H')?.parse::<u32>().map_err(|_err| invalid())?;
-    let (bits, chroma) = match field('C')? {
+    let (width, height) = (size('W')?, size('H')?);
+    let (bits, chroma) = match field('C').ok_or_else(invalid)? {
         "mono" => (8, false),
         "mono10" => (10, false),
         "mono12" => (12, false),
@@ -81,25 +58,16 @@ pub fn y4m_luma(output: &[u8]) -> Result<LumaFrame, DecodeError> {
         "420p12" => (12, true),
         fmt => return Err(DecodeError::Ffmpeg(format!("unsupported Y4M format {fmt}"))),
     };
-    let data = output[end + 1..]
-        .strip_prefix(b"FRAME\n")
-        .ok_or_else(invalid)?;
     let (w, h) = (width as usize, height as usize);
     let bytes = if bits == 8 { 1 } else { 2 };
     let pixels = w
         .checked_mul(h)
         .filter(|&n| (1..=MAX_PIXELS).contains(&n))
         .ok_or_else(invalid)?;
-    let luma = pixels.checked_mul(bytes).ok_or_else(invalid)?;
-    let uv = if chroma {
-        w.div_ceil(2)
-            .checked_mul(h.div_ceil(2))
-            .and_then(|n| n.checked_mul(2 * bytes))
-            .ok_or_else(invalid)?
-    } else {
-        0
-    };
-    if Some(data.len()) != luma.checked_add(uv) {
+    // The pixel cap leaves room for six bytes per pixel even on 32-bit targets.
+    let luma = pixels * bytes;
+    let uv = usize::from(chroma) * w.div_ceil(2) * h.div_ceil(2) * 2 * bytes;
+    if data.len() != luma + uv {
         return Err(invalid());
     }
     Ok(LumaFrame {
@@ -138,56 +106,37 @@ fn run(
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
-        let mut stdin = child
-            .0
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdin"))?;
-        let stdout = child
-            .0
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdout"))?;
-        let mut stderr = child
-            .0
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("missing stderr"))?;
-
-        let (tx, rx) = std::sync::mpsc::sync_channel(3);
-        let writer = tx.clone();
-        std::thread::Builder::new().spawn_scoped(scope, move || {
-            let result = input.into_iter().try_for_each(|unit| stdin.write_all(unit));
-            drop(writer.send(result));
-        })?;
-        let reader = tx.clone();
-        let bytes = &mut output;
-        std::thread::Builder::new().spawn_scoped(scope, move || {
-            let result = stdout
-                .take(limit as u64 + 1)
-                .read_to_end(bytes)
-                .and_then(|n| {
-                    if n > limit {
-                        Err(io::Error::other("FFmpeg output limit exceeded"))
-                    } else {
-                        Ok(())
-                    }
-                });
-            drop(reader.send(result));
-        })?;
-        let errors = &mut diagnostics;
-        std::thread::Builder::new().spawn_scoped(scope, move || {
-            let result = stderr
-                .by_ref()
-                .take(65536)
-                .read_to_end(errors)
-                .and_then(|_| io::copy(&mut stderr, &mut io::sink()))
-                .map(|_| ());
-            drop(tx.send(result));
-        })?;
-
+        let pipes = &mut child.0;
+        let (Some(mut stdin), Some(stdout), Some(mut stderr)) =
+            (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
+        else {
+            return Err(io::Error::other("missing FFmpeg pipes").into());
+        };
+        // Drain all three pipes concurrently. Report errors before joining blocked peers.
+        type Job<'a> = Box<dyn FnOnce() -> io::Result<()> + Send + 'a>;
+        let (bytes, errors) = (&mut output, &mut diagnostics);
+        let jobs: [Job<'_>; 3] = [
+            Box::new(move || input.into_iter().try_for_each(|unit| stdin.write_all(unit))),
+            Box::new(move || {
+                if stdout.take(limit as u64 + 1).read_to_end(bytes)? > limit {
+                    return Err(io::Error::other("FFmpeg output limit exceeded"));
+                }
+                Ok(())
+            }),
+            Box::new(move || {
+                stderr.by_ref().take(65536).read_to_end(errors)?;
+                io::copy(&mut stderr, &mut io::sink())?;
+                Ok(())
+            }),
+        ];
+        let count = jobs.len();
+        let (tx, rx) = std::sync::mpsc::sync_channel(count);
+        for job in jobs {
+            let tx = tx.clone();
+            std::thread::Builder::new().spawn_scoped(scope, move || drop(tx.send(job())))?;
+        }
         let timed_out = || DecodeError::Ffmpeg("decode timed out".into());
-        for _ in 0..3 {
+        for _ in 0..count {
             rx.recv_timeout(timeout.saturating_sub(start.elapsed()))
                 .map_err(|_err| timed_out())??;
         }
@@ -211,16 +160,14 @@ fn run(
     Ok(output)
 }
 
-// Annex B start codes (including the trailing three bytes of a four-byte code).
 fn check_sequence_headers(unit: &[u8], checked: &mut Vec<u8>) -> Result<(), DecodeError> {
-    let starts = unit
+    let mut starts = unit
         .windows(3)
         .enumerate()
-        .filter_map(|(i, w)| (w == [0, 0, 1]).then_some(i));
-    let mut starts = starts.peekable();
+        .filter_map(|(i, w)| (w == [0, 0, 1]).then_some(i))
+        .peekable();
     while let Some(start) = starts.next() {
-        let end = starts.peek().copied().unwrap_or(unit.len());
-        let nal = &unit[start + 3..end];
+        let nal = &unit[start + 3..starts.peek().copied().unwrap_or(unit.len())];
         if nal.len() < 2 || (nal[0] >> 1) & 63 != 33 {
             continue;
         }
@@ -241,90 +188,53 @@ fn check_sequence_headers(unit: &[u8], checked: &mut Vec<u8>) -> Result<(), Deco
     Ok(())
 }
 
-struct Bits<'a> {
-    bytes: &'a [u8],
-    pos: usize,
+fn unsigned_exp_golomb(bits: &mut impl Iterator<Item = u8>) -> Option<u32> {
+    let zeros = bits.position(|b| b != 0)?;
+    if zeros >= 32 {
+        return None;
+    }
+    let value = (0..zeros).try_fold(1_u32, |v, _| Some(v * 2 + u32::from(bits.next()?)))?;
+    Some(value - 1)
 }
 
-impl Bits<'_> {
-    fn read(&mut self, count: usize) -> Option<u32> {
-        let mut value = 0;
-        for _ in 0..count {
-            let byte = self.bytes.get(self.pos / 8)?;
-            value = value * 2 + u32::from((byte >> (7 - self.pos % 8)) & 1);
-            self.pos += 1;
-        }
-        Some(value)
-    }
-
-    // Unsigned Exp-Golomb.
-    fn ue(&mut self) -> Option<u32> {
-        let mut zeros = 0;
-        while self.read(1)? == 0 {
-            zeros += 1;
-            if zeros >= 32 {
-                return None;
-            }
-        }
-        Some((1u32 << zeros) - 1 + self.read(zeros)?)
-    }
-}
-
-/// H.265 7.3.2.2.1, through `sps_max_num_reorder_pics`. Missing lower layers inherit the highest.
+// H.265 §7.3.2.2.1. Rerun rejects x265 lossless level 255 and reports only the highest layer.
 fn sps_reorders(payload: &[u8]) -> Option<bool> {
-    let rbsp: Vec<_> = payload
+    let layers = (payload.first()? >> 1) & 7;
+    let bits = payload
         .iter()
-        .copied()
         .enumerate()
-        .filter_map(|(i, byte)| (i < 2 || payload[i - 2..=i] != [0, 0, 3]).then_some(byte))
-        .collect();
-    // Skip sps_video_parameter_set_id.
-    let mut bits = Bits {
-        bytes: &rbsp,
-        pos: 4,
-    };
-    let layers = bits.read(3)? as usize;
+        .filter(|&(i, _)| i < 2 || payload[i - 2..=i] != [0, 0, 3])
+        .flat_map(|(_, byte)| (0..8).rev().map(move |i| (byte >> i) & 1));
     if layers > 6 {
         return None;
     }
-    // temporal nesting flag and profile_tier_level: general profile (88 bits), level (8).
-    bits.pos += 1 + 96;
+    // Sub-layer profiles vary in length after the first byte and 96 general profile/level bits.
+    let mut bits = bits.skip(8 + 96);
     if layers > 0 {
-        let mut flags = [0; 6];
-        for flag in &mut flags[..layers] {
-            *flag = bits.read(2)?;
+        let mut skip = 2 * u32::from(8 - layers);
+        for _ in 0..layers {
+            skip += 88 * u32::from(bits.next()?) + 8 * u32::from(bits.next()?);
         }
-        bits.pos += 2 * (8 - layers);
-        for flag in &flags[..layers] {
-            if flag & 2 != 0 {
-                bits.pos += 88;
-            }
-            if flag & 1 != 0 {
-                bits.pos += 8;
-            }
-        }
+        bits.nth(skip as usize - 1)?;
     }
-    bits.ue()?; // SPS id
-    if bits.ue()? == 3 {
-        bits.read(1)?; // separate_colour_plane_flag
+    unsigned_exp_golomb(&mut bits)?;
+    if unsigned_exp_golomb(&mut bits)? == 3 {
+        bits.next()?;
     }
-    bits.ue()?; // width
-    bits.ue()?; // height
-    if bits.read(1)? != 0 {
-        for _ in 0..4 {
-            bits.ue()?; // conformance window
-        }
+    unsigned_exp_golomb(&mut bits)?;
+    unsigned_exp_golomb(&mut bits)?;
+    // A conformance window adds four offsets before the bit depths and POC size.
+    let fields = if bits.next()? == 0 { 3 } else { 7 };
+    for _ in 0..fields {
+        unsigned_exp_golomb(&mut bits)?;
     }
-    bits.ue()?; // luma bit depth
-    bits.ue()?; // chroma bit depth
-    bits.ue()?; // log2_max_pic_order_cnt_lsb_minus4
-    let first = if bits.read(1)? == 0 { layers } else { 0 };
+    let first = if bits.next()? == 0 { layers } else { 0 };
     for _ in first..=layers {
-        bits.ue()?; // sps_max_dec_pic_buffering_minus1
-        if bits.ue()? != 0 {
+        unsigned_exp_golomb(&mut bits)?;
+        if unsigned_exp_golomb(&mut bits)? != 0 {
             return Some(true);
         }
-        bits.ue()?; // sps_max_latency_increase_plus1
+        unsigned_exp_golomb(&mut bits)?;
     }
     Some(false)
 }

@@ -1,9 +1,8 @@
 //! Shared recording queries and reference history for depth and segmentation streams.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Arc;
 
 use re_viewer::external::{
-    arrow::buffer::ScalarBuffer,
     re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
     re_entity_db::EntityDb,
     re_log_types::{
@@ -84,41 +83,29 @@ impl<T: Default> StreamCache<T> {
         // Range queries preserve preroll through clears. Ignore unloaded chunks while indexing,
         // then request missing chunks only within the selected GOP.
         let read = |range, tracking| {
-            let results = db.storage_engine().cache().range(
-                tracking,
-                &RangeQuery::new(timeline, range),
-                path,
-                [component],
-            );
-            let samples = results
-                .get(component)
-                .unwrap_or_default()
-                .iter()
-                .flat_map(|chunk| {
-                    chunk
-                        .iter_component_indices(timeline, component)
-                        .zip(chunk.iter_component::<VideoSample>(component))
-                        .filter_map(|(key, batch)| {
-                            Some(Sample {
-                                key,
-                                data: batch.first()?.0.0.clone(),
-                            })
-                        })
-                })
-                .collect::<Vec<Sample<SampleKey, ScalarBuffer<u8>>>>();
+            let query = RangeQuery::new(timeline, range);
+            let storage = db.storage_engine();
+            let results = storage.cache().range(tracking, &query, path, [component]);
+            let mut samples = Vec::new();
+            for chunk in results.get(component).unwrap_or_default() {
+                let indices = chunk.iter_component_indices(timeline, component);
+                for (key, batch) in indices.zip(chunk.iter_component::<VideoSample>(component)) {
+                    if let Some(sample) = batch.first() {
+                        let data = sample.0.0.clone();
+                        samples.push(Sample { key, data });
+                    }
+                }
+            }
             (samples, results.is_partial())
         };
         let key = (path.hash(), timeline);
-        if self
-            .streams
-            .get(&key)
-            .is_some_and(|s| s.decoder.codec() != codec)
-        {
-            self.streams.remove(&key);
+        let streams = &mut self.streams;
+        if streams.get(&key).is_some_and(|s| s.decoder.codec != codec) {
+            streams.remove(&key);
         }
-        let stream = match self.streams.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
+        let stream = match streams.entry(key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
                 let decoder = StreamDecoder::new(codec)?;
                 let (loaded, _) = read(AbsoluteTimeRange::EVERYTHING, ChunkTrackingMode::Ignore);
                 let mut keyframes: Vec<_> = loaded
@@ -138,10 +125,8 @@ impl<T: Default> StreamCache<T> {
         stream.used = true;
         let end = stream.keyframes.partition_point(|&k| k <= target);
         let start = stream.keyframes[..end].last().map_or(TimeInt::MIN, |k| k.0);
-        let (mut samples, partial) = read(
-            AbsoluteTimeRange::new(start, target.0),
-            ChunkTrackingMode::Report,
-        );
+        let range = AbsoluteTimeRange::new(start, target.0);
+        let (mut samples, partial) = read(range, ChunkTrackingMode::Report);
         if partial {
             return Ok(Shown::Loading);
         }
@@ -150,19 +135,14 @@ impl<T: Default> StreamCache<T> {
             return Ok(Shown::Nothing);
         };
         let frame = stream.decoder.frame(&samples, index)?;
-        let content = StoredBlobCacheKey(Hash64::hash((
-            target.1,
-            component,
-            stream.decoder.generation(),
-        )));
-        Ok(Shown::Frame(
-            Decoded {
-                key: target,
-                frame,
-                content,
-            },
-            &mut stream.derived,
-        ))
+        let hash = Hash64::hash((target.1, component, stream.decoder.generation));
+        let content = StoredBlobCacheKey(hash);
+        let decoded = Decoded {
+            key: target,
+            frame,
+            content,
+        };
+        Ok(Shown::Frame(decoded, &mut stream.derived))
     }
 
     pub fn begin_frame(&mut self) {

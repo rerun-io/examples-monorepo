@@ -10,8 +10,10 @@ mod segmentation_visualizer;
 mod stream_cache;
 mod visualizer;
 
+use anyhow::Context as _;
 use canonical_viewer_extension::Extension;
 use re_sdk_types::View as _;
+use re_sdk_types::blueprint::views::{Spatial2DView, Spatial3DView};
 use re_viewer::external::{re_sdk_types, re_viewer_context};
 
 /// Extends both stock spatial views so masks can overlay depth and color images.
@@ -28,9 +30,7 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
         ctx.renderers_mut()
             .register::<color_cloud::ColorDepthCloudRenderer>();
     })
-    .ok_or_else(|| {
-        anyhow::anyhow!("the DepthVideoStream visualizer needs a wgpu render context")
-    })?;
+    .context("the DepthVideoStream visualizer needs a wgpu render context")?;
     // Before any data arrives: reflection edits do not re-match existing data.
     let (name, reflection) = archetype::reflection();
     app.add_archetype_reflection(name, reflection);
@@ -42,10 +42,7 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
             archetype::Field::ColorReference.component(),
             visualizer::color_reference_ui,
         );
-    for view in [
-        re_sdk_types::blueprint::views::Spatial2DView::identifier(),
-        re_sdk_types::blueprint::views::Spatial3DView::identifier(),
-    ] {
+    for view in [Spatial2DView::identifier(), Spatial3DView::identifier()] {
         app.extend_view_class(view, register_visualizer)?;
     }
     Ok(())
@@ -55,10 +52,8 @@ fn register_visualizer(
     registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>,
 ) -> Result<(), re_viewer_context::ViewClassRegistryError> {
     registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
-    registrator
-        .register_visualizer::<segmentation_visualizer::EncodedSegmentationImageVisualizer>()?;
-    registrator
-        .register_visualizer::<segmentation_visualizer::SegmentationVideoStreamVisualizer>()?;
+    registrator.register_visualizer::<visualizer::PngMaskVisualizer>()?;
+    registrator.register_visualizer::<visualizer::VideoMaskVisualizer>()?;
     segmentation_visualizer::register_fallbacks(registrator);
     visualizer::register_fallbacks(registrator);
     Ok(())
