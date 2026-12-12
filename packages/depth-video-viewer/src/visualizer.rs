@@ -18,9 +18,8 @@
 use crate::archetype::{self, Field};
 use crate::codes::DepthMapping;
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
-use crate::decoder::{
-    DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, is_keyframe, latest_at,
-};
+use crate::decoder::DecodeError;
+use crate::stream_cache::{Decoded, Shown, StreamCache};
 use re_renderer::renderer::{
     ColormappedTexture, DepthCloud, DepthCloudDrawData, DepthClouds, RectangleOptions,
     TextureFilterMag, TextureFilterMin, TexturedRect,
@@ -28,24 +27,20 @@ use re_renderer::renderer::{
 use re_sdk_types::archetypes::VideoStream;
 use re_sdk_types::components::{
     Bool, Colormap, DepthMeter, FillRatio, MagnificationFilter, Scalar, ValueRange, VideoCodec,
-    VideoSample,
 };
 use re_sdk_types::datatypes::ChannelDatatype;
 use re_sdk_types::encodings::Blob;
-use re_sdk_types::{ComponentDescriptor, RowId, View as _};
+use re_sdk_types::{ComponentDescriptor, View as _};
 use re_video::player::{DecoderDelayState, VideoPlaybackIssueSeverity};
 use re_view_spatial::{
     EntityDepthOffsets, PickableRectSourceData, PickableTexturedRect, SpaceKind,
     SpatialViewVisualizerData, TransformTreeContext,
 };
 use re_viewer::external::{
-    arrow::buffer::ScalarBuffer,
     egui,
-    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery, RangeQuery},
+    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, LatestAtQuery},
     re_entity_db::EntityDb,
-    re_log_types::{
-        AbsoluteTimeRange, EntityPath, EntityPathHash, TimeInt, TimelineName, hash::Hash64,
-    },
+    re_log_types::{EntityPath, TimeInt, TimelineName, hash::Hash64},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
@@ -56,23 +51,7 @@ use re_viewer_context::{
     ViewerReportSeverity, VisualizerExecutionOutput, VisualizerInstruction, VisualizerQueryInfo,
     VisualizerSystem, gpu_bridge, video_stream_time_from_query,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
-
-/// (time, row id) of a sample on the queried timeline: the order samples decode in.
-type SampleKey = (TimeInt, RowId);
-
-/// A row of the sample component as stored: its blob, which shares the store's buffer, or `None` for an empty
-/// batch, which clears the entity from that time on.
-type StoredRow = Sample<SampleKey, Option<ScalarBuffer<u8>>>;
-
-/// What a loaded row holds. The index keeps only this, no sample bytes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RowKind {
-    Clear,
-    Keyframe,
-    Frame,
-}
 
 /// Bit depth assumed before the first frame of an entity has decoded: our encoder writes AV1 Main 10-bit.
 const DEFAULT_BIT_DEPTH: u8 = 10;
@@ -96,11 +75,11 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
         ctx.store_ctx()
             .memoizer_read::<DecoderCache, _>(|cache| {
                 let key = (ctx.target_entity_path.hash(), ctx.query.timeline()?);
-                let stream = cache.streams.get(&key)?;
-                if let Some((_, mapping, _)) = &stream.metres {
+                let (frame, metres) = cache.streams.last(key)?;
+                if let Some((_, mapping, _)) = metres {
                     return Some(ValueRange::from([mapping.depth_min, mapping.depth_max]));
                 }
-                Some(code_range(stream.decoder.last()?.bit_depth))
+                Some(code_range(frame.bit_depth))
             })
             .flatten()
             .unwrap_or_else(|| code_range(DEFAULT_BIT_DEPTH))
@@ -497,8 +476,8 @@ fn depth_texture(
             )
         })
         .map_err(|err| format!("Failed to decode depth video: {err}"))?;
-    let ((sample_time, row_id), frame, metres) = match shown {
-        Shown::Frame(key, frame, metres) => (key, frame, metres),
+    let (decoded, metres) = match shown {
+        Shown::Frame(decoded, metres) => (decoded, metres),
         Shown::Nothing => return Ok(None),
         Shown::Loading => {
             output.set_missing_chunks();
@@ -516,48 +495,12 @@ fn depth_texture(
         .0;
     let magnification_filter = properties
         .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
-    let component = Field::Sample.component();
-    // Keyed by the sample's row id, so the texture manager uploads each decoded frame once: linear codes as they are
-    // (`U16`), range-mapped codes as metres (`F32`, keyed by the range too, since a blueprint override may change it).
-    let (image, meter) = match (mapping, metres) {
-        (Some(mapping), Some(metres)) => (
-            ImageInfo {
-                buffer_content_hash: StoredBlobCacheKey(Hash64::hash((
-                    row_id,
-                    component,
-                    codec,
-                    mapping.use_log,
-                    mapping.shift.map(f64::to_bits),
-                    [mapping.depth_min, mapping.depth_max].map(f64::to_bits),
-                ))),
-                buffer: metres,
-                format: re_sdk_types::components::ImageFormat::depth(
-                    [frame.width, frame.height],
-                    ChannelDatatype::F32,
-                )
-                .0,
-                kind: re_sdk_types::image::ImageKind::Depth,
-            },
-            DepthMeter::from(1.0),
-        ),
-        _ => (
-            ImageInfo::from_stored_blob(
-                row_id,
-                component,
-                frame.data.clone(),
-                re_sdk_types::components::ImageFormat::depth(
-                    [frame.width, frame.height],
-                    if frame.bit_depth == 8 {
-                        ChannelDatatype::U8
-                    } else {
-                        ChannelDatatype::U16
-                    },
-                )
-                .0,
-                re_sdk_types::image::ImageKind::Depth,
-            ),
-            properties.get_mono_with_fallback::<DepthMeter>(Field::Meter.component()),
-        ),
+    let (sample_time, row_id) = decoded.key;
+    let image = depth_image(&decoded, mapping.zip(metres));
+    let meter = if mapping.is_some() {
+        DepthMeter::from(1.0)
+    } else {
+        properties.get_mono_with_fallback::<DepthMeter>(Field::Meter.component())
     };
     // With an explicit colormap range the depth upload never reads the image statistics.
     let no_stats = ImageStats {
@@ -703,188 +646,84 @@ fn color_frame(
     Ok(Some(texture))
 }
 
-/// The rows of the sample component in `range`, in decode order, and whether some of their chunks are not loaded.
-fn read_rows(
-    recording: &EntityDb,
-    entity_path: &EntityPath,
-    timeline: TimelineName,
-    range: AbsoluteTimeRange,
-    tracking: ChunkTrackingMode,
-) -> (Vec<StoredRow>, bool) {
-    re_tracing::profile_function!();
-    let component = Field::Sample.component();
-    let results = recording.storage_engine().cache().range(
-        tracking,
-        &RangeQuery::new(timeline, range),
-        entity_path,
-        [component],
-    );
-    let mut rows: Vec<_> = results
-        .get(component)
-        .unwrap_or(&[])
-        .iter()
-        .flat_map(|chunk| {
-            chunk
-                .iter_component_indices(timeline, component)
-                .zip(chunk.iter_component::<VideoSample>(component))
-                .map(|(key, batch)| Sample {
-                    key,
-                    data: batch.first().map(|sample| sample.0.0.clone()),
-                })
-        })
-        .collect();
-    rows.sort_by_key(|row| row.key);
-    (rows, results.is_partial())
-}
-
-/// The loaded rows of the sample component on a timeline, without their bytes.
-fn read_index(
-    codec: VideoCodec,
-    recording: &EntityDb,
-    entity_path: &EntityPath,
-    timeline: TimelineName,
-) -> Vec<Sample<SampleKey, RowKind>> {
-    // Ignore: the index only bounds the span a decode reads, and that read reports what is missing.
-    let (rows, _) = read_rows(
-        recording,
-        entity_path,
-        timeline,
-        AbsoluteTimeRange::EVERYTHING,
-        ChunkTrackingMode::Ignore,
-    );
-    rows.into_iter()
-        .map(|row| Sample {
-            key: row.key,
-            data: match row.data {
-                None => RowKind::Clear,
-                Some(blob) if is_keyframe(codec, &blob) => RowKind::Keyframe,
-                Some(_) => RowKind::Frame,
+fn depth_image(decoded: &Decoded, mapped: Option<(DepthMapping, Blob)>) -> ImageInfo {
+    let frame = &decoded.frame;
+    let (buffer_content_hash, buffer, datatype) = if let Some((mapping, metres)) = mapped {
+        (
+            StoredBlobCacheKey(Hash64::hash((
+                decoded.content,
+                mapping.use_log,
+                mapping.shift.map(f64::to_bits),
+                [mapping.depth_min, mapping.depth_max].map(f64::to_bits),
+            ))),
+            metres,
+            ChannelDatatype::F32,
+        )
+    } else {
+        (
+            decoded.content,
+            frame.data.clone(),
+            if frame.bit_depth == 8 {
+                ChannelDatatype::U8
+            } else {
+                ChannelDatatype::U16
             },
-        })
-        .collect()
-}
-
-/// The first time a decode for `time` reads: the keyframe before the loaded row shown at `time`, or that row if it is
-/// a clear. Without either among the loaded rows, the start of the timeline: the read then reports what to load.
-fn span_start(index: &[Sample<SampleKey, RowKind>], time: TimeInt) -> TimeInt {
-    let Some(target) = latest_at(index, time) else {
-        return TimeInt::MIN;
+        )
     };
-    if index[target].data == RowKind::Clear {
-        return index[target].key.0;
+    ImageInfo {
+        buffer_content_hash,
+        buffer,
+        format: re_sdk_types::components::ImageFormat::depth([frame.width, frame.height], datatype)
+            .0,
+        kind: re_sdk_types::image::ImageKind::Depth,
     }
-    index[..=target]
-        .iter()
-        .rev()
-        .filter(|row| row.data != RowKind::Clear)
-        .take(MAX_GOP)
-        .find(|row| row.data == RowKind::Keyframe)
-        .map_or(TimeInt::MIN, |row| row.key.0)
 }
 
-/// What an entity shows at the time cursor.
-enum Shown {
-    /// Chunks the decode needs are not loaded yet; they have been requested.
-    Loading,
-    /// No sample at or before the cursor, or a clear.
-    Nothing,
-    /// The decoded frame, its sample's key (time on the queried timeline, row id) and, for range-mapped codes, the frame in metres.
-    Frame(SampleKey, Arc<LumaFrame>, Option<Blob>),
-}
+type Metres = Option<(StoredBlobCacheKey, DepthMapping, Blob)>;
 
-/// Per-recording decoder state: a loaded-row index and a decoder per entity and timeline.
-#[derive(Default)]
 struct DecoderCache {
-    streams: BTreeMap<(EntityPathHash, TimelineName), CachedStream>,
+    streams: StreamCache<Metres>,
 }
 
-struct CachedStream {
-    /// Rebuilt after the entity's sample chunks change.
-    index: Option<Vec<Sample<SampleKey, RowKind>>>,
-    decoder: StreamDecoder<SampleKey>,
-    /// The last frame in metres: its row id, the mapping range, the `F32` rows.
-    metres: Option<(RowId, DepthMapping, Blob)>,
-    used: bool,
+impl Default for DecoderCache {
+    fn default() -> Self {
+        Self {
+            streams: StreamCache::new(Field::Sample.component()),
+        }
+    }
 }
 
 impl DecoderCache {
-    /// The frame `entity_path` shows at `time`, with range-mapped codes also in metres. Only the rows from the keyframe to
-    /// `time` are read (and their chunks requested); clears never reach the decoder, which keeps its reference state
-    /// across them.
     fn frame(
         &mut self,
-        recording: &EntityDb,
-        entity_path: &EntityPath,
+        db: &EntityDb,
+        path: &EntityPath,
         timeline: TimelineName,
         time: TimeInt,
         codec: VideoCodec,
         mapping: Option<DepthMapping>,
-    ) -> Result<Shown, DecodeError> {
-        let key = (entity_path.hash(), timeline);
-        // A codec change also invalidates the keyframe index and the converted image.
-        if self
-            .streams
-            .get(&key)
-            .is_some_and(|s| s.decoder.codec() != codec)
-        {
-            self.streams.remove(&key);
-        }
-        let stream = match self.streams.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(CachedStream {
-                index: None,
-                decoder: StreamDecoder::new(codec)?,
-                metres: None,
-                used: false,
-            }),
+    ) -> Result<Shown<Option<Blob>>, DecodeError> {
+        let (decoded, metres) = match self.streams.frame(db, path, timeline, time, codec)? {
+            Shown::Nothing => return Ok(Shown::Nothing),
+            Shown::Loading => return Ok(Shown::Loading),
+            Shown::Frame(decoded, metres) => (decoded, metres),
         };
-        stream.used = true;
-        let index = stream
-            .index
-            .get_or_insert_with(|| read_index(codec, recording, entity_path, timeline));
-        let span = AbsoluteTimeRange::new(span_start(index, time), time);
-        let (rows, partial) = read_rows(
-            recording,
-            entity_path,
-            timeline,
-            span,
-            ChunkTrackingMode::Report,
-        );
-        if partial {
-            return Ok(Shown::Loading);
-        }
-        if rows.last().is_none_or(|row| row.data.is_none()) {
-            return Ok(Shown::Nothing);
-        }
-        let samples: Vec<_> = rows
-            .into_iter()
-            .filter_map(|row| {
-                Some(Sample {
-                    key: row.key,
-                    data: row.data?,
-                })
-            })
-            .collect();
-        let target = samples.len() - 1;
-        let key = samples[target].key;
-        let row_id = key.1;
-        let frame = stream.decoder.frame(&samples, target)?;
-        let Some(mapping) = mapping else {
-            stream.metres = None;
-            return Ok(Shown::Frame(key, frame, None));
-        };
-        if stream
-            .metres
-            .as_ref()
-            .is_none_or(|(row, range, _)| (*row, *range) != (row_id, mapping))
-        {
-            let metres = mapping.to_metres(&frame).map_err(DecodeError::Mapping)?;
-            stream.metres = Some((row_id, mapping, metres));
+        if let Some(mapping) = mapping {
+            if metres
+                .as_ref()
+                .is_none_or(|(key, range, _)| (*key, *range) != (decoded.content, mapping))
+            {
+                let buffer = mapping
+                    .to_metres(&decoded.frame)
+                    .map_err(DecodeError::Mapping)?;
+                *metres = Some((decoded.content, mapping, buffer));
+            }
+        } else {
+            *metres = None;
         }
         Ok(Shown::Frame(
-            key,
-            frame,
-            stream.metres.as_ref().map(|(_, _, metres)| metres.clone()),
+            decoded,
+            metres.as_ref().map(|(_, _, buffer)| buffer.clone()),
         ))
     }
 }
@@ -893,55 +732,23 @@ impl re_viewer_context::Cache for DecoderCache {
     fn name(&self) -> &'static str {
         "DepthVideoStream decoders"
     }
-
     fn begin_frame(&mut self) {
-        for stream in self.streams.values_mut() {
-            stream.used = false;
-        }
+        self.streams.begin_frame();
     }
-
     fn purge_memory(&mut self) {
-        // Called before `begin_frame`: keep what the last frame drew.
-        self.streams.retain(|_, stream| stream.used);
+        self.streams.purge_memory();
     }
-
     fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
-        let component = Field::Sample.component();
-        for event in events {
-            if event.is_virtual_addition() {
-                self.streams.clear();
-            } else if let Some(chunk) = event.delta_chunk()
-                && chunk.components().contains_component(component)
-            {
-                let entity = chunk.entity_path().hash();
-                // The decode history may have changed under the last decoded frame: restart at a keyframe.
-                for ((stream_entity, _), stream) in &mut self.streams {
-                    if *stream_entity == entity {
-                        stream.index = None;
-                        stream.decoder.forget();
-                        stream.metres = None;
-                    }
-                }
-            }
-        }
+        self.streams.on_store_events(events);
     }
 }
 
 impl re_byte_size::MemUsageTreeCapture for DecoderCache {
     fn capture_mem_usage_tree(&self) -> re_byte_size::MemUsageTree {
-        // The index holds no sample bytes; the decoded frame and its metres are ours.
         let bytes = self
             .streams
-            .values()
-            .map(|stream| {
-                stream.decoder.last().map_or(0, |frame| frame.data.len())
-                    + stream
-                        .metres
-                        .as_ref()
-                        .map_or(0, |(_, _, metres)| metres.len())
-            })
-            .sum::<usize>() as u64;
-        re_byte_size::MemUsageTree::Bytes(bytes)
+            .bytes(|m| m.as_ref().map_or(0, |(_, _, b)| b.len()));
+        re_byte_size::MemUsageTree::Bytes(bytes as u64)
     }
 }
 
@@ -953,10 +760,11 @@ impl re_byte_size::MemUsageTreeCapture for DecoderCache {
 mod tests {
     use super::*;
     use crate::decoder::testdata::{FRAMES, codes, expected, units};
+    use re_sdk_types::{RowId, components::VideoSample};
     use re_viewer::external::re_chunk::{Chunk, ChunkBuilder, ChunkId, TimePoint, Timeline};
     use re_viewer::external::re_log_types::{StoreId, StoreKind};
 
-    const ENTITY: &str = "depth";
+    const ENTITY: &str = "camera/depth";
 
     fn timeline() -> Timeline {
         Timeline::new_sequence("frame")
@@ -994,7 +802,11 @@ mod tests {
         re_viewer_context::Cache::on_store_events(cache, &events.iter().collect::<Vec<_>>(), db);
     }
 
-    fn shown(db: &EntityDb, cache: &mut DecoderCache, time: i64) -> Result<Shown, DecodeError> {
+    fn shown(
+        db: &EntityDb,
+        cache: &mut DecoderCache,
+        time: i64,
+    ) -> Result<Shown<Option<Blob>>, DecodeError> {
         cache.frame(
             db,
             &ENTITY.into(),
@@ -1007,10 +819,50 @@ mod tests {
 
     fn assert_frame(db: &EntityDb, cache: &mut DecoderCache, time: i64, f: usize) {
         match shown(db, cache, time) {
-            Ok(Shown::Frame(_, frame, _)) => assert_eq!(codes(&frame), expected(f), "time {time}"),
+            Ok(Shown::Frame(Decoded { frame, .. }, _)) => {
+                assert_eq!(codes(&frame), expected(f), "time {time}");
+            }
             Ok(Shown::Loading) => panic!("time {time}: loading, expected frame {f}"),
             Ok(Shown::Nothing) => panic!("time {time}: nothing, expected frame {f}"),
             Err(err) => panic!("time {time}: {err}, expected frame {f}"),
+        }
+    }
+
+    #[test]
+    fn changed_preroll_refreshes_linear_and_mapped_textures_for_same_target() {
+        for mapping in [
+            None,
+            Some(DepthMapping::new(0.1, 10.0, None, true).unwrap()),
+        ] {
+            let mut db = new_db();
+            let mut cache = DecoderCache::default();
+            add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
+            let draw = |db: &EntityDb, cache: &mut DecoderCache| {
+                let Shown::Frame(decoded, metres) = cache
+                    .frame(
+                        db,
+                        &ENTITY.into(),
+                        *timeline().name(),
+                        TimeInt::new_temporal(1),
+                        VideoCodec::AV1,
+                        mapping,
+                    )
+                    .unwrap()
+                else {
+                    panic!("missing delta")
+                };
+                (decoded.key, depth_image(&decoded, mapping.zip(metres)))
+            };
+            let (key, before) = draw(&db, &mut cache);
+            assert_eq!(
+                before.buffer_content_hash,
+                draw(&db, &mut cache).1.buffer_content_hash
+            );
+            add(&mut db, &mut cache, &chunk(&frame_rows(10..11, |_| 0)));
+            let (same_key, after) = draw(&db, &mut cache);
+            assert_eq!(key, same_key);
+            assert_ne!(before.buffer_content_hash, after.buffer_content_hash);
+            assert_ne!(&before.buffer[..], &after.buffer[..]);
         }
     }
 
@@ -1058,7 +910,12 @@ mod tests {
         add(&mut db, &mut cache, &chunk(&frame_rows(0..5, |f| f as i64)));
         assert_frame(&db, &mut cache, 4, 4);
         add(&mut db, &mut cache, &chunk(&frame_rows(5..8, |f| f as i64)));
-        assert!(cache.streams.values().all(|s| s.decoder.last().is_none()));
+        assert!(
+            cache
+                .streams
+                .last((EntityPath::from(ENTITY).hash(), *timeline().name()))
+                .is_none()
+        );
         assert_frame(&db, &mut cache, 4, 4);
         assert_frame(&db, &mut cache, 7, 7);
     }
@@ -1075,7 +932,7 @@ mod tests {
             DepthMapping::new(0.5, 4.0, None, true).unwrap(),
         ] {
             let time = TimeInt::new_temporal(2);
-            let Ok(Shown::Frame(_, frame, Some(metres))) = cache.frame(
+            let Ok(Shown::Frame(Decoded { frame, .. }, Some(metres))) = cache.frame(
                 &db,
                 &ENTITY.into(),
                 *timeline().name(),

@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Cursor;
 
 use anyhow::{Context as _, ensure};
 use re_renderer::renderer::{RectangleOptions, TextureFilterMag, TextureFilterMin, TexturedRect};
 use re_sdk_types::{
-    ComponentIdentifier, RowId, View as _,
+    RowId, View as _,
     archetypes::SegmentationImage,
     blueprint::views::{Spatial2DView, Spatial3DView},
-    components::{Blob, DrawOrder, MediaType, Opacity, VideoCodec, VideoSample},
+    components::{Blob, DrawOrder, MediaType, Opacity, VideoCodec},
     datatypes::ChannelDatatype,
     encodings::ImageFormat,
     image::ImageKind,
@@ -17,22 +17,22 @@ use re_view_spatial::{
     SpatialViewVisualizerData, TransformTreeContext,
 };
 use re_viewer::external::{
-    arrow::buffer::ScalarBuffer,
-    re_chunk::Chunk,
-    re_chunk_store::{ChunkStoreEvent, ChunkTrackingMode, RangeQuery},
+    re_chunk_store::ChunkStoreEvent,
     re_entity_db::EntityDb,
-    re_log_types::{AbsoluteTimeRange, EntityPath, EntityPathHash, TimeInt, TimelineName},
+    re_log_types::{EntityPath, TimeInt, TimelineName},
     re_renderer, re_sdk_types, re_view, re_view_spatial, re_viewer_context,
 };
 use re_viewer_context::{
-    Annotations, IdentifiedViewSystem, ImageInfo, ImageStatsCache, ViewContext,
-    ViewContextCollection, ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier,
-    ViewSystemRegistrator, ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo,
-    VisualizerSystem, gpu_bridge, typed_fallback_for,
+    Annotations, IdentifiedViewSystem, ImageInfo, ImageStats, ViewContext, ViewContextCollection,
+    ViewQuery, ViewSystemExecutionError, ViewSystemIdentifier, ViewSystemRegistrator,
+    ViewerReportSeverity, VisualizerExecutionOutput, VisualizerQueryInfo, VisualizerSystem,
+    gpu_bridge, typed_fallback_for,
 };
 
-use crate::decoder::{LumaFrame, Sample, StreamDecoder, is_keyframe};
+use crate::decoder::LumaFrame;
 use crate::segmentation_archetype::Mask;
+use crate::stream_cache::{Shown, StreamCache};
+use re_viewer_context::StoredBlobCacheKey;
 
 pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Mask::Png.component("media_type"), |_| {
@@ -116,7 +116,8 @@ fn execute(
     let output = VisualizerExecutionOutput::default();
     let mut spatial = SpatialViewVisualizerData::default();
     let transforms = systems.get::<TransformTreeContext>(&output)?;
-    let mask_base = mask_base_offset(systems.get::<EntityDepthOffsets>(&output)?);
+    let offsets = systems.get::<EntityDepthOffsets>(&output)?;
+    let mut layers = Vec::new();
     let latest = query.latest_at_query();
     let annotations = re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest);
     let fields = mask.descriptors();
@@ -179,16 +180,12 @@ fn execute(
                 continue;
             }
         };
-        let stats = ctx
-            .viewer_ctx
-            .store_context
-            .memoizer_read_or_compute::<ImageStatsCache, _, _>(&image);
         let classes = annotation_context.unwrap_or_else(|| Annotations::missing_ref());
         let texture = match gpu_bridge::image_to_gpu(
             ctx.viewer_ctx.render_ctx(),
             &path.to_string(),
             &image,
-            &stats,
+            &MASK_PALETTE,
             Some(classes),
             None,
         ) {
@@ -212,13 +209,18 @@ fn execute(
                 texture_filter_magnification: TextureFilterMag::Nearest,
                 texture_filter_minification: TextureFilterMin::Nearest,
                 multiplicative_tint: re_renderer::Rgba::from_white_alpha(opacity.0.clamp(0.0, 1.0)),
-                depth_offset: mask_base.saturating_add(order.0.0.round() as i16),
+                depth_offset: 0, // assigned after sorting all visible masks
                 outline_mask: query.highlights.entity_outline_mask(path.hash()).overall,
             },
         };
+        layers.push((order, path.clone(), (textured_rect, image)));
+    }
+    let (bottom, top) = image_bounds(offsets);
+    for (path, (mut textured_rect, image), offset) in rank_masks(layers, bottom, top) {
+        textured_rect.options.depth_offset = offset;
         spatial.add_pickable_rect(
             PickableTexturedRect {
-                ent_path: path.clone(),
+                ent_path: path,
                 textured_rect,
                 source_data: PickableRectSourceData::Image {
                     image,
@@ -236,134 +238,95 @@ fn execute(
         .with_visualizer_data(spatial))
 }
 
-fn mask_base_offset(offsets: &EntityDepthOffsets) -> re_renderer::DepthOffset {
-    // Rerun's private ranking excludes extensions. Anchor zero above the image layers.
-    offsets
+// Rerun caches the palette by annotation row alone, but derives its height AND sampling
+// range from these stats. Keep both fixed even when PNG and video share annotations.
+const MASK_PALETTE: ImageStats = ImageStats {
+    range: Some((0.0, u16::MAX as f64)),
+    finite_range: (0.0, u16::MAX as f64),
+};
+
+fn image_bounds(offsets: &EntityDepthOffsets) -> (i16, i16) {
+    use re_sdk_types::{Archetype as _, archetypes};
+    // Rerun assigns offsets to shapes too. Only image layers anchor mask placement.
+    let images = [
+        archetypes::Image::name(),
+        archetypes::EncodedImage::name(),
+        archetypes::DepthImage::name(),
+        archetypes::EncodedDepthImage::name(),
+        archetypes::VideoStream::name(),
+        archetypes::VideoFrameReference::name(),
+        SegmentationImage::name(),
+    ]
+    .map(|name| name.short_name());
+    let mut offsets = offsets
         .per_entity_and_visualizer
         .iter()
-        .filter(|((id, _), _)| {
-            matches!(
-                id.as_str(),
-                "Image"
-                    | "EncodedImage"
-                    | "DepthImage"
-                    | "EncodedDepthImage"
-                    | "VideoStream"
-                    | "VideoFrameReference"
-                    | "SegmentationImage"
-            )
-        })
-        .map(|(_, &offset)| offset)
-        .max()
-        .map_or(0, |offset| offset.saturating_add(1))
-}
-
-type SampleKey = (TimeInt, RowId);
-
-fn video_samples(
-    chunks: &[Chunk],
-    timeline: TimelineName,
-    component: ComponentIdentifier,
-) -> impl Iterator<Item = Sample<SampleKey, ScalarBuffer<u8>>> {
-    // The latest-at query handles clears. They hide the image without breaking inter-frame references.
-    chunks.iter().flat_map(move |chunk| {
-        chunk
-            .iter_component_indices(timeline, component)
-            .zip(chunk.iter_component::<VideoSample>(component))
-            .filter_map(|(key, batch)| {
-                Some(Sample {
-                    key,
-                    data: batch.first()?.0.0.clone(),
-                })
-            })
+        .filter(|((id, _), _)| images.contains(&id.as_str()))
+        .map(|(_, &offset)| offset);
+    let first = offsets.next().unwrap_or(0);
+    offsets.fold((first, first), |(bottom, top), offset| {
+        (bottom.min(offset), top.max(offset))
     })
 }
 
-struct VideoState {
-    decoder: StreamDecoder<SampleKey>,
-    keyframes: Vec<TimeInt>,
-    used: bool,
+fn rank_masks<T>(
+    mut layers: Vec<(DrawOrder, EntityPath, T)>,
+    bottom: i16,
+    top: i16,
+) -> impl Iterator<Item = (EntityPath, T, i16)> {
+    layers.sort_by(|(a, path_a, _), (b, path_b, _)| {
+        a.0.0.total_cmp(&b.0.0).then_with(|| path_a.cmp(path_b))
+    });
+    let below = layers.partition_point(|(order, _, _)| {
+        order.0.0.total_cmp(&DrawOrder::DEFAULT_IMAGE.0.0).is_lt()
+    });
+    layers
+        .into_iter()
+        .enumerate()
+        .map(move |(i, (_, path, layer))| {
+            let offset = if i < below {
+                bottom.saturating_sub_unsigned(u16::try_from(below - i).unwrap_or(u16::MAX))
+            } else {
+                top.saturating_add_unsigned(u16::try_from(i - below + 1).unwrap_or(u16::MAX))
+            };
+            (path, layer, offset)
+        })
 }
 
-impl VideoState {
-    fn new(
-        db: &EntityDb,
-        path: &EntityPath,
-        timeline: TimelineName,
-        codec: VideoCodec,
-    ) -> anyhow::Result<Self> {
-        let decoder = StreamDecoder::new(codec)?;
-        let component = Mask::Video.component("sample");
-        // Only the GOP containing the cursor should request unloaded chunks.
-        let loaded = db.storage_engine().cache().range(
-            ChunkTrackingMode::Ignore,
-            &RangeQuery::new(timeline, AbsoluteTimeRange::EVERYTHING),
-            path,
-            [component],
-        );
-        let mut keyframes: Vec<_> = video_samples(
-            loaded.get(component).unwrap_or_default(),
-            timeline,
-            component,
-        )
-        .filter(|sample| is_keyframe(codec, &sample.data))
-        .map(|sample| sample.key.0)
-        .collect();
-        keyframes.sort_unstable();
-        Ok(Self {
-            decoder,
-            keyframes,
-            used: true,
-        })
-    }
+struct MaskCache {
+    images: HashMap<StoredBlobCacheKey, (ImageInfo, bool)>,
+    streams: StreamCache<()>,
+}
 
-    fn image(
+impl Default for MaskCache {
+    fn default() -> Self {
+        Self {
+            images: HashMap::new(),
+            streams: StreamCache::new(Mask::Video.component("sample")),
+        }
+    }
+}
+
+impl MaskCache {
+    fn video(
         &mut self,
         db: &EntityDb,
         path: &EntityPath,
         timeline: TimelineName,
         time: TimeInt,
+        codec: VideoCodec,
         output: &VisualizerExecutionOutput,
     ) -> anyhow::Result<Option<ImageInfo>> {
-        self.used = true;
-        let end = self.keyframes.partition_point(|&key| key <= time);
-        let start = self.keyframes[..end]
-            .last()
-            .copied()
-            .unwrap_or(TimeInt::MIN);
-        let component = Mask::Video.component("sample");
-        let range = db.storage_engine().cache().range(
-            ChunkTrackingMode::Report,
-            &RangeQuery::new(timeline, AbsoluteTimeRange::new(start, time)),
-            path,
-            [component],
-        );
-        if range.is_partial() {
-            output.set_missing_chunks();
-            return Ok(None);
+        match self.streams.frame(db, path, timeline, time, codec)? {
+            Shown::Nothing => Ok(None),
+            Shown::Loading => {
+                output.set_missing_chunks();
+                Ok(None)
+            }
+            Shown::Frame(decoded, ()) => Ok(Some(luma_image(decoded.content, &decoded.frame)?)),
         }
-        let mut samples: Vec<_> = video_samples(
-            range.get(component).unwrap_or_default(),
-            timeline,
-            component,
-        )
-        .collect();
-        samples.sort_unstable_by_key(|s| s.key);
-        let Some(target) = samples.last() else {
-            return Ok(None);
-        };
-        let frame = self.decoder.frame(&samples, samples.len() - 1)?;
-        Ok(Some(luma_image(target.key.1, &frame)?))
     }
-}
 
-#[derive(Default)]
-struct MaskCache {
-    images: HashMap<re_viewer_context::StoredBlobCacheKey, (ImageInfo, bool)>,
-    streams: BTreeMap<(EntityPathHash, TimelineName), VideoState>,
-}
-
-impl MaskCache {
     fn image(
         &mut self,
         mask: Mask,
@@ -372,18 +335,25 @@ impl MaskCache {
         query: &ViewQuery<'_>,
         output: &VisualizerExecutionOutput,
     ) -> anyhow::Result<Option<ImageInfo>> {
-        let component = match mask {
-            Mask::Png => {
-                let media_type =
-                    results.get_mono_with_fallback::<MediaType>(mask.component("media_type"));
-                ensure!(
-                    media_type.as_str() == MediaType::PNG,
-                    "Segmentation requires a PNG, got {media_type}"
-                );
-                mask.component("blob")
-            }
-            Mask::Video => mask.component("sample"),
-        };
+        if matches!(mask, Mask::Video) {
+            let codec = results
+                .get_mono::<VideoCodec>(mask.component("codec"))
+                .context("missing segmentation video codec")?;
+            return self.video(
+                db,
+                results.entity_path(),
+                query.timeline,
+                query.latest_at,
+                codec,
+                output,
+            );
+        }
+        let media_type = results.get_mono_with_fallback::<MediaType>(mask.component("media_type"));
+        ensure!(
+            media_type.as_str() == MediaType::PNG,
+            "Segmentation requires a PNG, got {media_type}"
+        );
+        let component = mask.component("blob");
         let Some((_, resolved)) = results.get_unit_chunk_with_source(component, true) else {
             return Ok(None);
         };
@@ -399,37 +369,10 @@ impl MaskCache {
             *used = true;
             return Ok(Some(image.clone()));
         }
-        let image = match mask {
-            Mask::Png => {
-                let blob = results
-                    .get_mono::<Blob>(component)
-                    .context("missing PNG data")?;
-                decode_png(row, &blob.0)?
-            }
-            Mask::Video => {
-                let path = results.entity_path();
-                let codec = results
-                    .get_mono::<VideoCodec>(mask.component("codec"))
-                    .context("missing segmentation video codec")?;
-                let state = match self.streams.entry((path.hash(), query.timeline)) {
-                    std::collections::btree_map::Entry::Occupied(entry) => {
-                        let state = entry.into_mut();
-                        if state.decoder.codec() != codec {
-                            *state = VideoState::new(db, path, query.timeline, codec)?;
-                        }
-                        state
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(VideoState::new(db, path, query.timeline, codec)?)
-                    }
-                };
-                let Some(image) = state.image(db, path, query.timeline, query.latest_at, output)?
-                else {
-                    return Ok(None);
-                };
-                image
-            }
-        };
+        let blob = results
+            .get_mono::<Blob>(component)
+            .context("missing PNG data")?;
+        let image = decode_png(row, &blob.0)?;
         self.images.insert(key, (image.clone(), true));
         Ok(Some(image))
     }
@@ -442,33 +385,16 @@ impl re_viewer_context::Cache for MaskCache {
 
     fn begin_frame(&mut self) {
         self.images.retain(|_, (_, used)| std::mem::take(used));
-        for state in self.streams.values_mut() {
-            state.used = false;
-        }
+        self.streams.begin_frame();
     }
 
     fn purge_memory(&mut self) {
         self.images.clear();
-        self.streams.retain(|_, state| state.used);
+        self.streams.purge_memory();
     }
 
     fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
-        let sample = Mask::Video.component("sample");
-        let codec = Mask::Video.component("codec");
-        for event in events {
-            if event.is_virtual_addition() {
-                self.streams.clear();
-                self.images.clear();
-            } else if let Some(chunk) = event.delta_chunk()
-                && (chunk.components().contains_component(sample)
-                    || chunk.components().contains_component(codec))
-            {
-                // Earlier samples can change the reference frames of an unchanged target row.
-                self.streams
-                    .retain(|(entity, _), _| *entity != chunk.entity_path().hash());
-                self.images.clear();
-            }
-        }
+        self.streams.on_store_events(events);
     }
 }
 
@@ -479,16 +405,15 @@ impl re_byte_size::MemUsageTreeCapture for MaskCache {
             .values()
             .map(|(image, _)| image.buffer.len())
             .sum::<usize>();
-        let frames = self
-            .streams
-            .values()
-            .map(|state| state.decoder.last().map_or(0, |frame| frame.data.len()))
-            .sum::<usize>();
+        let frames = self.streams.bytes(|()| 0);
         re_byte_size::MemUsageTree::Bytes((images + frames) as u64)
     }
 }
 
-fn luma_image(row: RowId, frame: &LumaFrame) -> anyhow::Result<ImageInfo> {
+fn luma_image(
+    buffer_content_hash: StoredBlobCacheKey,
+    frame: &LumaFrame,
+) -> anyhow::Result<ImageInfo> {
     ensure!(
         frame.bit_depth == 8,
         "Segmentation needs 8-bit luma, got {} bits",
@@ -504,13 +429,12 @@ fn luma_image(row: RowId, frame: &LumaFrame) -> anyhow::Result<ImageInfo> {
         "expected {expected_bytes} bytes of 8-bit luma, got {}",
         frame.data.len()
     );
-    Ok(ImageInfo::from_stored_blob(
-        row,
-        Mask::Video.component("sample"),
-        frame.data.clone(),
-        ImageFormat::segmentation([frame.width, frame.height], ChannelDatatype::U8),
-        ImageKind::Segmentation,
-    ))
+    Ok(ImageInfo {
+        buffer_content_hash,
+        buffer: frame.data.clone(),
+        format: ImageFormat::segmentation([frame.width, frame.height], ChannelDatatype::U8),
+        kind: ImageKind::Segmentation,
+    })
 }
 
 fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
@@ -519,6 +443,10 @@ fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
     decoder.set_transformations(png::Transformations::IDENTITY);
     let mut reader = decoder.read_info()?;
     let info = reader.info();
+    ensure!(
+        info.animation_control.is_none(),
+        "Expected a single PNG mask"
+    );
     ensure!(
         matches!(
             info.color_type,
@@ -539,6 +467,7 @@ fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
             .context("PNG dimensions overflow")?
     ];
     let frame = reader.next_frame(&mut buffer)?;
+    reader.finish()?;
     buffer.truncate(frame.buffer_size());
     let datatype = match frame.bit_depth {
         png::BitDepth::Sixteen => {
@@ -595,6 +524,63 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn palette_height_stays_fixed_across_class_256() {
+        for id in [2_u16, 256, 2] {
+            let bytes = png(
+                ColorType::Grayscale,
+                BitDepth::Sixteen,
+                &id.to_be_bytes().repeat(6),
+            );
+            let image = decode_png(RowId::new(), &bytes).unwrap();
+            let max = ImageStats::from_image(&image).range.unwrap().1;
+            assert_eq!(max as u16, id);
+            let rows = (MASK_PALETTE.range.unwrap().1 as usize + 1).div_ceil(256);
+            assert_eq!(rows, 256);
+            assert!(usize::from(id) / 256 < rows);
+        }
+    }
+
+    #[test]
+    fn fractional_and_negative_orders_rank_around_images() {
+        let layers = [
+            ("b", 0.1),
+            ("low", -30.0),
+            ("middle", -5.0),
+            ("a", 0.1),
+            ("high", 0.4),
+            ("below", -10.5),
+            ("equal", -10.0),
+        ];
+        let masks = layers
+            .into_iter()
+            .map(|(name, order): (_, f32)| (DrawOrder::from(order), EntityPath::from(name), name))
+            .collect();
+        let ranked: Vec<_> = rank_masks(masks, -2, 2)
+            .map(|(_, name, offset)| (name, offset))
+            .collect();
+        assert_eq!(
+            ranked,
+            [
+                ("low", -4),
+                ("below", -3),
+                ("equal", 3),
+                ("middle", 4),
+                ("a", 5),
+                ("b", 6),
+                ("high", 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn truncated_iend_is_not_a_complete_mask() {
+        let bytes = png(ColorType::Grayscale, BitDepth::Eight, &[0; 6]);
+        for cut in [1, 12, 18] {
+            assert!(decode_png(RowId::new(), &bytes[..bytes.len() - cut]).is_err());
+        }
+    }
+
     /// PNG expansion turns 2 into 170 or a palette color, and reading padding as IDs shifts the next row.
     #[test]
     fn packed_ids_restart_at_each_scanline() {
@@ -646,18 +632,19 @@ mod tests {
     /// Accepting widened bytes or truncating 10-bit luma would insert zero labels or alias IDs.
     #[test]
     fn video_ids_are_exactly_eight_bits() {
+        let content = StoredBlobCacheKey::new(RowId::new(), Mask::Video.component("sample"));
         let mut frame = LumaFrame {
             width: 3,
             height: 1,
             bit_depth: 8,
             data: vec![1, 2, 255].into(),
         };
-        let image = luma_image(RowId::new(), &frame).unwrap();
+        let image = luma_image(content, &frame).unwrap();
         assert_eq!(&image.buffer[..], &[1, 2, 255]);
         assert_eq!(image.kind, ImageKind::Segmentation);
         assert!(
             luma_image(
-                RowId::new(),
+                content,
                 &LumaFrame {
                     width: 3,
                     height: 1,
@@ -668,16 +655,15 @@ mod tests {
             .is_err()
         );
         frame.bit_depth = 10;
-        assert!(luma_image(RowId::new(), &frame).is_err());
+        assert!(luma_image(content, &frame).is_err());
     }
 
-    /// Dropping the reference frame across a clear, or using the previous seek's Y plane, changes ID (0,1).
-    #[test]
-    fn av1_seeks_across_clears_preserve_class_ids() {
+    fn mask_stream() -> (EntityDb, EntityPath, TimelineName) {
         use re_viewer::external::re_chunk::{ChunkBuilder, ChunkId, TimePoint, Timeline};
         use re_viewer::external::re_log_types::{StoreId, StoreKind};
         use std::sync::Arc;
 
+        use re_sdk_types::components::VideoSample;
         // Frozen Python encoder output makes this sensitive to changes in rav1d's 8-bit plane layout.
         let key = VideoSample::from(vec![
             18, 0, 10, 9, 0, 0, 0, 1, 159, 249, 181, 242, 84, 50, 12, 16, 0, 128, 0, 21, 211, 72,
@@ -699,27 +685,90 @@ mod tests {
             .find(|d| d.component == Mask::Video.component("sample"))
             .unwrap();
         let mut builder = ChunkBuilder::new(ChunkId::new(), path.clone());
-        for (time, batch) in [
-            (0, vec![key]),
-            (1, vec![]),
-            (2, vec![delta]),
-            (3, vec![intra]),
+        // The alternate timeline puts the same delta first, without its reference.
+        let other = Timeline::new_sequence("other");
+        for (time, alternate, batch) in [
+            (0, 3, vec![key]),
+            (1, 1, vec![]),
+            (2, 0, vec![delta]),
+            (3, 2, vec![intra]),
         ] {
             builder = builder.with_component_batch(
                 RowId::new(),
-                TimePoint::from_iter([(timeline, time)]),
+                TimePoint::from_iter([(timeline, time), (other, alternate)]),
                 (sample.clone(), &batch as _),
             );
         }
         db.add_chunk(&Arc::new(builder.build().unwrap())).unwrap();
-        let mut state = VideoState::new(&db, &path, *timeline.name(), VideoCodec::AV1).unwrap();
+
+        (db, path, *timeline.name())
+    }
+
+    #[test]
+    fn switching_timelines_at_same_delta_requires_its_own_keyframe() {
+        let (db, path, timeline) = mask_stream();
+        let mut cache = MaskCache::default();
+        let mut draw = |clock, time| {
+            cache.video(
+                &db,
+                &path,
+                clock,
+                TimeInt::new_temporal(time),
+                VideoCodec::AV1,
+                &VisualizerExecutionOutput::default(),
+            )
+        };
+        let first = draw(timeline, 2).unwrap().unwrap();
+        let error = draw("other".into(), 0).err().unwrap();
+        assert!(error.to_string().contains("no keyframe"), "{error}");
+        assert_eq!(
+            first.buffer_content_hash,
+            draw(timeline, 2).unwrap().unwrap().buffer_content_hash
+        );
+    }
+
+    #[test]
+    fn same_row_mask_codec_override_cannot_return_av1() {
+        let (db, path, timeline) = mask_stream();
+        let mut cache = MaskCache::default();
+        let mut draw = |codec| {
+            cache.video(
+                &db,
+                &path,
+                timeline,
+                TimeInt::new_temporal(2),
+                codec,
+                &VisualizerExecutionOutput::default(),
+            )
+        };
+        let first = draw(VideoCodec::AV1).unwrap().unwrap();
+        assert_eq!(
+            first.buffer_content_hash,
+            draw(VideoCodec::AV1).unwrap().unwrap().buffer_content_hash
+        );
+        let error = draw(VideoCodec::H265).err().unwrap().to_string();
+        #[cfg(target_arch = "wasm32")]
+        assert!(error.contains("native-only"), "{error}");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(error.contains("no keyframe"), "{error}");
+        let again = draw(VideoCodec::AV1).unwrap().unwrap();
+        assert_eq!(&first.buffer[..], &again.buffer[..]);
+        assert_ne!(first.buffer_content_hash, again.buffer_content_hash);
+        assert!(cache.images.is_empty());
+    }
+
+    #[test]
+    fn av1_seeks_across_clears_preserve_class_ids() {
+        let (db, path, timeline) = mask_stream();
+        let mut state = MaskCache::default();
         for (time, id) in [(3, 3), (2, 2), (0, 1), (2, 2)] {
             let image = state
-                .image(
+                .video(
                     &db,
                     &path,
-                    *timeline.name(),
+                    timeline,
                     TimeInt::new_temporal(time),
+                    VideoCodec::AV1,
                     &VisualizerExecutionOutput::default(),
                 )
                 .unwrap()

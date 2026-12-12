@@ -3,8 +3,11 @@ mod archetype;
 mod codes;
 mod color_cloud;
 mod decoder;
+#[cfg(not(target_arch = "wasm32"))]
+mod hevc;
 mod segmentation_archetype;
 mod segmentation_visualizer;
+mod stream_cache;
 mod visualizer;
 
 use canonical_viewer_extension::Extension;
