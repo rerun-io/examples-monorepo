@@ -179,10 +179,10 @@ number uses surface samples, which overstate it on the coarse `xlo` triangles.
 | big_fish_hook_rotate_01 | MHR | — | — | 0.842 | 5.4 | -5.2/+3.7/+3.3/-1.2 |
 | blue_trash_can_drag_003 | xlo | 18.3 / 79.3 | 14.4 / 78.3 | 0.680 | 9.8 | -17.0/-10.2/-11.6/-12.1 |
 | blue_trash_can_drag_003 | low | 5.9 / 22.9 | 4.8 / 23.3 | 0.774 | 7.5 | -9.5/-3.3/-4.0/-3.9 |
-| blue_trash_can_drag_003 | MHR | — | — | 0.794 | 6.9 | -7.8/+1.5/-1.9/-2.6 |
+| blue_trash_can_drag_003 | MHR | — | — | 0.794 | 6.8 | -7.8/+1.5/-1.9/-2.6 |
 
 `xlo` is a coarse proxy, not the body surface: its vertices sit a median 22-29 mm off the MHR surface (2-5 mm at `low`),
-its silhouette covers about 0.1 less IoU, and its surface lies about 8 mm behind the depth in every view. Joints do not
+its silhouette covers about 0.1 less IoU, and its surface lies 7-16 mm further behind the depth than `low` in every view. Joints do not
 change with the level of detail (SOMA-MHR joints median 7.6 and 21.1 mm). For measurements against the video or the
 depth, pose SOMA at `low` or use the MHR mesh from the raw (`dataforge-form-hoi-check --soma-lod low`).
 
