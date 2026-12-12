@@ -25,6 +25,11 @@ FRAME_RATE: int = 30
 the same instant (the release ships no per-frame wall clock, only ``record_datetime``)."""
 VIEWS: tuple[str, ...] = ("front", "back", "left", "right")
 """The four released views in rig order: ``rig_00`` is the front camera, whose frame is the world frame."""
+CLOCK_SOURCE: str = "no per-frame timestamps shipped; frame index at the 30 Hz of every stream (videos, depth sidecar frame_pts in ms)"
+SOURCE_REPO: str = "nvidia/form-hoi"
+"""HuggingFace dataset: one uncompressed tar per sequence under ``data/``, manifests under ``manifest/``."""
+SOURCE_REVISION: str = "46e25c0583db24d3d95e01a126170e8032f84bf5"
+"""Pinned commit of SOURCE_REPO that every fetch and recording uses."""
 DEPTH_SCALE: int = 2
 """The depth streams are 768x576, half the 1536x1152 colour grid of the same rectified camera."""
 
