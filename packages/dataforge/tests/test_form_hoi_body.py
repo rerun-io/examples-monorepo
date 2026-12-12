@@ -336,7 +336,7 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    from dataforge.datasets.form_hoi_body import mhr_track, read_mhr_mesh, read_mhr_params, read_soma_params, world_from_model
+    from dataforge.datasets.form_hoi_body import SOMA_LOD, mhr_track, read_mhr_mesh, read_mhr_params, read_soma_params, world_from_model
     from dataforge.form_hoi_alignment import surface_distance_mm
     from dataforge.form_hoi_forward import SOMA_X_FILES, soma_track
     from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
@@ -358,6 +358,8 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
     obj_faces = [line.split()[1:4] for line in (assets / "MHR" / "base_body_lod1.obj").read_text().splitlines() if line.startswith("f ")]
     assert np.array_equal(np.array([[int(corner.split("/")[0]) - 1 for corner in face] for face in obj_faces]), mhr.faces)
     soma = soma_track(read_soma_params(FORM_HOI_PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
+    layer = soma_track(read_soma_params(FORM_HOI_PROBE / "soma_params.npz"), assets=assets, lod=SOMA_LOD, device="cuda")
+    assert (layer.lod, layer.vertices.shape[1], len(layer.faces)) == ("xlo", 612, 1220)  # the soma layer's default detail
     assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
 
 
@@ -425,7 +427,8 @@ def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch:
 @pytest.mark.integration
 def test_probe_episode_check_measures_the_bodies_on_the_masks() -> None:
     """Catches the check measuring against the wrong frames or views: on the probe episode SOMA sits on the shipped MHR
-    mesh (median surface distance under 10 mm) and both cover the human masks (median IoU over 0.75 in every view)."""
+    mesh (median surface distance under 10 mm) and both cover the human masks (median IoU over 0.75 in every view). The
+    bands hold at SOMA ``low``; the layer's ``xlo`` is a coarse proxy (15 mm, IoU 0.68-0.74 on smoke; docs/form-hoi.md)."""
     pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
     if not (FORM_HOI_PROBE / "mhr_mesh_mv.pt").is_file():
         pytest.skip(f"needs the extracted FORM-HOI probe episode at {FORM_HOI_PROBE} (FORM_HOI_PROBE_EPISODE)")
@@ -444,7 +447,7 @@ def test_probe_episode_check_measures_the_bodies_on_the_masks() -> None:
     except LocalEntryNotFoundError:
         pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
     episode = read_episode(FORM_HOI_PROBE)
-    alignment = check_episode(Config(stride=40), episode, assets)
+    alignment = check_episode(Config(stride=40, soma_lod="low"), episode, assets)
     assert alignment.frames.tolist() == list(range(0, episode.count, 40))
     assert np.median(np.concatenate(alignment.surface_mm)) < 10.0
     assert len(alignment.views) == 2 * len(episode.cameras)
