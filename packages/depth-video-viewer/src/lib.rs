@@ -1,19 +1,17 @@
-//! Rerun viewer extension that draws depth stored as AV1 10-bit monochrome video (`DepthVideoStream`)
-//! in the built-in 2D and 3D spatial views.
-//!
-//! The archetype, decoder and visualizer are out-of-tree scaffolding for checking depth as video end to end;
-//! they are deleted once `DepthVideoStream` ships in Rerun.
+//! Depth video and lossless class IDs in the canonical viewer's 2D and 3D spatial views.
 mod archetype;
 mod codes;
 mod color_cloud;
 mod decoder;
+mod segmentation_archetype;
+mod segmentation_visualizer;
 mod visualizer;
 
 use canonical_viewer_extension::Extension;
 use re_sdk_types::View as _;
 use re_viewer::external::{re_sdk_types, re_viewer_context};
 
-/// The depth-video extension of the canonical viewer: the `DepthVideoStream` visualizer in the 2D and 3D views.
+/// Extends both stock spatial views so masks can overlay depth and color images.
 pub const EXTENSION: Extension = Extension {
     name: "depth-video",
     device_needs: None,
@@ -21,8 +19,6 @@ pub const EXTENSION: Extension = Extension {
     register: register_depth_video,
 };
 
-/// Register the colour depth-cloud renderer and the archetype's reflection, then add the `DepthVideoStream` visualizer,
-/// with its component fallbacks, to `Spatial2DView` and `Spatial3DView`.
 fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // `color_reference` clouds draw with this crate's renderer; re_renderer only hands out registered renderers.
     app.with_render_ctx_mut(|ctx| {
@@ -35,6 +31,9 @@ fn register_depth_video(app: &mut re_viewer::App) -> anyhow::Result<()> {
     // Before any data arrives: reflection edits do not re-match existing data.
     let (name, reflection) = archetype::reflection();
     app.add_archetype_reflection(name, reflection);
+    for mask in segmentation_archetype::Mask::ALL {
+        app.add_archetype_reflection(mask.name(), mask.reflection());
+    }
     app.component_ui_registry_mut()
         .add_singleline_edit_or_view_for_component(
             archetype::Field::ColorReference.component(),
@@ -53,6 +52,11 @@ fn register_visualizer(
     registrator: &mut re_viewer_context::ViewSystemRegistrator<'_>,
 ) -> Result<(), re_viewer_context::ViewClassRegistryError> {
     registrator.register_visualizer::<visualizer::DepthVideoStreamVisualizer>()?;
+    registrator
+        .register_visualizer::<segmentation_visualizer::EncodedSegmentationImageVisualizer>()?;
+    registrator
+        .register_visualizer::<segmentation_visualizer::SegmentationVideoStreamVisualizer>()?;
+    segmentation_visualizer::register_fallbacks(registrator);
     visualizer::register_fallbacks(registrator);
     Ok(())
 }
@@ -64,7 +68,7 @@ mod tests {
     use re_viewer_context::{IdentifiedViewSystem as _, ViewClass as _, ViewClassRegistry};
     use std::sync::Arc;
 
-    /// Both spatial views keep their built-in visualizers and gain `DepthVideoStream`.
+    /// Missing registration in either view hides masks on pinhole image planes or in 2D.
     #[test]
     fn both_spatial_views_get_the_visualizer() {
         let mut registry = ViewClassRegistry::default();
@@ -98,6 +102,8 @@ mod tests {
                 .map(|(id, _)| id)
                 .collect();
             assert!(ids.contains(&visualizer::DepthVideoStreamVisualizer::identifier()));
+            assert!(ids.contains(&"EncodedSegmentationImage".into()));
+            assert!(ids.contains(&"SegmentationVideoStream".into()));
             assert!(
                 ids.contains(&"DepthImage".into()),
                 "the stock depth visualizer remains"

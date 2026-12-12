@@ -10,6 +10,7 @@ anyhow = "1.0"
 canonical-viewer-extension = { path = "../canonical-viewer/rust/crates/extension" }
 # Rerun 0.44 is on glam 0.33 (`re_renderer::renderer::DepthCloud` takes glam 0.33 types).
 glam = "0.33"
+png = "0.18"
 # Rerun 0.44.0 is not on crates.io (it builds against unreleased egui): its release tag, redirected below to the
 # canonical viewer's patched checkout, with the egui family patched to the revisions Rerun's own 0.44.0 Cargo.lock uses.
 re_byte_size = { git = "https://github.com/rerun-io/rerun", tag = "0.44.0" }
