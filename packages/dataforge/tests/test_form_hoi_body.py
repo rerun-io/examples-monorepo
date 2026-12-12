@@ -226,9 +226,9 @@ def test_mask_agreement_identical_and_shifted() -> None:
 
 def test_depth_decode_is_inverse_and_code_zero_is_missing() -> None:
     """Catches depth codes read as millimetres (they are inverse depth) and code 0 decoded as a real distance."""
-    from dataforge.form_hoi_alignment import decode_depth_m
+    from dataforge.datasets.form_hoi_depth import depth_m_from_pixels
 
-    depth = decode_depth_m(np.array([[0, 32768, 13107]], dtype=np.uint16))
+    depth = depth_m_from_pixels(np.array([[0, 32768, 13107]], dtype=np.uint16))
     assert np.isnan(depth[0, 0])
     assert depth[0, 1:].tolist() == pytest.approx([65535 / 32768 - 1, 65535 / 13107 - 1])
 

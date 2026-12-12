@@ -52,3 +52,22 @@ def test_probe_mask_stream_counts() -> None:
     chunks = mask_stream(episode, episode.cameras[1], "human").to_chunks()
     assert sum(chunk.num_rows for chunk in chunks) == episode.count
     assert all(set(chunk.timeline_names) == {"frame_index", "video_time"} for chunk in chunks)
+
+
+@pytest.mark.integration
+def test_probe_mask_frames_are_the_layers_frames() -> None:
+    """Bug: the measurement reader reads the HDF5 properties as a frame, or a frame other than the layer's, so the
+    alignment numbers measure the bodies against the wrong mask."""
+    if not FORM_HOI_PROBE.is_dir():
+        pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
+    from dataforge.datasets.form_hoi_masks import mask_frames, mask_stream
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    episode = read_episode(FORM_HOI_PROBE)
+    camera = episode.cameras[1]
+    frames = list(mask_frames(episode.human_mask_path(camera.view), (camera.width, camera.height)))
+    assert len(frames) == episode.count and frames[0].shape == (camera.height, camera.width) and frames[0].dtype == bool
+    first = mask_stream(episode, camera, "human").to_chunks()[0].to_record_batch()
+    blob = next(name for name in first.schema.names if name.endswith("EncodedImage:blob"))
+    png = np.asarray(Image.open(io.BytesIO(bytes(first.column(blob).to_pylist()[0][0]))))
+    np.testing.assert_array_equal(png > 0, frames[0])

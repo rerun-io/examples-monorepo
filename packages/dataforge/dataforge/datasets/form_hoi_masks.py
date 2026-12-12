@@ -12,11 +12,14 @@ frame once loaded, so eight masks of a 1,071-frame segment hold 15 GB in a viewe
 because a lens only reshapes arrow data: the PNG encode runs as its selector's Python callback.
 """
 
+from collections.abc import Iterator
+from pathlib import Path
+
 import numpy as np
 import pyarrow as pa
 import rerun as rr
 import rerun.chunk as rrc
-from jaxtyping import Int64
+from jaxtyping import Bool, Int64, UInt8
 from numpy import ndarray
 from rerun.chunk import DeriveLens, LazyChunkStream, Selector
 from rerun.experimental import Hdf5Reader
@@ -68,11 +71,25 @@ def retime(chunk: rrc.Chunk) -> list[rrc.Chunk]:
     return rrc.Chunk.from_record_batch(batch)
 
 
+def mask_chunks(path: Path, entity: str) -> LazyChunkStream:
+    """A release mask file through Rerun's ``Hdf5Reader``: one chunk per frame at ``entity``, its ``frames`` column a
+    list<list<uint8>> (h x w, values 0 or 255); the file's ``__hdf5_properties`` dropped."""
+    return Hdf5Reader(path).stream(entity_path_prefix=entity).drop(content=f"{entity}/__hdf5_properties/**")  # a leading /** does not match it
+
+
+def mask_frames(path: Path, size_wh: tuple[int, int]) -> Iterator[Bool[ndarray, "h w"]]:
+    """Every frame of a release mask file, in order, as a boolean mask (for measurements; the layer keeps the PNGs)."""
+    for chunk in mask_chunks(path, "/mask"):
+        frames: pa.ListArray = chunk.to_record_batch().column("frames")
+        pixels: UInt8[ndarray, "k"] = frames.values.values.to_numpy(zero_copy_only=False)
+        yield from (pixels.reshape(len(frames), size_wh[1], size_wh[0]) > 0)
+
+
 def mask_stream(episode: FormHoiEpisode, camera: FormHoiCamera, kind: str) -> LazyChunkStream:
     """One mask file as PNG ``EncodedImage`` blobs at its entity on ``video_time`` and ``frame_index``."""
     path = episode.human_mask_path(camera.view) if kind == "human" else episode.object_mask_path(camera.view)
     size: tuple[int, int] = (camera.width, camera.height)
-    stream: LazyChunkStream = Hdf5Reader(path).stream(entity_path_prefix=mask_path(camera, kind)).drop(content="/**/__hdf5_properties/**")
+    stream: LazyChunkStream = mask_chunks(path, mask_path(camera, kind))
     lens = DeriveLens("frames").to_component(
         rr.EncodedImage.descriptor_blob(),
         Selector(".").pipe(lambda frames: png_column(frames, size=size, colour=KINDS[kind])),

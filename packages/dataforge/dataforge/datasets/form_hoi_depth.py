@@ -23,7 +23,7 @@ import av
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Float64, Int64, UInt16
+from jaxtyping import Float32, Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.experimental import Hdf5Reader
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
@@ -83,6 +83,15 @@ def code_lut() -> UInt16[ndarray, "65536"]:
     lut: UInt16[ndarray, "65536"] = codes_from_meters(metres, DEPTH_METER)
     lut.flags.writeable = False
     return lut
+
+
+def depth_m_from_pixels(pixels: UInt16[ndarray, "h w"]) -> Float32[ndarray, "h w"]:
+    """One shipped inverse-depth frame in metres (``DECODE``); NaN where the pixel is 0 (no depth). For measurements: the
+    layer carries ``depth_codes``."""
+    with np.errstate(divide="ignore"):
+        depth: Float32[ndarray, "h w"] = np.float32(INVERSE_DEPTH_SCALE) / pixels.astype(np.float32) - np.float32(1.0)
+    depth[pixels == 0] = np.nan
+    return depth
 
 
 def depth_codes(pixels: UInt16[ndarray, "h w"]) -> UInt16[ndarray, "h w"]:
