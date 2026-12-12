@@ -394,6 +394,47 @@ def mesh_bounding_geometry(vertices: Float64[ndarray, "n 3"]) -> tuple[Float64[n
     return center, radius
 
 
+FLOOR_RGBA: tuple[int, int, int, int] = (70, 80, 90, 110)
+"""Floor quad colour: a dark slate the bodies and objects stand out on, semi-transparent so frusta below it still show."""
+FLOOR_MARGIN_M: float = 2.0
+"""Floor beyond the farthest camera."""
+
+
+def floor_quad(
+    plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M
+) -> Float32[ndarray, "4 3"]:
+    """Corners of a square floor on ``A x + B y + C z + D = 0``, counter-clockwise about the plane normal (A, B, C).
+
+    Centred under the rig, not at the world origin (a calibration's origin usually sits at one camera): the centroid of
+    ``camera_centres`` projected onto the plane. The half size is the largest in-plane offset of a camera from that
+    centre, plus ``margin_m``. The square's first axis is the world x axis projected onto the plane (world y when the
+    plane is near-normal to x), so on ``z = 0`` the corners run (-x, -y), (+x, -y), (+x, +y), (-x, +y).
+    """
+    normal: Float64[ndarray, "3"] = np.asarray(plane[:3], dtype=np.float64)
+    scale: float = float(np.linalg.norm(normal))
+    normal = normal / scale
+    offset: float = plane[3] / scale
+    centroid: Float64[ndarray, "3"] = camera_centres.mean(axis=0)
+    centre: Float64[ndarray, "3"] = centroid - (normal @ centroid + offset) * normal
+    reference: Float64[ndarray, "3"] = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    u: Float64[ndarray, "3"] = reference - (reference @ normal) * normal
+    u /= np.linalg.norm(u)
+    v: Float64[ndarray, "3"] = np.cross(normal, u)
+    in_plane: Float64[ndarray, "n 2"] = (camera_centres - centre) @ np.stack([u, v]).T
+    half: float = float(np.abs(in_plane).max()) + margin_m
+    corners: Float64[ndarray, "4 2"] = np.array([[-half, -half], [half, -half], [half, half], [-half, half]])
+    return (centre + corners @ np.stack([u, v])).astype(np.float32)
+
+
+def floor_mesh(plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M) -> rr.Mesh3D:
+    """The ``floor_quad`` as one two-triangle ``Mesh3D`` in ``FLOOR_RGBA``; log it static."""
+    return rr.Mesh3D(
+        vertex_positions=floor_quad(plane, camera_centres, margin_m=margin_m),
+        triangle_indices=[[0, 1, 2], [0, 2, 3]],
+        vertex_colors=[FLOOR_RGBA] * 4,
+    )
+
+
 def orbit_eye_position(
     look_target_xyz: Float64[ndarray, "3"],
     bounding_radius_m: float,
