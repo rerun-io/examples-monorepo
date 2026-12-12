@@ -22,7 +22,7 @@ class Config:
     """Persistent metadata-layer directory, visible at the same path to the catalog server."""
     catalog_url: str = "rerun+http://127.0.0.1:51235"
     """Existing catalog; its base and result layers remain registered."""
-    root: Path = Path("/mnt/nas/ssd-8tb/datasets/robocap")
+    root: Path = RobocapConfig.root
     """Corpus root containing factory calibration directories."""
     segments: tuple[str, ...] = ()
     """Registered legacy session IDs; empty selects every RoboCap session with factory calibration and no factory time shift."""

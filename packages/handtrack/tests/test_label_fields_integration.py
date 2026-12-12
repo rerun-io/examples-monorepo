@@ -12,7 +12,7 @@ import torch
 pytest.importorskip("rerun.experimental.dataloader", reason="rerun.experimental.dataloader is required by this test module")
 pytestmark = pytest.mark.integration
 
-GSI_ROOT: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge/gsi-robocap")
+GSI_ROOT: Path = Path("/mnt/nas/ssd-8tb/datasets/dataforge-rrd/gsi-robocap")
 SEGMENTS: tuple[str, ...] = ("gsi-robocap__ep_000abc4cec7a72d202b0bbed", "gsi-robocap__ep_001580e58bedc60c34cc031d")
 LAYERS: tuple[str, ...] = ("base", "pose", "projections")
 NAME: str = "dataforge-gsi-robocap"
