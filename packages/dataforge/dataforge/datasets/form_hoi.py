@@ -171,7 +171,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
-            FLOOR_LAYER: lambda recording: write_floor(recording, episode),
+            FLOOR_LAYER: lambda recording: write_floor(recording, written_base(identity)),
             MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
             DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda recording: write_body_layer(
@@ -225,6 +225,15 @@ def mhr_layer_track(episode: FormHoiEpisode) -> BodyTrack:
     if len(params.model_params) != episode.count:
         raise ValueError(f"{episode.mhr_params_path}: {len(params.model_params)} frames, the episode has {episode.count}")
     return mhr_track(params, read_mhr_mesh(episode.mhr_mesh_path) if BODY_GEOMETRY["mhr"] else None)
+
+
+def written_base(identity: SequenceIdentity) -> Path:
+    """The segment's newest base layer under ``paths.output_root()`` (the one this run wrote, or the registered one), the
+    input of the derived ``floor`` layer."""
+    bases: dict[str, Path] = {path.stem: path for path in paths.layer_files(paths.output_root() / paths.BASE_LAYER, DATASET)}
+    if identity.recording_id not in bases:
+        raise FileNotFoundError(f"no base layer of {identity.recording_id} under {paths.output_root()}: the floor derives from it")
+    return bases[identity.recording_id]
 
 
 def require_frames(written: int, expected: int, kind: str) -> None:

@@ -1,15 +1,18 @@
 """FORM-HOI layer writers: base (four RGB views, calibration, ground plane, quality flags, properties) and the object layers."""
 
+from pathlib import Path
+
 import numpy as np
 import pyarrow as pa
 import rerun as rr
+import rerun.chunk as rrc
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.rerun_log_utils import floor_mesh
 
 from dataforge import objects, schema, writing
-from dataforge.datasets.form_hoi_source import CLOCK_SOURCE, SOURCE_REVISION, FormHoiEpisode
+from dataforge.datasets.form_hoi_source import CLOCK_SOURCE, SOURCE_REVISION, VIEWS, FormHoiEpisode
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import frame_index_column, log_camera_node, log_camera_source, log_rig_node, log_video_stream, time_column
 from dataforge.video_encoding import AV1_GOP
@@ -22,8 +25,8 @@ QUALITY_PATH: str = "/world/gt/quality/failure"
 GROUND_PATH: str = "/world/gt/ground_plane"
 """The shipped floor plane's coefficients and the feet-to-plane median; the ``floor`` layer draws the plane."""
 FLOOR_LAYER: str = "floor"
-"""The solid floor (``write_floor``), a layer of its own: a few hundred bytes, written without touching the base layer
-(which holds the video and is immutable once registered)."""
+"""The solid floor (``write_floor``), a layer of its own: a few hundred bytes derived from the base layer (plane and camera
+poses), so a registered tier gets or changes it without the raw and without touching the base (immutable once registered)."""
 FLOOR_PATH: str = "/world/gt/floor"
 """The solid floor quad on the shipped floor plane; the default 3D view draws it instead of the base layer's grid."""
 
@@ -144,8 +147,35 @@ def write_object_mesh(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
     )
 
 
-def write_floor(recording: rr.RecordingStream, episode: FormHoiEpisode) -> None:
-    """The ``floor`` layer: one static semi-transparent quad on the shipped floor plane (``ground_plane.json``, the
-    release's RANSAC fit), centred under the four cameras and reaching 2 m past the farthest (``simplecv`` ``floor_mesh``)."""
-    centres: Float64[ndarray, "n 3"] = np.array([camera.world_T_cam[:3, 3] for camera in episode.cameras])
-    rr.log(FLOOR_PATH, floor_mesh(episode.ground_plane.plane, centres), static=True, recording=recording)
+def floor_inputs(base: Path) -> tuple[tuple[float, float, float, float], Float64[ndarray, "n 3"]]:
+    """The floor plane (``GROUND_PATH``'s ``plane``) and the four camera centres as a written base layer holds them, so
+    the floor needs no raw episode.
+
+    Raises:
+        ValueError: The base layer lacks the plane or a camera's static transform.
+    """
+    store: rrc.LazyStore = rrc.RrdReader(base).store()
+
+    def static(entity: str, column: str) -> Float64[ndarray, "k"]:
+        for chunk in store.stream().filter(is_static=True, content=[entity]).to_chunks():
+            batch: pa.RecordBatch = chunk.to_record_batch()
+            if column in batch.schema.names:
+                return np.asarray(batch.column(column).to_pylist()[0], dtype=np.float64).reshape(-1)
+        raise ValueError(f"{base}: no static {column} at {entity}")
+
+    a, b, c, d = static(GROUND_PATH, "plane").tolist()
+    centres: list[Float64[ndarray, "3"]] = []
+    for rig in range(len(VIEWS)):
+        # log_camera_node logs cam_from_world (ChildFromParent); Rerun stores mat3x3 column-major.
+        cam_R_world: Float64[ndarray, "3 3"] = static(schema.cam_path(rig, 0), "Transform3D:mat3x3").reshape(3, 3).T
+        cam_t_world: Float64[ndarray, "3"] = static(schema.cam_path(rig, 0), "Transform3D:translation")
+        centres.append(Extrinsics(cam_R_world=cam_R_world, cam_t_world=cam_t_world).world_t_cam)
+    return (a, b, c, d), np.stack(centres)
+
+
+def write_floor(recording: rr.RecordingStream, base: Path) -> None:
+    """The ``floor`` layer, derived from the written ``base`` layer: one static semi-transparent quad on the shipped floor
+    plane (``ground_plane.json``, the release's RANSAC fit), centred under the four cameras and reaching 2 m past the
+    farthest (``simplecv`` ``floor_mesh``)."""
+    plane, centres = floor_inputs(base)
+    rr.log(FLOOR_PATH, floor_mesh(plane, centres), static=True, recording=recording)
