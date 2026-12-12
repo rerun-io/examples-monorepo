@@ -217,3 +217,25 @@ def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_
     with pytest.raises(subprocess.CalledProcessError):
         run()
     assert steps == ["convert", "dataforge-form-hoi-body"]
+
+
+def test_a_tier_that_holds_the_raw_for_its_gpu_step_says_so_and_refuses_a_selection_that_does_not_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches N-P2-1: FORM-HOI keeps the whole selection's raw until ``dataforge-form-hoi-body`` has run, which the
+    ``(ahead + 1) x batch-gb`` bound of the tier docstring hid; a full tier is 4.5 TB of raw."""
+    from collections import namedtuple
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.base import RemoteSequence
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    usage = namedtuple("usage", "total used free")
+    dataset = FormHoiConfig(root=tmp_path / "raw").setup()
+    rows = [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")]
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 800 * 10**9))
+    tier_api.hold_raw_for_gpu_step(dataset, rows)
+    assert "holds the raw of all 2 row(s) (600.0 GB listed) until that step has run" in capsys.readouterr().out
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 600 * 10**9))
+    with pytest.raises(SystemExit, match="does not fit"):
+        tier_api.hold_raw_for_gpu_step(dataset, rows)

@@ -6,7 +6,9 @@ pool fetches every selected row's files, the smallest row first, then the larges
 dataset batches: the tier's listed rows are packed into batches of about ``--batch-gb`` raw bytes; one thread downloads batch after batch (the dataset's own ``download()``, narrowed to the batch), each segment of a
 landed batch converts at once in a pool of ``--processes`` worker processes, and the batch's raw files go as soon as its
 segments are converted. At most ``--ahead`` batches wait downloaded and unconverted, so the raw scratch stays near
-``(ahead + 1) x batch-gb`` whatever the tier's size (a small tier of MSD or TartanAir is TBs of raw for 100 GB of layers).
+``(ahead + 1) x batch-gb`` whatever the tier's size (a small tier of MSD or TartanAir is TBs of raw for 100 GB of layers). A
+dataset whose GPU step reads the raw (``gpu_reads_raw``, FORM-HOI) is the exception: it holds the whole selection's raw until
+that step has run (``hold_raw_for_gpu_step``).
 Then register, preview, and register the preview and blueprints, as before.
 
 A dataset whose download cannot fetch a selection (local corpora, sources fetched inside convert) downloads or verifies
@@ -468,6 +470,29 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
         raise SystemExit(f"the GPU step ({dataset.gpu_step}) exited 0 but wrote no layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
 
 
+def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence]) -> None:
+    """Say, and check, that a dataset whose GPU step reads the raw (``gpu_reads_raw``) keeps every converted segment's raw
+    until that step has run (``remove_converted_raw``): the raw-scratch bound ``(ahead + 1) x batch-gb`` does not hold for
+    it. Refuses a selection whose listed raw does not fit the raw disk above ``DISK_FLOOR_BYTES``.
+
+    Open item: run the GPU step per landed batch, before that batch's cleanup, so the raw goes batch by batch again.
+    """
+    listed: int = sum(row.size_bytes for row in rows if row.size_bytes is not None)
+    unlisted: int = sum(row.size_bytes is None for row in rows)
+    dataset.raw_root.mkdir(parents=True, exist_ok=True)
+    free: int = shutil.disk_usage(dataset.raw_root).free
+    sizes: str = f"{listed / 1e9:.1f} GB listed" + (f", {unlisted} row(s) unsized" if unlisted else "")
+    print(
+        f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) "
+        f"({sizes}) until that step has run, not (ahead + 1) x batch-gb; {free / 1e9:.0f} GB free under {dataset.raw_root}"
+    )
+    if listed > free - DISK_FLOOR_BYTES:
+        raise SystemExit(
+            f"{dataset.config.name}: the selection's raw ({listed / 1e9:.0f} GB listed) does not fit {dataset.raw_root} "
+            f"({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk"
+        )
+
+
 def main(config: Config) -> None:
     """download + convert overlapped → (``dataforge-soma-x`` for a dataset with GPU layers) → register → preview → register the
     preview and publish the blueprints, stopping at the first failed step.
@@ -479,6 +504,8 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = selected.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
+    if dataset.gpu_layers and dataset.gpu_reads_raw and not config.keep_raw:
+        hold_raw_for_gpu_step(dataset, rows)
     started: float = perf_counter()
     overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
     rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""

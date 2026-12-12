@@ -39,7 +39,9 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
 - The `soma` layer is the dataset's GPU layer (`gpu_layers`): `dataforge-convert` leaves it to
   `dataforge-form-hoi-body`, which reads `soma_params.npz` from the raw. So convert keeps the raw (`gpu_reads_raw`), and
   `dataforge-tier` runs the step after convert and deletes the converted episodes' raw after it (unless `--keep-raw`).
-  The tier therefore holds the whole selection's raw until the step has run.
+  The tier therefore holds the whole selection's raw until the step has run, not `(ahead + 1) x batch-gb`: it prints
+  the listed raw and the free space first, and refuses a selection that does not fit (small is about 310 GB of raw,
+  full about 4.5 TB). Open item: a per-batch GPU step, so the raw goes batch by batch again.
 
 ## Raw inventory
 
