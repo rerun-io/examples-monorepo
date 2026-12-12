@@ -16,8 +16,8 @@ both body models (top); the four colour views with SOMA (orange) and MHR (blue) 
   `form-hoi__<sequence_id>`, e.g. `form-hoi__2026-04-07_13-27-49_big_fish_hook_rotate_01`.
 - Properties: `capture` (`num_frames`, `num_cameras` 4, `source_revision`, `clock_source`, `source_resolution`, `task` =
   the action description); `episode` (`object_id`, `object_prompt`, `person_id` (zero-padded string), `rig_name`,
-  `calibration` (the calibration session), `record_datetime` (empty for the February 2026 sessions, which do not
-  record it), `failure_segments`, `failure_frames`, `valid_object_poses`).
+  `calibration` (the calibration session), `record_datetime` (empty when `hoi_metadata.yaml` has none: the February
+  2026 sessions do not record it), `failure_segments`, `failure_frames`, `valid_object_poses`).
 - Camera nodes `rig_00..03/cam_00` (front, back, left, right): `source_width` 1536, `source_height` 1152,
   `video_codec` h264, `gop` 60 (re-encoded, see Clocks).
 
@@ -108,10 +108,11 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
 
   The MHR lod1 forward reproduces the release's `mhr_mesh_mv.pt` to 0.002 mm. Both models output Y-up; the layers apply
   `diag(1, -1, -1)` (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
-- Blueprints: default = both bodies over the four colour views and in 3D (tabs: colour + bodies, colour + masks,
-  depth); `soma only`, `mhr only`; the table card shows the world and the front view. The default 3D view leaves the
-  depth clouds out: the four clouds cost 2.3x the frame time (17.6 against 41 fps on the 5090); each depth view shows
-  its camera's depth in 2D, and a cloud can be switched on in 3D by hand.
+- Blueprints: default = the world framed from above the front camera with both bodies, the object, the floor and the
+  frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + MHR`, `Colour + both`,
+  `Colour + masks` (no bodies) and `Depth` (2D). Named: `soma only`, `mhr only`, and `depth cloud` (the same with the
+  four depth clouds in 3D). The default leaves the clouds out: four clouds cost 2.3x the frame time (17.6 against
+  41 fps on the 5090). The table card shows the world beside the front view.
 
 Measured depth agreement (`reports/W1-DEPTH-CHECKS.md` of the port):
 
