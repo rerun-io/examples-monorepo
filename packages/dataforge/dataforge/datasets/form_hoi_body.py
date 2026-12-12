@@ -343,8 +343,8 @@ def log_body(
             source_revision=SOURCE_REVISION,
             frame_convention=FRAME_CONVENTION[model],
             encoding=track.encoding,
-            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),
-            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # the model that posed it
+            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),  # pyrefly: ignore[bad-argument-type]  # see write_body_layer
+            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # pyrefly: ignore[bad-argument-type]  # the model that posed it
             **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
         ),
         static=True,
