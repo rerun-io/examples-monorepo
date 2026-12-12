@@ -306,6 +306,7 @@ def test_unmeasured_alignment_writes_no_numbers() -> None:
 
 def run_body_step(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
     """``dataforge-form-hoi-body`` over ``root`` with stand-in forwards (5-frame tetrahedra); returns the models posed."""
+    pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
     from dataforge.apis import form_hoi_body as step
 
     posed: list[str] = []
