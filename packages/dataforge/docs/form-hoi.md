@@ -105,7 +105,7 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   `/world/gt/ground_plane:plane` and camera transforms), not from the raw: convert writes it after base, and
   `pixi run -e dataforge --frozen python tools/apps/form_hoi_floor.py [--dataset.sequences ...] [--force]` writes it for
   converted segments whose raw is gone (`DATAFORGE_OUTPUT_ROOT` = the tier's tree; register the new files with
-  `dataforge-register --replace`). The quad faces the cameras whatever the sign of the shipped plane. The grid stays in
+  `dataforge-register --replace`; the tool has no pixi task). The quad faces the cameras whatever the sign of the shipped plane. The grid stays in
   every base written before 2026-12-12 (smoke's older base versions and all of small's base); the layouts hide it.
 - `object_pose`, `object_mesh`: the object at `/world/gt/objects/<object_id>`.
 - `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr/params`, the release's MHR parameters only (`mhr_params_mv.pt`:
@@ -134,8 +134,8 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   `diag(1, -1, -1)` of the model frame (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
 - Blueprints: default = the world framed from above the front camera with the SOMA body, the object, the floor and the
   frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + masks` and `Depth` (2D). MHR is
-  logged as parameters only, so no view draws it. Named: `depth cloud` (the four depth clouds in 3D, the eye inside the
-  room). The default draws the front camera's cloud only: four clouds cost 2.3x the frame time (17.6 against 41 fps on
+  logged as parameters only, so no view draws it. Named: `soma only` (body, object and floor with no depth cloud: the cheap
+  view that decodes no depth) and `depth cloud` (the four depth clouds in 3D, the eye inside the room). The default draws the front camera's cloud only: four clouds cost 2.3x the frame time (17.6 against 41 fps on
   the 5090). The table card shows the world with the SOMA body beside the front view.
 
 Measured depth agreement (`reports/W1-DEPTH-CHECKS.md` of the port):

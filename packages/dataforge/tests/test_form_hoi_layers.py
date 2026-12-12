@@ -193,3 +193,13 @@ def test_the_eye_is_chosen_by_the_layout_not_by_the_cloud_count() -> None:
     assert eye(segment_layout(DRAWN_MODELS, cloud_rigs=(0, 1, 2))) is SCENE_EYE
     assert eye(segment_layout(DRAWN_MODELS, cloud_rigs=(0, 1, 2), eye=CLOUD_EYE)) is CLOUD_EYE
     assert eye(dict(FormHoiConfig().setup().extra_blueprints())["depth cloud"]) is CLOUD_EYE
+
+
+def test_soma_only_is_the_default_without_any_depth_cloud() -> None:
+    """Catches the named ``soma only`` layout (kept on Pablo's instruction, published on both tiers) dropped, or drawing a
+    depth cloud: its one purpose is the cheap view that decodes no depth."""
+    from dataforge import schema
+    from dataforge.datasets.form_hoi import DEPTH_CAM, FormHoiConfig
+
+    contents = world_view_contents(dict(FormHoiConfig().setup().extra_blueprints())["soma only"])
+    assert {f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(4)} <= set(contents)

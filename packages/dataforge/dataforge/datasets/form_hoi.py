@@ -187,9 +187,13 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return segment_layout(DRAWN_MODELS, cloud_rigs=FRONT_CLOUD)
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
-        """The four depth clouds in 3D, seen from inside the room. The default draws the front camera's cloud only: four
-        cost 2.3x the frame time."""
-        return [("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(VIEWS))), eye=CLOUD_EYE))]
+        """``soma only``: body, object and floor with no depth cloud, the cheap view that decodes no depth (the default
+        draws the front camera's cloud); kept on Pablo's instruction of 2026-12-12. ``depth cloud``: the four depth clouds
+        in 3D, seen from inside the room (four cost 2.3x the frame time)."""
+        return [
+            ("soma only", segment_layout(DRAWN_MODELS)),
+            ("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(VIEWS))), eye=CLOUD_EYE)),
+        ]
 
     def table_blueprint(self) -> rrb.Blueprint:
         """The capture volume with the SOMA body beside the front view. The pane has no visual bounds: the preview plays a
