@@ -2,7 +2,7 @@ use crate::archetype::{self, Field};
 use crate::codes::DepthMapping;
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
 use crate::segmentation_archetype::Mask;
-use crate::segmentation_visualizer::{MASK_PALETTE, image_bounds, rank_masks};
+use crate::segmentation_visualizer::{image_bounds, mask_palette, rank_masks};
 use crate::stream_cache::{Decoded, Shown, StreamCache};
 use anyhow::Context as _;
 use re_renderer::renderer::{
@@ -258,7 +258,7 @@ fn execute(
             let mut depth_meter = None;
             let (image, texture, world, [width, height]) = if let Some(mask) = mask {
                 let image = store.memoizer(|cache: &mut StreamCache| match mask {
-                    Mask::Png => cache.mask_png(&props),
+                    Mask::Png => cache.mask_png(&props, &output),
                     Mask::Video => {
                         let codec = props
                             .get_mono(mask.component("codec"))
@@ -268,11 +268,12 @@ fn execute(
                 })?;
                 let Some(image) = image else { return Ok(()) };
                 let classes = classes.unwrap_or_else(|| Annotations::missing_ref());
+                let palette = mask_palette(&image);
                 let texture = gpu_bridge::image_to_gpu(
                     render_ctx,
                     &path.to_string(),
                     &image,
-                    &MASK_PALETTE,
+                    &palette,
                     Some(classes),
                     None,
                 )?;

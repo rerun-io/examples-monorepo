@@ -43,7 +43,7 @@ struct Stream {
     keyframes: Vec<SampleKey>,
     decoder: StreamDecoder<SampleKey>,
     metres: Metres,
-    used: bool,
+    idle: u8,
 }
 
 #[derive(Default)]
@@ -131,11 +131,11 @@ impl StreamCache {
                     decoder,
                     keyframes,
                     metres: None,
-                    used: false,
+                    idle: 0,
                 })
             }
         };
-        stream.used = true;
+        stream.idle = 0;
         let end = stream.keyframes.partition_point(|&k| k <= target);
         let start = stream.keyframes[..end].last().map_or(TimeInt::MIN, |k| k.0);
         let (mut samples, partial) = read(
@@ -228,31 +228,51 @@ impl StreamCache {
     pub fn mask_png(
         &mut self,
         results: &re_view::BlueprintResolvedLatestAtResults<'_>,
+        output: &VisualizerExecutionOutput,
     ) -> anyhow::Result<Option<ImageInfo>> {
+        use re_view::ComponentMappingError;
         let media = results.get_mono_with_fallback::<MediaType>(Mask::Png.component("media_type"));
         ensure!(
             media.as_str() == MediaType::PNG,
             "Segmentation requires a PNG, got {media}"
         );
         let component = Mask::Png.component("blob");
-        let Some(chunk) = results
-            .get_unit_chunk_with_source(component, true)
-            .map_or(Ok(None), |(_, r)| r)
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-            .filter(|c| c.num_instances(component) > 0)
-        else {
-            return Ok(None);
+        let chunk = match results.get_unit_chunk_with_source(component, true) {
+            None | Some((_, Ok(None) | Err(ComponentMappingError::NoComponentDataForQuery(_)))) => {
+                return Ok(None);
+            }
+            Some((_, Err(ComponentMappingError::NoComponentDataForQueryButIsFetchable(_)))) => {
+                output.set_missing_chunks();
+                return Ok(None);
+            }
+            Some((_, Err(err))) => anyhow::bail!("{err}"),
+            Some((_, Ok(Some(chunk)))) if chunk.num_instances(component) == 0 => return Ok(None),
+            Some((_, Ok(Some(chunk)))) => chunk,
         };
         let row = chunk.row_id().context("missing segmentation row ID")?;
-        let key = StoredBlobCacheKey::new(row, component);
+        // Rerun zeroes blueprint override row IDs, so hash the blob content for overrides.
+        let (key, blob) = if row == RowId::ZERO {
+            let blob = results
+                .get_mono::<ImageBlob>(component)
+                .context("missing PNG data")?;
+            (
+                StoredBlobCacheKey(Hash64::hash((component, &blob.0[..]))),
+                Some(blob),
+            )
+        } else {
+            (StoredBlobCacheKey::new(row, component), None)
+        };
         if let Some((image, used)) = self.images.get_mut(&key) {
             *used = true;
             return Ok(Some(image.clone()));
         }
-        let blob = results
-            .get_mono::<ImageBlob>(component)
-            .context("missing PNG data")?;
-        let image = decode_png(row, &blob.0)?;
+        let blob = match blob {
+            Some(b) => b,
+            None => results
+                .get_mono::<ImageBlob>(component)
+                .context("missing PNG data")?,
+        };
+        let image = decode_png(key, &blob.0)?;
         self.images.insert(key, (image.clone(), true));
         Ok(Some(image))
     }
@@ -265,12 +285,16 @@ impl re_viewer::external::re_viewer_context::Cache for StreamCache {
 
     fn begin_frame(&mut self) {
         self.images.retain(|_, (_, used)| std::mem::take(used));
-        self.streams.values_mut().for_each(|s| s.used = false);
+        // Evict streams idle for >60 frames so multi-entity sessions do not retain decoders.
+        self.streams.retain(|_, s| {
+            s.idle = s.idle.saturating_add(1);
+            s.idle <= 60
+        });
     }
 
     fn purge_memory(&mut self) {
         self.images.clear();
-        self.streams.retain(|_, s| s.used);
+        self.streams.retain(|_, s| s.idle == 0);
     }
 
     fn on_store_events(&mut self, events: &[&ChunkStoreEvent], _: &EntityDb) {
@@ -299,6 +323,7 @@ impl re_byte_size::MemUsageTreeCapture for StreamCache {
             .map(|s| {
                 s.decoder.last().map_or(0, |f| f.data.len())
                     + s.metres.as_ref().map_or(0, |(_, _, b)| b.len())
+                    + s.keyframes.capacity() * size_of::<SampleKey>()
             })
             .sum();
         re_byte_size::MemUsageTree::Bytes((images + streams) as u64)

@@ -91,8 +91,7 @@ code 0 means no depth, so depths below half a unit are rejected (`to_codes`).
 Decoding is synchronous in the visualizer (`src/decoder.rs`). Each entity keeps an index of its loaded rows in
 decode order (sorted by time then row id, without their bytes, rebuilt when its sample chunks change), one rav1d
 decoder, and the last decoded sample. Each draw reads only the rows from the keyframe before the cursor to the cursor,
-and waits only for those chunks when the recording loads lazily. Playing forward decodes one sample per frame; a seek
-decodes from that keyframe (at most one GOP). Samples may share a time point. An empty sample batch is a clear: the
+and waits only for those chunks when the recording loads lazily. Playing AV1 forward decodes one sample per frame; a seek (or each native H.265 target via FFmpeg) decodes from that keyframe (at most one GOP). Samples may share a time point. An empty sample batch is a clear: the
 entity shows nothing from there until its next sample, which still decodes from the history before the clear.
 
 ## What is lost compared with the in-tree route

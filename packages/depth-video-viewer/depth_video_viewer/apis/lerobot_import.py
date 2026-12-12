@@ -1,6 +1,8 @@
 import json
 import math
+import os
 import re
+import stat
 import subprocess as sp
 import tempfile
 import time
@@ -63,20 +65,24 @@ def load_metadata(path: Path, feature: str) -> Metadata:
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{path} ({feature}): {exc}") from exc
 
+_MEDIA_IN: list[str] = ["-protocol_whitelist", "file,pipe"]
+
+def _regular_in_root(root: Path, path: Path) -> Path:
+    resolved: Path = path.resolve()
+    require(resolved.is_relative_to(root.resolve()) and resolved.exists() and stat.S_ISREG(resolved.stat().st_mode), f"{path}: invalid regular file")
+    return resolved
+
 def _video_path(config: Config, meta: Metadata, feature: str) -> Path:
-    relative: str = meta.video_path.format(video_key=feature, chunk_index=config.chunk_index, file_index=config.file_index)
-    path: Path = (config.dataset / relative).resolve()
-    require(path.is_relative_to(config.dataset.resolve()), f"video_path escapes {config.dataset}")
-    return path
+    return config.dataset / meta.video_path.format(video_key=feature, chunk_index=config.chunk_index, file_index=config.file_index)
 
-def _probe(path: Path, entries: str) -> list[str]:
-    cmd: list[str] = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "csv=p=0", "-show_entries", entries, str(path)]
-    return sp.check_output(cmd, text=True).splitlines()
+def _probe(path: Path, entries: str, fmt: str = "mov") -> list[str]:
+    cmd: list[str] = ["ffprobe", "-v", "error", *_MEDIA_IN, "-f", fmt, "-select_streams", "v:0", "-of", "csv=p=0", "-show_entries", entries, str(path)]
+    return sp.check_output(cmd, text=True, timeout=120).splitlines()
 
-def _luma(path: Path, frames: int, width: int, height: int) -> UInt16[ndarray, "n h w"]:
-    cmd: list[str] = ["ffmpeg", "-v", "error", "-xerror", "-noauto_conversion_filters", "-i", str(path), "-map", "0:v:0",
-                      "-vf", "extractplanes=y", "-fps_mode", "passthrough", "-frames:v", str(frames), "-f", "rawvideo", "-"]  # fmt: skip
-    return np.frombuffer(sp.check_output(cmd), "<u2").reshape(-1, height, width)
+def _luma(path: Path, frames: int, width: int, height: int, fmt: str = "mov") -> UInt16[ndarray, "n h w"]:
+    cmd: list[str] = ["ffmpeg", "-v", "error", "-xerror", "-noauto_conversion_filters", "-max_pixels", "134217728", *_MEDIA_IN, "-f", fmt,
+                      "-i", str(path), "-map", "0:v:0", "-vf", "extractplanes=y", "-fps_mode", "passthrough", "-frames:v", str(frames), "-f", "rawvideo", "-"]  # fmt: skip
+    return np.frombuffer(sp.check_output(cmd, timeout=120), "<u2").reshape(-1, height, width)
 
 def validate_hevc_seekability(samples: list[bytes]) -> None:
     keyframe: re.Pattern[bytes] = re.compile(rb"\x00\x00\x01[\x20-\x2b].", re.DOTALL)  # Annex B random access NAL types 16–21.
@@ -84,28 +90,24 @@ def validate_hevc_seekability(samples: list[bytes]) -> None:
     require(bool(keys) and keys[0] == 0, "frame 0 must be a keyframe, re-encode with --reencode-no-bframes")
     require(np.diff([*keys, len(samples)]).max() <= MAX_GOP, f"GOP exceeds {MAX_GOP}, re-encode with --reencode-no-bframes")
 
-def _check_episode_clock(path: Path, pts: list[int], fps: float, count: int) -> None:
-    require(len(pts) == count, f"{path} has {len(pts)} frames, expected {count}")
-    rate, time_base = _probe(path, "stream=avg_frame_rate,time_base")[0].split(",")
-    step: Fraction = 1 / (Fraction(time_base) * Fraction(str(fps)))
-    require(Fraction(rate) == Fraction(str(fps)) and all(t == i * step for i, t in enumerate(pts)), f"{path}: wrong episode clock at {fps} fps")
-
 def _rgb_samples(config: Config, meta: Metadata, source: Path, depth_pts: list[int], n: int) -> list[bytes]:
     rgb_key: str = config.rgb_feature or config.feature.removesuffix("_depth")
-    rgb: Path = _video_path(config, meta, rgb_key)
-    if config.rgb_feature is None and (rgb_key == config.feature or not rgb.is_file()):
+    candidate: Path = _video_path(config, meta, rgb_key)
+    if config.rgb_feature is None and (rgb_key == config.feature or not candidate.exists()):
         return []
+    rgb: Path = _regular_in_root(config.dataset, candidate)
     try:
-        if meta.single_episode_frames is None or config.chunk_index or config.file_index or rgb == source:
-            raise ValueError("cannot verify a shared single-episode window")
-        _check_episode_clock(source, depth_pts, meta.fps, meta.single_episode_frames)
-        _check_episode_clock(rgb, sorted(map(int, _probe(rgb, "packet=pts"))), meta.fps, meta.single_episode_frames)
-        cmd: list[str] = ["ffmpeg", "-v", "error", "-i", str(rgb), "-map", "0:v:0", "-frames:v", str(n), "-fps_mode", "passthrough",
-                          "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "4", "-g", "30", "-f", "ivf", "-"]  # fmt: skip
-        color: list[bytes] = split_ivf(sp.check_output(cmd))
+        require(meta.single_episode_frames is not None and not config.chunk_index and not config.file_index and rgb != source, "unverified episode")
+        for media, pts in ((source, depth_pts), (rgb, sorted(map(int, _probe(rgb, "packet=pts"))))):
+            rate, tb = _probe(media, "stream=avg_frame_rate,time_base")[0].split(",")
+            step: Fraction = 1 / (Fraction(tb) * Fraction(str(meta.fps)))
+            require(len(pts) == meta.single_episode_frames and Fraction(rate) == Fraction(str(meta.fps)) and all(t == i * step for i, t in enumerate(pts)), f"{media}: clock mismatch")
+        cmd: list[str] = ["ffmpeg", "-v", "error", "-xerror", "-max_pixels", "134217728", *_MEDIA_IN, "-f", "mov", "-i", str(rgb), "-map", "0:v:0",
+                          "-frames:v", str(n), "-fps_mode", "passthrough", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-threads", "4", "-g", "30", "-f", "ivf", "-"]  # fmt: skip
+        color: list[bytes] = split_ivf(sp.check_output(cmd, timeout=120))
         require(len(color) == n, f"{len(color)} RGB frames for {n} depth frames")
         return color
-    except (IndexError, ValueError, ZeroDivisionError, sp.CalledProcessError) as exc:
+    except (IndexError, ValueError, ZeroDivisionError, sp.CalledProcessError, sp.TimeoutExpired) as exc:
         print(f"Omitting RGB {rgb}: {exc}")
         return []
 
@@ -137,8 +139,8 @@ def _write_recording(path: Path, cfg: Config, meta: Metadata, samples: list[byte
         rec.disconnect()
 
 def main(config: Config) -> None:
-    meta: Metadata = load_metadata(config.dataset / "meta/info.json", config.feature)
-    source: Path = _video_path(config, meta, config.feature)
+    meta: Metadata = load_metadata(_regular_in_root(config.dataset, config.dataset / "meta/info.json"), config.feature)
+    source: Path = _regular_in_root(config.dataset, _video_path(config, meta, config.feature))
     require(config.frames > 0 and config.output.suffix == ".rrd", "expected a positive frame limit and .rrd output")
     require(config.focal_length_px is None or 0 < config.focal_length_px < math.inf, "focal length must be positive and finite")
     streams: list[str] = _probe(source, "stream=codec_name,width,height,has_b_frames,pix_fmt")
@@ -146,32 +148,34 @@ def main(config: Config) -> None:
     codec, width, height, reorder, fmt = streams[0].split(",")
     require(codec == "hevc" and fmt in ("gray12le", "yuv420p12le"), f"{source}: expected HEVC 12-bit luma, got {codec} {fmt}")
     require(not int(reorder) or config.reencode_no_bframes, f"{source}: B-frames require lossless re-encoding")
-    codes: UInt16[ndarray, "n h w"] = _luma(source, config.frames, int(width), int(height))
+    w_px, h_px = int(width), int(height)
+    require(0 < w_px * h_px <= 128 << 20 and config.frames * w_px * h_px * 2 <= 1 << 30, f"{source}: frame buffer exceeds limit")
+    codes: UInt16[ndarray, "n h w"] = _luma(source, config.frames, w_px, h_px)
     n, h, w = codes.shape
     require(n > 0 and (n - 1) * 1e9 / meta.fps < 2**62, f"{source}: empty or overflowing nanosecond timeline")
     try:
         packets: list[tuple[int, int]] = sorted((int(t), int(s)) for t, s in (row.split(",") for row in _probe(source, "packet=pts,size")))
-    except (ValueError, sp.CalledProcessError) as exc:
+    except (ValueError, sp.CalledProcessError, sp.TimeoutExpired) as exc:
         print(f"Depth packet timestamps unavailable for {source}: {exc}")
         packets = []
     original: str = f"{sum(size for _, size in packets[:n]) / n:.2f}" if len(packets) >= n else "unknown"
     config.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=config.output.parent) as tmp:
-        hevc, raw = Path(tmp) / "depth.hevc", Path(tmp) / "raw.rrd"
+        hevc, raw, opt = Path(tmp) / "depth.hevc", Path(tmp) / "raw.rrd", Path(tmp) / "opt.rrd"
         if config.reencode_no_bframes:
             params: str = "lossless=1:bframes=0:keyint=30:min-keyint=30:repeat-headers=1:pools=8:log-level=error"
             cmd: list[str] = f"ffmpeg -v error -f rawvideo -pix_fmt gray12le -s {w}x{h} -r {meta.fps} -i - -c:v libx265 -preset medium".split()
             start: float = time.perf_counter()
-            sp.run([*cmd, "-threads", "8", "-x265-params", params, hevc], input=codes.tobytes(), check=True)
+            sp.run([*cmd, "-threads", "8", "-x265-params", params, hevc], input=codes.tobytes(), check=True, timeout=120)
             print(f"x265 lossless {n / (time.perf_counter() - start):.2f} fps")
         else:
             args: list[str] = f"-map 0:v:0 -frames:v {n} -c:v copy -bsf:v hevc_mp4toannexb".split()
-            sp.run(["ffmpeg", "-v", "error", "-i", source, *args, hevc], check=True)
-        require(_probe(hevc, "stream=has_b_frames") == ["0"], "expected one Annex B access unit per frame without B-frames")
-        samples: list[bytes] = split_hevc(hevc.read_bytes(), list(map(int, _probe(hevc, "packet=size"))), n)
+            sp.run(["ffmpeg", "-v", "error", *_MEDIA_IN, "-f", "mov", "-i", source, *args, hevc], check=True, timeout=120)
+        require(_probe(hevc, "stream=has_b_frames", "hevc") == ["0"], "expected one Annex B access unit per frame without B-frames")
+        samples: list[bytes] = split_hevc(hevc.read_bytes(), list(map(int, _probe(hevc, "packet=size", "hevc"))), n)
         if not config.reencode_no_bframes:
             validate_hevc_seekability(samples)
-        recovered: UInt16[ndarray, "n h w"] = _luma(hevc, n, w, h)
+        recovered: UInt16[ndarray, "n h w"] = _luma(hevc, n, w, h, "hevc")
         require(recovered.shape == codes.shape, "HEVC frame count changed")
         mismatched_codes: int = int(np.count_nonzero(recovered != codes))
         table, viewer = meta.codes.depth_tables()
@@ -180,4 +184,5 @@ def main(config: Config) -> None:
               f"{mismatched_codes} mismatched codes, max f32 vs f64-table diff {max_metres_diff_mm:.6f} mm across 4096 codes")
         require(not mismatched_codes, "HEVC re-encode changed depth codes")
         _write_recording(raw, config, meta, samples, codes, table, _rgb_samples(config, meta, source, [pts for pts, _ in packets], n))
-        sp.run(["rerun", "rrd", "optimize", "--output", str(config.output), str(raw)], check=True)
+        sp.run(["rerun", "rrd", "optimize", "--output", str(opt), str(raw)], check=True, timeout=120)
+        os.replace(opt, config.output)

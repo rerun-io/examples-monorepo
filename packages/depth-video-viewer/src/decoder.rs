@@ -49,9 +49,13 @@ impl LumaDecoder {
         // Like re_video: prefer frames over error messages, and output each picture right away.
         settings.set_strict_std_compliance(false);
         settings.set_max_frame_delay(1);
-        // wasm32 has no threads (spawning one panics); natively rav1d picks its own count.
+        settings.set_apply_grain(false);
+        settings.set_frame_size_limit(128 * 1024 * 1024);
+        // wasm32 has no threads; cap native threads so multi-stream sessions stay bounded.
         #[cfg(target_arch = "wasm32")]
         settings.set_n_threads(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        settings.set_n_threads(4);
         Ok(Self(dav1d::Decoder::with_settings(&settings)?))
     }
 
@@ -74,7 +78,13 @@ impl LumaDecoder {
             };
             loop {
                 match self.0.get_picture() {
-                    Ok(picture) => shown = Some(picture),
+                    Ok(picture) => {
+                        if shown.replace(picture).is_some() {
+                            return Err(DecodeError::Mapping(
+                                "AV1 sample produced multiple pictures".into(),
+                            ));
+                        }
+                    }
                     Err(dav1d::Error::Again) => break,
                     Err(err) => return Err(err.into()),
                 }
@@ -137,6 +147,7 @@ pub struct StreamDecoder<K> {
     av1: Option<LumaDecoder>,
     pub generation: u64,
     last: Option<(K, Arc<LumaFrame>)>,
+    failed: Option<(K, String)>,
     #[cfg(not(target_arch = "wasm32"))]
     checked_sps: Vec<u8>,
 }
@@ -155,6 +166,7 @@ impl<K: Copy + Eq> StreamDecoder<K> {
             codec,
             av1,
             last: None,
+            failed: None,
             generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             checked_sps: Vec::new(),
@@ -170,11 +182,18 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         samples: &[Sample<K, D>],
         target: usize,
     ) -> Result<Arc<LumaFrame>, DecodeError> {
+        let target_key = samples[target].key;
         if let Some((key, frame)) = &self.last
-            && *key == samples[target].key
+            && *key == target_key
         {
             return Ok(frame.clone());
         }
+        if let Some((key, msg)) = &self.failed
+            && *key == target_key
+        {
+            return Err(DecodeError::Mapping(msg.clone()));
+        }
+        self.failed = None;
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let last_key = self.last.take().map(|(key, _)| key);
@@ -196,23 +215,28 @@ impl<K: Copy + Eq> StreamDecoder<K> {
         };
 
         let prefix = &samples[start..=target];
-        let frame = Arc::new(if let Some(decoder) = &mut self.av1 {
+        let decoded = if let Some(decoder) = &mut self.av1 {
             if restart {
                 decoder.0.flush();
             }
             // Preroll builds references. Only copy the target's plane.
             let mut pictures = prefix.iter().map(|s| decoder.decode(s.data.clone()));
-            let last = pictures
+            pictures
                 .try_fold(None, |_, picture| picture.map(Some))
-                .inspect_err(|_| decoder.0.flush())?;
-            luma_frame(&last.ok_or(DecodeError::NoPicture)?)?
+                .inspect_err(|_| decoder.0.flush())
+                .and_then(|p| luma_frame(&p.ok_or(DecodeError::NoPicture)?))
         } else {
             #[cfg(target_arch = "wasm32")]
-            return Err(DecodeError::NativeOnly);
+            {
+                Err(DecodeError::NativeOnly)
+            }
             #[cfg(not(target_arch = "wasm32"))]
-            crate::hevc::decode(prefix, &mut self.checked_sps)?
-        });
-        self.last = Some((samples[target].key, frame.clone()));
+            crate::hevc::decode(prefix, &mut self.checked_sps)
+        };
+        let frame = Arc::new(decoded.inspect_err(|err| {
+            self.failed = Some((target_key, err.to_string()));
+        })?);
+        self.last = Some((target_key, frame.clone()));
         Ok(frame)
     }
 }

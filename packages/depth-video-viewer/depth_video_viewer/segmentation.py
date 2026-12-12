@@ -33,7 +33,7 @@ def encode_segmentation_png(labels: UInt8[ndarray, "h w"]) -> bytes:
     return blob
 
 def _ffmpeg(data: bytes, args: list[str]) -> bytes:
-    return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", *args, "-"], input=data)
+    return subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-max_pixels", "134217728", *args, "-"], input=data, timeout=120)
 
 def _video_input(labels: UInt8[ndarray, "n h w"], gop: int, pixel_format: str) -> list[str]:
     require(labels.dtype == np.uint8 and labels.ndim == 3 and labels.size > 0, "expected nonempty uint8 masks")

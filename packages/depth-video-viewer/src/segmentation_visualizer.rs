@@ -1,8 +1,6 @@
 use crate::decoder::LumaFrame;
-use crate::segmentation_archetype::Mask;
 use anyhow::{Context as _, ensure};
 use re_sdk_types::{
-    RowId,
     components::DrawOrder,
     encodings::{ChannelDatatype, ImageFormat},
     image::ImageKind,
@@ -13,12 +11,18 @@ use re_viewer::external::{
 use re_viewer_context::{ImageInfo, ImageStats, StoredBlobCacheKey};
 use std::io::Cursor;
 
-// Rerun caches the palette by annotation row alone, but derives its height AND sampling
-// range from these stats. Keep both fixed even when PNG and video share annotations.
-pub const MASK_PALETTE: ImageStats = ImageStats {
-    range: Some((0.0, u16::MAX as f64)),
-    finite_range: (0.0, u16::MAX as f64),
-};
+// Rerun caches the annotation palette by row ID alone while deriving its height from stats.
+// U8 uses 255 (1 row, matching stock U8 SegmentationImage); U16 fixes 65535 (256 rows).
+pub fn mask_palette(image: &ImageInfo) -> ImageStats {
+    let max = match image.format.datatype() {
+        ChannelDatatype::U8 => f64::from(u8::MAX),
+        _ => f64::from(u16::MAX),
+    };
+    ImageStats {
+        range: Some((0.0, max)),
+        finite_range: (0.0, max),
+    }
+}
 
 pub fn image_bounds(offsets: &EntityDepthOffsets) -> (i16, i16) {
     // Rerun assigns offsets to shapes too. Only image layers anchor mask placement.
@@ -81,7 +85,7 @@ pub fn luma_image(hash: StoredBlobCacheKey, frame: &LumaFrame) -> anyhow::Result
     })
 }
 
-pub fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
+pub fn decode_png(hash: StoredBlobCacheKey, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // Expanding samples would scale grayscale IDs and replace palette indices with colors.
     decoder.set_transformations(png::Transformations::IDENTITY);
@@ -127,26 +131,30 @@ pub fn decode_png(row: RowId, bytes: &[u8]) -> anyhow::Result<ImageInfo> {
         }
     };
     let format = ImageFormat::segmentation([frame.width, frame.height], datatype);
-    Ok(ImageInfo::from_stored_blob(
-        row,
-        Mask::Png.component("blob"),
-        buffer.into(),
+    Ok(ImageInfo {
+        buffer_content_hash: hash,
+        buffer: buffer.into(),
         format,
-        ImageKind::Segmentation,
-    ))
+        kind: ImageKind::Segmentation,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segmentation_archetype::Mask;
     use crate::stream_cache::StreamCache;
     use png::{BitDepth, ColorType};
-    use re_sdk_types::components::VideoCodec;
+    use re_sdk_types::{RowId, components::VideoCodec};
     use re_viewer::external::{
         re_entity_db::EntityDb,
         re_log_types::{TimeInt, TimelineName},
     };
     use re_viewer_context::VisualizerExecutionOutput;
+
+    fn png_key() -> StoredBlobCacheKey {
+        StoredBlobCacheKey::new(RowId::new(), Mask::Png.component("blob"))
+    }
 
     fn png(color: ColorType, depth: BitDepth, pixels: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -174,13 +182,19 @@ mod tests {
                 BitDepth::Sixteen,
                 &id.to_be_bytes().repeat(6),
             );
-            let image = decode_png(RowId::new(), &bytes).unwrap();
+            let image = decode_png(png_key(), &bytes).unwrap();
             let max = ImageStats::from_image(&image).range.unwrap().1;
             assert_eq!(max as u16, id);
-            let rows = (MASK_PALETTE.range.unwrap().1 as usize + 1).div_ceil(256);
+            let rows = (mask_palette(&image).range.unwrap().1 as usize + 1).div_ceil(256);
             assert_eq!(rows, 256);
             assert!(usize::from(id) / 256 < rows);
         }
+        let u8_png = decode_png(
+            png_key(),
+            &png(ColorType::Indexed, BitDepth::Eight, &[1; 6]),
+        )
+        .unwrap();
+        assert_eq!(mask_palette(&u8_png).range, Some((0.0, 255.0)));
     }
 
     #[test]
@@ -219,7 +233,7 @@ mod tests {
     fn truncated_iend_is_not_a_complete_mask() {
         let bytes = png(ColorType::Grayscale, BitDepth::Eight, &[0; 6]);
         for cut in [1, 12, 18] {
-            assert!(decode_png(RowId::new(), &bytes[..bytes.len() - cut]).is_err());
+            assert!(decode_png(png_key(), &bytes[..bytes.len() - cut]).is_err());
         }
     }
 
@@ -241,7 +255,7 @@ mod tests {
                     [0, 1, 2, 17, 128, 255],
                 ),
             ] {
-                let image = decode_png(RowId::new(), &png(color, bits, packed)).unwrap();
+                let image = decode_png(png_key(), &png(color, bits, packed)).unwrap();
                 assert_eq!(&image.buffer[..], ids);
                 assert_eq!(image.kind, ImageKind::Segmentation);
                 assert_eq!([image.width(), image.height()], [3, 2]);
@@ -257,7 +271,7 @@ mod tests {
             BitDepth::Sixteen,
             &[0, 1, 1, 0, 2, 3, 4, 5, 6, 7, 8, 9],
         );
-        let image = decode_png(RowId::new(), &bytes).unwrap();
+        let image = decode_png(png_key(), &bytes).unwrap();
         assert_eq!(image.format.channel_datatype, Some(ChannelDatatype::U16));
         assert_eq!(&image.buffer[..], &[1, 0, 0, 1, 3, 2, 5, 4, 7, 6, 9, 8]);
     }
@@ -267,7 +281,7 @@ mod tests {
     fn multichannel_png_is_ambiguous() {
         for color in [ColorType::Rgb, ColorType::Rgba, ColorType::GrayscaleAlpha] {
             let bytes = png(color, BitDepth::Eight, &vec![0; 6 * color.samples()]);
-            assert!(decode_png(RowId::new(), &bytes).is_err());
+            assert!(decode_png(png_key(), &bytes).is_err());
         }
     }
 

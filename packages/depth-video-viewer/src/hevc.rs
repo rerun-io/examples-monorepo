@@ -239,7 +239,8 @@ fn sps_reorders(payload: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 
