@@ -18,7 +18,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
 | [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 16 of 24 |
 | [EuRoC MAV](euroc.md#raw-inventory) | ⚠️ stereo pairs only | — | ✅ | ✅ ground truth | — | — | — | — | 6 of 16 |
-| [FORM-HOI](form-hoi.md#raw-inventory) | ✅ 4 static views | ✅ stereo depth (AV1 video) | — | — | ✅ in SOMA and MHR | ✅ SOMA, MHR | ✅ 6-DoF pose, textured mesh, masks | ✅ task, quality flags | 13 of 23 |
+| [FORM-HOI](form-hoi.md#raw-inventory) | ✅ 4 static views | ✅ stereo depth (AV1 video) | — | — | ✅ in SOMA and MHR | ✅ SOMA, MHR | ✅ 6-DoF pose, textured mesh, masks | ✅ task, quality flags | 14 of 23 |
 | [Gen-HumanEgo](gen-humanego.md#raw-inventory) | ✅ 6 fisheye | ✅ one camera | ✅ | ✅ VIO | ✅ 21 joints, MANO | — | — | ✅ annotations | 16 of 25 |
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |

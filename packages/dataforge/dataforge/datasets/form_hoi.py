@@ -143,12 +143,12 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         with self.timer.stage("fetch"):
             episode: FormHoiEpisode = read_episode(source)
         self.timer.capture_s = episode.count / FRAME_RATE
-        writers: dict[str, Callable[[rr.RecordingStream], object]] = {
+        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
-            MASKS_LAYER: lambda recording: write_masks_layer(recording, episode),
-            DEPTH_LAYER: lambda recording: write_depth_layer(recording, episode),
+            MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
+            DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda recording: write_body_layer(
                 recording,
                 mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path)),
@@ -191,6 +191,16 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return writing.TableFields(cards=fields, table=fields)
 
 
+def require_frames(written: int, expected: int, kind: str) -> None:
+    """Refuse a layer that wrote another number of frames than the episode has (every view, every frame).
+
+    Raises:
+        ValueError: ``written`` is not ``expected``.
+    """
+    if written != expected:
+        raise ValueError(f"wrote {written} {kind} frames, expected {expected}")
+
+
 def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rrb.Blueprint:
     """The world (frusta, floor, object, ``models``, and with ``clouds`` the four depth clouds) above a tab row: the colour
     views with each model, with all of ``models``, with the masks (no bodies), and the depth views. The row gets half the
@@ -222,7 +232,7 @@ def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rr
         tabs.append(rrb.Horizontal(*colour(models), name="Colour + both"))
     tabs += [rrb.Horizontal(*colour((), masks=True), name="Colour + masks"), rrb.Horizontal(*depth, name="Depth")]
     strip: rrb.Tabs = rrb.Tabs(*tabs, active_tab=0)
-    return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), collapse_panels=True)
+    return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), blueprints.time_panel(), collapse_panels=True)
 
 
 def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
