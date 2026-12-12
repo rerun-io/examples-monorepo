@@ -11,19 +11,18 @@ from PIL import Image
 E2E_EPISODE: Path = Path("/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
 
 
-def test_png_column_quarter_size_and_majority() -> None:
-    """Bug: the PNG keeps the wrong shape (rows and columns swapped, or full size), or a block that is mostly background is drawn as inside."""
+def test_png_column_keeps_every_source_pixel() -> None:
+    """Bug: the PNG swaps rows and columns, shrinks the mask, or loses a one-pixel detail of the source."""
     from dataforge.datasets.form_hoi_masks import png_column
 
     mask = np.zeros((8, 12), dtype=np.uint8)
-    mask[0:4, 0:4] = 255  # one whole 4x4 block inside
-    mask[4:8, 8:9] = 255  # a quarter of a block: outside
+    mask[0:4, 0:4] = 255
+    mask[7, 11] = 255  # one pixel in the far corner
     frames = pa.array([mask.reshape(-1), np.zeros(96, dtype=np.uint8)], type=pa.list_(pa.uint8()))
-    blobs = png_column(frames, size=(3, 2), colour=(1, 2, 3))
+    blobs = png_column(frames, size=(12, 8), colour=(1, 2, 3))
     assert len(blobs) == 2
     first = np.array(Image.open(io.BytesIO(blobs[0].values.to_numpy().tobytes())))
-    assert first.shape == (2, 3)
-    assert first.tolist() == [[1, 0, 0], [0, 0, 0]]
+    np.testing.assert_array_equal(first, (mask == 255).astype(np.uint8))
 
 
 def test_retime_row_index_to_episode_timelines() -> None:

@@ -4,14 +4,13 @@ The release ships the masks as HDF5 (``frames``, (n, 1152, 1536) uint8 in {0, 25
 file (one chunk per frame); a ``DeriveLens`` turns every frame into an ``EncodedImage`` PNG, and the reader's
 ``row_index`` (the frame index: the masks have one row per frame) becomes ``frame_index`` and ``video_time``.
 
-The encoding is MAMMA's (``mamma_layers.palette_png``, ``MASK_DOWNSCALE``): a two-colour palette PNG at a quarter of the
-video's width and height, scaled back over it by a ``Transform3D``, background transparent. A raw ``SegmentationImage``
-straight from the lens was measured first on the probe: 11.7 KB per mask frame on disk (LZ4), under the base layer's
-size, but it is 1.77 MB per frame once loaded, so eight masks of a 1,071-frame segment hold 15 GB in a viewer. The lens
-alone cannot fix that, because a lens only reshapes arrow data: the PNG encode runs as its selector's Python callback.
+The encoding is MAMMA's two-colour palette PNG (``mamma_layers.palette_png``), but at the source's full 1536x1152: a
+dataset mask is data, so it keeps every source pixel (index 1 = 255, index 0 = 0, transparent). On the two probe
+episodes a full-size PNG is 0.6-3.1 KB per mask frame, and the viewer decodes only the frame it shows. A raw
+``SegmentationImage`` straight from the lens was measured first: 11.7 KB per mask frame on disk (LZ4), but 1.77 MB per
+frame once loaded, so eight masks of a 1,071-frame segment hold 15 GB in a viewer. The lens alone cannot fix that,
+because a lens only reshapes arrow data: the PNG encode runs as its selector's Python callback.
 """
-
-from functools import cache
 
 import numpy as np
 import pyarrow as pa
@@ -25,7 +24,7 @@ from rerun.experimental import Hdf5Reader
 from dataforge import paths, schema
 from dataforge.clocks import frame_times
 from dataforge.datasets.form_hoi_source import FRAME_RATE, FormHoiCamera, FormHoiEpisode
-from dataforge.datasets.mamma_layers import MASK_DOWNSCALE, MASK_OPACITY, palette_png
+from dataforge.datasets.mamma_layers import MASK_OPACITY, palette_png
 from dataforge.logging_toolkit import FRAME_INDEX_FIELD, time_column
 
 MASKS_LAYER: str = paths.MASKS_LAYER
@@ -37,8 +36,7 @@ DRAW_ORDER: dict[str, float] = {"human": 10.0, "object": 11.0}
 ROW_INDEX: str = "row_index"
 """The timeline ``Hdf5Reader`` makes from a dataset's leading axis."""
 MASK_ENCODING: str = (
-    f"palette PNG at 1/{MASK_DOWNSCALE} of the colour video's width and height, scaled over it by a Transform3D: "
-    "index 1 = inside (a source pixel block is inside when most of it is 255), index 0 = background (transparent)"
+    "palette PNG at the source's full 1536x1152, lossless: index 1 = inside (source 255), index 0 = background (source 0, drawn transparent)"
 )
 """The layer's ``encoding`` property."""
 VIDEO_TIME_FIELD: pa.Field = (
@@ -54,15 +52,9 @@ def mask_path(camera: FormHoiCamera, kind: str) -> str:
     return f"{schema.segmentation_path(camera.rig, 0)}/{kind}"
 
 
-@cache
-def mask_size(width: int, height: int) -> tuple[int, int]:
-    """Stored PNG width and height for a colour grid."""
-    return width // MASK_DOWNSCALE, height // MASK_DOWNSCALE
-
-
 def png_column(frames: pa.Array, *, size: tuple[int, int], colour: tuple[int, int, int]) -> pa.Array:
     """The selector's input, one flat uint8 blob per frame (``list<uint8>``, frame-major), as one PNG blob per frame."""
-    width, height = size[0] * MASK_DOWNSCALE, size[1] * MASK_DOWNSCALE
+    width, height = size
     blobs: list[bytes] = []
     for position in range(len(frames)):  # one frame per row: Hdf5Reader emits one chunk per frame
         gray: ndarray = frames[position].values.to_numpy(zero_copy_only=False).reshape(height, width)
@@ -85,7 +77,7 @@ def retime(chunk: rrc.Chunk) -> list[rrc.Chunk]:
 def mask_stream(episode: FormHoiEpisode, camera: FormHoiCamera, kind: str) -> LazyChunkStream:
     """One mask file as PNG ``EncodedImage`` blobs at its entity on ``video_time`` and ``frame_index``."""
     path = episode.human_mask_path(camera.view) if kind == "human" else episode.object_mask_path(camera.view)
-    size: tuple[int, int] = mask_size(camera.width, camera.height)
+    size: tuple[int, int] = (camera.width, camera.height)
     stream: LazyChunkStream = Hdf5Reader(path).stream(entity_path_prefix=mask_path(camera, kind)).drop(content="/**/__hdf5_properties/**")
     lens = DeriveLens("frames").to_component(
         rr.EncodedImage.descriptor_blob(),
@@ -96,13 +88,11 @@ def mask_stream(episode: FormHoiEpisode, camera: FormHoiCamera, kind: str) -> La
 
 
 def log_mask_statics(recording: rr.RecordingStream, camera: FormHoiCamera, kind: str) -> None:
-    """Media type, opacity and draw order of a mask entity, and the scale that lays the small PNG over the video."""
-    width, height = mask_size(camera.width, camera.height)
+    """Media type, opacity and draw order of a mask entity."""
     path: str = mask_path(camera, kind)
     rr.log(
         path,
         rr.EncodedImage.from_fields(media_type="image/png", opacity=MASK_OPACITY, draw_order=DRAW_ORDER[kind]),
-        rr.Transform3D(scale=[camera.width / width, camera.height / height, 1.0]),
         static=True,
         recording=recording,
     )
