@@ -37,8 +37,6 @@ paths = ["dataforge", "tests"]
 # Tyro-facing verb entry points and config fields (the CLI shims call them), plus the
 # keyword-only parameters a test fake must accept to match the real catalog API.
 ignore_names = [
-    "rectification", "frame_start", "frame_end", "frame_metadata", "source_start_frame", "source_end_frame",  # FORM-HOI edex / failure-segment fields: pyserde reads the whole shipped record.
-    "n_inliers", "n_candidates", "n_total_points",  # FORM-HOI ground_plane.json fields, as shipped.
     "writeable",  # numpy flags.writeable = False on a shared lookup table (form_hoi_depth.code_lut).
     "Rh", "Th",  # EPFL FitBatch fields, read by name in epfl_layers.log_parameters and the tests.
     "__cuda_array_interface__",  # read by torch.as_tensor (dataforge.nvof views NVOF buffers).

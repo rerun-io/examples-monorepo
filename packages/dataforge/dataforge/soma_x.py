@@ -18,6 +18,7 @@ The level of detail is a layer property, not an entity-path part: a layer logs o
 produces parameters.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from socket import gethostname
@@ -197,34 +198,19 @@ def fixed_rows(values: Float32[ndarray, "t c"]) -> pa.FixedSizeListArray:
     return pa.FixedSizeListArray.from_arrays(pa.array(values.reshape(-1), type=pa.float32()), values.shape[1])
 
 
+def log_skeleton_static(
+    recording: rr.RecordingStream, context_path: str, joints_path: str, *, label: str, joint_names: Sequence[str], links: Sequence[tuple[int, int]],
+    joint_color: tuple[int, int, int] = JOINT_COLOR, radius_m: float = JOINT_RADIUS_M,
+) -> None:
+    rr.log(context_path, rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=JOINT_CLASS, label=label, color=LINK_COLOR), keypoint_annotations=[rr.AnnotationInfo(id=i, label=n) for i, n in enumerate(joint_names)], keypoint_connections=list(links))]), static=True, recording=recording)
+    rr.log(joints_path, rr.Points3D.from_fields(class_ids=JOINT_CLASS, keypoint_ids=np.arange(len(joint_names), dtype=np.uint16), colors=[joint_color], radii=radius_m, show_labels=False), static=True, recording=recording)
+
+
 def log_hand_fit(recording: rr.RecordingStream, side: str, *, fit: HandFit, skeleton: HandSkeleton, source: HandSource) -> None:
     """One hand's mesh and ``soma_x`` subtree for a segment: the static parts, then mesh, joints, parameters and source rows."""
     meshes.log_mesh_topology(recording, schema.hand_mesh_path(side), topology=skeleton.faces, albedo_factor=HAND_ALBEDO[side])
-    rr.log(
-        soma_x_path(side),
-        rr.AnnotationContext(
-            [
-                rr.ClassDescription(
-                    info=rr.AnnotationInfo(id=JOINT_CLASS, label="SOMA-X hand joints", color=LINK_COLOR),
-                    keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(skeleton.joint_names)],
-                    keypoint_connections=skeleton.links,
-                )
-            ]
-        ),
-        static=True,
-        recording=recording,
-    )
-    rr.log(
-        joints_path(side),
-        rr.Points3D.from_fields(
-            class_ids=JOINT_CLASS,
-            keypoint_ids=np.arange(len(skeleton.parents), dtype=np.uint16),
-            colors=[JOINT_COLOR],
-            radii=JOINT_RADIUS_M,
-            show_labels=False,  # EgoHand draws no joint names; they would cover the hand
-        ),
-        static=True,
-        recording=recording,
+    log_skeleton_static(
+        recording, soma_x_path(side), joints_path(side), label="SOMA-X hand joints", joint_names=skeleton.joint_names, links=skeleton.links
     )
     rr.log(
         params_path(side),

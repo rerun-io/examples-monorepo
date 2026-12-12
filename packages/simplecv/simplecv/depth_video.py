@@ -414,12 +414,7 @@ def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int = DEPTH
 def encode_depth_batches(
     batches: Iterable[Sequence[UInt16[ndarray, "h w"]]], *, qp: int = DEPTH_QP, gop: int = DEPTH_GOP, scratch: Path | None = None
 ) -> Iterator[tuple[slice, list[bytes]]]:
-    """``encode_depth_av1`` over consecutive batches of codes, each batch on one encoder thread while the caller logs the
-    last one and produces the next, so memory stays at about two batches.
-
-    Yields:
-        Each batch's rows (frame positions over all batches) and its AV1 samples, in order.
-    """
+    """Double-buffered ``encode_depth_av1`` over consecutive batches, bounding memory to two batches."""
     pending: tuple[slice, Future[list[bytes]]] | None = None
     written: int = 0
     with ThreadPoolExecutor(max_workers=1) as encoder:

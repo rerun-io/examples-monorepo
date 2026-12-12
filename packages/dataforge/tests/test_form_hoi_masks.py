@@ -11,7 +11,7 @@ from PIL import Image
 
 def test_png_column_keeps_every_source_pixel() -> None:
     """Bug: the PNG swaps rows and columns, shrinks the mask, or loses a one-pixel detail of the source."""
-    from dataforge.datasets.form_hoi_masks import png_column
+    from dataforge.datasets.form_hoi_layers import png_column
 
     mask = np.zeros((8, 12), dtype=np.uint8)
     mask[0:4, 0:4] = 255
@@ -28,7 +28,7 @@ def test_retime_row_index_to_episode_timelines() -> None:
     import rerun as rr
     import rerun.chunk as rrc
 
-    from dataforge.datasets.form_hoi_masks import retime
+    from dataforge.datasets.form_hoi_layers import retime
 
     chunk = rrc.Chunk.from_columns(
         "/m", indexes=[rr.TimeColumn("row_index", sequence=[0, 1, 30])], columns=rr.Scalars.columns(scalars=[0.0, 1.0, 2.0])
@@ -45,7 +45,7 @@ def test_probe_mask_stream_counts() -> None:
     """Bug: the reader or the lens drops or repeats mask frames, so masks drift off the video."""
     if not FORM_HOI_PROBE.is_dir():
         pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
-    from dataforge.datasets.form_hoi_masks import mask_stream
+    from dataforge.datasets.form_hoi_layers import mask_stream
     from dataforge.datasets.form_hoi_source import read_episode
 
     episode = read_episode(FORM_HOI_PROBE)
@@ -60,7 +60,7 @@ def test_probe_mask_frames_are_the_layers_frames() -> None:
     alignment numbers measure the bodies against the wrong mask."""
     if not FORM_HOI_PROBE.is_dir():
         pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
-    from dataforge.datasets.form_hoi_masks import mask_frames, mask_stream
+    from dataforge.datasets.form_hoi_layers import mask_frames, mask_stream
     from dataforge.datasets.form_hoi_source import read_episode
 
     episode = read_episode(FORM_HOI_PROBE)

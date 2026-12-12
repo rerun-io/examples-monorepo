@@ -15,7 +15,7 @@ def pixel_at(depth_m: float) -> int:
 
 def test_pixel_zero_is_no_depth() -> None:
     """Bug: pixel 0 decodes to 65535 / 0 - 1 = inf (or, with a guard on the wrong side, -1 m) instead of code 0, "no depth"."""
-    from dataforge.datasets.form_hoi_depth import code_lut, depth_codes
+    from dataforge.datasets.form_hoi_layers import code_lut, depth_codes
 
     assert code_lut()[0] == 0
     assert code_lut()[65535] == 0  # 0 m: no depth, never a negative or wrapped code
@@ -25,7 +25,7 @@ def test_pixel_zero_is_no_depth() -> None:
 @pytest.mark.parametrize("depth_m", [1.7, 9.6])
 def test_round_trip_within_one_code(depth_m: float) -> None:
     """Bug: a wrong decode (millimetres, disparity, or a missing ``- 1``) puts a near hand or the far floor metres off."""
-    from dataforge.datasets.form_hoi_depth import DEPTH_METER, MM_PER_CODE, depth_codes, source_step_mm
+    from dataforge.datasets.form_hoi_layers import DEPTH_METER, MM_PER_CODE, depth_codes, source_step_mm
 
     code: int = int(depth_codes(np.array([[pixel_at(depth_m)]], dtype=np.uint16))[0, 0])
     assert abs(code / DEPTH_METER - depth_m) * 1000.0 <= MM_PER_CODE / 2 + source_step_mm(depth_m)
@@ -35,14 +35,14 @@ def test_far_depth_saturates() -> None:
     """Bug: depth past 10.23 m wraps or becomes a hole instead of the top code, as every dataforge depth video stores it."""
     from simplecv.depth_video import CODE_MAX
 
-    from dataforge.datasets.form_hoi_depth import depth_codes
+    from dataforge.datasets.form_hoi_layers import depth_codes
 
     assert depth_codes(np.array([[pixel_at(12.0), 1]], dtype=np.uint16)).tolist() == [[CODE_MAX, CODE_MAX]]
 
 
 def test_quantisation_steps() -> None:
     """Bug: the reported steps confuse the source's inverse-depth step (grows with depth) with the 10 mm code step."""
-    from dataforge.datasets.form_hoi_depth import source_step_mm
+    from dataforge.datasets.form_hoi_layers import source_step_mm
 
     assert source_step_mm(2.0) == pytest.approx(0.137, abs=1e-3)
     assert source_step_mm(8.0) == pytest.approx(1.236, abs=1e-3)
@@ -50,7 +50,7 @@ def test_quantisation_steps() -> None:
 
 def test_depth_camera_is_half_resolution() -> None:
     """Bug: the depth node reuses the colour intrinsics, so the 768x576 cloud back-projects at half its true width."""
-    from dataforge.datasets.form_hoi_depth import depth_camera
+    from dataforge.datasets.form_hoi_layers import depth_camera
     from dataforge.datasets.form_hoi_source import FormHoiCamera
 
     K = np.array([[850.0, 0.0, 720.0], [0.0, 852.0, 530.0], [0.0, 0.0, 1.0]])
@@ -67,7 +67,7 @@ def test_depth_camera_is_half_resolution() -> None:
 
 def test_mkv_frames_and_pixels(tmp_path: Path) -> None:
     """Bug: the reader drops or repeats frames, or converts gray16le to 8 bits, so the frame count or the depth is wrong."""
-    from dataforge.datasets.form_hoi_depth import iter_depth_pixels
+    from dataforge.datasets.form_hoi_layers import iter_depth_pixels
 
     path: Path = tmp_path / "depth.ffv1.mkv"
     frames: list[np.ndarray] = [np.full((8, 16), 7000 + 1000 * index, dtype=np.uint16) for index in range(5)]
@@ -89,7 +89,7 @@ def test_probe_sidecar_timing() -> None:
     """Bug: the depth timeline assumes i / 30 s while the sidecar stamps say otherwise (dropped or shifted frames)."""
     if not FORM_HOI_PROBE.is_dir():
         pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
-    from dataforge.datasets.form_hoi_depth import check_sidecar
+    from dataforge.datasets.form_hoi_layers import check_sidecar
     from dataforge.datasets.form_hoi_source import read_episode
 
     episode = read_episode(FORM_HOI_PROBE)

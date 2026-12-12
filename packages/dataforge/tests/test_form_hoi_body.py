@@ -253,7 +253,7 @@ def test_joint_pairs_name_mhr70_keypoints() -> None:
     """Catches a renamed or reordered MHR-70 keypoint breaking the SOMA-MHR joint table."""
     from simplecv.data.skeleton.mhr70 import MHR70_NAMES
 
-    from dataforge.datasets.form_hoi_alignment import JOINT_PAIRS
+    from dataforge.apis.form_hoi_check import JOINT_PAIRS
 
     assert all(mhr in MHR70_NAMES for _, mhr in JOINT_PAIRS)
 
@@ -264,7 +264,7 @@ def test_joint_pairs_name_the_shipped_soma_joints() -> None:
     the same names ``soma_track`` checks against SOMA's own skeleton)."""
     if not (FORM_HOI_PROBE / "soma_params.npz").is_file():
         pytest.skip(f"needs the extracted FORM-HOI probe episode at {FORM_HOI_PROBE} (FORM_HOI_PROBE_EPISODE)")
-    from dataforge.datasets.form_hoi_alignment import JOINT_PAIRS
+    from dataforge.apis.form_hoi_check import JOINT_PAIRS
     from dataforge.datasets.form_hoi_body import read_soma_params
 
     names: tuple[str, ...] = read_soma_params(FORM_HOI_PROBE / "soma_params.npz").joint_names
@@ -273,7 +273,7 @@ def test_joint_pairs_name_the_shipped_soma_joints() -> None:
 
 def test_silhouette_fills_overlapping_triangles() -> None:
     """Catches holes where triangles overlap (one fillPoly over every triangle uses an even-odd fill: 18 % of a body lost)."""
-    from dataforge.datasets.form_hoi_alignment import silhouette
+    from dataforge.apis.form_hoi_check import silhouette
 
     vertices: np.ndarray = np.array([[-0.5, -0.5, 2], [0.5, -0.5, 2], [0, 0.5, 2], [0, -0.5, 2], [0.5, 0.5, 2], [-0.5, 0.5, 2]], dtype=np.float32)
     faces: np.ndarray = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint32)
@@ -284,7 +284,7 @@ def test_silhouette_fills_overlapping_triangles() -> None:
 
 def test_mask_agreement_identical_and_shifted() -> None:
     """Catches IoU or boundary distance measured on the wrong pixels (identical masks must give IoU 1 and 0 px)."""
-    from dataforge.datasets.form_hoi_alignment import mask_agreement
+    from dataforge.apis.form_hoi_check import mask_agreement
 
     mask: np.ndarray = np.zeros((40, 40), dtype=bool)
     mask[10:30, 10:30] = True
@@ -297,7 +297,7 @@ def test_mask_agreement_identical_and_shifted() -> None:
 
 def test_depth_decode_is_inverse_and_code_zero_is_missing() -> None:
     """Catches depth codes read as millimetres (they are inverse depth) and code 0 decoded as a real distance."""
-    from dataforge.datasets.form_hoi_depth import depth_m_from_pixels
+    from dataforge.datasets.form_hoi_layers import depth_m_from_pixels
 
     depth = depth_m_from_pixels(np.array([[0, 32768, 13107]], dtype=np.uint16))
     assert np.isnan(depth[0, 0])
@@ -306,7 +306,7 @@ def test_depth_decode_is_inverse_and_code_zero_is_missing() -> None:
 
 def test_depth_points_back_project_with_half_res_intrinsics() -> None:
     """Catches a depth pixel back-projected with the colour intrinsics or with x and y swapped."""
-    from dataforge.datasets.form_hoi_alignment import depth_points_world
+    from dataforge.apis.form_hoi_check import depth_points_world
 
     depth: np.ndarray = np.full((4, 6), 2.0, dtype=np.float32)
     mask: np.ndarray = np.zeros((4, 6), dtype=bool)
@@ -318,7 +318,7 @@ def test_depth_points_back_project_with_half_res_intrinsics() -> None:
 
 def test_signed_depth_residual_sign() -> None:
     """Catches the residual's sign flipped (depth behind the body must be positive), which would hide a decode bias."""
-    from dataforge.datasets.form_hoi_alignment import signed_depth_residual_mm
+    from dataforge.apis.form_hoi_check import signed_depth_residual_mm
 
     vertices: np.ndarray = np.array([[-1, -1, 2], [1, -1, 2], [0, 1, 2]], dtype=np.float32)
     faces: np.ndarray = np.array([[0, 1, 2]], dtype=np.uint32)
@@ -340,7 +340,7 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
-    from dataforge.datasets.form_hoi_alignment import surface_distance_mm
+    from dataforge.apis.form_hoi_check import surface_distance_mm
     from dataforge.datasets.form_hoi_body import SOMA_LOD, mhr_track, read_mhr_mesh, read_mhr_params, read_soma_params, world_from_model
     from dataforge.datasets.form_hoi_forward import SOMA_X_FILES, soma_track
     from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION

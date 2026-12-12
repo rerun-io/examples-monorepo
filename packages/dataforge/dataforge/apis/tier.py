@@ -441,62 +441,42 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     return overlap
 
 
-def layer_properties(target: Path) -> dict[str, object]:
-    """A layer file's one-value recording properties, ``<group>:<name>`` -> value; reads only the ``/__properties`` chunks."""
-    chunks: list[rrc.Chunk] = list(rrc.RrdReader(target).store().stream().filter(content=["/__properties/**"]).to_chunks())
+def _layer_properties(target: Path) -> dict[str, object]:
+    chunks = list(rrc.RrdReader(target).store().stream().filter(content=["/__properties/**"]).to_chunks())
     table: pa.Table = rrc.ChunkStore.from_chunks(chunks).reader(index=None, contents="/__properties/**").to_arrow_table()
-    row: dict[str, list[object] | None] = table.to_pylist()[0] if table.num_rows else {}
-    return {name.removeprefix("property:"): values[0] for name, values in row.items() if name.startswith("property:") and values and len(values) == 1}
-
-
-def gpu_layer_problem(dataset: DataforgeDataset, layer: str, target: Path) -> str | None:
-    """Why ``target`` (``dataset.targets``) does not prove that the GPU step wrote ``layer``, or None when it does: a missing
-    or empty file (after a ``DROPPED`` tombstone, ``targets`` names the next, unwritten version), or a file of an older
-    layout (``gpu_layer_properties``)."""
-    if not target.is_file() or target.stat().st_size == 0:
-        return f"{layer} (no file)"
-    expected: dict[str, str] = dataset.gpu_layer_properties.get(layer, {})
-    if not expected:
-        return None
-    found: dict[str, object] = layer_properties(target)
-    stale: list[str] = [f"{name} {found.get(name)!r}, expected {value!r}" for name, value in expected.items() if found.get(name) != value]
-    return f"{layer} (older layout: {'; '.join(stale)})" if stale else None
+    row = table.to_pylist()[0] if table.num_rows else {}
+    return {k.removeprefix("property:"): v[0] for k, v in row.items() if k.startswith("property:") and v and len(v) == 1}
 
 
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
-    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them.
-
-    A segment's raw goes only when each of its ``gpu_layers`` is written, non-empty and of the current layout
-    (``gpu_layer_problem``): a GPU step that exited 0 without writing (another raw root, another environment, an early
-    return) must not delete the only input of its layer, and neither may a version left from an older layout. Such
-    segments keep their raw, and the cleanup then fails naming them; a file a failed segment shares stays.
-    """
-    selected: list[tuple[SequenceIdentity, object]] = dataset.selected()
-    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
-    wanted: set[str] = set(converted)
-    removed: list[str] = []
-    unwritten: dict[str, list[str]] = {}
+    """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, are non-empty, and match current layout."""
+    selected = dataset.selected()
+    cleanup, wanted, removed, unwritten = RawCleanup(dataset, selected, keep=False), set(converted), 0, {}
     for identity, _ in selected:
         if identity.recording_id not in wanted:
             continue
-        targets: dict[str, Path] = dataset.targets(identity)
-        problems: list[str] = [problem for layer in dataset.gpu_layers if (problem := gpu_layer_problem(dataset, layer, targets[layer])) is not None]
+        targets, problems = dataset.targets(identity), []
+        for layer in dataset.gpu_layers:
+            target: Path = targets[layer]
+            if not target.is_file() or target.stat().st_size == 0:
+                problems.append(f"{layer} (no file)")
+            elif expected := dataset.gpu_layer_properties.get(layer):
+                found = _layer_properties(target)
+                if stale := [f"{k} {found.get(k)!r}, expected {v!r}" for k, v in expected.items() if found.get(k) != v]:
+                    problems.append(f"{layer} (older layout: {'; '.join(stale)})")
         if problems:
             unwritten[identity.recording_id] = problems
         else:
             cleanup.remove(identity.recording_id)
-            removed.append(identity.recording_id)
+            removed += 1
     cleanup.prune()
-    print(f"deleted {cleanup.deleted} raw file(s) of {len(removed)} segment(s)")
+    print(f"deleted {cleanup.deleted} raw file(s) of {removed} segment(s)")
     if unwritten:
-        lines: str = "\n".join(f"  {recording_id}: {', '.join(layers)}" for recording_id, layers in unwritten.items())
-        raise SystemExit(
-            f"the GPU step ({dataset.gpu_step}) exited 0 but left no current layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}"
-        )
+        lines: str = "\n".join(f"  {rid}: {', '.join(layers)}" for rid, layers in unwritten.items())
+        raise SystemExit(f"the GPU step ({dataset.gpu_step}) exited 0 but left no current layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
 
 
 def same_device(path: Path, other: Path) -> bool:
-    """Whether ``path`` (or, before it exists, its nearest existing parent) lives on the same filesystem as ``other``."""
     existing: Path = path.absolute()
     while not existing.exists():
         existing = existing.parent
@@ -504,35 +484,16 @@ def same_device(path: Path, other: Path) -> bool:
 
 
 def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence]) -> None:
-    """Say, and check, that a dataset whose GPU step reads the raw (``gpu_reads_raw``) keeps every converted segment's raw
-    until that step has run (``remove_converted_raw``): the raw-scratch bound ``(ahead + 1) x batch-gb`` does not hold for
-    it. Refuses a selection whose missing raw does not fit the raw disk above ``DISK_FLOOR_BYTES``.
-
-    Only the rows whose raw is not yet on disk (``raw_present``) count: a rerun after a failed GPU step finds the raw it
-    kept already extracted, and that raw already took its share of the free space. When the converted tree shares the raw
-    disk, the missing rows' output (``final_per_raw`` of their raw) counts too.
-
-    Open item: run the GPU step per landed batch, before that batch's cleanup, so the raw goes batch by batch again.
-    """
     dataset.raw_root.mkdir(parents=True, exist_ok=True)
     missing: list[RemoteSequence] = [row for row in rows if not dataset.raw_present(row)]
-    listed: int = sum(row.size_bytes for row in missing if row.size_bytes is not None)
-    unlisted: int = sum(row.size_bytes is None for row in missing)
-    output_shares_disk: bool = same_device(paths.output_root(), dataset.raw_root)
-    needed: int = round(listed * (1.0 + dataset.final_per_raw)) if output_shares_disk else listed
-    free: int = shutil.disk_usage(dataset.raw_root).free
+    listed, unlisted = sum(r.size_bytes for r in missing if r.size_bytes is not None), sum(r.size_bytes is None for r in missing)
+    shares: bool = same_device(paths.output_root(), dataset.raw_root)
+    needed, free = round(listed * (1.0 + dataset.final_per_raw)) if shares else listed, shutil.disk_usage(dataset.raw_root).free
     sizes: str = f"{listed / 1e9:.1f} GB listed to fetch" + (f", {unlisted} row(s) unsized" if unlisted else "")
-    output: str = f" + {(needed - listed) / 1e9:.1f} GB of output on the same disk" if output_shares_disk else ""
-    print(
-        f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) "
-        f"until that step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch "
-        f"({sizes}){output}; {free / 1e9:.0f} GB free under {dataset.raw_root}"
-    )
+    output: str = f" + {(needed - listed) / 1e9:.1f} GB of output on the same disk" if shares else ""
+    print(f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}; {free / 1e9:.0f} GB free under {dataset.raw_root}")
     if needed > free - DISK_FLOOR_BYTES:
-        raise SystemExit(
-            f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}) does not fit {dataset.raw_root} "
-            f"({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk"
-        )
+        raise SystemExit(f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}) does not fit {dataset.raw_root} ({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk")
 
 
 def main(config: Config) -> None:
