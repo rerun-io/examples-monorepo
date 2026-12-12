@@ -203,7 +203,7 @@ def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rr
         tabs.append(rrb.Horizontal(*colour(models), name="Colour + both"))
     tabs += [rrb.Horizontal(*colour((), masks=True), name="Colour + masks"), rrb.Horizontal(*depth, name="Depth")]
     strip: rrb.Tabs = rrb.Tabs(*tabs, active_tab=0)
-    return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), collapse_panels=True)
+    return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), blueprints.time_panel(), collapse_panels=True)
 
 
 def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
