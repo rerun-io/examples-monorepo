@@ -262,25 +262,29 @@ pub fn probe_storage<R: cubecl::prelude::Runtime>(
     CAPABILITY_PROBES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     use cubecl::prelude::CubeElement;
 
-    /// One width: a pattern no zeroing or truncation reproduces.
-    fn round_trip<N, R>(
+    fn enqueue<N, R>(
         client: &cubecl::prelude::ComputeClient<R>,
         pattern: &[N],
-    ) -> Result<(), GpuError>
+    ) -> cubecl::server::Handle
     where
         N: cubecl::prelude::Numeric + CubeElement + PartialEq + Copy,
         R: cubecl::prelude::Runtime,
     {
         let count: usize = pattern.len();
-        let width: usize = size_of::<N>() * 8;
         let expected: usize = size_of_val(pattern);
         let source: cubecl::server::Handle = transfer::upload_inner(client, N::as_bytes(pattern));
         let target: cubecl::server::Handle = client.empty(expected);
         kernels::launch_probe::<N, R>(client, (&source, count), (&target, count), count);
-        let bytes = client
-            .read_one(target)
-            .map_err(|error| read_failed("the storage probe", &error))?;
+        target
+    }
 
+    fn verify<N>(bytes: &[u8], pattern: &[N]) -> Result<(), GpuError>
+    where
+        N: cubecl::prelude::Numeric + CubeElement + PartialEq + Copy,
+    {
+        let count: usize = pattern.len();
+        let width: usize = size_of::<N>() * 8;
+        let expected: usize = size_of_val(pattern);
         if bytes.len() != expected {
             return Err(GpuError::ShortRead {
                 what: "the storage probe",
@@ -288,7 +292,7 @@ pub fn probe_storage<R: cubecl::prelude::Runtime>(
                 expected,
             });
         }
-        let wrong: usize = N::from_bytes(&bytes)
+        let wrong: usize = N::from_bytes(bytes)
             .iter()
             .zip(pattern.iter())
             .filter(|(got, want)| got != want)
@@ -326,10 +330,18 @@ pub fn probe_storage<R: cubecl::prelude::Runtime>(
                 .map(|i| (i as u32).wrapping_mul(2_654_435_761) ^ 0x5a5a)
                 .collect();
             let floats: Vec<f32> = (0..COUNT).map(|i| (i as f32) * 0.5 - 3.25).collect();
-            round_trip::<u8, R>(client, &bytes)?;
-            round_trip::<u16, R>(client, &shorts)?;
-            round_trip::<u32, R>(client, &words)?;
-            round_trip::<f32, R>(client, &floats)?;
+            // Batch all four widths into one readback so startup pays one GPU sync instead of four.
+            let handles = vec![
+                enqueue::<u8, R>(client, &bytes),
+                enqueue::<u16, R>(client, &shorts),
+                enqueue::<u32, R>(client, &words),
+                enqueue::<f32, R>(client, &floats),
+            ];
+            let reads = transfer::read_inner(client, handles, "the storage probe", || Ok(()))?;
+            verify::<u8>(&reads[0], &bytes)?;
+            verify::<u16>(&reads[1], &shorts)?;
+            verify::<u32>(&reads[2], &words)?;
+            verify::<f32>(&reads[3], &floats)?;
             Ok(())
         },
     )
@@ -346,14 +358,14 @@ pub fn probe_storage<R: cubecl::prelude::Runtime>(
 #[cfg(feature = "wgpu")]
 fn wgpu_client() -> cubecl::prelude::ComputeClient<cubecl_wgpu::WgpuRuntime> {
     use cubecl::prelude::Runtime;
-    // Create the device on this thread before registering a CubeCL service.
-    // Each retry then creates a fresh device without depending on the global
-    // runner's partially completed lazy initialization.
-    let setup = cubecl_wgpu::init_setup::<cubecl_wgpu::AutoGraphicsApi>(
-        &cubecl_wgpu::WgpuDevice::default(),
+    // `init_setup` creates the device and registers the single WgpuServer for
+    // `device`; calling `init_device` on the same setup would spin up a second
+    // redundant server and polling thread.
+    let device = cubecl_wgpu::WgpuDevice::default();
+    let _setup = cubecl_wgpu::init_setup::<cubecl_wgpu::AutoGraphicsApi>(
+        &device,
         cubecl_wgpu::RuntimeOptions::default(),
     );
-    let device = cubecl_wgpu::init_device(setup, cubecl_wgpu::RuntimeOptions::default());
     cubecl_wgpu::WgpuRuntime::client(&device)
 }
 

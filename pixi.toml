@@ -4017,9 +4017,9 @@ description = "Test the patched CubeCL channel wakeup protocol"
 
 [feature.kornia-staging.tasks.kornia-staging-wgpu-poll-test]
 depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
-cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute::poll::_impl::tests --no-default-features --features std,spirv"
+cmd = "cargo test --locked --offline --manifest-path target/patch/cubecl-wgpu-0.11.0-pre.3/Cargo.toml --lib compute:: --no-default-features --features std,spirv"
 cwd = "packages/kornia-staging"
-description = "Test idle blocking, retained wakeups and poll worker shutdown"
+description = "Test patched WgpuPoll targeted wakeups and persistent VkPipelineCache helpers"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.kornia-staging.tasks.kornia-staging-gpu-test]
