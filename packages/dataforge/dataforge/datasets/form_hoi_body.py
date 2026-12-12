@@ -55,7 +55,7 @@ MHR_LAYER: str = "mhr"
 """Layer of the MHR body."""
 SOMA_LOD: SomaLod = "low"
 """SOMA's default level of detail (4,505 vertices, 54 KB per frame). ``mid`` (18,056) matches MHR's lod1 density, but the
-two layers together then pass ~300 MB on a 25 s episode (orchestrator rule, 2026-12-11)."""
+two layers together then pass the ~300 MB budget of a 25 s episode."""
 MHR_LOD: MhrLod = "lod1"
 """The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame)."""
 WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
