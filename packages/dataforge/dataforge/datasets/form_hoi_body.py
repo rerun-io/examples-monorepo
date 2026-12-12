@@ -41,6 +41,7 @@ from serde import serde
 from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
 
 from dataforge import meshes, schema
+from dataforge.datasets.form_hoi_source import SOURCE_REPO, SOURCE_REVISION
 from dataforge.logging_toolkit import frame_index_column, time_column
 from dataforge.records import decode_values
 from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION, fixed_rows
@@ -53,15 +54,24 @@ SOMA_LAYER: str = "soma"
 """Layer of the SOMA body."""
 MHR_LAYER: str = "mhr"
 """Layer of the MHR body."""
-SOMA_LOD: SomaLod = "low"
-"""SOMA's default level of detail (4,505 vertices, 54 KB per frame). ``mid`` (18,056) matches MHR's lod1 density, but the
-two layers together then pass the ~300 MB budget of a 25 s episode."""
+SOMA_LOD: SomaLod = "xlo"
+"""SOMA's default level of detail: xlo (612 vertices, 9.3 KB per frame), Pablo's decision of 2026-12-12, for easy viewing
+and download (``low``, 4,505 vertices, was 6x the bytes)."""
 MHR_LOD: MhrLod = "lod1"
 """The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame)."""
 WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
 """Rotation from both models' Y-up output frame to the calibration's world (OpenCV, y down, z forward)."""
-FRAME_CONVENTION: str = "world = diag(1,-1,-1) @ model output (Y-up model frame to the OpenCV frame of edex camera 0); MHR output / 100 (cm)"
-"""How the logged vertices and joints relate to the model output; a static params value."""
+BODY_GEOMETRY: dict[BodyModel, bool] = {"soma": True, "mhr": False}
+"""Which body layers carry a posed mesh and joints (Pablo's decision of 2026-12-12, for easy viewing and download): SOMA
+its mesh, joints and parameters; MHR its parameters only. The release's MHR mesh stays in ``mhr_mesh_mv.pt``, where
+``dataforge-form-hoi-check`` reads it."""
+FRAME_CONVENTION: dict[BodyModel, str] = {
+    "soma": "mesh and joints: world = diag(1,-1,-1) @ SOMA output (Y-up model frame, metres), the OpenCV frame of edex camera 0; "
+    "parameters as shipped in soma_params.npz",
+    "mhr": "parameters as shipped in mhr_params_mv.pt (MHR TorchScript model parameters, Y-up model frame); "
+    "their posed mesh in the world = diag(1,-1,-1) @ MHR output / 100 (centimetres to metres), the OpenCV frame of edex camera 0",
+}
+"""How each body layer's values relate to the world; a static params value."""
 MESH_ALPHA: float = 0.6
 """Mesh opacity: the video and the joints show through, and the other model's mesh stays visible."""
 MESH_ALBEDO: dict[BodyModel, tuple[float, float, float, float]] = {"soma": (0.8, 0.4, 0.2, MESH_ALPHA), "mhr": (0.2, 0.6, 1.0, MESH_ALPHA)}
@@ -261,88 +271,105 @@ def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
     )
 
 
-def body_fields(track: BodyTrack) -> dict[str, float | int | str | bool]:
+def body_fields(track: BodyTrack, *, geometry: bool) -> dict[str, float | int | str | bool]:
     """A body layer's properties (group ``track.model``): what it holds. ``alignment_measured`` is False: alignment is a
-    separate check of the release, not part of the conversion."""
+    separate check of the release, not part of the conversion. A parameters-only layer says ``geometry=False`` in place of
+    its level of detail and mesh sizes."""
+    if not geometry:
+        return {"model": track.model, "geometry": False, "alignment_measured": False}
     return {"model": track.model, "lod": track.lod, "num_vertices": track.vertices.shape[1], "num_faces": len(track.faces), "alignment_measured": False}
 
 
-def write_body_layer(recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
-    """One body layer: its entities (``log_body``) and its properties (``body_fields``)."""
-    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices)
-    recording.send_property(track.model, rr.AnyValues(**body_fields(track)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+def write_body_layer(
+    recording: rr.RecordingStream,
+    track: BodyTrack,
+    *,
+    times_ns: Int64[ndarray, "t"],
+    frame_indices: Int64[ndarray, "t"],
+    geometry: bool | None = None,
+) -> None:
+    """One body layer: its entities (``log_body``) and its properties (``body_fields``); ``geometry`` (default
+    ``BODY_GEOMETRY`` of the model) False writes the parameters only."""
+    geometry = BODY_GEOMETRY[track.model] if geometry is None else geometry
+    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices, geometry=geometry)
+    recording.send_property(track.model, rr.AnyValues(**body_fields(track, geometry=geometry)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
 def log_body(
-    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]
+    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], geometry: bool = True
 ) -> None:
-    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``)."""
+    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``).
+    ``geometry=False`` writes the parameters only: no mesh, no joints, no annotation context."""
     if not len(times_ns) == len(frame_indices) == len(track.vertices):
         raise ValueError(f"{len(times_ns)} times and {len(frame_indices)} frame indices for {len(track.vertices)} rows")
     model: BodyModel = track.model
     mesh_path: str = f"{schema.body_path(model)}/mesh"
     joints_path: str = f"{schema.body_path(model)}/joints"  # the annotation context sits on the body root
     params_path: str = f"{schema.body_path(model)}/params"  # what generates the mesh, as shipped
-    meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
-    rr.log(
-        schema.body_path(model),
-        rr.AnnotationContext(
-            [
-                rr.ClassDescription(
-                    info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
-                    keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
-                    keypoint_connections=list(track.links),
-                )
-            ]
-        ),
-        static=True,
-        recording=recording,
-    )
-    rr.log(
-        joints_path,
-        rr.Points3D.from_fields(
-            class_ids=JOINT_CLASS,
-            keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
-            colors=[JOINT_COLOR[model]],
-            radii=JOINT_RADIUS_M,
-            show_labels=False,  # 70+ labels would cover the body
-        ),
-        static=True,
-        recording=recording,
-    )
+    if geometry:
+        meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
+    if geometry:
+        rr.log(
+            schema.body_path(model),
+            rr.AnnotationContext(
+                [
+                    rr.ClassDescription(
+                        info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
+                        keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
+                        keypoint_connections=list(track.links),
+                    )
+                ]
+            ),
+            static=True,
+            recording=recording,
+        )
+        rr.log(
+            joints_path,
+            rr.Points3D.from_fields(
+                class_ids=JOINT_CLASS,
+                keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
+                colors=[JOINT_COLOR[model]],
+                radii=JOINT_RADIUS_M,
+                show_labels=False,  # 70+ labels would cover the body
+            ),
+            static=True,
+            recording=recording,
+        )
     rr.log(
         params_path,
         rr.AnyValues(
             model=model,
-            lod=track.lod,
-            assets_repo=SOMA_X_REPO_ID,
-            assets_revision=SOMA_X_REVISION,
-            frame_convention=FRAME_CONVENTION,
+            source_repo=SOURCE_REPO,
+            source_revision=SOURCE_REVISION,
+            frame_convention=FRAME_CONVENTION[model],
             encoding=track.encoding,
-            joint_names=pa.array(track.joint_names),
+            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),
+            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # the model that posed it
             **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
         ),
         static=True,
         recording=recording,
     )
-    for start in range(0, len(times_ns), MESH_ROWS):
-        rows: slice = slice(start, start + MESH_ROWS)
-        meshes.log_mesh_frames(
-            recording,
-            mesh_path,
-            times_ns=times_ns[rows],
-            frame_indices=frame_indices[rows],
-            vertices=track.vertices[rows],
-            trusted=[True] * len(times_ns[rows]),
-        )
+    if geometry:
+        for start in range(0, len(times_ns), MESH_ROWS):
+            rows: slice = slice(start, start + MESH_ROWS)
+            meshes.log_mesh_frames(
+                recording,
+                mesh_path,
+                times_ns=times_ns[rows],
+                frame_indices=frame_indices[rows],
+                vertices=track.vertices[rows],
+                trusted=[True] * len(times_ns[rows]),
+            )
     indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
-    joint_count: int = len(track.joint_names)
-    rr.send_columns(
-        joints_path,
-        indexes=indexes,
-        columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
-        recording=recording,
-    )
+    if geometry:
+        joint_count: int = len(track.joint_names)
+        rr.send_columns(
+            joints_path,
+            indexes=indexes,
+            columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
+            recording=recording,
+        )
     rr.send_columns(
         params_path,
         indexes=indexes,

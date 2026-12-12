@@ -13,6 +13,8 @@ from conftest import FORM_HOI_PROBE, column_rows, read_back, recording_propertie
 from test_form_hoi_source import make_episode
 
 if TYPE_CHECKING:
+    from rerun.chunk import ChunkStore
+
     from dataforge.datasets.form_hoi_body import BodyModel, BodyTrack
 
 
@@ -176,17 +178,71 @@ def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
     assert [len(row) for row in joints.column(f"{schema.body_path('mhr')}/joints:Points3D:positions").to_pylist()] == [2] * frames
 
 
-def test_body_layer_properties_describe_the_layer(tmp_path: Path) -> None:
-    """Catches a body layer written without its description (model, level of detail, sizes, ``alignment_measured``): the
-    catalog table reads it from the layer properties, and the ``mhr`` (convert) and ``soma`` (GPU step) writers share it."""
+def write_default_body_layer(tmp_path: Path, model: BodyModel) -> Path:
+    """A 3-frame tetrahedron body layer written with ``write_body_layer``'s defaults for ``model``."""
     from dataforge.datasets.form_hoi_body import write_body_layer
 
-    target: Path = tmp_path / "mhr.rrd"
+    target: Path = tmp_path / f"{model}.rrd"
     with rr.RecordingStream("test", recording_id="r") as recording:
         recording.save(target)
-        write_body_layer(recording, tetra_track(3), times_ns=np.arange(3, dtype=np.int64), frame_indices=np.arange(3, dtype=np.int64))
-    properties = recording_properties(read_back(target), "mhr")
-    assert properties == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
+        write_body_layer(recording, tetra_track(3, model), times_ns=np.arange(3, dtype=np.int64), frame_indices=np.arange(3, dtype=np.int64))
+    return target
+
+
+def static_params(store: ChunkStore, model: BodyModel) -> dict[str, object]:
+    """The static values of a body layer's params entity, by field name."""
+    from dataforge import schema
+
+    table = store.reader(index=None, contents=f"{schema.body_path(model)}/params").to_arrow_table()
+    return {name.rsplit(":", 1)[-1]: values[0] for name, values in table.to_pylist()[0].items() if values is not None and ":" in name}
+
+
+def test_body_layer_properties_describe_the_layer(tmp_path: Path) -> None:
+    """Catches a body layer written without its description (model, level of detail, sizes, ``alignment_measured``): the
+    catalog table reads it from the layer properties, and the ``mhr`` (convert) and ``soma`` (GPU step) writers share it.
+    The parameters-only ``mhr`` layer says ``geometry=False`` instead of a level of detail and sizes."""
+    soma = recording_properties(read_back(write_default_body_layer(tmp_path, "soma")), "soma")
+    assert soma == {"model": "soma", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
+    mhr = recording_properties(read_back(write_default_body_layer(tmp_path, "mhr")), "mhr")
+    assert mhr == {"model": "mhr", "geometry": False, "alignment_measured": False}
+
+
+def test_default_mhr_layer_holds_the_parameters_and_no_mesh_or_keypoints(tmp_path: Path) -> None:
+    """Catches the ``mhr`` layer still writing the release's mesh (240 MB of a 25 s episode) or its keypoints, which
+    Pablo dropped on 2026-12-12 for easy viewing and download, or dropping a parameter column; ``soma`` keeps all three."""
+    from dataforge import schema
+
+    for model, geometry in (("mhr", False), ("soma", True)):
+        store = read_back(write_default_body_layer(tmp_path, model))
+        body: str = schema.body_path(model)
+        columns: list[str] = store.reader(index=schema.TIMELINE).to_arrow_table().column_names
+        assert bool([name for name in columns if name.startswith(f"{body}/mesh")]) is geometry, model
+        assert bool([name for name in columns if name.startswith(f"{body}/joints")]) is geometry, model
+        assert f"{body}/params:model_params" in columns, model
+
+
+def test_body_layer_provenance_names_each_models_source_and_frame(tmp_path: Path) -> None:
+    """Catches N-P2-2: the ``mhr`` layer claimed the SOMA-X repository and a "MHR output / 100" frame for values it takes
+    as shipped. Both name the FORM-HOI release they come from; only SOMA names the SOMA-X model that posed it."""
+    from dataforge.datasets.form_hoi_source import SOURCE_REPO, SOURCE_REVISION
+    from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
+
+    soma = static_params(read_back(write_default_body_layer(tmp_path, "soma")), "soma")
+    mhr = static_params(read_back(write_default_body_layer(tmp_path, "mhr")), "mhr")
+    for params in (soma, mhr):
+        assert (params["source_repo"], params["source_revision"]) == (SOURCE_REPO, SOURCE_REVISION)
+    assert (soma["assets_repo"], soma["assets_revision"]) == (SOMA_X_REPO_ID, SOMA_X_REVISION)
+    assert "assets_repo" not in mhr and "lod" not in mhr and "joint_names" not in mhr
+    assert str(soma["frame_convention"]).startswith("mesh and joints: world = diag(1,-1,-1) @ SOMA output")
+    assert str(mhr["frame_convention"]).startswith("parameters as shipped in mhr_params_mv.pt")
+
+
+def test_body_step_poses_soma_at_xlo_by_default() -> None:
+    """Catches the ``soma`` layer posed at ``low`` (4,505 vertices, 6x the bytes) after Pablo chose ``xlo`` on 2026-12-12."""
+    pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
+    from dataforge.apis import form_hoi_body, form_hoi_check
+
+    assert form_hoi_body.Config().soma_lod == "xlo" and form_hoi_check.Config().soma_lod == "xlo"
 
 
 def test_joint_pairs_name_mhr70_keypoints() -> None:
