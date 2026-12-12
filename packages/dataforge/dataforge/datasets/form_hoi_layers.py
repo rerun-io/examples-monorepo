@@ -58,15 +58,7 @@ def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity:
         parameters: PinholeParameters = PinholeParameters(
             name=camera.name,
             extrinsics=Extrinsics(world_R_cam=camera.world_T_cam[:3, :3], world_t_cam=camera.world_T_cam[:3, 3]),
-            intrinsics=Intrinsics.from_focal_principal_point(
-                camera_conventions="RDF",
-                fl_x=float(camera.K[0, 0]),
-                fl_y=float(camera.K[1, 1]),
-                cx=float(camera.K[0, 2]),
-                cy=float(camera.K[1, 2]),
-                width=camera.width,
-                height=camera.height,
-            ),
+            intrinsics=Intrinsics.from_k_matrix(camera_conventions="RDF", k_matrix=camera.K, width=camera.width, height=camera.height),
         )
         log_camera_node(recording, camera.rig, 0, parameters, name=camera.name, kind="rgb", image_plane_distance=0.3)
         resolutions.append(

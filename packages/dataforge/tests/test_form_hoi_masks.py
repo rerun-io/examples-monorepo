@@ -1,14 +1,12 @@
 """FORM-HOI masks: HDF5 frames to palette PNGs, and the reader's row index to the episode's timelines."""
 
 import io
-from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pytest
+from conftest import FORM_HOI_PROBE
 from PIL import Image
-
-E2E_EPISODE: Path = Path("/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
 
 
 def test_png_column_keeps_every_source_pixel() -> None:
@@ -45,12 +43,12 @@ def test_retime_row_index_to_episode_timelines() -> None:
 @pytest.mark.integration
 def test_probe_mask_stream_counts() -> None:
     """Bug: the reader or the lens drops or repeats mask frames, so masks drift off the video."""
-    if not E2E_EPISODE.is_dir():
-        pytest.skip(f"probe episode {E2E_EPISODE} is absent")
+    if not FORM_HOI_PROBE.is_dir():
+        pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
     from dataforge.datasets.form_hoi_masks import mask_stream
     from dataforge.datasets.form_hoi_source import read_episode
 
-    episode = read_episode(E2E_EPISODE)
+    episode = read_episode(FORM_HOI_PROBE)
     chunks = mask_stream(episode, episode.cameras[1], "human").to_chunks()
     assert sum(chunk.num_rows for chunk in chunks) == episode.count
     assert all(set(chunk.timeline_names) == {"frame_index", "video_time"} for chunk in chunks)

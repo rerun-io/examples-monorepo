@@ -1,6 +1,7 @@
 """FORM-HOI (nvidia/form-hoi): download, discovery and layered conversion; see ``docs/form-hoi.md``."""
 
 import re
+import shutil
 import tarfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -27,12 +28,12 @@ MANIFEST: str = "manifest/archives.parquet"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 """Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
+"""The two body layers, each at ``schema.body_path(model)``."""
 MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
 """Tab names of the body models."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.3), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
 """Above and behind the front camera, looking down into the capture volume (the four cameras stand about 3 m around
 (0, 0, 3); the world's y axis points down), so the person fills a good part of the view."""
-"""The two body layers, each at ``schema.body_path(model)``."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
 STAMP_PREFIX: re.Pattern[str] = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_")
@@ -82,21 +83,21 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     body_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     """Written by ``dataforge-form-hoi-body`` (its own GPU environment), not by ``convert``; listed so register finds them."""
 
-    def manifest(self) -> list[RemoteSequence]:
-        """The release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``)."""
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence of the release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``), one
+        tar each, grouped by object + task (``sequence_group``)."""
         path: Path = Path(hf_hub_download(SOURCE_REPO, MANIFEST, repo_type="dataset", revision=SOURCE_REVISION, local_dir=self.config.root))
         table = pq.read_table(path, columns=["sequence_id", "archive_path", "archive_size"]).to_pylist()
         return [
             RemoteSequence(row["sequence_id"], int(row["archive_size"]), (row["sequence_id"],), sequence_group(row["sequence_id"])) for row in table
         ]
 
-    def remote_sequences(self) -> list[RemoteSequence]:
-        """Every sequence of the release, one tar each, grouped by object + task (``sequence_group``)."""
-        return self.manifest()
-
     def download(self) -> None:
-        """Fetch each selected sequence's tar, extract it beside the others and delete the tar."""
-        listed: dict[str, RemoteSequence] = {row.key: row for row in self.manifest()}
+        """Fetch each selected sequence's tar, extract it beside the others and delete the tar.
+
+        Each tar extracts into ``.<key>.partial/`` and moves to ``<key>/`` only when complete, so an interrupted
+        extraction is redone on the next run instead of being skipped as a half episode."""
+        listed: dict[str, RemoteSequence] = {row.key: row for row in self.remote_sequences()}
         keys: list[str] = list(self.config.sequences) if self.config.sequences is not None else list(listed)
         unknown: list[str] = [key for key in keys if key not in listed]
         if unknown:
@@ -106,11 +107,15 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             if (root / key / "hoi_metadata.yaml").is_file():
                 continue
             tar: Path = Path(hf_hub_download(SOURCE_REPO, f"data/{key}.tar", repo_type="dataset", revision=SOURCE_REVISION, local_dir=root))
+            partial: Path = root / f".{key}.partial"
+            shutil.rmtree(partial, ignore_errors=True)
             with tarfile.open(tar) as archive:
                 names: list[str] = archive.getnames()
                 if any(not (name == key or name.startswith(f"{key}/")) for name in names):
                     raise ValueError(f"{tar}: members outside {key}/")
-                archive.extractall(root, filter="data")
+                archive.extractall(partial, filter="data")
+            (partial / key).rename(root / key)
+            partial.rmdir()
             tar.unlink()
             print(f"{DATASET}: extracted {key} ({self.row_size(listed[key]) / 1e9:.2f} GB)")
 

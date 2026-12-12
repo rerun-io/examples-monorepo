@@ -23,6 +23,7 @@ the speed. For random access through the Rerun dataloader see :mod:`simplecv.dep
 
 import functools
 from collections.abc import Buffer, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -408,3 +409,26 @@ def encode_depth_av1(codes: Sequence[UInt16[ndarray, "h w"]], *, qp: int = DEPTH
     return encode_raw_to_ivf(
         command, lambda: (frame.astype("<u2", copy=False).tobytes() + chroma for frame in codes), count=len(codes), label="depth", scratch=scratch
     )
+
+
+def encode_depth_batches(
+    batches: Iterable[Sequence[UInt16[ndarray, "h w"]]], *, qp: int = DEPTH_QP, gop: int = DEPTH_GOP, scratch: Path | None = None
+) -> Iterator[tuple[slice, list[bytes]]]:
+    """``encode_depth_av1`` over consecutive batches of codes, each batch on one encoder thread while the caller logs the
+    last one and produces the next, so memory stays at about two batches.
+
+    Yields:
+        Each batch's rows (frame positions over all batches) and its AV1 samples, in order.
+    """
+    pending: tuple[slice, Future[list[bytes]]] | None = None
+    written: int = 0
+    with ThreadPoolExecutor(max_workers=1) as encoder:
+        for codes in batches:
+            rows: slice = slice(written, written + len(codes))
+            written += len(codes)
+            encoded: Future[list[bytes]] = encoder.submit(encode_depth_av1, codes, qp=qp, gop=gop, scratch=scratch)
+            if pending is not None:
+                yield pending[0], pending[1].result()
+            pending = (rows, encoded)
+        if pending is not None:
+            yield pending[0], pending[1].result()

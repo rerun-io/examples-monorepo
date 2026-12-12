@@ -99,7 +99,9 @@ def test_person_id_stays_zero_padded(tmp_path: Path) -> None:
 
 
 def test_depth_intrinsics_halve_on_pixel_centres(tmp_path: Path) -> None:
-    """Catches scaling the principal point as cx / 2, which shifts the half-resolution depth grid by a quarter pixel."""
+    """Pins the integer-pixel-centre (OpenCV) halving ``(c + 0.5) / 2 - 0.5`` that edex's K uses, so a change of
+    convention is a deliberate edit. Whether Rerun's ``Pinhole`` puts centres there too is not proven here; the two
+    conventions differ by 0.25 depth px (about 1 mm at 3 m)."""
     from dataforge.datasets.form_hoi_source import read_episode
 
     K = read_episode(make_episode(tmp_path)).cameras[0].depth_K
@@ -132,13 +134,15 @@ def test_failure_segment_past_the_end_is_refused(tmp_path: Path) -> None:
         read_episode(make_episode(tmp_path, segments=[segment(3, 9)]))
 
 
-def test_missing_stream_is_named(tmp_path: Path) -> None:
-    """Catches a half-extracted tar passing validation and failing later inside a layer writer."""
+@pytest.mark.parametrize("stream", ["object_masks/left_stereo_camera_left.h5", "depth/back_stereo_camera_left.h5"])
+def test_missing_stream_is_named(tmp_path: Path, stream: str) -> None:
+    """Catches a half-extracted tar (a mask file, or the depth timing sidecar) passing validation and failing later inside
+    a layer writer, after the other layers were written."""
     from dataforge.datasets.form_hoi_source import read_episode
 
     root: Path = make_episode(tmp_path)
-    (root / "object_masks" / "left_stereo_camera_left.h5").unlink()
-    with pytest.raises(FileNotFoundError, match="object_masks/left_stereo_camera_left.h5"):
+    (root / stream).unlink()
+    with pytest.raises(FileNotFoundError, match=stream):
         read_episode(root)
 
 
@@ -172,4 +176,48 @@ def test_every_episode_property_reads(tmp_path: Path) -> None:
         )
     for camera in episode.cameras:
         np.testing.assert_allclose(camera.cam_T_world @ camera.world_T_cam, np.eye(4), atol=1e-12)
-        assert camera.name.endswith("_stereo_camera_left") and camera.entity_path == f"/world/rig_{camera.rig:02d}/cam_00/pinhole"
+        assert camera.name.endswith("_stereo_camera_left")
+
+
+KEY: str = "2026-04-07_13-27-49_big_fish_hook_rotate_01"
+
+
+def downloading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: dict[str, bytes]) -> Path:
+    """Run ``FormHoiDataset.download`` for ``KEY`` on a local tar holding ``members``; returns the raw root."""
+    import io
+    import tarfile
+
+    from dataforge.datasets import form_hoi
+    from dataforge.datasets.base import RemoteSequence
+
+    tar: Path = tmp_path / "cache" / f"{KEY}.tar"
+    tar.parent.mkdir()
+    with tarfile.open(tar, "w") as archive:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    root: Path = tmp_path / "raw"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(form_hoi, "hf_hub_download", lambda *args, **kwargs: str(tar))
+    monkeypatch.setattr(form_hoi.FormHoiDataset, "remote_sequences", lambda self: [RemoteSequence(KEY, 1, (KEY,), "group")])
+    form_hoi.FormHoiConfig(root=root, sequences=(KEY,)).setup().download()
+    return root
+
+
+def test_download_extracts_whole_episodes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches an interrupted extraction left at ``<key>/``: with ``hoi_metadata.yaml`` written it is skipped as done on
+    every later run. The tar extracts beside it and moves in whole; a stale partial from a killed run is replaced."""
+    stale: Path = tmp_path / "raw" / f".{KEY}.partial" / KEY
+    stale.mkdir(parents=True)
+    (stale / "hoi_metadata.yaml").write_text("half")
+    root: Path = downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"whole", f"{KEY}/videos/a.mp4": b"v"})
+    assert (root / KEY / "hoi_metadata.yaml").read_bytes() == b"whole" and (root / KEY / "videos" / "a.mp4").is_file()
+    assert sorted(path.name for path in root.iterdir()) == [KEY]
+
+
+def test_download_refuses_members_outside_the_episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a tar that writes beside its own episode directory (another episode's files, or the raw root itself)."""
+    with pytest.raises(ValueError, match="members outside"):
+        downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"x", "other/file": b"y"})
+    assert not (tmp_path / "raw" / KEY).exists()

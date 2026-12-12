@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-import rerun as rr
 import rerun.chunk as rrc
 from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
@@ -25,7 +24,7 @@ from dataforge import hands, schema
 from dataforge.logging_toolkit import (
     FRAME_INDEX_FIELD,
     VIDEO_KEYFRAME_COMPONENT,
-    time_column,
+    VIDEO_TIME_FIELD,
 )
 
 VIEWS: tuple[str, ...] = ("left_front", "right_front", "left_eye", "right_eye", "left_side", "right_side")
@@ -52,12 +51,6 @@ the ``gsi_calibration`` property."""
 SOURCE_SIZE: tuple[int, int] = (1920, 1080)
 """Every view's image, width by height; ``read_episode`` checks it against the pinholes."""
 
-VIDEO_TIME_FIELD: pa.Field = (
-    rrc.Chunk.from_columns("/", indexes=[time_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
-    .to_record_batch()
-    .schema.field(schema.TIMELINE)
-)
-"""Rerun-derived index field of the ``video_time`` duration timeline."""
 
 
 def keyframe_markers(flags: pa.ListArray) -> pa.ListArray:
