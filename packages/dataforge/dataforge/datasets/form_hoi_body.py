@@ -29,7 +29,7 @@ Rerun, numpy and a CPU ``torch.load`` of the shipped tensors; the SOMA forward n
 
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 import pyarrow as pa
@@ -335,6 +335,12 @@ def log_body(
             static=True,
             recording=recording,
         )
+    # Typed Any so pyrefly does not read an unpacked str-valued dict as filling AnyValues' drop_untyped_nones.
+    optional: dict[str, Any] = {
+        **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),
+        **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # the model that posed it
+        **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
+    }
     rr.log(
         params_path,
         rr.AnyValues(
@@ -343,9 +349,7 @@ def log_body(
             source_revision=SOURCE_REVISION,
             frame_convention=FRAME_CONVENTION[model],
             encoding=track.encoding,
-            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),
-            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # the model that posed it
-            **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
+            **optional,
         ),
         static=True,
         recording=recording,
