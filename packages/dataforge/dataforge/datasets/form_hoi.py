@@ -34,6 +34,9 @@ MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.3), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
 """Above and behind the front camera, looking down into the capture volume (the four cameras stand about 3 m around
 (0, 0, 3); the world's y axis points down), so the person fills a good part of the view."""
+CLOUD_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((2.5, -0.4, 2.0), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
+"""The depth-cloud layout's eye: inside the room below the ceiling, beside the left camera, looking at the capture volume.
+``SCENE_EYE`` sits above the room's ceiling points, so with the clouds on it saw only the ceiling."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
 STAMP_PREFIX: re.Pattern[str] = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_")
@@ -206,7 +209,10 @@ def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rr
     views with each model, with all of ``models``, with the masks (no bodies), and the depth views. The row gets half the
     height: four 4:3 views side by side need it."""
     world: rrb.Spatial3DView = rrb.Spatial3DView(
-        name="World (front camera frame)", origin="/world", contents=world_contents(models, clouds=clouds), eye_controls=SCENE_EYE
+        name="World (front camera frame)",
+        origin="/world",
+        contents=world_contents(models, clouds=clouds),
+        eye_controls=CLOUD_EYE if clouds else SCENE_EYE,
     )
 
     def colour(shown: tuple[BodyModel, ...], *, masks: bool = False) -> list[rrb.Spatial2DView]:
