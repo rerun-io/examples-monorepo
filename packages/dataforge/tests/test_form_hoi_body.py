@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -10,14 +9,12 @@ import numpy as np
 import pytest
 import rerun as rr
 import torch
-from conftest import column_rows, read_back, recording_properties
+from conftest import FORM_HOI_PROBE, column_rows, read_back, recording_properties
 from test_form_hoi_source import make_episode
 
 if TYPE_CHECKING:
     from dataforge.datasets.form_hoi_body import BodyModel, BodyTrack
 
-PROBE: Path = Path(os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01"))
-"""An extracted FORM-HOI episode for the integration test."""
 
 
 def soma_npz(path: Path, frames: int, **overrides: object) -> Path:
@@ -205,12 +202,12 @@ def test_joint_pairs_name_mhr70_keypoints() -> None:
 def test_joint_pairs_name_the_shipped_soma_joints() -> None:
     """Catches a SOMA joint of the joint table that the release does not ship (``soma_params.npz`` names its 77 joints,
     the same names ``soma_track`` checks against SOMA's own skeleton)."""
-    if not (PROBE / "soma_params.npz").is_file():
-        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    if not (FORM_HOI_PROBE / "soma_params.npz").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {FORM_HOI_PROBE} (FORM_HOI_PROBE_EPISODE)")
     from dataforge.datasets.form_hoi_body import read_soma_params
     from dataforge.form_hoi_alignment import JOINT_PAIRS
 
-    names: tuple[str, ...] = read_soma_params(PROBE / "soma_params.npz").joint_names
+    names: tuple[str, ...] = read_soma_params(FORM_HOI_PROBE / "soma_params.npz").joint_names
     assert all(soma in names for soma, _ in JOINT_PAIRS)
 
 
@@ -276,8 +273,8 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
     logs the shipped mesh beside the shipped params, so the two must agree), and SOMA off MHR (median surface distance
     under 10 mm). The forward: MHR lod1 TorchScript, centimetres, Y-up, so ``world = diag(1, -1, -1) @ out / 100``."""
     pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
-    if not (PROBE / "mhr_mesh_mv.pt").is_file():
-        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    if not (FORM_HOI_PROBE / "mhr_mesh_mv.pt").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {FORM_HOI_PROBE} (FORM_HOI_PROBE_EPISODE)")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
     from huggingface_hub import snapshot_download
@@ -292,8 +289,8 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
         assets = Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True))
     except LocalEntryNotFoundError:
         pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
-    params = read_mhr_params(PROBE / "mhr_params_mv.pt")
-    mhr = mhr_track(params, read_mhr_mesh(PROBE / "mhr_mesh_mv.pt"))
+    params = read_mhr_params(FORM_HOI_PROBE / "mhr_params_mv.pt")
+    mhr = mhr_track(params, read_mhr_mesh(FORM_HOI_PROBE / "mhr_mesh_mv.pt"))
     model = torch.jit.load(str(assets / "MHR" / "mhr_model_lod1.pt"), map_location="cuda")
     expression_dims: int = 72  # MHR's face expression coefficients; the release ships none
     with torch.no_grad():
@@ -304,7 +301,7 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
             assert np.abs(world_from_model(out_cm / np.float32(100.0)) - mhr.vertices[start : start + 256]).max() < 1e-5
     obj_faces = [line.split()[1:4] for line in (assets / "MHR" / "base_body_lod1.obj").read_text().splitlines() if line.startswith("f ")]
     assert np.array_equal(np.array([[int(corner.split("/")[0]) - 1 for corner in face] for face in obj_faces]), mhr.faces)
-    soma = soma_track(read_soma_params(PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
+    soma = soma_track(read_soma_params(FORM_HOI_PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
     assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
 
 
@@ -366,8 +363,8 @@ def test_probe_episode_check_measures_the_bodies_on_the_masks() -> None:
     """Catches the check measuring against the wrong frames or views: on the probe episode SOMA sits on the shipped MHR
     mesh (median surface distance under 10 mm) and both cover the human masks (median IoU over 0.75 in every view)."""
     pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
-    if not (PROBE / "mhr_mesh_mv.pt").is_file():
-        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    if not (FORM_HOI_PROBE / "mhr_mesh_mv.pt").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {FORM_HOI_PROBE} (FORM_HOI_PROBE_EPISODE)")
     if not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
     from huggingface_hub import snapshot_download
@@ -382,7 +379,7 @@ def test_probe_episode_check_measures_the_bodies_on_the_masks() -> None:
         assets = Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True))
     except LocalEntryNotFoundError:
         pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
-    episode = read_episode(PROBE)
+    episode = read_episode(FORM_HOI_PROBE)
     alignment = check_episode(Config(stride=40), episode, assets)
     assert alignment.frames.tolist() == list(range(0, episode.count, 40))
     assert np.median(np.concatenate(alignment.surface_mm)) < 10.0
