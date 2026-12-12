@@ -411,3 +411,11 @@ def test_manifest_confinement_cleanup_and_retry_preserve_user_files(tmp_path: Pa
     with pytest.raises(ValueError, match="symlink"):
         ds.raw_files(ident, ep)
     assert sibling.read_text() == "sibling"
+
+    # Empty or incomplete manifest must not count as complete (P1-2).
+    from dataforge.datasets.form_hoi import _episode_complete
+
+    (ep / EXTRACTED_MANIFEST).write_text(json.dumps({"files": []}))
+    assert not _episode_complete(ep)
+    (ep / EXTRACTED_MANIFEST).write_text(json.dumps({"files": ["hoi_metadata.yaml"]}))
+    assert not _episode_complete(ep)

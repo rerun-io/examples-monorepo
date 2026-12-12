@@ -83,13 +83,19 @@ class RawCleanup:
         """Unlink one sequence's raw files in declared order, a shared one after its last user; returns unlinked paths."""
         if self.root is None:
             return []
+        root_resolved: Path = self.root.resolve()
         unlinked: list[Path] = []
         for path in self.files[recording_id]:
             self.users[path] -= 1
             if self.users[path] == 0:
-                if path.is_symlink():
-                    raise ValueError(f"refusing to delete symlink raw file {path}")
-                paths.unlink_raw(path, root=self.root)
+                cur: Path = path
+                while cur != self.root and cur != cur.parent:
+                    if cur.is_symlink():
+                        raise ValueError(f"refusing to delete raw file through symlink {cur}")
+                    cur = cur.parent
+                if not path.resolve().is_relative_to(root_resolved) or path.resolve() == root_resolved:
+                    raise ValueError(f"raw file {path} is outside the raw root {self.root}")
+                path.unlink(missing_ok=True)
                 self.deleted += 1
                 self.unlinked.add(path)
                 unlinked.append(path)

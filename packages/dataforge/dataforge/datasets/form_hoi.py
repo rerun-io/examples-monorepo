@@ -132,6 +132,8 @@ def _episode_complete(episode_dir: Path) -> bool:
         return False
     parsed: EpisodeManifest | None = _read_manifest(episode_dir)
     if parsed is not None:
+        if not parsed.files:
+            return False
         for rel in parsed.files:
             candidate: Path = episode_dir / rel
             if not candidate.exists() or candidate.is_symlink():
@@ -139,7 +141,6 @@ def _episode_complete(episode_dir: Path) -> bool:
             _check_confined(episode_dir, candidate)
             if not candidate.is_file():
                 return False
-        return True
     try:
         required: list[Path] = episode_files(episode_dir, require_depth_mkv=True)
     except FileNotFoundError:

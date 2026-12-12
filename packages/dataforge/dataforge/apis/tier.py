@@ -27,6 +27,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
@@ -468,6 +469,17 @@ def _base_frame_count(base: Path, recording_id: str) -> tuple[int | None, str | 
     return n_frames, None
 
 
+def _column_non_empty(col: pa.Array) -> bool:
+    if col.null_count != 0 or len(col) == 0:
+        return False
+    if isinstance(col, (pa.ListArray, pa.LargeListArray)):
+        offsets: np.ndarray = col.offsets.to_numpy(zero_copy_only=False)
+        return bool((np.diff(offsets) > 0).all())
+    if isinstance(col, pa.FixedSizeListArray):
+        return col.type.list_size > 0
+    return True
+
+
 def gpu_layer_problem(
     target: Path,
     *,
@@ -493,7 +505,7 @@ def gpu_layer_problem(
             return f"wrong recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
         prop_chunks: list[rrc.Chunk] = []
         temporal_rows: dict[str, int] = {}
-        comp_indices: dict[tuple[str, str], list[np.ndarray]] = {}
+        comp_frames: dict[tuple[str, str], list[tuple[np.ndarray, np.ndarray]]] = {}
         static_cols: dict[str, set[str]] = {}
         for chunk in reader.store().stream().to_chunks():
             ent: str = chunk.entity_path
@@ -503,7 +515,9 @@ def gpu_layer_problem(
             batch: pa.RecordBatch = chunk.to_record_batch()
             names: set[str] = set(batch.schema.names)
             if not chunk.timeline_names:
-                static_cols.setdefault(ent, set()).update(names)
+                for col_name in names:
+                    if col_name != "rerun.controls.RowId" and _column_non_empty(batch.column(col_name)):
+                        static_cols.setdefault(ent, set()).add(col_name)
                 continue
             temporal_rows[ent] = temporal_rows.get(ent, 0) + chunk.num_rows
             if (
@@ -511,12 +525,14 @@ def gpu_layer_problem(
                 and ent in expected_components
                 and "frame_index" in names
                 and "video_time" in names
+                and batch.column("frame_index").null_count == 0
                 and batch.column("video_time").null_count == 0
             ):
                 idx: np.ndarray = batch.column("frame_index").to_numpy(zero_copy_only=False)
+                times: np.ndarray = batch.column("video_time").cast(pa.int64()).to_numpy(zero_copy_only=False)
                 for comp in expected_components[ent]:
-                    if comp in names and batch.column(comp).null_count == 0:
-                        comp_indices.setdefault((ent, comp), []).append(idx)
+                    if comp in names and _column_non_empty(batch.column(comp)):
+                        comp_frames.setdefault((ent, comp), []).append((idx, times))
         if expected_props:
             found: dict[str, object] = _rrd_properties(prop_chunks)
             if stale := [f"{k} {found.get(k)!r}, expected {v!r}" for k, v in expected_props.items() if found.get(k) != v]:
@@ -533,15 +549,20 @@ def gpu_layer_problem(
             wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)
             for ent, req_cols in expected_components.items():
                 for comp in req_cols:
-                    parts: list[np.ndarray] | None = comp_indices.get((ent, comp))
+                    parts: list[tuple[np.ndarray, np.ndarray]] | None = comp_frames.get((ent, comp))
                     if not parts:
                         return f"missing temporal component {ent}:{comp}"
-                    got: np.ndarray = np.sort(np.concatenate(parts))
-                    if not np.array_equal(got, wanted):
-                        return f"incomplete frames for {ent}:{comp} ({len(got)} rows, expected exact 0..{n_frames - 1})"
-        elif n_frames is not None and n_frames > 0:
-            if all(count != n_frames for count in temporal_rows.values()):
-                return f"incomplete frames ({min(temporal_rows.values())}, expected {n_frames})"
+                    all_idx: np.ndarray = np.concatenate([p[0] for p in parts])
+                    all_times: np.ndarray = np.concatenate([p[1] for p in parts])
+                    order: np.ndarray = np.argsort(all_idx)
+                    sorted_idx: np.ndarray = all_idx[order]
+                    sorted_times: np.ndarray = all_times[order]
+                    if not np.array_equal(sorted_idx, wanted):
+                        return f"incomplete frames for {ent}:{comp} ({len(sorted_idx)} rows, expected exact 0..{n_frames - 1})"
+                    if sorted_times[0] < 0 or (len(sorted_times) > 1 and not bool((np.diff(sorted_times) > 0).all())):
+                        return f"invalid video_time progression for {ent}:{comp}"
+        elif n_frames is not None and n_frames > 0 and all(count != n_frames for count in temporal_rows.values()):
+            return f"incomplete frames ({min(temporal_rows.values())}, expected {n_frames})"
     except (OSError, RuntimeError, ValueError) as error:
         return f"unreadable rrd ({error})"
     return None
@@ -550,14 +571,17 @@ def gpu_layer_problem(
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
     """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, match recording/layout, and are complete."""
     selected = dataset.selected()
-    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
     wanted: set[str] = set(converted)
     removed: int = 0
     unwritten: dict[str, list[str]] = {}
-    for identity, _ in selected:
-        if identity.recording_id not in wanted:
-            continue
-        with dataset.raw_lock(identity.sequence_key):
+    with ExitStack() as locks:
+        for identity, _ in sorted(selected, key=lambda pair: pair[0].sequence_key):
+            if identity.recording_id in wanted:
+                locks.enter_context(dataset.raw_lock(identity.sequence_key))
+        cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
+        for identity, _ in selected:
+            if identity.recording_id not in wanted:
+                continue
             targets: dict[str, Path] = dataset.targets(identity)
             base: Path = targets[paths.BASE_LAYER]
             problems: list[str] = []
@@ -603,17 +627,18 @@ def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[st
         }
         for row in table.to_pylist()
     }
-    wanted: set[str] = set(converted)
+    prefix: str = f"{dataset.config.name}__"
     stale: list[str] = []
-    for identity, _ in dataset.selected():
-        if identity.recording_id not in wanted or identity.recording_id not in reg_urls:
+    for recording_id in converted:
+        if recording_id not in reg_urls:
             continue
+        identity: SequenceIdentity = SequenceIdentity(dataset.config.name, tuple(recording_id.removeprefix(prefix).split("__")))
         targets: dict[str, Path] = dataset.targets(identity)
         for layer in dataset.gpu_layer_properties:
-            registered: Path | None = reg_urls[identity.recording_id].get(layer)
+            registered: Path | None = reg_urls[recording_id].get(layer)
             local: Path = targets[layer].resolve()
             if registered is not None and registered != local and local.is_file():
-                stale.append(f"  {identity.recording_id}/{layer}: catalog has {registered.name}, local rebuilt {local}")
+                stale.append(f"  {recording_id}/{layer}: catalog has {registered.name}, local rebuilt {local}")
     if stale:
         raise SystemExit(
             "catalog already has an older GPU layer registered (SKIP would leave it stale); run `dataforge-register --replace`:\n"
@@ -649,12 +674,12 @@ def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence])
             pending_count: int = sum(1 for target in targets.values() if not target.is_file())
             unconverted_bytes += r.size_bytes * (pending_count / n_layers)
     out_bytes: int = round(unconverted_bytes * dataset.final_per_raw) if shares else 0
-    needed: int = listed + out_bytes
-    free: int = shutil.disk_usage(dataset.raw_root).free
     peak_tar: int = max((r.size_bytes for r in missing if r.size_bytes is not None), default=0)
+    needed: int = listed + out_bytes + peak_tar
+    free: int = shutil.disk_usage(dataset.raw_root).free
     sizes: str = f"{listed / 1e9:.1f} GB listed to fetch" + (f", {unlisted} row(s) unsized" if unlisted else "")
     output: str = f" + {out_bytes / 1e9:.1f} GB of output on the same disk" if shares else ""
-    staging: str = f" (peak transient tar {peak_tar / 1e9:.1f} GB)" if peak_tar else ""
+    staging: str = f" + {peak_tar / 1e9:.1f} GB transient tar" if peak_tar else ""
     print(
         f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that "
         f"step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}{staging}; "
@@ -662,7 +687,7 @@ def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence])
     )
     if needed > free - DISK_FLOOR_BYTES:
         raise SystemExit(
-            f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}) does not fit {dataset.raw_root} "
+            f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}{staging}) does not fit {dataset.raw_root} "
             f"({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk"
         )
 
@@ -697,10 +722,10 @@ def main(config: Config) -> None:
         gpu_sequences: tuple[str, ...] | None = tuple(overlap.converted) if dataset.gpu_reads_raw else done.sequences
         command: list[str] = dataset.gpu_command(gpu_sequences)
         steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
-        if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
-            steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
         if dataset.gpu_layer_properties:
             steps.append(("catalog GPU check", lambda: check_stale_catalog_gpu_layers(done.setup(), overlap.converted, tier=config.tier, catalog_url=config.catalog_url)))
+        if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
+            steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
     layers = register.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
     steps += [

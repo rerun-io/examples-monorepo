@@ -221,15 +221,28 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     monkeypatch.setattr(RobocapDataset, "gpu_layer_static", {"gpu": {"/gpu/mesh": ("Mesh3D:triangle_indices",)}})
     target = tmp_path / "out" / "gpu" / "robocap__s0.rrd"
 
-    def write_mesh(frame_ids: list[int], *, with_static: bool = True, wrong_comp: bool = False) -> None:
+    def write_mesh(
+        frame_ids: list[int],
+        *,
+        with_static: bool = True,
+        empty_static: bool = False,
+        wrong_comp: bool = False,
+        zero_times: bool = False,
+        empty_verts: bool = False,
+    ) -> None:
         with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
             rec.save(target, write_footer=True)
             rec.send_property("gpu", rr.AnyValues(lod="xlo"))
             if with_static:
-                rr.log("/gpu/mesh", rr.Mesh3D.from_fields(triangle_indices=[[0, 1, 2]]), static=True, recording=rec)
-            idx = [rr.TimeColumn("frame_index", sequence=frame_ids), rr.TimeColumn("video_time", duration=[float(i) for i in frame_ids])]
+                tris: list[list[int]] = [] if empty_static else [[0, 1, 2]]
+                rr.log("/gpu/mesh", rr.Mesh3D.from_fields(triangle_indices=tris), static=True, recording=rec)
+            durs: list[float] = [0.0] * len(frame_ids) if zero_times else [float(i) for i in frame_ids]
+            idx = [rr.TimeColumn("frame_index", sequence=frame_ids), rr.TimeColumn("video_time", duration=durs)]
             if wrong_comp:
                 rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Scalars.columns(scalars=[0.0] * len(frame_ids)), recording=rec)
+            elif empty_verts:
+                verts = np.zeros((0, 3), dtype=np.float32)
+                rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Mesh3D.columns(vertex_positions=verts).partition([0] * len(frame_ids)), recording=rec)
             else:
                 verts = np.zeros((len(frame_ids), 3, 3), dtype=np.float32)
                 rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Mesh3D.columns(vertex_positions=verts.reshape(-1, 3)).partition([3] * len(frame_ids)), recording=rec)
@@ -246,24 +259,31 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     write_mesh([0, 1, 2, 3, 4], with_static=False)
     with pytest.raises(SystemExit, match=r"missing static /gpu/mesh components"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], empty_static=True)
+    with pytest.raises(SystemExit, match=r"missing static /gpu/mesh components"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], zero_times=True)
+    with pytest.raises(SystemExit, match=r"invalid video_time progression"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], empty_verts=True)
+    with pytest.raises(SystemExit, match=r"missing temporal component /gpu/mesh:Mesh3D:vertex_positions"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Exact 0..4 frames + static topology deletes the raw.
+    # Exact 0..4 frames + valid timestamps + non-empty vertices & static topology deletes the raw.
     write_mesh([0, 1, 2, 3, 4])
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
 
 
 def test_stale_registered_gpu_layer_refuses_silent_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches P1-5: a local versioned GPU rebuild must not silently SKIP-register when catalog holds the older file."""
+    """Catches P1-5: a local versioned GPU rebuild must not silently SKIP-register when catalog holds the older file,
+    even with no raw directory left on disk (never relies on dataset.selected())."""
     import pyarrow as pa
 
     from dataforge.apis import tier as tier_api
     from dataforge.datasets.form_hoi import FormHoiConfig
 
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
-    ep = tmp_path / "raw" / "ep1"
-    ep.mkdir(parents=True)
-    (ep / "hoi_metadata.yaml").write_text("session_id: ep1\n")
     old_soma = tmp_path / "out" / "soma" / "form-hoi__ep1.rrd"
     new_soma = tmp_path / "out" / "soma" / "v20991231-000000-000000" / "form-hoi__ep1.rrd"
     old_soma.parent.mkdir(parents=True, exist_ok=True)
@@ -411,10 +431,11 @@ def test_a_tier_that_holds_the_raw_for_its_gpu_step_says_so_and_refuses_a_select
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     dataset = FormHoiConfig(root=tmp_path / "raw").setup()
     rows = [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")]
-    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 800 * 10**9))
+    # Two 300 GB rows on same disk: 600 GB raw + 72 GB output + 300 GB transient tar = 972 GB (+ 100 GB floor = 1072 GB).
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 1100 * 10**9))
     tier_api.hold_raw_for_gpu_step(dataset, rows)
     assert "holds the raw of all 2 row(s) until that step has run" in capsys.readouterr().out
-    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 600 * 10**9))
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 1000 * 10**9))
     with pytest.raises(SystemExit, match="does not fit"):
         tier_api.hold_raw_for_gpu_step(dataset, rows)
 
@@ -444,7 +465,6 @@ def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path
     from dataforge.datasets.form_hoi import FormHoiDataset
 
     monkeypatch.setattr(FormHoiDataset, "remote_sequences", lambda self: [])
-    monkeypatch.setattr(tier_api, "check_stale_catalog_gpu_layers", lambda *args, **kwargs: None)
     real_disk_usage = shutil.disk_usage
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: real_disk_usage(path)._replace(free=10**15))
     monkeypatch.setattr(
@@ -483,11 +503,19 @@ def form_hoi_hold(
     import json
 
     from dataforge.datasets.form_hoi import EXTRACTED_MANIFEST
+    from dataforge.datasets.form_hoi_source import RELEASE_FILES, VIEWS, camera_name
 
     for key in extracted:
-        (tmp_path / "raw" / key).mkdir(parents=True, exist_ok=True)
-        (tmp_path / "raw" / key / "hoi_metadata.yaml").write_text("session_id: x\n")
-        (tmp_path / "raw" / key / EXTRACTED_MANIFEST).write_text(json.dumps({"files": ["hoi_metadata.yaml"]}))
+        ep = tmp_path / "raw" / key
+        files: list[str] = list(RELEASE_FILES)
+        for view in VIEWS:
+            cam = camera_name(view)
+            files += [f"videos/{cam}.mp4", f"human_masks/{cam}.h5", f"object_masks/{cam}.h5", f"depth/{cam}.h5", f"depth/{cam}.ffv1.abc.mkv"]
+        for rel in files:
+            p = ep / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"x")
+        (ep / EXTRACTED_MANIFEST).write_text(json.dumps({"files": sorted(files)}))
     for key in extracted if converted is None else converted:
         for layer in dataset.layers:
             target = tmp_path / "out" / layer / f"form-hoi__{key}.rrd"
@@ -499,10 +527,9 @@ def form_hoi_hold(
 
 
 def test_a_rerun_after_a_failed_gpu_step_counts_only_the_raw_still_to_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches W9 P1-1: the rerun of a tier whose body step failed was refused, because the check counted the raw it had kept
-    on disk (``a``, already extracted) against a free space that this raw had already shrunk. 400 GB free holds ``b`` and
-    its output (336 GB) above the 100 GB floor, not both rows (672 GB)."""
-    form_hoi_hold(tmp_path, monkeypatch, free_gb=450, extracted=("a",), output_shares_disk=True)
+    """Catches W9 P1-1 and P1-4: ``a`` is extracted and converted, so only ``b`` (300 GB raw + 36 GB output + 300 GB
+    transient tar = 636 GB) needs to fit above the 100 GB floor (750 GB free fits ``b``, not both rows at 972 GB)."""
+    form_hoi_hold(tmp_path, monkeypatch, free_gb=750, extracted=("a",), output_shares_disk=True)
 
 
 def test_existing_raw_without_output_still_counts_its_output_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -512,8 +539,8 @@ def test_existing_raw_without_output_still_counts_its_output_space(tmp_path: Pat
 
 
 def test_the_raw_check_counts_the_output_on_the_same_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches W9 P1-1: the check ignored the converted tree on the raw disk (``final_per_raw`` 0.12 of the raw): 600 GB of
-    raw fits 650 GB above the floor, raw plus output (672 GB) does not; on another disk the output does not count."""
+    """Catches W9 P1-1 and P1-4: 600 GB raw + 300 GB transient tar (900 GB) fits 1050 GB free on another disk (950 GB
+    above floor), while raw + tar + 72 GB output (972 GB) on the same disk does not."""
     with pytest.raises(SystemExit, match="does not fit"):
-        form_hoi_hold(tmp_path, monkeypatch, free_gb=750, extracted=(), output_shares_disk=True)
-    form_hoi_hold(tmp_path / "other", monkeypatch, free_gb=750, extracted=(), output_shares_disk=False)
+        form_hoi_hold(tmp_path, monkeypatch, free_gb=1050, extracted=(), output_shares_disk=True)
+    form_hoi_hold(tmp_path / "other", monkeypatch, free_gb=1050, extracted=(), output_shares_disk=False)
