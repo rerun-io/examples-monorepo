@@ -366,6 +366,76 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         Ok(())
     }
 
+    /// Kinematic-only fold: updates `delta_state` with bit-identical arithmetic to
+    /// [`Self::integrate_calibrated`] while skipping covariance and bias-Jacobian propagation.
+    /// Suitable when the caller only reads [`Self::predict_state`] (e.g. frontend pose prediction).
+    pub fn integrate_calibrated_state_only(
+        &mut self,
+        sample_timestamp_ns: i64,
+        accel: &Vector3<S>,
+        gyro: &Vector3<S>,
+    ) -> Result<(), SensorError> {
+        let timestamp_ns: i64 = sample_timestamp_ns
+            .checked_sub(self.start_timestamp_ns)
+            .ok_or(SensorError::TimestampOverflow {
+                a_ns: sample_timestamp_ns,
+                b_ns: self.start_timestamp_ns,
+            })?;
+        let accel: Vector3<S> = accel - self.bias_accel_lin;
+        let gyro: Vector3<S> = gyro - self.bias_gyro_lin;
+        if !accel
+            .as_slice()
+            .iter()
+            .chain(gyro.as_slice())
+            .all(|v| v.is_finite())
+        {
+            return Err(SensorError::NonFiniteInput);
+        }
+        let curr_state = &self.delta_state;
+        if timestamp_ns <= curr_state.timestamp_ns {
+            return Err(SensorError::NonMonotonicSample {
+                previous_timestamp_ns: curr_state.timestamp_ns,
+                timestamp_ns,
+            });
+        }
+        let dt_ns: i64 = timestamp_ns.checked_sub(curr_state.timestamp_ns).ok_or(
+            SensorError::TimestampOverflow {
+                a_ns: timestamp_ns,
+                b_ns: curr_state.timestamp_ns,
+            },
+        )?;
+        let dt: S = S::from_literal(dt_ns as f64) * S::from_literal(1e-9);
+
+        let r_w_i_new_2: Rotation3<S> =
+            curr_state.t_w_i.rotation * Rotation3::exp(&(gyro * (S::from_literal(0.5) * dt)));
+        let rr_w_i_new_2: Matrix3<S> = r_w_i_new_2.matrix();
+        let accel_world: Vector3<S> = rr_w_i_new_2 * accel;
+
+        let mut next_state: NavState<S> = NavState {
+            timestamp_ns,
+            t_w_i: curr_state.t_w_i,
+            vel_w_i: curr_state.vel_w_i + accel_world * dt,
+        };
+        next_state.t_w_i.rotation = curr_state.t_w_i.rotation * Rotation3::exp(&(gyro * dt));
+        next_state.t_w_i.translation = curr_state.t_w_i.translation
+            + curr_state.vel_w_i * dt
+            + accel_world * S::from_literal(0.5) * dt * dt;
+
+        if !next_state
+            .t_w_i
+            .translation
+            .as_slice()
+            .iter()
+            .chain(next_state.vel_w_i.as_slice())
+            .chain(next_state.t_w_i.rotation.quaternion().coords.as_slice())
+            .all(|v| v.is_finite())
+        {
+            return Err(SensorError::NonFiniteResult);
+        }
+        self.delta_state = next_state;
+        Ok(())
+    }
+
     /// Predict the state at the end of the interval.
     ///
     /// `state0` must describe the state at [`Self::start_timestamp_ns`].
@@ -744,6 +814,30 @@ mod tests {
         );
         assert_eq!(result, Err(SensorError::NonFiniteResult));
         assert_eq!(measurement, before);
+    }
+
+    #[test]
+    fn state_only_matches_full_integration_bit_exact() {
+        let bg = Vector3::new(0.01, -0.02, 0.005);
+        let ba = Vector3::new(-0.1, 0.2, -0.05);
+        let noise = ImuNoise::new(Vector3::repeat(0.01), Vector3::repeat(0.001)).unwrap();
+        let mut full = IntegratedImuMeasurement::<f64>::new(1000, &bg, &ba);
+        let mut fast = IntegratedImuMeasurement::<f64>::new(1000, &bg, &ba);
+        for step in 1..=20 {
+            let t = 1000 + step * 5_000_000;
+            let accel = Vector3::new(0.3 * step as f64, -0.2, 9.81);
+            let gyro = Vector3::new(0.1, -0.05 * step as f64, 0.02);
+            full.integrate_calibrated(t, &accel, &gyro, &noise).unwrap();
+            fast.integrate_calibrated_state_only(t, &accel, &gyro)
+                .unwrap();
+        }
+        let s0 = NavState::new(
+            1000,
+            kornia_staging_algebra::lie::RigidTransform::identity(),
+            Vector3::new(0.5, -0.3, 0.1),
+        );
+        let g = Vector3::new(0.0, 0.0, -9.81);
+        assert_eq!(full.predict_state(&s0, &g), fast.predict_state(&s0, &g));
     }
 
     proptest! {

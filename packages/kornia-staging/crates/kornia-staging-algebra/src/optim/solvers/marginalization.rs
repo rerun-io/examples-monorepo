@@ -6,7 +6,8 @@
 
 use std::collections::BTreeSet;
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, DVectorView};
+use rayon::prelude::*;
 
 use crate::Scalar;
 
@@ -57,6 +58,318 @@ pub struct ReducedSystem<S: Scalar> {
     pub h: DMatrix<S>,
     /// Prior residual, with one entry per Jacobian row.
     pub b: DVector<S>,
+}
+
+/// Apply a single column reflection using tracked `[first_nz, last_nz)` bounds.
+/// Updates `span` in place if the reflection writes into `[start_row, start_row + axis.len())`.
+/// Align `[raw_lo, raw_hi)` to 8-element boundaries relative to `origin` so 8-way SIMD and
+/// `nalgebra::dotx` keep the lane pairing of full-span `apply_householder_unchecked`.
+#[inline]
+fn align8(raw_lo: usize, raw_hi: usize, origin: usize, end: usize) -> (usize, usize) {
+    let lo = origin + ((raw_lo - origin) & !7);
+    let hi = end.min(origin + ((raw_hi - origin + 7) & !7));
+    (lo, hi)
+}
+
+#[inline]
+fn reflect_single_col_sparse<S: Scalar>(
+    col_full: &mut [S],
+    start_row: usize,
+    axis: &[S],
+    span: &mut (usize, usize),
+) {
+    let end_row = start_row + axis.len();
+    let raw_lo = start_row.max(span.0);
+    let raw_hi = end_row.min(span.1);
+    if raw_lo >= raw_hi {
+        return;
+    }
+    let (lo, hi) = align8(raw_lo, raw_hi, start_row, end_row);
+    let ax_sub = &axis[lo - start_row..hi - start_row];
+    let col_sub = &col_full[lo..hi];
+
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId guarantees S == f32; slices are in bounds.
+        unsafe {
+            let d = crate::linalg::qr::dot8_f32(
+                ax_sub.as_ptr().cast::<f32>(),
+                col_sub.as_ptr().cast::<f32>(),
+                hi - lo,
+            );
+            if d == 0.0 {
+                return;
+            }
+            crate::linalg::qr::axpy4_f32(
+                col_full.as_mut_ptr().add(start_row).cast::<f32>(),
+                axis.as_ptr().cast::<f32>(),
+                -2.0 * d,
+                axis.len(),
+            );
+            span.0 = span.0.min(start_row);
+            span.1 = span.1.max(end_row);
+            return;
+        }
+    }
+
+    let d = DVectorView::from_slice(ax_sub, ax_sub.len())
+        .dotc(&DVectorView::from_slice(col_sub, col_sub.len()));
+    if d == S::zero() {
+        return;
+    }
+    let f = d * S::from_literal(-2.0);
+    let dst = &mut col_full[start_row..end_row];
+    for (cv, &a) in dst.iter_mut().zip(axis) {
+        *cv += f * a;
+    }
+    span.0 = span.0.min(start_row);
+    span.1 = span.1.max(end_row);
+}
+
+/// Apply reflection across a contiguous column chunk with optional tracked non-zero spans.
+fn reflect_col_chunk_sparse<S: Scalar>(
+    data: &mut [S],
+    rows: usize,
+    start_row: usize,
+    axis: &[S],
+    spans: &mut [(usize, usize)],
+) {
+    let active_rows = axis.len();
+    if active_rows == 0 {
+        return;
+    }
+    let end_row = start_row + active_rows;
+    let cols = spans.len();
+    let mut c = 0usize;
+    while c + 4 <= cols {
+        let s0 = spans[c];
+        let s1 = spans[c + 1];
+        let s2 = spans[c + 2];
+        let s3 = spans[c + 3];
+        // Skip entire 4-column group in 4 integer compares when disjoint from `axis`.
+        if s0.1 <= start_row && s1.1 <= start_row && s2.1 <= start_row && s3.1 <= start_row {
+            c += 4;
+            continue;
+        }
+        if s0.0 >= end_row && s1.0 >= end_row && s2.0 >= end_row && s3.0 >= end_row {
+            c += 4;
+            continue;
+        }
+        // Fast 4-column SIMD batch when all 4 columns cover most of the active span.
+        let full_overlap = s0.0 <= start_row
+            && s0.1 >= end_row
+            && s1.0 <= start_row
+            && s1.1 >= end_row
+            && s2.0 <= start_row
+            && s2.1 >= end_row
+            && s3.0 <= start_row
+            && s3.1 >= end_row;
+        if full_overlap {
+            reflect_col_chunk(&mut data[c * rows..(c + 4) * rows], rows, start_row, axis, true);
+        } else {
+            for off in 0..4 {
+                reflect_single_col_sparse(
+                    &mut data[(c + off) * rows..(c + off + 1) * rows],
+                    start_row,
+                    axis,
+                    &mut spans[c + off],
+                );
+            }
+        }
+        c += 4;
+    }
+    while c < cols {
+        reflect_single_col_sparse(
+            &mut data[c * rows..(c + 1) * rows],
+            start_row,
+            axis,
+            &mut spans[c],
+        );
+        c += 1;
+    }
+}
+
+/// Four-column Householder update; the 8-lane dot keeps nalgebra's `dotx` accumulation order.
+fn reflect_col_chunk<S: Scalar>(
+    data: &mut [S],
+    rows: usize,
+    start_row: usize,
+    axis: &[S],
+    skip_zero_dot: bool,
+) {
+    let active_rows = axis.len();
+    if active_rows == 0 {
+        return;
+    }
+    let end_row = start_row + active_rows;
+    let cols = data.len() / rows;
+    let neg_two = S::from_literal(-2.0);
+    let mut c = 0usize;
+    while c + 4 <= cols {
+        let (left, tail) = data.split_at_mut((c + 2) * rows);
+        let (s0, s1) = left[c * rows..].split_at_mut(rows);
+        let (s2, s3) = tail.split_at_mut(rows);
+        let col0 = &mut s0[start_row..end_row];
+        let col1 = &mut s1[start_row..end_row];
+        let col2 = &mut s2[start_row..end_row];
+        let col3 = &mut s3[start_row..end_row];
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+            // SAFETY: TypeId guarantees S == f32; all 5 slices share length active_rows.
+            // 8-wide vmulq + vaddq matches nalgebra::dotx's 8-way accumulator order bit-for-bit.
+            unsafe {
+                use std::arch::aarch64::{
+                    vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+                };
+                let a_ptr = axis.as_ptr().cast::<f32>();
+                let p0 = col0.as_mut_ptr().cast::<f32>();
+                let p1 = col1.as_mut_ptr().cast::<f32>();
+                let p2 = col2.as_mut_ptr().cast::<f32>();
+                let p3 = col3.as_mut_ptr().cast::<f32>();
+                let mut v0a = vdupq_n_f32(0.0);
+                let mut v0b = vdupq_n_f32(0.0);
+                let mut v1a = vdupq_n_f32(0.0);
+                let mut v1b = vdupq_n_f32(0.0);
+                let mut v2a = vdupq_n_f32(0.0);
+                let mut v2b = vdupq_n_f32(0.0);
+                let mut v3a = vdupq_n_f32(0.0);
+                let mut v3b = vdupq_n_f32(0.0);
+                let mut i = 0usize;
+                while i + 8 <= active_rows {
+                    let va0 = vld1q_f32(a_ptr.add(i));
+                    let va1 = vld1q_f32(a_ptr.add(i + 4));
+                    v0a = vaddq_f32(v0a, vmulq_f32(va0, vld1q_f32(p0.add(i))));
+                    v0b = vaddq_f32(v0b, vmulq_f32(va1, vld1q_f32(p0.add(i + 4))));
+                    v1a = vaddq_f32(v1a, vmulq_f32(va0, vld1q_f32(p1.add(i))));
+                    v1b = vaddq_f32(v1b, vmulq_f32(va1, vld1q_f32(p1.add(i + 4))));
+                    v2a = vaddq_f32(v2a, vmulq_f32(va0, vld1q_f32(p2.add(i))));
+                    v2b = vaddq_f32(v2b, vmulq_f32(va1, vld1q_f32(p2.add(i + 4))));
+                    v3a = vaddq_f32(v3a, vmulq_f32(va0, vld1q_f32(p3.add(i))));
+                    v3b = vaddq_f32(v3b, vmulq_f32(va1, vld1q_f32(p3.add(i + 4))));
+                    i += 8;
+                }
+                let reduce8 = |va, vb| -> f32 {
+                    let s = vaddq_f32(va, vb);
+                    let mut r = 0.0f32;
+                    r += vgetq_lane_f32(s, 0);
+                    r += vgetq_lane_f32(s, 1);
+                    r += vgetq_lane_f32(s, 2);
+                    r += vgetq_lane_f32(s, 3);
+                    r
+                };
+                let mut d0 = reduce8(v0a, v0b);
+                let mut d1 = reduce8(v1a, v1b);
+                let mut d2 = reduce8(v2a, v2b);
+                let mut d3 = reduce8(v3a, v3b);
+                while i < active_rows {
+                    let a = *a_ptr.add(i);
+                    d0 += a * *p0.add(i);
+                    d1 += a * *p1.add(i);
+                    d2 += a * *p2.add(i);
+                    d3 += a * *p3.add(i);
+                    i += 1;
+                }
+                if skip_zero_dot && d0 == 0.0 && d1 == 0.0 && d2 == 0.0 && d3 == 0.0 {
+                    c += 4;
+                    continue;
+                }
+                let (f0, f1, f2, f3) = (-2.0 * d0, -2.0 * d1, -2.0 * d2, -2.0 * d3);
+                if !skip_zero_dot || (d0 != 0.0 && d1 != 0.0 && d2 != 0.0 && d3 != 0.0) {
+                    let vf0 = vdupq_n_f32(f0);
+                    let vf1 = vdupq_n_f32(f1);
+                    let vf2 = vdupq_n_f32(f2);
+                    let vf3 = vdupq_n_f32(f3);
+                    i = 0;
+                    while i + 4 <= active_rows {
+                        let va = vld1q_f32(a_ptr.add(i));
+                        vst1q_f32(p0.add(i), vaddq_f32(vld1q_f32(p0.add(i)), vmulq_f32(vf0, va)));
+                        vst1q_f32(p1.add(i), vaddq_f32(vld1q_f32(p1.add(i)), vmulq_f32(vf1, va)));
+                        vst1q_f32(p2.add(i), vaddq_f32(vld1q_f32(p2.add(i)), vmulq_f32(vf2, va)));
+                        vst1q_f32(p3.add(i), vaddq_f32(vld1q_f32(p3.add(i)), vmulq_f32(vf3, va)));
+                        i += 4;
+                    }
+                    while i < active_rows {
+                        let a = *a_ptr.add(i);
+                        *p0.add(i) += f0 * a;
+                        *p1.add(i) += f1 * a;
+                        *p2.add(i) += f2 * a;
+                        *p3.add(i) += f3 * a;
+                        i += 1;
+                    }
+                } else {
+                    for (p, f) in [(p0, f0), (p1, f1), (p2, f2), (p3, f3)] {
+                        if f != 0.0 {
+                            let vf = vdupq_n_f32(f);
+                            let mut k = 0usize;
+                            while k + 4 <= active_rows {
+                                let va = vld1q_f32(a_ptr.add(k));
+                                vst1q_f32(
+                                    p.add(k),
+                                    vaddq_f32(vld1q_f32(p.add(k)), vmulq_f32(vf, va)),
+                                );
+                                k += 4;
+                            }
+                            while k < active_rows {
+                                *p.add(k) += f * *a_ptr.add(k);
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                c += 4;
+                continue;
+            }
+        }
+        let ax_v = DVectorView::from_slice(axis, active_rows);
+        let d0 = ax_v.dotc(&DVectorView::from_slice(col0, active_rows));
+        let d1 = ax_v.dotc(&DVectorView::from_slice(col1, active_rows));
+        let d2 = ax_v.dotc(&DVectorView::from_slice(col2, active_rows));
+        let d3 = ax_v.dotc(&DVectorView::from_slice(col3, active_rows));
+        if skip_zero_dot
+            && d0 == S::zero()
+            && d1 == S::zero()
+            && d2 == S::zero()
+            && d3 == S::zero()
+        {
+            c += 4;
+            continue;
+        }
+        let (f0, f1, f2, f3) = (d0 * neg_two, d1 * neg_two, d2 * neg_two, d3 * neg_two);
+        if !skip_zero_dot
+            || (d0 != S::zero() && d1 != S::zero() && d2 != S::zero() && d3 != S::zero())
+        {
+            for i in 0..active_rows {
+                let a = axis[i];
+                col0[i] += f0 * a;
+                col1[i] += f1 * a;
+                col2[i] += f2 * a;
+                col3[i] += f3 * a;
+            }
+        } else {
+            for (col, f) in [(col0, f0), (col1, f1), (col2, f2), (col3, f3)] {
+                if f != S::zero() {
+                    for i in 0..active_rows {
+                        col[i] += f * axis[i];
+                    }
+                }
+            }
+        }
+        c += 4;
+    }
+    while c < cols {
+        let col = &mut data[c * rows + start_row..c * rows + end_row];
+        let d = DVectorView::from_slice(axis, active_rows)
+            .dotc(&DVectorView::from_slice(col, active_rows));
+        if !skip_zero_dot || d != S::zero() {
+            let f = d * neg_two;
+            for i in 0..active_rows {
+                col[i] += f * axis[i];
+            }
+        }
+        c += 1;
+    }
 }
 
 /// Validate complete, disjoint, in-range keep/marginalize index sets.
@@ -122,10 +435,22 @@ fn check_indices(
 /// # Ok::<(), kornia_staging_algebra::optim::solvers::MarginalizationError>(())
 /// ```
 pub fn marginalize<S: Scalar>(
+    q2jp: DMatrix<S>,
+    q2r: DVector<S>,
+    idx_to_keep: &BTreeSet<usize>,
+    idx_to_marg: &BTreeSet<usize>,
+) -> Result<ReducedSystem<S>, MarginalizationError> {
+    marginalize_with_pool(q2jp, q2r, idx_to_keep, idx_to_marg, None)
+}
+
+/// Marginalize `idx_to_marg` columns from `(q2jp, q2r)` with optional parallel Householder
+/// column reflections across `pool`. Results are bit-for-bit identical to [`marginalize`].
+pub fn marginalize_with_pool<S: Scalar>(
     mut q2jp: DMatrix<S>,
     mut q2r: DVector<S>,
     idx_to_keep: &BTreeSet<usize>,
     idx_to_marg: &BTreeSet<usize>,
+    pool: Option<&rayon::ThreadPool>,
 ) -> Result<ReducedSystem<S>, MarginalizationError> {
     let (rows, cols) = q2jp.shape();
     let (keep_size, marg_size) = check_indices(idx_to_keep, idx_to_marg, cols)?;
@@ -136,71 +461,189 @@ pub fn marginalize<S: Scalar>(
         });
     }
 
-    // Permute marginalized columns first: new column i is old column indices[i].
+    // Permute marginalized columns first in place using a single-column cycle scratch buffer
+    // to avoid allocating and zeroing a second full `rows x cols` matrix on every frame.
     let indices: Vec<usize> = idx_to_marg
         .iter()
         .chain(idx_to_keep.iter())
         .copied()
         .collect();
-    let permuted: DMatrix<S> = DMatrix::from_fn(rows, cols, |i, j| q2jp[(i, indices[j])]);
-    q2jp = permuted;
+    // Reuse a full-height scratch buffer for both the in-place column permutation and reflections.
+    let mut essential: Vec<S> = vec![S::zero(); rows];
+    if rows > 0 && indices.iter().enumerate().any(|(i, &src)| i != src) {
+        let mut visited = vec![false; cols];
+        let data = q2jp.as_mut_slice();
+        for start in 0..cols {
+            if visited[start] || indices[start] == start {
+                visited[start] = true;
+                continue;
+            }
+            essential.copy_from_slice(&data[start * rows..(start + 1) * rows]);
+            let mut dst = start;
+            loop {
+                visited[dst] = true;
+                let src = indices[dst];
+                if src == start {
+                    data[dst * rows..(dst + 1) * rows].copy_from_slice(&essential);
+                    break;
+                }
+                data.copy_within(src * rows..(src + 1) * rows, dst * rows);
+                dst = src;
+            }
+        }
+    }
+    let all_finite: bool = q2jp.iter().all(|v| v.is_finite());
+
+    // Track each column's `[first_nz, last_nz)` row span when finite so Householder reflections
+    // skip disjoint zero columns in O(1) and skip already-upper-triangular columns completely.
+    let mut col_spans: Vec<(usize, usize)> = if all_finite {
+        let data = q2jp.as_slice();
+        (0..cols)
+            .map(|c| {
+                let col = &data[c * rows..(c + 1) * rows];
+                let first = col.iter().position(|&v| v != S::zero()).unwrap_or(rows);
+                if first == rows {
+                    (rows, 0)
+                } else {
+                    let last = col.iter().rposition(|&v| v != S::zero()).map_or(0, |i| i + 1);
+                    (first, last)
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let rank_threshold: S = S::default_epsilon().sqrt();
     let mut marg_rank: usize = 0;
     let mut total_rank: usize = 0;
-    // Reuse a full unit-axis buffer for every reflection.
-    let mut essential: Vec<S> = vec![S::zero(); rows];
 
-    for k in 0..cols {
-        if total_rank >= rows {
-            break;
-        }
-        let base: usize = total_rank;
-        let remaining_rows: usize = rows - base;
-        let remaining_cols: usize = cols - k - 1;
+    // Enter the worker pool once for the whole column sweep so inner parallel panels avoid per-column futex wakeups.
+    let active_pool =
+        pool.filter(|tp| cols >= 32 && rows * cols >= 65_536 && tp.current_num_threads() > 1);
+    let mut sweep = || {
+        let num_threads = active_pool.map_or(1, rayon::ThreadPool::current_num_threads);
+        for k in 0..cols {
+            if total_rank >= rows {
+                break;
+            }
+            let base: usize = total_rank;
+            let remaining_rows: usize = rows - base;
+            let remaining_cols: usize = cols - k - 1;
 
-        // Reflect this column; the resulting diagonal determines its rank.
-        let (h_coeff, beta) = make_householder_unchecked(
-            &q2jp.as_slice()[k * rows + base..(k + 1) * rows],
-            &mut essential,
-        );
+            if all_finite && col_spans[k].1 <= base {
+                // Column is identically zero on `base..rows`; rank does not advance.
+                if k + 1 == marg_size {
+                    marg_rank = total_rank;
+                }
+                continue;
+            }
 
-        if beta.abs() > rank_threshold {
-            q2jp[(base, k)] = beta;
-            // the reflection acts on the trailing block that starts at row
-            // `base`, column `k + 1`.
-            apply_householder_unchecked(
-                &mut q2jp.as_mut_slice()[((k + 1) * rows + base).min(rows * cols)..],
-                remaining_rows,
-                remaining_cols,
-                rows,
-                &essential[..remaining_rows],
-                h_coeff,
+            // Reflect this column over `base..rows` so `nalgebra::norm_squared` keeps exact
+            // 4-way unroll parity, while `col_spans` skips disjoint trailing columns in O(1).
+            let (h_coeff, beta) = make_householder_unchecked(
+                &q2jp.as_slice()[k * rows + base..(k + 1) * rows],
+                &mut essential,
             );
-            // the same reflection on the residual, in lockstep.
-            apply_householder_unchecked(
-                &mut q2r.as_mut_slice()[base..],
-                remaining_rows,
-                1,
-                rows,
-                &essential[..remaining_rows],
-                h_coeff,
-            );
-            total_rank += 1;
-        } else {
-            q2jp[(base, k)] = S::zero();
-        }
 
-        // overwrite the Householder vector with zeros. `remainingRows`
-        // is the value from **before** the rank advanced.
-        for i in (base + 1)..rows {
-            q2jp[(i, k)] = S::zero();
-        }
+            if beta.abs() > rank_threshold {
+                q2jp[(base, k)] = beta;
+                if h_coeff && remaining_cols > 0 {
+                    let full_axis = &essential[..remaining_rows];
+                    let (start_row, axis) = if all_finite {
+                        let raw_first = full_axis
+                            .iter()
+                            .position(|&v| v != S::zero())
+                            .unwrap_or(remaining_rows);
+                        let raw_last = full_axis
+                            .iter()
+                            .rposition(|&v| v != S::zero())
+                            .map_or(0, |i| i + 1);
+                        if raw_first < raw_last {
+                            let (first_nz, last_nz) = align8(raw_first, raw_last, 0, remaining_rows);
+                            (base + first_nz, &full_axis[first_nz..last_nz])
+                        } else {
+                            (base, &full_axis[0..0])
+                        }
+                    } else {
+                        (base, full_axis)
+                    };
+                    if !axis.is_empty() {
+                        let tail = &mut q2jp.as_mut_slice()[(k + 1) * rows..cols * rows];
+                        let par_chunk_cols = (num_threads > 1
+                            && remaining_cols >= 24
+                            && axis.len() * remaining_cols >= 32_768)
+                            .then(|| {
+                                remaining_cols
+                                    .div_ceil(num_threads)
+                                    .max(4)
+                                    .next_multiple_of(4)
+                            });
+                        match (all_finite, par_chunk_cols) {
+                            (true, Some(cc)) => {
+                                let tail_spans = &mut col_spans[k + 1..cols];
+                                tail.par_chunks_mut(cc * rows)
+                                    .zip(tail_spans.par_chunks_mut(cc))
+                                    .for_each(|(chunk, span_chunk)| {
+                                        reflect_col_chunk_sparse(
+                                            chunk,
+                                            rows,
+                                            start_row,
+                                            axis,
+                                            span_chunk,
+                                        );
+                                    });
+                            }
+                            (true, None) => {
+                                reflect_col_chunk_sparse(
+                                    tail,
+                                    rows,
+                                    start_row,
+                                    axis,
+                                    &mut col_spans[k + 1..cols],
+                                );
+                            }
+                            (false, Some(cc)) => {
+                                tail.par_chunks_mut(cc * rows).for_each(|chunk| {
+                                    reflect_col_chunk(chunk, rows, start_row, axis, false);
+                                });
+                            }
+                            (false, None) => {
+                                reflect_col_chunk(tail, rows, start_row, axis, false);
+                            }
+                        }
+                    }
+                }
+                // the same reflection on the residual, in lockstep.
+                apply_householder_unchecked(
+                    &mut q2r.as_mut_slice()[base..],
+                    remaining_rows,
+                    1,
+                    rows,
+                    &essential[..remaining_rows],
+                    h_coeff,
+                );
+                total_rank += 1;
+            } else {
+                q2jp[(base, k)] = S::zero();
+            }
 
-        // With no marginalized columns there is no boundary at which to capture marginal rank.
-        if k + 1 == marg_size {
-            marg_rank = total_rank;
+            // overwrite the Householder vector with zeros.
+            let zero_end = if all_finite { col_spans[k].1 } else { rows };
+            if zero_end > base + 1 {
+                q2jp.as_mut_slice()[k * rows + base + 1..k * rows + zero_end].fill(S::zero());
+            }
+
+            // With no marginalized columns there is no boundary at which to capture marginal rank.
+            if k + 1 == marg_size {
+                marg_rank = total_rank;
+            }
         }
+    };
+    if let Some(tp) = active_pool {
+        tp.install(sweep);
+    } else {
+        sweep();
     }
 
     let keep_valid_rows: usize = (total_rank - marg_rank).max(1);

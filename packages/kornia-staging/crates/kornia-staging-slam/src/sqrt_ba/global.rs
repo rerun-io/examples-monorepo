@@ -29,7 +29,7 @@ use kornia_staging_algebra::{
     lie::{RigidTransform, Rotation3},
     Scalar,
 };
-use nalgebra::{Matrix2x3, Matrix2x6, Matrix6, Vector2, Vector3, Vector6};
+use nalgebra::{Matrix2x3, Matrix2x6, Matrix3, Matrix6, Vector2, Vector3, Vector6};
 use rayon::prelude::*;
 
 use super::{
@@ -385,8 +385,6 @@ struct Block<S: Scalar> {
     jl_scale: [S; 3],
     damping: LandmarkDamping<S>,
     x_red: Vec<S>,
-    t: Vec<S>,
-    contrib: Vec<S>,
 }
 
 impl<S: Scalar> Block<S> {
@@ -414,8 +412,6 @@ impl<S: Scalar> Block<S> {
         Ok(Self {
             storage: vec![S::zero(); qr.rows() * qr.columns()],
             x_red: vec![S::zero(); pose_cols],
-            t: vec![S::zero(); qr.rows() - 3],
-            contrib: vec![S::zero(); pose_cols],
             order,
             keyframes,
             obs_slot,
@@ -444,7 +440,7 @@ impl<S: Scalar> Block<S> {
     fn linearize<C: GbaCamera<S>>(
         &mut self,
         landmark: &GbaLandmark<S>,
-        poses: &[RigidTransform<S>],
+        cam_poses: &[(RigidTransform<S>, Matrix3<S>)],
         cameras: &[Camera<'_, S, C>],
         huber: S,
         eps: S,
@@ -452,14 +448,17 @@ impl<S: Scalar> Block<S> {
         self.storage.fill(S::zero());
         self.damping.discard();
         let rows = self.rows();
+        let n_cams = cameras.len();
         let (lm, res_col) = (self.qr.landmark_column(), self.qr.residual_column());
         let mut dropped = 0;
         for (o, &i) in self.order.iter().enumerate() {
             let obs = &landmark.observations[i];
-            let Some((res, jp, jl)) = reprojection(
+            let (cam_from_world, rot_mat) = &cam_poses[obs.keyframe * n_cams + obs.camera];
+            let Some((res, jp, jl)) = reprojection_cached(
                 obs,
                 &landmark.position,
-                &poses[obs.keyframe],
+                cam_from_world,
+                rot_mat,
                 &cameras[obs.camera],
                 true,
             ) else {
@@ -508,10 +507,11 @@ impl<S: Scalar> Block<S> {
     /// Multiply the pose columns by the pose Jacobi scale.
     fn scale_poses(&mut self, scale: &[S]) {
         let rows = self.rows();
+        let active_rows = rows - 3;
         for (s, &kf) in self.keyframes.iter().enumerate() {
             for j in 0..6 {
                 let f = scale[6 * kf + j];
-                self.storage[(6 * s + j) * rows..(6 * s + j + 1) * rows]
+                self.storage[(6 * s + j) * rows..(6 * s + j) * rows + active_rows]
                     .iter_mut()
                     .for_each(|v| *v *= f);
             }
@@ -522,28 +522,6 @@ impl<S: Scalar> Block<S> {
     fn slot_columns(&self, s: usize) -> [&[S]; 6] {
         let rows = self.rows();
         std::array::from_fn(|j| &self.storage[(6 * s + j) * rows + 3..(6 * s + j + 1) * rows])
-    }
-
-    /// `contrib = (Q2^T J_p)^T (Q2^T J_p) x_red`, local to this block: column
-    /// axpys, then 8-lane dot products (a fixed order, independent of threads).
-    fn matvec(&mut self, x: &[S]) {
-        self.gather(x);
-        let rows = self.rows();
-        let m = rows - 3;
-        let mut t = std::mem::take(&mut self.t);
-        t.fill(S::zero());
-        for (c, &xc) in self.x_red.iter().enumerate() {
-            if xc != S::zero() {
-                let col = &self.storage[c * rows + 3..c * rows + 3 + m];
-                for (tr, v) in t.iter_mut().zip(col) {
-                    *tr += *v * xc;
-                }
-            }
-        }
-        for (c, out) in self.contrib.iter_mut().enumerate() {
-            *out = dot_lanes(&self.storage[c * rows + 3..c * rows + 3 + m], &t);
-        }
-        self.t = t;
     }
 
     /// Landmark step from the scaled pose step, model cost decrease (f64), and
@@ -592,38 +570,202 @@ impl<S: Scalar> Block<S> {
     }
 }
 
-/// Dot product over eight fixed lanes, then a fixed pairwise sum and the tail.
+/// `dst[i] += sum_{j=0..6} cols[j * m + i] * xk[j]` with 6-column fused NEON FMA on aarch64 for f32,
+/// keeping `dst` in a single NEON register across all 6 columns of one pose (6x fewer `dst` loads/stores).
 #[inline]
-fn dot_lanes<S: Scalar>(a: &[S], b: &[S]) -> S {
-    debug_assert_eq!(a.len(), b.len());
-    let (a8, a_tail) = a.as_chunks::<8>();
-    let (b8, b_tail) = b.as_chunks::<8>();
-    let mut acc = [S::zero(); 8];
-    for (ca, cb) in a8.iter().zip(b8) {
-        for i in 0..8 {
-            acc[i] += ca[i] * cb[i];
+fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
+    debug_assert_eq!(dst.len(), m);
+    debug_assert_eq!(cols.len(), 6 * m);
+    debug_assert_eq!(xk.len(), 6);
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId guarantees S == f32 and debug_asserts/caller guarantee slice lengths.
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let xp = xk.as_ptr().cast::<f32>();
+            let (x0, x1, x2, x3, x4, x5) = (
+                *xp,
+                *xp.add(1),
+                *xp.add(2),
+                *xp.add(3),
+                *xp.add(4),
+                *xp.add(5),
+            );
+            if x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 && x4 == 0.0 && x5 == 0.0 {
+                return;
+            }
+            let d = dst.as_mut_ptr().cast::<f32>();
+            let c0 = cols.as_ptr().cast::<f32>();
+            let c1 = c0.add(m);
+            let c2 = c0.add(2 * m);
+            let c3 = c0.add(3 * m);
+            let c4 = c0.add(4 * m);
+            let c5 = c0.add(5 * m);
+            let (vx0, vx1, vx2, vx3, vx4, vx5) = (
+                vdupq_n_f32(x0),
+                vdupq_n_f32(x1),
+                vdupq_n_f32(x2),
+                vdupq_n_f32(x3),
+                vdupq_n_f32(x4),
+                vdupq_n_f32(x5),
+            );
+            let chunks = m / 4;
+            for k in 0..chunks {
+                let off = k * 4;
+                let mut vt = vld1q_f32(d.add(off));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c0.add(off)), vx0));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c1.add(off)), vx1));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c2.add(off)), vx2));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c3.add(off)), vx3));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c4.add(off)), vx4));
+                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c5.add(off)), vx5));
+                vst1q_f32(d.add(off), vt);
+            }
+            for i in (chunks * 4)..m {
+                let mut v = *d.add(i);
+                v += *c0.add(i) * x0;
+                v += *c1.add(i) * x1;
+                v += *c2.add(i) * x2;
+                v += *c3.add(i) * x3;
+                v += *c4.add(i) * x4;
+                v += *c5.add(i) * x5;
+                *d.add(i) = v;
+            }
+            return;
         }
     }
-    let mut sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
-    for (x, y) in a_tail.iter().zip(b_tail) {
-        sum += *x * *y;
+    for (j, &xc) in xk.iter().enumerate() {
+        if xc != S::zero() {
+            let col = &cols[j * m..(j + 1) * m];
+            for (tr, v) in dst.iter_mut().zip(col) {
+                *tr += *v * xc;
+            }
+        }
     }
-    sum
+}
+
+/// Six column dot products `out[j] = dot(cols[j * m .. (j+1) * m], t)` over eight fixed lanes
+/// using non-FMA NEON `vaddq(vmulq)` on aarch64 for f32 (loads `t` once across all 6 columns).
+#[inline]
+fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
+    debug_assert_eq!(cols.len(), 6 * m);
+    debug_assert_eq!(t.len(), m);
+    debug_assert_eq!(out.len(), 6);
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId guarantees S == f32 and lengths match; preserves exact 8-lane pairwise sum order.
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let tp = t.as_ptr().cast::<f32>();
+            let c0 = cols.as_ptr().cast::<f32>();
+            let c1 = c0.add(m);
+            let c2 = c0.add(2 * m);
+            let c3 = c0.add(3 * m);
+            let c4 = c0.add(4 * m);
+            let c5 = c0.add(5 * m);
+            let z = vdupq_n_f32(0.0);
+            let (mut a00, mut a01) = (z, z);
+            let (mut a10, mut a11) = (z, z);
+            let (mut a20, mut a21) = (z, z);
+            let (mut a30, mut a31) = (z, z);
+            let (mut a40, mut a41) = (z, z);
+            let (mut a50, mut a51) = (z, z);
+            let chunks = m / 8;
+            for k in 0..chunks {
+                let off = k * 8;
+                let vt0 = vld1q_f32(tp.add(off));
+                let vt1 = vld1q_f32(tp.add(off + 4));
+                a00 = vaddq_f32(a00, vmulq_f32(vld1q_f32(c0.add(off)), vt0));
+                a01 = vaddq_f32(a01, vmulq_f32(vld1q_f32(c0.add(off + 4)), vt1));
+                a10 = vaddq_f32(a10, vmulq_f32(vld1q_f32(c1.add(off)), vt0));
+                a11 = vaddq_f32(a11, vmulq_f32(vld1q_f32(c1.add(off + 4)), vt1));
+                a20 = vaddq_f32(a20, vmulq_f32(vld1q_f32(c2.add(off)), vt0));
+                a21 = vaddq_f32(a21, vmulq_f32(vld1q_f32(c2.add(off + 4)), vt1));
+                a30 = vaddq_f32(a30, vmulq_f32(vld1q_f32(c3.add(off)), vt0));
+                a31 = vaddq_f32(a31, vmulq_f32(vld1q_f32(c3.add(off + 4)), vt1));
+                a40 = vaddq_f32(a40, vmulq_f32(vld1q_f32(c4.add(off)), vt0));
+                a41 = vaddq_f32(a41, vmulq_f32(vld1q_f32(c4.add(off + 4)), vt1));
+                a50 = vaddq_f32(a50, vmulq_f32(vld1q_f32(c5.add(off)), vt0));
+                a51 = vaddq_f32(a51, vmulq_f32(vld1q_f32(c5.add(off + 4)), vt1));
+            }
+            let reduce = |lo, hi| {
+                let mut pair = [0.0f32; 4];
+                vst1q_f32(pair.as_mut_ptr(), vaddq_f32(lo, hi));
+                (pair[0] + pair[1]) + (pair[2] + pair[3])
+            };
+            let mut sums = [
+                reduce(a00, a01),
+                reduce(a10, a11),
+                reduce(a20, a21),
+                reduce(a30, a31),
+                reduce(a40, a41),
+                reduce(a50, a51),
+            ];
+            for i in (chunks * 8)..m {
+                let tv = *tp.add(i);
+                sums[0] += *c0.add(i) * tv;
+                sums[1] += *c1.add(i) * tv;
+                sums[2] += *c2.add(i) * tv;
+                sums[3] += *c3.add(i) * tv;
+                sums[4] += *c4.add(i) * tv;
+                sums[5] += *c5.add(i) * tv;
+            }
+            for (dst, &s) in out.iter_mut().zip(&sums) {
+                *dst = std::mem::transmute_copy::<f32, S>(&s);
+            }
+            return;
+        }
+    }
+    let (b8, b_tail) = t.as_chunks::<8>();
+    for (j, dst) in out.iter_mut().enumerate() {
+        let a = &cols[j * m..(j + 1) * m];
+        let (a8, a_tail) = a.as_chunks::<8>();
+        let mut acc = [S::zero(); 8];
+        for (ca, cb) in a8.iter().zip(b8) {
+            for i in 0..8 {
+                acc[i] += ca[i] * cb[i];
+            }
+        }
+        let mut sum =
+            ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+        for (x, y) in a_tail.iter().zip(b_tail) {
+            sum += *x * *y;
+        }
+        *dst = sum;
+    }
 }
 
 type Reprojection<S> = (Vector2<S>, Option<Matrix2x6<S>>, Option<Matrix2x3<S>>);
 
+/// Precompute `(T_c_w, R_c_w)` for every `(keyframe, camera)` pair once per stage.
+fn precompute_cam_poses<S: Scalar, C: GbaCamera<S>>(
+    poses: &[RigidTransform<S>],
+    cameras: &[Camera<'_, S, C>],
+) -> Vec<(RigidTransform<S>, Matrix3<S>)> {
+    let mut out = Vec::with_capacity(poses.len() * cameras.len());
+    for pose in poses {
+        for cam in cameras {
+            let c_w = cam.cam_from_imu * *pose;
+            let rot = c_w.rotation.matrix();
+            out.push((c_w, rot));
+        }
+    }
+    out
+}
+
 /// Residual (projection minus observation) and, when asked, the Jacobians
 /// against the body pose increment and the world point; `None` if invalid.
-fn reprojection<S: Scalar, C: GbaCamera<S>>(
+fn reprojection_cached<S: Scalar, C: GbaCamera<S>>(
     obs: &GbaObservation<S>,
     point: &Vector3<S>,
-    imu_from_world: &RigidTransform<S>,
+    cam_from_world: &RigidTransform<S>,
+    rot_mat: &Matrix3<S>,
     camera: &Camera<'_, S, C>,
     jacobians: bool,
 ) -> Option<Reprojection<S>> {
-    let cam_from_world: RigidTransform<S> = camera.cam_from_imu * *imu_from_world;
-    let p_c: Vector3<S> = cam_from_world * *point;
+    let p_c: Vector3<S> = *cam_from_world * *point;
     let mut jp = [[S::zero(); 3]; 2];
     let (pixel, valid) = camera
         .model
@@ -643,8 +785,21 @@ fn reprojection<S: Scalar, C: GbaCamera<S>>(
         .copy_from(&(-(jp * Rotation3::hat(&p_c))));
     // T_c_w <- T_c_i expd(xi) T_i_w = expd(Ad(T_c_i) xi) T_c_w.
     let d_pose = d_cam * camera.adjoint;
-    let d_point = jp * cam_from_world.rotation.matrix();
+    let d_point = jp * *rot_mat;
     Some((res, Some(d_pose), Some(d_point)))
+}
+
+#[cfg(test)]
+fn reprojection<S: Scalar, C: GbaCamera<S>>(
+    obs: &GbaObservation<S>,
+    point: &Vector3<S>,
+    imu_from_world: &RigidTransform<S>,
+    camera: &Camera<'_, S, C>,
+    jacobians: bool,
+) -> Option<Reprojection<S>> {
+    let cam_from_world = camera.cam_from_imu * *imu_from_world;
+    let rot_mat = cam_from_world.rotation.matrix();
+    reprojection_cached(obs, point, &cam_from_world, &rot_mat, camera, jacobians)
 }
 
 fn huber_cost(res_sq: f64, huber: f64) -> f64 {
@@ -674,7 +829,12 @@ fn par_poses<S: Scalar>(
     f: impl Fn(usize, &mut [S]) + Sync + Send,
 ) {
     match pool {
-        Some(pool) => pool.install(|| out.par_chunks_mut(6).enumerate().for_each(|(k, o)| f(k, o))),
+        Some(pool) => pool.install(|| {
+            out.par_chunks_mut(6)
+                .with_min_len(16)
+                .enumerate()
+                .for_each(|(k, o)| f(k, o))
+        }),
         None => out.chunks_mut(6).enumerate().for_each(|(k, o)| f(k, o)),
     }
 }
@@ -706,12 +866,59 @@ struct RelBlocks<S: Scalar> {
     values: Vec<S>,
 }
 
+/// Per-block offsets inside the contiguous host PCG arena (strips Q1 rows & Jl/r/pad cols).
+#[derive(Clone, Copy)]
+struct ArenaBlock {
+    q2_off: usize,
+    kf_off: usize,
+    contrib_off: usize,
+    m: usize,
+    n_kf: usize,
+}
+
+/// Partition of blocks into disjoint contiguous ranges for zero-unsafe parallel arena matvec.
+#[derive(Clone, Copy)]
+struct ArenaChunk {
+    block_start: usize,
+    block_end: usize,
+    contrib_start: usize,
+    contrib_end: usize,
+    q2_start: usize,
+    q2_end: usize,
+}
+
+/// Partition `buf` into consecutive mutable slices of the given lengths.
+fn split_ranges<S>(
+    buf: &mut [S],
+    lens: impl ExactSizeIterator<Item = usize>,
+) -> Vec<&mut [S]> {
+    let mut rest = buf;
+    let mut out = Vec::with_capacity(lens.len());
+    for len in lens {
+        let (head, tail) = rest.split_at_mut(len);
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
+/// Q2 pose columns of every block, packed contiguously so PCG matvec reads one stream.
+struct PcgArena<S: Scalar> {
+    meta: Vec<ArenaBlock>,
+    chunks: Vec<ArenaChunk>,
+    kfs: Vec<usize>,
+    q2_vals: Vec<S>,
+    contrib: Vec<S>,
+    pose_contrib_offs: Vec<usize>,
+}
+
 struct Solver<'a, S: Scalar, C> {
     cameras: Vec<Camera<'a, S, C>>,
     blocks: Vec<Block<S>>,
     /// Per keyframe: (block, slot) entries in landmark order.
     pose_ptr: Vec<usize>,
     pose_entries: Vec<(usize, usize)>,
+    pcg_arena: PcgArena<S>,
     rel_rows: Vec<RelRow<S>>,
     scale: Vec<S>,
     fixed: Vec<bool>,
@@ -776,12 +983,60 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
         }
         let mut cursor = pose_ptr.clone();
         let mut pose_entries = vec![(0, 0); pose_ptr[n_kf]];
+        let mut pose_contrib_offs = vec![0usize; pose_ptr[n_kf]];
+        let mut meta = Vec::with_capacity(blocks.len());
+        let mut kfs = Vec::with_capacity(pose_ptr[n_kf]);
+        let mut q2_off = 0usize;
+        let mut contrib_off = 0usize;
         for (b, block) in blocks.iter().enumerate() {
+            let m = block.rows() - 3;
+            let n_b_kf = block.keyframes.len();
+            let kf_off = kfs.len();
+            kfs.extend_from_slice(&block.keyframes);
+            meta.push(ArenaBlock {
+                q2_off,
+                kf_off,
+                contrib_off,
+                m,
+                n_kf: n_b_kf,
+            });
             for (s, &kf) in block.keyframes.iter().enumerate() {
                 pose_entries[cursor[kf]] = (b, s);
+                pose_contrib_offs[cursor[kf]] = contrib_off + 6 * s;
                 cursor[kf] += 1;
             }
+            q2_off += m * 6 * n_b_kf;
+            contrib_off += 6 * n_b_kf;
         }
+        let target_chunks = 16usize;
+        let chunk_blocks = blocks.len().div_ceil(target_chunks).max(64);
+        let mut chunks = Vec::new();
+        let mut b_start = 0usize;
+        while b_start < blocks.len() {
+            let b_end = (b_start + chunk_blocks).min(blocks.len());
+            let c_start = meta[b_start].contrib_off;
+            let last = meta[b_end - 1];
+            let c_end = last.contrib_off + 6 * last.n_kf;
+            let q_start = meta[b_start].q2_off;
+            let q_end = last.q2_off + last.m * 6 * last.n_kf;
+            chunks.push(ArenaChunk {
+                block_start: b_start,
+                block_end: b_end,
+                contrib_start: c_start,
+                contrib_end: c_end,
+                q2_start: q_start,
+                q2_end: q_end,
+            });
+            b_start = b_end;
+        }
+        let pcg_arena = PcgArena {
+            meta,
+            chunks,
+            kfs,
+            q2_vals: vec![S::zero(); q2_off],
+            contrib: vec![S::zero(); contrib_off],
+            pose_contrib_offs,
+        };
         let eps = options
             .jacobi_epsilon
             .map_or(S::default_epsilon(), S::from_literal);
@@ -800,6 +1055,7 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             blocks,
             pose_ptr,
             pose_entries,
+            pcg_arena,
             rel_rows: Vec::new(),
             scale: vec![S::one(); 6 * n_kf],
             fixed,
@@ -866,14 +1122,18 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
         pool: Option<&rayon::ThreadPool>,
     ) -> GbaCost {
         let huber = self.huber.to_f64();
+        let cam_poses = precompute_cam_poses(poses, &self.cameras);
+        let n_cams = self.cameras.len();
         let per_landmark = |(i, landmark): (usize, &GbaLandmark<S>)| {
             let point = positions.map_or(landmark.position, |p| p[i]);
             let (mut error, mut valid, mut invalid) = (0.0f64, 0usize, 0usize);
             for obs in &landmark.observations {
-                match reprojection(
+                let (cam_from_world, rot_mat) = &cam_poses[obs.keyframe * n_cams + obs.camera];
+                match reprojection_cached(
                     obs,
                     &point,
-                    &poses[obs.keyframe],
+                    cam_from_world,
+                    rot_mat,
                     &self.cameras[obs.camera],
                     false,
                 ) {
@@ -919,10 +1179,11 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
     fn linearize(&mut self, problem: &GbaProblem<S>, pool: Option<&rayon::ThreadPool>) -> usize {
         let (cameras, huber, eps) = (&self.cameras, self.huber, self.eps);
         let poses = &problem.imu_from_world;
+        let cam_poses = precompute_cam_poses(poses, cameras);
         let mut indexed: Vec<(&mut Block<S>, &GbaLandmark<S>)> =
             self.blocks.iter_mut().zip(&problem.landmarks).collect();
         let dropped: usize = par_map(pool, &mut indexed, |(block, landmark)| {
-            block.linearize(landmark, poses, cameras, huber, eps)
+            block.linearize(landmark, &cam_poses, cameras, huber, eps)
         })
         .into_iter()
         .sum();
@@ -1058,24 +1319,133 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                 precond[k] += (j.transpose() * j).map(|v| v.to_f64());
             }
         }
+        self.fill_pcg_arena(pool);
         (BlockJacobi::from_blocks(&precond), b)
     }
 
-    /// `y = (J^T J + lambda I) x` over the reduced system.
-    fn matvec(&mut self, x: &[S], y: &mut [S], lambda: S, pool: Option<&rayon::ThreadPool>) {
-        par_map(pool, &mut self.blocks, |block| block.matvec(x));
+    /// Pack Q2Jp (rows `3..`, pose columns `0..6*n_kf`) into the flat contiguous PCG arena
+    /// once per LM attempt so every PCG matvec runs without per-block heap indirection.
+    fn fill_pcg_arena(&mut self, pool: Option<&rayon::ThreadPool>) {
         let blocks = &self.blocks;
-        let (ptr, entries) = (&self.pose_ptr, &self.pose_entries);
-        par_poses(pool, y, |k, out| {
+        let meta = &self.pcg_arena.meta;
+        let chunks = &self.pcg_arena.chunks;
+        let mut q2_slices = split_ranges(
+            &mut self.pcg_arena.q2_vals,
+            chunks.iter().map(|ch| ch.q2_end - ch.q2_start),
+        );
+        let pack_chunk = |(ch, dst): (&ArenaChunk, &mut &mut [S])| {
+            let base = ch.q2_start;
+            for b in ch.block_start..ch.block_end {
+                let block = &blocks[b];
+                let mb = meta[b];
+                let rows = block.rows();
+                let m = mb.m;
+                let cols = 6 * mb.n_kf;
+                let dst_b = &mut dst[mb.q2_off - base..mb.q2_off - base + m * cols];
+                for c in 0..cols {
+                    dst_b[c * m..(c + 1) * m]
+                        .copy_from_slice(&block.storage[c * rows + 3..c * rows + 3 + m]);
+                }
+            }
+        };
+        match pool {
+            Some(pool) => pool.install(|| {
+                chunks
+                    .par_iter()
+                    .zip(q2_slices.par_iter_mut())
+                    .for_each(pack_chunk);
+            }),
+            None => chunks.iter().zip(q2_slices.iter_mut()).for_each(pack_chunk),
+        }
+    }
+
+    /// `y = (J^T J + lambda I) x` over the reduced system using the flat contiguous PCG arena.
+    fn matvec(&mut self, x: &[S], y: &mut [S], lambda: S, pool: Option<&rayon::ThreadPool>) {
+        let meta = &self.pcg_arena.meta;
+        let chunks = &self.pcg_arena.chunks;
+        let kfs = &self.pcg_arena.kfs;
+        let q2_vals = &self.pcg_arena.q2_vals;
+        let ptr = &self.pose_ptr;
+        let pose_offs = &self.pcg_arena.pose_contrib_offs;
+
+        let eval_chunk = |(ch, out_chunk): (&ArenaChunk, &mut &mut [S])| {
+            let c_base = ch.contrib_start;
+            let mut t_stack = [S::zero(); 64];
+            let mut t_heap: Vec<S> = Vec::new();
+            for &mb in &meta[ch.block_start..ch.block_end] {
+                let m = mb.m;
+                let t: &mut [S] = if m <= 64 {
+                    let s = &mut t_stack[..m];
+                    s.fill(S::zero());
+                    s
+                } else {
+                    t_heap.clear();
+                    t_heap.resize(m, S::zero());
+                    &mut t_heap
+                };
+                let b_kfs = &kfs[mb.kf_off..mb.kf_off + mb.n_kf];
+                let b_q2 = &q2_vals[mb.q2_off..mb.q2_off + m * 6 * mb.n_kf];
+                for (s, &kf) in b_kfs.iter().enumerate() {
+                    let xk = &x[6 * kf..6 * kf + 6];
+                    axpy6_slice(t, &b_q2[6 * s * m..(6 * s + 6) * m], xk, m);
+                }
+                let b_out = &mut out_chunk
+                    [mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+                for s in 0..mb.n_kf {
+                    dot6_lanes(
+                        &b_q2[6 * s * m..(6 * s + 6) * m],
+                        t,
+                        &mut b_out[6 * s..6 * s + 6],
+                        m,
+                    );
+                }
+            }
+        };
+        let reduce_pose = |contrib: &[S], k: usize, out: &mut [S]| {
             for (o, xi) in out.iter_mut().zip(&x[6 * k..6 * k + 6]) {
                 *o = lambda * *xi;
             }
-            for &(b, s) in &entries[ptr[k]..ptr[k + 1]] {
-                for (o, v) in out.iter_mut().zip(&blocks[b].contrib[6 * s..6 * s + 6]) {
-                    *o += *v;
+            for &off in &pose_offs[ptr[k]..ptr[k + 1]] {
+                for (o, c) in out.iter_mut().zip(&contrib[off..off + 6]) {
+                    *o += *c;
                 }
             }
-        });
+        };
+
+        let contrib_buf = &mut self.pcg_arena.contrib;
+        match pool {
+            Some(pool) => pool.install(|| {
+                let mut contrib_slices = split_ranges(
+                    contrib_buf,
+                    chunks.iter().map(|ch| ch.contrib_end - ch.contrib_start),
+                );
+                chunks
+                    .par_iter()
+                    .zip(contrib_slices.par_iter_mut())
+                    .for_each(eval_chunk);
+                drop(contrib_slices);
+                let contrib: &[S] = contrib_buf;
+                y.par_chunks_mut(6)
+                    .with_min_len(16)
+                    .enumerate()
+                    .for_each(|(k, out)| reduce_pose(contrib, k, out));
+            }),
+            None => {
+                let mut contrib_slices = split_ranges(
+                    contrib_buf,
+                    chunks.iter().map(|ch| ch.contrib_end - ch.contrib_start),
+                );
+                chunks
+                    .iter()
+                    .zip(contrib_slices.iter_mut())
+                    .for_each(eval_chunk);
+                drop(contrib_slices);
+                let contrib: &[S] = contrib_buf;
+                y.chunks_mut(6)
+                    .enumerate()
+                    .for_each(|(k, out)| reduce_pose(contrib, k, out));
+            }
+        }
         for row in &self.rel_rows {
             let jx = row.ja * Vector6::from_column_slice(&x[6 * row.a..6 * row.a + 6])
                 + row.jb * Vector6::from_column_slice(&x[6 * row.b..6 * row.b + 6]);
@@ -1110,6 +1480,21 @@ pub fn solve_global<S: Scalar, C: GbaCamera<S>>(
 /// As [`solve_global`], and [`GbaError::Lane`] when the lane fails: the problem
 /// then holds the last accepted state.
 pub fn solve_global_with<S: Scalar, C: GbaCamera<S>>(
+    problem: &mut GbaProblem<S>,
+    rig: &[GbaRigCamera<S, C>],
+    options: &GbaOptions,
+    pool: Option<&rayon::ThreadPool>,
+    lane: Option<&mut dyn PcgLane<S>>,
+) -> Result<GbaReport, GbaError> {
+    // Enter the pool once for the entire host LM+PCG solve so inner `pool.install` calls run
+    // inline on the worker thread without per-PCG-iteration cross-thread futex wakeups.
+    match (pool, lane) {
+        (Some(tp), None) => tp.install(|| solve_global_inner(problem, rig, options, Some(tp), None)),
+        (pool, lane) => solve_global_inner(problem, rig, options, pool, lane),
+    }
+}
+
+fn solve_global_inner<S: Scalar, C: GbaCamera<S>>(
     problem: &mut GbaProblem<S>,
     rig: &[GbaRigCamera<S, C>],
     options: &GbaOptions,

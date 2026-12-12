@@ -3295,6 +3295,7 @@ version = "0.1.0"
 dependencies = [
  "kornia-algebra",
  "nalgebra",
+ "rayon",
  "thiserror",
 ]
 

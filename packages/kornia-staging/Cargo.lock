@@ -2582,6 +2582,7 @@ dependencies = [
  "kornia-algebra",
  "nalgebra",
  "proptest",
+ "rayon",
  "thiserror 2.0.21",
 ]
 
