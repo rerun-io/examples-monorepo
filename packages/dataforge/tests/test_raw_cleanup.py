@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
@@ -199,6 +200,9 @@ def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_
         return None
 
     monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (dataset, []))
+    # The raw-space refusal is tested on its own; this test is about the step order, so the host's free disk must not decide it.
+    real_disk_usage = shutil.disk_usage
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: real_disk_usage(path)._replace(free=10**15))
     monkeypatch.setattr(tier_api, "convert_overlapped", lambda *args: (steps.append("convert"), tier_api.Overlap(converted=["form-hoi__a"]))[1])
     monkeypatch.setattr(tier_api.subprocess, "run", gpu_step)
     monkeypatch.setattr(tier_api, "remove_converted_raw", lambda dataset, converted: steps.append(f"raw cleanup {converted}"))
