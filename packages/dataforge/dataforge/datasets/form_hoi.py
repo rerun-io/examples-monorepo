@@ -1,6 +1,7 @@
 """FORM-HOI (nvidia/form-hoi): download, discovery and layered conversion; see ``docs/form-hoi.md``."""
 
 import re
+import shutil
 import tarfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -95,7 +96,10 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return self.manifest()
 
     def download(self) -> None:
-        """Fetch each selected sequence's tar, extract it beside the others and delete the tar."""
+        """Fetch each selected sequence's tar, extract it beside the others and delete the tar.
+
+        Each tar extracts into ``.<key>.partial/`` and moves to ``<key>/`` only when complete, so an interrupted
+        extraction is redone on the next run instead of being skipped as a half episode."""
         listed: dict[str, RemoteSequence] = {row.key: row for row in self.manifest()}
         keys: list[str] = list(self.config.sequences) if self.config.sequences is not None else list(listed)
         unknown: list[str] = [key for key in keys if key not in listed]
@@ -106,11 +110,15 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             if (root / key / "hoi_metadata.yaml").is_file():
                 continue
             tar: Path = Path(hf_hub_download(SOURCE_REPO, f"data/{key}.tar", repo_type="dataset", revision=SOURCE_REVISION, local_dir=root))
+            partial: Path = root / f".{key}.partial"
+            shutil.rmtree(partial, ignore_errors=True)
             with tarfile.open(tar) as archive:
                 names: list[str] = archive.getnames()
                 if any(not (name == key or name.startswith(f"{key}/")) for name in names):
                     raise ValueError(f"{tar}: members outside {key}/")
-                archive.extractall(root, filter="data")
+                archive.extractall(partial, filter="data")
+            (partial / key).rename(root / key)
+            partial.rmdir()
             tar.unlink()
             print(f"{DATASET}: extracted {key} ({self.row_size(listed[key]) / 1e9:.2f} GB)")
 

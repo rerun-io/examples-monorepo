@@ -175,3 +175,47 @@ def test_every_episode_property_reads(tmp_path: Path) -> None:
     for camera in episode.cameras:
         np.testing.assert_allclose(camera.cam_T_world @ camera.world_T_cam, np.eye(4), atol=1e-12)
         assert camera.name.endswith("_stereo_camera_left")
+
+
+KEY: str = "2026-04-07_13-27-49_big_fish_hook_rotate_01"
+
+
+def downloading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: dict[str, bytes]) -> Path:
+    """Run ``FormHoiDataset.download`` for ``KEY`` on a local tar holding ``members``; returns the raw root."""
+    import io
+    import tarfile
+
+    from dataforge.datasets import form_hoi
+    from dataforge.datasets.base import RemoteSequence
+
+    tar: Path = tmp_path / "cache" / f"{KEY}.tar"
+    tar.parent.mkdir()
+    with tarfile.open(tar, "w") as archive:
+        for name, payload in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    root: Path = tmp_path / "raw"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setattr(form_hoi, "hf_hub_download", lambda *args, **kwargs: str(tar))
+    monkeypatch.setattr(form_hoi.FormHoiDataset, "manifest", lambda self: [RemoteSequence(KEY, 1, (KEY,), "group")])
+    form_hoi.FormHoiConfig(root=root, sequences=(KEY,)).setup().download()
+    return root
+
+
+def test_download_extracts_whole_episodes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches an interrupted extraction left at ``<key>/``: with ``hoi_metadata.yaml`` written it is skipped as done on
+    every later run. The tar extracts beside it and moves in whole; a stale partial from a killed run is replaced."""
+    stale: Path = tmp_path / "raw" / f".{KEY}.partial" / KEY
+    stale.mkdir(parents=True)
+    (stale / "hoi_metadata.yaml").write_text("half")
+    root: Path = downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"whole", f"{KEY}/videos/a.mp4": b"v"})
+    assert (root / KEY / "hoi_metadata.yaml").read_bytes() == b"whole" and (root / KEY / "videos" / "a.mp4").is_file()
+    assert sorted(path.name for path in root.iterdir()) == [KEY]
+
+
+def test_download_refuses_members_outside_the_episode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a tar that writes beside its own episode directory (another episode's files, or the raw root itself)."""
+    with pytest.raises(ValueError, match="members outside"):
+        downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"x", "other/file": b"y"})
+    assert not (tmp_path / "raw" / KEY).exists()
