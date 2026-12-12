@@ -169,7 +169,7 @@ def floor_inputs(base: Path) -> tuple[tuple[float, float, float, float], Float64
         # log_camera_node logs cam_from_world (ChildFromParent); Rerun stores mat3x3 column-major.
         cam_R_world: Float64[ndarray, "3 3"] = static(schema.cam_path(rig, 0), "Transform3D:mat3x3").reshape(3, 3).T
         cam_t_world: Float64[ndarray, "3"] = static(schema.cam_path(rig, 0), "Transform3D:translation")
-        centres.append(Extrinsics(cam_R_world=cam_R_world, cam_t_world=cam_t_world).world_t_cam)
+        centres.append(-cam_R_world.T @ cam_t_world)  # the camera centre in the world
     return (a, b, c, d), np.stack(centres)
 
 

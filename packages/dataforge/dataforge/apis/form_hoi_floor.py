@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from dataforge import paths
-from dataforge.datasets.base import select_recordings
-from dataforge.datasets.form_hoi import DATASET, FormHoiConfig, FormHoiDataset
+from dataforge.datasets.base import DataforgeDataset, select_recordings
+from dataforge.datasets.form_hoi import DATASET, FormHoiConfig
 from dataforge.datasets.form_hoi_layers import FLOOR_LAYER, write_floor
 from dataforge.identity import SequenceIdentity
 
@@ -27,7 +27,7 @@ class Config:
 
 def main(config: Config) -> None:
     """One floor file per base layer, beside the segment's other layers."""
-    dataset: FormHoiDataset = config.dataset.setup()
+    dataset: DataforgeDataset = config.dataset.setup()
     root: Path = paths.output_root()
     bases: list[Path] = select_recordings(paths.layer_files(root / paths.BASE_LAYER, DATASET), DATASET, config.dataset.sequences)
     for base in bases:
