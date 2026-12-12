@@ -331,6 +331,12 @@ def raw_asset(what: str, path: Path) -> Path:
     return path
 
 
+FORM_HOI_PROBE: Path = Path(
+    os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
+)
+"""An extracted FORM-HOI episode (the smallest smoke sequence) for the form-hoi integration tests."""
+
+
 INSV_CLIP: str = "VID_20261116_125200_00_003.insv"
 """The Insta360 X4 Air clip the Insta360 tests open (2.3 GB, 2026-11-16, 7724 framesets)."""
 

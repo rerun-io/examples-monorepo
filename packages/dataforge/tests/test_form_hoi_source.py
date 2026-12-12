@@ -172,4 +172,4 @@ def test_every_episode_property_reads(tmp_path: Path) -> None:
         )
     for camera in episode.cameras:
         np.testing.assert_allclose(camera.cam_T_world @ camera.world_T_cam, np.eye(4), atol=1e-12)
-        assert camera.name.endswith("_stereo_camera_left") and camera.entity_path == f"/world/rig_{camera.rig:02d}/cam_00/pinhole"
+        assert camera.name.endswith("_stereo_camera_left")

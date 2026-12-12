@@ -16,7 +16,6 @@ from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 from serde import coerce, serde
 
-from dataforge import schema
 from dataforge.clocks import frame_times
 from dataforge.records import decode, decode_values
 
@@ -246,11 +245,6 @@ class FormHoiCamera:
         scaled[:2, 2] = (scaled[:2, 2] + 0.5) / DEPTH_SCALE - 0.5
         return scaled
 
-    @property
-    def entity_path(self) -> str:
-        """The view's pinhole entity, ``/world/rig_NN/cam_00/pinhole``."""
-        return schema.pinhole_path(self.rig, 0)
-
 
 def read_cameras(path: Path) -> tuple[FormHoiCamera, ...]:
     """The four released views of an ``edex`` file, identified by the file's own camera list, never by position.
@@ -324,7 +318,7 @@ class FormHoiEpisode:
     @property
     def times_ns(self) -> Int64[ndarray, "n"]:
         """``video_time`` of each frame index, nanoseconds from the first frame."""
-        return frame_times(np.arange(self.count, dtype=np.int64), FRAME_RATE)
+        return frame_times(self.frame_indices, FRAME_RATE)
 
     def failure_mask(self) -> Bool[ndarray, "n"]:
         """True on frames inside any failure segment."""
