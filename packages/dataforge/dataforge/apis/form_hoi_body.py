@@ -39,6 +39,7 @@ from dataforge.datasets.form_hoi_body import (
     read_mhr_params,
     read_soma_params,
 )
+from dataforge.datasets.form_hoi_depth import iter_depth_pixels
 from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormHoiEpisode, read_episode
 from dataforge.form_hoi_forward import mhr_track, soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
@@ -116,7 +117,7 @@ def measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], ca
     size_wh: tuple[int, int] = (camera.width, camera.height)
     depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
     camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
-    streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), align.depth_codes(episode.depth_video_path(camera.view)), strict=True)
+    streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), iter_depth_pixels(episode.depth_video_path(camera.view)), strict=True)
     for index, (mask, codes) in enumerate(streams):
         if index not in measured:
             continue
