@@ -14,13 +14,16 @@ from huggingface_hub import hf_hub_download
 
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
-from dataforge.datasets.form_hoi_layers import write_base, write_object_mesh, write_object_pose
-from dataforge.datasets.form_hoi_source import FRAME_RATE, SOURCE_REPO, SOURCE_REVISION, VIEWS, FormHoiEpisode, read_episode
+from dataforge.datasets.form_hoi_depth import DEPTH_CAM, DEPTH_LAYER, write_depth_layer
+from dataforge.datasets.form_hoi_layers import GROUND_PATH, write_base, write_object_mesh, write_object_pose
+from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FRAME_RATE, SOURCE_REPO, SOURCE_REVISION, VIEWS, FormHoiEpisode, read_episode
 from dataforge.identity import SequenceIdentity
 
 DATASET: str = "form-hoi"
 MANIFEST: str = "manifest/archives.parquet"
 """One row per sequence: ``sequence_id``, ``archive_path`` (``data/<sequence_id>.tar``), ``archive_size``, ``archive_sha256``."""
+COLOUR_WH: tuple[int, int] = (1536, 1152)
+"""Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
 STAMP_PREFIX: re.Pattern[str] = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_")
@@ -65,7 +68,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     download_selects = True
     """``download()`` fetches only the selected sequences' tars."""
 
-    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER)
+    layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER)
 
     def manifest(self) -> list[RemoteSequence]:
         """The release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``)."""
@@ -97,7 +100,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                     raise ValueError(f"{tar}: members outside {key}/")
                 archive.extractall(root, filter="data")
             tar.unlink()
-            print(f"{DATASET}: extracted {key} ({listed[key].size_bytes / 1e9:.2f} GB)")
+            print(f"{DATASET}: extracted {key} ({self.row_size(listed[key]) / 1e9:.2f} GB)")
 
     def discover(self) -> list[tuple[SequenceIdentity, Path]]:
         root: Path = self.config.root
@@ -119,26 +122,26 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
+            DEPTH_LAYER: lambda recording: print(f"{identity.recording_id}: {write_depth_layer(recording, episode)} depth frames"),
         }
         self.write_layers(identity, targets, pending, writers)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        """``exoego_blueprint``: the world (object, floor, frusta) and the four colour views with the object over them; a
-        depth strip, filled once the depth layer lands; and the quality flags under the views."""
+        """The world (object, floor, frusta, depth clouds off) above a tab row of the four colour views with the object over
+        them and the four depth views; the row gets most of the height, as 4:3 views side by side need it."""
         world: rrb.Spatial3DView = rrb.Spatial3DView(name="World (front camera frame)", origin="/world", contents=world_contents())
-        return blueprints.exoego_blueprint(
-            world,
-            ego_panes=[],
-            exo_panes=[blueprints.camera_view(view, rig, 0, contents=pane_contents(rig)) for rig, view in enumerate(VIEWS)],
-            exo_name="Colour",
-            more_strips=[
-                (
-                    "Depth",
-                    [blueprints.camera_view(f"{view} depth", rig, 0, contents=[f"+ {schema.depth_path(rig, 0)}"]) for rig, view in enumerate(VIEWS)],
-                )
-            ],
-        )
+        colour: list[rrb.Spatial2DView] = [
+            blueprints.camera_view(view, rig, 0, contents=pane_contents(rig), visual_bounds=image_bounds(1)) for rig, view in enumerate(VIEWS)
+        ]
+        depth: list[rrb.Spatial2DView] = [
+            blueprints.camera_view(
+                f"{view} depth", rig, DEPTH_CAM, contents=[f"+ {schema.depth_path(rig, DEPTH_CAM)}"], visual_bounds=image_bounds(DEPTH_SCALE)
+            )
+            for rig, view in enumerate(VIEWS)
+        ]
+        strip: rrb.Tabs = rrb.Tabs(rrb.Horizontal(*colour, name="Colour"), rrb.Horizontal(*depth, name="Depth"), active_tab=0)
+        return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), collapse_panels=True)
 
     def table_blueprint(self) -> rrb.Blueprint:
         """The world without the videos beside the front view."""
@@ -161,13 +164,19 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
 
 def world_contents() -> list[str]:
     """Everything under the world except the depth images, which a 3D view would draw as clouds over the scene."""
-    return ["+ /world/**", *(f"- {schema.depth_path(rig, 0)}" for rig in range(len(VIEWS)))]
+    return ["+ /world/**", *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)))]
 
 
 def pane_contents(rig: int) -> list[str]:
     """One camera's pane: its video and the world's geometry projected into it, without the other cameras or the depth."""
     return [
         "+ /world/**",
-        *(f"- {schema.pinhole_path(other, 0)}/**" for other in range(len(VIEWS)) if other != rig),
-        f"- {schema.depth_path(rig, 0)}",
+        *(f"- {schema.cam_path(other, cam)}/**" for other in range(len(VIEWS)) for cam in (0, DEPTH_CAM) if (other, cam) != (rig, 0)),
+        f"- {GROUND_PATH}",
     ]
+
+
+def image_bounds(scale: int) -> rrb.VisualBounds2D:
+    """The image rectangle of a view at 1/``scale`` of the colour grid, so a pane shows the frame and not what projects off it."""
+    width, height = COLOUR_WH
+    return rrb.VisualBounds2D(x_range=[0.0, width / scale], y_range=[0.0, height / scale])
