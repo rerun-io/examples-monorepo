@@ -26,7 +26,6 @@ from simplecv.run_record import RunStart, start_run, write_run_record
 from dataforge import form_hoi_alignment as align
 from dataforge import paths, writing
 from dataforge.datasets.base import RUN_ENVIRONMENT
-from dataforge.datasets.form_hoi import DATASET
 from dataforge.datasets.form_hoi_body import (
     MHR_LAYER,
     MHR_LOD,
@@ -40,11 +39,12 @@ from dataforge.datasets.form_hoi_body import (
     read_mhr_params,
     read_soma_params,
 )
-from dataforge.datasets.form_hoi_depth import iter_depth_pixels
 from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormHoiEpisode, read_episode
 from dataforge.form_hoi_forward import mhr_track, soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
 
+DATASET: str = "form-hoi"
+"""Dataset name of the recording ids (``form-hoi__<sequence_id>``)."""
 LAYERS: dict[BodyModel, str] = {"soma": SOMA_LAYER, "mhr": MHR_LAYER}
 """Layer of each model."""
 
@@ -116,7 +116,7 @@ def measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], ca
     size_wh: tuple[int, int] = (camera.width, camera.height)
     depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
     camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
-    streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), iter_depth_pixels(episode.depth_video_path(camera.view)), strict=True)
+    streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), align.depth_codes(episode.depth_video_path(camera.view)), strict=True)
     for index, (mask, codes) in enumerate(streams):
         if index not in measured:
             continue

@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import av
 import cv2
 import numpy as np
 import pyarrow as pa
@@ -25,8 +26,6 @@ from jaxtyping import Bool, Float32, Float64, Int32, UInt8, UInt16, UInt32
 from numpy import ndarray
 from rerun.experimental import Hdf5Reader
 from scipy.spatial import KDTree
-
-from dataforge.datasets.form_hoi_depth import INVERSE_DEPTH_SCALE
 
 JOINT_PAIRS: tuple[tuple[str, str], ...] = (
     ("LeftArm", "left_shoulder"),
@@ -174,6 +173,7 @@ def depth_points_world(
     return (camera @ world_T_cam[:3, :3].T + world_T_cam[:3, 3]).astype(np.float32)
 
 
+
 def human_masks(path: Path, size_wh: tuple[int, int]) -> Iterator[Bool[ndarray, "h w"]]:
     """Every frame of a release mask file (``frames``: n x h x w, values 0 or 255) in order, through Rerun's ``Hdf5Reader``."""
     for chunk in Hdf5Reader(path).stream(ignore_datasets=[]):
@@ -184,16 +184,29 @@ def human_masks(path: Path, size_wh: tuple[int, int]) -> Iterator[Bool[ndarray, 
         yield from (pixels.reshape(len(frames), size_wh[1], size_wh[0]) > 0)
 
 
+DEPTH_CODE_SCALE: float = 65535.0
+"""FORM-HOI depth codes are inverse depth: ``depth_m = DEPTH_CODE_SCALE / code - 1``; code 0 is no depth (coordinator, 2026-12-12)."""
 DEPTH_MASK_ERODE_PX: int = 2
 """Human-mask erosion on the depth grid before sampling depth: the stereo depth smears across the silhouette edge, and
 those mixed pixels measure the edge, not the body."""
 
 
+def depth_codes(path: Path) -> Iterator[UInt16[ndarray, "h w"]]:
+    """Every frame of a release depth video (FFV1 gray16le in Matroska) in order.
+
+    Measurement only, through PyAV: Rerun's ``Mp4Reader`` reads MP4 containers only ("ftyp not found" on this Matroska
+    file), and the depth layer is W1's (it carries the converted ``DepthVideoStream``).
+    """
+    with av.open(str(path)) as container:
+        for frame in container.decode(video=0):
+            yield frame.to_ndarray(format="gray16le")
+
+
 def decode_depth_m(codes: UInt16[ndarray, "h w"]) -> Float32[ndarray, "h w"]:
-    """Metric depth of the release's inverse-depth codes (``form_hoi_depth.iter_depth_pixels``); NaN where the code is 0 (no depth)."""
+    """Metric depth of release depth codes; NaN where the code is 0 (no depth)."""
     values: Float32[ndarray, "h w"] = codes.astype(np.float32)
     with np.errstate(divide="ignore"):
-        depth: Float32[ndarray, "h w"] = np.float32(INVERSE_DEPTH_SCALE) / values - np.float32(1.0)
+        depth: Float32[ndarray, "h w"] = np.float32(DEPTH_CODE_SCALE) / values - np.float32(1.0)
     depth[codes == 0] = np.nan
     return depth
 
