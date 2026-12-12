@@ -42,6 +42,63 @@ pub fn make_householder_unchecked<S: Scalar>(column: &[S], axis: &mut [S]) -> (b
     }
 }
 
+/// 8-lane NEON `f32` dot matching `nalgebra::dotx`'s 8-way accumulator order bit-for-bit.
+///
+/// # Safety
+/// `a` and `b` must be valid for reads of `n` contiguous `f32` elements.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn dot8_f32(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32};
+    let mut v0 = vdupq_n_f32(0.0);
+    let mut v1 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        v0 = vaddq_f32(v0, vmulq_f32(vld1q_f32(a.add(i)), vld1q_f32(b.add(i))));
+        v1 = vaddq_f32(
+            v1,
+            vmulq_f32(vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4))),
+        );
+        i += 8;
+    }
+    let s = vaddq_f32(v0, v1);
+    let mut dot = 0.0f32;
+    dot += vgetq_lane_f32(s, 0);
+    dot += vgetq_lane_f32(s, 1);
+    dot += vgetq_lane_f32(s, 2);
+    dot += vgetq_lane_f32(s, 3);
+    while i < n {
+        dot += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    dot
+}
+
+/// 4-lane NEON `f32` axpy (`dst[i] += factor * a[i]`) without FMA so rounding matches scalar.
+///
+/// # Safety
+/// `dst` must be valid for reads and writes, and `a` for reads, of `n` contiguous `f32` elements.
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline(always)]
+pub(crate) unsafe fn axpy4_f32(dst: *mut f32, a: *const f32, factor: f32, n: usize) {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+    let vf = vdupq_n_f32(factor);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        vst1q_f32(
+            dst.add(i),
+            vaddq_f32(vld1q_f32(dst.add(i)), vmulq_f32(vf, vld1q_f32(a.add(i)))),
+        );
+        i += 4;
+    }
+    while i < n {
+        *dst.add(i) += factor * *a.add(i);
+        i += 1;
+    }
+}
+
 /// Reflect a strided column-major submatrix on the left, without allocating.
 ///
 /// # Arguments
@@ -61,14 +118,42 @@ pub fn apply_householder_unchecked<S: Scalar>(
     axis: &[S],
     active: bool,
 ) {
-    if active {
-        let axis = DVectorView::from_slice(&axis[..rows], rows);
-        for col in 0..cols {
-            let start = col * stride;
-            let mut column = DVectorViewMut::from_slice(&mut matrix[start..start + rows], rows);
-            let factor = axis.dotc(&column) * S::from_literal(-2.0);
-            column.axpy(factor, &axis, S::one());
+    if !active {
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() && rows >= 8 {
+        assert!(
+            axis.len() >= rows
+                && (cols == 0
+                    || (cols - 1)
+                        .checked_mul(stride)
+                        .and_then(|off| off.checked_add(rows))
+                        .is_some_and(|end| end <= matrix.len())),
+            "insufficient matrix/axis storage"
+        );
+        // SAFETY: TypeId guarantees S == f32; assertion above verifies all slice bounds.
+        unsafe {
+            let mat = matrix.as_mut_ptr().cast::<f32>();
+            let ax = axis.as_ptr().cast::<f32>();
+            for col in 0..cols {
+                let cptr = mat.add(col * stride);
+                let dot = dot8_f32(ax, cptr, rows);
+                if dot == 0.0f32 {
+                    continue;
+                }
+                axpy4_f32(cptr, ax, dot * -2.0f32, rows);
+            }
+            return;
         }
+    }
+    let axis = DVectorView::from_slice(&axis[..rows], rows);
+    for col in 0..cols {
+        let start = col * stride;
+        let mut column = DVectorViewMut::from_slice(&mut matrix[start..start + rows], rows);
+        let factor = axis.dotc(&column) * S::from_literal(-2.0);
+        column.axpy(factor, &axis, S::one());
     }
 }
 

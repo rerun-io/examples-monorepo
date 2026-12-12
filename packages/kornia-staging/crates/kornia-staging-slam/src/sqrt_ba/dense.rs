@@ -2,6 +2,7 @@
 use super::{LandmarkQr, SqrtBaError};
 use kornia_staging_algebra::Scalar;
 use nalgebra::{DMatrix, DVector};
+use rayon::prelude::*;
 const LANES: usize = 8;
 /// Borrowed numerical Q₂ rows; no landmark identity or state is retained.
 #[derive(Clone, Copy, Debug)]
@@ -46,31 +47,60 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         self.qr.rows() - 3
     }
     /// Copy Q₂ rows into a dynamic matrix and residual vector.
-    /// Caller guarantees room for `start + self.rows()` and all pose columns.
+    ///
+    /// Caller guarantees room for `start + self.rows()` and all pose columns, and when
+    /// `!self.qr.used_full_width()` that inactive pose columns in rows `start..start + self.rows()`
+    /// are already zeroed.
     pub fn write_stacked_unchecked(
         &self,
         output: &mut DMatrix<S>,
         residual: &mut DVector<S>,
         start: usize,
     ) {
-        for r in 0..self.rows() {
-            residual[start + r] = self.storage[3 + r + self.qr.residual_column() * self.qr.rows()];
+        let rows = self.rows();
+        let stride = self.qr.rows();
+        let res_col = self.qr.residual_column();
+        residual.as_mut_slice()[start..start + rows]
+            .copy_from_slice(&self.storage[3 + res_col * stride..3 + rows + res_col * stride]);
+        let out_rows = output.nrows();
+        let out_slice = output.as_mut_slice();
+        if !self.qr.used_full_width() {
+            for &k in self.qr.active_columns() {
+                out_slice[k * out_rows + start..k * out_rows + start + rows]
+                    .copy_from_slice(&self.storage[3 + k * stride..3 + rows + k * stride]);
+            }
+        } else {
             for k in 0..self.qr.pose_columns() {
-                output[(start + r, k)] = self.storage[3 + r + k * self.qr.rows()];
+                out_slice[k * out_rows + start..k * out_rows + start + rows]
+                    .copy_from_slice(&self.storage[3 + k * stride..3 + rows + k * stride]);
             }
         }
     }
     /// Whether sparse symmetric scatter preserves every Q₂ coefficient, including NaNs and signed zero.
+    ///
+    /// When `!self.qr.used_full_width()`, relies on the `LandmarkQr::eliminate_householder_unchecked`
+    /// precondition that inactive columns started zeroed and were never written.
     pub fn active_writeback_is_exact(&self) -> bool {
         let rows: usize = self.qr.rows() - 3;
+        let stride = self.qr.rows();
+        if !self.qr.used_full_width() {
+            // Finite-axis Householder QR never writes inactive columns, so only active + residual need finiteness checks.
+            for &column in self.qr.active_columns() {
+                let col_slice = &self.storage[3 + column * stride..3 + rows + column * stride];
+                if !col_slice.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
+            }
+            let res_col = self.qr.residual_column();
+            return self.storage[3 + res_col * stride..3 + rows + res_col * stride]
+                .iter()
+                .all(|v| v.is_finite());
+        }
         let mut active = self.qr.active_columns().iter().copied().peekable();
         for column in 0..self.qr.pose_columns() {
             if active.next_if_eq(&column).is_some() {
                 for r in 0..rows {
-                    if !self.storage[3 + r + column * self.qr.rows()]
-                        .to_f64()
-                        .is_finite()
-                    {
+                    if !self.storage[3 + r + column * stride].is_finite() {
                         return false;
                     }
                 }
@@ -78,7 +108,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
                 // `-0.0 == 0.0`, which is what this wants: either zero makes
                 // every product `±0.0`.
                 for r in 0..rows {
-                    if self.storage[3 + r + column * self.qr.rows()] != S::zero() {
+                    if self.storage[3 + r + column * stride] != S::zero() {
                         return false;
                     }
                 }
@@ -86,9 +116,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         }
         // The residual column, the other factor of `b`.
         (0..rows).all(|r| {
-            self.storage[3 + r + self.qr.residual_column() * self.qr.rows()]
-                .to_f64()
-                .is_finite()
+            self.storage[3 + r + self.qr.residual_column() * stride].is_finite()
         })
     }
 
@@ -145,18 +173,191 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
         }
     }
 }
+#[derive(Debug, Clone)]
+struct ChunkScratch<S: Scalar> {
+    rows: Vec<S>,
+    exact_flags: Vec<bool>,
+    vals: Vec<S>,
+}
+
+impl<S: Scalar> Default for ChunkScratch<S> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            exact_flags: Vec::new(),
+            vals: Vec::new(),
+        }
+    }
+}
+
 /// Reusable row-transpose scratch. Output buffers remain owned by the caller.
 #[derive(Debug, Clone)]
 pub struct DenseHbWorkspace<S: Scalar> {
     rows: Vec<S>,
+    chunks: Vec<ChunkScratch<S>>,
 }
 impl<S: Scalar> Default for DenseHbWorkspace<S> {
     fn default() -> Self {
-        Self { rows: Vec::new() }
+        Self {
+            rows: Vec::new(),
+            chunks: Vec::new(),
+        }
     }
 }
+/// Mirror lower-triangle entries (`col < row`, stored at `col * n + row`) into the upper triangle.
+#[inline]
+fn mirror_lower_to_upper<S: Copy>(h: &mut [S], n: usize) {
+    for col in 0..n {
+        for row in (col + 1)..n {
+            h[row * n + col] = h[col * n + row];
+        }
+    }
+}
+
 impl<S: Scalar> DenseHbWorkspace<S> {
+    /// Accumulate a slice of dense blocks into `h` and `b`, optionally parallelizing across `pool`.
+    /// Contracts each block's Q2^T Q2 products in parallel chunks and scatters into `h`/`b` in
+    /// exact input block order so results are bit-for-bit identical to serial `reduce_into`
+    /// regardless of thread count.
+    pub fn reduce_blocks_into(
+        &mut self,
+        blocks: &[DenseBlock<'_, S>],
+        h: &mut DMatrix<S>,
+        b: &mut DVector<S>,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(), SqrtBaError> {
+        let n = b.len();
+        if h.shape() != (n, n) {
+            return Err(SqrtBaError::Shape);
+        }
+        let Some(tp) = pool.filter(|tp| blocks.len() >= 32 && tp.current_num_threads() > 1) else {
+            return self.reduce_into(blocks.iter().copied(), h, b);
+        };
+        for block in blocks {
+            if block.qr.pose_columns() > n {
+                return Err(SqrtBaError::SystemSize {
+                    expected: block.qr.pose_columns(),
+                    found: n,
+                });
+            }
+        }
+        let num_chunks = tp.current_num_threads().min(8);
+        let chunk_size = blocks.len().div_ceil(num_chunks);
+        let actual_chunks = blocks.len().div_ceil(chunk_size);
+        if self.chunks.len() < actual_chunks {
+            self.chunks.resize_with(actual_chunks, ChunkScratch::default);
+        }
+        // Parallel phase: chunk scratch is reused across LM iterations and frames.
+        let active_chunks = &mut self.chunks[..actual_chunks];
+        tp.install(|| {
+            blocks
+                .par_chunks(chunk_size)
+                .zip(active_chunks.par_iter_mut())
+                .for_each(|(chunk, scratch)| {
+                    scratch.exact_flags.clear();
+                    scratch.vals.clear();
+                    for block in chunk {
+                        if !block.active_writeback_is_exact() {
+                            scratch.exact_flags.push(false);
+                            continue;
+                        }
+                        scratch.exact_flags.push(true);
+                        let columns = block.qr.active_columns();
+                        let live = columns.len();
+                        scratch.vals.reserve(live * (live + 3) / 2);
+                        let stride = block.fill_rows(columns.iter().copied(), &mut scratch.rows);
+                        let mut slot = 0usize;
+                        while slot + 4 <= live {
+                            let len0 = live + 1 - slot;
+                            let len1 = len0 - 1;
+                            let len2 = len0 - 2;
+                            let len3 = len0 - 3;
+                            let base = scratch.vals.len();
+                            scratch.vals.resize(base + len0 + len1 + len2 + len3, S::zero());
+                            let offs = [
+                                base,
+                                base + len0,
+                                base + len0 + len1,
+                                base + len0 + len1 + len2,
+                            ];
+                            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
+                                let partials = contract_rows_4(&scratch.rows, stride, slot, lo);
+                                let end = (live + 1 - lo).min(LANES);
+                                for k in 0..4 {
+                                    let sk = slot + k;
+                                    let start = sk.saturating_sub(lo);
+                                    if start < end {
+                                        let dst_off = offs[k] + (lo + start) - sk;
+                                        scratch.vals[dst_off..dst_off + (end - start)]
+                                            .copy_from_slice(&partials[k][start..end]);
+                                    }
+                                }
+                            }
+                            slot += 4;
+                        }
+                        while slot < live {
+                            for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
+                                let partial = contract_rows(&scratch.rows, stride, slot, lo);
+                                let start = slot.saturating_sub(lo);
+                                let end = (live + 1 - lo).min(LANES);
+                                if start < end {
+                                    scratch.vals.extend_from_slice(&partial[start..end]);
+                                }
+                            }
+                            slot += 1;
+                        }
+                    }
+                });
+        });
+        // Serial ordered scatter: exact bit-for-bit accumulation order as `reduce_into`.
+        h.fill(S::zero());
+        b.fill(S::zero());
+        let mut any_full = false;
+        let mut block_idx = 0usize;
+        let mut fallback_ws = DenseHbWorkspace::<S>::default();
+        for scratch in &self.chunks[..actual_chunks] {
+            let mut cursor = 0usize;
+            for &is_exact in &scratch.exact_flags {
+                let block = blocks[block_idx];
+                block_idx += 1;
+                if !is_exact {
+                    if !any_full {
+                        mirror_lower_to_upper(h.as_mut_slice(), n);
+                        any_full = true;
+                    }
+                    block.add_full_unchecked(h, b, &mut fallback_ws);
+                    continue;
+                }
+                let columns = block.qr.active_columns();
+                let live = columns.len();
+                let h_slice = h.as_mut_slice();
+                let b_slice = b.as_mut_slice();
+                // Accumulate lower triangle (`col = i`, `row = column >= i`) so consecutive
+                // 6-DOF pose columns write contiguously within column `i` in L1 cache.
+                for (slot, &i) in columns.iter().enumerate() {
+                    let count = live - slot;
+                    let row_vals = &scratch.vals[cursor..cursor + count];
+                    cursor += count;
+                    let col_base = i * n;
+                    for (&column, &value) in columns[slot..live].iter().zip(row_vals) {
+                        h_slice[col_base + column] += value;
+                        if any_full && column != i {
+                            h_slice[column * n + i] += value;
+                        }
+                    }
+                    b_slice[i] += scratch.vals[cursor];
+                    cursor += 1;
+                }
+            }
+        }
+        if !any_full {
+            mirror_lower_to_upper(h.as_mut_slice(), n);
+        }
+        Ok(())
+    }
+
     /// Reset the square output to positive zero, then fold blocks in iterator order.
+    ///
     /// # Errors
     /// Rejects wrong output lengths or a block wider than the output. Earlier blocks
     /// may already have been accumulated when a later block has the wrong width.
@@ -181,6 +382,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         }
         h.fill(S::zero());
         b.fill(S::zero());
+        let mut any_full = false;
         for block in blocks {
             if block.qr.pose_columns() > n {
                 return Err(SqrtBaError::SystemSize {
@@ -189,13 +391,20 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                 });
             }
             if !block.active_writeback_is_exact() {
+                if !any_full {
+                    mirror_lower_to_upper(h.as_mut_slice(), n);
+                    any_full = true;
+                }
                 block.add_full_unchecked(h, b, self);
                 continue;
             }
             let columns = block.qr.active_columns();
             let live = columns.len();
             let stride = block.fill_rows(columns.iter().copied(), &mut self.rows);
+            let h_slice = h.as_mut_slice();
+            let b_slice = b.as_mut_slice();
             for (slot, &i) in columns.iter().enumerate() {
+                let col_base = i * n;
                 for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
                     let partial = contract_rows(&self.rows, stride, slot, lo);
                     for (offset, value) in partial.into_iter().enumerate() {
@@ -205,24 +414,126 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                         }
                         if j < live {
                             let column = columns[j];
-                            h[(i, column)] += value;
-                            if j != slot {
-                                h[(column, i)] += value;
+                            h_slice[col_base + column] += value;
+                            if any_full && j != slot {
+                                h_slice[column * n + i] += value;
                             }
                         } else if j == live {
-                            b[i] += value;
+                            b_slice[i] += value;
                         }
                     }
                 }
             }
         }
+        if !any_full {
+            mirror_lower_to_upper(h.as_mut_slice(), n);
+        }
         Ok(())
     }
+}
+
+/// Contract four consecutive slots against the same 8-lane row slice in one pass
+/// (4x fewer L1 loads of `rows`, bit-exact row fold order).
+#[inline]
+fn contract_rows_4<S: Scalar>(
+    rows: &[S],
+    stride: usize,
+    slot: usize,
+    lo: usize,
+) -> [[S; LANES]; 4] {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId check guarantees S == f32; chunks_exact(stride), slot + 4 <= stride, and lo + 8 <= stride hold.
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let rows_f32 =
+                std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
+            let mut a00 = vdupq_n_f32(0.0);
+            let mut a01 = vdupq_n_f32(0.0);
+            let mut a10 = vdupq_n_f32(0.0);
+            let mut a11 = vdupq_n_f32(0.0);
+            let mut a20 = vdupq_n_f32(0.0);
+            let mut a21 = vdupq_n_f32(0.0);
+            let mut a30 = vdupq_n_f32(0.0);
+            let mut a31 = vdupq_n_f32(0.0);
+            for row in rows_f32.chunks_exact(stride) {
+                let f0 = vdupq_n_f32(*row.get_unchecked(slot));
+                let f1 = vdupq_n_f32(*row.get_unchecked(slot + 1));
+                let f2 = vdupq_n_f32(*row.get_unchecked(slot + 2));
+                let f3 = vdupq_n_f32(*row.get_unchecked(slot + 3));
+                let ptr = row.as_ptr().add(lo);
+                let v0 = vld1q_f32(ptr);
+                let v1 = vld1q_f32(ptr.add(4));
+                a00 = vaddq_f32(a00, vmulq_f32(f0, v0));
+                a01 = vaddq_f32(a01, vmulq_f32(f0, v1));
+                a10 = vaddq_f32(a10, vmulq_f32(f1, v0));
+                a11 = vaddq_f32(a11, vmulq_f32(f1, v1));
+                a20 = vaddq_f32(a20, vmulq_f32(f2, v0));
+                a21 = vaddq_f32(a21, vmulq_f32(f2, v1));
+                a30 = vaddq_f32(a30, vmulq_f32(f3, v0));
+                a31 = vaddq_f32(a31, vmulq_f32(f3, v1));
+            }
+            let mut out = [[0.0f32; LANES]; 4];
+            vst1q_f32(out[0].as_mut_ptr(), a00);
+            vst1q_f32(out[0].as_mut_ptr().add(4), a01);
+            vst1q_f32(out[1].as_mut_ptr(), a10);
+            vst1q_f32(out[1].as_mut_ptr().add(4), a11);
+            vst1q_f32(out[2].as_mut_ptr(), a20);
+            vst1q_f32(out[2].as_mut_ptr().add(4), a21);
+            vst1q_f32(out[3].as_mut_ptr(), a30);
+            vst1q_f32(out[3].as_mut_ptr().add(4), a31);
+            return std::mem::transmute_copy(&out);
+        }
+    }
+    let mut partial = [[S::zero(); LANES]; 4];
+    for row in rows.chunks_exact(stride) {
+        let f0 = row[slot];
+        let f1 = row[slot + 1];
+        let f2 = row[slot + 2];
+        let f3 = row[slot + 3];
+        let vals = &row[lo..lo + LANES];
+        for (sum, &value) in partial[0].iter_mut().zip(vals) {
+            *sum += f0 * value;
+        }
+        for (sum, &value) in partial[1].iter_mut().zip(vals) {
+            *sum += f1 * value;
+        }
+        for (sum, &value) in partial[2].iter_mut().zip(vals) {
+            *sum += f2 * value;
+        }
+        for (sum, &value) in partial[3].iter_mut().zip(vals) {
+            *sum += f3 * value;
+        }
+    }
+    partial
 }
 
 /// Each lane folds rows in input order, starting from positive zero.
 #[inline]
 fn contract_rows<S: Scalar>(rows: &[S], stride: usize, slot: usize, lo: usize) -> [S; LANES] {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId check guarantees S == f32; chunks_exact(stride) and lo + 8 <= stride hold.
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
+            let rows_f32 =
+                std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            for row in rows_f32.chunks_exact(stride) {
+                let factor = vdupq_n_f32(*row.get_unchecked(slot));
+                let ptr = row.as_ptr().add(lo);
+                acc0 = vaddq_f32(acc0, vmulq_f32(factor, vld1q_f32(ptr)));
+                acc1 = vaddq_f32(acc1, vmulq_f32(factor, vld1q_f32(ptr.add(4))));
+            }
+            let mut out = [0.0f32; LANES];
+            vst1q_f32(out.as_mut_ptr(), acc0);
+            vst1q_f32(out.as_mut_ptr().add(4), acc1);
+            return std::mem::transmute_copy(&out);
+        }
+    }
     let mut partial = [S::zero(); LANES];
     for row in rows.chunks_exact(stride) {
         let factor = row[slot];
@@ -299,6 +610,47 @@ mod tests {
             compare::<f64>(false, width);
             compare::<f32>(true, width);
             compare::<f64>(true, width);
+        }
+    }
+    #[test]
+    fn reduce_blocks_into_matches_serial_bit_exact() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let width = 36usize;
+        let mut qrs = Vec::new();
+        let mut datas = Vec::new();
+        for idx in 0..48usize {
+            let active: Vec<usize> = (0..12).map(|k| (idx * 3 + k) % 30).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            let qr = LandmarkQr::<f32>::new(3 + (idx % 3), width, active.clone()).unwrap();
+            let mut data = vec![0.0f32; qr.rows() * qr.columns()];
+            for r in 3..qr.rows() {
+                for &col in active.iter().chain(&[qr.residual_column()]) {
+                    let seed = ((idx * 31 + r * 17 + col * 13) % 97) as f32;
+                    data[r + col * qr.rows()] = (seed - 48.0) * 0.05;
+                }
+            }
+            qrs.push(qr);
+            datas.push(data);
+        }
+        let blocks: Vec<_> = qrs
+            .iter()
+            .zip(&datas)
+            .map(|(qr, data)| DenseBlock::new(qr, data))
+            .collect();
+        let mut ser_h = DMatrix::zeros(width, width);
+        let mut ser_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_into(blocks.iter().copied(), &mut ser_h, &mut ser_b)
+            .unwrap();
+        let mut par_h = DMatrix::zeros(width, width);
+        let mut par_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_blocks_into(&blocks, &mut par_h, &mut par_b, Some(&pool))
+            .unwrap();
+        for (a, b) in par_h.iter().chain(&par_b).zip(ser_h.iter().chain(&ser_b)) {
+            assert_eq!(a.to_bits(), b.to_bits());
         }
     }
 }

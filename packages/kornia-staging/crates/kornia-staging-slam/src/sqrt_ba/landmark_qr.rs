@@ -249,29 +249,24 @@ impl<S: Scalar> LandmarkQr<S> {
         // `num_rows - 3` — so there is nothing to undo.
 
         // `QJinc = storage.topLeftCorner(num_rows - 3, padding_idx) * pose_inc`
-        // then `QJinc.head<3>() += Q1Jl * inc` with `Q1Jl`
-        // re-read from the now-undamped storage.
+        // then `QJinc.head<3>() += Q1Jl * inc`, folded directly into `diff` without heap allocation.
         let q2_rows: usize = self.num_rows - 3;
-        let mut qjinc: nalgebra::DVector<S> = nalgebra::DVector::zeros(q2_rows);
-        for r in 0..q2_rows {
-            let mut acc: S = S::zero();
-            for k in self.back_substitution_columns(pose_inc_is_finite) {
-                acc += storage[(r, k)] * pose_inc[k];
-            }
-            qjinc[r] = acc;
-        }
-        for r in 0..3.min(q2_rows) {
-            let mut acc: S = S::zero();
-            for k in r..3 {
-                acc += storage[(r, self.lm_idx + k)] * inc[k];
-            }
-            qjinc[r] += acc;
-        }
-
-        // `diff = QJinc^T * (0.5 * QJinc + Qr)`.
+        let half = S::from_literal(0.5);
         let mut diff: S = S::zero();
         for r in 0..q2_rows {
-            diff += qjinc[r] * (S::from_literal(0.5) * qjinc[r] + storage[(r, self.res_idx)]);
+            let mut qj: S = S::zero();
+            for k in self.back_substitution_columns(pose_inc_is_finite) {
+                qj += storage[(r, k)] * pose_inc[k];
+            }
+            if r < 3 {
+                // Separate accumulator keeps addition order bit-exact with `qjinc[r] += (Q1Jl * inc)[r]`.
+                let mut lm = S::zero();
+                for k in r..3 {
+                    lm += storage[(r, self.lm_idx + k)] * inc[k];
+                }
+                qj += lm;
+            }
+            diff += qj * (half * qj + storage[(r, self.res_idx)]);
         }
         if !inc.iter().all(|v| v.is_finite()) || !diff.is_finite() {
             return BackSubstitution::NonFinite;
