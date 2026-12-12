@@ -251,7 +251,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         identity: SequenceIdentity,
         targets: Mapping[str, Path],
         pending: Sequence[str],
-        writers: Mapping[str, Callable[[rr.RecordingStream], None]],
+        writers: Mapping[str, Callable[[rr.RecordingStream], object]],
         *,
         together: Callable[[dict[str, rr.RecordingStream]], None] | None = None,
         base_blueprint: rrb.Blueprint | None = None,

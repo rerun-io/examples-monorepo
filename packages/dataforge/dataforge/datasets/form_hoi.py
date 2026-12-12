@@ -143,12 +143,12 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         with self.timer.stage("fetch"):
             episode: FormHoiEpisode = read_episode(source)
         self.timer.capture_s = episode.count / FRAME_RATE
-        writers: dict[str, Callable[[rr.RecordingStream], None]] = {
+        writers: dict[str, Callable[[rr.RecordingStream], object]] = {
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
-            MASKS_LAYER: lambda recording: print(f"{identity.recording_id}: {write_masks_layer(recording, episode)} mask frames"),
-            DEPTH_LAYER: lambda recording: print(f"{identity.recording_id}: {write_depth_layer(recording, episode)} depth frames"),
+            MASKS_LAYER: lambda recording: write_masks_layer(recording, episode),
+            DEPTH_LAYER: lambda recording: write_depth_layer(recording, episode),
             MHR_LAYER: lambda recording: write_body_layer(
                 recording,
                 mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path)),
