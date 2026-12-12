@@ -49,4 +49,5 @@ def test_segmentation_fields_match_the_viewer() -> None:
     viewer = segmentation_descriptors(VIEWER.with_name("segmentation.py").read_text())
     writer = segmentation_descriptors(WRITER.with_name("segmentation_media.py").read_text())
     assert {name: len(fields) for name, fields in viewer.items()} == {"EncodedSegmentationImage": 2, "SegmentationVideoStream": 2}
-    assert writer == viewer
+    assert viewer["SegmentationVideoStream"] == {("codec", "VideoCodecBatch"), ("sample", "VideoSampleBatch")}
+    assert writer == {"EncodedSegmentationImage": viewer["EncodedSegmentationImage"]}

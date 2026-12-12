@@ -48,14 +48,10 @@ as 16-bit PNG (`depth_codes_png`), which the viewer must draw pixel-identical to
 
 ## The archetype
 
-`DepthVideoProperties` defaults to `rr.components.VideoCodec.AV1`. For H.265, set `codec=rr.components.VideoCodec.H265`
-and supply Annex B access units in presentation order without B-frames. Playback requires native FFmpeg.
-`LinearCodes(meter=...)` and `LogCodes(depth_min, depth_max)` reserve zero for missing depth.
-`LeRobotCodes(depth_min, depth_max, shift, use_log)` maps zero to the minimum. Always include `shift`, even
-when zero. Logarithmic and LeRobot mappings use metres for `depth_range`.
-
-For segmentation, `EncodedSegmentationImage` carries individual PNG masks and `SegmentationVideoStream`
-carries lossless AV1 or H.265 class IDs. Both use the annotation context for class colours.
+For H.265, set `codec=rr.components.VideoCodec.H265` and supply Annex B access units without B-frames. Playback requires native FFmpeg.
+`LinearCodes` and `LogCodes` reserve zero for missing depth. `LeRobotCodes` maps zero to the minimum and requires `shift` even when zero.
+Log and LeRobot ranges use metres. For class IDs use `EncodedSegmentationImage` (PNG) or `SegmentationVideoStream` (lossless AV1 or H.265)
+with an annotation context for colours.
 
 `DepthVideoStream` uses built-in component types: `codec` (`VideoCodec`, required, AV1 or H265), `sample`
 (`VideoSample`, one sample per frame), `meter` (`DepthMeter`, defaults to 1000 codes per metre for linear streams), `colormap`
@@ -180,21 +176,16 @@ Decode time per frame, steady state:
 
 Every web run decoded exact codes.
 
-## LeRobot depth
+## 12-bit and log codes (LeRobot depth)
 
-`tools/import_lerobot_depth.py` reads a LeRobot v3 HEVC video and its mapping from `meta/info.json`.
-It re-encodes 12-bit luma losslessly without B-frames. Copy mode requires an initial keyframe and
-at most 1,000 samples per GOP. The importer checks every recovered code and reports a separate
-difference in millimetres across all 4,096 codes. This compares LeRobot float32 arithmetic with a
-Python implementation of the viewer's float64 formula rounded to float32.
-
-The importer includes RGB only for a declared single episode when both first files span the whole
-episode with matching frame rates and presentation timestamps. Otherwise it skips the RGB candidate
-and prints the reason. A short preview alone cannot establish alignment across feature files.
-
-Remaining work
+LeRobot (v0.6.0+) stores depth as lossless 12-bit gray video (`gray12le`, HEVC by default, AV1 optional) with log
+codes: `log(d + 3.5 m)` over 0.01-10 m, parameters in `meta/info.json`. Native import and remaining work:
 
 - [ ] Prove `re_rav1d` decodes 12-bit gray AV1 (profile 2) with exact codes, native and wasm.
+- [x] Read linear and log mappings with `tools/import_lerobot_depth.py --dataset DIR --output depth.rrd`. Add `--reference` for F32 metres.
+      Lossless HEVC re-encoding removes B-frames. Copy mode requires a keyframe first and GOPs of at most 1,000 samples.
+      The importer verifies every code and reports float32 versus float64 error over all 4,096 codes. RGB requires both first files
+      to cover one declared episode with matching rates and presentation times. Exact HEVC playback is native only.
 - [ ] Measure 10-bit linear, 12-bit linear and 12-bit log on the same frames (size, error in mm, decode time; native
       and iPad), then choose the default for our own encodes. `encode.py` already uses libaom, which writes 12-bit.
 

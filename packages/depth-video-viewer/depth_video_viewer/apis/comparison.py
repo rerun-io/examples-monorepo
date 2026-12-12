@@ -26,7 +26,7 @@ from jaxtyping import Int64, UInt16
 from numpy import ndarray
 from PIL import Image
 
-from depth_video_viewer.encode import LinearCodes, decode_av1, encode_av1, to_codes
+from depth_video_viewer.encode import LinearCodes, decode_av1, encode_av1, require, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 RAW = "depth_raw_mm"
@@ -77,12 +77,10 @@ def read_depth_pngs(chunks: list[rrc.Chunk], entity: str, timeline: str) -> tupl
         batch = chunk.to_record_batch()
         if blob_column not in batch.schema.names:
             continue
-        column = batch.column(blob_column)
-        if not (column.value_lengths().to_numpy(zero_copy_only=False) == 1).all():
-            raise ValueError(f"{entity}: every row must hold one blob (a clear or a multi-blob row would misalign the frames)")
+        require((batch.column(blob_column).value_lengths().to_numpy(zero_copy_only=False) == 1).all(), f"{entity}: every row must hold one blob")
         times += batch.column(timeline).cast("int64").to_pylist()
         # list<blob> with one blob per row; slice the bytes by their offsets instead of making a Python int per byte.
-        rows = column.flatten()
+        rows = batch.column(blob_column).flatten()
         data = rows.values.to_numpy(zero_copy_only=True)
         offsets = rows.offsets.to_numpy()
         blobs += [data[start:end].tobytes() for start, end in zip(offsets[:-1], offsets[1:], strict=True)]
@@ -114,8 +112,7 @@ def png_u16(codes: UInt16[ndarray, "h w"]) -> bytes:
 def main(config: Config) -> None:
     chunks = list(rrc.RrdReader(config.source).store().stream())
     times, pngs = read_depth_pngs(chunks, config.depth_entity, config.timeline)
-    if config.frames is not None and config.frames < 1:
-        raise ValueError(f"frames must be positive, got {config.frames}")
+    require(config.frames is None or config.frames >= 1, f"frames must be positive, got {config.frames}")
     if config.frames is not None and config.frames < len(times):
         # Through the last kept time, ties included: the copied source layer ends at the same time.
         kept = int(np.searchsorted(times, times[config.frames - 1], side="right"))
@@ -148,17 +145,18 @@ def main(config: Config) -> None:
     rec.send_chunks(source_chunks(chunks, config.timeline, int(times[-1]) if config.frames is not None else None))
     index = [rr.TimeColumn(config.timeline, duration=times.astype("timedelta64[ns]"))]
     code_range = (0.0, config.range_mm / unit)
-    log_depth_video(f"{pinhole}/{VIDEO}", samples, times, DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, config.point_fill_ratio),
-                    timeline=config.timeline, recording=rec)  # fmt: skip
+    fill, colormap = config.point_fill_ratio, rr.components.Colormap.Turbo
+    props: DepthVideoProperties = DepthVideoProperties(LinearCodes(meter), colormap, code_range, fill)
+    log_depth_video(f"{pinhole}/{VIDEO}", samples, times, props, timeline=config.timeline, recording=rec)
     rr.log(f"{pinhole}/{CODES_PNG}", rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",
-                                                                      point_fill_ratio=config.point_fill_ratio), static=True, recording=rec)  # fmt: skip
+                                                                      point_fill_ratio=fill), static=True, recording=rec)  # fmt: skip
     rr.send_columns(f"{pinhole}/{CODES_PNG}", indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(c) for c in codes]), recording=rec)
     u16 = rr.components.ImageFormat(width=w, height=h, channel_datatype="U16")
     rr.log(f"{pinhole}/{RAW}", rr.DepthImage.from_fields(format=u16, meter=1000.0, depth_range=(0.0, config.range_mm), colormap="turbo",
-                                                                point_fill_ratio=config.point_fill_ratio), static=True, recording=rec)  # fmt: skip
+                                                                point_fill_ratio=fill), static=True, recording=rec)  # fmt: skip
     rr.send_columns(f"{pinhole}/{RAW}", indexes=index, columns=rr.DepthImage.columns(buffer=[d.tobytes() for d in depth_mm]), recording=rec)
     # The published millimetre layer gets the same style, so every depth entity compares 1:1.
-    rr.log(config.depth_entity, rr.EncodedDepthImage.from_fields(depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=config.point_fill_ratio),
+    rr.log(config.depth_entity, rr.EncodedDepthImage.from_fields(depth_range=(0.0, config.range_mm), colormap="turbo", point_fill_ratio=fill),
            static=True, recording=rec)  # fmt: skip
 
     f32 = rr.components.ImageFormat(width=w, height=h, channel_datatype="F32")
