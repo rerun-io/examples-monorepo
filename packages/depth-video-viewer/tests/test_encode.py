@@ -34,9 +34,9 @@ def test_ivf_split_reads_the_committed_libaom_fixture() -> None:
     assert np.array_equal(decode_av1(samples, 16, 32), ramp(24, 16, 32))
 
 
-@pytest.mark.parametrize("cut", [10, 33, -1])
+@pytest.mark.parametrize("cut", [10, 33, -1, -16])
 def test_truncated_or_foreign_ivf_is_rejected(cut: int) -> None:
-    """Reading past a truncated header or accepting VP9 would feed garbage to rav1d."""
+    """Accepting a missing final frame, truncated header or VP9 would feed garbage to rav1d."""
     ivf = join_ivf([b"abc", b"defg"], 8, 8)
     with pytest.raises(ValueError, match="IVF"):
         split_ivf(ivf[:cut])
@@ -110,3 +110,11 @@ def test_single_thread_capture_can_select_lossless_or_lossy() -> None:
     lossy: UInt16[np.ndarray, "n h w"] = decode_av1(encode_av1(codes, threads=1, crf=42), 32, 64)
     np.testing.assert_array_equal(exact, codes)
     assert lossy.shape == codes.shape and np.any(lossy != codes)
+
+
+@pytest.mark.parametrize(("version", "size"), [(1, 32), (0, 31), (0, 65535)])
+def test_invalid_ivf_header(version: int, size: int) -> None:
+    """An invalid header offset can skip all frames and return an empty stream."""
+    ivf: bytes = join_ivf([b"a"], 8, 8)
+    with pytest.raises(ValueError, match="IVF"):
+        split_ivf(ivf[:4] + version.to_bytes(2, "little") + size.to_bytes(2, "little") + ivf[8:])

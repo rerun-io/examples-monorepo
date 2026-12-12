@@ -1,3 +1,6 @@
+import math
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -107,3 +110,20 @@ def test_zero_shift_keeps_lerobot_linear_codes_and_stock_hevc_codec() -> None:
         "DepthVideoStream:depth_max": [10.0],
         "DepthVideoStream:shift": [0.0],
     }
+
+
+@pytest.mark.parametrize("meter", [0.0, -1.0, math.nan, math.inf])
+def test_invalid_linear_scale(meter: float) -> None:
+    """A zero or nonfinite scale corrupts every decoded depth."""
+    with pytest.raises(ValueError, match="meter"):
+        LinearCodes(meter)
+
+
+@pytest.mark.parametrize("argument", ["500.0", "500", "meter=500.0"])
+def test_legacy_meter_without_beartype(argument: str) -> None:
+    """Test-only type checks hide a positional meter silently falling back to 1000 in production."""
+    script: str = f"from depth_video_viewer.log import DepthVideoProperties; DepthVideoProperties({argument})"
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "TypeError:" in result.stderr
+    assert "meter" in result.stderr

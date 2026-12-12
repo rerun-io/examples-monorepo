@@ -82,3 +82,39 @@ def test_changed_png_class_id_aborts_encoding(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(segmentation_media, "decode_segmentation_png", lambda blob: np.array([[0, 1]], dtype=np.uint8))
     with pytest.raises(RuntimeError, match="class IDs"):
         segmentation_media.encode_segmentation_png(labels)
+
+
+@pytest.mark.parametrize("video", [True, False])
+@pytest.mark.parametrize(("data", "ticks"), [([], [[]]), ([b""], [[0]]), ([b"a"], []), ([b"a"], [[0], [0, 1]])])
+def test_invalid_mask_rows_leave_no_recording(tmp_path: Path, video: bool, data: list[bytes], ticks: list[list[int]]) -> None:
+    """Empty payloads and unmatched clocks must fail before writing even a static codec."""
+    from simplecv.segmentation_media import log_encoded_segmentation_images, log_segmentation_video
+
+    path: Path = tmp_path / "invalid.rrd"
+    indexes: list[rr.TimeColumn] = [rr.TimeColumn(str(i), sequence=values) for i, values in enumerate(ticks)]
+    with rr.RecordingStream("invalid") as rec:
+        rec.save(path)
+        with pytest.raises(ValueError):
+            if video:
+                log_segmentation_video(rec, "/mask", data, indexes=indexes)
+            else:
+                log_encoded_segmentation_images(rec, "/mask", data, indexes=indexes)
+    assert not any(str(chunk.entity_path) == "/mask" for chunk in RrdReader(path).stream())
+
+
+@pytest.mark.parametrize("secondary", [True, False])
+def test_every_video_clock_preserves_decode_order(tmp_path: Path, secondary: bool) -> None:
+    """A decreasing secondary clock reorders delta frames even when the primary clock is sorted."""
+    from simplecv.segmentation_media import log_segmentation_video
+
+    path: Path = tmp_path / "order.rrd"
+    indexes: list[rr.TimeColumn] = [
+        rr.TimeColumn("time", duration=[0.0, 1.0, 1.0] if secondary else [0.0, 2.0, 1.0]),
+        rr.TimeColumn("frame", sequence=[0, 2, 1] if secondary else [0, 1, 1]),
+    ]
+    with rr.RecordingStream("order") as rec:
+        rec.save(path)
+        with pytest.raises(ValueError, match="decrease"):
+            log_segmentation_video(rec, "/mask", [b"a", b"b", b"c"], indexes=indexes)
+        log_segmentation_video(rec, "/ties", [b"a", b"b"], indexes=[rr.TimeColumn("frame", sequence=[1, 1])])
+    assert {str(chunk.entity_path) for chunk in RrdReader(path).stream() if str(chunk.entity_path) in ("/mask", "/ties")} == {"/ties"}

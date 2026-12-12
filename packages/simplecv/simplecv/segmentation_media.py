@@ -10,7 +10,7 @@ from typing import Literal
 
 import numpy as np
 import rerun as rr
-from jaxtyping import UInt8
+from jaxtyping import Int64, UInt8
 from numpy import ndarray
 from PIL import Image
 
@@ -55,8 +55,24 @@ def _field(name: str, field: str, batch: rr.ComponentBatchMixin) -> rr.Described
     return batch.described(rr.ComponentDescriptor(f"{name}:{field}", archetype=f"rerun.archetypes.{name}", component_type=batch.component_type()))
 
 
+def _validate_rows(payloads: list[bytes], indexes: list[rr.TimeColumn], *, video: bool) -> None:
+    if not payloads or not all(payloads):
+        raise ValueError("expected at least one mask and no zero-byte payloads")
+    if not indexes:
+        raise ValueError("expected at least one mask timeline")
+    for index in indexes:
+        column = index.as_arrow_array()
+        if len(column) != len(payloads):
+            raise ValueError(f"{index.timeline_name()}: {len(column)} timestamps for {len(payloads)} masks")
+        if video:
+            ticks: Int64[ndarray, "n"] = column.cast("int64").to_numpy()
+            if (ticks[1:] < ticks[:-1]).any():
+                raise ValueError(f"{index.timeline_name()}: timestamps decrease and would change decode order")
+
+
 def log_encoded_segmentation_images(recording: rr.RecordingStream, entity: str, blobs: list[bytes], *, indexes: list[rr.TimeColumn]) -> None:
     """Write one indexed PNG and its MIME type per row of the supplied timelines."""
+    _validate_rows(blobs, indexes, video=False)
     name: str = "EncodedSegmentationImage"
     rr.send_columns(
         entity,
@@ -71,6 +87,7 @@ def log_encoded_segmentation_images(recording: rr.RecordingStream, entity: str, 
 
 def log_segmentation_video(recording: rr.RecordingStream, entity: str, samples: list[bytes], *, indexes: list[rr.TimeColumn]) -> None:
     """Write a lossless AV1 mask stream in decode order with a static codec."""
+    _validate_rows(samples, indexes, video=True)
     name: str = "SegmentationVideoStream"
     recording.log(entity, [_field(name, "codec", rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]))], static=True)
     sample = _field(name, "sample", rr.components.VideoSampleBatch(samples))

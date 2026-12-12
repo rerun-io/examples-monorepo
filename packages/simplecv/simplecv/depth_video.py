@@ -46,6 +46,10 @@ CODE_MAX: int = 1023
 """Largest code: the codes ride in the luma of a 10-bit video."""
 SAMPLE: str = "DepthVideoStream:sample"
 METER: str = "DepthVideoStream:meter"
+CODEC: str = "DepthVideoStream:codec"
+USE_LOG: str = "DepthVideoStream:use_log"
+SHIFT: str = "DepthVideoStream:shift"
+_STATIC_FIELDS: tuple[str, ...] = (METER, CODEC, USE_LOG, SHIFT)
 DEFAULT_METER: float = 1000.0
 """The viewer's ``meter`` when a stream logs none (``archetype.rs`` ``DEFAULT_METER``): one code is one millimetre."""
 DEPTH_QP: int = 16
@@ -219,12 +223,11 @@ def read_catalog_depth_video(segment: DatasetSelection, entity: str, timeline: s
     names: set[str] = set(reader.schema().names)
     if sample_column not in names:
         raise ValueError(f"catalog segment has no depth video samples: {sample_column}")
+    meter: float = next(iter(_static_meters(segment, entity_path).values()), DEFAULT_METER)
     table: pa.Table = reader.select(timeline, sample_column).to_arrow_table()
     table = table.filter(table.column(sample_column).is_valid())
     if not table.num_rows:
-        return DepthVideo(times_ns=np.zeros(0, dtype=np.int64), samples=[], meter=DEFAULT_METER)
-    # One scale policy for every reader: the static meter only, as read_depth_video and read_catalog_depth_meters read it.
-    meter: float = next(iter(_static_meters(segment, entity_path).values()), DEFAULT_METER)
+        return DepthVideo(times_ns=np.zeros(0, dtype=np.int64), samples=[], meter=meter)
     times_ns: Int64[ndarray, "n"] = table.column(timeline).cast(pa.int64()).to_numpy().astype(np.int64)
     samples: list[UInt8[ndarray, "n_bytes"]] = packet_views(table.column(sample_column))
     if (np.diff(times_ns) < 0).any():
@@ -233,18 +236,30 @@ def read_catalog_depth_video(segment: DatasetSelection, entity: str, timeline: s
     return DepthVideo(times_ns=times_ns, samples=samples, meter=meter)
 
 
-def _static_meters(selection: DatasetSelection, entity_path: str) -> dict[str, float]:
-    """The static ``DepthVideoStream:meter`` of each selected segment that logs one on ``entity_path`` (one static-only query)."""
-    meter_column: str = f"{entity_path}:{METER}"
+def _check_linear_av1(field: str, value: int | float | bool, source: str) -> None:
+    if field == SHIFT or (field == USE_LOG and value) or (field == CODEC and value != rr.components.VideoCodec.AV1.value):
+        raise ValueError(f"{source}: {field}={value}, only linear AV1 meter streams are supported")
+
+
+def _static_meters(selection: DatasetSelection, entity_path: str, requested: set[str] | None = None) -> dict[str, float]:
+    """Validate each selected stream and collect its scale in one static-only query."""
     reader = selection.filter_contents([entity_path]).reader(index=None)
-    if meter_column not in set(reader.schema().names):
+    names: set[str] = set(reader.schema().names)
+    columns: dict[str, str] = {field: f"{entity_path}:{field}" for field in _STATIC_FIELDS if f"{entity_path}:{field}" in names}
+    if not columns:
         return {}
-    table: pa.Table = reader.select("rerun_segment_id", meter_column).to_arrow_table()
-    return {
-        str(segment_id): float(values[0])
-        for segment_id, values in zip(table.column("rerun_segment_id").to_pylist(), table.column(meter_column).to_pylist(), strict=True)
-        if values
-    }
+    table: pa.Table = reader.select("rerun_segment_id", *columns.values()).to_arrow_table()
+    meters: dict[str, float] = {}
+    for row in table.to_pylist():
+        segment_id: str = str(row["rerun_segment_id"])
+        if requested is not None and segment_id not in requested:
+            continue
+        for field, column in columns.items():
+            for value in row[column] or ():
+                _check_linear_av1(field, value, f"segment {segment_id} {entity_path}")
+                if field == METER:
+                    meters[segment_id] = float(value)
+    return meters
 
 
 def read_catalog_depth_meters(selection: DatasetSelection, entity: str, segment_ids: Iterable[str]) -> dict[str, float]:
@@ -252,8 +267,9 @@ def read_catalog_depth_meters(selection: DatasetSelection, entity: str, segment_
     (also when nothing on the entity is static), from one static-only query: for readers that decode samples elsewhere
     (the Rerun dataloader) and need only the scale.
     """
-    meters: dict[str, float] = _static_meters(selection, f"/{entity.strip('/')}")
-    return {segment_id: meters.get(segment_id, DEFAULT_METER) for segment_id in segment_ids}
+    ids: list[str] = list(segment_ids)
+    meters: dict[str, float] = _static_meters(selection, f"/{entity.strip('/')}", set(ids))
+    return {segment_id: meters.get(segment_id, DEFAULT_METER) for segment_id in ids}
 
 
 def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> DepthVideo:
@@ -270,11 +286,15 @@ def read_depth_video(path: Path, entity: str, timeline: str = "video_time") -> D
     frames: list[pa.Array | None] = []
     samples: list[UInt8[ndarray, "n_bytes"]] = []
     meter: float = DEFAULT_METER
-    for chunk in RrdReader(path).stream().filter(content=entity_path, components=[SAMPLE, METER]).to_chunks():
+    for chunk in RrdReader(path).stream().filter(content=entity_path, components=[SAMPLE, *_STATIC_FIELDS]).to_chunks():
         batch: pa.RecordBatch = chunk.to_record_batch()
         if chunk.is_static:
-            if METER in batch.schema.names:
-                meter = float(batch.column(METER).flatten()[0].as_py())
+            for field in _STATIC_FIELDS:
+                if field in batch.schema.names:
+                    for value in batch.column(field).flatten().to_pylist():
+                        _check_linear_av1(field, value, f"{path} {entity_path}")
+                        if field == METER:
+                            meter = float(value)
         elif SAMPLE in batch.schema.names and timeline in batch.schema.names:
             times.append(batch.column(timeline))
             frames.append(batch.column("frame_index") if "frame_index" in batch.schema.names else None)

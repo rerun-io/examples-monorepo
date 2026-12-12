@@ -51,6 +51,10 @@ class LinearCodes:
     meter: float
     """Codes per metre; `1000 / unit` for codes in units of `unit` millimetres (`to_codes`)."""
 
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.meter) or self.meter <= 0:
+            raise ValueError(f"meter must be finite and positive, got {self.meter}")
+
 
 @dataclass(frozen=True, slots=True)
 class LogCodes:
@@ -145,9 +149,11 @@ def split_ivf(ivf: bytes) -> list[bytes]:
     """The frames of an AV1 IVF container, in order."""
     if len(ivf) < _IVF_HEADER.size:
         raise ValueError("not an IVF stream: shorter than its header")
-    magic, _, header_size, fourcc, *_ = _IVF_HEADER.unpack_from(ivf)
+    magic, version, header_size, fourcc, *_, num_frames = _IVF_HEADER.unpack_from(ivf)
     if magic != b"DKIF" or fourcc != b"AV01":
         raise ValueError(f"not an AV1 IVF stream: {magic!r} {fourcc!r}")
+    if version != 0 or not _IVF_HEADER.size <= header_size <= len(ivf):
+        raise ValueError(f"invalid IVF version {version} or header size {header_size}")
     pos = header_size
     samples = []
     while pos < len(ivf):
@@ -159,6 +165,9 @@ def split_ivf(ivf: bytes) -> list[bytes]:
             raise ValueError(f"truncated IVF frame at byte {pos}: {size} bytes declared, {len(ivf) - pos} left")
         samples.append(ivf[pos : pos + size])
         pos += size
+    # FFmpeg uses UINT32_MAX for an unknown count on non-seekable pipes.
+    if num_frames not in (0, 0xFFFFFFFF) and len(samples) != num_frames:
+        raise ValueError(f"IVF declares {num_frames} frames, found {len(samples)}")
     return samples
 
 

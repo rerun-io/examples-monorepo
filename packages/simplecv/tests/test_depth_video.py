@@ -1,13 +1,16 @@
 """DepthVideoStream depth read back exactly: the 10-bit codes of the luma plane, as codes or metres."""
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import av
 import numpy as np
+import pyarrow as pa
 import pytest
 import rerun as rr
 from jaxtyping import Float32, Int64, UInt16
 from numpy import ndarray
+from rerun.catalog import DatasetSelection
 
 from simplecv.depth_video import (
     DEFAULT_METER,
@@ -216,3 +219,66 @@ def test_latest_at_fails_when_the_decoder_yields_fewer_frames_than_a_query_needs
 def test_latest_at_refuses_samples_and_times_of_different_lengths() -> None:
     with pytest.raises(ValueError, match="2 samples for 3 timestamps"):
         depth_codes_at([b"a", b"b"], np.array([0, 100, 200], np.int64), np.array([0], np.int64))
+
+
+@pytest.mark.parametrize("field", ["codec", "use_log", "shift"])
+def test_file_refuses_non_linear_av1_streams(tmp_path: Path, field: str) -> None:
+    """Defaulting a log or zero-shift stream to millimetres changes depths, and H265 cannot decode as AV1."""
+    path: Path = tmp_path / "mapped.rrd"
+    components: dict[str, rr.ComponentBatchMixin] = {
+        "codec": rr.components.VideoCodecBatch([rr.components.VideoCodec.H265]),
+        "use_log": rr.components.BoolBatch([True]),
+        "shift": rr.components.ScalarBatch([0.0]),
+    }
+    with rr.RecordingStream("mapped") as rec:
+        rec.save(path)
+        rec.log("/d", [described(components[field], field)], static=True)
+        rec.send_columns(
+            "/d",
+            indexes=[rr.TimeColumn("video_time", sequence=[0])],
+            columns=[described(rr.components.VideoSampleBatch([b"a"]), "sample").partition()],
+        )
+    with pytest.raises(ValueError, match=r"/d.*linear AV1"):
+        read_depth_video(path, "/d")
+
+
+def _catalog_segment(statics: pa.Table) -> DatasetSelection:
+    samples: pa.Table = pa.table({"video_time": [0], "/d:DepthVideoStream:sample": pa.array([[[1]]], type=pa.list_(pa.list_(pa.uint8())))})
+    selection = Mock(spec=DatasetSelection)
+
+    def reader(*, index: str | None) -> Mock:
+        table: pa.Table = statics if index is None else samples
+        result = Mock()
+        result.schema.return_value = table.schema
+        result.select.side_effect = lambda *names: Mock(to_arrow_table=lambda: table.select(names))
+        return result
+
+    selection.filter_contents.return_value.reader.side_effect = reader
+    return selection
+
+
+@pytest.mark.parametrize(("field", "value"), [("codec", rr.components.VideoCodec.H265.value), ("use_log", True), ("shift", 0.0)])
+def test_catalog_refuses_unsupported_depth(field: str, value: int | bool | float) -> None:
+    """Both catalog readers must reject unsupported mappings even when no meter column exists."""
+    segment: DatasetSelection = _catalog_segment(pa.table({"rerun_segment_id": ["bad"], f"/d:DepthVideoStream:{field}": [[value]]}))
+    with pytest.raises(ValueError, match=r"bad.*/d.*linear AV1"):
+        read_catalog_depth_video(segment, "/d")
+    with pytest.raises(ValueError, match=r"bad.*/d.*linear AV1"):
+        read_catalog_depth_meters(segment, "/d", ["bad"])
+
+
+def test_catalog_preserves_legacy_scale() -> None:
+    """Missing meter on a linear stream must still mean millimetres."""
+    segment: DatasetSelection = _catalog_segment(pa.table({"rerun_segment_id": ["old"], "/d:DepthVideoStream:use_log": [[False]]}))
+    assert read_catalog_depth_video(segment, "/d").meter == DEFAULT_METER
+    assert read_catalog_depth_meters(segment, "/d", ["old"]) == {"old": DEFAULT_METER}
+
+
+def test_catalog_checks_only_requested_segments() -> None:
+    """A zero shift on a neighbouring segment must neither poison a linear stream nor escape validation."""
+    selection: DatasetSelection = _catalog_segment(
+        pa.table({"rerun_segment_id": ["linear", "mapped"], "/d:DepthVideoStream:meter": [[500.0], None], "/d:DepthVideoStream:shift": [None, [0.0]]})
+    )
+    assert read_catalog_depth_meters(selection, "/d", ["linear"]) == {"linear": 500.0}
+    with pytest.raises(ValueError, match=r"mapped.*/d.*shift"):
+        read_catalog_depth_meters(selection, "/d", ["linear", "mapped"])

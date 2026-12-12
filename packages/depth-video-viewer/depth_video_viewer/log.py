@@ -54,6 +54,10 @@ class DepthVideoProperties:
     codec: rr.components.VideoCodec = rr.components.VideoCodec.AV1
     """Rerun VideoStream codec. H265 requires a native viewer with FFmpeg."""
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.codes, (LinearCodes, LogCodes, LeRobotCodes)):
+            raise TypeError("codes must be LinearCodes, LogCodes or LeRobotCodes. Use LinearCodes(meter=...) for a linear scale.")
+
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
     """Codec and the depth properties, to log once with `static=True`."""
@@ -73,6 +77,8 @@ def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponent
             ]
             if isinstance(codes, LeRobotCodes):
                 batches.append(_described(rr.components.ScalarBatch([codes.shift]), "shift"))
+        case _:
+            raise TypeError(f"Unsupported depth codes: {type(props.codes).__name__}")
     if props.colormap is not None:
         batches.append(_described(rr.components.ColormapBatch([props.colormap]), "colormap"))
     if props.depth_range is not None:
@@ -104,8 +110,6 @@ def log_depth_video(
         raise ValueError("timestamps decrease: the viewer would decode the samples out of order")
     if any(len(s) == 0 for s in samples):
         raise ValueError("a zero-byte sample: the viewer cannot decode it (an empty batch, not an empty sample, clears)")
-    if isinstance(props.codes, LinearCodes) and not props.codes.meter > 0:
-        raise ValueError(f"meter must be positive, got {props.codes.meter}")
     if props.color_reference is not None and not props.color_reference:
         raise ValueError("color_reference must name an entity (got an empty path)")
     rr.log(entity, static_components(props), static=True, recording=recording)
