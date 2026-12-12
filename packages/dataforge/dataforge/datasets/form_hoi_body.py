@@ -242,19 +242,21 @@ class BodyTrack:
         rows: set[int] = {len(self.vertices), len(self.joints), *(len(values) for values in self.temporal_params.values())}
         if len(rows) != 1:
             raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
-        if int(self.faces.max()) >= self.vertices.shape[1]:
+        if self.faces.size and int(self.faces.max()) >= self.vertices.shape[1]:
             raise ValueError(f"faces index vertex {int(self.faces.max())} of {self.vertices.shape[1]}")
 
 
-def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
-    """The release's MHR body as shipped: its posed mesh, its 70 keypoints (SAM 3D Body's MHR-70) and its parameters."""
-    if len(mesh.vertices) != len(params.model_params):
-        raise ValueError(f"mhr_mesh_mv.pt has {len(mesh.vertices)} frames, mhr_params_mv.pt {len(params.model_params)}")
+def mhr_track(params: MhrParams, mesh: MhrMesh | None) -> BodyTrack:
+    """The release's MHR body as shipped: its posed mesh (``None`` for a parameters-only layer, which then need not read the
+    240 MB ``mhr_mesh_mv.pt``), its 70 keypoints (SAM 3D Body's MHR-70) and its parameters."""
+    frames: int = len(params.model_params)
+    if mesh is not None and len(mesh.vertices) != frames:
+        raise ValueError(f"mhr_mesh_mv.pt has {len(mesh.vertices)} frames, mhr_params_mv.pt {frames}")
     return BodyTrack(
         model="mhr",
         lod=MHR_LOD,
-        faces=mesh.faces.astype(np.uint32),
-        vertices=mesh.vertices,
+        faces=np.zeros((0, 3), dtype=np.uint32) if mesh is None else mesh.faces.astype(np.uint32),
+        vertices=np.zeros((frames, 0, 3), dtype=np.float32) if mesh is None else mesh.vertices,
         joints=params.keypoints,
         joint_names=MHR70_NAMES,
         links=MHR70_LINKS,

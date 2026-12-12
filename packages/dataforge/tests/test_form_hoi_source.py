@@ -2,9 +2,13 @@
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+
+if TYPE_CHECKING:
+    from dataforge.datasets.form_hoi_body import MhrParams
 
 
 def edex(order: list[str]) -> list[object]:
@@ -230,3 +234,41 @@ def test_a_short_layer_is_refused() -> None:
     require_frames(40, 40, "depth")
     with pytest.raises(ValueError, match="wrote 36 depth frames, expected 40"):
         require_frames(36, 40, "depth")
+
+
+def mhr_params(frames: int) -> "MhrParams":
+    """Zero MHR parameters of ``frames`` rows, shaped as the release ships them."""
+    from dataforge.datasets.form_hoi_body import MhrParams
+
+    def rows(*shape: int) -> np.ndarray:
+        return np.zeros((frames, *shape), dtype=np.float32)
+
+    return MhrParams(np.zeros(45, dtype=np.float32), rows(204), rows(70, 3), rows(3), rows(133), rows(108), rows(28), rows(3))
+
+
+def test_the_mhr_layer_does_not_read_the_shipped_mesh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches convert reading the 240 MB ``mhr_mesh_mv.pt`` only to count frames for a parameters-only ``mhr`` layer."""
+    from dataforge.datasets import form_hoi
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    episode = read_episode(make_episode(tmp_path))
+
+    def no_mesh(path: Path) -> None:
+        raise AssertionError(f"read {path}")
+
+    monkeypatch.setattr(form_hoi, "read_mhr_mesh", no_mesh)
+    monkeypatch.setattr(form_hoi, "read_mhr_params", lambda path: mhr_params(episode.count))
+    track = form_hoi.mhr_layer_track(episode)
+    assert track.vertices.shape == (episode.count, 0, 3) and len(track.faces) == 0 and len(track.joints) == episode.count
+
+
+def test_mhr_params_short_of_frames_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches an ``mhr_params_mv.pt`` with another frame count than the episode being logged against the wrong frames,
+    now that the mesh no longer cross-checks it."""
+    from dataforge.datasets import form_hoi
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    episode = read_episode(make_episode(tmp_path))
+    monkeypatch.setattr(form_hoi, "read_mhr_params", lambda path: mhr_params(episode.count - 1))
+    with pytest.raises(ValueError, match=f"{episode.count - 1} frames, the episode has {episode.count}"):
+        form_hoi.mhr_layer_track(episode)

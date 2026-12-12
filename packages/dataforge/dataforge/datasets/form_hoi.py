@@ -15,7 +15,18 @@ from huggingface_hub import hf_hub_download
 
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
-from dataforge.datasets.form_hoi_body import MHR_LAYER, SOMA_LAYER, BodyModel, mhr_track, read_mhr_mesh, read_mhr_params, write_body_layer
+from dataforge.datasets.form_hoi_body import (
+    BODY_GEOMETRY,
+    MHR_LAYER,
+    SOMA_LAYER,
+    BodyModel,
+    BodyTrack,
+    MhrParams,
+    mhr_track,
+    read_mhr_mesh,
+    read_mhr_params,
+    write_body_layer,
+)
 from dataforge.datasets.form_hoi_depth import DEPTH_CAM, DEPTH_LAYER, write_depth_layer
 from dataforge.datasets.form_hoi_layers import GROUND_PATH, write_base, write_object_mesh, write_object_pose
 from dataforge.datasets.form_hoi_masks import MASKS_LAYER, write_masks_layer
@@ -77,9 +88,10 @@ class FormHoiConfig(DataforgeDatasetConfig):
 class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     """Four static RGB-D views around one person and one object, with object poses and SOMA / MHR bodies."""
 
-    final_per_raw = 0.32
-    """Smoke tier, December 2026: 1.716 GB of tars -> 0.555 GB over base, object_pose, object_mesh, depth, masks, soma and mhr
-    (mhr 0.277 GB, half of it: 224 KB a frame of posed vertices)."""
+    final_per_raw = 0.14
+    """Smoke tier with the body layout of 2026-12-12 (SOMA xlo mesh, MHR parameters only), from the registered files: 1.716 GB
+    of tars -> 0.235 GB over base, object_pose, object_mesh, depth, masks, soma and mhr (base 0.158, depth 0.026, object_mesh
+    0.025, masks 0.012, soma 0.012, mhr 0.002). The earlier layout (SOMA low + MHR lod1 meshes) measured 0.32."""
 
     download_selects = True
     """``download()`` fetches only the selected sequences' tars."""
@@ -159,10 +171,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
             DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda recording: write_body_layer(
-                recording,
-                mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path)),
-                times_ns=episode.times_ns,
-                frame_indices=episode.frame_indices,
+                recording, mhr_layer_track(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices
             ),
         }
         self.write_layers(identity, targets, pending, writers)
@@ -198,6 +207,19 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             writing.TableField("property:episode:failure_frames", "flagged frames"),
         )
         return writing.TableFields(cards=fields, table=fields)
+
+
+def mhr_layer_track(episode: FormHoiEpisode) -> BodyTrack:
+    """The ``mhr`` layer's track: the parameters, checked against the episode's frame count; the shipped mesh is read only
+    when the layer draws it (``BODY_GEOMETRY``), as reading it costs 240 MB a 1,071-frame episode.
+
+    Raises:
+        ValueError: ``mhr_params_mv.pt`` has another number of frames than the episode.
+    """
+    params: MhrParams = read_mhr_params(episode.mhr_params_path)
+    if len(params.model_params) != episode.count:
+        raise ValueError(f"{episode.mhr_params_path}: {len(params.model_params)} frames, the episode has {episode.count}")
+    return mhr_track(params, read_mhr_mesh(episode.mhr_mesh_path) if BODY_GEOMETRY[MHR_LAYER] else None)
 
 
 def require_frames(written: int, expected: int, kind: str) -> None:
