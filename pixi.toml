@@ -3449,6 +3449,11 @@ depends-on = ["_somafit-build"]
 description = "Write the hand_mesh layer (SOMA-X hands at XLO, joints, parameters, fit errors) of segments from their pose layers"
 env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
 
+[feature.dataforge-soma-x.tasks.dataforge-form-hoi-body]
+cmd = "python tools/apps/form_hoi_body.py"
+cwd = "packages/dataforge"
+description = "Write the soma and mhr layers of FORM-HOI episodes (meshes, joints, parameters, alignment numbers) from their extracted raw (--sequences ...)"
+
 [feature.dataforge-soma-x.tasks.dataforge-soma-x-bench]
 cmd = "python tools/apps/soma_x_bench.py"
 cwd = "packages/dataforge"
