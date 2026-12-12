@@ -119,8 +119,8 @@ Inventory: [euroc.md](euroc.md#raw-inventory).
 
 ![FORM-HOI: the four camera frustums, the floor and the SOMA and MHR bodies in 3D, and the four colour views with both bodies over the person](media/datasets/form-hoi.webp)
 
-*`form-hoi__2026-04-07_13-27-49_big_fish_hook_rotate_01` at 3 s: the world with the four frustums and both body
-models (top); the four colour views with SOMA (orange) and MHR (blue) over the person (bottom).*
+*`form-hoi__2026-04-07_13-27-49_big_fish_hook_rotate_01` at 3 s: the world with the four frustums, both body models
+(SOMA orange, MHR blue) and the hook on the floor (top); the four colour views with SOMA over the person (bottom).*
 
 One person handles one object, filmed by four static stereo cameras (NVIDIA, 4,135 episodes, 61 objects, 22 persons).
 **Logged:** the four colour views, calibration, stereo depth (10-bit AV1 video), human and object masks, the object
