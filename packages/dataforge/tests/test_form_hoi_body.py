@@ -257,3 +257,13 @@ def test_probe_episode_layers_match_the_shipped_mhr_mesh(tmp_path: Path) -> None
     assert np.array_equal(mhr.faces, shipped["faces"].numpy())
     soma = soma_track(read_soma_params(PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
     assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
+
+
+def test_unmeasured_alignment_writes_no_numbers() -> None:
+    """Catches alignment stride 0 (forwards only) dividing by zero or writing zero metrics that read as perfect alignment:
+    the layer must say ``alignment_measured=False`` and hold no alignment number at all."""
+    pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
+    from dataforge.apis.form_hoi_body import layer_fields
+
+    fields = layer_fields(tetra_track(3), None, 0)
+    assert fields == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}

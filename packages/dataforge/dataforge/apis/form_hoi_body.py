@@ -70,7 +70,8 @@ class Config:
     assets: Path | None = None
     """Local SOMA-X directory; None takes the pinned snapshot."""
     alignment_stride: int = 10
-    """Measure alignment on every n-th frame (10: 3 Hz; stride 3 took 258 s on a 1,071-frame episode). The layers keep every frame."""
+    """Measure alignment on every n-th frame (10: 3 Hz; stride 3 took 258 s on a 1,071-frame episode); 0 measures nothing
+    (forwards only: the layers then carry ``alignment_measured=False`` and no alignment number). The layers keep every frame."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,15 +195,22 @@ def summary_fields(prefix: str, summary: align.Summary) -> dict[str, float | int
     return {f"{prefix}_mean": summary.mean, f"{prefix}_median": summary.median, f"{prefix}_p95": summary.p95, f"{prefix}_max": summary.max, f"{prefix}_count": summary.count}
 
 
-def alignment_fields(model: BodyModel, alignment: Alignment, tracks: dict[BodyModel, BodyTrack]) -> dict[str, float | int | str]:
-    """The layer properties of one model: SOMA-MHR numbers, then this model's mask numbers per view, each on the frames
-    outside the failure segments and, separately (``failed_`` prefix), inside them."""
-    fields: dict[str, float | int | str] = {
+def layer_fields(track: BodyTrack, alignment: Alignment | None, stride: int) -> dict[str, float | int | str | bool]:
+    """The layer properties of one model: what it is, whether alignment was measured, and when it was, the SOMA-MHR
+    numbers, then this model's mask and depth numbers per view, each on the frames outside the failure segments and,
+    separately (``failed_`` prefix), inside them. Unmeasured alignment writes no number at all: a 0 would read as perfect."""
+    model: BodyModel = track.model
+    fields: dict[str, float | int | str | bool] = {
         "model": model,
-        "lod": tracks[model].lod,
-        "num_vertices": tracks[model].vertices.shape[1],
-        "num_faces": len(tracks[model].faces),
-        "alignment_stride": int(alignment.frames[1] - alignment.frames[0]) if len(alignment.frames) > 1 else 1,
+        "lod": track.lod,
+        "num_vertices": track.vertices.shape[1],
+        "num_faces": len(track.faces),
+        "alignment_measured": alignment is not None,
+    }
+    if alignment is None:
+        return fields
+    fields |= {
+        "alignment_stride": stride,
         "alignment_frames": len(alignment.frames),
         "alignment_failed_frames": int(alignment.failed.sum()),
         "joint_pairs": ";".join(f"{soma}={mhr}" for soma, mhr in align.JOINT_PAIRS),
@@ -275,26 +283,27 @@ def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets
     )
     tracks: dict[BodyModel, BodyTrack] = {"soma": soma, "mhr": mhr}
     measured: float = time.perf_counter()
-    alignment: Alignment = measure(episode, tracks, config.alignment_stride)
+    alignment: Alignment | None = measure(episode, tracks, config.alignment_stride) if config.alignment_stride > 0 else None
     measure_s: float = time.perf_counter() - measured
     for model, track in tracks.items():
         targets[model].parent.mkdir(parents=True, exist_ok=True)
         with writing.atomic_recording(targets[model], recording_id=identity.recording_id, send_properties=False) as recording:
             log_body(recording, track, times_ns=episode.times_ns, frame_indices=episode.frame_indices, valid=episode.pose_valid)
-            recording.send_property(LAYERS[model], rr.AnyValues(**alignment_fields(model, alignment, tracks)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+            recording.send_property(LAYERS[model], rr.AnyValues(**layer_fields(track, alignment, config.alignment_stride)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
             write_run_record(recording, run.finish(LAYERS[model], identity.recording_id))
     total_s: float = time.perf_counter() - started
-    print_table(identity, alignment)
+    if alignment is not None:
+        print_table(identity, alignment)
     for model, seconds, peak in (("soma", soma_s, soma_mb), ("mhr", mhr_s, mhr_mb)):
         size: int = targets[model].stat().st_size
         print(f"    {model:4s} layer {size / 1e6:.1f} MB = {size / episode.count / 1e3:.1f} KB/frame; forward {seconds:.2f} s, peak GPU {peak:.0f} MB")
-    print(f"    alignment {measure_s:.1f} s; segment total {total_s:.1f} s for {episode.count} frames")
+    print(f"    alignment {f'{measure_s:.1f} s' if alignment is not None else 'not measured'}; segment total {total_s:.1f} s for {episode.count} frames")
 
 
 def main(config: Config) -> None:
     """Write both layers of every selected episode that has none yet (or a new version of each with ``force``)."""
-    if config.alignment_stride < 1:
-        raise ValueError(f"alignment_stride must be positive, got {config.alignment_stride}")
+    if config.alignment_stride < 0:
+        raise ValueError(f"alignment_stride must be 0 (not measured) or positive, got {config.alignment_stride}")
     sequences: list[str] = list(config.sequences) if config.sequences is not None else sorted(d.name for d in config.episodes_root.iterdir() if d.is_dir())
     assets: Path = soma_x_assets(config.assets)
     run: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
