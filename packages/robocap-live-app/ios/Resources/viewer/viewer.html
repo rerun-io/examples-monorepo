@@ -4,323 +4,181 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <title>RoboCap Rerun</title>
-  <style>
-    html, body, #app { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0b0e; }
-  </style>
+  <style>html, body, #app { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0b0e; }</style>
 </head>
 <body>
   <div id="app"></div>
   <script type="module">
-    // The whole RoboCap live view: the canonical Rerun web viewer on the cap's Tee gRPC server (the same stream its
-    // FileSink saves). rrprobe reports render rate, WebCodecs decode and frame-upload costs to the app every 2 s.
-    // Query: ?grpc=<rerun+http://cap:9877/proxy>&decoder=prefer_hardware|auto|prefer_software&mem=<limit>
-    //        &backend=webgl|webgpu (force the render backend; default: the viewer's choice)
-    //        &layout=phone (activate the bundled dataforge phone blueprint, robocap-phone.rbl, on each new recording)
+    // Hosts the canonical Rerun web viewer on the cap's ephemeral gRPC server (:9877).
+    // re_grpc_client does not retry on EOF/error and re_viewer deduplicates open proxy URLs,
+    // so we boot empty, probe :9877 with backoff, watch ReadMessages, and close stale recordings before reopen.
     import { installProbe } from "./rrprobe.js";
 
     const params = new URLSearchParams(location.search);
-    const grpcUrl = params.get("grpc") || "";
-    const grpcOrigin = (() => {
-      try {
-        return new URL(grpcUrl.replace(/^rerun\+(https?:)/i, "$1")).origin;
-      } catch (_) {
-        return "";
-      }
-    })();
-    const probeUrl = grpcOrigin ? `${grpcOrigin}/` : "";
+    const grpcUrl = params.get("grpc") || "", layout = params.get("layout") || "full";
+    let grpcOrigin = "";
+    try { grpcOrigin = new URL(grpcUrl.replace(/^rerun\+(https?:)/i, "$1")).origin; } catch {}
 
-    // The bundled canonical viewer uploads frames zero-copy (re_renderer-0.44.0-zero-copy-video-frame.patch); its fallback
-    // copies show up in rrprobe's copy_ext_* counters.
     const probe = installProbe();
-    const post = (msg) => {
-      try {
-        window.webkit?.messageHandlers?.metrics?.postMessage(msg);
-      } catch (_) {}
-    };
+    const post = (msg) => { try { window.webkit?.messageHandlers?.metrics?.postMessage(msg); } catch {} };
     addEventListener("error", (e) => post({ event: "error", msg: String(e.message) }));
     addEventListener("unhandledrejection", (e) => post({ event: "rejection", msg: String(e.reason?.stack || e.reason) }));
 
-    // Connection manager for the cap's ephemeral gRPC server (:9877).
-    // re_grpc_client's wasm MessageProxy reader has no built-in retry (it terminates silently on clean EOF and logs
-    // "Data source failed" on error), and re_viewer deduplicates MessageProxy URLs still in store_hub. So we:
-    //   1. start the viewer with no initial URL, avoiding a doomed boot connect before :9877 binds;
-    //   2. probe grpcOrigin with bounded backoff (200 ms -> 2 s) before calling viewer.open(grpcUrl);
-    //   3. observe the gRPC-web ReadMessages stream (EOF, fetch/read error, or 8 s stall) and close the stale recording
-    //      before re-opening so mid-session drops / cap restarts never duplicate recordings or leak receivers.
     const BACKOFF_MS = [200, 300, 500, 800, 1500, 2000];
-    const PROBE_TIMEOUT_MS = 1200;
-    const CONNECT_TIMEOUT_MS = 6000;
-    const STALL_TIMEOUT_MS = 8000;
-
-    let viewerRef = null;
-    let connState = "idle"; // "idle" | "probing" | "connecting" | "connected"
-    let streamGen = 0;
-    let openSeq = 0;
-    let attempt = 0;
-    let backoffIdx = 0;
-    let probeTimer = null;
-    let probeInFlight = false;
-    let hasOpenedOnce = false;
-    let lastDataAt = 0;
-    let connectStartedAt = 0;
-    let lastStoreId = null;
-    let phoneRblTimer = null;
+    let viewer = null, conn = "idle", gen = 0, openSeq = 0, attempt = 0, backoff = 0;
+    let probeTimer = null, probing = false, openedOnce = false, tickBusy = false;
+    let lastDataAt = 0, connectAt = 0, lastStore = null, phoneTimer = null;
 
     const origFetch = globalThis.fetch.bind(globalThis);
-    globalThis.fetch = function (input, init) {
+    globalThis.fetch = (input, init) => {
       const url = typeof input === "string" ? input : input?.url || "";
-      if (!grpcOrigin || !url.startsWith(grpcOrigin) || !url.includes("ReadMessages")) {
-        return origFetch(input, init);
-      }
-      const myGen = ++streamGen;
-      return origFetch(input, init).then(
-        (resp) => {
-          if (!resp.ok || !resp.body) {
-            onStreamEnded(myGen, `http-${resp.status}`);
-            return resp;
-          }
-          const body = resp.body;
-          const origGetReader = body.getReader.bind(body);
-          body.getReader = function (...rArgs) {
-            const reader = origGetReader(...rArgs);
-            const origRead = reader.read.bind(reader);
-            let ended = false;
-            const finish = (reason) => {
-              if (ended) return;
-              ended = true;
-              onStreamEnded(myGen, reason);
-            };
-            reader.read = function () {
-              return origRead().then(
-                (chunk) => {
-                  if (chunk && chunk.done) {
-                    finish("eof");
-                  } else if (myGen === streamGen) {
-                    markStreamAlive(myGen);
-                  }
-                  return chunk;
-                },
-                (err) => {
-                  finish("read-error");
-                  throw err;
-                }
-              );
-            };
-            return reader;
-          };
-          return resp;
-        },
-        (err) => {
-          onStreamEnded(myGen, "fetch-error");
-          throw err;
-        }
-      );
+      if (!grpcOrigin || !url.startsWith(grpcOrigin) || !url.includes("ReadMessages")) return origFetch(input, init);
+      const myGen = ++gen;
+      return origFetch(input, init).then((resp) => {
+        if (!resp.ok || !resp.body) { onEnd(myGen, `http-${resp.status}`); return resp; }
+        const getReader = resp.body.getReader.bind(resp.body);
+        resp.body.getReader = (...a) => {
+          const r = getReader(...a), read = r.read.bind(r);
+          let done = false;
+          const end = (why) => { if (!done) { done = true; onEnd(myGen, why); } };
+          r.read = () => read().then((c) => {
+            if (c?.done) end("eof");
+            else if (myGen === gen) {
+              if (c?.value?.byteLength) probe.addBytes(c.value.byteLength);
+              lastDataAt = performance.now();
+              if (conn === "connecting") {
+                conn = "connected"; backoff = 0;
+                post({ event: "stream", state: "connected", attempt, gen: myGen });
+              }
+            }
+            return c;
+          }, (e) => { end("read-error"); throw e; });
+          return r;
+        };
+        return resp;
+      }, (e) => { onEnd(myGen, "fetch-error"); throw e; });
     };
 
-    for (const level of ["warn", "error"]) {
-      const original = console[level].bind(console);
-      console[level] = (...args) => {
-        const msg = args.map(String).join(" ");
-        post({ event: "console." + level, msg: msg.slice(0, 2000) });
-        if (msg.includes("Data source failed") && viewerRef) {
-          onStreamEnded(streamGen, "viewer-error");
+    // Dedupe repeated warnings (e.g. per-frame mesh warnings) so Swift's main thread is not flooded.
+    const recentLogs = new Map();
+    for (const lvl of ["warn", "error"]) {
+      const orig = console[lvl].bind(console);
+      console[lvl] = (...args) => {
+        const msg = args.map(String).join(" ").slice(0, 2000), now = performance.now();
+        if (now - (recentLogs.get(msg) ?? -1e9) > 5000) {
+          recentLogs.set(msg, now);
+          if (recentLogs.size > 64) recentLogs.clear();
+          post({ event: `console.${lvl}`, msg });
         }
-        original(...args);
+        if (msg.includes("Data source failed") && viewer) onEnd(gen, "viewer-error");
+        orig(...args);
       };
     }
 
-    function markStreamAlive(gen) {
-      lastDataAt = performance.now();
-      if (connState === "connecting") {
-        connState = "connected";
-        backoffIdx = 0;
-        post({ event: "stream", state: "connected", attempt, gen });
-      }
+    function onEnd(g, reason) {
+      if (g !== gen || (conn !== "connected" && conn !== "connecting")) return;
+      post({ event: "stream", state: "disconnected", reason, gen: g });
+      reconnect(reason, { reset: reason === "eof" });
     }
 
-    function onStreamEnded(gen, reason) {
-      if (gen !== streamGen) return;
-      if (connState !== "connected" && connState !== "connecting") return;
-      post({ event: "stream", state: "disconnected", reason, gen });
-      scheduleProbe(reason, reason === "eof");
-    }
-
-    function clearProbeTimer() {
-      if (probeTimer !== null) {
-        clearTimeout(probeTimer);
-        probeTimer = null;
-      }
-    }
-
-    function scheduleProbe(reason, resetBackoff = false) {
-      if (!grpcUrl || !viewerRef) return;
-      clearProbeTimer();
-      if (resetBackoff) backoffIdx = 0;
-      connState = "probing";
-      const delay = resetBackoff ? 0 : BACKOFF_MS[Math.min(backoffIdx, BACKOFF_MS.length - 1)];
-      post({ event: "stream", state: "probing", reason, delay_ms: delay });
-      probeTimer = setTimeout(() => {
-        probeTimer = null;
-        runProbe();
-      }, delay);
-    }
-
-    async function probeReachable() {
-      if (!probeUrl) return true;
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), PROBE_TIMEOUT_MS);
-      try {
-        await origFetch(probeUrl, { method: "GET", mode: "no-cors", cache: "no-store", signal: ac.signal });
-        return true;
-      } catch (_) {
-        return false;
-      } finally {
-        clearTimeout(timer);
-      }
+    async function reconnect(reason, { reset = false, close = false, advance = false, log = true } = {}) {
+      if (!grpcUrl || !viewer) return;
+      clearTimeout(probeTimer);
+      if (close) await viewer.close(grpcUrl).catch(() => {});
+      backoff = reset ? 0 : Math.min(backoff + (advance ? 1 : 0), BACKOFF_MS.length - 1);
+      conn = "probing";
+      const delay = reset ? 0 : BACKOFF_MS[backoff];
+      if (log) post({ event: "stream", state: "probing", reason, delay_ms: delay });
+      probeTimer = setTimeout(() => { probeTimer = null; runProbe(); }, delay);
     }
 
     async function runProbe() {
-      if (connState !== "probing" || probeInFlight) return;
-      probeInFlight = true;
-      let reachable = false;
-      try {
-        reachable = await probeReachable();
-      } finally {
-        probeInFlight = false;
-      }
-      if (connState !== "probing") return;
-      if (!reachable) {
-        backoffIdx = Math.min(backoffIdx + 1, BACKOFF_MS.length - 1);
-        const delay = BACKOFF_MS[backoffIdx];
-        probeTimer = setTimeout(() => {
-          probeTimer = null;
-          runProbe();
-        }, delay);
-        return;
-      }
-      await openStream();
-    }
+      if (conn !== "probing" || probing) return;
+      probing = true;
+      const ok = !grpcOrigin || await origFetch(`${grpcOrigin}/`, {
+        mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(1200),
+      }).then(() => true, () => false);
+      probing = false;
+      if (conn !== "probing") return;
+      if (!ok) return reconnect("retry", { advance: true, log: false });
 
-    async function openStream() {
-      if (!viewerRef || !grpcUrl) return;
-      const myOpen = ++openSeq;
-      connState = "connecting";
-      connectStartedAt = performance.now();
-      attempt++;
-      let closedPrior = false;
-      if (hasOpenedOnce) {
-        if (phoneRblTimer !== null) {
-          clearTimeout(phoneRblTimer);
-          phoneRblTimer = null;
-        }
-        await viewerRef.close(grpcUrl).catch(() => {});
-        const stBefore = await viewerRef.getState().catch(() => null);
-        if (stBefore?.recordings?.length) {
-          await viewerRef.close("all").catch(() => {});
-        }
-        closedPrior = true;
+      const myOpen = ++openSeq, closedPrior = openedOnce;
+      conn = "connecting"; connectAt = performance.now(); attempt++;
+      if (closedPrior) {
+        clearTimeout(phoneTimer);
+        await viewer.close(grpcUrl).catch(() => {});
+        if ((await viewer.getState().catch(() => null))?.recordings?.length) await viewer.close("all").catch(() => {});
       }
-      if (myOpen !== openSeq || connState !== "connecting") return;
-      lastStoreId = null;
-      hasOpenedOnce = true;
+      if (myOpen !== openSeq || conn !== "connecting") return;
+      lastStore = null; openedOnce = true;
       post({ event: "stream", state: "connecting", attempt, closed_prior: closedPrior });
-      viewerRef.open(grpcUrl).catch(() => {
-        if (myOpen === openSeq && connState === "connecting") {
-          backoffIdx = Math.min(backoffIdx + 1, BACKOFF_MS.length - 1);
-          scheduleProbe("open-error", false);
-        }
+      viewer.open(grpcUrl).catch(() => {
+        if (myOpen === openSeq && conn === "connecting") reconnect("open-error", { advance: true });
       });
     }
 
-    // Called by Swift on Start pressed, cap phase -> starting/streaming, or foreground resume.
     window.__robocapKickReconnect = (reason = "kick") => {
-      if (!viewerRef || !grpcUrl) return;
-      if (connState === "probing") {
-        clearProbeTimer();
-        backoffIdx = 0;
-        if (!probeInFlight) runProbe();
-      } else if (connState === "connected" && performance.now() - lastDataAt > 3000) {
-        viewerRef.close(grpcUrl).catch(() => {});
-        scheduleProbe(`${reason}-stale`, true);
+      if (!viewer || !grpcUrl) return;
+      if (conn === "probing") {
+        clearTimeout(probeTimer); probeTimer = null; backoff = 0;
+        if (!probing) runProbe();
+      } else if (conn === "connected" && performance.now() - lastDataAt > 3000) {
+        reconnect(`${reason}-stale`, { reset: true, close: true });
       }
     };
 
     const { WebViewer } = await import("./npm/index.js");
     const webgpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter().catch(() => null)));
-    const viewer = new WebViewer();
-    viewerRef = viewer;
+    viewer = new WebViewer();
     await viewer.start(null, document.getElementById("app"), {
-      width: "100%",
-      height: "100%",
-      hideWelcomeScreen: true,
-      memoryLimit: params.get("mem") || "192MB",
+      width: "100%", height: "100%", hideWelcomeScreen: true, analytics: "off",
+      memoryLimit: params.get("mem") || "512MB",
       videoDecoder: params.get("decoder") || "prefer_hardware",
       ...(params.get("backend") ? { renderBackend: params.get("backend") } : {}),
-      analytics: "off",
     });
-    if (grpcUrl) {
-      scheduleProbe("boot", true);
-    }
+    if (grpcUrl) reconnect("boot", { reset: true });
 
-    // Follow the newest recording (a new cap run is a new recording on the same server) and detect silent stalls.
-    let n = 0;
+    let tick = 0;
     setInterval(async () => {
-      const now = performance.now();
-      if (connState === "connected" && now - lastDataAt > STALL_TIMEOUT_MS) {
-        post({ event: "stream", state: "stalled", silent_ms: Math.round(now - lastDataAt) });
-        await viewer.close(grpcUrl).catch(() => {});
-        scheduleProbe("stall", true);
-      } else if (connState === "connecting" && now - connectStartedAt > CONNECT_TIMEOUT_MS) {
-        post({ event: "stream", state: "connect-timeout", elapsed_ms: Math.round(now - connectStartedAt) });
-        await viewer.close(grpcUrl).catch(() => {});
-        backoffIdx = Math.min(backoffIdx + 1, BACKOFF_MS.length - 1);
-        scheduleProbe("connect-timeout", false);
-      }
-
-      let behindSec = 0;
-      let timeline = null;
-      let recordingCount = 0;
+      if (tickBusy) return;
+      tickBusy = true;
       try {
-        const st = await viewer.getState();
-        recordingCount = st?.recordings?.length ?? 0;
-        const rec = st?.recordings?.at(-1);
-        if (rec) {
-          if (rec.storeId !== lastStoreId) {
-            lastStoreId = rec.storeId;
-            if (st.activeStoreId !== rec.storeId && rec.location) await viewer.setLocation(rec.location).catch(() => {});
-            // After the recording's own (full) blueprint has arrived, so the phone layout is the last one activated.
-            if (params.get("layout") === "phone") {
-              if (phoneRblTimer !== null) clearTimeout(phoneRblTimer);
-              phoneRblTimer = setTimeout(() => {
-                phoneRblTimer = null;
-                viewer.open(new URL("robocap-phone.rbl", location.href).href).catch(() => {});
-              }, 1500);
+        const now = performance.now();
+        if (conn === "connected" && now - lastDataAt > 8000) {
+          post({ event: "stream", state: "stalled", silent_ms: Math.round(now - lastDataAt) });
+          await reconnect("stall", { reset: true, close: true });
+        } else if (conn === "connecting" && now - connectAt > 6000) {
+          post({ event: "stream", state: "connect-timeout", elapsed_ms: Math.round(now - connectAt) });
+          await reconnect("connect-timeout", { close: true, advance: true });
+        }
+
+        let behind = 0, timeline = null, recordings = 0;
+        try {
+          const st = await viewer.getState(), rec = st?.recordings?.at(-1);
+          recordings = st?.recordings?.length ?? 0;
+          if (rec) {
+            if (rec.storeId !== lastStore) {
+              lastStore = rec.storeId;
+              if (st.activeStoreId !== rec.storeId && rec.location) await viewer.setLocation(rec.location).catch(() => {});
+              // Activate phone blueprint after the recording's own blueprint arrives.
+              if (layout === "phone") {
+                clearTimeout(phoneTimer);
+                phoneTimer = setTimeout(() => viewer.open(new URL("robocap-phone.rbl", location.href).href).catch(() => {}), 1500);
+              }
+            }
+            if (rec.playState !== "following") await viewer.setTime({ recording: rec.storeId, playState: "following" }).catch(() => {});
+            const tl = rec.timelines?.find((t) => t.name === "video_time");
+            if (tl?.timeRange) {
+              behind = Math.max(0, (Number(tl.timeRange.end) - Number(tl.currentTime ?? tl.timeRange.end)) / 1e9);
+              timeline = { start_s: Number(tl.timeRange.start) / 1e9, end_s: Number(tl.timeRange.end) / 1e9 };
             }
           }
-          if (rec.playState !== "following") {
-            await viewer.setTime({ recording: rec.storeId, playState: "following" }).catch(() => {});
-          }
-          const tl = rec.timelines?.find((t) => t.name === "video_time");
-          if (tl?.timeRange) {
-            behindSec = Math.max(0, (Number(tl.timeRange.end) - Number(tl.currentTime ?? tl.timeRange.end)) / 1e9);
-            timeline = { start_s: Number(tl.timeRange.start) / 1e9, end_s: Number(tl.timeRange.end) / 1e9 };
-          }
-        }
-      } catch (_) {}
-      const s = probe.snapshot();
-      s.event = "metrics";
-      s.webgpu = webgpu;
-      s.layout = params.get("layout") || "full";
-      s.behind_s = behindSec;
-      s.timeline = timeline;
-      s.store = lastStoreId;
-      s.recordings = recordingCount;
-      s.conn = connState;
-      if (n++ % 15 === 0) {
-        s.decoder_configs = probe.configs().slice(-6);
-        s.ua = navigator.userAgent;
-      }
-      post(s);
+        } catch {}
+
+        const s = Object.assign(probe.snapshot(), { event: "metrics", webgpu, layout, behind_s: behind, timeline, store: lastStore, recordings, conn });
+        if (tick++ % 15 === 0) { s.decoder_configs = probe.configs(); s.ua = navigator.userAgent; }
+        post(s);
+      } finally { tickBusy = false; }
     }, 2000);
   </script>
 </body>

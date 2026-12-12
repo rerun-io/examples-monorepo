@@ -1,8 +1,7 @@
 name: RoboCapLive
 options:
   bundleIdPrefix: com.emve
-  deploymentTarget:
-    iOS: "18.0"
+  deploymentTarget: { iOS: "18.0" }
   createIntermediateGroups: true
 settings:
   base:
@@ -15,25 +14,27 @@ targets:
   RoboCapLive:
     type: application
     platform: iOS
-    configFiles:
-      Debug: Signing.xcconfig
-      Release: Signing.xcconfig
+    configFiles: { Debug: Signing.xcconfig, Release: Signing.xcconfig }
     sources:
       - path: Sources
-      - path: Resources/viewer
-        type: folder
-        buildPhase: resources
+      - { path: Resources/viewer, type: folder, buildPhase: resources }
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: RoboCap Live
+        NSAppTransportSecurity: { NSAllowsArbitraryLoads: true, NSAllowsLocalNetworking: true }
+        NSLocalNetworkUsageDescription: Connects to the RoboCap cap and its Rerun stream on your local network.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown]
     settings:
       base:
         PRODUCT_NAME: RoboCapLive
         TARGETED_DEVICE_FAMILY: "1,2"
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: Info.plist
         SWIFT_STRICT_CONCURRENCY: minimal
 schemes:
   RoboCapLive:
-    build:
-      targets:
-        RoboCapLive: all
-    run:
-      config: Release
+    build: { targets: { RoboCapLive: all } }
+    run: { config: Release }

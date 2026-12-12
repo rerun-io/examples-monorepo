@@ -1,134 +1,64 @@
 import Foundation
 import Network
 
-/// Local 127.0.0.1 HTTP server embedded in the app. It serves the bundled canonical Rerun web viewer (`viewer/`), so
-/// WebKit gets a secure context (`http://127.0.0.1`) and enables WebGPU. The viewer itself streams from the cap's Rerun
-/// gRPC server; nothing else goes through this server.
+/// Embedded 127.0.0.1 HTTP server serving bundled `viewer/` so WebKit gets a secure context for WebGPU.
 final class LocalViewerServer: @unchecked Sendable {
+    private static let mime = [
+        "html": "text/html; charset=utf-8", "js": "application/javascript; charset=utf-8",
+        "mjs": "application/javascript; charset=utf-8", "wasm": "application/wasm",
+        "json": "application/json; charset=utf-8", "css": "text/css; charset=utf-8",
+        "png": "image/png", "svg": "image/svg+xml",
+    ]
     private let queue = DispatchQueue(label: "robocap.local-viewer-server", qos: .userInitiated)
     private let rootDir: URL
-    private var httpListener: NWListener?
+    private var listener: NWListener?
+    private var startCont: CheckedContinuation<UInt16, Error>?
 
-    private(set) var httpPort: UInt16 = 0
-
-    init?(bundleSubdir: String = "viewer") {
-        guard let url = Bundle.main.resourceURL?.appendingPathComponent(bundleSubdir, isDirectory: true) else {
-            return nil
-        }
-        self.rootDir = url
+    init?() {
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("viewer", isDirectory: true) else { return nil }
+        rootDir = url
     }
 
     func start() async throws -> UInt16 {
-        let port = try await startHTTP()
-        self.httpPort = port
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        self.listener = listener
+        let port: UInt16 = try await withCheckedThrowingContinuation { cont in
+            // NWListener delivers state updates serially on `queue`.
+            self.startCont = cont
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self, let c = self.startCont else { return }
+                if case .ready = state { self.startCont = nil; c.resume(returning: listener.port?.rawValue ?? 0) }
+                else if case .failed(let err) = state { self.startCont = nil; c.resume(throwing: err) }
+            }
+            listener.newConnectionHandler = { [weak self] in self?.handle($0) }
+            listener.start(queue: queue)
+        }
         print("LocalViewerServer: http=127.0.0.1:\(port) root=\(rootDir.path)")
         return port
     }
 
-    func stop() {
-        httpListener?.cancel()
-    }
-
-    private final class OnceFlag: @unchecked Sendable {
-        private let lock = NSLock()
-        private var done = false
-        func claim() -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if done { return false }
-            done = true
-            return true
-        }
-    }
-
-    private func startHTTP() async throws -> UInt16 {
-        let params = NWParameters.tcp
-        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
-        let listener = try NWListener(using: params)
-        self.httpListener = listener
-
-        return try await withCheckedThrowingContinuation { cont in
-            let once = OnceFlag()
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if once.claim() {
-                        cont.resume(returning: listener.port?.rawValue ?? 0)
-                    }
-                case .failed(let err):
-                    if once.claim() {
-                        cont.resume(throwing: err)
-                    }
-                default:
-                    break
-                }
-            }
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handleHTTP(conn)
-            }
-            listener.start(queue: queue)
-        }
-    }
-
-    private func handleHTTP(_ conn: NWConnection) {
+    private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, _, err in
-            guard let self, err == nil, let data, let req = String(data: data, encoding: .utf8) else {
-                conn.cancel()
-                return
+            guard let self, err == nil, let data,
+                let parts = String(data: data, encoding: .utf8)?.split(separator: "\r\n").first?.split(separator: " "),
+                parts.count >= 2
+            else { conn.cancel(); return }
+            let path = String(parts[1]).split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+            let rel = (path.isEmpty || path == "/" ? "viewer.html" : path).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !rel.contains("..") else { return self.reply(conn, "403 Forbidden", "text/plain", Data("forbidden".utf8)) }
+            let file = self.rootDir.appendingPathComponent(rel)
+            guard let body = try? Data(contentsOf: file) else {
+                return self.reply(conn, "404 Not Found", "text/plain", Data("not found: \(rel)".utf8))
             }
-            let firstLine = req.split(separator: "\r\n").first ?? ""
-            let parts = firstLine.split(separator: " ")
-            guard parts.count >= 2 else {
-                conn.cancel()
-                return
-            }
-            var rawPath = String(parts[1])
-            if let q = rawPath.firstIndex(of: "?") {
-                rawPath = String(rawPath[..<q])
-            }
-            if rawPath == "/" || rawPath.isEmpty {
-                rawPath = "/viewer.html"
-            }
-            let rel = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !rel.contains("..") else {
-                self.sendHTTP(conn, status: "403 Forbidden", mime: "text/plain", body: Data("forbidden".utf8))
-                return
-            }
-            let fileURL = self.rootDir.appendingPathComponent(rel)
-            guard let body = try? Data(contentsOf: fileURL) else {
-                self.sendHTTP(conn, status: "404 Not Found", mime: "text/plain", body: Data("not found: \(rel)".utf8))
-                return
-            }
-            let mime = self.mimeType(for: fileURL.pathExtension)
-            self.sendHTTP(conn, status: "200 OK", mime: mime, body: body)
+            self.reply(conn, "200 OK", Self.mime[file.pathExtension.lowercased()] ?? "application/octet-stream", body)
         }
     }
 
-    private func sendHTTP(_ conn: NWConnection, status: String, mime: String, body: Data) {
-        let header =
-            "HTTP/1.1 \(status)\r\n" +
-            "Content-Type: \(mime)\r\n" +
-            "Content-Length: \(body.count)\r\n" +
-            "Cache-Control: no-store\r\n" +
-            "Connection: close\r\n\r\n"
-        var response = Data(header.utf8)
-        response.append(body)
-        conn.send(content: response, completion: .contentProcessed { _ in
-            conn.cancel()
-        })
-    }
-
-    private func mimeType(for ext: String) -> String {
-        switch ext.lowercased() {
-        case "html": return "text/html; charset=utf-8"
-        case "js", "mjs": return "application/javascript; charset=utf-8"
-        case "wasm": return "application/wasm"
-        case "json": return "application/json; charset=utf-8"
-        case "css": return "text/css; charset=utf-8"
-        case "png": return "image/png"
-        case "svg": return "image/svg+xml"
-        default: return "application/octet-stream"
-        }
+    private func reply(_ conn: NWConnection, _ status: String, _ mime: String, _ body: Data) {
+        let hdr = "HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        conn.send(content: Data(hdr.utf8) + body, completion: .contentProcessed { _ in conn.cancel() })
     }
 }
