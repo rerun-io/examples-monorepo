@@ -18,9 +18,11 @@ use kornia_staging_sensors::imu::CombinedImuSample;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use nalgebra::{DMatrix, DVector, Matrix2x6, Matrix4, Matrix6, Vector2, Vector6};
 
-use super::optimize::{LmIteration, LmTermination, SolveOutcome, damped_solve};
+use super::optimize::{LmIteration, LmTermination, STEP_TOLERANCE, SolveOutcome, damped_solve};
 use super::{EstimatorError, SqrtKeypointVio, StageTimings, lm_converged};
-use crate::ba_base::{BundleAdjustmentBase, linearize_point};
+use crate::ba_base::BundleAdjustmentBase;
+#[cfg(test)]
+use crate::ba_base::linearize_point;
 use crate::duration_ns;
 use crate::imu::{ImuBlock, ImuLinData};
 use crate::lie::{Se3, eigen_maxi};
@@ -93,10 +95,22 @@ impl FrameUpdateOutcome {
 /// so the camera id is all that distinguishes one target from another.
 #[derive(Debug, Clone, Copy)]
 struct RelPose<S: Scalar> {
-    host: TimeCamId,
-    target_cam: usize,
     t_t_h: Matrix4<S>,
     d_rel_d_t: Matrix6<S>,
+}
+
+/// Pre-resolved fixed-landmark observation for the current frame update.
+/// Avoids repeating two `BTreeMap` lookups and linear relative-pose scans on every LM trial.
+#[derive(Debug, Clone, Copy)]
+struct FrameObs<S: Scalar> {
+    lm_id: LandmarkId,
+    tcid_t: TimeCamId,
+    host_kf_id: TimeCamId,
+    /// Index into `FrameUpdateScratch::pair_keys` (`usize::MAX` when `host_kf_id == tcid_t`).
+    rel_idx: usize,
+    direction: Vector2<S>,
+    inv_dist: S,
+    kpt_obs: Vector2<S>,
 }
 
 /// Everything one [`SqrtKeypointVio::frame_update`] works in that outlives the
@@ -120,12 +134,15 @@ pub(super) struct FrameUpdateScratch<S: Scalar> {
     /// Reused double-precision storage for the scaled, damped normal matrix.
     /// The increment [`damped_solve`] writes and the loop then negates.
     increment: DVector<S>,
-    /// The pairs [`linearize_state`] has already evaluated, kept for its
-    /// capacity across framesets and cleared at the top of every call.
+    /// Unique `(host, target_cam)` pair keys for the current frameset, indexed by `FrameObs::rel_idx`.
+    pair_keys: Vec<(TimeCamId, usize)>,
+    /// The evaluated relative poses & target Jacobians aligned 1:1 with `pair_keys`.
     rel_poses: Vec<RelPose<S>>,
-    /// Current-frame observations in landmark then camera order. Reused by
-    /// every trial; optimizing the newest state cannot change this index.
-    observations: Vec<(LandmarkId, TimeCamId)>,
+    /// Evaluated `t_t_h` matrices aligned 1:1 with `pair_keys` for error-only trials.
+    rel_mats: Vec<Matrix4<S>>,
+    /// Current-frame observations in landmark then camera order, with fixed landmark
+    /// geometry resolved once before the LM loop.
+    observations: Vec<FrameObs<S>>,
 }
 
 impl<S: Scalar> Default for FrameUpdateScratch<S> {
@@ -138,7 +155,9 @@ impl<S: Scalar> Default for FrameUpdateScratch<S> {
             h_trial: DMatrix::zeros(POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE),
             b_trial: DVector::zeros(POSE_VEL_BIAS_SIZE),
             increment: DVector::zeros(POSE_VEL_BIAS_SIZE),
+            pair_keys: Vec::new(),
             rel_poses: Vec::new(),
+            rel_mats: Vec::new(),
             observations: Vec::new(),
         }
     }
@@ -207,7 +226,9 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             ref mut h_trial,
             ref mut b_trial,
             ref mut increment,
+            ref mut pair_keys,
             ref mut rel_poses,
+            ref mut rel_mats,
             ref mut observations,
         } = *frame_scratch;
         let Some(meas) = imu_meas.get(&prev_t_ns) else {
@@ -218,7 +239,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
         // D11: the trust region has no memory across framesets.
         damping.lambda = S::from_literal(config.vio_lm_lambda_initial);
-        frame_observations(ba, t_ns, observations);
+        frame_observations(ba, t_ns, observations, pair_keys)?;
 
         let mark: std::time::Instant = std::time::Instant::now();
         let (mut error_total, _): (S, S) = linearize_state(
@@ -229,6 +250,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             t_ns,
             &options,
             observations,
+            pair_keys,
             h,
             b,
             rel_poses,
@@ -277,18 +299,38 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             }
 
             let mark: std::time::Instant = std::time::Instant::now();
-            let (error_after, imu_after): (S, S) = linearize_state(
-                ba,
-                meas,
-                &imu_lin,
-                prev_t_ns,
-                t_ns,
-                &options,
-                observations,
-                h_trial,
-                b_trial,
-                rel_poses,
-            )?;
+            // When this is the final allowed iteration or `step_norminf` already guarantees
+            // convergence on acceptance, neither an accepted nor a rejected trial will ever
+            // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
+            let skip_hessian: bool = it == config.port_frame_update_max_iterations
+                || step_norminf < S::from_literal(STEP_TOLERANCE);
+            let (error_after, imu_after): (S, S) = if skip_hessian {
+                evaluate_state_error(
+                    ba,
+                    meas,
+                    &imu_lin,
+                    prev_t_ns,
+                    t_ns,
+                    &options,
+                    observations,
+                    pair_keys,
+                    rel_mats,
+                )?
+            } else {
+                linearize_state(
+                    ba,
+                    meas,
+                    &imu_lin,
+                    prev_t_ns,
+                    t_ns,
+                    &options,
+                    observations,
+                    pair_keys,
+                    h_trial,
+                    b_trial,
+                    rel_poses,
+                )?
+            };
             timings.error_ns += duration_ns(mark);
 
             let f_diff: S = error_total - error_after;
@@ -357,50 +399,164 @@ impl<S: Scalar> SqrtKeypointVio<S> {
     }
 }
 
-/// What [`linearize_state`] already evaluated for this pair, if anything.
-///
-/// A linear scan and a copy out: the entries are two fixed-size matrices, the
-/// list is a handful long, and a map would cost a hash or a tree walk per
-/// observation to answer the same question.
-fn pair_of<S: Scalar>(
-    pairs: &[RelPose<S>],
-    host: TimeCamId,
-    target_cam: usize,
-) -> Option<(Matrix4<S>, Matrix6<S>)> {
-    pairs
-        .iter()
-        .find(|pair| pair.host == host && pair.target_cam == target_cam)
-        .map(|pair| (pair.t_t_h, pair.d_rel_d_t))
-}
-
-/// Use the host-to-target adjacency to visit only observations in this frame.
+/// Use the host-to-target adjacency to visit only observations in this frame,
+/// resolving fixed landmark geometry and unique `(host, target_cam)` pair indices once before LM.
 /// Sorting restores the former landmark-by-camera accumulation order.
 fn frame_observations<S: Scalar>(
     ba: &BundleAdjustmentBase<S>,
     t_ns: FrameId,
-    observations: &mut Vec<(LandmarkId, TimeCamId)>,
-) {
+    observations: &mut Vec<FrameObs<S>>,
+    pair_keys: &mut Vec<(TimeCamId, usize)>,
+) -> Result<(), EstimatorError> {
     observations.clear();
+    pair_keys.clear();
     let start = TimeCamId::new(t_ns, 0);
     let end = TimeCamId::new(t_ns, ba.cameras().len());
     for targets in ba.lmdb.observations().values() {
         for (&target, landmarks) in targets.range(start..end) {
-            observations.extend(landmarks.iter().map(|&id| (id, target)));
+            for &lm_id in landmarks {
+                let lm = ba
+                    .lmdb
+                    .get_landmark(lm_id)
+                    .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
+                let kpt_obs = lm
+                    .obs
+                    .get(&target)
+                    .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
+                observations.push(FrameObs {
+                    lm_id,
+                    tcid_t: target,
+                    host_kf_id: lm.host_kf_id,
+                    rel_idx: usize::MAX,
+                    direction: lm.direction,
+                    inv_dist: lm.inv_dist,
+                    kpt_obs: *kpt_obs,
+                });
+            }
         }
     }
-    observations.sort_unstable();
+    observations.sort_unstable_by_key(|o| (o.lm_id, o.tcid_t));
+    for obs in observations.iter_mut() {
+        if obs.host_kf_id == obs.tcid_t {
+            obs.rel_idx = usize::MAX;
+        } else if let Some(idx) = pair_keys
+            .iter()
+            .position(|&(h, c)| h == obs.host_kf_id && c == obs.tcid_t.cam_id)
+        {
+            obs.rel_idx = idx;
+        } else {
+            let idx = pair_keys.len();
+            pair_keys.push((obs.host_kf_id, obs.tcid_t.cam_id));
+            obs.rel_idx = idx;
+        }
+    }
+    Ok(())
+}
+
+/// Evaluate only the scalar objective `(total_error, imu_error)` at the trial state without
+/// computing pose Jacobians or `H`/`b`. Bit-exact with [`linearize_state`].
+#[expect(clippy::too_many_arguments, reason = "every buffer is the caller's")]
+fn evaluate_state_error<S: Scalar>(
+    ba: &BundleAdjustmentBase<S>,
+    meas: &IntegratedImuMeasurement<S>,
+    imu_lin: &ImuLinData<S>,
+    prev_t_ns: FrameId,
+    t_ns: FrameId,
+    options: &LandmarkBlockOptions<S>,
+    observations: &[FrameObs<S>],
+    pair_keys: &[(TimeCamId, usize)],
+    rel_mats: &mut Vec<Matrix4<S>>,
+) -> Result<(S, S), EstimatorError> {
+    rel_mats.clear();
+    let state_t = ba.get_pose_state_with_lin(t_ns)?;
+    let cameras = ba.cameras();
+    let t_i_c = &ba.calib.t_i_c;
+    for &(tcid_h, cam_id) in pair_keys {
+        let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
+        let t_i_c_h: &Se3<S> =
+            t_i_c
+                .get(tcid_h.cam_id)
+                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id: tcid_h.cam_id,
+                    camera_count: t_i_c.len(),
+                })?;
+        let t_i_c_t: &Se3<S> =
+            t_i_c
+                .get(cam_id)
+                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id,
+                    camera_count: t_i_c.len(),
+                })?;
+        let rel: Se3<S> = kornia_staging_slam::factors::compute_rel_pose(
+            state_h.pose(),
+            t_i_c_h,
+            state_t.pose(),
+            t_i_c_t,
+            None,
+            None,
+        );
+        rel_mats.push(rel.matrix());
+    }
+
+    let identity = Matrix4::identity();
+    let std2 = options.obs_std_dev * options.obs_std_dev;
+    let mut error: S = S::zero();
+    for obs in observations {
+        let cam_id = obs.tcid_t.cam_id;
+        let camera =
+            cameras
+                .get(cam_id)
+                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id,
+                    camera_count: cameras.len(),
+                })?;
+        let t_t_h: &Matrix4<S> = if obs.rel_idx == usize::MAX {
+            &identity
+        } else {
+            &rel_mats[obs.rel_idx]
+        };
+        let mut res: Vector2<S> = Vector2::zeros();
+        let valid: bool = kornia_staging_slam::factors::linearize_point(
+            &obs.kpt_obs,
+            &obs.direction,
+            obs.inv_dist,
+            t_t_h,
+            &camera.inner,
+            &mut res,
+            &mut LinearizePointOut::default(),
+        )
+        .is_ok();
+        if options.use_valid_projections_only && !valid {
+            continue;
+        }
+        let res_squared: S = res[0] * res[0] + res[1] * res[1];
+        let (weighted_error, _) = compute_error_weight(res_squared, options);
+        error += weighted_error / std2;
+    }
+
+    let start_state: &PoseVelBiasStateWithLin<S> =
+        ba.frame_states
+            .get(&prev_t_ns)
+            .ok_or(EstimatorError::ImuFactorStateMissing {
+                start_t_ns: prev_t_ns,
+                end_t_ns: t_ns,
+                missing_t_ns: prev_t_ns,
+            })?;
+    let end_state: &PoseVelBiasStateWithLin<S> =
+        ba.frame_states
+            .get(&t_ns)
+            .ok_or(EstimatorError::ImuFactorStateMissing {
+                start_t_ns: prev_t_ns,
+                end_t_ns: t_ns,
+                missing_t_ns: t_ns,
+            })?;
+    let imu_error: S = ImuBlock::error_only(meas, imu_lin, start_state, end_state);
+    error += imu_error;
+    Ok((error, imu_error))
 }
 
 /// Fill `h` and `b` with the newest state's normal equations at its current
 /// value, and return `(the cost there, the IMU factor's share of it)`.
-///
-/// Two factor groups and nothing else: every observation the frameset filed on a
-/// landmark the window hosts, and the IMU factor from the previous state. Both
-/// are whitened exactly as the window whitens them, so the two objectives are
-/// the same function of the same state.
-///
-/// The 15 unknowns are the state's own: pose in 0-5, velocity in 6-8, gyro bias
-/// in 9-11 and accel bias in 12-14 (`PoseVelBiasState::apply_inc`).
 #[expect(clippy::too_many_arguments, reason = "every buffer is the caller's")]
 fn linearize_state<S: Scalar>(
     ba: &BundleAdjustmentBase<S>,
@@ -409,36 +565,58 @@ fn linearize_state<S: Scalar>(
     prev_t_ns: FrameId,
     t_ns: FrameId,
     options: &LandmarkBlockOptions<S>,
-    observations: &[(LandmarkId, TimeCamId)],
+    observations: &[FrameObs<S>],
+    pair_keys: &[(TimeCamId, usize)],
     h: &mut DMatrix<S>,
     b: &mut DVector<S>,
     rel_poses: &mut Vec<RelPose<S>>,
 ) -> Result<(S, S), EstimatorError> {
     h.fill(S::zero());
     b.fill(S::zero());
-    // Emptied, not dropped: the entries belong to the point being linearized,
-    // the allocation to the frame update.
     rel_poses.clear();
     let mut error: S = S::zero();
 
-    // The target's pose is one state's, so it is resolved once rather than per
-    // observation. It is never frozen — only `last_state_to_marg` is, and that
-    // is never the newest state — but the general form is kept so the two
-    // linearizations cannot drift apart.
     let state_t = ba.get_pose_state_with_lin(t_ns)?;
     let cameras = ba.cameras();
+    let t_i_c = &ba.calib.t_i_c;
+    for &(tcid_h, cam_id) in pair_keys {
+        let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
+        let t_i_c_h: &Se3<S> =
+            t_i_c
+                .get(tcid_h.cam_id)
+                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id: tcid_h.cam_id,
+                    camera_count: t_i_c.len(),
+                })?;
+        let t_i_c_t: &Se3<S> =
+            t_i_c
+                .get(cam_id)
+                .ok_or(crate::linearize::LinearizeError::UnknownCamera {
+                    cam_id,
+                    camera_count: t_i_c.len(),
+                })?;
+        let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
+        let rel: Se3<S> = linearize_relative_pose(
+            &state_h,
+            &state_t,
+            t_i_c_h,
+            t_i_c_t,
+            None,
+            Some(&mut d_rel_d_t),
+        );
+        rel_poses.push(RelPose {
+            t_t_h: rel.matrix(),
+            d_rel_d_t,
+        });
+    }
 
-    for &(lm_id, tcid_t) in observations {
-        let lm = ba
-            .lmdb
-            .get_landmark(lm_id)
-            .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
-        let kpt_obs = lm
-            .obs
-            .get(&tcid_t)
-            .ok_or(crate::ba_base::BaError::InconsistentLandmark(lm_id))?;
-        let cam_id = tcid_t.cam_id;
-        let tcid_h: TimeCamId = lm.host_kf_id;
+    let identity = Matrix4::identity();
+    let std2 = options.obs_std_dev * options.obs_std_dev;
+    let mut h6: Matrix6<S> = Matrix6::zeros();
+    let mut b6: Vector6<S> = Vector6::zeros();
+
+    for obs in observations {
+        let cam_id = obs.tcid_t.cam_id;
         let camera =
             cameras
                 .get(cam_id)
@@ -447,99 +625,81 @@ fn linearize_state<S: Scalar>(
                     camera_count: cameras.len(),
                 })?;
 
-        // the Jacobian at the
-        // linearization point, the value at the current state when either
-        // end is frozen. A landmark hosted by this frameset has no pose
-        // Jacobian at all, which is what an identity relative
-        // pose means.
-        let (t_t_h, d_rel_d_t): (Matrix4<S>, Matrix6<S>) = if tcid_h == tcid_t {
-            (Matrix4::identity(), Matrix6::zeros())
-        } else if let Some(hit) = pair_of(rel_poses, tcid_h, cam_id) {
-            // Once per pair per linearization, as
-            // `LinearizationAbsQR::linearize_problem` evaluates its
-            // `rel_pose_pairs` once (`linearize/abs_qr.rs`): no pose moves
-            // inside one call, so every landmark hosted by the same
-            // keyframe camera has the same answer. The window holds at most
-            // `max_kfs` hosts times the rig's cameras, and the landmark and
-            // camera accumulation order is untouched.
-            hit
-        } else {
-            let state_h = ba.get_pose_state_with_lin(tcid_h.frame_id)?;
-            let t_i_c_h: &Se3<S> = ba.calib.t_i_c.get(tcid_h.cam_id).ok_or(
-                crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id: tcid_h.cam_id,
-                    camera_count: ba.calib.t_i_c.len(),
-                },
-            )?;
-            let t_i_c_t: &Se3<S> = ba.calib.t_i_c.get(cam_id).ok_or(
-                crate::linearize::LinearizeError::UnknownCamera {
-                    cam_id,
-                    camera_count: ba.calib.t_i_c.len(),
-                },
-            )?;
-            let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
-            let rel: Se3<S> = linearize_relative_pose(
-                &state_h,
-                &state_t,
-                t_i_c_h,
-                t_i_c_t,
-                None,
-                Some(&mut d_rel_d_t),
-            );
-            let pair: (Matrix4<S>, Matrix6<S>) = (rel.matrix(), d_rel_d_t);
-            rel_poses.push(RelPose {
-                host: tcid_h,
-                target_cam: cam_id,
-                t_t_h: pair.0,
-                d_rel_d_t: pair.1,
-            });
-            pair
-        };
+        if obs.rel_idx == usize::MAX {
+            // Identical image pair (`tcid_h == tcid_t`): `d_rel_d_t == 0`, so only scalar error contributes.
+            let mut res: Vector2<S> = Vector2::zeros();
+            let valid: bool = kornia_staging_slam::factors::linearize_point(
+                &obs.kpt_obs,
+                &obs.direction,
+                obs.inv_dist,
+                &identity,
+                &camera.inner,
+                &mut res,
+                &mut LinearizePointOut::default(),
+            )
+            .is_ok();
+            if options.use_valid_projections_only && !valid {
+                continue;
+            }
+            let res_squared: S = res[0] * res[0] + res[1] * res[1];
+            let (weighted_error, _) = compute_error_weight(res_squared, options);
+            error += weighted_error / std2;
+            continue;
+        }
 
+        let rel = &rel_poses[obs.rel_idx];
         let mut res: Vector2<S> = Vector2::zeros();
         let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
-        let valid: bool = linearize_point(
-            kpt_obs,
-            lm,
-            &t_t_h,
-            camera,
+        let valid: bool = kornia_staging_slam::factors::linearize_point(
+            &obs.kpt_obs,
+            &obs.direction,
+            obs.inv_dist,
+            &rel.t_t_h,
+            &camera.inner,
             &mut res,
             &mut LinearizePointOut {
                 d_res_d_xi: Some(&mut d_res_d_xi),
                 d_res_d_p: None,
                 proj: None,
             },
-        );
+        )
+        .is_ok();
         if options.use_valid_projections_only && !valid {
             continue;
         }
-        // zeroed, never fatal.
         if !d_res_d_xi.iter().all(|v| v.to_f64().is_finite()) {
             log::warn!(
                 "d_res_d_xi is not valid in the frame update, lm = {:?}",
-                lm.id
+                obs.lm_id
             );
             d_res_d_xi.fill(S::zero());
         }
 
-        // with the host block dropped: the landmark and its host
-        // are constants here.
         let res_squared: S = res[0] * res[0] + res[1] * res[1];
         let (weighted_error, weight) = compute_error_weight(res_squared, options);
         let sqrt_weight: S = weight.sqrt() / options.obs_std_dev;
-        error += weighted_error / (options.obs_std_dev * options.obs_std_dev);
+        error += weighted_error / std2;
 
         d_res_d_xi *= sqrt_weight;
-        let jacobian: Matrix2x6<S> = d_res_d_xi * d_rel_d_t;
+        let jacobian: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
         let residual: Vector2<S> = res * sqrt_weight;
-        let jtj: Matrix6<S> = jacobian.transpose() * jacobian;
-        let jtr: Vector6<S> = jacobian.transpose() * residual;
-        for i in 0..POSE_SIZE {
-            for j in 0..POSE_SIZE {
-                h[(i, j)] += jtj[(i, j)];
+        // Accumulate symmetric upper triangle of `J^T J` (21 ops instead of 36).
+        for j in 0..POSE_SIZE {
+            let j0 = jacobian[(0, j)];
+            let j1 = jacobian[(1, j)];
+            for i in 0..=j {
+                h6[(i, j)] += jacobian[(0, i)] * j0 + jacobian[(1, i)] * j1;
             }
-            b[i] += jtr[i];
+            b6[j] += j0 * residual[0] + j1 * residual[1];
         }
+    }
+    for j in 0..POSE_SIZE {
+        for i in 0..=j {
+            let v = h6[(i, j)];
+            h[(i, j)] = v;
+            h[(j, i)] = v;
+        }
+        b[j] = b6[j];
     }
 
     // The previous state is fixed, so form only the newest-state contribution.
@@ -559,22 +719,11 @@ fn linearize_state<S: Scalar>(
                 end_t_ns: t_ns,
                 missing_t_ns: t_ns,
             })?;
-    let block: ImuBlock<S> = ImuBlock::linearize(meas, imu_lin, start_state, end_state);
-    let newest = block
-        .jp
-        .fixed_columns::<POSE_VEL_BIAS_SIZE>(POSE_VEL_BIAS_SIZE);
-    let jtj = newest.transpose() * newest;
-    let jtr = newest.transpose() * block.r;
-    // Preserve the old zero-initialized scatter's addition, including signed zero.
-    for (value, contribution) in h.iter_mut().zip(jtj.iter()) {
-        *value += S::zero() + *contribution;
-    }
-    for (value, contribution) in b.iter_mut().zip(jtr.iter()) {
-        *value += S::zero() + *contribution;
-    }
-    error += block.error;
+    let imu_error: S =
+        ImuBlock::add_end_state_h_b(meas, imu_lin, start_state, end_state, h, b);
+    error += imu_error;
 
-    Ok((error, block.error))
+    Ok((error, imu_error))
 }
 
 #[cfg(test)]
@@ -1017,8 +1166,9 @@ mod tests {
             let mut h: DMatrix<f64> = DMatrix::zeros(POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE);
             let mut b: DVector<f64> = DVector::zeros(POSE_VEL_BIAS_SIZE);
             let mut rel_poses: Vec<RelPose<f64>> = Vec::new();
+            let mut pair_keys: Vec<(TimeCamId, usize)> = Vec::new();
             let mut observations = Vec::new();
-            frame_observations(&vio.ba, CURRENT_T_NS, &mut observations);
+            frame_observations(&vio.ba, CURRENT_T_NS, &mut observations, &mut pair_keys).unwrap();
             let (total, imu_error) = linearize_state(
                 &vio.ba,
                 &meas,
@@ -1027,6 +1177,7 @@ mod tests {
                 CURRENT_T_NS,
                 &options,
                 &observations,
+                &pair_keys,
                 &mut h,
                 &mut b,
                 &mut rel_poses,

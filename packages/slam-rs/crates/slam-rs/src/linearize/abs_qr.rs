@@ -10,14 +10,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use kornia_staging_slam::sqrt_ba::{eliminate_blocks, linearize_blocks};
 use nalgebra::{DMatrix, DVector, Matrix4, Matrix6};
 
-use crate::ba_base::{BundleAdjustmentBase, marg_prior};
+use crate::ba_base::{BaError, BundleAdjustmentBase, linearize_point, marg_prior};
 use crate::frontend::parallel::WorkPool;
 use crate::imu::{ImuBlock, ImuLinData};
 use crate::landmark::Landmark;
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::linearize::landmark_block::{LandmarkBlock, LandmarkBlockOptions};
 use crate::linearize::{DenseSystem, LinearizeError, RelPoseLin, linearize_relative_pose};
 use crate::types::{AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_VEL_BIAS_SIZE, TimeCamId};
+use kornia_staging_slam::factors::{LinearizePointOut, irls_huber_cost};
+use nalgebra::Vector2;
+use rayon::prelude::*;
 
 /// `LinearizationBase<Scalar, POSE_SIZE>::Options`,
 /// without the `linearization_type` field: only `ABS_QR` is ported (decision D13).
@@ -83,14 +86,27 @@ struct ImuMeta {
     end_idx: usize,
 }
 
+type ErrorTarget<S> = (TimeCamId, Vec<(usize, Vector2<S>)>);
+
+/// Cached host-frame observations for zero-`BTreeMap` bit-exact `compute_error` in `optimize`.
+#[derive(Debug, Clone)]
+struct ErrorHost<S: Scalar> {
+    tcid_h: TimeCamId,
+    targets: Vec<ErrorTarget<S>>,
+}
+
 /// The linearizer: one landmark block per landmark, plus IMU and prior.
 #[derive(Debug, Clone)]
 pub struct LinearizationAbsQR<S: Scalar> {
     options: LinearizationOptions<S>,
     /// `landmark_ids`, sorted.
     landmark_ids: Vec<LandmarkId>,
+    /// Index of each landmark in `estimator.lmdb.landmarks()` at construction (O(1) lookup).
+    landmark_slots: Vec<usize>,
     /// `landmark_blocks`, parallel to `landmark_ids`.
     landmark_blocks: Vec<LandmarkBlock<S>>,
+    /// Pre-indexed observations by `(tcid_h, tcid_t, lm_slot)` for full-window `compute_error`.
+    error_hosts: Vec<ErrorHost<S>>,
     landmark_offsets: Vec<usize>,
     landmark_rows: usize,
     /// `relative_pose_lin` as a dense table, so the blocks hold an
@@ -121,22 +137,28 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         options.lb_options.huber_parameter = estimator.huber_thresh;
         options.lb_options.obs_std_dev = estimator.obs_std_dev;
 
-        // one `RelPoseLin` per (host, target) pair.
+        // Landmarks already iterate in sorted id order.
+        let landmarks_slice = estimator.lmdb.landmarks();
+        let filtered = inputs.used_frames.is_some() || inputs.lost_landmarks.is_some();
         let mut rel_pose_pairs: Vec<(TimeCamId, TimeCamId)> = Vec::new();
         let mut rel_pose_index: BTreeMap<(TimeCamId, TimeCamId), usize> = BTreeMap::new();
-        for (tcid_h, target_map) in estimator.lmdb.observations() {
-            for tcid_t in target_map.keys() {
-                let key: (TimeCamId, TimeCamId) = (*tcid_h, *tcid_t);
-                if rel_pose_index.insert(key, rel_pose_pairs.len()).is_none() {
-                    rel_pose_pairs.push(key);
+        if !filtered {
+            // Full-window optimization references every (host, target) pair.
+            for (tcid_h, target_map) in estimator.lmdb.observations() {
+                for tcid_t in target_map.keys() {
+                    let key: (TimeCamId, TimeCamId) = (*tcid_h, *tcid_t);
+                    if rel_pose_index.insert(key, rel_pose_pairs.len()).is_none() {
+                        rel_pose_pairs.push(key);
+                    }
                 }
             }
         }
-        let rel_pose_lin: Vec<RelPoseLin<S>> = vec![RelPoseLin::default(); rel_pose_pairs.len()];
 
-        // Landmarks already iterate in sorted id order.
-        let mut landmark_ids: Vec<LandmarkId> = Vec::new();
-        for lm in estimator.lmdb.landmarks() {
+        let init_cap = if filtered { 0 } else { landmarks_slice.len() };
+        let mut landmark_ids: Vec<LandmarkId> = Vec::with_capacity(init_cap);
+        let mut landmark_slots: Vec<usize> = Vec::with_capacity(init_cap);
+        let mut landmark_blocks: Vec<LandmarkBlock<S>> = Vec::with_capacity(init_cap);
+        for (slot, lm) in landmarks_slice.iter().enumerate() {
             let keep: bool = match (inputs.used_frames, inputs.lost_landmarks) {
                 (None, None) => true,
                 (used, lost) => {
@@ -145,27 +167,35 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                 }
             };
             if keep {
+                if filtered {
+                    // Only register relative-pose pairs actually read by kept marginalization landmarks.
+                    for &tcid_t in lm.obs.keys() {
+                        if aom.get(tcid_t.frame_id).is_some() {
+                            let key = (lm.host_kf_id, tcid_t);
+                            if let std::collections::btree_map::Entry::Vacant(entry) =
+                                rel_pose_index.entry(key)
+                            {
+                                entry.insert(rel_pose_pairs.len());
+                                rel_pose_pairs.push(key);
+                            }
+                        }
+                    }
+                }
+                let is_fixed: bool = inputs
+                    .fixed_frames
+                    .is_some_and(|f| f.contains(&lm.host_kf_id.frame_id));
                 landmark_ids.push(lm.id);
+                landmark_slots.push(slot);
+                landmark_blocks.push(LandmarkBlock::allocate(
+                    lm.id,
+                    lm,
+                    &|host, target| rel_pose_index.get(&(host, target)).copied(),
+                    aom,
+                    is_fixed,
+                )?);
             }
         }
-
-        let mut landmark_blocks: Vec<LandmarkBlock<S>> = Vec::with_capacity(landmark_ids.len());
-        for &lm_id in &landmark_ids {
-            let lm: &Landmark<S> = estimator
-                .lmdb
-                .get_landmark(lm_id)
-                .ok_or(LinearizeError::UnknownLandmark(lm_id))?;
-            let is_fixed: bool = inputs
-                .fixed_frames
-                .is_some_and(|f| f.contains(&lm.host_kf_id.frame_id));
-            landmark_blocks.push(LandmarkBlock::allocate(
-                lm_id,
-                lm,
-                &|host, target| rel_pose_index.get(&(host, target)).copied(),
-                aom,
-                is_fixed,
-            )?);
-        }
+        let rel_pose_lin: Vec<RelPoseLin<S>> = vec![RelPoseLin::default(); rel_pose_pairs.len()];
 
         assert_eq!(landmark_blocks.len(), landmark_ids.len());
         let mut landmark_offsets = Vec::with_capacity(landmark_blocks.len());
@@ -213,10 +243,53 @@ impl<S: Scalar> LinearizationAbsQR<S> {
             }
         }
 
+        // Build zero-lookup error schedule for full-window optimization (exact `(tcid_h, tcid_t, kpt_id)` order).
+        let error_hosts: Vec<ErrorHost<S>> = if !filtered {
+            let mut hosts = Vec::with_capacity(estimator.lmdb.observations().len());
+            for (&tcid_h, targets) in estimator.lmdb.observations() {
+                let mut target_list = Vec::with_capacity(targets.len());
+                for (&tcid_t, ids) in targets {
+                    let mut obs_list = Vec::with_capacity(ids.len());
+                    let mut cursor = 0usize;
+                    for &kpt_id in ids {
+                        let slot = match landmarks_slice[cursor..]
+                            .binary_search_by_key(&kpt_id, |lm| lm.id)
+                        {
+                            Ok(rel) => {
+                                cursor += rel;
+                                cursor
+                            }
+                            Err(_) => {
+                                return Err(LinearizeError::UnknownLandmark(kpt_id));
+                            }
+                        };
+                        let pixel = *landmarks_slice[slot].obs.get(&tcid_t).ok_or(
+                            LinearizeError::MissingObservation {
+                                lm_id: kpt_id,
+                                target: tcid_t.frame_id,
+                                target_cam: tcid_t.cam_id,
+                            },
+                        )?;
+                        obs_list.push((slot, pixel));
+                    }
+                    target_list.push((tcid_t, obs_list));
+                }
+                hosts.push(ErrorHost {
+                    tcid_h,
+                    targets: target_list,
+                });
+            }
+            hosts
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             options,
             landmark_ids,
+            landmark_slots,
             landmark_blocks,
+            error_hosts,
             landmark_offsets,
             landmark_rows,
             rel_pose_pairs,
@@ -236,6 +309,27 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         estimator: &BundleAdjustmentBase<S>,
         inputs: &LinearizationInputs<'_, S>,
         pool: Option<&WorkPool>,
+    ) -> Result<(S, bool), LinearizeError> {
+        self.linearize_inner(estimator, inputs, pool, false)
+    }
+
+    /// Fused linearization and QR elimination in a single parallel pass so each landmark block
+    /// stays L1-resident across `linearize_landmark` and `perform_qr` with half the thread barriers.
+    pub fn linearize_and_qr(
+        &mut self,
+        estimator: &BundleAdjustmentBase<S>,
+        inputs: &LinearizationInputs<'_, S>,
+        pool: Option<&WorkPool>,
+    ) -> Result<(S, bool), LinearizeError> {
+        self.linearize_inner(estimator, inputs, pool, true)
+    }
+
+    fn linearize_inner(
+        &mut self,
+        estimator: &BundleAdjustmentBase<S>,
+        inputs: &LinearizationInputs<'_, S>,
+        pool: Option<&WorkPool>,
+        also_qr: bool,
     ) -> Result<(S, bool), LinearizeError> {
         // 1. the relative poses.
         for (i, (tcid_h, tcid_t)) in self.rel_pose_pairs.iter().enumerate() {
@@ -302,16 +396,26 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let lb_options: LandmarkBlockOptions<S> = self.options.lb_options;
         let blocks: &mut [LandmarkBlock<S>] = &mut self.landmark_blocks;
         let ids: &[LandmarkId] = &self.landmark_ids;
+        let slots: &[usize] = &self.landmark_slots;
+        let landmarks = estimator.lmdb.landmarks();
         let rel_pose_lin: &[RelPoseLin<S>] = &self.rel_pose_lin;
         let linearize = |index: usize, block: &mut LandmarkBlock<S>| {
             let lm_id = ids[index];
-            let lm: &Landmark<S> = estimator
-                .lmdb
-                .get_landmark(lm_id)
-                .ok_or(LinearizeError::UnknownLandmark(lm_id))?;
+            let slot = slots[index];
+            let lm: &Landmark<S> = match landmarks.get(slot) {
+                Some(lm) if lm.id == lm_id => lm,
+                _ => estimator
+                    .lmdb
+                    .get_landmark(lm_id)
+                    .ok_or(LinearizeError::UnknownLandmark(lm_id))?,
+            };
             let contribution: S =
                 block.linearize_landmark(lm, rel_pose_lin, cameras, &lb_options)?;
-            Ok::<_, LinearizeError>((contribution, !block.is_numerical_failure()))
+            let valid = !block.is_numerical_failure();
+            if also_qr {
+                block.perform_qr(&lb_options)?;
+            }
+            Ok::<_, LinearizeError>((contribution, valid))
         };
         let (mut error, numerically_valid) =
             linearize_blocks(blocks, pool.and_then(WorkPool::thread_pool), linearize)?;
@@ -383,8 +487,19 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         inputs: &LinearizationInputs<'_, S>,
         workspace: &'w mut DenseSystem<S>,
     ) -> Result<(&'w mut DMatrix<S>, &'w mut DVector<S>), LinearizeError> {
+        self.get_dense_h_b_into_with_pool(estimator, inputs, workspace, None)
+    }
+
+    /// Parallel variant of [`Self::get_dense_h_b_into`] using `pool` for bit-exact dense SYRK.
+    pub fn get_dense_h_b_into_with_pool<'w>(
+        &self,
+        estimator: &BundleAdjustmentBase<S>,
+        inputs: &LinearizationInputs<'_, S>,
+        workspace: &'w mut DenseSystem<S>,
+        pool: Option<&WorkPool>,
+    ) -> Result<(&'w mut DMatrix<S>, &'w mut DVector<S>), LinearizeError> {
         let opt_size: usize = self.aom.total_size();
-        let (h, b) = workspace.reduce(opt_size, &self.landmark_blocks)?;
+        let (h, b) = workspace.reduce(opt_size, &self.landmark_blocks, pool)?;
 
         // `add_dense_H_b_imu`.
         for (block, meta) in self.imu_blocks.iter().zip(self.imu_meta.iter()) {
@@ -449,6 +564,68 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         Ok((q2jp, q2r))
     }
 
+    /// Reprojection error using cached `(tcid_h, tcid_t, lm_slot, pixel)` slices with zero
+    /// `BTreeMap` lookups, preserving exact `(tcid_h, tcid_t, kpt_id)` summation order.
+    pub fn compute_error(
+        &self,
+        estimator: &BundleAdjustmentBase<S>,
+        pool: Option<&WorkPool>,
+    ) -> Result<(S, usize), BaError> {
+        let landmarks = estimator.lmdb.landmarks();
+        let cameras = estimator.cameras();
+        let huber = estimator.huber_thresh;
+        let obs_std = estimator.obs_std_dev;
+        let eval_host = |host: &ErrorHost<S>| -> Result<(S, usize), BaError> {
+            let mut local_error = S::zero();
+            let mut num_points = 0usize;
+            for (tcid_t, obs_list) in &host.targets {
+                let t_t_h = estimator.rel_pose_matrix(host.tcid_h, *tcid_t)?;
+                let cam = &cameras[tcid_t.cam_id];
+                for &(slot, pixel) in obs_list {
+                    let kpt_pos = &landmarks[slot];
+                    let mut res = Vector2::zeros();
+                    if linearize_point(
+                        &pixel,
+                        kpt_pos,
+                        &t_t_h,
+                        cam,
+                        &mut res,
+                        &mut LinearizePointOut::default(),
+                    ) {
+                        let e = res.norm();
+                        let (_, cost) = irls_huber_cost(&res, e, huber, obs_std);
+                        local_error += cost;
+                        num_points += 1;
+                    }
+                }
+            }
+            Ok((local_error, num_points))
+        };
+        let mut error = S::zero();
+        let mut num_points = 0usize;
+        if let Some(partials) = pool.and_then(|pool| {
+            pool.install(|| {
+                self.error_hosts
+                    .par_iter()
+                    .map(eval_host)
+                    .collect::<Vec<_>>()
+            })
+        }) {
+            for partial in partials {
+                let (e, n) = partial?;
+                error += e;
+                num_points += n;
+            }
+            return Ok((error, num_points));
+        }
+        for host in &self.error_hosts {
+            let (e, n) = eval_host(host)?;
+            error += e;
+            num_points += n;
+        }
+        Ok((error, num_points))
+    }
+
     /// Apply pose increments to landmarks and return the predicted cost change.
     /// Sum blocks in order, then IMU factors, then the prior. The input increment
     /// must already be negated to compensate for the residual sign.
@@ -469,13 +646,18 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         // an ordered update pass cost more than these short block solves save.
         let blocks: &mut [LandmarkBlock<S>] = &mut self.landmark_blocks;
         let ids: &[LandmarkId] = &self.landmark_ids;
+        let slots: &[usize] = &self.landmark_slots;
         let lmdb: &mut crate::landmark::LandmarkDatabase<S> = &mut estimator.lmdb;
         let mut l_diff = S::zero();
         let pose_inc_is_finite = pose_inc.iter().all(|value| value.is_finite());
-        for (block, &lm_id) in blocks.iter_mut().zip(ids) {
-            let lm = lmdb
-                .get_landmark_mut(lm_id)
-                .ok_or(LinearizeError::UnknownLandmark(lm_id))?;
+        for ((block, &lm_id), &slot) in blocks.iter_mut().zip(ids).zip(slots) {
+            let landmarks_mut = lmdb.landmarks_mut();
+            let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
+                &mut landmarks_mut[slot]
+            } else {
+                lmdb.get_landmark_mut(lm_id)
+                    .ok_or(LinearizeError::UnknownLandmark(lm_id))?
+            };
             block.back_substitute_with_finite_pose(
                 lm,
                 pose_inc,

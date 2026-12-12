@@ -63,10 +63,12 @@ pub enum LandmarkBlockState {
 
 /// Observation offsets and relative-pose index resolved at allocation.
 /// This avoids repeated map lookups and fallible indexing during linearization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BlockObservation {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlockObservation<S: Scalar> {
     /// Where the landmark was seen.
     tcid_t: TimeCamId,
+    /// Observed pixel coordinates cached from `lm.obs` at allocation.
+    pixel: Vector2<S>,
     /// Relative-pose index, or `None` when marginalization drops this observation.
     rel_pose: Option<usize>,
     /// Column offset of the host frame's pose block.
@@ -95,7 +97,7 @@ pub struct LandmarkBlock<S: Scalar> {
     /// `storage` : `[ J_p | pad | J_l | r ]`, `num_rows` x `num_cols`.
     storage: DMatrix<S>,
     /// One entry per observation, in `lm.obs` order.
-    observations: Vec<BlockObservation>,
+    observations: Vec<BlockObservation<S>>,
     /// Numerical layout, active columns and elimination scratch.
     qr: LandmarkQr<S>,
     /// The landmark this block belongs to.
@@ -155,8 +157,8 @@ impl<S: Scalar> LandmarkBlock<S> {
                 frame_id: host.frame_id,
             })?;
 
-        let mut observations: Vec<BlockObservation> = Vec::with_capacity(lm.obs.len());
-        for &tcid_t in lm.obs.keys() {
+        let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
+        for (&tcid_t, &pixel) in &lm.obs {
             let rel_pose: Option<usize> = match aom.get(tcid_t.frame_id) {
                 //  — in the ordering, so the pair must have a relative pose.
                 Some(_) => Some(rel_pose_index(host, tcid_t).ok_or(
@@ -173,6 +175,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             let abs_t_idx: usize = aom.get(tcid_t.frame_id).map_or(0, |(idx, _)| idx);
             observations.push(BlockObservation {
                 tcid_t,
+                pixel,
                 rel_pose,
                 abs_h_idx,
                 abs_t_idx,
@@ -243,8 +246,19 @@ impl<S: Scalar> LandmarkBlock<S> {
         cameras: &[SlamCamera<S>],
         options: &LandmarkBlockOptions<S>,
     ) -> Result<S, LinearizeError> {
-        // `storage.setZero()`.
-        self.storage.fill(S::zero());
+        // Only active pose columns, landmark columns, and residual are ever written while
+        // `used_full_width()` is false; zeroing only those avoids touching ~70 inactive columns.
+        if !self.qr.used_full_width() {
+            let stride = self.qr.rows();
+            let slice = self.storage.as_mut_slice();
+            for &col in self.qr.active_columns() {
+                slice[col * stride..(col + 1) * stride].fill(S::zero());
+            }
+            let lm_col = self.qr.landmark_column();
+            slice[lm_col * stride..(lm_col + 4) * stride].fill(S::zero());
+        } else {
+            self.storage.fill(S::zero());
+        }
 
         let mut error_sum: S = S::zero();
 
@@ -269,16 +283,10 @@ impl<S: Scalar> LandmarkBlock<S> {
                         cam_id: obs.tcid_t.cam_id,
                         camera_count: cameras.len(),
                     })?;
-            let kpt_obs: &Vector2<S> =
-                lm.obs
-                    .get(&obs.tcid_t)
-                    .ok_or(LinearizeError::MissingObservation {
-                        lm_id: self.lm_id,
-                        target: obs.tcid_t.frame_id,
-                        target_cam: obs.tcid_t.cam_id,
-                    })?;
+            let kpt_obs: &Vector2<S> = &obs.pixel;
 
             let obs_idx: usize = i * 2;
+            let same_image: bool = self.host_kf_id == obs.tcid_t;
             let mut res: Vector2<S> = Vector2::zeros();
             let mut d_res_d_xi: Matrix2x6<S> = Matrix2x6::zeros();
             let mut d_res_d_p: Matrix2x3<S> = Matrix2x3::zeros();
@@ -290,7 +298,7 @@ impl<S: Scalar> LandmarkBlock<S> {
                 cam,
                 &mut res,
                 &mut LinearizePointOut {
-                    d_res_d_xi: Some(&mut d_res_d_xi),
+                    d_res_d_xi: (!same_image).then_some(&mut d_res_d_xi),
                     d_res_d_p: Some(&mut d_res_d_p),
                     proj: None,
                 },
@@ -306,7 +314,7 @@ impl<S: Scalar> LandmarkBlock<S> {
             }
 
             // zeroed, never fatal.
-            if !d_res_d_xi.iter().all(|v| v.to_f64().is_finite()) {
+            if !same_image && !d_res_d_xi.iter().all(|v| v.to_f64().is_finite()) {
                 log::warn!(
                     "d_res_d_xi is not valid, lm = Landmark(id={:?}, host_kf_id={:?})",
                     self.lm_id,
@@ -338,19 +346,19 @@ impl<S: Scalar> LandmarkBlock<S> {
                 self.storage[(obs_idx + r, self.qr.residual_column())] = sqrt_weight * res[r];
             }
 
-            // The scaling happens once, in place, and then both pose
-            // blocks are accumulated.
-            d_res_d_xi *= sqrt_weight;
-            let host_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_h;
-            let target_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
-            for r in 0..2 {
-                for col in 0..POSE_SIZE {
-                    self.storage[(obs_idx + r, obs.abs_h_idx + col)] += host_block[(r, col)];
+            if !same_image {
+                d_res_d_xi *= sqrt_weight;
+                let host_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_h;
+                let target_block: Matrix2x6<S> = d_res_d_xi * rel.d_rel_d_t;
+                for r in 0..2 {
+                    for col in 0..POSE_SIZE {
+                        self.storage[(obs_idx + r, obs.abs_h_idx + col)] += host_block[(r, col)];
+                    }
                 }
-            }
-            for r in 0..2 {
-                for col in 0..POSE_SIZE {
-                    self.storage[(obs_idx + r, obs.abs_t_idx + col)] += target_block[(r, col)];
+                for r in 0..2 {
+                    for col in 0..POSE_SIZE {
+                        self.storage[(obs_idx + r, obs.abs_t_idx + col)] += target_block[(r, col)];
+                    }
                 }
             }
         }

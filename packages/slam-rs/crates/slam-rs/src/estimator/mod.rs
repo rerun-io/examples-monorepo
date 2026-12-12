@@ -41,8 +41,8 @@ mod triangulation;
 
 pub use snapshot::{SnapshotLandmark, VelBias, WindowSnapshot, WindowState};
 pub use stamp::{
-    ImageSlot, ImageSlots, KeyframeImages, KeyframeStamp, Keypoints, MapStamp, MargStamp,
-    StampLandmark,
+    ImageSlot, ImageSlots, KeyframeImageRef, KeyframeImages, KeyframeStamp, Keypoints, MapStamp,
+    MargStamp, StampLandmark,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -890,7 +890,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 timings.predict_ns = predict_ns;
                 timings.keyframe_ns = keyframe_ns;
                 let marg: MarginalizationOutcome =
-                    self.marginalize(&num_points_connected, &lost_landmarks)?;
+                    self.marginalize(&num_points_connected, &lost_landmarks, pool)?;
                 timings.marginalize_ns = marg.elapsed_ns;
                 if took_keyframe {
                     self.stamp_keyframe(frame.t_ns);

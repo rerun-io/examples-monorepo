@@ -19,7 +19,9 @@ use crate::marg::{MargError, ScheduleSet};
 use crate::types::{
     AbsOrderMap, FrameId, LandmarkId, MargLinData, POSE_SIZE, POSE_VEL_BIAS_SIZE, PoseStateWithLin,
 };
-use kornia_staging_algebra::optim::solvers::{ReducedSystem, marginalize as marginalize_system};
+use kornia_staging_algebra::optim::solvers::{
+    ReducedSystem, marginalize_with_pool as marginalize_system_with_pool,
+};
 
 /// Scheduled removals: poses, their hosted keyframes, full states, and state
 /// velocity/bias blocks. Pose removals and the two state sets are disjoint;
@@ -275,6 +277,7 @@ fn linearize_for_marginalization<S: Scalar>(
     prior: &MargLinData<S>,
     imu_input: Option<&ImuInput<'_, S>>,
     inputs: &MarginalizeInputs<'_, S>,
+    pool: Option<&crate::frontend::parallel::WorkPool>,
 ) -> Result<LinearizedWindow<S>, MargError> {
     let lin_inputs: LinearizationInputs<'_, S> = LinearizationInputs {
         marg: Some(prior),
@@ -285,11 +288,11 @@ fn linearize_for_marginalization<S: Scalar>(
         fixed_frames: inputs.fixed_frames,
     };
     // The linearizer copies Huber threshold and observation deviation from the estimator.
-    // These filtered blocks are too small to repay worker handoff on the RK3588.
+    // Parallelize only when a keyframe eviction leaves enough landmark blocks to repay handoff.
     let mut lqr: LinearizationAbsQR<S> =
         LinearizationAbsQR::new(estimator, aom, LinearizationOptions::default(), &lin_inputs)?;
-    let (error, numerically_valid) = lqr.linearize_problem(estimator, &lin_inputs, None)?;
-    lqr.perform_qr(None)?;
+    let lin_pool = pool.filter(|_| lqr.landmark_blocks().len() >= 32);
+    let (error, numerically_valid) = lqr.linearize_and_qr(estimator, &lin_inputs, lin_pool)?;
     let (h, b) = lqr.get_dense_q2jp_q2r(estimator, &lin_inputs)?;
     Ok(LinearizedWindow {
         h,
@@ -321,6 +324,18 @@ pub fn marginalize<S: Scalar>(
     marg_data: &mut MargLinData<S>,
     imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
     inputs: &MarginalizeInputs<'_, S>,
+) -> Result<MarginalizeOutput<S>, MargError> {
+    marginalize_with_pool(estimator, marg_data, imu_meas, inputs, None)
+}
+
+/// Marginalize in place with optional parallel Householder QR across `pool`.
+/// Bit-for-bit identical to [`marginalize`].
+pub fn marginalize_with_pool<S: Scalar>(
+    estimator: &mut BundleAdjustmentBase<S>,
+    marg_data: &mut MargLinData<S>,
+    imu_meas: &mut BTreeMap<i64, IntegratedImuMeasurement<S>>,
+    inputs: &MarginalizeInputs<'_, S>,
+    pool: Option<&crate::frontend::parallel::WorkPool>,
 ) -> Result<MarginalizeOutput<S>, MargError> {
     let schedule: &MarginalizeSchedule = inputs.schedule;
     let last_state_to_marg: FrameId = schedule.last_state_to_marg;
@@ -365,7 +380,7 @@ pub fn marginalize<S: Scalar>(
     });
 
     let live: LinearizedWindow<S> =
-        linearize_for_marginalization(estimator, &aom, marg_data, imu_input.as_ref(), inputs)?;
+        linearize_for_marginalization(estimator, &aom, marg_data, imu_input.as_ref(), inputs, pool)?;
 
     let (idx_to_keep, idx_to_marg) = split_indices(&aom, schedule)?;
 
@@ -376,7 +391,9 @@ pub fn marginalize<S: Scalar>(
         });
     }
 
-    let reduced: ReducedSystem<S> = marginalize_system(live.h, live.b, &idx_to_keep, &idx_to_marg)?;
+    let tp = pool.and_then(crate::frontend::parallel::WorkPool::thread_pool);
+    let reduced: ReducedSystem<S> =
+        marginalize_system_with_pool(live.h, live.b, &idx_to_keep, &idx_to_marg, tp)?;
 
     // The linearization is done with the window; everything from here mutates.
     drop(imu_input);
@@ -416,19 +433,17 @@ pub fn marginalize<S: Scalar>(
         estimator.frame_poses.remove(id);
     }
 
-    estimator.lmdb.remove_keyframes(
+    let lost = if inputs.options.marg_lost_landmarks {
+        inputs.lost_landmarks
+    } else {
+        None
+    };
+    estimator.lmdb.remove_keyframes_and_landmarks(
         &schedule.kfs_to_marg,
         &schedule.poses_to_marg,
         &schedule.states_to_marg_all,
+        lost,
     );
-
-    if inputs.options.marg_lost_landmarks
-        && let Some(lost) = inputs.lost_landmarks
-    {
-        for lm_id in lost {
-            estimator.lmdb.remove_landmark(*lm_id);
-        }
-    }
 
     // The helper output width equals the kept-index count, already checked against ordering.
     marg_data.h = reduced.h;
@@ -464,11 +479,21 @@ pub fn marginalize<S: Scalar>(
 fn subtract_h_delta<S: Scalar>(b: &mut DVector<S>, h: &DMatrix<S>, delta: &DVector<S>) {
     debug_assert_eq!(b.nrows(), h.nrows());
     debug_assert_eq!(delta.nrows(), h.ncols());
-    for i in 0..h.nrows() {
-        let mut acc: S = S::zero();
-        for j in 0..h.ncols() {
-            acc += h[(i, j)] * delta[j];
+    let rows = h.nrows();
+    let cols = h.ncols();
+    // Traverse `h` in contiguous column-major order while preserving the exact left-to-right
+    // `j = 0..cols` summation order per row.
+    let h_slice = h.as_slice();
+    let d_slice = delta.as_slice();
+    let mut acc: Vec<S> = vec![S::zero(); rows];
+    for j in 0..cols {
+        let dj = d_slice[j];
+        let col = &h_slice[j * rows..(j + 1) * rows];
+        for (a, &hij) in acc.iter_mut().zip(col) {
+            *a += hij * dj;
         }
-        b[i] -= acc;
+    }
+    for (bi, ai) in b.as_mut_slice().iter_mut().zip(&acc) {
+        *bi -= *ai;
     }
 }

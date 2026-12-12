@@ -39,6 +39,41 @@ pub struct ImuBlock<S: Scalar> {
     pub error: S,
 }
 
+/// Bias random-walk weights and whitened residuals shared by `linearize`, `error_only`, and `add_end_state_h_b`.
+struct BiasRwTerms<S: Scalar> {
+    gyro_weight_dt: Vector3<S>,
+    weighted_bg: Vector3<S>,
+    bg_error: S,
+    accel_weight_dt: Vector3<S>,
+    weighted_ba: Vector3<S>,
+    ba_error: S,
+}
+
+fn bias_rw_terms<S: Scalar>(
+    meas: &IntegratedImuMeasurement<S>,
+    lin_data: &ImuLinData<S>,
+    start: &crate::types::PoseVelBiasState<S>,
+    end: &crate::types::PoseVelBiasState<S>,
+) -> BiasRwTerms<S> {
+    let dt: S = c::<S>(meas.dt_ns() as f64) * c::<S>(1e-9);
+    let sqrt_dt: S = dt.sqrt();
+    let gyro_weight_dt: Vector3<S> = lin_data.gyro_bias_weight_sqrt / sqrt_dt;
+    let weighted_bg: Vector3<S> = gyro_weight_dt.component_mul(&(start.bias_gyro - end.bias_gyro));
+    let bg_error: S = c::<S>(0.5) * weighted_bg.norm_squared();
+    let accel_weight_dt: Vector3<S> = lin_data.accel_bias_weight_sqrt / sqrt_dt;
+    let weighted_ba: Vector3<S> =
+        accel_weight_dt.component_mul(&(start.bias_accel - end.bias_accel));
+    let ba_error: S = c::<S>(0.5) * weighted_ba.norm_squared();
+    BiasRwTerms {
+        gyro_weight_dt,
+        weighted_bg,
+        bg_error,
+        accel_weight_dt,
+        weighted_ba,
+        ba_error,
+    }
+}
+
 impl<S: Scalar> ImuBlock<S> {
     /// `ImuBlock::linearizeImu`.
     ///
@@ -83,7 +118,8 @@ impl<S: Scalar> ImuBlock<S> {
         let mut jp: Matrix15x30<S> = Matrix15x30::zeros();
         let mut r: Vector15<S> = Vector15::zeros();
 
-        let imu_error: S = c::<S>(0.5) * (sqrt_cov_inv * res).norm_squared(); // `:51`
+        let whitened_res: Vector9<S> = sqrt_cov_inv * res;
+        let imu_error: S = c::<S>(0.5) * whitened_res.norm_squared(); // `:51`
 
         jp.fixed_view_mut::<9, 9>(0, start_idx)
             .copy_from(&(sqrt_cov_inv * jacobians.d_res_d_state0)); // `:54`
@@ -91,36 +127,109 @@ impl<S: Scalar> ImuBlock<S> {
             .copy_from(&(sqrt_cov_inv * jacobians.d_res_d_state1)); // `:55`
         jp.fixed_view_mut::<9, 6>(0, start_idx + BIAS_GYRO_OFFSET)
             .copy_from(&(sqrt_cov_inv * jacobians.d_res_d_bias)); // `:57-58`
-        r.fixed_rows_mut::<9>(0).copy_from(&(sqrt_cov_inv * res)); // `:60`
+        r.fixed_rows_mut::<9>(0).copy_from(&whitened_res); // `:60`
 
-        let dt: S = c::<S>(meas.dt_ns() as f64) * c::<S>(1e-9); // `:63`
-        let sqrt_dt: S = dt.sqrt();
-
-        let gyro_bias_weight_dt: Vector3<S> = lin_data.gyro_bias_weight_sqrt / sqrt_dt;
-        let res_bg: Vector3<S> = start_state.state().bias_gyro - end_state.state().bias_gyro;
+        let rw = bias_rw_terms(meas, lin_data, start_state.state(), end_state.state());
         jp.fixed_view_mut::<3, 3>(9, start_idx + BIAS_GYRO_OFFSET)
-            .copy_from(&Matrix3::from_diagonal(&gyro_bias_weight_dt));
+            .copy_from(&Matrix3::from_diagonal(&rw.gyro_weight_dt));
         jp.fixed_view_mut::<3, 3>(9, end_idx + BIAS_GYRO_OFFSET)
-            .copy_from(&Matrix3::from_diagonal(&-gyro_bias_weight_dt));
-        let weighted_bg: Vector3<S> = gyro_bias_weight_dt.component_mul(&res_bg);
-        r.fixed_rows_mut::<3>(9).copy_from(&weighted_bg);
-        let bg_error: S = c::<S>(0.5) * weighted_bg.norm_squared();
+            .copy_from(&Matrix3::from_diagonal(&-rw.gyro_weight_dt));
+        r.fixed_rows_mut::<3>(9).copy_from(&rw.weighted_bg);
 
-        let accel_bias_weight_dt: Vector3<S> = lin_data.accel_bias_weight_sqrt / sqrt_dt;
-        let res_ba: Vector3<S> = start_state.state().bias_accel - end_state.state().bias_accel;
         jp.fixed_view_mut::<3, 3>(12, start_idx + BIAS_ACCEL_OFFSET)
-            .copy_from(&Matrix3::from_diagonal(&accel_bias_weight_dt));
+            .copy_from(&Matrix3::from_diagonal(&rw.accel_weight_dt));
         jp.fixed_view_mut::<3, 3>(12, end_idx + BIAS_ACCEL_OFFSET)
-            .copy_from(&Matrix3::from_diagonal(&-accel_bias_weight_dt));
-        let weighted_ba: Vector3<S> = accel_bias_weight_dt.component_mul(&res_ba);
-        r.fixed_rows_mut::<3>(12).copy_from(&weighted_ba);
-        let ba_error: S = c::<S>(0.5) * weighted_ba.norm_squared();
+            .copy_from(&Matrix3::from_diagonal(&-rw.accel_weight_dt));
+        r.fixed_rows_mut::<3>(12).copy_from(&rw.weighted_ba);
 
         Self {
             jp,
             r,
-            error: imu_error + bg_error + ba_error,
+            error: imu_error + rw.bg_error + rw.ba_error,
         }
+    }
+
+    /// Evaluate the exact same whitened IMU + bias random-walk scalar cost as [`Self::linearize`]
+    /// without forming any Jacobians (used on final/converged frame-update trial steps).
+    pub fn error_only(
+        meas: &IntegratedImuMeasurement<S>,
+        lin_data: &ImuLinData<S>,
+        start_state: &PoseVelBiasStateWithLin<S>,
+        end_state: &PoseVelBiasStateWithLin<S>,
+    ) -> S {
+        let start = start_state.state();
+        let end = end_state.state();
+        let res: Vector9<S> = meas.residual(
+            &start.pose_vel_state(),
+            &lin_data.g,
+            &end.pose_vel_state(),
+            &start.bias_gyro,
+            &start.bias_accel,
+        );
+        let sqrt_cov_inv: Matrix9<S> = meas.cov_inv_sqrt();
+        let imu_error: S = c::<S>(0.5) * (sqrt_cov_inv * res).norm_squared();
+
+        let rw = bias_rw_terms(meas, lin_data, start, end);
+        imu_error + rw.bg_error + rw.ba_error
+    }
+
+    /// Form only the end-state 15x15 normal equations (`J_end^T J_end`, `J_end^T r`) and error
+    /// for single-state frame updates, exploiting the block-diagonal `(9x9, 3x3, 3x3)` structure.
+    pub fn add_end_state_h_b(
+        meas: &IntegratedImuMeasurement<S>,
+        lin_data: &ImuLinData<S>,
+        start_state: &PoseVelBiasStateWithLin<S>,
+        end_state: &PoseVelBiasStateWithLin<S>,
+        h: &mut DMatrix<S>,
+        b: &mut DVector<S>,
+    ) -> S {
+        let start_lin = start_state.state_lin();
+        let end_lin = end_state.state_lin();
+        let (mut res, jacobians): (Vector9<S>, ImuResidualJacobians<S>) = meas
+            .residual_with_jacobians(
+                &start_lin.pose_vel_state(),
+                &lin_data.g,
+                &end_lin.pose_vel_state(),
+                &start_lin.bias_gyro,
+                &start_lin.bias_accel,
+            );
+        if start_state.is_linearized() || end_state.is_linearized() {
+            let start = start_state.state();
+            let end = end_state.state();
+            res = meas.residual(
+                &start.pose_vel_state(),
+                &lin_data.g,
+                &end.pose_vel_state(),
+                &start.bias_gyro,
+                &start.bias_accel,
+            );
+        }
+
+        let sqrt_cov_inv: Matrix9<S> = meas.cov_inv_sqrt();
+        let whitened_res: Vector9<S> = sqrt_cov_inv * res;
+        let imu_error: S = c::<S>(0.5) * whitened_res.norm_squared();
+        let j1: Matrix9<S> = sqrt_cov_inv * jacobians.d_res_d_state1;
+        let j1t_j1: Matrix9<S> = j1.transpose() * j1;
+        let j1t_r: Vector9<S> = j1.transpose() * whitened_res;
+        // `S::zero() + x` turns -0.0 into +0.0 to match the full-state H/b accumulation bit-for-bit.
+        for col in 0..9 {
+            for row in 0..9 {
+                h[(row, col)] += S::zero() + j1t_j1[(row, col)];
+            }
+            b[col] += S::zero() + j1t_r[col];
+        }
+
+        let rw = bias_rw_terms(meas, lin_data, start_state.state(), end_state.state());
+        for k in 0..3 {
+            let wg = -rw.gyro_weight_dt[k];
+            h[(9 + k, 9 + k)] += S::zero() + wg * wg;
+            b[9 + k] += S::zero() + wg * rw.weighted_bg[k];
+            let wa = -rw.accel_weight_dt[k];
+            h[(12 + k, 12 + k)] += S::zero() + wa * wa;
+            b[12 + k] += S::zero() + wa * rw.weighted_ba[k];
+        }
+
+        imu_error + rw.bg_error + rw.ba_error
     }
 
     /// Scatter `JᵀJ` and `Jᵀr` at the supplied start/end state offsets.
