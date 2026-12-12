@@ -221,3 +221,12 @@ def test_download_refuses_members_outside_the_episode(tmp_path: Path, monkeypatc
     with pytest.raises(ValueError, match="members outside"):
         downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"x", "other/file": b"y"})
     assert not (tmp_path / "raw" / KEY).exists()
+
+
+def test_a_short_layer_is_refused() -> None:
+    """Catches a depth or masks layer that silently lost frames (a view or a frame short) being published."""
+    from dataforge.datasets.form_hoi import require_frames
+
+    require_frames(40, 40, "depth")
+    with pytest.raises(ValueError, match="wrote 36 depth frames, expected 40"):
+        require_frames(36, 40, "depth")

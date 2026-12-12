@@ -130,7 +130,8 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
 
     def convert(self, identity: SequenceIdentity, source: Path, *, force: bool) -> Path:
         targets, pending = self.pending_layers(identity, force=force, roots=[self.config.root])
-        if not [layer for layer in pending if layer not in self.body_layers]:
+        pending = [layer for layer in pending if layer not in self.body_layers]
+        if not pending:
             return targets[paths.BASE_LAYER]
         with self.timer.stage("fetch"):
             episode: FormHoiEpisode = read_episode(source)
@@ -139,8 +140,8 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             paths.BASE_LAYER: lambda recording: write_base(recording, episode, identity),
             paths.OBJECT_POSE_LAYER: lambda recording: write_object_pose(recording, episode),
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
-            MASKS_LAYER: lambda recording: print(f"{identity.recording_id}: {write_masks_layer(recording, episode)} mask frames"),
-            DEPTH_LAYER: lambda recording: print(f"{identity.recording_id}: {write_depth_layer(recording, episode)} depth frames"),
+            MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
+            DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda recording: write_body_layer(
                 recording,
                 mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path)),
@@ -148,7 +149,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                 frame_indices=episode.frame_indices,
             ),
         }
-        self.write_layers(identity, targets, [layer for layer in pending if layer not in self.body_layers], writers)
+        self.write_layers(identity, targets, pending, writers)
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
@@ -181,6 +182,16 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             writing.TableField("property:episode:failure_frames", "flagged frames"),
         )
         return writing.TableFields(cards=fields, table=fields)
+
+
+def require_frames(written: int, expected: int, kind: str) -> None:
+    """Refuse a layer that wrote another number of frames than the episode has (every view, every frame).
+
+    Raises:
+        ValueError: ``written`` is not ``expected``.
+    """
+    if written != expected:
+        raise ValueError(f"wrote {written} {kind} frames, expected {expected}")
 
 
 def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rrb.Blueprint:
