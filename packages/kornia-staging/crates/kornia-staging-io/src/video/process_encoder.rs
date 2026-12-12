@@ -304,7 +304,9 @@ impl H264Encoder {
         })?;
         let stdin = child.stdin.take();
         if let Some(stdin) = &stdin {
-            grow_pipe(stdin, PIPE_BYTES);
+            // Room for two NV12 frames (a 1080p colour encoder), at most 4 MiB.
+            let two_frames = config.size.width * config.size.height * 3;
+            grow_pipe(stdin, two_frames.clamp(PIPE_BYTES as usize, 4 << 20) as i32);
         }
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -384,7 +386,32 @@ impl H264Encoder {
             luma.storage.domain().is_host_accessible(),
             "encoder luma must be host-accessible"
         );
-        let pixels = luma.as_slice();
+        // `write_frame` borrows all of `self`; the constant chroma is lent out for the call.
+        let chroma = std::mem::take(&mut self.chroma);
+        let result = self.write_frame(timestamp_ns, &[luma.as_slice(), &chroma]);
+        self.chroma = chroma;
+        result
+    }
+
+    /// Encode one full colour NV12 frame (`width * height * 3 / 2` bytes: packed Y followed by interleaved UV).
+    ///
+    /// # Errors
+    /// [`VideoError::Size`] if `nv12.len()` does not match the encoder's NV12 frame byte count,
+    /// [`VideoError::Io`] if the encoder no longer accepts input.
+    pub fn push_nv12(&mut self, timestamp_ns: i64, nv12: &[u8]) -> Result<(), VideoError> {
+        if nv12.len() != self.size.width * self.size.height * 3 / 2 {
+            return Err(VideoError::Size {
+                got: ImageSize {
+                    width: nv12.len(),
+                    height: 1,
+                },
+                expected: self.size,
+            });
+        }
+        self.write_frame(timestamp_ns, &[nv12])
+    }
+
+    fn write_frame(&mut self, timestamp_ns: i64, parts: &[&[u8]]) -> Result<(), VideoError> {
         let io_error = |source: std::io::Error, tail: &Mutex<VecDeque<String>>| VideoError::Io {
             source,
             stderr: tail_text(tail),
@@ -402,15 +429,11 @@ impl H264Encoder {
         if let Ok(mut pending) = self.pending.lock() {
             pending.push_back(timestamp_ns);
         }
-        if let Err(error) = stdin
-            .write_all(pixels)
-            .and_then(|()| stdin.write_all(&self.chroma))
-        {
+        if let Err(error) = parts.iter().try_for_each(|part| stdin.write_all(part)) {
             drop(self.stdin.take());
             return Err(io_error(error, &self.stderr_tail));
         }
         self.frames_in += 1;
-
         Ok(())
     }
 

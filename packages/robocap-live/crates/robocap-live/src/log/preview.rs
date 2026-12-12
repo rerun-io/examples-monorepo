@@ -192,6 +192,7 @@ impl PreviewSender {
                                     &fresh.0,
                                     &delivered.record(snapshot),
                                     self.prelude.content,
+                                    self.prelude.space,
                                 )
                             {
                                 self.counters.error("preview scene restore", &error);
@@ -233,7 +234,7 @@ impl PreviewSender {
                     log_image(rec, *camera, *t_ns, luma)
                 }
                 PreviewItem::Frame(record) => {
-                    scene::write_record(rec, &delivered.record(record), self.prelude.content)
+                    scene::write_record(rec, &delivered.record(record), self.prelude.content, self.prelude.space)
                 }
             };
             match result {

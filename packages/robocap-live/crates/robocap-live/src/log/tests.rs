@@ -18,6 +18,8 @@ use crate::hands::perspective::CropCamera;
 use crate::hands::{CropSource, DetNetHit, HandOutput, KeyNetView, ViewOutcome};
 use crate::sched::FrameTimings;
 
+mod sensors;
+
 pub(crate) fn test_rig() -> Rig {
     let cameras = CAMERA_NAMES
         .iter()
@@ -44,7 +46,7 @@ pub(crate) fn test_rig() -> Rig {
     }
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("robocap-live-log-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::create_dir_all(&dir);
@@ -255,6 +257,7 @@ fn save_hands(
             slam_status: "tracking",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     logger.finish()?;
@@ -271,7 +274,7 @@ fn a_hands_layer_saves_only_the_hands_and_no_recording_properties_and_drops_noth
         video: VideoMode::Off,
         hand_overlays: scene::HandOverlays::Debug,
         recording_id: Some("segment".into()),
-        time_origin_ns: Some(0),
+        time_origin: TimeOrigin::fixed(0),
         content: scene::Content::HandsLayer,
         lossless: true,
         input_queue: 1,
@@ -289,6 +292,7 @@ fn a_hands_layer_saves_only_the_hands_and_no_recording_properties_and_drops_noth
             slam_status: "reference",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     let (stats, _) = logger.finish()?;
@@ -427,6 +431,7 @@ fn a_saved_recording_holds_scene_video_pose_trajectory_hands_and_timings() -> Re
             slam_status: "tracking",
             hands: Some(&result),
             timings: &timings,
+            imu: &[],
         })?;
     }
     let (stats, encoders) = logger.finish()?;
@@ -513,6 +518,7 @@ fn an_unreachable_viewer_never_blocks_the_caller_and_drops_are_counted() -> Resu
             slam_status: "off",
             hands: None,
             timings: &FrameTimings::downsampled(1.0),
+            imu: &[],
         })?;
         slowest = slowest.max(start.elapsed());
         std::thread::sleep(Duration::from_millis(5));
@@ -625,6 +631,7 @@ fn saving_is_refused_below_the_free_space_floor_and_the_video_set_is_respected()
         slam_status: "",
         hands: None,
         timings: &FrameTimings::downsampled(1.0),
+        imu: &[],
     })?;
     let (stats, _) = logger.finish()?;
     assert!(stats.save_stopped_low_disk);
@@ -760,7 +767,8 @@ fn six_encoders_close_together_before_any_is_drained() -> Result<(), LogError> {
     Ok(())
 }
 
-fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<Logger, LogError> {
+/// A logger whose worker has stopped saving to `path` for low disk; `serves_live`: `save` also has a live sink.
+fn logger_stopped_for_low_disk(save: RecordingStream, serves_live: bool, path: PathBuf) -> Result<Logger, LogError> {
     let counters = Arc::new(LogCounters::default());
     let shutdown = Arc::new(Shutdown::default());
     let mut worker = Worker {
@@ -771,16 +779,21 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         encoders: Vec::new(),
         save: Arc::new(Mutex::new(Some(save))),
         save_path: Some(path),
+        serves_live,
         save_min_free_bytes: 0,
         last_disk_check: Instant::now(),
         preview: None,
+        closes_save: true,
         counters: counters.clone(),
         state: RecordState::default(),
         delivered: DeliveredState::default(),
         content: scene::Content::Full,
+        pane_space: scene::PaneSpace::Small,
         notice: None,
         fps_window: Default::default(),
         last_worker_ms: 0.0,
+        mag: None,
+        time_origin: TimeOrigin::first_sample(),
     };
     // Saving has already started. Simulate the next filesystem check crossing its configured floor.
     worker.frameset(FrameItem {
@@ -790,12 +803,16 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         slam_status: "tracking".into(),
         hands: None,
         timings: FrameTimings::downsampled(1.0),
+        imu: Vec::new(),
         received: Instant::now(),
     })?;
     worker.save_min_free_bytes = u64::MAX;
     worker.last_disk_check = Instant::now() - Duration::from_secs(3);
     assert!(worker.check_disk()?.is_some());
-    assert!(worker.finalizer.is_some());
+    // The finalizer ends the file on its own thread; framesets logged before it is done may still reach the file.
+    while !worker.finalizer.as_ref().expect("a low-disk finalizer").is_finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let (input, rx) = sync_channel(1);
     Ok(Logger {
         input: Some(input),
@@ -804,7 +821,8 @@ fn logger_stopped_for_low_disk(save: RecordingStream, path: PathBuf) -> Result<L
         shutdown,
         counters,
         started: Instant::now(),
-        time_origin_ns: None,
+        time_origin: TimeOrigin::first_sample(),
+        imu_carry: Vec::new(),
         recording_id: "low-disk".into(),
         lossless: false,
     })
@@ -816,10 +834,50 @@ fn low_disk_finalization_after_recording_starts_is_complete_when_finish_returns(
     let dir = temp_dir("low-disk-finish");
     let path = dir.join("saved.rrd");
     let save = rerun::RecordingStreamBuilder::new("low-disk").save(&path)?;
-    let logger = logger_stopped_for_low_disk(save, path.clone())?;
+    let logger = logger_stopped_for_low_disk(save, false, path.clone())?;
     let (stats, _) = logger.finish()?;
     assert!(stats.save_stopped_low_disk);
     assert_eq!(rows_per_entity(&path).get("/world/rig_00"), Some(&1));
+    std::fs::remove_dir_all(dir).unwrap();
+    Ok(())
+}
+
+#[test]
+fn low_disk_ends_only_the_file_and_the_live_stream_goes_on() -> Result<(), LogError> {
+    // The gRPC server shares the save stream: it must keep getting framesets after the file stops.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+    impl rerun::sink::LogSink for Counting {
+        fn send(&self, _: rerun::log::LogMsg) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn flush_blocking(&self, _: Duration) -> Result<(), rerun::sink::SinkFlushError> {
+            Ok(())
+        }
+    }
+    let dir = temp_dir("low-disk-live");
+    let path = dir.join("saved.rrd");
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let file = rerun::sink::FileSink::new(&path).map_err(|e| LogError::Invalid(e.to_string()))?;
+    let save = rerun::RecordingStreamBuilder::new("low-disk-live")
+        .set_sinks(vec![Box::new(file) as Box<dyn rerun::sink::LogSink>, Box::new(Counting(sent.clone()))])?;
+    let mut logger = logger_stopped_for_low_disk(save.clone(), true, path.clone())?;
+    save.flush_with_timeout(Duration::from_secs(5)).map_err(|e| LogError::Invalid(e.to_string()))?;
+    let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let timings = FrameTimings::downsampled(1.0);
+    logger.log_frameset(&FrameLog {
+        t_ns: 456,
+        small: [None; NUM_CAMERAS],
+        world_from_rig: Some(&Isometry3::identity()),
+        slam_status: "tracking",
+        hands: None,
+        timings: &timings,
+        imu: &[],
+    })?;
+    let (stats, _) = logger.finish()?;
+    save.flush_with_timeout(Duration::from_secs(5)).map_err(|e| LogError::Invalid(e.to_string()))?;
+    assert!(stats.save_stopped_low_disk);
+    assert!(sent.load(std::sync::atomic::Ordering::Relaxed) > before, "the live sink got nothing after the file stopped");
+    assert_eq!(rows_per_entity(&path).get("/world/rig_00"), Some(&1), "the file holds only the frameset before the stop");
     std::fs::remove_dir_all(dir).unwrap();
     Ok(())
 }
@@ -837,7 +895,7 @@ fn logger_finish_reports_a_low_disk_finalizer_failure() -> Result<(), LogError> 
     }
     let save = rerun::RecordingStreamBuilder::new("low-disk-failure")
         .set_sinks(vec![Box::new(FailingFile) as Box<dyn rerun::sink::LogSink>])?;
-    let logger = logger_stopped_for_low_disk(save, PathBuf::from("/tmp"))?;
+    let logger = logger_stopped_for_low_disk(save, false, PathBuf::from("/tmp"))?;
     let error = logger
         .finish()
         .expect_err("the retained finalizer must report its flush failure");

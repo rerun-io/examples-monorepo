@@ -193,9 +193,14 @@ fn relative_depth_component(d_rel_mm: &[f32; 21]) -> rerun::SerializedComponentB
 /// # Errors
 ///
 /// The SDK's error if a component fails to serialise.
-pub fn write_record(rec: &RecordingStream, record: &FrameRecord<'_>, content: Content) -> Result<(), rerun::RecordingStreamError> {
+pub fn write_record(
+    rec: &RecordingStream,
+    record: &FrameRecord<'_>,
+    content: Content,
+    space: super::PaneSpace,
+) -> Result<(), rerun::RecordingStreamError> {
     rec.set_time(TIMELINE, rerun::TimeCell::from_duration_nanos(record.scene.t_ns));
-    write_hands(rec, record, content.pane_scale())?;
+    write_hands(rec, record, space.scale())?;
     if content == Content::Full {
         write_scene(rec, record)?;
     }

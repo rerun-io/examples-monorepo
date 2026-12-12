@@ -124,6 +124,63 @@ pub(super) fn counter_row(counters: &LogCounters) -> [f64; COUNTER_NAMES.len()] 
     [get(&counters.framesets_dropped), get(&counters.preview_dropped), get(&counters.preview_queued)]
 }
 
+/// `/world/rig_00/imu_00/gyro`: the cap's middle IMU (dev0), rad/s, the dataforge RoboCap base layer's path (exoego:v2 §8).
+pub const GYRO_PATH: &str = "/world/rig_00/imu_00/gyro";
+/// `/world/rig_00/imu_00/accel`: the same IMU's acceleration, m/s².
+pub const ACCEL_PATH: &str = "/world/rig_00/imu_00/accel";
+
+/// Send IMU samples (times already relative to the recording's origin) on [`GYRO_PATH`] and [`ACCEL_PATH`], as dataforge's
+/// `log_imu` writes them.
+pub fn log_imu(rec: &RecordingStream, samples: &[ImuRow]) -> Result<(), rerun::RecordingStreamError> {
+    let times = || samples.iter().map(|s| s.t_ns);
+    send_xyz(rec, GYRO_PATH, times(), samples.iter().map(|s| s.gyro))?;
+    send_xyz(rec, ACCEL_PATH, times(), samples.iter().map(|s| s.accel))
+}
+
+/// One 3-scalar row per time on `path`, columnar on [`TIMELINE`].
+fn send_xyz(
+    rec: &RecordingStream,
+    path: &str,
+    times: impl ExactSizeIterator<Item = i64>,
+    values: impl Iterator<Item = [f64; 3]>,
+) -> Result<(), rerun::RecordingStreamError> {
+    let rows = times.len();
+    if rows == 0 {
+        return Ok(());
+    }
+    let times = rerun::TimeColumn::new_duration_nanos(TIMELINE, times);
+    rec.send_columns(path, [times], rerun::Scalars::new(values.flatten()).columns(std::iter::repeat_n(3, rows))?)
+}
+
+/// `/world/rig_00/mag_00/field`: the cap's magnetometer, 3 scalars per reading (exoego:v2 §9).
+pub const MAG_FIELD_PATH: &str = "/world/rig_00/mag_00/field";
+
+/// One magnetometer reading on the recording's relative clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MagRow {
+    /// Nanoseconds from the recording's time origin.
+    pub t_ns: i64,
+    /// x, y, z (gauss when the device states a scale).
+    pub field: [f64; 3],
+}
+
+/// Send magnetometer readings columnar on [`TIMELINE`] to [`MAG_FIELD_PATH`], as dataforge's `log_magnetometer` writes the
+/// field.
+pub fn log_mag(rec: &RecordingStream, rows: &[MagRow]) -> Result<(), rerun::RecordingStreamError> {
+    send_xyz(rec, MAG_FIELD_PATH, rows.iter().map(|r| r.t_ns), rows.iter().map(|r| r.field))
+}
+
+/// One IMU sample for the logger, on the recording's relative clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImuRow {
+    /// Nanoseconds from the recording's time origin.
+    pub t_ns: i64,
+    /// rad/s.
+    pub gyro: [f64; 3],
+    /// m/s².
+    pub accel: [f64; 3],
+}
+
 /// `/world/rig_00/cam_NN`.
 pub fn cam_path(camera: usize) -> String {
     format!("{RIG_PATH}/cam_{camera:02}")
@@ -266,16 +323,39 @@ pub enum Content {
     Full,
     /// Only the hands (3D landmarks, the mesh, the camera-pane overlays) and the skeleton classes that draw them. The catalog
     /// segment's `base` layer holds the cameras and their full-resolution pinholes and `slam_rs` the rig pose, so the pane overlays
-    /// are logged in full-resolution pixels ([`Content::pane_scale`]) and nothing else here is logged.
+    /// are logged in full-resolution pixels ([`Content::pane_space`]) and nothing else here is logged.
     HandsLayer,
 }
 
 impl Content {
-    /// The factor from the 640x360 pane pixels the overlays are made in to the pixels of the pinhole they are logged under.
-    pub fn pane_scale(self) -> f32 {
+    /// The pixel space of the camera pinholes and pane overlays: the hands layer sits on the catalog's full-resolution
+    /// pinholes; the full scene uses the size of the video it streams (`full_video`: the 1920x1080 colour encoders).
+    pub fn pane_space(self, full_video: bool) -> PaneSpace {
         match self {
-            Self::Full => 1.0,
-            Self::HandsLayer => FULL_SIZE.width as f32 / SMALL_SIZE.width as f32,
+            Self::HandsLayer => PaneSpace::Full,
+            Self::Full if full_video => PaneSpace::Full,
+            Self::Full => PaneSpace::Small,
+        }
+    }
+}
+
+/// The pixels the camera pinholes are logged in, and with them the pane overlays (made in 640x360 pixels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneSpace {
+    /// The 640x360 small images (the grey preview video, or raw images).
+    #[default]
+    Small,
+    /// The calibration's full resolution (1920x1080), as DataForge's `log_camera_node` logs it: the size of the 1080p colour
+    /// video, so the video fills its pinhole.
+    Full,
+}
+
+impl PaneSpace {
+    /// The factor from the 640x360 pane pixels the overlays are made in to this space's pixels.
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 1.0,
+            Self::Full => FULL_SIZE.width as f32 / SMALL_SIZE.width as f32,
         }
     }
 }
@@ -319,18 +399,21 @@ pub fn log_static_hands(rec: &RecordingStream, rig: &Rig) -> Result<(), rerun::R
 ///
 /// # Errors
 /// The SDK's error if a component fails to serialise.
-pub fn log_static_scene(rec: &RecordingStream, rig: &Rig, h264: bool) -> Result<(), rerun::RecordingStreamError> {
+pub fn log_static_scene(rec: &RecordingStream, rig: &Rig, h264: bool, space: PaneSpace) -> Result<(), rerun::RecordingStreamError> {
     rec.log_static(TIMINGS_PATH, &rerun::SeriesLines::new().with_names(TIMING_SERIES))?;
     rec.log_static("/world", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())?;
     rec.log_static(format!("{RIG_PATH}/axes"), &rerun::TransformAxes3D::new(RIG_AXIS_LENGTH))?;
     for (camera, cam) in rig.cameras.iter().enumerate().take(NUM_CAMERAS) {
         rec.log_static(cam_path(camera), &transform_from_isometry(&rig_from_cam(&cam.cam_from_rig)))?;
-        let scale = small_scale(rig, camera);
+        let (scale, resolution) = match space {
+            PaneSpace::Small => (small_scale(rig, camera), [SMALL_SIZE.width as f32, SMALL_SIZE.height as f32]),
+            PaneSpace::Full => ([1.0; 2], [cam.width as f32, cam.height as f32]),
+        };
         let principal = small_from_full([cam.principal[0] as f32, cam.principal[1] as f32], scale);
         let (fx, fy) = (cam.focal[0] as f32 * scale[0], cam.focal[1] as f32 * scale[1]);
         // Column-major image_from_camera.
         let pinhole = rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [principal[0], principal[1], 1.0]])
-            .with_resolution([SMALL_SIZE.width as f32, SMALL_SIZE.height as f32])
+            .with_resolution(resolution)
             .with_camera_xyz(rerun::components::ViewCoordinates::RDF)
             .with_image_plane_distance(IMAGE_PLANE_DISTANCE);
         rec.log_static(pinhole_path(camera), &pinhole)?;

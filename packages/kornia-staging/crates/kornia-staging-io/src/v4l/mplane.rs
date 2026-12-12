@@ -129,6 +129,7 @@ struct RawFormat {
 
 use std::any::Any;
 use std::ffi::CString;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -306,6 +307,22 @@ impl Camera {
         &self.owner.format
     }
 
+    /// Export `buffer_index`'s `plane` as a read-only DMA-BUF (`VIDIOC_EXPBUF`), for a hardware encoder to read in place.
+    pub fn export_dmabuf(&self, buffer_index: u32, plane: u32) -> Result<OwnedFd, MplaneError> {
+        self.owner
+            .device
+            .export_dmabuf(buffer_index, plane)
+            // SAFETY: VIDIOC_EXPBUF returned a new descriptor that nothing else owns.
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+            .map_err(|source| MplaneError::Io {
+                what: format!(
+                    "export dmabuf buffer {buffer_index} plane {plane} of {}",
+                    self.owner.path
+                ),
+                source,
+            })
+    }
+
     /// Open the device, set the requested format, map and queue 8 buffers, and start streaming (frames flow only once
     /// the frame trigger starts).
     ///
@@ -406,34 +423,6 @@ impl Camera {
         Ok(Some(buffer))
     }
 
-    /// Wait up to `timeout_ms` for the next frame and copy its luma out.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(None)` on a timeout.
-    ///
-    /// # Errors
-    ///
-    /// A dequeue fault or invalid buffer ([`MplaneError::Io`]), or a timestamp that is not CLOCK_MONOTONIC
-    /// ([`MplaneError::Timing`]).
-    /// # Arguments
-    /// * `timeout_ms` - nonnegative wait budget in milliseconds.
-    pub fn next_frame(&self, timeout_ms: u16) -> Result<Option<LumaFrame>, MplaneError> {
-        let Some(buffer) = self.dequeue(timeout_ms)? else {
-            return Ok(None);
-        };
-        let luma = self.copy_luma(&buffer)?;
-        let frame = LumaFrame {
-            meta: buffer.meta,
-            leased: false,
-            held_buffers: 0,
-            unrequeued_buffers: 0,
-            luma,
-        };
-        buffer.queue()?;
-        Ok(Some(frame))
-    }
-
     fn copy_luma(&self, buffer: &LentBuffer) -> Result<Image<u8, 1>, MplaneError> {
         let format = &self.owner.format;
         let mut data = Vec::with_capacity(format.size.width * format.size.height);
@@ -488,6 +477,19 @@ pub struct CaptureStream {
     returns_rx: mpsc::Receiver<LentBuffer>,
     fallback_copies: u64,
     min_queued: u32,
+    plane0_observer: Option<Plane0Observer>,
+    plane0_dmabufs: Vec<OwnedFd>,
+}
+
+type Plane0Observer = Box<dyn FnMut(&DequeueMeta, &[u8], BorrowedFd<'_>) + Send>;
+
+/// Hand a dequeued buffer's plane 0 and its DMA-BUF to the observer, before the buffer is requeued or lent out.
+fn notify_plane0(observer: &mut Option<Plane0Observer>, dmabufs: &[OwnedFd], buffer: &LentBuffer) {
+    if let (Some(observer), Some(plane0), Some(fd)) =
+        (observer.as_mut(), buffer.plane(0), dmabufs.get(buffer.meta.index as usize))
+    {
+        observer(&buffer.meta, plane0, fd.as_fd());
+    }
 }
 
 impl CaptureStream {
@@ -501,6 +503,23 @@ impl CaptureStream {
         let held = self.held.clone();
         self.camera
             .observe_rejected(move |meta| observer(meta, held.load(Ordering::Relaxed)));
+    }
+
+    /// Observe each dequeued buffer's full plane 0 (e.g. 1080p NV12 colour) and its DMA-BUF descriptor, before the buffer
+    /// is requeued or lent out, so a hardware encoder can read the frame with no CPU copy. Both are valid only during the
+    /// call.
+    ///
+    /// # Errors
+    /// [`MplaneError::Io`] if a buffer cannot be exported.
+    pub fn observe_plane0_dmabuf(
+        &mut self,
+        observer: impl FnMut(&DequeueMeta, &[u8], BorrowedFd<'_>) + Send + 'static,
+    ) -> Result<(), MplaneError> {
+        self.plane0_dmabufs = (0..self.count)
+            .map(|index| self.camera.export_dmabuf(index, 0))
+            .collect::<Result<_, _>>()?;
+        self.plane0_observer = Some(Box::new(observer));
+        Ok(())
     }
 
     /// Stream `camera`'s frames in `mode`.
@@ -526,6 +545,8 @@ impl CaptureStream {
             returns_rx,
             fallback_copies: 0,
             min_queued,
+            plane0_observer: None,
+            plane0_dmabufs: Vec::new(),
         })
     }
 
@@ -542,13 +563,11 @@ impl CaptureStream {
     ///
     /// # Errors
     ///
-    /// As [`Camera::next_frame`] and [`Camera::dequeue`], and [`MplaneError::Io`] if a returned buffer cannot be requeued.
+    /// A dequeue fault or invalid buffer ([`MplaneError::Io`]), a timestamp that is not CLOCK_MONOTONIC
+    /// ([`MplaneError::Timing`]), or a returned buffer that cannot be requeued ([`MplaneError::Io`]).
     /// # Arguments
     /// * `timeout_ms` - nonnegative wait budget in milliseconds.
     pub fn next_frame(&mut self, timeout_ms: u16) -> Result<Option<LumaFrame>, MplaneError> {
-        if self.mode == CaptureMode::Copy {
-            return self.camera.next_frame(timeout_ms);
-        }
         while let Ok(buffer) = self.returns_rx.try_recv() {
             self.lent -= 1;
             buffer.queue()?;
@@ -557,12 +576,13 @@ impl CaptureStream {
             return Ok(None);
         };
         let meta = buffer.meta;
-        if self.count.saturating_sub(self.lent + 1) < self.min_queued
-            || self.camera.owner.format.planes[0].stride != self.camera.owner.format.size.width
-        {
+        notify_plane0(&mut self.plane0_observer, &self.plane0_dmabufs, &buffer);
+        let fallback = self.count.saturating_sub(self.lent + 1) < self.min_queued
+            || self.camera.owner.format.planes[0].stride != self.camera.owner.format.size.width;
+        if self.mode == CaptureMode::Copy || fallback {
             let luma = self.camera.copy_luma(&buffer)?;
             buffer.queue()?;
-            self.fallback_copies += 1;
+            self.fallback_copies += u64::from(self.mode == CaptureMode::ZeroCopy);
             return Ok(Some(LumaFrame {
                 meta,
                 leased: false,

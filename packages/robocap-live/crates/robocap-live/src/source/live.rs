@@ -46,11 +46,16 @@ use kornia_staging_sensors::{
 };
 use kornia_staging_sensors::imu::{GapPolicy, ImuCombiner, ImuCombinerConfig};
 
+/// Optional callback receiving each camera's raw V4L2 plane 0 (1920x1080 NV12 colour) at dequeue time.
+pub type Nv12Observer = Arc<dyn Fn(usize, i64, &[u8], std::os::fd::BorrowedFd<'_>) + Send + Sync>;
+
 /// Settings of the live source.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LiveConfig {
     /// Opt-in nonblocking per-dequeue and matcher diagnostics (`--frame-csv`).
     pub diagnostic: Option<crate::diagnostic::DiagnosticSink>,
+    /// Each camera's raw 1920x1080 NV12 frame (and its DMA-BUF fd) at dequeue, for the colour encoders.
+    pub nv12_observer: Option<Nv12Observer>,
     /// The cap's `rig.json` (the hands need it; SLAM uses the cap's embedded calibration). Its `device` must be this cap's.
     pub rig_path: PathBuf,
     /// The IMU clock guard.
@@ -78,6 +83,7 @@ impl Default for LiveConfig {
     fn default() -> Self {
         Self {
             diagnostic: None,
+            nv12_observer: None,
             rig_path: PathBuf::from(DEFAULT_RIG_PATH),
             clock_guard: ClockGuard::default(),
             match_tolerance_ns: 3_000_000,
@@ -267,6 +273,16 @@ impl LiveSource {
                 device.observe_rejected(move |meta, held| {
                     sink.frame(camera, meta, Storage::Rejected, held, None, false)
                 });
+            }
+            if let Some(observer) = source.options.nv12_observer.clone() {
+                let draining = source.shared.clone();
+                device
+                    .observe_plane0_dmabuf(move |meta, plane0, dmabuf_fd| {
+                        if !draining.draining.load(Ordering::Acquire) {
+                            observer(camera, meta.timestamp_ns, plane0, dmabuf_fd);
+                        }
+                    })
+                    .map_err(device_error)?;
             }
             let (tx, shared, stop) = (tx.clone(), source.shared.clone(), source.local_stop.clone());
             let max_in_flight = source.options.max_frames_in_flight;

@@ -3775,11 +3775,16 @@ robocap-live = { path = "packages/robocap-live", editable = true }
 PACKAGE_DIR = "packages/robocap-live"
 PYREFLY_TARGET = "robocap_live tools/apps tests"
 
+[feature.robocap-live.tasks.robocap-live-patch-deps]
+cmd = "python scripts/prepare_rerun_patch.py"
+cwd = "packages/robocap-live"
+description = "Materialize the patched Rerun 0.44.0 checkout (single-source proxy slow-reader patch)"
+
 # cargo never runs during `pixi lock`/`pixi install`: the extension is built here and dropped beside the Python sources
 # (the slam-rs-build pattern). robocap-live path-depends on slam-rs, whose shared CubeCL patches kornia-staging-patch-deps
 # prepares.
 [feature.robocap-live.tasks.robocap-live-build]
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cmd = "PYO3_BUILD_EXTENSION_MODULE=1 cargo build --release -p robocap-live-py && cp target/release/lib_core.so robocap_live/_core.so.new && mv robocap_live/_core.so.new robocap_live/_core.so"
 cwd = "packages/robocap-live"
 inputs = [
@@ -3788,6 +3793,9 @@ inputs = [
     "packages/robocap-live/crates/*/Cargo.toml",
     "packages/robocap-live/crates/*/build.rs",
     "packages/robocap-live/crates/*/src/**",
+    "packages/robocap-live/scripts/prepare_rerun_patch.py",
+    "packages/canonical-viewer/canonical_viewer/apis/prepare_rerun.py",
+    "packages/canonical-viewer/patches/rerun-0.44.0-proxy-slow-reader.patch",
     "packages/slam-rs/Cargo.toml",
     "packages/slam-rs/Cargo.lock",
     "packages/slam-rs/crates/*/Cargo.toml",
@@ -3810,13 +3818,14 @@ description = "Build the Rust hands-layer core and install robocap_live._core in
 # The binding's test embeds this environment's Python: libpython from its lib dir, the standard library from its prefix.
 [feature.robocap-live.tasks.robocap-live-rust-test]
 cmd = "LD_LIBRARY_PATH=$CONDA_PREFIX/lib PYTHONHOME=$CONDA_PREFIX cargo test --locked --offline --workspace -- --nocapture"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Run native scheduler, layer, SLAM and panel tests"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.robocap-live.tasks.robocap-live-clippy]
 cmd = "cargo-clippy clippy --locked --workspace --all-targets -- -D warnings"
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Lint the Rust capture workspace with warnings denied"
 
@@ -3840,7 +3849,7 @@ description = "Download the 5 s replay clip, the hand nets (KeyNet; both DetNet 
 
 [feature.robocap-live.tasks.robocap-live-build-host]
 cmd = "cargo build --release -p robocap-live --features ort --bin robocap-live"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Build robocap-live for this host with the ONNX Runtime hand nets"
 

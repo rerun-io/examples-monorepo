@@ -1,5 +1,6 @@
 //! Prepare scene snapshots, save every accepted frame, and own encoder/file shutdown.
 
+use crate::capture::mag::MagSample;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -28,17 +29,17 @@ pub(super) struct FrameItem {
     pub(super) slam_status: String,
     pub(super) hands: Option<HandFrameResult>,
     pub(super) timings: FrameTimings,
+    pub(super) imu: Vec<scene::ImuRow>,
     pub(super) received: Instant,
 }
 
 /// The save stream, shared by the worker and the encoder readers, so the worker can close it early (low disk) for all of them.
-pub(super) type SaveSlot = Arc<std::sync::Mutex<Option<RecordingStream>>>;
+pub type SaveSlot = Arc<std::sync::Mutex<Option<RecordingStream>>>;
 
 fn with_save(slot: &SaveSlot, f: impl FnOnce(&RecordingStream)) {
-    if let Ok(guard) = slot.lock()
-        && let Some(rec) = guard.as_ref()
-    {
-        f(rec);
+    // A clone, so the colour encoders' capture threads, which log into the same slot, never wait for a whole frameset.
+    if let Some(rec) = slot.lock().ok().and_then(|guard| guard.clone()) {
+        f(&rec);
     }
 }
 
@@ -124,16 +125,23 @@ pub(super) struct Worker {
     pub(super) encoders: Vec<Option<EncoderState>>,
     pub(super) save: SaveSlot,
     pub(super) save_path: Option<PathBuf>,
+    /// The save stream also serves a gRPC server: low disk ends only its file, the stream goes on.
+    pub(super) serves_live: bool,
     pub(super) save_min_free_bytes: u64,
     pub(super) last_disk_check: Instant,
     pub(super) preview: Option<PreviewQueue>,
+    /// Whether finishing closes the save stream; not when the colour encoders log into it (their owner closes it after them).
+    pub(super) closes_save: bool,
     pub(super) counters: Arc<LogCounters>,
     pub(super) state: RecordState,
     pub(super) delivered: DeliveredState,
     pub(super) content: scene::Content,
+    pub(super) pane_space: scene::PaneSpace,
     pub(super) notice: Option<String>,
     pub(super) fps_window: VecDeque<Instant>,
     pub(super) last_worker_ms: f64,
+    pub(super) mag: Option<std::sync::mpsc::Receiver<MagSample>>,
+    pub(super) time_origin: Arc<super::TimeOrigin>,
 }
 
 const FPS_WINDOW: usize = 30;
@@ -180,14 +188,14 @@ impl Worker {
         self.counters
             .encoder_cpu_ms
             .store((cpu * 1e3) as u64, Ordering::Relaxed);
-        let save = self.save.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(save) = save {
-            self.finalizer = Some(finalize_save(
-                save,
-                deadline.saturating_duration_since(Instant::now()),
-            )?);
+        // A low-disk finalizer may still be closing the file; the end of the run waits for it too.
+        let mut finalizers: Vec<_> = self.finalizer.take().into_iter().collect();
+        if self.closes_save
+            && let Some(save) = self.save.lock().ok().and_then(|mut slot| slot.take())
+        {
+            finalizers.push(finalize_save(save, false, deadline.saturating_duration_since(Instant::now()))?);
         }
-        if let Some(finalizer) = self.finalizer.take() {
+        for finalizer in finalizers {
             while !finalizer.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -279,9 +287,21 @@ impl Worker {
         });
         with_save(&self.save, |save| {
             if let Err(error) =
-                scene::write_record(save, &self.delivered.record(&snapshot), self.content)
+                scene::write_record(save, &self.delivered.record(&snapshot), self.content, self.pane_space)
             {
                 self.counters.error("save record", &error);
+            }
+            if self.content == scene::Content::Full {
+                if let Err(error) = scene::log_imu(save, &item.imu) {
+                    self.counters.error("save imu", &error);
+                }
+                let rows: Vec<scene::MagRow> = self.mag.iter().flat_map(|rx| rx.try_iter()).map(|s| scene::MagRow {
+                    t_ns: self.time_origin.relative_ns(s.timestamp_ns),
+                    field: s.field,
+                }).collect();
+                if let Err(error) = scene::log_mag(save, &rows) {
+                    self.counters.error("save magnetometer", &error);
+                }
             }
         });
         if let Some(preview) = &self.preview {
@@ -305,7 +325,10 @@ impl Worker {
         if free >= self.save_min_free_bytes {
             return Ok(None);
         }
-        let Some(save) = self.save.lock().ok().and_then(|mut slot| slot.take()) else {
+        if self.counters.save_stopped.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(save) = self.save.lock().ok().and_then(|mut slot| if self.serves_live { slot.clone() } else { slot.take() }) else {
             return Ok(None);
         };
         let message = format!(
@@ -317,13 +340,16 @@ impl Worker {
         eprintln!("robocap-live log: {message}");
         self.counters.save_stopped.store(true, Ordering::Relaxed);
         // Retain completion: Logger::finish must report this flush, including a failure after low disk stopped saving.
-        self.finalizer = Some(finalize_save(save, Duration::from_secs(5))?);
+        self.finalizer = Some(finalize_save(save, self.serves_live, Duration::from_secs(5))?);
         Ok(Some(message))
     }
 }
 
+/// Flush `save`, then end its file: by dropping the stream, or, `keep_live`, by finalizing only the file sink (Rerun's
+/// `finalize_deferred_sinks`), so its gRPC server goes on.
 fn finalize_save(
     save: RecordingStream,
+    keep_live: bool,
     timeout: Duration,
 ) -> Result<JoinHandle<Result<(), LogError>>, LogError> {
     std::thread::Builder::new()
@@ -332,8 +358,12 @@ fn finalize_save(
             let result = save
                 .flush_with_timeout(timeout)
                 .map_err(|e| LogError::Invalid(format!("flushing the save file: {e}")));
-            // RecordingStream::drop can wait too; it remains inside the owned finalizer's deadline.
-            drop(save);
+            // Ending the file can wait too; it remains inside the owned finalizer's deadline.
+            if keep_live {
+                save.finalize_deferred_sinks();
+            } else {
+                drop(save);
+            }
             result
         })
         .map_err(|e| LogError::Invalid(format!("save finalizer thread: {e}")))

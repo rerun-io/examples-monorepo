@@ -46,6 +46,9 @@ mod system;
 // beyond three seconds resets SLAM, so older samples cannot bridge that world.
 const LIVE_IMU_CAPACITY: usize = 8192;
 
+/// IMU samples on their way from the source to the output stage's sinks.
+type ImuLog = Arc<StageQueue<CombinedImuSample>>;
+
 use queue::{PoseStore, QueuePolicy, StageQueue, lock};
 pub use record::{FrameTimings, FramesetSink, OutputRecord, RecordWriter, SinkError};
 use slam_stage::slam_loop;
@@ -390,6 +393,9 @@ fn start_stages(
     // Replay keeps the original unbounded FIFO semantics and never evicts a sample.
     let imu_tx = Arc::new(StageQueue::<CombinedImuSample>::new(if lossless { usize::MAX } else { LIVE_IMU_CAPACITY }, QueuePolicy::DropOldest));
     let imu_rx = imu_tx.clone();
+    // Every IMU sample also goes to the output stage, which logs it with the next record (SLAM's queue is separate and only
+    // exists when SLAM runs).
+    let imu_log: ImuLog = Arc::new(StageQueue::new(if lossless { usize::MAX } else { LIVE_IMU_CAPACITY }, QueuePolicy::DropOldest));
 
     // SLAM (A76): built on its own thread after pinning, so the frontend pool inherits the A76 mask.
     if slam_on {
@@ -423,7 +429,10 @@ fn start_stages(
         config.cpus_little.clone(),
         None,
         shared,
-        move || output_loop(&stage, sinks, lossless, pose_wait),
+        {
+            let imu_log = imu_log.clone();
+            move || output_loop(&stage, sinks, lossless, pose_wait, &imu_log)
+        },
     )?);
     let stage = shared.clone();
     let (threads, only, slam_mode, reference) = (
@@ -469,7 +478,7 @@ fn start_stages(
         config.cpus_little.clone(),
         None,
         shared,
-        move || source_loop(&stage, source, slam_on.then_some(imu_tx), duration),
+        move || source_loop(&stage, source, slam_on.then_some(imu_tx), &imu_log, duration),
     )?);
     Ok(())
 }
@@ -583,6 +592,7 @@ fn output_loop(
     mut sinks: Vec<Box<dyn FramesetSink>>,
     lossless: bool,
     pose_wait: Option<Duration>,
+    imu_log: &ImuLog,
 ) -> Result<(), SchedError> {
     let mut last_index: Option<u64> = None;
     while let Some(HandsDone { item, outcome }) = shared.out.pop() {
@@ -608,12 +618,14 @@ fn output_loop(
         });
         timings.pipeline_ms = item.emitted.elapsed().as_secs_f64() * 1e3;
         let started = Instant::now();
+        let imu = imu_log.drain();
         let record = OutputRecord {
             frameset: &item.frameset,
             small: &item.small,
             pose: pose.as_ref(),
             hands: hands.as_ref(),
             timings: &timings,
+            imu: &imu,
         };
         for sink in sinks.iter_mut() {
             if let Err(error) = sink.frameset(&record) {
@@ -728,6 +740,7 @@ fn source_loop(
     shared: &Shared,
     mut source: Box<dyn FrameSource>,
     imu: Option<Arc<StageQueue<CombinedImuSample>>>,
+    imu_log: &ImuLog,
     duration: Option<Duration>,
 ) -> Result<(), SchedError> {
     let mut started: Option<Instant> = None;
@@ -751,6 +764,7 @@ fn source_loop(
                     s.counters.imu += 1;
                     s.imu_window += 1;
                 });
+                imu_log.push(sample);
                 if let Some(imu) = &imu {
                     let _ = imu.push(sample);
                     shared.stats.with(|s| s.counters.slam_imu_dropped = imu.dropped());

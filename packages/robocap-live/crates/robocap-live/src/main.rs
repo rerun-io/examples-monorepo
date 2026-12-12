@@ -192,6 +192,13 @@ struct Cli {
     /// Also save the Rerun stream to this .rrd.
     #[arg(long)]
     save: Option<PathBuf>,
+    /// Also serve the saved stream from this cap on 0.0.0.0:<PORT> (`rerun+http://<cap>:<PORT>/proxy`). A live run then
+    /// streams the 1080p colour video (`--colour-video-bps`) instead of the grey `--video`.
+    #[arg(long)]
+    grpc_server_port: Option<u16>,
+    /// Stop saving when free space on the save filesystem falls below this many GiB.
+    #[arg(long, default_value_t = 4.0)]
+    save_min_free_gib: f64,
     /// Write one JSON line per frameset (`RecordLine` in sched/record.rs).
     #[arg(long)]
     record: Option<PathBuf>,
@@ -319,10 +326,16 @@ struct Cli {
     /// Write per-frame capture diagnostics to this CSV (live source only; opt-in).
     #[arg(long)]
     frame_csv: Option<PathBuf>,
+    /// H.264 bit rate per camera of the 1080p colour video (see `--grpc-server-port`).
+    #[arg(long, default_value_t = 2_500_000)]
+    colour_video_bps: u32,
     /// No per-second lines.
     #[arg(long)]
     quiet: bool,
 }
+
+/// Magnetometer poll rate; the vendor recorder's MAGWriter logs ~110 Hz.
+const MAG_RATE_HZ: f64 = 110.0;
 
 /// CLOCK_MONOTONIC nanoseconds of the first SIGINT/SIGTERM; 0 until one arrives.
 static FIRST_SIGNAL_NS: AtomicU64 = AtomicU64::new(0);
@@ -487,6 +500,27 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let time_origin = robocap_live::log::TimeOrigin::first_sample();
+    let colour_save: robocap_live::log::SaveSlot = Arc::default();
+    let colour_encoders = match (&cli.video_cameras, cli.grpc_server_port) {
+        (Cameras(cameras), Some(_)) if kind == Some("live") && !cameras.is_empty() => {
+            let robot = std::fs::read_to_string(robocap_live::capture::ROBOT_JSON)
+                .with_context(|| format!("read {}", robocap_live::capture::ROBOT_JSON))?;
+            Some(
+                robocap_live::log::colour_video::ColourEncoders::spawn(
+                    cli.encoder,
+                    cli.colour_video_bps,
+                    cameras,
+                    colour_save.clone(),
+                    time_origin.clone(),
+                    robocap_live::capture::vendor_turned_180(&robot).context("the vendor's camera rotations")?,
+                )
+                .context("start the 1080p colour encoders")?,
+            )
+        }
+        _ => None,
+    };
+
     let mut reference = None;
     let realtime;
     let source: Box<dyn FrameSource> = match kind {
@@ -535,11 +569,10 @@ fn main() -> Result<()> {
             realtime = true;
             #[cfg(target_os = "linux")]
             {
-                live_source(
-                    &cli,
-                    stop.clone(),
-                    diagnostic_log.as_ref().map(|log| log.sink()),
-                )?
+                let nv12_observer = colour_encoders.clone().map(|encoders| -> robocap_live::source::live::Nv12Observer {
+                    Arc::new(move |camera, t_ns, nv12, dmabuf_fd| encoders.push(camera, t_ns, nv12, dmabuf_fd))
+                });
+                live_source(&cli, stop.clone(), diagnostic_log.as_ref().map(|log| log.sink()), nv12_observer)?
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -603,20 +636,45 @@ fn main() -> Result<()> {
         }
     };
 
+    // The magnetometer (vendor MAGWriter_dev3) is polled beside the capture and logged on exoego:v2's mag_00/field.
+    #[cfg(not(target_os = "linux"))]
+    let mag_rx = None;
+    #[cfg(target_os = "linux")]
+    let mag_rx = if kind == Some("live") {
+        match robocap_live::capture::mag::MagDevice::find(std::path::Path::new("/sys/bus/iio/devices")) {
+            Some(device) => {
+                eprintln!("robocap-live: magnetometer {} (scale {:?}, unit {:?})", device.root.display(), device.scale, device.unit);
+                let (tx, rx) = std::sync::mpsc::sync_channel(4096);
+                device
+                    .spawn(MAG_RATE_HZ, stop.clone(), tx)
+                    .context("start the magnetometer poller")?;
+                Some(rx)
+            }
+            None => {
+                eprintln!("robocap-live: no IIO magnetometer (in_magn_*_raw) found; mag_00/field stays empty");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut sinks: Vec<Box<dyn FramesetSink>> = Vec::new();
     if let Some(path) = &cli.record {
         sinks.push(Box::new(RecordWriter::create(path)?));
     }
-    if cli.viewer.is_some() || cli.save.is_some() {
+    if cli.viewer.is_some() || cli.save.is_some() || cli.grpc_server_port.is_some() {
         let encoder = encoder_config(cli.encoder, SMALL_SIZE, 30, cli.video_bps, 30)?;
         let Cameras(video_cameras) = cli.video_cameras.clone();
+        let video = if colour_encoders.is_some() { VideoMode::Off } else { cli.video };
         let options = LoggerConfig {
             viewer: cli.viewer.clone(),
             save: cli.save.clone(),
-            video: cli.video,
+            video,
             encoder,
             display: cli.display.clone(),
+            time_origin: time_origin.clone(),
             video_cameras,
+            save_min_free_bytes: (cli.save_min_free_gib * (1u64 << 30) as f64) as u64,
             hand_overlays: cli
                 .hand_overlays
                 .unwrap_or(if kind == Some("replay") && !cli.looping {
@@ -624,16 +682,21 @@ fn main() -> Result<()> {
                 } else {
                     robocap_live::log::scene::HandOverlays::Fit
                 }),
+            grpc_server_port: cli.grpc_server_port,
+            colour_video: colour_encoders.is_some().then(|| colour_save.clone()),
+            mag: mag_rx,
             ..LoggerConfig::default()
         };
         let options_overlays = options.hand_overlays;
         let logger = Logger::new(source.rig(), options).context("start the Rerun logger")?;
         eprintln!(
-            "robocap-live: rerun recording {} -> viewer {:?}, save {:?}, video {:?}, hand overlays {:?}",
+            "robocap-live: rerun recording {} -> viewer {:?}, save {:?}, gRPC server {:?}, video {:?}, colour video {}, hand overlays {:?}",
             logger.recording_id(),
             cli.viewer,
             cli.save,
-            cli.video,
+            cli.grpc_server_port,
+            video,
+            colour_encoders.is_some(),
             options_overlays
         );
         sinks.push(Box::new(LoggerSink::new(logger)));
@@ -714,6 +777,15 @@ fn main() -> Result<()> {
         }
     );
     let result = sched::run(source, config, sinks, stop);
+    if let Some(encoders) = colour_encoders {
+        encoders.finish();
+        // After the encoders' last access units: the file's footer is written when the stream closes.
+        if let Some(rec) = colour_save.lock().ok().and_then(|mut save| save.take())
+            && let Err(err) = rec.flush_with_timeout(Duration::from_secs(15))
+        {
+            eprintln!("robocap-live: save stream flush: {err}");
+        }
+    }
     #[cfg(target_os = "linux")]
     let diagnostic_stats = diagnostic_log.map(|log| log.finish()).transpose()?;
     let mut summary = serde_json::to_value(result?)?;
@@ -742,10 +814,12 @@ fn live_source(
     cli: &Cli,
     stop: Arc<AtomicBool>,
     diagnostic: Option<robocap_live::diagnostic::DiagnosticSink>,
+    nv12_observer: Option<robocap_live::source::live::Nv12Observer>,
 ) -> Result<Box<dyn FrameSource>> {
     use robocap_live::source::live::{LiveConfig, LiveSource};
     let options = LiveConfig {
         diagnostic,
+        nv12_observer,
         rig_path: cli.rig.clone(),
         imu_time_offset_ns: cli.imu_time_offset_ns,
         capture: match cli.capture {
