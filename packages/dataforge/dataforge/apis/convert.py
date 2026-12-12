@@ -117,7 +117,7 @@ def main(config: Config) -> None:
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
     cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.gpu_reads_raw)
     if dataset.gpu_reads_raw and not config.keep_raw:
-        print(f"keeping the raw: the GPU step ({dataset.gpu_command(None)[5]}) reads it; dataforge-tier deletes it after that step")
+        print(f"keeping the raw: the GPU step ({dataset.gpu_step}) reads it; dataforge-tier deletes it after that step")
     print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")
     failed: list[str] = []
     source_version: str = converter_version()

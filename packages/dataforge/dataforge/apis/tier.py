@@ -465,7 +465,7 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
     print(f"deleted {cleanup.deleted} raw file(s) of {len(removed)} segment(s)")
     if unwritten:
         lines: str = "\n".join(f"  {recording_id}: {', '.join(layers)}" for recording_id, layers in unwritten.items())
-        raise SystemExit(f"the GPU step exited 0 but wrote no layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
+        raise SystemExit(f"the GPU step ({dataset.gpu_step}) exited 0 but wrote no layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
 
 
 def main(config: Config) -> None:
@@ -493,7 +493,7 @@ def main(config: Config) -> None:
     steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
         command: list[str] = dataset.gpu_command(done.sequences)
-        steps.append((command[5], lambda: subprocess.run(command, check=True)))
+        steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
         if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
             steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.

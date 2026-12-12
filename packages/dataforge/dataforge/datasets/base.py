@@ -288,10 +288,13 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """True when the GPU step reads the raw rather than the converted layers: convert then keeps every raw file, and
     ``dataforge-tier`` deletes them once the GPU step has run."""
 
+    gpu_step: ClassVar[str] = "dataforge-soma-x"
+    """Name of the GPU step (its pixi task), for messages and the tier's step timing."""
+
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
         """The command of the GPU step that writes ``gpu_layers`` for ``sequences`` (None: every selected one); by default
         ``dataforge-soma-x``, which reads the converted ``pose`` layer."""
-        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", self.config.name, *(("--sequences", *sequences) if sequences else ())]
+        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--dataset", self.config.name, *(("--sequences", *sequences) if sequences else ())]
 
     trail_rigs: ClassVar[tuple[int, ...]] = ()
     """Moving rigs that get a derived head trail (``dataforge-trail``, layer ``trail``) and whose 3D views show it; empty
