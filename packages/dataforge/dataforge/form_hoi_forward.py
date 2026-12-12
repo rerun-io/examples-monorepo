@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from huggingface_hub import snapshot_download
-from jaxtyping import Float32, Int64, UInt32
+from jaxtyping import Float32, UInt32
 from numpy import ndarray
 from soma.body import SOMALayer, SOMAPoseOutput
 
@@ -144,7 +144,3 @@ def mhr_track(params: MhrParams, *, assets: Path, lod: MhrLod, device: str, join
         encoding=MHR_PARAM_ENCODING,
     )
 
-
-def frame_rows(frames: int) -> Int64[ndarray, "t"]:
-    """Frame indices 0..frames-1: the releases hold one row per exported video frame, starting at frame 0."""
-    return np.arange(frames, dtype=np.int64)
