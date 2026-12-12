@@ -3775,11 +3775,16 @@ robocap-live = { path = "packages/robocap-live", editable = true }
 PACKAGE_DIR = "packages/robocap-live"
 PYREFLY_TARGET = "robocap_live tools/apps tests"
 
+[feature.robocap-live.tasks.robocap-live-patch-deps]
+cmd = "python scripts/prepare_rerun_patch.py"
+cwd = "packages/robocap-live"
+description = "Materialize the patched Rerun 0.44.0 checkout (single-source proxy slow-reader patch)"
+
 # cargo never runs during `pixi lock`/`pixi install`: the extension is built here and dropped beside the Python sources
 # (the slam-rs-build pattern). robocap-live path-depends on slam-rs, whose shared CubeCL patches kornia-staging-patch-deps
 # prepares.
 [feature.robocap-live.tasks.robocap-live-build]
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cmd = "PYO3_BUILD_EXTENSION_MODULE=1 cargo build --release -p robocap-live-py && cp target/release/lib_core.so robocap_live/_core.so.new && mv robocap_live/_core.so.new robocap_live/_core.so"
 cwd = "packages/robocap-live"
 inputs = [
@@ -3788,6 +3793,9 @@ inputs = [
     "packages/robocap-live/crates/*/Cargo.toml",
     "packages/robocap-live/crates/*/build.rs",
     "packages/robocap-live/crates/*/src/**",
+    "packages/robocap-live/scripts/prepare_rerun_patch.py",
+    "packages/canonical-viewer/canonical_viewer/apis/prepare_rerun.py",
+    "packages/canonical-viewer/patches/rerun-0.44.0-proxy-slow-reader.patch",
     "packages/slam-rs/Cargo.toml",
     "packages/slam-rs/Cargo.lock",
     "packages/slam-rs/crates/*/Cargo.toml",
@@ -3810,13 +3818,14 @@ description = "Build the Rust hands-layer core and install robocap_live._core in
 # The binding's test embeds this environment's Python: libpython from its lib dir, the standard library from its prefix.
 [feature.robocap-live.tasks.robocap-live-rust-test]
 cmd = "LD_LIBRARY_PATH=$CONDA_PREFIX/lib PYTHONHOME=$CONDA_PREFIX cargo test --locked --offline --workspace -- --nocapture"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Run native scheduler, layer, SLAM and panel tests"
 
 # Call the env's cargo-fmt/cargo-clippy directly (see gsplat-rust-check for why).
 [feature.robocap-live.tasks.robocap-live-clippy]
 cmd = "cargo-clippy clippy --locked --workspace --all-targets -- -D warnings"
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Lint the Rust capture workspace with warnings denied"
 
@@ -3840,7 +3849,7 @@ description = "Download the 5 s replay clip, the hand nets (KeyNet; both DetNet 
 
 [feature.robocap-live.tasks.robocap-live-build-host]
 cmd = "cargo build --release -p robocap-live --features ort --bin robocap-live"
-depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }]
+depends-on = [{ task = "kornia-staging-patch-deps", environment = "kornia-staging" }, "robocap-live-patch-deps"]
 cwd = "packages/robocap-live"
 description = "Build robocap-live for this host with the ONNX Runtime hand nets"
 
@@ -3869,6 +3878,49 @@ cmd = "sh -c 'pytest -q -ra -m golden \"$@\" || test $? -eq 5' _"
 depends-on = ["robocap-live-build"]
 cwd = "packages/robocap-live"
 description = "Build the core, then run the package golden reference tests"
+
+# ═══════════════════════════════════════════════════════════════════════════
+# robocap-live-app (the iPad/iPhone app and the cap's run control for it)
+# ═══════════════════════════════════════════════════════════════════════════
+[feature.robocap-live-app]
+platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+
+[feature.robocap-live-app.dependencies]
+go = ">=1.26"
+
+[feature.robocap-live-app.activation.env]
+PACKAGE_DIR = "packages/robocap-live-app"
+CGO_ENABLED = "0"
+
+[feature.robocap-live-app.tasks.robocap-live-ctl-build]
+cmd = "bash scripts/build-ctl.sh"
+cwd = "packages/robocap-live-app"
+description = "Build robocap-live-ctl for this host and for the cap (linux-arm64)"
+
+[feature.robocap-live-app.tasks.robocap-live-app-deploy-cap]
+cmd = "bash scripts/deploy-cap.sh"
+cwd = "packages/robocap-live-app"
+depends-on = ["robocap-live-ctl-build"]
+description = "Copy robocap-live and robocap-live-ctl to a cap (--cap a|b) under /root/robocap-live/test/ and restart the ctl on :8091"
+
+[feature.robocap-live-app.tasks.robocap-live-app-ios-build]
+cmd = "bash scripts/build-ios.sh"
+cwd = "packages/robocap-live-app"
+description = "Build RoboCapLive.app on the Mac mini (Xcode + Apple Development signing)"
+
+[feature.robocap-live-app.tasks.robocap-live-app-ios-install]
+cmd = "bash scripts/build-ios.sh --install"
+cwd = "packages/robocap-live-app"
+description = "Build RoboCapLive.app on the Mac mini and install it on the iPad"
+
+[feature.robocap-live-app.tasks.tests]
+cmd = "go vet ./... && go test ./..."
+cwd = "packages/robocap-live-app/go"
+description = "Vet and test robocap-live-ctl"
+
+[feature.robocap-live-app.tasks.gate]
+depends-on = ["robocap-live-ctl-build", "tests"]
+description = "Build robocap-live-ctl and run its tests"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # depth-png (Rust core + PyO3 module; dataforge takes the conda build)
@@ -5058,6 +5110,15 @@ robocap-live-dev = { features = [
     "dev",
     "ffmpeg",
 ], solve-group = "robocap-live", no-default-feature = true }
+robocap-live-app = { features = [
+    "robocap-live-app",
+    "ffmpeg",
+], solve-group = "robocap-live-app", no-default-feature = true }
+robocap-live-app-dev = { features = [
+    "robocap-live-app",
+    "dev",
+    "ffmpeg",
+], solve-group = "robocap-live-app", no-default-feature = true }
 handfit = { features = ["handfit", "ffmpeg"], solve-group = "handfit", no-default-feature = true }
 handfit-dev = { features = ["handfit", "dev", "ffmpeg"], solve-group = "handfit", no-default-feature = true }
 handfit-codegen = { features = ["handfit", "handfit-codegen", "dev", "ffmpeg"], solve-group = "handfit-codegen", no-default-feature = true }

@@ -3,9 +3,11 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from simplecv.camera_parameters import Fisheye62Parameters
 
-from dataforge.datasets.robocap import RobocapConfig, RobocapDataset, build_blueprint
+from dataforge.datasets.robocap import IMU_DEVICE, MAG_DEVICE, MAG_NAME, RIG, RobocapConfig, RobocapDataset, build_blueprint, build_phone_blueprint
+from dataforge.logging_toolkit import ImuChannel, log_imu, log_magnetometer
 from dataforge.robocap_kalibr import CAMERA_DISPLAY_ORDER
 from dataforge.writing import atomic_recording
 
@@ -20,6 +22,8 @@ class Config:
     """Device identifier whose factory calibration supplies the display geometry."""
     root: Path = RobocapConfig.root
     """RoboCap dataset root containing factory calibration and mesh assets."""
+    phone_blueprint: Path | None = None
+    """Also write the phone layout (``build_phone_blueprint``) here as an ``.rbl``, for the live app to activate on a phone."""
 
 
 def main(config: Config) -> None:
@@ -39,3 +43,9 @@ def main(config: Config) -> None:
         default_blueprint=build_blueprint(list(CAMERA_DISPLAY_ORDER)),
     ) as recording:
         dataset.log_scene(recording, cameras)
+        # The live recorder streams the samples; the asset carries the static sensor nodes a converted recording has.
+        empty: ImuChannel = ImuChannel(times_ns=np.zeros(0, dtype=np.int64), values_xyz=np.zeros((0, 3), dtype=np.float64))
+        log_imu(recording, RIG, IMU_DEVICE, gyro=empty, accel=empty, name=f"dev{IMU_DEVICE}")
+        log_magnetometer(recording, RIG, MAG_DEVICE, field=empty, name=MAG_NAME)
+    if config.phone_blueprint is not None:
+        build_phone_blueprint(list(CAMERA_DISPLAY_ORDER)).save("robocap", str(config.phone_blueprint))

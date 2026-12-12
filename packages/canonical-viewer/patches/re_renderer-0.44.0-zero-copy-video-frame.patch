@@ -1,0 +1,74 @@
+--- a/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs
++++ b/crates/ui_tools/re_renderer/src/video/chunk_decoder.rs
+@@ -139,6 +139,61 @@
+     }
+ }
+ 
++/// WebGPU: draws the frame into `texture` through `importExternalTexture` (the decoder's planes, no copy; YUV -> RGB in
++/// the shader) and one full-screen-triangle pass. WebKit's `copyExternalImageToTexture` blocks the page for ~3 ms per
++/// 1080p frame (macOS Safari 27.2: six 1080p30 streams took 50-60 % of the thread, 25 fps; this path: 60 fps).
++#[cfg(target_arch = "wasm32")]
++const ZERO_COPY_UPLOAD_JS: &str = r#"(function (device, frame, texture) {
++const cache = (globalThis.__rerun_zero_copy_upload ??= new WeakMap());
++let byFormat = cache.get(device);
++if (!byFormat) cache.set(device, (byFormat = new Map()));
++let entry = byFormat.get(texture.format);
++if (!entry) {
++  const module = device.createShaderModule({ code: `
++    @group(0) @binding(0) var src: texture_external;
++    @group(0) @binding(1) var smp: sampler;
++    struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
++    @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
++      let xy = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
++      var o: V; o.p = vec4f(xy * 2.0 - 1.0, 0.0, 1.0); o.uv = vec2f(xy.x, 1.0 - xy.y); return o;
++    }
++    @fragment fn fs(v: V) -> @location(0) vec4f { return vec4f(textureSampleBaseClampToEdge(src, smp, v.uv).rgb, 1.0); }` });
++  const pipeline = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "vs" },
++    fragment: { module, entryPoint: "fs", targets: [{ format: texture.format }] }, primitive: { topology: "triangle-list" } });
++  entry = { pipeline, sampler: device.createSampler({ magFilter: "linear", minFilter: "linear" }) };
++  byFormat.set(texture.format, entry);
++}
++const bindGroup = device.createBindGroup({ layout: entry.pipeline.getBindGroupLayout(0), entries: [
++  { binding: 0, resource: device.importExternalTexture({ source: frame }) }, { binding: 1, resource: entry.sampler }] });
++const encoder = device.createCommandEncoder();
++const pass = encoder.beginRenderPass({ colorAttachments: [{ view: texture.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
++pass.setPipeline(entry.pipeline); pass.setBindGroup(0, bindGroup); pass.draw(3); pass.end();
++device.queue.submit([encoder.finish()]);
++return true;
++})"#;
++
++/// `false` when the zero-copy path does not apply (WebGL, a texture without `RENDER_ATTACHMENT`, a page whose CSP forbids
++/// `eval`) or threw; the caller then copies. WebGPU validation errors are asynchronous and do not fall back.
++#[cfg(target_arch = "wasm32")]
++fn upload_web_video_frame_zero_copy(ctx: &RenderContext, frame: &web_sys::VideoFrame, target_texture: &GpuTexture) -> bool {
++    use web_sys::{js_sys, wasm_bindgen::{JsCast as _, JsValue}};
++    thread_local! {
++        // `eval` is a catching binding: under a CSP without `unsafe-eval` this is `None`, not an exception through wasm.
++        static UPLOAD: Option<js_sys::Function> = js_sys::eval(ZERO_COPY_UPLOAD_JS).ok().and_then(|f| f.dyn_into().ok());
++    }
++    let (Some(device), Some(texture)) = (ctx.device.as_webgpu(), target_texture.texture.as_webgpu()) else {
++        return false;
++    };
++    if !target_texture.creation_desc.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
++        return false;
++    }
++    UPLOAD.with(|upload| {
++        upload.as_ref().is_some_and(|upload| {
++            upload.call3(&JsValue::NULL, device.as_ref(), frame.as_ref(), texture.as_ref()).is_ok_and(|done| done.as_bool() == Some(true))
++        })
++    })
++}
++
+ #[cfg(target_arch = "wasm32")]
+ #[expect(clippy::unnecessary_wraps)]
+ fn copy_web_video_frame_to_texture(
+@@ -146,6 +201,9 @@
+     frame: &web_sys::VideoFrame,
+     target_texture: &GpuTexture,
+ ) -> Result<SourceImageDataFormat, VideoPlayerError> {
++    if upload_web_video_frame_zero_copy(ctx, frame, target_texture) {
++        return Ok(SourceImageDataFormat::WgpuCompatible(target_texture.creation_desc.format));
++    }
+     let size = wgpu::Extent3d {
+         width: frame.display_width(),
+         height: frame.display_height(),

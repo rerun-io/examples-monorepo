@@ -34,6 +34,7 @@ from dataforge.datasets.robocap import (  # noqa: E402
     RobocapDataset,
     RobocapSource,
     build_blueprint,
+    build_phone_blueprint,
     build_table_blueprint,
     read_imu_database,
 )
@@ -109,6 +110,37 @@ def test_blueprints_serialize_with_canonical_camera_order(tmp_path: Path) -> Non
     assert table_path.stat().st_size > 0
     assert schema.trail_path("basalt") == "/world/runs/basalt/trail"
 
+
+
+def test_the_layout_plots_gyro_accel_and_the_magnetometer() -> None:
+    """The live recorder sends the same layout, so its magnetometer field gets the third sensor pane (exoego:v2 §9)."""
+    plots: dict[str, rrb.View] = {view.name: view for view in blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER))) if view.class_identifier == "TimeSeries"}
+
+    assert list(plots) == ["Gyroscope", "Accelerometer", "Magnetometer"]
+    assert plots["Magnetometer"].origin == schema.mag_path(0, 0)
+    assert content_rules(plots["Magnetometer"]) == [schema.field_path(0, 0)]
+
+
+def test_the_phone_layout_shows_the_same_entities_with_one_camera_in_view_and_the_rest_in_tabs() -> None:
+    """A 5.4-inch screen gets the 3D chase view and one large camera; the other cameras and the plots are tabs."""
+    full: list[rrb.View] = blueprint_views(build_blueprint(list(CAMERA_DISPLAY_ORDER)))
+    phone_blueprint: rrb.Blueprint = build_phone_blueprint(list(CAMERA_DISPLAY_ORDER))
+    phone: list[rrb.View] = blueprint_views(phone_blueprint)
+
+    def origins(views: list[rrb.View], kind: str) -> set[str]:
+        return {str(view.origin) for view in views if view.class_identifier == kind}
+
+    assert origins(phone, "2D") == origins(full, "2D")
+    assert origins(phone, "TimeSeries") == origins(full, "TimeSeries")
+    assert [view.name for view in phone if view.class_identifier == "3D"] == ["Now"]
+    # Only the shown panes decode video: the 3D view leaves the frustum videos out (a phone decodes 2 streams, not 6).
+    now: rrb.View = next(view for view in phone if view.class_identifier == "3D")
+    assert all(f"- {schema.video_path(0, cam)}" in content_rules(now) for cam in range(len(CAMERA_DISPLAY_ORDER)))
+    root = phone_blueprint.root_container
+    assert isinstance(root, rrb.Vertical)
+    view, camera, tabs = root.contents
+    assert isinstance(camera, rrb.Spatial2DView) and camera.origin == schema.pinhole_path(0, 0)
+    assert isinstance(tabs, rrb.Tabs) and len(tabs.contents) == len(CAMERA_DISPLAY_ORDER) - 1 + 3
 
 
 @pytest.mark.parametrize("source", ["slam_rs", "slam_rs_vio"])

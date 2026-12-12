@@ -1,5 +1,6 @@
-//! The display asset: a small `.rrd` holding the viewer layout (blueprint) and the static cap mesh, prepared once in Python
-//! from DataForge's RoboCap blueprint pieces (`handtrack.apis.robocap_live_display`) and sent at the start of every stream.
+//! The display asset: a small `.rrd` holding the viewer layout (blueprint) and the static cap scene (mesh, sensor nodes),
+//! prepared once in Python (`dataforge.apis.robocap_live_display`, or the older `handtrack.apis.robocap_live_display`) and
+//! sent at the start of every stream. What the binary logs itself (the cameras from its rig, the rig pose) is skipped.
 //!
 //! Adapted from PR #270's `robocap-recorder/src/display.rs`: the asset's recording messages are re-addressed to the live
 //! recording, its blueprint keeps its own store, and the activation command is forced to make the layout active, so a
@@ -14,6 +15,7 @@ use rerun::external::re_log_types::StoreKind;
 use rerun::log::Chunk;
 
 use super::scene::RIG_PATH;
+use crate::frame::NUM_CAMERAS;
 
 /// The application id the asset, the live recording and the blueprint share (the blueprint applies per application).
 pub const APPLICATION_ID: &str = "robocap";
@@ -41,14 +43,26 @@ pub struct DisplayAssets {
     pub scene_chunks: usize,
     /// Number of blueprint messages.
     pub blueprint_messages: usize,
+    /// Asset chunks skipped because the binary logs that data itself ([`owned_by_binary`]).
+    pub skipped_chunks: usize,
+}
+
+/// Whether an asset chunk holds data the binary logs itself, so the asset's copy is skipped: the camera nodes and pinholes
+/// (logged from the rig the binary runs with; DataForge's asset carries the factory calibration's) and a `Transform3D` on
+/// the rig node (a static pose would hide the live SLAM pose).
+pub fn owned_by_binary(entity: &str, has_transform: bool) -> bool {
+    let camera = (0..NUM_CAMERAS).any(|camera| {
+        let node = super::scene::cam_path(camera);
+        entity == node || entity.starts_with(&format!("{node}/pinhole"))
+    });
+    camera || (entity == RIG_PATH && has_transform)
 }
 
 impl DisplayAssets {
     /// Load and check an asset.
     ///
     /// The asset must belong to the `robocap` application, hold a blueprint with its activation command, and carry only
-    /// static scene data that cannot hide live data: no `Transform3D` on `/world/rig_00` (a static pose would shadow the
-    /// SLAM pose) and nothing under the camera pinholes (the binary logs the cameras from its rig).
+    /// static scene data. Chunks the binary logs itself ([`owned_by_binary`]) are skipped.
     ///
     /// # Errors
     ///
@@ -64,6 +78,7 @@ impl DisplayAssets {
         let decode = |e: &dyn std::fmt::Display| DisplayError::Decode { path: name.clone(), message: e.to_string() };
         let decoder = re_log_encoding::DecoderApp::decode_eager(BufReader::new(file)).map_err(|e| decode(&e))?;
         let (mut messages, mut scene_chunks, mut blueprint_messages, mut activation) = (Vec::new(), 0, 0, false);
+        let mut skipped_chunks = 0;
         for message in decoder {
             let mut message = message.map_err(|e| decode(&e))?;
             if message.store_id().application_id().as_str() != APPLICATION_ID {
@@ -88,12 +103,10 @@ impl DisplayAssets {
                     if !chunk.is_static() {
                         return Err(invalid(format!("{entity}: temporal data; the asset may hold static scene data only")));
                     }
-                    if entity.contains("/pinhole") {
-                        return Err(invalid(format!("{entity}: camera data; the binary logs the cameras from its rig")));
-                    }
                     let has_transform = chunk.components().keys().any(|descriptor| descriptor.to_string().contains("Transform3D"));
-                    if entity == RIG_PATH && has_transform {
-                        return Err(invalid(format!("a static Transform3D on {RIG_PATH} would hide the live SLAM pose")));
+                    if owned_by_binary(&entity, has_transform) {
+                        skipped_chunks += 1;
+                        continue;
                     }
                     scene_chunks += 1;
                 }
@@ -103,7 +116,7 @@ impl DisplayAssets {
         if !activation || blueprint_messages == 0 {
             return Err(invalid("no blueprint (with its activation command)".into()));
         }
-        Ok(Self { messages, scene_chunks, blueprint_messages })
+        Ok(Self { messages, scene_chunks, blueprint_messages, skipped_chunks })
     }
 
     /// Send the asset into a recording: scene messages re-addressed to it, the blueprint as is.
@@ -124,5 +137,33 @@ impl DisplayAssets {
             recording.record_msg(message);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_asset_copy_of_camera_nodes_and_the_rig_pose_is_skipped() {
+        assert!(owned_by_binary("/world/rig_00/cam_00", true));
+        assert!(owned_by_binary("/world/rig_00/cam_05/pinhole", false));
+        assert!(owned_by_binary("/world/rig_00", true));
+        assert!(!owned_by_binary("/world/rig_00", false)); // the rig node's name/kind
+        assert!(!owned_by_binary("/world/rig_00/mesh", true));
+        assert!(!owned_by_binary("/world/rig_00/imu_00", true));
+        assert!(!owned_by_binary("/world/rig_00/mag_00", true));
+        assert!(!owned_by_binary("/world/rig_00/cam_06", true));
+    }
+
+    /// The DataForge asset deployed to Cap B (`dataforge.apis.robocap_live_display`), loaded the way robocap-live loads it.
+    #[test]
+    #[ignore = "needs ROBOCAP_DISPLAY_ASSET=<the asset's path>"]
+    fn the_dataforge_display_asset_loads() {
+        let path = std::env::var("ROBOCAP_DISPLAY_ASSET").expect("ROBOCAP_DISPLAY_ASSET");
+        let assets = DisplayAssets::load(Path::new(&path)).unwrap_or_else(|e| panic!("{e}"));
+        assert!(assets.blueprint_messages > 0, "{assets:?}");
+        assert!(assets.scene_chunks > 0, "mesh and sensor nodes expected: {assets:?}");
+        assert!(assets.skipped_chunks >= 2 * NUM_CAMERAS, "camera nodes and pinholes expected: {assets:?}");
     }
 }

@@ -54,7 +54,8 @@ Beyond the GIFs:
 - **iPad and iPhone.** WebGPU when WebKit offers it, so splats use the compute renderer; stock 0.44 sends every WebKit
   browser to WebGL. Desktop Safari stays on WebGL.
 - **Live proxy.** A stalled reader (a background tab, a sleeping iPad) no longer blocks the logger and every other
-  viewer; after 1 s it skips its oldest messages ([limits](#rerun-patches)).
+  viewer; after 100 ms it skips its oldest messages, and stays overflowing until the channel drains below half capacity
+  ([limits](#rerun-patches)).
 
 <details>
 <summary>Where the numbers come from</summary>
@@ -201,8 +202,9 @@ server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the s
 | `re_viewer-0.44.0-extension-hooks.patch` | viewer | the device and `App::new` hooks (native, headless, web), the declared-fallback hook, and a public `wgpu_options()` for `viewer-probe` | none: Pablo wants no upstream PRs, issues or proposal drafts | `canonical-viewer-rust-check`; the extension goldens ("Extensions") | upstream has extension hooks |
 | `re_renderer-0.44.0-remapped-shader-path.patch` | viewer | embedded shaders resolve when the compiler remaps a dependency's root to `/proc/self/cwd` in `file!()` (kache does this for crates outside the workspace; the web build crashed on its first shader) | none | `tests/test_shader_paths.py` | Rerun's `include_file!` strips a remapped root |
 | `re_renderer-0.44.0-webkit-webgpu.patch` | viewer | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | rerun-io/rerun#12788 | `tests/test_webkit_backend.py`; iPad screenshots (#876) | Rerun enables WebGPU on WebKit |
+| `re_renderer-0.44.0-zero-copy-video-frame.patch` | viewer | a WebCodecs frame reaches its video texture through `importExternalTexture` and one render pass (wgpu 30's raw WebGPU handles, a cached JS function), not `copyExternalImageToTexture`, which blocks WebKit's page thread ~3 ms per 1080p frame; falls back to the copy on WebGL, on a page whose CSP forbids `eval`, or when the upload throws. macOS Safari 27.2, six 1080p30 streams: 23-29 -> 59-60 fps | none: Pablo wants no upstream PRs, issues or proposal drafts | Cap B live run 2026-12-10, macOS Safari: 51.9 fps p50 with all six 1080p streams, 0 copy calls (`RRPROBE` lines of the RoboCapLive viewer page) | WebKit's `copyExternalImageToTexture` stops blocking, or Rerun uploads web video frames without it |
 | `rerun-0.44.0-av1-arm64.patch` | viewer | native AV1 decoding on Linux arm64: `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | rerun-io/rerun#7755 | AV1 decode on a DGX Spark (the GIF above) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
-| `rerun-0.44.0-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
+| `rerun-0.44.0-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled or stuttering reader block the logger and every other viewer: after 100 ms of backpressure the sender overflows instead of waiting, and stays overflowing until both counts drain below half their limits. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
 | `re_chunk_store-0.44.0-time-index-inline-ids.patch` | both | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | none filed: an upstream proposal | `tests/test_server_parity.py`, `tests/test_stock_parity.py`; `tools/server_ab.py` (below) | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
 | `rerun-0.44.0-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
 | `re_log_encoding-0.44.0-shared-schema-fields.patch` | both | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
@@ -242,7 +244,9 @@ The stalled-proxy-reader patch has two limits:
 1. **A stalled reader can miss data, and nothing in that reader says so.** A reader that stops reading (a web viewer
    in a background browser tab, a sleeping iPad, a suspended process) loses the oldest messages it did not read once
    1024 are queued, and its recording has a gap until it reconnects (a page reload). Only the proxy's log shows it,
-   once: "a receiver stalled for over 1s; it will skip the oldest messages". A frozen native UI thread does not stall
+   once per stall episode: "a receiver stalled for over 100ms; it will skip the oldest messages". Once overflowing,
+   the sender stays overflowing until both message count and bytes in flight drain below half their limits, so a
+   stuttering reader does not repeatedly pause the stream for 100 ms. A frozen native UI thread does not stall
    the reader: with the native viewer's UI thread frozen for 15 s under gdb while 6000 rows streamed in, the patched and
    the stock viewer both kept 6000 of 6000.
 2. **While a reader is stalled, the byte budget is not enforced.** Only the channel's 1024 message slots bound it

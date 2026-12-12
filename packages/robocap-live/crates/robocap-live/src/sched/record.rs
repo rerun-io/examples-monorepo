@@ -12,6 +12,7 @@ use crate::frame::matrix_from_isometry;
 use crate::hands::HandFrameResult;
 use crate::slam::SlamPose;
 use kornia_staging_sensors::Frameset;
+use kornia_staging_sensors::imu::CombinedImuSample;
 
 /// Per-frameset stage timings, milliseconds; NaN (`null` in the record) for a stage that did not run for this frameset.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -98,6 +99,8 @@ pub struct OutputRecord<'a> {
     pub hands: Option<&'a HandFrameResult>,
     /// Stage timings.
     pub timings: &'a FrameTimings,
+    /// IMU samples the source read since the previous record (for logging; SLAM has its own queue).
+    pub imu: &'a [CombinedImuSample],
 }
 
 impl OutputRecord<'_> {

@@ -500,10 +500,13 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -511,10 +514,15 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -533,6 +541,7 @@ dependencies = [
  "sync_wrapper",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -4662,7 +4671,6 @@ dependencies = [
 [[package]]
 name = "re_analytics"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "crossbeam",
  "directories",
@@ -4685,7 +4693,6 @@ dependencies = [
 [[package]]
 name = "re_arrow_util"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4704,7 +4711,6 @@ dependencies = [
 [[package]]
 name = "re_async"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4721,7 +4727,6 @@ dependencies = [
 [[package]]
 name = "re_auth"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4759,7 +4764,6 @@ dependencies = [
 [[package]]
 name = "re_backoff"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "getrandom 0.3.4",
  "rand 0.9.5",
@@ -4771,7 +4775,6 @@ dependencies = [
 [[package]]
 name = "re_build_info"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "re_byte_size",
  "re_workspace_hack",
@@ -4782,7 +4785,6 @@ dependencies = [
 [[package]]
 name = "re_build_tools"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "anyhow",
  "cargo_metadata",
@@ -4797,7 +4799,6 @@ dependencies = [
 [[package]]
 name = "re_byte_size"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "arrow",
  "half",
@@ -4811,7 +4812,6 @@ dependencies = [
 [[package]]
 name = "re_byte_size_derive"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4823,7 +4823,6 @@ dependencies = [
 [[package]]
 name = "re_capabilities"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "document-features",
  "re_log",
@@ -4834,7 +4833,6 @@ dependencies = [
 [[package]]
 name = "re_case"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "convert_case 0.11.0",
  "re_workspace_hack",
@@ -4843,7 +4841,6 @@ dependencies = [
 [[package]]
 name = "re_chunk"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4874,7 +4871,6 @@ dependencies = [
 [[package]]
 name = "re_chunk_index"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -4899,7 +4895,6 @@ dependencies = [
 [[package]]
 name = "re_chunk_store"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "anyhow",
@@ -4933,7 +4928,6 @@ dependencies = [
 [[package]]
 name = "re_entity_db"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -4973,7 +4967,6 @@ dependencies = [
 [[package]]
 name = "re_error"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "re_workspace_hack",
 ]
@@ -4981,7 +4974,6 @@ dependencies = [
 [[package]]
 name = "re_format"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "half",
  "itertools 0.15.0",
@@ -4997,7 +4989,6 @@ dependencies = [
 [[package]]
 name = "re_grpc_client"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "async-stream",
  "crossbeam",
@@ -5026,7 +5017,6 @@ dependencies = [
 [[package]]
 name = "re_grpc_headers"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "http",
  "pin-project-lite",
@@ -5037,9 +5027,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "re_grpc_server"
+version = "0.44.0"
+dependencies = [
+ "anyhow",
+ "async-stream",
+ "axum",
+ "futures",
+ "itertools 0.15.0",
+ "parking_lot",
+ "re_byte_size",
+ "re_chunk",
+ "re_error",
+ "re_format",
+ "re_log",
+ "re_log_channel",
+ "re_log_encoding",
+ "re_log_msg",
+ "re_log_types",
+ "re_memory",
+ "re_protos",
+ "re_quota_channel",
+ "re_sdk_types",
+ "re_sorbet",
+ "re_tracing",
+ "re_uri",
+ "re_workspace_hack",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "tonic-web",
+ "tower-http",
+ "wildmatch",
+]
+
+[[package]]
 name = "re_int"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "re_workspace_hack",
 ]
@@ -5047,7 +5072,6 @@ dependencies = [
 [[package]]
 name = "re_lenses"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "arrow",
  "document-features",
@@ -5066,7 +5090,6 @@ dependencies = [
 [[package]]
 name = "re_lenses_core"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -5086,7 +5109,6 @@ dependencies = [
 [[package]]
 name = "re_log"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "crossbeam",
  "log",
@@ -5099,7 +5121,6 @@ dependencies = [
 [[package]]
 name = "re_log_channel"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "crossbeam",
  "parking_lot",
@@ -5122,7 +5143,6 @@ dependencies = [
 [[package]]
 name = "re_log_encoding"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "arrow",
  "async-trait",
@@ -5160,7 +5180,6 @@ dependencies = [
 [[package]]
 name = "re_log_msg"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "arrow",
  "re_build_info",
@@ -5175,7 +5194,6 @@ dependencies = [
 [[package]]
 name = "re_log_types"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -5213,7 +5231,6 @@ dependencies = [
 [[package]]
 name = "re_memory"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "backtrace",
@@ -5238,7 +5255,6 @@ dependencies = [
 [[package]]
 name = "re_mutex"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "parking_lot",
  "re_byte_size",
@@ -5249,7 +5265,6 @@ dependencies = [
 [[package]]
 name = "re_protos"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "arrow",
  "http",
@@ -5291,7 +5306,6 @@ dependencies = [
 [[package]]
 name = "re_query"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5318,7 +5332,6 @@ dependencies = [
 [[package]]
 name = "re_quota_channel"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "crossbeam",
  "parking_lot",
@@ -5326,12 +5339,12 @@ dependencies = [
  "re_format",
  "re_log",
  "re_workspace_hack",
+ "tokio",
 ]
 
 [[package]]
 name = "re_redap_client"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -5386,7 +5399,6 @@ dependencies = [
 [[package]]
 name = "re_rvl"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "byteorder",
  "re_workspace_hack",
@@ -5396,7 +5408,6 @@ dependencies = [
 [[package]]
 name = "re_sdk"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "const_format",
@@ -5413,12 +5424,15 @@ dependencies = [
  "re_chunk",
  "re_error",
  "re_grpc_client",
+ "re_grpc_server",
  "re_lenses",
  "re_lenses_core",
  "re_log",
+ "re_log_channel",
  "re_log_encoding",
  "re_log_msg",
  "re_log_types",
+ "re_memory",
  "re_quota_channel",
  "re_sdk_types",
  "re_sorbet",
@@ -5426,13 +5440,13 @@ dependencies = [
  "re_uri",
  "re_workspace_hack",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "re_sdk_types"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "array-init",
  "arrow",
@@ -5466,7 +5480,6 @@ dependencies = [
 [[package]]
 name = "re_sorbet"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "arrow",
@@ -5493,7 +5506,6 @@ dependencies = [
 [[package]]
 name = "re_span"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "num-traits",
  "re_workspace_hack",
@@ -5502,7 +5514,6 @@ dependencies = [
 [[package]]
 name = "re_string_interner"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "nohash-hasher",
@@ -5517,7 +5528,6 @@ dependencies = [
 [[package]]
 name = "re_tracing"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "parking_lot",
  "puffin",
@@ -5527,7 +5537,6 @@ dependencies = [
 [[package]]
 name = "re_tuid"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "bytemuck",
  "getrandom 0.3.4",
@@ -5543,7 +5552,6 @@ dependencies = [
 [[package]]
 name = "re_types_core"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "anyhow",
  "arrow",
@@ -5570,7 +5578,6 @@ dependencies = [
 [[package]]
 name = "re_uri"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "percent-encoding",
  "re_byte_size",
@@ -5588,7 +5595,6 @@ dependencies = [
 [[package]]
 name = "re_web"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5716,7 +5722,6 @@ dependencies = [
 [[package]]
 name = "rerun"
 version = "0.44.0"
-source = "git+https://github.com/rerun-io/rerun?tag=0.44.0#f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
 dependencies = [
  "ahash",
  "anyhow",
@@ -5743,6 +5748,7 @@ dependencies = [
  "re_entity_db",
  "re_error",
  "re_format",
+ "re_grpc_server",
  "re_log",
  "re_log_channel",
  "re_log_encoding",
@@ -6230,6 +6236,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6614,6 +6630,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -6649,6 +6666,7 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -6785,6 +6803,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-web"
+version = "0.14.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "323c7492987fadf7b27005a4597c977ffa51907a146621273bda37e231aff406"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "pin-project",
+ "tokio-stream",
+ "tonic",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6882,6 +6918,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -7476,6 +7513,12 @@ dependencies = [
  "bytemuck",
  "safe_arch 1.2.0",
 ]
+
+[[package]]
+name = "wildmatch"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f18219fbd41a807dec044965d4106bb4fdb1d3a4b70aac4e5510aacc80a9f140"
 
 [[package]]
 name = "winapi"

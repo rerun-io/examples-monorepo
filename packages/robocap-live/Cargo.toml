@@ -6,6 +6,7 @@ members = ["crates/robocap-live", "crates/robocap-live-py", "crates/robocap-pane
 # robocap-live-py (the Python extension) builds only when named (`-p robocap-live-py`, the robocap-live-build pixi task): the cap
 # build and the workspace's own build, test and clippy runs need no Python.
 default-members = ["crates/robocap-live", "crates/robocap-panel", "crates/robocap-types"]
+exclude = ["target"]
 
 [workspace.package]
 version = "0.1.0"
@@ -45,6 +46,12 @@ cubecl-spirv = { path = "../kornia-staging/target/patch/cubecl-spirv-0.11.0-pre.
 # The egui crates in the Rerun SDK graph, at the revision in Rerun's 0.44.0 Cargo.lock (Rerun patches them to egui main).
 ecolor = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
 emath = { git = "https://github.com/emilk/egui.git", rev = "90431d979ab1faae2de6d9f736e9d33ca0d31956" }
+
+# Patched Rerun 0.44.0 (scripts/prepare_rerun_patch.py applies packages/canonical-viewer/patches/rerun-0.44.0-proxy-slow-reader.patch):
+# a stalled gRPC proxy reader skips oldest messages instead of blocking the shared RecordingStream / FileSink.
+[patch."https://github.com/rerun-io/rerun"]
+rerun = { path = "target/patch/rerun-0.44.0/crates/top/rerun" }
+re_log_encoding = { path = "target/patch/rerun-0.44.0/crates/store/re_log_encoding" }
 
 [profile.dev]
 opt-level = 2
