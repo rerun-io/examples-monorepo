@@ -102,19 +102,27 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   encoder; the HDF5 sidecar and the masks go through `Hdf5Reader`.
 - `masks` (`form_hoi_masks`): the human and object masks, full resolution, lossless.
 - `object_pose`, `object_mesh`: the object at `/world/gt/objects/<object_id>`.
-- `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr`, the release's posed lod1 mesh, keypoints and parameters.
-- `soma` (`dataforge-form-hoi-body`, GPU environment `dataforge-soma-x`): `/world/gt/body/soma`.
+- `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr/params`, the release's MHR parameters only (`mhr_params_mv.pt`:
+  identity once, then per frame `model_params`, `global_rot`, `body_pose`, `hand_pose`, `scale`, `cam_t`), as shipped.
+  No mesh and no keypoints.
+- `soma` (`dataforge-form-hoi-body`, GPU environment `dataforge-soma-x`): `/world/gt/body/soma`, SOMA posed at detail
+  `xlo` (612 vertices, 1,220 faces): mesh, 77 joints and the release's SOMA parameters.
+- Why: Pablo's decision of 2026-12-12, for easy viewing and download. The release's posed MHR mesh was half of every
+  episode's bytes (224 KB a frame) and SOMA `low` 6x the bytes of `xlo`; one body mesh is enough to see the person, and
+  the MHR parameters keep the release's own fit. The shipped MHR mesh stays in the raw `mhr_mesh_mv.pt`.
 - `dataforge-form-hoi-check` (same environment) measures the release, not the conversion, and writes nothing: SOMA
-  against the shipped MHR mesh (joints, surface), and both against each view's human mask (IoU, boundary px) and depth
-  (signed residual by camera distance), on every 10th frame, about 60 s for a 1,071-frame episode.
+  (posed at `--soma-lod`, default `xlo` as in the layer) against the MHR mesh it reads from the raw `mhr_mesh_mv.pt`
+  (joints, surface), and both against each view's human mask (IoU, boundary px) and depth (signed residual by camera
+  distance), on every 10th frame, about 60 s for a 1,071-frame episode.
 - Body level of detail (per frame; the release ships MHR at lod1):
 
   | Model / level | vertices | KB per frame |
   | --- | --- | --- |
-  | SOMA xlo | 612 | 9.7 |
-  | **SOMA low (default)** | 4,505 | 56.7 |
+  | **SOMA xlo (default)** | 612 | 9.3 |
+  | SOMA low | 4,505 | 56.7 |
   | SOMA mid | 18,056 | 220.6 |
-  | **MHR lod1 (as shipped)** | 18,439 | 225.4 |
+  | MHR lod1 (as shipped, not logged) | 18,439 | 225.4 |
+  | **MHR parameters only (default)** | — | 1.4 |
 
   The MHR lod1 forward reproduces the release's `mhr_mesh_mv.pt` to 0.002 mm. Both models output Y-up; the world is
   `diag(1, -1, -1)` of the model frame (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
@@ -141,6 +149,7 @@ person and the object agree in that camera. Cause open; not corrected.
 
 `dataforge-form-hoi-check --sequences ...` (environment `dataforge-soma-x`, stride 10) on ten small segments with
 different objects and persons; it reads the raw and writes nothing.
+Measured with SOMA at `low`, before the `xlo` default (next section).
 
 | segment | object | person | frames measured | SOMA-MHR joints median mm | SOMA-MHR surface median / p95 mm | mask IoU (mean of 4 views) SOMA / MHR | depth signed median mm SOMA front/back/left/right | MHR |
 |---|---|---|---|---|---|---|---|---|
@@ -155,6 +164,28 @@ different objects and persons; it reads the raw and writes nothing.
 | 2026-06-03_16-53-03_skinny_wood_chair_rest_feet_04 | skinny_wood_chair | 021 | 30 | 5.0 | 3.6 / 20.9 | 0.792 / 0.804 | +3.0/-5.4/+3.5/+5.6 | -2.4/-2.5/+4.7/+4.7 |
 | 2026-06-05_09-31-12_microwave_away_03 | microwave | 022 | 36 | 12.9 | 4.4 / 14.1 | 0.804 / 0.808 | -18.6/+4.5/+4.0/-3.2 | -16.1/+2.7/+2.9/+2.6 |
 
+### Body alignment at xlo, smoke segments
+
+The same check on the two smoke segments, SOMA at `xlo` (the layer) against `low` (the earlier default); MHR is the
+shipped mesh, read from the raw (trash can: its 105 frames without the failure flag). Mask IoU is the mean of the four
+views, boundary px the median of the four view medians, depth the signed median per view (front/back/left/right; + =
+depth behind the mesh). "exact" is the symmetric point-to-triangle distance (trimesh, every 10th frame); the check's own
+number uses surface samples, which overstate it on the coarse `xlo` triangles.
+
+| segment | SOMA | surface median / p95 mm (check) | surface median / p95 mm (exact) | mask IoU | boundary px | depth signed median mm |
+|---|---|---|---|---|---|---|
+| big_fish_hook_rotate_01 | xlo | 14.8 / 71.5 | 10.6 / 70.4 | 0.740 | 8.4 | -17.2/-10.1/-11.9/-13.2 |
+| big_fish_hook_rotate_01 | low | 3.3 / 10.5 | 2.4 / 9.4 | 0.840 | 5.2 | -7.9/+3.7/+3.9/-4.4 |
+| big_fish_hook_rotate_01 | MHR | — | — | 0.842 | 5.4 | -5.2/+3.7/+3.3/-1.2 |
+| blue_trash_can_drag_003 | xlo | 18.3 / 79.3 | 14.4 / 78.3 | 0.680 | 9.8 | -17.0/-10.2/-11.6/-12.1 |
+| blue_trash_can_drag_003 | low | 5.9 / 22.9 | 4.8 / 23.3 | 0.774 | 7.5 | -9.5/-3.3/-4.0/-3.9 |
+| blue_trash_can_drag_003 | MHR | — | — | 0.794 | 6.8 | -7.8/+1.5/-1.9/-2.6 |
+
+`xlo` is a coarse proxy, not the body surface: its vertices sit a median 22-29 mm off the MHR surface (2-5 mm at `low`),
+its silhouette covers about 0.1 less IoU, and its surface lies 7-16 mm further behind the depth than `low` in every view. Joints do not
+change with the level of detail (SOMA-MHR joints median 7.6 and 21.1 mm). For measurements against the video or the
+depth, pose SOMA at `low` or use the MHR mesh from the raw (`dataforge-form-hoi-check --soma-lod low`).
+
 ## Differences from simplecv
 
 None: simplecv has no FORM-HOI reader.
@@ -166,16 +197,17 @@ Not applicable.
 ## Timing
 
 Smoke on pablo-dl-server (RTX 5090), December 2026: base 2.4 s and 7.2 s per segment (5.4 s and 35.7 s of capture),
-depth + masks 57 s for both, body step (`soma`) about 3 s for the 1,071-frame segment; the `mhr` layer in convert: 20 s and 1.3 GB RSS for the 1,071 frames on the CPU (whole process, host at load 66).
-`final_per_raw` = 0.32 (1.716 GB of tars -> 0.555 GB of layers; mhr is half of it).
+depth + masks 57 s for both, body step (`soma`, xlo) about 2 s for the 1,071-frame segment (peak GPU 519 MB). The
+parameters-only `mhr` layer: 1.5 MB, written in 0.04 s for the 1,071 frames (the mesh layout took 20 s and 1.3 GB RSS).
+`final_per_raw` = 0.32 was measured with the mesh layout (1.716 GB of tars -> 0.555 GB of layers; mhr was half of it);
+with this layout the two body layers of the 1,071-frame segment are 11.5 MB instead of 300 MB.
 
 ## Known gaps
 
 - The right camera's 3 cm background disagreement (above).
 - `output_symmetry.json`, `interaction_trim.json` and the QA metrics are not logged.
 - The right cameras of the stereo pairs are not in the release.
-- Known wrong provenance text on the registered `mhr` layer (smoke and small), kept so the layer bytes do not change; to
-  be corrected with the next `mhr` layer version: its static `/world/gt/body/mhr/params` says
-  `frame_convention` "world = diag(1,-1,-1) @ model output ...; MHR output / 100 (cm)" and names the SOMA-X repository
-  and revision, but the layer holds the release's own `mhr_mesh_mv.pt` vertices, already in world metres, with no
-  forward run and no SOMA-X involved.
+- Provenance text: each body layer's static `params` names the FORM-HOI release (`source_repo`, `source_revision`) and
+  its own `frame_convention`; only `soma` names SOMA-X (`assets_repo`, `assets_revision`), the model that posed it.
+  `mhr` and `soma` layers written before this layout (smoke and small, until rewritten) still say "MHR output / 100
+  (cm)" and SOMA-X on `mhr`.
