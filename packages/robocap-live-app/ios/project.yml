@@ -2,7 +2,6 @@ name: RoboCapLive
 options:
   bundleIdPrefix: com.emve
   deploymentTarget: { iOS: "18.0" }
-  createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -31,10 +30,5 @@ targets:
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown]
     settings:
       base:
-        PRODUCT_NAME: RoboCapLive
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_STRICT_CONCURRENCY: minimal
-schemes:
-  RoboCapLive:
-    build: { targets: { RoboCapLive: all } }
-    run: { config: Release }

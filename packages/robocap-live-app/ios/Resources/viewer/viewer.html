@@ -4,182 +4,255 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <title>RoboCap Rerun</title>
-  <style>html, body, #app { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0b0e; }</style>
+  <style>
+    * { box-sizing: border-box; -webkit-user-select: none; user-select: none; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; display: flex; flex-direction: column; font-family: -apple-system, sans-serif; }
+    #bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px; background: #141414; overflow-x: auto; scrollbar-width: none; }
+    #bar::-webkit-scrollbar { display: none; }
+    .btn { border: 0; border-radius: 999px; width: 34px; height: 24px; display: grid; place-items: center; color: #fff; flex: none; }
+    #play { background: #30d158; }
+    #stop { background: #ff453a; }
+    #bar .btn:disabled { background: #2c2c2e; color: #636366; }
+    .pill { display: flex; align-items: baseline; gap: 3px; padding: 3px 5px; border-radius: 4px; background: #242424; font-family: ui-monospace, monospace; white-space: nowrap; }
+    .pill b { font-size: 9px; font-weight: 700; color: #8e8e93; }
+    .pill span { font-size: 10px; font-weight: 600; color: #8e8e93; }
+    #msg { font-size: 11px; color: #8e8e93; white-space: nowrap; }
+    #app { flex: 1; min-height: 0; background: #0b0b0e; }
+  </style>
 </head>
 <body>
+  <div id="bar">
+    <button id="play" class="btn"><svg width="10" height="11" viewBox="0 0 10 11" fill="currentColor"><path d="M1 1l8.5 4.5L1 10z"/></svg></button>
+    <button id="stop" class="btn" disabled><svg width="9" height="9" viewBox="0 0 9 9" fill="currentColor"><rect width="9" height="9" rx="1.5"/></svg></button>
+    <div class="pill"><b>CAP</b><span id="p-cap">offline</span></div>
+    <div class="pill"><b>RR</b><span id="p-rr" style="color:#ffd60a">0fps</span></div>
+    <div class="pill"><b>IN</b><span id="p-in" style="color:#64d2ff">0.0M</span></div>
+    <div class="pill"><b>WASM</b><span id="p-wasm">0MB</span></div>
+    <span id="msg"></span>
+  </div>
   <div id="app"></div>
   <script type="module">
     // Hosts the canonical Rerun web viewer on the cap's ephemeral gRPC server (:9877).
     // re_grpc_client does not retry on EOF/error and re_viewer deduplicates open proxy URLs,
     // so we boot empty, probe :9877 with backoff, watch ReadMessages, and close stale recordings before reopen.
-    import { installProbe } from "./rrprobe.js";
-
-    const params = new URLSearchParams(location.search);
-    const grpcUrl = params.get("grpc") || "", layout = params.get("layout") || "full";
+    const P = new URLSearchParams(location.search);
+    const grpcUrl = P.get("grpc") || "";
+    const layout = P.get("layout") || "full";
     let grpcOrigin = "";
     try { grpcOrigin = new URL(grpcUrl.replace(/^rerun\+(https?:)/i, "$1")).origin; } catch {}
 
-    const probe = installProbe();
-    const post = (msg) => { try { window.webkit?.messageHandlers?.metrics?.postMessage(msg); } catch {} };
-    addEventListener("error", (e) => post({ event: "error", msg: String(e.message) }));
-    addEventListener("unhandledrejection", (e) => post({ event: "rejection", msg: String(e.reason?.stack || e.reason) }));
+    const $ = (id) => document.getElementById(id);
+    const bridge = (payload) => window.webkit?.messageHandlers?.app?.postMessage(payload);
+    const emit = (line) => { try { bridge(line); } catch {} };
+    const pageEvent = (obj) => emit(`RRPAGE ${JSON.stringify(obj)}`);
+    addEventListener("error", (e) => pageEvent({ event: "error", msg: String(e.message) }));
+    addEventListener("unhandledrejection", (e) => pageEvent({ event: "rejection", msg: String(e.reason?.stack || e.reason) }));
 
-    const BACKOFF_MS = [200, 300, 500, 800, 1500, 2000];
-    let viewer = null, conn = "idle", gen = 0, openSeq = 0, attempt = 0, backoff = 0;
-    let probeTimer = null, probing = false, openedOnce = false, tickBusy = false;
-    let lastDataAt = 0, connectAt = 0, lastStore = null, phoneTimer = null;
-
-    const origFetch = globalThis.fetch.bind(globalThis);
-    globalThis.fetch = (input, init) => {
-      const url = typeof input === "string" ? input : input?.url || "";
-      if (!grpcOrigin || !url.startsWith(grpcOrigin) || !url.includes("ReadMessages")) return origFetch(input, init);
-      const myGen = ++gen;
-      return origFetch(input, init).then((resp) => {
-        if (!resp.ok || !resp.body) { onEnd(myGen, `http-${resp.status}`); return resp; }
-        const getReader = resp.body.getReader.bind(resp.body);
-        resp.body.getReader = (...a) => {
-          const r = getReader(...a), read = r.read.bind(r);
-          let done = false;
-          const end = (why) => { if (!done) { done = true; onEnd(myGen, why); } };
-          r.read = () => read().then((c) => {
-            if (c?.done) end("eof");
-            else if (myGen === gen) {
-              if (c?.value?.byteLength) probe.addBytes(c.value.byteLength);
-              lastDataAt = performance.now();
-              if (conn === "connecting") {
-                conn = "connected"; backoff = 0;
-                post({ event: "stream", state: "connected", attempt, gen: myGen });
-              }
-            }
-            return c;
-          }, (e) => { end("read-error"); throw e; });
-          return r;
-        };
-        return resp;
-      }, (e) => { onEnd(myGen, "fetch-error"); throw e; });
-    };
-
-    // Dedupe repeated warnings (e.g. per-frame mesh warnings) so Swift's main thread is not flooded.
-    const recentLogs = new Map();
-    for (const lvl of ["warn", "error"]) {
-      const orig = console[lvl].bind(console);
-      console[lvl] = (...args) => {
-        const msg = args.map(String).join(" ").slice(0, 2000), now = performance.now();
-        if (now - (recentLogs.get(msg) ?? -1e9) > 5000) {
-          recentLogs.set(msg, now);
-          if (recentLogs.size > 64) recentLogs.clear();
-          post({ event: `console.${lvl}`, msg });
-        }
-        if (msg.includes("Data source failed") && viewer) onEnd(gen, "viewer-error");
-        orig(...args);
+    let wasmMem = null, raf = 0, bytes = 0, winStart = performance.now();
+    const t0 = winStart;
+    const countRaf = () => { raf++; requestAnimationFrame(countRaf); };
+    requestAnimationFrame(countRaf);
+    for (const fn of ["instantiate", "instantiateStreaming"]) {
+      const orig = WebAssembly[fn];
+      if (!orig) continue;
+      WebAssembly[fn] = async (...args) => {
+        const res = await orig(...args);
+        const mem = (res.instance ?? res)?.exports?.memory;
+        if (mem instanceof WebAssembly.Memory && (!wasmMem || mem.buffer.byteLength > wasmMem.buffer.byteLength)) wasmMem = mem;
+        return res;
       };
     }
 
-    function onEnd(g, reason) {
-      if (g !== gen || (conn !== "connected" && conn !== "connecting")) return;
-      post({ event: "stream", state: "disconnected", reason, gen: g });
-      reconnect(reason, { reset: reason === "eof" });
-    }
+    const BACKOFF_MS = [200, 300, 500, 800, 1500, 2000];
+    let viewer = null, conn = "idle", gen = 0, attempt = 0, backoff = 0, probing = false;
+    let lastDataAt = 0, connectAt = 0, probeTimer = null, phoneTimer = null, ready = false;
+    let capPhase = "idle", capTemp = 0, capRunning = false, capBusy = false;
 
-    async function reconnect(reason, { reset = false, close = false, advance = false, log = true } = {}) {
+    async function probe(delay = 0, reason = null) {
       if (!grpcUrl || !viewer) return;
       clearTimeout(probeTimer);
-      if (close) await viewer.close(grpcUrl).catch(() => {});
-      backoff = reset ? 0 : Math.min(backoff + (advance ? 1 : 0), BACKOFF_MS.length - 1);
       conn = "probing";
-      const delay = reset ? 0 : BACKOFF_MS[backoff];
-      if (log) post({ event: "stream", state: "probing", reason, delay_ms: delay });
-      probeTimer = setTimeout(() => { probeTimer = null; runProbe(); }, delay);
-    }
-
-    async function runProbe() {
-      if (conn !== "probing" || probing) return;
+      if (reason) pageEvent({ event: "stream", state: "probing", reason, delay_ms: delay });
+      if (delay > 0) { probeTimer = setTimeout(() => probe(0), delay); return; }
+      if (probing) return;
       probing = true;
       const ok = !grpcOrigin || await origFetch(`${grpcOrigin}/`, {
         mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(1200),
       }).then(() => true, () => false);
       probing = false;
       if (conn !== "probing") return;
-      if (!ok) return reconnect("retry", { advance: true, log: false });
-
-      const myOpen = ++openSeq, closedPrior = openedOnce;
-      conn = "connecting"; connectAt = performance.now(); attempt++;
+      if (!ok) {
+        const d = BACKOFF_MS[backoff];
+        backoff = Math.min(backoff + 1, BACKOFF_MS.length - 1);
+        return probe(d);
+      }
+      const closedPrior = attempt > 0;
       if (closedPrior) {
         clearTimeout(phoneTimer);
         await viewer.close(grpcUrl).catch(() => {});
-        if ((await viewer.getState().catch(() => null))?.recordings?.length) await viewer.close("all").catch(() => {});
+        await viewer.close("all").catch(() => {});
       }
-      if (myOpen !== openSeq || conn !== "connecting") return;
-      lastStore = null; openedOnce = true;
-      post({ event: "stream", state: "connecting", attempt, closed_prior: closedPrior });
-      viewer.open(grpcUrl).catch(() => {
-        if (myOpen === openSeq && conn === "connecting") reconnect("open-error", { advance: true });
-      });
+      conn = "connecting";
+      connectAt = performance.now();
+      attempt++;
+      pageEvent({ event: "stream", state: "connecting", attempt, closed_prior: closedPrior });
+      viewer.open(grpcUrl, { navigate: true }).catch(() => dropStream("open-error"));
     }
 
-    window.__robocapKickReconnect = (reason = "kick") => {
+    function dropStream(reason, reset = false) {
+      if (conn !== "connected" && conn !== "connecting") return;
+      pageEvent({ event: "stream", state: "disconnected", reason, gen });
+      backoff = reset ? 0 : Math.min(backoff + 1, BACKOFF_MS.length - 1);
+      probe(reset ? 0 : BACKOFF_MS[backoff], reason);
+    }
+
+    function kickReconnect(reason) {
       if (!viewer || !grpcUrl) return;
-      if (conn === "probing") {
-        clearTimeout(probeTimer); probeTimer = null; backoff = 0;
-        if (!probing) runProbe();
-      } else if (conn === "connected" && performance.now() - lastDataAt > 3000) {
-        reconnect(`${reason}-stale`, { reset: true, close: true });
-      }
+      if (conn === "probing") { backoff = 0; probe(0); }
+      else if (conn === "connected" && performance.now() - lastDataAt > 3000) dropStream(`${reason}-stale`, true);
+    }
+    window.__robocapResume = (awayS) => {
+      kickReconnect("resume");
+      if (awayS > 5 && !ready) location.reload();
     };
+
+    const origFetch = globalThis.fetch.bind(globalThis);
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input?.url || "";
+      if (!grpcOrigin || !url.startsWith(grpcOrigin) || !url.includes("ReadMessages")) return origFetch(input, init);
+      const myGen = ++gen;
+      const end = (reason, reset = false) => myGen === gen && dropStream(reason, reset);
+      let resp;
+      try { resp = await origFetch(input, init); } catch (err) { end("fetch-error"); throw err; }
+      if (!resp.ok || !resp.body) { end(`http-${resp.status}`); return resp; }
+      const getReader = resp.body.getReader.bind(resp.body);
+      resp.body.getReader = (...args) => {
+        const reader = getReader(...args);
+        const read = reader.read.bind(reader);
+        reader.read = () => read().then((chunk) => {
+          if (chunk?.done) end("eof", true);
+          else if (myGen === gen) {
+            bytes += chunk?.value?.byteLength ?? 0;
+            lastDataAt = performance.now();
+            if (conn === "connecting") {
+              conn = "connected";
+              backoff = 0;
+              pageEvent({ event: "stream", state: "connected", attempt, gen: myGen });
+            }
+          }
+          return chunk;
+        }, (err) => { end("read-error"); throw err; });
+        return reader;
+      };
+      return resp;
+    };
+
+    const syncButtons = () => {
+      $("play").disabled = capRunning || capBusy;
+      $("stop").disabled = !capRunning || capBusy;
+    };
+
+    async function pollCap() {
+      try {
+        const res = await bridge({ path: "/api/status", method: "GET" });
+        if (res?.status !== 200) throw new Error();
+        const body = JSON.parse(res.body);
+        const wasRunning = capRunning;
+        capRunning = !!body.run?.running;
+        capPhase = body.run?.phase || (capRunning ? "streaming" : "idle");
+        capTemp = Math.max(0, ...(body.thermal || []).map((z) => z.c || 0));
+        $("p-cap").textContent = `${capPhase} ${Math.round(capTemp)}°C`;
+        $("p-cap").style.color = capTemp >= 82 ? "#ff453a" : (capRunning ? "#30d158" : "#8e8e93");
+        if (capRunning && !wasRunning) kickReconnect("cap-running");
+      } catch {
+        capRunning = false;
+        capPhase = "idle";
+        capTemp = 0;
+        $("p-cap").textContent = "offline";
+        $("p-cap").style.color = "#8e8e93";
+      }
+      syncButtons();
+    }
+
+    async function capControl(action) {
+      const isStart = action === "start";
+      capBusy = true;
+      $("msg").textContent = isStart ? "Starting..." : "Stopping...";
+      syncButtons();
+      let ok = false, msg = "";
+      try {
+        const res = await bridge({ path: `/api/${action}`, method: "POST" });
+        const body = res.body ? JSON.parse(res.body) : null;
+        ok = body?.ok ?? (res.status === 200);
+        msg = ok ? (isStart ? "Started" : "Stopping...") : (body?.error || `HTTP ${res.status}`);
+      } catch (e) { msg = String(e?.message || e); }
+      capBusy = false;
+      $("msg").textContent = msg;
+      syncButtons();
+      emit(`CAP_CONTROL action=${action} ok=${ok} msg=${msg}`);
+      if (isStart && ok) kickReconnect("start");
+    }
+
+    $("play").onclick = () => capControl("start");
+    $("stop").onclick = () => capControl("stop");
+    pollCap();
+    if (P.get("auto_start") === "1") capControl("start");
 
     const { WebViewer } = await import("./npm/index.js");
     const webgpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter().catch(() => null)));
     viewer = new WebViewer();
-    await viewer.start(null, document.getElementById("app"), {
+    if (layout === "phone") {
+      viewer.on("recording_open", () => {
+        clearTimeout(phoneTimer);
+        phoneTimer = setTimeout(() => viewer.open(new URL("robocap-phone.rbl", location.href).href).catch(() => {}), 1500);
+      });
+    }
+    await viewer.start(null, $("app"), {
       width: "100%", height: "100%", hideWelcomeScreen: true, analytics: "off",
-      memoryLimit: params.get("mem") || "512MB",
-      videoDecoder: params.get("decoder") || "prefer_hardware",
-      ...(params.get("backend") ? { renderBackend: params.get("backend") } : {}),
+      memoryLimit: P.get("mem") || "512MB",
+      videoDecoder: P.get("decoder") || "prefer_hardware",
+      ...(P.get("backend") ? { renderBackend: P.get("backend") } : {}),
     });
-    if (grpcUrl) reconnect("boot", { reset: true });
+    if (grpcUrl) probe(0, "boot");
 
-    let tick = 0;
+    let lastLogSeq = 0n, tickBusy = false;
     setInterval(async () => {
       if (tickBusy) return;
       tickBusy = true;
       try {
+        await pollCap();
         const now = performance.now();
-        if (conn === "connected" && now - lastDataAt > 8000) {
-          post({ event: "stream", state: "stalled", silent_ms: Math.round(now - lastDataAt) });
-          await reconnect("stall", { reset: true, close: true });
-        } else if (conn === "connecting" && now - connectAt > 6000) {
-          post({ event: "stream", state: "connect-timeout", elapsed_ms: Math.round(now - connectAt) });
-          await reconnect("connect-timeout", { close: true, advance: true });
+        if (conn === "connected" && now - lastDataAt > 8000) dropStream("stall", true);
+        else if (conn === "connecting" && now - connectAt > 6000) dropStream("connect-timeout");
+        for (const e of await viewer.getLogs(lastLogSeq).catch(() => [])) {
+          if (e.sequence != null && e.sequence > lastLogSeq) lastLogSeq = e.sequence;
+          if (e.level === "WARN" || e.level === "ERROR") pageEvent({ event: `viewer.${e.level.toLowerCase()}`, msg: e.message });
+          if (e.message?.includes("Data source failed")) dropStream("viewer-error");
         }
-
-        let behind = 0, timeline = null, recordings = 0;
-        try {
-          const st = await viewer.getState(), rec = st?.recordings?.at(-1);
-          recordings = st?.recordings?.length ?? 0;
-          if (rec) {
-            if (rec.storeId !== lastStore) {
-              lastStore = rec.storeId;
-              if (st.activeStoreId !== rec.storeId && rec.location) await viewer.setLocation(rec.location).catch(() => {});
-              // Activate phone blueprint after the recording's own blueprint arrives.
-              if (layout === "phone") {
-                clearTimeout(phoneTimer);
-                phoneTimer = setTimeout(() => viewer.open(new URL("robocap-phone.rbl", location.href).href).catch(() => {}), 1500);
-              }
-            }
-            if (rec.playState !== "following") await viewer.setTime({ recording: rec.storeId, playState: "following" }).catch(() => {});
-            const tl = rec.timelines?.find((t) => t.name === "video_time");
-            if (tl?.timeRange) {
-              behind = Math.max(0, (Number(tl.timeRange.end) - Number(tl.currentTime ?? tl.timeRange.end)) / 1e9);
-              timeline = { start_s: Number(tl.timeRange.start) / 1e9, end_s: Number(tl.timeRange.end) / 1e9 };
-            }
-          }
-        } catch {}
-
-        const s = Object.assign(probe.snapshot(), { event: "metrics", webgpu, layout, behind_s: behind, timeline, store: lastStore, recordings, conn });
-        if (tick++ % 15 === 0) { s.decoder_configs = probe.configs(); s.ua = navigator.userAgent; }
-        post(s);
+        const st = await viewer.getState().catch(() => null);
+        const rec = st?.recordings?.at(-1);
+        if (rec && rec.playState !== "following") await viewer.setTime({ recording: rec.storeId, playState: "following" }).catch(() => {});
+        const tl = rec?.timelines?.find((t) => t.name === "video_time");
+        const rng = tl?.timeRange;
+        const secs = Math.max(0.001, (now - winStart) / 1000);
+        const fps = +(raf / secs).toFixed(1);
+        const mbit = +((bytes * 8) / 1e6 / secs).toFixed(2);
+        const wasmMB = +((wasmMem?.buffer.byteLength ?? 0) / 1048576).toFixed(1);
+        const behind = rng ? Math.max(0, (Number(rng.end) - Number(tl.currentTime ?? rng.end)) / 1e9) : 0;
+        ready = true;
+        $("p-rr").textContent = `${Math.round(fps)}fps`;
+        $("p-rr").style.color = fps >= 29 ? "#30d158" : "#ffd60a";
+        $("p-in").textContent = `${mbit.toFixed(1)}M`;
+        $("p-wasm").textContent = `${Math.round(wasmMB)}MB`;
+        emit(`RRPROBE ${JSON.stringify({
+          event: "metrics", t: +((now - t0) / 1000).toFixed(1), fps, ingest_mbit_s: mbit, wasm_mem_mb: wasmMB,
+          webgpu, layout, store: rec?.storeId ?? null, recordings: st?.recordings?.length ?? 0, conn, behind_s: behind,
+          timeline: rng ? { start_s: Number(rng.start) / 1e9, end_s: Number(rng.end) / 1e9 } : null,
+        })}`);
+        emit(`METRICS t=${((now - t0) / 1000).toFixed(1)} rr_fps=${fps.toFixed(1)} rr_mbit=${mbit.toFixed(2)} rr_wasm_mb=${wasmMB.toFixed(1)} rr_behind=${behind.toFixed(2)} rr_webgpu=${webgpu ? 1 : 0} cap_phase=${capPhase} cap_temp=${capTemp.toFixed(1)}`);
+        raf = 0; bytes = 0; winStart = now;
       } finally { tickBusy = false; }
-    }, 2000);
+    }, 1500);
   </script>
 </body>
 </html>
