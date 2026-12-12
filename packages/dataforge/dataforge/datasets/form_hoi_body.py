@@ -261,55 +261,63 @@ def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
     )
 
 
-def body_fields(track: BodyTrack) -> dict[str, float | int | str | bool]:
+def body_fields(track: BodyTrack, *, geometry: bool = True) -> dict[str, float | int | str | bool]:
     """A body layer's properties (group ``track.model``): what it holds. ``alignment_measured`` is False: alignment is a
-    separate check of the release, not part of the conversion."""
-    return {"model": track.model, "lod": track.lod, "num_vertices": track.vertices.shape[1], "num_faces": len(track.faces), "alignment_measured": False}
+    separate check of the release, not part of the conversion. A parameters-only layer says ``geometry=False`` in place of
+    its mesh sizes."""
+    sizes: dict[str, int | bool] = {"num_vertices": track.vertices.shape[1], "num_faces": len(track.faces)} if geometry else {"geometry": False}
+    return {"model": track.model, "lod": track.lod, **sizes, "alignment_measured": False}
 
 
-def write_body_layer(recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
-    """One body layer: its entities (``log_body``) and its properties (``body_fields``)."""
-    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices)
-    recording.send_property(track.model, rr.AnyValues(**body_fields(track)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+def write_body_layer(
+    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], geometry: bool = True
+) -> None:
+    """One body layer: its entities (``log_body``) and its properties (``body_fields``); ``geometry=False`` writes the
+    parameters only."""
+    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices, geometry=geometry)
+    recording.send_property(track.model, rr.AnyValues(**body_fields(track, geometry=geometry)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
 def log_body(
-    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]
+    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], geometry: bool = True
 ) -> None:
-    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``)."""
+    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``).
+    ``geometry=False`` writes the parameters only: no mesh, no joints, no annotation context."""
     if not len(times_ns) == len(frame_indices) == len(track.vertices):
         raise ValueError(f"{len(times_ns)} times and {len(frame_indices)} frame indices for {len(track.vertices)} rows")
     model: BodyModel = track.model
     mesh_path: str = f"{schema.body_path(model)}/mesh"
     joints_path: str = f"{schema.body_path(model)}/joints"  # the annotation context sits on the body root
     params_path: str = f"{schema.body_path(model)}/params"  # what generates the mesh, as shipped
-    meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
-    rr.log(
-        schema.body_path(model),
-        rr.AnnotationContext(
-            [
-                rr.ClassDescription(
-                    info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
-                    keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
-                    keypoint_connections=list(track.links),
-                )
-            ]
-        ),
-        static=True,
-        recording=recording,
-    )
-    rr.log(
-        joints_path,
-        rr.Points3D.from_fields(
-            class_ids=JOINT_CLASS,
-            keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
-            colors=[JOINT_COLOR[model]],
-            radii=JOINT_RADIUS_M,
-            show_labels=False,  # 70+ labels would cover the body
-        ),
-        static=True,
-        recording=recording,
-    )
+    if geometry:
+        meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
+    if geometry:
+        rr.log(
+            schema.body_path(model),
+            rr.AnnotationContext(
+                [
+                    rr.ClassDescription(
+                        info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
+                        keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
+                        keypoint_connections=list(track.links),
+                    )
+                ]
+            ),
+            static=True,
+            recording=recording,
+        )
+        rr.log(
+            joints_path,
+            rr.Points3D.from_fields(
+                class_ids=JOINT_CLASS,
+                keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
+                colors=[JOINT_COLOR[model]],
+                radii=JOINT_RADIUS_M,
+                show_labels=False,  # 70+ labels would cover the body
+            ),
+            static=True,
+            recording=recording,
+        )
     rr.log(
         params_path,
         rr.AnyValues(
@@ -325,24 +333,26 @@ def log_body(
         static=True,
         recording=recording,
     )
-    for start in range(0, len(times_ns), MESH_ROWS):
-        rows: slice = slice(start, start + MESH_ROWS)
-        meshes.log_mesh_frames(
-            recording,
-            mesh_path,
-            times_ns=times_ns[rows],
-            frame_indices=frame_indices[rows],
-            vertices=track.vertices[rows],
-            trusted=[True] * len(times_ns[rows]),
-        )
+    if geometry:
+        for start in range(0, len(times_ns), MESH_ROWS):
+            rows: slice = slice(start, start + MESH_ROWS)
+            meshes.log_mesh_frames(
+                recording,
+                mesh_path,
+                times_ns=times_ns[rows],
+                frame_indices=frame_indices[rows],
+                vertices=track.vertices[rows],
+                trusted=[True] * len(times_ns[rows]),
+            )
     indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
-    joint_count: int = len(track.joint_names)
-    rr.send_columns(
-        joints_path,
-        indexes=indexes,
-        columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
-        recording=recording,
-    )
+    if geometry:
+        joint_count: int = len(track.joint_names)
+        rr.send_columns(
+            joints_path,
+            indexes=indexes,
+            columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
+            recording=recording,
+        )
     rr.send_columns(
         params_path,
         indexes=indexes,

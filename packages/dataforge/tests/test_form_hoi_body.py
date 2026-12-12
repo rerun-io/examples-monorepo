@@ -189,6 +189,24 @@ def test_body_layer_properties_describe_the_layer(tmp_path: Path) -> None:
     assert properties == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
 
 
+def test_a_parameters_only_body_layer_holds_the_parameters_and_no_geometry(tmp_path: Path) -> None:
+    """Catches ``geometry=False`` still writing the mesh or the keypoints (the size test of an ``mhr`` layer without them),
+    or dropping a parameter column; its properties say it holds no geometry."""
+    from dataforge import schema
+    from dataforge.datasets.form_hoi_body import write_body_layer
+
+    target: Path = tmp_path / "mhr.rrd"
+    with rr.RecordingStream("test", recording_id="r") as recording:
+        recording.save(target)
+        write_body_layer(recording, tetra_track(3), times_ns=np.arange(3, dtype=np.int64), frame_indices=np.arange(3, dtype=np.int64), geometry=False)
+    store = read_back(target)
+    body: str = schema.body_path("mhr")
+    columns: list[str] = store.reader(index=schema.TIMELINE).to_arrow_table().column_names
+    assert not [name for name in columns if name.startswith((f"{body}/mesh", f"{body}/joints"))]
+    assert [name for name in columns if name.startswith(f"{body}/params")]
+    assert recording_properties(store, "mhr") == {"model": "mhr", "lod": "lod1", "geometry": False, "alignment_measured": False}
+
+
 def test_joint_pairs_name_mhr70_keypoints() -> None:
     """Catches a renamed or reordered MHR-70 keypoint breaking the SOMA-MHR joint table."""
     from simplecv.data.skeleton.mhr70 import MHR70_NAMES
