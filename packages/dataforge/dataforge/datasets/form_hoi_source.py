@@ -7,7 +7,6 @@ Facts and their evidence: ``docs/form-hoi.md``.
 """
 
 from dataclasses import dataclass
-from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
@@ -312,7 +311,7 @@ class FormHoiEpisode:
         """Frames of every stream."""
         return self.metadata.frame_count
 
-    @cached_property
+    @property
     def frame_indices(self) -> Int64[ndarray, "n"]:
         """Source frame index of each row (the ``frame_index`` timeline)."""
         return np.arange(self.count, dtype=np.int64)
