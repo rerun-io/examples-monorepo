@@ -3,8 +3,10 @@ import UIKit
 import WebKit
 
 @MainActor
-final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithReply {
+final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithReply, WKNavigationDelegate {
     @Published var viewerURL: URL?
+    /// viewerURL without auto_start: what a recovery reload opens, so it never starts the cap again.
+    private var recoveryURL: URL?
     weak var webView: WKWebView?
     private var capBase = ""
     private var startForm = ""
@@ -34,15 +36,17 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             ("mem", arg("--mem") ?? "512MB"), ("layout", layout),
         ]
         if let backend { pairs.append(("backend", backend)) }
-        if args.contains("--auto-start-cap") { pairs.append(("auto_start", "1")) }
-
-        var comps = URLComponents(string: "http://127.0.0.1:\(port)/viewer.html")
-        comps?.queryItems = pairs.map(URLQueryItem.init)
-        // `+` in `rerun+http` must stay literal for URLSearchParams.
-        if let q = comps?.percentEncodedQuery {
-            comps?.percentEncodedQuery = q.replacingOccurrences(of: "+", with: "%2B")
+        let makeURL = { (pairs: [(String, String)]) -> URL? in
+            var comps = URLComponents(string: "http://127.0.0.1:\(port)/viewer.html")
+            comps?.queryItems = pairs.map(URLQueryItem.init)
+            // `+` in `rerun+http` must stay literal for URLSearchParams.
+            if let q = comps?.percentEncodedQuery {
+                comps?.percentEncodedQuery = q.replacingOccurrences(of: "+", with: "%2B")
+            }
+            return comps?.url
         }
-        viewerURL = comps?.url
+        recoveryURL = makeURL(pairs)
+        viewerURL = makeURL(pairs + (args.contains("--auto-start-cap") ? [("auto_start", "1")] : []))
         print("VIEWER url=\(viewerURL?.absoluteString ?? "-")")
         fflush(stdout)
     }
@@ -57,8 +61,22 @@ final class AppShell: NSObject, ObservableObject, WKScriptMessageHandlerWithRepl
             let away = Date().timeIntervalSince(since)
             print(String(format: "APP_LIFECYCLE phase=active_resume away_s=%.1f", away))
             fflush(stdout)
-            webView?.evaluateJavaScript("window.__robocapResume?.(\(away));", completionHandler: nil)
+            // The page may be gone (WebKit discards WebContent in the background): reload it if the kick fails.
+            webView?.evaluateJavaScript("window.__robocapResume(\(away)); true") { [weak self] _, error in
+                if error != nil { self?.reloadViewer("resume-failed") }
+            }
         }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        reloadViewer("webcontent-terminated")
+    }
+
+    private func reloadViewer(_ reason: String) {
+        guard let url = recoveryURL, let webView else { return }
+        print("APP_LIFECYCLE reload reason=\(reason)")
+        fflush(stdout)
+        webView.load(URLRequest(url: url))
     }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) async -> (Any?, String?) {
@@ -100,6 +118,7 @@ struct ViewerWebView: UIViewRepresentable {
         wv.scrollView.isScrollEnabled = false
         wv.scrollView.bounces = false
         wv.isInspectable = true
+        wv.navigationDelegate = shell
         shell.webView = wv
         if let url { wv.load(URLRequest(url: url)) }
         return wv

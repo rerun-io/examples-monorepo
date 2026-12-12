@@ -74,29 +74,34 @@
       conn = "probing";
       if (reason) pageEvent({ event: "stream", state: "probing", reason, delay_ms: delay });
       if (delay > 0) { probeTimer = setTimeout(() => probe(0), delay); return; }
+      // One probe owns probe -> close -> open; a kick during the awaits must not start a second one,
+      // or its late close would remove the replacement recording.
       if (probing) return;
       probing = true;
-      const ok = !grpcOrigin || await origFetch(`${grpcOrigin}/`, {
-        mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(1200),
-      }).then(() => true, () => false);
-      probing = false;
-      if (conn !== "probing") return;
-      if (!ok) {
-        const d = BACKOFF_MS[backoff];
-        backoff = Math.min(backoff + 1, BACKOFF_MS.length - 1);
-        return probe(d);
-      }
-      const closedPrior = attempt > 0;
-      if (closedPrior) {
-        clearTimeout(phoneTimer);
-        await viewer.close(grpcUrl).catch(() => {});
-        await viewer.close("all").catch(() => {});
-      }
-      conn = "connecting";
-      connectAt = performance.now();
-      attempt++;
-      pageEvent({ event: "stream", state: "connecting", attempt, closed_prior: closedPrior });
-      viewer.open(grpcUrl, { navigate: true }).catch(() => dropStream("open-error"));
+      try {
+        const ok = !grpcOrigin || await origFetch(`${grpcOrigin}/`, {
+          mode: "no-cors", cache: "no-store", signal: AbortSignal.timeout(1200),
+        }).then(() => true, () => false);
+        if (conn !== "probing") return;
+        if (!ok) {
+          const d = BACKOFF_MS[backoff];
+          backoff = Math.min(backoff + 1, BACKOFF_MS.length - 1);
+          probeTimer = setTimeout(() => probe(0), d);
+          return;
+        }
+        const closedPrior = attempt > 0;
+        if (closedPrior) {
+          clearTimeout(phoneTimer);
+          await viewer.close(grpcUrl).catch(() => {});
+          await viewer.close("all").catch(() => {});
+        }
+        gen++; // the closed recording's reader may still report EOF; it must not drop the new attempt
+        conn = "connecting";
+        connectAt = performance.now();
+        const myAttempt = ++attempt;
+        pageEvent({ event: "stream", state: "connecting", attempt, closed_prior: closedPrior });
+        viewer.open(grpcUrl, { navigate: true }).catch(() => myAttempt === attempt && dropStream("open-error"));
+      } finally { probing = false; }
     }
 
     function dropStream(reason, reset = false) {
@@ -196,7 +201,12 @@
     $("play").onclick = () => capControl("start");
     $("stop").onclick = () => capControl("stop");
     pollCap();
-    if (P.get("auto_start") === "1") capControl("start");
+    if (P.get("auto_start") === "1") {
+      capControl("start");
+      // A reload (resume or WebContent recovery) must not start the cap again.
+      P.delete("auto_start");
+      history.replaceState(null, "", `${location.pathname}?${P}`);
+    }
 
     const { WebViewer } = await import("./npm/index.js");
     const webgpu = !!(navigator.gpu && (await navigator.gpu.requestAdapter().catch(() => null)));

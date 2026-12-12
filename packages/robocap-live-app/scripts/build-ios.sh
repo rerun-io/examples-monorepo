@@ -45,4 +45,6 @@ while [[ ! -f build/xcodebuild.rc ]]; do sleep 2; done
 RC=\$(cat build/xcodebuild.rc); tail -n 60 build/xcodebuild.log
 [[ \"\$RC\" == 0 ]] || { grep -E \"error:|BUILD FAILED\" build/xcodebuild.log | tail -n 30 || true; exit \"\$RC\"; }
 '"
-(( INSTALL )) && ssh "$MAC_HOST" "xcrun devicectl device install app --device '$IPAD_UDID' '$MAC_DIR/build/dd/Build/Products/${CONFIG}-iphoneos/RoboCapLive.app'" || true
+if (( INSTALL )); then
+    ssh "$MAC_HOST" "xcrun devicectl device install app --device '$IPAD_UDID' '$MAC_DIR/build/dd/Build/Products/${CONFIG}-iphoneos/RoboCapLive.app'"
+fi
