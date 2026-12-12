@@ -10,7 +10,7 @@ use kornia_staging_algebra::Scalar;
 use nalgebra::{Matrix6, Vector6};
 
 /// Iterations between explicit residual recomputations.
-pub const GBA_CG_CHECK_EVERY: usize = 8;
+const GBA_CG_CHECK_EVERY: usize = 8;
 
 /// Limits of one PCG solve.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -92,11 +92,6 @@ impl<S: Scalar> BlockJacobi<S> {
             inverses,
             fallbacks,
         }
-    }
-
-    /// The inverted blocks, one per pose.
-    pub fn inverses(&self) -> &[Matrix6<S>] {
-        &self.inverses
     }
 
     /// Blocks that were not positive definite.

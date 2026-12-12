@@ -257,7 +257,6 @@ pub fn rootba_run(seq: &str, variant: &str) -> RootbaRun {
 pub struct Export {
     pub problem: GbaProblem<f64>,
     pub rig: Vec<GbaRigCamera<f32, ExportCamera<f32>>>,
-    pub rig64: Vec<GbaRigCamera<f64, ExportCamera<f64>>>,
 }
 
 fn export_rig<S: Scalar + for<'de> Deserialize<'de>>(
@@ -342,7 +341,7 @@ pub fn load(seq: &str) -> Export {
             (a != b).then(|| RelPoseConstraint::with_sigmas(a, b, pose7(&e.a_from_b), 0.05, 0.01))
         })
         .collect();
-    let (rig, rig64) = (export_rig(&calib), export_rig(&calib));
+    let rig = export_rig(&calib);
     let mut problem = GbaProblem {
         imu_from_world,
         landmarks,
@@ -363,9 +362,5 @@ pub fn load(seq: &str) -> Export {
         dropped.observations,
         landmarks - dropped.kept_landmarks.len()
     );
-    Export {
-        problem,
-        rig,
-        rig64,
-    }
+    Export { problem, rig }
 }

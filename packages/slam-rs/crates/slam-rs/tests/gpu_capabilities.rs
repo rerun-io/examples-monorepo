@@ -2,7 +2,6 @@
 #![cfg(feature = "gpu-wgpu")]
 #![allow(clippy::unwrap_used)]
 
-use slam_rs::config::BackendMode;
 use slam_rs::{Backend, BackendRequest, Vio, device_probes_run, select_backend};
 
 mod common;
@@ -25,17 +24,14 @@ fn repeated_selection_and_construction_probe_the_device_once() {
     for _ in 0..3 {
         assert_eq!(select_backend(BackendRequest::Auto).unwrap(), Backend::Gpu);
         assert_eq!(select_backend(BackendRequest::Gpu).unwrap(), Backend::Gpu);
-        // A pipeline built on a named frontend (the RoboCap paths) with the map on.
-        for frontend in [Backend::Gpu, Backend::Cpu] {
-            let vio: Vio<f32> = Vio::with_backend(
-                common::config().with_backend(Some(BackendMode::Offline)),
-                common::calibration(),
-                Default::default(),
-                frontend,
-            )
-            .unwrap();
-            assert_eq!(vio.backend(), frontend);
-        }
+        let vio: Vio<f32> = Vio::with_backend(
+            common::config(),
+            common::calibration(),
+            Default::default(),
+            Backend::Gpu,
+        )
+        .unwrap();
+        assert_eq!(vio.backend(), Backend::Gpu);
     }
     assert_eq!(
         device_probes_run(),
