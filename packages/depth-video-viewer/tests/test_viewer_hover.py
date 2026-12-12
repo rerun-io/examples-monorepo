@@ -21,7 +21,7 @@ from jaxtyping import Int64
 from test_viewer_pixels import DEPTH, FRAME_NS, FRAMES, GOP, HEIGHT, PINHOLE, TIMELINE, WIDTH, depth_sequence
 
 from depth_video_viewer.apis.comparison import png_u16
-from depth_video_viewer.encode import encode_av1, to_codes
+from depth_video_viewer.encode import LinearCodes, encode_av1, to_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 pytestmark = pytest.mark.golden
@@ -86,7 +86,7 @@ def write_scene(path: Path, as_video: bool) -> None:
     recording.send_blueprint(rrb.Blueprint(rrb.Spatial2DView(origin=PINHOLE, name=VIEW_NAME), collapse_panels=True))
     recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT), static=True)
     if as_video:
-        props = DepthVideoProperties(meter, rr.components.Colormap.Turbo, code_range, point_fill_ratio=1.0)
+        props = DepthVideoProperties(LinearCodes(meter), rr.components.Colormap.Turbo, code_range, point_fill_ratio=1.0)
         log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
     else:
         recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",

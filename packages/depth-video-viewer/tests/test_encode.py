@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from depth_video_viewer.encode import MAX_GOP, decode_av1, encode_av1, join_ivf, split_ivf, to_codes
+from depth_video_viewer.encode import MAX_CODE, MAX_GOP, LogCodes, decode_av1, encode_av1, join_ivf, split_ivf, to_codes, to_log_codes
 
 
 def ramp(n: int, h: int, w: int) -> np.ndarray:
@@ -19,6 +21,22 @@ def test_lossless_round_trip_keeps_every_10_bit_code() -> None:
 def test_ivf_split_inverts_join() -> None:
     samples = [b"\x12\x00", b"abc", b""]
     assert split_ivf(join_ivf(samples, 8, 8)) == samples
+
+
+def test_ivf_split_reads_the_committed_libaom_fixture() -> None:
+    ivf = (Path(__file__).parents[1] / "src/testdata/ramp_32x16_24f_gop10.ivf").read_bytes()
+    samples = split_ivf(ivf)
+    assert len(samples) == 24
+    assert np.array_equal(decode_av1(samples, 16, 32), ramp(24, 16, 32))
+
+
+@pytest.mark.parametrize("cut", [10, 33, -1])
+def test_truncated_or_foreign_ivf_is_rejected(cut: int) -> None:
+    ivf = join_ivf([b"abc", b"defg"], 8, 8)
+    with pytest.raises(ValueError, match="IVF"):
+        split_ivf(ivf[:cut])
+    with pytest.raises(ValueError, match="AV1 IVF"):
+        split_ivf(ivf.replace(b"AV01", b"VP90"))
 
 
 def test_codes_above_10_bits_are_rejected() -> None:
@@ -43,3 +61,30 @@ def test_positive_depths_that_would_become_no_depth_are_rejected() -> None:
     # unit = 3000 / 1023 mm, so 1 mm rounds to code 0.
     with pytest.raises(ValueError, match="1 depths below"):
         to_codes(np.array([[[0, 1, 3000]]], np.uint16))
+
+
+def test_log_codes_keep_zero_for_no_depth_and_clamp_to_the_range() -> None:
+    log = LogCodes(depth_min=0.1, depth_max=10.0)
+    codes = to_log_codes(np.array([[[0.0, 0.1, 10.0, 0.05, 25.0, np.nan]]]), log)
+    assert codes.tolist() == [[[0, 1, 1023, 1, 1023, 0]]]
+    assert log.to_metres(codes).tolist() == [[[0.0, 0.1, 10.0, 0.1, 10.0, 0.0]]]
+
+
+def test_log_codes_follow_lerobots_normalisation_over_1022_steps() -> None:
+    depth_m = np.linspace(0.3, 4.0, 5001)[None, None]
+    expected = 1 + np.rint(1022 * (np.log(depth_m) - np.log(0.3)) / (np.log(4.0) - np.log(0.3)))
+    assert np.array_equal(to_log_codes(depth_m, LogCodes(depth_min=0.3, depth_max=4.0)), expected)
+
+
+def test_every_log_code_decodes_and_encodes_back_to_itself() -> None:
+    log = LogCodes(depth_min=0.1, depth_max=10.0)
+    codes = np.arange(MAX_CODE + 1, dtype=np.uint16)[None, None]
+    depth_m = log.to_metres(codes)
+    assert np.all(np.diff(depth_m[0, 0]) > 0)
+    assert np.array_equal(to_log_codes(depth_m, log), codes)
+
+
+@pytest.mark.parametrize(("depth_min", "depth_max"), [(0.0, 10.0), (1.0, 1.0), (0.1, np.inf)])
+def test_log_ranges_that_cannot_quantise_are_rejected(depth_min: float, depth_max: float) -> None:
+    with pytest.raises(ValueError, match="log codes"):
+        LogCodes(depth_min=depth_min, depth_max=depth_max)

@@ -8,9 +8,12 @@
 //! as for `VideoStream`:
 //! - `codec` (required): only AV1 decodes at full bit depth here;
 //! - `sample`: one AV1 temporal unit per frame, no B-frames;
-//! - `meter`: decoded units per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
+//! - `meter`: linear codes per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
+//! - `use_log` (`Bool`): the codes are log codes (`crate::codes`) over `depth_min` to `depth_max` (`Scalar`, metres);
+//!   `meter` is then unused. Without it the codes are linear, as in older recordings;
 //! - `colormap` (default: Rerun's depth colormap);
-//! - `depth_range`: visible range in decoded units (default `[0, 2^bit_depth - 1]`);
+//! - `depth_range`: visible range in decoded units: codes for linear codes (default `[0, 2^bit_depth - 1]`), metres
+//!   for log codes (default `[depth_min, depth_max]`);
 //! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size;
 //! - `magnification_filter`: the 2D image's filter when zoomed in, as for `DepthImage` (default nearest);
 //! - `color_reference`: an entity whose `VideoStream` is registered to the depth pixel grid; the 3D cloud takes its
@@ -32,6 +35,9 @@ pub enum Field {
     Codec,
     Sample,
     Meter,
+    UseLog,
+    DepthMin,
+    DepthMax,
     Colormap,
     DepthRange,
     PointFillRatio,
@@ -40,10 +46,13 @@ pub enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::Codec,
         Self::Sample,
         Self::Meter,
+        Self::UseLog,
+        Self::DepthMin,
+        Self::DepthMax,
         Self::Colormap,
         Self::DepthRange,
         Self::PointFillRatio,
@@ -74,8 +83,29 @@ impl Field {
                 "meter",
                 components::DepthMeter::name(),
                 "Meter",
-                "Decoded units per meter: `1000 / u` for codes in units of `u` millimetres.",
+                "Linear codes per meter: `1000 / u` for codes in units of `u` millimetres.",
                 editable,
+            ),
+            Self::UseLog => (
+                "use_log",
+                components::Bool::name(),
+                "Use log",
+                "Whether the codes are logarithmic over `depth_min`..`depth_max` (metres).",
+                ArchetypeFieldFlags::empty(),
+            ),
+            Self::DepthMin => (
+                "depth_min",
+                components::Scalar::name(),
+                "Depth min",
+                "Minimum depth in metres for logarithmic codes.",
+                ArchetypeFieldFlags::empty(),
+            ),
+            Self::DepthMax => (
+                "depth_max",
+                components::Scalar::name(),
+                "Depth max",
+                "Maximum depth in metres for logarithmic codes.",
+                ArchetypeFieldFlags::empty(),
             ),
             Self::Colormap => (
                 "colormap",

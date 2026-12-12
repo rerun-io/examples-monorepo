@@ -14,10 +14,10 @@ import pytest
 import rerun as rr
 import rerun.blueprint as rrb
 from canonical_viewer.pixels import capture, spawn_viewer
-from jaxtyping import Float32, Int64, UInt8, UInt16
+from jaxtyping import Float32, Float64, Int64, UInt8, UInt16
 
 from depth_video_viewer.apis.comparison import png_u16
-from depth_video_viewer.encode import encode_av1, to_codes
+from depth_video_viewer.encode import LinearCodes, LogCodes, encode_av1, to_codes, to_log_codes
 from depth_video_viewer.log import DepthVideoProperties, log_depth_video
 
 pytestmark = pytest.mark.golden
@@ -30,6 +30,8 @@ WIDTH, HEIGHT, FRAMES, GOP = 64, 48, 14, 10
 FRAME_NS = 100_000_000
 SHOWN_FRAMES = (3, 12)
 """One frame in each GOP: the second needs a seek to the next keyframe."""
+LOG = LogCodes(depth_min=0.4, depth_max=2.0)
+"""Log codes over the sequence's depths (0.5-1.5 m): 0.6-1.9 mm steps."""
 BACKGROUND = (20, 20, 24)
 EYE = rrb.EyeControls3D(position=(0.0, -0.6, -0.9), look_target=(0.0, 0.0, 1.0), eye_up=(0.0, -1.0, 0.0))
 
@@ -46,12 +48,19 @@ def depth_sequence() -> UInt16[np.ndarray, "n h w"]:
     return np.stack(frames)
 
 
-def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
-    """Save the depth sequence as video or as PNGs, with splats and the same layout either way; return its views by name."""
-    codes, unit_mm = to_codes(depth_sequence())
+def reference_metres(codes: UInt16[np.ndarray, "n h w"]) -> Float64[np.ndarray, "n h w"]:
+    """The log decode as the archetype states it: code 0 is no depth, code c is exp(a + (c - 1) (b - a) / 1022)."""
+    a: float = float(np.log(LOG.depth_min))
+    b: float = float(np.log(LOG.depth_max))
+    metres: Float64[np.ndarray, "n h w"] = np.exp(a + (codes.astype(np.float64) - 1) * (b - a) / 1022)
+    return np.where(codes > 0, metres, 0.0)
+
+
+def write_scene(path: Path, log: bool, as_video: bool) -> dict[str, rrb.View]:
+    """Save the depth sequence (linear or log codes) as video or as the stock reference, with splats and the same layout
+    either way; return its views by name."""
+    depth_mm: UInt16[np.ndarray, "n h w"] = depth_sequence()
     times_ns: Int64[np.ndarray, "n"] = np.arange(FRAMES, dtype=np.int64) * FRAME_NS
-    meter: float = 1000.0 / unit_mm
-    code_range: tuple[float, float] = (0.0, 1500.0 / unit_mm)
     views: dict[str, rrb.View] = {
         "2d": rrb.Spatial2DView(origin=PINHOLE),  # frames itself: the visualizer reports the depth frame's 2D bounds, as DepthImage does
         "cloud": rrb.Spatial3DView(
@@ -59,20 +68,33 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
         ),
         "cloud+splats": rrb.Spatial3DView(origin="/world", contents=["/world/**"], eye_controls=EYE, background=list(BACKGROUND)),
     }
-    recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{as_video}")
+    recording = rr.RecordingStream("depth-video-canonical-pixels", recording_id=f"depth-video-canonical-pixels-{log}-{as_video}")
     recording.save(path)
     recording.send_blueprint(rrb.Blueprint(rrb.Horizontal(*views.values()), collapse_panels=True))
     # Explicit frustum and axis sizes: Rerun's defaults follow the scene bounds, which the out-of-tree visualizer cannot
     # extend (the PNG cloud's stock visualizer does), so the defaults would differ between the two recordings.
     recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
-    if as_video:
-        props = DepthVideoProperties(meter, rr.components.Colormap.Turbo, code_range, point_fill_ratio=1.0)
-        log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+    index = [rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))]
+    mapping: LinearCodes | LogCodes
+    if log:
+        codes, mapping, visible = to_log_codes(depth_mm / 1000.0, LOG), LOG, (0.0, 1.5)
     else:
-        recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=meter, depth_range=code_range, colormap="turbo",
+        codes, unit_mm = to_codes(depth_mm)
+        mapping, visible = LinearCodes(1000.0 / unit_mm), (0.0, 1500.0 / unit_mm)
+    if as_video:
+        props = DepthVideoProperties(mapping, rr.components.Colormap.Turbo, visible, point_fill_ratio=1.0)
+        log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
+    elif isinstance(mapping, LogCodes):
+        f32 = rr.components.ImageFormat(width=WIDTH, height=HEIGHT, channel_datatype="F32")
+        recording.log(
+            DEPTH, rr.DepthImage.from_fields(format=f32, meter=1.0, depth_range=visible, colormap="turbo", point_fill_ratio=1.0), static=True
+        )
+        buffers = [d.astype(np.float32).tobytes() for d in reference_metres(codes)]
+        recording.send_columns(DEPTH, indexes=index, columns=rr.DepthImage.columns(buffer=buffers))
+    else:
+        recording.log(DEPTH, rr.EncodedDepthImage.from_fields(media_type="image/png", meter=mapping.meter, depth_range=visible, colormap="turbo",
                                                               point_fill_ratio=1.0), static=True)  # fmt: skip
-        recording.send_columns(DEPTH, indexes=[rr.TimeColumn(TIMELINE, duration=times_ns.astype("timedelta64[ns]"))],
-                               columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))  # fmt: skip
+        recording.send_columns(DEPTH, indexes=index, columns=rr.EncodedDepthImage.columns(blob=[png_u16(frame) for frame in codes]))
     recording.log(SPLATS, rr.GaussianSplats3D(centers=[[-0.25, -0.15, 0.7], [0.25, 0.15, 0.8]], scales=[[0.08, 0.05, 0.02], [0.05, 0.08, 0.02]],
                                               quaternions=[[0, 0, 0, 1], [0, 0, 0, 1]], colors=[[255, 60, 200, 255], [60, 255, 120, 255]]),
                   static=True)  # fmt: skip
@@ -81,14 +103,15 @@ def write_scene(path: Path, as_video: bool) -> dict[str, rrb.View]:
     return views
 
 
-def test_depth_video_draws_the_png_codes_alone_and_beside_splats(canonical_viewer: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("log", [False, True], ids=["linear", "log"])
+def test_depth_video_draws_the_reference_alone_and_beside_splats(canonical_viewer: Path, tmp_path: Path, log: bool) -> None:
     shown: dict[tuple[bool, str, int], UInt8[np.ndarray, "h w 3"]] = {}
     messages: list[str] = []
     problems: list[str] = []
-    # PNG first: its pixels are the reference that each video view must reach once its frame has decoded.
+    # Reference first: its pixels are what each video view must reach once its frame has decoded.
     for as_video in (False, True):
         recording_path: Path = tmp_path / f"depth-{'video' if as_video else 'png'}.rrd"
-        views: dict[str, rrb.View] = write_scene(recording_path, as_video)
+        views: dict[str, rrb.View] = write_scene(recording_path, log, as_video)
         with spawn_viewer(canonical_viewer, tmp_path / f"{'video' if as_video else 'png'}-state") as viewer:
             viewer.open(str(recording_path))
             for frame in SHOWN_FRAMES:
@@ -173,7 +196,7 @@ def write_colored_scene(path: Path, colored: bool) -> rrb.View:
     recording.save(path)
     recording.send_blueprint(rrb.Blueprint(view, collapse_panels=True))
     recording.log(PINHOLE, rr.Pinhole(focal_length=60.0, width=WIDTH, height=HEIGHT, image_plane_distance=0.3), rr.TransformAxes3D(0.1), static=True)
-    props = DepthVideoProperties(1000.0 / unit_mm, rr.components.Colormap.Turbo, (0.0, 1500.0 / unit_mm), point_fill_ratio=1.0,
+    props = DepthVideoProperties(LinearCodes(1000.0 / unit_mm), rr.components.Colormap.Turbo, (0.0, 1500.0 / unit_mm), point_fill_ratio=1.0,
                                  color_reference=VIDEO if colored else None)  # fmt: skip
     log_depth_video(DEPTH, encode_av1(codes, gop=GOP), times_ns, props, timeline=TIMELINE, recording=recording)
     recording.log(VIDEO, rr.VideoStream(codec=rr.VideoCodec.AV1), static=True)

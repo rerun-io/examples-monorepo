@@ -1,15 +1,19 @@
 """Depth -> 10-bit codes <-> AV1 Main 10-bit monochrome lossless, one temporal unit per frame.
 
-Codes are linear in depth with one unit per recording (`to_codes`); code 0 means no depth. Encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
+Code 0 means no depth. Codes 1-1023 are linear in depth with one unit per recording (`to_codes`) or logarithmic in
+depth (`LogCodes`, `to_log_codes`). Encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
 preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes;
 a fixed GOP (`-g` = `-keyint_min`), so a seek decodes at most `gop` samples; `gray10le` in full range, so no
 limited-range scaling touches the codes.
 """
 
+import math
+import struct
 import subprocess
+from dataclasses import dataclass
 
 import numpy as np
-from jaxtyping import UInt16
+from jaxtyping import Float64, UInt16
 from numpy import ndarray
 
 MAX_CODE = 1023
@@ -17,8 +21,10 @@ MAX_CODE = 1023
 MAX_GOP = 1000
 """The viewer's limit on samples a seek decodes (`decoder.rs` `MAX_GOP`)."""
 
-_IVF_HEADER = 32
-_IVF_FRAME_HEADER = 12
+_IVF_HEADER = struct.Struct("<4sHH4sHHIII4x")
+"""DKIF, version, header size, fourcc, width, height, frame rate, time scale, frame count."""
+_IVF_FRAME_HEADER = struct.Struct("<IQ")
+"""Frame size, timestamp."""
 
 
 def to_codes(depth_mm: UInt16[ndarray, "n h w"]) -> tuple[UInt16[ndarray, "n h w"], float]:
@@ -36,6 +42,57 @@ def to_codes(depth_mm: UInt16[ndarray, "n h w"]) -> tuple[UInt16[ndarray, "n h w
     if lost:
         raise ValueError(f"{lost} depths below {unit / 2:.3f} mm would quantise to code 0 (no depth)")
     return codes, unit
+
+
+@dataclass(frozen=True, slots=True)
+class LinearCodes:
+    """Codes linear in depth: depth in metres = code / `meter`."""
+
+    meter: float
+    """Codes per metre; `1000 / unit` for codes in units of `unit` millimetres (`to_codes`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class LogCodes:
+    """Codes logarithmic in depth, LeRobot's depth quantizer (`lerobot.datasets.depth_utils`, shift 0) at 10 bits with
+    code 0 kept for no depth.
+
+    With `a = log(depth_min)` and `b = log(depth_max)`, a depth `d` gets code `1 + rint(1022 * (log(d) - a) / (b - a))`
+    and code `c > 0` decodes to `exp(a + (c - 1) * (b - a) / 1022)`. Depths outside [depth_min, depth_max] clamp to the
+    range ends, as in LeRobot. The step is a fixed fraction of depth: `d * (b - a) / 1022`.
+    """
+
+    depth_min: float
+    """Depth in metres at code 1."""
+    depth_max: float
+    """Depth in metres at code 1023."""
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.depth_max) and 0 < self.depth_min < self.depth_max):
+            raise ValueError(f"log codes need finite 0 < depth_min < depth_max, got {self.depth_min}, {self.depth_max}")
+
+    def metres_per_code(self) -> Float64[ndarray, "1024"]:
+        """Depth in metres of every code; code 0 (no depth) is 0. Uses libm `log`/`exp`, as the viewer's table does."""
+        a: float = math.log(self.depth_min)
+        step: float = (math.log(self.depth_max) - a) / (MAX_CODE - 1)
+        table: Float64[ndarray, "1024"] = np.array([0.0] + [math.exp(a + i * step) for i in range(MAX_CODE)])
+        table[[1, MAX_CODE]] = self.depth_min, self.depth_max
+        return table
+
+    def to_metres(self, codes: UInt16[ndarray, "n h w"]) -> Float64[ndarray, "n h w"]:
+        """Reference decode: codes to depth in metres, 0 where there is no depth."""
+        return self.metres_per_code()[codes]
+
+
+def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[ndarray, "n h w"]:
+    """Logarithmic 10-bit codes (`LogCodes`) of depth in metres; 0 and NaN (no depth) become code 0."""
+    a: float = math.log(log.depth_min)
+    b: float = math.log(log.depth_max)
+    valid = depth_m > 0  # False for NaN
+    clamped: Float64[ndarray, "n h w"] = np.clip(np.where(valid, depth_m, log.depth_min), log.depth_min, log.depth_max)
+    codes: UInt16[ndarray, "n h w"] = (1 + np.rint((MAX_CODE - 1) * (np.log(clamped) - a) / (b - a))).astype(np.uint16)
+    codes[~valid] = 0
+    return codes
 
 
 def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
@@ -60,25 +117,30 @@ def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
 
 
 def split_ivf(ivf: bytes) -> list[bytes]:
-    """The frames of an IVF container, in order."""
-    if ivf[:4] != b"DKIF":
-        raise ValueError("not an IVF stream")
-    pos = int.from_bytes(ivf[6:8], "little")
+    """The frames of an AV1 IVF container, in order."""
+    if len(ivf) < _IVF_HEADER.size:
+        raise ValueError("not an IVF stream: shorter than its header")
+    magic, _, header_size, fourcc, *_ = _IVF_HEADER.unpack_from(ivf)
+    if magic != b"DKIF" or fourcc != b"AV01":
+        raise ValueError(f"not an AV1 IVF stream: {magic!r} {fourcc!r}")
+    pos = header_size
     samples = []
     while pos < len(ivf):
-        size = int.from_bytes(ivf[pos : pos + 4], "little")
-        samples.append(ivf[pos + _IVF_FRAME_HEADER : pos + _IVF_FRAME_HEADER + size])
-        pos += _IVF_FRAME_HEADER + size
+        if pos + _IVF_FRAME_HEADER.size > len(ivf):
+            raise ValueError(f"truncated IVF frame header at byte {pos}")
+        size, _ = _IVF_FRAME_HEADER.unpack_from(ivf, pos)
+        pos += _IVF_FRAME_HEADER.size
+        if pos + size > len(ivf):
+            raise ValueError(f"truncated IVF frame at byte {pos}: {size} bytes declared, {len(ivf) - pos} left")
+        samples.append(ivf[pos : pos + size])
+        pos += size
     return samples
 
 
 def join_ivf(samples: list[bytes], height: int, width: int) -> bytes:
     """Wrap AV1 temporal units in an IVF container (the inverse of `split_ivf`)."""
-    header = b"".join([b"DKIF", (0).to_bytes(2, "little"), _IVF_HEADER.to_bytes(2, "little"), b"AV01", width.to_bytes(2, "little"),
-                       height.to_bytes(2, "little"), (30).to_bytes(4, "little"), (1).to_bytes(4, "little"), len(samples).to_bytes(4, "little"),
-                       bytes(4)])  # fmt: skip
-    frames = [len(s).to_bytes(4, "little") + i.to_bytes(8, "little") + s for i, s in enumerate(samples)]
-    return header + b"".join(frames)
+    header = _IVF_HEADER.pack(b"DKIF", 0, _IVF_HEADER.size, b"AV01", width, height, 30, 1, len(samples))
+    return header + b"".join(_IVF_FRAME_HEADER.pack(len(s), i) + s for i, s in enumerate(samples))
 
 
 def decode_av1(samples: list[bytes], height: int, width: int) -> UInt16[ndarray, "n h w"]:
