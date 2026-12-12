@@ -88,10 +88,10 @@ class FormHoiConfig(DataforgeDatasetConfig):
 class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     """Four static RGB-D views around one person and one object, with object poses and SOMA / MHR bodies."""
 
-    final_per_raw = 0.14
-    """Smoke tier with the body layout of 2026-12-12 (SOMA xlo mesh, MHR parameters only), from the registered files: 1.716 GB
-    of tars -> 0.235 GB over base, object_pose, object_mesh, depth, masks, soma and mhr (base 0.158, depth 0.026, object_mesh
-    0.025, masks 0.012, soma 0.012, mhr 0.002). The earlier layout (SOMA low + MHR lod1 meshes) measured 0.32."""
+    final_per_raw = 0.12
+    """Small tier with the body layout of 2026-12-12 (SOMA xlo mesh, MHR parameters only), from the registered files: 312.4 GB
+    of tars -> 36.4 GB over base 23.70, depth 5.22, object_mesh 3.05, masks 2.05, soma 2.06, mhr 0.31, object_pose 0.02
+    (smoke: 0.14). The earlier layout (SOMA low + MHR lod1 meshes) measured 0.32."""
 
     download_selects = True
     """``download()`` fetches only the selected sequences' tars."""
