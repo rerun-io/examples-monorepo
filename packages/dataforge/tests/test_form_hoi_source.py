@@ -152,3 +152,24 @@ def test_front_camera_must_be_the_world(tmp_path: Path) -> None:
     (root / "edex").write_text(json.dumps(document))
     with pytest.raises(ValueError, match="not the world frame"):
         read_episode(root)
+
+
+def test_every_episode_property_reads(tmp_path: Path) -> None:
+    """Catches a ``functools.cached_property`` on the slotted episode record: it has no ``__dict__``, so reading
+    ``frame_indices`` raised TypeError."""
+    from dataforge.datasets.form_hoi_source import VIEWS, read_episode
+
+    episode = read_episode(make_episode(tmp_path))
+    assert episode.frame_indices.tolist() == [0, 1, 2, 3, 4]
+    assert episode.times_ns.tolist() == [0, 33333333, 66666667, 100000000, 133333333]
+    assert episode.sequence_id == "2026-04-07_13-27-49_big_fish_hook_rotate_01" and episode.count == 5
+    for path in (episode.object_mesh_path, episode.soma_params_path, episode.mhr_params_path, episode.mhr_mesh_path):
+        assert path.is_file()
+    for view in VIEWS:
+        assert all(
+            path.is_file()
+            for path in (episode.video_path(view), episode.depth_video_path(view), episode.human_mask_path(view), episode.object_mask_path(view))
+        )
+    for camera in episode.cameras:
+        np.testing.assert_allclose(camera.cam_T_world @ camera.world_T_cam, np.eye(4), atol=1e-12)
+        assert camera.name.endswith("_stereo_camera_left") and camera.entity_path == f"/world/rig_{camera.rig:02d}/cam_00/pinhole"
