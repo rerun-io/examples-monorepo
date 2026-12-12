@@ -14,7 +14,7 @@ FORM-HOI ships every frame's body twice: SOMA parameters (``soma_params.npz``, S
 
 The ``mhr`` layer logs the release's own posed MHR lod1 mesh (``mhr_mesh_mv.pt``, world metres) with the shipped
 keypoints and parameters: it needs no model, so ``dataforge-convert`` writes it on the CPU. The ``soma`` layer poses SOMA
-(``dataforge.form_hoi_forward``, the GPU step). Both models pose in a Y-up model frame; the world of the calibration is
+(``dataforge.datasets.form_hoi_forward``, the GPU step). Both models pose in a Y-up model frame; the world of the calibration is
 the OpenCV frame of edex camera 0 (identity transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``), and
 MHR's TorchScript works in centimetres: with that change its forward reproduces ``mhr_mesh_mv.pt`` to 0.002 mm (the
 integration test that keeps the shipped mesh honest against the shipped parameters).
@@ -24,7 +24,7 @@ fallback-body albedo with soma_x's green joints and white links; MHR's mesh is p
 cyan MHR keypoints (``posekit.body_mv_rerun``).
 
 Rerun, numpy and a CPU ``torch.load`` of the shipped tensors; the SOMA forward needs SOMA-X and lives in
-``dataforge.form_hoi_forward``.
+``dataforge.datasets.form_hoi_forward``.
 """
 
 from dataclasses import dataclass, fields

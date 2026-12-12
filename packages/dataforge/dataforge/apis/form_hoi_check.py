@@ -1,8 +1,8 @@
 """``dataforge-form-hoi-check``: how well FORM-HOI's SOMA and MHR releases agree with each other, the masks and the depth.
 
 A check of the release, not part of the conversion, so no pipeline run measures it: for each selected extracted episode
-it poses SOMA (``dataforge.form_hoi_forward``), takes the shipped MHR mesh, measures every ``stride``-th frame
-(``dataforge.form_hoi_alignment``) and prints the table. It writes nothing. Runs in the ``dataforge-soma-x`` environment.
+it poses SOMA (``dataforge.datasets.form_hoi_forward``), takes the shipped MHR mesh, measures every ``stride``-th frame
+(``dataforge.datasets.form_hoi_alignment``) and prints the table. It writes nothing. Runs in the ``dataforge-soma-x`` environment.
 """
 
 import time
@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from dataforge import form_hoi_alignment as align
+from dataforge.datasets import form_hoi_alignment as align
 from dataforge.datasets.form_hoi import FormHoiConfig, FormHoiDataset
 from dataforge.datasets.form_hoi_body import SOMA_LOD, BodyTrack, SomaLod, mhr_track, read_mhr_mesh, read_mhr_params, read_soma_params
+from dataforge.datasets.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.datasets.form_hoi_source import FormHoiEpisode, read_episode
-from dataforge.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
 
 

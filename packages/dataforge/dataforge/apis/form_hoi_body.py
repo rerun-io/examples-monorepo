@@ -1,7 +1,7 @@
 """``dataforge-form-hoi-body``: write the ``soma`` layer, FORM-HOI's GPU layer (``FormHoiDataset.gpu_layers``).
 
 Runs in the ``dataforge-soma-x`` environment (py-soma-x, CUDA torch). For each selected extracted episode it poses SOMA
-(``dataforge.form_hoi_forward``) and writes ``soma/<recording_id>.rrd`` (``datasets.form_hoi_body``) through the dataset's
+(``dataforge.datasets.form_hoi_forward``) and writes ``soma/<recording_id>.rrd`` (``datasets.form_hoi_body``) through the dataset's
 own targets and layer recording. ``dataforge-convert`` writes the ``mhr`` layer (the release ships that mesh);
 ``dataforge-form-hoi-check`` measures how the two agree. It prints the layer bytes per frame, the seconds per segment and
 the peak GPU memory.
@@ -27,8 +27,8 @@ from dataforge.datasets.form_hoi_body import (
     read_soma_params,
     write_body_layer,
 )
+from dataforge.datasets.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.datasets.form_hoi_source import FormHoiEpisode, read_episode
-from dataforge.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
 from dataforge.timing import SequenceTimer
 

@@ -4,7 +4,7 @@ The release ships the masks as HDF5 (``frames``, (n, 1152, 1536) uint8 in {0, 25
 file (one chunk per frame); a ``DeriveLens`` turns every frame into an ``EncodedImage`` PNG, and the reader's
 ``row_index`` (the frame index: the masks have one row per frame) becomes ``frame_index`` and ``video_time``.
 
-The encoding is MAMMA's two-colour palette PNG (``mamma_layers.palette_png``), but at the source's full 1536x1152: a
+The encoding is MAMMA's two-colour palette PNG (``dataforge.masks.palette_png``), but at the source's full 1536x1152: a
 dataset mask is data, so it keeps every source pixel (index 1 = 255, index 0 = 0, transparent). On the two probe
 episodes a full-size PNG is 0.6-3.1 KB per mask frame, and the viewer decodes only the frame it shows. A raw
 ``SegmentationImage`` straight from the lens was measured first: 11.7 KB per mask frame on disk (LZ4), but 1.77 MB per
@@ -27,8 +27,8 @@ from rerun.experimental import Hdf5Reader
 from dataforge import paths, schema
 from dataforge.clocks import frame_times
 from dataforge.datasets.form_hoi_source import FRAME_RATE, FormHoiCamera, FormHoiEpisode
-from dataforge.datasets.mamma_layers import MASK_OPACITY, palette_png
 from dataforge.logging_toolkit import FRAME_INDEX_FIELD, VIDEO_TIME_FIELD
+from dataforge.masks import MASK_OPACITY, palette_png
 
 MASKS_LAYER: str = paths.MASKS_LAYER
 """Human and object masks of the four views."""
