@@ -16,16 +16,12 @@ from huggingface_hub import hf_hub_download
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
 from dataforge.datasets.form_hoi_body import (
-    BODY_GEOMETRY,
     MHR_LAYER,
     SOMA_LAYER,
     BodyModel,
-    BodyTrack,
     MhrParams,
-    mhr_track,
-    read_mhr_mesh,
     read_mhr_params,
-    write_body_layer,
+    write_mhr_layer,
 )
 from dataforge.datasets.form_hoi_depth import DEPTH_CAM, DEPTH_LAYER, write_depth_layer
 from dataforge.datasets.form_hoi_layers import FLOOR_LAYER, FLOOR_PATH, GROUND_PATH, write_base, write_floor, write_object_mesh, write_object_pose
@@ -174,8 +170,8 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             FLOOR_LAYER: lambda recording: write_floor(recording, written_base(identity)),
             MASKS_LAYER: lambda recording: require_frames(write_masks_layer(recording, episode), 2 * len(episode.cameras) * episode.count, "mask"),
             DEPTH_LAYER: lambda recording: require_frames(write_depth_layer(recording, episode), len(episode.cameras) * episode.count, "depth"),
-            MHR_LAYER: lambda recording: write_body_layer(
-                recording, mhr_layer_track(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices
+            MHR_LAYER: lambda recording: write_mhr_layer(
+                recording, mhr_layer_params(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices
             ),
         }
         self.write_layers(identity, targets, pending, writers)
@@ -219,9 +215,8 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return writing.TableFields(cards=fields, table=fields)
 
 
-def mhr_layer_track(episode: FormHoiEpisode) -> BodyTrack:
-    """The ``mhr`` layer's track: the parameters, checked against the episode's frame count; the shipped mesh is read only
-    when the layer draws it (``BODY_GEOMETRY``), as reading it costs 240 MB a 1,071-frame episode.
+def mhr_layer_params(episode: FormHoiEpisode) -> MhrParams:
+    """The ``mhr`` layer's parameters, checked against the episode's frame count.
 
     Raises:
         ValueError: ``mhr_params_mv.pt`` has another number of frames than the episode.
@@ -229,7 +224,7 @@ def mhr_layer_track(episode: FormHoiEpisode) -> BodyTrack:
     params: MhrParams = read_mhr_params(episode.mhr_params_path)
     if len(params.model_params) != episode.count:
         raise ValueError(f"{episode.mhr_params_path}: {len(params.model_params)} frames, the episode has {episode.count}")
-    return mhr_track(params, read_mhr_mesh(episode.mhr_mesh_path) if BODY_GEOMETRY["mhr"] else None)
+    return params
 
 
 def written_base(identity: SequenceIdentity) -> Path:

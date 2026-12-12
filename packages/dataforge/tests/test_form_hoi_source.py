@@ -248,7 +248,7 @@ def mhr_params(frames: int) -> "MhrParams":
 
 def test_the_mhr_layer_does_not_read_the_shipped_mesh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches convert reading the 240 MB ``mhr_mesh_mv.pt`` only to count frames for a parameters-only ``mhr`` layer."""
-    from dataforge.datasets import form_hoi
+    from dataforge.datasets import form_hoi, form_hoi_body
     from dataforge.datasets.form_hoi_source import read_episode
 
     episode = read_episode(make_episode(tmp_path))
@@ -256,10 +256,9 @@ def test_the_mhr_layer_does_not_read_the_shipped_mesh(tmp_path: Path, monkeypatc
     def no_mesh(path: Path) -> None:
         raise AssertionError(f"read {path}")
 
-    monkeypatch.setattr(form_hoi, "read_mhr_mesh", no_mesh)
+    monkeypatch.setattr(form_hoi_body, "read_mhr_mesh", no_mesh)
     monkeypatch.setattr(form_hoi, "read_mhr_params", lambda path: mhr_params(episode.count))
-    track = form_hoi.mhr_layer_track(episode)
-    assert track.vertices.shape == (episode.count, 0, 3) and len(track.faces) == 0 and len(track.joints) == episode.count
+    assert len(form_hoi.mhr_layer_params(episode).model_params) == episode.count
 
 
 def test_mhr_params_short_of_frames_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -271,4 +270,4 @@ def test_mhr_params_short_of_frames_are_refused(tmp_path: Path, monkeypatch: pyt
     episode = read_episode(make_episode(tmp_path))
     monkeypatch.setattr(form_hoi, "read_mhr_params", lambda path: mhr_params(episode.count - 1))
     with pytest.raises(ValueError, match=f"{episode.count - 1} frames, the episode has {episode.count}"):
-        form_hoi.mhr_layer_track(episode)
+        form_hoi.mhr_layer_params(episode)

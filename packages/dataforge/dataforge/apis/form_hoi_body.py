@@ -25,7 +25,7 @@ from dataforge.datasets.form_hoi_body import (
     BodyTrack,
     SomaLod,
     read_soma_params,
-    write_body_layer,
+    write_soma_layer,
 )
 from dataforge.datasets.form_hoi_forward import soma_track, soma_x_assets
 from dataforge.datasets.form_hoi_source import FormHoiEpisode, read_episode
@@ -69,7 +69,7 @@ def write_soma(config: Config, dataset: FormHoiDataset, identity: SequenceIdenti
         lambda: soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device), config.device
     )
     with dataset.layer_recording(identity, SOMA_LAYER, target) as recording:
-        write_body_layer(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
+        write_soma_layer(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
     size: int = target.stat().st_size
     print(f"  {identity.recording_id}: soma layer {size / 1e6:.1f} MB = {size / episode.count / 1e3:.1f} KB/frame; forward {seconds:.2f} s, peak GPU {peak:.0f} MB")
     print(f"    segment total {time.perf_counter() - started:.1f} s for {episode.count} frames")

@@ -1,27 +1,29 @@
-"""FORM-HOI's two human-pose releases as the ``soma`` and ``mhr`` layers: posed mesh, joints and parameters per frame.
+"""FORM-HOI's two human-pose releases as the ``soma`` and ``mhr`` layers.
 
 FORM-HOI ships every frame's body twice: SOMA parameters (``soma_params.npz``, SOMA on MHR's identity) and MHR parameters
-(``mhr_params_mv.pt``, SAM 3D Body's field names). Each becomes its own layer under ``schema.body_path(<model>)``:
+(``mhr_params_mv.pt``, SAM 3D Body's field names). Each becomes its own layer under ``schema.body_path(<model>)``
+(Pablo's decision of 2026-12-12, for easy viewing and download):
 
-- ``mesh``: the posed surface in the world frame of the calibration. The triangle list and albedo are static; every
-  frame holds its vertices. ``pose_valid_mask.npy`` is the object pose's mask and does not hide the body: the release
-  ships a body row on every frame, and on the object's invalid frames those rows are as finite, continuous and
-  mask-aligned as on the others.
-- ``joints``: the model's joints (SOMA's 77, MHR's 70 SAM 3D Body keypoints) with an ``AnnotationContext`` on the body
-  root that links them.
-- ``params``: what generates the mesh, as the source ships it: the identity statically, the per-frame pose parameters on
-  the timeline, the model, assets revision, level of detail and the frame convention as static values.
+- ``soma`` (``write_soma_layer``, the GPU step that poses SOMA in ``dataforge.datasets.form_hoi_forward``): the geometry
+  (``log_body_geometry``) and the parameters (``log_body_params``).
 
-The ``mhr`` layer logs the release's own posed MHR lod1 mesh (``mhr_mesh_mv.pt``, world metres) with the shipped
-keypoints and parameters: it needs no model, so ``dataforge-convert`` writes it on the CPU. The ``soma`` layer poses SOMA
-(``dataforge.datasets.form_hoi_forward``, the GPU step). Both models pose in a Y-up model frame; the world of the calibration is
-the OpenCV frame of edex camera 0 (identity transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``), and
-MHR's TorchScript works in centimetres: with that change its forward reproduces ``mhr_mesh_mv.pt`` to 0.002 mm (the
+  - ``mesh``: the posed SOMA xlo surface in the world frame of the calibration. The triangle list and albedo are static;
+    every frame holds its vertices. ``pose_valid_mask.npy`` is the object pose's mask and does not hide the body: the
+    release ships a body row on every frame, and on the object's invalid frames those rows are as finite, continuous and
+    mask-aligned as on the others.
+  - ``joints``: SOMA's 77 joints, with an ``AnnotationContext`` on the body root that links them.
+- ``mhr`` (``write_mhr_layer``, on the CPU in ``dataforge-convert``): the parameters only. The release's posed MHR mesh
+  stays in ``mhr_mesh_mv.pt``, where ``dataforge-form-hoi-check`` reads it (``mhr_track``).
+
+Both layers hold ``params``: what generates the mesh, as the source ships it: the identity statically, the per-frame pose
+parameters on the timeline, the model, source and frame convention as static values (SOMA adds its level of detail,
+joint names and assets revision). Both models pose in a Y-up model frame; the world of the calibration is the OpenCV
+frame of edex camera 0 (identity transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``), and MHR's
+TorchScript works in centimetres: with that change its forward reproduces ``mhr_mesh_mv.pt`` to 0.002 mm (the
 integration test that keeps the shipped mesh honest against the shipped parameters).
 
-Colours come from posekit, one family per model so both read apart in one view: SOMA's mesh is posekit's orange
-fallback-body albedo with soma_x's green joints and white links; MHR's mesh is posekit's blue fused-body albedo with its
-cyan MHR keypoints (``posekit.body_mv_rerun``).
+SOMA's colours come from posekit and soma_x: posekit's orange fallback-body albedo with soma_x's green joints and white
+links.
 
 Rerun, numpy and a CPU ``torch.load`` of the shipped tensors; the SOMA forward needs SOMA-X and lives in
 ``dataforge.datasets.form_hoi_forward``.
@@ -58,13 +60,9 @@ SOMA_LOD: SomaLod = "xlo"
 """SOMA's default level of detail: xlo (612 vertices, 9.3 KB per frame), Pablo's decision of 2026-12-12, for easy viewing
 and download (``low``, 4,505 vertices, was 6x the bytes)."""
 MHR_LOD: MhrLod = "lod1"
-"""The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame)."""
+"""The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame), which only the check tool reads."""
 WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
 """Rotation from both models' Y-up output frame to the calibration's world (OpenCV, y down, z forward)."""
-BODY_GEOMETRY: dict[BodyModel, bool] = {"soma": True, "mhr": False}
-"""Which body layers carry a posed mesh and joints (Pablo's decision of 2026-12-12, for easy viewing and download): SOMA
-its mesh, joints and parameters; MHR its parameters only. The release's MHR mesh stays in ``mhr_mesh_mv.pt``, where
-``dataforge-form-hoi-check`` reads it."""
 FRAME_CONVENTION: dict[BodyModel, str] = {
     "soma": "mesh and joints: world = diag(1,-1,-1) @ SOMA output (Y-up model frame, metres), the OpenCV frame of edex camera 0; "
     "parameters as shipped in soma_params.npz",
@@ -73,11 +71,11 @@ FRAME_CONVENTION: dict[BodyModel, str] = {
 }
 """How each body layer's values relate to the world; a static params value."""
 MESH_ALPHA: float = 0.6
-"""Mesh opacity: the video and the joints show through, and the other model's mesh stays visible."""
-MESH_ALBEDO: dict[BodyModel, tuple[float, float, float, float]] = {"soma": (0.8, 0.4, 0.2, MESH_ALPHA), "mhr": (0.2, 0.6, 1.0, MESH_ALPHA)}
-"""posekit's fallback-body orange (SOMA) and fused-body blue (MHR) (``posekit.body_mv_rerun``)."""
-JOINT_COLOR: dict[BodyModel, tuple[int, int, int]] = {"soma": (0, 255, 0), "mhr": (0, 255, 255)}
-"""soma_x's green joints (SOMA) and posekit's cyan MHR keypoints."""
+"""Mesh opacity: the video and the joints show through."""
+MESH_ALBEDO: tuple[float, float, float, float] = (0.8, 0.4, 0.2, MESH_ALPHA)
+"""posekit's fallback-body orange (``posekit.body_mv_rerun``)."""
+JOINT_COLOR: tuple[int, int, int] = (0, 255, 0)
+"""soma_x's green joints."""
 LINK_COLOR: tuple[int, int, int] = (255, 255, 255)
 """Skeleton links: white, as in soma_x."""
 JOINT_RADIUS_M: float = 0.01
@@ -85,7 +83,7 @@ JOINT_RADIUS_M: float = 0.01
 JOINT_CLASS: int = 0
 """Annotation class of the joints inside each body's own context."""
 MESH_ROWS: int = 32
-"""Mesh rows per chunk: 32 lod1 rows are ~7 MB, so the viewer streams a segment in small pieces."""
+"""Mesh rows per chunk: 32 xlo rows are ~0.3 MB, so the viewer streams a segment in small pieces."""
 SOMA_POSE_ENCODING: str = "axis-angle (rotvec), joint-local rotations of SOMA's 77 public joints without Root (absolute_pose=False), one row per joint"
 """How the SOMA pose rows are encoded."""
 MHR_PARAM_ENCODING: str = (
@@ -242,139 +240,169 @@ class BodyTrack:
         rows: set[int] = {len(self.vertices), len(self.joints), *(len(values) for values in self.temporal_params.values())}
         if len(rows) != 1:
             raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
-        if self.faces.size and int(self.faces.max()) >= self.vertices.shape[1]:
+        if int(self.faces.max()) >= self.vertices.shape[1]:
             raise ValueError(f"faces index vertex {int(self.faces.max())} of {self.vertices.shape[1]}")
 
 
-def mhr_track(params: MhrParams, mesh: MhrMesh | None) -> BodyTrack:
-    """The release's MHR body as shipped: its posed mesh (``None`` for a parameters-only layer, which then need not read the
-    240 MB ``mhr_mesh_mv.pt``), its 70 keypoints (SAM 3D Body's MHR-70) and its parameters."""
-    frames: int = len(params.model_params)
-    if mesh is not None and len(mesh.vertices) != frames:
-        raise ValueError(f"mhr_mesh_mv.pt has {len(mesh.vertices)} frames, mhr_params_mv.pt {frames}")
+def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
+    """The release's MHR body as shipped, for ``dataforge-form-hoi-check``: its posed mesh, its 70 keypoints (SAM 3D Body's
+    MHR-70) and its parameters."""
+    if len(mesh.vertices) != len(params.model_params):
+        raise ValueError(f"mhr_mesh_mv.pt has {len(mesh.vertices)} frames, mhr_params_mv.pt {len(params.model_params)}")
     return BodyTrack(
         model="mhr",
         lod=MHR_LOD,
-        faces=np.zeros((0, 3), dtype=np.uint32) if mesh is None else mesh.faces.astype(np.uint32),
-        vertices=np.zeros((frames, 0, 3), dtype=np.float32) if mesh is None else mesh.vertices,
+        faces=mesh.faces.astype(np.uint32),
+        vertices=mesh.vertices,
         joints=params.keypoints,
         joint_names=MHR70_NAMES,
         links=MHR70_LINKS,
-        static_params={"shape_params": params.shape_params},
-        temporal_params={
-            "model_params": params.model_params,
-            "global_rot": params.global_rot,
-            "body_pose": params.body_pose,
-            "hand_pose": params.hand_pose,
-            "scale": params.scale,
-            "cam_t": params.cam_t,
-        },
+        static_params=mhr_static_params(params),
+        temporal_params=mhr_temporal_params(params),
         encoding=MHR_PARAM_ENCODING,
     )
 
 
-def body_fields(track: BodyTrack, *, geometry: bool) -> dict[str, float | int | str | bool]:
-    """A body layer's properties (group ``track.model``): what it holds. ``alignment_measured`` is False: alignment is a
-    separate check of the release, not part of the conversion. A parameters-only layer says ``geometry=False`` in place of
-    its level of detail and mesh sizes."""
-    if not geometry:
-        return {"model": track.model, "geometry": False, "alignment_measured": False}
-    return {"model": track.model, "lod": track.lod, "num_vertices": track.vertices.shape[1], "num_faces": len(track.faces), "alignment_measured": False}
+def mhr_static_params(params: MhrParams) -> dict[str, Float32[ndarray, "c"]]:
+    """MHR's identity, by the layer's field name."""
+    return {"shape_params": params.shape_params}
 
 
-def write_body_layer(
-    recording: rr.RecordingStream,
-    track: BodyTrack,
-    *,
-    times_ns: Int64[ndarray, "t"],
-    frame_indices: Int64[ndarray, "t"],
-    geometry: bool | None = None,
-) -> None:
-    """One body layer: its entities (``log_body``) and its properties (``body_fields``); ``geometry`` (default
-    ``BODY_GEOMETRY`` of the model) False writes the parameters only."""
-    geometry = BODY_GEOMETRY[track.model] if geometry is None else geometry
-    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices, geometry=geometry)
-    recording.send_property(track.model, rr.AnyValues(**body_fields(track, geometry=geometry)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
+def mhr_temporal_params(params: MhrParams) -> dict[str, Float32[ndarray, "t c"]]:
+    """MHR's per-frame parameters, by the layer's field name, flattened per row."""
+    return {
+        "model_params": params.model_params,
+        "global_rot": params.global_rot,
+        "body_pose": params.body_pose,
+        "hand_pose": params.hand_pose,
+        "scale": params.scale,
+        "cam_t": params.cam_t,
+    }
 
 
-def log_body(
-    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], geometry: bool = True
-) -> None:
-    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``).
-    ``geometry=False`` writes the parameters only: no mesh, no joints, no annotation context."""
+def write_soma_layer(recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
+    """The ``soma`` layer: the posed mesh and joints, the parameters, and the properties (group ``soma``) that say what it
+    holds. ``alignment_measured`` is False: alignment is a separate check of the release, not part of the conversion."""
+    if track.model != "soma":
+        raise ValueError(f"the soma layer takes a soma track, not {track.model}")
+    log_body_geometry(recording, track, times_ns=times_ns, frame_indices=frame_indices)
+    log_body_params(
+        recording,
+        "soma",
+        static_values={
+            "lod": track.lod,
+            "joint_names": pa.array(track.joint_names),
+            "assets_repo": SOMA_X_REPO_ID,
+            "assets_revision": SOMA_X_REVISION,
+        },
+        static_params=track.static_params,
+        temporal_params=track.temporal_params,
+        encoding=track.encoding,
+        times_ns=times_ns,
+        frame_indices=frame_indices,
+    )
+    recording.send_property(
+        "soma",
+        rr.AnyValues(model="soma", lod=track.lod, num_vertices=track.vertices.shape[1], num_faces=len(track.faces), alignment_measured=False),
+    )
+
+
+def write_mhr_layer(recording: rr.RecordingStream, params: MhrParams, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
+    """The ``mhr`` layer: the parameters as shipped, and the properties (group ``mhr``): ``geometry`` False says the layer
+    holds no mesh and no joints; ``alignment_measured`` is False as for ``soma``."""
+    log_body_params(
+        recording,
+        "mhr",
+        static_values={},
+        static_params=mhr_static_params(params),
+        temporal_params=mhr_temporal_params(params),
+        encoding=MHR_PARAM_ENCODING,
+        times_ns=times_ns,
+        frame_indices=frame_indices,
+    )
+    recording.send_property("mhr", rr.AnyValues(model="mhr", geometry=False, alignment_measured=False))
+
+
+def log_body_geometry(recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
+    """A body's ``mesh`` and ``joints``: the static triangle list, annotation context and joint style, then the vertex and
+    joint columns (no per-frame ``rr.log``)."""
     if not len(times_ns) == len(frame_indices) == len(track.vertices):
         raise ValueError(f"{len(times_ns)} times and {len(frame_indices)} frame indices for {len(track.vertices)} rows")
-    model: BodyModel = track.model
-    mesh_path: str = f"{schema.body_path(model)}/mesh"
-    joints_path: str = f"{schema.body_path(model)}/joints"  # the annotation context sits on the body root
-    params_path: str = f"{schema.body_path(model)}/params"  # what generates the mesh, as shipped
-    if geometry:
-        meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
-    if geometry:
-        rr.log(
-            schema.body_path(model),
-            rr.AnnotationContext(
-                [
-                    rr.ClassDescription(
-                        info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
-                        keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
-                        keypoint_connections=list(track.links),
-                    )
-                ]
-            ),
-            static=True,
-            recording=recording,
-        )
-        rr.log(
-            joints_path,
-            rr.Points3D.from_fields(
-                class_ids=JOINT_CLASS,
-                keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
-                colors=[JOINT_COLOR[model]],
-                radii=JOINT_RADIUS_M,
-                show_labels=False,  # 70+ labels would cover the body
-            ),
-            static=True,
-            recording=recording,
-        )
+    mesh_path: str = f"{schema.body_path(track.model)}/mesh"
+    joints_path: str = f"{schema.body_path(track.model)}/joints"  # the annotation context sits on the body root
+    meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO)
     rr.log(
-        params_path,
-        rr.AnyValues(
-            model=model,
-            source_repo=SOURCE_REPO,
-            source_revision=SOURCE_REVISION,
-            frame_convention=FRAME_CONVENTION[model],
-            encoding=track.encoding,
-            **({"lod": track.lod, "joint_names": pa.array(track.joint_names)} if geometry else {}),  # pyrefly: ignore[bad-argument-type]  # see write_body_layer
-            **({"assets_repo": SOMA_X_REPO_ID, "assets_revision": SOMA_X_REVISION} if model == "soma" else {}),  # pyrefly: ignore[bad-argument-type]  # the model that posed it
-            **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
+        schema.body_path(track.model),
+        rr.AnnotationContext(
+            [
+                rr.ClassDescription(
+                    info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{track.model.upper()} joints", color=LINK_COLOR),
+                    keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
+                    keypoint_connections=list(track.links),
+                )
+            ]
         ),
         static=True,
         recording=recording,
     )
-    if geometry:
-        for start in range(0, len(times_ns), MESH_ROWS):
-            rows: slice = slice(start, start + MESH_ROWS)
-            meshes.log_mesh_frames(
-                recording,
-                mesh_path,
-                times_ns=times_ns[rows],
-                frame_indices=frame_indices[rows],
-                vertices=track.vertices[rows],
-                trusted=[True] * len(times_ns[rows]),
-            )
-    indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
-    if geometry:
-        joint_count: int = len(track.joint_names)
-        rr.send_columns(
-            joints_path,
-            indexes=indexes,
-            columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
-            recording=recording,
+    rr.log(
+        joints_path,
+        rr.Points3D.from_fields(
+            class_ids=JOINT_CLASS,
+            keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
+            colors=[JOINT_COLOR],
+            radii=JOINT_RADIUS_M,
+            show_labels=False,  # 70+ labels would cover the body
+        ),
+        static=True,
+        recording=recording,
+    )
+    for start in range(0, len(times_ns), MESH_ROWS):
+        rows: slice = slice(start, start + MESH_ROWS)
+        meshes.log_mesh_frames(
+            recording,
+            mesh_path,
+            times_ns=times_ns[rows],
+            frame_indices=frame_indices[rows],
+            vertices=track.vertices[rows],
+            trusted=[True] * len(times_ns[rows]),
         )
     rr.send_columns(
+        joints_path,
+        indexes=[time_column(times_ns), frame_index_column(frame_indices)],
+        columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([len(track.joint_names)] * len(times_ns)),
+        recording=recording,
+    )
+
+
+def log_body_params(
+    recording: rr.RecordingStream,
+    model: BodyModel,
+    *,
+    static_values: dict[str, str | pa.Array],
+    static_params: dict[str, Float32[ndarray, "c"]],
+    temporal_params: dict[str, Float32[ndarray, "t c"]],
+    encoding: str,
+    times_ns: Int64[ndarray, "t"],
+    frame_indices: Int64[ndarray, "t"],
+) -> None:
+    """A body's ``params``: what generates its mesh, as shipped. Statically the model, source, frame convention, encoding,
+    the model's own ``static_values`` and the identity (``static_params``); per frame the ``temporal_params`` columns."""
+    rows: set[int] = {len(times_ns), len(frame_indices), *(len(values) for values in temporal_params.values())}
+    if len(rows) != 1:
+        raise ValueError(f"times, frame indices and parameter rows disagree on the frame count: {sorted(rows)}")
+    params_path: str = f"{schema.body_path(model)}/params"
+    static: rr.AnyValues = rr.AnyValues(
+        model=model, source_repo=SOURCE_REPO, source_revision=SOURCE_REVISION, frame_convention=FRAME_CONVENTION[model], encoding=encoding
+    )
+    for name, value in static_values.items():
+        static.with_component_from_data(name, value)
+    for name, row in static_params.items():
+        static.with_component_from_data(name, fixed_rows(row[None]))
+    rr.log(params_path, static, static=True, recording=recording)
+    rr.send_columns(
         params_path,
-        indexes=indexes,
-        columns=rr.AnyValues.columns(**{name: fixed_rows(values) for name, values in track.temporal_params.items()}),
+        indexes=[time_column(times_ns), frame_index_column(frame_indices)],
+        columns=rr.AnyValues.columns(**{name: fixed_rows(values) for name, values in temporal_params.items()}),
         recording=recording,
     )
