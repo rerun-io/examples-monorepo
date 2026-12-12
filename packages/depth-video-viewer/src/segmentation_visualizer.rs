@@ -281,6 +281,7 @@ fn video_samples(
 }
 
 struct VideoState {
+    codec: VideoCodec,
     decoder: StreamDecoder<SampleKey>,
     keyframes: Vec<TimeInt>,
     used: bool,
@@ -293,11 +294,7 @@ impl VideoState {
         timeline: TimelineName,
         codec: VideoCodec,
     ) -> anyhow::Result<Self> {
-        let decoder = match codec {
-            VideoCodec::AV1 => StreamDecoder::new()?,
-            VideoCodec::H265 => anyhow::bail!("H.265 segmentation needs a native HEVC decoder"),
-            _ => anyhow::bail!("Unsupported segmentation codec: {codec:?}"),
-        };
+        let decoder = StreamDecoder::new(codec)?;
         let component = Mask::Video.component("sample");
         // Only the GOP containing the cursor should request unloaded chunks.
         let loaded = db.storage_engine().cache().range(
@@ -311,11 +308,12 @@ impl VideoState {
             timeline,
             component,
         )
-        .filter(|sample| is_keyframe(&sample.data))
+        .filter(|sample| is_keyframe(codec, &sample.data))
         .map(|sample| sample.key.0)
         .collect();
         keyframes.sort_unstable();
         Ok(Self {
+            codec,
             decoder,
             keyframes,
             used: true,
@@ -417,7 +415,13 @@ impl MaskCache {
                     .get_mono::<VideoCodec>(mask.component("codec"))
                     .context("missing segmentation video codec")?;
                 let state = match self.streams.entry((path.hash(), query.timeline)) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        let state = entry.into_mut();
+                        if state.codec != codec {
+                            *state = VideoState::new(db, path, query.timeline, codec)?;
+                        }
+                        state
+                    }
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert(VideoState::new(db, path, query.timeline, codec)?)
                     }
@@ -493,18 +497,20 @@ fn luma_image(row: RowId, frame: &LumaFrame) -> anyhow::Result<ImageInfo> {
         "Segmentation needs 8-bit luma, got {} bits",
         frame.bit_depth
     );
-    // The shared decoder widens 8-bit Y to little-endian u16 even for monochrome streams.
-    let ids: Vec<u8> = frame
-        .data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pixel| pixel[0])
-        .collect();
+    let expected_bytes = usize::try_from(frame.width)
+        .ok()
+        .zip(usize::try_from(frame.height).ok())
+        .and_then(|(w, h)| w.checked_mul(h))
+        .context("segmentation dimensions overflow")?;
+    ensure!(
+        frame.data.len() == expected_bytes,
+        "expected {expected_bytes} bytes of 8-bit luma, got {}",
+        frame.data.len()
+    );
     Ok(ImageInfo::from_stored_blob(
         row,
         Mask::Video.component("sample"),
-        ids.into(),
+        frame.data.clone(),
         ImageFormat::segmentation([frame.width, frame.height], ChannelDatatype::U8),
         ImageKind::Segmentation,
     ))
@@ -640,18 +646,30 @@ mod tests {
         }
     }
 
-    /// Treating widened luma as packed bytes inserts zero labels, and truncating 10-bit luma aliases IDs.
+    /// Accepting widened bytes or truncating 10-bit luma would insert zero labels or alias IDs.
     #[test]
     fn video_ids_are_exactly_eight_bits() {
         let mut frame = LumaFrame {
             width: 3,
             height: 1,
             bit_depth: 8,
-            data: vec![1, 0, 2, 0, 255, 0].into(),
+            data: vec![1, 2, 255].into(),
         };
         let image = luma_image(RowId::new(), &frame).unwrap();
         assert_eq!(&image.buffer[..], &[1, 2, 255]);
         assert_eq!(image.kind, ImageKind::Segmentation);
+        assert!(
+            luma_image(
+                RowId::new(),
+                &LumaFrame {
+                    width: 3,
+                    height: 1,
+                    bit_depth: 8,
+                    data: vec![1, 0, 2, 0, 255, 0].into(),
+                }
+            )
+            .is_err()
+        );
         frame.bit_depth = 10;
         assert!(luma_image(RowId::new(), &frame).is_err());
     }
