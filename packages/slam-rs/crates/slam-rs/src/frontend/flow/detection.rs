@@ -1,6 +1,6 @@
 //! Detection, occupancy bookkeeping, cross-camera matching, and filtering.
 
-use super::{FrameToFrameOpticalFlow, FrontendError, project_between_cams};
+use super::{FrameToFrameOpticalFlow, FrontendError};
 use crate::duration_ns;
 use crate::frontend::detect::FrameCornerScan;
 use crate::frontend::input::FrameImages;
@@ -9,8 +9,8 @@ use crate::frontend::stages::FrameStages;
 use crate::lie::Se3;
 use crate::types::KeypointId;
 use kornia_staging_imgproc::features::{
-    CellGrid, CellMasks, CenteredCellConfig, CenteredCellKeypoints, DetectorScratch, MaskRect,
-    Occupancy, detect_prepared_keypoints_with_cells,
+    CellGrid, CellMasks, CenteredCellConfig, CenteredCellKeypoints, DetectorScratch, Occupancy,
+    detect_prepared_keypoints_with_cells,
 };
 use kornia_staging_imgproc::optical_flow::patch_se2::AffineCompact2f;
 use kornia_staging_slam::tracking::optical_flow::PatchTracker;
@@ -219,51 +219,44 @@ impl<
     }
 
     /// Mask camera cells that project into camera 0 at `depth_guess`.
-    /// Use the frontend grid bounds and append to reusable per-camera mask lists.
-    /// Reusing those lists avoids allocating hundreds of rectangles each frameset.
+    /// Uses precomputed unit unprojection rays and a depth-keyed cache so
+    /// steady-state frames avoid repeating 324 iterative Brown8 unprojections.
     fn append_cam0_overlap_masks(&mut self, camera: usize) {
         let Self {
             masks,
             cameras,
-            calib,
-            occupancy_grid,
             depth_guess,
+            overlap_rays,
+            overlap_t_c0_ci,
+            overlap_mask_cache,
             ..
         } = self;
-        let grid: CellGrid = *occupancy_grid;
-        let cell: usize = grid.cell;
-        let half: usize = cell / 2;
-        let x_first: usize = grid.x_start + half;
-        let y_first: usize = grid.y_start + half;
-        let x_last: usize = grid.x_stop + half;
-        let y_last: usize = grid.y_stop + half;
-
-        let width: f32 = cameras[0].resolution[0] as f32;
-        let height: f32 = cameras[0].resolution[1] as f32;
-        let t_ci_c0: Se3<f32> = calib.t_i_c[camera].inverse() * calib.t_i_c[0];
-
-        let out: &mut CellMasks = &mut masks[camera];
-        let mut y: usize = y_first;
-        while y <= y_last {
-            let mut x: usize = x_first;
-            while x <= x_last {
-                let ci_uv: Vector2<f32> = Vector2::new(x as f32, y as f32);
-                let (projected, c0_uv) =
-                    project_between_cams(cameras, &ci_uv, *depth_guess, &t_ci_c0, camera, 0);
-                let in_bounds: bool =
-                    c0_uv.x >= 0.0 && c0_uv.x < width && c0_uv.y >= 0.0 && c0_uv.y < height;
-                if projected && in_bounds {
-                    out.masks.push(MaskRect {
-                        x: (x - half) as f32,
-                        y: (y - half) as f32,
-                        w: cell as f32,
-                        h: cell as f32,
-                    });
+        let depth: f32 = *depth_guess;
+        let depth_bits: u32 = depth.to_bits();
+        let (cached_bits, cached_rects) = &mut overlap_mask_cache[camera];
+        if *cached_bits != Some(depth_bits) {
+            cached_rects.clear();
+            let width: f32 = cameras[0].resolution[0] as f32;
+            let height: f32 = cameras[0].resolution[1] as f32;
+            let t_c0_ci: &Se3<f32> = &overlap_t_c0_ci[camera];
+            let cam0 = &cameras[0].model;
+            for &(rect, ray) in &overlap_rays[camera] {
+                let scaled = ray * depth;
+                let point = *t_c0_ci * scaled;
+                let cj_xyzw = Vector4::new(point.x, point.y, point.z, 1.0);
+                let mut c0_uv: Vector2<f32> = Vector2::zeros();
+                if cam0.project_point(&cj_xyzw, &mut c0_uv, None)
+                    && c0_uv.x >= 0.0
+                    && c0_uv.x < width
+                    && c0_uv.y >= 0.0
+                    && c0_uv.y < height
+                {
+                    cached_rects.push(rect);
                 }
-                x += cell;
             }
-            y += cell;
+            *cached_bits = Some(depth_bits);
         }
+        masks[camera].masks.extend_from_slice(cached_rects);
     }
 
     /// Decide whether the whole frameset detects again (D75).

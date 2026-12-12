@@ -49,6 +49,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 kornia-staging-imgproc = { workspace = true, features = ["test-fixtures"] }
 approx = { workspace = true }

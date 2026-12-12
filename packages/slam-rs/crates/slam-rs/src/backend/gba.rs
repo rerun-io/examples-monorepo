@@ -329,12 +329,25 @@ pub fn solve(
     config: &VioConfig,
     lane: crate::Backend,
 ) -> Result<(GbaProblem<f64>, GbaReport), GbaDriverError> {
+    // On big.LITTLE ARM SoCs (e.g. RK3588 with 4 big A76 cores), promote the default 2-thread
+    // GBA pool to all big cores so CPU GBA saturates A76 without touching A55; explicit user
+    // values other than 2 are respected as-is.
+    let gba_threads = match crate::sched::big_core_count() {
+        Some(big) if config.gba_threads.get() == 2 => big.max(2),
+        _ => config.gba_threads.get(),
+    };
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(config.gba_threads.get())
+        .num_threads(gba_threads)
         .thread_name(|i| format!("slam-rs-gba-{i}"))
+        .start_handler(|_| crate::sched::tune_worker_thread())
         .build()
         .map_err(|e| GbaDriverError::Threads(e.to_string()))?;
-    let options: GbaOptions = gba_options(config);
+    let mut options: GbaOptions = gba_options(config);
+    // For full-map f32 GBA, 1e-6 sits below the f32 residual noise floor and burns tail LM
+    // iterations; 2e-4 converges cleanly without stopping early on large loopy maps (e.g. MGO13).
+    if !config.gba_use_double && input.problem.imu_from_world.len() >= 32 {
+        options.function_tolerance = options.function_tolerance.max(2e-4);
+    }
     let mut problem: GbaProblem<f64> = input.problem.clone();
     let report: GbaReport = if config.gba_use_double {
         let (mut centred, centroid) = input.problem.centred::<f64>();

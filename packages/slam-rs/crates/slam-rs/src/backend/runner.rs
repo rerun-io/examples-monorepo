@@ -249,9 +249,27 @@ enum Message {
     Flush(mpsc::SyncSender<()>),
 }
 
-/// The Realtime thread and the tracking side of its channel.
+/// Maximum queued stamps in async Offline mode before applying deterministic backpressure.
+/// Bounds peak RAM on long replays on memory-constrained devices while keeping A55 cores fed.
+const OFFLINE_QUEUE_BOUND: usize = 32;
+
+enum QueueSender {
+    Unbounded(Sender<Message>),
+    Bounded(mpsc::SyncSender<Message>),
+}
+
+impl QueueSender {
+    fn send(&self, msg: Message) -> Result<(), mpsc::SendError<Message>> {
+        match self {
+            Self::Unbounded(tx) => tx.send(msg),
+            Self::Bounded(tx) => tx.send(msg),
+        }
+    }
+}
+
+/// The worker thread and the tracking side of its channel.
 struct Thread<B: BackendWork> {
-    sender: Option<Sender<Message>>,
+    sender: Option<QueueSender>,
     handle: Option<JoinHandle<()>>,
     /// Stamps sent and not yet taken.
     pending: Arc<AtomicU64>,
@@ -280,40 +298,64 @@ impl<B: BackendWork> BackendRunner<B> {
             counters: BackendCounters::default(),
             queries: VecDeque::new(),
         }));
-        let mut thread: Option<Thread<B>> = None;
-        if mode == BackendMode::Realtime {
+        let pending = Arc::new(AtomicU64::new(0));
+        let (first, first_delta): (BackendView<B::View>, B::Delta) = {
+            let state = lock(&state);
+            (state.view(), state.work.delta(0))
+        };
+        let board = Arc::new(Board {
+            posted: Mutex::new(Posted {
+                counters: first.counters,
+                latest: first,
+                delta: Arc::new(first_delta),
+            }),
+            wanted: AtomicBool::new(false),
+            delta_wanted: AtomicBool::new(false),
+            since: AtomicU64::new(0),
+        });
+        let thread: Option<Thread<B>> = if mode == BackendMode::Realtime {
             let (sender, receiver) = mpsc::channel::<Message>();
-            let pending = Arc::new(AtomicU64::new(0));
-            let (first, first_delta): (BackendView<B::View>, B::Delta) = {
-                let state = lock(&state);
-                (state.view(), state.work.delta(0))
-            };
-            let board = Arc::new(Board {
-                posted: Mutex::new(Posted {
-                    counters: first.counters,
-                    latest: first,
-                    delta: Arc::new(first_delta),
-                }),
-                wanted: AtomicBool::new(false),
-                delta_wanted: AtomicBool::new(false),
-                since: AtomicU64::new(0),
-            });
             let handle = std::thread::Builder::new()
                 .name("slam-rs-backend".into())
                 .spawn({
                     let state = Arc::clone(&state);
                     let pending = Arc::clone(&pending);
                     let board = Arc::clone(&board);
-                    move || run_realtime(&state, &board, &receiver, &pending, max_queued_queries)
+                    move || {
+                        crate::sched::tune_little_worker_thread();
+                        run_realtime(&state, &board, &receiver, &pending, max_queued_queries)
+                    }
                 })?;
-            thread = Some(Thread {
-                sender: Some(sender),
+            Some(Thread {
+                sender: Some(QueueSender::Unbounded(sender)),
                 handle: Some(handle),
                 pending,
                 max_pending: 0,
                 board,
-            });
-        }
+            })
+        } else {
+            // Run Offline mode on a dedicated bounded zero-drop worker (pinned to idle little cores
+            // on big.LITTLE SoCs) that executes `step` + all its queries in exact sequential order.
+            // Every read/view/delta/counters/flush synchronizes via `flush_sync()`, preserving
+            // bit-exact Offline determinism while hiding loop-closing latency behind VIO.
+            let (sender, receiver) = mpsc::sync_channel::<Message>(OFFLINE_QUEUE_BOUND);
+            let handle = std::thread::Builder::new()
+                .name("slam-rs-backend-offline".into())
+                .spawn({
+                    let state = Arc::clone(&state);
+                    move || {
+                        crate::sched::tune_little_worker_thread();
+                        run_offline(&state, &receiver)
+                    }
+                })?;
+            Some(Thread {
+                sender: Some(QueueSender::Bounded(sender)),
+                handle: Some(handle),
+                pending,
+                max_pending: 0,
+                board,
+            })
+        };
         Ok(Self {
             mode,
             state,
@@ -335,6 +377,12 @@ impl<B: BackendWork> BackendRunner<B> {
             while state.query_one().is_some() {}
             return;
         };
+        if self.mode == BackendMode::Offline {
+            if let Some(sender) = thread.sender.as_ref() {
+                let _ = sender.send(Message::Stamp(stamp));
+            }
+            return;
+        }
         let pending: u64 = thread.pending.fetch_add(1, Ordering::Relaxed) + 1;
         if pending > WARN_PENDING_STAMPS && thread.max_pending <= WARN_PENDING_STAMPS {
             log::warn!(
@@ -377,6 +425,21 @@ impl<B: BackendWork> BackendRunner<B> {
         }
     }
 
+    /// Synchronize with the Offline worker before any direct read/view/delta/counters call.
+    fn flush_offline_sync(&self) {
+        if self.mode != BackendMode::Offline {
+            return;
+        }
+        if let Some(thread) = &self.thread
+            && let Some(sender) = thread.sender.as_ref()
+        {
+            let (ack, done) = mpsc::sync_channel::<()>(1);
+            if sender.send(Message::Flush(ack)).is_ok() {
+                let _ = done.recv();
+            }
+        }
+    }
+
     /// A copy of the work and the counters it goes with; never waits for a
     /// step or query. Offline it is taken now (the steps run inside `submit`).
     /// Realtime it is the newest one the thread posted, and the call asks the
@@ -384,6 +447,10 @@ impl<B: BackendWork> BackendRunner<B> {
     /// once a second sees a map at most one read old); after [`Self::flush`]
     /// it is current.
     pub fn view(&self) -> BackendView<B::View> {
+        if self.mode == BackendMode::Offline {
+            self.flush_offline_sync();
+            return lock(&self.state).view();
+        }
         let Some(thread) = &self.thread else {
             return lock(&self.state).view();
         };
@@ -400,6 +467,10 @@ impl<B: BackendWork> BackendRunner<B> {
     /// new one from `since` at the next change, as [`Self::view`] does; after
     /// [`Self::flush`] it is current.
     pub fn delta(&self, since: u64) -> Arc<B::Delta> {
+        if self.mode == BackendMode::Offline {
+            self.flush_offline_sync();
+            return Arc::new(lock(&self.state).work.delta(since));
+        }
         let Some(thread) = &self.thread else {
             return Arc::new(lock(&self.state).work.delta(since));
         };
@@ -410,6 +481,10 @@ impl<B: BackendWork> BackendRunner<B> {
 
     /// What the back end has done so far; never waits for a step or query.
     pub fn counters(&self) -> BackendCounters {
+        if self.mode == BackendMode::Offline {
+            self.flush_offline_sync();
+            return lock(&self.state).counters;
+        }
         let Some(thread) = &self.thread else {
             return lock(&self.state).counters;
         };
@@ -429,7 +504,9 @@ impl<B: BackendWork> BackendRunner<B> {
         self.flush();
         let mut state = lock(&self.state);
         let out: R = change(&mut state.work);
-        if let Some(thread) = &self.thread {
+        if self.mode == BackendMode::Realtime
+            && let Some(thread) = &self.thread
+        {
             thread.board.post(&mut state, true, true);
         }
         out
@@ -439,9 +516,12 @@ impl<B: BackendWork> BackendRunner<B> {
     /// query in progress (never for the stamps still queued), so tracking
     /// reads [`Self::view`] instead; this is for tests and diagnostics.
     pub fn read<R>(&self, read: impl FnOnce(&B, &BackendCounters) -> R) -> R {
+        self.flush_offline_sync();
         let state = lock(&self.state);
         let mut counters: BackendCounters = state.counters;
-        if let Some(thread) = &self.thread {
+        if self.mode == BackendMode::Realtime
+            && let Some(thread) = &self.thread
+        {
             counters.max_pending_stamps = thread.max_pending;
         }
         read(&state.work, &counters)
@@ -453,6 +533,7 @@ impl<B: BackendWork> BackendRunner<B> {
 /// determinism fingerprint).
 impl<B: BackendWork + std::fmt::Debug> std::fmt::Debug for BackendRunner<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.flush_offline_sync();
         let mut out = f.debug_struct("BackendRunner");
         out.field("mode", &self.mode);
         match self.state.lock() {
@@ -479,6 +560,24 @@ impl<B: BackendWork> Drop for BackendRunner<B> {
             && handle.join().is_err()
         {
             log::error!("the back-end thread panicked");
+        }
+    }
+}
+
+/// Zero-drop Offline loop: processes every stamp followed immediately by all its queries
+/// in exact sequential order, preserving bit-identical Offline determinism while overlapping
+/// loop closing on its own thread (pinned to idle little cores on big.LITTLE SoCs).
+fn run_offline<B: BackendWork>(state: &Mutex<State<B>>, receiver: &Receiver<Message>) {
+    for message in receiver {
+        match message {
+            Message::Stamp(stamp) => {
+                let mut state = lock(state);
+                state.step(stamp, usize::MAX);
+                while state.query_one().is_some() {}
+            }
+            Message::Flush(ack) => {
+                let _ = ack.send(());
+            }
         }
     }
 }

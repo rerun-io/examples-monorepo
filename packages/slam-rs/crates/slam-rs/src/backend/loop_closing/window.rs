@@ -6,57 +6,114 @@
 //! The image is only read: a redetected corner becomes a match of the caller's
 //! local copy, never a keypoint of the keyframe (B8).
 
-use kornia_image::Image;
+use super::BoxSumsRef;
+use crate::estimator::KeyframeImageRef;
 use kornia_staging_imgproc::features::{
-    BriefConfig, Descriptor256, MatchConfig, describe_keypoints_u16, match_mutual,
+    BriefConfig, Descriptor256, MatchConfig, describe_keypoints_u16, describe_keypoints_u8,
+    describe_keypoints_u8_with_box_sum, describe_keypoints_with_box_sum, match_mutual,
 };
 use kornia_staging_imgproc::interpolation::in_bounds_u16;
 use nalgebra::Vector2;
 
-/// Contiguous ring pixels a FAST-9 corner needs.
+#[cfg(test)]
 const ARC: usize = 9;
 
+/// FAST-9 Bresenham circle offsets `(dx, dy)` in circular order.
+const FAST_RING: [(isize, isize); 16] = [
+    (0, -3),
+    (1, -3),
+    (2, -2),
+    (3, -1),
+    (3, 0),
+    (3, 1),
+    (2, 2),
+    (1, 3),
+    (0, 3),
+    (-1, 3),
+    (-2, 2),
+    (-3, 1),
+    (-3, 0),
+    (-3, -1),
+    (-2, -2),
+    (-1, -3),
+];
+
 /// FAST-9 corners of an 8-bit `side` x `side` patch, at least 3 pixels from
-/// its edge, row-major, with OpenCV's scores and non-maximum suppression:
-/// upstream `fast_detect_rect_u8`'s candidates, the staged
-/// `opencv_corner_score`, and a corner stays when its score beats all eight
-/// neighbours' (a non-corner scores 0).
+/// its edge, row-major, with OpenCV's scores and 3x3 non-maximum suppression.
+/// Direct inline implementation avoids per-window `Image<u8, 1>` and `Vec<f32>` heap allocations.
 pub(crate) fn fast_corners(patch: &[u8], side: usize, threshold: u8) -> Vec<[usize; 2]> {
-    if side < 7 {
+    if side < 7 || patch.len() < side * side {
         return Vec::new();
     }
-    let Ok(image) = Image::<u8, 1>::new(
-        kornia_image::ImageSize {
-            width: side,
-            height: side,
-        },
-        patch.to_vec(),
-    ) else {
-        return Vec::new();
+    let t = i32::from(threshold);
+    let s = side as isize;
+    let ring_off: [isize; 16] = FAST_RING.map(|(dx, dy)| dy * s + dx);
+    let mut stack_scores = [0u8; 256];
+    let mut heap_scores;
+    let scores: &mut [u8] = if side * side <= stack_scores.len() {
+        &mut stack_scores[..side * side]
+    } else {
+        heap_scores = vec![0u8; side * side];
+        &mut heap_scores
     };
-    let rect = kornia_imgproc::features::Rect {
-        x: 0,
-        y: 0,
-        w: side,
-        h: side,
-    };
-    let mut scores: Vec<f32> = vec![0.0; side * side];
     let mut candidates: Vec<[usize; 2]> = Vec::new();
-    for corner in
-        kornia_imgproc::features::fast_detect_rect_u8(&image, rect, f32::from(threshold), ARC, 3)
-    {
-        let [x, y] = corner.xy.map(|v| v as usize);
-        scores[y * side + x] =
-            kornia_staging_imgproc::features::opencv_corner_score(corner.response);
-        candidates.push([x, y]);
+    for y in 3..(side - 3) {
+        let row_base = y * side;
+        for x in 3..(side - 3) {
+            let idx = row_base + x;
+            let c = i32::from(patch[idx]);
+            // 4-point cardinal quick rejection: every 9-pixel arc hits at least one of (N,S) and (E,W).
+            let up = i32::from(patch[idx - 3 * side]) - c;
+            let down = i32::from(patch[idx + 3 * side]) - c;
+            let right = i32::from(patch[idx + 3]) - c;
+            let left = i32::from(patch[idx - 3]) - c;
+            let bright = right.max(left) > t && down.max(up) > t;
+            let dark = right.min(left) < -t && down.min(up) < -t;
+            if !(bright || dark) {
+                continue;
+            }
+            let mut diff = [0i32; 16];
+            let base = idx as isize;
+            for k in 0..16 {
+                diff[k] = i32::from(patch[(base + ring_off[k]) as usize]) - c;
+            }
+            // OpenCV cornerScore<16>: largest threshold for which a 9-arc stays strictly > score or < -score.
+            let mut low4 = [0i32; 16];
+            let mut high4 = [0i32; 16];
+            for k in 0..16 {
+                let d0 = diff[k];
+                let d1 = diff[(k + 1) & 15];
+                let d2 = diff[(k + 2) & 15];
+                let d3 = diff[(k + 3) & 15];
+                low4[k] = d0.min(d1).min(d2.min(d3));
+                high4[k] = d0.max(d1).max(d2.max(d3));
+            }
+            let mut best = 0i32;
+            for k in 0..16 {
+                let low9 = low4[k].min(low4[(k + 4) & 15]).min(diff[(k + 8) & 15]);
+                let high9 = high4[k].max(high4[(k + 4) & 15]).max(diff[(k + 8) & 15]);
+                best = best.max(low9.max(-high9));
+            }
+            if best > t {
+                // OpenCV cornerScore returns (best - 1), matching `opencv_corner_score`.
+                scores[idx] = (best - 1).min(255) as u8;
+                candidates.push([x, y]);
+            }
+        }
     }
-    candidates.sort_by_key(|&[x, y]| (y, x));
     candidates.retain(|&[x, y]| {
-        let score = scores[y * side + x];
-        (y - 1..=y + 1)
-            .flat_map(|ny| (x - 1..=x + 1).map(move |nx| (nx, ny)))
-            .filter(|&(nx, ny)| (nx, ny) != (x, y))
-            .all(|(nx, ny)| score > scores[ny * side + nx])
+        let sc = scores[y * side + x];
+        let r0 = (y - 1) * side;
+        let r1 = y * side;
+        let r2 = (y + 1) * side;
+        sc > scores[r0 + x - 1]
+            && sc > scores[r0 + x]
+            && sc > scores[r0 + x + 1]
+            && sc > scores[r1 + x - 1]
+            && sc > scores[r1 + x + 1]
+            && sc > scores[r2 + x - 1]
+            && sc > scores[r2 + x]
+            && sc > scores[r2 + x + 1]
     });
     candidates
 }
@@ -82,31 +139,88 @@ pub(crate) struct WindowSearch {
 /// 8`, as Basalt's `detectKeypointsFAST`); corners closer than the BRIEF border
 /// to the image edge get no descriptor. The best corner must pass `matching`
 /// both ways.
-pub(crate) fn search_window(
-    image: &Image<u16, 1>,
+pub(crate) fn search_window_with_box_sum(
+    image: KeyframeImageRef<'_>,
+    box_sums: Option<BoxSumsRef<'_>>,
     center: Vector2<f64>,
     target: &Descriptor256,
     search: &WindowSearch,
 ) -> Option<Vector2<f32>> {
     let half = f64::from(search.side) / 2.0;
-    if !in_bounds_u16(image, center.x as f32, center.y as f32, half as f32) {
+    let width = image.width();
+    let height = image.height();
+    let cx = center.x as f32;
+    let cy = center.y as f32;
+    let half_f = half as f32;
+    let in_bounds = match image {
+        KeyframeImageRef::U16(img) => in_bounds_u16(img, cx, cy, half_f),
+        KeyframeImageRef::U8 { .. } => {
+            half_f <= cx
+                && cx < (width as f32 - half_f - 1.0)
+                && half_f <= cy
+                && cy < (height as f32 - half_f - 1.0)
+        }
+    };
+    if !in_bounds {
         return None;
     }
     let (x0, y0) = ((center.x - half) as usize, (center.y - half) as usize);
     let side = search.side as usize;
-    let width = image.width();
-    let pixels = image.as_slice();
-    let patch: Vec<u8> = (0..side)
-        .flat_map(|y| (0..side).map(move |x| (y, x)))
-        .map(|(y, x)| (pixels[(y0 + y) * width + x0 + x] >> 8) as u8)
-        .collect();
-    let corners: Vec<[f32; 2]> = fast_corners(&patch, side, search.fast_threshold)
+    let mut stack_patch = [0u8; 256];
+    let mut heap_patch;
+    let patch: &mut [u8] = if side * side <= stack_patch.len() {
+        &mut stack_patch[..side * side]
+    } else {
+        heap_patch = vec![0u8; side * side];
+        &mut heap_patch
+    };
+    match image {
+        KeyframeImageRef::U16(img) => {
+            let pixels = img.as_slice();
+            for y in 0..side {
+                let row = &pixels[(y0 + y) * width + x0..(y0 + y) * width + x0 + side];
+                let dst = &mut patch[y * side..(y + 1) * side];
+                for (d, &p) in dst.iter_mut().zip(row) {
+                    *d = (p >> 8) as u8;
+                }
+            }
+        }
+        KeyframeImageRef::U8 { pixels, .. } => {
+            for y in 0..side {
+                let start = (y0 + y) * width + x0;
+                patch[y * side..(y + 1) * side].copy_from_slice(&pixels[start..start + side]);
+            }
+        }
+    }
+    let corners: Vec<[f32; 2]> = fast_corners(patch, side, search.fast_threshold)
         .into_iter()
         .map(|[x, y]| [(x0 + x) as f32, (y0 + y) as f32])
         .collect();
+    if corners.is_empty() {
+        return None;
+    }
+    let oriented = match (image, box_sums) {
+        (KeyframeImageRef::U16(img), Some(BoxSumsRef::U32(sums))) => {
+            describe_keypoints_with_box_sum(img, sums, &corners, search.brief.border())
+        }
+        (KeyframeImageRef::U16(img), _) => describe_keypoints_u16(img, &corners, search.brief),
+        (KeyframeImageRef::U8 { pixels, .. }, Some(BoxSumsRef::U16(sums))) => {
+            describe_keypoints_u8_with_box_sum(
+                pixels,
+                width,
+                height,
+                sums,
+                &corners,
+                search.brief.border(),
+            )
+        }
+        (KeyframeImageRef::U8 { pixels, .. }, _) => {
+            describe_keypoints_u8(pixels, width, height, &corners, search.brief)
+        }
+    };
     let described: Vec<([f32; 2], Descriptor256)> = corners
         .iter()
-        .zip(describe_keypoints_u16(image, &corners, search.brief))
+        .zip(oriented)
         .filter_map(|(&corner, described)| Some((corner, described?.descriptor)))
         .collect();
     let descriptors: Vec<Descriptor256> = described.iter().map(|(_, d)| *d).collect();

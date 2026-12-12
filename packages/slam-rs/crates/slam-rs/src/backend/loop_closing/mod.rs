@@ -39,7 +39,9 @@ use kornia_staging_3d::pose::gp3p::GeneralizedCorrespondence;
 use kornia_staging_3d::pose::gp3p::ransac::{Gp3pRansacConfig, IterationSchedule, gp3p_ransac};
 use kornia_staging_bow::hash_bow::{FrameCamId, HashBow};
 use kornia_staging_imgproc::features::{
-    BriefConfig, BriefSmoothing, Descriptor256, MatchConfig, describe_keypoints_u16, match_mutual,
+    BriefConfig, BriefSmoothing, Descriptor256, MatchConfig, box_sum_u16, box_sum_u8_into,
+    describe_keypoints_u16, describe_keypoints_u8, describe_keypoints_u8_with_box_sum,
+    describe_keypoints_with_box_sum, match_mutual,
 };
 use nalgebra::{Vector2, Vector3, Vector4};
 use rayon::prelude::*;
@@ -49,7 +51,7 @@ use super::{MapBackend, MapEvent};
 use crate::calib::BasaltCamera;
 use crate::camera::SlamCamera;
 use crate::config::{BriefTests, LoopClosingConfig, LoopQueryCameras};
-use crate::estimator::{ImageSlot, KeyframeImages};
+use crate::estimator::{ImageSlot, KeyframeImageRef, KeyframeImages};
 use crate::lie::Se3;
 use crate::types::{CamId, FrameId, KeypointId, LandmarkId, TimeCamId};
 
@@ -78,11 +80,35 @@ impl DescriptorSet {
 type KeyframeDescriptors = Vec<DescriptorSet>;
 type CameraMatch = (CamId, KeypointId, u64);
 
+/// Precomputed per-camera box-sum table (`u16` for 8-bit frames, `u32` for 16-bit frames).
+#[derive(Debug, Clone)]
+pub(crate) enum BoxSums {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+/// Borrowed per-camera box-sum slice.
+#[derive(Clone, Copy)]
+pub(crate) enum BoxSumsRef<'a> {
+    U16(&'a [u16]),
+    U32(&'a [u32]),
+}
+
+impl BoxSums {
+    fn as_ref(&self) -> BoxSumsRef<'_> {
+        match self {
+            Self::U16(v) => BoxSumsRef::U16(v),
+            Self::U32(v) => BoxSumsRef::U32(v),
+        }
+    }
+}
+
 struct LoopQuery<'a> {
     current: FrameId,
     current_ids: BTreeSet<u64>,
     keypoints: &'a crate::estimator::Keypoints,
     images: &'a KeyframeImages,
+    box_sums: &'a [Option<BoxSums>],
     // The map does not change during verification. Candidates can share
     // island members, so compute each member's matches once per query.
     island_matches: BTreeMap<FrameId, Vec<CameraMatch>>,
@@ -94,6 +120,7 @@ impl<'a> LoopQuery<'a> {
         ours: &[DescriptorSet],
         keypoints: &'a crate::estimator::Keypoints,
         images: &'a KeyframeImages,
+        box_sums: &'a [Option<BoxSums>],
     ) -> Self {
         Self {
             current,
@@ -103,6 +130,7 @@ impl<'a> LoopQuery<'a> {
                 .collect(),
             keypoints,
             images,
+            box_sums,
             island_matches: BTreeMap::new(),
         }
     }
@@ -245,7 +273,7 @@ pub struct LoopCounts {
 /// Loop-closing state beside the map: the HashBoW database, the descriptors of
 /// every indexed keyframe, the images of keyframes whose query has not run,
 /// and the verified loops.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LoopClosing {
     config: LoopClosingConfig,
     cameras: Vec<SlamCamera<f64>>,
@@ -256,8 +284,28 @@ pub struct LoopClosing {
     counts: LoopCounts,
     /// What the pose-graph optimization has done (PR c2).
     pub(super) pgo: PgoState,
+    /// Reusable per-camera box-sum tables across keyframe queries to avoid 2.46 MB churn per KF.
+    box_sum_scratch: Vec<Option<BoxSums>>,
     /// The configured workers; `None` runs on Rayon's global pool.
     pool: Option<Arc<rayon::ThreadPool>>,
+}
+
+impl Clone for LoopClosing {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            cameras: self.cameras.clone(),
+            bow: self.bow.clone(),
+            descriptors: self.descriptors.clone(),
+            images: self.images.clone(),
+            events: self.events.clone(),
+            counts: self.counts,
+            pgo: self.pgo.clone(),
+            // Ephemeral query scratch is re-allocated on demand, not retained per-keyframe state.
+            box_sum_scratch: Vec::new(),
+            pool: self.pool.clone(),
+        }
+    }
 }
 
 impl LoopClosing {
@@ -289,17 +337,30 @@ impl LoopClosing {
             events: Vec::new(),
             counts: LoopCounts::default(),
             pgo: PgoState::default(),
-            pool: config
-                .threads
-                .map(|threads| {
+            box_sum_scratch: Vec::new(),
+            pool: match config.threads {
+                Some(threads) => Some(
                     rayon::ThreadPoolBuilder::new()
                         .num_threads(threads.get())
                         .thread_name(|i| format!("slam-rs-loop-{i}"))
+                        .start_handler(|_| crate::sched::tune_little_worker_thread())
                         .build()
                         .map(Arc::new)
-                })
-                .transpose()
-                .map_err(|error| error.to_string())?,
+                        .map_err(|error| error.to_string())?,
+                ),
+                None => match crate::sched::little_core_count() {
+                    Some(little) => Some(
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(little)
+                            .thread_name(|i| format!("slam-rs-loop-{i}"))
+                            .start_handler(|_| crate::sched::tune_little_worker_thread())
+                            .build()
+                            .map(Arc::new)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    None => None,
+                },
+            },
         }))
     }
 
@@ -405,32 +466,85 @@ impl LoopClosing {
         keyframe: FrameId,
         keypoints: &crate::estimator::Keypoints,
         images: &KeyframeImages,
-    ) -> Vec<(CamId, BoW)> {
+    ) -> (Vec<(CamId, BoW)>, Vec<Option<BoxSums>>) {
         let brief: BriefConfig = self.brief();
+        let border = brief.border();
+        let box_radius = match brief.smoothing {
+            BriefSmoothing::None => 0usize,
+            BriefSmoothing::Box { radius } => usize::from(radius),
+        };
+        let mut scratch = std::mem::take(&mut self.box_sum_scratch);
+        scratch.resize_with(keypoints.len(), || None);
         let described: KeyframeDescriptors = self.install(|| {
             keypoints
                 .par_iter()
+                .zip(scratch.par_iter_mut())
                 .enumerate()
-                .map(|(cam, camera_keypoints)| {
-                    let Some(image) = images.0.get(cam) else {
+                .map(|(cam, (camera_keypoints, sum_slot))| {
+                    let Some(image) = images.get(cam) else {
+                        *sum_slot = None;
                         return DescriptorSet::default();
                     };
                     let pixels: Vec<[f32; 2]> =
                         camera_keypoints.iter().map(|(_, p)| [p.x, p.y]).collect();
+                    let oriented = match (image, box_radius > 0) {
+                        (KeyframeImageRef::U16(img), true) => {
+                            let sums = box_sum_u16(img, box_radius);
+                            let oriented =
+                                describe_keypoints_with_box_sum(img, &sums, &pixels, border);
+                            *sum_slot = Some(BoxSums::U32(sums));
+                            oriented
+                        }
+                        (KeyframeImageRef::U16(img), false) => {
+                            *sum_slot = None;
+                            describe_keypoints_u16(img, &pixels, brief)
+                        }
+                        (
+                            KeyframeImageRef::U8 {
+                                pixels: raw,
+                                width,
+                                height,
+                            },
+                            true,
+                        ) if box_radius <= 7 => {
+                            let mut sums = match sum_slot.take() {
+                                Some(BoxSums::U16(buf)) => buf,
+                                _ => Vec::new(),
+                            };
+                            box_sum_u8_into(raw, width, height, box_radius, &mut sums);
+                            let oriented = describe_keypoints_u8_with_box_sum(
+                                raw, width, height, &sums, &pixels, border,
+                            );
+                            *sum_slot = Some(BoxSums::U16(sums));
+                            oriented
+                        }
+                        (
+                            KeyframeImageRef::U8 {
+                                pixels: raw,
+                                width,
+                                height,
+                            },
+                            _,
+                        ) => {
+                            *sum_slot = None;
+                            describe_keypoints_u8(raw, width, height, &pixels, brief)
+                        }
+                    };
                     // Keyframe keypoints are in id order, so the described subset is too.
                     DescriptorSet::from_ordered(
                         camera_keypoints
                             .iter()
-                            .zip(describe_keypoints_u16(image, &pixels, brief))
+                            .zip(oriented)
                             .filter_map(|((id, _), described)| Some((id.0, described?.descriptor))),
                     )
                 })
                 .collect()
         });
+        let box_sums = scratch;
 
         // Bags enter the database in camera order, so insert them serially.
         let mut bags: Vec<(CamId, BoW)> = Vec::new();
-        for (cam, descriptors) in described.iter().take(images.0.len()).enumerate() {
+        for (cam, descriptors) in described.iter().take(images.len()).enumerate() {
             let words: Vec<[u64; 4]> = descriptors.values.iter().map(|d| d.0).collect();
             let bag: BoW = self.bow.bag(&words);
             self.bow.insert(
@@ -444,7 +558,7 @@ impl LoopClosing {
         }
         self.descriptors.insert(keyframe, described);
         self.counts.indexed += 1;
-        bags
+        (bags, box_sums)
     }
 }
 
@@ -633,8 +747,24 @@ impl MapBackend {
             return None;
         };
         let keypoints = self.map.keyframe(keyframe)?.keypoints.clone();
-        let bags = loops.index(keyframe, &keypoints, &images);
-        let candidates: Vec<FrameId> = retrieve(&loops.bow, &bags, keyframe, &loops.config);
+        let (bags, box_sums) = loops.index(keyframe, &keypoints, &images);
+        let outcome = self.detect_loop_indexed(keyframe, &keypoints, &images, &bags, &box_sums);
+        if let Some(l) = self.loops.as_mut() {
+            l.box_sum_scratch = box_sums;
+        }
+        outcome
+    }
+
+    fn detect_loop_indexed(
+        &mut self,
+        keyframe: FrameId,
+        keypoints: &crate::estimator::Keypoints,
+        images: &KeyframeImages,
+        bags: &[(CamId, BoW)],
+        box_sums: &[Option<BoxSums>],
+    ) -> Option<LoopDetection> {
+        let loops = self.loops.as_mut()?;
+        let candidates: Vec<FrameId> = retrieve(&loops.bow, bags, keyframe, &loops.config);
         if candidates.is_empty() {
             return None;
         }
@@ -643,8 +773,9 @@ impl MapBackend {
         let mut query = LoopQuery::new(
             keyframe,
             loops.descriptors.get(&keyframe)?,
-            &keypoints,
-            &images,
+            keypoints,
+            images,
+            box_sums,
         );
         // The first matching stage reads descriptors only. Run it across
         // candidates, then keep the original score order for geometry and PnP.
@@ -654,13 +785,94 @@ impl MapBackend {
                 .map(|&candidate| loops.initial_matches(&query, candidate))
                 .collect()
         });
-        for (candidate, initial) in candidates.into_iter().zip(initial_matches) {
-            self.loops.as_mut()?.counts.candidates += 1;
-            if let Some(initial) = initial
-                && let Some(detection) = self.validate(&mut query, candidate, initial)
-            {
-                return Some(detection);
+        // Batch-validate candidates in parallel (chunks of 4) so rejected keyframes scale across A76 cores
+        // while preserving exact score-order first-match semantics.
+        let total_candidates = candidates.len();
+        let passed: Vec<(usize, FrameId, usize)> = candidates
+            .into_iter()
+            .zip(initial_matches)
+            .enumerate()
+            .filter_map(|(idx, (candidate, initial))| Some((idx, candidate, initial?)))
+            .collect();
+        if passed.is_empty() {
+            self.loops.as_mut()?.counts.candidates += total_candidates as u64;
+            return None;
+        }
+        let mut pnp_errors_total = 0u64;
+        for chunk in passed.chunks(4) {
+            // Collect all missing island keyframes for this chunk and compute them once in parallel.
+            let mut missing_set: BTreeSet<FrameId> = BTreeSet::new();
+            let chunk_islands: Vec<Vec<FrameId>> = chunk
+                .iter()
+                .map(|&(_, candidate, _)| {
+                    let island: Vec<FrameId> = std::iter::once(candidate)
+                        .chain(
+                            self.graph
+                                .top_covisible(candidate, self.loops.as_ref().map_or(0, |l| l.config.island_size)),
+                        )
+                        .collect();
+                    for &kf in &island {
+                        if !query.island_matches.contains_key(&kf) {
+                            missing_set.insert(kf);
+                        }
+                    }
+                    island
+                })
+                .collect();
+            if !missing_set.is_empty() {
+                let loops = self.loops.as_ref()?;
+                let ours = loops.descriptors.get(&keyframe)?;
+                let matching = loops.matching();
+                let missing: Vec<FrameId> = missing_set.into_iter().collect();
+                let computed: Vec<(FrameId, Vec<CameraMatch>)> = loops.install(|| {
+                    missing
+                        .par_iter()
+                        .map(|&kf| {
+                            let Some(described) = loops.descriptors.get(&kf) else {
+                                return (kf, Vec::new());
+                            };
+                            let sets: Vec<DescriptorSet> = described
+                                .iter()
+                                .enumerate()
+                                .map(|(cam, by_id)| {
+                                    let ids = self.map.landmarks_in_image(TimeCamId::new(kf, cam));
+                                    DescriptorSet::from_ordered(
+                                        ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
+                                    )
+                                })
+                                .collect();
+                            (kf, match_cameras(ours, &sets, matching))
+                        })
+                        .collect()
+                });
+                for (kf, matches) in computed {
+                    query.island_matches.insert(kf, matches);
+                }
             }
+            let loops = self.loops.as_ref()?;
+            let results: Vec<(Option<LoopDetection>, u64)> = loops.install(|| {
+                chunk
+                    .par_iter()
+                    .zip(chunk_islands.par_iter())
+                    .map(|(&(_, candidate, initial), island)| {
+                        self.validate_readonly(&query, candidate, initial, island)
+                    })
+                    .collect()
+            });
+            for (&(orig_idx, _, _), (det, errs)) in chunk.iter().zip(results) {
+                pnp_errors_total += errs;
+                if let Some(detection) = det {
+                    if let Some(l) = self.loops.as_mut() {
+                        l.counts.candidates += (orig_idx + 1) as u64;
+                        l.counts.pnp_errors += pnp_errors_total;
+                    }
+                    return Some(detection);
+                }
+            }
+        }
+        if let Some(l) = self.loops.as_mut() {
+            l.counts.candidates += total_candidates as u64;
+            l.counts.pnp_errors += pnp_errors_total;
         }
         None
     }
@@ -668,42 +880,24 @@ impl MapBackend {
     /// `validateCandidate` after the covisibility check and keyframe matching,
     /// which `detect_loop` runs across candidates: island matching, PnP, the
     /// reprojection pass and PnP again.
-    fn validate(
-        &mut self,
-        query: &mut LoopQuery<'_>,
+    fn validate_readonly(
+        &self,
+        query: &LoopQuery<'_>,
         candidate: FrameId,
         initial: usize,
-    ) -> Option<LoopDetection> {
+        island: &[FrameId],
+    ) -> (Option<LoopDetection>, u64) {
         let current = query.current;
-        let loops = self.loops.as_ref()?;
-        let config: LoopClosingConfig = loops.config.clone();
-        let matching: MatchConfig = loops.matching();
-        let ours = loops.descriptors.get(&current)?;
+        let Some(loops) = self.loops.as_ref() else {
+            return (None, 0);
+        };
+        let config: &LoopClosingConfig = &loops.config;
 
-        // The island and its landmarks, each with the descriptor its keyframe
-        // gave the keypoint of the same id (B7: none, no match).
-        let island: Vec<FrameId> = std::iter::once(candidate)
-            .chain(self.graph.top_covisible(candidate, config.island_size))
-            .collect();
         let mut island_matches: Vec<CameraMatch> = Vec::new();
-        for &kf in &island {
-            let matches = query.island_matches.entry(kf).or_insert_with(|| {
-                let Some(described) = loops.descriptors.get(&kf) else {
-                    return Vec::new();
-                };
-                let sets: Vec<DescriptorSet> = described
-                    .iter()
-                    .enumerate()
-                    .map(|(cam, by_id)| {
-                        let ids = self.map.landmarks_in_image(TimeCamId::new(kf, cam));
-                        DescriptorSet::from_ordered(
-                            ids.filter_map(|lm| Some((lm.0, *by_id.get(lm.0)?))),
-                        )
-                    })
-                    .collect();
-                match_cameras(ours, &sets, matching)
-            });
-            island_matches.extend_from_slice(matches);
+        for &kf in island {
+            if let Some(matches) = query.island_matches.get(&kf) {
+                island_matches.extend_from_slice(matches);
+            }
         }
         let island_matches = consolidate(island_matches);
         let mut stages = LoopStages {
@@ -712,7 +906,7 @@ impl MapBackend {
             ..LoopStages::default()
         };
         if island_matches.len() < config.min_island_matches {
-            return None;
+            return (None, 0);
         }
         let pixel_of = |cam: CamId, id: KeypointId| -> Option<Vector2<f32>> {
             let list = query.keypoints.get(cam)?;
@@ -739,45 +933,62 @@ impl MapBackend {
         } else {
             ratio
         };
-        let (mut pose, mut matches) = self.solve_pnp(
+        let mut pnp_errors = 0u64;
+        let (pnp1, e1) = self.solve_pnp(
             &matches,
             seed(current, candidate, 0),
             config.pnp_min_inliers,
             first_ratio,
-        )?;
+        );
+        pnp_errors += e1;
+        let Some((mut pose, mut matches)) = pnp1 else {
+            return (None, pnp_errors);
+        };
         stages.inliers = matches.len();
         if config.reproject_landmarks {
-            matches.extend(self.reproject(candidate, &matches, &pose, query.images));
+            matches.extend(self.reproject(candidate, &matches, &pose, query.images, query.box_sums));
             stages.reprojection_matches = matches.len();
-            (pose, matches) = self.solve_pnp(
+            let (pnp2, e2) = self.solve_pnp(
                 &matches,
                 seed(current, candidate, 1),
                 config.reprojected_pnp_min_inliers,
                 ratio,
-            )?;
+            );
+            pnp_errors += e2;
+            let Some((p, m)) = pnp2 else {
+                return (None, pnp_errors);
+            };
+            pose = p;
+            matches = m;
             stages.reprojection_inliers = matches.len();
         }
-        Some(LoopDetection {
-            current,
-            candidate,
-            island,
-            corrected_pose: pose,
-            matches,
-            stages,
-        })
+        (
+            Some(LoopDetection {
+                current,
+                candidate,
+                island: island.to_vec(),
+                corrected_pose: pose,
+                matches,
+                stages,
+            }),
+            pnp_errors,
+        )
     }
 
     /// GP3P RANSAC of the rig body pose from the matches; the pose and the
     /// inlier matches when they pass [`passes_pnp_gate`] over the matches fed
     /// to RANSAC (those with a landmark and a bearing, B2), else `None`.
+    #[allow(clippy::type_complexity)]
     fn solve_pnp(
-        &mut self,
+        &self,
         matches: &[LoopMatch],
         seed: u64,
         min_inliers: usize,
         ratio: f64,
-    ) -> Option<(Se3<f64>, Vec<LoopMatch>)> {
-        let loops = self.loops.as_ref()?;
+    ) -> (Option<(Se3<f64>, Vec<LoopMatch>)>, u64) {
+        let Some(loops) = self.loops.as_ref() else {
+            return (None, 0);
+        };
         let config: &LoopClosingConfig = &loops.config;
         let mut used: Vec<LoopMatch> = Vec::with_capacity(matches.len());
         let mut correspondences: Vec<GeneralizedCorrespondence> = Vec::with_capacity(matches.len());
@@ -800,9 +1011,10 @@ impl MapBackend {
             ));
             used.push(*m);
         }
-        if correspondences.len() < 4 {
-            return None;
+        if correspondences.len() < 4 || correspondences.len() < min_inliers {
+            return (None, 0);
         }
+        // Refine before the PnP gate: rejecting on the unrefined pose drops valid loops.
         let ransac = Gp3pRansacConfig {
             threshold: config.pnp_ransac_threshold,
             schedule: config
@@ -812,17 +1024,17 @@ impl MapBackend {
                 }),
             seed,
             refine: true,
-            min_inlier_ratio: (ratio > 0.0).then_some(ratio.min(1.0)),
+            min_inlier_ratio: None,
         };
         let result = match gp3p_ransac(&correspondences, &ransac) {
-            Ok(result) => result?,
+            Ok(Some(result)) => result,
+            Ok(None) => return (None, 0),
             Err(error) => {
                 log::warn!(
                     "loop closing: GP3P RANSAC refused {} correspondences: {error}",
                     correspondences.len()
                 );
-                self.loops.as_mut()?.counts.pnp_errors += 1;
-                return None;
+                return (None, 1);
             }
         };
         let fed: usize = used.len();
@@ -832,7 +1044,11 @@ impl MapBackend {
             .filter(|(_, is_in)| **is_in)
             .map(|(m, _)| m)
             .collect();
-        passes_pnp_gate(inliers.len(), fed, min_inliers, ratio).then_some((result.pose, inliers))
+        (
+            passes_pnp_gate(inliers.len(), fed, min_inliers, ratio)
+                .then_some((result.pose, inliers)),
+            0,
+        )
     }
 
     /// The reprojection pass (`reprojectLandmarks` + `searchInWindow`): every
@@ -847,6 +1063,7 @@ impl MapBackend {
         matches: &[LoopMatch],
         pose: &Se3<f64>,
         images: &KeyframeImages,
+        box_sums: &[Option<BoxSums>],
     ) -> Vec<LoopMatch> {
         let Some(loops) = self.loops.as_ref() else {
             return Vec::new();
@@ -864,10 +1081,14 @@ impl MapBackend {
             },
         };
         let mut found: Vec<LoopMatch> = Vec::new();
-        for (cam, (camera, image)) in loops.cameras.iter().zip(images.0.iter()).enumerate() {
+        for (cam, camera) in loops.cameras.iter().enumerate() {
+            let Some(image) = images.get(cam) else {
+                continue;
+            };
             let (Some(t_i_c), Some(by_id)) = (self.rig.t_i_c.get(cam), described.get(cam)) else {
                 continue;
             };
+            let cam_box = box_sums.get(cam).and_then(|s| s.as_ref().map(BoxSums::as_ref));
             let matched: BTreeSet<LandmarkId> = matches
                 .iter()
                 .filter(|m| m.cam == cam)
@@ -893,7 +1114,9 @@ impl MapBackend {
                 if !(0.0..width).contains(&uv.x) || !(0.0..height).contains(&uv.y) {
                     continue;
                 }
-                if let Some(pixel) = window::search_window(image, uv, target, &search) {
+                if let Some(pixel) =
+                    window::search_window_with_box_sum(image, cam_box, uv, target, &search)
+                {
                     found.push(LoopMatch {
                         cam,
                         keypoint: None,

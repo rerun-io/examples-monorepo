@@ -167,6 +167,9 @@ impl std::fmt::Display for NoGpuFeature {
 fn device_probe() -> Result<(), ProbeError> {
     #[cfg(feature = "gpu-wgpu")]
     {
+        // Pin the main thread to big A76 cores before Vulkan initialization so libmali's
+        // internal driver threads inherit the big-core mask instead of landing on A55 cores.
+        crate::sched::tune_worker_thread();
         kornia_staging_gpu::runtime::default_capabilities().map(|_| ())
     }
     #[cfg(not(feature = "gpu-wgpu"))]
@@ -249,6 +252,29 @@ where
     })
 }
 
+/// The GBA lane for a chosen frontend, parameterized by `is_big_little` for testing.
+fn gba_lane_for_layout<E, Q, M>(
+    gba: &Selector<E, Q, M>,
+    frontend: Backend,
+    request: GbaRequest,
+    is_big_little: bool,
+) -> Result<Backend, E>
+where
+    E: Clone,
+    Q: Fn() -> Result<(), E>,
+    M: Fn(&E),
+{
+    gba.select(match (request, frontend) {
+        // On big.LITTLE ARM SoCs (e.g. RK3588 Mali-G610 + 4x A76), multi-threaded A76 CPU
+        // GBA is >2.2x faster than GPU GBA and avoids Mali GBA power spikes; explicit
+        // `GbaRequest::Gpu` still forces the GPU lane.
+        (GbaRequest::Follow, Backend::Gpu) if is_big_little => BackendRequest::Cpu,
+        (GbaRequest::Follow, Backend::Gpu) => BackendRequest::Auto,
+        (GbaRequest::Follow, Backend::Cpu) | (GbaRequest::Cpu, _) => BackendRequest::Cpu,
+        (GbaRequest::Gpu, _) => BackendRequest::Gpu,
+    })
+}
+
 /// The GBA lane for a chosen frontend.
 fn gba_lane<E, Q, M>(
     gba: &Selector<E, Q, M>,
@@ -260,11 +286,12 @@ where
     Q: Fn() -> Result<(), E>,
     M: Fn(&E),
 {
-    gba.select(match (request, frontend) {
-        (GbaRequest::Follow, Backend::Gpu) => BackendRequest::Auto,
-        (GbaRequest::Follow, Backend::Cpu) | (GbaRequest::Cpu, _) => BackendRequest::Cpu,
-        (GbaRequest::Gpu, _) => BackendRequest::Gpu,
-    })
+    gba_lane_for_layout(
+        gba,
+        frontend,
+        request,
+        crate::sched::big_core_count().is_some(),
+    )
 }
 
 /// The GBA lane that follows a frontend chosen without [`select_backend`]
@@ -610,12 +637,30 @@ mod tests {
             auto.as_ref().ok().map(|b| b.frontend) == Some(Backend::Gpu),
             gpu_ok
         );
-        // A GPU frontend that passed keeps the GBA there too when its probe passes.
+        // A GPU frontend keeps GBA on GPU on symmetric hosts when its probe passes;
+        // big.LITTLE hosts default `Follow` to CPU GBA.
         if let Ok(backends) = auto {
-            assert_eq!(
-                backends.gba == Backend::Gpu,
-                backends.frontend == Backend::Gpu && super::probe_back_end().is_ok()
-            );
+            let expect_gpu_gba = backends.frontend == Backend::Gpu
+                && crate::sched::big_core_count().is_none()
+                && super::probe_back_end().is_ok();
+            assert_eq!(backends.gba == Backend::Gpu, expect_gpu_gba);
         }
+    }
+
+    #[test]
+    fn big_little_follow_defaults_gba_to_cpu_even_when_probe_passes() {
+        let gba = super::Selector::new(|| Ok::<(), ()>(()), |_| {});
+        assert_eq!(
+            super::gba_lane_for_layout(&gba, Backend::Gpu, GbaRequest::Follow, true),
+            Ok(Backend::Cpu)
+        );
+        assert_eq!(
+            super::gba_lane_for_layout(&gba, Backend::Gpu, GbaRequest::Gpu, true),
+            Ok(Backend::Gpu)
+        );
+        assert_eq!(
+            super::gba_lane_for_layout(&gba, Backend::Gpu, GbaRequest::Follow, false),
+            Ok(Backend::Gpu)
+        );
     }
 }

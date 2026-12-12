@@ -134,6 +134,22 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
     }
 
+    /// Reuse the already-packed lookahead buffer in O(1) when incoming views match it.
+    pub(crate) fn ready_lookahead_if_matches(
+        &self,
+        t_ns: i64,
+        views: &[crate::ImageView<'_>],
+        half: bool,
+    ) -> Option<PackedImages> {
+        if self.current.input == Some(FrameInput::Ready(t_ns))
+            && self.current.images.matches_views(views, half)
+        {
+            Some(self.current.images.clone_packed())
+        } else {
+            None
+        }
+    }
+
     fn submit_lookahead(next: &mut Option<GpuFrame<R>>, levels: usize, client: &ComputeClient<R>, launches: &submission::LaunchList) -> Result<(), FrontendError> {
         let Some(next) = next else {
             return Ok(());
@@ -287,6 +303,11 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         )?;
         self.submit_stereo()?;
         self.collect(timings, false)
+    }
+    fn stereo_ready(&self) -> bool {
+        self.one_wait
+            .as_ref()
+            .is_some_and(|state| matches!(state.phase, onewait::Phase::Ready(_)))
     }
     fn stereo(
         &mut self,

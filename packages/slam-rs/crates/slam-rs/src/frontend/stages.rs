@@ -63,6 +63,10 @@ pub trait FrameStages {
         timings: &mut FlowTimings,
     ) -> Result<(), FrontendError>;
 
+    fn stereo_ready(&self) -> bool {
+        false
+    }
+
     fn stereo(
         &mut self,
         phase: TrackPhase<'_>,

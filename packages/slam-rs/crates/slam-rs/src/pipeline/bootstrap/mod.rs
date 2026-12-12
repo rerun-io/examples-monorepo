@@ -670,7 +670,7 @@ impl<S: Scalar> Vio<S> {
         // far (the driver still holds the window, its report names no start):
         // an error here returns with the pipeline still bootstrapping, and the
         // next frameset solves again.
-        let pool = self.frontend.cpu_pool();
+        let pool = self.estimator_pool.clone();
         let count: usize = accepted.frames.len();
         let mut last: Option<estimator::FrameOutcome<S>> = None;
         for (index, frame) in accepted.frames.into_iter().enumerate() {

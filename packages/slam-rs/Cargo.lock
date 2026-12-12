@@ -3255,6 +3255,7 @@ version = "0.1.0"
 dependencies = [
  "kornia-algebra",
  "nalgebra",
+ "rayon",
  "thiserror",
 ]
 
@@ -6611,6 +6612,7 @@ dependencies = [
  "kornia-staging-imgproc",
  "kornia-staging-sensors",
  "kornia-staging-slam",
+ "libc",
  "log",
  "nalgebra",
  "proptest",

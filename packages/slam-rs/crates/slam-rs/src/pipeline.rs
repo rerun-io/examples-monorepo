@@ -51,8 +51,6 @@ pub struct Vio<S: Scalar = f32> {
     frontend_pending: Option<imu::Popped<f64>>,
     /// Most recent estimated state; absent until the estimator publishes one.
     latest_state: Option<types::PoseVelBiasState<f64>>,
-    /// The frontend's own accelerometer and gyroscope preintegration noise.
-    frontend_noise: kornia_staging_sensors::imu::ImuNoise<f64>,
     /// The static bias calibration, applied to the frontend's samples in `f32`
     /// and cast back to `f64`.
     calib_f32: calib::Calibration<f32>,
@@ -103,6 +101,10 @@ pub struct Vio<S: Scalar = f32> {
     image_slots: crate::estimator::ImageSlots,
     /// Where the global BA's PCG runs.
     gba_lane: Backend,
+    /// Shared CPU pool for estimator linearization and QR (multi-threaded even on the GPU lane).
+    estimator_pool: Option<frontend::parallel::WorkPool>,
+    /// Persistent single-thread pool that runs the estimator beside the frontend without per-frame OS spawns.
+    lag_worker: Option<rayon::ThreadPool>,
     /// What [`Self::with_backends`] was given, for [`Self::reset`].
     inputs: Box<VioInputs>,
 }
@@ -218,12 +220,40 @@ impl<S: Scalar> Vio<S> {
             calibration
         };
         let bootstrap = bootstrap::BootstrapPhase::for_config(&config, &calibration)?;
+        crate::sched::tune_worker_thread();
         let frontend: FrontendLane = build_frontend(&config, &calibration, options, backend)?;
+        let estimator_pool: Option<frontend::parallel::WorkPool> = match backend {
+            Backend::Cpu => frontend.cpu_pool(),
+            Backend::Gpu => {
+                let default_threads: usize = crate::sched::big_core_count().unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4))
+                });
+                let threads = options.threads.max(default_threads);
+                Some(
+                    frontend::parallel::WorkPool::new(threads)
+                        .map_err(|_| frontend::flow::FrontendError::ThreadPool { threads })?,
+                )
+            }
+        };
+        let lag_worker: Option<rayon::ThreadPool> = if config.port_frontend_lag
+            || config.port_keyframe_solve_deferred
+        {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name(|_| "slam-rs-estimator".to_owned())
+                    .start_handler(|_| crate::sched::tune_worker_thread())
+                    .build()
+                    .map_err(|error| VioError::EstimatorThread(error.to_string()))?,
+            )
+        } else {
+            None
+        };
         let rolling_shutter: Option<RollingShutter> = RollingShutter::for_calibration(&calibration)
             .map_err(frontend::flow::FrontendError::from)?;
         let calib_f32: calib::Calibration<f32> = calibration.cast();
-        let frontend_noise: kornia_staging_sensors::imu::ImuNoise<f64> =
-            crate::imu::noise_from_calibration(&calibration)?;
+        // Validate IMU noise parameters upfront so invalid calibrations fail in `with_backends`.
+        let _validated_noise = crate::imu::noise_from_calibration(&calibration)?;
         #[cfg(feature = "backend")]
         let query_cap: usize = config.backend_realtime_max_queued_queries.get();
         #[cfg(feature = "backend")]
@@ -251,7 +281,6 @@ impl<S: Scalar> Vio<S> {
             frontend_imu: std::collections::VecDeque::new(),
             frontend_pending: None,
             latest_state: None,
-            frontend_noise,
             calib_f32,
             frames: frontend::input::FrameStorage::new(backend == Backend::Gpu),
             next_frames: frontend::input::PackedImages::default(),
@@ -275,6 +304,8 @@ impl<S: Scalar> Vio<S> {
             #[cfg(feature = "backend")]
             image_slots: crate::estimator::ImageSlots::new(query_cap),
             gba_lane: backends.gba,
+            estimator_pool,
+            lag_worker,
             inputs,
         })
     }
@@ -311,8 +342,18 @@ impl<S: Scalar> Vio<S> {
             .iter()
             .map(|&[width, height]| {
                 let (width, height) = (width as usize, height as usize);
+                // High-contrast 8x8 checkerboard triggers FAST corners across every cell so
+                // pyramid, detector, temporal KLT, one-wait selection, and stereo KLT all compile.
                 let texture = (0..width * height)
-                    .map(|i| ((i % width) ^ (i / width)) as u8)
+                    .map(|i| {
+                        let x = i % width;
+                        let y = i / width;
+                        if (((x / 8) ^ (y / 8)) & 1) != 0 {
+                            220u8
+                        } else {
+                            30u8
+                        }
+                    })
                     .collect();
                 (width, height, texture)
             })
@@ -328,7 +369,9 @@ impl<S: Scalar> Vio<S> {
             .collect();
         let gravity: [f64; 3] = [0.0, 0.0, self.inputs.calibration.gravity_ms2];
         for frame in 1..=3 {
-            for sample in 0..10 {
+            // Push past `frame * FRAME_NS` so the closing IMU sample exists and tracking executes;
+            // sample 11 repeats the next frame's sample 1 and `push_imu` intentionally rejects it.
+            for sample in 1..=11 {
                 let _ = self.push_imu(
                     (frame - 1) * FRAME_NS + sample * FRAME_NS / 10,
                     [0.0; 3],
@@ -489,6 +532,15 @@ impl<S: Scalar> Vio<S> {
                 _ => return,
             }
         };
+        if let frontend::input::FrameStorage::Packed(packed) = frames
+            && let Some((bytes, frame_layout)) = packed.packed_u8_frames()
+        {
+            self.keyframe_images.insert(
+                t_ns,
+                crate::estimator::KeyframeImages::packed(bytes, frame_layout),
+            );
+            return;
+        }
         let Ok(images) = frames
             .view()
             .iter()
@@ -501,7 +553,7 @@ impl<S: Scalar> Vio<S> {
         };
         self.keyframe_images.insert(
             t_ns,
-            crate::estimator::KeyframeImages(std::sync::Arc::new(images)),
+            crate::estimator::KeyframeImages::dense(std::sync::Arc::new(images)),
         );
     }
 
@@ -571,7 +623,7 @@ impl<S: Scalar> Vio<S> {
     pub fn finish_deferred_keyframe(&mut self) -> Result<(), VioError> {
         if let Some(stats) = self
             .estimator
-            .finish_deferred_keyframe(self.frontend.cpu_pool().as_ref())?
+            .finish_deferred_keyframe(self.estimator_pool.as_ref())?
         {
             self.last_deferred = Some(Box::new(stats));
         }
@@ -733,7 +785,8 @@ impl<S: Scalar> Vio<S> {
             && let Some((next_t_ns, next_images)) = lookahead
         {
             let vio = &mut *prepared.vio;
-            vio.next_frames.fill(next_images, vio.half);
+            vio.next_frames
+                .fill_with_pool(next_images, vio.half, vio.estimator_pool.as_ref());
             vio.frontend
                 .queue_lookahead(next_t_ns, &mut vio.next_frames)?;
         }
@@ -840,7 +893,15 @@ impl<S: Scalar> Vio<S> {
             std::mem::swap(&mut self.frames, &mut spare);
             self.lagged_frames = Some((previous_t_ns, spare));
         }
-        self.frames.fill(images, self.half)?;
+        if let Some(packed) = self
+            .frontend
+            .ready_lookahead_if_matches(t_ns, images, self.half)
+        {
+            self.frames = frontend::input::FrameStorage::Packed(packed);
+        } else {
+            self.frames
+                .fill_with_pool(images, self.half, self.estimator_pool.as_ref())?;
+        }
         Ok(PreparedTrack {
             vio: self,
             t_ns,
@@ -895,7 +956,7 @@ impl<S: Scalar> Vio<S> {
             (
                 t_ns,
                 self.estimator
-                    .process_frame(observations, self.frontend.cpu_pool().as_ref())?,
+                    .process_frame(observations, self.estimator_pool.as_ref())?,
             )
         };
 
@@ -986,17 +1047,14 @@ impl<S: Scalar> Vio<S> {
                 &latest.bias_gyro,
                 &latest.bias_accel,
             );
-        // the same three-part loop the estimator's own
-        // preintegration runs, through `IntegratedImuMeasurement::accumulate_to`.
-        let noise: kornia_staging_sensors::imu::ImuNoise<f64> = self.frontend_noise;
+        // Kinematic-only preintegration: frontend prediction only reads `predict_state`.
         let pending: Option<imu::Popped<f64>> = self.frontend_pending.take();
-        self.frontend_pending = crate::imu::accumulate_to(
+        self.frontend_pending = crate::imu::accumulate_state_to(
             &mut pim,
             pending,
             || self.frontend_pop(),
             prev_t_ns,
             curr_t_ns,
-            &noise,
         )?;
         Ok(pim)
     }
