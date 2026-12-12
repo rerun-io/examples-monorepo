@@ -492,3 +492,14 @@ def test_a_tier_retries_failed_downloads_once_then_registers_what_converted_and_
         with pytest.raises(SystemExit, match="gone"):
             run(("gone",))
         assert steps == []
+
+
+def test_a_tier_of_a_dataset_that_lists_nothing_names_the_root_it_listed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Insta360 small, 2026-12-09, run without --root: the default root held no clip, and the tier failed with
+    "--sequences names no sequence", which no one had passed."""
+    from dataforge.datasets.insta360 import Insta360Config
+    from dataforge.tiers import pick
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    with pytest.raises(ValueError, match=rf"lists no segment \(raw root {tmp_path / 'empty'}; a local source takes --root\)"):
+        pick(Insta360Config(root=tmp_path / "empty"), "small")

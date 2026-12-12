@@ -161,7 +161,7 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
 
     Raises:
         ValueError: A selection besides a smaller tier, a dataset that cannot list its source asked for a smaller tier,
-            or an output root in another tier's folder.
+            a source that lists no segment, or an output root in another tier's folder.
         SystemExit: The estimated final output passes ``CONFIRM_GB`` without ``confirm``.
     """
     require_tier_root(tier, paths.output_root())
@@ -182,6 +182,8 @@ def pick(config: DataforgeDatasetConfig, tier: str, *, confirm: bool = False) ->
             raise ValueError(f"{config.command} cannot list its source before downloading, so it has only --tier smoke and full") from None
         print(f"{config.command}: cannot list its source; no size estimate for --tier full")
         return config, []
+    if not rows:
+        raise ValueError(f"{config.command}: its source lists no segment (raw root {dataset.raw_root}; a local source takes --root)")
     picked: list[RemoteSequence] = select(rows, tier, dataset.final_per_raw, config.smoke_segments, segments_per_row=dataset.segments_per_row, size=dataset.row_size)
     raw: int = sum(row.size_bytes or 0 for row in picked)  # full of a lazily sized source: unknown, so no estimate
     final: float = raw * dataset.final_per_raw
