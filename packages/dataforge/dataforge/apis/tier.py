@@ -450,7 +450,12 @@ def _rrd_properties(chunks: list[rrc.Chunk]) -> dict[str, object]:
 
 
 def gpu_layer_problem(
-    target: Path, *, recording_id: str, expected_props: dict[str, str] | None = None, base: Path | None = None
+    target: Path,
+    *,
+    recording_id: str,
+    expected_props: dict[str, str] | None = None,
+    expected_entities: tuple[str, ...] = (),
+    base: Path | None = None,
 ) -> str | None:
     """Return a reason ``target`` is not a complete current GPU layer for ``recording_id``, or None when valid."""
     if not target.is_file() or target.stat().st_size == 0:
@@ -474,13 +479,16 @@ def gpu_layer_problem(
                 return f"older layout: {'; '.join(stale)}"
         if not temporal:
             return "no temporal data"
+        if missing_ents := [ent for ent in expected_entities if ent not in temporal]:
+            return f"missing temporal entities {missing_ents}"
         if base is not None and base.is_file():
             base_props: dict[str, object] = _rrd_properties(
                 list(rrc.RrdReader(base).store().stream().filter(content=["/__properties/capture"]).to_chunks())
             )
             n_frames: object = base_props.get("capture:num_frames")
-            if isinstance(n_frames, int) and n_frames > 0 and min(temporal.values()) < n_frames:
-                return f"incomplete frames ({min(temporal.values())}, expected {n_frames})"
+            counts: list[int] = [temporal[e] for e in expected_entities] if expected_entities else list(temporal.values())
+            if isinstance(n_frames, int) and n_frames > 0 and min(counts) < n_frames:
+                return f"incomplete frames ({min(counts)}, expected {n_frames})"
     except (OSError, RuntimeError, ValueError) as error:
         return f"unreadable rrd ({error})"
     return None
@@ -501,7 +509,11 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
         problems: list[str] = []
         for layer in dataset.gpu_layers:
             if problem := gpu_layer_problem(
-                targets[layer], recording_id=identity.recording_id, expected_props=dataset.gpu_layer_properties.get(layer), base=base
+                targets[layer],
+                recording_id=identity.recording_id,
+                expected_props=dataset.gpu_layer_properties.get(layer),
+                expected_entities=dataset.gpu_layer_entities.get(layer, ()),
+                base=base,
             ):
                 problems.append(f"{layer} ({problem})")
         if problems:

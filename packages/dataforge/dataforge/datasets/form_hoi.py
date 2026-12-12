@@ -99,6 +99,9 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, fl.DEPTH_LAYER, fl.MASKS_LAYER, SOMA_LAYER, MHR_LAYER, fl.FLOOR_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {SOMA_LAYER: {"soma:lod": SOMA_LOD}}
+    gpu_layer_entities: ClassVar[dict[str, tuple[str, ...]]] = {
+        SOMA_LAYER: tuple(f"{schema.body_path(SOMA_LAYER)}/{sub}" for sub in ("mesh", "joints", "params"))
+    }
     gpu_reads_raw: ClassVar[bool] = True
     gpu_step: ClassVar[str] = "dataforge-form-hoi-body"
 

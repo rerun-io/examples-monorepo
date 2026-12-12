@@ -209,8 +209,14 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(incomplete frames \(1, expected 5\)\)"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Complete 5-frame GPU layer deletes the raw.
+    # Complete 5-frame GPU layer missing a required entity must keep the raw.
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_entities", {"gpu": ("/gpu/values", "/gpu/mesh")})
     write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=5)
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(missing temporal entities \['/gpu/mesh'\]\)"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+    # Complete 5-frame GPU layer with required entities deletes the raw.
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_entities", {"gpu": ("/gpu/values",)})
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
 

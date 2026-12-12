@@ -286,6 +286,8 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     gpu_reads_raw: ClassVar[bool] = False
     gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {}
     """Required ``<group>:<name>`` -> value properties proving a GPU layer is of the current layout."""
+    gpu_layer_entities: ClassVar[dict[str, tuple[str, ...]]] = {}
+    """Required temporal entity paths that must be present with full frame coverage in a GPU layer."""
     gpu_step: ClassVar[str] = "dataforge-soma-x"
 
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:

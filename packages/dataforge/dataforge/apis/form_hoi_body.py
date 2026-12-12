@@ -34,13 +34,18 @@ def main(config: Config) -> None:
     episodes = dataset.selected()
     assets: Path | None = None
     expected_props: dict[str, str] = {"soma:lod": config.soma_lod}
+    expected_entities: tuple[str, ...] = dataset.gpu_layer_entities.get(SOMA_LAYER, ())
     print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {dataset.config.root} -> {paths.output_root()}")
     for identity, source in episodes:
         targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
         target: Path = targets[SOMA_LAYER]
         if SOMA_LAYER not in pending:
             problem: str | None = gpu_layer_problem(
-                target, recording_id=identity.recording_id, expected_props=expected_props, base=targets[paths.BASE_LAYER]
+                target,
+                recording_id=identity.recording_id,
+                expected_props=expected_props,
+                expected_entities=expected_entities,
+                base=targets[paths.BASE_LAYER],
             )
             if problem is None:
                 print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
@@ -61,7 +66,14 @@ def main(config: Config) -> None:
             with dataset.layer_recording(identity, SOMA_LAYER, target, exclusive=True) as recording:
                 write_soma_layer(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
         except FileExistsError:
-            if (problem := gpu_layer_problem(target, recording_id=identity.recording_id, expected_props=expected_props, base=targets[paths.BASE_LAYER])) is not None:
+            problem = gpu_layer_problem(
+                target,
+                recording_id=identity.recording_id,
+                expected_props=expected_props,
+                expected_entities=expected_entities,
+                base=targets[paths.BASE_LAYER],
+            )
+            if problem is not None:
                 raise RuntimeError(f"{target}: concurrent write left invalid {SOMA_LAYER} ({problem})") from None
             print(f"  {identity.recording_id}: {SOMA_LAYER} published concurrently, skipped")
             continue
