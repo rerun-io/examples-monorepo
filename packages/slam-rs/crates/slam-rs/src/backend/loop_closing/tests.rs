@@ -245,7 +245,7 @@ fn map_config(max_keyframes: usize) -> MapConfig {
 /// The back end on `calib` with these map knobs and `config`'s loop closing.
 fn backend_on(calib: &Calibration<f64>, config: &VioConfig, map: MapConfig) -> MapBackend {
     let rig = crate::backend::BackendRig::new(calib).unwrap();
-    let mut backend = MapBackend::new(config, rig, crate::Backend::Cpu);
+    let mut backend = MapBackend::new(config, rig);
     backend.config = map;
     backend
 }
@@ -1174,7 +1174,10 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
                     .insert(kf, match_cameras(ours, &sets, matching));
             }
         }
-        backend.validate_readonly(&query, A, initial, &island).0.unwrap()
+        backend
+            .validate_readonly(&query, A, initial, &island)
+            .0
+            .unwrap()
     };
     let before = validate(&mut s.backend);
     let loops = s.backend.loops.as_mut().unwrap();

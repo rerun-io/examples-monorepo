@@ -17,7 +17,7 @@ import rerun as rr
 from simplecv.catalog_video_reader import DecodeRequest, select_decode_device
 from simplecv.rerun_log_utils import RerunTyroConfig
 
-from slam_rs import BackendRequest, GbaRequest, _core
+from slam_rs import BackendRequest, _core
 from slam_rs.catalog_feed import (
     DEFAULT_WINDOW_S,
     ROBOCAP_RIG,
@@ -97,9 +97,6 @@ class Config:
     gba: bool = True
     """With the map on: run the global BA on the map after loops and PGO (``Vio.finish_map``) and re-anchor the final
     trajectory on its keyframes, drawn under ``/world/runs/slam_rs/gba``. ``--no-gba`` re-anchors on the map as loops and PGO left it. The raw VIO is unchanged."""
-    ba_backend: GbaRequest = "follow"
-    """Where the global BA's PCG runs: ``follow`` takes the frontend's lane (the GPU when the back-end probe passes);
-    ``cpu`` or ``gpu`` choose it outright, for benches and A/B runs."""
     animate_base_rig: bool = False
     """On a segment without ground truth: also move the dataset's rig ``/world/rig_00`` with the final run, as the catalog
     layer does there, so views rooted at the rig follow it when this recording is viewed beside the base alone."""
@@ -181,8 +178,8 @@ def main(config: Config) -> None:
         # host with no driver, no device or no adapter — and the shim
         # (:func:`slam_rs.apis.run`) is what turns it into one sentence and a
         # non-zero exit rather than a traceback through the feed.
-        vio: _core.Vio = _core.Vio(calibration, vio_config, backend=config.backend, ba_backend=config.ba_backend)
-        print(f"frontend backend: {vio.backend}" + (f" ({_core.gpu_backend})" if vio.gpu else "") + f", GBA lane: {vio.gba_lane}")
+        vio: _core.Vio = _core.Vio(calibration, vio_config, backend=config.backend)
+        print(f"frontend backend: {vio.backend}" + (f" ({_core.gpu_backend})" if vio.gpu else ""))
         rr.send_blueprint(vio_blueprint(feed.camera_positions))
         recording: rr.RecordingStream | None = rr.get_global_data_recording()
         assert recording is not None, "RerunTyroConfig sets up the global recording"

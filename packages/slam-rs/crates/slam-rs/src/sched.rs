@@ -18,8 +18,7 @@ pub(crate) struct CoreLayout {
 
 /// Cached big.LITTLE hardware layout, or `None` on symmetric machines and non-Linux.
 ///
-/// Intentionally independent of `SLAM_RS_NO_PIN` so device-safety decisions (such as defaulting
-/// global BA to CPU on big.LITTLE Mali SoCs) cannot be accidentally disabled by a pinning opt-out.
+/// Independent of `SLAM_RS_NO_PIN`: pool sizes follow the hardware even with pinning opted out.
 pub(crate) fn detect_big_little() -> Option<&'static CoreLayout> {
     static LAYOUT: OnceLock<Option<CoreLayout>> = OnceLock::new();
     LAYOUT.get_or_init(detect_big_little_uncached).as_ref()

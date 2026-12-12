@@ -78,7 +78,6 @@ def test_finish_map_returns_typed_keyframes_and_the_gba_scalars(
     assert gba.termination in ("converged", "max_iterations", "lambda_overflow")
     assert gba.keyframes >= 1
     assert gba.threads == 2
-    assert gba.lane == "cpu"
     assert gba.use_double is False
     assert min(gba.build_s, gba.solve_s, gba.apply_s) >= 0.0
     assert 0.0 <= gba.gauge_tilt_deg < 1.0
@@ -112,17 +111,6 @@ def test_fisheye_rigs_build_with_the_back_end_on(rig: RigFactory, model: str, ex
     """Double sphere and EUCM project in the frontend and in the GBA (``CameraModelKind::to_f32``), so they build with the map on."""
     vio: _core.Vio = _core.Vio(_rig_of(rig, model, extra), _core.VioConfig().with_backend("offline"), backend="cpu")
     assert vio.camera_count == 2
-
-
-def test_ba_backend_is_parsed_and_a_cpu_frontend_never_probes_for_it(rig: RigFactory) -> None:
-    """``ba_backend`` takes ``follow``, ``cpu`` or ``gpu``; on a CPU frontend ``follow`` keeps the GBA on the CPU without the back-end probe."""
-    probes: int = _core.device_probes_run()
-    follow: _core.Vio = _core.Vio(rig(2), _core.VioConfig().with_backend("offline"), backend="cpu", ba_backend="follow")
-    _core.Vio(rig(2), _core.VioConfig().with_backend("offline"), backend="cpu", ba_backend="cpu")
-    assert _core.device_probes_run() == probes
-    assert (follow.backend, follow.gba_lane) == ("cpu", "cpu")
-    with pytest.raises(ValueError, match="expected follow, cpu or gpu"):
-        _core.Vio(rig(2), _core.VioConfig(), backend="cpu", ba_backend="auto")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("run_gba", [False, True])

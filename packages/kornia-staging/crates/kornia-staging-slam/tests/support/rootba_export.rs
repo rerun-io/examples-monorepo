@@ -1,7 +1,6 @@
 //! RootSLAM's exported GBA problems (rootba `bal` input) and rootba's logs,
-//! read at test time; shared by the CPU golden (`gba_rootba_export.rs`) and the
-//! device lane's band and speed lanes (`kornia-staging-gpu/tests/gba_lanes.rs`)
-//! and a consumer's driver golden, each through `#[path]`.
+//! read at test time; shared by the CPU golden (`gba_rootba_export.rs`) and a
+//! consumer's driver golden, each through `#[path]`.
 //! Assets: `<runs>/<SEQ>/map/{map,pose_graph}.json` and
 //! `output.<SEQ>.{balpgf,balpgd}.log` (default runs root in `runs_root`,
 //! override `GBA_EXPORT_RUNS`), and the RootSLAM Basalt calibrations (default

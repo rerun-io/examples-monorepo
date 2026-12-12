@@ -7,9 +7,7 @@ use slam_rs::config::VioConfig;
 use slam_rs::estimator::{FrameUpdateOutcome, StageTimings};
 use slam_rs::frontend::flow::FrontendOptions;
 use slam_rs::replay::{DriftStats, feed_imu_through, percentile};
-use slam_rs::{
-    Backend, BackendRequest, Backends, GbaRequest, ImageView, Vio, VioResult, select_backend,
-};
+use slam_rs::{Backend, BackendRequest, ImageView, Vio, VioResult, select_backend};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -193,7 +191,7 @@ struct ReplayCounters {
 pub(super) fn replay(
     input: ReplayInput,
     config_path: &Path,
-    (request, gba_request): (BackendRequest, GbaRequest),
+    request: BackendRequest,
     run_gba: bool,
     threads: usize,
     load_s: f64,
@@ -222,20 +220,15 @@ pub(super) fn replay(
     let framesets = clip.framesets;
     let frameset_bytes: usize = clip.resolution_wh.iter().map(|&(w, h)| w * h).sum();
 
-    let backends: Backends = select_backend(request, gba_request)
-        .map_err(|error| format!("--backend/--ba-backend gpu: {error}"))?;
-    let backend: Backend = backends.frontend;
-    eprintln!(
-        "slam-rs: frontend backend {}, GBA lane {}",
-        backend.name(),
-        backends.gba.name()
-    );
+    let backend: Backend =
+        select_backend(request).map_err(|error| format!("--backend gpu: {error}"))?;
+    eprintln!("slam-rs: frontend backend {}", backend.name());
     let options = FrontendOptions {
         threads,
         ..FrontendOptions::default()
     };
     let setup_started: Instant = Instant::now();
-    let mut vio: Vio<f32> = Vio::with_backends(config, calibration, options, backends)
+    let mut vio: Vio<f32> = Vio::with_backend(config, calibration, options, backend)
         .map_err(|error| format!("Vio: {error}"))?;
     if pacing.fps.is_some() && backend == Backend::Gpu {
         vio.warm_up()
@@ -389,7 +382,6 @@ pub(super) fn replay(
     let report = serde_json::json!({
         "segment_id": clip.segment_id,
         "lane": backend.name(),
-        "gba_lane": backends.gba.name(),
         "threads": threads,
         "framesets": framesets,
         "processed_frames": processed_frames,
@@ -483,7 +475,7 @@ fn write_outputs(
     let gba = match (map.as_ref().and_then(|map| map.gba.as_ref()), gba_failure) {
         (_, Some(reason)) => serde_json::json!({"failed": reason}),
         (Some(gba), None) => {
-            serde_json::json!({"lane": gba.lane.name(), "keyframes": gba.counts.keyframes,
+            serde_json::json!({"keyframes": gba.counts.keyframes,
                                                 "attempts": gba.report.iterations.len(), "build_s": gba.build_s,
                                                 "solve_s": gba.solve_s, "apply_s": gba.apply_s})
         }
