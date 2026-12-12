@@ -66,8 +66,9 @@ class FormHoiConfig(DataforgeDatasetConfig):
 class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     """Four static RGB-D views around one person and one object, with object poses and SOMA / MHR bodies."""
 
-    final_per_raw = 0.10
-    """Placeholder until the smoke run measures it (RGB remux + object layers)."""
+    final_per_raw = 0.32
+    """Smoke tier, December 2026: 1.716 GB of tars -> 0.555 GB over base, object_pose, object_mesh, depth, masks, soma and mhr
+    (mhr 0.277 GB, half of it: 224 KB a frame of posed vertices)."""
 
     download_selects = True
     """``download()`` fetches only the selected sequences' tars."""
