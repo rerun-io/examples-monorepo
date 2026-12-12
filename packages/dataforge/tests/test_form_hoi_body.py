@@ -1,0 +1,259 @@
+"""FORM-HOI's ``soma`` and ``mhr`` layers: parameter records, frame convention, layer contents, alignment metrics."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pytest
+import rerun as rr
+import torch
+from conftest import column_rows, read_back, recording_properties
+
+if TYPE_CHECKING:
+    from dataforge.datasets.form_hoi_body import BodyTrack
+
+PROBE: Path = Path(os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01"))
+"""An extracted FORM-HOI episode for the integration test."""
+
+
+def soma_npz(path: Path, frames: int, **overrides: object) -> Path:
+    """A ``soma_params.npz`` in the release layout, with ``overrides`` replacing fields."""
+    values: dict[str, object] = {
+        "poses": np.zeros((frames, 77, 3), dtype=np.float32),
+        "transl": np.zeros((frames, 3), dtype=np.float32),
+        "joint_names": np.array([f"J{index}" for index in range(77)]),
+        "identity_model_type": np.array("mhr"),
+        "identity_coeffs": np.ones((frames, 45), dtype=np.float32),
+        "keep_root": np.array(False),
+        "absolute_pose": np.array(False),
+        "rotation_repr": np.array("rotvec"),
+        "unit": np.array("meters"),
+        "scale_params": np.ones((frames, 68), dtype=np.float32),
+        "joint_orient": np.zeros((78, 3, 3), dtype=np.float32),
+    } | overrides
+    np.savez(path, **values)
+    return path
+
+
+def mhr_pt(path: Path, frames: int, *, keypoint_frames: int | None = None) -> Path:
+    """A ``mhr_params_mv.pt`` in the release layout."""
+    shapes: dict[str, tuple[int, ...]] = {
+        "global_rot": (frames, 3),
+        "body_pose_params": (frames, 133),
+        "hand_pose_params": (frames, 108),
+        "scale_params": (frames, 28),
+        "shape_params": (frames, 45),
+        "pred_cam_t": (frames, 3),
+        "pred_keypoints_3d": (keypoint_frames or frames, 70, 3),
+        "pred_joint_coords": (frames, 127, 3),
+        "mhr_model_params": (frames, 204),
+    }
+    torch.save({name: torch.zeros(shape) for name, shape in shapes.items()}, path)
+    return path
+
+
+def test_world_from_model_flips_y_and_z_and_takes_centimetres() -> None:
+    """Catches a wrong axis convention (the bodies would stand upside down behind camera 0) and MHR's cm read as metres."""
+    from dataforge.datasets.form_hoi_body import MHR_UNITS_PER_M, world_from_model
+
+    model: np.ndarray = np.array([[10.0, 20.0, 300.0]], dtype=np.float32)
+    assert world_from_model(model, MHR_UNITS_PER_M)[0].tolist() == pytest.approx([0.1, -0.2, -3.0])
+    assert world_from_model(model, 1.0).dtype == np.float32
+
+
+def test_soma_params_take_the_one_identity_and_keep_the_pose_rows(tmp_path: Path) -> None:
+    """Catches identity rows kept per frame (or averaged) and a dtype drift from the release's float32."""
+    from dataforge.datasets.form_hoi_body import read_soma_params
+
+    params = read_soma_params(soma_npz(tmp_path / "soma_params.npz", 4))
+    assert params.identity_coeffs.shape == (45,) and params.scale_params.shape == (68,)
+    assert params.poses.shape == (4, 77, 3) and params.poses.dtype == np.float32
+    assert params.joint_names[:2] == ("J0", "J1")
+
+
+def test_soma_params_refuse_a_varying_identity(tmp_path: Path) -> None:
+    """Catches a release whose identity changes per frame being silently posed with frame 0's body."""
+    from dataforge.datasets.form_hoi_body import read_soma_params
+
+    varying: np.ndarray = np.ones((3, 45), dtype=np.float32)
+    varying[2, 0] = 2.0
+    with pytest.raises(ValueError, match="identity_coeffs varies"):
+        read_soma_params(soma_npz(tmp_path / "soma_params.npz", 3, identity_coeffs=varying))
+
+
+@pytest.mark.parametrize(("field", "value"), [("absolute_pose", np.array(True)), ("unit", np.array("centimeters")), ("rotation_repr", np.array("quat"))])
+def test_soma_params_refuse_another_layout(tmp_path: Path, field: str, value: np.ndarray) -> None:
+    """Catches a parameter layout the forward does not implement (absolute rotations, cm, quaternions) passing unnoticed."""
+    from dataforge.datasets.form_hoi_body import read_soma_params
+
+    with pytest.raises(ValueError, match="layout"):
+        read_soma_params(soma_npz(tmp_path / "soma_params.npz", 2, **{field: value}))
+
+
+def test_mhr_params_map_the_release_fields(tmp_path: Path) -> None:
+    """Catches a wrong field mapping (e.g. keypoints read from pred_joint_coords, 127 joints) and identity kept per frame."""
+    from dataforge.datasets.form_hoi_body import read_mhr_params
+
+    params = read_mhr_params(mhr_pt(tmp_path / "mhr_params_mv.pt", 5))
+    assert params.keypoints.shape == (5, 70, 3) and params.model_params.shape == (5, 204) and params.shape_params.shape == (45,)
+
+
+def test_mhr_params_refuse_a_row_count_mismatch(tmp_path: Path) -> None:
+    """Catches an off-by-one frame count between the release's per-frame arrays."""
+    from dataforge.datasets.form_hoi_body import read_mhr_params
+
+    with pytest.raises(ValueError, match="frame count"):
+        read_mhr_params(mhr_pt(tmp_path / "mhr_params_mv.pt", 5, keypoint_frames=4))
+
+
+def tetra_track(frames: int) -> BodyTrack:
+    """A tetrahedron body moving along x, two joints."""
+    from dataforge.datasets.form_hoi_body import BodyTrack
+
+    base: np.ndarray = np.array([[0, 0, 3], [0.1, 0, 3], [0, 0.1, 3], [0, 0, 3.1]], dtype=np.float32)
+    vertices: np.ndarray = np.stack([base + np.array([0.01 * i, 0, 0], dtype=np.float32) for i in range(frames)])
+    return BodyTrack(
+        model="mhr",
+        lod="lod1",
+        faces=np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], dtype=np.uint32),
+        vertices=vertices,
+        joints=vertices[:, :2].copy(),
+        joint_names=("a", "b"),
+        links=((0, 1),),
+        static_params={"shape_params": np.ones(45, dtype=np.float32)},
+        temporal_params={"model_params": np.zeros((frames, 204), dtype=np.float32)},
+        encoding="test",
+    )
+
+
+def test_layer_keeps_every_frame_and_clears_invalid_ones(tmp_path: Path) -> None:
+    """Catches frames dropped or shifted by one (rows must stay on their own frame index) and invalid poses still drawn."""
+    from dataforge import schema
+    from dataforge.datasets.form_hoi_body import joints_path, log_body, mesh_path
+
+    frames: int = 5
+    valid: np.ndarray = np.array([True, True, False, True, True])
+    target: Path = tmp_path / "mhr.rrd"
+    with rr.RecordingStream("test", recording_id="r") as recording:
+        recording.save(target)
+        log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64), valid=valid)
+    store = read_back(target)
+    positions = column_rows(store, f"{mesh_path('mhr')}:Mesh3D:vertex_positions")
+    drawn: dict[int, list[list[float]]] = {
+        row[schema.TIMELINE].value: row[f"{mesh_path('mhr')}:Mesh3D:vertex_positions"] for row in positions.to_pylist()
+    }
+    assert [time for time, vertices in drawn.items() if vertices] == [0, 33_333_333, 99_999_999, 133_333_332]
+    assert drawn[66_666_666] == []  # the Clear hides the invalid frame's mesh
+    assert [drawn[time][0][0] for time in (0, 33_333_333, 99_999_999, 133_333_332)] == pytest.approx([0.0, 0.01, 0.03, 0.04])
+    joints = column_rows(store, f"{joints_path('mhr')}:Points3D:positions")
+    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist() if row] == [2, 2, 2, 2]
+
+
+def test_layer_property_round_trip(tmp_path: Path) -> None:
+    """Catches the alignment numbers missing from the layer properties (they must not go to a JSON file)."""
+    target: Path = tmp_path / "soma.rrd"
+    with rr.RecordingStream("test", recording_id="r") as recording:
+        recording.save(target)
+        recording.send_property("soma", rr.AnyValues(soma_mhr_surface_mm_median=3.3))
+    assert recording_properties(read_back(target), "soma")["soma_mhr_surface_mm_median"] == pytest.approx(3.3)
+
+
+def test_joint_pairs_name_real_joints() -> None:
+    """Catches a renamed joint in either skeleton breaking the SOMA-MHR joint table."""
+    from simplecv.data.skeleton.mhr70 import MHR70_NAMES
+
+    from dataforge.form_hoi_alignment import JOINT_PAIRS
+
+    soma_names: set[str] = {f"{side}{part}" for side in ("Left", "Right") for part in ("Arm", "ForeArm", "Hand", "Leg", "Shin", "Foot")}
+    soma_names |= {f"{side}Hand{finger}End" for side in ("Left", "Right") for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky")}
+    for soma, mhr in JOINT_PAIRS:
+        assert soma in soma_names and mhr in MHR70_NAMES
+
+
+def test_silhouette_fills_overlapping_triangles() -> None:
+    """Catches holes where triangles overlap (one fillPoly over every triangle uses an even-odd fill: 18 % of a body lost)."""
+    from dataforge.form_hoi_alignment import silhouette
+
+    vertices: np.ndarray = np.array([[-0.5, -0.5, 2], [0.5, -0.5, 2], [0, 0.5, 2], [0, -0.5, 2], [0.5, 0.5, 2], [-0.5, 0.5, 2]], dtype=np.float32)
+    faces: np.ndarray = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.uint32)
+    intrinsics: np.ndarray = np.array([[100.0, 0, 50], [0, 100.0, 50], [0, 0, 1]])
+    filled = silhouette(vertices, faces, intrinsics, np.eye(4), (100, 100))
+    assert filled[50, 50] and filled[45, 50]  # inside both triangles
+
+
+def test_mask_agreement_identical_and_shifted() -> None:
+    """Catches IoU or boundary distance measured on the wrong pixels (identical masks must give IoU 1 and 0 px)."""
+    from dataforge.form_hoi_alignment import mask_agreement
+
+    mask: np.ndarray = np.zeros((40, 40), dtype=bool)
+    mask[10:30, 10:30] = True
+    same = mask_agreement(mask, mask)
+    assert same.iou == 1.0 and same.boundary_px == 0.0
+    shifted: np.ndarray = np.roll(mask, 2, axis=1)
+    moved = mask_agreement(shifted, mask)
+    assert moved.iou == pytest.approx(360 / 440) and 0.5 < moved.boundary_px <= 2.0
+
+
+def test_depth_decode_is_inverse_and_code_zero_is_missing() -> None:
+    """Catches depth codes read as millimetres (they are inverse depth) and code 0 decoded as a real distance."""
+    from dataforge.form_hoi_alignment import decode_depth_m
+
+    depth = decode_depth_m(np.array([[0, 32768, 13107]], dtype=np.uint16))
+    assert np.isnan(depth[0, 0])
+    assert depth[0, 1:].tolist() == pytest.approx([65535 / 32768 - 1, 65535 / 13107 - 1])
+
+
+def test_depth_points_back_project_with_half_res_intrinsics() -> None:
+    """Catches a depth pixel back-projected with the colour intrinsics or with x and y swapped."""
+    from dataforge.form_hoi_alignment import depth_points_world
+
+    depth: np.ndarray = np.full((4, 6), 2.0, dtype=np.float32)
+    mask: np.ndarray = np.zeros((4, 6), dtype=bool)
+    mask[1, 5] = True
+    intrinsics: np.ndarray = np.array([[10.0, 0, 3], [0, 20.0, 2], [0, 0, 1]])
+    points = depth_points_world(depth, mask, intrinsics, np.eye(4))
+    assert points.shape == (1, 3) and points[0].tolist() == pytest.approx([0.4, -0.1, 2.0])
+
+
+def test_signed_depth_residual_sign() -> None:
+    """Catches the residual's sign flipped (depth behind the body must be positive), which would hide a decode bias."""
+    from dataforge.form_hoi_alignment import signed_depth_residual_mm
+
+    vertices: np.ndarray = np.array([[-1, -1, 2], [1, -1, 2], [0, 1, 2]], dtype=np.float32)
+    faces: np.ndarray = np.array([[0, 1, 2]], dtype=np.uint32)
+    points: np.ndarray = np.array([[0, -0.4, 2.05], [0, -0.4, 1.9]], dtype=np.float32)
+    residual = signed_depth_residual_mm(vertices, faces, points, np.zeros(3))
+    assert residual[0] > 0 > residual[1]
+
+
+@pytest.mark.integration
+def test_probe_episode_layers_match_the_shipped_mhr_mesh(tmp_path: Path) -> None:
+    """Catches a wrong MHR frame convention or unit end to end: our lod1 forward must reproduce ``mhr_mesh_mv.pt``, and
+    SOMA must sit on MHR (median surface distance under 10 mm)."""
+    pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
+    if not (PROBE / "mhr_mesh_mv.pt").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+    from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
+
+    from dataforge.datasets.form_hoi_body import read_mhr_params, read_soma_params
+    from dataforge.form_hoi_alignment import surface_distance_mm
+    from dataforge.form_hoi_forward import SOMA_X_FILES, mhr_track, soma_track
+    from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
+
+    try:
+        assets = Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True))
+    except LocalEntryNotFoundError:
+        pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
+    mhr = mhr_track(read_mhr_params(PROBE / "mhr_params_mv.pt"), assets=assets, lod="lod1", device="cuda", joint_names=MHR70_NAMES, links=MHR70_LINKS)
+    shipped = torch.load(PROBE / "mhr_mesh_mv.pt", map_location="cpu", weights_only=True)
+    assert np.abs(mhr.vertices - shipped["pred_vertices"].numpy()).max() < 1e-4
+    assert np.array_equal(mhr.faces, shipped["faces"].numpy())
+    soma = soma_track(read_soma_params(PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
+    assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
