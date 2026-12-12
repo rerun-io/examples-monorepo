@@ -288,6 +288,11 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     """True when the GPU step reads the raw rather than the converted layers: convert then keeps every raw file, and
     ``dataforge-tier`` deletes them once the GPU step has run."""
 
+    gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {}
+    """Per GPU layer, the recording properties (``<group>:<name>`` -> value) that its current layout writes. ``dataforge-tier``
+    deletes the raw only after a GPU layer of that layout: a file of an older layout (a version left from before a layout
+    change) does not prove the step ran."""
+
     gpu_step: ClassVar[str] = "dataforge-soma-x"
     """Name of the GPU step (its pixi task), for messages and the tier's step timing."""
 
@@ -356,6 +361,12 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
         if row.size_bytes is None:
             raise ValueError(f"{type(self).__name__} listed {row.key} without a size and fetches none")
         return row.size_bytes
+
+    def raw_present(self, row: RemoteSequence) -> bool:
+        """Whether ``row``'s raw is already on disk: every one of its ``files`` exists under ``raw_root``. A row without
+        ``files`` (several sequences in one archive) counts as absent. FORM-HOI's ``files`` is the episode directory, which
+        ``download`` moves into place only once its tar is fully extracted."""
+        return bool(row.files) and all((self.raw_root / name).exists() for name in row.files)
 
     @abstractmethod
     def discover(self) -> list[tuple[SequenceIdentity, SourceT]]:

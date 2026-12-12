@@ -151,6 +151,51 @@ def test_a_gpu_step_that_wrote_nothing_leaves_the_raw_and_fails_the_tier(tmp_pat
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
 
 
+def test_a_dropped_gpu_layer_keeps_the_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the cleanup taking a layer whose newest version is a ``DROPPED`` tombstone (a rebuild that no longer has it)
+    for a written GPU layer, through the older ``.rrd`` beneath it, and deleting the raw that layer needs."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s0")
+    paths.drop_layer(tmp_path / "out" / "gpu" / "robocap__s0.rrd", stamp="20991231-000000-000000")
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(no file\)"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+
+
+def write_gpu_layer_with_lod(tmp_path: Path, sequence: str, lod: str) -> None:
+    """A real ``gpu`` layer rrd whose properties say its level of detail (``gpu:lod``), as the ``soma`` layer's do."""
+    target: Path = tmp_path / "out" / "gpu" / f"robocap__{sequence}.rrd"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with rr.RecordingStream("test", recording_id=sequence) as recording:
+        recording.save(target)
+        recording.send_property("gpu", rr.AnyValues(lod=lod))
+
+
+def test_a_gpu_layer_of_an_older_layout_keeps_the_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches W9 P2-1: any existing version of a GPU layer counted as written, so a ``soma`` layer left at ``low`` from before
+    the ``xlo`` layout let the cleanup delete the raw the new layer still needs. A layer of the current layout lets it go."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_properties", {"gpu": {"gpu:lod": "xlo"}})
+    write_gpu_layer_with_lod(tmp_path, "s0", "low")
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(older layout: gpu:lod 'low', expected 'xlo'\)"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+    write_gpu_layer_with_lod(tmp_path, "s0", "xlo")
+    remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
+
+
+def test_form_hoi_takes_only_an_xlo_soma_layer_as_written() -> None:
+    """Catches the FORM-HOI cleanup accepting a ``soma`` layer of any level of detail (W9 P2-1)."""
+    from dataforge.datasets.form_hoi import FormHoiDataset
+
+    assert FormHoiDataset.gpu_layer_properties == {"soma": {"soma:lod": "xlo"}}
+
+
 def test_the_cleanup_deletes_the_segments_with_their_gpu_layer_and_keeps_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches one segment without its GPU layer making the cleanup keep (or delete) every segment's raw."""
     from dataforge.apis.tier import remove_converted_raw
@@ -235,11 +280,44 @@ def test_a_tier_that_holds_the_raw_for_its_gpu_step_says_so_and_refuses_a_select
     from dataforge.datasets.form_hoi import FormHoiConfig
 
     usage = namedtuple("usage", "total used free")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     dataset = FormHoiConfig(root=tmp_path / "raw").setup()
     rows = [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")]
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 800 * 10**9))
     tier_api.hold_raw_for_gpu_step(dataset, rows)
-    assert "holds the raw of all 2 row(s) (600.0 GB listed) until that step has run" in capsys.readouterr().out
+    assert "holds the raw of all 2 row(s) until that step has run" in capsys.readouterr().out
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 600 * 10**9))
     with pytest.raises(SystemExit, match="does not fit"):
         tier_api.hold_raw_for_gpu_step(dataset, rows)
+
+
+def form_hoi_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, free_gb: int, extracted: tuple[str, ...], output_shares_disk: bool) -> None:
+    """``hold_raw_for_gpu_step`` on FORM-HOI rows ``a`` and ``b`` of 300 GB each, with ``extracted`` already under the raw root."""
+    from collections import namedtuple
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.base import RemoteSequence
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    usage = namedtuple("usage", "total used free")
+    dataset = FormHoiConfig(root=tmp_path / "raw").setup()
+    for key in extracted:
+        (tmp_path / "raw" / key).mkdir(parents=True)
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, free_gb * 10**9))
+    monkeypatch.setattr(tier_api, "same_device", lambda path, other: output_shares_disk)
+    tier_api.hold_raw_for_gpu_step(dataset, [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")])
+
+
+def test_a_rerun_after_a_failed_gpu_step_counts_only_the_raw_still_to_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches W9 P1-1: the rerun of a tier whose body step failed was refused, because the check counted the raw it had kept
+    on disk (``a``, already extracted) against a free space that this raw had already shrunk. 400 GB free holds ``b`` and
+    its output (336 GB) above the 100 GB floor, not both rows (672 GB)."""
+    form_hoi_hold(tmp_path, monkeypatch, free_gb=450, extracted=("a",), output_shares_disk=True)
+
+
+def test_the_raw_check_counts_the_output_on_the_same_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches W9 P1-1: the check ignored the converted tree on the raw disk (``final_per_raw`` 0.12 of the raw): 600 GB of
+    raw fits 650 GB above the floor, raw plus output (672 GB) does not; on another disk the output does not count."""
+    with pytest.raises(SystemExit, match="does not fit"):
+        form_hoi_hold(tmp_path, monkeypatch, free_gb=750, extracted=(), output_shares_disk=True)
+    form_hoi_hold(tmp_path / "other", monkeypatch, free_gb=750, extracted=(), output_shares_disk=False)

@@ -18,6 +18,7 @@ from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, Re
 from dataforge.datasets.form_hoi_body import (
     MHR_LAYER,
     SOMA_LAYER,
+    SOMA_LOD,
     BodyModel,
     MhrParams,
     read_mhr_params,
@@ -98,6 +99,9 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER, MASKS_LAYER, SOMA_LAYER, MHR_LAYER, FLOOR_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     """Written by ``dataforge-form-hoi-body`` (the SOMA forward, CUDA environment ``dataforge-soma-x``)."""
+
+    gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {SOMA_LAYER: {"soma:lod": SOMA_LOD}}
+    """A ``soma`` layer at another level of detail (``low``, before 2026-12-12) is of an older layout."""
 
     gpu_reads_raw: ClassVar[bool] = True
     """The SOMA forward reads ``soma_params.npz`` from the raw episode."""
