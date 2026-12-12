@@ -3452,12 +3452,12 @@ env = { OMP_NUM_THREADS = "2", MKL_NUM_THREADS = "2" }
 [feature.dataforge-soma-x.tasks.dataforge-form-hoi-body]
 cmd = "python tools/apps/form_hoi_body.py"
 cwd = "packages/dataforge"
-description = "Write the soma layer (SOMA forward) of FORM-HOI episodes from their extracted raw (--sequences ...)"
+description = "Write the soma layer (SOMA forward at xlo: mesh, joints, parameters) of FORM-HOI episodes from their extracted raw (--sequences ...)"
 
 [feature.dataforge-soma-x.tasks.dataforge-form-hoi-check]
 cmd = "python tools/apps/form_hoi_check.py"
 cwd = "packages/dataforge"
-description = "Measure FORM-HOI body alignment (SOMA vs MHR, masks, depth) on episodes from their extracted raw (--sequences ...)"
+description = "Measure FORM-HOI body alignment (SOMA vs the raw mhr_mesh_mv.pt, masks, depth; writes nothing) on episodes from their extracted raw (--sequences ...)"
 
 [feature.dataforge-soma-x.tasks.dataforge-soma-x-bench]
 cmd = "python tools/apps/soma_x_bench.py"
