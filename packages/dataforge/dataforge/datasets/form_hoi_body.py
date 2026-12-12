@@ -207,7 +207,7 @@ class BodyTrack:
 
     model: BodyModel
     """Which release."""
-    lod: str
+    lod: SomaLod | MhrLod
     """Level of detail of ``vertices``."""
     faces: UInt32[ndarray, "f 3"]
     """Triangles of the logged mesh."""
@@ -273,21 +273,6 @@ def write_body_layer(recording: rr.RecordingStream, track: BodyTrack, *, times_n
     recording.send_property(track.model, rr.AnyValues(**body_fields(track)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
-def mesh_path(model: BodyModel) -> str:
-    """The posed mesh."""
-    return f"{schema.body_path(model)}/mesh"
-
-
-def joints_path(model: BodyModel) -> str:
-    """The joints; the annotation context sits on ``schema.body_path(model)``."""
-    return f"{schema.body_path(model)}/joints"
-
-
-def params_path(model: BodyModel) -> str:
-    """The parameters that generate the mesh, as shipped."""
-    return f"{schema.body_path(model)}/params"
-
-
 def log_body(
     recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]
 ) -> None:
@@ -295,7 +280,10 @@ def log_body(
     if not len(times_ns) == len(frame_indices) == len(track.vertices):
         raise ValueError(f"{len(times_ns)} times and {len(frame_indices)} frame indices for {len(track.vertices)} rows")
     model: BodyModel = track.model
-    meshes.log_mesh_topology(recording, mesh_path(model), topology=track.faces, albedo_factor=MESH_ALBEDO[model])
+    mesh_path: str = f"{schema.body_path(model)}/mesh"
+    joints_path: str = f"{schema.body_path(model)}/joints"  # the annotation context sits on the body root
+    params_path: str = f"{schema.body_path(model)}/params"  # what generates the mesh, as shipped
+    meshes.log_mesh_topology(recording, mesh_path, topology=track.faces, albedo_factor=MESH_ALBEDO[model])
     rr.log(
         schema.body_path(model),
         rr.AnnotationContext(
@@ -311,7 +299,7 @@ def log_body(
         recording=recording,
     )
     rr.log(
-        joints_path(model),
+        joints_path,
         rr.Points3D.from_fields(
             class_ids=JOINT_CLASS,
             keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
@@ -323,7 +311,7 @@ def log_body(
         recording=recording,
     )
     rr.log(
-        params_path(model),
+        params_path,
         rr.AnyValues(
             model=model,
             lod=track.lod,
@@ -341,7 +329,7 @@ def log_body(
         rows: slice = slice(start, start + MESH_ROWS)
         meshes.log_mesh_frames(
             recording,
-            mesh_path(model),
+            mesh_path,
             times_ns=times_ns[rows],
             frame_indices=frame_indices[rows],
             vertices=track.vertices[rows],
@@ -350,13 +338,13 @@ def log_body(
     indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
     joint_count: int = len(track.joint_names)
     rr.send_columns(
-        joints_path(model),
+        joints_path,
         indexes=indexes,
         columns=rr.Points3D.columns(positions=track.joints.reshape(-1, 3)).partition([joint_count] * len(times_ns)),
         recording=recording,
     )
     rr.send_columns(
-        params_path(model),
+        params_path,
         indexes=indexes,
         columns=rr.AnyValues.columns(**{name: fixed_rows(values) for name, values in track.temporal_params.items()}),
         recording=recording,

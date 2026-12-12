@@ -157,7 +157,7 @@ def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
     """Catches the body hidden by the object's ``pose_valid`` mask (an object-tracker failure is not a missing body:
     the release ships a valid body row on those frames), and frames dropped or shifted by one."""
     from dataforge import schema
-    from dataforge.datasets.form_hoi_body import joints_path, log_body, mesh_path
+    from dataforge.datasets.form_hoi_body import log_body
 
     frames: int = 5
     target: Path = tmp_path / "mhr.rrd"
@@ -165,18 +165,18 @@ def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
         recording.save(target)
         log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64))
     store = read_back(target)
-    positions = column_rows(store, f"{mesh_path('mhr')}:Mesh3D:vertex_positions")
+    positions = column_rows(store, f"{schema.body_path('mhr')}/mesh:Mesh3D:vertex_positions")
     drawn: dict[int, list[list[float]]] = {
-        row[schema.TIMELINE].value: row[f"{mesh_path('mhr')}:Mesh3D:vertex_positions"] for row in positions.to_pylist()
+        row[schema.TIMELINE].value: row[f"{schema.body_path('mhr')}/mesh:Mesh3D:vertex_positions"] for row in positions.to_pylist()
     }
     times: list[int] = [0, 33_333_333, 66_666_666, 99_999_999, 133_333_332]
     assert [time for time, vertices in drawn.items() if vertices] == times
     assert [drawn[time][0][0] for time in times] == pytest.approx([0.0, 0.01, 0.02, 0.03, 0.04])
     table = store.reader(index=schema.TIMELINE).to_arrow_table()
-    clear: str = f"{mesh_path('mhr')}:Clear:is_recursive"
+    clear: str = f"{schema.body_path('mhr')}/mesh:Clear:is_recursive"
     assert clear not in table.column_names or table.column(clear).null_count == len(table)  # no frame cleared
-    joints = column_rows(store, f"{joints_path('mhr')}:Points3D:positions")
-    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist()] == [2] * frames
+    joints = column_rows(store, f"{schema.body_path('mhr')}/joints:Points3D:positions")
+    assert [len(row) for row in joints.column(f"{schema.body_path('mhr')}/joints:Points3D:positions").to_pylist()] == [2] * frames
 
 
 def test_layer_property_round_trip(tmp_path: Path) -> None:
