@@ -36,8 +36,8 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
   the object id alone is only inside the tar). Smoke pins `2026-04-07_13-27-49_big_fish_hook_rotate_01` (smallest tar,
   163 frames, no failure segments) and `2026-02-20_17-04-41_blue_trash_can_drag_003` (1,071 frames, 4 failure
   segments, a February session).
-- `dataforge-convert` deletes an episode's extracted files after convert unless `--keep-raw`. The body layers
-  (`dataforge-form-hoi-body`) read the raw too, so a run that writes them keeps the raw until they are written.
+- `dataforge-convert` deletes an episode's extracted files after convert unless `--keep-raw`. The `soma` layer
+  (`dataforge-form-hoi-body`) reads the raw too, so a run that writes it keeps the raw until it is written.
 
 ## Raw inventory
 
@@ -57,8 +57,8 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
 | ✅ | `failure_segments.json` | intervals | `base` | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/quality/failure` (1.0 inside an interval); the intervals beside it ⚠️ untyped |
 | ✅ | `hoi_metadata.yaml` | static | `base` | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | recording properties `episode` and `capture` |
 | ✅ | `soma_params.npz` | 30 Hz | `soma` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D`, `Points3D` | `/world/gt/body/soma/{mesh,joints,params}` (SOMA-X forward) |
-| ✅ | `mhr_params_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D`, `Points3D` | `/world/gt/body/mhr/{mesh,joints,params}` (MHR forward) |
-| ❌ | `mhr_mesh_mv.pt` | 30 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Mesh3D`* | the MHR forward reproduces it to 0.002 mm; used as the check |
+| ✅ | `mhr_params_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` | `/world/gt/body/mhr/{joints,params}` (the shipped keypoints and parameters) |
+| ✅ | `mhr_mesh_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/body/mhr/mesh` (as shipped; the MHR forward of `mhr_params_mv.pt` reproduces it to 0.002 mm, an integration test) |
 | ❌ | `interaction_trim.json` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | trim decision; the release is already trimmed |
 | ❌ | `tiled_hoi_overlay.mp4` | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | upstream render of the four views |
 | ❌ | `metrics/**` and `revalidation/**`: `accuracy/check_accuracy.json`, `chamfer/{human,object}.json`, `silhouette/{human,object}.json`, `object_mask/check_object_mask.json` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | upstream QA outputs; their result is `failure_segments.json` |
@@ -95,19 +95,19 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   encoder; the HDF5 sidecar and the masks go through `Hdf5Reader`.
 - `masks` (`form_hoi_masks`): the human and object masks, full resolution, lossless.
 - `object_pose`, `object_mesh`: the object at `/world/gt/objects/<object_id>`.
-- `soma`, `mhr` (`dataforge-form-hoi-body`, GPU environment `dataforge-soma-x`): `/world/gt/body/{soma,mhr}`.
-- Body level of detail (per frame; SOMA-X ships no MHR level between lod1 and lod6):
+- `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr`, the release's posed lod1 mesh, keypoints and parameters.
+- `soma` (`dataforge-form-hoi-body`, GPU environment `dataforge-soma-x`): `/world/gt/body/soma`.
+- Body level of detail (per frame; the release ships MHR at lod1):
 
   | Model / level | vertices | KB per frame |
   | --- | --- | --- |
   | SOMA xlo | 612 | 9.7 |
   | **SOMA low (default)** | 4,505 | 56.7 |
   | SOMA mid | 18,056 | 220.6 |
-  | MHR lod6 | 595 | 9.8 |
-  | **MHR lod1 (default)** | 18,439 | 225.4 |
+  | **MHR lod1 (as shipped)** | 18,439 | 225.4 |
 
-  The MHR lod1 forward reproduces the release's `mhr_mesh_mv.pt` to 0.002 mm. Both models output Y-up; the layers apply
-  `diag(1, -1, -1)` (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
+  The MHR lod1 forward reproduces the release's `mhr_mesh_mv.pt` to 0.002 mm. Both models output Y-up; the world is
+  `diag(1, -1, -1)` of the model frame (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
 - Blueprints: default = the world framed from above the front camera with both bodies, the object, the floor and the
   frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + MHR`, `Colour + both`,
   `Colour + masks` (no bodies) and `Depth` (2D). Named: `soma only`, `mhr only`, and `depth cloud` (the same with the
@@ -138,7 +138,7 @@ Not applicable.
 ## Timing
 
 Smoke on pablo-dl-server (RTX 5090), December 2026: base 2.4 s and 7.2 s per segment (5.4 s and 35.7 s of capture),
-depth + masks 57 s for both, body step 238 s for the 1,071-frame segment with alignment (about 3 s without).
+depth + masks 57 s for both, body step 238 s for the 1,071-frame segment with alignment (about 3 s without); the `mhr` layer in convert: about 30 s for the 1,071 frames, CPU.
 `final_per_raw` = 0.32 (1.716 GB of tars -> 0.555 GB of layers; mhr is half of it).
 
 ## Known gaps

@@ -12,15 +12,19 @@ FORM-HOI ships every frame's body twice: SOMA parameters (``soma_params.npz``, S
 - ``params``: what generates the mesh, as the source ships it: the identity statically, the per-frame pose parameters on
   the timeline, the model, assets revision, level of detail and the frame convention as static values.
 
-Both models pose in a Y-up model frame; the world of the calibration is the OpenCV frame of edex camera 0 (identity
-transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``). MHR's TorchScript works in centimetres. With that
-change the MHR forward reproduces the release's own posed mesh (``mhr_mesh_mv.pt``) to 0.002 mm.
+The ``mhr`` layer logs the release's own posed MHR lod1 mesh (``mhr_mesh_mv.pt``, world metres) with the shipped
+keypoints and parameters: it needs no model, so ``dataforge-convert`` writes it on the CPU. The ``soma`` layer poses SOMA
+(``dataforge.form_hoi_forward``, the GPU step). Both models pose in a Y-up model frame; the world of the calibration is
+the OpenCV frame of edex camera 0 (identity transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``), and
+MHR's TorchScript works in centimetres: with that change its forward reproduces ``mhr_mesh_mv.pt`` to 0.002 mm (the
+integration test that keeps the shipped mesh honest against the shipped parameters).
 
 Colours come from posekit, one family per model so both read apart in one view: SOMA's mesh is posekit's orange
 fallback-body albedo with soma_x's green joints and white links; MHR's mesh is posekit's blue fused-body albedo with its
 cyan MHR keypoints (``posekit.body_mv_rerun``).
 
-Pure Rerun and numpy: the forwards need torch and SOMA-X and live in ``dataforge.form_hoi_forward``.
+Rerun, numpy and a CPU ``torch.load`` of the shipped tensors; the SOMA forward needs SOMA-X and lives in
+``dataforge.form_hoi_forward``.
 """
 
 from dataclasses import dataclass, fields
@@ -34,6 +38,7 @@ import torch
 from jaxtyping import Float32, Int64, UInt32
 from numpy import ndarray
 from serde import serde
+from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
 
 from dataforge import meshes, schema
 from dataforge.logging_toolkit import frame_index_column, time_column
@@ -42,7 +47,7 @@ from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION, fixed_rows
 
 BodyModel: TypeAlias = Literal["soma", "mhr"]
 SomaLod: TypeAlias = Literal["mid", "low", "xlo"]
-MhrLod: TypeAlias = Literal["lod1", "lod6"]
+MhrLod: TypeAlias = Literal["lod1"]
 
 SOMA_LAYER: str = "soma"
 """Layer of the SOMA body."""
@@ -52,11 +57,9 @@ SOMA_LOD: SomaLod = "low"
 """SOMA's default level of detail (4,505 vertices, 54 KB per frame). ``mid`` (18,056) matches MHR's lod1 density, but the
 two layers together then pass ~300 MB on a 25 s episode (orchestrator rule, 2026-12-11)."""
 MHR_LOD: MhrLod = "lod1"
-"""MHR's default level of detail (18,439 vertices, 221 KB per frame); SOMA-X ships only lod1 and lod6 (595 vertices)."""
+"""The level of detail of the release's MHR mesh (18,439 vertices, 221 KB per frame)."""
 WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
 """Rotation from both models' Y-up output frame to the calibration's world (OpenCV, y down, z forward)."""
-MHR_UNITS_PER_M: float = 100.0
-"""MHR's TorchScript poses in centimetres."""
 FRAME_CONVENTION: str = "world = diag(1,-1,-1) @ model output (Y-up model frame to the OpenCV frame of edex camera 0); MHR output / 100 (cm)"
 """How the logged vertices and joints relate to the model output; a static params value."""
 MESH_ALPHA: float = 0.6
@@ -133,6 +136,17 @@ class MhrParams:
             raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
 
 
+@serde
+@dataclass(frozen=True, slots=True)
+class MhrMesh:
+    """``mhr_mesh_mv.pt``: the release's posed MHR lod1 mesh of every frame, world metres (saved as ``cuda:0`` tensors)."""
+
+    vertices: Float32[ndarray, "t 18439 3"]
+    """``pred_vertices``."""
+    faces: Int64[ndarray, "36874 3"]
+    """``faces``: MHR lod1's triangles."""
+
+
 def constant_row(values: Float32[ndarray, "t c"], name: str, source: Path) -> Float32[ndarray, "c"]:
     """The one row of a per-frame array the release repeats on every frame; a varying one is refused, not averaged."""
     if not np.array_equal(values, np.broadcast_to(values[0], values.shape)):
@@ -176,9 +190,15 @@ def read_mhr_params(path: Path) -> MhrParams:
     return decode_values(MhrParams, values, source=path)
 
 
-def world_from_model(points: Float32[ndarray, "*batch 3"], units_per_m: float) -> Float32[ndarray, "*batch 3"]:
-    """Model-frame points (Y-up, ``units_per_m`` units) in the calibration's world, metres."""
-    return (points @ WORLD_R_MODEL.T / np.float32(units_per_m)).astype(np.float32)
+def read_mhr_mesh(path: Path) -> MhrMesh:
+    """Decode ``mhr_mesh_mv.pt`` on the CPU (``weights_only`` loads no code)."""
+    shipped: dict[str, torch.Tensor] = torch.load(path, map_location="cpu", weights_only=True)
+    return decode_values(MhrMesh, {"vertices": shipped["pred_vertices"].numpy(), "faces": shipped["faces"].numpy()}, source=path)
+
+
+def world_from_model(points: Float32[ndarray, "*batch 3"]) -> Float32[ndarray, "*batch 3"]:
+    """Model-frame points (Y-up, metres) in the calibration's world."""
+    return (points @ WORLD_R_MODEL.T).astype(np.float32)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,6 +234,43 @@ class BodyTrack:
             raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
         if int(self.faces.max()) >= self.vertices.shape[1]:
             raise ValueError(f"faces index vertex {int(self.faces.max())} of {self.vertices.shape[1]}")
+
+
+def mhr_track(params: MhrParams, mesh: MhrMesh) -> BodyTrack:
+    """The release's MHR body as shipped: its posed mesh, its 70 keypoints (SAM 3D Body's MHR-70) and its parameters."""
+    if len(mesh.vertices) != len(params.model_params):
+        raise ValueError(f"mhr_mesh_mv.pt has {len(mesh.vertices)} frames, mhr_params_mv.pt {len(params.model_params)}")
+    return BodyTrack(
+        model="mhr",
+        lod=MHR_LOD,
+        faces=mesh.faces.astype(np.uint32),
+        vertices=mesh.vertices,
+        joints=params.keypoints,
+        joint_names=MHR70_NAMES,
+        links=MHR70_LINKS,
+        static_params={"shape_params": params.shape_params},
+        temporal_params={
+            "model_params": params.model_params,
+            "global_rot": params.global_rot,
+            "body_pose": params.body_pose,
+            "hand_pose": params.hand_pose,
+            "scale": params.scale,
+            "cam_t": params.cam_t,
+        },
+        encoding=MHR_PARAM_ENCODING,
+    )
+
+
+def body_fields(track: BodyTrack) -> dict[str, float | int | str | bool]:
+    """A body layer's properties (group ``track.model``): what it holds. ``alignment_measured`` is False: alignment is a
+    separate check of the release, not part of the conversion."""
+    return {"model": track.model, "lod": track.lod, "num_vertices": track.vertices.shape[1], "num_faces": len(track.faces), "alignment_measured": False}
+
+
+def write_body_layer(recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"]) -> None:
+    """One body layer: its entities (``log_body``) and its properties (``body_fields``)."""
+    log_body(recording, track, times_ns=times_ns, frame_indices=frame_indices)
+    recording.send_property(track.model, rr.AnyValues(**body_fields(track)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
 
 
 def mesh_path(model: BodyModel) -> str:

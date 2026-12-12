@@ -14,7 +14,7 @@ from huggingface_hub import hf_hub_download
 
 from dataforge import blueprints, paths, schema, writing
 from dataforge.datasets.base import DataforgeDataset, DataforgeDatasetConfig, RemoteSequence
-from dataforge.datasets.form_hoi_body import MHR_LAYER, SOMA_LAYER, BodyModel
+from dataforge.datasets.form_hoi_body import MHR_LAYER, SOMA_LAYER, BodyModel, mhr_track, read_mhr_mesh, read_mhr_params, write_body_layer
 from dataforge.datasets.form_hoi_depth import DEPTH_CAM, DEPTH_LAYER, write_depth_layer
 from dataforge.datasets.form_hoi_layers import GROUND_PATH, write_base, write_object_mesh, write_object_pose
 from dataforge.datasets.form_hoi_masks import MASKS_LAYER, write_masks_layer
@@ -79,7 +79,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     """``download()`` fetches only the selected sequences' tars."""
 
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, DEPTH_LAYER, MASKS_LAYER, SOMA_LAYER, MHR_LAYER)
-    body_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER, MHR_LAYER)
+    body_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     """Written by ``dataforge-form-hoi-body`` (its own GPU environment), not by ``convert``; listed so register finds them."""
 
     def manifest(self) -> list[RemoteSequence]:
@@ -136,6 +136,12 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             paths.OBJECT_MESH_LAYER: lambda recording: write_object_mesh(recording, episode),
             MASKS_LAYER: lambda recording: print(f"{identity.recording_id}: {write_masks_layer(recording, episode)} mask frames"),
             DEPTH_LAYER: lambda recording: print(f"{identity.recording_id}: {write_depth_layer(recording, episode)} depth frames"),
+            MHR_LAYER: lambda recording: write_body_layer(
+                recording,
+                mhr_track(read_mhr_params(episode.mhr_params_path), read_mhr_mesh(episode.mhr_mesh_path)),
+                times_ns=episode.times_ns,
+                frame_indices=episode.frame_indices,
+            ),
         }
         self.write_layers(identity, targets, [layer for layer in pending if layer not in self.body_layers], writers)
         return targets[paths.BASE_LAYER]
