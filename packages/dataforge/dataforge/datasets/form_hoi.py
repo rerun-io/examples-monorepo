@@ -27,6 +27,11 @@ MANIFEST: str = "manifest/archives.parquet"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 """Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
+MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
+"""Tab names of the body models."""
+SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.3), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
+"""Above and behind the front camera, looking down into the capture volume (the four cameras stand about 3 m around
+(0, 0, 3); the world's y axis points down), so the person fills a good part of the view."""
 """The two body layers, each at ``schema.body_path(model)``."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
@@ -136,23 +141,25 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        """Both body models (SOMA and MHR) over the four colour views and in the world, for comparing them in one view."""
+        """Both body models in the world; the colour row has a tab per model, one with both, one with the masks."""
         return segment_layout(BODY_MODELS)
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
-        """One body model at a time, so each can be judged against the video alone."""
-        return [(f"{model} only", segment_layout((model,))) for model in BODY_MODELS]
+        """One body model at a time, and the depth clouds in 3D (left out of the default: four clouds cost 2.3x the frame time)."""
+        return [*((f"{model} only", segment_layout((model,))) for model in BODY_MODELS), ("depth cloud", segment_layout(BODY_MODELS, clouds=True))]
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """The world without the videos beside the front view; the per-frame body meshes stay in the full view."""
+        """The capture volume beside the front view; the per-frame body meshes stay in the full view. The pane has no
+        visual bounds: the preview plays a 360x270 copy of the video, which the colour grid's bounds would shrink to a corner."""
         no_meshes: list[str] = [f"- {schema.body_path(model)}/mesh" for model in BODY_MODELS]
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name="World",
                 origin="/world",
                 contents=[*world_contents(BODY_MODELS), *no_meshes, *blueprints.video_exclusions((rig, 0) for rig in range(len(VIEWS)))],
+                eye_controls=SCENE_EYE,
             ),
-            blueprints.camera_view(VIEWS[0], 0, 0, contents=[*pane_contents(0, BODY_MODELS), *no_meshes], visual_bounds=image_bounds(1)),
+            blueprints.camera_view(VIEWS[0], 0, 0, contents=[*pane_contents(0, BODY_MODELS), *no_meshes]),
         )
 
     def table_fields(self) -> writing.TableFields:
@@ -165,19 +172,21 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return writing.TableFields(cards=fields, table=fields)
 
 
-def segment_layout(models: tuple[BodyModel, ...]) -> rrb.Blueprint:
-    """The world (frusta, floor, object, ``models``) above a tab row: colour views with the object and ``models`` over
-    them, the same with the human / object masks, and the depth views. The row gets half the height: four 4:3 views side
-    by side need it."""
-    world: rrb.Spatial3DView = rrb.Spatial3DView(name="World (front camera frame)", origin="/world", contents=world_contents(models))
+def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rrb.Blueprint:
+    """The world (frusta, floor, object, ``models``, and with ``clouds`` the four depth clouds) above a tab row: the colour
+    views with each model, with all of ``models``, with the masks (no bodies), and the depth views. The row gets half the
+    height: four 4:3 views side by side need it."""
+    world: rrb.Spatial3DView = rrb.Spatial3DView(
+        name="World (front camera frame)", origin="/world", contents=world_contents(models, clouds=clouds), eye_controls=SCENE_EYE
+    )
 
-    def colour(masks: bool) -> list[rrb.Spatial2DView]:
+    def colour(shown: tuple[BodyModel, ...], *, masks: bool = False) -> list[rrb.Spatial2DView]:
         return [
             blueprints.camera_view(
                 view,
                 rig,
                 0,
-                contents=[*pane_contents(rig, models), *([] if masks else [f"- {schema.segmentation_path(rig, 0)}/**"])],
+                contents=[*pane_contents(rig, shown), *([] if masks else [f"- {schema.segmentation_path(rig, 0)}/**"])],
                 visual_bounds=image_bounds(1),
             )
             for rig, view in enumerate(VIEWS)
@@ -189,12 +198,11 @@ def segment_layout(models: tuple[BodyModel, ...]) -> rrb.Blueprint:
         )
         for rig, view in enumerate(VIEWS)
     ]
-    strip: rrb.Tabs = rrb.Tabs(
-        rrb.Horizontal(*colour(masks=False), name="Colour + bodies"),
-        rrb.Horizontal(*colour(masks=True), name="Colour + masks"),
-        rrb.Horizontal(*depth, name="Depth"),
-        active_tab=0,
-    )
+    tabs: list[rrb.Horizontal] = [rrb.Horizontal(*colour((model,)), name=f"Colour + {MODEL_NAMES[model]}") for model in models]
+    if len(models) > 1:
+        tabs.append(rrb.Horizontal(*colour(models), name="Colour + both"))
+    tabs += [rrb.Horizontal(*colour((), masks=True), name="Colour + masks"), rrb.Horizontal(*depth, name="Depth")]
+    strip: rrb.Tabs = rrb.Tabs(*tabs, active_tab=0)
     return rrb.Blueprint(rrb.Vertical(world, strip, row_shares=[1.0, 1.0]), collapse_panels=True)
 
 
@@ -203,12 +211,12 @@ def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
     return [f"- {schema.body_path(model)}/**" for model in BODY_MODELS if model not in models]
 
 
-def world_contents(models: tuple[BodyModel, ...]) -> list[str]:
-    """Everything under the world except the depth images (a 3D view would draw them as clouds over the scene), the masks
-    and the body models not in ``models``."""
+def world_contents(models: tuple[BodyModel, ...], *, clouds: bool = False) -> list[str]:
+    """Everything under the world except the masks, the body models not in ``models`` and, unless ``clouds``, the depth
+    images (a 3D view draws them as clouds)."""
     return [
         "+ /world/**",
-        *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS))),
+        *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)) if not clouds),
         *(f"- {schema.segmentation_path(rig, 0)}/**" for rig in range(len(VIEWS))),
         *body_exclusions(models),
     ]
