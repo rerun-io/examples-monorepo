@@ -179,25 +179,39 @@ def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
     assert [len(row) for row in joints.column(f"{schema.body_path('mhr')}/joints:Points3D:positions").to_pylist()] == [2] * frames
 
 
-def test_layer_property_round_trip(tmp_path: Path) -> None:
-    """Catches the alignment numbers missing from the layer properties (they must not go to a JSON file)."""
-    target: Path = tmp_path / "soma.rrd"
+def test_body_layer_properties_describe_the_layer(tmp_path: Path) -> None:
+    """Catches a body layer written without its description (model, level of detail, sizes, ``alignment_measured``): the
+    catalog table reads it from the layer properties, and the ``mhr`` (convert) and ``soma`` (GPU step) writers share it."""
+    from dataforge.datasets.form_hoi_body import write_body_layer
+
+    target: Path = tmp_path / "mhr.rrd"
     with rr.RecordingStream("test", recording_id="r") as recording:
         recording.save(target)
-        recording.send_property("soma", rr.AnyValues(soma_mhr_surface_mm_median=3.3))
-    assert recording_properties(read_back(target), "soma")["soma_mhr_surface_mm_median"] == pytest.approx(3.3)
+        write_body_layer(recording, tetra_track(3), times_ns=np.arange(3, dtype=np.int64), frame_indices=np.arange(3, dtype=np.int64))
+    properties = recording_properties(read_back(target), "mhr")
+    assert properties == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
 
 
-def test_joint_pairs_name_real_joints() -> None:
-    """Catches a renamed joint in either skeleton breaking the SOMA-MHR joint table."""
+def test_joint_pairs_name_mhr70_keypoints() -> None:
+    """Catches a renamed or reordered MHR-70 keypoint breaking the SOMA-MHR joint table."""
     from simplecv.data.skeleton.mhr70 import MHR70_NAMES
 
     from dataforge.form_hoi_alignment import JOINT_PAIRS
 
-    soma_names: set[str] = {f"{side}{part}" for side in ("Left", "Right") for part in ("Arm", "ForeArm", "Hand", "Leg", "Shin", "Foot")}
-    soma_names |= {f"{side}Hand{finger}End" for side in ("Left", "Right") for finger in ("Thumb", "Index", "Middle", "Ring", "Pinky")}
-    for soma, mhr in JOINT_PAIRS:
-        assert soma in soma_names and mhr in MHR70_NAMES
+    assert all(mhr in MHR70_NAMES for _, mhr in JOINT_PAIRS)
+
+
+@pytest.mark.integration
+def test_joint_pairs_name_the_shipped_soma_joints() -> None:
+    """Catches a SOMA joint of the joint table that the release does not ship (``soma_params.npz`` names its 77 joints,
+    the same names ``soma_track`` checks against SOMA's own skeleton)."""
+    if not (PROBE / "soma_params.npz").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    from dataforge.datasets.form_hoi_body import read_soma_params
+    from dataforge.form_hoi_alignment import JOINT_PAIRS
+
+    names: tuple[str, ...] = read_soma_params(PROBE / "soma_params.npz").joint_names
+    assert all(soma in names for soma, _ in JOINT_PAIRS)
 
 
 def test_silhouette_fills_overlapping_triangles() -> None:
