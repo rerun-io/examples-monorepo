@@ -99,7 +99,9 @@ def test_person_id_stays_zero_padded(tmp_path: Path) -> None:
 
 
 def test_depth_intrinsics_halve_on_pixel_centres(tmp_path: Path) -> None:
-    """Catches scaling the principal point as cx / 2, which shifts the half-resolution depth grid by a quarter pixel."""
+    """Pins the integer-pixel-centre (OpenCV) halving ``(c + 0.5) / 2 - 0.5`` that edex's K uses, so a change of
+    convention is a deliberate edit. Whether Rerun's ``Pinhole`` puts centres there too is not proven here; the two
+    conventions differ by 0.25 depth px (about 1 mm at 3 m)."""
     from dataforge.datasets.form_hoi_source import read_episode
 
     K = read_episode(make_episode(tmp_path)).cameras[0].depth_K
