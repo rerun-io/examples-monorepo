@@ -34,8 +34,7 @@ use rayon::prelude::*;
 
 use super::{
     apply_left_increment, pcg, relative_pose_error, BlockJacobi, LandmarkDamping, LandmarkQr,
-    PcgLane, PcgLaneError, PcgOptions, PcgSummary, PcgTermination, ReducedBlock, ReducedSystem,
-    RelPoseConstraint, SqrtBaError,
+    PcgOptions, PcgSummary, PcgTermination, RelPoseConstraint, SqrtBaError,
 };
 
 /// A fixed camera model that projects camera-frame points.
@@ -273,10 +272,8 @@ pub struct GbaStageSeconds {
     pub stage1: f64,
     /// Landmark damping, preconditioner, right-hand side.
     pub stage2: f64,
-    /// PCG, including [`Self::pcg_upload`].
+    /// PCG.
     pub pcg: f64,
-    /// Moving the reduced system to the PCG lane (0 on the host).
-    pub pcg_upload: f64,
     /// Landmark back-substitution and model cost change.
     pub back_substitution: f64,
     /// Cost of the candidate.
@@ -296,8 +293,6 @@ pub struct GbaIteration {
     pub accepted: bool,
     /// PCG count and termination.
     pub pcg: PcgSummary,
-    /// Host waits on the PCG lane (0 on the host).
-    pub pcg_syncs: usize,
     /// Stage timings.
     pub seconds: GbaStageSeconds,
 }
@@ -361,9 +356,6 @@ pub enum GbaError {
     /// The landmark block layout is invalid.
     #[error(transparent)]
     Layout(#[from] SqrtBaError),
-    /// The PCG lane failed; the problem is left at its last accepted state.
-    #[error(transparent)]
-    Lane(#[from] PcgLaneError),
 }
 
 struct Camera<'a, S: Scalar, C> {
@@ -860,12 +852,6 @@ fn rel_cost<S: Scalar>(c: &RelPoseConstraint<S>, poses: &[RigidTransform<S>]) ->
     0.5 * r.iter().map(|v| v.to_f64() * v.to_f64()).sum::<f64>()
 }
 
-/// The pose-graph rows as `6 x 12` blocks over ascending keyframes.
-struct RelBlocks<S: Scalar> {
-    keyframes: Vec<[usize; 2]>,
-    values: Vec<S>,
-}
-
 /// Per-block offsets inside the contiguous host PCG arena (strips Q1 rows & Jl/r/pad cols).
 #[derive(Clone, Copy)]
 struct ArenaBlock {
@@ -888,10 +874,7 @@ struct ArenaChunk {
 }
 
 /// Partition `buf` into consecutive mutable slices of the given lengths.
-fn split_ranges<S>(
-    buf: &mut [S],
-    lens: impl ExactSizeIterator<Item = usize>,
-) -> Vec<&mut [S]> {
+fn split_ranges<S>(buf: &mut [S], lens: impl ExactSizeIterator<Item = usize>) -> Vec<&mut [S]> {
     let mut rest = buf;
     let mut out = Vec::with_capacity(lens.len());
     for len in lens {
@@ -1062,55 +1045,6 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             huber: S::from_literal(options.huber_px),
             eps,
         })
-    }
-
-    /// The linearized pose-graph rows as blocks (they do not depend on `lambda`).
-    fn rel_blocks(&self) -> RelBlocks<S> {
-        let mut rel = RelBlocks {
-            keyframes: Vec::with_capacity(self.rel_rows.len()),
-            values: Vec::with_capacity(72 * self.rel_rows.len()),
-        };
-        for row in &self.rel_rows {
-            let (lo, hi) = if row.a < row.b {
-                ((row.a, &row.ja), (row.b, &row.jb))
-            } else {
-                ((row.b, &row.jb), (row.a, &row.ja))
-            };
-            rel.keyframes.push([lo.0, hi.0]);
-            rel.values.extend_from_slice(lo.1.as_slice());
-            rel.values.extend_from_slice(hi.1.as_slice());
-        }
-        rel
-    }
-
-    /// The damped blocks and `rel` as one reduced system.
-    fn reduced<'s>(&'s self, lambda: S, rel: &'s RelBlocks<S>) -> ReducedSystem<'s, S> {
-        let landmarks = self.blocks.iter().map(|block| {
-            let rows = block.rows();
-            ReducedBlock {
-                keyframes: &block.keyframes,
-                values: &block.storage[..6 * block.keyframes.len() * rows],
-                stride: rows,
-                offset: 3,
-                rows: rows - 3,
-            }
-        });
-        let rows = rel
-            .keyframes
-            .iter()
-            .zip(rel.values.as_chunks::<72>().0)
-            .map(|(keyframes, values)| ReducedBlock {
-                keyframes,
-                values: values.as_slice(),
-                stride: 6,
-                offset: 0,
-                rows: 6,
-            });
-        ReducedSystem {
-            keyframes: self.scale.len() / 6,
-            lambda,
-            blocks: landmarks.chain(rows).collect(),
-        }
     }
 
     fn evaluate(
@@ -1389,8 +1323,8 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
                     let xk = &x[6 * kf..6 * kf + 6];
                     axpy6_slice(t, &b_q2[6 * s * m..(6 * s + 6) * m], xk, m);
                 }
-                let b_out = &mut out_chunk
-                    [mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
+                let b_out =
+                    &mut out_chunk[mb.contrib_off - c_base..mb.contrib_off - c_base + 6 * mb.n_kf];
                 for s in 0..mb.n_kf {
                     dot6_lanes(
                         &b_q2[6 * s * m..(6 * s + 6) * m],
@@ -1470,27 +1404,11 @@ pub fn solve_global<S: Scalar, C: GbaCamera<S>>(
     options: &GbaOptions,
     pool: Option<&rayon::ThreadPool>,
 ) -> Result<GbaReport, GbaError> {
-    solve_global_with(problem, rig, options, pool, None)
-}
-
-/// [`solve_global`] with the PCG of every LM attempt on `lane` (`None`: on the
-/// host, as [`solve_global`]). Everything else stays on the host.
-///
-/// # Errors
-/// As [`solve_global`], and [`GbaError::Lane`] when the lane fails: the problem
-/// then holds the last accepted state.
-pub fn solve_global_with<S: Scalar, C: GbaCamera<S>>(
-    problem: &mut GbaProblem<S>,
-    rig: &[GbaRigCamera<S, C>],
-    options: &GbaOptions,
-    pool: Option<&rayon::ThreadPool>,
-    lane: Option<&mut dyn PcgLane<S>>,
-) -> Result<GbaReport, GbaError> {
-    // Enter the pool once for the entire host LM+PCG solve so inner `pool.install` calls run
+    // Enter the pool once for the entire LM+PCG solve so inner `pool.install` calls run
     // inline on the worker thread without per-PCG-iteration cross-thread futex wakeups.
-    match (pool, lane) {
-        (Some(tp), None) => tp.install(|| solve_global_inner(problem, rig, options, Some(tp), None)),
-        (pool, lane) => solve_global_inner(problem, rig, options, pool, lane),
+    match pool {
+        Some(tp) => tp.install(|| solve_global_inner(problem, rig, options, Some(tp))),
+        None => solve_global_inner(problem, rig, options, None),
     }
 }
 
@@ -1499,7 +1417,6 @@ fn solve_global_inner<S: Scalar, C: GbaCamera<S>>(
     rig: &[GbaRigCamera<S, C>],
     options: &GbaOptions,
     pool: Option<&rayon::ThreadPool>,
-    mut lane: Option<&mut dyn PcgLane<S>>,
 ) -> Result<GbaReport, GbaError> {
     let n_kf = problem.imu_from_world.len();
     let mut solver = Solver::new(problem, rig, options)?;
@@ -1542,30 +1459,13 @@ fn solve_global_inner<S: Scalar, C: GbaCamera<S>>(
             report.preconditioner_fallbacks += precond.fallbacks();
             seconds.stage2 = t.elapsed().as_secs_f64();
             let t = Instant::now();
-            let (summary, pcg_syncs) = match lane.as_deref_mut() {
-                None => (
-                    pcg(
-                        |v, out| solver.matvec(v, out, lambda_s, pool),
-                        &precond,
-                        &b,
-                        &mut x,
-                        &options.pcg,
-                    ),
-                    0,
-                ),
-                Some(lane) => {
-                    let rel = solver.rel_blocks();
-                    let solved = lane.solve(
-                        &solver.reduced(lambda_s, &rel),
-                        &precond,
-                        &b,
-                        &mut x,
-                        &options.pcg,
-                    )?;
-                    seconds.pcg_upload = solved.upload_s;
-                    (solved.summary, solved.syncs)
-                }
-            };
+            let summary = pcg(
+                |v, out| solver.matvec(v, out, lambda_s, pool),
+                &precond,
+                &b,
+                &mut x,
+                &options.pcg,
+            );
             seconds.pcg = t.elapsed().as_secs_f64();
             // We solved H x = J^T r; the step is -x (scaled).
             x.iter_mut().for_each(|v| *v = -*v);
@@ -1575,7 +1475,6 @@ fn solve_global_inner<S: Scalar, C: GbaCamera<S>>(
                 model_decrease: f64::NAN,
                 accepted: false,
                 pcg: summary,
-                pcg_syncs,
                 seconds,
             };
             let step_finite = x.iter().all(|v| v.is_finite())

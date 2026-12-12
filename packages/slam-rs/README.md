@@ -166,7 +166,8 @@ The **GPU lane** runs the frontend as CubeCL kernels through wgpu, and it is
 the default: every tool asks `slam_rs::select_backend` (the Rust CLI directly,
 the Python tools through `slam_rs._core`) and gets the GPU when the host can run
 it. `--backend cpu` selects the **CPU lane**. The GPU lane's estimator runs on
-one CPU thread; the CPU lane can use its work pool. Both lanes are checked
+one CPU thread; the CPU lane can use its work pool. The global BA at the end
+of a sequence runs on the CPU on both lanes. Both lanes are checked
 against the same trajectory accuracy gates, each against its own baselines.
 The core crate keeps the `gpu-wgpu` cargo feature off by default, so wasm, iOS
 and embedded builds stay CPU-only; the pixi build task, the Python package and

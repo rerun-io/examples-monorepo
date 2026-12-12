@@ -59,27 +59,6 @@ impl From<BackendArg> for slam_rs::BackendRequest {
     }
 }
 
-/// Where the global BA's PCG runs; `slam_rs::select_backend` resolves it.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum GbaArg {
-    /// The frontend's lane (the GPU when the frontend runs there and the back-end probe passes).
-    Follow,
-    /// The CPU.
-    Cpu,
-    /// The GPU, or an error naming why it cannot run.
-    Gpu,
-}
-
-impl From<GbaArg> for slam_rs::GbaRequest {
-    fn from(arg: GbaArg) -> Self {
-        match arg {
-            GbaArg::Follow => Self::Follow,
-            GbaArg::Cpu => Self::Cpu,
-            GbaArg::Gpu => Self::Gpu,
-        }
-    }
-}
-
 // Parsed once per process: boxing the replay arguments would buy nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
@@ -103,9 +82,6 @@ enum Command {
         /// The frontend backend (`--lane` is the old name).
         #[arg(long, alias = "lane", value_enum, default_value = "auto")]
         backend: BackendArg,
-        /// Where the global BA's PCG runs (benches and tests; the default follows the frontend).
-        #[arg(long, value_enum, default_value = "follow")]
-        ba_backend: GbaArg,
         /// Skip the global BA at the end: `--out` then holds the raw VIO re-anchored on the map after loops and PGO
         /// only. By default the GBA runs on that map and `--out` is re-anchored on its keyframes.
         #[arg(long)]
@@ -161,7 +137,6 @@ fn main() -> ExitCode {
             segment,
             config,
             backend,
-            ba_backend,
             no_gba,
             threads,
             max_framesets,
@@ -198,7 +173,7 @@ fn main() -> ExitCode {
                 replay(
                     input,
                     &config,
-                    (backend.into(), ba_backend.into()),
+                    backend.into(),
                     !no_gba,
                     threads,
                     started.elapsed().as_secs_f64(),

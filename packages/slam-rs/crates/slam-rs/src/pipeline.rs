@@ -17,10 +17,7 @@ pub use boundary::{
 pub use lane::FrontendLane;
 use lane::build_frontend;
 pub use rolling_shutter::RollingShutter;
-pub use select::{
-    BackendRequest, Backends, GbaRequest, device_probes_run, follow_frontend, gba_probes_run,
-    gpu_probe, probe_back_end, select_backend,
-};
+pub use select::{BackendRequest, device_probes_run, gpu_probe, select_backend};
 
 use crate::{calib, config, duration_ns, estimator, frontend, imu, types};
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};
@@ -108,13 +105,11 @@ pub struct Vio<S: Scalar = f32> {
     /// Number of replayed inertial-bootstrap keyframes submitted intentionally without images.
     #[cfg(feature = "backend")]
     bootstrap_unimaged_keyframes: u64,
-    /// Where the global BA's PCG runs.
-    gba_lane: Backend,
     /// Shared CPU pool for estimator linearization and QR (multi-threaded even on the GPU lane).
     estimator_pool: Option<frontend::parallel::WorkPool>,
     /// Persistent single-thread pool that runs the estimator beside the frontend without per-frame OS spawns.
     lag_worker: Option<rayon::ThreadPool>,
-    /// What [`Self::with_backends`] was given, for [`Self::reset`].
+    /// What [`Self::with_backend`] was given, for [`Self::reset`].
     inputs: Box<VioInputs>,
 }
 
@@ -124,7 +119,7 @@ struct VioInputs {
     config: config::VioConfig,
     calibration: calib::Calibration<f64>,
     options: frontend::flow::FrontendOptions,
-    backends: Backends,
+    backend: Backend,
 }
 
 pub use lag::OverlapTimings;
@@ -167,9 +162,7 @@ impl<S: Scalar> Vio<S> {
         Self::with_backend(config, calibration, options, Backend::Cpu)
     }
 
-    /// The same pipeline on a named frontend backend (decision D21). With
-    /// `backend.enabled`, the global BA's PCG follows the frontend
-    /// ([`follow_frontend`], DESIGN Q2/Q7).
+    /// The same pipeline on a named frontend backend (decision D21).
     ///
     /// # Errors
     ///
@@ -182,41 +175,12 @@ impl<S: Scalar> Vio<S> {
         options: frontend::flow::FrontendOptions,
         backend: Backend,
     ) -> Result<Self, VioError> {
-        let gba: Backend = if config.backend_enabled {
-            follow_frontend(backend)
-        } else {
-            Backend::Cpu
-        };
-        Self::with_backends(
-            config,
-            calibration,
-            options,
-            Backends {
-                frontend: backend,
-                gba,
-            },
-        )
-    }
-
-    /// [`Self::with_backend`] with the global BA's PCG lane named as well
-    /// ([`select_backend`] resolves both).
-    ///
-    /// # Errors
-    /// As [`Self::with_backend`].
-    #[cfg_attr(not(feature = "backend"), allow(unused_variables))]
-    pub fn with_backends(
-        config: config::VioConfig,
-        calibration: calib::Calibration<f64>,
-        options: frontend::flow::FrontendOptions,
-        backends: Backends,
-    ) -> Result<Self, VioError> {
         let inputs = Box::new(VioInputs {
             config: config.clone(),
             calibration: calibration.clone(),
             options,
-            backends,
+            backend,
         });
-        let backend: Backend = backends.frontend;
         let camera_count: usize = calibration.t_i_c.len();
         let half: bool = !calibration.resolution.is_empty()
             && calibration
@@ -261,7 +225,7 @@ impl<S: Scalar> Vio<S> {
         let rolling_shutter: Option<RollingShutter> = RollingShutter::for_calibration(&calibration)
             .map_err(frontend::flow::FrontendError::from)?;
         let calib_f32: calib::Calibration<f32> = calibration.cast();
-        // Validate IMU noise parameters upfront so invalid calibrations fail in `with_backends`.
+        // Validate IMU noise parameters upfront so invalid calibrations fail in `with_backend`.
         let _validated_noise = crate::imu::noise_from_calibration(&calibration)?;
         #[cfg(feature = "backend")]
         let query_cap: usize = config.backend_realtime_max_queued_queries.get();
@@ -274,7 +238,7 @@ impl<S: Scalar> Vio<S> {
                 let rig = crate::backend::BackendRig::new(&calibration)
                     .map_err(|error| VioError::BackendRig(error.to_string()))?;
                 crate::backend::BackendRunner::new(
-                    crate::backend::MapBackend::new(&config, rig, backends.gba),
+                    crate::backend::MapBackend::new(&config, rig),
                     backend_mode,
                     query_cap,
                 )
@@ -319,7 +283,6 @@ impl<S: Scalar> Vio<S> {
             bootstrap_unimaged_before_t_ns: None,
             #[cfg(feature = "backend")]
             bootstrap_unimaged_keyframes: 0,
-            gba_lane: backends.gba,
             estimator_pool,
             lag_worker,
             inputs,
@@ -332,15 +295,15 @@ impl<S: Scalar> Vio<S> {
     /// kernels: CubeCL caches them on the shared device client, so only the buffers are allocated again.
     ///
     /// # Errors
-    /// As [`Self::with_backends`] with the same inputs.
+    /// As [`Self::with_backend`] with the same inputs.
     pub fn reset(&mut self) -> Result<(), VioError> {
         let VioInputs {
             config,
             calibration,
             options,
-            backends,
+            backend,
         } = (*self.inputs).clone();
-        *self = Self::with_backends(config, calibration, options, backends)?;
+        *self = Self::with_backend(config, calibration, options, backend)?;
         Ok(())
     }
 
@@ -633,11 +596,6 @@ impl<S: Scalar> Vio<S> {
     /// Which frontend backend this pipeline runs.
     pub fn backend(&self) -> Backend {
         self.frontend.backend()
-    }
-
-    /// Where the global BA's PCG runs.
-    pub fn gba_lane(&self) -> Backend {
-        self.gba_lane
     }
 
     /// What the frontend lane cost on the last frameset that ran it.

@@ -152,7 +152,7 @@ fn golden(seq: &str) {
 
     let config = VioConfig::default();
     let input = map_problem(&map, &edges, t_i_c, &config);
-    let (solved, report) = solve(&input, &rig, &config, slam_rs::Backend::Cpu).unwrap();
+    let (solved, report) = solve(&input, &rig, &config).unwrap();
     let ours = report.final_cost.error;
     let (bal_f32, bal_f64) = (
         rootba_run(seq, "balpgf").final_cost,
