@@ -18,7 +18,7 @@ use slam_rs::calib::{
 pub(super) use slam_rs::catalog_timing::RigProfile;
 use slam_rs::catalog_timing::{Frameset, MSD_G2, ROBOCAP, match_framesets, pair_imu};
 
-use crate::{Clip, ImuRow, ReplayInput};
+use crate::{Clip, ImuRow, PixelSource, ReplayInput};
 
 const WORLD: &str = "/world";
 const RIG: &str = "/world/rig_00";
@@ -172,7 +172,7 @@ async fn load_async(
         clip,
         calibration,
         imu,
-        pixels,
+        pixels: PixelSource::Memory(pixels),
     })
 }
 

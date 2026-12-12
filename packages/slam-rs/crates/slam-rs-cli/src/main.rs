@@ -10,7 +10,7 @@ use clip::load_clip;
 #[cfg(all(test, feature = "catalog"))]
 use clip::read_imu;
 #[cfg(feature = "catalog")]
-use clip::{Clip, ReplayInput};
+use clip::{Clip, PixelSource, ReplayInput};
 use replay::replay;
 #[cfg(feature = "catalog")]
 use slam_rs::catalog_timing::ImuRow;
@@ -120,6 +120,15 @@ enum Command {
         /// width x height gray8 raster (`-` reads stdin, e.g. `xz -dc frames.u8.xz | slam-rs replay --frames - ...`).
         #[arg(long, requires = "clip", conflicts_with = "catalog")]
         frames: Option<PathBuf>,
+        /// Stream `--frames` through a two-frameset ring buffer instead of loading every frameset into RAM.
+        #[arg(long, requires = "frames")]
+        stream_frames: bool,
+        /// Pace frameset arrivals at this rate (e.g. `30` for online 30 fps); off by default.
+        #[arg(long)]
+        pace_fps: Option<f64>,
+        /// When `--pace-fps` is set, drop framesets superseded by a newer arrived frameset (like robocap-live).
+        #[arg(long, requires = "pace_fps")]
+        drop_late: bool,
         #[command(flatten)]
         outputs: ReplayOutputs,
     },
@@ -157,11 +166,16 @@ fn main() -> ExitCode {
             threads,
             max_framesets,
             frames,
+            stream_frames,
+            pace_fps,
+            drop_late,
             outputs,
         } => {
             let started = Instant::now();
             let input = match (clip.as_deref(), catalog.as_deref(), segment.as_deref()) {
-                (Some(path), None, None) => load_clip(path, max_framesets, frames.as_deref()),
+                (Some(path), None, None) => {
+                    load_clip(path, max_framesets, frames.as_deref(), stream_frames)
+                }
                 (None, Some(url), Some(segment)) => {
                     #[cfg(feature = "catalog")]
                     {
@@ -176,6 +190,10 @@ fn main() -> ExitCode {
                 }
                 _ => Err("choose either --clip or --catalog with --segment".into()),
             };
+            let pacing = replay::Pacing {
+                fps: pace_fps,
+                drop_late,
+            };
             match input.and_then(|input| {
                 replay(
                     input,
@@ -184,6 +202,7 @@ fn main() -> ExitCode {
                     !no_gba,
                     threads,
                     started.elapsed().as_secs_f64(),
+                    pacing,
                     &outputs,
                 )
             }) {
