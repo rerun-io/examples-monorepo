@@ -244,6 +244,7 @@ def log_video_stream(
     capture_time: bool = False,
     times_ns: Int64[ndarray, "n_samples"] | None = None,
     frame_indices: Int64[ndarray, "n"] | None = None,
+    gop: int | None = None,
 ) -> int:
     """Remux one mp4 as a ``VideoStream``, optionally retimed, and count its samples.
 
@@ -286,6 +287,8 @@ def log_video_stream(
         times_ns: Exact ``video_time`` per sample, in presentation order; must
             hold one value per sample in the file.
         frame_indices: Optional Int64[ndarray, "n"] source indices; requires times_ns.
+        gop: Keyframe interval of the re-encode a B-frame source forces; None keeps the source's own. A long source GOP
+            (FORM-HOI's 250 frames) makes every seek decode that many frames before the view updates. No effect on a remux.
 
     Returns:
         Number of video samples written.
@@ -368,7 +371,7 @@ def log_video_stream(
         mode="stream",
         entity_path=entity_path,
         timeline_name=schema.TIMELINE,
-        transcode=rr.experimental.Mp4TranscodeOptions(try_gpu=True, ffmpeg_override=ffmpeg_override),
+        transcode=rr.experimental.Mp4TranscodeOptions(gop_size=gop, try_gpu=True, ffmpeg_override=ffmpeg_override),
     )
     def with_capture_time(chunk: rrc.Chunk) -> list[rrc.Chunk]:
         batch: pa.RecordBatch = chunk.to_record_batch()

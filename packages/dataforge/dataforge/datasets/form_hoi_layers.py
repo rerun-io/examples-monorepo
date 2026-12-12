@@ -11,7 +11,11 @@ from dataforge import objects, schema, writing
 from dataforge.datasets.form_hoi_source import CLOCK_SOURCE, SOURCE_REVISION, FormHoiEpisode
 from dataforge.identity import SequenceIdentity
 from dataforge.logging_toolkit import frame_index_column, log_camera_node, log_camera_source, log_rig_node, log_video_stream, time_column
+from dataforge.video_encoding import AV1_GOP
 
+VIDEO_GOP: int = AV1_GOP
+"""Keyframe interval of the colour re-encode (2 s at 30 Hz): the release's own 250-frame GOPs made every seek decode up to
+250 frames per view before it showed the new frame."""
 QUALITY_PATH: str = "/world/gt/quality/failure"
 """Per-frame 1.0 inside a ``failure_segments.json`` interval, 0.0 outside, so the flags plot and filter on the timeline."""
 GROUND_PATH: str = "/world/gt/ground_plane"
@@ -66,7 +70,7 @@ def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity:
         )
         log_camera_node(recording, camera.rig, 0, parameters, name=camera.name, kind="rgb", image_plane_distance=0.3)
         resolutions.append(
-            log_camera_source(recording, camera.rig, 0, name=camera.name, source_width=camera.width, source_height=camera.height, video_codec="h264")
+            log_camera_source(recording, camera.rig, 0, name=camera.name, source_width=camera.width, source_height=camera.height, video_codec="h264", gop=VIDEO_GOP)
         )
         samples: int = log_video_stream(
             recording,
@@ -74,6 +78,7 @@ def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity:
             schema.video_path(camera.rig, 0),
             times_ns=episode.times_ns,
             frame_indices=episode.frame_indices,
+            gop=VIDEO_GOP,
         )
         if samples != episode.count:
             raise ValueError(f"{episode.sequence_id}/{camera.name}: {samples} video samples, expected {episode.count}")

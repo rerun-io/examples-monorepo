@@ -577,3 +577,40 @@ def test_a_gt_gap_breaks_the_path_and_the_trail(tmp_path: Path) -> None:
 
 def trail_rows(store: rrc.ChunkStore) -> list[list[list[list[float]]]]:
     return column_rows(store, f"{schema.trail_path(schema.GT_RUN_SOURCE)}:LineStrips3D:strips").column(1).to_pylist()
+
+
+@pytest.fixture
+def long_gop_bframe_clip(tmp_path: Path) -> Path:
+    """150 frames of H.264 with B-frames and one keyframe, as FORM-HOI ships its colour videos (250-frame GOPs)."""
+    import av
+
+    path: Path = tmp_path / "long_gop.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width, stream.height, stream.pix_fmt = 256, 256, "yuv420p"
+        stream.options = {"bf": "2", "g": "250", "keyint_min": "250", "sc_threshold": "0"}
+        for index in range(150):
+            frame = av.VideoFrame.from_ndarray(np.full((256, 256, 3), index % 256, dtype=np.uint8), format="rgb24")
+            frame.pts = index
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode(None))
+    return path
+
+
+@pytest.mark.integration
+def test_gop_bounds_the_keyframe_interval_of_a_bframe_reencode(tmp_path: Path, long_gop_bframe_clip: Path) -> None:
+    """Catches a B-frame source re-encoded with its own 250-frame GOP: every seek then decodes up to 250 frames of each
+    view before the viewer shows the new frame (FORM-HOI's four 1536x1152 views showed stale frames)."""
+    from rerun.chunk import RrdReader
+
+    from dataforge.logging_toolkit import read_video_stream
+
+    keyframes: dict[int | None, int] = {}
+    for gop in (None, 30):
+        target: Path = tmp_path / f"gop_{gop}.rrd"
+        with rr.RecordingStream("dataforge", recording_id=f"gop{gop}") as recording:
+            recording.save(target)
+            assert log_video_stream(recording, long_gop_bframe_clip, ENTITY, gop=gop) == 150
+        keyframes[gop] = sum(read_video_stream(RrdReader(target).store(), ENTITY).keyframes)
+    assert keyframes[None] == 1
+    assert keyframes[30] == 5
