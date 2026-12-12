@@ -86,3 +86,65 @@ def test_default_3d_view_draws_the_solid_floor_not_the_grid_and_panes_draw_neith
     assert f"- {GROUND_PATH}" in world and not any(FLOOR_PATH in rule for rule in world)
     for rig in range(4):
         assert {f"- {GROUND_PATH}", f"- {FLOOR_PATH}"} <= set(pane_contents(rig, DRAWN_MODELS))
+
+
+def test_3d_views_hide_the_viewers_own_grid() -> None:
+    """Catches the viewer's default line grid still drawn around and through the semi-transparent floor."""
+    from dataforge.datasets.form_hoi import NO_GRID, FormHoiConfig
+
+    assert NO_GRID.visible is not None and not NO_GRID.visible.as_arrow_array().to_pylist()[0]
+    dataset = FormHoiConfig().setup()
+    for blueprint in (dataset.default_blueprint(), *(layout for _, layout in dataset.extra_blueprints()), dataset.table_blueprint()):
+        assert NO_GRID in blueprint_line_grids(blueprint)
+
+
+def blueprint_line_grids(blueprint: object) -> list[object]:
+    """The line grid property of every 3D view in a blueprint (walking containers and views)."""
+    import rerun.blueprint as rrb
+
+    found: list[object] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, rrb.Spatial3DView):
+            found.append(item.properties.get("LineGrid3D"))
+        for child in getattr(item, "contents", None) or []:
+            if not isinstance(child, str):
+                walk(child)
+
+    walk(getattr(blueprint, "root_container", blueprint))
+    return found
+
+
+def world_view_contents(blueprint: object) -> list[str]:
+    """The query rules of a layout's one 3D view."""
+    import rerun.blueprint as rrb
+
+    views: list[rrb.Spatial3DView] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, rrb.Spatial3DView):
+            views.append(item)
+        for child in getattr(item, "contents", None) or []:
+            if not isinstance(child, str):
+                walk(child)
+
+    walk(getattr(blueprint, "root_container", blueprint))
+    assert len(views) == 1
+    return list(views[0].contents)  # pyrefly: ignore[bad-argument-type]
+
+
+def test_default_3d_view_draws_the_front_depth_cloud_and_the_floor_quad_only() -> None:
+    """Catches the default 3D view without the front camera's depth cloud (Pablo, 2026-12-12), with one of the other three
+    (four clouds double the frame time and hide the person from the default eye), or without the floor quad; the
+    ``depth cloud`` layout keeps all four."""
+    from dataforge import schema
+    from dataforge.datasets.form_hoi import DEPTH_CAM, FormHoiConfig
+    from dataforge.datasets.form_hoi_layers import FLOOR_PATH, GROUND_PATH
+
+    dataset = FormHoiConfig().setup()
+    default = world_view_contents(dataset.default_blueprint())
+    excluded_depth = {rig for rig in range(4) if f"- {schema.depth_path(rig, DEPTH_CAM)}" in default}
+    assert "+ /world/**" in default and excluded_depth == {1, 2, 3}
+    assert f"- {GROUND_PATH}" in default and not any(FLOOR_PATH in rule for rule in default)
+    clouds = world_view_contents(dict(dataset.extra_blueprints())["depth cloud"])
+    assert not any(rule.startswith("- ") and rule.endswith("/pinhole/depth") for rule in clouds)

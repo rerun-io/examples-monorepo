@@ -39,6 +39,9 @@ SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.
 CLOUD_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((2.5, -0.4, 2.0), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
 """The depth-cloud layout's eye: inside the room below the ceiling, beside the left camera, looking at the capture volume.
 ``SCENE_EYE`` sits above the room's ceiling points, so with the clouds on it saw only the ceiling."""
+FRONT_CLOUD: tuple[int, ...] = (0,)
+"""The default 3D view's depth cloud: the front camera's only (Pablo, 2026-12-12). One cloud costs about nothing per frame,
+four about 2x and hide the person from the default eye (W8, M5); the four stay in the ``depth cloud`` layout."""
 TAKE_SUFFIX: re.Pattern[str] = re.compile(r"_\d+$")
 """The take number ending a sequence id (``..._rotate_01``)."""
 STAMP_PREFIX: re.Pattern[str] = re.compile(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_")
@@ -170,13 +173,13 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        """SOMA in the world and over the colour views (tabs: colour + SOMA, colour + masks, depth); MHR is logged as
-        parameters only, so no view draws it."""
-        return segment_layout(DRAWN_MODELS)
+        """SOMA, the floor and the front camera's depth cloud in the world, SOMA over the colour views (tabs: colour + SOMA,
+        colour + masks, depth); MHR is logged as parameters only, so no view draws it."""
+        return segment_layout(DRAWN_MODELS, cloud_rigs=FRONT_CLOUD)
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
         """SOMA alone, and the depth clouds in 3D (left out of the default: four clouds cost 2.3x the frame time)."""
-        return [("soma only", segment_layout(("soma",))), ("depth cloud", segment_layout(DRAWN_MODELS, clouds=True))]
+        return [("soma only", segment_layout(("soma",))), ("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(VIEWS)))))]
 
     def table_blueprint(self) -> rrb.Blueprint:
         """The capture volume with the SOMA body beside the front view. The pane has no visual bounds: the preview plays a
@@ -187,6 +190,7 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                 origin="/world",
                 contents=[*world_contents(DRAWN_MODELS), *blueprints.video_exclusions((rig, 0) for rig in range(len(VIEWS)))],
                 eye_controls=SCENE_EYE,
+                line_grid=NO_GRID,
             ),
             blueprints.camera_view(VIEWS[0], 0, 0, contents=pane_contents(0, DRAWN_MODELS)),
         )
@@ -211,15 +215,20 @@ def require_frames(written: int, expected: int, kind: str) -> None:
         raise ValueError(f"wrote {written} {kind} frames, expected {expected}")
 
 
-def segment_layout(models: tuple[BodyModel, ...], *, clouds: bool = False) -> rrb.Blueprint:
-    """The world (frusta, floor, object, ``models``, and with ``clouds`` the four depth clouds) above a tab row: the colour
+NO_GRID: rrb.archetypes.LineGrid3D = rrb.archetypes.LineGrid3D(visible=False)
+"""The 3D views draw the ``floor`` layer's solid quad, so neither the viewer's own grid nor the base layer's is shown."""
+
+
+def segment_layout(models: tuple[BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> rrb.Blueprint:
+    """The world (frusta, floor, object, ``models`` and the depth clouds of ``cloud_rigs``) above a tab row: the colour
     views with each model, with all of ``models``, with the masks (no bodies), and the depth views. The row gets half the
     height: four 4:3 views side by side need it."""
     world: rrb.Spatial3DView = rrb.Spatial3DView(
         name="World (front camera frame)",
         origin="/world",
-        contents=world_contents(models, clouds=clouds),
-        eye_controls=CLOUD_EYE if clouds else SCENE_EYE,
+        contents=world_contents(models, cloud_rigs=cloud_rigs),
+        eye_controls=CLOUD_EYE if len(cloud_rigs) == len(VIEWS) else SCENE_EYE,
+        line_grid=NO_GRID,
     )
 
     def colour(shown: tuple[BodyModel, ...], *, masks: bool = False) -> list[rrb.Spatial2DView]:
@@ -253,13 +262,14 @@ def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
     return [f"- {schema.body_path(model)}/**" for model in BODY_MODELS if model not in models]
 
 
-def world_contents(models: tuple[BodyModel, ...], *, clouds: bool = False) -> list[str]:
+def world_contents(models: tuple[BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> list[str]:
     """Everything under the world except the masks, the body models not in ``models``, the base layer's floor grid (the
-    ``floor`` layer's solid quad replaces it) and, unless ``clouds``, the depth images (a 3D view draws them as clouds)."""
+    ``floor`` layer's solid quad replaces it) and the depth images of the rigs not in ``cloud_rigs`` (a 3D view draws a depth
+    image as a cloud)."""
     return [
         "+ /world/**",
         f"- {GROUND_PATH}",
-        *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)) if not clouds),
+        *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)) if rig not in cloud_rigs),
         *(f"- {schema.segmentation_path(rig, 0)}/**" for rig in range(len(VIEWS))),
         *body_exclusions(models),
     ]
