@@ -342,6 +342,10 @@ class FormHoiEpisode:
             raise FileNotFoundError(f"{self.root}/depth: expected one {camera_name(view)}.ffv1.*.mkv, found {len(found)}")
         return found[0]
 
+    def depth_sidecar_path(self, view: str) -> Path:
+        """The depth MKV's HDF5 sidecar: per-frame timing (``frame_pts``, milliseconds) only."""
+        return self.root / "depth" / f"{camera_name(view)}.h5"
+
     def human_mask_path(self, view: str) -> Path:
         """HDF5 ``frames`` (n, 1152, 1536) uint8 in {0, 255}."""
         return self.root / "human_masks" / f"{camera_name(view)}.h5"
@@ -398,7 +402,13 @@ def read_episode(root: Path) -> FormHoiEpisode:
     episode: FormHoiEpisode = FormHoiEpisode(root, metadata, cameras, poses.astype(np.float64), valid.astype(bool), tuple(segments), plane)
     required: list[Path] = [episode.object_mesh_path, episode.soma_params_path, episode.mhr_params_path, episode.mhr_mesh_path]
     for view in VIEWS:
-        required += [episode.video_path(view), episode.human_mask_path(view), episode.object_mask_path(view), episode.depth_video_path(view)]
+        required += [
+            episode.video_path(view),
+            episode.human_mask_path(view),
+            episode.object_mask_path(view),
+            episode.depth_video_path(view),
+            episode.depth_sidecar_path(view),
+        ]
     missing: list[str] = [str(path.relative_to(root)) for path in required if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"{root}: missing {missing}")

@@ -132,13 +132,15 @@ def test_failure_segment_past_the_end_is_refused(tmp_path: Path) -> None:
         read_episode(make_episode(tmp_path, segments=[segment(3, 9)]))
 
 
-def test_missing_stream_is_named(tmp_path: Path) -> None:
-    """Catches a half-extracted tar passing validation and failing later inside a layer writer."""
+@pytest.mark.parametrize("stream", ["object_masks/left_stereo_camera_left.h5", "depth/back_stereo_camera_left.h5"])
+def test_missing_stream_is_named(tmp_path: Path, stream: str) -> None:
+    """Catches a half-extracted tar (a mask file, or the depth timing sidecar) passing validation and failing later inside
+    a layer writer, after the other layers were written."""
     from dataforge.datasets.form_hoi_source import read_episode
 
     root: Path = make_episode(tmp_path)
-    (root / "object_masks" / "left_stereo_camera_left.h5").unlink()
-    with pytest.raises(FileNotFoundError, match="object_masks/left_stereo_camera_left.h5"):
+    (root / stream).unlink()
+    with pytest.raises(FileNotFoundError, match=stream):
         read_episode(root)
 
 

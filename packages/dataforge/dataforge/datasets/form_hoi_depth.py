@@ -118,7 +118,7 @@ def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
     Raises:
         ValueError: The sidecar counts other frames, or a stamp is more than a millisecond off ``i / 30`` s.
     """
-    path: Path = episode.depth_video_path(camera.view).parent / f"{camera.name}.h5"
+    path: Path = episode.depth_sidecar_path(camera.view)
     stream = Hdf5Reader(path).stream(ignore_datasets=["/keyframe_indices"]).drop(content="/__hdf5_properties/**")
     parts: list[Int64[ndarray, "k"]] = [chunk.to_record_batch().column("frame_pts").flatten().to_numpy() for chunk in stream.to_chunks()]
     pts_ms: Int64[ndarray, "n"] = np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
