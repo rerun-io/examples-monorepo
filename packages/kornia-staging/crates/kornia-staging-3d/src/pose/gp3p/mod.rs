@@ -311,16 +311,33 @@ fn scale(a: &Poly, s: f64) -> Poly {
     a.map(|v| v * s)
 }
 
-fn eval(p: &Poly, x: f64) -> f64 {
-    p.iter().rev().fold(0.0, |acc, &c| acc * x + c)
+#[inline]
+fn eval_deg(p: &Poly, deg: usize, x: f64) -> f64 {
+    let mut acc = p[deg];
+    let mut i = deg;
+    while i > 0 {
+        i -= 1;
+        acc = acc * x + p[i];
+    }
+    acc
 }
 
-fn eval_derivative(p: &Poly, x: f64) -> f64 {
-    p.iter()
-        .enumerate()
-        .skip(1)
-        .rev()
-        .fold(0.0, |acc, (i, &c)| acc * x + c * i as f64)
+#[inline]
+fn eval_and_deriv_deg(p: &Poly, deg: usize, x: f64) -> (f64, f64) {
+    let mut val = p[deg];
+    let mut der = 0.0;
+    let mut i = deg;
+    while i > 0 {
+        i -= 1;
+        der = der * x + val;
+        val = val * x + p[i];
+    }
+    (val, der)
+}
+
+#[inline]
+fn eval(p: &Poly, x: f64) -> f64 {
+    eval_deg(p, 8, x)
 }
 
 /// Degree of `p` after dropping leading coefficients below [`POLY_TRIM`] of the
@@ -361,41 +378,47 @@ fn negated_remainder(a: &Poly, b: &Poly, db: usize) -> Poly {
 /// Sturm sequence of `p`: `p`, `p'`, then negated remainders.
 struct Sturm {
     seq: [Poly; 9],
+    deg: [usize; 9],
     len: usize,
 }
 
 impl Sturm {
     fn new(p: &Poly, dp: usize) -> Self {
         let mut seq = [[0.0; 9]; 9];
+        let mut deg = [0usize; 9];
         seq[0] = *p;
+        deg[0] = dp;
         seq[1] = std::array::from_fn(|i| {
-            if i < 8 {
+            if i < dp {
                 p[i + 1] * (i + 1) as f64
             } else {
                 0.0
             }
         });
+        deg[1] = dp - 1;
         let mut len = 2;
         let mut db = dp - 1;
         while len < 9 && db >= 1 {
             let next = negated_remainder(&seq[len - 2], &seq[len - 1], db);
             let Some(dn) = degree(&next) else { break };
             seq[len] = next;
+            deg[len] = dn;
             len += 1;
             db = dn;
             if dn == 0 {
                 break;
             }
         }
-        Self { seq, len }
+        Self { seq, deg, len }
     }
 
     /// Sign changes of the sequence at `x`.
+    #[inline]
     fn changes(&self, x: f64) -> u32 {
         let mut count = 0;
         let mut last = 0.0f64;
-        for p in &self.seq[..self.len] {
-            let v = eval(p, x);
+        for i in 0..self.len {
+            let v = eval_deg(&self.seq[i], self.deg[i], x);
             if v != 0.0 {
                 if last != 0.0 && (v > 0.0) != (last > 0.0) {
                     count += 1;
@@ -407,14 +430,13 @@ impl Sturm {
     }
 }
 
-/// The distinct real roots of `p` in `(0, ∞)`: Sturm isolation, then bisection
-/// and Newton. Deterministic, and blind to the equal-modulus root pairs
-/// (`±r` of a central rig) that stall a QR eigen-iteration on the companion matrix.
-fn positive_roots(p: &Poly, out: &mut Vec<f64>) {
-    out.clear();
-    let Some(dp) = degree(p) else { return };
+/// The distinct real roots of `p` in `(0, ∞)`: Sturm isolation, then safeguarded
+/// Newton-bisection. Deterministic, and blind to equal-modulus root pairs.
+fn positive_roots(p: &Poly, out: &mut [f64; 16]) -> usize {
+    let mut n_roots = 0usize;
+    let Some(dp) = degree(p) else { return 0 };
     if dp == 0 {
-        return;
+        return 0;
     }
     // Drop the trimmed leading terms so the sequence sees one consistent polynomial.
     let p: Poly = std::array::from_fn(|i| if i <= dp { p[i] } else { 0.0 });
@@ -427,7 +449,12 @@ fn positive_roots(p: &Poly, out: &mut Vec<f64>) {
     let mut stack: [(f64, f64, u32, u32, u32); 64] = [(0.0, 0.0, 0, 0, 0); 64];
     let mut top = 0;
     let (lo, hi) = (0.0, bound);
-    stack[top] = (lo, hi, sturm.changes(lo), sturm.changes(hi), 0);
+    let v_lo = sturm.changes(lo);
+    let v_hi = sturm.changes(hi);
+    if v_lo <= v_hi {
+        return 0;
+    }
+    stack[top] = (lo, hi, v_lo, v_hi, 0);
     top += 1;
     while top > 0 {
         top -= 1;
@@ -437,7 +464,10 @@ fn positive_roots(p: &Poly, out: &mut Vec<f64>) {
             continue;
         }
         if count == 1 || depth >= 50 || b - a <= 1e-12 * (1.0 + b.abs()) {
-            out.push(refine_root(p, a, b));
+            if n_roots < out.len() {
+                out[n_roots] = refine_root(p, dp, a, b);
+                n_roots += 1;
+            }
             continue;
         }
         let m = 0.5 * (a + b);
@@ -448,36 +478,58 @@ fn positive_roots(p: &Poly, out: &mut Vec<f64>) {
             top += 2;
         }
     }
+    n_roots
 }
 
-/// One root of `p` in `[a, b]`: bisection while the bracket holds, Newton polish.
-fn refine_root(p: &Poly, mut a: f64, mut b: f64) -> f64 {
-    let mut fa = eval(p, a);
-    let fb = eval(p, b);
+/// One root of `p` in `[a, b]`: textbook safeguarded Newton-bisection (`rtsafe`).
+fn refine_root(p: &Poly, dp: usize, mut a: f64, mut b: f64) -> f64 {
+    let mut fa = eval_deg(p, dp, a);
+    let fb = eval_deg(p, dp, b);
+    let mut x = 0.5 * (a + b);
     if fa * fb < 0.0 {
-        for _ in 0..200 {
-            let m = 0.5 * (a + b);
-            let fm = eval(p, m);
-            if fm == 0.0 || b - a <= 1e-15 * (1.0 + m.abs()) {
-                a = m;
-                b = m;
+        let mut dx_old = (b - a).abs();
+        let mut dx = dx_old;
+        for _ in 0..100 {
+            let (fx, dfx) = eval_and_deriv_deg(p, dp, x);
+            if fx == 0.0 || b - a <= 1e-15 * (1.0 + x.abs()) {
                 break;
             }
-            if (fm > 0.0) == (fa > 0.0) {
-                a = m;
-                fa = fm;
+            if (fx > 0.0) == (fa > 0.0) {
+                a = x;
+                fa = fx;
             } else {
-                b = m;
+                b = x;
+            }
+            // Bisect if Newton goes out of bracket or does not converge fast enough.
+            let out_of_bracket = ((x - b) * dfx - fx) * ((x - a) * dfx - fx) >= 0.0;
+            let too_slow = (2.0 * fx).abs() > (dx_old * dfx).abs();
+            if out_of_bracket || too_slow || dfx == 0.0 {
+                dx_old = dx;
+                dx = 0.5 * (b - a);
+                x = a + dx;
+                if x == a {
+                    break;
+                }
+            } else {
+                dx_old = dx;
+                dx = fx / dfx;
+                let prev = x;
+                x -= dx;
+                if prev == x {
+                    break;
+                }
+            }
+            if dx.abs() <= 1e-15 * (1.0 + x.abs()) {
+                break;
             }
         }
     }
-    let mut x = 0.5 * (a + b);
     for _ in 0..3 {
-        let d = eval_derivative(p, x);
-        if d == 0.0 {
+        let (fx, dfx) = eval_and_deriv_deg(p, dp, x);
+        if dfx == 0.0 {
             break;
         }
-        let step = eval(p, x) / d;
+        let step = fx / dfx;
         if step.is_finite() {
             x -= step;
         }
@@ -512,22 +564,26 @@ impl Constraints {
     /// largest absolute residual.
     fn polish(&self, depth: Vector3<f64>) -> (Vector3<f64>, f64) {
         let mut best = depth;
-        let (r, _) = self.residuals_and_jacobian(&best);
+        let (mut r, mut j) = self.residuals_and_jacobian(&best);
         let mut best_err = r.amax();
         let mut current = depth;
         for _ in 0..NEWTON_ITERATIONS {
-            let (r, j) = self.residuals_and_jacobian(&current);
+            if best_err <= 1e-13 {
+                break;
+            }
             let Some(step) = j.lu().solve(&r) else {
                 break;
             };
             current -= step;
-            let (r, _) = self.residuals_and_jacobian(&current);
-            let err = r.amax();
+            let (nr, nj) = self.residuals_and_jacobian(&current);
+            let err = nr.amax();
             if err.is_nan() || err >= best_err {
                 break;
             }
             best = current;
             best_err = err;
+            r = nr;
+            j = nj;
         }
         (best, best_err)
     }
@@ -630,9 +686,9 @@ pub(crate) fn solve(triple: &[GeneralizedCorrespondence; 3], out: &mut Solutions
         ),
     );
 
-    let mut roots = Vec::with_capacity(8);
-    positive_roots(&octic, &mut roots);
-    for &l1 in roots.iter() {
+    let mut roots = [0.0f64; 16];
+    let n_roots = positive_roots(&octic, &mut roots);
+    for &l1 in &roots[..n_roots] {
         if l1.is_nan() || l1 <= 0.0 {
             continue;
         }

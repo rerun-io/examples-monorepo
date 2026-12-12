@@ -90,6 +90,7 @@ impl Nearest {
 // Write contiguous distances so LLVM can vectorize popcount independently
 // of the best/second-best updates.
 #[inline(always)]
+#[cfg(not(target_arch = "aarch64"))]
 fn distance_row(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
     for (out, candidate) in row.iter_mut().zip(candidates) {
         *out = query.hamming(candidate);
@@ -121,7 +122,42 @@ fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+    use std::arch::aarch64::{vaddlvq_u8, vaddq_u8, vcntq_u8, veorq_u8, vld1q_u8};
+    // SAFETY: NEON is mandatory on all aarch64 targets; Descriptor256 is [u64; 4] = 32 bytes.
+    unsafe {
+        let q_ptr = query.0.as_ptr().cast::<u8>();
+        let q0 = vld1q_u8(q_ptr);
+        let q1 = vld1q_u8(q_ptr.add(16));
+        let len = row.len().min(candidates.len());
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let c0 = candidates.get_unchecked(i).0.as_ptr().cast::<u8>();
+            let c1 = candidates.get_unchecked(i + 1).0.as_ptr().cast::<u8>();
+            let c2 = candidates.get_unchecked(i + 2).0.as_ptr().cast::<u8>();
+            let c3 = candidates.get_unchecked(i + 3).0.as_ptr().cast::<u8>();
+            let d0 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c0))), vcntq_u8(veorq_u8(q1, vld1q_u8(c0.add(16)))));
+            let d1 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c1))), vcntq_u8(veorq_u8(q1, vld1q_u8(c1.add(16)))));
+            let d2 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c2))), vcntq_u8(veorq_u8(q1, vld1q_u8(c2.add(16)))));
+            let d3 = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c3))), vcntq_u8(veorq_u8(q1, vld1q_u8(c3.add(16)))));
+            *row.get_unchecked_mut(i) = u32::from(vaddlvq_u8(d0));
+            *row.get_unchecked_mut(i + 1) = u32::from(vaddlvq_u8(d1));
+            *row.get_unchecked_mut(i + 2) = u32::from(vaddlvq_u8(d2));
+            *row.get_unchecked_mut(i + 3) = u32::from(vaddlvq_u8(d3));
+            i += 4;
+        }
+        while i < len {
+            let c = candidates.get_unchecked(i).0.as_ptr().cast::<u8>();
+            let d = vaddq_u8(vcntq_u8(veorq_u8(q0, vld1q_u8(c))), vcntq_u8(veorq_u8(q1, vld1q_u8(c.add(16)))));
+            *row.get_unchecked_mut(i) = u32::from(vaddlvq_u8(d));
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use distance_row as fill_distances;
 
 /// Mutual nearest-neighbour matches between two descriptor sets, as Basalt's `matchDescriptors`, ordered by `a`

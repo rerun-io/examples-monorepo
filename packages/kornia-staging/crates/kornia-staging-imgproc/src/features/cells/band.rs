@@ -184,6 +184,28 @@ impl CpuCornerScan {
             select_by_cell,
         }
     }
+
+    /// Select one corner per eligible cell directly from packed 8-bit grayscale pixels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_cells_u8(
+        &mut self,
+        pixels: &[u8],
+        width: usize,
+        height: usize,
+        select: &CellSelect,
+        eligibility: Option<(&Occupancy<'_>, &[bool])>,
+        out: &mut Vec<Option<FastCorner>>,
+    ) -> Result<SelectionStatus, CenteredCellError> {
+        if !self.select_by_cell || !select.supports(width, height) || pixels.len() < width * height
+        {
+            return Ok(SelectionStatus::Unsupported);
+        }
+        self.cells
+            .select_u8(pixels, width, height, select, eligibility, &mut self.keys);
+        out.clear();
+        out.extend(self.keys.iter().copied().map(super::grid::decode_cell_key));
+        Ok(SelectionStatus::Selected)
+    }
 }
 
 /// `kornia_image::Image` is not `Debug`, so the geometry is what this prints.

@@ -347,6 +347,94 @@ pub struct OrientedDescriptor {
     pub descriptor: Descriptor256,
 }
 
+/// Maximum `|x|` for each `|y| in 0..=15` inside the radius-15 disc (`x^2 + y^2 <= 225`).
+const DISC_U_MAX: [usize; 16] = [15, 14, 14, 14, 14, 14, 13, 13, 12, 12, 11, 10, 9, 7, 5, 0];
+
+/// `PATTERN_31` pre-split into `[xa, xb]` and `[ya, yb]` `f64` pairs for 2-wide rotation.
+#[cfg(target_arch = "aarch64")]
+const PATTERN_31_X: [[f64; 2]; 256] = {
+    let mut out = [[0.0f64; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        out[i] = [PATTERN_31[i][0] as f64, PATTERN_31[i][2] as f64];
+        i += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+const PATTERN_31_Y: [[f64; 2]; 256] = {
+    let mut out = [[0.0f64; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        out[i] = [PATTERN_31[i][1] as f64, PATTERN_31[i][3] as f64];
+        i += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "aarch64")]
+const DISC_NEON_MASKS: [[u8; 16]; 15] = {
+    let mut masks = [[0u8; 16]; 15];
+    let mut y = 0;
+    while y < 15 {
+        let u = DISC_U_MAX[y];
+        let mut k = 0;
+        while k < 16 {
+            masks[y][k] = if k < u { 0xFF } else { 0x00 };
+            k += 1;
+        }
+        y += 1;
+    }
+    masks
+};
+
+#[inline]
+fn in_bounds_dims(width: usize, height: usize, x: f32, y: f32, border: f32) -> bool {
+    border <= x
+        && x < (width as f32 - border - 1.0)
+        && border <= y
+        && y < (height as f32 - border - 1.0)
+}
+
+#[inline]
+fn intensity_centroid_angle_slice<P: Copy>(
+    pixels: &[P],
+    width: usize,
+    cx: usize,
+    cy: usize,
+) -> f64
+where
+    i64: From<P>,
+{
+    let (mut m01, mut m10) = (0i64, 0i64);
+
+    // Row y = 0 contributes only to m10.
+    let row0 = &pixels[cy * width..];
+    for x in 1..=DISC_U_MAX[0] {
+        let diff = i64::from(row0[cx + x]) - i64::from(row0[cx - x]);
+        m10 += (x as i64) * diff;
+    }
+
+    // Pair rows +y and -y sequentially for cache-friendly row-major access.
+    for (y, &u_max) in DISC_U_MAX.iter().enumerate().skip(1) {
+        let row_pos = &pixels[(cy + y) * width..];
+        let row_neg = &pixels[(cy - y) * width..];
+        let mut row_diff_sum = i64::from(row_pos[cx]) - i64::from(row_neg[cx]);
+        for x in 1..=u_max {
+            let p_pos_r = i64::from(row_pos[cx + x]);
+            let p_pos_l = i64::from(row_pos[cx - x]);
+            let p_neg_r = i64::from(row_neg[cx + x]);
+            let p_neg_l = i64::from(row_neg[cx - x]);
+            row_diff_sum += (p_pos_r + p_pos_l) - (p_neg_r + p_neg_l);
+            m10 += (x as i64) * ((p_pos_r + p_neg_r) - (p_pos_l + p_neg_l));
+        }
+        m01 += (y as i64) * row_diff_sum;
+    }
+
+    (m01 as f64).atan2(m10 as f64)
+}
+
 /// Intensity-centroid angle of the radius-15 disc around pixel `(cx, cy)`, Basalt's `computeAngles`.
 ///
 /// The moments are integer sums, so the result does not depend on summation order.
@@ -355,22 +443,214 @@ pub struct OrientedDescriptor {
 ///
 /// If the disc leaves the image.
 pub fn intensity_centroid_angle(image: &Image<u16, 1>, cx: usize, cy: usize) -> f64 {
-    let width = image.width();
-    let pixels = image.as_slice();
-    let (mut m01, mut m10) = (0i64, 0i64);
-    for x in -BRIEF_HALF_PATCH..=BRIEF_HALF_PATCH {
-        for y in -BRIEF_HALF_PATCH..=BRIEF_HALF_PATCH {
-            if x * x + y * y <= BRIEF_HALF_PATCH * BRIEF_HALF_PATCH {
-                let value = i64::from(
-                    pixels[(cy as i64 + i64::from(y)) as usize * width
-                        + (cx as i64 + i64::from(x)) as usize],
-                );
-                m01 += i64::from(y) * value;
-                m10 += i64::from(x) * value;
-            }
+    intensity_centroid_angle_slice(image.as_slice(), image.width(), cx, cy)
+}
+
+/// Intensity-centroid angle on an 8-bit tight row-major raster (`u8 << 8` gives identical `atan2`).
+pub fn intensity_centroid_angle_u8(pixels: &[u8], width: usize, cx: usize, cy: usize) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        if cx >= 16 && cx + 16 < width && cy >= 15 && (cy + 15) * width + cx + 16 < pixels.len() {
+            // SAFETY: Bounds above guarantee `row[cx - 16 .. cx + 17]` is in-bounds for all rows `cy - 15 ..= cy + 15`.
+            return unsafe { intensity_centroid_angle_u8_neon(pixels, width, cx, cy) };
         }
     }
-    (m01 as f64).atan2(m10 as f64)
+    intensity_centroid_angle_slice(pixels, width, cx, cy)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn intensity_centroid_angle_u8_neon(
+    pixels: &[u8],
+    width: usize,
+    cx: usize,
+    cy: usize,
+) -> f64 {
+    use core::arch::aarch64::*;
+    let base = pixels.as_ptr();
+
+    // Load `row[cx + 1 .. cx + 17]` and reversed `row[cx - 16 .. cx]`, masked to `u_max` lanes.
+    #[inline(always)]
+    unsafe fn load_lr(row: *const u8, cx: usize, mask: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+        let r = vandq_u8(vld1q_u8(row.add(cx + 1)), mask);
+        let raw_l = vld1q_u8(row.add(cx - 16));
+        let rev64 = vrev64q_u8(raw_l);
+        let l = vandq_u8(vextq_u8::<8>(rev64, rev64), mask);
+        (r, l)
+    }
+
+    // Row y = 0 contributes only to m10.
+    let row0 = base.add(cy * width);
+    let mask0 = vld1q_u8(DISC_NEON_MASKS[0].as_ptr());
+    let (r0, l0) = load_lr(row0, cx, mask0);
+    // Max |sum_d| across all 15 rows is 255 + 14 * 510 = 7,395 << i16::MAX, so defer x-weighting until after the loop.
+    let mut sum_d_lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(r0), vget_low_u8(l0)));
+    let mut sum_d_hi = vreinterpretq_s16_u16(vsubl_high_u8(r0, l0));
+
+    let mut m01: i32 = 0;
+    for y in 1..15usize {
+        let row_pos = base.add((cy + y) * width);
+        let row_neg = base.add((cy - y) * width);
+        let mask = vld1q_u8(DISC_NEON_MASKS[y].as_ptr());
+        let (pos_r, pos_l) = load_lr(row_pos, cx, mask);
+        let (neg_r, neg_l) = load_lr(row_neg, cx, mask);
+
+        let pos_sum =
+            i32::from(vaddlvq_u8(pos_r)) + i32::from(vaddlvq_u8(pos_l)) + i32::from(*row_pos.add(cx));
+        let neg_sum =
+            i32::from(vaddlvq_u8(neg_r)) + i32::from(vaddlvq_u8(neg_l)) + i32::from(*row_neg.add(cx));
+        m01 += (y as i32) * (pos_sum - neg_sum);
+
+        let r_lo = vaddl_u8(vget_low_u8(pos_r), vget_low_u8(neg_r));
+        let l_lo = vaddl_u8(vget_low_u8(pos_l), vget_low_u8(neg_l));
+        sum_d_lo = vaddq_s16(sum_d_lo, vreinterpretq_s16_u16(vsubq_u16(r_lo, l_lo)));
+
+        let r_hi = vaddl_high_u8(pos_r, neg_r);
+        let l_hi = vaddl_high_u8(pos_l, neg_l);
+        sum_d_hi = vaddq_s16(sum_d_hi, vreinterpretq_s16_u16(vsubq_u16(r_hi, l_hi)));
+    }
+    // Row y = 15 has u_max = 0 (only x = 0).
+    let p15 = i32::from(*base.add((cy + 15) * width + cx));
+    let n15 = i32::from(*base.add((cy - 15) * width + cx));
+    m01 += 15 * (p15 - n15);
+
+    const W0: [i16; 4] = [1, 2, 3, 4];
+    const W1: [i16; 4] = [5, 6, 7, 8];
+    const W2: [i16; 4] = [9, 10, 11, 12];
+    const W3: [i16; 4] = [13, 14, 15, 16];
+    let mut acc = vmull_s16(vget_low_s16(sum_d_lo), vld1_s16(W0.as_ptr()));
+    acc = vmlal_s16(acc, vget_high_s16(sum_d_lo), vld1_s16(W1.as_ptr()));
+    acc = vmlal_s16(acc, vget_low_s16(sum_d_hi), vld1_s16(W2.as_ptr()));
+    acc = vmlal_s16(acc, vget_high_s16(sum_d_hi), vld1_s16(W3.as_ptr()));
+    let m10 = vaddvq_s32(acc);
+    f64::from(m01).atan2(f64::from(m10))
+}
+
+fn box_sum_u16_slice(pixels: &[u16], width: usize, height: usize, radius: usize) -> Vec<u32> {
+    let win = 2 * radius + 1;
+    if width < win || height < win {
+        return vec![0u32; width * height];
+    }
+    let mut horiz = vec![0u32; width * height];
+    for y in 0..height {
+        let src = &pixels[y * width..(y + 1) * width];
+        let dst = &mut horiz[y * width..(y + 1) * width];
+        let mut sum: u32 = src[..win].iter().map(|&p| u32::from(p)).sum();
+        dst[radius] = sum;
+        for x in (radius + 1)..(width - radius) {
+            sum = sum + u32::from(src[x + radius]) - u32::from(src[x - radius - 1]);
+            dst[x] = sum;
+        }
+    }
+    let mut out = vec![0u32; width * height];
+    // Initialize the first valid row y = radius.
+    let first_row = &mut out[radius * width..(radius + 1) * width];
+    for yy in 0..win {
+        let hrow = &horiz[yy * width..(yy + 1) * width];
+        for x in radius..(width - radius) {
+            first_row[x] += hrow[x];
+        }
+    }
+    // Slide vertically one row at a time for sequential vectorizable access.
+    for y in (radius + 1)..(height - radius) {
+        let add_row = &horiz[(y + radius) * width..(y + radius + 1) * width];
+        let sub_row = &horiz[(y - radius - 1) * width..(y - radius) * width];
+        let (prev_slice, cur_slice) = out.split_at_mut(y * width);
+        let prev_row = &prev_slice[(y - 1) * width..y * width];
+        let cur_row = &mut cur_slice[..width];
+        for x in radius..(width - radius) {
+            cur_row[x] = prev_row[x] + add_row[x] - sub_row[x];
+        }
+    }
+    out
+}
+
+/// Separable `(2*radius + 1) x (2*radius + 1)` box-sum image of `image` in `u32`.
+/// Valid for all interior coordinates `x in radius..width-radius`, `y in radius..height-radius`.
+pub fn box_sum_u16(image: &Image<u16, 1>, radius: usize) -> Vec<u32> {
+    box_sum_u16_slice(image.as_slice(), image.width(), image.height(), radius)
+}
+
+/// Separable `(2*radius + 1) x (2*radius + 1)` box-sum image of an 8-bit tight raster in `u16`.
+///
+/// # Panics
+/// Panics if `radius > 7`, because `(2*radius + 1)^2 * 255` would overflow `u16`.
+pub fn box_sum_u8(pixels: &[u8], width: usize, height: usize, radius: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    box_sum_u8_into(pixels, width, height, radius, &mut out);
+    out
+}
+
+/// Reusable-output-buffer variant of [`box_sum_u8`].
+///
+/// # Panics
+/// Panics if `radius > 7`, because `(2*radius + 1)^2 * 255` would overflow `u16`.
+pub fn box_sum_u8_into(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    out: &mut Vec<u16>,
+) {
+    assert!(radius <= 7, "box_sum_u8 requires radius <= 7 to avoid u16 overflow");
+    let len = width * height;
+    let win = 2 * radius + 1;
+    if width < win || height < win {
+        out.clear();
+        out.resize(len, 0);
+        return;
+    }
+    if out.len() != len {
+        out.clear();
+        out.resize(len, 0);
+    }
+    // A win-row ring buffer replaces the full-frame horizontal-sum image so the pass stays L1-resident.
+    let mut ring = vec![0u16; win * width];
+    let mut col_sum = vec![0u16; width];
+
+    let fill_horiz = |src: &[u8], dst: &mut [u16]| {
+        let mut sum: u16 = src[..win].iter().map(|&p| u16::from(p)).sum();
+        dst[radius] = sum;
+        for x in (radius + 1)..(width - radius) {
+            sum = sum + u16::from(src[x + radius]) - u16::from(src[x - radius - 1]);
+            dst[x] = sum;
+        }
+    };
+
+    for yy in 0..win {
+        let dst = &mut ring[yy * width..(yy + 1) * width];
+        fill_horiz(&pixels[yy * width..(yy + 1) * width], dst);
+        for x in radius..(width - radius) {
+            col_sum[x] += dst[x];
+        }
+    }
+    out[radius * width + radius..radius * width + width - radius]
+        .copy_from_slice(&col_sum[radius..width - radius]);
+
+    let mut slot = 0usize;
+    for y in (radius + 1)..(height - radius) {
+        let src_row = &pixels[(y + radius) * width..(y + radius + 1) * width];
+        let old_row = &mut ring[slot * width..(slot + 1) * width];
+        let out_row = &mut out[y * width..(y + 1) * width];
+        let mut hsum: u16 = src_row[..win].iter().map(|&p| u16::from(p)).sum();
+        let c0 = col_sum[radius] + hsum - old_row[radius];
+        old_row[radius] = hsum;
+        col_sum[radius] = c0;
+        out_row[radius] = c0;
+        for x in (radius + 1)..(width - radius) {
+            hsum = hsum + u16::from(src_row[x + radius]) - u16::from(src_row[x - radius - 1]);
+            let c = col_sum[x] + hsum - old_row[x];
+            old_row[x] = hsum;
+            col_sum[x] = c;
+            out_row[x] = c;
+        }
+        slot += 1;
+        if slot == win {
+            slot = 0;
+        }
+    }
 }
 
 /// Orientation and descriptor of each keypoint, in input order.
@@ -401,6 +681,18 @@ pub fn describe_keypoints_u16(
     config: BriefConfig,
 ) -> Vec<Option<OrientedDescriptor>> {
     let border = config.border();
+    let radius = config.smoothing.radius();
+    // Precompute separable box sums once per image when multiple keypoints need smoothed tests.
+    if radius > 0 && keypoints.len() >= 4 {
+        let valid_count = keypoints
+            .iter()
+            .filter(|&&[x, y]| in_bounds_u16(image, x, y, border))
+            .count();
+        if valid_count >= 4 {
+            let box_sums = box_sum_u16(image, radius as usize);
+            return describe_keypoints_with_box_sum(image, &box_sums, keypoints, border);
+        }
+    }
     keypoints
         .iter()
         .map(|&[x, y]| {
@@ -409,11 +701,178 @@ pub fn describe_keypoints_u16(
                 let angle = intensity_centroid_angle(image, cx, cy);
                 OrientedDescriptor {
                     angle,
-                    descriptor: rotated_brief(image, cx, cy, angle, config.smoothing.radius()),
+                    descriptor: rotated_brief(image, cx, cy, angle, radius),
                 }
             })
         })
         .collect()
+}
+
+/// Describe keypoints reusing a precomputed [`box_sum_u16`] table for the same image.
+pub fn describe_keypoints_with_box_sum(
+    image: &Image<u16, 1>,
+    box_sums: &[u32],
+    keypoints: &[[f32; 2]],
+    border: f32,
+) -> Vec<Option<OrientedDescriptor>> {
+    let width = image.width();
+    keypoints
+        .iter()
+        .map(|&[x, y]| {
+            in_bounds_u16(image, x, y, border).then(|| {
+                let (cx, cy) = (x as usize, y as usize);
+                let angle = intensity_centroid_angle(image, cx, cy);
+                OrientedDescriptor {
+                    angle,
+                    descriptor: rotated_brief_box(box_sums, width, cx, cy, angle),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Describe keypoints on an 8-bit tight raster reusing a precomputed [`box_sum_u8`] table.
+/// Bit-identical to [`describe_keypoints_with_box_sum`] on `u8 << 8` widened images.
+pub fn describe_keypoints_u8_with_box_sum(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    box_sums: &[u16],
+    keypoints: &[[f32; 2]],
+    border: f32,
+) -> Vec<Option<OrientedDescriptor>> {
+    keypoints
+        .iter()
+        .map(|&[x, y]| {
+            in_bounds_dims(width, height, x, y, border).then(|| {
+                let (cx, cy) = (x as usize, y as usize);
+                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
+                OrientedDescriptor {
+                    angle,
+                    descriptor: rotated_brief_box(box_sums, width, cx, cy, angle),
+                }
+            })
+        })
+        .collect()
+}
+
+/// Orientation and descriptor of each keypoint on an 8-bit tight raster (`u8 << 8` bit-exact).
+pub fn describe_keypoints_u8(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    keypoints: &[[f32; 2]],
+    config: BriefConfig,
+) -> Vec<Option<OrientedDescriptor>> {
+    let border = config.border();
+    let radius = config.smoothing.radius();
+    if radius > 0 && radius <= 7 && keypoints.len() >= 4 {
+        let valid_count = keypoints
+            .iter()
+            .filter(|&&[x, y]| in_bounds_dims(width, height, x, y, border))
+            .count();
+        if valid_count >= 4 {
+            let box_sums = box_sum_u8(pixels, width, height, radius as usize);
+            return describe_keypoints_u8_with_box_sum(
+                pixels, width, height, &box_sums, keypoints, border,
+            );
+        }
+    }
+    keypoints
+        .iter()
+        .map(|&[x, y]| {
+            in_bounds_dims(width, height, x, y, border).then(|| {
+                let (cx, cy) = (x as usize, y as usize);
+                let angle = intensity_centroid_angle_u8(pixels, width, cx, cy);
+                OrientedDescriptor {
+                    angle,
+                    descriptor: rotated_brief_slice(pixels, width, cx, cy, angle, radius),
+                }
+            })
+        })
+        .collect()
+}
+
+fn rotated_brief_box<T: PartialOrd + Copy>(
+    box_sums: &[T],
+    width: usize,
+    cx: usize,
+    cy: usize,
+    angle: f64,
+) -> Descriptor256 {
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    {
+        // SAFETY: NEON is mandatory on aarch64; slice indexing inside stays bounds-checked.
+        return unsafe { rotated_brief_box_neon(box_sums, width, cx, cy, angle) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (sin, cos) = angle.sin_cos();
+        let cx = cx as i64;
+        let cy = cy as i64;
+        let mut words = [0u64; 4];
+        for (w, word) in words.iter_mut().enumerate() {
+            let mut acc = 0u64;
+            let base = w * 64;
+            for bit in 0..64 {
+                let [xa, ya, xb, yb] = PATTERN_31[base + bit];
+                let ax = (cos * f64::from(xa) - sin * f64::from(ya)).round() as i64 + cx;
+                let ay = (sin * f64::from(xa) + cos * f64::from(ya)).round() as i64 + cy;
+                let bx = (cos * f64::from(xb) - sin * f64::from(yb)).round() as i64 + cx;
+                let by = (sin * f64::from(xb) + cos * f64::from(yb)).round() as i64 + cy;
+                if box_sums[ay as usize * width + ax as usize]
+                    < box_sums[by as usize * width + bx as usize]
+                {
+                    acc |= 1u64 << bit;
+                }
+            }
+            *word = acc;
+        }
+        Descriptor256(words)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "neon")]
+unsafe fn rotated_brief_box_neon<T: PartialOrd + Copy>(
+    box_sums: &[T],
+    width: usize,
+    cx: usize,
+    cy: usize,
+    angle: f64,
+) -> Descriptor256 {
+    use core::arch::aarch64::*;
+    let (sin, cos) = angle.sin_cos();
+    let vcos = vdupq_n_f64(cos);
+    let vsin = vdupq_n_f64(sin);
+    let vcx = vdupq_n_s64(cx as i64);
+    let vcy = vdupq_n_s64(cy as i64);
+    let mut words = [0u64; 4];
+    for (w, word) in words.iter_mut().enumerate() {
+        let mut acc = 0u64;
+        let base = w * 64;
+        for bit in 0..64 {
+            let idx = base + bit;
+            let vx = vld1q_f64(PATTERN_31_X[idx].as_ptr());
+            let vy = vld1q_f64(PATTERN_31_Y[idx].as_ptr());
+            // Keep separate mul + add/sub (no FMA) and `vrndaq_f64` (round half away from zero) for bit-exactness.
+            let rx = vrndaq_f64(vsubq_f64(vmulq_f64(vcos, vx), vmulq_f64(vsin, vy)));
+            let ry = vrndaq_f64(vaddq_f64(vmulq_f64(vsin, vx), vmulq_f64(vcos, vy)));
+            let ix = vaddq_s64(vcvtq_s64_f64(rx), vcx);
+            let iy = vaddq_s64(vcvtq_s64_f64(ry), vcy);
+            let ax = vgetq_lane_s64::<0>(ix) as usize;
+            let bx = vgetq_lane_s64::<1>(ix) as usize;
+            let ay = vgetq_lane_s64::<0>(iy) as usize;
+            let by = vgetq_lane_s64::<1>(iy) as usize;
+            if box_sums[ay * width + ax] < box_sums[by * width + bx] {
+                acc |= 1u64 << bit;
+            }
+        }
+        *word = acc;
+    }
+    Descriptor256(words)
 }
 
 /// Basalt's `computeDescriptors` for one keypoint, with an optional box around each test point.
@@ -424,8 +883,20 @@ fn rotated_brief(
     angle: f64,
     radius: i32,
 ) -> Descriptor256 {
-    let width = image.width();
-    let pixels = image.as_slice();
+    rotated_brief_slice(image.as_slice(), image.width(), cx, cy, angle, radius)
+}
+
+fn rotated_brief_slice<P: Copy>(
+    pixels: &[P],
+    width: usize,
+    cx: usize,
+    cy: usize,
+    angle: f64,
+    radius: i32,
+) -> Descriptor256
+where
+    u32: From<P>,
+{
     let (sin, cos) = angle.sin_cos();
     let at = |dx: f64, dy: f64| -> u32 {
         // Eigen's `(R * v).array().round()`: R = [[cos, -sin], [sin, cos]], rounding half away from zero.
@@ -533,5 +1004,52 @@ mod tests {
         let image = Image::new(size, ramp_y).unwrap();
         let angle = intensity_centroid_angle(&image, 32, 32);
         assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn separable_box_sum_matches_direct_rotated_brief_bit_exactly() {
+        let image = random_image(128, 96, 42);
+        let points = [
+            [30.2, 28.7],
+            [64.0, 48.0],
+            [95.5, 60.1],
+            [42.9, 71.3],
+            [80.1, 33.4],
+            [10.0, 10.0],
+        ];
+        let cfg = BriefConfig::default();
+        let batched = describe_keypoints_u16(&image, &points, cfg);
+        for (p, got) in points.iter().zip(&batched) {
+            let single = describe_keypoints_u16(&image, &[*p], cfg);
+            assert_eq!(got, &single[0], "mismatch at {p:?}");
+        }
+    }
+
+    #[test]
+    fn u8_brief_and_angle_match_u16_widened_bit_exactly() {
+        let (width, height) = (128usize, 96usize);
+        let u8_pixels: Vec<u8> = (0..width * height)
+            .map(|i| ((i * 73 + (i / width) * 19) % 251) as u8)
+            .collect();
+        let u16_pixels: Vec<u16> = u8_pixels.iter().map(|&p| u16::from(p) << 8).collect();
+        let img16 = Image::new(ImageSize { width, height }, u16_pixels).unwrap();
+        let points = [
+            [20.0, 20.0],
+            [35.4, 41.8],
+            [64.0, 48.0],
+            [95.1, 60.9],
+            [106.5, 74.2],
+        ];
+        for &[x, y] in &points {
+            let (cx, cy) = (x as usize, y as usize);
+            assert_eq!(
+                intensity_centroid_angle_u8(&u8_pixels, width, cx, cy).to_bits(),
+                intensity_centroid_angle(&img16, cx, cy).to_bits(),
+            );
+        }
+        let cfg = BriefConfig::default();
+        let out8 = describe_keypoints_u8(&u8_pixels, width, height, &points, cfg);
+        let out16 = describe_keypoints_u16(&img16, &points, cfg);
+        assert_eq!(out8, out16);
     }
 }
