@@ -89,9 +89,13 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     gpu_reads_raw: ClassVar[bool] = True
     """The SOMA forward reads ``soma_params.npz`` from the raw episode."""
 
+    gpu_step: ClassVar[str] = "dataforge-form-hoi-body"
+
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
-        """``dataforge-form-hoi-body`` over the selected episodes."""
-        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", *(("--sequences", *sequences) if sequences else ())]
+        """``dataforge-form-hoi-body`` over the selected episodes, under this dataset's raw root (an explicit ``--root`` of the tier
+        reaches the step, which otherwise reads ``DATAFORGE_RAW_ROOT``'s)."""
+        selection: tuple[str, ...] = ("--sequences", *sequences) if sequences else ()
+        return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--root", str(self.config.root.absolute()), *selection]
 
     def remote_sequences(self) -> list[RemoteSequence]:
         """Every sequence of the release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``), one

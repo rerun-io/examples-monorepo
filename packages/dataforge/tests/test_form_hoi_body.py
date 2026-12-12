@@ -337,6 +337,14 @@ def test_body_step_lists_episodes_not_download_leftovers(tmp_path: Path, monkeyp
     assert [path.relative_to(tmp_path / "rrd").as_posix() for path in (tmp_path / "rrd").rglob("*.rrd")] == [f"soma/form-hoi__{episode.name}.rrd"]
 
 
+def test_body_step_reads_the_root_it_is_given(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches N-P1-1: the step read ``DATAFORGE_RAW_ROOT``'s FORM-HOI directory whatever root the tier converted under, wrote
+    nothing for the tier's episodes and exited 0."""
+    episode: Path = make_episode(tmp_path / "elsewhere")
+    assert run_body_step(tmp_path, monkeypatch, root=tmp_path / "elsewhere") == ["soma"]
+    assert (tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd").is_file()
+
+
 def test_body_step_writes_no_alignment_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches a pipeline run measuring alignment (80x slower per segment) or writing numbers that would read as measured:
     the layer says ``alignment_measured=False`` and holds no other property (``dataforge-form-hoi-check`` measures)."""

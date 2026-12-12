@@ -42,6 +42,9 @@ def run(
     monkeypatch.setattr(RobocapDataset, "raw_files", raw_files)
     monkeypatch.setattr(RobocapDataset, "convert", fake_convert)
     monkeypatch.setattr(RobocapDataset, "gpu_reads_raw", gpu_reads_raw)
+    if gpu_reads_raw:  # one GPU layer, "gpu", that convert leaves to the GPU step (``write_gpu_layer`` stands in for it)
+        monkeypatch.setattr(RobocapDataset, "layers", (*paths.LAYERS, "gpu"))
+        monkeypatch.setattr(RobocapDataset, "gpu_layers", ("gpu",))
     convert.main(convert.Config(dataset=RobocapConfig(root=raw), keep_raw=keep_raw))
     return seen
 
@@ -117,23 +120,122 @@ def test_a_dataset_whose_gpu_step_reads_the_raw_keeps_it_through_convert(tmp_pat
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
 
 
+def write_gpu_layer(tmp_path: Path, sequence: str, content: bytes = b"rrd") -> None:
+    """What the GPU step leaves for one segment: its ``gpu`` layer file."""
+    target: Path = tmp_path / "out" / "gpu" / f"robocap__{sequence}.rrd"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+
+
 def test_the_tier_deletes_the_raw_after_the_gpu_step_but_not_a_failed_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches the raw kept for the GPU step never deleted, and a file a failed segment shares deleted with the others."""
     from dataforge.apis.tier import remove_converted_raw
 
     run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s0")
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
 
 
+def test_a_gpu_step_that_wrote_nothing_leaves_the_raw_and_fails_the_tier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches N-P1-1: ``dataforge-form-hoi-body`` read another raw root, wrote no ``soma`` layer and exited 0, and the
+    cleanup then deleted every converted episode's raw, the only input of that layer. A segment keeps its raw unless each
+    GPU layer is written and non-empty, and the cleanup fails naming the segments without one."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s1", content=b"")  # an empty file is not a written layer
+    with pytest.raises(SystemExit, match=r"(?s)robocap__s0: gpu.*robocap__s1: gpu"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0", "robocap__s1"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+
+
+def test_the_cleanup_deletes_the_segments_with_their_gpu_layer_and_keeps_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches one segment without its GPU layer making the cleanup keep (or delete) every segment's raw."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s0")
+    with pytest.raises(SystemExit, match=r"robocap__s1: gpu"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0", "robocap__s1"])
+    assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
+
+
 def test_form_hoi_runs_its_own_gpu_step_and_gsi_keeps_dataforge_soma_x() -> None:
-    """Catches the tier running ``dataforge-soma-x --dataset form-hoi`` (it has no FORM-HOI reader) instead of the body step."""
+    """Catches the tier running ``dataforge-soma-x --dataset form-hoi`` (it has no FORM-HOI reader) instead of the body step,
+    and (N-P1-1) the body step reading the default raw root while the tier converted under an explicit ``--root``."""
     from dataforge.datasets.form_hoi import FormHoiConfig
     from dataforge.datasets.gsi_robocap import GsiRobocapConfig
 
-    form_hoi = FormHoiConfig().setup()
+    form_hoi = FormHoiConfig(root=Path("/elsewhere/form-hoi")).setup()
     assert form_hoi.gpu_layers == ("soma",) and form_hoi.gpu_reads_raw
-    assert form_hoi.gpu_command(("a",)) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", "--sequences", "a"]
+    assert form_hoi.gpu_command(("a",)) == [
+        "pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", "--root", "/elsewhere/form-hoi", "--sequences", "a"
+    ]  # fmt: skip
     gsi = GsiRobocapConfig().setup()
     assert not gsi.gpu_reads_raw
     assert gsi.gpu_command(None) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", gsi.config.name]
+
+
+def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_failed_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the tier deleting the raw before the GPU step read it, or after the step failed (N-P2-4): the order is convert,
+    GPU step, raw cleanup, register; a failed step stops the tier with the raw in place; ``--keep-raw`` skips the cleanup."""
+    import subprocess
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    steps: list[str] = []
+    failing: list[bool] = [False]
+
+    real_run = subprocess.run
+
+    def gpu_step(command: list[str], **kwargs: object) -> object:
+        if command[0] != "pixi":  # the run record's git calls
+            return real_run(command, **kwargs)  # pyrefly: ignore[no-matching-overload]
+        steps.append(command[5])
+        if failing[0]:
+            raise subprocess.CalledProcessError(1, command)
+        return None
+
+    monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (dataset, []))
+    monkeypatch.setattr(tier_api, "convert_overlapped", lambda *args: (steps.append("convert"), tier_api.Overlap(converted=["form-hoi__a"]))[1])
+    monkeypatch.setattr(tier_api.subprocess, "run", gpu_step)
+    monkeypatch.setattr(tier_api, "remove_converted_raw", lambda dataset, converted: steps.append(f"raw cleanup {converted}"))
+    monkeypatch.setattr(tier_api.register, "main", lambda config: steps.append("register"))
+    monkeypatch.setattr(tier_api.preview, "main", lambda config: steps.append("preview"))
+
+    def run(*, keep_raw: bool = False) -> None:
+        steps.clear()
+        tier_api.main(tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw"), keep_raw=keep_raw))
+
+    run()
+    assert steps == ["convert", "dataforge-form-hoi-body", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
+    run(keep_raw=True)
+    assert steps == ["convert", "dataforge-form-hoi-body", "register", "preview", "register"]
+    failing[0] = True
+    with pytest.raises(subprocess.CalledProcessError):
+        run()
+    assert steps == ["convert", "dataforge-form-hoi-body"]
+
+
+def test_a_tier_that_holds_the_raw_for_its_gpu_step_says_so_and_refuses_a_selection_that_does_not_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Catches N-P2-1: FORM-HOI keeps the whole selection's raw until ``dataforge-form-hoi-body`` has run, which the
+    ``(ahead + 1) x batch-gb`` bound of the tier docstring hid; a full tier is 4.5 TB of raw."""
+    from collections import namedtuple
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.base import RemoteSequence
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    usage = namedtuple("usage", "total used free")
+    dataset = FormHoiConfig(root=tmp_path / "raw").setup()
+    rows = [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")]
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 800 * 10**9))
+    tier_api.hold_raw_for_gpu_step(dataset, rows)
+    assert "holds the raw of all 2 row(s) (600.0 GB listed) until that step has run" in capsys.readouterr().out
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, 600 * 10**9))
+    with pytest.raises(SystemExit, match="does not fit"):
+        tier_api.hold_raw_for_gpu_step(dataset, rows)

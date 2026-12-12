@@ -6,7 +6,9 @@ pool fetches every selected row's files, the smallest row first, then the larges
 dataset batches: the tier's listed rows are packed into batches of about ``--batch-gb`` raw bytes; one thread downloads batch after batch (the dataset's own ``download()``, narrowed to the batch), each segment of a
 landed batch converts at once in a pool of ``--processes`` worker processes, and the batch's raw files go as soon as its
 segments are converted. At most ``--ahead`` batches wait downloaded and unconverted, so the raw scratch stays near
-``(ahead + 1) x batch-gb`` whatever the tier's size (a small tier of MSD or TartanAir is TBs of raw for 100 GB of layers).
+``(ahead + 1) x batch-gb`` whatever the tier's size (a small tier of MSD or TartanAir is TBs of raw for 100 GB of layers). A
+dataset whose GPU step reads the raw (``gpu_reads_raw``, FORM-HOI) is the exception: it holds the whole selection's raw until
+that step has run (``hold_raw_for_gpu_step``).
 Then register, preview, and register the preview and blueprints, as before.
 
 A dataset whose download cannot fetch a selection (local corpora, sources fetched inside convert) downloads or verifies
@@ -438,15 +440,57 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
 
 
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
-    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them; a file
-    a failed segment shares stays."""
+    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them.
+
+    A segment's raw goes only when each of its ``gpu_layers`` is written and non-empty: a GPU step that exited 0 without
+    writing (another raw root, another environment, an early return) must not delete the only input of its layer. Such
+    segments keep their raw, and the cleanup then fails naming them; a file a failed segment shares stays.
+    """
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()
     cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
-    removed: list[str] = [identity.recording_id for identity, _ in selected if identity.recording_id in set(converted)]
-    for recording_id in removed:
-        cleanup.remove(recording_id)
+    wanted: set[str] = set(converted)
+    removed: list[str] = []
+    unwritten: dict[str, list[str]] = {}
+    for identity, _ in selected:
+        if identity.recording_id not in wanted:
+            continue
+        targets: dict[str, Path] = dataset.targets(identity)
+        missing: list[str] = [
+            layer for layer in dataset.gpu_layers if targets[layer].suffix == paths.DROPPED or not targets[layer].is_file() or targets[layer].stat().st_size == 0
+        ]
+        if missing:
+            unwritten[identity.recording_id] = missing
+        else:
+            cleanup.remove(identity.recording_id)
+            removed.append(identity.recording_id)
     cleanup.prune()
     print(f"deleted {cleanup.deleted} raw file(s) of {len(removed)} segment(s)")
+    if unwritten:
+        lines: str = "\n".join(f"  {recording_id}: {', '.join(layers)}" for recording_id, layers in unwritten.items())
+        raise SystemExit(f"the GPU step ({dataset.gpu_step}) exited 0 but wrote no layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
+
+
+def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence]) -> None:
+    """Say, and check, that a dataset whose GPU step reads the raw (``gpu_reads_raw``) keeps every converted segment's raw
+    until that step has run (``remove_converted_raw``): the raw-scratch bound ``(ahead + 1) x batch-gb`` does not hold for
+    it. Refuses a selection whose listed raw does not fit the raw disk above ``DISK_FLOOR_BYTES``.
+
+    Open item: run the GPU step per landed batch, before that batch's cleanup, so the raw goes batch by batch again.
+    """
+    listed: int = sum(row.size_bytes for row in rows if row.size_bytes is not None)
+    unlisted: int = sum(row.size_bytes is None for row in rows)
+    dataset.raw_root.mkdir(parents=True, exist_ok=True)
+    free: int = shutil.disk_usage(dataset.raw_root).free
+    sizes: str = f"{listed / 1e9:.1f} GB listed" + (f", {unlisted} row(s) unsized" if unlisted else "")
+    print(
+        f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) "
+        f"({sizes}) until that step has run, not (ahead + 1) x batch-gb; {free / 1e9:.0f} GB free under {dataset.raw_root}"
+    )
+    if listed > free - DISK_FLOOR_BYTES:
+        raise SystemExit(
+            f"{dataset.config.name}: the selection's raw ({listed / 1e9:.0f} GB listed) does not fit {dataset.raw_root} "
+            f"({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk"
+        )
 
 
 def main(config: Config) -> None:
@@ -460,6 +504,8 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = selected.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
+    if dataset.gpu_layers and dataset.gpu_reads_raw and not config.keep_raw:
+        hold_raw_for_gpu_step(dataset, rows)
     started: float = perf_counter()
     overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
     rate: str = f", {overlap.raw_bytes / 1e6 / overlap.download_s:.0f} MB/s listed raw" if overlap.raw_bytes and overlap.download_s else ""
@@ -474,7 +520,7 @@ def main(config: Config) -> None:
     steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
         command: list[str] = dataset.gpu_command(done.sequences)
-        steps.append((command[5], lambda: subprocess.run(command, check=True)))
+        steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
         if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
             steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
