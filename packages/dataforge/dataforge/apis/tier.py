@@ -438,15 +438,34 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
 
 
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
-    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them; a file
-    a failed segment shares stays."""
+    """Delete the raw files of the ``converted`` recording ids (``RawCleanup``), for a dataset whose GPU step read them.
+
+    A segment's raw goes only when each of its ``gpu_layers`` is written and non-empty: a GPU step that exited 0 without
+    writing (another raw root, another environment, an early return) must not delete the only input of its layer. Such
+    segments keep their raw, and the cleanup then fails naming them; a file a failed segment shares stays.
+    """
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()
     cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
-    removed: list[str] = [identity.recording_id for identity, _ in selected if identity.recording_id in set(converted)]
-    for recording_id in removed:
-        cleanup.remove(recording_id)
+    wanted: set[str] = set(converted)
+    removed: list[str] = []
+    unwritten: dict[str, list[str]] = {}
+    for identity, _ in selected:
+        if identity.recording_id not in wanted:
+            continue
+        targets: dict[str, Path] = dataset.targets(identity)
+        missing: list[str] = [
+            layer for layer in dataset.gpu_layers if targets[layer].suffix == paths.DROPPED or not targets[layer].is_file() or targets[layer].stat().st_size == 0
+        ]
+        if missing:
+            unwritten[identity.recording_id] = missing
+        else:
+            cleanup.remove(identity.recording_id)
+            removed.append(identity.recording_id)
     cleanup.prune()
     print(f"deleted {cleanup.deleted} raw file(s) of {len(removed)} segment(s)")
+    if unwritten:
+        lines: str = "\n".join(f"  {recording_id}: {', '.join(layers)}" for recording_id, layers in unwritten.items())
+        raise SystemExit(f"the GPU step exited 0 but wrote no layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
 
 
 def main(config: Config) -> None:

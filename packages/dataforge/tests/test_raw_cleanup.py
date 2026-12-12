@@ -42,6 +42,9 @@ def run(
     monkeypatch.setattr(RobocapDataset, "raw_files", raw_files)
     monkeypatch.setattr(RobocapDataset, "convert", fake_convert)
     monkeypatch.setattr(RobocapDataset, "gpu_reads_raw", gpu_reads_raw)
+    if gpu_reads_raw:  # one GPU layer, "gpu", that convert leaves to the GPU step (``write_gpu_layer`` stands in for it)
+        monkeypatch.setattr(RobocapDataset, "layers", (*paths.LAYERS, "gpu"))
+        monkeypatch.setattr(RobocapDataset, "gpu_layers", ("gpu",))
     convert.main(convert.Config(dataset=RobocapConfig(root=raw), keep_raw=keep_raw))
     return seen
 
@@ -117,23 +120,58 @@ def test_a_dataset_whose_gpu_step_reads_the_raw_keeps_it_through_convert(tmp_pat
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
 
 
+def write_gpu_layer(tmp_path: Path, sequence: str, content: bytes = b"rrd") -> None:
+    """What the GPU step leaves for one segment: its ``gpu`` layer file."""
+    target: Path = tmp_path / "out" / "gpu" / f"robocap__{sequence}.rrd"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content)
+
+
 def test_the_tier_deletes_the_raw_after_the_gpu_step_but_not_a_failed_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches the raw kept for the GPU step never deleted, and a file a failed segment shares deleted with the others."""
     from dataforge.apis.tier import remove_converted_raw
 
     run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s0")
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
 
 
+def test_a_gpu_step_that_wrote_nothing_leaves_the_raw_and_fails_the_tier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches N-P1-1: ``dataforge-form-hoi-body`` read another raw root, wrote no ``soma`` layer and exited 0, and the
+    cleanup then deleted every converted episode's raw, the only input of that layer. A segment keeps its raw unless each
+    GPU layer is written and non-empty, and the cleanup fails naming the segments without one."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s1", content=b"")  # an empty file is not a written layer
+    with pytest.raises(SystemExit, match=r"(?s)robocap__s0: gpu.*robocap__s1: gpu"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0", "robocap__s1"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+
+
+def test_the_cleanup_deletes_the_segments_with_their_gpu_layer_and_keeps_the_others(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches one segment without its GPU layer making the cleanup keep (or delete) every segment's raw."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    write_gpu_layer(tmp_path, "s0")
+    with pytest.raises(SystemExit, match=r"robocap__s1: gpu"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0", "robocap__s1"])
+    assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
+
+
 def test_form_hoi_runs_its_own_gpu_step_and_gsi_keeps_dataforge_soma_x() -> None:
-    """Catches the tier running ``dataforge-soma-x --dataset form-hoi`` (it has no FORM-HOI reader) instead of the body step."""
+    """Catches the tier running ``dataforge-soma-x --dataset form-hoi`` (it has no FORM-HOI reader) instead of the body step,
+    and (N-P1-1) the body step reading the default raw root while the tier converted under an explicit ``--root``."""
     from dataforge.datasets.form_hoi import FormHoiConfig
     from dataforge.datasets.gsi_robocap import GsiRobocapConfig
 
-    form_hoi = FormHoiConfig().setup()
+    form_hoi = FormHoiConfig(root=Path("/elsewhere/form-hoi")).setup()
     assert form_hoi.gpu_layers == ("soma",) and form_hoi.gpu_reads_raw
-    assert form_hoi.gpu_command(("a",)) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", "--sequences", "a"]
+    assert form_hoi.gpu_command(("a",)) == [
+        "pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-form-hoi-body", "--root", "/elsewhere/form-hoi", "--sequences", "a"
+    ]  # fmt: skip
     gsi = GsiRobocapConfig().setup()
     assert not gsi.gpu_reads_raw
     assert gsi.gpu_command(None) == ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", "dataforge-soma-x", "--dataset", gsi.config.name]
