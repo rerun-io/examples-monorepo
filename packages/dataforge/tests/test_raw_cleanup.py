@@ -121,11 +121,26 @@ def test_a_dataset_whose_gpu_step_reads_the_raw_keeps_it_through_convert(tmp_pat
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
 
 
-def write_gpu_layer(tmp_path: Path, sequence: str, content: bytes = b"rrd") -> None:
-    """What the GPU step leaves for one segment: its ``gpu`` layer file."""
+def write_gpu_layer(
+    tmp_path: Path, sequence: str, content: bytes | None = None, *, recording_id: str | None = None, frames: int = 1, lod: str | None = None
+) -> None:
+    """What the GPU step leaves for one segment: a real ``gpu`` layer rrd (or raw ``content`` bytes when specified)."""
     target: Path = tmp_path / "out" / "gpu" / f"robocap__{sequence}.rrd"
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(content)
+    if content is not None:
+        target.write_bytes(content)
+        return
+    with rr.RecordingStream("test", recording_id=recording_id or f"robocap__{sequence}") as recording:
+        recording.save(target, write_footer=True)
+        if lod is not None:
+            recording.send_property("gpu", rr.AnyValues(lod=lod))
+        if frames > 0:
+            rr.send_columns(
+                "/gpu/values",
+                indexes=[rr.TimeColumn("video_time", duration=[float(i) for i in range(frames)])],
+                columns=rr.Scalars.columns(scalars=[0.0] * frames),
+                recording=recording,
+            )
 
 
 def test_the_tier_deletes_the_raw_after_the_gpu_step_but_not_a_failed_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -164,13 +179,40 @@ def test_a_dropped_gpu_layer_keeps_the_raw(tmp_path: Path, monkeypatch: pytest.M
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
 
 
-def write_gpu_layer_with_lod(tmp_path: Path, sequence: str, lod: str) -> None:
+def write_gpu_layer_with_lod(tmp_path: Path, sequence: str, lod: str, *, frames: int = 1, recording_id: str | None = None) -> None:
     """A real ``gpu`` layer rrd whose properties say its level of detail (``gpu:lod``), as the ``soma`` layer's do."""
-    target: Path = tmp_path / "out" / "gpu" / f"robocap__{sequence}.rrd"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with rr.RecordingStream("test", recording_id=sequence) as recording:
-        recording.save(target)
-        recording.send_property("gpu", rr.AnyValues(lod=lod))
+    write_gpu_layer(tmp_path, sequence, lod=lod, frames=frames, recording_id=recording_id)
+
+
+def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P0-2: a property-only RRD, a wrong recording_id, or truncated temporal rows must not authorize deleting raw."""
+    from dataforge.apis.tier import remove_converted_raw
+
+    run(tmp_path, monkeypatch, gpu_reads_raw=True)
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_properties", {"gpu": {"gpu:lod": "xlo"}})
+    # Property-only file (no temporal rows) must keep the raw.
+    write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=0)
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(no temporal data\)"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+    # Wrong recording_id must keep the raw.
+    write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=1, recording_id="robocap__other")
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(wrong recording_id"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+    # Base with capture:num_frames=5 rejects a truncated 1-frame GPU layer.
+    base = tmp_path / "out" / "base" / "robocap__s0.rrd"
+    with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
+        rec.save(base, write_footer=True)
+        rec.send_property("capture", rr.AnyValues(num_frames=5))
+    write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=1)
+    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(incomplete frames \(1, expected 5\)\)"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
+    # Complete 5-frame GPU layer deletes the raw.
+    write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=5)
+    remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
 
 
 def test_a_gpu_layer_of_an_older_layout_keeps_the_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +333,53 @@ def test_a_tier_that_holds_the_raw_for_its_gpu_step_says_so_and_refuses_a_select
         tier_api.hold_raw_for_gpu_step(dataset, rows)
 
 
-def form_hoi_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, free_gb: int, extracted: tuple[str, ...], output_shares_disk: bool) -> None:
+def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P0-1: tiers.pick() narrows smoke/small to specific sequences while config.dataset.sequences stays None;
+    the GPU step, cleanup, register and preview must receive only the converted recording IDs, never unrelated raw episodes."""
+    import subprocess
+    from dataclasses import replace
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    seen_gpu: list[list[str]] = []
+    seen_reg: list[tuple[str, ...] | None] = []
+    seen_prev: list[tuple[str, ...] | None] = []
+    real_run = subprocess.run
+
+    def fake_run(command: list[str], **kwargs: object) -> object:
+        if command[0] != "pixi":
+            return real_run(command, **kwargs)  # pyrefly: ignore[no-matching-overload]
+        seen_gpu.append(command)
+        return None
+
+    picked = replace(FormHoiConfig(root=tmp_path / "raw"), sequences=("ep_ok", "ep_fail"))
+    monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (picked, []))
+    real_disk_usage = shutil.disk_usage
+    monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: real_disk_usage(path)._replace(free=10**15))
+    monkeypatch.setattr(
+        tier_api, "convert_overlapped", lambda *args: tier_api.Overlap(converted=["form-hoi__ep_ok"], failed={"ep_fail": "boom"})
+    )
+    monkeypatch.setattr(tier_api.subprocess, "run", fake_run)
+    monkeypatch.setattr(tier_api, "remove_converted_raw", lambda dataset, converted: None)
+    monkeypatch.setattr(tier_api.register, "main", lambda cfg: seen_reg.append(cfg.dataset.sequences))
+    monkeypatch.setattr(tier_api.preview, "main", lambda cfg: seen_prev.append(cfg.dataset.sequences))
+
+    tier_api.main(tier_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw")))
+    assert seen_gpu and seen_gpu[0][-2:] == ["--sequences", "form-hoi__ep_ok"]
+    assert seen_reg == [("form-hoi__ep_ok",), ("form-hoi__ep_ok",)]
+    assert seen_prev == [("form-hoi__ep_ok",)]
+
+
+def form_hoi_hold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    free_gb: int,
+    extracted: tuple[str, ...],
+    output_shares_disk: bool,
+    converted: tuple[str, ...] | None = None,
+) -> None:
     """``hold_raw_for_gpu_step`` on FORM-HOI rows ``a`` and ``b`` of 300 GB each, with ``extracted`` already under the raw root."""
     from collections import namedtuple
 
@@ -300,9 +388,15 @@ def form_hoi_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, free_gb: i
     from dataforge.datasets.form_hoi import FormHoiConfig
 
     usage = namedtuple("usage", "total used free")
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     dataset = FormHoiConfig(root=tmp_path / "raw").setup()
     for key in extracted:
-        (tmp_path / "raw" / key).mkdir(parents=True)
+        (tmp_path / "raw" / key).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "raw" / key / "hoi_metadata.yaml").write_text("session_id: x\n")
+    for key in extracted if converted is None else converted:
+        base = tmp_path / "out" / "base" / f"form-hoi__{key}.rrd"
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.write_bytes(b"x")
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, free_gb * 10**9))
     monkeypatch.setattr(tier_api, "same_device", lambda path, other: output_shares_disk)
     tier_api.hold_raw_for_gpu_step(dataset, [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")])
@@ -313,6 +407,12 @@ def test_a_rerun_after_a_failed_gpu_step_counts_only_the_raw_still_to_fetch(tmp_
     on disk (``a``, already extracted) against a free space that this raw had already shrunk. 400 GB free holds ``b`` and
     its output (336 GB) above the 100 GB floor, not both rows (672 GB)."""
     form_hoi_hold(tmp_path, monkeypatch, free_gb=450, extracted=("a",), output_shares_disk=True)
+
+
+def test_existing_raw_without_output_still_counts_its_output_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-4: 600 GB of already-extracted raw with no output yet still needs 72 GB of output above the 100 GB floor."""
+    with pytest.raises(SystemExit, match="does not fit"):
+        form_hoi_hold(tmp_path, monkeypatch, free_gb=130, extracted=("a", "b"), converted=(), output_shares_disk=True)
 
 
 def test_the_raw_check_counts_the_output_on_the_same_disk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -199,11 +199,25 @@ def fixed_rows(values: Float32[ndarray, "t c"]) -> pa.FixedSizeListArray:
 
 
 def log_skeleton_static(
-    recording: rr.RecordingStream, context_path: str, joints_path: str, *, label: str, joint_names: Sequence[str], links: Sequence[tuple[int, int]],
-    joint_color: tuple[int, int, int] = JOINT_COLOR, radius_m: float = JOINT_RADIUS_M,
+    recording: rr.RecordingStream,
+    context_path: str,
+    joints_path: str,
+    *,
+    label: str,
+    joint_names: Sequence[str],
+    links: Sequence[tuple[int, int]],
+    radius_m: float = JOINT_RADIUS_M,
 ) -> None:
-    rr.log(context_path, rr.AnnotationContext([rr.ClassDescription(info=rr.AnnotationInfo(id=JOINT_CLASS, label=label, color=LINK_COLOR), keypoint_annotations=[rr.AnnotationInfo(id=i, label=n) for i, n in enumerate(joint_names)], keypoint_connections=list(links))]), static=True, recording=recording)
-    rr.log(joints_path, rr.Points3D.from_fields(class_ids=JOINT_CLASS, keypoint_ids=np.arange(len(joint_names), dtype=np.uint16), colors=[joint_color], radii=radius_m, show_labels=False), static=True, recording=recording)
+    desc = rr.ClassDescription(
+        info=rr.AnnotationInfo(id=JOINT_CLASS, label=label, color=LINK_COLOR),
+        keypoint_annotations=[rr.AnnotationInfo(id=i, label=n) for i, n in enumerate(joint_names)],
+        keypoint_connections=list(links),
+    )
+    rr.log(context_path, rr.AnnotationContext([desc]), static=True, recording=recording)
+    pts = rr.Points3D.from_fields(
+        class_ids=JOINT_CLASS, keypoint_ids=np.arange(len(joint_names), dtype=np.uint16), colors=[JOINT_COLOR], radii=radius_m, show_labels=False
+    )
+    rr.log(joints_path, pts, static=True, recording=recording)
 
 
 def log_hand_fit(recording: rr.RecordingStream, side: str, *, fit: HandFit, skeleton: HandSkeleton, source: HandSource) -> None:

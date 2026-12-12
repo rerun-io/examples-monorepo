@@ -38,6 +38,9 @@ def test_retime_row_index_to_episode_timelines() -> None:
     assert set(out.timeline_names) == {"frame_index", "video_time"}
     assert batch.column("frame_index").to_pylist() == [0, 1, 30]
     assert batch.column("video_time").cast(pa.int64()).to_pylist() == [0, 33_333_333, 1_000_000_000]
+    static_chunk = rrc.Chunk.from_columns("/m", indexes=[], columns=rr.Scalars.columns(scalars=[0.0]))
+    with pytest.raises(ValueError, match="missing row_index"):
+        retime(static_chunk)
 
 
 @pytest.mark.integration

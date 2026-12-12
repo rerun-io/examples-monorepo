@@ -400,15 +400,22 @@ FLOOR_MARGIN_M: float = 2.0
 
 def floor_quad(plane: tuple[float, float, float, float], camera_centres: Float64[ndarray, "n 3"], *, margin_m: float = FLOOR_MARGIN_M) -> Float32[ndarray, "4 3"]:
     """Square floor on ``Ax+By+Cz+D=0`` CCW about the camera-facing normal, centred under the rig (TODO: merge mamma inline twin)."""
-    raw: Float64[ndarray, "3"] = np.asarray(plane[:3], dtype=np.float64)
-    scale: float = float(np.linalg.norm(raw))
-    normal, offset, centroid = raw / scale, plane[3] / scale, camera_centres.mean(axis=0)
+    coeffs: Float64[ndarray, "4"] = np.asarray(plane, dtype=np.float64)
+    if not np.isfinite(coeffs).all() or camera_centres.shape[0] == 0 or not np.isfinite(camera_centres).all() or not (np.isfinite(margin_m) and margin_m >= 0.0):
+        raise ValueError("floor_quad needs finite plane, non-empty finite camera_centres and finite margin_m >= 0")
+    scale: float = float(np.linalg.norm(coeffs[:3]))
+    if scale <= 1e-12:
+        raise ValueError(f"degenerate floor plane normal: {plane[:3]}")
+    normal: Float64[ndarray, "3"] = coeffs[:3] / scale
+    offset: float = float(coeffs[3]) / scale
+    centroid: Float64[ndarray, "3"] = camera_centres.mean(axis=0)
     if normal @ centroid + offset < 0.0:  # plane fit sign is arbitrary; face the rig for consistent winding
         normal, offset = -normal, -offset
     centre: Float64[ndarray, "3"] = centroid - (normal @ centroid + offset) * normal
     ref: Float64[ndarray, "3"] = np.array([1.0, 0.0, 0.0] if abs(normal[0]) < 0.9 else [0.0, 1.0, 0.0])
     u: Float64[ndarray, "3"] = ref - (ref @ normal) * normal
-    basis: Float64[ndarray, "2 3"] = np.stack([u / np.linalg.norm(u), np.cross(normal, u / np.linalg.norm(u))])
+    u_unit: Float64[ndarray, "3"] = u / np.linalg.norm(u)
+    basis: Float64[ndarray, "2 3"] = np.stack([u_unit, np.cross(normal, u_unit)])
     half: float = float(np.abs((camera_centres - centre) @ basis.T).max()) + margin_m
     return (centre + np.array([[-half, -half], [half, -half], [half, half], [-half, half]]) @ basis).astype(np.float32)
 

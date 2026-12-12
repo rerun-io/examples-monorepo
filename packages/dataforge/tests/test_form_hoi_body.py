@@ -327,6 +327,44 @@ def test_signed_depth_residual_sign() -> None:
     assert residual[0] > 0 > residual[1]
 
 
+def test_alignment_report_prints_per_group_joint_offset(capsys: pytest.CaptureFixture[str]) -> None:
+    """Catches P1-8: ok and failed groups must print their own mean joint offset, not the whole-episode average."""
+    from dataforge.apis.form_hoi_check import Alignment, _print_table
+    from dataforge.identity import SequenceIdentity
+
+    alignment = Alignment(
+        frames=np.array([0, 1], dtype=np.int64),
+        failed=np.array([False, True], dtype=bool),
+        joint_mm=np.zeros((2, 22), dtype=np.float64),
+        joint_offset_mm=np.array([[0.0, 0.0, 0.0], [200.0, 0.0, 0.0]], dtype=np.float64),
+        surface_mm=[np.zeros(1), np.zeros(1)],
+        views={},
+    )
+    _print_table(SequenceIdentity("form-hoi", ("seq",)), alignment)
+    out = capsys.readouterr().out
+    assert "[ok, 1 frames]" in out and "0.0, 0.0, 0.0" in out
+    assert "[failed, 1 frames]" in out and "200.0, 0.0, 0.0" in out
+
+
+def test_soma_params_reject_non_finite_and_mismatched_identity_rows(tmp_path: Path) -> None:
+    """Catches P1-11: zero-row, mismatched-row, or NaN body parameters must be rejected at load."""
+    from dataforge.datasets.form_hoi_body import read_soma_params
+
+    # Mismatched identity row count (1 row vs 3 pose rows)
+    bad = tmp_path / "bad_id.npz"
+    soma_npz(bad, frames=3, identity_coeffs=np.zeros((1, 45), dtype=np.float32))
+    with pytest.raises(ValueError, match="disagrees with 3"):
+        read_soma_params(bad)
+
+    # NaN in poses
+    nan_poses = np.zeros((2, 77, 3), dtype=np.float32)
+    nan_poses[0, 0, 0] = np.nan
+    bad_nan = tmp_path / "bad_nan.npz"
+    soma_npz(bad_nan, frames=2, poses=nan_poses)
+    with pytest.raises(ValueError, match="non-finite"):
+        read_soma_params(bad_nan)
+
+
 @pytest.mark.integration
 def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -> None:
     """Catches a release whose ``mhr_mesh_mv.pt`` is not the MHR forward of its ``mhr_params_mv.pt`` (the ``mhr`` layer
@@ -417,15 +455,30 @@ def test_body_step_writes_no_alignment_number(tmp_path: Path, monkeypatch: pytes
 
 
 def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches an existing layer rewritten in place: a re-run after a half-written pair renamed a new ``soma`` over the
-    existing file, which a catalog server may hold open. Each layer is skipped on its own."""
+    """Catches an existing layer rewritten in place: a valid ``soma`` layer is skipped untouched, and a stale-LOD layer
+    triggers a new versioned file beside it without modifying the registered inode."""
     episode: Path = make_episode(tmp_path / "raw" / "form-hoi")
     soma: Path = tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd"
-    soma.parent.mkdir(parents=True)
-    soma.write_bytes(b"registered")
+    assert run_body_step(tmp_path, monkeypatch) == ["soma"]
     inode: int = soma.stat().st_ino
+    original: bytes = soma.read_bytes()
     assert run_body_step(tmp_path, monkeypatch) == []
-    assert soma.read_bytes() == b"registered" and soma.stat().st_ino == inode
+    assert soma.read_bytes() == original and soma.stat().st_ino == inode
+
+    # Stale LOD (low vs expected xlo) writes a new version beside the old file without rewriting the old inode.
+    stale_dir = tmp_path / "stale"
+    ep2: Path = make_episode(stale_dir / "raw" / "form-hoi")
+    old_soma: Path = stale_dir / "rrd" / "soma" / f"form-hoi__{ep2.name}.rrd"
+    old_soma.parent.mkdir(parents=True)
+    with rr.RecordingStream("test", recording_id=f"form-hoi__{ep2.name}") as rec:
+        rec.save(old_soma, write_footer=True)
+        rec.send_property("soma", rr.AnyValues(lod="low"))
+        rr.send_columns("/world/gt/body/soma/joints", indexes=[rr.TimeColumn("video_time", duration=[0.0])], columns=rr.Scalars.columns(scalars=[0.0]), recording=rec)
+    old_inode: int = old_soma.stat().st_ino
+    old_bytes: bytes = old_soma.read_bytes()
+    assert run_body_step(stale_dir, monkeypatch) == ["soma"]
+    assert old_soma.stat().st_ino == old_inode and old_soma.read_bytes() == old_bytes
+    assert list((stale_dir / "rrd" / "soma").glob(f"v*/form-hoi__{ep2.name}.rrd"))
 
 
 @pytest.mark.integration

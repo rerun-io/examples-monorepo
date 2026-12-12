@@ -18,7 +18,7 @@ prints the counts, and `tests/test_doc_inventory.py` checks this table against t
 | [Ego-Exo4D](egoexo4d.md#raw-inventory) | ✅ GoPros, Aria RGB, SLAM, eye | — | ❌ in the VRS | ✅ Aria trajectory | ✅ SMPL-H hands | ✅ SMPL-H | — | ❌ annotations | 14 of 20 |
 | [EPFL Smart Kitchen](epfl.md#raw-inventory) | ✅ 9 exo, HoloLens | ❌ | ❌ | ✅ HoloLens | ✅ MANO | ✅ SMPL | — | ✅ actions | 16 of 24 |
 | [EuRoC MAV](euroc.md#raw-inventory) | ⚠️ stereo pairs only | — | ✅ | ✅ ground truth | — | — | — | — | 6 of 16 |
-| [FORM-HOI](form-hoi.md#raw-inventory) | ✅ 4 static views | ✅ stereo depth (AV1 video) | — | — | ✅ in SOMA and MHR | ✅ SOMA, MHR | ✅ 6-DoF pose, textured mesh, masks | ✅ task, quality flags | 14 of 23 |
+| [FORM-HOI](form-hoi.md#raw-inventory) | ✅ 4 static views | ✅ stereo depth (AV1 video) | — | — | ✅ SOMA (MHR params only) | ✅ SOMA (MHR params only) | ✅ 6-DoF pose, textured mesh, masks | ✅ task, quality flags | 13 of 23 |
 | [Gen-HumanEgo](gen-humanego.md#raw-inventory) | ✅ 6 fisheye | ✅ one camera | ✅ | ✅ VIO | ✅ 21 joints, MANO | — | — | ✅ annotations | 16 of 25 |
 | [Gen-HumanWholeBody](genrobot.md#raw-inventory) | ✅ 6 fisheye | — | ✅ | ✅ VIO | ✅ 21 joints, MANO | ⚠️ positions, no rotations | — | ✅ annotations | 14 of 18 |
 | [GSI RoboCap-10k](gsi-robocap.md#raw-inventory) | ✅ 6 views | — | — | ✅ SLAM | ✅ 21 joints, MANO, SOMA-X mesh | — | — | ✅ captions | 16 of 21 |
@@ -124,8 +124,8 @@ depth cloud, the frustums and the SOMA body (top); the four colour views with SO
 
 One person handles one object, filmed by four static stereo cameras (NVIDIA, 4,135 episodes, 61 objects, 22 persons).
 **Logged:** the four colour views, calibration, stereo depth (10-bit AV1 video), human and object masks, the object
-pose and textured mesh, the floor plane, the quality flags, SOMA and MHR bodies (meshes, joints, parameters).
-**Not logged yet:** the object symmetries, the interaction trim and the upstream QA metrics.
+pose and textured mesh, the floor plane, the quality flags, SOMA body (mesh, joints, parameters) and MHR parameters.
+**Not logged yet:** the object symmetries, the interaction trim, the shipped MHR mesh and the upstream QA metrics.
 Inventory: [form-hoi.md](form-hoi.md#raw-inventory).
 
 ## Gen-HumanEgo

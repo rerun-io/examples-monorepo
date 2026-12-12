@@ -304,7 +304,14 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
 
     @contextmanager
     def layer_recording(
-        self, identity: SequenceIdentity, layer: str, target: Path, blueprint: rrb.Blueprint | None = None, *, started_at: str | None = None
+        self,
+        identity: SequenceIdentity,
+        layer: str,
+        target: Path,
+        blueprint: rrb.Blueprint | None = None,
+        *,
+        started_at: str | None = None,
+        exclusive: bool = False,
     ) -> Iterator[rr.RecordingStream]:
         """Open one layer's atomic recording (``writing.atomic_recording``); on a clean exit it gets its run record
         (:mod:`simplecv.run_record`), timed from the sequence's start: ``started_at`` (ISO 8601) for a caller that times
@@ -328,6 +335,7 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
             default_blueprint=(self.default_blueprint() if blueprint is None else blueprint) if base else None,
             send_properties=base,
             optimize=layer in self.optimized_layers,
+            exclusive=exclusive,
         ) as recording:
             yield recording
             write_run_record(recording, sequence.finish(layer, identity.recording_id))

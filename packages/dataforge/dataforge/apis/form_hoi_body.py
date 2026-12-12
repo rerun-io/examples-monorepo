@@ -9,6 +9,7 @@ import torch
 from simplecv.run_record import start_run
 
 from dataforge import paths
+from dataforge.apis.tier import gpu_layer_problem
 from dataforge.datasets.base import RUN_ENVIRONMENT
 from dataforge.datasets.form_hoi import DATASET, FormHoiConfig, FormHoiDataset
 from dataforge.datasets.form_hoi_body import SOMA_LAYER, SOMA_LOD, BodyTrack, SomaLod, read_soma_params, write_soma_layer
@@ -30,21 +31,42 @@ class Config:
 def main(config: Config) -> None:
     dataset: FormHoiDataset = FormHoiDataset(FormHoiConfig(root=config.root, sequences=config.sequences))
     dataset.run = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
-    episodes, assets = dataset.selected(), soma_x_assets(config.assets)
+    episodes = dataset.selected()
+    assets: Path | None = None
+    expected_props: dict[str, str] = {"soma:lod": config.soma_lod}
     print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {dataset.config.root} -> {paths.output_root()}")
     for identity, source in episodes:
         targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
+        target: Path = targets[SOMA_LAYER]
         if SOMA_LAYER not in pending:
-            print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
-            continue
+            problem: str | None = gpu_layer_problem(
+                target, recording_id=identity.recording_id, expected_props=expected_props, base=targets[paths.BASE_LAYER]
+            )
+            if problem is None:
+                print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
+                continue
+            print(f"  {identity.recording_id}: existing {SOMA_LAYER} unusable ({problem}), writing new version")
+            target = paths.write_target(paths.rrd_path(paths.output_root(), layer=SOMA_LAYER, identity=identity), force=True)
+        if assets is None:
+            assets = soma_x_assets(config.assets)
         dataset.timer = SequenceTimer()
         episode: FormHoiEpisode = read_episode(source)
         t0: float = time.perf_counter()
         if config.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
         soma: BodyTrack = soma_track(read_soma_params(episode.soma_params_path), assets=assets, lod=config.soma_lod, device=config.device)
-        fwd_s, peak = time.perf_counter() - t0, torch.cuda.max_memory_allocated() / 1e6 if config.device == "cuda" else 0.0
-        with dataset.layer_recording(identity, SOMA_LAYER, targets[SOMA_LAYER]) as recording:
-            write_soma_layer(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
-        size: int = targets[SOMA_LAYER].stat().st_size
-        print(f"  {identity.recording_id}: soma {size / 1e6:.1f} MB ({size / episode.count / 1e3:.1f} KB/f); fwd {fwd_s:.2f} s, peak {peak:.0f} MB, total {time.perf_counter() - t0:.1f} s ({episode.count} f)")
+        fwd_s: float = time.perf_counter() - t0
+        peak: float = torch.cuda.max_memory_allocated() / 1e6 if config.device == "cuda" else 0.0
+        try:
+            with dataset.layer_recording(identity, SOMA_LAYER, target, exclusive=True) as recording:
+                write_soma_layer(recording, soma, times_ns=episode.times_ns, frame_indices=episode.frame_indices)
+        except FileExistsError:
+            if (problem := gpu_layer_problem(target, recording_id=identity.recording_id, expected_props=expected_props, base=targets[paths.BASE_LAYER])) is not None:
+                raise RuntimeError(f"{target}: concurrent write left invalid {SOMA_LAYER} ({problem})") from None
+            print(f"  {identity.recording_id}: {SOMA_LAYER} published concurrently, skipped")
+            continue
+        size: int = target.stat().st_size
+        print(
+            f"  {identity.recording_id}: soma {size / 1e6:.1f} MB ({size / episode.count / 1e3:.1f} KB/f); "
+            f"fwd {fwd_s:.2f} s, peak {peak:.0f} MB, total {time.perf_counter() - t0:.1f} s ({episode.count} f)"
+        )

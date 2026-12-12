@@ -441,29 +441,69 @@ def convert_overlapped(selected: DataforgeDatasetConfig, rows: list[RemoteSequen
     return overlap
 
 
-def _layer_properties(target: Path) -> dict[str, object]:
-    chunks = list(rrc.RrdReader(target).store().stream().filter(content=["/__properties/**"]).to_chunks())
+def _rrd_properties(chunks: list[rrc.Chunk]) -> dict[str, object]:
+    if not chunks:
+        return {}
     table: pa.Table = rrc.ChunkStore.from_chunks(chunks).reader(index=None, contents="/__properties/**").to_arrow_table()
     row = table.to_pylist()[0] if table.num_rows else {}
     return {k.removeprefix("property:"): v[0] for k, v in row.items() if k.startswith("property:") and v and len(v) == 1}
 
 
+def gpu_layer_problem(
+    target: Path, *, recording_id: str, expected_props: dict[str, str] | None = None, base: Path | None = None
+) -> str | None:
+    """Return a reason ``target`` is not a complete current GPU layer for ``recording_id``, or None when valid."""
+    if not target.is_file() or target.stat().st_size == 0:
+        return "no file"
+    try:
+        reader = rrc.RrdReader(target)
+        recs = reader.recordings()
+        if not recs or recs[0].recording_id != recording_id:
+            return f"wrong recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
+        prop_chunks: list[rrc.Chunk] = []
+        temporal: dict[str, int] = {}
+        for chunk in reader.store().stream().to_chunks():
+            ent: str = chunk.entity_path
+            if ent.startswith("/__properties"):
+                prop_chunks.append(chunk)
+            elif chunk.timeline_names:
+                temporal[ent] = temporal.get(ent, 0) + chunk.num_rows
+        if expected_props:
+            found: dict[str, object] = _rrd_properties(prop_chunks)
+            if stale := [f"{k} {found.get(k)!r}, expected {v!r}" for k, v in expected_props.items() if found.get(k) != v]:
+                return f"older layout: {'; '.join(stale)}"
+        if not temporal:
+            return "no temporal data"
+        if base is not None and base.is_file():
+            base_props: dict[str, object] = _rrd_properties(
+                list(rrc.RrdReader(base).store().stream().filter(content=["/__properties/capture"]).to_chunks())
+            )
+            n_frames: object = base_props.get("capture:num_frames")
+            if isinstance(n_frames, int) and n_frames > 0 and min(temporal.values()) < n_frames:
+                return f"incomplete frames ({min(temporal.values())}, expected {n_frames})"
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"unreadable rrd ({error})"
+    return None
+
+
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
-    """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, are non-empty, and match current layout."""
+    """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, match recording/layout, and have temporal rows."""
     selected = dataset.selected()
-    cleanup, wanted, removed, unwritten = RawCleanup(dataset, selected, keep=False), set(converted), 0, {}
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
+    wanted: set[str] = set(converted)
+    removed: int = 0
+    unwritten: dict[str, list[str]] = {}
     for identity, _ in selected:
         if identity.recording_id not in wanted:
             continue
-        targets, problems = dataset.targets(identity), []
+        targets: dict[str, Path] = dataset.targets(identity)
+        base: Path = targets[paths.BASE_LAYER]
+        problems: list[str] = []
         for layer in dataset.gpu_layers:
-            target: Path = targets[layer]
-            if not target.is_file() or target.stat().st_size == 0:
-                problems.append(f"{layer} (no file)")
-            elif expected := dataset.gpu_layer_properties.get(layer):
-                found = _layer_properties(target)
-                if stale := [f"{k} {found.get(k)!r}, expected {v!r}" for k, v in expected.items() if found.get(k) != v]:
-                    problems.append(f"{layer} (older layout: {'; '.join(stale)})")
+            if problem := gpu_layer_problem(
+                targets[layer], recording_id=identity.recording_id, expected_props=dataset.gpu_layer_properties.get(layer), base=base
+            ):
+                problems.append(f"{layer} ({problem})")
         if problems:
             unwritten[identity.recording_id] = problems
         else:
@@ -473,7 +513,9 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
     print(f"deleted {cleanup.deleted} raw file(s) of {removed} segment(s)")
     if unwritten:
         lines: str = "\n".join(f"  {rid}: {', '.join(layers)}" for rid, layers in unwritten.items())
-        raise SystemExit(f"the GPU step ({dataset.gpu_step}) exited 0 but left no current layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}")
+        raise SystemExit(
+            f"the GPU step ({dataset.gpu_step}) exited 0 but left no current layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}"
+        )
 
 
 def same_device(path: Path, other: Path) -> bool:
@@ -486,14 +528,31 @@ def same_device(path: Path, other: Path) -> bool:
 def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence]) -> None:
     dataset.raw_root.mkdir(parents=True, exist_ok=True)
     missing: list[RemoteSequence] = [row for row in rows if not dataset.raw_present(row)]
-    listed, unlisted = sum(r.size_bytes for r in missing if r.size_bytes is not None), sum(r.size_bytes is None for r in missing)
-    shares: bool = same_device(paths.output_root(), dataset.raw_root)
-    needed, free = round(listed * (1.0 + dataset.final_per_raw)) if shares else listed, shutil.disk_usage(dataset.raw_root).free
+    listed: int = sum(r.size_bytes for r in missing if r.size_bytes is not None)
+    unlisted: int = sum(r.size_bytes is None for r in missing)
+    out_root: Path = paths.output_root()
+    shares: bool = same_device(out_root, dataset.raw_root)
+    base_dir: Path = out_root / paths.BASE_LAYER
+    unconverted_bytes: int = sum(
+        r.size_bytes
+        for r in rows
+        if r.size_bytes is not None and not (base_dir / f"{dataset.config.name}__{r.key}.rrd").is_file()
+    )
+    out_bytes: int = round(unconverted_bytes * dataset.final_per_raw) if shares else 0
+    needed: int = listed + out_bytes
+    free: int = shutil.disk_usage(dataset.raw_root).free
     sizes: str = f"{listed / 1e9:.1f} GB listed to fetch" + (f", {unlisted} row(s) unsized" if unlisted else "")
-    output: str = f" + {(needed - listed) / 1e9:.1f} GB of output on the same disk" if shares else ""
-    print(f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}; {free / 1e9:.0f} GB free under {dataset.raw_root}")
+    output: str = f" + {out_bytes / 1e9:.1f} GB of output on the same disk" if shares else ""
+    print(
+        f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that "
+        f"step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}; "
+        f"{free / 1e9:.0f} GB free under {dataset.raw_root}"
+    )
     if needed > free - DISK_FLOOR_BYTES:
-        raise SystemExit(f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}) does not fit {dataset.raw_root} ({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk")
+        raise SystemExit(
+            f"{dataset.config.name}: the selection's missing raw ({listed / 1e9:.0f} GB listed{output}) does not fit {dataset.raw_root} "
+            f"({free / 1e9:.0f} GB free, {DISK_FLOOR_BYTES / 1e9:.0f} GB kept free); pick a smaller tier or --keep-raw on a larger disk"
+        )
 
 
 def main(config: Config) -> None:
@@ -507,7 +566,7 @@ def main(config: Config) -> None:
     dataset: DataforgeDataset = selected.setup()
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
 
-    if dataset.gpu_layers and dataset.gpu_reads_raw and not config.keep_raw:
+    if dataset.gpu_layers and dataset.gpu_reads_raw:
         hold_raw_for_gpu_step(dataset, rows)
     started: float = perf_counter()
     overlap: Overlap = convert_overlapped(selected, rows, config, run_start)
@@ -516,13 +575,15 @@ def main(config: Config) -> None:
     print(f"{config.tier} {selected.name} download + convert: {perf_counter() - started:.1f} s")
     if not overlap.converted:
         raise SystemExit(f"nothing converted; {len(overlap.failed)} failed: {', '.join(overlap.failed)}")
-    # An explicit selection narrows to the recording ids that converted (not with_sequences: its entries are row keys); a failed
-    # name would match no layer file in the steps after.
-    done: DataforgeDatasetConfig = config.dataset if config.dataset.sequences is None else replace(config.dataset, sequences=tuple(overlap.converted))
+    # selected (not config.dataset) holds the tier's picked sequences; narrow to overlap.converted when scoped or partial.
+    done: DataforgeDatasetConfig = (
+        selected if selected.sequences is None and not overlap.failed else replace(selected, sequences=tuple(overlap.converted))
+    )
 
     steps: list[tuple[str, Callable[[], object]]] = []
     if dataset.gpu_layers:  # the GPU step lives in its own (CUDA) environment
-        command: list[str] = dataset.gpu_command(done.sequences)
+        gpu_sequences: tuple[str, ...] | None = tuple(overlap.converted) if dataset.gpu_reads_raw else done.sequences
+        command: list[str] = dataset.gpu_command(gpu_sequences)
         steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
         if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
             steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))

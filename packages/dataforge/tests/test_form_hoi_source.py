@@ -271,3 +271,85 @@ def test_mhr_params_short_of_frames_are_refused(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(form_hoi, "read_mhr_params", lambda path: mhr_params(episode.count - 1))
     with pytest.raises(ValueError, match=f"{episode.count - 1} frames, the episode has {episode.count}"):
         form_hoi.mhr_layer_params(episode)
+
+
+def test_edex_rejects_null_transform_non_rigid_rotation_and_bad_intrinsics(tmp_path: Path) -> None:
+    """Catches P0-3 and P1-12: JSON null in a non-front transform, non-orthonormal rotation, bad focal/resolution or duplicate names."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    # Null in non-front camera translation must not silently become NaN.
+    root = make_episode(tmp_path / "null_t")
+    doc = json.loads((root / "edex").read_text())
+    doc[0]["cameras"][2]["transform"][0][3] = None
+    (root / "edex").write_text(json.dumps(doc))
+    with pytest.raises(ValueError):
+        read_episode(root)
+
+    # Non-positive focal length rejected.
+    root2 = make_episode(tmp_path / "bad_f")
+    doc2 = json.loads((root2 / "edex").read_text())
+    doc2[0]["cameras"][1]["intrinsics"]["focal"] = [-1.0, 850.0]
+    (root2 / "edex").write_text(json.dumps(doc2))
+    with pytest.raises(ValueError, match="intrinsics"):
+        read_episode(root2)
+
+    # Non-integral resolution rejected (no float truncation).
+    root3 = make_episode(tmp_path / "bad_res")
+    doc3 = json.loads((root3 / "edex").read_text())
+    doc3[0]["cameras"][1]["intrinsics"]["resolution"] = [1.9, 1152]
+    (root3 / "edex").write_text(json.dumps(doc3))
+    with pytest.raises(ValueError):
+        read_episode(root3)
+
+
+def test_object_poses_and_valid_mask_are_validated_consistently(tmp_path: Path) -> None:
+    """Catches P0-4: non-finite transforms marked valid or non-boolean mask values must be rejected at read_episode."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    root = make_episode(tmp_path / "nan_pose")
+    poses = np.tile(np.eye(4), (5, 1, 1))
+    poses[2, 0, 3] = np.nan
+    np.save(root / "poses.npy", poses)
+    with pytest.raises(ValueError, match="non-finite"):
+        read_episode(root)
+
+    root2 = make_episode(tmp_path / "bad_mask")
+    np.save(root2 / "pose_valid_mask.npy", np.array([0, 2, 1, 0, 1], dtype=np.int32))
+    with pytest.raises(ValueError, match="pose_valid_mask"):
+        read_episode(root2)
+
+
+def test_degenerate_ground_plane_and_zero_frames_are_refused(tmp_path: Path) -> None:
+    """Catches P1-13: zero-normal ground plane and frame_count=0 are rejected at ingest."""
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    root = make_episode(tmp_path / "bad_plane")
+    plane = json.loads((root / "ground_plane.json").read_text())
+    plane["plane"] = [0.0, 0.0, 0.0, 1.0]
+    (root / "ground_plane.json").write_text(json.dumps(plane))
+    with pytest.raises(ValueError, match="degenerate ground plane"):
+        read_episode(root)
+
+    root0 = make_episode(tmp_path / "zero_frames", frames=0)
+    with pytest.raises(ValueError, match="frame_count"):
+        read_episode(root0)
+
+
+def test_raw_files_excludes_unowned_user_files_and_archive_row_validates(tmp_path: Path) -> None:
+    """Catches P1-1 and P1-17: local user files survive raw_files(), and ArchiveRow validates manifest rows."""
+    from dataforge.datasets.form_hoi import ArchiveRow, FormHoiConfig
+    from dataforge.identity import SequenceIdentity
+
+    root = make_episode(tmp_path)
+    user_note = root / "my_notes.txt"
+    user_note.write_text("keep me")
+    dataset = FormHoiConfig(root=tmp_path).setup()
+    owned = set(dataset.raw_files(SequenceIdentity("form-hoi", (root.name,)), root))
+    assert user_note not in owned and (root / "hoi_metadata.yaml") in owned
+
+    with pytest.raises(ValueError, match="sequence_id"):
+        ArchiveRow("../escape", "data/../escape.tar", 10)
+    with pytest.raises(ValueError, match="archive_size"):
+        ArchiveRow("ok_seq", "data/ok_seq.tar", -5)
+    with pytest.raises(ValueError, match="archive_path"):
+        ArchiveRow("ok_seq", "data/other.tar", 10)

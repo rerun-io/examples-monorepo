@@ -26,7 +26,7 @@ depth cloud, the frustums and the SOMA body (top); the four colour views with SO
 ```bash
 cd packages/dataforge
 DATAFORGE_RAW_ROOT=/mnt/nas/ssd-8tb/datasets/dataforge-raw pixi run -e dataforge-dev dataforge-download form-hoi --sequences <sequence_id> ...
-pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every sequence with its tar size, nothing fetched
+pixi run -e dataforge-dev dataforge-download --list-remote form-hoi   # every sequence with its tar size, nothing fetched
 ```
 
 - `download()` reads `manifest/archives.parquet` (272 KB) at the pinned revision, fetches each selected
@@ -64,8 +64,8 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
 | ✅ | `failure_segments.json` | intervals | `base` | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/quality/failure` (1.0 inside an interval); the intervals beside it ⚠️ untyped |
 | ✅ | `hoi_metadata.yaml` | static | `base` | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | recording properties `episode` and `capture` |
 | ✅ | `soma_params.npz` | 30 Hz | `soma` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D`, `Points3D` | `/world/gt/body/soma/{mesh,joints,params}` (SOMA-X forward) |
-| ✅ | `mhr_params_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Points3D` | `/world/gt/body/mhr/{joints,params}` (the shipped keypoints and parameters) |
-| ✅ | `mhr_mesh_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/body/mhr/mesh` (as shipped; the MHR forward of `mhr_params_mv.pt` reproduces it to 0.002 mm, an integration test) |
+| ✅ | `mhr_params_mv.pt` | 30 Hz | `mhr` | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | `/world/gt/body/mhr/params` (shipped MHR parameters only; no mesh or keypoints) |
+| ❌ | `mhr_mesh_mv.pt` | 30 Hz | — | <img src="media/icons/view_3d.svg" width="14" alt="3D"> *`Mesh3D`* | retained in raw only (used by `dataforge-form-hoi-check`; reproducible from `mhr_params_mv.pt` to 0.002 mm) |
 | ❌ | `interaction_trim.json` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | trim decision; the release is already trimmed |
 | ❌ | `tiled_hoi_overlay.mp4` | 30 Hz | — | <img src="media/icons/view_2d.svg" width="14" alt="2D"> *`VideoStream`* | upstream render of the four views |
 | ❌ | `metrics/**` and `revalidation/**`: `accuracy/check_accuracy.json`, `chamfer/{human,object}.json`, `silhouette/{human,object}.json`, `object_mask/check_object_mask.json` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | upstream QA outputs; their result is `failure_segments.json` |
@@ -93,14 +93,14 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
 - `base`: world = the front camera's OpenCV frame (x right, y down, z forward; metres), as `edex`, `poses.npy` and both
   body models give it; `/` carries `RIGHT_HAND_Y_DOWN`. Four rigs, one rectified pinhole each (`edex` is already
   undistorted), colour video, the floor plane's coefficients, failure flag, properties.
-- `depth` (`form_hoi_depth`): a half-resolution pinhole `cam_01` (768x576) under each rig and its `DepthVideoStream`,
+- `depth` (`form_hoi_layers`): a half-resolution pinhole `cam_01` (768x576) under each rig and its `DepthVideoStream`,
   coloured by `cam_00`'s video. Decode `depth_m = 65535 / pixel - 1` (pixel 0 = no depth), from the public pipeline code
   (`github.com/AlexWUrobot/v2d-track1`, `reconstruction/modules/v2d_common/datatypes.py`, `DepthImage`, commit
   04fba1fa); it has no free parameter. 10 mm a code, saturating at 10.23 m. The source's own step is finer (1.6 mm
   at 9 m). Stored in `property:depth:*`. No Rerun reader opens the FFV1 MKV (`Mp4Reader`: "MP4 demux: ftyp not
   found"), so PyAV decodes the gray16le frames and a 65,536-entry table maps pixel to code before the shared AV1
   encoder; the HDF5 sidecar and the masks go through `Hdf5Reader`.
-- `masks` (`form_hoi_masks`): the human and object masks, full resolution, lossless.
+- `masks` (`form_hoi_layers`): the human and object masks, full resolution, lossless.
 - `floor`: one floor, the solid quad on the shipped plane at `/world/gt/floor`, derived from the base layer (its
   `/world/gt/ground_plane:plane` and camera transforms), not from the raw: convert writes it after base, and
   `pixi run -e dataforge --frozen python tools/apps/form_hoi_floor.py [--dataset.sequences ...] [--force]` writes it for

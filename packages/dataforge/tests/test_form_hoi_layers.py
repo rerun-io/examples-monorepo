@@ -203,3 +203,52 @@ def test_soma_only_is_the_default_without_any_depth_cloud() -> None:
 
     contents = world_view_contents(dict(FormHoiConfig().setup().extra_blueprints())["soma only"])
     assert {f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(4)} <= set(contents)
+
+
+def test_table_blueprint_excludes_front_masks() -> None:
+    """Catches P1-14: card previews scale video to 360x270 without rescaling PNG masks, so the card pane must exclude masks."""
+    import rerun.blueprint as rrb
+
+    from dataforge import schema
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    views: list[rrb.Spatial2DView] = []
+
+    def walk(item: object) -> None:
+        if isinstance(item, rrb.Spatial2DView):
+            views.append(item)
+        for child in getattr(item, "contents", None) or []:
+            if not isinstance(child, str):
+                walk(child)
+
+    bp = FormHoiConfig().setup().table_blueprint()
+    walk(getattr(bp, "root_container", bp))
+    assert len(views) == 1
+    assert f"- {schema.segmentation_path(0, 0)}/**" in views[0].contents
+
+
+def test_missing_record_datetime_writes_typed_empty_string(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-7: missing record_datetime must always emit a typed empty string property, independent of worker order."""
+    import pyarrow as pa
+    import rerun as rr
+    import rerun.chunk as rrc
+    from test_form_hoi_source import make_episode
+
+    from dataforge.datasets import form_hoi_layers
+    from dataforge.datasets.form_hoi_source import read_episode
+    from dataforge.identity import SequenceIdentity
+
+    root = make_episode(tmp_path)
+    meta = (root / "hoi_metadata.yaml").read_text()
+    (root / "hoi_metadata.yaml").write_text("\n".join(line for line in meta.splitlines() if not line.startswith("record_datetime:")))
+    episode = read_episode(root)
+    monkeypatch.setattr(form_hoi_layers, "log_video_stream", lambda *args, **kwargs: episode.count)
+    target = tmp_path / "base.rrd"
+    with rr.RecordingStream("test", recording_id="form-hoi__s") as rec:
+        rec.save(target, write_footer=True)
+        form_hoi_layers.write_base(rec, episode, SequenceIdentity("form-hoi", (episode.sequence_id,)))
+    chunks = list(rrc.RrdReader(target).store().stream().filter(content=["/__properties/episode"]).to_chunks())
+    batch = chunks[0].to_record_batch()
+    assert "record_datetime" in batch.schema.names
+    assert batch.schema.field("record_datetime").type == pa.list_(pa.string())
+    assert batch.column("record_datetime").to_pylist() == [[""]]
