@@ -29,6 +29,7 @@ pub(crate) const RING_BIAS: usize = 3;
 /// the staged `the_gpu_corner_scan_is_exact_against_kornia` test checks
 /// threshold equivalence and output ordering against Kornia.
 #[cube(launch, launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn fast_score_kernel(
     frame: &[u16],
     ring: &[u32],
@@ -36,6 +37,8 @@ fn fast_score_kernel(
     width: usize,
     height: usize,
     margin: usize,
+    frame_base: usize,
+    #[comptime] packed_u8: bool,
 ) {
     let x = usize::cast_from(ABSOLUTE_POS_X);
     let y = usize::cast_from(ABSOLUTE_POS_Y);
@@ -48,11 +51,13 @@ fn fast_score_kernel(
         terminate!();
     }
 
-    // `sub_ptr[x] = (sub_img_raw(x, y) >> 8)`, on the
-    // device: uploading the `u16` frame and shifting here costs 0.9 MB more over
-    // the bus and saves a whole-frame pass on the host, which measured the
-    // larger of the two.
-    let center = u32::cast_from(frame[y * width + x]) >> 8u32;
+    let center = if comptime!(packed_u8) {
+        let idx = y * width + x;
+        (u32::cast_from(frame[frame_base + idx / 2usize]) >> u32::cast_from(8usize * (idx & 1usize)))
+            & 255u32
+    } else {
+        u32::cast_from(frame[frame_base + y * width + x]) >> 8u32
+    };
     // Unroll the fixed ring so all indices are constants and its samples can
     // stay in registers instead of per-thread local memory.
     let mut dark = Array::<u32>::new(16usize);
@@ -61,7 +66,14 @@ fn fast_score_kernel(
     for k in 0..16usize {
         let row = y + usize::cast_from(ring[k]) - RING_BIAS;
         let column = x + usize::cast_from(ring[16usize + k]) - RING_BIAS;
-        let p = u32::cast_from(frame[row * width + column]) >> 8u32;
+        let p = if comptime!(packed_u8) {
+            let idx = row * width + column;
+            (u32::cast_from(frame[frame_base + idx / 2usize])
+                >> u32::cast_from(8usize * (idx & 1usize)))
+                & 255u32
+        } else {
+            u32::cast_from(frame[frame_base + row * width + column]) >> 8u32
+        };
         let mut below = 0u32;
         if center > p {
             below = center - p;
@@ -165,6 +177,8 @@ pub(crate) fn launch_fast_score<R: Runtime>(
     width: usize,
     height: usize,
     margin: usize,
+    frame_base: usize,
+    packed_u8: bool,
 ) {
     let (cubes, units) = tile_2d(width, height);
 
@@ -179,6 +193,8 @@ pub(crate) fn launch_fast_score<R: Runtime>(
             width,
             height,
             margin,
+            frame_base,
+            packed_u8,
         );
     }
 }

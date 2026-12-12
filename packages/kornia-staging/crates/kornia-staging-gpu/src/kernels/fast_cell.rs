@@ -38,38 +38,62 @@ fn score_tile(
         let mut diff = Array::<i32>::new(16usize);
         #[unroll]
         for k in 0..16usize {
-            let dy =
-                comptime!(kornia_staging_imgproc::features::backend::FAST_RING_ROW[k] + 3) as usize;
-            let dx = comptime!(kornia_staging_imgproc::features::backend::FAST_RING_COLUMN[k] + 3)
-                as usize;
-            diff[k] = i32::cast_from(tile_pixel(tile, (y + dy - 3usize) * cell + x + dx - 3usize))
-                - center;
+            if comptime!(k == 0) {
+                diff[k] = right;
+            } else if comptime!(k == 4) {
+                diff[k] = down;
+            } else if comptime!(k == 8) {
+                diff[k] = left;
+            } else if comptime!(k == 12) {
+                diff[k] = up;
+            } else {
+                let dy = comptime!(kornia_staging_imgproc::features::backend::FAST_RING_ROW[k] + 3)
+                    as usize;
+                let dx =
+                    comptime!(kornia_staging_imgproc::features::backend::FAST_RING_COLUMN[k] + 3)
+                        as usize;
+                diff[k] =
+                    i32::cast_from(tile_pixel(tile, (y + dy - 3usize) * cell + x + dx - 3usize))
+                        - center;
+            }
         }
-        let mut low4 = Array::<i32>::new(16usize);
-        let mut high4 = Array::<i32>::new(16usize);
-        #[unroll]
-        for k in 0..16usize {
-            low4[k] = min(
-                min(diff[k], diff[(k + 1usize) % 16usize]),
-                min(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
-            );
-            high4[k] = max(
-                max(diff[k], diff[(k + 1usize) % 16usize]),
-                max(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
-            );
-        }
+        // Share one 16-entry scratch array across the bright and dark branches so fast_cell
+        // drops 16 live i32 registers on Mali-G610 Valhall and skips the inactive polarity.
+        let mut m4 = Array::<i32>::new(16usize);
         let mut best = 0i32;
-        #[unroll]
-        for k in 0..16usize {
-            let low9 = min(
-                min(low4[k], low4[(k + 4usize) % 16usize]),
-                diff[(k + 8usize) % 16usize],
-            );
-            let high9 = max(
-                max(high4[k], high4[(k + 4usize) % 16usize]),
-                diff[(k + 8usize) % 16usize],
-            );
-            best = max(best, max(low9, -high9));
+        if bright {
+            #[unroll]
+            for k in 0..16usize {
+                m4[k] = min(
+                    min(diff[k], diff[(k + 1usize) % 16usize]),
+                    min(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
+                );
+            }
+            #[unroll]
+            for k in 0..16usize {
+                let low9 = min(
+                    min(m4[k], m4[(k + 4usize) % 16usize]),
+                    diff[(k + 8usize) % 16usize],
+                );
+                best = max(best, low9);
+            }
+        }
+        if dark {
+            #[unroll]
+            for k in 0..16usize {
+                m4[k] = max(
+                    max(diff[k], diff[(k + 1usize) % 16usize]),
+                    max(diff[(k + 2usize) % 16usize], diff[(k + 3usize) % 16usize]),
+                );
+            }
+            #[unroll]
+            for k in 0..16usize {
+                let high9 = max(
+                    max(m4[k], m4[(k + 4usize) % 16usize]),
+                    diff[(k + 8usize) % 16usize],
+                );
+                best = max(best, -high9);
+            }
         }
         if best > t {
             score = u32::cast_from(best);
@@ -78,8 +102,13 @@ fn score_tile(
     score
 }
 
+/// High-threshold first-pass cutoff: any valid local max with score > FAST_PASS1_THRESHOLD
+/// strictly dominates every pixel with score <= FAST_PASS1_THRESHOLD in both 3x3 NMS and
+/// cell_key ordering, skipping ~90% of low-threshold 16-ring evaluations bit-identically.
+const FAST_PASS1_THRESHOLD: u32 = 32;
+
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
 fn fast_cell_kernel(
     frame: &[u16],
     best: &mut [u32],
@@ -96,6 +125,7 @@ fn fast_cell_kernel(
     frame_stride: usize,
     key_stride: usize,
     #[comptime] cell: usize,
+    #[comptime] packed_u8: bool,
 ) {
     let unit = usize::cast_from(UNIT_POS_X);
     let camera = usize::cast_from(CUBE_POS_Z);
@@ -105,88 +135,199 @@ fn fast_cell_kernel(
     let origin_x = x_start + column * cell;
     let origin_y = y_start + row * cell;
     let side = cell - 2usize * BORDER;
-    // Pack four gray8 pixels per word without requiring 8-bit workgroup storage.
-    // At cell=50 this cuts shared storage from 17.3 KiB to 10.0 KiB. The
-    // benchmark checks whether lower storage pressure pays for unpacking.
+    // Pack four gray8 pixels and four 8-bit FAST scores per word; for cell > 48 split the score
+    // tile into two overlapping strips so total workgroup memory stays <= 4 KiB on Mali-G610
+    // (3.43 KiB vs 4.33 KiB for cell=50 -> fits the 4 KiB Valhall allocation bucket).
+    let side_ct = comptime!(cell - 2 * BORDER);
+    let strip_rows = comptime!(if cell <= 48 {
+        side_ct
+    } else {
+        side_ct.div_ceil(2)
+    });
+    let num_strips = comptime!(side_ct.div_ceil(strip_rows));
+    let score_buf_rows = comptime!(if num_strips == 1 {
+        side_ct
+    } else if num_strips == 2 {
+        strip_rows + 1
+    } else {
+        strip_rows + 2
+    });
     let mut tile = Shared::<[u32]>::new_slice((cell * cell).div_ceil(4).max(UNITS));
-    let mut scores = Shared::<[u32]>::new_slice((cell - 2 * BORDER) * (cell - 2 * BORDER));
+    let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * side_ct).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (cell * cell).div_ceil(4), UNITS) {
         let mut packed = 0u32;
-        #[unroll]
-        for byte in 0..4usize {
-            let i = word * 4usize + byte;
-            let x = origin_x + i % cell;
-            let y = origin_y + i / cell;
-            if i < cell * cell && x < width && y < height {
-                let value = u32::cast_from(frame[frame_base + y * width + x]) >> 8u32;
-                packed |= value << u32::cast_from(8usize * byte);
+        if comptime!(packed_u8) {
+            let i0 = word * 4usize;
+            let col0 = i0 % cell;
+            let row0 = i0 / cell;
+            let x0 = origin_x + col0;
+            let y0 = origin_y + row0;
+            // Fast path: 4 horizontal in-bounds pixels load 2 (even) or 3 (odd) u16 pairs instead of 4.
+            if col0 + 3usize < cell && x0 + 3usize < width && y0 < height {
+                let idx = y0 * width + x0;
+                let base_w = frame_base + idx / 2usize;
+                if (idx & 1usize) == 0usize {
+                    let w0 = u32::cast_from(frame[base_w]);
+                    let w1 = u32::cast_from(frame[base_w + 1usize]);
+                    packed = w0 | (w1 << 16u32);
+                } else {
+                    let w0 = u32::cast_from(frame[base_w]);
+                    let w1 = u32::cast_from(frame[base_w + 1usize]);
+                    let w2 = u32::cast_from(frame[base_w + 2usize]);
+                    packed = (w0 >> 8u32) | (w1 << 8u32) | ((w2 & 255u32) << 24u32);
+                }
+            } else {
+                #[unroll]
+                for byte in 0..4usize {
+                    let i = i0 + byte;
+                    let x = origin_x + i % cell;
+                    let y = origin_y + i / cell;
+                    if i < cell * cell && x < width && y < height {
+                        let idx = y * width + x;
+                        let pair = u32::cast_from(frame[frame_base + idx / 2usize]);
+                        let value = (pair >> u32::cast_from(8usize * (idx & 1usize))) & 255u32;
+                        packed |= value << u32::cast_from(8usize * byte);
+                    }
+                }
+            }
+        } else {
+            #[unroll]
+            for byte in 0..4usize {
+                let i = word * 4usize + byte;
+                let x = origin_x + i % cell;
+                let y = origin_y + i / cell;
+                if i < cell * cell && x < width && y < height {
+                    let value = u32::cast_from(frame[frame_base + y * width + x]) >> 8u32;
+                    packed |= value << u32::cast_from(8usize * byte);
+                }
             }
         }
         tile[word] = packed;
     }
     sync_cube();
-    for i in range_stepped(unit, side * side, UNITS) {
-        let x = i % side + BORDER;
-        let y = i / side + BORDER;
-        let mut value = 0u32;
-        if origin_x + x + BORDER < width && origin_y + y + BORDER < height {
-            value = score_tile(&tile, x, y, threshold, cell);
-        }
-        scores[i] = value;
-    }
-    sync_cube();
-    let mut key = NO_WINNER.runtime();
-    for i in range_stepped(unit, side * side, UNITS) {
-        let value = scores[i];
-        if value > 0u32 {
-            let x = i % side;
-            let y = i / side;
-            let mut rival = 0u32;
-            #[unroll]
-            for dy in 0..3usize {
-                #[unroll]
-                for dx in 0..3usize {
-                    if comptime!(dx != 1 || dy != 1) {
-                        let nx = x + dx;
-                        let ny = y + dy;
-                        if nx > 0usize && nx <= side && ny > 0usize && ny <= side {
-                            rival = max(rival, scores[(ny - 1usize) * side + nx - 1usize]);
+
+    // Two-tier bit-exact threshold in a rolled 2-pass loop (one copy of score_tile in SPIR-V):
+    // pass 0 tests FAST_PASS1_THRESHOLD to reject most pixels in 4 cardinal reads; pass 1
+    // only runs on dark/flat cells where pass 0 returned NO_WINNER (workgroup-uniform branch).
+    let mut winner = NO_WINNER.runtime();
+    for pass in 0..2usize {
+        if (pass == 0usize && threshold < FAST_PASS1_THRESHOLD)
+            || (pass == 1usize && winner == NO_WINNER)
+        {
+            let t_run = select(pass == 0usize, FAST_PASS1_THRESHOLD.runtime(), threshold);
+            let mut key = NO_WINNER.runtime();
+            let mut best_score = 0u32;
+            for strip in 0..num_strips {
+                let y0 = strip * strip_rows;
+                let y1 = min(y0 + strip_rows, side);
+                let sy0 = select(y0 > 0usize, y0 - 1usize, 0usize);
+                let sy1 = min(y1 + 1usize, side);
+                let buf_pixels = (sy1 - sy0) * side;
+                let buf_words = (buf_pixels + 3usize) / 4usize;
+                for word in range_stepped(unit, buf_words, UNITS) {
+                    let mut packed = 0u32;
+                    for byte in 0..4usize {
+                        let i = word * 4usize + byte;
+                        if i < buf_pixels {
+                            let x = i % side + BORDER;
+                            let y = sy0 + i / side + BORDER;
+                            if origin_x + x + BORDER < width && origin_y + y + BORDER < height {
+                                let value = score_tile(&tile, x, y, t_run, cell);
+                                packed |= (value & 255u32) << u32::cast_from(8usize * byte);
+                            }
+                        }
+                    }
+                    scores[word] = packed;
+                }
+                sync_cube();
+                let strip_pixels = (y1 - y0) * side;
+                let row_pad = y0 - sy0;
+                let start_pix = row_pad * side;
+                let end_pix = start_pix + strip_pixels;
+                let w_start = start_pix / 4usize;
+                let w_end = (end_pix + 3usize) / 4usize;
+                // Word-level zero-skip: in pass 0 most score words are 0.
+                for w in range_stepped(w_start + unit, w_end, UNITS) {
+                    let packed = scores[w];
+                    if packed != 0u32 {
+                        for byte in 0..4usize {
+                            let idx = w * 4usize + byte;
+                            if idx >= start_pix && idx < end_pix {
+                                let value = (packed >> u32::cast_from(8usize * byte)) & 255u32;
+                                // Any corner strictly below this thread's already-accepted winner cannot win
+                                // the workgroup minimum (`cell_key` orders highest score first).
+                                if value > 0u32 && value >= best_score {
+                                    let j = idx - start_pix;
+                                    let x = j % side;
+                                    let local_y = j / side + row_pad;
+                                    let y = y0 + j / side;
+                                    let mut rival = 0u32;
+                                    #[unroll]
+                                    for dy in 0..3usize {
+                                        #[unroll]
+                                        for dx in 0..3usize {
+                                            if comptime!(dx != 1 || dy != 1) {
+                                                let nx = x + dx;
+                                                let ny = y + dy;
+                                                if nx > 0usize
+                                                    && nx <= side
+                                                    && ny > 0usize
+                                                    && ny <= side
+                                                {
+                                                    rival = max(
+                                                        rival,
+                                                        tile_pixel(
+                                                            &scores,
+                                                            (local_y + dy - 1usize) * side + nx
+                                                                - 1usize,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if value > rival {
+                                        let px = origin_x + x + BORDER;
+                                        let py = origin_y + y + BORDER;
+                                        let cand = cell_key(
+                                            px,
+                                            py,
+                                            value,
+                                            f32::cast_from(width) - EDGE - 1.0f32,
+                                            f32::cast_from(height) - EDGE - 1.0f32,
+                                            safe_radius,
+                                            centre_x,
+                                            centre_y,
+                                        );
+                                        if cand != NO_WINNER {
+                                            key = min(key, cand);
+                                            best_score = max(best_score, value);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                sync_cube();
             }
-            if value > rival {
-                let px = origin_x + x + BORDER;
-                let py = origin_y + y + BORDER;
-                key = min(
-                    key,
-                    cell_key(
-                        px,
-                        py,
-                        value,
-                        f32::cast_from(width) - EDGE - 1.0f32,
-                        f32::cast_from(height) - EDGE - 1.0f32,
-                        safe_radius,
-                        centre_x,
-                        centre_y,
-                    ),
-                );
-            }
+            scores[unit] = key;
+            min_tree(&mut scores, unit, UNITS);
+            winner = scores[0usize];
+            sync_cube();
         }
     }
-    // The tile is dead now. Reuse it for the workgroup's exact integer minimum.
-    sync_cube();
-    tile[unit] = key;
-    min_tree(&mut tile, unit, UNITS);
     if unit == 0usize {
-        best[camera * key_stride + row * cells_x + column] = tile[0usize];
+        best[camera * key_stride + row * cells_x + column] = winner;
     }
 }
 
 /// Shared storage required by the fused detector. The launcher is selected only
 /// for cells of 12..=64 pixels, with no CPU SIMD block filter.
 pub(crate) fn cell_shared_bytes(cell: usize) -> usize {
-    ((cell * cell).div_ceil(4).max(UNITS) + (cell - 2 * BORDER).pow(2)) * size_of::<u32>()
+    ((cell * cell).div_ceil(4).max(UNITS)
+        + ((cell - 2 * BORDER).pow(2)).div_ceil(4).max(UNITS))
+        * size_of::<u32>()
 }
 
 /// One dispatch replaces dense score, candidate copy, and cell selection.
@@ -195,8 +336,10 @@ pub(crate) fn launch_fast_cell<R: Runtime>(
     frame: Buffer<'_>,
     best: Buffer<'_>,
     g: CellSelectGeometry,
+    frame_base: usize,
+    packed_u8: bool,
 ) {
-    launch_fast_cell_batch(client, frame, best, g, 0, 0, 0, 1);
+    launch_fast_cell_batch(client, frame, best, g, frame_base, 0, 0, 1, packed_u8);
 }
 
 /// Packed cell selection across contiguous cameras in a shared pyramid arena.
@@ -210,6 +353,7 @@ pub(crate) fn launch_fast_cell_batch<R: Runtime>(
     frame_stride: usize,
     key_stride: usize,
     cameras: usize,
+    packed_u8: bool,
 ) {
     // SAFETY: The scanner allocates one key per grid cell and camera, with these camera
     // strides. Each group owns one cell; pixel reads are clipped to the supplied image
@@ -234,6 +378,7 @@ pub(crate) fn launch_fast_cell_batch<R: Runtime>(
             frame_stride,
             key_stride,
             g.cell,
+            packed_u8,
         );
     }
 }

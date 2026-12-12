@@ -191,10 +191,11 @@ impl CornerLaunch {
             arena.bindings()[0],
             (&keys, key_len),
             geometry,
-            first * arena.strides[0],
-            arena.strides[0],
+            first * arena.level0_stride_u16,
+            arena.level0_stride_u16,
             key_stride,
             count,
+            arena.packed_level0,
         );
     }
 }

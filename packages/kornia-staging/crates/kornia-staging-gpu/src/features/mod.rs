@@ -352,7 +352,7 @@ impl<R: Runtime> GpuCornerScan<R> {
         &mut self,
         camera: usize,
         image: ScanInput<'_>,
-    ) -> Result<(cubecl::server::Handle, usize), ScanError> {
+    ) -> Result<(cubecl::server::Handle, usize, usize, bool), ScanError> {
         // `image` is the authority on the geometry, not `self.width`/`self.height`:
         // those are the same frame's, set by `scan` two lines up, and one fact
         // with two sources inside one call is how they come apart.
@@ -365,7 +365,12 @@ impl<R: Runtime> GpuCornerScan<R> {
             .flatten()
             .filter(|level0| level0.width == width && level0.height == height);
         if let Some(level0) = shared {
-            return Ok((level0.handle, pixels));
+            return Ok((
+                level0.handle,
+                level0.handle_len,
+                level0.frame_base,
+                level0.packed_u8,
+            ));
         }
 
         // The frame goes up as `u16` and the `>> 8` the detector reads happens
@@ -377,6 +382,8 @@ impl<R: Runtime> GpuCornerScan<R> {
                 Ok((
                     crate::transfer::upload_inner(&self.client, u16::as_bytes(image.as_slice())),
                     pixels,
+                    0,
+                    false,
                 ))
             }
             ScanInput::Uploaded(_) => Err(ScanError::MissingUpload {
@@ -437,12 +444,14 @@ impl<R: Runtime> GpuCornerScan<R> {
                 geometry,
             );
         } else {
-            let (frame, pixels) = self.frame(camera, image)?;
+            let (frame, frame_len, frame_base, packed_u8) = self.frame(camera, image)?;
             kernels::launch_fast_cell::<R>(
                 &self.client,
-                (&frame, pixels),
+                (&frame, frame_len),
                 (&best, best_len),
                 geometry,
+                frame_base,
+                packed_u8,
             );
         }
         Ok(Some((best, cells)))
@@ -469,7 +478,8 @@ impl<R: Runtime> GpuCornerScan<R> {
         self.words = self.width.div_ceil(MASK_BITS);
         let mask_len: usize = self.words * self.height;
 
-        let (handle, handle_len): (cubecl::server::Handle, usize) = self.frame(camera, image)?;
+        let (handle, handle_len, frame_base, packed_u8): (cubecl::server::Handle, usize, usize, bool) =
+            self.frame(camera, image)?;
         if self.cameras.len() <= camera {
             self.cameras
                 .resize_with(camera + 1, CameraWorkspace::default);
@@ -504,6 +514,8 @@ impl<R: Runtime> GpuCornerScan<R> {
             self.width,
             self.height,
             FAST_BORDER,
+            frame_base,
+            packed_u8,
         );
         let (filtered_end, use_filter): (usize, bool) = block_filter_end(self.width);
         kernels::launch_fast_localmax::<R>(
