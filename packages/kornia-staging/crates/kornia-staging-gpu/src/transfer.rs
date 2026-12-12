@@ -140,3 +140,96 @@ where
             .map_err(|error| E::from(read_failed(what, &error)))?
     })
 }
+
+#[cfg(all(test, feature = "wgpu"))]
+mod tests {
+    use super::*;
+    use crate::runtime::gpu_client;
+
+    #[test]
+    fn coalesced_read_buffers_preserves_unaligned_slices_and_out_of_order_drops() {
+        let client = gpu_client().unwrap();
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![0xA5],
+            (0..5u8).map(|i| i.wrapping_mul(17)).collect(),
+            (0..67u8).map(|i| i.wrapping_add(3)).collect(),
+            (0..4099usize).map(|i| (i * 31) as u8).collect(),
+        ];
+
+        // Repeat across several rounds so the shared staging buffer is unmapped and reused.
+        for round in 0..4u8 {
+            let expected: Vec<Vec<u8>> = payloads
+                .iter()
+                .map(|p| p.iter().map(|b| b.wrapping_add(round)).collect())
+                .collect();
+            let handles: Vec<_> = expected
+                .iter()
+                .map(|bytes| upload(&client, bytes).unwrap())
+                .collect();
+            let mut reads = read_buffers(&client, handles, "coalesced test").unwrap();
+            assert_eq!(reads.len(), expected.len());
+            // Verify and drop slices in reverse order so SharedMappedStaging survives until the last drop.
+            for (got, want) in reads.drain(..).rev().zip(expected.iter().rev()) {
+                assert_eq!(&got[..], &want[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn read_with_lookahead_returns_exact_bytes_while_submitting_next_work() {
+        let client = gpu_client().unwrap();
+        let first: Vec<u8> = (0..256usize).map(|i| (i ^ 0x5A) as u8).collect();
+        let second: Vec<u8> = (0..512usize).map(|i| (i * 7) as u8).collect();
+        let third: Vec<u8> = (0..128usize).map(|i| (255 - i) as u8).collect();
+
+        let h1 = upload(&client, &first).unwrap();
+        let h2 = upload(&client, &second).unwrap();
+        let mut lookahead_handle = None;
+        let reads = read_with_lookahead(&client, vec![h1, h2], "lookahead test", || {
+            lookahead_handle = Some(upload(&client, &third)?);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(&reads[0][..], &first[..]);
+        assert_eq!(&reads[1][..], &second[..]);
+
+        let next = read_buffers(
+            &client,
+            vec![lookahead_handle.unwrap()],
+            "lookahead follow-up",
+        )
+        .unwrap();
+        assert_eq!(&next[0][..], &third[..]);
+    }
+
+    #[test]
+    fn coalesced_bytes_copy_on_write_and_dropped_read_future_leave_pool_healthy() {
+        let client = gpu_client().unwrap();
+        let a: Vec<u8> = vec![1, 2, 3, 4, 5, 6, 7];
+        let b: Vec<u8> = vec![10, 20, 30, 40, 50];
+
+        // Mutating one coalesced Bytes triggers copy-on-write without affecting siblings.
+        let handles = vec![upload(&client, &a).unwrap(), upload(&client, &b).unwrap()];
+        let mut reads = read_buffers(&client, handles, "cow test").unwrap();
+        reads[0][0] = 99;
+        assert_eq!(reads[0][0], 99);
+        assert_eq!(&reads[0][1..], &a[1..]);
+        assert_eq!(&reads[1][..], &b[..]);
+
+        // Dropping an unawaited coalesced read future must unmap the staging page cleanly
+        // so the subsequent read reuses the pool without `BufferStillMapped`.
+        let h1 = upload(&client, &a).unwrap();
+        let h2 = upload(&client, &b).unwrap();
+        let dropped_future = client.read_async(vec![h1, h2]);
+        drop(dropped_future);
+
+        let follow_up = read_buffers(
+            &client,
+            vec![upload(&client, &a).unwrap(), upload(&client, &b).unwrap()],
+            "post-drop reuse",
+        )
+        .unwrap();
+        assert_eq!(&follow_up[0][..], &a[..]);
+        assert_eq!(&follow_up[1][..], &b[..]);
+    }
+}

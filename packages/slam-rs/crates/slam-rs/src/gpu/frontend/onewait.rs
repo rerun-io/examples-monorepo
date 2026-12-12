@@ -39,6 +39,9 @@ pub(super) struct OneWait<P: Pattern, R: Runtime> {
     /// Comptime model tag shared by every camera of the rig.
     model: u32,
     cells: usize,
+    /// Scratch and last-uploaded stereo parameter buffers so unchanged frames skip `client.write`.
+    params_buf: Vec<f32>,
+    last_uploaded_params: Vec<f32>,
     pub(super) phase: Phase,
 }
 
@@ -127,11 +130,10 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                         what: "stereo allocation",
                     },
                     || {
+                        let param_len =
+                            camera_params_start(model) + lanes * per_camera_params(model);
                         Ok::<_, FrontendError>(OneWait {
-                            params: self.client.empty(
-                                (camera_params_start(model) + lanes * per_camera_params(model))
-                                    * size_of::<f32>(),
-                            ),
+                            params: self.client.empty(param_len * size_of::<f32>()),
                             selected: self.client.empty((1 + cells * 2) * size_of::<f32>()),
                             occupied: self.client.empty((1 + cells) * size_of::<u32>()),
                             io,
@@ -142,13 +144,16 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                             device_cameras,
                             model,
                             cells,
+                            params_buf: Vec::with_capacity(param_len),
+                            last_uploaded_params: Vec::new(),
                             phase: Phase::Off,
                         })
                     },
                 )?)
             }
         };
-        let mut params = vec![
+        state.params_buf.clear();
+        state.params_buf.extend([
             depth,
             config.port_redetect_survivor_ratio,
             last_detect_count as f32,
@@ -158,28 +163,37 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
             } else {
                 0.0
             },
-        ];
-        params.extend(state.device_cameras[0].device_parameters());
+        ]);
+        state
+            .params_buf
+            .extend(state.device_cameras[0].device_parameters());
         let mut pairs = Vec::with_capacity(lanes);
         for camera in 1..cameras.len() {
             // Match the host's two inversions and quaternion action exactly.
             let transform = (calib.t_i_c[0].inverse() * calib.t_i_c[camera]).inverse();
-            params.extend(transform.rotation.quaternion_xyzw());
-            params.extend(transform.translation.iter());
-            params.extend(state.device_cameras[camera].device_parameters());
+            state
+                .params_buf
+                .extend(transform.rotation.quaternion_xyzw());
+            state.params_buf.extend(transform.translation.iter());
+            state
+                .params_buf
+                .extend(state.device_cameras[camera].device_parameters());
             pairs.push((&pyramids[0], &pyramids[camera]));
         }
 
-        guarded(
-            GpuError::DeviceLost {
-                what: "stereo parameters",
-            },
-            || {
-                self.client
-                    .write(&state.params, cubecl::bytes::Bytes::from_elems(params));
-                Ok::<_, FrontendError>(())
-            },
-        )?;
+        if f32::as_bytes(&state.last_uploaded_params) != f32::as_bytes(&state.params_buf) {
+            let payload = cubecl::bytes::Bytes::from_elems(state.params_buf.clone());
+            guarded(
+                GpuError::DeviceLost {
+                    what: "stereo parameters",
+                },
+                || {
+                    self.client.write(&state.params, payload);
+                    Ok::<_, FrontendError>(())
+                },
+            )?;
+            state.last_uploaded_params.clone_from(&state.params_buf);
+        }
         state.plan.set_exit_step_px(self.tracker.exit_step_px())?;
         // SAFETY: stereo_inputs writes complete records before this launch on the same stream.
         let launch = unsafe {
