@@ -174,3 +174,8 @@ depth + masks 57 s for both, body step (`soma`) about 3 s for the 1,071-frame se
 - The right camera's 3 cm background disagreement (above).
 - `output_symmetry.json`, `interaction_trim.json` and the QA metrics are not logged.
 - The right cameras of the stereo pairs are not in the release.
+- Known wrong provenance text on the registered `mhr` layer (smoke and small), kept so the layer bytes do not change; to
+  be corrected with the next `mhr` layer version: its static `/world/gt/body/mhr/params` says
+  `frame_convention` "world = diag(1,-1,-1) @ model output ...; MHR output / 100 (cm)" and names the SOMA-X repository
+  and revision, but the layer holds the release's own `mhr_mesh_mv.pt` vertices, already in world metres, with no
+  forward run and no SOMA-X involved.
