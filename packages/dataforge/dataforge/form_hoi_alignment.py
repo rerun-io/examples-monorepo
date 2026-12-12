@@ -1,6 +1,7 @@
 """How well FORM-HOI's two body releases agree with each other, with the human masks and with the depth.
 
-Pure numpy, scipy and OpenCV, on the ``BodyTrack`` of each model (world metres) and the calibration of each view:
+A check of the release, not part of the conversion: ``dataforge-form-hoi-check`` runs it and prints the table (``measure``,
+``print_table``). Numpy, scipy and OpenCV, on the ``BodyTrack`` of each model (world metres) and the calibration of each view:
 
 - SOMA vs MHR: the distance between corresponding joints (``JOINT_PAIRS``: SOMA's joint centres against SAM 3D Body's
   keypoints, so a few centimetres of offset at the hips and shoulders is the definition, not an error) and the symmetric
@@ -14,13 +15,20 @@ Distances to a surface are distances to a dense sample of it (``surface_samples`
 so they overstate the true point-to-triangle distance by at most a fraction of the triangle size (~2 mm on MHR lod1).
 """
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from jaxtyping import Bool, Float32, Float64, Int32, UInt8, UInt32
+from jaxtyping import Bool, Float32, Float64, Int32, Int64, UInt8, UInt32
 from numpy import ndarray
 from scipy.spatial import KDTree
+
+from dataforge.datasets.form_hoi_body import BodyModel, BodyTrack
+from dataforge.datasets.form_hoi_depth import depth_m_from_pixels, iter_depth_pixels
+from dataforge.datasets.form_hoi_masks import mask_frames
+from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormHoiEpisode
+from dataforge.identity import SequenceIdentity
 
 JOINT_PAIRS: tuple[tuple[str, str], ...] = (
     ("LeftArm", "left_shoulder"),
@@ -191,3 +199,146 @@ def signed_depth_residual_mm(
     rays: Float64[ndarray, "n 3"] = points_world.astype(np.float64) - camera_world
     along: Float64[ndarray, "n"] = np.einsum("nc,nc->n", points_world.astype(np.float64) - surface[nearest], rays)
     return np.where(along >= 0.0, distance, -distance) * 1000.0
+
+
+@dataclass(frozen=True, slots=True)
+class ViewAgreement:
+    """One model against the human mask of one view, on the measured frames."""
+
+    iou: Float64[ndarray, "k"]
+    """IoU per measured frame."""
+    boundary_px: Float64[ndarray, "k"]
+    """Symmetric mean boundary distance per measured frame, pixels."""
+    depth_mm: list[Float64[ndarray, "n"]]
+    """Per measured frame: the signed distance of each depth point inside the human mask to the mesh surface
+    (``signed_depth_residual_mm``; positive = depth behind the surface)."""
+    depth_range_m: list[Float64[ndarray, "n"]]
+    """Per measured frame: the camera distance of each of those depth points."""
+
+
+@dataclass(frozen=True, slots=True)
+class Alignment:
+    """A segment's alignment numbers on its measured frames."""
+
+    frames: Int64[ndarray, "k"]
+    """Measured frame indices."""
+    failed: Bool[ndarray, "k"]
+    """Measured frames inside ``failure_segments.json``."""
+    joint_mm: Float64[ndarray, "k p"]
+    """SOMA-MHR distance per ``JOINT_PAIRS`` pair."""
+    joint_offset_mm: Float64[ndarray, "3"]
+    """Mean SOMA minus MHR joint position, world axes."""
+    surface_mm: list[Float64[ndarray, "n"]]
+    """Symmetric surface distances per measured frame."""
+    views: dict[tuple[BodyModel, str], ViewAgreement]
+    """Mask agreement per model and view."""
+
+
+def measure_view(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], camera: FormHoiCamera, frames: Int64[ndarray, "k"]) -> dict[BodyModel, ViewAgreement]:
+    """Each model against one view's human mask and depth on the measured ``frames``."""
+    measured: set[int] = set(frames.tolist())
+    scores: dict[BodyModel, list[MaskAgreement]] = {"soma": [], "mhr": []}
+    residuals: dict[BodyModel, list[Float64[ndarray, "n"]]] = {"soma": [], "mhr": []}
+    ranges: list[Float64[ndarray, "n"]] = []
+    size_wh: tuple[int, int] = (camera.width, camera.height)
+    depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
+    camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
+    streams = zip(mask_frames(episode.human_mask_path(camera.view), size_wh), iter_depth_pixels(episode.depth_video_path(camera.view)), strict=True)
+    for index, (mask, codes) in enumerate(streams):
+        if index not in measured:
+            continue
+        points: Float32[ndarray, "n 3"] = depth_points_world(
+            depth_m_from_pixels(codes), depth_grid_mask(mask, depth_wh), camera.depth_K, camera.world_T_cam
+        )
+        ranges.append(np.linalg.norm(points.astype(np.float64) - camera_world, axis=1))
+        for model, track in tracks.items():
+            rendered: Bool[ndarray, "h w"] = silhouette(track.vertices[index], track.faces, camera.K, camera.cam_T_world, size_wh)
+            scores[model].append(mask_agreement(rendered, mask))
+            residuals[model].append(signed_depth_residual_mm(track.vertices[index], track.faces, points, camera_world))
+    if len(ranges) != len(frames):
+        raise ValueError(f"{episode.human_mask_path(camera.view)}: {len(ranges)} measured frames of {len(frames)}")
+    return {
+        model: ViewAgreement(np.array([a.iou for a in agreements]), np.array([a.boundary_px for a in agreements]), residuals[model], ranges)
+        for model, agreements in scores.items()
+    }
+
+
+def measure(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], stride: int) -> Alignment:
+    """SOMA vs MHR, and each model vs each view's human mask and depth, on every ``stride``-th frame; one thread per view
+    (mask and depth decoding and the KD-tree queries run outside the GIL)."""
+    frames: Int64[ndarray, "k"] = np.arange(0, episode.count, stride)
+    soma, mhr = tracks["soma"], tracks["mhr"]
+    pairs: tuple[list[int], list[int]] = joint_pairs_index(soma.joint_names, mhr.joint_names)
+    joint_mm: Float64[ndarray, "k p"] = joint_distances_mm(soma.joints[frames], mhr.joints[frames], pairs)
+    offset: Float64[ndarray, "k p 3"] = soma.joints[frames][:, pairs[0]].astype(np.float64) - mhr.joints[frames][:, pairs[1]]
+    with ThreadPoolExecutor(max_workers=len(episode.cameras)) as pool:
+        per_view: list[Future[dict[BodyModel, ViewAgreement]]] = [pool.submit(measure_view, episode, tracks, camera, frames) for camera in episode.cameras]
+        surface_mm: list[Float64[ndarray, "n"]] = [surface_distance_mm(soma.vertices[i], soma.faces, mhr.vertices[i], mhr.faces) for i in frames]
+        views: dict[tuple[BodyModel, str], ViewAgreement] = {
+            (model, camera.view): agreement for camera, future in zip(episode.cameras, per_view, strict=True) for model, agreement in future.result().items()
+        }
+    return Alignment(frames, episode.failure_mask()[frames], joint_mm, offset.reshape(-1, 3).mean(axis=0) * 1000.0, surface_mm, views)
+
+
+RANGE_BINS_M: tuple[float, ...] = (0.0, 2.0, 3.0, 4.0, 5.0, float("inf"))
+"""Camera-distance bins of the depth residual trend: a wrong depth decode shows as a signed bias that grows with distance."""
+
+
+@dataclass(frozen=True, slots=True)
+class DepthResidual:
+    """One model's depth residuals in one view on a selection of frames."""
+
+    signed_median_mm: float
+    """Median signed residual (positive = depth behind the surface)."""
+    abs_median_mm: float
+    """Median absolute residual."""
+    abs_p95_mm: float
+    """95th percentile of the absolute residual."""
+    count: int
+    """Depth points."""
+    range_median_m: float
+    """Median camera distance of the points."""
+    binned_signed_median_mm: tuple[float, ...]
+    """Signed median per ``RANGE_BINS_M`` bin; NaN for an empty bin."""
+
+
+def depth_residual(agreement: ViewAgreement, selected: Bool[ndarray, "k"]) -> DepthResidual:
+    """Pool the selected frames' residuals of one model and view."""
+    signed: Float64[ndarray, "n"] = np.concatenate([np.zeros(0), *(r for r, keep in zip(agreement.depth_mm, selected, strict=True) if keep)])
+    distance: Float64[ndarray, "n"] = np.concatenate([np.zeros(0), *(r for r, keep in zip(agreement.depth_range_m, selected, strict=True) if keep)])
+    if len(signed) == 0:
+        return DepthResidual(float("nan"), float("nan"), float("nan"), 0, float("nan"), tuple(float("nan") for _ in RANGE_BINS_M[1:]))
+    bins: list[float] = [
+        float(np.median(signed[(distance >= low) & (distance < high)])) if ((distance >= low) & (distance < high)).any() else float("nan")
+        for low, high in zip(RANGE_BINS_M[:-1], RANGE_BINS_M[1:], strict=True)
+    ]
+    absolute: Float64[ndarray, "n"] = np.abs(signed)
+    return DepthResidual(
+        float(np.median(signed)), float(np.median(absolute)), float(np.percentile(absolute, 95)), len(signed), float(np.median(distance)), tuple(bins)
+    )
+
+
+def print_table(identity: SequenceIdentity, alignment: Alignment) -> None:
+    """The segment's alignment table, outside the failure segments (and inside them when there are any)."""
+    for label, selected in (("ok", ~alignment.failed), ("failed", alignment.failed)):
+        if not selected.any():
+            continue
+        joints: Summary = Summary.of(alignment.joint_mm[selected].reshape(-1))
+        surface: Summary = Summary.of(np.concatenate([v for v, keep in zip(alignment.surface_mm, selected, strict=True) if keep]))
+        per_joint: Float64[ndarray, "p"] = np.nanmedian(alignment.joint_mm[selected], axis=0)
+        worst: list[str] = [f"{JOINT_PAIRS[i][0]} {per_joint[i]:.0f}" for i in np.argsort(per_joint)[::-1][:3]]
+        print(f"  {identity.recording_id} [{label}, {int(selected.sum())} frames]")
+        print(f"    SOMA-MHR joints mm  mean {joints.mean:.1f} median {joints.median:.1f} p95 {joints.p95:.1f} max {joints.max:.1f}; worst (median): {', '.join(worst)}")
+        print(f"    SOMA-MHR surface mm mean {surface.mean:.1f} median {surface.median:.1f} p95 {surface.p95:.1f} max {surface.max:.1f}")
+        print(f"    mean SOMA-MHR joint offset mm (x, y, z): {', '.join(f'{v:.1f}' for v in alignment.joint_offset_mm)}")
+        for (model, view), agreement in alignment.views.items():
+            iou, edge = Summary.of(agreement.iou[selected]), Summary.of(agreement.boundary_px[selected])
+            print(f"    {model:4s} {view:5s} mask IoU mean {iou.mean:.3f} median {iou.median:.3f}; boundary px mean {edge.mean:.1f} median {edge.median:.1f} p95 {edge.p95:.1f}")
+        print(f"    depth residual (mm, + = depth behind mesh), points inside the eroded human mask; signed median per range bin {RANGE_BINS_M[1:-1]} m")
+        for (model, view), agreement in alignment.views.items():
+            depth: DepthResidual = depth_residual(agreement, selected)
+            trend: str = " ".join("-" if np.isnan(v) else f"{v:+.0f}" for v in depth.binned_signed_median_mm)
+            print(
+                f"    {model:4s} {view:5s} signed median {depth.signed_median_mm:+6.1f} |median| {depth.abs_median_mm:5.1f} p95 {depth.abs_p95_mm:6.1f} "
+                f"n {depth.count:7d} range {depth.range_median_m:.2f} m; by range: {trend}"
+            )

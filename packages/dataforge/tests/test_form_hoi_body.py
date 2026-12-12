@@ -294,16 +294,6 @@ def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -
     assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
 
 
-def test_unmeasured_alignment_writes_no_numbers() -> None:
-    """Catches alignment stride 0 (forwards only) dividing by zero or writing zero metrics that read as perfect alignment:
-    the layer must say ``alignment_measured=False`` and hold no alignment number at all."""
-    pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
-    from dataforge.apis.form_hoi_body import layer_fields
-
-    fields = layer_fields(tetra_track(3), None, 0)
-    assert fields == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
-
-
 def run_body_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
     """``dataforge-form-hoi-body`` over ``tmp_path/raw/form-hoi`` into ``tmp_path/rrd`` with a stand-in SOMA forward (5-frame
     tetrahedra); returns the models posed."""
@@ -321,7 +311,7 @@ def run_body_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **overrides: 
     monkeypatch.setattr(step, "soma_x_assets", lambda assets: tmp_path)
     monkeypatch.setattr(step, "read_soma_params", lambda path: None)
     monkeypatch.setattr(step, "soma_track", forward)
-    step.main(step.Config(device="cpu", alignment_stride=0, **overrides))  # pyrefly: ignore[bad-argument-type]
+    step.main(step.Config(device="cpu", **overrides))  # pyrefly: ignore[bad-argument-type]
     return posed
 
 
@@ -336,6 +326,15 @@ def test_body_step_lists_episodes_not_download_leftovers(tmp_path: Path, monkeyp
     assert [path.relative_to(tmp_path / "rrd").as_posix() for path in (tmp_path / "rrd").rglob("*.rrd")] == [f"soma/form-hoi__{episode.name}.rrd"]
 
 
+def test_body_step_writes_no_alignment_number(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a pipeline run measuring alignment (80x slower per segment) or writing numbers that would read as measured:
+    the layer says ``alignment_measured=False`` and holds no other property (``dataforge-form-hoi-check`` measures)."""
+    episode: Path = make_episode(tmp_path / "raw" / "form-hoi")
+    run_body_step(tmp_path, monkeypatch)
+    properties = recording_properties(read_back(tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd"), "soma")
+    assert properties == {"model": "soma", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
+
+
 def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Catches an existing layer rewritten in place: a re-run after a half-written pair renamed a new ``soma`` over the
     existing file, which a catalog server may hold open. Each layer is skipped on its own."""
@@ -346,3 +345,32 @@ def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch:
     inode: int = soma.stat().st_ino
     assert run_body_step(tmp_path, monkeypatch) == []
     assert soma.read_bytes() == b"registered" and soma.stat().st_ino == inode
+
+
+@pytest.mark.integration
+def test_probe_episode_check_measures_the_bodies_on_the_masks() -> None:
+    """Catches the check measuring against the wrong frames or views: on the probe episode SOMA sits on the shipped MHR
+    mesh (median surface distance under 10 mm) and both cover the human masks (median IoU over 0.75 in every view)."""
+    pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
+    if not (PROBE / "mhr_mesh_mv.pt").is_file():
+        pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    from dataforge.apis.form_hoi_check import Config, check_episode
+    from dataforge.datasets.form_hoi_source import read_episode
+    from dataforge.form_hoi_forward import SOMA_X_FILES
+    from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
+
+    try:
+        assets = Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True))
+    except LocalEntryNotFoundError:
+        pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
+    episode = read_episode(PROBE)
+    alignment = check_episode(Config(stride=40), episode, assets)
+    assert alignment.frames.tolist() == list(range(0, episode.count, 40))
+    assert np.median(np.concatenate(alignment.surface_mm)) < 10.0
+    assert len(alignment.views) == 2 * len(episode.cameras)
+    assert all(np.median(agreement.iou) > 0.75 for agreement in alignment.views.values())
