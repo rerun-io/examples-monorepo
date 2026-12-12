@@ -38,6 +38,9 @@ SOMA_X_FILES: tuple[str, ...] = (
     "MHR/*",
 )
 """What the two forwards read from the SOMA-X snapshot."""
+FORWARD_FRAMES: int = 256
+"""Frames per forward batch: GPU memory stays ~1.6 GB (MHR lod1) whatever the episode length; the whole 1,071-frame
+probe in one batch peaked at 6.3 GB."""
 
 
 def soma_x_assets(assets: Path | None) -> Path:
@@ -84,16 +87,20 @@ def soma_track(params: SomaParams, *, assets: Path, lod: SomaLod, device: str) -
     skeleton: SomaSkeleton = soma_skeleton(model)
     if skeleton.joint_names != params.joint_names:
         raise ValueError("soma_params.npz orders its joints differently from SOMA's public skeleton")
-    frames: int = len(params.poses)
+    model.prepare_identity(
+        torch.from_numpy(params.identity_coeffs[None]).to(device), torch.from_numpy(params.scale_params[None]).to(device), repose_to_bind_pose=True
+    )
+    vertex_rows: list[Float32[ndarray, "b v 3"]] = []
+    joint_rows: list[Float32[ndarray, "b 77 3"]] = []
     with torch.no_grad():
-        posed: SOMAPoseOutput = model(
-            torch.from_numpy(params.poses).to(device),
-            torch.from_numpy(np.broadcast_to(params.identity_coeffs, (frames, len(params.identity_coeffs))).copy()).to(device),
-            torch.from_numpy(np.broadcast_to(params.scale_params, (frames, len(params.scale_params))).copy()).to(device),
-            transl=torch.from_numpy(params.transl).to(device),
-        )
-    vertices: Float32[ndarray, "t v 3"] = posed.vertices.float().cpu().numpy()
-    joints: Float32[ndarray, "t 77 3"] = posed.joints.float().cpu().numpy()
+        for start in range(0, len(params.poses), FORWARD_FRAMES):
+            rows: slice = slice(start, start + FORWARD_FRAMES)
+            posed: SOMAPoseOutput = model.pose(torch.from_numpy(params.poses[rows]).to(device), transl=torch.from_numpy(params.transl[rows]).to(device))
+            vertex_rows.append(posed.vertices.float().cpu().numpy())
+            joint_rows.append(posed.joints.float().cpu().numpy())
+    frames: int = len(params.poses)
+    vertices: Float32[ndarray, "t v 3"] = np.concatenate(vertex_rows)
+    joints: Float32[ndarray, "t 77 3"] = np.concatenate(joint_rows)
     return BodyTrack(
         model="soma",
         lod=lod,
@@ -111,14 +118,16 @@ def soma_track(params: SomaParams, *, assets: Path, lod: SomaLod, device: str) -
 def mhr_vertices(params: MhrParams, *, assets: Path, lod: MhrLod, device: str) -> Float32[ndarray, "t v 3"]:
     """MHR's TorchScript forward on every frame, in the world, metres."""
     model: torch.jit.ScriptModule = torch.jit.load(str(assets / "MHR" / f"mhr_model_{lod}.pt"), map_location=device)
-    frames: int = len(params.model_params)
+    identity: torch.Tensor = torch.from_numpy(params.shape_params[None]).to(device)
+    vertex_rows: list[Float32[ndarray, "b v 3"]] = []
     with torch.no_grad():
-        output: tuple[torch.Tensor, torch.Tensor] = model(
-            torch.from_numpy(np.broadcast_to(params.shape_params, (frames, len(params.shape_params))).copy()).to(device),
-            torch.from_numpy(params.model_params).to(device),
-            torch.zeros(frames, MHR_EXPRESSION_DIMS, device=device),
-        )
-    return world_from_model(output[0].float().cpu().numpy(), MHR_UNITS_PER_M)
+        for start in range(0, len(params.model_params), FORWARD_FRAMES):
+            pose: torch.Tensor = torch.from_numpy(params.model_params[start : start + FORWARD_FRAMES]).to(device)
+            output: tuple[torch.Tensor, torch.Tensor] = model(
+                identity.expand(len(pose), -1), pose, torch.zeros(len(pose), MHR_EXPRESSION_DIMS, device=device)
+            )
+            vertex_rows.append(output[0].float().cpu().numpy())
+    return world_from_model(np.concatenate(vertex_rows), MHR_UNITS_PER_M)
 
 
 def mhr_track(params: MhrParams, *, assets: Path, lod: MhrLod, device: str, joint_names: tuple[str, ...], links: tuple[tuple[int, int], ...]) -> BodyTrack:
