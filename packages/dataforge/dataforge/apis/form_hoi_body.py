@@ -49,6 +49,7 @@ def main(config: Config) -> None:
                 expected_components=expected_components,
                 expected_static=expected_static,
                 expected_frames=episode.count,
+                expected_times_ns=episode.times_ns,
             )
             if problem is None:
                 print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
@@ -75,6 +76,7 @@ def main(config: Config) -> None:
                 expected_components=expected_components,
                 expected_static=expected_static,
                 expected_frames=episode.count,
+                expected_times_ns=episode.times_ns,
             )
             if problem is not None:
                 raise RuntimeError(f"{target}: concurrent write left invalid {SOMA_LAYER} ({problem})") from None

@@ -213,10 +213,21 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     with pytest.raises(SystemExit, match=r"base missing positive capture:num_frames"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Base with capture:num_frames=5 rejects duplicate indices [0,1,2,3,3], extra 6 rows, wrong component, missing static.
+    # Base with capture:num_frames=5 and 30 Hz frame clock rejects duplicate indices, extra rows, wrong component, missing/empty static, or wrong video_time.
+    from dataforge import logging_toolkit as lt
+    from dataforge.clocks import frame_times
+
+    base_ids: np.ndarray = np.arange(5, dtype=np.int64)
+    base_times: np.ndarray = frame_times(base_ids, 30)
     with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
         rec.save(base, write_footer=True)
         rec.send_property("capture", rr.AnyValues(num_frames=5))
+        rr.send_columns(
+            "/value",
+            indexes=[lt.frame_index_column(base_ids), lt.time_column(base_times)],
+            columns=rr.Scalars.columns(scalars=[0.0] * 5),
+            recording=rec,
+        )
     monkeypatch.setattr(RobocapDataset, "gpu_layer_components", {"gpu": {"/gpu/mesh": ("Mesh3D:vertex_positions",)}})
     monkeypatch.setattr(RobocapDataset, "gpu_layer_static", {"gpu": {"/gpu/mesh": ("Mesh3D:triangle_indices",)}})
     target = tmp_path / "out" / "gpu" / "robocap__s0.rrd"
@@ -228,6 +239,7 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
         empty_static: bool = False,
         wrong_comp: bool = False,
         zero_times: bool = False,
+        wrong_rate: bool = False,
         empty_verts: bool = False,
     ) -> None:
         with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
@@ -236,8 +248,14 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
             if with_static:
                 tris: list[list[int]] = [] if empty_static else [[0, 1, 2]]
                 rr.log("/gpu/mesh", rr.Mesh3D.from_fields(triangle_indices=tris), static=True, recording=rec)
-            durs: list[float] = [0.0] * len(frame_ids) if zero_times else [float(i) for i in frame_ids]
-            idx = [rr.TimeColumn("frame_index", sequence=frame_ids), rr.TimeColumn("video_time", duration=durs)]
+            ids_arr: np.ndarray = np.array(frame_ids, dtype=np.int64)
+            if zero_times:
+                times_ns: np.ndarray = np.zeros(len(frame_ids), dtype=np.int64)
+            elif wrong_rate:
+                times_ns = ids_arr * 1_000_000_000  # 1 Hz [0, 1s, 2s, ...] instead of base's 30 Hz clock
+            else:
+                times_ns = frame_times(ids_arr, 30)
+            idx = [lt.frame_index_column(ids_arr), lt.time_column(times_ns)]
             if wrong_comp:
                 rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Scalars.columns(scalars=[0.0] * len(frame_ids)), recording=rec)
             elif empty_verts:
@@ -263,13 +281,16 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     with pytest.raises(SystemExit, match=r"missing static /gpu/mesh components"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     write_mesh([0, 1, 2, 3, 4], zero_times=True)
-    with pytest.raises(SystemExit, match=r"invalid video_time progression"):
+    with pytest.raises(SystemExit, match=r"mismatched video_time"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], wrong_rate=True)
+    with pytest.raises(SystemExit, match=r"mismatched video_time"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     write_mesh([0, 1, 2, 3, 4], empty_verts=True)
     with pytest.raises(SystemExit, match=r"missing temporal component /gpu/mesh:Mesh3D:vertex_positions"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Exact 0..4 frames + valid timestamps + non-empty vertices & static topology deletes the raw.
+    # Exact 0..4 frames + matching 30 Hz timestamps + non-empty vertices & static topology deletes the raw.
     write_mesh([0, 1, 2, 3, 4])
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
@@ -318,6 +339,28 @@ def test_stale_registered_gpu_layer_refuses_silent_skip(tmp_path: Path, monkeypa
     monkeypatch.setattr(tier_api, "CatalogClient", FakeClient)
     ds = FormHoiConfig(root=tmp_path / "raw").setup()
     with pytest.raises(SystemExit, match=r"dataforge-register --replace"):
+        tier_api.check_stale_catalog_gpu_layers(ds, ["form-hoi__ep1"], tier="smoke", catalog_url="rerun+http://127.0.0.1:1")
+
+    # Absent catalog dataset (first-time tier creation) returns cleanly; transient catalog errors propagate (never fail open).
+    class MissingDatasetClient:
+        def __init__(self, url: str) -> None:
+            pass
+
+        def get_dataset(self, name: str) -> object:
+            raise LookupError(f"No dataset found with name {name!r}")
+
+    monkeypatch.setattr(tier_api, "CatalogClient", MissingDatasetClient)
+    tier_api.check_stale_catalog_gpu_layers(ds, ["form-hoi__ep1"], tier="smoke", catalog_url="rerun+http://127.0.0.1:1")
+
+    class BrokenCatalogClient:
+        def __init__(self, url: str) -> None:
+            pass
+
+        def get_dataset(self, name: str) -> object:
+            raise ConnectionError("catalog unavailable")
+
+    monkeypatch.setattr(tier_api, "CatalogClient", BrokenCatalogClient)
+    with pytest.raises(ConnectionError, match="catalog unavailable"):
         tier_api.check_stale_catalog_gpu_layers(ds, ["form-hoi__ep1"], tier="smoke", catalog_url="rerun+http://127.0.0.1:1")
 
 
@@ -392,6 +435,15 @@ def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_
             raise subprocess.CalledProcessError(1, command)
         return None
 
+    class MissingDatasetClient:
+        def __init__(self, url: str) -> None:
+            pass
+
+        def get_dataset(self, name: str) -> object:
+            steps.append(f"catalog-check {name}")
+            raise LookupError(f"No dataset found with name {name!r}")
+
+    monkeypatch.setattr(tier_api, "CatalogClient", MissingDatasetClient)
     monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (dataset, []))
     # The raw-space refusal is tested on its own; this test is about the step order, so the host's free disk must not decide it.
     real_disk_usage = shutil.disk_usage
@@ -407,9 +459,9 @@ def test_the_tier_runs_the_gpu_step_then_the_raw_cleanup_and_no_cleanup_after_a_
         tier_api.main(tier_api.Config(catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw"), keep_raw=keep_raw))
 
     run()
-    assert steps == ["convert", "dataforge-form-hoi-body", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
+    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge-form-hoi-smoke", "raw cleanup ['form-hoi__a']", "register", "preview", "register"]
     run(keep_raw=True)
-    assert steps == ["convert", "dataforge-form-hoi-body", "register", "preview", "register"]
+    assert steps == ["convert", "dataforge-form-hoi-body", "catalog-check dataforge-form-hoi-smoke", "register", "preview", "register"]
     failing[0] = True
     with pytest.raises(subprocess.CalledProcessError):
         run()
@@ -464,6 +516,17 @@ def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path
     monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (picked, []))
     from dataforge.datasets.form_hoi import FormHoiDataset
 
+    seen_catalog: list[str] = []
+
+    class MissingDatasetClient:
+        def __init__(self, url: str) -> None:
+            pass
+
+        def get_dataset(self, name: str) -> object:
+            seen_catalog.append(name)
+            raise LookupError(f"No dataset found with name {name!r}")
+
+    monkeypatch.setattr(tier_api, "CatalogClient", MissingDatasetClient)
     monkeypatch.setattr(FormHoiDataset, "remote_sequences", lambda self: [])
     real_disk_usage = shutil.disk_usage
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: real_disk_usage(path)._replace(free=10**15))
@@ -476,6 +539,7 @@ def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path
     monkeypatch.setattr(tier_api.preview, "main", lambda cfg: seen_prev.append(cfg.dataset.sequences))
 
     tier_api.main(tier_api.Config(tier="smoke", catalog_url="rerun+http://127.0.0.1:1", dataset=FormHoiConfig(root=tmp_path / "raw")))
+    assert seen_catalog == ["dataforge-form-hoi-smoke"]
     assert seen_gpu and seen_gpu[0][-2:] == ["--sequences", "form-hoi__ep_ok"]
     assert seen_reg == [("form-hoi__ep_ok",), ("form-hoi__ep_ok",)]
     assert seen_prev == [("form-hoi__ep_ok",)]

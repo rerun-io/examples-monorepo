@@ -37,7 +37,7 @@ from urllib.parse import unquote, urlparse
 import numpy as np
 import pyarrow as pa
 import rerun.chunk as rrc
-from rerun.catalog import CatalogClient
+from rerun.catalog import CatalogClient, NotFoundError
 from simplecv.run_record import RunStart, start_run
 
 from dataforge import forkserver, paths, tiers
@@ -453,20 +453,49 @@ def _rrd_properties(chunks: list[rrc.Chunk]) -> dict[str, object]:
     return {k.removeprefix("property:"): v[0] for k, v in row.items() if k.startswith("property:") and v and len(v) == 1}
 
 
-def _base_frame_count(base: Path, recording_id: str) -> tuple[int | None, str | None]:
+def _base_frame_clock(base: Path, recording_id: str, *, need_times: bool) -> tuple[int | None, np.ndarray | None, str | None]:
     if not base.is_file() or base.stat().st_size == 0:
-        return None, "missing base layer"
+        return None, None, "missing base layer"
     reader = rrc.RrdReader(base)
     recs = reader.recordings()
     if not recs or recs[0].recording_id != recording_id:
-        return None, f"base recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
+        return None, None, f"base recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
     props: dict[str, object] = _rrd_properties(
         list(reader.store().stream().filter(content=["/__properties/capture"]).to_chunks())
     )
     n_frames: object = props.get("capture:num_frames")
     if not isinstance(n_frames, int) or n_frames <= 0:
-        return None, f"base missing positive capture:num_frames ({n_frames!r})"
-    return n_frames, None
+        return None, None, f"base missing positive capture:num_frames ({n_frames!r})"
+    if not need_times:
+        return n_frames, None, None
+    wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)
+    by_ent: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for chunk in reader.store().stream().to_chunks():
+        ent: str = chunk.entity_path
+        if ent.startswith("/__properties") or "frame_index" not in chunk.timeline_names or "video_time" not in chunk.timeline_names:
+            continue
+        batch: pa.RecordBatch = chunk.to_record_batch()
+        if batch.column("frame_index").null_count == 0 and batch.column("video_time").null_count == 0:
+            idx: np.ndarray = batch.column("frame_index").to_numpy(zero_copy_only=False)
+            times: np.ndarray = batch.column("video_time").cast(pa.duration("ns")).cast(pa.int64()).to_numpy(zero_copy_only=False)
+            by_ent.setdefault(ent, []).append((idx, times))
+    clock: np.ndarray | None = None
+    for parts in by_ent.values():
+        all_idx: np.ndarray = np.concatenate([p[0] for p in parts])
+        all_times: np.ndarray = np.concatenate([p[1] for p in parts])
+        order: np.ndarray = np.argsort(all_idx)
+        sorted_idx: np.ndarray = all_idx[order]
+        sorted_times: np.ndarray = all_times[order]
+        if not np.array_equal(sorted_idx, wanted):
+            continue
+        if sorted_times[0] < 0 or (len(sorted_times) > 1 and not bool((np.diff(sorted_times) > 0).all())):
+            return None, None, "base has invalid video_time progression"
+        if clock is not None and not np.array_equal(clock, sorted_times):
+            return None, None, "base entities disagree on video_time clock"
+        clock = sorted_times
+    if clock is None:
+        return None, None, f"base missing frame clock for 0..{n_frames - 1}"
+    return n_frames, clock, None
 
 
 def _column_non_empty(col: pa.Array) -> bool:
@@ -488,6 +517,7 @@ def gpu_layer_problem(
     expected_components: Mapping[str, tuple[str, ...]] | None = None,
     expected_static: Mapping[str, tuple[str, ...]] | None = None,
     expected_frames: int | None = None,
+    expected_times_ns: np.ndarray | None = None,
     base: Path | None = None,
 ) -> str | None:
     """Return a reason ``target`` is not a complete current GPU layer for ``recording_id``, or None when valid."""
@@ -495,10 +525,16 @@ def gpu_layer_problem(
         return "no file"
     try:
         n_frames: int | None = expected_frames
-        if n_frames is None and base is not None:
-            n_frames, base_err = _base_frame_count(base, recording_id)
+        times_ns: np.ndarray | None = expected_times_ns
+        need_times: bool = bool(expected_components) and times_ns is None
+        if base is not None and (n_frames is None or need_times):
+            base_frames, base_times, base_err = _base_frame_clock(base, recording_id, need_times=need_times)
             if base_err is not None:
                 return base_err
+            if n_frames is None:
+                n_frames = base_frames
+            if times_ns is None:
+                times_ns = base_times
         reader = rrc.RrdReader(target)
         recs = reader.recordings()
         if not recs or recs[0].recording_id != recording_id:
@@ -529,7 +565,7 @@ def gpu_layer_problem(
                 and batch.column("video_time").null_count == 0
             ):
                 idx: np.ndarray = batch.column("frame_index").to_numpy(zero_copy_only=False)
-                times: np.ndarray = batch.column("video_time").cast(pa.int64()).to_numpy(zero_copy_only=False)
+                times: np.ndarray = batch.column("video_time").cast(pa.duration("ns")).cast(pa.int64()).to_numpy(zero_copy_only=False)
                 for comp in expected_components[ent]:
                     if comp in names and _column_non_empty(batch.column(comp)):
                         comp_frames.setdefault((ent, comp), []).append((idx, times))
@@ -546,6 +582,8 @@ def gpu_layer_problem(
         if expected_components:
             if n_frames is None or n_frames <= 0:
                 return "missing positive frame count"
+            if times_ns is None or len(times_ns) != n_frames:
+                return "missing expected video_time clock"
             wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)
             for ent, req_cols in expected_components.items():
                 for comp in req_cols:
@@ -559,8 +597,8 @@ def gpu_layer_problem(
                     sorted_times: np.ndarray = all_times[order]
                     if not np.array_equal(sorted_idx, wanted):
                         return f"incomplete frames for {ent}:{comp} ({len(sorted_idx)} rows, expected exact 0..{n_frames - 1})"
-                    if sorted_times[0] < 0 or (len(sorted_times) > 1 and not bool((np.diff(sorted_times) > 0).all())):
-                        return f"invalid video_time progression for {ent}:{comp}"
+                    if not np.array_equal(sorted_times, times_ns):
+                        return f"mismatched video_time for {ent}:{comp}"
         elif n_frames is not None and n_frames > 0 and all(count != n_frames for count in temporal_rows.values()):
             return f"incomplete frames ({min(temporal_rows.values())}, expected {n_frames})"
     except (OSError, RuntimeError, ValueError) as error:
@@ -615,11 +653,9 @@ def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[st
         return
     try:
         entry = CatalogClient(catalog_url).get_dataset(tiers.catalog_name(dataset.config.name, tier))
-        table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
-    except BeartypeException:
-        raise
-    except Exception:  # first-time tier creation or unreachable catalog handled by register itself
-        return
+    except (LookupError, NotFoundError):
+        return  # first-time tier creation: dataset does not exist in catalog yet
+    table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
     reg_urls: dict[str, dict[str, Path]] = {
         row["rerun_segment_id"]: {
             name: Path(unquote(urlparse(url).path)).resolve()
