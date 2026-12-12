@@ -6,6 +6,7 @@ import rerun as rr
 from jaxtyping import Float32, Float64
 from numpy import ndarray
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
+from simplecv.rerun_log_utils import floor_mesh
 
 from dataforge import objects, schema, writing
 from dataforge.datasets.form_hoi_source import CLOCK_SOURCE, SOURCE_REVISION, FormHoiEpisode
@@ -24,6 +25,11 @@ GROUND_HALF_EXTENT_M: float = 4.0
 """Half size of the drawn floor grid: the four cameras stand about 3 m from the rig centre."""
 GROUND_STEP_M: float = 0.5
 """Spacing of the floor grid lines."""
+FLOOR_LAYER: str = "floor"
+"""The solid floor (``write_floor``), a layer of its own: a few hundred bytes, written without touching the base layer
+(which holds the video and is immutable once registered)."""
+FLOOR_PATH: str = "/world/gt/floor"
+"""The solid floor quad on the shipped floor plane; the default 3D view draws it instead of the base layer's grid."""
 
 
 def ground_grid(plane: tuple[float, float, float, float], centre: Float64[ndarray, "3"]) -> list[Float32[ndarray, "2 3"]]:
@@ -165,3 +171,11 @@ def write_object_mesh(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
         posed=episode.pose_valid,
         trust_threshold=0.0,
     )
+
+
+def write_floor(recording: rr.RecordingStream, episode: FormHoiEpisode) -> None:
+    """The ``floor`` layer: one static semi-transparent quad on the shipped floor plane (``ground_plane.json``, the
+    release's RANSAC fit), centred under the four cameras and reaching 2 m past the farthest (``simplecv`` ``floor_mesh``,
+    shared with mamma)."""
+    centres: Float64[ndarray, "n 3"] = np.array([camera.world_T_cam[:3, 3] for camera in episode.cameras])
+    rr.log(FLOOR_PATH, floor_mesh(episode.ground_plane.plane, centres), static=True, recording=recording)
