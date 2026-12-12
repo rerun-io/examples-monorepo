@@ -11,9 +11,10 @@ import pytest
 import rerun as rr
 import torch
 from conftest import column_rows, read_back, recording_properties
+from test_form_hoi_source import make_episode
 
 if TYPE_CHECKING:
-    from dataforge.datasets.form_hoi_body import BodyTrack
+    from dataforge.datasets.form_hoi_body import BodyModel, BodyTrack
 
 PROBE: Path = Path(os.environ.get("FORM_HOI_PROBE_EPISODE", "/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01"))
 """An extracted FORM-HOI episode for the integration test."""
@@ -55,13 +56,36 @@ def mhr_pt(path: Path, frames: int, *, keypoint_frames: int | None = None) -> Pa
     return path
 
 
-def test_world_from_model_flips_y_and_z_and_takes_centimetres() -> None:
-    """Catches a wrong axis convention (the bodies would stand upside down behind camera 0) and MHR's cm read as metres."""
-    from dataforge.datasets.form_hoi_body import MHR_UNITS_PER_M, world_from_model
+def test_world_from_model_flips_y_and_z() -> None:
+    """Catches a wrong axis convention: the bodies would stand upside down behind camera 0."""
+    from dataforge.datasets.form_hoi_body import world_from_model
 
-    model: np.ndarray = np.array([[10.0, 20.0, 300.0]], dtype=np.float32)
-    assert world_from_model(model, MHR_UNITS_PER_M)[0].tolist() == pytest.approx([0.1, -0.2, -3.0])
-    assert world_from_model(model, 1.0).dtype == np.float32
+    model: np.ndarray = np.array([[0.1, 0.2, 3.0]], dtype=np.float32)
+    assert world_from_model(model)[0].tolist() == pytest.approx([0.1, -0.2, -3.0])
+    assert world_from_model(model).dtype == np.float32
+
+
+def mhr_mesh_pt(path: Path, frames: int, *, faces: int = 36874) -> Path:
+    """A ``mhr_mesh_mv.pt`` in the release layout (vertices x = frame index)."""
+    vertices: torch.Tensor = torch.zeros(frames, 18439, 3)
+    vertices[..., 0] = torch.arange(frames, dtype=torch.float32)[:, None]
+    torch.save({"pred_vertices": vertices, "faces": torch.zeros(faces, 3, dtype=torch.int64)}, path)
+    return path
+
+
+def test_mhr_layer_is_the_shipped_mesh_with_the_shipped_keypoints(tmp_path: Path) -> None:
+    """Catches the shipped mesh read with the wrong dtype, frames out of order, or the keypoints and the mesh of
+    different frame counts paired (the layer would then hold one model's frames against another's)."""
+    from dataforge.datasets.form_hoi_body import mhr_track, read_mhr_mesh, read_mhr_params
+
+    track = mhr_track(read_mhr_params(mhr_pt(tmp_path / "mhr_params_mv.pt", 3)), read_mhr_mesh(mhr_mesh_pt(tmp_path / "mhr_mesh_mv.pt", 3)))
+    assert track.vertices.dtype == np.float32 and track.faces.dtype == np.uint32
+    assert track.vertices[:, 0, 0].tolist() == [0.0, 1.0, 2.0]
+    assert (track.lod, len(track.joint_names), track.joints.shape) == ("lod1", 70, (3, 70, 3))
+    with pytest.raises(ValueError, match="frames"):
+        mhr_track(read_mhr_params(tmp_path / "mhr_params_mv.pt"), read_mhr_mesh(mhr_mesh_pt(tmp_path / "short.pt", 2)))
+    with pytest.raises(ValueError, match="36874"):
+        read_mhr_mesh(mhr_mesh_pt(tmp_path / "other_lod.pt", 3, faces=1186))
 
 
 def test_soma_params_take_the_one_identity_and_keep_the_pose_rows(tmp_path: Path) -> None:
@@ -109,14 +133,14 @@ def test_mhr_params_refuse_a_row_count_mismatch(tmp_path: Path) -> None:
         read_mhr_params(mhr_pt(tmp_path / "mhr_params_mv.pt", 5, keypoint_frames=4))
 
 
-def tetra_track(frames: int) -> BodyTrack:
+def tetra_track(frames: int, model: BodyModel = "mhr") -> BodyTrack:
     """A tetrahedron body moving along x, two joints."""
     from dataforge.datasets.form_hoi_body import BodyTrack
 
     base: np.ndarray = np.array([[0, 0, 3], [0.1, 0, 3], [0, 0.1, 3], [0, 0, 3.1]], dtype=np.float32)
     vertices: np.ndarray = np.stack([base + np.array([0.01 * i, 0, 0], dtype=np.float32) for i in range(frames)])
     return BodyTrack(
-        model="mhr",
+        model=model,
         lod="lod1",
         faces=np.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]], dtype=np.uint32),
         vertices=vertices,
@@ -129,27 +153,30 @@ def tetra_track(frames: int) -> BodyTrack:
     )
 
 
-def test_layer_keeps_every_frame_and_clears_invalid_ones(tmp_path: Path) -> None:
-    """Catches frames dropped or shifted by one (rows must stay on their own frame index) and invalid poses still drawn."""
+def test_layer_draws_the_body_on_every_frame(tmp_path: Path) -> None:
+    """Catches the body hidden by the object's ``pose_valid`` mask (an object-tracker failure is not a missing body:
+    the release ships a valid body row on those frames), and frames dropped or shifted by one."""
     from dataforge import schema
     from dataforge.datasets.form_hoi_body import joints_path, log_body, mesh_path
 
     frames: int = 5
-    valid: np.ndarray = np.array([True, True, False, True, True])
     target: Path = tmp_path / "mhr.rrd"
     with rr.RecordingStream("test", recording_id="r") as recording:
         recording.save(target)
-        log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64), valid=valid)
+        log_body(recording, tetra_track(frames), times_ns=np.arange(frames, dtype=np.int64) * 33_333_333, frame_indices=np.arange(frames, dtype=np.int64))
     store = read_back(target)
     positions = column_rows(store, f"{mesh_path('mhr')}:Mesh3D:vertex_positions")
     drawn: dict[int, list[list[float]]] = {
         row[schema.TIMELINE].value: row[f"{mesh_path('mhr')}:Mesh3D:vertex_positions"] for row in positions.to_pylist()
     }
-    assert [time for time, vertices in drawn.items() if vertices] == [0, 33_333_333, 99_999_999, 133_333_332]
-    assert drawn[66_666_666] == []  # the Clear hides the invalid frame's mesh
-    assert [drawn[time][0][0] for time in (0, 33_333_333, 99_999_999, 133_333_332)] == pytest.approx([0.0, 0.01, 0.03, 0.04])
+    times: list[int] = [0, 33_333_333, 66_666_666, 99_999_999, 133_333_332]
+    assert [time for time, vertices in drawn.items() if vertices] == times
+    assert [drawn[time][0][0] for time in times] == pytest.approx([0.0, 0.01, 0.02, 0.03, 0.04])
+    table = store.reader(index=schema.TIMELINE).to_arrow_table()
+    clear: str = f"{mesh_path('mhr')}:Clear:is_recursive"
+    assert clear not in table.column_names or table.column(clear).null_count == len(table)  # no frame cleared
     joints = column_rows(store, f"{joints_path('mhr')}:Points3D:positions")
-    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist() if row] == [2, 2, 2, 2]
+    assert [len(row) for row in joints.column(f"{joints_path('mhr')}:Points3D:positions").to_pylist()] == [2] * frames
 
 
 def test_layer_property_round_trip(tmp_path: Path) -> None:
@@ -230,9 +257,10 @@ def test_signed_depth_residual_sign() -> None:
 
 
 @pytest.mark.integration
-def test_probe_episode_layers_match_the_shipped_mhr_mesh(tmp_path: Path) -> None:
-    """Catches a wrong MHR frame convention or unit end to end: our lod1 forward must reproduce ``mhr_mesh_mv.pt``, and
-    SOMA must sit on MHR (median surface distance under 10 mm)."""
+def test_probe_episode_shipped_mhr_mesh_is_the_forward_of_the_shipped_params() -> None:
+    """Catches a release whose ``mhr_mesh_mv.pt`` is not the MHR forward of its ``mhr_params_mv.pt`` (the ``mhr`` layer
+    logs the shipped mesh beside the shipped params, so the two must agree), and SOMA off MHR (median surface distance
+    under 10 mm). The forward: MHR lod1 TorchScript, centimetres, Y-up, so ``world = diag(1, -1, -1) @ out / 100``."""
     pytest.importorskip("soma", reason="py-soma-x is only in the dataforge-soma-x environments")
     if not (PROBE / "mhr_mesh_mv.pt").is_file():
         pytest.skip(f"needs the extracted FORM-HOI probe episode at {PROBE} (FORM_HOI_PROBE_EPISODE)")
@@ -240,21 +268,28 @@ def test_probe_episode_layers_match_the_shipped_mhr_mesh(tmp_path: Path) -> None
         pytest.skip("needs a CUDA GPU")
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
-    from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
 
-    from dataforge.datasets.form_hoi_body import read_mhr_params, read_soma_params
+    from dataforge.datasets.form_hoi_body import mhr_track, read_mhr_mesh, read_mhr_params, read_soma_params, world_from_model
     from dataforge.form_hoi_alignment import surface_distance_mm
-    from dataforge.form_hoi_forward import SOMA_X_FILES, mhr_track, soma_track
+    from dataforge.form_hoi_forward import SOMA_X_FILES, soma_track
     from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION
 
     try:
         assets = Path(snapshot_download(SOMA_X_REPO_ID, revision=SOMA_X_REVISION, allow_patterns=list(SOMA_X_FILES), local_files_only=True))
     except LocalEntryNotFoundError:
         pytest.skip(f"needs {SOMA_X_REPO_ID}@{SOMA_X_REVISION[:12]} in the Hugging Face cache")
-    mhr = mhr_track(read_mhr_params(PROBE / "mhr_params_mv.pt"), assets=assets, lod="lod1", device="cuda", joint_names=MHR70_NAMES, links=MHR70_LINKS)
-    shipped = torch.load(PROBE / "mhr_mesh_mv.pt", map_location="cpu", weights_only=True)
-    assert np.abs(mhr.vertices - shipped["pred_vertices"].numpy()).max() < 1e-4
-    assert np.array_equal(mhr.faces, shipped["faces"].numpy())
+    params = read_mhr_params(PROBE / "mhr_params_mv.pt")
+    mhr = mhr_track(params, read_mhr_mesh(PROBE / "mhr_mesh_mv.pt"))
+    model = torch.jit.load(str(assets / "MHR" / "mhr_model_lod1.pt"), map_location="cuda")
+    expression_dims: int = 72  # MHR's face expression coefficients; the release ships none
+    with torch.no_grad():
+        for start in range(0, len(params.model_params), 256):
+            pose = torch.from_numpy(params.model_params[start : start + 256]).cuda()
+            identity = torch.from_numpy(params.shape_params[None]).cuda().expand(len(pose), -1)
+            out_cm = model(identity, pose, torch.zeros(len(pose), expression_dims, device="cuda"))[0].float().cpu().numpy()
+            assert np.abs(world_from_model(out_cm / np.float32(100.0)) - mhr.vertices[start : start + 256]).max() < 1e-5
+    obj_faces = [line.split()[1:4] for line in (assets / "MHR" / "base_body_lod1.obj").read_text().splitlines() if line.startswith("f ")]
+    assert np.array_equal(np.array([[int(corner.split("/")[0]) - 1 for corner in face] for face in obj_faces]), mhr.faces)
     soma = soma_track(read_soma_params(PROBE / "soma_params.npz"), assets=assets, lod="low", device="cuda")
     assert np.median(surface_distance_mm(soma.vertices[0], soma.faces, mhr.vertices[0], mhr.faces)) < 10.0
 
@@ -267,3 +302,47 @@ def test_unmeasured_alignment_writes_no_numbers() -> None:
 
     fields = layer_fields(tetra_track(3), None, 0)
     assert fields == {"model": "mhr", "lod": "lod1", "num_vertices": 4, "num_faces": 4, "alignment_measured": False}
+
+
+def run_body_step(root: Path, output: Path, monkeypatch: pytest.MonkeyPatch, **overrides: object) -> list[str]:
+    """``dataforge-form-hoi-body`` over ``root`` with stand-in forwards (5-frame tetrahedra); returns the models posed."""
+    pytest.importorskip("soma", reason="the step imports py-soma-x, only in the dataforge-soma-x environments")
+    from dataforge.apis import form_hoi_body as step
+
+    posed: list[str] = []
+
+    def fake(model: BodyModel) -> object:
+        def forward(_params: object, **_options: object) -> BodyTrack:
+            posed.append(model)
+            return tetra_track(5, model)
+
+        return forward
+
+    monkeypatch.setattr(step, "soma_x_assets", lambda assets: root)
+    monkeypatch.setattr(step, "read_soma_params", lambda path: None)
+    monkeypatch.setattr(step, "soma_track", fake("soma"))
+    step.main(step.Config(episodes_root=root, output_root=output, device="cpu", alignment_stride=0, **overrides))  # pyrefly: ignore[bad-argument-type]
+    return posed
+
+
+def test_body_step_lists_episodes_not_download_leftovers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches the step listing every directory under the raw root: the download leaves ``manifest/``, ``data/`` and
+    ``.cache/`` beside the episodes, and ``.cache`` sorted first and stopped the run before any episode."""
+    episode: Path = make_episode(tmp_path / "raw")
+    for leftover in ("manifest", "data", ".cache/huggingface"):
+        (tmp_path / "raw" / leftover).mkdir(parents=True)
+    (tmp_path / "raw" / "manifest" / "archives.parquet").write_bytes(b"")
+    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == ["soma"]
+    assert [path.relative_to(tmp_path / "rrd").as_posix() for path in (tmp_path / "rrd").rglob("*.rrd")] == [f"soma/form-hoi__{episode.name}.rrd"]
+
+
+def test_body_step_never_rewrites_an_existing_layer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches an existing layer rewritten in place: a re-run after a half-written pair renamed a new ``soma`` over the
+    existing file, which a catalog server may hold open. Each layer is skipped on its own."""
+    episode: Path = make_episode(tmp_path / "raw")
+    soma: Path = tmp_path / "rrd" / "soma" / f"form-hoi__{episode.name}.rrd"
+    soma.parent.mkdir(parents=True)
+    soma.write_bytes(b"registered")
+    inode: int = soma.stat().st_ino
+    assert run_body_step(tmp_path / "raw", tmp_path / "rrd", monkeypatch) == []
+    assert soma.read_bytes() == b"registered" and soma.stat().st_ino == inode
