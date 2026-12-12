@@ -123,7 +123,6 @@ def mhr_vertices(params: MhrParams, *, assets: Path, lod: MhrLod, device: str) -
 
 def mhr_track(params: MhrParams, *, assets: Path, lod: MhrLod, device: str, joint_names: tuple[str, ...], links: tuple[tuple[int, int], ...]) -> BodyTrack:
     """MHR's posed mesh and the release's own 70 keypoints (already world metres) for every frame."""
-    frames: int = len(params.model_params)
     return BodyTrack(
         model="mhr",
         lod=lod,

@@ -17,7 +17,7 @@ from typing import Literal
 import numpy as np
 import rerun as rr
 import torch
-from jaxtyping import Bool, Float64, Int64
+from jaxtyping import Bool, Float32, Float64, Int64
 from numpy import ndarray
 from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
 from simplecv.run_record import RunStart, start_run, write_run_record
@@ -38,7 +38,7 @@ from dataforge.datasets.form_hoi_body import (
     read_mhr_params,
     read_soma_params,
 )
-from dataforge.datasets.form_hoi_source import FormHoiCamera, FormHoiEpisode, read_episode
+from dataforge.datasets.form_hoi_source import DEPTH_SCALE, FormHoiCamera, FormHoiEpisode, read_episode
 from dataforge.form_hoi_forward import mhr_track, soma_track, soma_x_assets
 from dataforge.identity import SequenceIdentity
 
@@ -80,6 +80,11 @@ class ViewAgreement:
     """IoU per measured frame."""
     boundary_px: Float64[ndarray, "k"]
     """Symmetric mean boundary distance per measured frame, pixels."""
+    depth_mm: list[Float64[ndarray, "n"]]
+    """Per measured frame: the signed distance of each depth point inside the human mask to the mesh surface
+    (``align.signed_depth_residual_mm``; positive = depth behind the surface)."""
+    depth_range_m: list[Float64[ndarray, "n"]]
+    """Per measured frame: the camera distance of each of those depth points."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,18 +118,68 @@ def measure(episode: FormHoiEpisode, tracks: dict[BodyModel, BodyTrack], stride:
     camera: FormHoiCamera
     for camera in episode.cameras:
         scores: dict[BodyModel, list[align.MaskAgreement]] = {"soma": [], "mhr": []}
+        residuals: dict[BodyModel, list[Float64[ndarray, "n"]]] = {"soma": [], "mhr": []}
+        ranges: list[Float64[ndarray, "n"]] = []
         size_wh: tuple[int, int] = (camera.width, camera.height)
-        for index, mask in enumerate(align.human_masks(episode.human_mask_path(camera.view), size_wh)):
+        depth_wh: tuple[int, int] = (camera.width // DEPTH_SCALE, camera.height // DEPTH_SCALE)
+        camera_world: Float64[ndarray, "3"] = camera.world_T_cam[:3, 3]
+        streams = zip(align.human_masks(episode.human_mask_path(camera.view), size_wh), align.depth_codes(episode.depth_video_path(camera.view)), strict=True)
+        for index, (mask, codes) in enumerate(streams):
             if index not in measured:
                 continue
+            points: Float32[ndarray, "n 3"] = align.depth_points_world(
+                align.decode_depth_m(codes), align.depth_grid_mask(mask, depth_wh), camera.depth_K, camera.world_T_cam
+            )
+            ranges.append(np.linalg.norm(points.astype(np.float64) - camera_world, axis=1))
             for model, track in tracks.items():
                 rendered: Bool[ndarray, "h w"] = align.silhouette(track.vertices[index], track.faces, camera.K, camera.cam_T_world, size_wh)
                 scores[model].append(align.mask_agreement(rendered, mask))
+                residuals[model].append(align.signed_depth_residual_mm(track.vertices[index], track.faces, points, camera_world))
         for model, agreements in scores.items():
             if len(agreements) != len(frames):
                 raise ValueError(f"{episode.human_mask_path(camera.view)}: {len(agreements)} measured masks for {len(frames)} frames")
-            views[(model, camera.view)] = ViewAgreement(np.array([a.iou for a in agreements]), np.array([a.boundary_px for a in agreements]))
+            views[(model, camera.view)] = ViewAgreement(
+                np.array([a.iou for a in agreements]), np.array([a.boundary_px for a in agreements]), residuals[model], ranges
+            )
     return Alignment(frames, episode.failure_mask()[frames], joint_mm, offset.reshape(-1, 3).mean(axis=0) * 1000.0, surface_mm, views)
+
+
+RANGE_BINS_M: tuple[float, ...] = (0.0, 2.0, 3.0, 4.0, 5.0, float("inf"))
+"""Camera-distance bins of the depth residual trend: a wrong depth decode shows as a signed bias that grows with distance."""
+
+
+@dataclass(frozen=True, slots=True)
+class DepthResidual:
+    """One model's depth residuals in one view on a selection of frames."""
+
+    signed_median_mm: float
+    """Median signed residual (positive = depth behind the surface)."""
+    abs_median_mm: float
+    """Median absolute residual."""
+    abs_p95_mm: float
+    """95th percentile of the absolute residual."""
+    count: int
+    """Depth points."""
+    range_median_m: float
+    """Median camera distance of the points."""
+    binned_signed_median_mm: tuple[float, ...]
+    """Signed median per ``RANGE_BINS_M`` bin; NaN for an empty bin."""
+
+
+def depth_residual(agreement: ViewAgreement, selected: Bool[ndarray, "k"]) -> DepthResidual:
+    """Pool the selected frames' residuals of one model and view."""
+    signed: Float64[ndarray, "n"] = np.concatenate([np.zeros(0), *(r for r, keep in zip(agreement.depth_mm, selected, strict=True) if keep)])
+    distance: Float64[ndarray, "n"] = np.concatenate([np.zeros(0), *(r for r, keep in zip(agreement.depth_range_m, selected, strict=True) if keep)])
+    if len(signed) == 0:
+        return DepthResidual(float("nan"), float("nan"), float("nan"), 0, float("nan"), tuple(float("nan") for _ in RANGE_BINS_M[1:]))
+    bins: list[float] = [
+        float(np.median(signed[(distance >= low) & (distance < high)])) if ((distance >= low) & (distance < high)).any() else float("nan")
+        for low, high in zip(RANGE_BINS_M[:-1], RANGE_BINS_M[1:], strict=True)
+    ]
+    absolute: Float64[ndarray, "n"] = np.abs(signed)
+    return DepthResidual(
+        float(np.median(signed)), float(np.median(absolute)), float(np.percentile(absolute, 95)), len(signed), float(np.median(distance)), tuple(bins)
+    )
 
 
 def summary_fields(prefix: str, summary: align.Summary) -> dict[str, float | int]:
@@ -154,6 +209,13 @@ def alignment_fields(model: BodyModel, alignment: Alignment, tracks: dict[BodyMo
             if owner == model:
                 fields |= summary_fields(f"{label}mask_iou_{view}", align.Summary.of(agreement.iou[selected]))
                 fields |= summary_fields(f"{label}mask_boundary_px_{view}", align.Summary.of(agreement.boundary_px[selected]))
+                depth: DepthResidual = depth_residual(agreement, selected)
+                fields |= {
+                    f"{label}depth_signed_median_mm_{view}": depth.signed_median_mm,
+                    f"{label}depth_abs_median_mm_{view}": depth.abs_median_mm,
+                    f"{label}depth_abs_p95_mm_{view}": depth.abs_p95_mm,
+                    f"{label}depth_points_{view}": depth.count,
+                }
     return fields
 
 
@@ -173,6 +235,14 @@ def print_table(identity: SequenceIdentity, alignment: Alignment) -> None:
         for (model, view), agreement in alignment.views.items():
             iou, edge = align.Summary.of(agreement.iou[selected]), align.Summary.of(agreement.boundary_px[selected])
             print(f"    {model:4s} {view:5s} mask IoU mean {iou.mean:.3f} median {iou.median:.3f}; boundary px mean {edge.mean:.1f} median {edge.median:.1f} p95 {edge.p95:.1f}")
+        print(f"    depth residual (mm, + = depth behind mesh), points inside the eroded human mask; signed median per range bin {RANGE_BINS_M[1:-1]} m")
+        for (model, view), agreement in alignment.views.items():
+            depth: DepthResidual = depth_residual(agreement, selected)
+            trend: str = " ".join("-" if np.isnan(v) else f"{v:+.0f}" for v in depth.binned_signed_median_mm)
+            print(
+                f"    {model:4s} {view:5s} signed median {depth.signed_median_mm:+6.1f} |median| {depth.abs_median_mm:5.1f} p95 {depth.abs_p95_mm:6.1f} "
+                f"n {depth.count:7d} range {depth.range_median_m:.2f} m; by range: {trend}"
+            )
 
 
 def timed_forward(build: Callable[[], BodyTrack], device: str) -> tuple[BodyTrack, float, float]:
@@ -203,7 +273,7 @@ def write_layers(config: Config, run: RunStart, episode: FormHoiEpisode, targets
     for model, track in tracks.items():
         targets[model].parent.mkdir(parents=True, exist_ok=True)
         with writing.atomic_recording(targets[model], recording_id=identity.recording_id, send_properties=False) as recording:
-            log_body(recording, track, times_ns=episode.times_ns, frame_indices=np.arange(episode.count, dtype=np.int64), valid=episode.pose_valid)
+            log_body(recording, track, times_ns=episode.times_ns, frame_indices=episode.frame_indices, valid=episode.pose_valid)
             recording.send_property(LAYERS[model], rr.AnyValues(**alignment_fields(model, alignment, tracks)))  # pyrefly: ignore[bad-argument-type]  # an unpacked str dict could, to pyrefly, fill drop_untyped_nones
             write_run_record(recording, run.finish(LAYERS[model], identity.recording_id))
     total_s: float = time.perf_counter() - started

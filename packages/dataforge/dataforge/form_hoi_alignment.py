@@ -7,7 +7,8 @@ Pure numpy, scipy and OpenCV, on the ``BodyTrack`` of each model (world metres) 
   surface-to-surface distance between the two meshes.
 - Each model vs video: the mesh rasterised into each view at native resolution against the human mask: IoU and the
   symmetric mean distance between the two silhouette boundaries in pixels.
-- Each model vs depth: the back-projected depth pixels inside the human mask against the mesh surface (``mesh_to_depth_mm``).
+- Each model vs depth: the back-projected depth pixels inside the human mask against the mesh surface, signed along the
+  camera ray (``signed_depth_residual_mm``).
 
 Distances to a surface are distances to a dense sample of it (``surface_samples``: vertices plus 4 points per triangle),
 so they overstate the true point-to-triangle distance by at most a fraction of the triangle size (~2 mm on MHR lod1).
@@ -17,13 +18,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import av
 import cv2
 import numpy as np
 import pyarrow as pa
-from jaxtyping import Bool, Float32, Float64, UInt8, UInt32
+from jaxtyping import Bool, Float32, Float64, Int32, UInt8, UInt16, UInt32
 from numpy import ndarray
 from rerun.experimental import Hdf5Reader
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 
 JOINT_PAIRS: tuple[tuple[str, str], ...] = (
     ("LeftArm", "left_shoulder"),
@@ -98,8 +100,8 @@ def surface_distance_mm(
     """Symmetric surface-to-surface distances of one frame, millimetres: every sample of A to B, then every sample of B to A."""
     samples_a: Float32[ndarray, "sa 3"] = surface_samples(vertices_a, faces_a)
     samples_b: Float32[ndarray, "sb 3"] = surface_samples(vertices_b, faces_b)
-    a_to_b: Float64[ndarray, "sa"] = cKDTree(samples_b).query(samples_a)[0]
-    b_to_a: Float64[ndarray, "sb"] = cKDTree(samples_a).query(samples_b)[0]
+    a_to_b: Float64[ndarray, "sa"] = KDTree(samples_b).query(samples_a)[0]
+    b_to_a: Float64[ndarray, "sb"] = KDTree(samples_a).query(samples_b)[0]
     return np.concatenate([a_to_b, b_to_a]) * 1000.0
 
 
@@ -113,13 +115,18 @@ def project_px(points_world: Float32[ndarray, "n 3"], intrinsics: Float64[ndarra
 def silhouette(
     vertices_world: Float32[ndarray, "v 3"], faces: UInt32[ndarray, "f 3"], intrinsics: Float64[ndarray, "3 3"], cam_T_world: Float64[ndarray, "4 4"], size_wh: tuple[int, int]
 ) -> Bool[ndarray, "h w"]:
-    """The mesh's silhouette in one view: every triangle in front of the camera filled (pixel centres at integer coordinates)."""
+    """The mesh's silhouette in one view: every triangle in front of the camera filled (pixel centres at integer coordinates).
+
+    Each triangle is filled on its own: one ``cv2.fillPoly`` over all of them treats overlapping triangles as one polygon
+    with self-intersections and leaves holes where they overlap (18 % of a SOMA silhouette on the probe episode).
+    """
     projected: Float64[ndarray, "v 3"] = project_px(vertices_world, intrinsics, cam_T_world)
     in_front: Bool[ndarray, "f"] = (projected[faces, 2] > 1e-3).all(axis=1)
     # 4 fractional bits: sub-pixel triangle edges, so a thin limb does not lose a pixel of width to rounding.
-    triangles: ndarray = np.round(projected[faces[in_front], :2] * 16.0).astype(np.int32)
+    triangles: Int32[ndarray, "k 3 2"] = np.round(projected[faces[in_front], :2] * 16.0).astype(np.int32)
     canvas: UInt8[ndarray, "h w"] = np.zeros((size_wh[1], size_wh[0]), dtype=np.uint8)
-    cv2.fillPoly(canvas, list(triangles), 1, lineType=cv2.LINE_8, shift=4)
+    for triangle in triangles:
+        cv2.fillConvexPoly(canvas, triangle, 1, lineType=cv2.LINE_8, shift=4)
     return canvas.astype(bool)
 
 
@@ -166,16 +173,58 @@ def depth_points_world(
     return (camera @ world_T_cam[:3, :3].T + world_T_cam[:3, 3]).astype(np.float32)
 
 
-def mesh_to_depth_mm(vertices_world: Float32[ndarray, "v 3"], faces: UInt32[ndarray, "f 3"], points_world: Float32[ndarray, "n 3"]) -> Float64[ndarray, "n"]:
-    """Distance of each depth point to the mesh surface, millimetres."""
-    return cKDTree(surface_samples(vertices_world, faces)).query(points_world)[0] * 1000.0
-
 
 def human_masks(path: Path, size_wh: tuple[int, int]) -> Iterator[Bool[ndarray, "h w"]]:
     """Every frame of a release mask file (``frames``: n x h x w, values 0 or 255) in order, through Rerun's ``Hdf5Reader``."""
     for chunk in Hdf5Reader(path).stream(ignore_datasets=[]):
-        if str(chunk.entity_path).startswith("/__hdf5_properties"):
+        if chunk.entity_path.startswith("/__hdf5_properties"):
             continue
         frames: pa.ListArray = chunk.to_record_batch().column("frames")
         pixels: UInt8[ndarray, "k"] = frames.values.values.to_numpy(zero_copy_only=False)
         yield from (pixels.reshape(len(frames), size_wh[1], size_wh[0]) > 0)
+
+
+DEPTH_CODE_SCALE: float = 65535.0
+"""FORM-HOI depth codes are inverse depth: ``depth_m = DEPTH_CODE_SCALE / code - 1``; code 0 is no depth (coordinator, 2026-12-12)."""
+DEPTH_MASK_ERODE_PX: int = 2
+"""Human-mask erosion on the depth grid before sampling depth: the stereo depth smears across the silhouette edge, and
+those mixed pixels measure the edge, not the body."""
+
+
+def depth_codes(path: Path) -> Iterator[UInt16[ndarray, "h w"]]:
+    """Every frame of a release depth video (FFV1 gray16le in Matroska) in order.
+
+    Measurement only, through PyAV: Rerun's ``Mp4Reader`` reads MP4 containers only ("ftyp not found" on this Matroska
+    file), and the depth layer is W1's (it carries the converted ``DepthVideoStream``).
+    """
+    with av.open(str(path)) as container:
+        for frame in container.decode(video=0):
+            yield frame.to_ndarray(format="gray16le")
+
+
+def decode_depth_m(codes: UInt16[ndarray, "h w"]) -> Float32[ndarray, "h w"]:
+    """Metric depth of release depth codes; NaN where the code is 0 (no depth)."""
+    values: Float32[ndarray, "h w"] = codes.astype(np.float32)
+    with np.errstate(divide="ignore"):
+        depth: Float32[ndarray, "h w"] = np.float32(DEPTH_CODE_SCALE) / values - np.float32(1.0)
+    depth[codes == 0] = np.nan
+    return depth
+
+
+def depth_grid_mask(mask: Bool[ndarray, "H W"], size_wh: tuple[int, int]) -> Bool[ndarray, "h w"]:
+    """A colour-grid mask on the depth grid: covered on more than half of each depth pixel, then eroded by ``DEPTH_MASK_ERODE_PX``."""
+    coverage: Float32[ndarray, "h w"] = cv2.resize(mask.astype(np.float32), size_wh, interpolation=cv2.INTER_AREA)
+    kernel: UInt8[ndarray, "k k"] = np.ones((2 * DEPTH_MASK_ERODE_PX + 1, 2 * DEPTH_MASK_ERODE_PX + 1), dtype=np.uint8)
+    return cv2.erode((coverage > 0.5).astype(np.uint8), kernel).astype(bool)
+
+
+def signed_depth_residual_mm(
+    vertices_world: Float32[ndarray, "v 3"], faces: UInt32[ndarray, "f 3"], points_world: Float32[ndarray, "n 3"], camera_world: Float64[ndarray, "3"]
+) -> Float64[ndarray, "n"]:
+    """Distance of each depth point to the mesh surface, millimetres, signed along the camera ray: positive where the depth
+    lies behind the surface (farther from the camera), negative in front of it."""
+    surface: Float32[ndarray, "s 3"] = surface_samples(vertices_world, faces)
+    distance, nearest = KDTree(surface).query(points_world)
+    rays: Float64[ndarray, "n 3"] = points_world.astype(np.float64) - camera_world
+    along: Float64[ndarray, "n"] = np.einsum("nc,nc->n", points_world.astype(np.float64) - surface[nearest], rays)
+    return np.where(along >= 0.0, distance, -distance) * 1000.0
