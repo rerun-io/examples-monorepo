@@ -132,6 +132,24 @@ The right camera's background sits about 3 cm from the other three clouds (media
 12-15 mm for the other pairs), with a flat -11 mm along the ray over 1.5-9 m and over the image radius, while the
 person and the object agree in that camera. Cause open; not corrected.
 
+### Body alignment on ten small segments
+
+`dataforge-form-hoi-check --sequences ...` (environment `dataforge-soma-x`, stride 10) on ten small segments with
+different objects and persons; it reads the raw and writes nothing.
+
+| segment | object | person | frames measured | SOMA-MHR joints median mm | SOMA-MHR surface median / p95 mm | mask IoU (mean of 4 views) SOMA / MHR | depth signed median mm SOMA front/back/left/right | MHR |
+|---|---|---|---|---|---|---|---|---|
+| 2026-03-13_10-50-36_woven_basket_pick_place_ground_03 | woven_basket | 003 | 45 | 16.5 | 5.0 / 22.9 | 0.778 / 0.798 | -9.5/-4.6/-6.4/+6.9 | -6.8/-2.6/-3.9/+5.6 |
+| 2026-03-31_14-27-09_wet_floor_sign_walk_around_04 | wet_floor_sign | 001 | 94 | 8.7 | 3.5 / 11.4 | 0.772 / 0.774 | -17.3/-9.6/-9.2/-7.1 | -15.5/-7.5/-6.9/-4.8 |
+| 2026-04-02_15-25-24_g1_box_push_no_feet_03 | big_black_box | 002 | 83 | 25.7 | 7.4 / 22.3 | 0.692 / 0.714 | -16.1/+9.6/-7.0/-9.0 | -15.1/+9.6/-3.3/-6.7 |
+| 2026-04-13_18-29-40_toy_car_rotate_air_04 | toy_car | 011 | 89 | 10.7 | 5.2 / 15.8 | 0.776 / 0.789 | -19.1/-13.4/-12.6/-13.1 | -15.6/-10.6/-9.8/-9.9 |
+| 2026-04-15_18-21-40_big_fish_hook_drag_04 | big_fish_hook | 012 | 73 | 8.4 | 3.3 / 23.5 | 0.807 / 0.825 | -8.6/-5.4/+4.5/-2.8 | -7.6/-2.2/+3.1/+0.6 |
+| 2026-04-25_15-51-16_giant_cardboard_box_rotate_midair_06 | giant_cardboard_box | 016 | 86 | 6.9 | 3.8 / 17.9 | 0.686 / 0.690 | -11.4/+12.0/+4.3/+6.4 | -7.3/+6.9/+4.5/+4.6 |
+| 2026-05-21_10-03-17_luggage_pick_place_push_01 | luggage | 008 | 54 | 6.7 | 3.1 / 12.1 | 0.784 / 0.793 | -6.7/-2.0/+6.6/+5.1 | -4.2/+2.3/+5.6/+5.3 |
+| 2026-05-28_17-23-20_ceramic_vase_slide_02 | ceramic_vase | 020 | 79 | 15.3 | 5.5 / 15.4 | 0.796 / 0.801 | -13.6/+2.0/-4.2/+3.1 | -10.4/+2.7/-1.9/+2.3 |
+| 2026-06-03_16-53-03_skinny_wood_chair_rest_feet_04 | skinny_wood_chair | 021 | 30 | 5.0 | 3.6 / 20.9 | 0.792 / 0.804 | +3.0/-5.4/+3.5/+5.6 | -2.4/-2.5/+4.7/+4.7 |
+| 2026-06-05_09-31-12_microwave_away_03 | microwave | 022 | 36 | 12.9 | 4.4 / 14.1 | 0.804 / 0.808 | -18.6/+4.5/+4.0/-3.2 | -16.1/+2.7/+2.9/+2.6 |
+
 ## Differences from simplecv
 
 None: simplecv has no FORM-HOI reader.
