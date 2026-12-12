@@ -285,12 +285,12 @@ def body_exclusions(models: tuple[BodyModel, ...]) -> list[str]:
 
 
 def world_contents(models: tuple[BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> list[str]:
-    """Everything under the world except the masks, the body models not in ``models``, the base layer's floor grid (the
-    ``floor`` layer's solid quad replaces it) and the depth images of the rigs not in ``cloud_rigs`` (a 3D view draws a depth
+    """Everything under the world except the masks, the body models not in ``models``, the old base layer's floor grid (the
+    ``floor`` layer's solid quad is the one floor) and the depth images of the rigs not in ``cloud_rigs`` (a 3D view draws a depth
     image as a cloud)."""
     return [
         "+ /world/**",
-        f"- {GROUND_PATH}",
+        f"- {GROUND_PATH}",  # base files written before the one-floor change still hold a LineStrips3D grid there
         *(f"- {schema.depth_path(rig, DEPTH_CAM)}" for rig in range(len(VIEWS)) if rig not in cloud_rigs),
         *(f"- {schema.segmentation_path(rig, 0)}/**" for rig in range(len(VIEWS))),
         *body_exclusions(models),

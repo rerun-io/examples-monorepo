@@ -60,7 +60,7 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
 | ✅ | `pose_valid_mask.npy` | 30 Hz | `object_pose` | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/objects/<object_id>/confidence` (1 valid, 0 invalid) |
 | ✅ | `object_mesh/output_aligned.glb` | static | `object_mesh` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Asset3D` | `/world/gt/objects/<object_id>/mesh` |
 | ❌ | `object_mesh/output_symmetry.json` | static | — | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> *`AnyValues`* | no consumer yet |
-| ✅ | `ground_plane.json` | static | `base` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `LineStrips3D` | `/world/gt/ground_plane` (grid on the plane; coefficients beside it) |
+| ✅ | `ground_plane.json` | static | `floor` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D` | `/world/gt/floor` (a solid quad on the plane, under the rig); the coefficients and the feet-to-plane median stay on `/world/gt/ground_plane` in `base` |
 | ✅ | `failure_segments.json` | intervals | `base` | <img src="media/icons/view_timeseries.svg" width="14" alt="time series"> `Scalars` | `/world/gt/quality/failure` (1.0 inside an interval); the intervals beside it ⚠️ untyped |
 | ✅ | `hoi_metadata.yaml` | static | `base` | <img src="media/icons/view_dataframe.svg" width="14" alt="data"> `AnyValues` | recording properties `episode` and `capture` |
 | ✅ | `soma_params.npz` | 30 Hz | `soma` | <img src="media/icons/view_3d.svg" width="14" alt="3D"> `Mesh3D`, `Points3D` | `/world/gt/body/soma/{mesh,joints,params}` (SOMA-X forward) |
@@ -92,7 +92,7 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
 
 - `base`: world = the front camera's OpenCV frame (x right, y down, z forward; metres), as `edex`, `poses.npy` and both
   body models give it; `/` carries `RIGHT_HAND_Y_DOWN`. Four rigs, one rectified pinhole each (`edex` is already
-  undistorted), colour video, floor grid, failure flag, properties.
+  undistorted), colour video, the floor plane's coefficients, failure flag, properties.
 - `depth` (`form_hoi_depth`): a half-resolution pinhole `cam_01` (768x576) under each rig and its `DepthVideoStream`,
   coloured by `cam_00`'s video. Decode `depth_m = 65535 / pixel - 1` (pixel 0 = no depth), from the public pipeline code
   (`github.com/AlexWUrobot/v2d-track1`, `reconstruction/modules/v2d_common/datatypes.py`, `DepthImage`, commit
@@ -101,6 +101,9 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   found"), so PyAV decodes the gray16le frames and a 65,536-entry table maps pixel to code before the shared AV1
   encoder; the HDF5 sidecar and the masks go through `Hdf5Reader`.
 - `masks` (`form_hoi_masks`): the human and object masks, full resolution, lossless.
+- `floor`: one floor, the solid quad on the shipped plane at `/world/gt/floor`. Base files written before
+  2026-12-12 (smoke's older base versions and all of small's base) still hold a `LineStrips3D` grid at
+  `/world/gt/ground_plane`; every layout hides that entity, and the grid goes with each segment's next base version.
 - `object_pose`, `object_mesh`: the object at `/world/gt/objects/<object_id>`.
 - `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr/params`, the release's MHR parameters only (`mhr_params_mv.pt`:
   identity once, then per frame `model_params`, `global_rot`, `body_pose`, `hand_pose`, `scale`, `cam_t`), as shipped.

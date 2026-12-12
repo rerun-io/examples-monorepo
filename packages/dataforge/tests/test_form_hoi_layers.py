@@ -148,3 +148,34 @@ def test_default_3d_view_draws_the_front_depth_cloud_and_the_floor_quad_only() -
     assert f"- {GROUND_PATH}" in default and not any(FLOOR_PATH in rule for rule in default)
     clouds = world_view_contents(dict(dataset.extra_blueprints())["depth cloud"])
     assert not any(rule.startswith("- ") and rule.endswith("/pinhole/depth") for rule in clouds)
+
+
+def test_a_new_base_layer_draws_no_floor_grid_and_keeps_the_plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches a second floor: the base layer drew a LineStrips3D grid at /world/gt/ground_plane beside the ``floor`` layer's
+    quad. The plane coefficients and the feet-to-plane median must stay on the entity."""
+    from conftest import read_back
+
+    from dataforge.datasets import form_hoi_layers
+    from dataforge.datasets.form_hoi_source import read_episode
+    from dataforge.identity import SequenceIdentity
+
+    episode = read_episode(make_episode(tmp_path))
+    monkeypatch.setattr(form_hoi_layers, "log_video_stream", lambda *args, **kwargs: episode.count)
+    target: Path = tmp_path / "base.rrd"
+    with rr.RecordingStream("dataforge", recording_id="base") as recording:
+        recording.save(target)
+        form_hoi_layers.write_base(recording, episode, SequenceIdentity("form-hoi", (episode.sequence_id,)))
+    table = read_back(target).reader(index=None, contents=form_hoi_layers.GROUND_PATH).to_arrow_table()
+    path: str = form_hoi_layers.GROUND_PATH
+    assert not any("LineStrips3D" in name for name in table.column_names)
+    assert table.column(f"{path}:plane").to_pylist()[0] == list(episode.ground_plane.plane)
+    assert table.column(f"{path}:foot_plane_dist_median_m").to_pylist()[0] == [episode.ground_plane.foot_plane_dist_stats.median]
+
+
+def test_the_floor_layer_is_one_of_the_dataset_layers() -> None:
+    """Catches the ``floor`` layer written but not listed, so register would never add it and the 3D views (grid hidden)
+    would show no floor at all."""
+    from dataforge.datasets.form_hoi import FormHoiDataset
+    from dataforge.datasets.form_hoi_layers import FLOOR_LAYER
+
+    assert FLOOR_LAYER in FormHoiDataset.layers

@@ -20,11 +20,7 @@ VIDEO_GOP: int = AV1_GOP
 QUALITY_PATH: str = "/world/gt/quality/failure"
 """Per-frame 1.0 inside a ``failure_segments.json`` interval, 0.0 outside, so the flags plot and filter on the timeline."""
 GROUND_PATH: str = "/world/gt/ground_plane"
-"""The shipped floor plane, drawn as a grid around the front camera's view."""
-GROUND_HALF_EXTENT_M: float = 4.0
-"""Half size of the drawn floor grid: the four cameras stand about 3 m from the rig centre."""
-GROUND_STEP_M: float = 0.5
-"""Spacing of the floor grid lines."""
+"""The shipped floor plane's coefficients and the feet-to-plane median; the ``floor`` layer draws the plane."""
 FLOOR_LAYER: str = "floor"
 """The solid floor (``write_floor``), a layer of its own: a few hundred bytes, written without touching the base layer
 (which holds the video and is immutable once registered)."""
@@ -32,27 +28,9 @@ FLOOR_PATH: str = "/world/gt/floor"
 """The solid floor quad on the shipped floor plane; the default 3D view draws it instead of the base layer's grid."""
 
 
-def ground_grid(plane: tuple[float, float, float, float], centre: Float64[ndarray, "3"]) -> list[Float32[ndarray, "2 3"]]:
-    """Grid segments on ``A x + B y + C z + D = 0`` around the projection of ``centre`` onto the plane."""
-    normal: Float64[ndarray, "3"] = np.asarray(plane[:3], dtype=np.float64)
-    scale: float = float(np.linalg.norm(normal))
-    normal = normal / scale
-    offset: float = plane[3] / scale
-    origin: Float64[ndarray, "3"] = centre - (normal @ centre + offset) * normal
-    u: Float64[ndarray, "3"] = np.cross(normal, [0.0, 0.0, 1.0] if abs(normal[2]) < 0.9 else [1.0, 0.0, 0.0])
-    u /= np.linalg.norm(u)
-    v: Float64[ndarray, "3"] = np.cross(normal, u)
-    ticks: Float64[ndarray, "k"] = np.arange(-GROUND_HALF_EXTENT_M, GROUND_HALF_EXTENT_M + 1e-9, GROUND_STEP_M)
-    lines: list[Float32[ndarray, "2 3"]] = []
-    for t in ticks:
-        lines.append(np.stack([origin + t * u - GROUND_HALF_EXTENT_M * v, origin + t * u + GROUND_HALF_EXTENT_M * v]).astype(np.float32))
-        lines.append(np.stack([origin + t * v - GROUND_HALF_EXTENT_M * u, origin + t * v + GROUND_HALF_EXTENT_M * u]).astype(np.float32))
-    return lines
-
-
 def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity: SequenceIdentity) -> None:
     """The four colour views remuxed through ``Mp4Reader`` (the H.264 sources carry B-frames, so it re-encodes them on
-    NVENC), the rectified calibration, the floor, the quality flags and the episode properties.
+    NVENC), the rectified calibration, the floor plane's values, the quality flags and the episode properties.
 
     The world is the front camera's OpenCV frame (x right, y down, z forward), as edex, the object poses and both body
     models give it.
@@ -80,13 +58,6 @@ def write_base(recording: rr.RecordingStream, episode: FormHoiEpisode, identity:
         )
         if samples != episode.count:
             raise ValueError(f"{episode.sequence_id}/{camera.name}: {samples} video samples, expected {episode.count}")
-    centre: Float64[ndarray, "3"] = np.mean([camera.world_T_cam[:3, 3] for camera in episode.cameras], axis=0)
-    rr.log(
-        GROUND_PATH,
-        rr.LineStrips3D(ground_grid(episode.ground_plane.plane, centre), colors=[(128, 128, 128)], radii=0.003),
-        static=True,
-        recording=recording,
-    )
     rr.log(
         GROUND_PATH,
         rr.AnyValues(
