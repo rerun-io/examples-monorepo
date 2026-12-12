@@ -25,7 +25,7 @@ from dataforge import paths, schema
 from dataforge.clocks import frame_times
 from dataforge.datasets.form_hoi_source import FRAME_RATE, FormHoiCamera, FormHoiEpisode
 from dataforge.datasets.mamma_layers import MASK_OPACITY, palette_png
-from dataforge.logging_toolkit import FRAME_INDEX_FIELD, time_column
+from dataforge.logging_toolkit import FRAME_INDEX_FIELD, VIDEO_TIME_FIELD
 
 MASKS_LAYER: str = paths.MASKS_LAYER
 """Human and object masks of the four views."""
@@ -39,12 +39,6 @@ MASK_ENCODING: str = (
     "palette PNG at the source's full 1536x1152, lossless: index 1 = inside (source 255), index 0 = background (source 0, drawn transparent)"
 )
 """The layer's ``encoding`` property."""
-VIDEO_TIME_FIELD: pa.Field = (
-    rrc.Chunk.from_columns("/", indexes=[time_column(np.zeros(1, dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
-    .to_record_batch()
-    .schema.field(schema.TIMELINE)
-)
-"""Rerun's own ``video_time`` index field, so a retimed chunk carries the same metadata as a logged one."""
 
 
 def mask_path(camera: FormHoiCamera, kind: str) -> str:

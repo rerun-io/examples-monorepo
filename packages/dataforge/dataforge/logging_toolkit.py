@@ -187,6 +187,13 @@ FRAME_INDEX_FIELD: pa.Field = (
 )
 """Rerun-derived sequence field shared by video sample and keyframe chunks."""
 
+VIDEO_TIME_FIELD: pa.Field = (
+    rrc.Chunk.from_columns("/", indexes=[time_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))
+    .to_record_batch()
+    .schema.field(schema.TIMELINE)
+)
+"""Rerun-derived index field of the ``video_time`` duration timeline, so a retimed chunk carries the same metadata as a logged one."""
+
 
 CAPTURE_TIME_FIELD: pa.Field = (
     rrc.Chunk.from_columns("/", indexes=[capture_column(np.array([0], dtype=np.int64))], columns=rr.Scalars.columns(scalars=[0.0]))

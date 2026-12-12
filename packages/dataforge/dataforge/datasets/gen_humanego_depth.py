@@ -25,7 +25,7 @@ derived from the depth layer alone, so it never needs the MCAP.
 from __future__ import annotations
 
 import struct
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
@@ -45,6 +45,7 @@ from simplecv.depth_video import (
     DepthVideo,
     codes_from_meters,
     encode_depth_av1,
+    encode_depth_batches,
     iter_depth_codes,
     log_depth_video,
     read_depth_video,
@@ -242,22 +243,16 @@ def write_depth_layer(recording: rr.RecordingStream, mcap: Path, *, clock: Episo
     times_ns: Int64[ndarray, "n"] = clock.video_time_ns(stamps)
     frame_indices: Int64[ndarray, "n"] = clock.frame_indices(stamps)
 
-    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
-        log_depth_video(
-            recording, depth_path(), encoded.result(), times_ns=times_ns[rows], frame_indices=frame_indices[rows],
-            meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
-        )  # fmt: skip
-
-    pending: tuple[slice, Future[list[bytes]]] | None = None
-    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=1) as encoder:
-        for start in range(0, len(frames), DEPTH_ENCODE_FRAMES):  # a batch decodes while the last one encodes
-            rows: slice = slice(start, start + DEPTH_ENCODE_FRAMES)
-            codes: list[UInt16[ndarray, "h w"]] = list(pool.map(lambda frame: depth_codes(frame, info), frames[rows]))
-            if pending is not None:
-                send(*pending)
-            pending = (rows, encoder.submit(encode_depth_av1, codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()))
-        if pending is not None:
-            send(*pending)
+    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool:
+        batches = (
+            list(pool.map(lambda frame: depth_codes(frame, info), frames[start : start + DEPTH_ENCODE_FRAMES]))
+            for start in range(0, len(frames), DEPTH_ENCODE_FRAMES)
+        )
+        for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
+            log_depth_video(
+                recording, depth_path(), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows],
+                meter=DEPTH_METER, color_reference=None, chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
+            )  # fmt: skip
     send_depth_property(recording, info=info, frames=len(frames))
     return len(frames)
 

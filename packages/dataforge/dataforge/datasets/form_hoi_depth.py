@@ -16,7 +16,6 @@ The node shares the colour camera's pose, and the cloud takes its colour from th
 
 import functools
 from collections.abc import Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import batched
 from pathlib import Path
 
@@ -35,7 +34,7 @@ from simplecv.depth_video import (
     DEPTH_GOP,
     DEPTH_QP,
     codes_from_meters,
-    encode_depth_av1,
+    encode_depth_batches,
     log_depth_video,
 )
 
@@ -112,14 +111,6 @@ def iter_depth_pixels(path: Path) -> Iterator[UInt16[ndarray, "h w"]]:
             yield frame.to_ndarray()
 
 
-def sidecar_frame_pts_ms(path: Path) -> Int64[ndarray, "n"]:
-    """``frame_pts`` (milliseconds) of a depth ``.h5`` sidecar, read through ``Hdf5Reader``."""
-    stream = Hdf5Reader(path).stream(ignore_datasets=["/keyframe_indices"]).drop(content="/__hdf5_properties/**")
-    parts: list[Int64[ndarray, "k"]] = [chunk.to_record_batch().column("frame_pts").flatten().to_numpy() for chunk in stream.to_chunks()]
-    values: Int64[ndarray, "n"] = np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
-    return values
-
-
 def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
     """The sidecar's ``frame_pts`` are the nominal clock rounded to milliseconds, so ``episode.times_ns`` (``i / 30`` s) is
     the depth's own timing, not an assumption.
@@ -127,8 +118,10 @@ def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
     Raises:
         ValueError: The sidecar counts other frames, or a stamp is more than a millisecond off ``i / 30`` s.
     """
-    path: Path = episode.depth_video_path(camera.view).parent / f"{camera.name}.h5"
-    pts_ms: Int64[ndarray, "n"] = sidecar_frame_pts_ms(path)
+    path: Path = episode.depth_sidecar_path(camera.view)
+    stream = Hdf5Reader(path).stream(ignore_datasets=["/keyframe_indices"]).drop(content="/__hdf5_properties/**")
+    parts: list[Int64[ndarray, "k"]] = [chunk.to_record_batch().column("frame_pts").flatten().to_numpy() for chunk in stream.to_chunks()]
+    pts_ms: Int64[ndarray, "n"] = np.concatenate(parts).astype(np.int64) if parts else np.zeros(0, dtype=np.int64)
     if pts_ms.shape != (episode.count,):
         raise ValueError(f"{path}: {pts_ms.size} frame_pts for {episode.count} frames")
     if np.abs(pts_ms * 1_000_000 - episode.times_ns).max(initial=0) > 1_000_000:
@@ -137,25 +130,18 @@ def check_sidecar(episode: FormHoiEpisode, camera: FormHoiCamera) -> None:
 
 def depth_camera(camera: FormHoiCamera) -> PinholeParameters:
     """The depth grid's pinhole: ``depth_K`` at the colour camera's pose."""
-    K: Float64[ndarray, "3 3"] = camera.depth_K
     return PinholeParameters(
         name=f"{camera.name}_depth",
         extrinsics=Extrinsics(world_R_cam=camera.world_T_cam[:3, :3], world_t_cam=camera.world_T_cam[:3, 3]),
-        intrinsics=Intrinsics.from_focal_principal_point(
-            camera_conventions="RDF", fl_x=float(K[0, 0]), fl_y=float(K[1, 1]), cx=float(K[0, 2]), cy=float(K[1, 2]),
-            width=camera.width // DEPTH_SCALE, height=camera.height // DEPTH_SCALE,
+        intrinsics=Intrinsics.from_k_matrix(
+            camera_conventions="RDF", k_matrix=camera.depth_K, width=camera.width // DEPTH_SCALE, height=camera.height // DEPTH_SCALE
         ),
-    )  # fmt: skip
-
-
-def depth_path(camera: FormHoiCamera) -> str:
-    """``/world/rig_NN/cam_01/pinhole/depth``."""
-    return schema.depth_path(camera.rig, DEPTH_CAM)
+    )
 
 
 def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, camera: FormHoiCamera) -> int:
-    """One view's depth node and depth video, decoded and encoded ``DEPTH_ENCODE_FRAMES`` at a time (a batch decodes while
-    the last one encodes), so memory stays at two batches of codes.
+    """One view's depth node and depth video, decoded and encoded ``DEPTH_ENCODE_FRAMES`` at a time
+    (``encode_depth_batches``), so memory stays at two batches of codes.
 
     Returns:
         Depth frames written.
@@ -170,29 +156,15 @@ def write_camera_depth(recording: rr.RecordingStream, episode: FormHoiEpisode, c
     times_ns: Int64[ndarray, "n"] = episode.times_ns
     frame_indices: Int64[ndarray, "n"] = episode.frame_indices
     written: int = 0
-
-    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
-        samples: list[bytes] = encoded.result()
+    batches = ([depth_codes(pixels) for pixels in batch] for batch in batched(iter_depth_pixels(episode.depth_video_path(camera.view)), DEPTH_ENCODE_FRAMES))
+    for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
         if rows.stop > episode.count:
             raise ValueError(f"{episode.sequence_id}/{camera.name}: the depth MKV holds more than {episode.count} frames")
         log_depth_video(
-            recording, depth_path(camera), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows], meter=DEPTH_METER,
+            recording, schema.depth_path(camera.rig, DEPTH_CAM), samples, times_ns=times_ns[rows], frame_indices=frame_indices[rows], meter=DEPTH_METER,
             color_reference=schema.video_path(camera.rig, 0), chunk_frames=DEPTH_CHUNK_FRAMES, depth_range=DEPTH_RANGE_CODES, with_static=rows.start == 0,
         )  # fmt: skip
-
-    pending: tuple[slice, Future[list[bytes]]] | None = None
-    with ThreadPoolExecutor(max_workers=1) as encoder:
-        for batch in batched(iter_depth_pixels(episode.depth_video_path(camera.view)), DEPTH_ENCODE_FRAMES):
-            codes: list[UInt16[ndarray, "h w"]] = [depth_codes(pixels) for pixels in batch]
-            if pending is not None:
-                send(*pending)
-            pending = (
-                slice(written, written + len(codes)),
-                encoder.submit(encode_depth_av1, codes, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()),
-            )
-            written += len(codes)
-        if pending is not None:
-            send(*pending)
+        written = rows.stop
     if written != episode.count:
         raise ValueError(f"{episode.sequence_id}/{camera.name}: {written} depth frames, expected {episode.count}")
     return written

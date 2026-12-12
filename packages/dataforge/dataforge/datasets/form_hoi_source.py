@@ -8,7 +8,7 @@ Facts and their evidence: ``docs/form-hoi.md``.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 import yaml
@@ -16,7 +16,6 @@ from jaxtyping import Bool, Float64, Int64
 from numpy import ndarray
 from serde import coerce, serde
 
-from dataforge import schema
 from dataforge.clocks import frame_times
 from dataforge.records import decode, decode_values
 
@@ -246,26 +245,14 @@ class FormHoiCamera:
         scaled[:2, 2] = (scaled[:2, 2] + 0.5) / DEPTH_SCALE - 0.5
         return scaled
 
-    @property
-    def entity_path(self) -> str:
-        """The view's pinhole entity, ``/world/rig_NN/cam_00/pinhole``."""
-        return schema.pinhole_path(self.rig, 0)
-
 
 def read_cameras(path: Path) -> tuple[FormHoiCamera, ...]:
     """The four released views of an ``edex`` file, identified by the file's own camera list, never by position.
 
     Raises:
-        ValueError: The file is not the two-element edex list, a view is missing, or camera 0 is not the world frame.
+        ValueError: The file is not the two-element edex JSON list, a view is missing, or camera 0 is not the world frame.
     """
-    try:
-        document: Any = yaml.safe_load(path.read_text())  # JSON is YAML; safe_load keeps one parser for both records
-    except yaml.YAMLError as error:
-        raise ValueError(f"{path}: {error}") from error
-    if not isinstance(document, list) or len(document) != 2:
-        raise ValueError(f"{path}: edex is a list of [rig, sequence]")
-    rig: EdexRig = decode_values(EdexRig, document[0], source=path)
-    order: EdexSequence = decode_values(EdexSequence, document[1], source=path)
+    rig, order = decode(tuple[EdexRig, EdexSequence], path.read_text(), source=str(path))
     names: list[str] = order.camera_names
     if len(names) != len(rig.cameras):
         raise ValueError(f"{path}: {len(rig.cameras)} cameras but {len(names)} names")
@@ -324,7 +311,7 @@ class FormHoiEpisode:
     @property
     def times_ns(self) -> Int64[ndarray, "n"]:
         """``video_time`` of each frame index, nanoseconds from the first frame."""
-        return frame_times(np.arange(self.count, dtype=np.int64), FRAME_RATE)
+        return frame_times(self.frame_indices, FRAME_RATE)
 
     def failure_mask(self) -> Bool[ndarray, "n"]:
         """True on frames inside any failure segment."""
@@ -347,6 +334,10 @@ class FormHoiEpisode:
         if len(found) != 1:
             raise FileNotFoundError(f"{self.root}/depth: expected one {camera_name(view)}.ffv1.*.mkv, found {len(found)}")
         return found[0]
+
+    def depth_sidecar_path(self, view: str) -> Path:
+        """The depth MKV's HDF5 sidecar: per-frame timing (``frame_pts``, milliseconds) only."""
+        return self.root / "depth" / f"{camera_name(view)}.h5"
 
     def human_mask_path(self, view: str) -> Path:
         """HDF5 ``frames`` (n, 1152, 1536) uint8 in {0, 255}."""
@@ -391,8 +382,8 @@ def read_episode(root: Path) -> FormHoiEpisode:
     if metadata.session_id != root.name:
         raise ValueError(f"{root}: session_id {metadata.session_id!r} is not the directory name")
     cameras: tuple[FormHoiCamera, ...] = read_cameras(root / "edex")
-    poses: Float64[ndarray, "n 4 4"] = np.load(root / "poses.npy", allow_pickle=False)
-    valid: Bool[ndarray, "n"] = np.load(root / "pose_valid_mask.npy", allow_pickle=False)
+    poses: ndarray = np.load(root / "poses.npy", allow_pickle=False)  # typed by the episode record, after the shape check
+    valid: ndarray = np.load(root / "pose_valid_mask.npy", allow_pickle=False)
     if poses.shape != (metadata.frame_count, 4, 4) or valid.shape != (metadata.frame_count,):
         raise ValueError(f"{root}: poses {poses.shape} / pose_valid_mask {valid.shape} disagree with frame_count={metadata.frame_count}")
     segments: list[FailureSegment] = decode(
@@ -404,7 +395,13 @@ def read_episode(root: Path) -> FormHoiEpisode:
     episode: FormHoiEpisode = FormHoiEpisode(root, metadata, cameras, poses.astype(np.float64), valid.astype(bool), tuple(segments), plane)
     required: list[Path] = [episode.object_mesh_path, episode.soma_params_path, episode.mhr_params_path, episode.mhr_mesh_path]
     for view in VIEWS:
-        required += [episode.video_path(view), episode.human_mask_path(view), episode.object_mask_path(view), episode.depth_video_path(view)]
+        required += [
+            episode.video_path(view),
+            episode.human_mask_path(view),
+            episode.object_mask_path(view),
+            episode.depth_video_path(view),
+            episode.depth_sidecar_path(view),
+        ]
     missing: list[str] = [str(path.relative_to(root)) for path in required if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"{root}: missing {missing}")

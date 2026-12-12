@@ -24,7 +24,7 @@ compares 1:1 with the upstream file.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, Literal, TypeAlias
@@ -37,7 +37,7 @@ from jaxtyping import Float64, Int64, UInt16
 from numpy import ndarray
 from rerun.catalog import DatasetEntry
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
-from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_ENCODE_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_av1, log_depth_video
+from simplecv.depth_video import DEPTH_CHUNK_FRAMES, DEPTH_ENCODE_FRAMES, DEPTH_GOP, DEPTH_QP, codes_from_units, encode_depth_batches, log_depth_video
 from simplecv.imu_calibration import ImuCalibration, ImuTimeShift
 
 from dataforge import blueprints, paths, schema, transports, writing
@@ -406,23 +406,14 @@ def log_depth(recording: rr.RecordingStream, directory: Path, frames: FrameIndex
 
     frame_indices: Int64[ndarray, "n"] = np.arange(frames.times_ns.size, dtype=np.int64)
 
-    def send(rows: slice, encoded: Future[list[bytes]]) -> None:
-        log_depth_video(
-            recording, schema.depth_path(RIG, camera), encoded.result(), times_ns=frames.times_ns[rows], frame_indices=frame_indices[rows],
-            meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
-            chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
-        )  # fmt: skip
-
-    pending: tuple[slice, Future[list[bytes]]] | None = None
-    with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=1) as encoder:
-        for start in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES):  # a batch decodes while the last one encodes
-            rows: slice = slice(start, start + DEPTH_ENCODE_FRAMES)
-            codes_batch: list[UInt16[ndarray, "h w"]] = list(pool.map(codes, frames.paths[rows]))
-            if pending is not None:
-                send(*pending)
-            pending = (rows, encoder.submit(encode_depth_av1, codes_batch, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()))
-        if pending is not None:
-            send(*pending)
+    with ThreadPoolExecutor(max_workers=DEPTH_DECODE_THREADS) as pool:
+        batches = (list(pool.map(codes, frames.paths[start : start + DEPTH_ENCODE_FRAMES])) for start in range(0, frames.times_ns.size, DEPTH_ENCODE_FRAMES))
+        for rows, samples in encode_depth_batches(batches, qp=DEPTH_QP, gop=DEPTH_GOP, scratch=paths.work_root()):
+            log_depth_video(
+                recording, schema.depth_path(RIG, camera), samples, times_ns=frames.times_ns[rows], frame_indices=frame_indices[rows],
+                meter=1000.0 / DEPTH_MM_PER_CODE, color_reference=schema.video_path(RIG, camera),
+                chunk_frames=DEPTH_CHUNK_FRAMES, with_static=rows.start == 0, depth_range=DEPTH_RANGE_CODES,
+            )  # fmt: skip
 
 
 class VslamLabDataset(DataforgeDataset[VslamLabConfig, Path]):

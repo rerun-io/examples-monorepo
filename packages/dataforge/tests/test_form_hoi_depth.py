@@ -5,8 +5,7 @@ from pathlib import Path
 import av
 import numpy as np
 import pytest
-
-E2E_EPISODE: Path = Path("/mnt/nas/ssd-8tb/scratch/form-hoi-probe/episode/2026-04-07_13-27-49_big_fish_hook_rotate_01")
+from conftest import FORM_HOI_PROBE
 
 
 def pixel_at(depth_m: float) -> int:
@@ -88,11 +87,11 @@ def test_mkv_frames_and_pixels(tmp_path: Path) -> None:
 @pytest.mark.integration
 def test_probe_sidecar_timing() -> None:
     """Bug: the depth timeline assumes i / 30 s while the sidecar stamps say otherwise (dropped or shifted frames)."""
-    if not E2E_EPISODE.is_dir():
-        pytest.skip(f"probe episode {E2E_EPISODE} is absent")
+    if not FORM_HOI_PROBE.is_dir():
+        pytest.skip(f"probe episode {FORM_HOI_PROBE} is absent")
     from dataforge.datasets.form_hoi_depth import check_sidecar
     from dataforge.datasets.form_hoi_source import read_episode
 
-    episode = read_episode(E2E_EPISODE)
+    episode = read_episode(FORM_HOI_PROBE)
     for camera in episode.cameras:
         check_sidecar(episode, camera)
