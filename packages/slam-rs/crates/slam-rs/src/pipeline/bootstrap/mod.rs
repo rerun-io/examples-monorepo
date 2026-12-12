@@ -688,6 +688,10 @@ impl<S: Scalar> Vio<S> {
             unreachable!("checked above");
         };
         self.bootstrap = BootstrapPhase::Done(Box::new(driver.commit()));
+        #[cfg(feature = "backend")]
+        {
+            self.bootstrap_unimaged_before_t_ns = Some(t_ns);
+        }
         let outcome = last.unwrap_or(estimator::FrameOutcome::NoVisualFeatures);
         self.accept_outcome(t_ns, outcome)
     }
