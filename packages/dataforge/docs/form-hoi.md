@@ -118,11 +118,11 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
 
   The MHR lod1 forward reproduces the release's `mhr_mesh_mv.pt` to 0.002 mm. Both models output Y-up; the world is
   `diag(1, -1, -1)` of the model frame (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
-- Blueprints: default = the world framed from above the front camera with both bodies, the object, the floor and the
-  frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + MHR`, `Colour + both`,
-  `Colour + masks` (no bodies) and `Depth` (2D). Named: `soma only`, `mhr only`, and `depth cloud` (the same with the
-  four depth clouds in 3D). The default leaves the clouds out: four clouds cost 2.3x the frame time (17.6 against
-  41 fps on the 5090). The table card shows the world beside the front view.
+- Blueprints: default = the world framed from above the front camera with the SOMA body, the object, the floor and the
+  frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + masks` and `Depth` (2D). MHR is
+  logged as parameters only, so no view draws it. Named: `soma only` and `depth cloud` (the four depth clouds in 3D, the
+  eye inside the room). The default leaves the clouds out: four clouds cost 2.3x the frame time (17.6 against 41 fps
+  on the 5090). The table card shows the world with the SOMA body beside the front view.
 
 Measured depth agreement (`reports/W1-DEPTH-CHECKS.md` of the port):
 

@@ -28,6 +28,8 @@ MANIFEST: str = "manifest/archives.parquet"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 """Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
+DRAWN_MODELS: tuple[BodyModel, ...] = ("soma",)
+"""The body models the layouts draw: SOMA (xlo mesh and keypoints); the ``mhr`` layer holds parameters only."""
 """The two body layers, each at ``schema.body_path(model)``."""
 MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
 """Tab names of the body models."""
@@ -167,25 +169,25 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:
-        """Both body models in the world; the colour row has a tab per model, one with both, one with the masks."""
-        return segment_layout(BODY_MODELS)
+        """SOMA in the world and over the colour views (tabs: colour + SOMA, colour + masks, depth); MHR is logged as
+        parameters only, so no view draws it."""
+        return segment_layout(DRAWN_MODELS)
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
-        """One body model at a time, and the depth clouds in 3D (left out of the default: four clouds cost 2.3x the frame time)."""
-        return [*((f"{model} only", segment_layout((model,))) for model in BODY_MODELS), ("depth cloud", segment_layout(BODY_MODELS, clouds=True))]
+        """SOMA alone, and the depth clouds in 3D (left out of the default: four clouds cost 2.3x the frame time)."""
+        return [("soma only", segment_layout(("soma",))), ("depth cloud", segment_layout(DRAWN_MODELS, clouds=True))]
 
     def table_blueprint(self) -> rrb.Blueprint:
-        """The capture volume beside the front view; the per-frame body meshes stay in the full view. The pane has no
-        visual bounds: the preview plays a 360x270 copy of the video, which the colour grid's bounds would shrink to a corner."""
-        no_meshes: list[str] = [f"- {schema.body_path(model)}/mesh" for model in BODY_MODELS]
+        """The capture volume with the SOMA body beside the front view. The pane has no visual bounds: the preview plays a
+        360x270 copy of the video, which the colour grid's bounds would shrink to a corner."""
         return blueprints.exoego_table_blueprint(
             rrb.Spatial3DView(
                 name="World",
                 origin="/world",
-                contents=[*world_contents(BODY_MODELS), *no_meshes, *blueprints.video_exclusions((rig, 0) for rig in range(len(VIEWS)))],
+                contents=[*world_contents(DRAWN_MODELS), *blueprints.video_exclusions((rig, 0) for rig in range(len(VIEWS)))],
                 eye_controls=SCENE_EYE,
             ),
-            blueprints.camera_view(VIEWS[0], 0, 0, contents=[*pane_contents(0, BODY_MODELS), *no_meshes]),
+            blueprints.camera_view(VIEWS[0], 0, 0, contents=pane_contents(0, DRAWN_MODELS)),
         )
 
     def table_fields(self) -> writing.TableFields:
