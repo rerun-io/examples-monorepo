@@ -6,14 +6,15 @@
 //!
 //! All fields except `sample` are typically logged statically once per entity; `sample` is logged once per frame,
 //! as for `VideoStream`:
-//! - `codec` (required): only AV1 decodes at full bit depth here;
-//! - `sample`: one AV1 temporal unit per frame, no B-frames;
+//! - `codec` (required): AV1 (native and web) or H.265 (native `FFmpeg`);
+//! - `sample`: one AV1 temporal unit or H.265 Annex B access unit per frame, no B-frames;
 //! - `meter`: linear codes per meter, `1000 / u` for codes in units of `u` millimetres (default 1000);
 //! - `use_log` (`Bool`): the codes are log codes (`crate::codes`) over `depth_min` to `depth_max` (`Scalar`, metres);
-//!   `meter` is then unused. Without it the codes are linear, as in older recordings;
+//!   `meter` is then unused. Without `use_log` and `shift` the codes use `meter`;
+//! - `shift` (metres): `LeRobot` uses the full code range, linearly or in ln(depth + shift);
 //! - `colormap` (default: Rerun's depth colormap);
 //! - `depth_range`: visible range in decoded units: codes for linear codes (default `[0, 2^bit_depth - 1]`), metres
-//!   for log codes (default `[depth_min, depth_max]`);
+//!   for log or `LeRobot` codes (default `[depth_min, depth_max]`);
 //! - `point_fill_ratio`: 3D point radius as a fraction of the projected pixel size;
 //! - `magnification_filter`: the 2D image's filter when zoomed in, as for `DepthImage` (default nearest);
 //! - `color_reference`: an entity whose `VideoStream` is registered to the depth pixel grid; the 3D cloud takes its
@@ -38,6 +39,7 @@ pub enum Field {
     UseLog,
     DepthMin,
     DepthMax,
+    Shift,
     Colormap,
     DepthRange,
     PointFillRatio,
@@ -46,13 +48,14 @@ pub enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Codec,
         Self::Sample,
         Self::Meter,
         Self::UseLog,
         Self::DepthMin,
         Self::DepthMax,
+        Self::Shift,
         Self::Colormap,
         Self::DepthRange,
         Self::PointFillRatio,
@@ -69,14 +72,14 @@ impl Field {
                 "codec",
                 components::VideoCodec::name(),
                 "Codec",
-                "The codec of the samples: AV1 only.",
+                "The codec of the samples: AV1 or H.265 (native only).",
                 ArchetypeFieldFlags::REQUIRED,
             ),
             Self::Sample => (
                 "sample",
                 components::VideoSample::name(),
                 "Sample",
-                "One AV1 temporal unit per frame, no B-frames.",
+                "One AV1 temporal unit or H.265 Annex B access unit per frame, no B-frames.",
                 ArchetypeFieldFlags::empty(),
             ),
             Self::Meter => (
@@ -97,14 +100,21 @@ impl Field {
                 "depth_min",
                 components::Scalar::name(),
                 "Depth min",
-                "Minimum depth in metres for logarithmic codes.",
+                "Minimum depth in metres for log or `LeRobot` codes.",
                 ArchetypeFieldFlags::empty(),
             ),
             Self::DepthMax => (
                 "depth_max",
                 components::Scalar::name(),
                 "Depth max",
-                "Maximum depth in metres for logarithmic codes.",
+                "Maximum depth in metres for log or `LeRobot` codes.",
+                ArchetypeFieldFlags::empty(),
+            ),
+            Self::Shift => (
+                "shift",
+                components::Scalar::name(),
+                "Shift",
+                "LeRobot offset in metres before taking the log. When present, code zero means depth_min.",
                 ArchetypeFieldFlags::empty(),
             ),
             Self::Colormap => (
@@ -217,6 +227,11 @@ mod tests {
             .map(|field| field.component_descriptor(name))
             .collect();
         assert_eq!(described, all_components());
+        assert!(described.contains(&Field::Shift.descriptor()));
+        assert_eq!(
+            Field::Shift.descriptor().component_type,
+            Some(components::Scalar::name())
+        );
         let required: Vec<_> = reflection.required_fields().map(|f| f.name).collect();
         assert_eq!(required, ["codec"]);
         let editable: Vec<_> = reflection

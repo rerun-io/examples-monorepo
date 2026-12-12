@@ -16,7 +16,7 @@
 //! selection panel shows the values in effect.
 
 use crate::archetype::{self, Field};
-use crate::codes::LogCodes;
+use crate::codes::DepthMapping;
 use crate::color_cloud::{ColorDepthCloud, ColorDepthCloudDrawData};
 use crate::decoder::{
     DecodeError, LumaFrame, MAX_GOP, Sample, StreamDecoder, is_keyframe, latest_at,
@@ -90,16 +90,16 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     registrator.register_fallback_provider(Field::Meter.component(), |_| {
         DepthMeter::from(archetype::DEFAULT_METER)
     });
-    // The full code range of the stream's bit depth, or `[depth_min, depth_max]` for log codes.
+    // The full code range of the stream's bit depth, or `[depth_min, depth_max]` for range-mapped codes.
     registrator.register_fallback_provider(Field::DepthRange.component(), |ctx| {
-        if let Some(log) = ctx
+        if let Some(mapping) = ctx
             .store_ctx()
             .memoizer_read::<DecoderCache, _>(|cache| {
-                cache.log_range(ctx.target_entity_path, ctx.query.timeline()?)
+                cache.mapping_range(ctx.target_entity_path, ctx.query.timeline()?)
             })
             .flatten()
         {
-            return ValueRange::from([log.depth_min, log.depth_max]);
+            return ValueRange::from([mapping.depth_min, mapping.depth_max]);
         }
         let bit_depth = ctx
             .store_ctx()
@@ -442,6 +442,7 @@ fn depth_texture(
         Field::UseLog,
         Field::DepthMin,
         Field::DepthMax,
+        Field::Shift,
         Field::Colormap,
         Field::DepthRange,
         Field::PointFillRatio,
@@ -462,26 +463,26 @@ fn depth_texture(
         output.set_missing_chunks();
         return Ok(None);
     }
-    match properties.get_mono::<VideoCodec>(Field::Codec.component()) {
-        Some(VideoCodec::AV1) => {}
-        Some(codec) => return Err(format!("DepthVideoStream supports AV1 only, got {codec:?}")),
-        None => return Err("DepthVideoStream has no codec".to_owned()),
-    }
-    // Without `use_log` the codes are linear, as in recordings from before log codes.
-    let log = if properties
+    let codec = properties
+        .get_mono::<VideoCodec>(Field::Codec.component())
+        .ok_or_else(|| "DepthVideoStream has no codec".to_owned())?;
+    let scalar = |field: Field| {
+        properties
+            .get_mono::<Scalar>(field.component())
+            .map(|s| s.0.0)
+    };
+    let shift = scalar(Field::Shift);
+    let use_log = properties
         .get_mono::<Bool>(Field::UseLog.component())
-        .is_some_and(|b| b.0.0)
-    {
-        let scalar = |field: Field| {
-            properties
-                .get_mono::<Scalar>(field.component())
-                .map(|s| s.0.0)
-        };
+        .is_some_and(|b| b.0.0);
+    let mapping = if use_log || shift.is_some() {
         let (Some(depth_min), Some(depth_max)) = (scalar(Field::DepthMin), scalar(Field::DepthMax))
         else {
-            return Err("DepthVideoStream with use_log needs depth_min and depth_max".to_owned());
+            return Err(
+                "DepthVideoStream with use_log or shift needs depth_min and depth_max".to_owned(),
+            );
         };
-        Some(LogCodes::new(depth_min, depth_max)?)
+        Some(DepthMapping::new(depth_min, depth_max, shift, use_log)?)
     } else {
         None
     };
@@ -496,7 +497,8 @@ fn depth_texture(
                 entity_path,
                 query.timeline,
                 query.latest_at,
-                log,
+                codec,
+                mapping,
             )
         })
         .map_err(|err| format!("Failed to decode depth video: {err}"))?;
@@ -510,7 +512,7 @@ fn depth_texture(
     };
 
     // Logged values or blueprint overrides first, then the registered fallbacks (`register_fallbacks`). The decode
-    // above has run, so the depth range fallback already knows this stream's bit depth and log range.
+    // above has run, so the depth range fallback already knows this stream's bit depth and mapping range.
     let colormap = properties.get_mono_with_fallback::<Colormap>(Field::Colormap.component());
     let range = properties.get_mono_with_fallback::<ValueRange>(Field::DepthRange.component());
     let value_range = [range.0.0[0] as f32, range.0.0[1] as f32];
@@ -521,14 +523,17 @@ fn depth_texture(
         .get_mono_with_fallback::<MagnificationFilter>(Field::MagnificationFilter.component());
     let component = Field::Sample.component();
     // Keyed by the sample's row id, so the texture manager uploads each decoded frame once: linear codes as they are
-    // (`U16`), log codes as metres (`F32`, keyed by the range too, since a blueprint override may change it).
-    let (image, meter) = match (log, metres) {
-        (Some(log), Some(metres)) => (
+    // (`U16`), range-mapped codes as metres (`F32`, keyed by the range too, since a blueprint override may change it).
+    let (image, meter) = match (mapping, metres) {
+        (Some(mapping), Some(metres)) => (
             ImageInfo {
                 buffer_content_hash: StoredBlobCacheKey(Hash64::hash((
                     row_id,
                     component,
-                    [log.depth_min, log.depth_max].map(f64::to_bits),
+                    codec,
+                    mapping.use_log,
+                    mapping.shift.map(f64::to_bits),
+                    [mapping.depth_min, mapping.depth_max].map(f64::to_bits),
                 ))),
                 buffer: metres,
                 format: re_sdk_types::components::ImageFormat::depth(
@@ -547,7 +552,11 @@ fn depth_texture(
                 frame.data.clone(),
                 re_sdk_types::components::ImageFormat::depth(
                     [frame.width, frame.height],
-                    ChannelDatatype::U16,
+                    if frame.bit_depth == 8 {
+                        ChannelDatatype::U8
+                    } else {
+                        ChannelDatatype::U16
+                    },
                 )
                 .0,
                 re_sdk_types::image::ImageKind::Depth,
@@ -735,6 +744,7 @@ fn read_rows(
 
 /// The loaded rows of the sample component on a timeline, without their bytes.
 fn read_index(
+    codec: VideoCodec,
     recording: &EntityDb,
     entity_path: &EntityPath,
     timeline: TimelineName,
@@ -752,7 +762,7 @@ fn read_index(
             key: row.key,
             data: match row.data {
                 None => RowKind::Clear,
-                Some(blob) if is_keyframe(&blob) => RowKind::Keyframe,
+                Some(blob) if is_keyframe(codec, &blob) => RowKind::Keyframe,
                 Some(_) => RowKind::Frame,
             },
         })
@@ -783,7 +793,7 @@ enum Shown {
     Loading,
     /// No sample at or before the cursor, or a clear.
     Nothing,
-    /// The decoded frame, its sample's key (time on the queried timeline, row id) and, for log codes, the frame in metres.
+    /// The decoded frame, its sample's key (time on the queried timeline, row id) and, for range-mapped codes, the frame in metres.
     Frame(SampleKey, Arc<LumaFrame>, Option<Blob>),
 }
 
@@ -797,8 +807,8 @@ struct CachedStream {
     /// Rebuilt after the entity's sample chunks change.
     index: Option<Vec<Sample<SampleKey, RowKind>>>,
     decoder: StreamDecoder<SampleKey>,
-    /// The last frame in metres: its row id, the log range, the `F32` rows.
-    metres: Option<(RowId, LogCodes, Blob)>,
+    /// The last frame in metres: its row id, the mapping range, the `F32` rows.
+    metres: Option<(RowId, DepthMapping, Blob)>,
     used: bool,
 }
 
@@ -811,15 +821,15 @@ impl DecoderCache {
             .map(|frame| frame.bit_depth)
     }
 
-    /// The log range of the frame last decoded for `entity` on `timeline`, when log codes are active.
-    fn log_range(&self, entity: &EntityPath, timeline: TimelineName) -> Option<LogCodes> {
+    /// The mapping range of the frame last decoded for `entity` on `timeline`, when range-mapped codes are active.
+    fn mapping_range(&self, entity: &EntityPath, timeline: TimelineName) -> Option<DepthMapping> {
         self.streams
             .get(&(entity.hash(), timeline))
             .and_then(|stream| stream.metres.as_ref())
-            .map(|(_, log, _)| *log)
+            .map(|(_, mapping, _)| *mapping)
     }
 
-    /// The frame `entity_path` shows at `time`, with log codes also in metres. Only the rows from the keyframe to
+    /// The frame `entity_path` shows at `time`, with range-mapped codes also in metres. Only the rows from the keyframe to
     /// `time` are read (and their chunks requested); clears never reach the decoder, which keeps its reference state
     /// across them.
     fn frame(
@@ -828,13 +838,23 @@ impl DecoderCache {
         entity_path: &EntityPath,
         timeline: TimelineName,
         time: TimeInt,
-        log: Option<LogCodes>,
+        codec: VideoCodec,
+        mapping: Option<DepthMapping>,
     ) -> Result<Shown, DecodeError> {
-        let stream = match self.streams.entry((entity_path.hash(), timeline)) {
+        let key = (entity_path.hash(), timeline);
+        // A codec change also invalidates the keyframe index and the converted image.
+        if self
+            .streams
+            .get(&key)
+            .is_some_and(|s| s.decoder.codec() != codec)
+        {
+            self.streams.remove(&key);
+        }
+        let stream = match self.streams.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::btree_map::Entry::Vacant(entry) => entry.insert(CachedStream {
                 index: None,
-                decoder: StreamDecoder::new()?,
+                decoder: StreamDecoder::new(codec)?,
                 metres: None,
                 used: false,
             }),
@@ -842,7 +862,7 @@ impl DecoderCache {
         stream.used = true;
         let index = stream
             .index
-            .get_or_insert_with(|| read_index(recording, entity_path, timeline));
+            .get_or_insert_with(|| read_index(codec, recording, entity_path, timeline));
         let span = AbsoluteTimeRange::new(span_start(index, time), time);
         let (rows, partial) = read_rows(
             recording,
@@ -870,17 +890,17 @@ impl DecoderCache {
         let key = samples[target].key;
         let row_id = key.1;
         let frame = stream.decoder.frame(&samples, target)?;
-        let Some(log) = log else {
+        let Some(mapping) = mapping else {
             stream.metres = None;
             return Ok(Shown::Frame(key, frame, None));
         };
         if stream
             .metres
             .as_ref()
-            .is_none_or(|(row, range, _)| (*row, *range) != (row_id, log))
+            .is_none_or(|(row, range, _)| (*row, *range) != (row_id, mapping))
         {
-            let metres = log.to_metres(&frame).map_err(DecodeError::LogCodes)?;
-            stream.metres = Some((row_id, log, metres));
+            let metres = mapping.to_metres(&frame).map_err(DecodeError::Mapping)?;
+            stream.metres = Some((row_id, mapping, metres));
         }
         Ok(Shown::Frame(
             key,
@@ -1001,6 +1021,7 @@ mod tests {
             &ENTITY.into(),
             *timeline().name(),
             TimeInt::new_temporal(time),
+            VideoCodec::AV1,
             None,
         )
     }
@@ -1063,27 +1084,32 @@ mod tests {
         assert_frame(&db, &mut cache, 7, 7);
     }
 
-    /// With a log range the frame also comes back in metres; another range for the same row gives other metres.
+    /// With a mapping range the frame also comes back in metres; another range for the same row gives other metres.
     #[test]
     fn log_codes_come_back_in_metres() {
         let mut db = new_db();
         let mut cache = DecoderCache::default();
         add(&mut db, &mut cache, &chunk(&frame_rows(0..3, |f| f as i64)));
         let mut seen = Vec::new();
-        for log in [
-            LogCodes::new(0.1, 10.0).unwrap(),
-            LogCodes::new(0.5, 4.0).unwrap(),
+        for mapping in [
+            DepthMapping::new(0.1, 10.0, None, true).unwrap(),
+            DepthMapping::new(0.5, 4.0, None, true).unwrap(),
         ] {
             let time = TimeInt::new_temporal(2);
-            let Ok(Shown::Frame(_, frame, Some(metres))) =
-                cache.frame(&db, &ENTITY.into(), *timeline().name(), time, Some(log))
-            else {
-                panic!("{log:?}: no frame in metres");
+            let Ok(Shown::Frame(_, frame, Some(metres))) = cache.frame(
+                &db,
+                &ENTITY.into(),
+                *timeline().name(),
+                time,
+                VideoCodec::AV1,
+                Some(mapping),
+            ) else {
+                panic!("{mapping:?}: no frame in metres");
             };
             assert_eq!(codes(&frame), expected(2));
             assert_eq!(
                 metres.as_ref() as &[u8],
-                log.to_metres(&frame).unwrap().as_ref() as &[u8]
+                mapping.to_metres(&frame).unwrap().as_ref() as &[u8]
             );
             seen.push(metres);
         }
@@ -1126,5 +1152,25 @@ mod tests {
         add(&mut db, &mut cache, &later);
         assert_frame(&db, &mut cache, 15, 15);
         assert_frame(&db, &mut cache, 3, 3);
+    }
+
+    /// Switching codec at the same cursor must not return the cached AV1 frame or its metres.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn codec_changes_invalidate_the_decoder_and_index() {
+        let mut db = new_db();
+        let mut cache = DecoderCache::default();
+        add(&mut db, &mut cache, &chunk(&frame_rows(0..2, |f| f as i64)));
+        assert_frame(&db, &mut cache, 1, 1);
+        let changed = cache.frame(
+            &db,
+            &ENTITY.into(),
+            *timeline().name(),
+            TimeInt::new_temporal(1),
+            VideoCodec::H265,
+            None,
+        );
+        assert!(matches!(changed, Err(DecodeError::NoKeyframe(2))));
+        assert_frame(&db, &mut cache, 1, 1);
     }
 }

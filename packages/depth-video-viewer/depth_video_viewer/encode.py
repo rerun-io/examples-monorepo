@@ -1,7 +1,7 @@
 """Depth -> 10-bit codes <-> AV1 Main 10-bit monochrome lossless, one temporal unit per frame.
 
-Code 0 means no depth. Codes 1-1023 are linear in depth with one unit per recording (`to_codes`) or logarithmic in
-depth (`LogCodes`, `to_log_codes`). Encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
+In the original linear and logarithmic formats code 0 means no depth. LeRobot uses it for depth_min. Codes 1-1023 are linear in depth with one unit per recording (`to_codes`) or logarithmic in
+depth (`LogCodes`, `to_log_codes`). Default encoder settings: libaom `lossless=1`, so the codes the viewer decodes are the codes written here; a fast `realtime`
 preset (`cpu-used 8`), since a lossless stream decodes to the same codes at any preset, only its size changes;
 a fixed GOP (`-g` = `-keyint_min`), so a seek decodes at most `gop` samples; `gray10le` in full range, so no
 limited-range scaling touches the codes.
@@ -84,6 +84,26 @@ class LogCodes:
         return self.metres_per_code()[codes]
 
 
+@dataclass(frozen=True, slots=True)
+class LeRobotCodes:
+    """LeRobot maps the entire code range to metres, including code zero."""
+
+    depth_min: float
+    """Depth at code zero in metres."""
+    depth_max: float
+    """Depth at the maximum code in metres."""
+    shift: float
+    """Offset in metres before taking the logarithm."""
+    use_log: bool
+    """Interpolate in log space instead of linearly."""
+
+    def __post_init__(self) -> None:
+        if not (0 <= self.depth_min < self.depth_max and math.isfinite(self.depth_max) and math.isfinite(self.shift)):
+            raise ValueError("LeRobot needs finite 0 <= depth_min < depth_max and finite shift")
+        if self.use_log and not 0 < self.depth_min + self.shift <= self.depth_max + self.shift < math.inf:
+            raise ValueError("LeRobot logarithms need positive finite shifted depths")
+
+
 def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[ndarray, "n h w"]:
     """Logarithmic 10-bit codes (`LogCodes`) of depth in metres; 0 and NaN (no depth) become code 0."""
     a: float = math.log(log.depth_min)
@@ -95,8 +115,8 @@ def to_log_codes(depth_m: Float64[ndarray, "n h w"], log: LogCodes) -> UInt16[nd
     return codes
 
 
-def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
-    """Encode 10-bit codes as AV1 Main 10-bit monochrome lossless; returns one sample (temporal unit) per frame.
+def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10, *, threads: int = 8, crf: int | None = None) -> list[bytes]:
+    """Encode 10-bit codes as realtime AV1 (lossless unless a CRF is given); returns one sample (temporal unit) per frame.
 
     Every `gop`-th frame is a keyframe, so a viewer decodes at most `gop` samples for a seek.
     """
@@ -104,10 +124,15 @@ def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10) -> list[bytes]:
         raise ValueError(f"codes must fit 10 bits (max {MAX_CODE}), got {int(codes.max())}")
     if not 1 <= gop <= MAX_GOP:
         raise ValueError(f"gop must be in [1, {MAX_GOP}], got {gop}")
+    if threads < 1:
+        raise ValueError("threads must be positive")
+    if crf is not None and not 0 <= crf <= 63:
+        raise ValueError("crf must be in [0, 63]")
+    quality: list[str] = ["-aom-params", "lossless=1"] if crf is None else ["-crf", str(crf), "-b:v", "0"]
     n, h, w = codes.shape
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "gray10le", "-color_range", "pc", "-s", f"{w}x{h}",
-           "-r", "30", "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-threads", "8",
-           "-aom-params", "lossless=1", "-g", str(gop), "-keyint_min", str(gop), "-color_range", "pc", "-f", "ivf", "pipe:1"]  # fmt: skip
+           "-r", "30", "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-threads", str(threads),
+           *quality, "-g", str(gop), "-keyint_min", str(gop), "-color_range", "pc", "-f", "ivf", "pipe:1"]  # fmt: skip
     # stderr stays on the console: with `-loglevel error` it holds the only diagnostic of a failed encode.
     ivf = subprocess.run(cmd, input=codes.astype("<u2").tobytes(), stdout=subprocess.PIPE, check=True).stdout
     samples = split_ivf(ivf)

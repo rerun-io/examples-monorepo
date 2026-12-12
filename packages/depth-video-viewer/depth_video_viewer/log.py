@@ -7,10 +7,11 @@ recording works in both viewers. Out-of-tree scaffolding: a generated SDK archet
 
 Contract (format `DepthVideoStream`, version unchanged by optional fields): every field is a built-in component type
 under the descriptor `DepthVideoStream:<field>` of archetype `rerun.archetypes.DepthVideoStream`, one value per row.
-Static, logged once: `codec` (`VideoCodec`, required, AV1), `meter` (`DepthMeter`), optional `colormap` (`Colormap`),
-`depth_range` (`ValueRange`, in codes), `point_fill_ratio` (`FillRatio`), `magnification_filter` (`MagnificationFilter`)
+Static, logged once: `codec` (`VideoCodec`, required, AV1 or H265), `meter` (`DepthMeter`) or
+`use_log` (`Bool`), `depth_min`, `depth_max` and optional LeRobot `shift` (all `Scalar`, metres). Optional `colormap` (`Colormap`),
+`depth_range` (`ValueRange`, in codes or decoded metres), `point_fill_ratio` (`FillRatio`), `magnification_filter` (`MagnificationFilter`)
 and `color_reference` (`EntityPath`). Temporal:
-`sample` (`VideoSample`, one AV1 temporal unit per frame) on a duration timeline. `color_reference` names an entity whose
+`sample` (`VideoSample`, one AV1 temporal unit or H.265 Annex B access unit per frame) on a duration timeline. `color_reference` names an entity whose
 `VideoStream` is registered to the depth pixel grid (pixel (u, v) of the depth is pixel (u, v) of the colour frame, up
 to a resolution scale); the 3D cloud then takes each point's colour from that frame instead of the colormap. The 2D
 view keeps the colormap. A stock viewer draws nothing for the entity.
@@ -22,7 +23,7 @@ import rerun as rr
 from jaxtyping import Int64
 from numpy import ndarray
 
-from depth_video_viewer.encode import LinearCodes, LogCodes
+from depth_video_viewer.encode import LeRobotCodes, LinearCodes, LogCodes
 
 ARCHETYPE = "rerun.archetypes.DepthVideoStream"
 
@@ -36,12 +37,12 @@ def _described(batch: rr.ComponentBatchMixin, field: str) -> rr.DescribedCompone
 class DepthVideoProperties:
     """The static part of a `DepthVideoStream`: how decoded codes map to depth and color."""
 
-    codes: LinearCodes | LogCodes
-    """How codes map to depth: `meter` for linear codes; `use_log`, `depth_min`, `depth_max` (metres) for log codes."""
+    codes: LinearCodes | LogCodes | LeRobotCodes
+    """How codes map to depth: `meter` for linear codes; `use_log`, `depth_min`, `depth_max` (metres) for log codes. A shift selects LeRobot."""
     colormap: rr.components.Colormap | None = None
     """The viewer uses Rerun's depth colormap without it."""
     depth_range: tuple[float, float] | None = None
-    """Visible range in decoded units: codes for linear codes (default [0, 2^bit_depth - 1]), metres for log codes
+    """Visible range in decoded units: codes for linear codes (default [0, 2^bit_depth - 1]), metres for log or LeRobot codes
     (default [depth_min, depth_max])."""
     point_fill_ratio: float | None = None
     """3D point radius as a fraction of the projected pixel size; the viewer uses 1.0 without it."""
@@ -50,21 +51,28 @@ class DepthVideoProperties:
     color_reference: str | None = None
     """Entity path of a `VideoStream` registered to the depth (same camera, same pixel grid): the 3D cloud takes its
     colours from that video's frame at the same time. Without it the cloud uses the colormap."""
+    codec: rr.components.VideoCodec = rr.components.VideoCodec.AV1
+    """Rerun VideoStream codec. H265 requires a native viewer with FFmpeg."""
 
 
 def static_components(props: DepthVideoProperties) -> list[rr.DescribedComponentBatch]:
-    """Codec (AV1) and the depth properties, to log once with `static=True`."""
-    batches = [_described(rr.components.VideoCodecBatch([rr.components.VideoCodec.AV1]), "codec")]
+    """Codec and the depth properties, to log once with `static=True`."""
+    if props.codec not in (rr.components.VideoCodec.AV1, rr.components.VideoCodec.H265):
+        raise ValueError(f"Unsupported depth codec {props.codec}")
+    batches = [_described(rr.components.VideoCodecBatch([props.codec]), "codec")]
     match props.codes:
         case LinearCodes(meter=meter):
             batches.append(_described(rr.components.DepthMeterBatch([meter]), "meter"))
-        case LogCodes(depth_min=depth_min, depth_max=depth_max):
+        case LogCodes() | LeRobotCodes() as codes:
+            use_log: bool = isinstance(codes, LogCodes) or codes.use_log
             # Scalar is float64, so the viewer decodes with exactly the range the encoder used.
             batches += [
-                _described(rr.components.BoolBatch([True]), "use_log"),
-                _described(rr.components.ScalarBatch([depth_min]), "depth_min"),
-                _described(rr.components.ScalarBatch([depth_max]), "depth_max"),
+                _described(rr.components.BoolBatch([use_log]), "use_log"),
+                _described(rr.components.ScalarBatch([codes.depth_min]), "depth_min"),
+                _described(rr.components.ScalarBatch([codes.depth_max]), "depth_max"),
             ]
+            if isinstance(codes, LeRobotCodes):
+                batches.append(_described(rr.components.ScalarBatch([codes.shift]), "shift"))
     if props.colormap is not None:
         batches.append(_described(rr.components.ColormapBatch([props.colormap]), "colormap"))
     if props.depth_range is not None:
@@ -86,7 +94,7 @@ def log_depth_video(
     timeline: str = "video_time",
     recording: rr.RecordingStream | None = None,
 ) -> None:
-    """Log one AV1 sample per frame at `times_ns` on a duration timeline, plus the static components.
+    """Log one sample per frame at `times_ns` on a duration timeline, plus the static components.
 
     The viewer decodes samples in time order, so the timestamps must not decrease (equal ones keep their order).
     """
