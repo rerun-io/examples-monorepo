@@ -25,15 +25,18 @@ import subprocess
 import sys
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field, replace
 from multiprocessing import get_context
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import unquote, urlparse
 
+import numpy as np
 import pyarrow as pa
 import rerun.chunk as rrc
+from rerun.catalog import CatalogClient
 from simplecv.run_record import RunStart, start_run
 
 from dataforge import forkserver, paths, tiers
@@ -123,7 +126,7 @@ def defer_shared(cleanup: RawCleanup, own: tuple[str, ...]) -> set[Path]:
         return any(relative == name or relative.startswith(f"{name}/") for name in own)
 
     shared: set[Path] = {path for files in cleanup.files.values() for path in files if not mine(path)}
-    cleanup.files = {recording: {path for path in files if mine(path)} for recording, files in cleanup.files.items()}
+    cleanup.files = {recording: tuple(path for path in files if mine(path)) for recording, files in cleanup.files.items()}
     cleanup.users = Counter(path for files in cleanup.files.values() for path in files)
     return shared
 
@@ -449,53 +452,103 @@ def _rrd_properties(chunks: list[rrc.Chunk]) -> dict[str, object]:
     return {k.removeprefix("property:"): v[0] for k, v in row.items() if k.startswith("property:") and v and len(v) == 1}
 
 
+def _base_frame_count(base: Path, recording_id: str) -> tuple[int | None, str | None]:
+    if not base.is_file() or base.stat().st_size == 0:
+        return None, "missing base layer"
+    reader = rrc.RrdReader(base)
+    recs = reader.recordings()
+    if not recs or recs[0].recording_id != recording_id:
+        return None, f"base recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
+    props: dict[str, object] = _rrd_properties(
+        list(reader.store().stream().filter(content=["/__properties/capture"]).to_chunks())
+    )
+    n_frames: object = props.get("capture:num_frames")
+    if not isinstance(n_frames, int) or n_frames <= 0:
+        return None, f"base missing positive capture:num_frames ({n_frames!r})"
+    return n_frames, None
+
+
 def gpu_layer_problem(
     target: Path,
     *,
     recording_id: str,
-    expected_props: dict[str, str] | None = None,
-    expected_entities: tuple[str, ...] = (),
+    expected_props: Mapping[str, str] | None = None,
+    expected_components: Mapping[str, tuple[str, ...]] | None = None,
+    expected_static: Mapping[str, tuple[str, ...]] | None = None,
+    expected_frames: int | None = None,
     base: Path | None = None,
 ) -> str | None:
     """Return a reason ``target`` is not a complete current GPU layer for ``recording_id``, or None when valid."""
     if not target.is_file() or target.stat().st_size == 0:
         return "no file"
     try:
+        n_frames: int | None = expected_frames
+        if n_frames is None and base is not None:
+            n_frames, base_err = _base_frame_count(base, recording_id)
+            if base_err is not None:
+                return base_err
         reader = rrc.RrdReader(target)
         recs = reader.recordings()
         if not recs or recs[0].recording_id != recording_id:
             return f"wrong recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
         prop_chunks: list[rrc.Chunk] = []
-        temporal: dict[str, int] = {}
+        temporal_rows: dict[str, int] = {}
+        comp_indices: dict[tuple[str, str], list[np.ndarray]] = {}
+        static_cols: dict[str, set[str]] = {}
         for chunk in reader.store().stream().to_chunks():
             ent: str = chunk.entity_path
             if ent.startswith("/__properties"):
                 prop_chunks.append(chunk)
-            elif chunk.timeline_names:
-                temporal[ent] = temporal.get(ent, 0) + chunk.num_rows
+                continue
+            batch: pa.RecordBatch = chunk.to_record_batch()
+            names: set[str] = set(batch.schema.names)
+            if not chunk.timeline_names:
+                static_cols.setdefault(ent, set()).update(names)
+                continue
+            temporal_rows[ent] = temporal_rows.get(ent, 0) + chunk.num_rows
+            if (
+                expected_components
+                and ent in expected_components
+                and "frame_index" in names
+                and "video_time" in names
+                and batch.column("video_time").null_count == 0
+            ):
+                idx: np.ndarray = batch.column("frame_index").to_numpy(zero_copy_only=False)
+                for comp in expected_components[ent]:
+                    if comp in names and batch.column(comp).null_count == 0:
+                        comp_indices.setdefault((ent, comp), []).append(idx)
         if expected_props:
             found: dict[str, object] = _rrd_properties(prop_chunks)
             if stale := [f"{k} {found.get(k)!r}, expected {v!r}" for k, v in expected_props.items() if found.get(k) != v]:
                 return f"older layout: {'; '.join(stale)}"
-        if not temporal:
+        if not temporal_rows:
             return "no temporal data"
-        if missing_ents := [ent for ent in expected_entities if ent not in temporal]:
-            return f"missing temporal entities {missing_ents}"
-        if base is not None and base.is_file():
-            base_props: dict[str, object] = _rrd_properties(
-                list(rrc.RrdReader(base).store().stream().filter(content=["/__properties/capture"]).to_chunks())
-            )
-            n_frames: object = base_props.get("capture:num_frames")
-            counts: list[int] = [temporal[e] for e in expected_entities] if expected_entities else list(temporal.values())
-            if isinstance(n_frames, int) and n_frames > 0 and min(counts) < n_frames:
-                return f"incomplete frames ({min(counts)}, expected {n_frames})"
+        if expected_static:
+            for ent, req_cols in expected_static.items():
+                if missing := [c for c in req_cols if c not in static_cols.get(ent, set())]:
+                    return f"missing static {ent} components {missing}"
+        if expected_components:
+            if n_frames is None or n_frames <= 0:
+                return "missing positive frame count"
+            wanted: np.ndarray = np.arange(n_frames, dtype=np.int64)
+            for ent, req_cols in expected_components.items():
+                for comp in req_cols:
+                    parts: list[np.ndarray] | None = comp_indices.get((ent, comp))
+                    if not parts:
+                        return f"missing temporal component {ent}:{comp}"
+                    got: np.ndarray = np.sort(np.concatenate(parts))
+                    if not np.array_equal(got, wanted):
+                        return f"incomplete frames for {ent}:{comp} ({len(got)} rows, expected exact 0..{n_frames - 1})"
+        elif n_frames is not None and n_frames > 0:
+            if all(count != n_frames for count in temporal_rows.values()):
+                return f"incomplete frames ({min(temporal_rows.values())}, expected {n_frames})"
     except (OSError, RuntimeError, ValueError) as error:
         return f"unreadable rrd ({error})"
     return None
 
 
 def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> None:
-    """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, match recording/layout, and have temporal rows."""
+    """Delete raw files of ``converted`` segments whose ``gpu_layers`` exist, match recording/layout, and are complete."""
     selected = dataset.selected()
     cleanup: RawCleanup = RawCleanup(dataset, selected, keep=False)
     wanted: set[str] = set(converted)
@@ -504,29 +557,67 @@ def remove_converted_raw(dataset: DataforgeDataset, converted: list[str]) -> Non
     for identity, _ in selected:
         if identity.recording_id not in wanted:
             continue
-        targets: dict[str, Path] = dataset.targets(identity)
-        base: Path = targets[paths.BASE_LAYER]
-        problems: list[str] = []
-        for layer in dataset.gpu_layers:
-            if problem := gpu_layer_problem(
-                targets[layer],
-                recording_id=identity.recording_id,
-                expected_props=dataset.gpu_layer_properties.get(layer),
-                expected_entities=dataset.gpu_layer_entities.get(layer, ()),
-                base=base,
-            ):
-                problems.append(f"{layer} ({problem})")
-        if problems:
-            unwritten[identity.recording_id] = problems
-        else:
-            cleanup.remove(identity.recording_id)
-            removed += 1
-    cleanup.prune()
+        with dataset.raw_lock(identity.sequence_key):
+            targets: dict[str, Path] = dataset.targets(identity)
+            base: Path = targets[paths.BASE_LAYER]
+            problems: list[str] = []
+            for layer in dataset.gpu_layers:
+                if problem := gpu_layer_problem(
+                    targets[layer],
+                    recording_id=identity.recording_id,
+                    expected_props=dataset.gpu_layer_properties.get(layer),
+                    expected_components=dataset.gpu_layer_components.get(layer),
+                    expected_static=dataset.gpu_layer_static.get(layer),
+                    base=base,
+                ):
+                    problems.append(f"{layer} ({problem})")
+            if problems:
+                unwritten[identity.recording_id] = problems
+            else:
+                cleanup.remove(identity.recording_id)
+                cleanup.prune()
+                removed += 1
     print(f"deleted {cleanup.deleted} raw file(s) of {removed} segment(s)")
     if unwritten:
         lines: str = "\n".join(f"  {rid}: {', '.join(layers)}" for rid, layers in unwritten.items())
         raise SystemExit(
             f"the GPU step ({dataset.gpu_step}) exited 0 but left no current layer file for {len(unwritten)} segment(s); their raw stays:\n{lines}"
+        )
+
+
+def check_stale_catalog_gpu_layers(dataset: DataforgeDataset, converted: list[str], *, tier: str, catalog_url: str) -> None:
+    """Refuse to silently SKIP-register when the catalog holds an older version of a rebuilt GPU layer."""
+    if not dataset.gpu_layer_properties:
+        return
+    try:
+        entry = CatalogClient(catalog_url).get_dataset(tiers.catalog_name(dataset.config.name, tier))
+        table: pa.Table = entry.segment_table().select("rerun_segment_id", "rerun_layer_names", "rerun_storage_urls").to_arrow_table()
+    except BeartypeException:
+        raise
+    except Exception:  # first-time tier creation or unreachable catalog handled by register itself
+        return
+    reg_urls: dict[str, dict[str, Path]] = {
+        row["rerun_segment_id"]: {
+            name: Path(unquote(urlparse(url).path)).resolve()
+            for name, url in zip(row["rerun_layer_names"], row["rerun_storage_urls"], strict=True)
+        }
+        for row in table.to_pylist()
+    }
+    wanted: set[str] = set(converted)
+    stale: list[str] = []
+    for identity, _ in dataset.selected():
+        if identity.recording_id not in wanted or identity.recording_id not in reg_urls:
+            continue
+        targets: dict[str, Path] = dataset.targets(identity)
+        for layer in dataset.gpu_layer_properties:
+            registered: Path | None = reg_urls[identity.recording_id].get(layer)
+            local: Path = targets[layer].resolve()
+            if registered is not None and registered != local and local.is_file():
+                stale.append(f"  {identity.recording_id}/{layer}: catalog has {registered.name}, local rebuilt {local}")
+    if stale:
+        raise SystemExit(
+            "catalog already has an older GPU layer registered (SKIP would leave it stale); run `dataforge-register --replace`:\n"
+            + "\n".join(stale)
         )
 
 
@@ -539,25 +630,34 @@ def same_device(path: Path, other: Path) -> bool:
 
 def hold_raw_for_gpu_step(dataset: DataforgeDataset, rows: list[RemoteSequence]) -> None:
     dataset.raw_root.mkdir(parents=True, exist_ok=True)
+    if not rows and dataset.config.sequences:
+        wanted_keys: set[str] = set(dataset.config.sequences)
+        rows = [row for row in dataset.remote_sequences() if row.key in wanted_keys]
     missing: list[RemoteSequence] = [row for row in rows if not dataset.raw_present(row)]
     listed: int = sum(r.size_bytes for r in missing if r.size_bytes is not None)
     unlisted: int = sum(r.size_bytes is None for r in missing)
     out_root: Path = paths.output_root()
     shares: bool = same_device(out_root, dataset.raw_root)
-    base_dir: Path = out_root / paths.BASE_LAYER
-    unconverted_bytes: int = sum(
-        r.size_bytes
-        for r in rows
-        if r.size_bytes is not None and not (base_dir / f"{dataset.config.name}__{r.key}.rrd").is_file()
-    )
+    unconverted_bytes: float = 0.0
+    if shares:
+        n_layers: int = max(len(dataset.layers), 1)
+        for r in rows:
+            if r.size_bytes is None:
+                continue
+            identity: SequenceIdentity = SequenceIdentity(dataset.config.name, (r.key,))
+            targets: dict[str, Path] = dataset.targets(identity)
+            pending_count: int = sum(1 for target in targets.values() if not target.is_file())
+            unconverted_bytes += r.size_bytes * (pending_count / n_layers)
     out_bytes: int = round(unconverted_bytes * dataset.final_per_raw) if shares else 0
     needed: int = listed + out_bytes
     free: int = shutil.disk_usage(dataset.raw_root).free
+    peak_tar: int = max((r.size_bytes for r in missing if r.size_bytes is not None), default=0)
     sizes: str = f"{listed / 1e9:.1f} GB listed to fetch" + (f", {unlisted} row(s) unsized" if unlisted else "")
     output: str = f" + {out_bytes / 1e9:.1f} GB of output on the same disk" if shares else ""
+    staging: str = f" (peak transient tar {peak_tar / 1e9:.1f} GB)" if peak_tar else ""
     print(
         f"{dataset.config.name}: the GPU step ({dataset.gpu_step}) reads the raw, so this tier holds the raw of all {len(rows)} row(s) until that "
-        f"step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}; "
+        f"step has run, not (ahead + 1) x batch-gb; {len(rows) - len(missing)} already on disk, {len(missing)} to fetch ({sizes}){output}{staging}; "
         f"{free / 1e9:.0f} GB free under {dataset.raw_root}"
     )
     if needed > free - DISK_FLOOR_BYTES:
@@ -599,6 +699,8 @@ def main(config: Config) -> None:
         steps.append((dataset.gpu_step, lambda: subprocess.run(command, check=True)))
         if dataset.gpu_reads_raw and not config.keep_raw:  # convert kept the raw for the GPU step; it goes once that step ran
             steps.append(("raw cleanup", lambda: remove_converted_raw(done.setup(), overlap.converted)))
+        if dataset.gpu_layer_properties:
+            steps.append(("catalog GPU check", lambda: check_stale_catalog_gpu_layers(done.setup(), overlap.converted, tier=config.tier, catalog_url=config.catalog_url)))
     # The card is published once, after the preview layer is registered: a viewer keeps the card it first loads.
     layers = register.Config(dataset=done, tier=config.tier, catalog_url=config.catalog_url, blueprints=False)
     steps += [

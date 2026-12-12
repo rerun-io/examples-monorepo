@@ -34,18 +34,21 @@ def main(config: Config) -> None:
     episodes = dataset.selected()
     assets: Path | None = None
     expected_props: dict[str, str] = {"soma:lod": config.soma_lod}
-    expected_entities: tuple[str, ...] = dataset.gpu_layer_entities.get(SOMA_LAYER, ())
+    expected_components = dataset.gpu_layer_components.get(SOMA_LAYER)
+    expected_static = dataset.gpu_layer_static.get(SOMA_LAYER)
     print(f"dataforge-form-hoi-body: {len(episodes)} episode(s) under {dataset.config.root} -> {paths.output_root()}")
     for identity, source in episodes:
         targets, pending = dataset.pending_layers(identity, force=config.force, roots=[dataset.config.root])
         target: Path = targets[SOMA_LAYER]
+        episode: FormHoiEpisode = read_episode(source)
         if SOMA_LAYER not in pending:
             problem: str | None = gpu_layer_problem(
                 target,
                 recording_id=identity.recording_id,
                 expected_props=expected_props,
-                expected_entities=expected_entities,
-                base=targets[paths.BASE_LAYER],
+                expected_components=expected_components,
+                expected_static=expected_static,
+                expected_frames=episode.count,
             )
             if problem is None:
                 print(f"  {identity.recording_id}: {SOMA_LAYER} exists, skipped")
@@ -55,7 +58,6 @@ def main(config: Config) -> None:
         if assets is None:
             assets = soma_x_assets(config.assets)
         dataset.timer = SequenceTimer()
-        episode: FormHoiEpisode = read_episode(source)
         t0: float = time.perf_counter()
         if config.device == "cuda":
             torch.cuda.reset_peak_memory_stats()
@@ -70,8 +72,9 @@ def main(config: Config) -> None:
                 target,
                 recording_id=identity.recording_id,
                 expected_props=expected_props,
-                expected_entities=expected_entities,
-                base=targets[paths.BASE_LAYER],
+                expected_components=expected_components,
+                expected_static=expected_static,
+                expected_frames=episode.count,
             )
             if problem is not None:
                 raise RuntimeError(f"{target}: concurrent write left invalid {SOMA_LAYER} ({problem})") from None

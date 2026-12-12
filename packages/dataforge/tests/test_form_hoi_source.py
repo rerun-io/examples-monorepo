@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from conftest import register_synthetic_numpy
 
 if TYPE_CHECKING:
     from dataforge.datasets.form_hoi_body import MhrParams
@@ -47,8 +48,8 @@ def make_episode(root: Path, *, frames: int = 5, order: list[str] = RELEASE_ORDE
     )
     (episode / "edex").write_text(json.dumps(edex(order)))
     poses: np.ndarray = np.tile(np.eye(4), (frames, 1, 1))
-    np.save(episode / "poses.npy", poses)
-    np.save(episode / "pose_valid_mask.npy", np.ones(frames, dtype=bool))
+    register_synthetic_numpy(episode / "poses.npy", poses)
+    register_synthetic_numpy(episode / "pose_valid_mask.npy", np.ones(frames, dtype=bool))
     (episode / "failure_segments.json").write_text(json.dumps(segments or []))
     plane: dict[str, object] = {
         "plane": [0.0, -1.0, 0.0, 1.4],
@@ -125,7 +126,7 @@ def test_frame_count_disagreement_is_refused(tmp_path: Path) -> None:
     from dataforge.datasets.form_hoi_source import read_episode
 
     root: Path = make_episode(tmp_path)
-    np.save(root / "poses.npy", np.tile(np.eye(4), (4, 1, 1)))
+    register_synthetic_numpy(root / "poses.npy", np.tile(np.eye(4), (4, 1, 1)))
     with pytest.raises(ValueError, match="frame_count=5"):
         read_episode(root)
 
@@ -210,11 +211,11 @@ def downloading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: dict[s
 
 
 def test_download_extracts_whole_episodes_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches an interrupted extraction left at ``<key>/``: with ``hoi_metadata.yaml`` written it is skipped as done on
-    every later run. The tar extracts beside it and moves in whole; a stale partial from a killed run is replaced."""
-    stale: Path = tmp_path / "raw" / f".{KEY}.partial" / KEY
-    stale.mkdir(parents=True)
-    (stale / "hoi_metadata.yaml").write_text("half")
+    """Catches an interrupted extraction left at ``<key>/`` and stale ``.partial*`` staging dirs from killed runs."""
+    for name in (f".{KEY}.partial", f".{KEY}.partial.abc123"):
+        stale: Path = tmp_path / "raw" / name / KEY
+        stale.mkdir(parents=True)
+        (stale / "hoi_metadata.yaml").write_text("half")
     root: Path = downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"whole", f"{KEY}/videos/a.mp4": b"v"})
     assert (root / KEY / "hoi_metadata.yaml").read_bytes() == b"whole" and (root / KEY / "videos" / "a.mp4").is_file()
     assert sorted(path.name for path in root.iterdir()) == [KEY]
@@ -309,12 +310,12 @@ def test_object_poses_and_valid_mask_are_validated_consistently(tmp_path: Path) 
     root = make_episode(tmp_path / "nan_pose")
     poses = np.tile(np.eye(4), (5, 1, 1))
     poses[2, 0, 3] = np.nan
-    np.save(root / "poses.npy", poses)
+    register_synthetic_numpy(root / "poses.npy", poses)
     with pytest.raises(ValueError, match="non-finite"):
         read_episode(root)
 
     root2 = make_episode(tmp_path / "bad_mask")
-    np.save(root2 / "pose_valid_mask.npy", np.array([0, 2, 1, 0, 1], dtype=np.int32))
+    register_synthetic_numpy(root2 / "pose_valid_mask.npy", np.array([0, 2, 1, 0, 1], dtype=np.int32))
     with pytest.raises(ValueError, match="pose_valid_mask"):
         read_episode(root2)
 
@@ -353,3 +354,60 @@ def test_raw_files_excludes_unowned_user_files_and_archive_row_validates(tmp_pat
         ArchiveRow("ok_seq", "data/ok_seq.tar", -5)
     with pytest.raises(ValueError, match="archive_path"):
         ArchiveRow("ok_seq", "data/other.tar", 10)
+
+
+def test_manifest_confinement_cleanup_and_retry_preserve_user_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-1 (escalated P0) and P1-2: manifest traversal/symlinks are refused, RawCleanup deletes only owned
+    files (leaving user notes and sibling files intact), and retrying download restores owned files without clobbering extras."""
+    from dataforge.apis.convert import RawCleanup
+    from dataforge.datasets.form_hoi import EXTRACTED_MANIFEST, FormHoiConfig
+    from dataforge.identity import SequenceIdentity
+
+    root = downloading(tmp_path, monkeypatch, {f"{KEY}/hoi_metadata.yaml": b"whole", f"{KEY}/videos/a.mp4": b"v"})
+    ep = root / KEY
+    user_note = ep / "user_note.txt"
+    user_note.write_text("keep")
+    sibling = root / "sibling_ep" / "secret.txt"
+    sibling.parent.mkdir()
+    sibling.write_text("sibling")
+
+    # Manifest-based RawCleanup deletes owned files + manifest, preserving user_note.
+    ds = FormHoiConfig(root=root).setup()
+    ident = SequenceIdentity("form-hoi", (KEY,))
+    cleanup = RawCleanup(ds, [(ident, ep)], keep=False)
+    cleanup.remove(ident.recording_id)
+    cleanup.prune()
+    assert user_note.read_text() == "keep" and not (ep / "hoi_metadata.yaml").exists() and not (ep / EXTRACTED_MANIFEST).exists()
+
+    # Re-downloading over the directory holding user_note restores owned files without clobbering user_note.
+    tar2 = tmp_path / "retry" / "cache" / f"{KEY}.tar"
+    import io
+    import tarfile
+
+    tar2.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(tar2, "w") as archive:
+        for name, payload in {f"{KEY}/hoi_metadata.yaml": b"restored", f"{KEY}/videos/a.mp4": b"v2"}.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    from dataforge.datasets import form_hoi
+    from dataforge.datasets.base import RemoteSequence
+
+    monkeypatch.setattr(form_hoi, "hf_hub_download", lambda *args, **kwargs: str(tar2))
+    monkeypatch.setattr(form_hoi.FormHoiDataset, "remote_sequences", lambda self: [RemoteSequence(KEY, 1, (KEY,), "group")])
+    FormHoiConfig(root=root, sequences=(KEY,)).setup().download()
+    assert user_note.read_text() == "keep" and (ep / "hoi_metadata.yaml").read_bytes() == b"restored"
+
+    # Tampered manifest with traversal to sibling must be refused.
+    (ep / EXTRACTED_MANIFEST).write_text(json.dumps({"files": ["../sibling_ep/secret.txt"]}))
+    with pytest.raises(ValueError, match="invalid FORM-HOI manifest path"):
+        ds.raw_files(ident, ep)
+    assert sibling.read_text() == "sibling"
+
+    # Symlink inside episode pointing to sibling must be refused.
+    (ep / EXTRACTED_MANIFEST).write_text(json.dumps({"files": ["videos/a.mp4"]}))
+    (ep / "videos" / "a.mp4").unlink()
+    (ep / "videos" / "a.mp4").symlink_to(sibling)
+    with pytest.raises(ValueError, match="symlink"):
+        ds.raw_files(ident, ep)
+    assert sibling.read_text() == "sibling"

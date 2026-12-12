@@ -1,6 +1,7 @@
 """FORM-HOI masks: HDF5 frames to palette PNGs, and the reader's row index to the episode's timelines."""
 
 import io
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -41,6 +42,42 @@ def test_retime_row_index_to_episode_timelines() -> None:
     static_chunk = rrc.Chunk.from_columns("/m", indexes=[], columns=rr.Scalars.columns(scalars=[0.0]))
     with pytest.raises(ValueError, match="missing row_index"):
         retime(static_chunk)
+
+
+def test_mask_hdf5_shape_rejects_missing_attributes_and_swapped_axes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-15: missing width/height properties or equal-area swapped (h, w) mask axes must be rejected."""
+    import rerun as rr
+    import rerun.chunk as rrc
+
+    from dataforge.datasets import form_hoi_layers
+
+    class FakeReader:
+        def __init__(self, chunks: list[rrc.Chunk]) -> None:
+            self._chunks = chunks
+
+        def stream(self, **kwargs: object) -> "FakeReader":
+            return self
+
+        def filter(self, **kwargs: object) -> "FakeReader":
+            return self
+
+        def to_chunks(self) -> list[rrc.Chunk]:
+            return self._chunks
+
+    # Missing width/height properties rejected.
+    monkeypatch.setattr(form_hoi_layers, "Hdf5Reader", lambda path: FakeReader([]))
+    with pytest.raises(ValueError, match="missing width/height"):
+        form_hoi_layers._check_mask_hdf5_shape(tmp_path / "m.h5", (1536, 1152))
+
+    # Swapped (1152, 1536) equal-area dimensions rejected.
+    swapped = rrc.Chunk.from_columns(
+        "/mask/__hdf5_properties",
+        indexes=[],
+        columns=rr.AnyValues.columns(width=pa.array([[1152]]), height=pa.array([[1536]])),
+    )
+    monkeypatch.setattr(form_hoi_layers, "Hdf5Reader", lambda path: FakeReader([swapped]))
+    with pytest.raises(ValueError, match="disagree with camera"):
+        form_hoi_layers._check_mask_hdf5_shape(tmp_path / "m.h5", (1536, 1152))
 
 
 @pytest.mark.integration

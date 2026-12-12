@@ -103,6 +103,26 @@ def write_floor(recording: rr.RecordingStream, base: Path) -> None:
     rr.log(FLOOR_PATH, floor_mesh(plane, centres), static=True, recording=recording)
 
 
+def floor_layer_problem(target: Path, *, recording_id: str) -> str | None:
+    """Return a reason ``target`` is not a valid floor layer for ``recording_id``, or None when valid."""
+    if not target.is_file() or target.stat().st_size == 0:
+        return "no file"
+    try:
+        reader = rrc.RrdReader(target)
+        recs = reader.recordings()
+        if not recs or recs[0].recording_id != recording_id:
+            return f"wrong recording_id {recs[0].recording_id if recs else None!r}, expected {recording_id!r}"
+        cols: set[str] = set()
+        for chunk in reader.store().stream().filter(is_static=True, content=[FLOOR_PATH]).to_chunks():
+            cols.update(chunk.to_record_batch().schema.names)
+        missing: list[str] = [c for c in ("Mesh3D:vertex_positions", "Mesh3D:triangle_indices") if c not in cols]
+        if missing:
+            return f"missing static floor components {missing}"
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"unreadable floor rrd ({error})"
+    return None
+
+
 @functools.cache
 def code_lut() -> UInt16[ndarray, "65536"]:
     with np.errstate(divide="ignore"):
@@ -209,12 +229,15 @@ def write_depth_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
 
 def _check_mask_hdf5_shape(path: Path, size_wh: tuple[int, int]) -> None:
     props = Hdf5Reader(path).stream(entity_path_prefix="/mask").filter(content=["/mask/__hdf5_properties/**"]).to_chunks()
+    found: tuple[int, int] | None = None
     for chunk in props:
         batch: pa.RecordBatch = chunk.to_record_batch()
         if "width" in batch.schema.names and "height" in batch.schema.names:
-            dims: tuple[int, int] = (int(batch.column("width").to_pylist()[0][0]), int(batch.column("height").to_pylist()[0][0]))
-            if dims != size_wh:
-                raise ValueError(f"{path}: HDF5 mask dimensions {dims} disagree with camera {size_wh}")
+            found = (int(batch.column("width").to_pylist()[0][0]), int(batch.column("height").to_pylist()[0][0]))
+    if found is None:
+        raise ValueError(f"{path}: HDF5 mask is missing width/height properties")
+    if found != size_wh:
+        raise ValueError(f"{path}: HDF5 mask dimensions {found} disagree with camera {size_wh}")
 
 
 def png_column(frames: pa.Array, *, size: tuple[int, int], colour: tuple[int, int, int]) -> pa.Array:

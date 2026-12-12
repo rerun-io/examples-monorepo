@@ -1,11 +1,13 @@
 """FORM-HOI (nvidia/form-hoi): download, discovery, layered conversion and blueprints; see ``docs/form-hoi.md``."""
 
 import fcntl
+import hashlib
 import re
 import shutil
 import tarfile
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar
@@ -16,6 +18,7 @@ import rerun as rr
 import rerun.blueprint as rrb
 from huggingface_hub import hf_hub_download
 from serde import serde
+from serde.json import to_json
 
 from dataforge import blueprints, objects, paths, schema, writing
 from dataforge.datasets import form_hoi_layers as fl
@@ -33,10 +36,10 @@ from dataforge.datasets.form_hoi_source import (
     read_episode,
 )
 from dataforge.identity import SequenceIdentity
-from dataforge.records import decode_values
+from dataforge.records import decode, decode_values
 
 DATASET: str = "form-hoi"
-EXTRACTED_MANIFEST: str = ".form_hoi_files"
+EXTRACTED_MANIFEST: str = ".form_hoi_files.json"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
 DRAWN_MODELS: tuple[BodyModel, ...] = ("soma",)
@@ -61,20 +64,92 @@ class ArchiveRow:
             raise ValueError(f"{self.sequence_id}: archive_path {self.archive_path!r} does not match sequence_id")
 
 
-def _owned_episode_files(source: Path) -> tuple[Path, ...]:
+@serde(deny_unknown_fields=True)
+@dataclass(frozen=True, slots=True)
+class EpisodeManifest:
+    files: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        seen: set[str] = set()
+        for rel in self.files:
+            p: Path = Path(rel)
+            if not rel or "\\" in rel or p.is_absolute() or any(part in ("", ".", "..", EXTRACTED_MANIFEST) for part in p.parts):
+                raise ValueError(f"invalid FORM-HOI manifest path {rel!r}")
+            if rel in seen:
+                raise ValueError(f"duplicate FORM-HOI manifest path {rel!r}")
+            seen.add(rel)
+
+
+def _check_confined(source: Path, target: Path) -> None:
+    if source.is_symlink():
+        raise ValueError(f"refusing symlink episode directory {source}")
+    cur: Path = target
+    while cur != source:
+        if cur.is_symlink():
+            raise ValueError(f"refusing symlink inside episode {cur}")
+        cur = cur.parent
+    if not target.resolve().is_relative_to(source.resolve()):
+        raise ValueError(f"episode file {target} escapes {source}")
+
+
+def _read_manifest(source: Path) -> EpisodeManifest | None:
     manifest: Path = source / EXTRACTED_MANIFEST
-    if manifest.is_file():
-        listed: list[Path] = [source / rel for rel in manifest.read_text().splitlines() if rel and (source / rel).is_file()]
-        return tuple(sorted([*listed, manifest]))
-    return tuple(sorted(p for p in episode_files(source) if p.is_file()))
+    if manifest.is_symlink():
+        raise ValueError(f"refusing symlink manifest {manifest}")
+    if not manifest.is_file():
+        return None
+    return decode(EpisodeManifest, manifest.read_text(), source=str(manifest))
+
+
+def _owned_episode_files(source: Path) -> tuple[Path, ...]:
+    if source.is_symlink():
+        raise ValueError(f"refusing symlink episode directory {source}")
+    manifest: Path = source / EXTRACTED_MANIFEST
+    parsed: EpisodeManifest | None = _read_manifest(source)
+    if parsed is not None:
+        files: list[Path] = []
+        for rel in parsed.files:
+            candidate: Path = source / rel
+            if candidate.exists() or candidate.is_symlink():
+                _check_confined(source, candidate)
+                if candidate.is_file():
+                    files.append(candidate)
+        meta: Path = source / "hoi_metadata.yaml"
+        ordered: list[Path] = [*(p for p in files if p == meta), *sorted(p for p in files if p != meta), manifest]
+        return tuple(ordered)
+    legacy: list[Path] = []
+    for candidate in episode_files(source):
+        if candidate.exists() or candidate.is_symlink():
+            _check_confined(source, candidate)
+            if candidate.is_file():
+                legacy.append(candidate)
+    meta = source / "hoi_metadata.yaml"
+    return tuple([*(p for p in legacy if p == meta), *sorted(p for p in legacy if p != meta)])
 
 
 def _episode_complete(episode_dir: Path) -> bool:
-    if not (episode_dir / "hoi_metadata.yaml").is_file():
+    if not episode_dir.is_dir() or episode_dir.is_symlink():
         return False
-    manifest: Path = episode_dir / EXTRACTED_MANIFEST
-    if manifest.is_file():
-        return all((episode_dir / rel).is_file() for rel in manifest.read_text().splitlines() if rel)
+    parsed: EpisodeManifest | None = _read_manifest(episode_dir)
+    if parsed is not None:
+        for rel in parsed.files:
+            candidate: Path = episode_dir / rel
+            if not candidate.exists() or candidate.is_symlink():
+                return False
+            _check_confined(episode_dir, candidate)
+            if not candidate.is_file():
+                return False
+        return True
+    try:
+        required: list[Path] = episode_files(episode_dir, require_depth_mkv=True)
+    except FileNotFoundError:
+        return False
+    for candidate in required:
+        if not candidate.exists() or candidate.is_symlink():
+            return False
+        _check_confined(episode_dir, candidate)
+        if not candidate.is_file():
+            return False
     return True
 
 
@@ -99,11 +174,30 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     layers: tuple[str, ...] = (paths.BASE_LAYER, paths.OBJECT_POSE_LAYER, paths.OBJECT_MESH_LAYER, fl.DEPTH_LAYER, fl.MASKS_LAYER, SOMA_LAYER, MHR_LAYER, fl.FLOOR_LAYER)
     gpu_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER,)
     gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {SOMA_LAYER: {"soma:lod": SOMA_LOD}}
-    gpu_layer_entities: ClassVar[dict[str, tuple[str, ...]]] = {
-        SOMA_LAYER: tuple(f"{schema.body_path(SOMA_LAYER)}/{sub}" for sub in ("mesh", "joints", "params"))
+    gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {
+        SOMA_LAYER: {
+            f"{schema.body_path(SOMA_LAYER)}/mesh": ("Mesh3D:vertex_positions",),
+            f"{schema.body_path(SOMA_LAYER)}/joints": ("Points3D:positions",),
+            f"{schema.body_path(SOMA_LAYER)}/params": ("poses", "transl"),
+        }
+    }
+    gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {
+        SOMA_LAYER: {f"{schema.body_path(SOMA_LAYER)}/mesh": ("Mesh3D:triangle_indices",)}
     }
     gpu_reads_raw: ClassVar[bool] = True
     gpu_step: ClassVar[str] = "dataforge-form-hoi-body"
+
+    def raw_lock(self, key: str) -> AbstractContextManager[None]:
+        @contextmanager
+        def _locked() -> Iterator[None]:
+            root_id: str = hashlib.sha256(str(self.config.root.resolve()).encode()).hexdigest()[:16]
+            lock_dir: Path = Path(tempfile.gettempdir()) / "dataforge-form-hoi-locks" / root_id
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            with (lock_dir / f"{key}.lock").open("w") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                yield
+
+        return _locked()
 
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:
         return ["pixi", "run", "--frozen", "-e", "dataforge-soma-x", self.gpu_step, "--root", str(self.config.root.absolute()), *(("--sequences", *sequences) if sequences else ())]
@@ -126,33 +220,37 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
             raise ValueError(f"{DATASET}: unknown sequence(s) {unknown}; see `dataforge-download --list-remote {DATASET}`")
         root: Path = self.config.root
         root.mkdir(parents=True, exist_ok=True)
-        lock_dir: Path = paths.work_root() / "locks"
-        lock_dir.mkdir(parents=True, exist_ok=True)
         for key in keys:
-            with (lock_dir / f"{DATASET}-{key}.lock").open("w") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            with self.raw_lock(key):
+                for stale in root.glob(f".{key}.partial*"):
+                    shutil.rmtree(stale, ignore_errors=True)
                 target: Path = root / key
                 if _episode_complete(target):
                     continue
-                if target.exists():
-                    owned: set[Path] = set(_owned_episode_files(target))
-                    unowned: list[str] = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file() and p not in owned)
-                    if unowned:
-                        raise FileExistsError(f"{target}: incomplete episode dir holds unowned files {unowned}")
-                    shutil.rmtree(target)
-                shutil.rmtree(root / f".{key}.partial", ignore_errors=True)
+                if target.is_symlink():
+                    raise ValueError(f"refusing symlink episode directory {target}")
                 partial: Path = Path(tempfile.mkdtemp(prefix=f".{key}.partial.", dir=root))
                 tar: Path | None = None
                 try:
                     tar = Path(hf_hub_download(SOURCE_REPO, f"data/{key}.tar", repo_type="dataset", revision=SOURCE_REVISION, local_dir=partial))
                     with tarfile.open(tar) as archive:
-                        if any(not (n == key or n.startswith(f"{key}/")) for n in archive.getnames()):
+                        members: list[str] = archive.getnames()
+                        if any(not (n == key or n.startswith(f"{key}/")) or Path(n).name == EXTRACTED_MANIFEST for n in members):
                             raise ValueError(f"{tar}: members outside {key}/")
                         archive.extractall(partial, filter="data")
                     extracted: Path = partial / key
-                    rels: list[str] = sorted(p.relative_to(extracted).as_posix() for p in extracted.rglob("*") if p.is_file())
-                    (extracted / EXTRACTED_MANIFEST).write_text("\n".join(rels) + "\n")
-                    extracted.rename(target)
+                    rels: tuple[str, ...] = tuple(sorted(p.relative_to(extracted).as_posix() for p in extracted.rglob("*") if p.is_file()))
+                    manifest_json: str = to_json(EpisodeManifest(files=rels))
+                    if not target.exists():
+                        (extracted / EXTRACTED_MANIFEST).write_text(manifest_json)
+                        extracted.rename(target)
+                    else:  # incomplete dir or preserved user files: restore owned files without clobbering extras
+                        for rel in rels:
+                            dest: Path = target / rel
+                            _check_confined(target, dest)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            (extracted / rel).replace(dest)
+                        (target / EXTRACTED_MANIFEST).write_text(manifest_json)
                 finally:
                     if tar is not None:
                         tar.unlink(missing_ok=True)
@@ -187,12 +285,20 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
                 asset=rr.Asset3D(contents=episode.object_mesh_path.read_bytes(), media_type="model/gltf-binary"),
                 confidence=conf, posed=episode.pose_valid, trust_threshold=0.0,
             ),
-            fl.FLOOR_LAYER: lambda rec: fl.write_floor(rec, targets[paths.BASE_LAYER]),
             fl.MASKS_LAYER: lambda rec: require_frames(fl.write_masks_layer(rec, episode), 2 * len(episode.cameras) * episode.count, "mask"),
             fl.DEPTH_LAYER: lambda rec: require_frames(fl.write_depth_layer(rec, episode), len(episode.cameras) * episode.count, "depth"),
             MHR_LAYER: lambda rec: write_mhr_layer(rec, mhr_layer_params(episode), times_ns=episode.times_ns, frame_indices=episode.frame_indices),
         }
-        self.write_layers(identity, targets, pending, writers)
+        non_floor: list[str] = [layer for layer in pending if layer != fl.FLOOR_LAYER]
+        self.write_layers(identity, targets, non_floor, writers)
+        if fl.FLOOR_LAYER in pending:
+            floor_target: Path = targets[fl.FLOOR_LAYER]
+            try:
+                with self.timer.stage(f"write:{fl.FLOOR_LAYER}"), self.layer_recording(identity, fl.FLOOR_LAYER, floor_target, exclusive=True) as rec:
+                    fl.write_floor(rec, targets[paths.BASE_LAYER])
+            except FileExistsError:
+                if (problem := fl.floor_layer_problem(floor_target, recording_id=identity.recording_id)) is not None:
+                    raise RuntimeError(f"{floor_target}: concurrent write left invalid floor ({problem})") from None
         return targets[paths.BASE_LAYER]
 
     def default_blueprint(self) -> rrb.Blueprint:

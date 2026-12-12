@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import rerun as rr
 import torch
-from conftest import FORM_HOI_PROBE, column_rows, read_back, recording_properties
+from conftest import FORM_HOI_PROBE, MemoryNpz, column_rows, read_back, recording_properties, register_synthetic_numpy
 from test_form_hoi_source import make_episode, mhr_params
 
 if TYPE_CHECKING:
@@ -34,8 +34,7 @@ def soma_npz(path: Path, frames: int, **overrides: object) -> Path:
         "scale_params": np.ones((frames, 68), dtype=np.float32),
         "joint_orient": np.zeros((78, 3, 3), dtype=np.float32),
     } | overrides
-    np.savez(path, **values)
-    return path
+    return register_synthetic_numpy(path, MemoryNpz(values))
 
 
 def mhr_pt(path: Path, frames: int, *, keypoint_frames: int | None = None) -> Path:
@@ -146,8 +145,12 @@ def tetra_track(frames: int, model: BodyModel = "soma") -> BodyTrack:
         joints=vertices[:, :2].copy(),
         joint_names=("a", "b"),
         links=((0, 1),),
-        static_params={"shape_params": np.ones(45, dtype=np.float32)},
-        temporal_params={"model_params": np.zeros((frames, 204), dtype=np.float32)},
+        static_params={"identity_coeffs": np.ones(45, dtype=np.float32), "scale_params": np.ones(68, dtype=np.float32)}
+        if model == "soma"
+        else {"shape_params": np.ones(45, dtype=np.float32)},
+        temporal_params={"poses": np.zeros((frames, 231), dtype=np.float32), "transl": np.zeros((frames, 3), dtype=np.float32)}
+        if model == "soma"
+        else {"model_params": np.zeros((frames, 204), dtype=np.float32)},
         encoding="test",
     )
 
@@ -222,7 +225,8 @@ def test_default_mhr_layer_holds_the_parameters_and_no_mesh_or_keypoints(tmp_pat
         columns: list[str] = store.reader(index=schema.TIMELINE).to_arrow_table().column_names
         assert bool([name for name in columns if name.startswith(f"{body}/mesh")]) is geometry, model
         assert bool([name for name in columns if name.startswith(f"{body}/joints")]) is geometry, model
-        assert f"{body}/params:model_params" in columns, model
+        expected_param_cols = (f"{body}/params:poses", f"{body}/params:transl") if model == "soma" else (f"{body}/params:model_params",)
+        assert all(col in columns for col in expected_param_cols), model
 
 
 def test_body_layer_provenance_names_each_models_source_and_frame(tmp_path: Path) -> None:
@@ -363,6 +367,22 @@ def test_soma_params_reject_non_finite_and_mismatched_identity_rows(tmp_path: Pa
     soma_npz(bad_nan, frames=2, poses=nan_poses)
     with pytest.raises(ValueError, match="non-finite"):
         read_soma_params(bad_nan)
+
+
+def test_mhr_mesh_rejects_floating_point_faces(tmp_path: Path) -> None:
+    """Catches P1-11: floating-point faces like [-0.9, 1.9, 2.5] must not silently cast to [0, 1, 2]."""
+    from dataforge.datasets.form_hoi_body import read_mhr_mesh
+
+    path: Path = tmp_path / "mhr_mesh_mv.pt"
+    torch.save(
+        {
+            "pred_vertices": torch.zeros((2, 18439, 3), dtype=torch.float32),
+            "faces": torch.tensor([[-0.9, 1.9, 2.5]] * 36874, dtype=torch.float32),
+        },
+        path,
+    )
+    with pytest.raises(ValueError, match="faces must be integer"):
+        read_mhr_mesh(path)
 
 
 @pytest.mark.integration

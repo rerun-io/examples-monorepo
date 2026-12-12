@@ -237,14 +237,19 @@ def unlink_raw(path: Path, *, root: Path) -> Path:
     return real
 
 
+def prune_raw_parents(path: Path, *, root: Path) -> None:
+    """Remove empty parent directories of ``path`` up to ``root`` without unlinking ``path``."""
+    base: Path = root.resolve()
+    parent: Path = path.parent.resolve()
+    while parent != base and parent.is_relative_to(base) and parent.is_dir() and not any(parent.iterdir()):
+        parent.rmdir()
+        parent = parent.parent
+
+
 def remove_raw(path: Path, *, root: Path) -> None:
     """Delete one raw file below ``root`` and every directory that leaves empty up to ``root``.
 
     Raises:
         ValueError: ``path`` is not below ``root``.
     """
-    base: Path = root.resolve()
-    parent: Path = unlink_raw(path, root=root).parent
-    while parent != base and parent.is_dir() and not any(parent.iterdir()):
-        parent.rmdir()
-        parent = parent.parent
+    prune_raw_parents(unlink_raw(path, root=root), root=root)

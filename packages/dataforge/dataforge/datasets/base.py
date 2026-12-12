@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -286,8 +286,14 @@ class DataforgeDataset(Generic[ConfigT, SourceT], ABC):
     gpu_reads_raw: ClassVar[bool] = False
     gpu_layer_properties: ClassVar[dict[str, dict[str, str]]] = {}
     """Required ``<group>:<name>`` -> value properties proving a GPU layer is of the current layout."""
-    gpu_layer_entities: ClassVar[dict[str, tuple[str, ...]]] = {}
-    """Required temporal entity paths that must be present with full frame coverage in a GPU layer."""
+    gpu_layer_components: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
+    """Required temporal ``entity -> (component, ...)`` that must cover exact frame indices 0..N-1 with video_time."""
+    gpu_layer_static: ClassVar[dict[str, dict[str, tuple[str, ...]]]] = {}
+    """Required static ``entity -> (component, ...)`` (e.g. mesh topology) in a complete GPU layer."""
+
+    def raw_lock(self, key: str) -> AbstractContextManager[None]:
+        """Per-episode lock shared by download and raw cleanup; no-op unless a dataset coordinates them."""
+        return nullcontext()
     gpu_step: ClassVar[str] = "dataforge-soma-x"
 
     def gpu_command(self, sequences: tuple[str, ...] | None) -> list[str]:

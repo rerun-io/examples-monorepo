@@ -58,7 +58,9 @@ class RawCleanup:
     """Deletes each converted sequence's raw files, a file shared by several selected sequences after the last of them."""
 
     def __init__(self, dataset: DataforgeDataset, selected: list[tuple[SequenceIdentity, object]], *, keep: bool) -> None:
-        self.files: dict[str, set[Path]] = {} if keep else {identity.recording_id: set(dataset.raw_files(identity, source)) for identity, source in selected}
+        self.files: dict[str, tuple[Path, ...]] = (
+            {} if keep else {identity.recording_id: tuple(dict.fromkeys(dataset.raw_files(identity, source))) for identity, source in selected}
+        )
         self.users: Counter[Path] = Counter(path for files in self.files.values() for path in files)
         self.root: Path | None = dataset.raw_root if self.users else None
         for path in self.users:  # refused before anything converts
@@ -78,13 +80,15 @@ class RawCleanup:
         return self.remove(record.recording_id)
 
     def remove(self, recording_id: str) -> list[Path]:
-        """Unlink one sequence's raw files, a shared one after its last user; returns the paths unlinked by this call."""
+        """Unlink one sequence's raw files in declared order, a shared one after its last user; returns unlinked paths."""
         if self.root is None:
             return []
         unlinked: list[Path] = []
         for path in self.files[recording_id]:
             self.users[path] -= 1
             if self.users[path] == 0:
+                if path.is_symlink():
+                    raise ValueError(f"refusing to delete symlink raw file {path}")
                 paths.unlink_raw(path, root=self.root)
                 self.deleted += 1
                 self.unlinked.add(path)
@@ -92,11 +96,11 @@ class RawCleanup:
         return unlinked
 
     def prune(self) -> None:
-        """Prune empty parent directories left behind by :meth:`converted`."""
+        """Prune empty parent directories left behind by :meth:`converted` without re-unlinking files."""
         if self.root is None:
             return
         for path in sorted(self.unlinked):
-            paths.remove_raw(path, root=self.root)
+            paths.prune_raw_parents(path, root=self.root)
         self.unlinked.clear()
 
 

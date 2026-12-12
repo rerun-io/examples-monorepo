@@ -37,6 +37,7 @@ def run(
             raise RuntimeError("bad sequence")
         target = paths.rrd_path(tmp_path / "out", layer="base", identity=identity)
         with self.layer_recording(identity, "base", target) as recording:
+            recording.send_property("capture", rr.AnyValues(num_frames=1))
             rr.send_columns("/value", indexes=[rr.TimeColumn("video_time", duration=[0.0])], columns=rr.Scalars.columns(scalars=[0.0]), recording=recording)
         return target
 
@@ -185,7 +186,10 @@ def write_gpu_layer_with_lod(tmp_path: Path, sequence: str, lod: str, *, frames:
 
 
 def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Catches P0-2: a property-only RRD, a wrong recording_id, or truncated temporal rows must not authorize deleting raw."""
+    """Catches P0-2: property-only, wrong recording_id, missing base count, duplicate indices, extra rows, wrong
+    component, or missing static topology must never authorize deleting raw."""
+    import numpy as np
+
     from dataforge.apis.tier import remove_converted_raw
 
     run(tmp_path, monkeypatch, gpu_reads_raw=True)
@@ -200,25 +204,101 @@ def test_a_gpu_layer_must_match_recording_id_and_have_temporal_frames(tmp_path: 
     with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(wrong recording_id"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Base with capture:num_frames=5 rejects a truncated 1-frame GPU layer.
+    # Base missing capture:num_frames must keep the raw.
     base = tmp_path / "out" / "base" / "robocap__s0.rrd"
     with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
         rec.save(base, write_footer=True)
-        rec.send_property("capture", rr.AnyValues(num_frames=5))
+        rr.send_columns("/value", indexes=[rr.TimeColumn("video_time", duration=[0.0])], columns=rr.Scalars.columns(scalars=[0.0]), recording=rec)
     write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=1)
-    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(incomplete frames \(1, expected 5\)\)"):
+    with pytest.raises(SystemExit, match=r"base missing positive capture:num_frames"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Complete 5-frame GPU layer missing a required entity must keep the raw.
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_entities", {"gpu": ("/gpu/values", "/gpu/mesh")})
-    write_gpu_layer_with_lod(tmp_path, "s0", "xlo", frames=5)
-    with pytest.raises(SystemExit, match=r"robocap__s0: gpu \(missing temporal entities \['/gpu/mesh'\]\)"):
+    # Base with capture:num_frames=5 rejects duplicate indices [0,1,2,3,3], extra 6 rows, wrong component, missing static.
+    with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
+        rec.save(base, write_footer=True)
+        rec.send_property("capture", rr.AnyValues(num_frames=5))
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_components", {"gpu": {"/gpu/mesh": ("Mesh3D:vertex_positions",)}})
+    monkeypatch.setattr(RobocapDataset, "gpu_layer_static", {"gpu": {"/gpu/mesh": ("Mesh3D:triangle_indices",)}})
+    target = tmp_path / "out" / "gpu" / "robocap__s0.rrd"
+
+    def write_mesh(frame_ids: list[int], *, with_static: bool = True, wrong_comp: bool = False) -> None:
+        with rr.RecordingStream("test", recording_id="robocap__s0") as rec:
+            rec.save(target, write_footer=True)
+            rec.send_property("gpu", rr.AnyValues(lod="xlo"))
+            if with_static:
+                rr.log("/gpu/mesh", rr.Mesh3D.from_fields(triangle_indices=[[0, 1, 2]]), static=True, recording=rec)
+            idx = [rr.TimeColumn("frame_index", sequence=frame_ids), rr.TimeColumn("video_time", duration=[float(i) for i in frame_ids])]
+            if wrong_comp:
+                rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Scalars.columns(scalars=[0.0] * len(frame_ids)), recording=rec)
+            else:
+                verts = np.zeros((len(frame_ids), 3, 3), dtype=np.float32)
+                rr.send_columns("/gpu/mesh", indexes=idx, columns=rr.Mesh3D.columns(vertex_positions=verts.reshape(-1, 3)).partition([3] * len(frame_ids)), recording=rec)
+
+    write_mesh([0, 1, 2, 3, 3])
+    with pytest.raises(SystemExit, match=r"incomplete frames for /gpu/mesh:Mesh3D:vertex_positions"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4, 5])
+    with pytest.raises(SystemExit, match=r"incomplete frames for /gpu/mesh:Mesh3D:vertex_positions"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], wrong_comp=True)
+    with pytest.raises(SystemExit, match=r"missing temporal component /gpu/mesh:Mesh3D:vertex_positions"):
+        remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
+    write_mesh([0, 1, 2, 3, 4], with_static=False)
+    with pytest.raises(SystemExit, match=r"missing static /gpu/mesh components"):
         remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s0/own.bin", "s1/own.bin", "shared.bin"]
-    # Complete 5-frame GPU layer with required entities deletes the raw.
-    monkeypatch.setattr(RobocapDataset, "gpu_layer_entities", {"gpu": ("/gpu/values",)})
+    # Exact 0..4 frames + static topology deletes the raw.
+    write_mesh([0, 1, 2, 3, 4])
     remove_converted_raw(RobocapConfig(root=tmp_path / "raw").setup(), ["robocap__s0"])
     assert raw_left(tmp_path) == ["s1/own.bin", "shared.bin"]
+
+
+def test_stale_registered_gpu_layer_refuses_silent_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-5: a local versioned GPU rebuild must not silently SKIP-register when catalog holds the older file."""
+    import pyarrow as pa
+
+    from dataforge.apis import tier as tier_api
+    from dataforge.datasets.form_hoi import FormHoiConfig
+
+    monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
+    ep = tmp_path / "raw" / "ep1"
+    ep.mkdir(parents=True)
+    (ep / "hoi_metadata.yaml").write_text("session_id: ep1\n")
+    old_soma = tmp_path / "out" / "soma" / "form-hoi__ep1.rrd"
+    new_soma = tmp_path / "out" / "soma" / "v20991231-000000-000000" / "form-hoi__ep1.rrd"
+    old_soma.parent.mkdir(parents=True, exist_ok=True)
+    new_soma.parent.mkdir(parents=True, exist_ok=True)
+    old_soma.write_bytes(b"old")
+    new_soma.write_bytes(b"new")
+
+    class FakeQuery:
+        def select(self, *cols: str) -> FakeQuery:
+            return self
+
+        def to_arrow_table(self) -> pa.Table:
+            return pa.table(
+                {
+                    "rerun_segment_id": ["form-hoi__ep1"],
+                    "rerun_layer_names": [["soma"]],
+                    "rerun_storage_urls": [[old_soma.as_uri()]],
+                }
+            )
+
+    class FakeEntry:
+        def segment_table(self) -> FakeQuery:
+            return FakeQuery()
+
+    class FakeClient:
+        def __init__(self, url: str) -> None:
+            pass
+
+        def get_dataset(self, name: str) -> FakeEntry:
+            return FakeEntry()
+
+    monkeypatch.setattr(tier_api, "CatalogClient", FakeClient)
+    ds = FormHoiConfig(root=tmp_path / "raw").setup()
+    with pytest.raises(SystemExit, match=r"dataforge-register --replace"):
+        tier_api.check_stale_catalog_gpu_layers(ds, ["form-hoi__ep1"], tier="smoke", catalog_url="rerun+http://127.0.0.1:1")
 
 
 def test_a_gpu_layer_of_an_older_layout_keeps_the_raw(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,6 +441,10 @@ def test_tier_scopes_gpu_and_register_to_converted_tier_selection(tmp_path: Path
 
     picked = replace(FormHoiConfig(root=tmp_path / "raw"), sequences=("ep_ok", "ep_fail"))
     monkeypatch.setattr(tier_api.tiers, "pick", lambda dataset, tier, confirm: (picked, []))
+    from dataforge.datasets.form_hoi import FormHoiDataset
+
+    monkeypatch.setattr(FormHoiDataset, "remote_sequences", lambda self: [])
+    monkeypatch.setattr(tier_api, "check_stale_catalog_gpu_layers", lambda *args, **kwargs: None)
     real_disk_usage = shutil.disk_usage
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: real_disk_usage(path)._replace(free=10**15))
     monkeypatch.setattr(
@@ -396,13 +480,19 @@ def form_hoi_hold(
     usage = namedtuple("usage", "total used free")
     monkeypatch.setenv("DATAFORGE_OUTPUT_ROOT", str(tmp_path / "out"))
     dataset = FormHoiConfig(root=tmp_path / "raw").setup()
+    import json
+
+    from dataforge.datasets.form_hoi import EXTRACTED_MANIFEST
+
     for key in extracted:
         (tmp_path / "raw" / key).mkdir(parents=True, exist_ok=True)
         (tmp_path / "raw" / key / "hoi_metadata.yaml").write_text("session_id: x\n")
+        (tmp_path / "raw" / key / EXTRACTED_MANIFEST).write_text(json.dumps({"files": ["hoi_metadata.yaml"]}))
     for key in extracted if converted is None else converted:
-        base = tmp_path / "out" / "base" / f"form-hoi__{key}.rrd"
-        base.parent.mkdir(parents=True, exist_ok=True)
-        base.write_bytes(b"x")
+        for layer in dataset.layers:
+            target = tmp_path / "out" / layer / f"form-hoi__{key}.rrd"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"x")
     monkeypatch.setattr(tier_api.shutil, "disk_usage", lambda path: usage(0, 0, free_gb * 10**9))
     monkeypatch.setattr(tier_api, "same_device", lambda path, other: output_shares_disk)
     tier_api.hold_raw_for_gpu_step(dataset, [RemoteSequence(key, 300 * 10**9, (key,), "g") for key in ("a", "b")])

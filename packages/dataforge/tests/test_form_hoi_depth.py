@@ -84,6 +84,44 @@ def test_mkv_frames_and_pixels(tmp_path: Path) -> None:
         np.testing.assert_array_equal(got, want)
 
 
+def test_check_sidecar_rejects_int64_min_overflow_and_fractional_timestamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Catches P1-10: INT64_MIN wrapping on * 1_000_000 and fractional floats must be rejected by check_sidecar."""
+    import pyarrow as pa
+    import rerun as rr
+    import rerun.chunk as rrc
+    from test_form_hoi_source import make_episode
+
+    from dataforge.datasets import form_hoi_layers
+    from dataforge.datasets.form_hoi_source import read_episode
+
+    episode = read_episode(make_episode(tmp_path, frames=3))
+
+    class FakeReader:
+        def __init__(self, values: pa.Array) -> None:
+            self._chunk = rrc.Chunk.from_columns("/pts", indexes=[], columns=rr.AnyValues.columns(frame_pts=values))
+
+        def stream(self, **kwargs: object) -> "FakeReader":
+            return self
+
+        def drop(self, **kwargs: object) -> "FakeReader":
+            return self
+
+        def to_chunks(self) -> list[rrc.Chunk]:
+            return [self._chunk]
+
+    # INT64_MIN overflow must be rejected.
+    overflow = pa.array([[-(1 << 63), 33, 67]], type=pa.list_(pa.int64()))
+    monkeypatch.setattr(form_hoi_layers, "Hdf5Reader", lambda path: FakeReader(overflow))
+    with pytest.raises(ValueError, match="bounds"):
+        form_hoi_layers.check_sidecar(episode, episode.cameras[0])
+
+    # Fractional float timestamps must be rejected.
+    frac = pa.array([[0.5, 33.0, 67.0]], type=pa.list_(pa.float64()))
+    monkeypatch.setattr(form_hoi_layers, "Hdf5Reader", lambda path: FakeReader(frac))
+    with pytest.raises(ValueError, match="fractional"):
+        form_hoi_layers.check_sidecar(episode, episode.cameras[0])
+
+
 @pytest.mark.integration
 def test_probe_sidecar_timing() -> None:
     """Bug: the depth timeline assumes i / 30 s while the sidecar stamps say otherwise (dropped or shifted frames)."""

@@ -122,7 +122,13 @@ def read_mhr_params(path: Path) -> MhrParams:
 
 def read_mhr_mesh(path: Path) -> MhrMesh:
     shipped: dict[str, torch.Tensor] = torch.load(path, map_location="cpu", weights_only=True)
-    return decode_values(MhrMesh, {"vertices": shipped["pred_vertices"].numpy(), "faces": shipped["faces"].numpy()}, source=path)
+    verts: ndarray = shipped["pred_vertices"].numpy()
+    faces: ndarray = shipped["faces"].numpy()
+    if not np.issubdtype(faces.dtype, np.integer) or faces.ndim != 2 or faces.shape[1] != 3:
+        raise ValueError(f"{path}: faces must be integer (f, 3), got {faces.dtype} {faces.shape}")
+    if len(faces) == 0 or int(faces.min()) < 0 or (verts.ndim >= 2 and int(faces.max()) >= verts.shape[1]):
+        raise ValueError(f"{path}: face indices out of bounds for vertices {verts.shape}")
+    return decode_values(MhrMesh, {"vertices": verts, "faces": faces}, source=path)
 
 
 def world_from_model(points: Float32[ndarray, "*batch 3"]) -> Float32[ndarray, "*batch 3"]:
