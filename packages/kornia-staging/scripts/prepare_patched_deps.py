@@ -52,6 +52,8 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-poll-on-request.patch',
             # Vulkan 1.1 drivers (Adreno 740) lack the core 1.2 buffer-device-address entry point.
             'patches/cubecl-wgpu-0.11.0-pre.3-vk11-bda-khr.patch',
+            # Persist Vulkan VkPipelineCache + SPIR-V cache across restarts to avoid cold shader compile stalls.
+            'patches/cubecl-wgpu-0.11.0-pre.3-pipeline-cache.patch',
         ),
     ),
 )
