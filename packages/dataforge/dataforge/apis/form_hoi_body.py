@@ -9,7 +9,7 @@ the peak GPU memory.
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -18,7 +18,7 @@ from simplecv.run_record import start_run
 
 from dataforge import paths
 from dataforge.datasets.base import RUN_ENVIRONMENT
-from dataforge.datasets.form_hoi import FormHoiConfig, FormHoiDataset
+from dataforge.datasets.form_hoi import DATASET, FormHoiConfig, FormHoiDataset
 from dataforge.datasets.form_hoi_body import (
     SOMA_LAYER,
     SOMA_LOD,
@@ -37,9 +37,11 @@ from dataforge.timing import SequenceTimer
 class Config:
     """Write the ``soma`` layer of extracted FORM-HOI episodes."""
 
+    root: Path = field(default_factory=lambda: paths.raw_root() / DATASET)
+    """Raw root of the extracted episodes (``FormHoiConfig.root``); ``dataforge-tier`` passes its own."""
     sequences: tuple[str, ...] | None = None
     """Episodes to write, named as every verb names them (a key, a recording id or a part); None writes every extracted
-    episode under the raw root (``FormHoiConfig.root``) into the converted tree (``paths.output_root()``)."""
+    episode under ``root`` into the converted tree (``paths.output_root()``)."""
     force: bool = False
     """Write a new version of a layer that already exists (``paths.write_target``)."""
     soma_lod: SomaLod = SOMA_LOD
@@ -76,7 +78,7 @@ def write_soma(config: Config, dataset: FormHoiDataset, identity: SequenceIdenti
 def main(config: Config) -> None:
     """Write the dataset's GPU layer (``soma``) of every selected episode that lacks it (or a new version with ``force``);
     an existing layer file is never rewritten in place, so a registered file keeps its bytes."""
-    dataset: FormHoiDataset = FormHoiDataset(FormHoiConfig(sequences=config.sequences))
+    dataset: FormHoiDataset = FormHoiDataset(FormHoiConfig(root=config.root, sequences=config.sequences))
     dataset.run = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     episodes: list[tuple[SequenceIdentity, Path]] = dataset.selected()
     assets: Path = soma_x_assets(config.assets)
