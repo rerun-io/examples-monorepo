@@ -42,6 +42,9 @@ pixi run -e dataforge-dev dataforge-download form-hoi --list-remote   # every se
   The tier therefore holds the whole selection's raw until the step has run, not `(ahead + 1) x batch-gb`: it prints
   the listed raw and the free space first, and refuses a selection that does not fit (small is about 310 GB of raw,
   full about 4.5 TB). Open item: a per-batch GPU step, so the raw goes batch by batch again.
+- The step stops at the first episode that fails (as `dataforge-soma-x` does), unlike convert, which goes on: the tier
+  then stops before register, the raw stays, and a rerun skips the episodes whose `soma` layer exists. A step that exits
+  0 without writing an episode's `soma` layer also stops the tier, and that episode's raw stays.
 
 ## Raw inventory
 
