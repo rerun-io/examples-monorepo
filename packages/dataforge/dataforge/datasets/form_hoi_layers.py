@@ -175,7 +175,6 @@ def write_object_mesh(recording: rr.RecordingStream, episode: FormHoiEpisode) ->
 
 def write_floor(recording: rr.RecordingStream, episode: FormHoiEpisode) -> None:
     """The ``floor`` layer: one static semi-transparent quad on the shipped floor plane (``ground_plane.json``, the
-    release's RANSAC fit), centred under the four cameras and reaching 2 m past the farthest (``simplecv`` ``floor_mesh``,
-    shared with mamma)."""
+    release's RANSAC fit), centred under the four cameras and reaching 2 m past the farthest (``simplecv`` ``floor_mesh``)."""
     centres: Float64[ndarray, "n 3"] = np.array([camera.world_T_cam[:3, 3] for camera in episode.cameras])
     rr.log(FLOOR_PATH, floor_mesh(episode.ground_plane.plane, centres), static=True, recording=recording)

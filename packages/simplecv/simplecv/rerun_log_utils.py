@@ -405,6 +405,9 @@ def floor_quad(
 ) -> Float32[ndarray, "4 3"]:
     """Corners of a square floor on ``A x + B y + C z + D = 0``, counter-clockwise about the plane normal (A, B, C).
 
+    TODO(simplecv): merge its twin into this: ``mamma.viz.stream_logger.StreamLogger.setup``'s inline ground quad (z = 0,
+    same square, pinned by ``test_floor_on_z0_is_mammas_square``), once mamma's gate can run beside the change.
+
     Centred under the rig, not at the world origin (a calibration's origin usually sits at one camera): the centroid of
     ``camera_centres`` projected onto the plane. The half size is the largest in-plane offset of a camera from that
     centre, plus ``margin_m``. The square's first axis is the world x axis projected onto the plane (world y when the
