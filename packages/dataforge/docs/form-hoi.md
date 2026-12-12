@@ -101,9 +101,12 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   found"), so PyAV decodes the gray16le frames and a 65,536-entry table maps pixel to code before the shared AV1
   encoder; the HDF5 sidecar and the masks go through `Hdf5Reader`.
 - `masks` (`form_hoi_masks`): the human and object masks, full resolution, lossless.
-- `floor`: one floor, the solid quad on the shipped plane at `/world/gt/floor`. Base files written before
-  2026-12-12 (smoke's older base versions and all of small's base) still hold a `LineStrips3D` grid at
-  `/world/gt/ground_plane`; every layout hides that entity, and the grid goes with each segment's next base version.
+- `floor`: one floor, the solid quad on the shipped plane at `/world/gt/floor`, derived from the base layer (its
+  `/world/gt/ground_plane:plane` and camera transforms), not from the raw: convert writes it after base, and
+  `pixi run -e dataforge --frozen python tools/apps/form_hoi_floor.py [--dataset.sequences ...] [--force]` writes it for
+  converted segments whose raw is gone (`DATAFORGE_OUTPUT_ROOT` = the tier's tree; register the new files with
+  `dataforge-register --replace`). The quad faces the cameras whatever the sign of the shipped plane. The grid stays in
+  every base written before 2026-12-12 (smoke's older base versions and all of small's base); the layouts hide it.
 - `object_pose`, `object_mesh`: the object at `/world/gt/objects/<object_id>`.
 - `mhr` (`dataforge-convert`, CPU): `/world/gt/body/mhr/params`, the release's MHR parameters only (`mhr_params_mv.pt`:
   identity once, then per frame `model_params`, `global_rot`, `body_pose`, `hand_pose`, `scale`, `cam_t`), as shipped.
@@ -131,9 +134,9 @@ at most 2 s per view. The depth videos have 10-frame GOPs.
   `diag(1, -1, -1)` of the model frame (and cm to m for MHR), nothing else. SOMA and MHR surfaces agree to a median of 3-6 mm.
 - Blueprints: default = the world framed from above the front camera with the SOMA body, the object, the floor and the
   frusta; below it a tab row of the four colour views: `Colour + SOMA`, `Colour + masks` and `Depth` (2D). MHR is
-  logged as parameters only, so no view draws it. Named: `soma only` and `depth cloud` (the four depth clouds in 3D, the
-  eye inside the room). The default leaves the clouds out: four clouds cost 2.3x the frame time (17.6 against 41 fps
-  on the 5090). The table card shows the world with the SOMA body beside the front view.
+  logged as parameters only, so no view draws it. Named: `depth cloud` (the four depth clouds in 3D, the eye inside the
+  room). The default draws the front camera's cloud only: four clouds cost 2.3x the frame time (17.6 against 41 fps on
+  the 5090). The table card shows the world with the SOMA body beside the front view.
 
 Measured depth agreement (`reports/W1-DEPTH-CHECKS.md` of the port):
 
@@ -202,8 +205,9 @@ Not applicable.
 Smoke on pablo-dl-server (RTX 5090), December 2026: base 2.4 s and 7.2 s per segment (5.4 s and 35.7 s of capture),
 depth + masks 57 s for both, body step (`soma`, xlo) about 2 s for the 1,071-frame segment (peak GPU 519 MB). The
 parameters-only `mhr` layer: 1.5 MB, written in 0.04 s for the 1,071 frames (the mesh layout took 20 s and 1.3 GB RSS).
-`final_per_raw` = 0.32 was measured with the mesh layout (1.716 GB of tars -> 0.555 GB of layers; mhr was half of it);
-with this layout the two body layers of the 1,071-frame segment are 11.5 MB instead of 300 MB.
+`final_per_raw` = 0.12, measured on the small tier with this layout (312.4 GB of tars -> 36.4 GB of layers; smoke:
+0.14). The earlier mesh layout measured 0.32 (1.716 GB of tars -> 0.555 GB of layers; mhr was half of it); with this
+layout the two body layers of the 1,071-frame segment are 11.5 MB instead of 300 MB.
 
 ## Known gaps
 

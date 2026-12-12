@@ -39,9 +39,9 @@ MANIFEST: str = "manifest/archives.parquet"
 COLOUR_WH: tuple[int, int] = (1536, 1152)
 """Colour grid of every view (the release crops the rectified 1920x1200 images to it); depth is half of it."""
 BODY_MODELS: tuple[BodyModel, ...] = ("soma", "mhr")
+"""The two body layers, each at ``schema.body_path(model)``."""
 DRAWN_MODELS: tuple[BodyModel, ...] = ("soma",)
 """The body models the layouts draw: SOMA (xlo mesh and keypoints); the ``mhr`` layer holds parameters only."""
-"""The two body layers, each at ``schema.body_path(model)``."""
 MODEL_NAMES: dict[BodyModel, str] = {"soma": "SOMA", "mhr": "MHR"}
 """Tab names of the body models."""
 SCENE_EYE: rrb.EyeControls3D = blueprints.eye_controls_from_pose((0.0, -2.2, -0.3), (0.0, 0.6, 3.2), (0.0, -1.0, 0.0))
@@ -187,8 +187,9 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
         return segment_layout(DRAWN_MODELS, cloud_rigs=FRONT_CLOUD)
 
     def extra_blueprints(self) -> list[tuple[str, rrb.Blueprint]]:
-        """SOMA alone, and the depth clouds in 3D (left out of the default: four clouds cost 2.3x the frame time)."""
-        return [("soma only", segment_layout(("soma",))), ("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(VIEWS)))))]
+        """The four depth clouds in 3D, seen from inside the room. The default draws the front camera's cloud only: four
+        cost 2.3x the frame time."""
+        return [("depth cloud", segment_layout(DRAWN_MODELS, cloud_rigs=tuple(range(len(VIEWS))), eye=CLOUD_EYE))]
 
     def table_blueprint(self) -> rrb.Blueprint:
         """The capture volume with the SOMA body beside the front view. The pane has no visual bounds: the preview plays a
@@ -250,15 +251,15 @@ NO_GRID: rrb.archetypes.LineGrid3D = rrb.archetypes.LineGrid3D(visible=False)
 """The 3D views draw the ``floor`` layer's solid quad, so neither the viewer's own grid nor the base layer's is shown."""
 
 
-def segment_layout(models: tuple[BodyModel, ...], *, cloud_rigs: tuple[int, ...] = ()) -> rrb.Blueprint:
-    """The world (frusta, floor, object, ``models`` and the depth clouds of ``cloud_rigs``) above a tab row: the colour
+def segment_layout(models: tuple[BodyModel, ...], *, cloud_rigs: tuple[int, ...] = (), eye: rrb.EyeControls3D = SCENE_EYE) -> rrb.Blueprint:
+    """The world (frusta, floor, object, ``models`` and the depth clouds of ``cloud_rigs``, seen from ``eye``) above a tab row: the colour
     views with each model, with all of ``models``, with the masks (no bodies), and the depth views. The row gets half the
     height: four 4:3 views side by side need it."""
     world: rrb.Spatial3DView = rrb.Spatial3DView(
         name="World (front camera frame)",
         origin="/world",
         contents=world_contents(models, cloud_rigs=cloud_rigs),
-        eye_controls=CLOUD_EYE if len(cloud_rigs) == len(VIEWS) else SCENE_EYE,
+        eye_controls=eye,
         line_grid=NO_GRID,
     )
 

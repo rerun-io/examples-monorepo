@@ -180,3 +180,16 @@ def test_the_floor_layer_is_one_of_the_dataset_layers() -> None:
     from dataforge.datasets.form_hoi_layers import FLOOR_LAYER
 
     assert FLOOR_LAYER in FormHoiDataset.layers
+
+
+def test_the_eye_is_chosen_by_the_layout_not_by_the_cloud_count() -> None:
+    """Catches the eye picked by ``len(cloud_rigs) == 4``: a layout with three clouds got the eye above the ceiling,
+    which sees only the ceiling's points; the depth-cloud layout must pass the in-room eye itself."""
+    from dataforge.datasets.form_hoi import CLOUD_EYE, DRAWN_MODELS, SCENE_EYE, FormHoiConfig, segment_layout
+
+    def eye(blueprint: object) -> object:
+        return spatial3d_views(blueprint)[0].properties["EyeControls3D"]  # pyrefly: ignore[missing-attribute]
+
+    assert eye(segment_layout(DRAWN_MODELS, cloud_rigs=(0, 1, 2))) is SCENE_EYE
+    assert eye(segment_layout(DRAWN_MODELS, cloud_rigs=(0, 1, 2), eye=CLOUD_EYE)) is CLOUD_EYE
+    assert eye(dict(FormHoiConfig().setup().extra_blueprints())["depth cloud"]) is CLOUD_EYE
