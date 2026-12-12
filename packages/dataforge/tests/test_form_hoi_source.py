@@ -198,7 +198,7 @@ def downloading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: dict[s
     root: Path = tmp_path / "raw"
     root.mkdir(exist_ok=True)
     monkeypatch.setattr(form_hoi, "hf_hub_download", lambda *args, **kwargs: str(tar))
-    monkeypatch.setattr(form_hoi.FormHoiDataset, "manifest", lambda self: [RemoteSequence(KEY, 1, (KEY,), "group")])
+    monkeypatch.setattr(form_hoi.FormHoiDataset, "remote_sequences", lambda self: [RemoteSequence(KEY, 1, (KEY,), "group")])
     form_hoi.FormHoiConfig(root=root, sequences=(KEY,)).setup().download()
     return root
 

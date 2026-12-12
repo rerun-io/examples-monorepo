@@ -83,24 +83,21 @@ class FormHoiDataset(DataforgeDataset[FormHoiConfig, Path]):
     body_layers: ClassVar[tuple[str, ...]] = (SOMA_LAYER, MHR_LAYER)
     """Written by ``dataforge-form-hoi-body`` (its own GPU environment), not by ``convert``; listed so register finds them."""
 
-    def manifest(self) -> list[RemoteSequence]:
-        """The release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``)."""
+    def remote_sequences(self) -> list[RemoteSequence]:
+        """Every sequence of the release manifest at the pinned revision (272 KB, fetched once into ``root/manifest``), one
+        tar each, grouped by object + task (``sequence_group``)."""
         path: Path = Path(hf_hub_download(SOURCE_REPO, MANIFEST, repo_type="dataset", revision=SOURCE_REVISION, local_dir=self.config.root))
         table = pq.read_table(path, columns=["sequence_id", "archive_path", "archive_size"]).to_pylist()
         return [
             RemoteSequence(row["sequence_id"], int(row["archive_size"]), (row["sequence_id"],), sequence_group(row["sequence_id"])) for row in table
         ]
 
-    def remote_sequences(self) -> list[RemoteSequence]:
-        """Every sequence of the release, one tar each, grouped by object + task (``sequence_group``)."""
-        return self.manifest()
-
     def download(self) -> None:
         """Fetch each selected sequence's tar, extract it beside the others and delete the tar.
 
         Each tar extracts into ``.<key>.partial/`` and moves to ``<key>/`` only when complete, so an interrupted
         extraction is redone on the next run instead of being skipped as a half episode."""
-        listed: dict[str, RemoteSequence] = {row.key: row for row in self.manifest()}
+        listed: dict[str, RemoteSequence] = {row.key: row for row in self.remote_sequences()}
         keys: list[str] = list(self.config.sequences) if self.config.sequences is not None else list(listed)
         unknown: list[str] = [key for key in keys if key not in listed]
         if unknown:
