@@ -8,7 +8,7 @@ Facts and their evidence: ``docs/form-hoi.md``.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 import yaml
@@ -250,16 +250,9 @@ def read_cameras(path: Path) -> tuple[FormHoiCamera, ...]:
     """The four released views of an ``edex`` file, identified by the file's own camera list, never by position.
 
     Raises:
-        ValueError: The file is not the two-element edex list, a view is missing, or camera 0 is not the world frame.
+        ValueError: The file is not the two-element edex JSON list, a view is missing, or camera 0 is not the world frame.
     """
-    try:
-        document: Any = yaml.safe_load(path.read_text())  # JSON is YAML; safe_load keeps one parser for both records
-    except yaml.YAMLError as error:
-        raise ValueError(f"{path}: {error}") from error
-    if not isinstance(document, list) or len(document) != 2:
-        raise ValueError(f"{path}: edex is a list of [rig, sequence]")
-    rig: EdexRig = decode_values(EdexRig, document[0], source=path)
-    order: EdexSequence = decode_values(EdexSequence, document[1], source=path)
+    rig, order = decode(tuple[EdexRig, EdexSequence], path.read_text(), source=str(path))
     names: list[str] = order.camera_names
     if len(names) != len(rig.cameras):
         raise ValueError(f"{path}: {len(rig.cameras)} cameras but {len(names)} names")
@@ -389,8 +382,8 @@ def read_episode(root: Path) -> FormHoiEpisode:
     if metadata.session_id != root.name:
         raise ValueError(f"{root}: session_id {metadata.session_id!r} is not the directory name")
     cameras: tuple[FormHoiCamera, ...] = read_cameras(root / "edex")
-    poses: Float64[ndarray, "n 4 4"] = np.load(root / "poses.npy", allow_pickle=False)
-    valid: Bool[ndarray, "n"] = np.load(root / "pose_valid_mask.npy", allow_pickle=False)
+    poses: ndarray = np.load(root / "poses.npy", allow_pickle=False)  # typed by the episode record, after the shape check
+    valid: ndarray = np.load(root / "pose_valid_mask.npy", allow_pickle=False)
     if poses.shape != (metadata.frame_count, 4, 4) or valid.shape != (metadata.frame_count,):
         raise ValueError(f"{root}: poses {poses.shape} / pose_valid_mask {valid.shape} disagree with frame_count={metadata.frame_count}")
     segments: list[FailureSegment] = decode(
