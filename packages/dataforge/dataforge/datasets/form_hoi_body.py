@@ -1,0 +1,308 @@
+"""FORM-HOI's two human-pose releases as the ``soma`` and ``mhr`` layers: posed mesh, joints and parameters per frame.
+
+FORM-HOI ships every frame's body twice: SOMA parameters (``soma_params.npz``, SOMA on MHR's identity) and MHR parameters
+(``mhr_params_mv.pt``, SAM 3D Body's field names). Each becomes its own layer under ``schema.body_path(<model>)``:
+
+- ``mesh``: the posed surface in the world frame of the calibration. The triangle list and albedo are static; each row
+  holds the vertices, or a ``Clear`` where ``pose_valid_mask.npy`` marks the pose invalid (``meshes.log_mesh_frames``).
+- ``joints``: the model's joints (SOMA's 77, MHR's 70 SAM 3D Body keypoints) with an ``AnnotationContext`` on the body
+  root that links them.
+- ``params``: what generates the mesh, as the source ships it: the identity statically, the per-frame pose parameters on
+  the timeline, the model, assets revision, level of detail and the frame convention as static values.
+
+Both models pose in a Y-up model frame; the world of the calibration is the OpenCV frame of edex camera 0 (identity
+transform), so ``world = diag(1, -1, -1) @ model`` (``WORLD_R_MODEL``). MHR's TorchScript works in centimetres. With that
+change the MHR forward reproduces the release's own posed mesh (``mhr_mesh_mv.pt``) to 0.002 mm.
+
+Colours come from posekit, one family per model so both read apart in one view: SOMA's mesh is posekit's orange
+fallback-body albedo with soma_x's green joints and white links; MHR's mesh is posekit's blue fused-body albedo with its
+cyan MHR keypoints (``posekit.body_mv_rerun``).
+
+Pure Rerun and numpy: the forwards need torch and SOMA-X and live in ``dataforge.form_hoi_forward``.
+"""
+
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Literal, TypeAlias
+
+import numpy as np
+import pyarrow as pa
+import rerun as rr
+import torch
+from jaxtyping import Bool, Float32, Int64, UInt32
+from numpy import ndarray
+from serde import serde
+
+from dataforge import meshes, schema
+from dataforge.logging_toolkit import frame_index_column, time_column
+from dataforge.records import decode_values
+from dataforge.soma_x import SOMA_X_REPO_ID, SOMA_X_REVISION, fixed_rows
+
+BodyModel: TypeAlias = Literal["soma", "mhr"]
+SomaLod: TypeAlias = Literal["mid", "low", "xlo"]
+MhrLod: TypeAlias = Literal["lod1", "lod6"]
+
+SOMA_LAYER: str = "soma"
+"""Layer of the SOMA body."""
+MHR_LAYER: str = "mhr"
+"""Layer of the MHR body."""
+SOMA_LOD: SomaLod = "low"
+"""SOMA's default level of detail (4,505 vertices, 54 KB per frame). ``mid`` (18,056) matches MHR's lod1 density, but the
+two layers together then pass ~300 MB on a 25 s episode (orchestrator rule, 2026-12-11)."""
+MHR_LOD: MhrLod = "lod1"
+"""MHR's default level of detail (18,439 vertices, 221 KB per frame); SOMA-X ships only lod1 and lod6 (595 vertices)."""
+WORLD_R_MODEL: Float32[ndarray, "3 3"] = np.diag(np.array([1.0, -1.0, -1.0], dtype=np.float32))
+"""Rotation from both models' Y-up output frame to the calibration's world (OpenCV, y down, z forward)."""
+MHR_UNITS_PER_M: float = 100.0
+"""MHR's TorchScript poses in centimetres."""
+FRAME_CONVENTION: str = "world = diag(1,-1,-1) @ model output (Y-up model frame to the OpenCV frame of edex camera 0); MHR output / 100 (cm)"
+"""How the logged vertices and joints relate to the model output; a static params value."""
+MESH_ALPHA: float = 0.6
+"""Mesh opacity: the video and the joints show through, and the other model's mesh stays visible."""
+MESH_ALBEDO: dict[BodyModel, tuple[float, float, float, float]] = {"soma": (0.8, 0.4, 0.2, MESH_ALPHA), "mhr": (0.2, 0.6, 1.0, MESH_ALPHA)}
+"""posekit's fallback-body orange (SOMA) and fused-body blue (MHR) (``posekit.body_mv_rerun``)."""
+JOINT_COLOR: dict[BodyModel, tuple[int, int, int]] = {"soma": (0, 255, 0), "mhr": (0, 255, 255)}
+"""soma_x's green joints (SOMA) and posekit's cyan MHR keypoints."""
+LINK_COLOR: tuple[int, int, int] = (255, 255, 255)
+"""Skeleton links: white, as in soma_x."""
+JOINT_RADIUS_M: float = 0.01
+"""Joint radius."""
+JOINT_CLASS: int = 0
+"""Annotation class of the joints inside each body's own context."""
+MESH_ROWS: int = 32
+"""Mesh rows per chunk: 32 lod1 rows are ~7 MB, so the viewer streams a segment in small pieces."""
+SOMA_POSE_ENCODING: str = "axis-angle (rotvec), joint-local rotations of SOMA's 77 public joints without Root (absolute_pose=False), one row per joint"
+"""How the SOMA pose rows are encoded."""
+MHR_PARAM_ENCODING: str = (
+    "MHR TorchScript model_parameters: 136 pose (root translation in decimetres in the first 3) + 68 scale, Y-up model frame; "
+    "global_rot / body_pose / hand_pose / scale / cam_t are SAM 3D Body's fields as shipped"
+)
+"""How the MHR parameter rows are encoded."""
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class SomaParams:
+    """``soma_params.npz``: SOMA on MHR's identity, one row per frame."""
+
+    poses: Float32[ndarray, "t 77 3"]
+    """Joint-local axis-angle rotations of SOMA's public joints without ``Root`` (``SOMA_POSE_ENCODING``)."""
+    transl: Float32[ndarray, "t 3"]
+    """Hips translation, metres, model frame."""
+    identity_coeffs: Float32[ndarray, "45"]
+    """MHR identity coefficients; the release repeats them on every row."""
+    scale_params: Float32[ndarray, "68"]
+    """MHR body-part scales; the release repeats them on every row."""
+    joint_names: tuple[str, ...]
+    """Names of the 77 joints of ``poses``."""
+
+    def __post_init__(self) -> None:
+        if len(self.poses) != len(self.transl):
+            raise ValueError(f"{len(self.poses)} pose rows for {len(self.transl)} translations")
+        if len(self.joint_names) != self.poses.shape[1]:
+            raise ValueError(f"{len(self.joint_names)} joint names for {self.poses.shape[1]} joints")
+
+
+@serde
+@dataclass(frozen=True, slots=True)
+class MhrParams:
+    """``mhr_params_mv.pt``: MHR (SAM 3D Body's output fields), one row per frame, the multi-view fit."""
+
+    shape_params: Float32[ndarray, "45"]
+    """MHR identity coefficients; the release repeats them on every row."""
+    model_params: Float32[ndarray, "t 204"]
+    """``mhr_model_params``: the full TorchScript input (``MHR_PARAM_ENCODING``)."""
+    keypoints: Float32[ndarray, "t 70 3"]
+    """``pred_keypoints_3d``: SAM 3D Body's 70 MHR keypoints (``posekit.skeletons.MHR_70``), world metres."""
+    global_rot: Float32[ndarray, "t 3"]
+    """Root rotation, XYZ Euler, radians."""
+    body_pose: Float32[ndarray, "t 133"]
+    """MHR body pose parameters."""
+    hand_pose: Float32[ndarray, "t 108"]
+    """MHR hand pose PCA coefficients, left 54 then right 54."""
+    scale: Float32[ndarray, "t 28"]
+    """MHR scale PCA coefficients."""
+    cam_t: Float32[ndarray, "t 3"]
+    """``pred_cam_t``, metres."""
+
+    def __post_init__(self) -> None:
+        rows: set[int] = {len(getattr(self, field.name)) for field in fields(self) if field.name != "shape_params"}
+        if len(rows) != 1:
+            raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
+
+
+def constant_row(values: Float32[ndarray, "t c"], name: str, source: Path) -> Float32[ndarray, "c"]:
+    """The one row of a per-frame array the release repeats on every frame; a varying one is refused, not averaged."""
+    if not np.array_equal(values, np.broadcast_to(values[0], values.shape)):
+        raise ValueError(f"{source}: {name} varies over frames; the layers expect one identity per episode")
+    return values[0]
+
+
+def read_soma_params(path: Path) -> SomaParams:
+    """Decode ``soma_params.npz``; refuse a layout other than the one the forward expects (MHR identity, rotvec, metres)."""
+    with np.load(path, allow_pickle=False) as npz:
+        layout: dict[str, str] = {
+            name: str(npz[name]) for name in ("identity_model_type", "rotation_repr", "unit", "absolute_pose", "keep_root")
+        }
+        expected: dict[str, str] = {"identity_model_type": "mhr", "rotation_repr": "rotvec", "unit": "meters", "absolute_pose": "False", "keep_root": "False"}
+        if layout != expected:
+            raise ValueError(f"{path}: layout {layout}, expected {expected}")
+        values: dict[str, object] = {
+            "poses": npz["poses"],
+            "transl": npz["transl"],
+            "identity_coeffs": constant_row(npz["identity_coeffs"], "identity_coeffs", path),
+            "scale_params": constant_row(npz["scale_params"], "scale_params", path),
+            "joint_names": tuple(str(name) for name in npz["joint_names"]),
+        }
+    return decode_values(SomaParams, values, source=path)
+
+
+def read_mhr_params(path: Path) -> MhrParams:
+    """Decode ``mhr_params_mv.pt`` (a dict of CPU tensors; ``weights_only`` loads no code)."""
+    shipped: dict[str, torch.Tensor] = torch.load(path, map_location="cpu", weights_only=True)
+    arrays: dict[str, ndarray] = {name: tensor.numpy() for name, tensor in shipped.items()}
+    values: dict[str, object] = {
+        "shape_params": constant_row(arrays["shape_params"], "shape_params", path),
+        "model_params": arrays["mhr_model_params"],
+        "keypoints": arrays["pred_keypoints_3d"],
+        "global_rot": arrays["global_rot"],
+        "body_pose": arrays["body_pose_params"],
+        "hand_pose": arrays["hand_pose_params"],
+        "scale": arrays["scale_params"],
+        "cam_t": arrays["pred_cam_t"],
+    }
+    return decode_values(MhrParams, values, source=path)
+
+
+def world_from_model(points: Float32[ndarray, "*batch 3"], units_per_m: float) -> Float32[ndarray, "*batch 3"]:
+    """Model-frame points (Y-up, ``units_per_m`` units) in the calibration's world, metres."""
+    return (points @ WORLD_R_MODEL.T / np.float32(units_per_m)).astype(np.float32)
+
+
+@dataclass(frozen=True, slots=True)
+class BodyTrack:
+    """One model's posed body over every frame of a segment, in the world, plus the parameters that generated it."""
+
+    model: BodyModel
+    """Which release."""
+    lod: str
+    """Level of detail of ``vertices``."""
+    faces: UInt32[ndarray, "f 3"]
+    """Triangles of the logged mesh."""
+    vertices: Float32[ndarray, "t v 3"]
+    """Posed vertices of every frame, world metres."""
+    joints: Float32[ndarray, "t j 3"]
+    """Joints of every frame, world metres."""
+    joint_names: tuple[str, ...]
+    """Name of each joint."""
+    links: tuple[tuple[int, int], ...]
+    """(parent, child) joint pairs drawn as the skeleton."""
+    static_params: dict[str, Float32[ndarray, "c"]]
+    """The identity, once per segment, by source field name."""
+    temporal_params: dict[str, Float32[ndarray, "t c"]]
+    """Per-frame parameters, by source field name, flattened per row."""
+    encoding: str
+    """How ``temporal_params`` are encoded."""
+
+    def __post_init__(self) -> None:
+        if len(self.joint_names) != self.joints.shape[1]:
+            raise ValueError(f"{len(self.joint_names)} joint names for {self.joints.shape[1]} joints")
+        rows: set[int] = {len(self.vertices), len(self.joints), *(len(values) for values in self.temporal_params.values())}
+        if len(rows) != 1:
+            raise ValueError(f"per-frame arrays disagree on the frame count: {sorted(rows)}")
+        if int(self.faces.max()) >= self.vertices.shape[1]:
+            raise ValueError(f"faces index vertex {int(self.faces.max())} of {self.vertices.shape[1]}")
+
+
+def mesh_path(model: BodyModel) -> str:
+    """The posed mesh."""
+    return f"{schema.body_path(model)}/mesh"
+
+
+def joints_path(model: BodyModel) -> str:
+    """The joints; the annotation context sits on ``schema.body_path(model)``."""
+    return f"{schema.body_path(model)}/joints"
+
+
+def params_path(model: BodyModel) -> str:
+    """The parameters that generate the mesh, as shipped."""
+    return f"{schema.body_path(model)}/params"
+
+
+def log_body(
+    recording: rr.RecordingStream, track: BodyTrack, *, times_ns: Int64[ndarray, "t"], frame_indices: Int64[ndarray, "t"], valid: Bool[ndarray, "t"]
+) -> None:
+    """One body layer's entities: the static parts, then mesh, joint and parameter columns (no per-frame ``rr.log``)."""
+    if not len(times_ns) == len(frame_indices) == len(valid) == len(track.vertices):
+        raise ValueError(f"{len(times_ns)} times, {len(frame_indices)} frame indices, {len(valid)} flags for {len(track.vertices)} rows")
+    model: BodyModel = track.model
+    meshes.log_mesh_topology(recording, mesh_path(model), topology=track.faces, albedo_factor=MESH_ALBEDO[model])
+    rr.log(
+        schema.body_path(model),
+        rr.AnnotationContext(
+            [
+                rr.ClassDescription(
+                    info=rr.AnnotationInfo(id=JOINT_CLASS, label=f"{model.upper()} joints", color=LINK_COLOR),
+                    keypoint_annotations=[rr.AnnotationInfo(id=index, label=name) for index, name in enumerate(track.joint_names)],
+                    keypoint_connections=list(track.links),
+                )
+            ]
+        ),
+        static=True,
+        recording=recording,
+    )
+    rr.log(
+        joints_path(model),
+        rr.Points3D.from_fields(
+            class_ids=JOINT_CLASS,
+            keypoint_ids=np.arange(len(track.joint_names), dtype=np.uint16),
+            colors=[JOINT_COLOR[model]],
+            radii=JOINT_RADIUS_M,
+            show_labels=False,  # 70+ labels would cover the body
+        ),
+        static=True,
+        recording=recording,
+    )
+    rr.log(
+        params_path(model),
+        rr.AnyValues(
+            model=model,
+            lod=track.lod,
+            assets_repo=SOMA_X_REPO_ID,
+            assets_revision=SOMA_X_REVISION,
+            frame_convention=FRAME_CONVENTION,
+            encoding=track.encoding,
+            joint_names=pa.array(track.joint_names),
+            **{name: fixed_rows(values[None]) for name, values in track.static_params.items()},
+        ),
+        static=True,
+        recording=recording,
+    )
+    trusted: list[bool] = valid.tolist()
+    before: Int64[ndarray, "t"] = np.cumsum(valid) - valid  # valid rows ahead of each row
+    kept: Float32[ndarray, "k v 3"] = track.vertices[valid]
+    for start in range(0, len(trusted), MESH_ROWS):
+        rows: list[bool] = trusted[start : start + MESH_ROWS]
+        first: int = int(before[start])
+        meshes.log_mesh_frames(
+            recording,
+            mesh_path(model),
+            times_ns=times_ns[start : start + MESH_ROWS],
+            frame_indices=frame_indices[start : start + MESH_ROWS],
+            vertices=kept[first : first + sum(rows)],
+            trusted=rows,
+        )
+    indexes: list[rr.TimeColumn] = [time_column(times_ns), frame_index_column(frame_indices)]
+    joint_count: int = len(track.joint_names)
+    rr.send_columns(
+        joints_path(model),
+        indexes=indexes,
+        columns=rr.Points3D.columns(positions=track.joints[valid].reshape(-1, 3)).partition([joint_count if ok else 0 for ok in trusted]),
+        recording=recording,
+    )
+    rr.send_columns(
+        params_path(model),
+        indexes=indexes,
+        columns=rr.AnyValues.columns(**{name: fixed_rows(values) for name, values in track.temporal_params.items()}),
+        recording=recording,
+    )
