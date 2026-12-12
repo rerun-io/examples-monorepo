@@ -1,9 +1,9 @@
 # FORM-HOI
 
-![FORM-HOI: the four camera frustums, the floor and the SOMA and MHR bodies in 3D, and the four colour views with both bodies over the person](media/datasets/form-hoi.webp)
+![FORM-HOI: the floor quad, the front camera depth cloud and the SOMA body in 3D, and the four colour views with SOMA over the person](media/datasets/form-hoi.webp)
 
-*`form-hoi__2026-04-07_13-27-49_big_fish_hook_rotate_01` at 3 s: the world with the four frustums, the floor grid,
-both body models (SOMA orange, MHR blue) and the hook (top); the four colour views with SOMA over the person (bottom).*
+*`form-hoi__2026-03-31_14-27-09_wet_floor_sign_walk_around_04` at 15.5 s: the world with the floor quad, the front camera's
+depth cloud, the frustums and the SOMA body (top); the four colour views with SOMA over the person (bottom).*
 
 ## Source
 
