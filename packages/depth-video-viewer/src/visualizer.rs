@@ -92,23 +92,18 @@ pub fn register_fallbacks(registrator: &mut ViewSystemRegistrator<'_>) {
     });
     // The full code range of the stream's bit depth, or `[depth_min, depth_max]` for range-mapped codes.
     registrator.register_fallback_provider(Field::DepthRange.component(), |ctx| {
-        if let Some(mapping) = ctx
-            .store_ctx()
+        let code_range = |bits: u8| ValueRange::from([0.0, f64::from((1_u32 << bits) - 1)]);
+        ctx.store_ctx()
             .memoizer_read::<DecoderCache, _>(|cache| {
-                cache.mapping_range(ctx.target_entity_path, ctx.query.timeline()?)
+                let key = (ctx.target_entity_path.hash(), ctx.query.timeline()?);
+                let stream = cache.streams.get(&key)?;
+                if let Some((_, mapping, _)) = &stream.metres {
+                    return Some(ValueRange::from([mapping.depth_min, mapping.depth_max]));
+                }
+                Some(code_range(stream.decoder.last()?.bit_depth))
             })
             .flatten()
-        {
-            return ValueRange::from([mapping.depth_min, mapping.depth_max]);
-        }
-        let bit_depth = ctx
-            .store_ctx()
-            .memoizer_read::<DecoderCache, _>(|cache| {
-                cache.bit_depth(ctx.target_entity_path, ctx.query.timeline()?)
-            })
-            .flatten()
-            .unwrap_or(DEFAULT_BIT_DEPTH);
-        ValueRange::from([0.0, f64::from((1_u32 << bit_depth) - 1)])
+            .unwrap_or_else(|| code_range(DEFAULT_BIT_DEPTH))
     });
     // No reference: the colormap.
     registrator.register_fallback_provider(Field::ColorReference.component(), |_| {
@@ -813,22 +808,6 @@ struct CachedStream {
 }
 
 impl DecoderCache {
-    /// The bit depth of the frame last decoded for `entity` on `timeline`.
-    fn bit_depth(&self, entity: &EntityPath, timeline: TimelineName) -> Option<u8> {
-        self.streams
-            .get(&(entity.hash(), timeline))
-            .and_then(|stream| stream.decoder.last())
-            .map(|frame| frame.bit_depth)
-    }
-
-    /// The mapping range of the frame last decoded for `entity` on `timeline`, when range-mapped codes are active.
-    fn mapping_range(&self, entity: &EntityPath, timeline: TimelineName) -> Option<DepthMapping> {
-        self.streams
-            .get(&(entity.hash(), timeline))
-            .and_then(|stream| stream.metres.as_ref())
-            .map(|(_, mapping, _)| *mapping)
-    }
-
     /// The frame `entity_path` shows at `time`, with range-mapped codes also in metres. Only the rows from the keyframe to
     /// `time` are read (and their chunks requested); clears never reach the decoder, which keeps its reference state
     /// across them.

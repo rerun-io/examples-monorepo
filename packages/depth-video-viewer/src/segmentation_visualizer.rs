@@ -116,7 +116,7 @@ fn execute(
     let output = VisualizerExecutionOutput::default();
     let mut spatial = SpatialViewVisualizerData::default();
     let transforms = systems.get::<TransformTreeContext>(&output)?;
-    let offsets = systems.get::<EntityDepthOffsets>(&output)?;
+    let mask_base = mask_base_offset(systems.get::<EntityDepthOffsets>(&output)?);
     let latest = query.latest_at_query();
     let annotations = re_view::AnnotationMapCache::for_query(ctx.viewer_ctx, &latest);
     let fields = mask.descriptors();
@@ -212,7 +212,7 @@ fn execute(
                 texture_filter_magnification: TextureFilterMag::Nearest,
                 texture_filter_minification: TextureFilterMin::Nearest,
                 multiplicative_tint: re_renderer::Rgba::from_white_alpha(opacity.0.clamp(0.0, 1.0)),
-                depth_offset: mask_offset(offsets, order),
+                depth_offset: mask_base.saturating_add(order.0.0.round() as i16),
                 outline_mask: query.highlights.entity_outline_mask(path.hash()).overall,
             },
         };
@@ -236,9 +236,9 @@ fn execute(
         .with_visualizer_data(spatial))
 }
 
-fn mask_offset(offsets: &EntityDepthOffsets, order: DrawOrder) -> re_renderer::DepthOffset {
+fn mask_base_offset(offsets: &EntityDepthOffsets) -> re_renderer::DepthOffset {
     // Rerun's private ranking excludes extensions. Anchor zero above the image layers.
-    let top_image = offsets
+    offsets
         .per_entity_and_visualizer
         .iter()
         .filter(|((id, _), _)| {
@@ -255,8 +255,7 @@ fn mask_offset(offsets: &EntityDepthOffsets, order: DrawOrder) -> re_renderer::D
         })
         .map(|(_, &offset)| offset)
         .max()
-        .map_or(0, |offset| offset.saturating_add(1));
-    top_image.saturating_add(order.0.0.round() as i16)
+        .map_or(0, |offset| offset.saturating_add(1))
 }
 
 type SampleKey = (TimeInt, RowId);
@@ -281,7 +280,6 @@ fn video_samples(
 }
 
 struct VideoState {
-    codec: VideoCodec,
     decoder: StreamDecoder<SampleKey>,
     keyframes: Vec<TimeInt>,
     used: bool,
@@ -313,7 +311,6 @@ impl VideoState {
         .collect();
         keyframes.sort_unstable();
         Ok(Self {
-            codec,
             decoder,
             keyframes,
             used: true,
@@ -417,7 +414,7 @@ impl MaskCache {
                 let state = match self.streams.entry((path.hash(), query.timeline)) {
                     std::collections::btree_map::Entry::Occupied(entry) => {
                         let state = entry.into_mut();
-                        if state.codec != codec {
+                        if state.decoder.codec() != codec {
                             *state = VideoState::new(db, path, query.timeline, codec)?;
                         }
                         state

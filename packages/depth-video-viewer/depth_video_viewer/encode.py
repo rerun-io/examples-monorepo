@@ -134,7 +134,7 @@ def encode_av1(codes: UInt16[ndarray, "n h w"], gop: int = 10, *, threads: int =
            "-r", "30", "-i", "pipe:0", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-threads", str(threads),
            *quality, "-g", str(gop), "-keyint_min", str(gop), "-color_range", "pc", "-f", "ivf", "pipe:1"]  # fmt: skip
     # stderr stays on the console: with `-loglevel error` it holds the only diagnostic of a failed encode.
-    ivf = subprocess.run(cmd, input=codes.astype("<u2").tobytes(), stdout=subprocess.PIPE, check=True).stdout
+    ivf = subprocess.run(cmd, input=codes.astype("<u2", copy=False).tobytes(), stdout=subprocess.PIPE, check=True).stdout
     samples = split_ivf(ivf)
     if len(samples) != n:
         raise RuntimeError(f"libaom returned {len(samples)} temporal units for {n} frames")

@@ -5,9 +5,7 @@
 //!
 //! rav1d decodes 10-bit streams in every build; stock `re_video` then right-shifts the samples to 8 bits
 //! (`decode/av1.rs:295-297`, TODO #7594). Here the Y plane is copied as is, so every 10-bit code comes back exact.
-//! Decoding is synchronous: a seek decodes from the nearest keyframe, and playing forward continues from the last
-//! decoded sample. The canonical web viewer runs the same decoder in wasm32 (one thread, no asm), so depth codes are
-//! exact there too.
+//! The canonical web viewer runs the same AV1 decoder in wasm32 (one thread, no asm).
 
 use re_rav1d::dav1d;
 use re_viewer::external::re_sdk_types::encodings::Blob;
@@ -283,8 +281,8 @@ pub fn latest_at<T: Ord + Copy, R, D>(samples: &[Sample<(T, R), D>], time: T) ->
 /// The longest run of samples a seek may decode before it gives up looking for a keyframe.
 pub const MAX_GOP: usize = 1000;
 
-/// A decoder that shows any sample of one stream: it remembers the last decoded sample, so playing
-/// forward decodes one sample per frame, and a seek decodes from the keyframe at or before the target.
+/// Both codecs cache the last frame. AV1 can continue from it during playback.
+/// H.265 starts a new `FFmpeg` process at the nearest keyframe at or before each new target.
 pub struct StreamDecoder<K> {
     av1: Option<LumaDecoder>,
     last: Option<(K, Arc<LumaFrame>)>,
