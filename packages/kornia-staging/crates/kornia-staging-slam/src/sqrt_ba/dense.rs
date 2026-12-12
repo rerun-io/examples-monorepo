@@ -281,7 +281,7 @@ impl<S: Scalar> DenseHbWorkspace<S> {
                                 base + len0 + len1 + len2,
                             ];
                             for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
-                                let partials = contract_rows_4(&scratch.rows, stride, slot, lo);
+                                let partials = contract_rows_k::<4, S>(&scratch.rows, stride, slot, lo);
                                 let end = (live + 1 - lo).min(LANES);
                                 for k in 0..4 {
                                     let sk = slot + k;
@@ -432,78 +432,47 @@ impl<S: Scalar> DenseHbWorkspace<S> {
     }
 }
 
-/// Contract four consecutive slots against the same 8-lane row slice in one pass
-/// (4x fewer L1 loads of `rows`, bit-exact row fold order).
+/// Contract `K` consecutive slots against the same 8-lane row slice in one pass.
 #[inline]
-fn contract_rows_4<S: Scalar>(
+fn contract_rows_k<const K: usize, S: Scalar>(
     rows: &[S],
     stride: usize,
     slot: usize,
     lo: usize,
-) -> [[S; LANES]; 4] {
+) -> [[S; LANES]; K] {
     #[cfg(target_arch = "aarch64")]
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: TypeId check guarantees S == f32; chunks_exact(stride), slot + 4 <= stride, and lo + 8 <= stride hold.
+        // SAFETY: TypeId guarantees S == f32; chunks_exact(stride), slot + K <= stride, and lo + 8 <= stride hold.
         unsafe {
             use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-            let rows_f32 =
-                std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
-            let mut a00 = vdupq_n_f32(0.0);
-            let mut a01 = vdupq_n_f32(0.0);
-            let mut a10 = vdupq_n_f32(0.0);
-            let mut a11 = vdupq_n_f32(0.0);
-            let mut a20 = vdupq_n_f32(0.0);
-            let mut a21 = vdupq_n_f32(0.0);
-            let mut a30 = vdupq_n_f32(0.0);
-            let mut a31 = vdupq_n_f32(0.0);
+            let rows_f32 = std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
+            let mut acc = [[vdupq_n_f32(0.0); 2]; K];
             for row in rows_f32.chunks_exact(stride) {
-                let f0 = vdupq_n_f32(*row.get_unchecked(slot));
-                let f1 = vdupq_n_f32(*row.get_unchecked(slot + 1));
-                let f2 = vdupq_n_f32(*row.get_unchecked(slot + 2));
-                let f3 = vdupq_n_f32(*row.get_unchecked(slot + 3));
                 let ptr = row.as_ptr().add(lo);
-                let v0 = vld1q_f32(ptr);
-                let v1 = vld1q_f32(ptr.add(4));
-                a00 = vaddq_f32(a00, vmulq_f32(f0, v0));
-                a01 = vaddq_f32(a01, vmulq_f32(f0, v1));
-                a10 = vaddq_f32(a10, vmulq_f32(f1, v0));
-                a11 = vaddq_f32(a11, vmulq_f32(f1, v1));
-                a20 = vaddq_f32(a20, vmulq_f32(f2, v0));
-                a21 = vaddq_f32(a21, vmulq_f32(f2, v1));
-                a30 = vaddq_f32(a30, vmulq_f32(f3, v0));
-                a31 = vaddq_f32(a31, vmulq_f32(f3, v1));
+                let (v0, v1) = (vld1q_f32(ptr), vld1q_f32(ptr.add(4)));
+                for (k, a) in acc.iter_mut().enumerate() {
+                    let fk = vdupq_n_f32(*row.get_unchecked(slot + k));
+                    a[0] = vaddq_f32(a[0], vmulq_f32(fk, v0));
+                    a[1] = vaddq_f32(a[1], vmulq_f32(fk, v1));
+                }
             }
-            let mut out = [[0.0f32; LANES]; 4];
-            vst1q_f32(out[0].as_mut_ptr(), a00);
-            vst1q_f32(out[0].as_mut_ptr().add(4), a01);
-            vst1q_f32(out[1].as_mut_ptr(), a10);
-            vst1q_f32(out[1].as_mut_ptr().add(4), a11);
-            vst1q_f32(out[2].as_mut_ptr(), a20);
-            vst1q_f32(out[2].as_mut_ptr().add(4), a21);
-            vst1q_f32(out[3].as_mut_ptr(), a30);
-            vst1q_f32(out[3].as_mut_ptr().add(4), a31);
+            let mut out = [[0.0f32; LANES]; K];
+            for (o, a) in out.iter_mut().zip(&acc) {
+                vst1q_f32(o.as_mut_ptr(), a[0]);
+                vst1q_f32(o.as_mut_ptr().add(4), a[1]);
+            }
             return std::mem::transmute_copy(&out);
         }
     }
-    let mut partial = [[S::zero(); LANES]; 4];
+    let mut partial = [[S::zero(); LANES]; K];
     for row in rows.chunks_exact(stride) {
-        let f0 = row[slot];
-        let f1 = row[slot + 1];
-        let f2 = row[slot + 2];
-        let f3 = row[slot + 3];
         let vals = &row[lo..lo + LANES];
-        for (sum, &value) in partial[0].iter_mut().zip(vals) {
-            *sum += f0 * value;
-        }
-        for (sum, &value) in partial[1].iter_mut().zip(vals) {
-            *sum += f1 * value;
-        }
-        for (sum, &value) in partial[2].iter_mut().zip(vals) {
-            *sum += f2 * value;
-        }
-        for (sum, &value) in partial[3].iter_mut().zip(vals) {
-            *sum += f3 * value;
+        for (k, dst) in partial.iter_mut().enumerate() {
+            let fk = row[slot + k];
+            for (sum, &value) in dst.iter_mut().zip(vals) {
+                *sum += fk * value;
+            }
         }
     }
     partial
@@ -512,36 +481,7 @@ fn contract_rows_4<S: Scalar>(
 /// Each lane folds rows in input order, starting from positive zero.
 #[inline]
 fn contract_rows<S: Scalar>(rows: &[S], stride: usize, slot: usize, lo: usize) -> [S; LANES] {
-    #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
-    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
-        // SAFETY: TypeId check guarantees S == f32; chunks_exact(stride) and lo + 8 <= stride hold.
-        unsafe {
-            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-            let rows_f32 =
-                std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
-            let mut acc0 = vdupq_n_f32(0.0);
-            let mut acc1 = vdupq_n_f32(0.0);
-            for row in rows_f32.chunks_exact(stride) {
-                let factor = vdupq_n_f32(*row.get_unchecked(slot));
-                let ptr = row.as_ptr().add(lo);
-                acc0 = vaddq_f32(acc0, vmulq_f32(factor, vld1q_f32(ptr)));
-                acc1 = vaddq_f32(acc1, vmulq_f32(factor, vld1q_f32(ptr.add(4))));
-            }
-            let mut out = [0.0f32; LANES];
-            vst1q_f32(out.as_mut_ptr(), acc0);
-            vst1q_f32(out.as_mut_ptr().add(4), acc1);
-            return std::mem::transmute_copy(&out);
-        }
-    }
-    let mut partial = [S::zero(); LANES];
-    for row in rows.chunks_exact(stride) {
-        let factor = row[slot];
-        for (sum, &value) in partial.iter_mut().zip(&row[lo..lo + LANES]) {
-            *sum += factor * value;
-        }
-    }
-    partial
+    contract_rows_k::<1, S>(rows, stride, slot, lo)[0]
 }
 
 #[cfg(test)]

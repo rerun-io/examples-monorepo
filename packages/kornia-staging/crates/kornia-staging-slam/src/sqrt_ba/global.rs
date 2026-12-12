@@ -562,8 +562,7 @@ impl<S: Scalar> Block<S> {
     }
 }
 
-/// `dst[i] += sum_{j=0..6} cols[j * m + i] * xk[j]` with 6-column fused NEON FMA on aarch64 for f32,
-/// keeping `dst` in a single NEON register across all 6 columns of one pose (6x fewer `dst` loads/stores).
+/// `dst[i] += sum_{j=0..6} cols[j * m + i] * xk[j]` (6-column fused NEON on aarch64 for f32).
 #[inline]
 fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
     debug_assert_eq!(dst.len(), m);
@@ -575,53 +574,25 @@ fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
         // SAFETY: TypeId guarantees S == f32 and debug_asserts/caller guarantee slice lengths.
         unsafe {
             use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-            let xp = xk.as_ptr().cast::<f32>();
-            let (x0, x1, x2, x3, x4, x5) = (
-                *xp,
-                *xp.add(1),
-                *xp.add(2),
-                *xp.add(3),
-                *xp.add(4),
-                *xp.add(5),
-            );
-            if x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 && x4 == 0.0 && x5 == 0.0 {
+            let xs: [f32; 6] = *(xk.as_ptr().cast::<[f32; 6]>());
+            if xs == [0.0; 6] {
                 return;
             }
-            let d = dst.as_mut_ptr().cast::<f32>();
-            let c0 = cols.as_ptr().cast::<f32>();
-            let c1 = c0.add(m);
-            let c2 = c0.add(2 * m);
-            let c3 = c0.add(3 * m);
-            let c4 = c0.add(4 * m);
-            let c5 = c0.add(5 * m);
-            let (vx0, vx1, vx2, vx3, vx4, vx5) = (
-                vdupq_n_f32(x0),
-                vdupq_n_f32(x1),
-                vdupq_n_f32(x2),
-                vdupq_n_f32(x3),
-                vdupq_n_f32(x4),
-                vdupq_n_f32(x5),
-            );
-            let chunks = m / 4;
-            for k in 0..chunks {
+            let (d, c) = (dst.as_mut_ptr().cast::<f32>(), cols.as_ptr().cast::<f32>());
+            let vx = xs.map(|x| vdupq_n_f32(x));
+            for k in 0..(m / 4) {
                 let off = k * 4;
                 let mut vt = vld1q_f32(d.add(off));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c0.add(off)), vx0));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c1.add(off)), vx1));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c2.add(off)), vx2));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c3.add(off)), vx3));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c4.add(off)), vx4));
-                vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c5.add(off)), vx5));
+                for (j, &vxj) in vx.iter().enumerate() {
+                    vt = vaddq_f32(vt, vmulq_f32(vld1q_f32(c.add(j * m + off)), vxj));
+                }
                 vst1q_f32(d.add(off), vt);
             }
-            for i in (chunks * 4)..m {
+            for i in ((m / 4) * 4)..m {
                 let mut v = *d.add(i);
-                v += *c0.add(i) * x0;
-                v += *c1.add(i) * x1;
-                v += *c2.add(i) * x2;
-                v += *c3.add(i) * x3;
-                v += *c4.add(i) * x4;
-                v += *c5.add(i) * x5;
+                for (j, &xj) in xs.iter().enumerate() {
+                    v += *c.add(j * m + i) * xj;
+                }
                 *d.add(i) = v;
             }
             return;
@@ -629,16 +600,14 @@ fn axpy6_slice<S: Scalar>(dst: &mut [S], cols: &[S], xk: &[S], m: usize) {
     }
     for (j, &xc) in xk.iter().enumerate() {
         if xc != S::zero() {
-            let col = &cols[j * m..(j + 1) * m];
-            for (tr, v) in dst.iter_mut().zip(col) {
-                *tr += *v * xc;
+            for (tr, &v) in dst.iter_mut().zip(&cols[j * m..(j + 1) * m]) {
+                *tr += v * xc;
             }
         }
     }
 }
 
-/// Six column dot products `out[j] = dot(cols[j * m .. (j+1) * m], t)` over eight fixed lanes
-/// using non-FMA NEON `vaddq(vmulq)` on aarch64 for f32 (loads `t` once across all 6 columns).
+/// Six column dot products `out[j] = dot(cols[j * m .. (j+1) * m], t)` over eight fixed lanes.
 #[inline]
 fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
     debug_assert_eq!(cols.len(), 6 * m);
@@ -650,61 +619,24 @@ fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
         // SAFETY: TypeId guarantees S == f32 and lengths match; preserves exact 8-lane pairwise sum order.
         unsafe {
             use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
-            let tp = t.as_ptr().cast::<f32>();
-            let c0 = cols.as_ptr().cast::<f32>();
-            let c1 = c0.add(m);
-            let c2 = c0.add(2 * m);
-            let c3 = c0.add(3 * m);
-            let c4 = c0.add(4 * m);
-            let c5 = c0.add(5 * m);
-            let z = vdupq_n_f32(0.0);
-            let (mut a00, mut a01) = (z, z);
-            let (mut a10, mut a11) = (z, z);
-            let (mut a20, mut a21) = (z, z);
-            let (mut a30, mut a31) = (z, z);
-            let (mut a40, mut a41) = (z, z);
-            let (mut a50, mut a51) = (z, z);
-            let chunks = m / 8;
-            for k in 0..chunks {
+            let (tp, c) = (t.as_ptr().cast::<f32>(), cols.as_ptr().cast::<f32>());
+            let mut acc = [[vdupq_n_f32(0.0); 2]; 6];
+            for k in 0..(m / 8) {
                 let off = k * 8;
-                let vt0 = vld1q_f32(tp.add(off));
-                let vt1 = vld1q_f32(tp.add(off + 4));
-                a00 = vaddq_f32(a00, vmulq_f32(vld1q_f32(c0.add(off)), vt0));
-                a01 = vaddq_f32(a01, vmulq_f32(vld1q_f32(c0.add(off + 4)), vt1));
-                a10 = vaddq_f32(a10, vmulq_f32(vld1q_f32(c1.add(off)), vt0));
-                a11 = vaddq_f32(a11, vmulq_f32(vld1q_f32(c1.add(off + 4)), vt1));
-                a20 = vaddq_f32(a20, vmulq_f32(vld1q_f32(c2.add(off)), vt0));
-                a21 = vaddq_f32(a21, vmulq_f32(vld1q_f32(c2.add(off + 4)), vt1));
-                a30 = vaddq_f32(a30, vmulq_f32(vld1q_f32(c3.add(off)), vt0));
-                a31 = vaddq_f32(a31, vmulq_f32(vld1q_f32(c3.add(off + 4)), vt1));
-                a40 = vaddq_f32(a40, vmulq_f32(vld1q_f32(c4.add(off)), vt0));
-                a41 = vaddq_f32(a41, vmulq_f32(vld1q_f32(c4.add(off + 4)), vt1));
-                a50 = vaddq_f32(a50, vmulq_f32(vld1q_f32(c5.add(off)), vt0));
-                a51 = vaddq_f32(a51, vmulq_f32(vld1q_f32(c5.add(off + 4)), vt1));
+                let (vt0, vt1) = (vld1q_f32(tp.add(off)), vld1q_f32(tp.add(off + 4)));
+                for (j, a) in acc.iter_mut().enumerate() {
+                    let cj = c.add(j * m + off);
+                    a[0] = vaddq_f32(a[0], vmulq_f32(vld1q_f32(cj), vt0));
+                    a[1] = vaddq_f32(a[1], vmulq_f32(vld1q_f32(cj.add(4)), vt1));
+                }
             }
-            let reduce = |lo, hi| {
+            for (j, (dst, a)) in out.iter_mut().zip(&acc).enumerate() {
                 let mut pair = [0.0f32; 4];
-                vst1q_f32(pair.as_mut_ptr(), vaddq_f32(lo, hi));
-                (pair[0] + pair[1]) + (pair[2] + pair[3])
-            };
-            let mut sums = [
-                reduce(a00, a01),
-                reduce(a10, a11),
-                reduce(a20, a21),
-                reduce(a30, a31),
-                reduce(a40, a41),
-                reduce(a50, a51),
-            ];
-            for i in (chunks * 8)..m {
-                let tv = *tp.add(i);
-                sums[0] += *c0.add(i) * tv;
-                sums[1] += *c1.add(i) * tv;
-                sums[2] += *c2.add(i) * tv;
-                sums[3] += *c3.add(i) * tv;
-                sums[4] += *c4.add(i) * tv;
-                sums[5] += *c5.add(i) * tv;
-            }
-            for (dst, &s) in out.iter_mut().zip(&sums) {
+                vst1q_f32(pair.as_mut_ptr(), vaddq_f32(a[0], a[1]));
+                let mut s = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+                for i in ((m / 8) * 8)..m {
+                    s += *c.add(j * m + i) * *tp.add(i);
+                }
                 *dst = std::mem::transmute_copy::<f32, S>(&s);
             }
             return;
@@ -712,8 +644,7 @@ fn dot6_lanes<S: Scalar>(cols: &[S], t: &[S], out: &mut [S], m: usize) {
     }
     let (b8, b_tail) = t.as_chunks::<8>();
     for (j, dst) in out.iter_mut().enumerate() {
-        let a = &cols[j * m..(j + 1) * m];
-        let (a8, a_tail) = a.as_chunks::<8>();
+        let (a8, a_tail) = cols[j * m..(j + 1) * m].as_chunks::<8>();
         let mut acc = [S::zero(); 8];
         for (ca, cb) in a8.iter().zip(b8) {
             for i in 0..8 {
