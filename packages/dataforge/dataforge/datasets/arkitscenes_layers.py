@@ -20,6 +20,7 @@ from PIL import Image
 from simplecv.depth_video import encode_depth_av1, log_depth_video
 from simplecv.rerun_custom_types import CameraDistortion as RerunCameraDistortion
 from simplecv.rig import CameraKind
+from simplecv.segmentation_media import encode_segmentation_png, log_encoded_segmentation_images
 
 from dataforge import paths, schema, writing
 from dataforge.clocks import nearest_framesets
@@ -79,11 +80,11 @@ video is most of the bytes and rarely changes, so rewrites of the base's metadat
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres: a room-scale capture."""
 CONFIDENCE: str = f"/{contract.CONFIDENCE}"
-"""The ARKit confidence maps (a SegmentationImage; the layouts drop its plane from the 3D views)."""
+"""The ARKit confidence maps (an EncodedSegmentationImage; the layouts drop its plane from the 3D views)."""
 DECODE_THREADS: int = 8
 """PNG-decoding threads for depth and confidence."""
 CONFIDENCE_CHUNK_FRAMES: int = 1000
-"""Confidence images per ``send_columns`` call (49 KB each)."""
+"""Confidence images per ``send_columns`` call (49 KB each before encoding)."""
 CLOCK_SOURCE: str = "ARKit uptime: MOV PTS + per-camera offset recovered from mebx timestamps; video_time 0 = first instant both cameras have a frame"
 """``property:capture:clock_source``."""
 SOURCE_REVISION: str = "ARKitScenes v1 raw (docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1)"
@@ -396,7 +397,7 @@ def kept_after_epoch(paths: list[Path], epoch: float) -> tuple[list[Path], Float
 
 def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     """The ARKit depth camera ``cam_02``: its calibration, the depth maps as a 10-bit AV1 ``DepthVideoStream`` and the
-    confidence maps as a ``SegmentationImage``.
+    confidence maps as an ``EncodedSegmentationImage`` (lossless indexed PNG).
 
     Depth is codes at ``DEPTH_METER`` (6 mm), clamped at the last code; the 3D cloud takes its colour from the wide video.
     ``frame_index`` is the nearest wide video frame.
@@ -446,15 +447,11 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
         for start in range(0, len(confidence_paths), CONFIDENCE_CHUNK_FRAMES):
             rows: slice = slice(start, start + CONFIDENCE_CHUNK_FRAMES)
             labels: list[UInt8[ndarray, "h w"]] = list(pool.map(read_confidence, [(path, capture.quarter_turns) for path in confidence_paths[rows]]))
-            # Raw buffers carry no shape: without an explicit ImageFormat column the viewer cannot interpret the pixels.
-            formats: list[rr.components.ImageFormat] = [
-                rr.components.ImageFormat(width=label.shape[1], height=label.shape[0], channel_datatype=rr.encodings.ChannelDatatype.U8) for label in labels
-            ]
-            rr.send_columns(
+            log_encoded_segmentation_images(
+                recording,
                 CONFIDENCE,
+                [encode_segmentation_png(label) for label in labels],
                 indexes=[time_column(confidence_ns[rows]), frame_index_column(nearest_framesets(wide_ns, confidence_ns[rows]))],
-                columns=rr.SegmentationImage.columns(buffer=[label.tobytes() for label in labels], format=formats),
-                recording=recording,
             )
 
 
