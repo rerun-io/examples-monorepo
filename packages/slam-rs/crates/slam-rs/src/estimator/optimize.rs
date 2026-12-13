@@ -68,8 +68,20 @@ impl<S: Scalar> Default for OptimizeScratch<S> {
 /// The two hard-coded convergence constants, which are **not**
 /// config fields.
 pub(super) const FUNCTION_TOLERANCE: f64 = 1e-6;
-/// See [`FUNCTION_TOLERANCE`].
+/// Step infinity-norm convergence threshold for `f64` solves.
 pub(super) const STEP_TOLERANCE: f64 = 1e-4;
+/// Step infinity-norm convergence threshold for `f32` solves (~1 mm / 0.06 deg),
+/// sitting cleanly above `f32` QR/Cholesky noise while matching full accuracy.
+pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
+
+#[inline]
+pub(super) fn step_tolerance<S: Scalar>() -> S {
+    if std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
+        S::from_literal(STEP_TOLERANCE_F32)
+    } else {
+        S::from_literal(STEP_TOLERANCE)
+    }
+}
 
 /// `H.diagonal().segment<POSE_SIZE>(idx).array() = 1e20`, the value
 /// `vio_fix_long_term_keyframes` pins a long-term keyframe's rows with.

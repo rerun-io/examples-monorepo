@@ -124,7 +124,7 @@ impl<S: Scalar> LmDamping<S> {
 /// Both use the same fixed cost and infinity-norm tolerances.
 fn lm_converged<S: Scalar>(f_diff: S, step_norminf: S) -> bool {
     (f_diff > S::zero() && f_diff < S::from_literal(optimize::FUNCTION_TOLERANCE))
-        || step_norminf < S::from_literal(optimize::STEP_TOLERANCE)
+        || step_norminf < optimize::step_tolerance::<S>()
 }
 
 /// `SqrtKeypointVioEstimator<Scalar>`.

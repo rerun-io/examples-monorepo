@@ -18,7 +18,7 @@ use kornia_staging_sensors::imu::CombinedImuSample;
 use kornia_staging_sensors::imu::IntegratedImuMeasurement;
 use nalgebra::{DMatrix, DVector, Matrix2x6, Matrix4, Matrix6, Vector2, Vector6};
 
-use super::optimize::{LmIteration, LmTermination, STEP_TOLERANCE, SolveOutcome, damped_solve};
+use super::optimize::{LmIteration, LmTermination, SolveOutcome, damped_solve, step_tolerance};
 use super::{EstimatorError, SqrtKeypointVio, StageTimings, lm_converged};
 use crate::ba_base::BundleAdjustmentBase;
 #[cfg(test)]
@@ -306,7 +306,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // convergence on acceptance, neither an accepted nor a rejected trial will ever
             // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
             let skip_hessian: bool = it == max_iterations
-                || step_norminf < S::from_literal(STEP_TOLERANCE);
+                || step_norminf < step_tolerance::<S>();
             let (error_after, imu_after): (S, S) = linearize_state(
                 ba,
                 meas,
