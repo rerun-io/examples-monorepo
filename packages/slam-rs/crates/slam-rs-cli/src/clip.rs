@@ -276,7 +276,11 @@ pub(super) fn write_clip(input: &ReplayInput, dir: &Path) -> Result<(), String> 
         let [gx, gy, gz] = row.gyro;
         let [ax, ay, az] = row.accel;
         // `{:?}` keeps every bit of an f64, so the clip replays as the catalog does.
-        let _ = writeln!(imu, "{},{gx:?},{gy:?},{gz:?},{ax:?},{ay:?},{az:?}", row.t_ns);
+        let _ = writeln!(
+            imu,
+            "{},{gx:?},{gy:?},{gz:?},{ax:?},{ay:?},{az:?}",
+            row.t_ns
+        );
     }
     write("imu.csv", imu.as_bytes())?;
     write("frames.u8", pixels)?;
