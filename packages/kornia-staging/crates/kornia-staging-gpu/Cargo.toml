@@ -29,11 +29,11 @@ thiserror.workspace = true
 log.workspace = true
 wgpu = { workspace = true, optional = true }
 
-# Select MSL on Apple and SPIR-V elsewhere from the same kernel source.
+# Select MSL on Apple (macOS and iOS) and SPIR-V elsewhere from the same kernel source.
 # The WGSL fallback lacks u8/u16 storage and is rejected by the storage probe.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(target_vendor = "apple")'.dependencies]
 cubecl-wgpu = { workspace = true, optional = true, features = ["msl"] }
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
 cubecl-wgpu = { workspace = true, optional = true, features = ["spirv"] }
 
 [dev-dependencies]

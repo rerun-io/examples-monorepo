@@ -11,16 +11,90 @@ use std::sync::atomic::Ordering;
 
 static PROGRESS: Progress = Progress::new();
 
+/// The GPU runtime reports why a probe or a device failed through `log`; an iOS app has no logger, so these lines
+/// go to stderr (the devicectl console). `SLAM_IOS_LOG=info|debug` widens it.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("SLAMIOS log {} {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: StderrLogger = StderrLogger;
+
+fn init_logger() {
+    if log::set_logger(&LOGGER).is_ok() {
+        let level = match std::env::var("SLAM_IOS_LOG").as_deref() {
+            Ok("debug") => log::LevelFilter::Debug,
+            Ok("info") => log::LevelFilter::Info,
+            _ => log::LevelFilter::Warn,
+        };
+        log::set_max_level(level);
+    }
+}
+
 /// The adapter the frontend runs on, for the summary: `cpu`, or the wgpu adapter's name and backend.
 pub fn adapter_name(backend: slam_rs::Backend) -> String {
     match backend {
         slam_rs::Backend::Cpu => "cpu".to_owned(),
-        slam_rs::Backend::Gpu => "gpu".to_owned(),
+        slam_rs::Backend::Gpu => gpu_adapter_name(),
+    }
+}
+
+/// The high-performance adapter of the primary backends: the one CubeCL's default device picks on a single-GPU
+/// device (Metal on Apple).
+#[cfg(feature = "gpu-wgpu")]
+fn gpu_adapter_name() -> String {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let request = instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    });
+    match pollster_block_on(request) {
+        Ok(adapter) => {
+            let info = adapter.get_info();
+            format!("{} ({:?})", info.name, info.backend)
+        }
+        Err(error) => format!("gpu (no adapter: {error})"),
+    }
+}
+
+#[cfg(not(feature = "gpu-wgpu"))]
+fn gpu_adapter_name() -> String {
+    "gpu".to_owned()
+}
+
+/// A minimal executor for wgpu's adapter request, which resolves without a runtime on native backends.
+#[cfg(feature = "gpu-wgpu")]
+fn pollster_block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let mut future = std::pin::pin!(future);
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+            return value;
+        }
+        std::thread::yield_now();
     }
 }
 
 /// Run one replay; `{"ok": <summary>}` or `{"error": "<reason>"}` as JSON. Free with [`slam_ios_free`].
 pub fn run_json(request_json: &str) -> String {
+    init_logger();
     let outcome = serde_json::from_str::<ReplayRequest>(request_json)
         .map_err(|error| format!("request: {error}"))
         .and_then(|request| {

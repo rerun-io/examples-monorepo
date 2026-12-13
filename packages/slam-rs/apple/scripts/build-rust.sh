@@ -9,5 +9,7 @@ export CXX_aarch64_apple_ios="$(xcrun --sdk iphoneos -f clang++)"
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/../../../.." && pwd)/target}
 cd "$(dirname "$0")/../.."
 FEAT=${1:-}
-cargo +1.98.1 build --release --target aarch64-apple-ios -p slam-rs-ios ${FEAT:+--features $FEAT}
+ARGS=()
+[ -n "$FEAT" ] && ARGS=(--features "$FEAT")
+cargo +1.98.1 build --release --target aarch64-apple-ios -p slam-rs-ios "${ARGS[@]}"
 ls -lh $CARGO_TARGET_DIR/aarch64-apple-ios/release/libslam_rs_ios.a
