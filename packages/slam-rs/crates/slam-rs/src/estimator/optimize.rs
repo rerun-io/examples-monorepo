@@ -74,9 +74,13 @@ pub(super) const STEP_TOLERANCE: f64 = 1e-4;
 /// sitting cleanly above `f32` QR/Cholesky noise while matching full accuracy.
 pub(super) const STEP_TOLERANCE_F32: f64 = 1e-3;
 
+/// Speed threshold (m/s) below which a sliding window is treated as stationary
+/// so LM keeps the tighter `1e-4` step tolerance and avoids sub-mm drift.
+const STATIONARY_SPEED_M_S: f64 = 0.05;
+
 #[inline]
-pub(super) fn step_tolerance<S: Scalar>(cameras: usize) -> S {
-    if cameras >= 2 && std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
+pub(super) fn step_tolerance<S: Scalar>(cameras: usize, stationary: bool) -> S {
+    if !stationary && cameras >= 2 && std::mem::size_of::<S>() == std::mem::size_of::<f32>() {
         S::from_literal(STEP_TOLERANCE_F32)
     } else {
         S::from_literal(STEP_TOLERANCE)
@@ -401,7 +405,18 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                     damping.accept(relative_decrease);
                     it += 1;
 
-                    if lm_converged(f_diff, step_norminf, step_tolerance::<S>(ba.cameras().len())) {
+                    let stationary_v2: S =
+                        S::from_literal(STATIONARY_SPEED_M_S * STATIONARY_SPEED_M_S);
+                    let stationary: bool = !ba.frame_states.is_empty()
+                        && ba
+                            .frame_states
+                            .values()
+                            .all(|s| s.state().vel_w_i.norm_squared() < stationary_v2);
+                    if lm_converged(
+                        f_diff,
+                        step_norminf,
+                        step_tolerance::<S>(ba.cameras().len(), stationary),
+                    ) {
                         termination = Some(LmTermination::Converged);
                     }
                     // leave the inner loop and re-linearize.
@@ -759,5 +774,13 @@ mod tests {
         assert!(inc[0].is_finite());
         assert_eq!(lm.lambda, 40.0);
         assert_eq!(lm.lambda_vee, 4.0);
+    }
+
+    #[test]
+    fn stationary_window_keeps_tight_lm_step_tolerance() {
+        assert_eq!(step_tolerance::<f32>(2, false), STEP_TOLERANCE_F32 as f32);
+        assert_eq!(step_tolerance::<f32>(2, true), STEP_TOLERANCE as f32);
+        assert_eq!(step_tolerance::<f32>(1, false), STEP_TOLERANCE as f32);
+        assert_eq!(step_tolerance::<f64>(2, false), STEP_TOLERANCE);
     }
 }
