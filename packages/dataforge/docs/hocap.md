@@ -158,10 +158,23 @@ the previous mask does not stay over it. Masks are sent in 64-frame `send_column
 (`CLASS_ID_BATCH_FRAMES = 64`).
 
 **Upgrading existing deployments**: the layer name stays `masks`, so a normal rerun skips existing `masks`
-files and already-registered catalog layers. Rebuild `masks` locally with forced conversion
-(`dataforge-convert hocap --only-layers masks --force`), replace the same-name `masks` layer in the catalog
-with `dataforge-register --replace` (using the gated layer swap on the shared server), and verify the
-registered `masks` layer holds `EncodedSegmentationImage:blob` rather than legacy `SegmentationImage:buffer`.
+files and already-registered catalog layers. Rebuild all seven layers for a sequence locally (preserving
+raw archives) and replace all available layers for that sequence on a private catalog:
+
+```sh
+dataforge-convert --force --keep-raw hocap --sequences subject_5/20231027_112303
+dataforge-register --catalog-url "$PRIVATE_CATALOG_URL" --replace hocap --sequences subject_5/20231027_112303
+```
+
+On the shared server, use the gated swap in place of registration, pointing `--files` at the newly written
+version while keeping the layer name `masks`:
+
+```sh
+dataforge-swap-layer --catalog-url "$CATALOG_URL" --catalog-name dataforge-hocap --layer masks --files "$NEW_MASK_RRD"
+```
+
+After replacement, verify the registered `masks` layer holds `EncodedSegmentationImage:blob` rather than
+legacy `SegmentationImage:buffer`.
 
 The hand meshes log their triangle list once, statically, and a Clear on frames without a hand (`meshes.log_mesh_topology`
 and `log_mesh_frames`); with the triangle list on one row per chunk, the 0.44 viewer warned
