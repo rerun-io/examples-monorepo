@@ -324,60 +324,49 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         pool: Option<&WorkPool>,
         also_qr: bool,
     ) -> Result<(S, bool), LinearizeError> {
-        // 1. the relative poses. Resolve each frame state once into a dense array by aom slot.
+        // 1. Relative poses; resolve each frame state once into a dense array by aom slot.
         let mut frame_states_cache: Vec<Option<crate::types::PoseStateWithLin<S>>> =
             vec![None; self.aom.items()];
-        for (i, (tcid_h, tcid_t)) in self.rel_pose_pairs.iter().enumerate() {
-            let Some(rpl) = self.rel_pose_lin.get_mut(i) else {
-                // Unreachable: the two vectors are built together.
-                return Err(kornia_staging_slam::sqrt_ba::SqrtBaError::LayoutOverflow.into());
+        let mut get_state =
+            |frame_id: FrameId| -> Result<crate::types::PoseStateWithLin<S>, LinearizeError> {
+                match self.aom.slot(frame_id) {
+                    Some(s) => match frame_states_cache[s] {
+                        Some(st) => Ok(st),
+                        None => {
+                            let st = estimator.get_pose_state_with_lin(frame_id)?;
+                            frame_states_cache[s] = Some(st);
+                            Ok(st)
+                        }
+                    },
+                    None => Ok(estimator.get_pose_state_with_lin(frame_id)?),
+                }
             };
+        let get_cam = |cam_id: usize| -> Result<&Se3<S>, LinearizeError> {
+            estimator
+                .calib
+                .t_i_c
+                .get(cam_id)
+                .ok_or(LinearizeError::UnknownCamera {
+                    cam_id,
+                    camera_count: estimator.calib.t_i_c.len(),
+                })
+        };
+        for (i, ((tcid_h, tcid_t), rpl)) in self
+            .rel_pose_pairs
+            .iter()
+            .zip(self.rel_pose_lin.iter_mut())
+            .enumerate()
+        {
             if tcid_h == tcid_t {
                 rpl.t_t_h = Matrix4::identity();
                 rpl.d_rel_d_h = Matrix6::zeros();
                 rpl.d_rel_d_t = Matrix6::zeros();
                 continue;
             }
-            let state_h = match self.aom.slot(tcid_h.frame_id) {
-                Some(s) => match frame_states_cache[s] {
-                    Some(st) => st,
-                    None => {
-                        let st = estimator.get_pose_state_with_lin(tcid_h.frame_id)?;
-                        frame_states_cache[s] = Some(st);
-                        st
-                    }
-                },
-                None => estimator.get_pose_state_with_lin(tcid_h.frame_id)?,
-            };
-            let state_t = match self.aom.slot(tcid_t.frame_id) {
-                Some(s) => match frame_states_cache[s] {
-                    Some(st) => st,
-                    None => {
-                        let st = estimator.get_pose_state_with_lin(tcid_t.frame_id)?;
-                        frame_states_cache[s] = Some(st);
-                        st
-                    }
-                },
-                None => estimator.get_pose_state_with_lin(tcid_t.frame_id)?,
-            };
-            let t_i_c_h: &Se3<S> =
-                estimator
-                    .calib
-                    .t_i_c
-                    .get(tcid_h.cam_id)
-                    .ok_or(LinearizeError::UnknownCamera {
-                        cam_id: tcid_h.cam_id,
-                        camera_count: estimator.calib.t_i_c.len(),
-                    })?;
-            let t_i_c_t: &Se3<S> =
-                estimator
-                    .calib
-                    .t_i_c
-                    .get(tcid_t.cam_id)
-                    .ok_or(LinearizeError::UnknownCamera {
-                        cam_id: tcid_t.cam_id,
-                        camera_count: estimator.calib.t_i_c.len(),
-                    })?;
+            let state_h = get_state(tcid_h.frame_id)?;
+            let state_t = get_state(tcid_t.frame_id)?;
+            let t_i_c_h = get_cam(tcid_h.cam_id)?;
+            let t_i_c_t = get_cam(tcid_t.cam_id)?;
 
             // When both endpoints have frozen linearization points and no dynamic fixed-frame
             // override is active, `d_rel_d_h`/`d_rel_d_t` are invariant across LM iterations.
@@ -621,19 +610,13 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     let point =
                         kornia_staging_3d::pose::stereographic_unproject(kpt_pos.direction.into());
                     let idist = kpt_pos.inv_dist;
-                    let px = t_t_h[(0, 0)] * point[0]
-                        + t_t_h[(0, 1)] * point[1]
-                        + t_t_h[(0, 2)] * point[2]
-                        + t_t_h[(0, 3)] * idist;
-                    let py = t_t_h[(1, 0)] * point[0]
-                        + t_t_h[(1, 1)] * point[1]
-                        + t_t_h[(1, 2)] * point[2]
-                        + t_t_h[(1, 3)] * idist;
-                    let pz = t_t_h[(2, 0)] * point[0]
-                        + t_t_h[(2, 1)] * point[1]
-                        + t_t_h[(2, 2)] * point[2]
-                        + t_t_h[(2, 3)] * idist;
-                    if let Ok(proj) = cam.inner.project([px, py, pz]) {
+                    let p3 = std::array::from_fn(|r| {
+                        t_t_h[(r, 0)] * point[0]
+                            + t_t_h[(r, 1)] * point[1]
+                            + t_t_h[(r, 2)] * point[2]
+                            + t_t_h[(r, 3)] * idist
+                    });
+                    if let Ok(proj) = cam.inner.project(p3) {
                         let res = Vector2::new(proj[0] - pixel[0], proj[1] - pixel[1]);
                         let e = res.norm();
                         let (_, cost) = irls_huber_cost(&res, e, huber, obs_std);
@@ -690,6 +673,22 @@ impl<S: Scalar> LinearizationAbsQR<S> {
         let lmdb: &mut crate::landmark::LandmarkDatabase<S> = &mut estimator.lmdb;
         let mut l_diff = S::zero();
         let pose_inc_is_finite = pose_inc.iter().all(|value| value.is_finite());
+        fn lookup_lm<S: Scalar>(
+            lmdb: &mut crate::landmark::LandmarkDatabase<S>,
+            slot: usize,
+            lm_id: LandmarkId,
+        ) -> Result<&mut crate::landmark::Landmark<S>, LinearizeError> {
+            if lmdb
+                .landmarks_mut()
+                .get(slot)
+                .is_some_and(|lm| lm.id == lm_id)
+            {
+                Ok(&mut lmdb.landmarks_mut()[slot])
+            } else {
+                lmdb.get_landmark_mut(lm_id)
+                    .ok_or(LinearizeError::UnknownLandmark(lm_id))
+            }
+        }
         if let Some(tp) = pool
             .and_then(WorkPool::thread_pool)
             .filter(|tp| tp.current_num_threads() > 1 && blocks.len() >= 64)
@@ -706,33 +705,12 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     continue;
                 };
                 l_diff -= cost_term;
-                let landmarks_mut = lmdb.landmarks_mut();
-                let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
-                    &mut landmarks_mut[slot]
-                } else {
-                    lmdb.get_landmark_mut(lm_id)
-                        .ok_or(LinearizeError::UnknownLandmark(lm_id))?
-                };
-                lm.direction[0] += inc[0];
-                lm.direction[1] += inc[1];
-                let updated: S = lm.inv_dist + inc[2];
-                lm.inv_dist = if updated > S::zero() {
-                    updated
-                } else {
-                    S::zero()
-                };
+                super::landmark_block::apply_landmark_step(lookup_lm(lmdb, slot, lm_id)?, inc);
             }
         } else {
             for ((block, &lm_id), &slot) in blocks.iter_mut().zip(ids).zip(slots) {
-                let landmarks_mut = lmdb.landmarks_mut();
-                let lm = if landmarks_mut.get(slot).is_some_and(|lm| lm.id == lm_id) {
-                    &mut landmarks_mut[slot]
-                } else {
-                    lmdb.get_landmark_mut(lm_id)
-                        .ok_or(LinearizeError::UnknownLandmark(lm_id))?
-                };
                 block.back_substitute_with_finite_pose(
-                    lm,
+                    lookup_lm(lmdb, slot, lm_id)?,
                     pose_inc,
                     pose_inc_is_finite,
                     &mut l_diff,

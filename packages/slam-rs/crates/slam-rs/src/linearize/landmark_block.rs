@@ -40,82 +40,40 @@ impl<S: Scalar> Default for LandmarkBlockOptions<S> {
     }
 }
 
-/// `LandmarkBlock<Scalar>::State`.
-///
-/// `Uninitialized` is unreachable in the port — [`LandmarkBlock::allocate`] is a
-/// constructor, so there is no half-built block to be in that state — and is
-/// kept because the numbering is part of the ported interface and
-/// `printStorage` prints it.
+// `Uninitialized` is unreachable in the port; kept for ported enum numbering / `printStorage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandmarkBlockState {
-    /// Nothing allocated yet.
     Uninitialized,
-    /// Storage sized, nothing written.
     Allocated,
-    /// The linearization at this state is unusable.
     NumericalFailure,
-    /// `linearizeLandmark` has run.
     Linearized,
-    /// `performQR` has run: the landmark columns are eliminated.
     Marginalized,
 }
 
-/// Observation offsets and relative-pose index resolved at allocation.
-/// This avoids repeated map lookups and fallible indexing during linearization.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct BlockObservation<S: Scalar> {
-    /// Where the landmark was seen.
     tcid_t: TimeCamId,
-    /// Observed pixel coordinates cached from `lm.obs` at allocation.
     pixel: Vector2<S>,
-    /// Relative-pose index, or `None` when marginalization drops this observation.
     rel_pose: Option<usize>,
-    /// Column offset of the host frame's pose block.
-    abs_h_idx: usize,
-    /// Column offset of the target frame's pose block.
-    abs_t_idx: usize,
-    /// Compact slot of `abs_h_idx` inside `qr.active_columns()`.
     local_h_slot: usize,
-    /// Compact slot of `abs_t_idx` inside `qr.active_columns()`.
     local_t_slot: usize,
 }
 
-/// One landmark's block of the linear system.
-///
-/// Compact layout stores `[ active_cols | J_l(3) | r(1) ]` in column-major order (`num_rows` x `(live + 4)`),
-/// keeping the active window ~6x smaller and L1/L2-resident. A full-width `DMatrix` is materialized
-/// lazily only if Givens QR or a non-finite Householder reflector requests full-width propagation.
+// Compact layout `[active_cols | J_l(3) | r(1)]` stays L1/L2-resident; `full` is materialized lazily
+// only for Givens QR or non-finite Householder reflector propagation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LandmarkBlock<S: Scalar> {
-    /// Compact column-major buffer `[ active_cols | J_l(3) | r(1) ]`, `num_rows` x `(live + 4)`.
     compact: Vec<S>,
-    /// Lazy full-width `[ J_p | pad | J_l(3) | r ]` buffer for Givens or non-finite reflector fallback.
     full: Option<DMatrix<S>>,
-    /// One entry per observation, in `lm.obs` order.
     observations: Vec<BlockObservation<S>>,
-    /// Numerical layout and active columns.
     qr: LandmarkQr<S>,
-    /// The landmark this block belongs to.
     lm_id: LandmarkId,
-    /// `lm_ptr->host_kf_id`.
     host_kf_id: TimeCamId,
-    /// `is_fixed_` : the landmark is not optimised.
     is_fixed: bool,
-    /// `state`.
     state: LandmarkBlockState,
 }
 
-/// `compute_error_weight`.
-///
-/// Returns `(weighted_error, weight)`. Note the Huber test is on the
-/// **squared** residual against the squared threshold, and that both are in
-/// raw pixels: the `1 / obs_std_dev` scaling happens afterwards,
-/// which is the "effective 2 sigma" deviation of papers-part2 §13.
-///
-/// A free function rather than a method because the estimator's non-keyframe
-/// frame update weights its residuals with the same rule and the same
-/// association (D76), and one reprojection model in the crate means one Huber
-/// in the crate.
+// Huber test runs on raw pixels before `1 / obs_std_dev` scaling (effective 2-sigma threshold).
 pub fn compute_error_weight<S: Scalar>(
     res_squared: S,
     options: &LandmarkBlockOptions<S>,
@@ -133,8 +91,6 @@ pub fn compute_error_weight<S: Scalar>(
     }
 }
 
-/// Accumulate `d_res_d_xi (2x6) * d_rel (6x6, block upper-triangular)` into compact storage
-/// with hoisted scalars and a single bounds assertion.
 #[inline(always)]
 fn accum_pose_block<S: Scalar>(
     compact: &mut [S],
@@ -145,48 +101,38 @@ fn accum_pose_block<S: Scalar>(
     d_rel: &nalgebra::Matrix6<S>,
 ) {
     assert!((local_slot + POSE_SIZE - 1) * stride + obs_idx + 1 < compact.len());
-    let (x00, x01, x02, x03, x04, x05) = (
-        d_res_d_xi[(0, 0)],
-        d_res_d_xi[(0, 1)],
-        d_res_d_xi[(0, 2)],
-        d_res_d_xi[(0, 3)],
-        d_res_d_xi[(0, 4)],
-        d_res_d_xi[(0, 5)],
-    );
-    let (x10, x11, x12, x13, x14, x15) = (
-        d_res_d_xi[(1, 0)],
-        d_res_d_xi[(1, 1)],
-        d_res_d_xi[(1, 2)],
-        d_res_d_xi[(1, 3)],
-        d_res_d_xi[(1, 4)],
-        d_res_d_xi[(1, 5)],
-    );
+    let x0: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(0, k)]);
+    let x1: [S; 6] = std::array::from_fn(|k| d_res_d_xi[(1, k)]);
     let mut off = local_slot * stride + obs_idx;
     for col in 0..3 {
         let (m0, m1, m2) = (d_rel[(0, col)], d_rel[(1, col)], d_rel[(2, col)]);
-        compact[off] += x00 * m0 + x01 * m1 + x02 * m2;
-        compact[off + 1] += x10 * m0 + x11 * m1 + x12 * m2;
+        compact[off] += x0[0] * m0 + x0[1] * m1 + x0[2] * m2;
+        compact[off + 1] += x1[0] * m0 + x1[1] * m1 + x1[2] * m2;
         off += stride;
     }
     for col in 3..POSE_SIZE {
-        let (m0, m1, m2, m3, m4, m5) = (
-            d_rel[(0, col)],
-            d_rel[(1, col)],
-            d_rel[(2, col)],
-            d_rel[(3, col)],
-            d_rel[(4, col)],
-            d_rel[(5, col)],
-        );
-        compact[off] += x00 * m0 + x01 * m1 + x02 * m2 + x03 * m3 + x04 * m4 + x05 * m5;
-        compact[off + 1] += x10 * m0 + x11 * m1 + x12 * m2 + x13 * m3 + x14 * m4 + x15 * m5;
+        let m: [S; 6] = std::array::from_fn(|r| d_rel[(r, col)]);
+        compact[off] +=
+            x0[0] * m[0] + x0[1] * m[1] + x0[2] * m[2] + x0[3] * m[3] + x0[4] * m[4] + x0[5] * m[5];
+        compact[off + 1] +=
+            x1[0] * m[0] + x1[1] * m[1] + x1[2] * m[2] + x1[3] * m[3] + x1[4] * m[4] + x1[5] * m[5];
         off += stride;
     }
 }
 
+pub(super) fn apply_landmark_step<S: Scalar>(lm: &mut Landmark<S>, inc: [S; 3]) {
+    // No column-scale multiplication: Jacobian scaling is absent (D68).
+    lm.direction[0] += inc[0];
+    lm.direction[1] += inc[1];
+    let updated: S = lm.inv_dist + inc[2];
+    lm.inv_dist = if updated > S::zero() {
+        updated
+    } else {
+        S::zero()
+    };
+}
+
 impl<S: Scalar> LandmarkBlock<S> {
-    /// Allocate a landmark block from the ordering and relative-pose index table.
-    /// Targets outside the ordering retain zero-contribution observations with no
-    /// relative pose. A missing host or required pose returns a typed error (D32).
     pub fn allocate(
         lm_id: LandmarkId,
         lm: &Landmark<S>,
@@ -195,7 +141,6 @@ impl<S: Scalar> LandmarkBlock<S> {
         is_fixed: bool,
     ) -> Result<Self, LinearizeError> {
         let host: TimeCamId = lm.host_kf_id;
-        // A landmark block requires its host frame in the ordering.
         let (abs_h_idx, _) = aom
             .get(host.frame_id)
             .ok_or(LinearizeError::HostNotInOrdering {
@@ -203,10 +148,10 @@ impl<S: Scalar> LandmarkBlock<S> {
             })?;
 
         let mut observations: Vec<BlockObservation<S>> = Vec::with_capacity(lm.obs.len());
+        let mut obs_abs_t: Vec<usize> = Vec::with_capacity(lm.obs.len());
         let mut active_poses: Vec<usize> = Vec::with_capacity(lm.obs.len() + 1);
         for (&tcid_t, &pixel) in &lm.obs {
             let (rel_pose, abs_t_idx): (Option<usize>, usize) = match aom.get(tcid_t.frame_id) {
-                //  — in the ordering, so the pair must have a relative pose.
                 Some((idx, _)) => {
                     let rp = rel_pose_index(host, tcid_t).ok_or(
                         LinearizeError::MissingRelativePose {
@@ -220,15 +165,13 @@ impl<S: Scalar> LandmarkBlock<S> {
                     active_poses.push(idx);
                     (Some(rp), idx)
                 }
-                //  — dropped for marginalization.
                 None => (None, 0),
             };
+            obs_abs_t.push(abs_t_idx);
             observations.push(BlockObservation {
                 tcid_t,
                 pixel,
                 rel_pose,
-                abs_h_idx,
-                abs_t_idx,
                 local_h_slot: 0,
                 local_t_slot: 0,
             });
@@ -237,7 +180,6 @@ impl<S: Scalar> LandmarkBlock<S> {
         let padding_idx = aom.total_size();
         active_poses.sort_unstable();
         active_poses.dedup();
-        // Check that every six-column pose block fits before writing.
         for &offset in &active_poses {
             let end: usize = offset
                 .checked_add(POSE_SIZE)
@@ -254,24 +196,23 @@ impl<S: Scalar> LandmarkBlock<S> {
         for &offset in &active_poses {
             active_cols.extend(offset..offset + POSE_SIZE);
         }
-        // Handle any overlapping pose offsets if a test constructs non-6-spaced layouts.
-        if active_poses.windows(2).any(|w| w[0] + POSE_SIZE > w[1]) {
+        let overlapping = active_poses.windows(2).any(|w| w[0] + POSE_SIZE > w[1]);
+        if overlapping {
             active_cols.sort_unstable();
             active_cols.dedup();
-            for obs in &mut observations {
-                if obs.rel_pose.is_some() {
-                    obs.local_h_slot = active_cols.binary_search(&obs.abs_h_idx).unwrap_or(0);
-                    obs.local_t_slot = active_cols.binary_search(&obs.abs_t_idx).unwrap_or(0);
-                }
+        }
+        let slot_of = |idx: usize| {
+            if overlapping {
+                active_cols.binary_search(&idx).unwrap_or(0)
+            } else {
+                active_poses.binary_search(&idx).unwrap_or(0) * POSE_SIZE
             }
-        } else {
-            for obs in &mut observations {
-                if obs.rel_pose.is_some() {
-                    obs.local_h_slot =
-                        active_poses.binary_search(&obs.abs_h_idx).unwrap_or(0) * POSE_SIZE;
-                    obs.local_t_slot =
-                        active_poses.binary_search(&obs.abs_t_idx).unwrap_or(0) * POSE_SIZE;
-                }
+        };
+        let local_h_slot = slot_of(abs_h_idx);
+        for (obs, &abs_t_idx) in observations.iter_mut().zip(&obs_abs_t) {
+            if obs.rel_pose.is_some() {
+                obs.local_h_slot = local_h_slot;
+                obs.local_t_slot = slot_of(abs_t_idx);
             }
         }
 
@@ -289,17 +230,8 @@ impl<S: Scalar> LandmarkBlock<S> {
         })
     }
 
-    /// `linearizeLandmark` : fill the block at the current
-    /// linearization point and return this landmark's share of the error.
-    ///
-    /// Three behaviours are deliberate and are kept (trap 11, decision D32):
-    /// a projection the camera rejected contributes **nothing** when
-    /// `use_valid_projections_only` is set; a non-finite Jacobian block
-    /// is **zeroed with a warning**, not an error (which the comment
-    /// at says used to set `NumericalFailure`); and the two pose
-    /// blocks are accumulated with `+=`, which is what makes a
-    /// landmark observed in its own host frame — where the host and target
-    /// columns coincide — come out right.
+    // D32/trap 11: rejected projections skip when `use_valid_projections_only`, non-finite
+    // Jacobians zero with a warning, and pose blocks accumulate with `+=` (host == target).
     pub fn linearize_landmark(
         &mut self,
         lm: &Landmark<S>,
@@ -565,7 +497,6 @@ impl<S: Scalar> LandmarkBlock<S> {
         Ok(Some((inc, cost_term)))
     }
 
-    /// The window checks the shared pose increment once for all its blocks.
     pub(super) fn back_substitute_with_finite_pose(
         &mut self,
         lm: &mut Landmark<S>,
@@ -578,26 +509,10 @@ impl<S: Scalar> LandmarkBlock<S> {
             return Ok(());
         };
         *l_diff -= cost_term;
-
-        // No column-scale multiplication is needed because Jacobian scaling is absent (D68).
-        lm.direction[0] += inc[0];
-        lm.direction[1] += inc[1];
-        let updated: S = lm.inv_dist + inc[2];
-        lm.inv_dist = if updated > S::zero() {
-            updated
-        } else {
-            S::zero()
-        };
+        apply_landmark_step(lm, inc);
         Ok(())
     }
 
-    /// `get_dense_Q2Jp_Q2r(Q2Jp, Q2r, start_idx)` : the null-space
-    /// rows, the ones the marginalization QR of stage S7 consumes.
-    ///
-    /// Rows `3..num_rows` of the block become rows
-    /// `start_idx..start_idx + num_rows - 3` of the stacked system; the columns
-    /// are the `padding_idx` pose columns, i.e. the padding, the landmark
-    /// columns and the residual are all left behind.
     pub fn get_dense_q2jp_q2r(
         &self,
         q2jp: &mut DMatrix<S>,
@@ -605,7 +520,6 @@ impl<S: Scalar> LandmarkBlock<S> {
         start_idx: usize,
     ) -> Result<(), LinearizeError> {
         let rows: usize = self.num_q2rows();
-        // Validate destination rows and columns before writing.
         if q2jp.ncols() != self.qr.pose_columns() {
             return Err(LinearizeError::StackedSystemSize {
                 expected: self.qr.pose_columns(),
@@ -626,18 +540,14 @@ impl<S: Scalar> LandmarkBlock<S> {
         Ok(())
     }
 
-    /// The observed pose columns.
     pub fn active_cols(&self) -> &[usize] {
         self.qr.active_columns()
     }
 
-    /// Every pose column of the dense system, `0..padding_idx`: what
-    /// a full dense contraction writes.
     pub fn pose_columns(&self) -> std::ops::Range<usize> {
         0..self.qr.pose_columns()
     }
 
-    /// Borrow numerical storage without copying the landmark or its state.
     pub(super) fn dense_block(&self) -> DenseBlock<'_, S> {
         match &self.full {
             Some(full) => DenseBlock::new(&self.qr, full.as_slice()),
@@ -645,30 +555,22 @@ impl<S: Scalar> LandmarkBlock<S> {
         }
     }
 
-    /// Stored row count minus the three reserved damping rows; includes the `Q₁` rows.
     pub fn num_q2rows(&self) -> usize {
         self.qr.rows() - 3
     }
 
-    /// The landmark this block belongs to.
     pub fn landmark_id(&self) -> LandmarkId {
         self.lm_id
     }
 
-    /// `getState()`.
     pub fn state(&self) -> LandmarkBlockState {
         self.state
     }
 
-    /// Numerical-failure status remains false: invalid Jacobians are zeroed instead.
     pub fn is_numerical_failure(&self) -> bool {
         self.state == LandmarkBlockState::NumericalFailure
     }
 
-    /// The layout: `(num_rows, num_cols, padding_idx, lm_idx, res_idx)`.
-    ///
-    /// Layout arithmetic is the part most likely to go wrong in a
-    /// port, so it is observable and the fixture checks all five numbers.
     pub fn layout(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.qr.rows(),
@@ -679,7 +581,6 @@ impl<S: Scalar> LandmarkBlock<S> {
         )
     }
 
-    /// The full-width block buffer `[ J_p | pad | J_l | r ]`, materialized on demand for inspection/tests.
     pub fn storage(&self) -> DMatrix<S> {
         match &self.full {
             Some(full) => full.clone(),

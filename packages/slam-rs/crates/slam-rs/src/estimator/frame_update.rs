@@ -1,16 +1,4 @@
-//! The non-keyframe update: solve only the newest state against fixed landmarks
-//! and its IMU factor (D76). It runs when `port.frame_update_max_iterations > 0`
-//! and no keyframe was taken. Zero keeps the full-window schedule.
-//!
-//! The residuals, Jacobians, robust weights, IMU factor, damped solve, damping
-//! policy and convergence predicate are shared with the window solve. The prior
-//! covers frozen blocks, while the newest state is unfrozen, so its cost is
-//! constant in this update. If the prior does order the newest state, this path
-//! declines the frame and the joint solve handles it.
-//!
-//! Lambda resets each frame; diagonal damping, the shared backtracking budget,
-//! negated increment and Nielsen update follow the window loop. With no landmark
-//! elimination, predicted decrease is `−(inc·b + ½ incᵀ H inc)` directly.
+//! Non-keyframe frame update (D76): solve only the newest state against fixed landmarks and its IMU factor.
 
 use kornia_staging_algebra::Scalar;
 #[cfg(test)]
@@ -33,43 +21,22 @@ use crate::types::{
 };
 use kornia_staging_slam::factors::LinearizePointOut;
 
-/// Which precondition sent a frameset back to the joint solve.
-///
-/// `SqrtKeypointVio::frame_update` serves only a frameset whose newest state
-/// is genuinely joined to its predecessor by the preintegration the joint solve
-/// itself would use, and only while the prior leaves that state free. Naming
-/// each refusal is what makes "the update never engaged on this clip" a
-/// measurement rather than a guess: the variant travels out through
-/// [`FrameUpdateOutcome`] on every [`super::FrameStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameUpdateDecline {
-    /// The newest state in the window is not this frameset's.
     NotNewest,
-    /// The newest state has no predecessor in the window.
     NoPredecessor,
-    /// No preintegration in `imu_meas` starts at the predecessor.
     NoImuFactor,
-    /// The preintegration that starts at the predecessor does not end at this
-    /// frameset, so it is not the factor that joins the two.
     ImuIntervalGap,
-    /// The marginalization prior orders the newest state, so its gradient here
-    /// is not zero and a solve that omits it would be wrong.
     PriorOrdersState,
 }
 
-/// What the frame update did with one frameset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameUpdateOutcome {
-    /// The knob is off, the frameset took a keyframe, or the warmup still owns
-    /// the window: `SqrtKeypointVio::frame_update` was never called.
     NotAttempted,
-    /// The frame update solved this frameset.
     Taken,
-    /// A precondition refused it and the joint solve ran instead.
     Declined(FrameUpdateDecline),
 }
 
-/// Either the solve, or the precondition that refused the frameset.
 pub(super) type FrameUpdateResult<S> = Result<SolveOutcome<S>, FrameUpdateDecline>;
 
 impl FrameUpdateOutcome {
@@ -88,64 +55,39 @@ impl FrameUpdateOutcome {
     }
 }
 
-/// One (host camera, target camera) pair's relative pose and its Jacobian with
-/// respect to the target, evaluated once per linearization.
-///
-/// The host is a landmark's `host_kf_id`; the target frame is the newest state,
-/// so the camera id is all that distinguishes one target from another.
 #[derive(Debug, Clone, Copy)]
 struct RelPose<S: Scalar> {
     t_t_h: Matrix4<S>,
     d_rel_d_t: Matrix6<S>,
 }
 
-/// Pre-resolved fixed-landmark observation for the current frame update.
-/// Avoids repeating two `BTreeMap` lookups and linear relative-pose scans on every LM trial.
+// Pre-resolved fixed-landmark observation avoids repeating BTreeMap/relative-pose lookups per LM trial.
 #[derive(Debug, Clone, Copy)]
 struct FrameObs<S: Scalar> {
     lm_id: LandmarkId,
     tcid_t: TimeCamId,
     host_kf_id: TimeCamId,
-    /// Index into `FrameUpdateScratch::pair_keys` (`usize::MAX` when `host_kf_id == tcid_t`).
+    // `usize::MAX` when `host_kf_id == tcid_t`.
     rel_idx: usize,
     direction: Vector2<S>,
     inv_dist: S,
     kpt_obs: Vector2<S>,
 }
 
-/// Everything one [`SqrtKeypointVio::frame_update`] works in that outlives the
-/// call.
-///
-/// Same reasoning as [`super::optimize::OptimizeScratch`] (D73): the buffers are
-/// reset or fully overwritten before each read, so holding them changes the
-/// allocation and not the arithmetic, and the loop runs two or three times a
-/// frame on six framesets in seven.
+// Reusable scratch (D73): reset/overwritten before each read, zero allocs once warm.
 #[derive(Debug, Clone)]
 pub(super) struct FrameUpdateScratch<S: Scalar> {
-    /// The normal equations at the point the loop is standing on.
     h: DMatrix<S>,
-    /// See [`Self::h`].
     b: DVector<S>,
-    /// The normal equations at the trial point, which become [`Self::h`] and
-    /// [`Self::b`] when the step is accepted.
     h_trial: DMatrix<S>,
-    /// See [`Self::h_trial`].
     b_trial: DVector<S>,
-    /// Reused double-precision storage for the scaled, damped normal matrix.
-    /// The increment [`damped_solve`] writes and the loop then negates.
     increment: DVector<S>,
-    /// Unique `(host, target_cam)` pair keys for the current frameset, indexed by `FrameObs::rel_idx`.
     pair_keys: Vec<(TimeCamId, usize)>,
-    /// The evaluated relative poses & target Jacobians aligned 1:1 with `pair_keys`.
     rel_poses: Vec<RelPose<S>>,
-    /// Current-frame observations in landmark then camera order, with fixed landmark
-    /// geometry resolved once before the LM loop.
     observations: Vec<FrameObs<S>>,
 }
 
 impl<S: Scalar> Default for FrameUpdateScratch<S> {
-    /// Buffers at their final size: unlike the window's, this system's shape is
-    /// a compile-time constant.
     fn default() -> Self {
         Self {
             h: DMatrix::zeros(POSE_VEL_BIAS_SIZE, POSE_VEL_BIAS_SIZE),
@@ -161,20 +103,6 @@ impl<S: Scalar> Default for FrameUpdateScratch<S> {
 }
 
 impl<S: Scalar> SqrtKeypointVio<S> {
-    /// Solve the newest state against fixed landmarks and its IMU factor.
-    ///
-    /// `Err(FrameUpdateDecline)` means the frameset is not one this can serve —
-    /// no previous state, no IMU factor joining it to this one, or a prior that
-    /// orders the newest state — and the caller must run the joint solve
-    /// instead. Every one of those tests reads the window alone, so a replay
-    /// repeats the choice, and the variant is reported per frameset so a clip
-    /// where the update never engages says which precondition refused it.
-    ///
-    /// # Errors
-    ///
-    /// [`EstimatorError::BundleAdjustment`] where a pose the residual needs is
-    /// not in the window, and [`EstimatorError::Linearize`] where the camera id
-    /// of an observation is not in the rig.
     pub(super) fn frame_update(
         &mut self,
         t_ns: i64,
@@ -187,44 +115,40 @@ impl<S: Scalar> SqrtKeypointVio<S> {
         t_ns: i64,
         max_iterations: i32,
     ) -> Result<FrameUpdateResult<S>, EstimatorError> {
-        // The newest state has to be this frameset's, and it has to have a
-        // predecessor and the preintegration that joins them.
-        if self.ba.frame_states.keys().next_back() != Some(&t_ns) {
-            return Ok(Err(FrameUpdateDecline::NotNewest));
-        }
-        let Some(prev_t_ns) = self.ba.frame_states.keys().rev().nth(1).copied() else {
-            return Ok(Err(FrameUpdateDecline::NoPredecessor));
-        };
-        let Some(meas) = self.imu_meas.get(&prev_t_ns) else {
-            return Ok(Err(FrameUpdateDecline::NoImuFactor));
-        };
-        if prev_t_ns.checked_add(meas.dt_ns()) != Some(t_ns) {
-            return Ok(Err(FrameUpdateDecline::ImuIntervalGap));
-        }
-        // The prior is a quadratic in blocks frozen at a linearization point and
-        // the newest state is not one, so it cannot order it; if it ever does,
-        // its gradient is not zero here and this solve would be wrong.
-        if self.marg_data.order.get(t_ns).is_some() {
-            return Ok(Err(FrameUpdateDecline::PriorOrdersState));
-        }
-
-        let mut lm: Vec<LmIteration<S>> = Vec::new();
-        let mut timings: StageTimings = StageTimings::default();
         let imu_lin: ImuLinData<S> = self.imu_lin_data();
-        let options: LandmarkBlockOptions<S> = LandmarkBlockOptions {
-            huber_parameter: self.ba.huber_thresh,
-            obs_std_dev: self.ba.obs_std_dev,
-            ..LandmarkBlockOptions::default()
-        };
-
         let Self {
             ref mut ba,
             ref mut damping,
             ref mut frame_scratch,
             ref imu_meas,
+            ref marg_data,
             ref config,
             ..
         } = *self;
+        if ba.frame_states.keys().next_back() != Some(&t_ns) {
+            return Ok(Err(FrameUpdateDecline::NotNewest));
+        }
+        let Some(prev_t_ns) = ba.frame_states.keys().rev().nth(1).copied() else {
+            return Ok(Err(FrameUpdateDecline::NoPredecessor));
+        };
+        let Some(meas) = imu_meas.get(&prev_t_ns) else {
+            return Ok(Err(FrameUpdateDecline::NoImuFactor));
+        };
+        if prev_t_ns.checked_add(meas.dt_ns()) != Some(t_ns) {
+            return Ok(Err(FrameUpdateDecline::ImuIntervalGap));
+        }
+        // Prior is a quadratic in frozen blocks; if it orders `t_ns`, omitting it would be wrong.
+        if marg_data.order.get(t_ns).is_some() {
+            return Ok(Err(FrameUpdateDecline::PriorOrdersState));
+        }
+
+        let mut lm: Vec<LmIteration<S>> = Vec::new();
+        let mut timings: StageTimings = StageTimings::default();
+        let options: LandmarkBlockOptions<S> = LandmarkBlockOptions {
+            huber_parameter: ba.huber_thresh,
+            obs_std_dev: ba.obs_std_dev,
+            ..LandmarkBlockOptions::default()
+        };
         let FrameUpdateScratch {
             ref mut h,
             ref mut b,
@@ -235,11 +159,6 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             ref mut rel_poses,
             ref mut observations,
         } = *frame_scratch;
-        let Some(meas) = imu_meas.get(&prev_t_ns) else {
-            // Unreachable: the same lookup succeeded above and nothing since has
-            // touched `imu_meas`.
-            return Ok(Err(FrameUpdateDecline::NoImuFactor));
-        };
 
         // D11: the trust region has no memory across framesets.
         damping.lambda = S::from_literal(config.vio_lm_lambda_initial);

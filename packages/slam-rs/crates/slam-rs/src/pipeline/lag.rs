@@ -93,42 +93,27 @@ impl<S: Scalar> Vio<S> {
                 .transpose()?;
             Ok((outcome, deferred, duration_ns(mark)))
         };
-        let (flow, estimated, wait_ns) = if let Some(worker_pool) = lag_worker.as_ref() {
-            let mut estimated = None;
-            let mut flow = Ok(());
-            let mut wait_mark = None;
-            worker_pool.in_place_scope(|scope| {
-                scope.spawn(|_| {
-                    if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est))
-                    {
-                        estimated = Some(run);
-                    }
-                });
-                flow = frontend
-                    .process_frame_input(t_ns, frames.view(), prediction, masks)
-                    .map(|_| ());
-                wait_mark = Some(std::time::Instant::now());
-            });
-            (
-                flow,
-                estimated.ok_or(VioError::EstimatorPanicked),
-                wait_mark.map_or(0, duration_ns),
-            )
-        } else {
-            std::thread::scope(|scope| -> Result<_, VioError> {
-                let worker = std::thread::Builder::new()
-                    .name("slam-rs-estimator".to_owned())
-                    .spawn_scoped(scope, run_est)
-                    .map_err(|error| VioError::EstimatorThread(error.to_string()))?;
-                let flow = frontend
-                    .process_frame_input(t_ns, frames.view(), prediction, masks)
-                    .map(|_| ());
-                let mark = std::time::Instant::now();
-                let estimated = worker.join().map_err(|_| VioError::EstimatorPanicked);
-                Ok((flow, estimated, duration_ns(mark)))
-            })?
+        let Some(worker_pool) = lag_worker.as_ref() else {
+            return Err(VioError::EstimatorThread(
+                "lag worker not initialized".to_owned(),
+            ));
         };
-        let (outcome, deferred, estimator_ns) = estimated??;
+        let mut estimated = None;
+        let mut flow = Ok(());
+        let mut wait_mark = None;
+        worker_pool.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est)) {
+                    estimated = Some(run);
+                }
+            });
+            flow = frontend
+                .process_frame_input(t_ns, frames.view(), prediction, masks)
+                .map(|_| ());
+            wait_mark = Some(std::time::Instant::now());
+        });
+        let (outcome, deferred, estimator_ns) = estimated.ok_or(VioError::EstimatorPanicked)??;
+        let wait_ns = wait_mark.map_or(0, duration_ns);
         self.pending_observations = None;
         self.last_deferred = deferred.map(Box::new);
         self.overlap_timings = OverlapTimings {

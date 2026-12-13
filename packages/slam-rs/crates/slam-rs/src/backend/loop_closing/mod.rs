@@ -1,33 +1,5 @@
-//! Loop closing (RootSLAM §III-B; `loop_closing.cpp:120-694`,
-//! `map_database.cpp:164-336`; DESIGN §3 rows 7-11, PR b2).
-//!
-//! At each new keyframe:
-//!
-//! 1. **Index.** Describe the keyframe's tracked keypoints (rotated BRIEF on its
-//!    own images, the only images loop closing reads, dropped after its query:
-//!    DESIGN §2.2), and add one bag of words per camera to the HashBoW database.
-//! 2. **Retrieve.** Query with every camera's bag (B5; camera 0 under
-//!    `rootslam-parity`), score each keyframe by its best (query camera, entry
-//!    camera) pair before keeping the best N (B4), sort by score then id and
-//!    accept the first that passes in that order (B3). Candidates are at least
-//!    `frame_time_margin_s` older.
-//! 3. **Validate** each candidate until one passes: reject it if it shares a
-//!    tracked keypoint with the current keyframe (covisible, not a loop);
-//!    match keyframe to keyframe (mutual, Hamming < 70, strict ratio 1.2: B6,
-//!    B17; ids without a descriptor are skipped: B7); read the island (the
-//!    candidate and its strongest covisibility neighbours) and match against
-//!    its landmarks; GP3P RANSAC on the rig (#614) with its minimum inlier
-//!    count; then the reprojection pass: unmatched landmarks of the candidate
-//!    are projected with the PnP pose and searched for in a 16 px window of
-//!    the current images, on a local copy of the matches (B8), and PnP runs
-//!    again. The final PnP alone has the ratio gate `inliers >= 0.5 x` the
-//!    matches it was fed (B1, DESIGN §4; B2), also RANSAC's acceptance bound.
-//!
-//! Then, in the same query (no stamp or cull runs in between, so the island
-//! needs no protection: B10), apply measures the drift the loop would
-//! correct; a small one fuses at once (landmark fusion, [`LoopFusion`], B9, and
-//! a loop edge in the covisibility graph); a large one first runs the
-//! pose-graph optimization ([`super::pgo`], PR c2), then fuses the same way.
+//! Loop closing (RootSLAM §III-B): HashBoW retrieval, mutual Hamming matching,
+//! GP3P RANSAC verification + reprojection pass, and drift-gated PGO / landmark fusion.
 
 mod window;
 
@@ -118,19 +90,8 @@ impl CamOrbScratch {
 }
 
 fn descriptor_from_bytes(b: &[u8; 32]) -> Descriptor256 {
-    Descriptor256(std::array::from_fn(|i| {
-        let o = i * 8;
-        u64::from_le_bytes([
-            b[o],
-            b[o + 1],
-            b[o + 2],
-            b[o + 3],
-            b[o + 4],
-            b[o + 5],
-            b[o + 6],
-            b[o + 7],
-        ])
-    }))
+    let (chunks, _) = b.as_chunks::<8>();
+    Descriptor256(std::array::from_fn(|i| u64::from_le_bytes(chunks[i])))
 }
 
 struct LoopQuery<'a> {
@@ -166,143 +127,82 @@ impl<'a> LoopQuery<'a> {
     }
 }
 
-/// One correspondence between the current keyframe and a map landmark.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoopMatch {
-    /// Camera of the current keyframe.
     pub cam: CamId,
-    /// The current keyframe's tracked keypoint, or `None` for a corner the
-    /// reprojection pass found.
     pub keypoint: Option<KeypointId>,
-    /// Where the current keyframe sees it.
     pub pixel: Vector2<f32>,
-    /// The island landmark.
     pub landmark: LandmarkId,
 }
 
-/// What fusion does with one verified match (B9: RootSLAM decides by
-/// comparing the two ids, so a redetected match fuses only by id coincidence).
+// B9: RootSLAM decides by comparing the two ids, so a redetected match fuses only by id coincidence.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LoopFusion {
-    /// The current keypoint is a map landmark: fold the island landmark into
-    /// it (it keeps its own host-relative coordinates).
     Fuse {
-        /// The island landmark, removed.
         from: LandmarkId,
-        /// The current keyframe's landmark, kept.
         into: LandmarkId,
     },
-    /// Otherwise: the current keyframe observes the island landmark.
     AddObs {
-        /// The island landmark.
         landmark: LandmarkId,
-        /// The current keyframe's image.
         image: TimeCamId,
-        /// Where it sees it.
         pixel: Vector2<f32>,
     },
 }
 
-/// A loop that passed verification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopDetection {
-    /// The new keyframe.
     pub current: FrameId,
-    /// The keyframe it closes a loop with.
     pub candidate: FrameId,
-    /// The candidate and its covisibility neighbours.
     pub island: Vec<FrameId>,
-    /// `T_w_i` of the current keyframe from PnP against the island.
     pub corrected_pose: Se3<f64>,
-    /// The final inlier matches, which the fusion reads.
     pub matches: Vec<LoopMatch>,
-    /// How many matches survived each stage.
     pub stages: LoopStages,
 }
 
-/// Match counts of one verification, RootSLAM's `[LC]` debug line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoopStages {
-    /// Keyframe-to-keyframe matches.
     pub initial_matches: usize,
-    /// Matches against the island.
     pub island_matches: usize,
-    /// PnP inliers among them.
     pub inliers: usize,
-    /// Matches after the reprojection pass (0 when it is off).
     pub reprojection_matches: usize,
-    /// PnP inliers among those.
     pub reprojection_inliers: usize,
 }
 
-/// What applying a verified loop did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopOutcome {
-    /// Small drift: landmarks fused and a loop edge added.
     Fused {
-        /// Island landmarks folded into current ones.
         landmarks_fused: usize,
-        /// Observations of island landmarks added to the current keyframe.
         observations_added: usize,
     },
-    /// Drift at or above the gate, but the pose-graph optimization is off or
-    /// refused the graph: nothing changed.
     NeedsPgo,
-    /// Drift at or above the gate: the pose-graph optimization moved the map,
-    /// then landmarks were fused and a loop edge added (c2).
     Optimized {
-        /// Island landmarks folded into current ones.
         landmarks_fused: usize,
-        /// Observations of island landmarks added to the current keyframe.
         observations_added: usize,
     },
 }
 
-/// One verified loop and what became of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopEvent {
-    /// The loop as verified; its matches are not kept once applied (empty).
     pub detection: LoopDetection,
-    /// Translation of `T_map^-1 T_pnp`, metres.
     pub drift_m: f64,
-    /// Rotation angle of `T_map^-1 T_pnp`, degrees.
     pub drift_deg: f64,
-    /// What applying it did.
     pub outcome: LoopOutcome,
 }
 
-/// What loop closing has done so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoopCounts {
-    /// Keyframes described and added to the database.
     pub indexed: u64,
-    /// Queries that found no images for their keyframe (dropped, culled, or a
-    /// lagged pipeline that no longer held them).
     pub without_images: u64,
-    /// Keyframe stamps whose images the pipeline dropped before the back end
-    /// took them (Realtime, more stamps queued than the query cap).
     pub images_stripped: u64,
-    /// Queries that retrieved at least one candidate.
     pub with_candidates: u64,
-    /// Candidates validated.
     pub candidates: u64,
-    /// GP3P RANSAC calls that refused their input (non-finite or non-unit
-    /// rays, a bad ratio): a bug upstream of it, logged and counted, never a
-    /// silent "no loop".
     pub pnp_errors: u64,
-    /// Loops that passed verification.
     pub verified: u64,
-    /// Loops fused at once.
     pub fused: u64,
-    /// Loops at or above the drift gate: the pose-graph optimization's triggers.
     pub needs_pgo: u64,
-    /// Of those, closed by an applied pose-graph optimization.
     pub optimized: u64,
 }
 
-/// Loop-closing state beside the map: the HashBoW database, the descriptors of
-/// every indexed keyframe, the images of keyframes whose query has not run,
-/// and the verified loops.
 #[derive(Debug)]
 pub struct LoopClosing {
     config: LoopClosingConfig,
@@ -312,12 +212,9 @@ pub struct LoopClosing {
     images: BTreeMap<FrameId, KeyframeImages>,
     events: Vec<LoopEvent>,
     counts: LoopCounts,
-    /// What the pose-graph optimization has done (PR c2).
     pub(super) pgo: PgoState,
-    /// Reusable per-camera ORB scratch across keyframe queries.
     orb_scratch: Vec<CamOrbScratch>,
-    /// The configured workers; `None` runs on Rayon's global pool.
-    pool: Option<Arc<rayon::ThreadPool>>,
+    pool: Arc<rayon::ThreadPool>,
 }
 
 impl Clone for LoopClosing {
@@ -369,8 +266,7 @@ impl LoopClosing {
             pgo: PgoState::default(),
             orb_scratch: Vec::new(),
             pool: {
-                // Always isolate async loop closing from Rayon's global pool so it never
-                // steals VIO/P-core threads on homogeneous x86_64 or Apple Silicon hosts.
+                // Isolate async loop closing from Rayon's global pool so it never steals VIO threads.
                 let threads = config
                     .threads
                     .map(std::num::NonZeroUsize::get)
@@ -379,25 +275,19 @@ impl LoopClosing {
                         std::thread::available_parallelism()
                             .map_or(2, |n| (n.get() / 4).clamp(2, 4))
                     });
-                Some(
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(threads)
-                        .thread_name(|i| format!("slam-rs-loop-{i}"))
-                        .start_handler(|_| crate::sched::tune_little_worker_thread())
-                        .build()
-                        .map(Arc::new)
-                        .map_err(|error| error.to_string())?,
-                )
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|i| format!("slam-rs-loop-{i}"))
+                    .start_handler(|_| crate::sched::tune_little_worker_thread())
+                    .build()
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())?
             },
         }))
     }
 
-    /// Run `f` on the configured workers, or on Rayon's global pool.
     fn install<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        match &self.pool {
-            Some(pool) => pool.install(f),
-            None => f(),
-        }
+        self.pool.install(f)
     }
 
     /// Every verified loop, oldest first.
@@ -1162,37 +1052,31 @@ impl MapBackend {
         found
     }
 
-    /// Apply a verified loop (`handle_loop_detection`): measure the drift it
-    /// would correct; below the gate, fuse its landmarks and add the loop edge;
-    /// at or above it, run the pose-graph optimization first
-    /// (`handle_loop_closure`), then do the same. Records the event, without
-    /// its matches, and returns it.
     fn apply_loop(&mut self, mut detection: LoopDetection) -> Option<&LoopEvent> {
         let config: &LoopClosingConfig = &self.loops.as_ref()?.config;
         let (min_m, min_deg) = (config.min_drift_reduction_m, config.min_rot_reduction_deg);
         let map_pose: Se3<f64> = self.map.keyframe(detection.current)?.pose;
         let (drift_m, drift_deg) = drift(&map_pose, &detection.corrected_pose);
-        let outcome: LoopOutcome = if drift_m >= min_m || drift_deg >= min_deg {
-            if self.optimize_loop(&detection) {
-                self.graph
-                    .add_loop_closure(detection.candidate, detection.current);
-                match self.fuse(detection.current, &detection.matches) {
-                    LoopOutcome::Fused {
-                        landmarks_fused,
-                        observations_added,
-                    } => LoopOutcome::Optimized {
-                        landmarks_fused,
-                        observations_added,
-                    },
-                    other => other,
-                }
-            } else {
-                LoopOutcome::NeedsPgo
-            }
+        let needs_pgo = drift_m >= min_m || drift_deg >= min_deg;
+        let outcome = if needs_pgo && !self.optimize_loop(&detection) {
+            LoopOutcome::NeedsPgo
         } else {
             self.graph
                 .add_loop_closure(detection.candidate, detection.current);
-            self.fuse(detection.current, &detection.matches)
+            let plan = fusion_plan(&self.map, detection.current, &detection.matches);
+            let (landmarks_fused, observations_added) =
+                self.fuse_landmarks(detection.current, plan);
+            if needs_pgo {
+                LoopOutcome::Optimized {
+                    landmarks_fused,
+                    observations_added,
+                }
+            } else {
+                LoopOutcome::Fused {
+                    landmarks_fused,
+                    observations_added,
+                }
+            }
         };
         detection.matches = Vec::new();
         let loops = self.loops.as_mut()?;
@@ -1203,16 +1087,6 @@ impl MapBackend {
             outcome,
         });
         loops.events.last()
-    }
-
-    /// Carry out [`fusion_plan`] ([`MapBackend::fuse_landmarks`]).
-    fn fuse(&mut self, current: FrameId, matches: &[LoopMatch]) -> LoopOutcome {
-        let plan: Vec<LoopFusion> = fusion_plan(&self.map, current, matches);
-        let (landmarks_fused, observations_added) = self.fuse_landmarks(current, plan);
-        LoopOutcome::Fused {
-            landmarks_fused,
-            observations_added,
-        }
     }
 }
 

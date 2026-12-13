@@ -121,19 +121,18 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         images: &mut PackedImages,
         selects: &[Option<CellSelect>],
     ) -> Result<(), VioError> {
-        if self.next.is_none() {
-            self.next = Some(kornia_staging_gpu::transfer::execute_exclusive(
+        let next = match &mut self.next {
+            Some(next) => next,
+            slot => slot.insert(kornia_staging_gpu::transfer::execute_exclusive(
                 &self.client,
                 "lookahead construction",
                 || GpuFrame::new(self.client.clone(), &self.launches),
-            )?);
-        }
-        if let Some(next) = &mut self.next {
-            std::mem::swap(&mut next.images, images);
-            next.selects.clear();
-            next.selects.extend_from_slice(selects);
-            next.input = Some(FrameInput::Queued(t_ns));
-        }
+            )?),
+        };
+        std::mem::swap(&mut next.images, images);
+        next.selects.clear();
+        next.selects.extend_from_slice(selects);
+        next.input = Some(FrameInput::Queued(t_ns));
         Ok(())
     }
 
@@ -187,11 +186,9 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
                 what: "lookahead submission",
             },
             || {
-                client.flush().map_err(|error| {
-                    FrontendError::from(submission::read_failed("lookahead submission", &error))
-                })?;
-
-                Ok::<(), FrontendError>(())
+                client.flush().map_err(|e| {
+                    FrontendError::from(submission::read_failed("lookahead submission", &e))
+                })
             },
         )?;
         next.input = Some(FrameInput::Ready(t_ns));
@@ -203,14 +200,17 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         timings: &mut FlowTimings,
         overlap_lookahead: bool,
     ) -> Result<(), FrontendError> {
-        let stereo_read = self
+        let mut reads = Vec::new();
+        let stereo_read = if let Some(state) = self
             .one_wait
             .as_ref()
-            .is_some_and(|state| matches!(state.phase, onewait::Phase::Submitted));
-        let mut reads = Vec::new();
-        if let Some(state) = self.one_wait.as_ref().filter(|_| stereo_read) {
+            .filter(|s| matches!(s.phase, onewait::Phase::Submitted))
+        {
             reads.push(state.io.clone());
-        }
+            true
+        } else {
+            false
+        };
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
         if let Some(selection) = &mut staged {
             reads.extend(selection.take_handles());
