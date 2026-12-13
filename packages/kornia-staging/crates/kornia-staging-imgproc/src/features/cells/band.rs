@@ -1,10 +1,13 @@
 //! CPU band scans, candidate caching, and host suppression.
-use super::scores::CellScores;
 use super::{
     BandRequest, CellSelect, CenteredCellError, CornerScan, FastCorner, Occupancy, SelectionStatus,
+    EDGE_THRESHOLD,
 };
 use kornia_image::{Image, ImageSize};
-use kornia_imgproc::features::{fast_detect_rect_u8, Rect as KorniaRect};
+use kornia_imgproc::features::{
+    fast_detect_cells_u8_into, fast_detect_rect_u8, CellDetectConfig, CellDetectScratch,
+    CellKeypoint, Rect as KorniaRect,
+};
 
 /// Radius of the FAST sampling ring and excluded image border.
 pub const FAST_BORDER: usize = 3;
@@ -143,15 +146,18 @@ impl BandCache {
 /// is enabled when Kornia's NEON path is enabled; other targets use Kornia's
 /// band scanner by default. Both paths preserve the same corner policy.
 pub struct CpuCornerScan {
-    /// The narrowed frame, `None` until the first [`CornerScan::scan`], and
-    /// reallocated only for a new geometry.
+    /// The narrowed frame, `None` until the first [`CornerScan::scan`] or cell
+    /// selection, and reallocated only for a new geometry.
     gray: Option<Image<u8, 1>>,
     width: usize,
     height: usize,
     /// Candidate bands already scanned in this frame.
     bands: BandCache,
-    cells: CellScores,
-    keys: Vec<u32>,
+    /// Reusable config and scratch for upstream `fast_detect_cells_u8_into` (0 allocs once warm).
+    cell_cfg: CellDetectConfig,
+    cell_occ: Vec<bool>,
+    cell_scratch: CellDetectScratch,
+    cell_kps: Vec<CellKeypoint>,
     /// Answer [`CornerScan::select_cells`] (true) or leave selection to the band walk.
     select_by_cell: bool,
 }
@@ -179,9 +185,119 @@ impl CpuCornerScan {
             width: 0,
             height: 0,
             bands: BandCache::default(),
-            cells: CellScores::default(),
-            keys: Vec::new(),
+            cell_cfg: CellDetectConfig::default(),
+            cell_occ: Vec::new(),
+            cell_scratch: CellDetectScratch::default(),
+            cell_kps: Vec::new(),
             select_by_cell,
+        }
+    }
+
+    fn ensure_gray(&mut self, width: usize, height: usize) -> Result<&mut Image<u8, 1>, CenteredCellError> {
+        self.width = width;
+        self.height = height;
+        let fits: bool = self
+            .gray
+            .as_ref()
+            .is_some_and(|gray| gray.width() == width && gray.height() == height);
+        if !fits {
+            let img = Image::from_size_val(ImageSize { width, height }, 0u8)
+                .map_err(|_| CenteredCellError::GrayAllocation { width, height })?;
+            self.gray = Some(img);
+        }
+        self.gray
+            .as_mut()
+            .ok_or(CenteredCellError::GrayAllocation { width, height })
+    }
+
+    fn select_from_gray(
+        &mut self,
+        select: &CellSelect,
+        eligibility: Option<(&Occupancy<'_>, &[bool])>,
+        out: &mut Vec<Option<FastCorner>>,
+    ) {
+        let grid = &select.grid;
+        let (cells_x, cells_y) = grid.dimensions();
+        let total = cells_x * cells_y;
+        out.clear();
+        out.resize(total, None);
+        // Kornia clamps its threshold to u8. A threshold of 255 admits nothing.
+        let threshold = select.threshold.clamp(0, 255) as u8;
+        if threshold == 255 || grid.cell <= 2 * FAST_BORDER {
+            return;
+        }
+        let Some(gray) = self.gray.as_ref() else {
+            return;
+        };
+        self.cell_occ.clear();
+        self.cell_occ.resize(total, false);
+        if let Some((occupancy, masked)) = eligibility {
+            for row in 0..cells_y {
+                for col in 0..cells_x {
+                    let idx = row * cells_x + col;
+                    self.cell_occ[idx] = masked[idx]
+                        || row >= occupancy.rows
+                        || col >= occupancy.columns
+                        || occupancy.counts[row * occupancy.columns + col] >= 1;
+                }
+            }
+        }
+        self.cell_cfg.cell_size = grid.cell;
+        self.cell_cfg.threshold_cascade.clear();
+        self.cell_cfg.threshold_cascade.push(f32::from(threshold));
+        self.cell_cfg.target_per_cell = usize::MAX;
+        self.cell_cfg.arc_length = FAST_ARC_LENGTH;
+        self.cell_cfg.border = FAST_BORDER;
+
+        let roi = KorniaRect {
+            x: grid.x_start,
+            y: grid.y_start,
+            w: cells_x * grid.cell,
+            h: cells_y * grid.cell,
+        };
+        fast_detect_cells_u8_into(
+            gray,
+            roi,
+            &self.cell_cfg,
+            Some(&self.cell_occ),
+            FAST_BORDER,
+            true,
+            &mut self.cell_scratch,
+            &mut self.cell_kps,
+        );
+
+        let (width, height) = (self.width, self.height);
+        let safe_radius_sq = select.safe_radius * select.safe_radius;
+        let (half_w, half_h) = ((width / 2) as f32, (height / 2) as f32);
+        let (max_x, max_y) = (
+            width as f32 - EDGE_THRESHOLD - 1.0,
+            height as f32 - EDGE_THRESHOLD - 1.0,
+        );
+        for kp in &self.cell_kps {
+            let [x, y] = kp.xy;
+            if !(EDGE_THRESHOLD <= x && x < max_x && EDGE_THRESHOLD <= y && y < max_y) {
+                continue;
+            }
+            if select.safe_radius != 0.0 {
+                let (dx, dy) = (x - half_w, y - half_h);
+                let d2 = dx * dx + dy * dy;
+                // Keep exact sqrt parity with d2.sqrt() >= select.safe_radius.
+                if d2 >= safe_radius_sq && d2.sqrt() >= select.safe_radius {
+                    continue;
+                }
+            }
+            let response = opencv_corner_score(kp.response);
+            if response <= 0.0 {
+                continue;
+            }
+            let slot = &mut out[kp.cell_id as usize];
+            // Strict `>` preserves row-major `(y, x)` scan-order tie breaking.
+            if slot.is_none_or(|best| response > best.response) {
+                *slot = Some(FastCorner {
+                    xy: kp.xy,
+                    response,
+                });
+            }
         }
     }
 
@@ -200,10 +316,10 @@ impl CpuCornerScan {
         {
             return Ok(SelectionStatus::Unsupported);
         }
-        self.cells
-            .select_u8(pixels, width, height, select, eligibility, &mut self.keys);
-        out.clear();
-        out.extend(self.keys.iter().copied().map(super::grid::decode_cell_key));
+        let gray = self.ensure_gray(width, height)?;
+        gray.as_slice_mut()
+            .copy_from_slice(&pixels[..width * height]);
+        self.select_from_gray(select, eligibility, out);
         Ok(SelectionStatus::Selected)
     }
 }
@@ -237,10 +353,11 @@ impl CornerScan for CpuCornerScan {
         if !self.select_by_cell || !select.supports(image.width(), image.height()) {
             return Ok(SelectionStatus::Unsupported);
         }
-        self.cells
-            .select(image, select, eligibility, &mut self.keys);
-        out.clear();
-        out.extend(self.keys.iter().copied().map(super::grid::decode_cell_key));
+        let gray = self.ensure_gray(image.width(), image.height())?;
+        for (narrowed, wide) in gray.as_slice_mut().iter_mut().zip(image.as_slice()) {
+            *narrowed = (*wide >> 8) as u8;
+        }
+        self.select_from_gray(select, eligibility, out);
         Ok(SelectionStatus::Selected)
     }
 
@@ -249,26 +366,12 @@ impl CornerScan for CpuCornerScan {
     fn scan(&mut self, _camera: usize, image: &Image<u16, 1>) -> Result<(), CenteredCellError> {
         // The bands are this image's; the previous frame's are stale.
         self.bands.clear();
-        let (width, height): (usize, usize) = (image.width(), image.height());
-        self.width = width;
-        self.height = height;
-        let fits: bool = self
-            .gray
-            .as_ref()
-            .is_some_and(|gray| gray.width() == width && gray.height() == height);
-        let gray: &mut Image<u8, 1> = match &mut self.gray {
-            Some(existing) if fits => existing,
-            slot => slot.insert(
-                Image::from_size_val(ImageSize { width, height }, 0u8)
-                    .map_err(|_| CenteredCellError::GrayAllocation { width, height })?,
-            ),
-        };
+        let gray = self.ensure_gray(image.width(), image.height())?;
         // `sub_ptr[x] = (sub_img_raw(x, y) >> 8)`, once,
         // straight into the pixels the detector reads. One row's slice at a
         // time, not one `push` per pixel: the capacity check a `push` carries is
         // what stops the narrowing from vectorising.
-        let pixels: &mut [u8] = gray.as_slice_mut();
-        for (narrowed, wide) in pixels.iter_mut().zip(image.as_slice()) {
+        for (narrowed, wide) in gray.as_slice_mut().iter_mut().zip(image.as_slice()) {
             *narrowed = (*wide >> 8) as u8;
         }
         Ok(())

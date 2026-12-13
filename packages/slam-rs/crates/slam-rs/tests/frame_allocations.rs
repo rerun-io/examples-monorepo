@@ -369,6 +369,44 @@ fn a_flat_frame_has_the_expected_detector_allocation_cost() {
     );
 }
 
+/// Patched upstream `fast_detect_cells_u8_into` via `CpuCornerScan::with_cell_selection(true)`
+/// performs zero heap allocations once its scratch buffers are warm.
+#[test]
+fn cell_selection_allocates_nothing_once_warm() {
+    use kornia_staging_imgproc::features::{
+        CenteredCellConfig, CornerScan, FastCorner, SelectionStatus, cell_select,
+    };
+
+    let image = dotted_image(0);
+    let grid = CellGrid::new(common::FLOW_WIDTH, common::FLOW_HEIGHT, 50).unwrap();
+    let select = cell_select(
+        image.size(),
+        &grid,
+        &CenteredCellConfig {
+            num_points_cell: 1,
+            min_threshold: 5,
+            max_threshold: 40,
+            safe_radius: 0.0,
+        },
+    )
+    .unwrap();
+    let mut scanner = CpuCornerScan::with_cell_selection(true);
+    let mut out: Vec<Option<FastCorner>> = Vec::new();
+    assert_eq!(
+        scanner.select_cells(0, &image, &select, None, &mut out).unwrap(),
+        SelectionStatus::Selected
+    );
+    assert!(out.iter().any(Option::is_some));
+
+    let (status, counted) = measure(|| scanner.select_cells(0, &image, &select, None, &mut out));
+    assert_eq!(status.unwrap(), SelectionStatus::Selected);
+    assert_eq!(
+        counted.total(),
+        0,
+        "warm cell selection must allocate 0 times, got {counted:?}"
+    );
+}
+
 /// The restore path is free: a frame that fails half way costs no more than one
 /// that succeeds.
 ///

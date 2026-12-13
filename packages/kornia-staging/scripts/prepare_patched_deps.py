@@ -53,7 +53,10 @@ PATCHED_GIT_REPOS: tuple[PatchedGitRepo, ...] = (
         'https://github.com/kornia/kornia-rs',
         '4414701b88d37b5b86cf2a37b94ae87e75225579',
         ('Cargo.toml', 'Cargo.lock', 'LICENSE', 'README.md', 'crates', 'examples', 'kornia-cpp', 'kornia-py'),
-        ('patches/kornia-imgproc-4414701-orb-describe-u8.patch',),
+        (
+            'patches/kornia-imgproc-4414701-orb-describe-u8.patch',
+            'patches/kornia-imgproc-4414701-fast-cells.patch',
+        ),
     ),
 )
 

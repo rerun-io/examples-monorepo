@@ -16,7 +16,6 @@
 
 mod band;
 mod grid;
-mod scores;
 use self::grid::cell_masks;
 pub use self::grid::{
     cell_select, decode_cell_key, threshold_rungs, CellGrid, CellGridError, CellMasks, CellSelect,
