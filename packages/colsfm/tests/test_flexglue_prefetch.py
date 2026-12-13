@@ -76,3 +76,11 @@ def test_revisit_pairs_encode_each_image_at_most_twice_with_a_small_cache() -> N
     matcher = _run(pairs, 64)
     assert matcher.encoded <= 2 * unique
     assert matcher.calls <= matcher.encoded // 4, f"{matcher.calls} descriptor calls for {matcher.encoded} images: batches too small"
+
+
+def test_cache_size_preserves_small_cards() -> None:
+    from colsfm.flexglue_trt import cache_capacity
+
+    assert cache_capacity(6 << 30) == 512
+    assert cache_capacity(16 << 30) == 2048
+    assert cache_capacity(80 << 30) == 2048

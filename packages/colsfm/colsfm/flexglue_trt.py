@@ -75,6 +75,11 @@ MATCHER_MAX_KEYPOINTS: Final[int] = 4096
 FEATURE_CACHE_IMAGES: Final[int] = 512
 """Dense feature maps kept on the GPU (4 MB each, 2 GB): a few hundred rig frames of sequential pairs stay resident."""
 
+def cache_capacity(free_bytes: int) -> int:
+    """Allow 8 GiB for dense maps only when at least as much remains for inference."""
+    return 2048 if free_bytes >= 16 << 30 else FEATURE_CACHE_IMAGES
+
+
 DESCRIPTOR_BATCH: Final[int] = 8
 """Images per descriptor call: the next uncached images in the order the pair loop needs them."""
 
@@ -420,7 +425,7 @@ class FlexGlueRunner:
         self.descriptor_images: int = 0
 
     @classmethod
-    def engines(cls, descriptor: Path, matcher: Path, *, cache_images: int = FEATURE_CACHE_IMAGES) -> FlexGlueRunner:
+    def engines(cls, descriptor: Path, matcher: Path, *, cache_images: int | None = None) -> FlexGlueRunner:
         """TensorRT on the GPU: the batch-dynamic descriptor engine, and one matcher runtime per stream.
 
         Args:
@@ -435,7 +440,7 @@ class FlexGlueRunner:
             TensorRtDynamicRuntime(descriptor),
             tuple(TensorRtDynamicRuntime(matcher) for _ in range(MATCHER_STREAMS)),
             device=torch.device("cuda"),
-            cache_images=cache_images,
+            cache_images=cache_capacity(torch.cuda.mem_get_info()[0]) if cache_images is None else cache_images,
         )
 
     @classmethod

@@ -36,8 +36,8 @@ import pycolmap
 
 from colsfm.database import ImagePair, KeypointsXY, MatchIndices, database_transaction
 
-DEFAULT_VERIFY_THREADS: Final[int] = max(1, min(8, os.cpu_count() or 1))
-"""Worker threads per verifier; 8 saturate the per-pair estimation (7.7x measured), more add little."""
+DEFAULT_VERIFY_THREADS: Final[int] = max(1, min(16, os.cpu_count() or 1))
+"""Worker threads per verifier; leave capacity for the producer on a 20-core host."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +62,7 @@ class VerifyChunking:
 
 
 DEFAULT_VERIFY_CHUNKING: Final[VerifyChunking] = VerifyChunking()
-"""256 pairs per chunk, up to 8 threads, 2 chunks in flight."""
+"""256 pairs per chunk, up to 16 threads, 2 chunks in flight."""
 
 
 CapFunction = Callable[[ImagePair, KeypointsXY, MatchIndices], MatchIndices]
