@@ -80,7 +80,7 @@ impl<P: Pattern> PatchTrackerPlan<P> {
             steps.max_recovered_dist2,
             pool,
         )?;
-        plan.steps.exit_step_px = steps.exit_step_px;
+        plan.steps = steps;
         Ok(plan)
     }
 
@@ -216,6 +216,7 @@ pub struct TrackingSteps {
     max_iterations: usize,
     max_recovered_dist2: f32,
     exit_step_px: Option<f32>,
+    precise_warp: bool,
 }
 
 impl TrackingSteps {
@@ -234,6 +235,7 @@ impl TrackingSteps {
             max_iterations,
             max_recovered_dist2,
             exit_step_px: None,
+            precise_warp: false,
         })
     }
     /// Set the optional finite, positive convergence threshold.
@@ -243,6 +245,20 @@ impl TrackingSteps {
         validate_exit_step(threshold)?;
         self.exit_step_px = threshold;
         Ok(())
+    }
+
+    /// Small rotations lose the transverse translation when cos(theta) rounds to one.
+    pub fn set_precise_warp(&mut self, enabled: bool) {
+        self.precise_warp = enabled;
+    }
+
+    fn warp(&self, increment: &[f32; 3]) -> AffineCompact2f {
+        if self.precise_warp {
+            let update = se2_exp(&increment.map(f64::from));
+            AffineCompact2f::from_coefficients(update.coefficients().map(|x| x as f32))
+        } else {
+            se2_exp(increment)
+        }
     }
 
     /// Borrow configured target levels before processing points.
@@ -295,15 +311,7 @@ impl TrackingSteps {
         {
             return (AffineCompact2f::identity().coefficients(), false);
         }
-        let (tracked, ok) = track_point::<P>(
-            patches,
-            index,
-            target,
-            guess,
-            self.num_levels,
-            self.max_iterations,
-            self.exit_step_px,
-        );
+        let (tracked, ok) = track_point::<P>(patches, index, target, guess, self);
         (tracked.coefficients(), ok)
     }
 
@@ -343,9 +351,7 @@ impl TrackingSteps {
                 linear: forward.linear,
                 translation: recovered_guess,
             },
-            self.num_levels,
-            self.max_iterations,
-            self.exit_step_px,
+            self,
         );
         if !ok {
             return (kept, false);
@@ -364,15 +370,12 @@ impl TrackingSteps {
 /// the scale is a power of two. The linear part starts at the identity
 /// and is composed with the source's at the end, so the SE(2) rotation
 /// is re-estimated from scratch rather than warm-started.
-#[allow(clippy::too_many_arguments)]
 fn track_point<P: Pattern>(
     patches: &PatchSoA<P>,
     index: usize,
     target: &TrackingTarget<'_>,
     guess: AffineCompact2f,
-    num_levels: usize,
-    max_iterations: usize,
-    exit_step_px: Option<f32>,
+    steps: &TrackingSteps,
 ) -> (AffineCompact2f, bool) {
     let mut transform: AffineCompact2f = AffineCompact2f {
         linear: Matrix2::identity().into(),
@@ -380,7 +383,7 @@ fn track_point<P: Pattern>(
     };
     let mut patch_valid: bool = true;
 
-    for level in (0..num_levels).rev() {
+    for level in (0..steps.num_levels).rev() {
         if !patch_valid {
             // Idle through remaining levels after failure to keep loop bounds fixed.
             continue;
@@ -392,15 +395,8 @@ fn track_point<P: Pattern>(
         patch_valid &= patches.valid(level, index);
         if patch_valid {
             let image = target.levels[level];
-            patch_valid &= track_point_at_level::<P>(
-                image,
-                patches,
-                level,
-                index,
-                &mut transform,
-                max_iterations,
-                exit_step_px,
-            );
+            patch_valid &=
+                track_point_at_level::<P>(image, patches, level, index, &mut transform, steps);
         }
 
         transform.translation[0] *= scale;
@@ -427,8 +423,7 @@ fn track_point_at_level<P: Pattern>(
     level: usize,
     index: usize,
     transform: &mut AffineCompact2f,
-    max_iterations: usize,
-    exit_step_px: Option<f32>,
+    steps: &TrackingSteps,
 ) -> bool {
     let mut residual: [f32; MAX_PATTERN_SIZE] = [0.0; MAX_PATTERN_SIZE];
     let data_offset: usize = patches.data_offset(level, index);
@@ -437,7 +432,7 @@ fn track_point_at_level<P: Pattern>(
     let row_stride: usize = P::SIZE * element_stride;
     let mut patch_valid: bool = true;
 
-    for _ in 0..max_iterations {
+    for _ in 0..steps.max_iterations {
         if !patch_valid {
             // `for (iteration = 0; patch_valid &&...)`, as a no-op.
             continue;
@@ -471,7 +466,7 @@ fn track_point_at_level<P: Pattern>(
             patch_valid &= infinity_norm < MAX_INCREMENT_INFINITY_NORM;
 
             if patch_valid {
-                *transform = transform.compose(&se2_exp(increment.as_ref()));
+                *transform = transform.compose(&steps.warp(increment.as_ref()));
                 patch_valid &= image.in_bounds(
                     transform.translation[0],
                     transform.translation[1],
@@ -479,7 +474,7 @@ fn track_point_at_level<P: Pattern>(
                 );
                 // Keep the accepted update and all existing validity checks.
                 // SIMD samples taps of this point, so no other point waits for it.
-                if exit_step_px.is_some_and(|threshold| {
+                if steps.exit_step_px.is_some_and(|threshold| {
                     increment[0] * increment[0] + increment[1] * increment[1]
                         < threshold * threshold
                         && increment[2].abs() * 4.0 < threshold
@@ -491,4 +486,13 @@ fn track_point_at_level<P: Pattern>(
     }
 
     patch_valid
+}
+
+#[test]
+fn small_rotation_preserves_the_transverse_step() -> Result<(), TrackerError> {
+    let mut steps = TrackingSteps::new(1, 1, 0.1)?;
+    steps.set_precise_warp(true);
+    let warp = steps.warp(&[1.0_f32, 0., 0.0001]);
+    assert!((warp.translation[1] - 0.00005).abs() < 1e-8);
+    Ok(())
 }
