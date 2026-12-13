@@ -54,8 +54,8 @@ PATCHED_CRATES: tuple[PatchedCrate, ...] = (
             'patches/cubecl-wgpu-0.11.0-pre.3-vk11-bda-khr.patch',
             # Persist Vulkan VkPipelineCache + SPIR-V cache across restarts to avoid cold shader compile stalls.
             'patches/cubecl-wgpu-0.11.0-pre.3-pipeline-cache.patch',
-            # Coalesce multi-buffer readbacks into one staging map and poll targeted submissions for lookahead overlap.
-            'patches/cubecl-wgpu-0.11.0-pre.3-coalesced-readback.patch',
+            # Poll targeted submissions for lookahead overlap and unmap staging buffers on dropped read futures.
+            'patches/cubecl-wgpu-0.11.0-pre.3-targeted-poll.patch',
         ),
     ),
 )

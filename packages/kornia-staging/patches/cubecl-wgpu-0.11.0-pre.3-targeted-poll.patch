@@ -1,0 +1,134 @@
+diff --git a/src/compute/mem_manager.rs b/src/compute/mem_manager.rs
+index 36761cc..30c40fc 100644
+--- a/src/compute/mem_manager.rs
++++ b/src/compute/mem_manager.rs
+@@ -162,6 +162,7 @@ impl WgpuMemManager {
+         // actually returned to the driver.
+         if explicit {
+             self.memory_uniforms.cleanup(explicit);
++            self.memory_pool_staging.cleanup(explicit);
+         }
+     }
+ 
+diff --git a/src/compute/stream.rs b/src/compute/stream.rs
+index 36b78aa..e4f83ff 100644
+--- a/src/compute/stream.rs
++++ b/src/compute/stream.rs
+@@ -298,32 +298,36 @@ impl WgpuStream {
+         // a kernel that failed at launch (e.g. a compilation error) never wrote
+         // the buffers this read is about to return, so returning bytes instead of
+         // the error would silently hand back stale memory.
+-        if let Err(err) = self.flush(StreamErrorMode {
++        let submitted = match self.flush_inner(StreamErrorMode {
+             ignore: false,
+             flush: true,
+         }) {
+-            return Box::pin(async move { Err(err) });
+-        }
++            Ok(idx) => idx,
++            Err(err) => return Box::pin(async move { Err(err) }),
++        };
+ 
+-        for entry in staging_info.iter() {
+-            if let Some((staging, _binding, _size)) = entry {
++        let mut pending = Vec::with_capacity(staging_info.len());
++        for entry in staging_info {
++            if let Some((staging, binding, size)) = entry {
+                 let (sender, receiver) = cubecl_environment::future::channel::bounded(1);
+                 staging
+                     .buffer
+                     .slice(..)
+                     .map_async(wgpu::MapMode::Read, move |v| {
+-                        // This might fail if the channel is closed (eg. the future is dropped).
+-                        // This is fine, just means results aren't needed anymore.
+                         let _ = sender.try_send(v);
+                     });
+ 
+                 callbacks.push(Some(receiver));
++                pending.push(Some((PendingMapGuard(Some((staging.buffer, binding))), size)));
+             } else {
+                 callbacks.push(None);
++                pending.push(None);
+             }
+         }
+ 
+-        self.poll.start_polling();
++        if callbacks.iter().any(Option::is_some) {
++            self.poll.start_polling_for(submitted);
++        }
+ 
+         Box::pin(async move {
+             for receiver in callbacks.iter().flatten() {
+@@ -335,12 +339,13 @@ impl WgpuStream {
+             }
+ 
+             let result = {
+-                staging_info
++                pending
+                     .into_iter()
+                     .map(|entry| {
+-                        if let Some((staging, binding, size)) = entry {
++                        if let Some((mut guard, size)) = entry {
++                            let (buffer, binding) = guard.0.take().unwrap();
+                             let controller =
+-                                Box::new(WgpuAllocController::init(binding, staging.buffer));
++                                Box::new(WgpuAllocController::init(binding, buffer));
+                             // SAFETY: The binding has initialized memory for at least `size` bytes.
+                             unsafe { Bytes::from_controller(controller, size) }
+                         } else {
+@@ -616,9 +621,17 @@ impl WgpuStream {
+     }
+ 
+     pub fn flush(&mut self, mode: StreamErrorMode) -> Result<(), ServerError> {
++        self.flush_inner(mode).map(|_| ())
++    }
++
++    fn flush_inner(
++        &mut self,
++        mode: StreamErrorMode,
++    ) -> Result<Option<wgpu::SubmissionIndex>, ServerError> {
+         if self.tasks_count == 0 {
+             self.shared_bindings.clear();
+-            return self.flush_errors(mode);
++            self.flush_errors(mode)?;
++            return Ok(None);
+         }
+ 
+         // End the current compute pass.
+@@ -647,7 +660,7 @@ impl WgpuStream {
+         }
+ 
+         self.submission_load
+-            .regulate(&self.device, self.tasks_count, index);
++            .regulate(&self.device, self.tasks_count, index.clone());
+ 
+         // Cleanup allocations and deallocations.
+         self.mem_manage.memory_cleanup(false);
+@@ -665,7 +678,8 @@ impl WgpuStream {
+         self.tasks_count = 0;
+         self.pending_write_count = 0;
+ 
+-        self.flush_errors(mode)
++        self.flush_errors(mode)?;
++        Ok(Some(index))
+     }
+ 
+     fn flush_errors(&mut self, mode: StreamErrorMode) -> Result<(), ServerError> {
+@@ -938,6 +952,17 @@ impl WgpuStream {
+     }
+ }
+ 
++/// Unmaps a pooled staging buffer if a `read_resources` future is dropped before completion.
++struct PendingMapGuard(Option<(wgpu::Buffer, cubecl_runtime::memory_management::ManagedMemoryBinding)>);
++
++impl Drop for PendingMapGuard {
++    fn drop(&mut self) {
++        if let Some((buffer, _)) = self.0.take() {
++            buffer.unmap();
++        }
++    }
++}
++
+ #[cfg(not(target_family = "wasm"))]
+ mod __submission_load {
+     #[derive(Default, Debug)]
