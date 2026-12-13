@@ -337,9 +337,9 @@ impl Worker {
             };
             self.viz.frame(&event)?;
             self.counters[3] += 1;
-            self.viz.scalar("plots/tracking", if result.status == VioStatus::Tracking { 1.0 } else { 0.0 });
+            self.viz.scalar(&crate::viz::paths::stat("tracking"), if result.status == VioStatus::Tracking { 1.0 } else { 0.0 });
             // IMU wait + track + logging: above the frame period, frames start to drop.
-            self.viz.scalar("plots/worker_ms", worker_started.elapsed().as_secs_f64() * 1e3);
+            self.viz.scalar(&crate::viz::paths::stat("worker_ms"), worker_started.elapsed().as_secs_f64() * 1e3);
             index += 1;
             if index.is_multiple_of(READOUT_EVERY) {
                 self.publish(Some(status_name(result.status, self.tracked_in_world)));
@@ -363,8 +363,8 @@ impl Worker {
                 })
                 .collect();
             self.viz.arkit_trajectory(&points);
-            self.viz.scalar("plots/drift_se3_rmse_m", drift.se3_rmse_m);
-            self.viz.scalar("plots/drift_now_m", drift.se3_last_m);
+            self.viz.scalar(&crate::viz::paths::stat("drift_se3_rmse_m"), drift.se3_rmse_m);
+            self.viz.scalar(&crate::viz::paths::stat("drift_now_m"), drift.se3_last_m);
         }
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
@@ -382,7 +382,7 @@ impl Worker {
         status.track_ms_p50 = q[0];
         status.track_ms_p95 = q[1];
         status.drift = report.map(|(drift, _)| drift);
-        self.viz.scalar("plots/fps", status.fps);
+        self.viz.scalar(&crate::viz::paths::stat("fps"), status.fps);
         self.viz.readout(&readout(&status));
         status.drift
     }
@@ -423,7 +423,7 @@ fn ms(value: f64) -> String {
 /// The markdown of the viewer's readout panel.
 pub fn readout(status: &LiveStatus) -> String {
     let mut text = format!(
-        "## {} - {}\n\n| | |\n|---|---|\n| adapter | {} |\n| frames | {} processed, {} tracked ({:.0} %), {} dropped busy, {} waiting for IMU |\n| speed | {:.1} fps, track {} / {} ms (p50 / p95) |\n| resets | {} |\n",
+        "**{} - {}**\n\n| | |\n|---|---|\n| adapter | {} |\n| frames | {} processed, {} tracked ({:.0} %), {} dropped busy, {} waiting for IMU |\n| speed | {:.1} fps, track {} / {} ms (p50 / p95) |\n| resets | {} |\n",
         status.mode,
         status.state,
         status.adapter,

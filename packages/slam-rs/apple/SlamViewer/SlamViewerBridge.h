@@ -15,3 +15,4 @@ bool slam_live_push_frame(int64_t t_ns, const uint8_t *plane, size_t width, size
 char *slam_live_status(void);
 char *slam_live_stop(void);
 void rerun_ios_set_extra_insets(float top, float bottom);
+void rerun_ios_open_url(const char *url_or_path);

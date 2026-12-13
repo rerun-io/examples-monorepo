@@ -10,10 +10,40 @@ const IMAGE_EVERY: usize = 6;
 /// The trajectory strip and the landmarks are re-sent whole, so only every tenth frame.
 const MAP_EVERY: usize = 10;
 
+/// Entity paths of the dataforge schema (`packages/dataforge/dataforge/schema.py`): rig 0, camera 0, IMU 0, one run per
+/// pose source, so a live run lays out like an ARKitScenes segment (`arkitscenes_blueprint.py`).
+pub mod paths {
+    pub const TIMELINE: &str = "video_time";
+    pub const WORLD: &str = "/world";
+    pub const RIG: &str = "/world/rig_00";
+    pub const CAMERA: &str = "/world/rig_00/cam_00";
+    pub const PINHOLE: &str = "/world/rig_00/cam_00/pinhole";
+    pub const IMAGE: &str = "/world/rig_00/cam_00/pinhole/image";
+    pub const TRACKS: &str = "/world/rig_00/cam_00/pinhole/tracks";
+    pub const GYRO: &str = "/world/rig_00/imu_00/gyro";
+    pub const ACCEL: &str = "/world/rig_00/imu_00/accel";
+    pub const SLAM_TRAJECTORY: &str = "/world/runs/slam_rs/trajectory";
+    pub const SLAM_TRAIL: &str = "/world/runs/slam_rs/trail";
+    pub const LANDMARKS: &str = "/world/runs/slam_rs/landmarks";
+    pub const ARKIT_TRAJECTORY: &str = "/world/runs/arkit/trajectory";
+    pub const ARKIT_TRAIL: &str = "/world/runs/arkit/trail";
+    pub const READOUT: &str = "/stats/readout";
+    pub const SUMMARY: &str = "/stats/summary";
+    /// One scalar series under `/stats`.
+    pub fn stat(name: &str) -> String {
+        format!("/stats/{name}")
+    }
+}
+
+const SLAM_COLOR: [u8; 3] = [80, 200, 255];
+const ARKIT_COLOR: [u8; 3] = [255, 150, 40];
+
 pub struct Viz {
     rec: RecordingStream,
     t0_ns: Option<i64>,
     trajectory: Vec<[f32; 3]>,
+    /// The newest ARKit point drawn, where its next trail segment starts.
+    arkit_last: Option<[f32; 3]>,
 }
 
 /// Camera 0 of a Basalt calibration: `(fx, fy, cx, cy)`, resolution, and imu_from_camera as `(t, q_xyzw)`.
@@ -70,6 +100,7 @@ impl Viz {
             rec,
             t0_ns: None,
             trajectory: Vec::new(),
+            arkit_last: None,
         })
     }
 
@@ -87,13 +118,14 @@ impl Viz {
             rec,
             t0_ns: None,
             trajectory: Vec::new(),
+            arkit_last: None,
         })
     }
 
-    /// The run's clock: `clip_time` seconds since the first frame.
+    /// The run's clock: seconds since the first sample, on the dataforge timeline.
     pub fn set_time(&mut self, t_ns: i64) {
         let t0 = *self.t0_ns.get_or_insert(t_ns);
-        self.rec.set_duration_secs("clip_time", (t_ns - t0) as f64 * 1e-9);
+        self.rec.set_duration_secs(paths::TIMELINE, (t_ns - t0) as f64 * 1e-9);
     }
 
     pub fn scalar(&self, path: &str, value: f64) {
@@ -101,49 +133,55 @@ impl Viz {
     }
 
     pub fn imu(&self, gyro: [f64; 3], accel: [f64; 3]) {
-        let _ = self.rec.log("imu/gyro", &rerun::Scalars::new(gyro));
-        let _ = self.rec.log("imu/accel", &rerun::Scalars::new(accel));
+        let _ = self.rec.log(paths::GYRO, &rerun::Scalars::new(gyro));
+        let _ = self.rec.log(paths::ACCEL, &rerun::Scalars::new(accel));
     }
 
     /// A markdown panel with the run's numbers.
     pub fn readout(&self, markdown: &str) {
         let _ = self
             .rec
-            .log("readout", &rerun::TextDocument::from_markdown(markdown.to_owned()));
+            .log(paths::READOUT, &rerun::TextDocument::from_markdown(markdown.to_owned()));
     }
 
-    /// ARKit's camera path, already mapped into the slam-rs world.
-    pub fn arkit_trajectory(&self, points: &[[f32; 3]]) {
+    /// ARKit's camera path, already mapped into the slam-rs world: the whole path, and the trail segment since the last
+    /// call at the current time.
+    pub fn arkit_trajectory(&mut self, points: &[[f32; 3]]) {
+        let Some(&newest) = points.last() else { return };
         if points.len() >= 2 {
             let _ = self.rec.log(
-                "world/arkit_trajectory",
-                &rerun::LineStrips3D::new([points.to_vec()])
-                    .with_colors([rerun::Color::from_rgb(255, 150, 40)])
-                    .with_labels(["ARKit"]),
+                paths::ARKIT_TRAJECTORY,
+                &rerun::LineStrips3D::new([points.to_vec()]).with_colors([ARKIT_COLOR]).with_labels(["ARKit"]),
             );
         }
+        if let Some(previous) = self.arkit_last {
+            let _ = self.rec.log(paths::ARKIT_TRAIL, &rerun::LineStrips3D::new([[previous, newest]]).with_colors([ARKIT_COLOR]));
+        }
+        self.arkit_last = Some(newest);
     }
 
-    /// An estimator reset starts a new slam-rs world: the old path no longer lives in it.
+    /// An estimator reset starts a new slam-rs world: the old paths no longer live in it.
     pub fn clear_trajectory(&mut self) {
         self.trajectory.clear();
-        let _ = self.rec.log("world/trajectory", &rerun::Clear::flat());
-        let _ = self.rec.log("world/arkit_trajectory", &rerun::Clear::flat());
+        self.arkit_last = None;
+        for path in [paths::SLAM_TRAJECTORY, paths::SLAM_TRAIL, paths::ARKIT_TRAJECTORY, paths::ARKIT_TRAIL] {
+            let _ = self.rec.log(path, &rerun::Clear::flat());
+        }
     }
 
     pub fn camera(&self, camera: &CameraModel) -> Result<(), String> {
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         // slam-rs' world is gravity-aligned with +z up.
         self.rec
-            .log_static("world", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
+            .log_static(paths::WORLD, &rerun::ViewCoordinates::RIGHT_HAND_Z_UP())
             .map_err(fail)?;
         let (t, q) = camera.imu_from_camera;
         self.rec
-            .log_static("world/rig/camera", &transform(t, q))
+            .log_static(paths::CAMERA, &transform(t, q))
             .map_err(fail)?;
         self.rec
             .log_static(
-                "world/rig/camera/image",
+                paths::PINHOLE,
                 &rerun::Pinhole::new([
                     [camera.focal[0], 0.0, 0.0],
                     [0.0, camera.focal[1], 0.0],
@@ -160,11 +198,11 @@ impl Viz {
         let t0 = *self.t0_ns.get_or_insert(event.t_ns);
         if let Some((t_pose, pose)) = event.world_from_rig {
             self.rec
-                .set_duration_secs("clip_time", (t_pose - t0) as f64 * 1e-9);
+                .set_duration_secs(paths::TIMELINE, (t_pose - t0) as f64 * 1e-9);
             let p = [pose[0] as f32, pose[1] as f32, pose[2] as f32];
             self.rec
                 .log(
-                    "world/rig",
+                    paths::RIG,
                     &transform(
                         p,
                         [
@@ -176,18 +214,23 @@ impl Viz {
                     ),
                 )
                 .map_err(fail)?;
+            if let Some(&previous) = self.trajectory.last() {
+                self.rec
+                    .log(paths::SLAM_TRAIL, &rerun::LineStrips3D::new([[previous, p]]).with_colors([SLAM_COLOR]))
+                    .map_err(fail)?;
+            }
             self.trajectory.push(p);
         }
         self.rec
-            .set_duration_secs("clip_time", (event.t_ns - t0) as f64 * 1e-9);
+            .set_duration_secs(paths::TIMELINE, (event.t_ns - t0) as f64 * 1e-9);
         self.rec
-            .log("plots/track_ms", &rerun::Scalars::single(event.track_ms))
+            .log(paths::stat("track_ms"), &rerun::Scalars::single(event.track_ms))
             .map_err(fail)?;
         if event.index.is_multiple_of(IMAGE_EVERY) {
             let (w, h) = event.resolution;
             self.rec
                 .log(
-                    "world/rig/camera/image",
+                    paths::IMAGE,
                     &rerun::Image::from_l8(event.gray.to_vec(), [w as u32, h as u32]),
                 )
                 .map_err(fail)?;
@@ -208,7 +251,7 @@ impl Viz {
             if let Some(points) = tracks {
                 self.rec
                     .log(
-                        "world/rig/camera/image/tracks",
+                        paths::TRACKS,
                         &rerun::Points2D::new(points)
                             .with_radii([2.5])
                             .with_colors([rerun::Color::from_rgb(255, 200, 0)]),
@@ -220,9 +263,9 @@ impl Viz {
             if self.trajectory.len() >= 2 {
                 self.rec
                     .log(
-                        "world/trajectory",
+                        paths::SLAM_TRAJECTORY,
                         &rerun::LineStrips3D::new([self.trajectory.clone()])
-                            .with_colors([rerun::Color::from_rgb(80, 200, 255)])
+                            .with_colors([SLAM_COLOR])
                             .with_labels(["slam-rs"]),
                     )
                     .map_err(fail)?;
@@ -235,7 +278,7 @@ impl Viz {
                 .collect();
             self.rec
                 .log(
-                    "world/landmarks",
+                    paths::LANDMARKS,
                     &rerun::Points3D::new(landmarks)
                         .with_radii([0.015])
                         .with_colors([rerun::Color::from_rgb(255, 120, 60)]),
@@ -248,7 +291,7 @@ impl Viz {
     pub fn summary(&self, line: &str) {
         let _ = self
             .rec
-            .log("summary", &rerun::TextLog::new(line.to_owned()));
+            .log(paths::SUMMARY, &rerun::TextLog::new(line.to_owned()));
         let _ = self.rec.flush_blocking();
     }
 }

@@ -209,6 +209,26 @@ final class PassthroughWindow: UIWindow {
     }
 }
 
+/// The bar's root controller; it also switches the viewer's layout (a bundled .rbl, apple/host/live_blueprint.py)
+/// between portrait and landscape as the screen turns.
+final class OverlayRoot: UIViewController {
+    private var portrait: Bool?
+
+    func applyLayout(for size: CGSize) {
+        let tall = size.height > size.width
+        guard tall != portrait else { return }
+        portrait = tall
+        let name = tall ? "slam_viewer_portrait.rbl" : "slam_viewer_landscape.rbl"
+        rerun_ios_open_url("bundle:\(name)")
+        log("SLAMIOS layout \(name)")
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.applyLayout(for: size) }
+    }
+}
+
 @objc(SlamOverlay)
 @MainActor
 final class SlamOverlay: NSObject {
@@ -223,7 +243,7 @@ final class SlamOverlay: NSObject {
         let window = PassthroughWindow(windowScene: scene)
         window.windowLevel = .normal + 1
         window.backgroundColor = .clear
-        let root = UIViewController()
+        let root = OverlayRoot()
         root.view.backgroundColor = .clear
         let hosting = UIHostingController(rootView: ControlBar(model: model))
         hosting.view.backgroundColor = .clear
@@ -242,6 +262,7 @@ final class SlamOverlay: NSObject {
         window.isHidden = false
         self.window = window
         rerun_ios_set_extra_insets(Self.barInset, 0)
+        root.applyLayout(for: scene.coordinateSpace.bounds.size)
         model.autostart(Array(CommandLine.arguments.dropFirst()))
     }
 }

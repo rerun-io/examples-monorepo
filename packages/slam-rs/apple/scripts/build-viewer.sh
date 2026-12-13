@@ -27,6 +27,7 @@ xcrun -sdk $SDK ld -r -arch arm64 -platform_version $PLATFORM 17.0 27.2 -all_loa
 ls -l "$OUTDIR/slam_rs_ios_viewer.o" | awk '{print "slam object bytes", $5}'
 mkdir -p "$APPLE/Resources"
 cp "$APPLE/../configs/mono_phone_config.json" "$APPLE/Resources/"
+cp "$APPLE/blueprints/"*.rbl "$APPLE/Resources/"
 [ -f "$APPLE/Signing.local.xcconfig" ] || cp /Volumes/cvbuild/robocap-ipad/ios/Signing.local.xcconfig "$APPLE/Signing.local.xcconfig"
 (cd "$APPLE" && /opt/homebrew/bin/xcodegen generate -q)
 DERIVED="$APPLE/build/dd-viewer-$TARGET"
