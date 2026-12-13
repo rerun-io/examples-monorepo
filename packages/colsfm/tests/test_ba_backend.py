@@ -17,6 +17,8 @@ These are the review's confirmed defects, pinned:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from colsfm.ba_backend import (
@@ -311,3 +313,39 @@ def test_a_fallback_plan_records_what_was_asked_for_and_why_it_was_refused() -> 
 def test_the_build_fallback_reason_names_the_environment_that_fixes_it() -> None:
     """A run that lands on Ceres for want of a build must say how to get one."""
     assert "colmap-caspar" in CASPAR_BUILD_FALLBACK_REASON
+
+
+def test_capability_disk_cache_invalidates_on_gpu_driver_or_binary(tmp_path: Path) -> None:
+    from colsfm.ba_backend import cached_caspar_capability
+
+    binary = tmp_path / "core.so"
+    binary.write_bytes(b"build1")
+    calls: list[int] = []
+
+    def probe() -> CasparCapability:
+        calls.append(1)
+        return CasparCapability("available", frozenset({"PINHOLE"}), (), True, frozenset({"PINHOLE"}))
+
+    for device in ("A,1", "A,1", "A,2", "B,2"):
+        result = cached_caspar_capability(tmp_path, (binary,), device, probe)
+        assert result.intrinsics_refinable_camera_models == frozenset({"PINHOLE"})
+    assert len(calls) == 3
+    binary.write_bytes(b"changed")
+    cached_caspar_capability(tmp_path, (binary,), "B,2", probe)
+    assert len(calls) == 4
+    for path in tmp_path.glob("*.json"):
+        path.write_text("{")
+    cached_caspar_capability(tmp_path, (binary,), "B,2", probe)
+    assert len(calls) == 5
+
+
+def test_transient_caspar_failure_never_poisons_disk_cache(tmp_path: Path) -> None:
+    from colsfm.ba_backend import cached_caspar_capability
+
+    binary = tmp_path / "core.so"
+    binary.touch()
+    failed = CasparCapability("probe_failed", frozenset(), ("device busy",))
+    working = CasparCapability("available", frozenset({"OPENCV_FISHEYE"}), ())
+    assert cached_caspar_capability(tmp_path, (binary,), "A,1", lambda: failed) == failed
+    assert cached_caspar_capability(tmp_path, (binary,), "A,1", lambda: working) == working
+    assert cached_caspar_capability(tmp_path, (binary,), "A,1", lambda: failed) == working

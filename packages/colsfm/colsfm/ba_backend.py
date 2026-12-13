@@ -39,15 +39,22 @@ exactly once, which is the plan the mapper then executes and reports.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import hashlib
+import os
+import subprocess
+from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
+from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 import numpy as np
 import pycolmap
 from jaxtyping import Bool, Float64
 from numpy import ndarray
+from serde import SerdeError, serde
+from serde.json import from_json, to_json
 
 from colsfm.reconstruction import RIG_ID, camera_sensor_id
 
@@ -334,9 +341,10 @@ CasparAvailability: TypeAlias = Literal["available", "unavailable", "probe_faile
 """
 
 
+@serde(deny_unknown_fields=True)
 @dataclass(frozen=True, slots=True)
 class CasparCapability:
-    """What this pycolmap's CASPAR actually does, measured once per process."""
+    """What this pycolmap build supports on the selected GPU and driver."""
 
     availability: CasparAvailability
     """Whether CASPAR is usable at all, and how the probe found out."""
@@ -410,8 +418,48 @@ nothing has been shown to work — and it is unreachable, because every path tha
 reads a capability first checks that the backend is `caspar`."""
 
 
+def cached_caspar_capability(
+    directory: Path, binaries: tuple[Path, ...], device: str, probe: Callable[[], CasparCapability]
+) -> CasparCapability:
+    """Reuse only successful probes of the same binary, device and driver."""
+    from simplecv.catalog_layers import atomic_write
+
+    try:
+        stats = [path.stat() for path in binaries]
+    except OSError:
+        return probe()
+    key: str = repr((device, [(s.st_mtime_ns, s.st_size) for s in stats], CASPAR_PROBE_CAMERA_MODELS))
+    path: Path = directory / f"caspar-v1-{hashlib.sha256(key.encode()).hexdigest()}.json"
+    try:
+        result: CasparCapability = from_json(CasparCapability, path.read_text())
+        if result.availability == "available" and not result.probe_errors:
+            return result
+    except (OSError, SerdeError, ValueError):
+        pass
+    result = probe()
+    if result.availability == "available" and not result.probe_errors:
+        with suppress(OSError), atomic_write(path) as temp:
+            temp.write_text(to_json(result))
+    return result
+
+
 @cache
 def detect_caspar_capability() -> CasparCapability:
+    """Include the extension as well as __init__.py because a rebuild can replace just the shared object."""
+    try:
+        device: str = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"], text=True, timeout=2, stderr=subprocess.DEVNULL
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return _probe_caspar()
+    if not device:
+        return _probe_caspar()
+    package: Path = Path(pycolmap.__file__)
+    identity: str = f"{device}:{os.environ.get('CUDA_VISIBLE_DEVICES')}"
+    return cached_caspar_capability(Path.home() / ".cache/colsfm", (package, *sorted(package.parent.glob("_core*.so"))), identity, _probe_caspar)
+
+
+def _probe_caspar() -> CasparCapability:
     """Measure what this build's CASPAR projects, once for the life of the process.
 
     There is no pycolmap call that lists CASPAR's adapters, so the only way to know
