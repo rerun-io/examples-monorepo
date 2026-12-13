@@ -9,10 +9,9 @@ import pytest
 from serde.json import to_json
 
 if TYPE_CHECKING:
-    from tests.mapping_helpers import SyntheticRig
-    from tests.test_imu import BA, BG, G, motion
-else:
-    from test_imu import BA, BG, G, motion
+    from mapping_helpers import SyntheticRig  # pyrefly: ignore[missing-import]
+
+from test_imu import BA, BG, G, motion  # pyrefly: ignore[missing-import]
 
 from colsfm.reconstruction import RigReference, camera_sensor_id, vehicle_sensor_id
 from colsfm.run_config import PipelineOptions, ViBaOptions
