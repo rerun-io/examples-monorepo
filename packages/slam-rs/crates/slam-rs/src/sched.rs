@@ -14,12 +14,53 @@ pub(crate) fn detect_big_little() -> Option<&'static CoreLayout> {
 }
 
 pub(crate) fn big_core_count() -> Option<usize> {
-    detect_big_little().map(|l| l.big.len())
+    let layout = detect_big_little()?;
+    let n = allowed_subset(&layout.big).len();
+    (n > 0).then_some(n)
 }
 
 #[cfg(feature = "backend")]
 pub(crate) fn little_core_count() -> Option<usize> {
-    detect_big_little().map(|l| l.little.len())
+    let layout = detect_big_little()?;
+    let n = allowed_subset(&layout.little).len();
+    (n > 0).then_some(n)
+}
+
+fn intersect_cpus(target: &[usize], allowed: &[usize]) -> Vec<usize> {
+    target
+        .iter()
+        .copied()
+        .filter(|cpu| allowed.contains(cpu))
+        .collect()
+}
+
+fn allowed_subset(target: &[usize]) -> Vec<usize> {
+    #[cfg(target_os = "linux")]
+    if let Some(allowed) = initial_affinity_cpus() {
+        return intersect_cpus(target, allowed);
+    }
+    target.to_vec()
+}
+
+#[cfg(target_os = "linux")]
+fn initial_affinity_cpus() -> Option<&'static [usize]> {
+    static ALLOWED: OnceLock<Option<Vec<usize>>> = OnceLock::new();
+    ALLOWED.get_or_init(current_affinity_cpus).as_deref()
+}
+
+#[cfg(target_os = "linux")]
+fn current_affinity_cpus() -> Option<Vec<usize>> {
+    // SAFETY: pid 0 queries the calling thread's affinity mask into a zeroed `cpu_set_t`.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        let cpus: Vec<usize> = (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| libc::CPU_ISSET(cpu, &set))
+            .collect();
+        Some(cpus)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -45,11 +86,17 @@ fn detect_uncached() -> Option<CoreLayout> {
 }
 
 #[cfg(target_os = "linux")]
-fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
-    let disabled = std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty());
-    let Some(layout) = (!disabled).then(detect_big_little).flatten() else {
-        return;
+fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
+    let effective: Vec<usize> = match allowed {
+        Some(mask) => intersect_cpus(target, mask),
+        None => target.to_vec(),
     };
+    if effective.is_empty() {
+        log::warn!(
+            "slam-rs: skipping thread pin; detected CPUs {target:?} do not intersect allowed affinity {allowed:?}"
+        );
+        return false;
+    }
     #[repr(C)]
     struct SchedAttr {
         size: u32,
@@ -80,7 +127,7 @@ fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
-        for &cpu in pick(layout) {
+        for &cpu in &effective {
             if cpu < libc::CPU_SETSIZE as usize {
                 libc::CPU_SET(cpu, &mut set);
             }
@@ -88,6 +135,18 @@ fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
         let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
         let _ = libc::syscall(libc::SYS_sched_setattr, 0, std::ptr::addr_of!(attr), 0u32);
     }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn pin_and_boost(pick: fn(&CoreLayout) -> &[usize]) {
+    let disabled = std::env::var_os("SLAM_RS_NO_PIN").is_some_and(|v| v != "0" && !v.is_empty());
+    let Some(layout) = (!disabled).then(detect_big_little).flatten() else {
+        return;
+    };
+    // Snapshot the process's initial allowed affinity once before any thread pins itself.
+    let allowed = initial_affinity_cpus();
+    let _ = pin_cpus_within(pick(layout), allowed);
 }
 
 pub(crate) fn tune_worker_thread() {
@@ -99,4 +158,76 @@ pub(crate) fn tune_worker_thread() {
 pub(crate) fn tune_little_worker_thread() {
     #[cfg(target_os = "linux")]
     pin_and_boost(|l| &l.little);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intersect_cpus_preserves_order_and_handles_disjoint() {
+        assert_eq!(intersect_cpus(&[4, 5, 6, 7], &[2, 4, 6]), vec![4, 6]);
+        assert!(intersect_cpus(&[4, 5, 6, 7], &[0, 1, 2, 3]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pin_respects_restricted_affinity_mask() {
+        // Run on a dedicated thread so the test process's affinity mask is never mutated.
+        let handle = std::thread::spawn(|| {
+            let Some(initial) = current_affinity_cpus() else {
+                return;
+            };
+            assert!(!initial.is_empty(), "process has no allowed CPUs");
+            let c0 = initial[0];
+
+            // Restrict this thread to a single allowed CPU (simulating taskset / cgroup cpuset).
+            // SAFETY: pid 0 targets only this spawned thread; `c0` came from `sched_getaffinity`.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(c0, &mut set);
+                assert_eq!(
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set),
+                    0
+                );
+            }
+            let restricted = current_affinity_cpus().unwrap_or_default();
+            assert_eq!(restricted, vec![c0]);
+
+            // Requesting a superset of CPUs must stay strictly inside `restricted`.
+            assert!(pin_cpus_within(&initial, Some(&restricted)));
+            let after_overlap = current_affinity_cpus().unwrap_or_default();
+            assert!(!after_overlap.is_empty());
+            assert!(
+                after_overlap.iter().all(|c| restricted.contains(c)),
+                "thread escaped restricted mask {restricted:?}: landed on {after_overlap:?}"
+            );
+
+            // Requesting a disjoint CPU set must skip pinning and leave the thread inside `restricted`.
+            let forbidden = initial.iter().copied().find(|&c| c != c0).unwrap_or(c0 + 1);
+            assert!(!pin_cpus_within(&[forbidden], Some(&restricted)));
+            let after_disjoint = current_affinity_cpus().unwrap_or_default();
+            assert!(
+                after_disjoint.iter().all(|c| restricted.contains(c)),
+                "disjoint pin escaped restricted mask {restricted:?}: {after_disjoint:?}"
+            );
+
+            // A child thread spawned under the restricted mask also never escapes it.
+            let child_cpus = std::thread::spawn(move || {
+                let child_allowed = current_affinity_cpus().unwrap_or_default();
+                let _ = pin_cpus_within(&initial, Some(&child_allowed));
+                current_affinity_cpus().unwrap_or_default()
+            })
+            .join();
+            let Ok(child_cpus) = child_cpus else {
+                panic!("child thread panicked");
+            };
+            assert!(
+                !child_cpus.is_empty() && child_cpus.iter().all(|c| restricted.contains(c)),
+                "child thread escaped restricted mask {restricted:?}: {child_cpus:?}"
+            );
+        });
+        assert!(handle.join().is_ok());
+    }
 }
