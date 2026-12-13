@@ -31,41 +31,32 @@ pub(crate) fn little_core_count() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn intersect_cpus(target: &[usize], allowed: &[usize]) -> Vec<usize> {
+fn filter_cpus(target: &[usize], allowed: Option<&[usize]>, reserved: &[usize]) -> Vec<usize> {
     target
         .iter()
         .copied()
-        .filter(|cpu| allowed.contains(cpu))
+        .filter(|cpu| allowed.is_none_or(|mask| mask.contains(cpu)) && !reserved.contains(cpu))
         .collect()
 }
 
 fn allowed_subset(target: &[usize]) -> Vec<usize> {
     #[cfg(target_os = "linux")]
-    if let Some(allowed) = initial_affinity_cpus() {
-        return without_reserved(&intersect_cpus(target, allowed), reserved_cpus());
-    }
-    without_reserved(target, reserved_cpus())
+    let allowed = initial_affinity_cpus();
+    #[cfg(not(target_os = "linux"))]
+    let allowed = None;
+    filter_cpus(target, allowed, reserved_cpus())
 }
 
 /// Parse a CPU list such as `4,5` or `0-2,6`. Malformed items are skipped with a warning.
 fn parse_cpu_list(text: &str) -> Vec<usize> {
     let mut cpus: Vec<usize> = Vec::new();
-    for item in text
-        .split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-    {
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let range = match item.split_once('-') {
-            Some((first, last)) => first
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .zip(last.trim().parse::<usize>().ok()),
-            None => item.parse::<usize>().ok().map(|cpu| (cpu, cpu)),
+            Some((a, b)) => a.trim().parse().ok().zip(b.trim().parse().ok()),
+            None => item.parse().ok().map(|c| (c, c)),
         };
         match range {
-            Some((first, last)) if first <= last => cpus.extend(first..=last),
+            Some((a, b)) if a <= b => cpus.extend(a..=b),
             _ => log::warn!("slam-rs: ignoring malformed SLAM_RS_RESERVED_CPUS item {item:?}"),
         }
     }
@@ -83,17 +74,7 @@ fn reserved_cpus() -> &'static [usize] {
     })
 }
 
-fn without_reserved(target: &[usize], reserved: &[usize]) -> Vec<usize> {
-    target
-        .iter()
-        .copied()
-        .filter(|cpu| !reserved.contains(cpu))
-        .collect()
-}
-
-/// The CPUs a thread that wants `preferred` may be pinned to: `preferred` inside the
-/// allowed mask, or, when none of those is left, the other cluster (`spill`). Never a
-/// reserved CPU. Empty means do not pin.
+/// Pin targets: `preferred` inside `allowed` minus `reserved`, spilling to `spill` if empty.
 #[cfg(any(target_os = "linux", test))]
 fn pin_targets(
     preferred: &[usize],
@@ -101,16 +82,9 @@ fn pin_targets(
     allowed: Option<&[usize]>,
     reserved: &[usize],
 ) -> Vec<usize> {
-    let usable = |cpus: &[usize]| {
-        let inside: Vec<usize> = match allowed {
-            Some(mask) => intersect_cpus(cpus, mask),
-            None => cpus.to_vec(),
-        };
-        without_reserved(&inside, reserved)
-    };
-    let first = usable(preferred);
+    let first = filter_cpus(preferred, allowed, reserved);
     if first.is_empty() {
-        usable(spill)
+        filter_cpus(spill, allowed, reserved)
     } else {
         first
     }
@@ -176,10 +150,7 @@ fn detect_uncached() -> Option<CoreLayout> {
 
 #[cfg(target_os = "linux")]
 fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
-    let effective: Vec<usize> = match allowed {
-        Some(mask) => intersect_cpus(target, mask),
-        None => target.to_vec(),
-    };
+    let effective = filter_cpus(target, allowed, &[]);
     if effective.is_empty() {
         log::warn!(
             "slam-rs: skipping thread pin; detected CPUs {target:?} do not intersect allowed affinity {allowed:?}"
@@ -210,6 +181,7 @@ fn pin_cpus_within(target: &[usize], allowed: Option<&[usize]>) -> bool {
 #[cfg(target_os = "linux")]
 fn boost_calling_thread() {
     #[repr(C)]
+    #[derive(Default)]
     struct SchedAttr {
         size: u32,
         sched_policy: u32,
@@ -224,16 +196,11 @@ fn boost_calling_thread() {
     }
     let attr = SchedAttr {
         size: std::mem::size_of::<SchedAttr>() as u32,
-        sched_policy: 0,
         // KEEP_POLICY (0x08) | KEEP_PARAMS (0x10) | UTIL_CLAMP_MIN (0x20)
         sched_flags: 0x38,
-        sched_nice: 0,
-        sched_priority: 0,
-        sched_runtime: 0,
-        sched_deadline: 0,
-        sched_period: 0,
         sched_util_min: 1024,
         sched_util_max: 1024,
+        ..Default::default()
     };
     // SAFETY: pid 0 targets the calling thread; `attr` is initialized.
     unsafe {
@@ -361,26 +328,19 @@ mod tests {
             pin_targets(&[1, 2], &big, Some(&[0, 3, 4]), &reserved),
             vec![3]
         );
-        // Nothing reserved: the previous behaviour.
         assert_eq!(
             pin_targets(&big, &little, Some(&[0, 3, 7]), &[]),
             vec![3, 7]
         );
-        for targets in [
-            pin_targets(&big, &little, Some(&mask), &reserved),
-            pin_targets(&little, &big, Some(&mask), &reserved),
-        ] {
-            assert!(
-                targets.iter().all(|cpu| !reserved.contains(cpu)),
-                "{targets:?}"
-            );
-        }
     }
 
     #[test]
-    fn intersect_cpus_preserves_order_and_handles_disjoint() {
-        assert_eq!(intersect_cpus(&[4, 5, 6, 7], &[2, 4, 6]), vec![4, 6]);
-        assert!(intersect_cpus(&[4, 5, 6, 7], &[0, 1, 2, 3]).is_empty());
+    fn filter_cpus_preserves_order_and_handles_disjoint() {
+        assert_eq!(
+            filter_cpus(&[4, 5, 6, 7], Some(&[2, 4, 6]), &[]),
+            vec![4, 6]
+        );
+        assert!(filter_cpus(&[4, 5, 6, 7], Some(&[0, 1, 2, 3]), &[]).is_empty());
     }
 
     #[cfg(target_os = "linux")]

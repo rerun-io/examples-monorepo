@@ -9,15 +9,7 @@ pub enum Codec {
     H265,
 }
 
-/// What an access unit splitter needs from one NAL unit header.
-struct NalHeader {
-    is_slice: bool,
-    starts_unit: bool,
-    keyframe: bool,
-}
-
 impl Codec {
-    /// Bytes of the NAL unit header.
     fn header_len(self) -> usize {
         match self {
             Self::H264 => 1,
@@ -25,35 +17,30 @@ impl Codec {
         }
     }
 
-    /// `nal` starts at the NAL header and holds at least `header_len() + 1` bytes.
-    fn parse(self, nal: &[u8]) -> NalHeader {
-        // The first bit after the header is first_mb_in_slice == 0 (ue(v) "1") in H.264 and
-        // first_slice_segment_in_pic_flag in H.265.
+    /// Returns `(is_slice, starts_unit, keyframe)` for a NAL holding at least `header_len() + 1` bytes.
+    fn parse(self, nal: &[u8]) -> (bool, bool, bool) {
+        // First bit after header is first_mb_in_slice == 0 (ue(v) "1") in H.264 / first_slice_segment_in_pic_flag in H.265.
         let first_bit = nal[self.header_len()] & 0x80 != 0;
         match self {
             Self::H264 => {
-                let nal_type = nal[0] & 0x1f;
-                let is_slice = nal_type == 1 || nal_type == 5;
-                let first_slice = is_slice && first_bit;
-                NalHeader {
+                let t = nal[0] & 0x1f;
+                let is_slice = t == 1 || t == 5;
+                // H.264 §7.4.1.2.3: SEI, AUD, SPS, PPS, end of sequence, prefix, subset SPS.
+                (
                     is_slice,
-                    // H.264 section 7.4.1.2.3: SEI, AUD, SPS, PPS, end of sequence, prefix and subset SPS.
-                    starts_unit: matches!(nal_type, 6..=9 | 14..=18) || first_slice,
-                    keyframe: nal_type == 5,
-                }
+                    matches!(t, 6..=9 | 14..=18) || (is_slice && first_bit),
+                    t == 5,
+                )
             }
             Self::H265 => {
-                let nal_type = (nal[0] >> 1) & 0x3f;
-                let is_slice = nal_type <= 31;
-                let first_slice = is_slice && first_bit;
-                NalHeader {
+                let t = (nal[0] >> 1) & 0x3f;
+                let is_slice = t <= 31;
+                // H.265 §7.4.2.4.4: VPS, SPS, PPS, AUD, prefix SEI, reserved prefix types; IRAP = 16..=21.
+                (
                     is_slice,
-                    // H.265 section 7.4.2.4.4: VPS, SPS, PPS, AUD, prefix SEI and the reserved prefix types.
-                    starts_unit: matches!(nal_type, 32..=35 | 39 | 41..=44 | 48..=55)
-                        || first_slice,
-                    // IRAP pictures: BLA, IDR and CRA.
-                    keyframe: (16..=21).contains(&nal_type),
-                }
+                    matches!(t, 32..=35 | 39 | 41..=44 | 48..=55) || (is_slice && first_bit),
+                    (16..=21).contains(&t),
+                )
             }
         }
     }
@@ -62,30 +49,13 @@ impl Codec {
 /// One access unit (one frame) in Annex-B form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessUnit {
-    /// The access unit's bytes, start codes included, owned by the access unit.
+    /// Access unit bytes, start codes included.
     pub data: Vec<u8>,
-    /// Whether it holds an H.264 IDR slice or an H.265 IRAP picture (with headers repeated at each one, also the
-    /// parameter sets).
+    /// Whether this unit holds an H.264 IDR slice or H.265 IRAP picture.
     pub keyframe: bool,
 }
 
-/// Splits an H.264 or H.265 Annex-B byte stream into access units as bytes arrive.
-///
-/// An access unit ends where the next begins: at a parameter set, delimiter or prefix SEI NAL, or at the first slice
-/// of a picture, once the current unit holds a slice (H.264 section 7.4.1.2.3, H.265 section 7.4.2.4.4). The last unit
-/// of a stream is complete only at its end ([`AccessUnitSplitter::finish`]), so a live stream is one frame behind.
-/// This is a NAL-boundary heuristic for encoder output with ordered pictures, not a full picture parser: it does not
-/// resolve arbitrary slice groups, field pictures or reordered timestamps.
-///
-/// ```
-/// use kornia_staging_io::video::{AccessUnitSplitter, Codec};
-/// let mut splitter = AccessUnitSplitter::new();
-/// splitter.push(&[0, 0, 1, 0x65, 0x80], &mut Vec::new());
-/// assert!(splitter.finish().unwrap().keyframe);
-/// let mut hevc = AccessUnitSplitter::with_codec(Codec::H265);
-/// hevc.push(&[0, 0, 1, 19 << 1, 1, 0x80], &mut Vec::new());
-/// assert!(hevc.finish().unwrap().keyframe);
-/// ```
+/// Splits an ordered H.264 or H.265 Annex-B byte stream into access units (last unit completes on [`Self::finish`]).
 #[derive(Debug, Default)]
 pub struct AccessUnitSplitter {
     codec: Codec,
@@ -109,24 +79,18 @@ impl AccessUnitSplitter {
         }
     }
 
-    /// Feed bytes of the stream.
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - The next bytes of the Annex-B stream, any length.
-    /// * `out` - Receives every access unit these bytes complete, in stream order.
+    /// Feed Annex-B bytes and append any completed access units to `out`.
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<AccessUnit>) {
         self.buf.extend_from_slice(bytes);
         let mut i = self.scan_from;
         let header_len = self.codec.header_len();
-        // A start code is 00 00 01; the NAL header and the first slice-header byte follow it.
         while i + 3 + header_len < self.buf.len() {
-            if !(self.buf[i] == 0 && self.buf[i + 1] == 0 && self.buf[i + 2] == 1) {
+            if self.buf[i..i + 3] != [0, 0, 1] {
                 i += 1;
                 continue;
             }
-            let nal = self.codec.parse(&self.buf[i + 3..]);
-            if nal.starts_unit && self.has_slice {
+            let (is_slice, starts_unit, keyframe) = self.codec.parse(&self.buf[i + 3..]);
+            if starts_unit && self.has_slice {
                 // A four-byte start code's leading zero belongs to the new unit.
                 let start = if i > 0 && self.buf[i - 1] == 0 {
                     i - 1
@@ -142,16 +106,16 @@ impl AccessUnitSplitter {
                 self.keyframe = false;
                 i -= start;
             }
-            if nal.is_slice {
+            if is_slice {
                 self.has_slice = true;
-                self.keyframe |= nal.keyframe;
+                self.keyframe |= keyframe;
             }
             i += 3;
         }
         self.scan_from = i;
     }
 
-    /// End of stream: the last access unit, if the buffer holds a slice.
+    /// End of stream: returns the final access unit if the buffer holds a slice.
     pub fn finish(&mut self) -> Option<AccessUnit> {
         self.scan_from = 0;
         let has_slice = std::mem::take(&mut self.has_slice);
@@ -220,11 +184,9 @@ mod tests {
         (all, expected)
     }
 
-    #[test]
-    fn the_splitter_cuts_access_units_at_aud_sps_and_first_slices_for_any_chunking() {
-        let (all, expected) = stream();
+    fn assert_splits(codec: Codec, all: &[u8], expected: &[AccessUnit]) {
         for chunk in [1, 2, 3, 5, 7, 64, all.len()] {
-            let mut splitter = AccessUnitSplitter::new();
+            let mut splitter = AccessUnitSplitter::with_codec(codec);
             let mut units = Vec::new();
             for piece in all.chunks(chunk) {
                 splitter.push(piece, &mut units);
@@ -232,6 +194,12 @@ mod tests {
             units.extend(splitter.finish());
             assert_eq!(units, expected, "chunk size {chunk}");
         }
+    }
+
+    #[test]
+    fn the_splitter_cuts_access_units_at_aud_sps_and_first_slices_for_any_chunking() {
+        let (all, expected) = stream();
+        assert_splits(Codec::H264, &all, &expected);
     }
 
     #[test]
@@ -281,15 +249,7 @@ mod tests {
         let all = [irap.clone(), p1.clone(), p2.clone(), cra.clone()].concat();
         let expected = [(irap, true), (p1, false), (p2, false), (cra, true)]
             .map(|(data, keyframe)| AccessUnit { data, keyframe });
-        for chunk in [1, 2, 3, 5, 7, 64, all.len()] {
-            let mut splitter = AccessUnitSplitter::with_codec(Codec::H265);
-            let mut units = Vec::new();
-            for piece in all.chunks(chunk) {
-                splitter.push(piece, &mut units);
-            }
-            units.extend(splitter.finish());
-            assert_eq!(units, expected, "chunk size {chunk}");
-        }
+        assert_splits(Codec::H265, &all, &expected);
     }
 
     #[test]

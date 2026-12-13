@@ -94,18 +94,15 @@ pub struct Summary {
 impl Summary {
     /// Summarise `values` (empty -> zeros).
     pub fn of(values: &[f64]) -> Self {
-        if values.is_empty() {
+        let Some(q) = slam_rs::live::Quantiles::of(values) else {
             return Self::default();
-        }
-        let mut sorted = values.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let at = |q: f64| slam_rs::replay::percentile(&sorted, q);
+        };
         Self {
             count: values.len(),
-            mean: values.iter().sum::<f64>() / values.len() as f64,
-            p50: at(0.5),
-            p95: at(0.95),
-            max: at(1.0),
+            mean: q.mean,
+            p50: q.p50,
+            p95: q.p95,
+            max: q.max,
         }
     }
 }

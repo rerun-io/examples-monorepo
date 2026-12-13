@@ -111,26 +111,12 @@ fn validate_size(size: ImageSize) -> Result<(), VideoError> {
     Ok(())
 }
 
-/// The `gst-launch-1.0` arguments around an encoder element: stdin NV12 framing in front, Annex-B AU stream out to stdout.
 fn gst_launch_args(size: ImageSize, fps: u32, codec: Codec, encoder: &[&str]) -> Vec<String> {
-    let frame_bytes = size.width * size.height * 3 / 2;
-    let mut args = vec![
-        "-q".to_string(),
-        "filesrc".into(),
-        "location=/dev/stdin".into(),
-        format!("blocksize={frame_bytes}"),
-        "!".into(),
-        format!(
-            "video/x-raw,format=NV12,width={},height={},framerate={fps}/1",
-            size.width, size.height
-        ),
-        "!".into(),
-        // filesrc reads the next frame while the encoder works on this one, so the logger's pipe write returns at once.
-        "queue".into(),
-        "max-size-buffers=3".into(),
-        "!".into(),
-    ];
-    args.extend(encoder.iter().map(|s| s.to_string()));
+    let block = format!("blocksize={}", size.width * size.height * 3 / 2);
+    let raw = format!(
+        "video/x-raw,format=NV12,width={},height={},framerate={fps}/1",
+        size.width, size.height
+    );
     let (parser, caps) = match codec {
         Codec::H264 => (
             "h264parse",
@@ -141,34 +127,39 @@ fn gst_launch_args(size: ImageSize, fps: u32, codec: Codec, encoder: &[&str]) ->
             "video/x-h265,stream-format=byte-stream,alignment=au",
         ),
     };
-    args.extend(
-        [
-            "!",
-            parser,
-            "config-interval=-1",
-            "!",
-            caps,
-            "!",
-            "fdsink",
-            "fd=1",
-            "sync=false",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    args
+    // queue lets filesrc read the next frame while the encoder works on this one.
+    let head = [
+        "-q",
+        "filesrc",
+        "location=/dev/stdin",
+        &block,
+        "!",
+        &raw,
+        "!",
+        "queue",
+        "max-size-buffers=3",
+        "!",
+    ];
+    let tail = [
+        "!",
+        parser,
+        "config-interval=-1",
+        "!",
+        caps,
+        "!",
+        "fdsink",
+        "fd=1",
+        "sync=false",
+    ];
+    head.into_iter()
+        .chain(encoder.iter().copied())
+        .chain(tail)
+        .map(str::to_string)
+        .collect()
 }
 
 impl EncoderConfig {
-    /// Configure an arbitrary NV12-to-H.264 Annex-B command, in the inherited environment.
-    /// The command must not leave descendants holding its stdin, stdout or stderr pipes open.
-    /// Only the direct child is terminated and reaped; see [`ProcessEncoder::finish`].
-    /// # Arguments
-    /// * `program` - executable to start.
-    /// * `args` - command arguments.
-    /// * `size` - nonzero even dimensions of every input frame.
-    /// # Errors
-    /// Rejects invalid or overflowing NV12 geometry.
+    /// Configure an arbitrary NV12-to-H.264 Annex-B command in the inherited environment.
     pub fn new(program: String, args: Vec<String>, size: ImageSize) -> Result<Self, VideoError> {
         validate_size(size)?;
         Ok(Self {
@@ -180,24 +171,7 @@ impl EncoderConfig {
         })
     }
 
-    /// Build a gst-launch pipeline around any caller-selected encoder element.
-    /// The encoder must emit one access unit per frame, in input order: disable B-frame
-    /// reordering and frame dropping. Timestamp matching uses an input FIFO.
-    /// ```
-    /// use kornia_image::ImageSize;
-    /// use kornia_staging_io::video::{Codec, EncoderConfig};
-    /// let config = EncoderConfig::gst(ImageSize { width: 640, height: 360 }, 30, Codec::H264,
-    ///     &["x264enc", "tune=zerolatency", "bframes=0"])?;
-    /// assert_eq!(config.program, "gst-launch-1.0");
-    /// # Ok::<(), kornia_staging_io::video::VideoError>(())
-    /// ```
-    /// # Arguments
-    /// * `size` - even NV12 frame dimensions.
-    /// * `fps` - positive nominal frame rate.
-    /// * `codec` - what the encoder element emits; selects the parser.
-    /// * `encoder` - encoder element and properties, with optional conversion elements.
-    /// # Errors
-    /// Rejects zero/odd/overflowing geometry, zero rate, or an empty encoder.
+    /// Build a `gst-launch-1.0` pipeline around a caller-selected encoder (must disable B-frame reordering).
     pub fn gst(
         size: ImageSize,
         fps: u32,
@@ -220,18 +194,7 @@ impl EncoderConfig {
         })
     }
 
-    /// Qualcomm's hardware encoder (`qtic2venc`, the IM SDK's Codec2 element on QCS6490, QCS8550 and QRB5165), constant
-    /// bitrate, no B-frames. It runs the system GStreamer, which carries the vendor plugins, and drops the Adreno headless
-    /// Vulkan variables (`kornia-staging/platforms/qualcomm/adreno-headless`): the encoder must not load that shim.
-    ///
-    /// # Arguments
-    /// * `size` - even NV12 frame dimensions.
-    /// * `fps` - nominal frame rate (rate control only; samples carry their own timestamps).
-    /// * `bps` - target bitrate, bits per second.
-    /// * `gop` - frames between IDR pictures; parameter sets come with each one.
-    /// * `codec` - H.264 or H.265.
-    /// # Errors
-    /// Rejects zero/odd/overflowing geometry or a zero frame rate.
+    /// Qualcomm hardware encoder (`qtic2venc`, CBR, no B-frames) using system GStreamer without the Adreno Vulkan shim.
     pub fn qtic2venc(
         size: ImageSize,
         fps: u32,
@@ -239,8 +202,10 @@ impl EncoderConfig {
         gop: u32,
         codec: Codec,
     ) -> Result<Self, VideoError> {
-        let bps = format!("target-bitrate={bps}");
-        let gop = format!("idr-interval={gop}");
+        let (bps, gop) = (
+            format!("target-bitrate={bps}"),
+            format!("idr-interval={gop}"),
+        );
         let mut config = Self::gst(
             size,
             fps,
@@ -254,14 +219,15 @@ impl EncoderConfig {
             ],
         )?;
         config.program = "/usr/bin/gst-launch-1.0".into();
-        config.env = ["LD_PRELOAD", "VK_ICD_FILENAMES", "NODEVICE_SELECT"]
-            .map(|name| (name.to_string(), None))
-            .into_iter()
-            .chain([(
-                "GST_PLUGIN_PATH".to_string(),
-                Some("/usr/lib/gstreamer-1.0".to_string()),
-            )])
-            .collect();
+        config.env = vec![
+            ("LD_PRELOAD".into(), None),
+            ("VK_ICD_FILENAMES".into(), None),
+            ("NODEVICE_SELECT".into(), None),
+            (
+                "GST_PLUGIN_PATH".into(),
+                Some("/usr/lib/gstreamer-1.0".into()),
+            ),
+        ];
         Ok(config)
     }
 }
@@ -330,26 +296,7 @@ fn tail_text(tail: &Mutex<VecDeque<String>>) -> String {
 }
 
 impl ProcessEncoder {
-    /// Start the encoder subprocess.
-    ///
-    /// # Arguments
-    ///
-    /// * `config` - The encoder command.
-    /// * `sink` - Called on the encoder's reader thread with every access unit, in order.
-    ///   If it blocks past the finish deadline, its thread is detached and callbacks may
-    ///   continue after [`Self::finish`] returns; a timeout does not establish callback completion.
-    ///
-    /// # Errors
-    ///
-    /// [`VideoError::Spawn`] if the program or a reader thread cannot be started.
-    ///
-    /// # Returns
-    ///
-    /// An encoder that owns the child process and its input and readers.
-    /// Custom commands must emit one access unit per input frame in input order.
-    /// Reordered pictures cannot be matched by the timestamp FIFO.
-    /// Termination and reaping cover only the direct child, not its process group or descendants.
-    /// Commands must not leave descendants holding the encoder's stdin, stdout or stderr pipes open.
+    /// Start the encoder subprocess; `sink` runs on the reader thread for each access unit in order.
     pub fn spawn(
         config: &EncoderConfig,
         sink: impl FnMut(EncodedSample) + Send + 'static,
@@ -446,19 +393,7 @@ impl ProcessEncoder {
         Ok(encoder)
     }
 
-    /// Encode one grey frame: its luma plane plus constant 128 chroma.
-    ///
-    /// # Arguments
-    ///
-    /// * `timestamp_ns` - The frame's time; the matching [`EncodedSample`] carries it.
-    /// * `luma` - A host-accessible frame of the encoder's size; no implicit download is performed.
-    ///
-    /// # Panics
-    /// Panics for device-only storage before admitting the frame's timestamp.
-    ///
-    /// # Errors
-    ///
-    /// [`VideoError::Size`] for a frame of another size, [`VideoError::Io`] if the encoder no longer accepts input.
+    /// Encode one grey frame (host-accessible luma plane plus constant 128 chroma).
     pub fn push(&mut self, timestamp_ns: i64, luma: &Image<u8, 1>) -> Result<(), VideoError> {
         if luma.size() != self.size {
             return Err(VideoError::Size {
@@ -477,16 +412,7 @@ impl ProcessEncoder {
         written
     }
 
-    /// Encode one NV12 frame: the luma plane, then the interleaved chroma plane.
-    ///
-    /// # Arguments
-    ///
-    /// * `timestamp_ns` - The frame's time; the matching [`EncodedSample`] carries it.
-    /// * `nv12` - `width * height * 3 / 2` bytes at the encoder's size, rows unpadded.
-    ///
-    /// # Errors
-    ///
-    /// [`VideoError::Nv12Len`] for another length, [`VideoError::Io`] if the encoder no longer accepts input.
+    /// Encode one NV12 frame (`width * height * 3 / 2` unpadded bytes).
     pub fn push_nv12(&mut self, timestamp_ns: i64, nv12: &[u8]) -> Result<(), VideoError> {
         let expected = self.size.width * self.size.height * 3 / 2;
         if nv12.len() != expected {
@@ -543,18 +469,7 @@ impl ProcessEncoder {
         drop(self.stdin.take());
     }
 
-    /// Finish while calling an observer with the child PID before each wait.
-    ///
-    /// On timeout, only the direct child is killed and reaped. Descendants are not terminated
-    /// and must not retain the encoder's stdin, stdout or stderr pipes.
-    /// Reader threads that miss the deadline are detached. A blocked sink can resume and
-    /// callbacks can still run after this method returns; timeout does not prove completion.
-    /// # Arguments
-    /// * `deadline` - absolute deadline for waiting on the child and readers, after which
-    ///   child termination and reaping are attempted; this does not bound callback lifetime.
-    /// * `observe` - caller-owned telemetry hook; it must return promptly.
-    /// # Errors
-    /// Returns child, reader or timeout failures.
+    /// Flush, wait up to `deadline` (calling `observe(pid)` each poll), and kill/detach on timeout.
     pub fn finish(
         mut self,
         deadline: Instant,
@@ -687,6 +602,16 @@ mod tests {
 
     type Collected = Arc<Mutex<Vec<EncodedSample>>>;
 
+    fn sh_config(script: &str, width: usize, height: usize, codec: Codec) -> EncoderConfig {
+        EncoderConfig {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            size: ImageSize { width, height },
+            codec,
+            env: Vec::new(),
+        }
+    }
+
     fn collect(config: &EncoderConfig) -> Result<(ProcessEncoder, Collected), VideoError> {
         let samples = Arc::new(Mutex::new(Vec::new()));
         let received = samples.clone();
@@ -706,10 +631,11 @@ mod tests {
         };
         let config = EncoderConfig::qtic2venc(size, 60, 3_000_000, 60, Codec::H265)?;
         let line = config.args.join(" ");
-        assert_eq!(config.program, "/usr/bin/gst-launch-1.0");
-        assert!(line.contains(
-            "! qtic2venc control-rate=constant target-bitrate=3000000 idr-interval=60 b-frames=0 ! h265parse"
-        ));
+        assert_eq!(
+            (config.program.as_str(), config.codec),
+            ("/usr/bin/gst-launch-1.0", Codec::H265)
+        );
+        assert!(line.contains("! qtic2venc control-rate=constant target-bitrate=3000000 idr-interval=60 b-frames=0 ! h265parse"));
         assert!(line.contains("! video/x-h265,stream-format=byte-stream,alignment=au !"));
         for shim_var in ["LD_PRELOAD", "VK_ICD_FILENAMES", "NODEVICE_SELECT"] {
             assert!(
@@ -717,29 +643,21 @@ mod tests {
                 "{shim_var}"
             );
         }
-        assert_eq!(config.codec, Codec::H265);
         Ok(())
     }
 
     #[test]
     fn the_child_sees_the_configured_environment_and_nv12_frames_whole() -> Result<(), VideoError> {
-        // The child answers with one H.265 IRAP unit only if the variables are as configured and the frame is 6 bytes.
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"[ "$(wc -c)" -eq 6 ] && [ -z "${HOME+set}" ] && [ "$KS_ENCODER_TEST" = on ] && printf '\000\000\001\046\001\200'"#.into(),
-            ],
-            size: ImageSize {
-                width: 2,
-                height: 2,
-            },
-            codec: Codec::H265,
-            env: vec![
-                ("HOME".into(), None),
-                ("KS_ENCODER_TEST".into(), Some("on".into())),
-            ],
-        };
+        let mut config = sh_config(
+            r#"[ "$(wc -c)" -eq 6 ] && [ -z "${HOME+set}" ] && [ "$KS_ENCODER_TEST" = on ] && printf '\000\000\001\046\001\200'"#,
+            2,
+            2,
+            Codec::H265,
+        );
+        config.env = vec![
+            ("HOME".into(), None),
+            ("KS_ENCODER_TEST".into(), Some("on".into())),
+        ];
         let (mut encoder, samples) = collect(&config)?;
         assert!(matches!(
             encoder.push_nv12(1, &[0; 5]),
@@ -752,12 +670,13 @@ mod tests {
         encoder.finish(Instant::now() + Duration::from_secs(2), |_| {})?;
         let samples = samples.lock().map(|s| s.clone()).unwrap_or_default();
         assert_eq!(samples.len(), 1);
-        assert_eq!(samples[0].timestamp_ns, 7);
-        assert!(samples[0].unit.keyframe);
+        assert_eq!(
+            (samples[0].timestamp_ns, samples[0].unit.keyframe),
+            (7, true)
+        );
         Ok(())
     }
 
-    /// End to end through ffmpeg's libx265, when the host has it.
     #[test]
     fn a_host_h265_encoder_returns_one_unit_per_nv12_frame() -> Result<(), VideoError> {
         let has_x265 = Command::new("ffmpeg")
@@ -765,7 +684,6 @@ mod tests {
             .output()
             .is_ok_and(|out| out.status.success() && !out.stdout.is_empty());
         if !has_x265 {
-            eprintln!("skipped: no ffmpeg with libx265 on PATH");
             return Ok(());
         }
         let size = ImageSize {
@@ -803,19 +721,12 @@ mod tests {
     #[test]
     #[allow(unsafe_code)] // A live host allocation is marked device-only; no device pointer is read.
     fn device_luma_is_refused_before_timestamp_admission() {
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec![
-                "-c".into(),
-                "cat >/dev/null; printf '\\000\\000\\001\\145\\200'".into(),
-            ],
-            size: ImageSize {
-                width: 2,
-                height: 2,
-            },
-            codec: Codec::H264,
-            env: Vec::new(),
-        };
+        let config = sh_config(
+            "cat >/dev/null; printf '\\000\\000\\001\\145\\200'",
+            2,
+            2,
+            Codec::H264,
+        );
         let samples = Arc::new(Mutex::new(Vec::new()));
         let received = samples.clone();
         let mut encoder = ProcessEncoder::spawn(&config, move |sample| {
@@ -832,9 +743,10 @@ mod tests {
             )
             .unwrap()
         };
-        let rejected =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encoder.push(11, &device)));
-        assert!(rejected.is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || encoder.push(11, &device)
+        ))
+        .is_err());
         encoder
             .push(22, &Image::from_size_val(config.size, 0).unwrap())
             .unwrap();
@@ -857,43 +769,36 @@ mod tests {
                 .iter()
                 .any(|s| s == "customh264enc")
         );
-        assert!(EncoderConfig::gst(size, 0, Codec::H264, &["encoder"]).is_err());
-        assert!(EncoderConfig::gst(size, 30, Codec::H264, &[]).is_err());
-        assert!(EncoderConfig::gst(size, 30, Codec::H264, &[""]).is_err());
-        assert!(EncoderConfig::gst(
-            ImageSize {
-                width: 3,
-                height: 8
-            },
-            30,
-            Codec::H264,
-            &["encoder"]
-        )
-        .is_err());
-        assert!(EncoderConfig::gst(
-            ImageSize {
-                width: usize::MAX - 1,
-                height: 8
-            },
-            30,
-            Codec::H264,
-            &["encoder"]
-        )
-        .is_err());
+        for bad in [
+            EncoderConfig::gst(size, 0, Codec::H264, &["encoder"]),
+            EncoderConfig::gst(size, 30, Codec::H264, &[]),
+            EncoderConfig::gst(size, 30, Codec::H264, &[""]),
+            EncoderConfig::gst(
+                ImageSize {
+                    width: 3,
+                    height: 8,
+                },
+                30,
+                Codec::H264,
+                &["encoder"],
+            ),
+            EncoderConfig::gst(
+                ImageSize {
+                    width: usize::MAX - 1,
+                    height: 8,
+                },
+                30,
+                Codec::H264,
+                &["encoder"],
+            ),
+        ] {
+            assert!(bad.is_err());
+        }
     }
 
     #[test]
     fn failed_frame_write_closes_input_permanently() {
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec!["-c".into(), "head -c 1 >/dev/null".into()],
-            size: ImageSize {
-                width: 2048,
-                height: 2048,
-            },
-            codec: Codec::H264,
-            env: Vec::new(),
-        };
+        let config = sh_config("head -c 1 >/dev/null", 2048, 2048, Codec::H264);
         let mut encoder = ProcessEncoder::spawn(&config, |_| {}).unwrap();
         let frame = Image::from_size_val(config.size, 0u8).unwrap();
         assert!(encoder.push(1, &frame).is_err());
@@ -906,16 +811,7 @@ mod tests {
 
     #[test]
     fn successful_child_exit_rejects_missing_output_frames() {
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec!["-c".into(), "cat >/dev/null".into()],
-            size: ImageSize {
-                width: 2,
-                height: 2,
-            },
-            codec: Codec::H264,
-            env: Vec::new(),
-        };
+        let config = sh_config("cat >/dev/null", 2, 2, Codec::H264);
         let mut encoder = ProcessEncoder::spawn(&config, |_| {}).unwrap();
         encoder
             .push(1, &Image::from_size_val(config.size, 0u8).unwrap())
@@ -928,21 +824,10 @@ mod tests {
     #[test]
     fn a_reader_spawn_failure_kills_and_reaps_the_started_encoder() {
         let path = std::env::temp_dir().join(format!("log-encoder-pid-{}", std::process::id()));
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec![
-                "-c".into(),
-                "echo $$ > \"$1\"; exec cat >/dev/null".into(),
-                "encoder".into(),
-                path.to_string_lossy().into_owned(),
-            ],
-            size: ImageSize {
-                width: 2,
-                height: 2,
-            },
-            codec: Codec::H264,
-            env: Vec::new(),
-        };
+        let mut config = sh_config("echo $$ > \"$1\"; exec cat >/dev/null", 2, 2, Codec::H264);
+        config
+            .args
+            .extend(["encoder".into(), path.to_string_lossy().into_owned()]);
         let result = ProcessEncoder::spawn_with_reader(
             &config,
             |_| {},
@@ -968,33 +853,25 @@ mod tests {
         );
         assert_eq!(
             std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ECHILD),
-            "child must already be reaped"
+            Some(libc::ECHILD)
         );
         std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn a_blocked_sample_callback_is_bounded_by_the_encoder_deadline() -> Result<(), VideoError> {
-        let config = EncoderConfig {
-            program: "sh".into(),
-            args: vec![
-                "-c".into(),
-                "cat >/dev/null; printf '\\000\\000\\001\\145\\200'".into(),
-            ],
-            size: ImageSize {
-                width: 2,
-                height: 2,
-            },
-            codec: Codec::H264,
-            env: Vec::new(),
-        };
+        let config = sh_config(
+            "cat >/dev/null; printf '\\000\\000\\001\\145\\200'",
+            2,
+            2,
+            Codec::H264,
+        );
         let (release, wait) = std::sync::mpsc::channel();
         let mut encoder = ProcessEncoder::spawn(&config, move |_| {
             let _ = wait.recv();
         })?;
         encoder.push(123, &Image::from_size_val(config.size, 0).unwrap())?;
-        // Release eventually even with the old unbounded join, so a regression fails instead of hanging the suite.
+        // Release eventually so a regression fails instead of hanging the suite.
         let unblock = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
             let _ = release.send(());
@@ -1003,11 +880,7 @@ mod tests {
         let result = encoder.finish(Instant::now() + Duration::from_millis(100), |_| {});
         let elapsed = start.elapsed();
         unblock.join().unwrap();
-        eprintln!("blocked callback shutdown: {elapsed:?}");
-        assert!(
-            result.is_err(),
-            "a callback that misses the deadline must be reported"
-        );
+        assert!(result.is_err());
         assert!(
             elapsed < Duration::from_millis(500),
             "reader join took {elapsed:?}"

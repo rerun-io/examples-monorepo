@@ -1,8 +1,7 @@
-//! Tracking for tools that run for hours: a divergence guard around [`Vio::track`], bounded-memory run statistics,
-//! and a queue that feeds the VIO IMU until it covers the next frame.
+//! Tracking for long-running tools: divergence guard around [`Vio::track`], bounded-memory stats, and IMU queue.
 
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use kornia_staging_algebra::Scalar;
@@ -11,7 +10,6 @@ use serde::Serialize;
 use crate::replay::{DriftStats, DriftSummary, percentile};
 use crate::{Divergence, DivergenceLimits, ImageView, Vio, VioError, VioPose, VioStatus};
 
-/// Mean, nearest-rank percentiles and maximum of a set of samples.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Quantiles {
     pub mean: f64,
@@ -22,7 +20,6 @@ pub struct Quantiles {
 }
 
 impl Quantiles {
-    /// `None` for an empty sample.
     pub fn of(samples: &[f64]) -> Option<Self> {
         let mut window = SampleWindow::new(samples.len());
         samples.iter().for_each(|&v| window.push(v));
@@ -30,8 +27,7 @@ impl Quantiles {
     }
 }
 
-/// Mean and max over every sample, percentiles over the most recent `window`: a measurement a tool can keep for hours
-/// in constant memory.
+/// Mean and max over the whole run; percentiles over the last `window` samples (constant memory).
 #[derive(Debug, Clone)]
 pub struct SampleWindow {
     recent: VecDeque<f64>,
@@ -62,19 +58,12 @@ impl SampleWindow {
         self.max = self.max.max(value);
     }
 
-    /// Samples pushed so far.
-    pub fn count(&self) -> u64 {
-        self.count
-    }
-
-    /// Nearest-rank percentiles of the window, one sort for all `qs` (0 to 1); NaN when empty.
     pub fn percentiles<const N: usize>(&self, qs: [f64; N]) -> [f64; N] {
         let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
         qs.map(|q| percentile(&sorted, q))
     }
 
-    /// `None` when empty.
     pub fn quantiles(&self) -> Option<Quantiles> {
         let [p50, p95, p99] = self.percentiles([0.5, 0.95, 0.99]);
         (self.count > 0).then(|| Quantiles {
@@ -87,7 +76,6 @@ impl SampleWindow {
     }
 }
 
-/// What one frameset did, in the units a viewer or a log line wants.
 #[derive(Debug, Clone, Copy)]
 pub struct Tracked {
     pub t_ns: i64,
@@ -97,20 +85,16 @@ pub struct Tracked {
     pub speed_mps: f64,
     pub track_ms: f64,
     pub num_landmarks: usize,
-    /// Keypoints of the first camera.
     pub num_kpts: usize,
 }
 
-/// The result of [`GuardedVio::track`].
 #[derive(Debug, Clone, Copy)]
 pub enum Step {
     Tracked(Tracked),
-    /// The guard reset the estimator: keypoint IDs and the world frame start again, and this frameset has no output.
+    /// The guard reset the estimator: keypoint IDs and the world frame restart, and this frameset has no output.
     Reset(Divergence),
 }
 
-/// Run counters and track times. Mean and max cover the whole run; percentiles cover the last `window` frames, so a
-/// tool can run for hours in constant memory.
 #[derive(Debug, Clone)]
 pub struct TrackStats {
     pub frames_in: u64,
@@ -125,11 +109,9 @@ pub struct TrackStats {
     kpt_sum: u64,
     landmark_sum: u64,
     max_landmarks: usize,
-    /// Drift since the last reset.
     pub segment: DriftStats,
 }
 
-/// [`TrackStats`] as a report.
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackSummary {
     pub frames_in: u64,
@@ -139,20 +121,15 @@ pub struct TrackSummary {
     pub no_features: u64,
     pub errors: u64,
     pub resets: u64,
-    /// `None` before the first timed frame.
     pub track_ms: Option<Quantiles>,
     pub mean_kpts: f64,
     pub mean_landmarks: f64,
     pub max_landmarks: usize,
-    /// Of the segment since the last reset.
     pub drift: DriftSummary,
 }
 
 impl TrackStats {
-    /// # Arguments
-    /// * `window` - Frames the percentiles cover (65,536 is 18 min at 60 Hz).
-    /// * `warmup_frames` - First frames left out of the track times: they include one-time setup such as GPU kernel
-    ///   compilation.
+    /// `warmup_frames` are excluded from `track_ms` because they include one-time GPU kernel compilation.
     pub fn new(window: usize, warmup_frames: u64) -> Self {
         Self {
             frames_in: 0,
@@ -171,7 +148,6 @@ impl TrackStats {
         }
     }
 
-    /// Count one frameset that reached the estimator.
     pub fn record(&mut self, step: &Tracked) {
         self.frames_in += 1;
         if self.frames_in > self.warmup_frames {
@@ -192,7 +168,6 @@ impl TrackStats {
         self.max_landmarks = self.max_landmarks.max(step.num_landmarks);
     }
 
-    /// Count a guard reset; the drift segment starts again.
     pub fn record_reset(&mut self) {
         self.frames_in += 1;
         self.resets += 1;
@@ -224,7 +199,6 @@ impl TrackStats {
     }
 }
 
-/// [`Vio`] with a divergence guard: a pose past [`DivergenceLimits`] resets the estimator instead of being reported.
 pub struct GuardedVio<S: Scalar> {
     vio: Vio<S>,
     limits: Option<DivergenceLimits>,
@@ -233,8 +207,6 @@ pub struct GuardedVio<S: Scalar> {
 }
 
 impl<S: Scalar> GuardedVio<S> {
-    /// # Arguments
-    /// * `limits` - `None` turns the guard off (the statistics stay).
     pub fn new(vio: Vio<S>, limits: Option<DivergenceLimits>, stats: TrackStats) -> Self {
         Self {
             vio,
@@ -248,21 +220,15 @@ impl<S: Scalar> GuardedVio<S> {
         &self.vio
     }
 
-    /// For IMU input and other calls the guard does not wrap.
     pub fn vio_mut(&mut self) -> &mut Vio<S> {
         &mut self.vio
     }
 
-    /// The last pose reported since the last reset.
     pub fn last_pose(&self) -> Option<&VioPose> {
         self.last_pose.as_ref()
     }
 
-    /// Track one frameset. A [`Vio::track`] error is counted and reported as a step without status; the estimator
-    /// keeps going.
-    ///
-    /// # Errors
-    /// Only when a guard reset cannot rebuild the estimator ([`Vio::reset`]).
+    /// Track one frameset; a [`Vio::track`] error is counted and returned with `status: None` so the caller keeps going.
     pub fn track(&mut self, t_ns: i64, images: &[ImageView<'_>]) -> Result<Step, VioError> {
         let started = Instant::now();
         let result = self.vio.track(t_ns, images);
@@ -311,19 +277,17 @@ impl<S: Scalar> GuardedVio<S> {
         Ok(Step::Tracked(step))
     }
 
-    /// The limit `pose` breaks, or `None` after taking it as the new last pose. A diverged pose clears the last pose:
-    /// the jump check must not compare across a reset.
     fn guard(&mut self, pose: VioPose) -> Option<Divergence> {
         let reason = self
             .limits
             .as_ref()
             .and_then(|limits| pose.divergence(self.last_pose.as_ref(), limits));
+        // Clear last_pose on divergence so the jump check never compares across a reset.
         self.last_pose = reason.is_none().then_some(pose);
         reason
     }
 }
 
-/// IMU samples from a receiver thread, for a tracking thread that waits until they cover its next frame.
 pub struct ImuQueue<T> {
     buf: Mutex<VecDeque<T>>,
     ready: Condvar,
@@ -331,7 +295,6 @@ pub struct ImuQueue<T> {
 }
 
 impl<T> ImuQueue<T> {
-    /// A queue that drops its oldest sample past `capacity`.
     pub fn new(capacity: usize) -> Self {
         Self {
             buf: Mutex::new(VecDeque::with_capacity(capacity.min(4096))),
@@ -341,10 +304,7 @@ impl<T> ImuQueue<T> {
     }
 
     pub fn push(&self, sample: T) {
-        let mut buf = self
-            .buf
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         if buf.len() == self.capacity {
             buf.pop_front();
         }
@@ -352,14 +312,7 @@ impl<T> ImuQueue<T> {
         self.ready.notify_one();
     }
 
-    /// Feed queued samples to `vio` until it covers `t_ns` ([`Vio::imu_covers_frame`]: the inertial bootstrap while it
-    /// runs, else the estimator), waiting up to `timeout` for more.
-    ///
-    /// # Arguments
-    /// * `feed` - Gives one sample to `vio` (and to any recorder).
-    ///
-    /// # Returns
-    /// Whether the IMU covers the frame; on `false` the caller drops the frame.
+    /// Feed queued samples to `vio` until [`Vio::imu_covers_frame`] holds or `timeout` elapses.
     pub fn feed_until_covers<S: Scalar>(
         &self,
         vio: &mut Vio<S>,
@@ -368,10 +321,7 @@ impl<T> ImuQueue<T> {
         mut feed: impl FnMut(&mut Vio<S>, T),
     ) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut buf = self
-            .buf
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut buf = self.buf.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             while !vio.imu_covers_frame(t_ns) {
                 let Some(sample) = buf.pop_front() else { break };
@@ -387,7 +337,7 @@ impl<T> ImuQueue<T> {
             buf = self
                 .ready
                 .wait_timeout(buf, left)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
@@ -395,6 +345,7 @@ impl<T> ImuQueue<T> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use super::*;
 
     fn step(t_ns: i64, status: Option<VioStatus>, x: f64, track_ms: f64) -> Tracked {
@@ -416,32 +367,24 @@ mod tests {
     }
 
     #[test]
-    fn quantiles_use_the_shared_nearest_rank_percentile() {
-        let Some(q) = Quantiles::of(&[9.0, 2.0, 20.0, 3.0]) else {
-            panic!("a non-empty sample has quantiles");
-        };
+    fn quantiles_and_window_keep_run_mean_max_and_recent_percentiles() {
+        let q = Quantiles::of(&[9.0, 2.0, 20.0, 3.0]).expect("non-empty");
         assert_eq!((q.p50, q.p95, q.max), (9.0, 20.0, 20.0));
         assert!((q.mean - 8.5).abs() < 1e-12);
         assert_eq!(Quantiles::of(&[]), None);
-    }
 
-    #[test]
-    fn a_window_keeps_mean_and_max_of_the_run_and_percentiles_of_the_recent_samples() {
         let mut window = SampleWindow::new(4);
         for v in [100.0, 1.0, 2.0, 3.0, 4.0] {
             window.push(v);
         }
-        assert_eq!(window.count(), 5);
         assert_eq!(window.percentiles([0.0, 0.5, 1.0]), [1.0, 3.0, 4.0]);
-        let Some(q) = window.quantiles() else {
-            panic!("a non-empty window has quantiles");
-        };
+        let q = window.quantiles().expect("non-empty");
         assert_eq!((q.mean, q.max), (22.0, 100.0));
         assert!(SampleWindow::new(4).percentiles([0.5])[0].is_nan());
     }
 
     #[test]
-    fn stats_count_statuses_skip_warmup_times_and_window_the_percentiles() {
+    fn stats_count_statuses_skip_warmup_and_reset_drift() {
         let mut stats = TrackStats::new(3, 1);
         stats.record(&step(0, Some(VioStatus::NeedMoreImu), 0.0, 500.0));
         stats.record(&step(1, Some(VioStatus::Tracking), 0.0, 100.0));
@@ -454,45 +397,69 @@ mod tests {
             (s.frames_in, s.tracked, s.initializing, s.errors),
             (6, 4, 1, 1)
         );
-        let Some(ms) = s.track_ms else {
-            panic!("timed frames have quantiles");
-        };
-        // The 500 ms warm-up frame is not timed; the 100 ms frame left the 3-frame window but stays in mean and max.
+        let ms = s.track_ms.expect("timed frames");
         assert_eq!((ms.p50, ms.max), (2.0, 100.0));
         assert!((ms.mean - 107.0 / 5.0).abs() < 1e-12);
         assert!((s.mean_landmarks - 10.0).abs() < 1e-12);
+
+        let mut drift = TrackStats::new(16, 0);
+        drift.record(&step(0, Some(VioStatus::Tracking), 0.0, 1.0));
+        drift.record(&step(60_000_000_000, Some(VioStatus::Tracking), 0.5, 1.0));
+        assert!((drift.summary().drift.endpoint_drift_m - 0.5).abs() < 1e-12);
+        drift.record_reset();
+        drift.record(&step(61_000_000_000, Some(VioStatus::Tracking), 7.0, 1.0));
+        drift.record(&step(62_000_000_000, Some(VioStatus::Tracking), 7.1, 1.0));
+        let ds = drift.summary();
+        assert_eq!((ds.resets, ds.frames_in), (1, 5));
+        assert!((ds.drift.endpoint_drift_m - 0.1).abs() < 1e-9);
+        assert!((ds.drift.duration_s - 1.0).abs() < 1e-12);
     }
 
     const MSDMI_CONFIG: &str = include_str!("../../../configs/msdmi_config.json");
     const MSDMI_CALIB: &str = include_str!("../tests/fixtures/msdmi_calib.json");
+    const MONO_PHONE_CONFIG: &str = include_str!("../../../configs/mono_phone_config.json");
 
-    fn guarded(
-        limits: Option<DivergenceLimits>,
-    ) -> Result<GuardedVio<f32>, Box<dyn std::error::Error>> {
-        let vio = Vio::new(
-            crate::config::VioConfig::from_json_str(MSDMI_CONFIG)?,
-            crate::calib::Calibration::from_json_str(MSDMI_CALIB)?,
+    fn build_vio(config: &str, mono: bool) -> Result<Vio<f32>, Box<dyn std::error::Error>> {
+        let mut calib = crate::calib::Calibration::<f64>::from_json_str(MSDMI_CALIB)?;
+        if mono {
+            calib.t_i_c.truncate(1);
+            calib.resolution.truncate(1);
+            calib.intrinsics.truncate(1);
+            calib.readout_s.truncate(1);
+        }
+        Ok(Vio::new(
+            crate::config::VioConfig::from_json_str(config)?,
+            calib,
             crate::frontend::flow::FrontendOptions {
                 threads: 1,
                 ..Default::default()
             },
-        )?;
-        Ok(GuardedVio::new(vio, limits, TrackStats::new(16, 0)))
+        )?)
+    }
+
+    fn guarded(
+        limits: Option<DivergenceLimits>,
+    ) -> Result<GuardedVio<f32>, Box<dyn std::error::Error>> {
+        Ok(GuardedVio::new(
+            build_vio(MSDMI_CONFIG, false)?,
+            limits,
+            TrackStats::new(16, 0),
+        ))
     }
 
     #[test]
     fn the_guard_rejects_a_jump_and_compares_nothing_across_it()
     -> Result<(), Box<dyn std::error::Error>> {
-        let at = |x: f64| step(0, Some(VioStatus::Tracking), x, 0.0).pose;
-        let (Some(p0), Some(p1), Some(p2)) = (at(0.0), at(0.1), at(5.0)) else {
-            panic!("tracking steps carry poses");
+        let at = |x: f64| {
+            step(0, Some(VioStatus::Tracking), x, 0.0)
+                .pose
+                .expect("pose")
         };
+        let (p0, p1, p2) = (at(0.0), at(0.1), at(5.0));
         let mut vio = guarded(Some(DivergenceLimits::default()))?;
-        assert_eq!(vio.guard(p0), None);
-        assert_eq!(vio.guard(p1), None);
+        assert_eq!((vio.guard(p0), vio.guard(p1)), (None, None));
         assert!(matches!(vio.guard(p2), Some(Divergence::Jump(_))));
         assert!(vio.last_pose().is_none());
-        // The first pose after a reset has nothing to jump from.
         assert_eq!(vio.guard(p2), None);
         let mut unguarded = guarded(None)?;
         assert_eq!((unguarded.guard(p0), unguarded.guard(p2)), (None, None));
@@ -512,13 +479,13 @@ mod tests {
         let Step::Tracked(tracked) = vio.track(1_000, &[view, view])? else {
             panic!("no pose, nothing to guard");
         };
-        assert_eq!(tracked.status, Some(VioStatus::NeedMoreImu));
-        assert_eq!(tracked.pose, None);
+        assert_eq!(
+            (tracked.status, tracked.pose),
+            (Some(VioStatus::NeedMoreImu), None)
+        );
         let short = ImageView {
-            width: 960,
-            height: 960,
-            stride: 960,
             data: &blank[..10],
+            ..view
         };
         assert!(matches!(
             vio.track(2_000, &[short, short])?,
@@ -529,33 +496,11 @@ mod tests {
         Ok(())
     }
 
-    const MONO_PHONE_CONFIG: &str = include_str!("../../../configs/mono_phone_config.json");
-
-    /// One camera of the msdmi rig with the phone config: the inertial bootstrap owns the IMU until it commits.
-    fn mono_inertial() -> Result<Vio<f32>, Box<dyn std::error::Error>> {
-        let mut calib = crate::calib::Calibration::<f64>::from_json_str(MSDMI_CALIB)?;
-        calib.t_i_c.truncate(1);
-        calib.resolution.truncate(1);
-        calib.intrinsics.truncate(1);
-        calib.readout_s.truncate(1);
-        Ok(Vio::new(
-            crate::config::VioConfig::from_json_str(MONO_PHONE_CONFIG)?,
-            calib,
-            crate::frontend::flow::FrontendOptions {
-                threads: 1,
-                ..Default::default()
-            },
-        )?)
-    }
-
     #[test]
-    fn the_queue_covers_a_frame_of_a_mono_inertial_start() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let mut vio = mono_inertial()?;
-        assert!(
-            vio.bootstrap_report().is_some(),
-            "a one-camera phone rig starts inertially"
-        );
+    fn the_queue_covers_a_frame_of_a_mono_inertial_start_and_times_out_otherwise()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut vio = build_vio(MONO_PHONE_CONFIG, true)?;
+        assert!(vio.bootstrap_report().is_some());
         let queue = ImuQueue::new(64);
         for k in 0..=10 {
             queue.push(k * 5_000_000_i64);
@@ -573,46 +518,22 @@ mod tests {
             },
         );
         assert!(refused.is_empty(), "{refused:?}");
-        assert!(covered, "the bootstrap holds IMU past the frame");
-        // The estimator saw none of it: asking it, as before, timed out on every frame.
-        assert!(!vio.estimator().imu_covers_frame(frame_t_ns));
+        assert!(covered && !vio.estimator().imu_covers_frame(frame_t_ns));
         assert!(vio.last_imu_t_ns().is_some_and(|t| t > frame_t_ns));
-        // The queue stopped at the first sample past the frame and kept the rest for the next one.
         let left = queue.buf.lock().map_or(0, |buf| buf.len());
         assert!((1..11).contains(&left), "{left} samples left");
-        Ok(())
-    }
 
-    #[test]
-    fn the_queue_gives_up_after_the_timeout_without_imu_past_the_frame()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut vio = mono_inertial()?;
-        let queue = ImuQueue::<i64>::new(4);
-        queue.push(0);
-        let covered = queue.feed_until_covers(
-            &mut vio,
-            20_000_000,
+        let mut vio2 = build_vio(MONO_PHONE_CONFIG, true)?;
+        let q2 = ImuQueue::<i64>::new(4);
+        q2.push(0);
+        assert!(!q2.feed_until_covers(
+            &mut vio2,
+            frame_t_ns,
             Duration::from_millis(5),
             |vio, t_ns| {
                 let _ = vio.push_imu(t_ns, [0.0; 3], [0.0, 0.0, 9.81]);
-            },
-        );
-        assert!(!covered);
+            }
+        ));
         Ok(())
-    }
-
-    #[test]
-    fn a_reset_restarts_the_drift_segment() {
-        let mut stats = TrackStats::new(16, 0);
-        stats.record(&step(0, Some(VioStatus::Tracking), 0.0, 1.0));
-        stats.record(&step(60_000_000_000, Some(VioStatus::Tracking), 0.5, 1.0));
-        assert!((stats.summary().drift.endpoint_drift_m - 0.5).abs() < 1e-12);
-        stats.record_reset();
-        stats.record(&step(61_000_000_000, Some(VioStatus::Tracking), 7.0, 1.0));
-        stats.record(&step(62_000_000_000, Some(VioStatus::Tracking), 7.1, 1.0));
-        let s = stats.summary();
-        assert_eq!((s.resets, s.frames_in), (1, 5));
-        assert!((s.drift.endpoint_drift_m - 0.1).abs() < 1e-9);
-        assert!((s.drift.duration_s - 1.0).abs() < 1e-12);
     }
 }
