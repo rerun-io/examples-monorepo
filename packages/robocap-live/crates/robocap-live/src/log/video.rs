@@ -11,7 +11,7 @@ pub struct VideoSample {
     /// Input timestamp in nanoseconds.
     pub t_ns: i64,
     /// Shared Annex-B bytes; cloning does not copy pixels.
-    pub data: rerun::datatypes::Blob,
+    pub data: rerun::encodings::Blob,
     /// Whether this access unit contains an IDR slice.
     pub keyframe: bool,
 }

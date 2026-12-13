@@ -63,7 +63,7 @@ fn request<T>(body: T, dataset: &str) -> Result<tonic::Request<T>> {
 
 #[expect(
     deprecated,
-    reason = "Rerun 0.44 deprecates QueryDataset for FindChunks; the 0.44 server still serves it"
+    reason = "Rerun deprecates QueryDataset for FindChunks; the 0.44 and 0.46 servers still serve it"
 )]
 async fn query(
     client: &mut Client,

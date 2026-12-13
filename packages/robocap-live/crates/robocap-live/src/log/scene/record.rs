@@ -211,7 +211,7 @@ fn write_hands(rec: &RecordingStream, record: &FrameRecord<'_>, k: f32) -> Resul
                 if let Some(vertices) = mesh {
                     let mut mesh = rerun::Mesh3D::update_fields().with_vertex_positions(vertices.iter().copied());
                     if let Some(triangles) = triangles {
-                        mesh = mesh.with_triangle_indices(triangles.iter().map(|&[a, b, c]| rerun::datatypes::UVec3D::new(a, b, c)));
+                        mesh = mesh.with_triangle_indices(triangles.iter().map(|&[a, b, c]| rerun::encodings::UVec3D::new(a, b, c)));
                     }
                     rec.log(mesh_path(side), &mesh)?;
                 }

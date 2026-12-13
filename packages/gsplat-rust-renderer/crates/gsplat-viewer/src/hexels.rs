@@ -88,13 +88,8 @@ fn draw_hexel_entity(
         ..
     } = entity;
     let identifiers = descriptors().map(|d| d.component);
-    let query_results = data.query_components_with_history(
-        ctx,
-        query,
-        identifiers.iter().copied(),
-        instruction,
-        None,
-    );
+    let query_results =
+        data.query_components_with_history(ctx, query, identifiers.iter().copied(), instruction);
     let results = VisualizerInstructionQueryResults::new(instruction, &query_results, output);
     let [
         centers,
