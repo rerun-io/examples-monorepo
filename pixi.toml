@@ -4224,11 +4224,10 @@ description = "Build the lietorch-mojo extension and the DPVO and ViPE kernels, 
 platforms = ["linux-64", "linux-aarch64"]
 
 [feature.colsfm.dependencies]
-libboost-headers = "1.90.*"
-pybind11-global = "*"
-cxx-compiler = "*"
 python = "3.12.*"
 colmap-caspar = { version = "==4.3.0.dev0", build = "c137f216_cu130_sm*_py312_1", channel = "https://prefix.dev/ai-demos" }
+# Compiled C++ bulk COLMAP accessors (_colsfm_bulk): scans Reconstruction::Points3D and Image::Points2D without per-item Python wrappers.
+colsfm-bulk = { path = "packages/colsfm-bulk" }
 # COLMAP's ONNX Runtime: the same feedstock build as [feature.cuda]'s Python bindings (ci/tests/test_one_onnxruntime.py).
 onnxruntime-cpp = { version = "==1.30.0", build = "*_201_cuda130" }
 # The RaCo-ALIKED and LightGlue+ torch modules the ONNX export (colsfm-raco-export) reads.
@@ -4259,11 +4258,6 @@ PACKAGE_DIR = "packages/colsfm"
 PYREFLY_EXTRA_ARGS = "--baseline pyrefly-baseline.json"
 
 # ── colsfm tasks ─────────────────────────────────────────────────────────
-[feature.colsfm.tasks.colsfm-build-bulk]
-cmd = "c++ -std=c++17 -O3 -DNDEBUG -DGLOG_USE_GLOG_EXPORT -DGLOG_VERSION_MAJOR=0 -DGLOG_VERSION_MINOR=7 -fvisibility=hidden -fPIC -shared -I$CONDA_PREFIX/include/python3.12 -I$CONDA_PREFIX/include/eigen3 bulk.cpp -L$CONDA_PREFIX/lib -lcolmap_util -lglog -o $CONDA_PREFIX/lib/python3.12/site-packages/_colsfm_bulk.so"
-cwd = "packages/colsfm"
-description = "Build optional bulk accessors against this environment’s COLMAP headers"
-
 # The default run needs the RaCo-ALIKED / LightGlue+ ONNX graphs; they are exported, not shipped (weights from the RaCo
 # and ALIKED GitHub releases, via torch.hub), and the TensorRT engines are built from them on first use per machine.
 [feature.colsfm.tasks.colsfm-raco-export]

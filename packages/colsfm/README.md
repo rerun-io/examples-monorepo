@@ -51,9 +51,6 @@ RaCo runs convolutions in FP16 while keeping pixel coordinates in FP32, and keep
 `OPENCV_FISHEYE` groups. Non-fisheye inputs are capped to a 512 px long edge while decoding keypoints into original
 image coordinates. trtkit caches the graphs and engines per machine.
 
-Run `pixi run --frozen -e colsfm colsfm-build-bulk` (or `-e colsfm-dev`) once to build the optional `_colsfm_bulk`
-extension that scans points and observations in C++; the Python fallback remains available when it is absent.
-
 ## Hybrid GPU matching
 
 The default `hybrid` matcher runs on CUDA/TensorRT with GPU-resident FP16 RaCo descriptors (held in memory through loop
@@ -77,6 +74,7 @@ under `vi_ba`.
 | TensorRT engine builds | `packages/trtkit` |
 | Catalog rig, calibration and video readers, Umeyama | `packages/simplecv` |
 | Pose graph, extrinsic refinement, and VI-BA | `recipes/pyceres-src` (cvg/pyceres @ 2eeeca77, pybind11 ABI 12) |
+| Bulk COLMAP point & observation accessors (`_colsfm_bulk`) | `packages/colsfm-bulk` (locked Pixi source package, built at install) |
 
 ## Two modes
 
