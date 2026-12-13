@@ -347,6 +347,8 @@ def test_the_probe_solves_once_however_often_it_is_asked(monkeypatch: pytest.Mon
         return summary
 
     monkeypatch.setattr(ba_backend, "_caspar_probe_solve", counting_solve)
+    # Bypass the on-disk probe cache so this spy neither reads a real machine cache nor pollutes it.
+    monkeypatch.setattr(ba_backend, "cached_caspar_capability", lambda _dir, _bins, _dev, probe: probe())
     # The real answer is memoised for the life of the process, so the cache has
     # to be empty going in and empty again coming out — otherwise this test
     # either reads a real probe or leaves the stand-in's answer behind.
