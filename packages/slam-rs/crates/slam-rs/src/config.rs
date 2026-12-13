@@ -196,8 +196,8 @@ pub struct VioConfig {
     // ── the port's own knobs ────────────────────────────────────────────
     /// Survivor fraction below which a frameset detects; `0` detects always (D75).
     ///
-    /// Zero detects on every frameset. Above zero, detect when camera 0 retains
-    /// fewer than this fraction of the keypoints from the last detection.
+    /// Zero detects on every frameset. Above zero (default `0.9`), detect when camera 0
+    /// retains fewer than this fraction of the keypoints from the last detection.
     /// Non-finite or non-positive values use zero.
     #[serde(rename = "port.redetect_survivor_ratio")]
     pub port_redetect_survivor_ratio: f32,
@@ -448,7 +448,7 @@ impl Default for VioConfig {
             optical_flow_recall_max_patch_dist: 3.0,
             optical_flow_recall_max_patch_norms: vec![1.74, 0.96, 0.99, 0.44],
 
-            port_redetect_survivor_ratio: 0.0,
+            port_redetect_survivor_ratio: 0.9,
             port_frame_update_max_iterations: 0,
             port_keyframe_solve_deferred: false,
             port_frontend_lag: false,
@@ -730,7 +730,10 @@ mod tests {
             let config = VioConfig::from_json_str(text).unwrap();
             let written: serde_json::Value =
                 serde_json::from_str(&config.to_json_string().unwrap()).unwrap();
-            assert_eq!(written["value0"]["port.redetect_survivor_ratio"], 0.0);
+            assert_eq!(
+                written["value0"]["port.redetect_survivor_ratio"].as_f64(),
+                Some(0.9)
+            );
             assert_eq!(written["value0"]["port.frame_update_max_iterations"], 0);
             assert_eq!(written["value0"]["port.keyframe_solve_deferred"], false);
             assert_eq!(written["value0"]["port.frontend_lag"], false);
@@ -751,7 +754,7 @@ mod tests {
         assert_eq!(config.port_frame_update_max_iterations, 2);
 
         let mut normalised: VioConfig = config.clone();
-        normalised.port_redetect_survivor_ratio = 0.0;
+        normalised.port_redetect_survivor_ratio = VioConfig::default().port_redetect_survivor_ratio;
         normalised.port_frame_update_max_iterations = 0;
         assert_eq!(normalised, base, "the overlay moved something else");
 

@@ -494,6 +494,7 @@ pub fn flow_rig(count: usize) -> Calibration<f64> {
 pub fn flow_config() -> VioConfig {
     VioConfig {
         optical_flow_matching_guess_type: MatchingGuessType::SamePixel,
+        port_redetect_survivor_ratio: 0.0,
         ..VioConfig::default()
     }
 }
