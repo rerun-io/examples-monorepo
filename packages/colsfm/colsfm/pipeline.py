@@ -100,6 +100,7 @@ from colsfm.config import CusfmConfig
 from colsfm.database import (
     ImagePair,
 )
+from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.features import ExtractionReport
 from colsfm.frame_manifest import FrameSource
 from colsfm.frames import open_frame_source
@@ -369,8 +370,9 @@ def _run_stages(
     config: CusfmConfig = selection.config
 
     # ── 2. feature extraction ────────────────────────────────────────────────────────
+    feature_cache = ResidentFeatureCache() if resolved.features.backend == "raco" and resolved.matching_backend in ("guided_mnn", "hybrid", "raco_batched") else None
     with timed_stage(ledger, "feature_extraction"), watcher.stage_scope("feature_extraction"):
-        extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames)
+        extraction: ExtractionReport = run_feature_extraction_stage(staged, selection.selected, resolved.features, frames, feature_cache)
     watcher.on_feature_extraction(extraction)
 
     # ── 3. pair selection ────────────────────────────────────────────────────────────
@@ -383,7 +385,7 @@ def _run_stages(
     # candidates with settings of its own is exactly the drift this prevents.
     matching_options: MatchingOptions = resolved.matching_options(config)
     with timed_stage(ledger, "matching"), watcher.stage_scope("matching"):
-        matching: MatchReport = run_matching_stage(staged, pairs, matching_options, frames)
+        matching: MatchReport = run_matching_stage(staged, pairs, matching_options, frames, feature_cache)
     watcher.on_matching(matching)
 
     # ── 5. loop closure ──────────────────────────────────────────────────────────────
@@ -395,8 +397,10 @@ def _run_stages(
             matching_options,
             enabled=options.loop_closure,
             frames=frames,
+            feature_cache=feature_cache,
             loop_pairs_in_mapper=options.loop_pairs_in_mapper,
         )
+    del feature_cache
     watcher.on_loop_closure(loops)
 
     # ── 6. pose graph ────────────────────────────────────────────────────────────────

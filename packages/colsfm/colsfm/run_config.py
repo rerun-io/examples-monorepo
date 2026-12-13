@@ -272,6 +272,8 @@ class PipelineOptions:
     """Convolution precision for RaCo on TensorRT."""
     skip_descriptor_db_write: bool = False
     """Store only keypoints when FlexGlue runs without loop closure."""
+    raco_pinhole_max_side: int | None = field(default=None, skip_if_none=True)
+    """Limit the long edge of non-fisheye RaCo inputs in pixels. Keep the original keypoint coordinate system."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
     group's batch ceiling and so its execution context's memory (about 1.2 GB per million pixels on the 5090). None keeps
@@ -305,6 +307,10 @@ class PipelineOptions:
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
 
     def __post_init__(self) -> None:
+        if self.raco_pinhole_max_side is not None and (
+            self.features_backend != "raco" or self.raco_pinhole_max_side < 256 or self.raco_pinhole_max_side % 32
+        ):
+            raise ValueError("RaCo pinhole maximum side requires raco and a multiple of 32 of at least 256")
         if self.skip_descriptor_db_write and (self.features_backend != "raco" or self.loop_closure or self.matching_backend != "flexglue"):
             raise ValueError("Skipping descriptors requires raco, flexglue and no loop closure")
         if self.raco_precision == "fp16" and (self.features_backend != "raco" or self.inference_runtime != "tensorrt"):
@@ -498,6 +504,7 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             device=options.device,
             raco_precision=options.raco_precision,
             skip_descriptor_db_write=options.skip_descriptor_db_write,
+            raco_pinhole_max_side=options.raco_pinhole_max_side,
             raco_batch_pixels=options.raco_batch_pixels,
             inference_runtime=options.inference_runtime,
         ),

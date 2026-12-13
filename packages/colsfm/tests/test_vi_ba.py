@@ -89,6 +89,8 @@ def test_joint_solve(camera_reference: bool, model: str, count: int, visual_scal
 def test_legacy_options_bytes() -> None:
     options = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert not options.use_imu
+    assert options.matching_backend == "flexglue"
+    assert "high_roll_top_k" not in to_json(options) and "raco_pinhole_max_side" not in to_json(options)
     assert '"use_imu"' not in to_json(options) and '"vi_ba"' not in to_json(options)
 
 

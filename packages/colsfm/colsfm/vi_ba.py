@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 
 import numpy as np
@@ -50,7 +51,7 @@ def refine_visual_inertial(
     frame_ns: dict[int, int],
     options: ViBaOptions,
     *,
-    threads: int = 4,
+    threads: int = -1,
     depth_threshold: float = 300.0,
     refine_camera_model: bool = False,
 ) -> ViBaReport | None:
@@ -81,7 +82,10 @@ def refine_visual_inertial(
     ba = pycolmap.BundleAdjustmentOptions(
         refine_focal_length=refine_camera_model, refine_extra_params=False, refine_sensor_from_rig=refine_camera_model
     )
-    ba.ceres.solver_options.num_threads = threads
+    ba.ceres.solver_options.num_threads = threads if threads > 0 else min(16, os.cpu_count() or 4)
+    # All sensors on a rig share one pose block. Counting images switches a six-camera rig to iterative Schur far too early.
+    if rec.num_reg_frames() <= ba.ceres.max_num_images_direct_sparse_cpu_solver:
+        ba.ceres.max_num_images_direct_sparse_cpu_solver = max(ba.ceres.max_num_images_direct_sparse_cpu_solver, rec.num_reg_images())
     adjuster = pycolmap.create_default_ceres_bundle_adjuster(ba, cfg, rec)
     problem: pyceres.Problem = adjuster.problem
     for edge in edges:

@@ -72,6 +72,7 @@ from typing import Final, Literal, TypeAlias
 from trtkit import OnnxDynamicRuntime
 
 from colsfm.database import keypoint_counts
+from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.features import RacoEngineChoice, RacoPrecision, TensorRTExtraction
 from colsfm.features_native import (
     ALIKED_IMAGE_BINDING,
@@ -421,7 +422,7 @@ def engine_file(engine: RacoEngine, precision: RacoPrecision = "fp32", *, keypoi
     return resolve_engine(graph, raco_dynamic_profile((engine.network_height, engine.network_width), engine.maximum_batch_size))
 
 
-def _size_groups(tasks: Sequence[ImageTask]) -> dict[tuple[int, int], list[ImageTask]]:
+def _size_groups(tasks: Sequence[ImageTask], pinhole_max_side: int | None) -> dict[tuple[int, int], list[ImageTask]]:
     """Group images by the network size they will run at, keeping their order.
 
     A batch is one TensorRT execution at one input shape, so images of different
@@ -436,7 +437,11 @@ def _size_groups(tasks: Sequence[ImageTask]) -> dict[tuple[int, int], list[Image
     """
     groups: dict[tuple[int, int], list[ImageTask]] = {}
     for task in tasks:
-        groups.setdefault(network_size_for(task.image_height, task.image_width), []).append(task)
+        height, width = task.image_height, task.image_width
+        if pinhole_max_side is not None and not task.is_fisheye and max(height, width) > pinhole_max_side:
+            scale = pinhole_max_side / max(height, width)
+            height, width = round(height * scale), round(width * scale)
+        groups.setdefault(network_size_for(height, width), []).append(task)
     return groups
 
 
@@ -446,6 +451,7 @@ def extraction_groups(
     native_resolution: bool,
     choice: RacoEngineChoice,
     keypoints_only: bool = False,
+    pinhole_max_side: int | None = None,
     batch_pixels: int | None = None,
     precision: RacoPrecision = "fp32",
     inference_runtime: InferenceRuntime,
@@ -472,7 +478,7 @@ def extraction_groups(
         One group per network size, first-seen size first; empty when there is
         nothing to extract.
     """
-    sizes: dict[tuple[int, int], list[ImageTask]] = _size_groups(tasks) if native_resolution else {fixed_engine_size_group(): list(tasks)}
+    sizes: dict[tuple[int, int], list[ImageTask]] = _size_groups(tasks, pinhole_max_side) if native_resolution else {fixed_engine_size_group(): list(tasks)}
     groups: list[ExtractionGroup] = []
     for network_size, group in sizes.items():
         if not group:
@@ -506,6 +512,8 @@ def extract_raco(
     min_score: float,
     max_num_features: int,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    pinhole_max_side: int | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
     skip_descriptor_db_write: bool = False,
     native_resolution: bool = True,
     raco_engine: RacoEngineChoice = "auto",
@@ -567,6 +575,7 @@ def extract_raco(
             native_resolution=native_resolution,
             choice=engine_choice,
             keypoints_only=skip_descriptor_db_write,
+            pinhole_max_side=pinhole_max_side,
             batch_pixels=batch_pixels,
             precision=precision,
             inference_runtime=inference_runtime,
@@ -577,6 +586,7 @@ def extract_raco(
         max_num_features=max_num_features,
         batch_size=batch_size,
         masks=masks,
+        feature_cache=feature_cache,
         skip_descriptor_db_write=skip_descriptor_db_write,
         open_runtime=OnnxDynamicRuntime if inference_runtime == "onnxruntime" else None,
     )

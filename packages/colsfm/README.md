@@ -61,6 +61,7 @@ The CASPAR probe caches successful results under `~/.cache/colsfm` for each bina
 | Catalog option | Default | Effect |
 |---|---|---|
 | `--options.raco-precision fp16` | `fp32` | Use FP16 convolutions on TensorRT. Keypoint rankings can change. |
+| `--options.raco-pinhole-max-side` | off | Limit the RaCo input for non-fisheye images to a multiple of 32, at least 256. Coordinates and colours use the original image. Smaller inputs can lose fine detail. |
 | `--options.raco-batch-pixels` | 4,669,440 | Cap dynamic batches by pixel count. For 800×800 images, 5,120,000 allows eight and 10,240,000 allows sixteen. |
 | `--options.skip-descriptor-db-write` | off | Store keypoints only. Requires RaCo, FlexGlue and `--options.no-loop-closure`. TensorRT also skips descriptor inference. |
 | `--options.triangulation-min-gain-ratio` | 0 | Stop after a pass adds fewer observations than this fraction of pass zero. Zero retains the original stopping rule. |
@@ -75,6 +76,11 @@ TensorRT pipeline. They keep up to 2,048 descriptors per image in GPU memory
 (0.5 MiB per image plus keypoints, rays and workspace). Each mode sends matches
 to COLMAP for verification and applies the same spatial cap as FlexGlue.
 
+In a full run, extraction writes keypoints to SQLite and retains FP16
+descriptors and ranking scores in memory through loop closure. The database
+alone cannot replay descriptor matching. For a standalone extraction, leave
+the feature cache unset to store descriptors in SQLite.
+
 * `guided_mnn` uses the initial camera poses for every pair, including high
   roll. It compares unit rays from the calibrated camera model. For baselines
   up to 0.1 mm it checks rotation alone. The default 3° gate allows prior error.
@@ -85,7 +91,11 @@ to COLMAP for verification and applies the same spatial cap as FlexGlue.
   Large roll or drift can leave few matches, particularly on loop candidates.
 * `hybrid` uses that rule up to `--options.guided.roll-threshold-deg 30`.
   Above it, `--options.guided.high-roll-backend` selects `raco_batched`
-  (default) or `flexglue`.
+  (default) or `flexglue`. LightGlue+ uses the strongest
+  `--options.guided.high-roll-top-k` features per image (default 1024,
+  range 1–2048). Each K needs a separate engine. With a standalone database
+  it takes the first K rows because SQLite does not store RaCo scores.
+  All match indices refer to the full database keypoint set.
 * `raco_batched` runs LightGlue+ without pose guidance in batches of 16
   pairs and keeps scores above 0.3. The first use exports a separate ONNX
   graph using the RaCo LightGlue+ checkpoint from the torch hub cache
@@ -103,6 +113,10 @@ The frame manifest identifies the recording. Include its IMU and sensor metadata
 The reader pairs angular rates and specific force under `/world/rig_00/imu_00` on the video clock.
 It skips gaps in coverage and frame intervals longer than `--options.vi-ba.max-imu-gap-s` (5 seconds).
 Missing streams leave the visual result unchanged.
+
+VI-BA uses `--options.ba-num-threads` first, then a positive
+`--options.num-threads`, then up to 16 CPU threads. The sparse Schur
+solver threshold counts rig frames because all sensors share a pose.
 
 The default solve holds metric scale and the IMU mount fixed. Use `--options.vi-ba.optimize-scale`
 for an arbitrary-scale reconstruction. This scales the exported rig baselines too.

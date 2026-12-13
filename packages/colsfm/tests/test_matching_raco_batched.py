@@ -62,3 +62,22 @@ def test_dense_assignment_separates_pairs_and_removes_nonmutual_matches() -> Non
     indices, scores = dense_assignment(probabilities.log(), 0.1)
     assert indices.tolist() == [[0, 0], [1, 0]]
     torch.testing.assert_close(scores, torch.tensor([[0.8, 0.0], [0.7, 0.4]]))
+
+
+def test_top_k_restores_both_database_indices_and_excludes_padding() -> None:
+    import numpy as np
+
+    from colsfm.matching_raco_batched import ranked_indices, restore_matches
+
+    left = ranked_indices(np.array([0.1, 0.6, 0.9, 0.7], np.float32), 3)
+    right = ranked_indices(np.array([0.3, 0.8], np.float32), 3)
+    matches = restore_matches(np.array([1, 0, 2], np.int32), left, right)
+    np.testing.assert_array_equal(matches, [[3, 1], [2, 0]])
+
+
+@pytest.mark.parametrize("k", [0, 2049])
+def test_hybrid_rejects_out_of_range_top_k(k: int) -> None:
+    from colsfm.matching import GuidedOptions
+
+    with pytest.raises(ValueError, match="high_roll_top_k"):
+        GuidedOptions(high_roll_top_k=k)

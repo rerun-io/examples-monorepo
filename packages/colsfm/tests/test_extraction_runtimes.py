@@ -113,11 +113,12 @@ def test_a_lower_pixel_budget_lowers_each_cube_face_engine_batch_and_the_default
     assert raco_dynamic_profile((800, 800)) == raco_dynamic_profile((800, 800), 7)
 
 
-@pytest.mark.parametrize("skip", [True, False])
-def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, skip: bool) -> None:
+@pytest.mark.parametrize(("skip", "resident"), [(True, False), (False, False), (False, True)])
+def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Path, skip: bool, resident: bool) -> None:
     import pycolmap
 
     from colsfm.database import read_descriptors_from_database
+    from colsfm.feature_cache import ResidentFeatureCache
 
     class ReusingRuntime(_CountingRuntime):
         def __init__(self, path: Path) -> None:
@@ -138,6 +139,7 @@ def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Pa
         database.write_camera(camera, use_camera_id=True)
         for task in tasks:
             database.write_image(pycolmap.Image(name=task.name, camera_id=1, image_id=task.image_id), use_image_id=True)
+    cache = ResidentFeatureCache() if resident else None
     run_native_extraction(
         database_path,
         [ExtractionGroup(tmp_path / "fake", tasks)],
@@ -148,12 +150,16 @@ def test_prefetched_batches_preserve_order_and_copy_reused_bindings(tmp_path: Pa
         batch_size=1,
         open_runtime=ReusingRuntime,
         skip_descriptor_db_write=skip,
+        feature_cache=cache,
     )
     with pycolmap.Database.open(database_path) as database:
         for task in tasks:
             np.testing.assert_array_equal(database.read_keypoints(task.image_id), np.full((2, 2), 15.5 + task.image_id))
-            assert database.exists_descriptors(task.image_id) == (not skip)
-    if not skip:
+            assert database.exists_descriptors(task.image_id) == (not skip and not resident)
+            if cache is not None:
+                item = cache.images[task.image_id]
+                torch.testing.assert_close(item.descriptors_fp16, torch.full((2, 128), task.image_id, dtype=torch.float16))
+    if not skip and not resident:
         assert read_descriptors_from_database(database_path, [1])[1][0, 0] == 1
 
 

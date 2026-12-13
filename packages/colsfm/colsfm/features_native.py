@@ -23,12 +23,13 @@ from typing import Final, Literal, Protocol, Self, TypeAlias, runtime_checkable
 import numpy as np
 import pycolmap
 import torch
-from jaxtyping import Bool, Float32, Int64
+from jaxtyping import Bool, Float16, Float32, Int64
 from numpy import ndarray
 from torch import Tensor
 from trtkit.tensorrt_runtime import TensorRtDynamicRuntime
 
 from colsfm.database import Descriptors, KeypointsXY, database_transaction
+from colsfm.feature_cache import ImageFeatures, ResidentFeatureCache
 from colsfm.frames import FrameSource
 from colsfm.keypoint_masks import KeypointMask, MaskSource, keypoints_outside_mask
 
@@ -225,6 +226,8 @@ def store_feature_batch(
     max_num_features: int,
     descriptor_type: pycolmap.FeatureExtractorType = DESCRIPTOR_TYPE,
     masks: MaskSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
+    device_descriptors: Float16[Tensor, "batch n 128"] | None = None,
 ) -> None:
     """Write one executed batch's keypoints and descriptors into the database.
 
@@ -260,6 +263,15 @@ def store_feature_batch(
                 keypoints_xy = np.ascontiguousarray(keypoints_xy[outside])
                 kept[kept] = outside
             database.write_keypoints(task.image_id, keypoints_xy)
+            if feature_cache is not None:
+                if device_descriptors is None:
+                    raise ValueError("Resident extraction needs descriptors")
+                selected: Float16[Tensor, "n 128"] = device_descriptors[index]
+                if not kept.all():
+                    indices: Int64[Tensor, "kept"] = torch.from_numpy(np.flatnonzero(kept)).to(selected.device, non_blocking=True)
+                    selected = selected.index_select(0, indices)
+                feature_cache.images[task.image_id] = ImageFeatures(keypoints_xy, selected, scores[kept])
+                continue
             if features.descriptors_bnd is None:
                 continue
             descriptors: Descriptors = np.ascontiguousarray(features.descriptors_bnd[index][kept])
@@ -321,6 +333,7 @@ def run_native_extraction(
     batch_size: int,
     masks: MaskSource | None = None,
     skip_descriptor_db_write: bool = False,
+    feature_cache: ResidentFeatureCache | None = None,
     open_runtime: Callable[[Path], EngineRuntime] | None = None,
 ) -> None:
     """Execute every group on the frames' device and store what came back, one runtime at a time.
@@ -345,17 +358,28 @@ def run_native_extraction(
         RuntimeError: When an engine cannot be deserialised or fails to execute.
     """
 
-    def write_batch(tasks: Sequence[ImageTask], host: dict[str, Tensor], ready: torch.cuda.Event | None) -> None:
+    def write_batch(tasks: Sequence[ImageTask], host: dict[str, Tensor], descriptors: Tensor | None, ready: torch.cuda.Event | None) -> None:
         if ready is not None:
             ready.synchronize()
+        if descriptors is not None and descriptors.is_cuda:
+            # The writer can still be gathering masked rows when the extraction stream recycles this allocation.
+            descriptors.record_stream(torch.cuda.current_stream(descriptors.device))
         features: FeatureBatch = FeatureBatch.from_bindings(
-            {name: tensor.numpy() for name, tensor in host.items()}, len(tasks), keypoints_only=skip_descriptor_db_write
+            {name: tensor.numpy() for name, tensor in host.items()}, len(tasks), keypoints_only=skip_descriptor_db_write or feature_cache is not None
         )
         store_feature_batch(
-            database, tasks, features, min_score=min_score, max_num_features=max_num_features, descriptor_type=model.descriptor_type, masks=masks
+            database, tasks, features, min_score=min_score, max_num_features=max_num_features, descriptor_type=model.descriptor_type, masks=masks,
+            feature_cache=feature_cache, device_descriptors=descriptors,
         )
 
-    with pycolmap.Database.open(database_path) as database, ThreadPoolExecutor(1) as decoder, ThreadPoolExecutor(1) as writer:
+    # Leave the default stream free for NVDEC while TensorRT waits on preprocessing and copies its outputs.
+    inference_stream = torch.cuda.Stream() if feature_cache is not None and open_runtime is None else None
+    with (
+        pycolmap.Database.open(database_path) as database,
+        ThreadPoolExecutor(1) as decoder,
+        ThreadPoolExecutor(1) as writer,
+        torch.cuda.stream(inference_stream),
+    ):
         for group in groups:
             if not group.tasks:
                 continue
@@ -388,7 +412,11 @@ def run_native_extraction(
                     outputs: dict[str, Tensor] = runtime({model.image_binding: network_tensor})
                     # TensorRT reuses its bindings. Queue independent copies before the next execution.
                     host: dict[str, Tensor] = {}
+                    descriptors: Tensor | None = None
                     for name, tensor in outputs.items():
+                        if feature_cache is not None and name == "descriptors":
+                            descriptors = tensor.to(dtype=torch.float16, copy=True).reshape(len(tasks), -1, 128)
+                            continue
                         if skip_descriptor_db_write and name == "descriptors":
                             continue
                         host[name] = torch.empty_like(tensor, device="cpu", pin_memory=tensor.is_cuda)
@@ -396,7 +424,7 @@ def run_native_extraction(
                     ready: torch.cuda.Event | None = torch.cuda.Event() if network_tensor.is_cuda else None
                     if ready is not None:
                         ready.record(torch.cuda.current_stream(network_tensor.device))
-                    writes.append(writer.submit(write_batch, tasks, host, ready))
+                    writes.append(writer.submit(write_batch, tasks, host, descriptors, ready))
                     if len(writes) == 2:
                         writes.popleft().result()
                 for write in writes:
@@ -427,10 +455,16 @@ def _device_batch(decoded: Sequence[tuple[str, Tensor]], tasks: Sequence[ImageTa
     Raises:
         ValueError: When a frame's size disagrees with its database camera (which would misplace every keypoint).
     """
-    resized: list[Tensor] = []
     for task, (name, rgb) in zip(tasks, decoded, strict=True):
         if (int(rgb.shape[1]), int(rgb.shape[2])) != (task.image_height, task.image_width):
             raise ValueError(f"The database camera says {task.image_width}x{task.image_height}, but frame {name} is {rgb.shape[2]}x{rgb.shape[1]}")
+    if len({(task.image_height, task.image_width) for task in tasks}) == 1:
+        images = torch.stack([rgb for _, rgb in decoded]).float()
+        if images.shape[2:] != (network_height, network_width):
+            images = torch.nn.functional.interpolate(images, size=(network_height, network_width), mode="bilinear", align_corners=False)
+        return images.div_(255.0)
+    resized: list[Tensor] = []
+    for task, (_, rgb) in zip(tasks, decoded, strict=True):
         image: Tensor = rgb[None].float()
         if (task.image_height, task.image_width) != (network_height, network_width):
             image = torch.nn.functional.interpolate(

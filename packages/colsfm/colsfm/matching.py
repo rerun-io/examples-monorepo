@@ -93,6 +93,7 @@ import numpy as np
 import pycolmap
 from jaxtyping import Float32, Int64
 from numpy import ndarray
+from serde import field as serde_field
 
 from colsfm import MODEL_DIR
 from colsfm.database import (
@@ -103,6 +104,7 @@ from colsfm.database import (
     count_two_view_geometries,
     read_keypoints_batch,
 )
+from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.features import DeviceChoice, resolve_device
 from colsfm.frame_manifest import FrameSource
 from colsfm.inference import InferenceRuntime, ResolvedDevice
@@ -337,6 +339,8 @@ class GuidedOptions:
     """Hybrid uses the learned matcher above this absolute in-plane rotation."""
     high_roll_backend: Literal["raco_batched","flexglue"] = "raco_batched"
     """Learned matcher for high-roll pairs in hybrid mode."""
+    high_roll_top_k: int = serde_field(default=1024, skip_if_default=True)
+    """Strongest RaCo features per image for hybrid LightGlue+."""
     tolerance_deg: float = 3.0
     """Angular distance from the epipolar plane or rotation prediction."""
     ratio: float = 0.85
@@ -345,6 +349,8 @@ class GuidedOptions:
     """Reject weak matches even when the mask leaves only one candidate."""
 
     def __post_init__(self) -> None:
+        if not 1 <= self.high_roll_top_k <= 2048:
+            raise ValueError("high_roll_top_k must be in [1,2048]")
         if not 0 <= self.roll_threshold_deg <= 180 or not 0 < self.tolerance_deg <= 90:
             raise ValueError("roll threshold must be in [0,180] and tolerance in (0,90] degrees")
         if not 0 < self.ratio <= 1 or not 0 <= self.min_cosine <= 1:
@@ -896,6 +902,7 @@ def match_pairs(
     pairs: Sequence[ImagePair],
     options: MatchingOptions = DEFAULT_MATCHING_OPTIONS,
     frames: FrameSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
 ) -> MatchReport:
     """Match and verify a list of image pairs, writing the results into the database.
 
@@ -925,7 +932,7 @@ def match_pairs(
     if options.backend in ("guided_mnn", "hybrid", "raco_batched"):
         from colsfm.matching_raco_batched import match_resident
 
-        return match_resident(database_path, list(pairs), options, frames)
+        return match_resident(database_path, list(pairs), options, frames, feature_cache)
     if options.backend == "raco":
         # Imported here, not at module scope: TensorRT and `cuda-python` are only needed by this branch.
         from colsfm.matching_trt import LIGHTGLUE_PROFILE, match_pairs_tensorrt, normalize_keypoints_raco

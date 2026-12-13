@@ -49,6 +49,7 @@ from typing import Final, Literal, TypeAlias
 import pycolmap
 
 from colsfm.database import image_ids_by_name, keypoint_counts
+from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.frame_manifest import FRAME_SOURCE_FILE, FrameSource, is_catalog_input, read_manifest
 from colsfm.inference import InferenceRuntime, ResolvedDevice, frames_device, runtime_device
 from colsfm.keypoint_masks import MaskSource, drop_masked_keypoints, open_mask_source, with_valid_angle_masks
@@ -139,6 +140,7 @@ class FeatureOptions:
     §9 measured. `pycolmap` ignores it: it is already native."""
     skip_descriptor_db_write: bool = False
     """Store only keypoints when FlexGlue runs without loop closure."""
+    raco_pinhole_max_side: int | None = None
     raco_batch_pixels: int | None = None
     """On `raco` only: the shape-dynamic engines' pixel budget per execution (`PipelineOptions.raco_batch_pixels`);
     None keeps `colsfm.features_raco.BATCH_PIXEL_BUDGET`."""
@@ -259,6 +261,7 @@ def extract_features(
     image_names: Sequence[str],
     options: FeatureOptions = DEFAULT_FEATURE_OPTIONS,
     frames: FrameSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
 ) -> ExtractionReport:
     """Run ALIKED over the named images and store keypoints and descriptors.
 
@@ -312,8 +315,10 @@ def extract_features(
                 max_num_features=options.max_num_features,
                 native_resolution=options.native_resolution,
                 precision=options.raco_precision,
+                feature_cache=feature_cache,
                 skip_descriptor_db_write=options.skip_descriptor_db_write,
                 raco_engine=options.raco_engine,
+                pinhole_max_side=options.raco_pinhole_max_side,
                 batch_pixels=options.raco_batch_pixels,
                 batch_size=DEFAULT_BATCH_SIZE if options.raco_batch_pixels is None else EXPLICIT_MAXIMUM_BATCH_SIZE,
                 frames=source,

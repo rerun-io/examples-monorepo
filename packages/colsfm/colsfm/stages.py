@@ -43,6 +43,7 @@ from colsfm.export import (
     write_tum_file,
 )
 from colsfm.extrinsic_refinement import ExtrinsicRefinementOptions, ExtrinsicRefinementResult, refine_extrinsics
+from colsfm.feature_cache import ResidentFeatureCache
 from colsfm.features import ExtractionReport, FeatureOptions, extract_features
 from colsfm.frame_manifest import FrameSource
 from colsfm.frame_poses import every_frame_meta
@@ -260,7 +261,7 @@ def run_keyframe_selection_stage(options: SelectionOptions) -> KeyframeSelection
 
 
 def run_feature_extraction_stage(
-    options: PipelineOptions, selected: FramesMeta, feature_options: FeatureOptions, frames: FrameSource
+    options: PipelineOptions, selected: FramesMeta, feature_options: FeatureOptions, frames: FrameSource, feature_cache: ResidentFeatureCache | None = None,
 ) -> ExtractionReport:
     """Create the COLMAP database and run ALIKED over the selected keyframes.
 
@@ -284,6 +285,7 @@ def run_feature_extraction_stage(
         options.input_dir,
         [keyframe.image_name for keyframe in selected.keyframes],
         feature_options,
+        feature_cache=feature_cache,
         frames=frames,
     )
 
@@ -311,7 +313,7 @@ def run_pair_selection_stage(selected: FramesMeta, config: CusfmConfig) -> list[
     return pairs
 
 
-def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], matching_options: MatchingOptions, frames: FrameSource) -> MatchReport:
+def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], matching_options: MatchingOptions, frames: FrameSource, feature_cache: ResidentFeatureCache | None = None) -> MatchReport:
     """Match and verify every selected pair into the database.
 
     Args:
@@ -324,7 +326,7 @@ def run_matching_stage(options: PipelineOptions, pairs: Sequence[ImagePair], mat
         The match report: per-pair raw and inlier counts, the device used and the
         wall time.
     """
-    return match_pairs(options.database_path, list(pairs), matching_options, frames)
+    return match_pairs(options.database_path, list(pairs), matching_options, frames, feature_cache)
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +388,7 @@ def run_loop_closure_stage(
     *,
     enabled: bool,
     frames: FrameSource | None = None,
+    feature_cache: ResidentFeatureCache | None = None,
     loop_pairs_in_mapper: LoopPairsInMapper = "pose-checked",
 ) -> LoopClosureStageResult:
     """Retrieve, match and verify loop candidates.
@@ -414,7 +417,10 @@ def run_loop_closure_stage(
         return LoopClosureStageResult(edges=[], num_pairs_matched=0)
     _warn_about_closed_loop_gates(pose_graph_config)
 
-    descriptors: dict[int, Descriptors] = read_descriptors_from_database(database_path)
+    descriptors: dict[int, Descriptors] = (
+        read_descriptors_from_database(database_path) if feature_cache is None else
+        {i: item.descriptors_fp16.float().cpu().numpy() for i, item in feature_cache.images.items()}
+    )
     if not descriptors:
         print("[colsfm] loop closure: the database holds no descriptors; no loop edges")
         return LoopClosureStageResult(edges=[], num_pairs_matched=0)
@@ -458,7 +464,7 @@ def run_loop_closure_stage(
         "matched for the mapper only"
     )
     if missing_pairs:
-        match_pairs(database_path, missing_pairs, matching_options, frames)
+        match_pairs(database_path, missing_pairs, matching_options, frames, feature_cache)
 
     # One handle for the whole verification pass: a plan of tens of thousands of pairs
     # would otherwise pay a SQLite open and close per `match_fn` call.
@@ -688,7 +694,7 @@ def run_vi_ba_stage(options: PipelineOptions, model: PosedModel, meta: FramesMet
             stamps = {f.synced_sample_id: f.timestamp_microseconds * 1000 for f in meta.rig_frames()}
             report = refine_visual_inertial(
                 model.reconstruction, model.reference, track, stamps, options.vi_ba,
-                threads=options.ba_num_threads or 4, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
+                threads=options.ba_num_threads or options.num_threads, refine_camera_model=options.refine_camera_model, depth_threshold=depth_threshold,
             )
             return options, report
     return replace(options, use_imu=False, vi_ba=ViBaOptions()), None
