@@ -4,7 +4,7 @@
 
 use crate::layers::{ImuNoise, Layers, integer, number, text};
 use crate::live::{Drift, DriftReport, ImuFeed, ImuPairer, Intrinsics, calibration_json, specific_force_from_coremotion};
-use nalgebra::{Isometry3, Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use slam_rs::calib::Calibration;
 use slam_rs::config::VioConfig;
 use slam_rs::frontend::flow::FrontendOptions;
@@ -40,6 +40,10 @@ pub struct LiveRequest {
     pub proxy_url: Option<String>,
     /// System uptime at the start, ns: `video_time` 0.
     pub start_ns: i64,
+    /// Quarter turns counter-clockwise that make the image upright (`orientation::quarter_turns_from_gravity` at Start):
+    /// the recording is turned by it, live tracking is not.
+    #[serde(default)]
+    pub quarter_turns: u8,
 }
 
 fn gpu() -> String {
@@ -50,6 +54,8 @@ fn gpu() -> String {
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct LiveStatus {
     pub mode: &'static str,
+    /// How the run is held and recorded (`orientation::describe`).
+    pub orientation: &'static str,
     pub state: String,
     pub adapter: String,
     pub frames_in: u64,
@@ -105,12 +111,12 @@ impl LiveRun {
         let config = VioConfig::from_json_str(&config_text).map_err(|e| format!("config: {e:?}"))?;
         let sequence = request.run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("live").to_owned();
         let mode = if request.arkit { "slam-rs + ARKit" } else { "slam-rs only" };
-        let layers = Arc::new(Layers::open(request.proxy_url.as_deref(), &request.run_dir, &sequence, request.start_ns)?);
-        let [qx, qy, qz, qw] = crate::live::IMU_FROM_CAMERA_Q0;
-        layers.statics(&UnitQuaternion::from_quaternion(Quaternion::new(qw, qx, qy, qz)), &noise(), mode)?;
+        let layers = Arc::new(Layers::open(request.proxy_url.as_deref(), &request.run_dir, &sequence, request.start_ns, request.quarter_turns)?);
+        layers.statics(&noise(), mode)?;
         let imu = Arc::new(ImuFeed::default());
         let status = Arc::new(Mutex::new(LiveStatus {
             mode,
+            orientation: crate::orientation::describe(request.quarter_turns),
             state: "waiting for frames".to_owned(),
             ..LiveStatus::default()
         }));
@@ -230,11 +236,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// One tracked pose: its time, world_from_imu (the estimator's rig) and the camera position.
+/// One tracked pose: its time and the sensor camera's pose (`world_T_imu * imu_T_cam`).
 struct Pose {
     t_ns: i64,
-    world_from_imu: Isometry3<f64>,
-    camera: Vector3<f64>,
+    world_from_camera: Isometry3<f64>,
 }
 
 struct Worker {
@@ -355,20 +360,20 @@ impl Worker {
                     Translation3::new(p[0], p[1], p[2]),
                     UnitQuaternion::from_quaternion(Quaternion::new(p[6], p[3], p[4], p[5])),
                 );
-                let camera = (world_from_imu * Point3::from(self.imu_t_cam.translation.vector)).coords;
+                let world_from_camera = crate::orientation::world_from_camera(&world_from_imu, &self.imu_t_cam);
+                let camera = world_from_camera.translation.vector;
                 self.tracked_in_world = true;
                 self.counters[0] += 1;
                 if let Some(a) = frame.arkit {
                     self.drift.push(camera, a);
                 }
-                let previous = self.poses.last().map(|pose| (pose.world_from_imu, pose.camera));
-                self.poses.push(Pose { t_ns: result.t_ns, world_from_imu, camera });
+                let previous = self.poses.last().map(|pose| pose.world_from_camera);
+                self.poses.push(Pose { t_ns: result.t_ns, world_from_camera });
                 // In the ARKit mode the run is drawn in ARKit's world (the base's), aligned as the comparison stands now;
-                // the finished layer re-sends every pose with the final alignment.
+                // the finished layer re-sends every pose with the final alignment. Without ARKit, slam-rs moves the rig.
                 let shown = self.shown();
-                let (position, rotation) = shown(&world_from_imu, camera);
-                let from = previous.map(|(w, c)| shown(&w, c).0);
-                self.layers.slam_pose(result.t_ns, position, &rotation, from);
+                let from = previous.map(|w| shown(&w).translation.vector);
+                self.layers.slam_pose(result.t_ns, &shown(&world_from_camera), from, !self.request.arkit);
             }
             if self.counters[3].is_multiple_of(PUBLISH_EVERY) {
                 let state = status_name(result.status, self.tracked_in_world);
@@ -379,14 +384,17 @@ impl Worker {
     }
 
     /// Maps the estimator's world into the world the layer draws in: ARKit's (base) when an alignment exists.
-    fn shown(&self) -> impl Fn(&Isometry3<f64>, Vector3<f64>) -> (Vector3<f64>, UnitQuaternion<f64>) + use<> {
+    fn shown(&self) -> impl Fn(&Isometry3<f64>) -> Isometry3<f64> + use<> {
         let alignment = self.drift.report().map(|(_, a)| a);
-        move |world_from_imu: &Isometry3<f64>, camera: Vector3<f64>| match &alignment {
-            Some(a) => (
-                a.rotation * camera + a.translation,
-                UnitQuaternion::from_matrix(&a.rotation) * world_from_imu.rotation,
-            ),
-            None => (camera, world_from_imu.rotation),
+        move |world_from_camera: &Isometry3<f64>| match &alignment {
+            Some(a) => {
+                let rotation = UnitQuaternion::from_matrix(&a.rotation);
+                Isometry3::from_parts(
+                    Translation3::from(a.rotation * world_from_camera.translation.vector + a.translation),
+                    rotation * world_from_camera.rotation,
+                )
+            }
+            None => *world_from_camera,
         }
     }
 
@@ -408,7 +416,7 @@ impl Worker {
     fn publish(&mut self, state: &str) -> Option<DriftReport> {
         let report = self.drift.report().map(|(drift, _)| drift);
         let shown = self.shown();
-        let path: Vec<Vector3<f64>> = self.poses.iter().map(|p| shown(&p.world_from_imu, p.camera).0).collect();
+        let path: Vec<Vector3<f64>> = self.poses.iter().map(|p| shown(&p.world_from_camera).translation.vector).collect();
         self.layers.slam_path(&path, &self.landmarks());
         let seconds = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let q = self.track_ms.percentiles([0.5, 0.95]);
@@ -434,9 +442,9 @@ impl Worker {
         let shown = self.shown();
         let mut previous = None;
         for pose in &self.poses {
-            let (position, rotation) = shown(&pose.world_from_imu, pose.camera);
-            self.layers.slam_pose(pose.t_ns, position, &rotation, previous);
-            previous = Some(position);
+            let world_from_camera = shown(&pose.world_from_camera);
+            self.layers.slam_pose(pose.t_ns, &world_from_camera, previous, !self.request.arkit);
+            previous = Some(world_from_camera.translation.vector);
         }
         let status = lock(&self.status).clone();
         let world = if drift.is_some() { "ARKit's (base) world, SE(3)-aligned over the run" } else { "the estimator's own gravity-aligned world" };
@@ -501,7 +509,7 @@ mod tests {
     fn a_request_needs_the_mode_the_paths_and_the_start() {
         let request: LiveRequest =
             serde_json::from_str(r#"{"config": "/c.json", "run_dir": "/r", "arkit": true, "start_ns": 5}"#).unwrap();
-        assert!(request.arkit && request.proxy_url.is_none());
+        assert!(request.arkit && request.proxy_url.is_none() && request.quarter_turns == 0);
         assert_eq!(request.backend, "gpu");
         assert!(serde_json::from_str::<LiveRequest>(r#"{"config": "/c", "run_dir": "/r", "arkit": false}"#).is_err());
     }

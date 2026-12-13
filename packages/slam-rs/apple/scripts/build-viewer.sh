@@ -21,7 +21,7 @@ RERUN_LIB=/Volumes/cvbuild/rerun-ios-native/target/$TARGET/release/librerun_ios.
 # The C ABI of crates/slam-rs-ios (lib.rs, viewer.rs).
 printf '%s\n' _slam_ios_replay _slam_ios_free _slam_ios_progress _slam_ios_stop _slam_ios_start_viewer \
   _slam_ios_viewer_replay _slam_live_start _slam_live_push_gyro _slam_live_push_accel _slam_live_push_frame \
-  _slam_live_status _slam_live_stop _slam_live_push_video _slam_ios_log_start > "$OUTDIR/exported.txt"
+  _slam_live_status _slam_live_stop _slam_live_push_video _slam_ios_log_start _slam_ios_quarter_turns _slam_ios_viewer_port > "$OUTDIR/exported.txt"
 xcrun -sdk $SDK ld -r -arch arm64 -platform_version $PLATFORM 17.0 27.2 -all_load \
   -exported_symbols_list "$OUTDIR/exported.txt" "$LIB" -o "$OUTDIR/slam_rs_ios_viewer.o"
 ls -l "$OUTDIR/slam_rs_ios_viewer.o" | awk '{print "slam object bytes", $5}'

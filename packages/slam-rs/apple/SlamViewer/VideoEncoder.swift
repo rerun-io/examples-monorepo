@@ -9,8 +9,28 @@ final class VideoEncoder {
     private var session: VTCompressionSession?
     private let queue = DispatchQueue(label: "slam-encoder")
     private(set) var failures = 0
+    /// Turns each frame upright before encoding (dataforge's upright rule); nil at q = 0.
+    private var rotation: VTPixelRotationSession?
+    private var pool: CVPixelBufferPool?
 
-    init?(width: Int32, height: Int32) {
+    /// `width` x `height` is the sensor frame; the encoded video is turned `quarterTurns` counter-clockwise.
+    init?(width: Int32, height: Int32, quarterTurns: UInt8) {
+        let q = quarterTurns % 4
+        if q != 0 {
+            var rotation: VTPixelRotationSession?
+            guard VTPixelRotationSessionCreate(nil, &rotation) == noErr, let rotation else { return nil }
+            let angle: CFString = q == 1 ? kVTRotation_CCW90 : q == 2 ? kVTRotation_180 : kVTRotation_CW90
+            VTSessionSetProperty(rotation, key: kVTPixelRotationPropertyKey_Rotation, value: angle)
+            self.rotation = rotation
+            let (w, h) = q % 2 == 1 ? (height, width) : (width, height)
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
+        }
+        let (width, height) = q % 2 == 1 ? (height, width) : (width, height)
         var session: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: width, height: height, codecType: kCMVideoCodecType_H264,
@@ -30,8 +50,18 @@ final class VideoEncoder {
     }
 
     /// Encode one frame stamped with its capture time (system uptime, seconds); the sample goes to the run.
-    func encode(_ buffer: CVPixelBuffer, t: TimeInterval) {
+    func encode(_ sensor: CVPixelBuffer, t: TimeInterval) {
         guard let session else { return }
+        var buffer = sensor
+        if let rotation, let pool {
+            var turned: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &turned) == kCVReturnSuccess, let turned,
+                  VTPixelRotationSessionRotateImage(rotation, sensor, turned) == noErr else {
+                failures += 1
+                return
+            }
+            buffer = turned
+        }
         let pts = CMTime(value: CMTimeValue((t * 1e9).rounded()), timescale: 1_000_000_000)
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
                                                      frameProperties: nil, infoFlagsOut: nil) { [weak self] status, _, sample in
@@ -52,6 +82,8 @@ final class VideoEncoder {
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         VTCompressionSessionInvalidate(session)
         self.session = nil
+        if let rotation { VTPixelRotationSessionInvalidate(rotation) }
+        rotation = nil
     }
 
     /// AVCC (4-byte lengths) to Annex B (start codes), with SPS and PPS in front of a keyframe.

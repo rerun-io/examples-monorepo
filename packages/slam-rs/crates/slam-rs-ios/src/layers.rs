@@ -11,7 +11,8 @@
 //! - `slam_rs`: slam-rs's result layer, the entities `slam_rs.catalog_layer.log_layer` writes, and the run's numbers as
 //!   recording properties.
 
-use nalgebra::{Matrix3, Rotation3, UnitQuaternion, Vector3};
+use crate::orientation;
+use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 use rerun::external::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use rerun::{RecordingStream, RecordingStreamBuilder};
 use std::path::Path;
@@ -44,8 +45,8 @@ pub fn zup_from_arkit_world() -> Rotation3<f64> {
     Rotation3::from_axis_angle(&Vector3::x_axis(), std::f64::consts::FRAC_PI_2)
 }
 
-/// `world_T_rig` (z-up world, OpenCV camera axes) of ARKit's column-major `world_from_camera` (ARKit camera axes: x right,
-/// y up, z back). The rig is the wide camera (`rig_T_cam` identity).
+/// `world_T_cam` (z-up world, OpenCV axes of the sensor camera) of ARKit's column-major `world_from_camera` (ARKit camera
+/// axes: x right, y up, z back). The rig is that camera turned upright (`orientation::world_from_rig`).
 pub fn arkit_world_t_rig(m: &[f32; 16]) -> (Vector3<f64>, UnitQuaternion<f64>) {
     let r_arkit = Matrix3::new(
         f64::from(m[0]), f64::from(m[4]), f64::from(m[8]),
@@ -90,6 +91,8 @@ pub struct Layers {
     pub start_ns: i64,
     video_frames: AtomicI64,
     base_frames: AtomicI64,
+    /// Quarter turns counter-clockwise the run is recorded with (`orientation`): video, K and poses alike.
+    pub quarter_turns: u8,
 }
 
 /// The IMU noise model the live calibration uses (phone values x0.5, per step), in the catalog's names.
@@ -103,7 +106,7 @@ pub struct ImuNoise {
 
 impl Layers {
     /// Open the five layer streams in `dir` (`<layer>.rrd`), all with recording id `recording_id(sequence)`.
-    pub fn open(proxy_url: Option<&str>, dir: &Path, sequence: &str, start_ns: i64) -> Result<Self, String> {
+    pub fn open(proxy_url: Option<&str>, dir: &Path, sequence: &str, start_ns: i64, quarter_turns: u8) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let id = recording_id(sequence);
         let open = |layer: &str| -> Result<RecordingStream, String> {
@@ -119,16 +122,27 @@ impl Layers {
             };
             rec.map_err(|e| format!("{layer}: {e}"))
         };
-        Ok(Self {
-            base: open("base")?,
-            video: open("video_wide")?,
-            metadata: open("sensor_metadata")?,
-            trail: open("trail")?,
-            slam: open("slam_rs")?,
+        Ok(Self::from_streams(
+            [open("base")?, open("video_wide")?, open("sensor_metadata")?, open("trail")?, open("slam_rs")?],
+            start_ns,
+            quarter_turns,
+        ))
+    }
+
+    /// The layers over given streams, in `LAYERS` order.
+    pub fn from_streams(streams: [RecordingStream; 5], start_ns: i64, quarter_turns: u8) -> Self {
+        let [base, video, metadata, trail, slam] = streams;
+        Self {
+            base,
+            video,
+            metadata,
+            trail,
+            slam,
             start_ns,
             video_frames: AtomicI64::new(0),
             base_frames: AtomicI64::new(0),
-        })
+            quarter_turns,
+        }
     }
 
     fn set_time(&self, rec: &RecordingStream, t_ns: i64, frame: Option<i64>) {
@@ -139,7 +153,8 @@ impl Layers {
     }
 
     /// The statics of `base`, `video_wide` and `sensor_metadata`: rig, camera, IMU, codec, noise model, properties.
-    pub fn statics(&self, imu_from_camera: &UnitQuaternion<f64>, noise: &ImuNoise, mode: &str) -> Result<(), String> {
+    pub fn statics(&self, noise: &ImuNoise, mode: &str) -> Result<(), String> {
+        let q = self.quarter_turns;
         let fail = |e: rerun::RecordingStreamError| format!("rerun log: {e}");
         let b = &self.base;
         b.log_static("/", &rerun::ViewCoordinates::RIGHT_HAND_Z_UP()).map_err(fail)?;
@@ -158,7 +173,8 @@ impl Layers {
             CAMERA,
             &rerun::AnyValues::default()
                 .with_component_from_data("name", strings(&["wide"]))
-                .with_component_from_data("kind", strings(&["rgb"])),
+                .with_component_from_data("kind", strings(&["rgb"]))
+                .with_component_from_data("image_rotation_cw_deg", floats(&[orientation::image_rotation_cw_deg(q)])),
         )
         .map_err(fail)?;
         b.log_static(PINHOLE, &rerun::Pinhole::update_fields().with_image_plane_distance(0.1)).map_err(fail)?;
@@ -170,8 +186,8 @@ impl Layers {
                 .with_component_from_data("simplecv.components.DistortionCoefficients", floats(&[0.0; 8])),
         )
         .map_err(fail)?;
-        // rig_T_imu: the rig is the camera, so it is camera_from_imu.
-        b.log_static(IMU, &transform([0.0; 3], &imu_from_camera.inverse())).map_err(fail)?;
+        // rig_T_imu by ARKitScenes' rule for the run's quarter turns (the rig is the upright camera).
+        b.log_static(IMU, &transform([0.0; 3], &orientation::rig_from_imu(q))).map_err(fail)?;
         b.log_static(
             IMU,
             &rerun::AnyValues::default()
@@ -185,6 +201,8 @@ impl Layers {
             &rerun::AnyValues::default()
                 .with_component_from_data("start_time_ns", ints(&[self.start_ns]))
                 .with_component_from_data("mode", strings(&[mode]))
+                .with_component_from_data("orientation_quarter_turns_ccw", ints(&[i64::from(q)]))
+                .with_component_from_data("orientation", strings(&[orientation::describe(q)]))
                 .with_component_from_data("device", strings(&["iPad mini (A20 Pro)"]))
                 .with_component_from_data("clock_source", strings(&["system uptime: AVFoundation/ARKit frame times and CoreMotion samples share it; video_time 0 = run start"])),
         )
@@ -232,14 +250,16 @@ impl Layers {
         }
         let index = self.base_frames.fetch_add(1, Ordering::Relaxed);
         self.set_time(&self.base, t_ns, Some(index));
+        let (k, resolution) = orientation::upright_intrinsics(k, resolution, self.quarter_turns);
         let [fx, fy, cx, cy] = k.map(|v| v as f32);
         let _ = self.base.log(
             PINHOLE,
             &rerun::Pinhole::new([[fx, 0.0, 0.0], [0.0, fy, 0.0], [cx, cy, 1.0]]).with_resolution([resolution[0] as f32, resolution[1] as f32]),
         );
         let pose = arkit.map(arkit_world_t_rig);
-        if let Some((t, q)) = &pose {
-            let _ = self.base.log(RIG, &transform([t.x, t.y, t.z], q));
+        if let Some((t, rotation)) = &pose {
+            let rig = orientation::world_from_rig(&Isometry3::from_parts(Translation3::from(*t), *rotation), self.quarter_turns);
+            let _ = self.base.log(RIG, &transform([t.x, t.y, t.z], &rig.rotation));
         }
         pose
     }
@@ -262,13 +282,21 @@ impl Layers {
         let _ = self.trail.log(RIG_TRAIL, &rerun::LineStrips3D::new([[p(from), p(to)]]).with_colors([ARKIT_COLOR]));
     }
 
-    /// slam-rs's rig and trail segment at one pose (in the world the caller chose).
-    pub fn slam_pose(&self, t_ns: i64, position: Vector3<f64>, rotation: &UnitQuaternion<f64>, previous: Option<Vector3<f64>>) {
+    /// slam-rs's rig and trail segment at one camera pose (`world_T_cam` of the sensor camera, in the world the caller
+    /// chose). With `animate_rig` (no ARKit: nothing else moves the rig) the pose also moves `/world/rig_00` and so the
+    /// camera's frustum, as `slam_rs.catalog_layer.log_layer`'s `animate_base_rig` does for a dataset without ground truth.
+    pub fn slam_pose(&self, t_ns: i64, world_from_camera: &Isometry3<f64>, previous: Option<Vector3<f64>>, animate_rig: bool) {
         self.set_time(&self.slam, t_ns, None);
-        let _ = self.slam.log(format!("{RUN}/rig"), &transform([position.x, position.y, position.z], rotation));
+        let rig = orientation::world_from_rig(world_from_camera, self.quarter_turns);
+        let t = rig.translation.vector;
+        let pose = transform([t.x, t.y, t.z], &rig.rotation);
+        let _ = self.slam.log(format!("{RUN}/rig"), &pose);
+        if animate_rig {
+            let _ = self.slam.log(RIG, &pose);
+        }
         if let Some(from) = previous {
             let p = |v: Vector3<f64>| [v.x as f32, v.y as f32, v.z as f32];
-            let _ = self.slam.log(format!("{RUN}/trail"), &rerun::LineStrips3D::new([[p(from), p(position)]]).with_colors([SLAM_COLOR]));
+            let _ = self.slam.log(format!("{RUN}/trail"), &rerun::LineStrips3D::new([[p(from), p(t)]]).with_colors([SLAM_COLOR]));
         }
     }
 
@@ -338,6 +366,54 @@ mod tests {
         assert!((down - Vector3::new(0.0, 0.0, -1.0)).norm() < 1e-9, "down {down}");
     }
 
+    /// The entity paths each layer received, from in-memory streams.
+    fn logged_entities(storages: &[rerun::sink::MemorySinkStorage]) -> Vec<Vec<String>> {
+        storages
+            .iter()
+            .map(|storage| {
+                storage
+                    .take()
+                    .iter()
+                    .filter_map(|msg| match msg {
+                        rerun::log::LogMsg::ArrowMsg(_, arrow) => re_chunk::Chunk::from_arrow_msg(arrow)
+                            .ok()
+                            .map(|chunk| chunk.entity_path().to_string()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn memory_layers(q: u8) -> (Layers, Vec<rerun::sink::MemorySinkStorage>) {
+        let mut storages = Vec::new();
+        let streams = LAYERS.map(|_| {
+            let (rec, storage) = RecordingStreamBuilder::new(DATASET).recording_id("t").memory().unwrap();
+            storages.push(storage);
+            rec
+        });
+        (Layers::from_streams(streams, 0, q), storages)
+    }
+
+    #[test]
+    fn a_slam_only_pose_moves_the_rig_and_so_the_frustum() {
+        let (layers, storages) = memory_layers(0);
+        let pose = Isometry3::from_parts(Translation3::new(1.0, 2.0, 3.0), UnitQuaternion::identity());
+        layers.slam_pose(10, &pose, None, true);
+        layers.flush();
+        let slam = &logged_entities(&storages)[4];
+        assert!(slam.iter().any(|e| e == RIG), "the rig (and its frustum) must move: {slam:?}");
+        assert!(slam.iter().any(|e| e == &format!("{RUN}/rig")));
+    }
+
+    #[test]
+    fn with_arkit_the_slam_pose_leaves_the_rig_to_arkit() {
+        let (layers, storages) = memory_layers(0);
+        layers.slam_pose(10, &Isometry3::identity(), None, false);
+        layers.flush();
+        assert!(!logged_entities(&storages)[4].iter().any(|e| e == RIG));
+    }
+
     #[test]
     fn the_recording_id_follows_dataforge() {
         assert_eq!(recording_id("live-slam-1797195527"), "ipad-live__live-slam-1797195527");
@@ -346,9 +422,9 @@ mod tests {
     #[test]
     fn layers_write_one_file_each_and_drop_samples_before_the_start() {
         let dir = std::env::temp_dir().join(format!("slam-ios-layers-{}", std::process::id()));
-        let layers = Layers::open(None, &dir, "test", 1_000).unwrap();
+        let layers = Layers::open(None, &dir, "test", 1_000, 0).unwrap();
         let noise = ImuNoise { rate_hz: 100.0, gyro: 0.0036, accel: 0.0072, gyro_bias: 2.55e-6, accel_bias: 1.05e-5 };
-        layers.statics(&UnitQuaternion::identity(), &noise, "test").unwrap();
+        layers.statics(&noise, "test").unwrap();
         layers.imu(false, 500, [0.0; 3]);
         layers.imu(true, 2_000, [0.0, 0.0, 9.81]);
         assert!(layers.frame(2_000, [500.0, 500.0, 320.0, 240.0], [640, 480], None).is_none());

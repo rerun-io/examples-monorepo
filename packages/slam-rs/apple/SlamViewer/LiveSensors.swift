@@ -8,6 +8,19 @@ private func ns(_ seconds: TimeInterval) -> Int64 { Int64((seconds * 1e9).rounde
 /// CoreMotion's raw gyro and accelerometer at 100 Hz, on the same clock as camera and ARKit frames (system uptime).
 final class MotionSource {
     private let manager = CMMotionManager()
+    private let lock = NSLock()
+    private var accelSum = [0.0, 0.0, 0.0]
+    private var accelCount = 0
+
+    /// The mean accelerometer (CoreMotion's g and sign) since the last call, for the run's orientation at Start.
+    func takeMeanAccel() -> [Double]? {
+        lock.lock(); defer { lock.unlock() }
+        guard accelCount > 0 else { return nil }
+        let mean = accelSum.map { $0 / Double(accelCount) }
+        accelSum = [0, 0, 0]
+        accelCount = 0
+        return mean
+    }
     private let queue: OperationQueue = {
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
@@ -28,8 +41,12 @@ final class MotionSource {
             guard let d = data else { return }
             slam_live_push_gyro(ns(d.timestamp), d.rotationRate.x, d.rotationRate.y, d.rotationRate.z)
         }
-        manager.startAccelerometerUpdates(to: queue) { data, _ in
-            guard let d = data else { return }
+        manager.startAccelerometerUpdates(to: queue) { [weak self] data, _ in
+            guard let self, let d = data else { return }
+            self.lock.lock()
+            self.accelSum[0] += d.acceleration.x; self.accelSum[1] += d.acceleration.y; self.accelSum[2] += d.acceleration.z
+            self.accelCount += 1
+            self.lock.unlock()
             slam_live_push_accel(ns(d.timestamp), d.acceleration.x, d.acceleration.y, d.acceleration.z)
         }
         return nil

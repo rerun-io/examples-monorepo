@@ -21,6 +21,13 @@ final class RunModel: ObservableObject {
     @Published var withARKit = false
     @Published var running = false
     @Published var line = "Live: slam-rs on the camera and IMU. Replay: the catalog clip."
+    /// The run's orientation (set at Start from gravity), shown in the bar; nil between runs.
+    @Published var orientation: String?
+    /// Lays the viewer out for a run held tall (true) or wide; called at Start, the layout then holds until Stop.
+    var layoutForRun: ((Bool) -> Void)?
+    /// Called after Stop, so a turn during the run takes effect.
+    var runEnded: (() -> Void)?
+    private var quarterTurns: UInt8 = 0
 
     private let motion = MotionSource()
     private var camera: CameraSource?
@@ -44,41 +51,55 @@ final class RunModel: ObservableObject {
                 line = "error: \(missing)"
                 return
             }
-            let startNs = Int64((ProcessInfo.processInfo.systemUptime * 1e9).rounded())
-            let result = takeJSON(slam_live_start("{\"arkit\": \(withARKit), \"start_ns\": \(startNs)}"))
-            if let error = result["error"] as? String {
-                line = "error: \(error)"
-                return
-            }
             if let error = motion.start() {
                 line = "error: \(error)"
-                _ = takeJSON(slam_live_stop())
                 return
             }
-            if !withARKit && SavedIntrinsics.value == nil {
-                // AVFoundation may not attach intrinsics: read ARKit's once before the run.
-                line = "reading the camera intrinsics from ARKit..."
-                let probe = IntrinsicsProbe()
-                probe.run { [weak self] k in
-                    _ = probe
-                    guard let self else { return }
-                    if k == nil {
-                        self.motion.stop()
-                        _ = takeJSON(slam_live_stop())
-                        self.line = "error: no camera intrinsics (ARKit probe failed)"
-                        return
-                    }
-                    self.startSensors()
-                }
-                return
-            }
-            startSensors()
+            running = true
+            line = "reading the orientation from gravity..."
+            _ = motion.takeMeanAccel()
+            // Half a second of accelerometer gives the run's quarter turns, as ARKitScenes' ingest reads them from gravity.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.beginLiveRun() }
         }
+    }
+
+    private func beginLiveRun() {
+        guard running else { return }
+        let accel = motion.takeMeanAccel() ?? [-1, 0, 0]
+        quarterTurns = slam_ios_quarter_turns(accel[0], accel[1], accel[2])
+        let startNs = Int64((ProcessInfo.processInfo.systemUptime * 1e9).rounded())
+        let result = takeJSON(slam_live_start("{\"arkit\": \(withARKit), \"start_ns\": \(startNs), \"quarter_turns\": \(quarterTurns)}"))
+        if let error = result["error"] as? String {
+            motion.stop()
+            running = false
+            line = "error: \(error)"
+            return
+        }
+        layoutForRun?(quarterTurns % 2 == 1)
+        if !withARKit && SavedIntrinsics.value == nil {
+            // AVFoundation may not attach intrinsics: read ARKit's once before the run.
+            line = "reading the camera intrinsics from ARKit..."
+            let probe = IntrinsicsProbe()
+            probe.run { [weak self] k in
+                _ = probe
+                guard let self else { return }
+                if k == nil {
+                    self.motion.stop()
+                    _ = takeJSON(slam_live_stop())
+                    self.running = false
+                    self.line = "error: no camera intrinsics (ARKit probe failed)"
+                    return
+                }
+                self.startSensors()
+            }
+            return
+        }
+        startSensors()
     }
 
     private func startSensors() {
         // Both sources deliver the wide camera at 1920x1440 (CameraSource's format, ARKit's video format).
-        LiveVideo.encoder = VideoEncoder(width: 1920, height: 1440)
+        LiveVideo.encoder = VideoEncoder(width: 1920, height: 1440, quarterTurns: quarterTurns)
         if LiveVideo.encoder == nil { log("SLAMIOS error no hardware H.264 encoder: the run has no video layer") }
         let failure: String?
         if withARKit {
@@ -93,10 +114,11 @@ final class RunModel: ObservableObject {
         if let failure {
             stopSensors()
             _ = takeJSON(slam_live_stop())
+            running = false
             line = "error: \(failure)"
             return
         }
-        running = true
+        orientation = (takeJSON(slam_live_status())["orientation"] as? String) ?? "?"
         line = "live: \(withARKit ? "slam-rs + ARKit" : "slam-rs only"), waiting for frames"
         log("SLAMIOS live sensors started arkit=\(withARKit)")
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -116,7 +138,9 @@ final class RunModel: ObservableObject {
             stopSensors()
             let summary = takeJSON(slam_live_stop())
             let status = summary["status"] as? [String: Any] ?? [:]
-            line = "stopped. " + describe(status)
+            line = "stopped · " + describe(status).replacingOccurrences(of: "stopped · ", with: "")
+            orientation = nil
+            runEnded?()
             log("SLAMIOS live final \(describe(status))")
         }
     }
@@ -193,7 +217,7 @@ struct ControlBar: View {
                 .buttonStyle(.borderedProminent)
                 .tint(model.running ? .red : .green)
                 .frame(minWidth: 70)
-            Text(model.line)
+            Text((model.orientation.map { "\($0) · " } ?? "") + model.line)
                 .font(.caption.monospacedDigit())
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
@@ -216,22 +240,47 @@ final class PassthroughWindow: UIWindow {
 }
 
 /// The bar's root controller; it also switches the viewer's layout (a bundled .rbl, apple/host/live_blueprint.py)
-/// between portrait and landscape as the screen turns.
+/// between portrait and landscape: at Start for the run's own orientation, and on a turn only between runs. Opening a
+/// layout file makes the viewer leave the recording it showed, so it reconnects to the in-app server afterwards.
 final class OverlayRoot: UIViewController {
-    private var portrait: Bool?
+    private var tall: Bool?
+    private var pendingSize: CGSize?
+    var isRunning: () -> Bool = { false }
+
+    func applyLayout(tall newTall: Bool) {
+        guard newTall != tall else { return }
+        tall = newTall
+        let name = newTall ? "slam_viewer_portrait.rbl" : "slam_viewer_landscape.rbl"
+        rerun_ios_open_url("bundle:\(name)")
+        let port = slam_ios_viewer_port()
+        if port != 0 {
+            rerun_ios_open_url("rerun+http://127.0.0.1:\(port)/proxy")
+        }
+        log("SLAMIOS layout \(name)")
+    }
 
     func applyLayout(for size: CGSize) {
-        let tall = size.height > size.width
-        guard tall != portrait else { return }
-        portrait = tall
-        let name = tall ? "slam_viewer_portrait.rbl" : "slam_viewer_landscape.rbl"
-        rerun_ios_open_url("bundle:\(name)")
-        log("SLAMIOS layout \(name)")
+        applyLayout(tall: size.height > size.width)
+    }
+
+    /// After Stop: a turn made during the run takes effect now.
+    func runEnded() {
+        if let size = pendingSize {
+            pendingSize = nil
+            applyLayout(for: size)
+        }
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
-        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.applyLayout(for: size) }
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in
+            guard let self else { return }
+            if self.isRunning() {
+                self.pendingSize = size
+            } else {
+                self.applyLayout(for: size)
+            }
+        }
     }
 }
 
@@ -268,6 +317,9 @@ final class SlamOverlay: NSObject {
         window.isHidden = false
         self.window = window
         rerun_ios_set_extra_insets(Self.barInset, 0)
+        root.isRunning = { [weak model] in model?.running ?? false }
+        model.layoutForRun = { [weak root] tall in root?.applyLayout(tall: tall) }
+        model.runEnded = { [weak root] in root?.runEnded() }
         root.applyLayout(for: scene.coordinateSpace.bounds.size)
         model.autostart(Array(CommandLine.arguments.dropFirst()))
     }

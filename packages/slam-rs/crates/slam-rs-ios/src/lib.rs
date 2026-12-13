@@ -9,6 +9,7 @@ pub mod layers;
 #[cfg(feature = "viewer")]
 pub mod live_run;
 pub mod logtee;
+pub mod orientation;
 pub mod replay;
 pub mod stream;
 #[cfg(feature = "viewer")]

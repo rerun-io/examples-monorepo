@@ -213,7 +213,19 @@ pub extern "C" fn slam_ios_log_start() {
     }
 }
 
-/// Start a live run: `{"arkit": bool, "start_ns": <system uptime, ns>}`. The run is a dataforge segment in
+/// The in-app server's port (the viewer reconnects to it after a layout switch).
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_viewer_port() -> u16 {
+    PORT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The quarter turns that make the camera image upright, from CoreMotion's accelerometer (g, its own sign) at Start.
+#[unsafe(no_mangle)]
+pub extern "C" fn slam_ios_quarter_turns(x: f64, y: f64, z: f64) -> u8 {
+    crate::orientation::quarter_turns_from_gravity(crate::live::specific_force_from_coremotion([x, y, z]))
+}
+
+/// Start a live run: `{"arkit": bool, "start_ns": <system uptime, ns>, "quarter_turns": 0-3}`. The run is a dataforge segment in
 /// `Documents/runs/<sequence>/` (one `.rrd` per layer, `log.txt`). Returns `{"ok": "<sequence>"}` or `{"error": ...}`.
 /// Free with `slam_ios_free`.
 #[unsafe(no_mangle)]
@@ -235,6 +247,7 @@ pub unsafe extern "C" fn slam_live_start(request_json: *const c_char) -> *mut c_
             backend: options["backend"].as_str().unwrap_or("gpu").to_owned(),
             proxy_url: Some(proxy_url()),
             start_ns,
+            quarter_turns: options["quarter_turns"].as_u64().unwrap_or(0) as u8 % 4,
         };
         let run = LiveRun::start(request)?;
         let mut live = LIVE.write().unwrap_or_else(|p| p.into_inner());

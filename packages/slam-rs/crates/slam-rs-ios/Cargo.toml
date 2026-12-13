@@ -32,6 +32,8 @@ wgpu = { version = "30", optional = true, default-features = false }
 [dev-dependencies]
 # The host test encodes a clip's frames as the iPad's hardware encoder would (H.264, Annex B).
 openh264 = { version = "=0.9.8", default-features = false, features = ["source"] }
+# The layer tests read back which entities a stream received.
+re_chunk.workspace = true
 
 [[example]]
 name = "live_from_clip"

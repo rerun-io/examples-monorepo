@@ -14,6 +14,8 @@ bool slam_live_push_frame(int64_t t_ns, const uint8_t *plane, size_t width, size
                           const double *k, const float *arkit_world_from_camera);
 void slam_live_push_video(int64_t t_ns, const uint8_t *sample, size_t len);
 void slam_ios_log_start(void);
+uint8_t slam_ios_quarter_turns(double x, double y, double z);
+uint16_t slam_ios_viewer_port(void);
 char *slam_live_status(void);
 char *slam_live_stop(void);
 void rerun_ios_set_extra_insets(float top, float bottom);

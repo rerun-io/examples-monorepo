@@ -6841,8 +6841,11 @@ dependencies = [
 name = "slam-rs-ios"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "nalgebra",
+ "openh264",
+ "re_chunk",
  "rerun",
  "serde",
  "serde_json",
