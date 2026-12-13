@@ -1040,7 +1040,7 @@ impl<S: Scalar> Vio<S> {
                 // the window is visually supported its pose is IMU dead
                 // reckoning, so it is not reported as Tracking (status 3, no
                 // pose). Stereo keeps its old mapping bit for bit.
-                let supported: bool = self.camera_count > 1 || stats.visually_supported;
+                let supported: bool = self.camera_count > 1 || matches!(self.bootstrap, bootstrap::BootstrapPhase::Done(_)) || stats.visually_supported;
                 self.last_stats = Some(stats);
                 // Return the newest state, then the depth feedback.
                 self.publish_state();

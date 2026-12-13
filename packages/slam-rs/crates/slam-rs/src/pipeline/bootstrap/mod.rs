@@ -101,6 +101,7 @@ pub fn verdict_name(verdict: &InitVerdict) -> &'static str {
             RejectReason::IllConditioned { .. } => "IllConditioned",
             RejectReason::ResidualTooHigh { .. } => "ResidualTooHigh",
             RejectReason::GravityNormInconsistent { .. } => "GravityNormInconsistent",
+            RejectReason::AtRest => "AtRest",
             RejectReason::NotConverged => "NotConverged",
         },
     }
@@ -159,6 +160,7 @@ pub struct BootstrapReport {
     pub accepted_at_t_ns: Option<i64>,
     /// Framesets replayed into the fresh estimator.
     pub replayed: usize,
+    pub accept_solve_ms: Option<f64>,
 }
 
 /// Why the bootstrap stopped.
@@ -267,6 +269,7 @@ pub struct InertialBootstrap {
     /// The last attempt's last frameset.
     last_attempt_t_ns: Option<i64>,
     report: BootstrapReport,
+    gyro_bias_prior: Option<Vector3<f64>>,
 }
 
 fn seconds_to_ns(s: f64) -> i64 {
@@ -303,6 +306,7 @@ impl InertialBootstrap {
             excited_ns: 0,
             last_attempt_t_ns: None,
             report: BootstrapReport::default(),
+            gyro_bias_prior: None,
         })
     }
 
@@ -357,6 +361,42 @@ impl InertialBootstrap {
     }
 
     fn attempt(&mut self) -> Result<(InertialInitOutcome, usize), BootstrapError> {
+        if self.calibration.t_i_c.len() == 1
+            && let Some(last) = self.frames.back()
+        {
+            let mut n = 0.;
+            let mut gyro = Vector3::zeros();
+            let (mut energy, mut sum, mut squares) = (0., 0., 0.);
+            let mut oldest = last.t_ns;
+            for sample in self
+                .imu_calibrated
+                .iter()
+                .rev()
+                .filter(|s| s.t_ns <= last.t_ns)
+                .take_while(|s| s.t_ns >= last.t_ns - 500_000_000)
+            {
+                oldest = sample.t_ns;
+                n += 1.;
+                gyro += sample.gyro;
+                energy += sample.gyro.norm_squared();
+                sum += sample.accel.norm();
+                squares += sample.accel.norm_squared();
+            }
+            if last.t_ns - oldest >= 450_000_000
+                && energy / n < 0.05_f64.powi(2)
+                && squares / n - (sum / n).powi(2) < 0.15_f64.powi(2)
+            {
+                self.gyro_bias_prior = Some(gyro / n);
+                return Ok((
+                    InertialInitOutcome {
+                        verdict: InitVerdict::Rejected(RejectReason::AtRest),
+                        quality: Default::default(),
+                        solution: None,
+                    },
+                    0,
+                ));
+            }
+        }
         let window: Vec<Arc<FlowObservations>> = self.frames.iter().cloned().collect();
         let tracks: Vec<FeatureTrack> = prepare_bearings(&window, &self.cameras);
         let frame_times: Vec<i64> = window.iter().map(|f| f.t_ns).collect();
@@ -366,7 +406,7 @@ impl InertialBootstrap {
             tracks: &tracks,
             t_i_c: &self.calibration.t_i_c,
             gravity_magnitude: self.gravity_magnitude,
-            gyro_bias_prior: None,
+            gyro_bias_prior: self.gyro_bias_prior,
         };
         Ok((
             solve_inertial_init(&problem, &self.options.solver)?,
@@ -414,7 +454,7 @@ impl InertialBootstrap {
         // toward the timeout, each for the framesets since the last attempt.
         if !matches!(
             outcome.verdict,
-            InitVerdict::Rejected(RejectReason::LowExcitation { .. })
+            InitVerdict::Rejected(RejectReason::LowExcitation { .. } | RejectReason::AtRest)
         ) {
             self.excited_ns +=
                 last_t_ns - self.last_attempt_t_ns.unwrap_or(first_t_ns).max(first_t_ns);
@@ -477,9 +517,12 @@ impl InertialBootstrap {
         if t_ns - first < self.window_ns {
             return Ok(BootstrapStep::Buffering);
         }
+        let start = std::time::Instant::now();
         let (outcome, tracks) = self.attempt()?;
+        let solve_ms = start.elapsed().as_secs_f64() * 1000.;
         self.record(&outcome, tracks);
         if let Some(solution) = outcome.accepted() {
+            self.report.accept_solve_ms = Some(solve_ms);
             let velocity_sigma: f64 = outcome
                 .quality
                 .scale_sigma
@@ -566,7 +609,13 @@ impl BootstrapPhase {
         Ok(Self::Running(Box::new(InertialBootstrap::new(
             calibration.clone(),
             gravity_magnitude,
-            BootstrapOptions::default(),
+            BootstrapOptions {
+                window_s: config.vio_bootstrap_window_s,
+                grow_s: config.vio_bootstrap_grow_s,
+                slide_s: config.vio_bootstrap_slide_s,
+                timeout_s: config.vio_bootstrap_timeout_s,
+                ..Default::default()
+            },
         )?)))
     }
 

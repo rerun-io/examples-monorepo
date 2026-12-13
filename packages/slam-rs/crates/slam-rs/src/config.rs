@@ -345,6 +345,14 @@ pub struct VioConfig {
     /// How the first state is found; see [`VioBootstrap`].
     #[serde(rename = "config.vio_bootstrap")]
     pub vio_bootstrap: VioBootstrap,
+    #[serde(rename = "config.vio_bootstrap_timeout_s")]
+    pub vio_bootstrap_timeout_s: f64,
+    #[serde(rename = "config.vio_bootstrap_slide_s")]
+    pub vio_bootstrap_slide_s: f64,
+    #[serde(rename = "config.vio_bootstrap_grow_s")]
+    pub vio_bootstrap_grow_s: f64,
+    #[serde(rename = "config.vio_bootstrap_window_s")]
+    pub vio_bootstrap_window_s: f64,
 
     // ── the persistent map (back end, cargo feature `backend`) ──────────
     // One default set for every dataset (DESIGN §8). Keys RootSLAM also has
@@ -505,6 +513,10 @@ impl Default for VioConfig {
             vio_kf_marg_feature_ratio: 0.1,
             vio_kf_marg_criteria: KeyframeMargCriteria::Default,
             vio_bootstrap: VioBootstrap::Stereo,
+            vio_bootstrap_timeout_s: 30.0,
+            vio_bootstrap_slide_s: 0.5,
+            vio_bootstrap_grow_s: 3.0,
+            vio_bootstrap_window_s: 2.0,
 
             backend_enabled: true,
             backend_mode: BackendMode::Offline,
