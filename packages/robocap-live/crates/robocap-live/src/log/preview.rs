@@ -60,9 +60,12 @@ impl PreviewQueue {
 struct ProxySink(Arc<rerun::external::re_grpc_client::write::Client>);
 
 impl ProxySink {
-    fn new(uri: rerun::external::re_uri::ProxyUri) -> Self {
+    fn new(uri: rerun::external::re_uri::ProxyUri, max_bytes_in_flight: u64) -> Self {
         let options = rerun::external::re_grpc_client::write::Options {
             compression: re_log_encoding::rrd::Compression::Off,
+            // The client's send queue is a second buffer after the batcher (64 MiB by default); bound it the same way, or
+            // a stall queues seconds of H.264 there and the preview lags by that much.
+            max_bytes_in_flight,
             ..rerun::external::re_grpc_client::write::Options::default()
         };
         Self(Arc::new(
@@ -139,7 +142,7 @@ impl PreviewSender {
         ),
         LogError,
     > {
-        let sink = ProxySink::new(self.uri.clone());
+        let sink = ProxySink::new(self.uri.clone(), self.max_bytes_in_flight);
         let client = sink.0.clone();
         let config = rerun::log::ChunkBatcherConfig {
             max_bytes_in_flight: self.max_bytes_in_flight,

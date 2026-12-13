@@ -9,7 +9,6 @@ from canonical_viewer.apis.prepare_rerun import (
     APPROVED_LARGE_PATCHES,
     PACKAGE_DIR,
     PATCHED_CRATES,
-    PATCHED_GIT_CRATES,
     RERUN_PATCHES,
     RERUN_TAG,
     prepare_tree,
@@ -65,13 +64,7 @@ def test_crate_patches_name_their_crate_version_and_exist() -> None:
         assert (PACKAGE_DIR / crate.patch).is_file()
 
 
-def test_git_crate_patches_name_their_crate_and_exist() -> None:
-    for crate in PATCHED_GIT_CRATES:
-        assert crate.patch.startswith(f"patches/{crate.name}-"), f"{crate.patch}: a crate patch names its crate"
-        assert (PACKAGE_DIR / crate.patch).is_file()
-
-
-ALL_PATCHES: list[str] = [*RERUN_PATCHES, *(crate.patch for crate in PATCHED_CRATES), *(crate.patch for crate in PATCHED_GIT_CRATES)]
+ALL_PATCHES: list[str] = [*RERUN_PATCHES, *(crate.patch for crate in PATCHED_CRATES)]
 
 
 def test_every_patch_has_one_registry_row() -> None:

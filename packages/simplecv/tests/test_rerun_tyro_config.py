@@ -31,6 +31,7 @@ def rr_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
         "save": [],
         "connect_grpc": [],
         "serve_grpc": [],
+        "serve_web_viewer": [],
         "grpc_sink": [],
         "file_sink": [],
     }
@@ -41,8 +42,8 @@ def rr_spy(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
     monkeypatch.setattr(rr, "set_sinks", lambda *sinks, **kw: calls["set_sinks"].append(list(sinks)))
     monkeypatch.setattr(rr, "save", lambda path, *a, **kw: calls["save"].append(path))
     monkeypatch.setattr(rr, "connect_grpc", lambda *a, **kw: calls["connect_grpc"].append(kw))
-    monkeypatch.setattr(rr, "serve_grpc", lambda *a, **kw: calls["serve_grpc"].append(kw))
-    monkeypatch.setattr(rr, "serve_web_viewer", lambda *a, **kw: None)
+    monkeypatch.setattr(rr, "serve_grpc", lambda *a, **kw: calls["serve_grpc"].append(kw) or "rerun+http://127.0.0.1:41234/proxy")
+    monkeypatch.setattr(rr, "serve_web_viewer", lambda *a, **kw: calls["serve_web_viewer"].append(kw))
     monkeypatch.setattr(rr, "GrpcSink", lambda url=None: calls["grpc_sink"].append(url) or ("grpc", url))
     monkeypatch.setattr(rr, "FileSink", lambda path: calls["file_sink"].append(path) or ("file", path))
     return calls
@@ -182,6 +183,11 @@ def test_viewer_sinks_reach_the_viewer_the_config_chose(
     monkeypatch.setattr(rr, "GrpcSink", GRPC_SINK)  # a real sink object: the return type is checked
     sinks = config.viewer_sinks()
     assert [type(sink) for sink in sinks] == ([GRPC_SINK] if to_viewer else [])
+
+
+def test_serve_points_the_web_viewer_at_the_port_the_server_took(rr_spy: dict[str, list[Any]]) -> None:
+    RerunTyroConfig(serve=True, headless=True)
+    assert rr_spy["serve_web_viewer"] == [{"open_browser": False, "connect_to": "rerun+http://127.0.0.1:41234/proxy"}]
 
 
 def test_viewer_sinks_refuse_serve(rr_spy: dict[str, list[Any]]) -> None:

@@ -327,18 +327,24 @@ and a second install does not repair it (`import gradio_rerun` then finds an emp
 environment once: `pixi clean -e <env>`, then `pixi install --locked -e <env>`. The fdanyone envs, which built
 `recipes/gradio-rerun-src` as a conda package, upgrade in place.
 
-### Rerun 0.44 names: old -> new
+### Rerun 0.46 names: old -> new
 
 Do not guess Rerun names from memory. Old spellings fail or emit a `DeprecationWarning`;
 treat that warning as a bug in new code.
 
-| Old (fails or warns in 0.44) | 0.44 form |
+| Old (fails or warns in 0.46) | 0.46 form |
 |---|---|
 | `rr.Transform3D(..., from_parent=True)` | `rr.Transform3D(..., relation=rr.TransformRelation.ChildFromParent)` |
 | `rr.Transform3D(..., from_parent=False)` | omit it (default `ParentFromChild`) |
-| `rerun.experimental.RrdReader` (also `Chunk`, `LazyChunkStream`, `LazyStore`, lenses, `McapReader`) | `rerun.chunk.<Name>`; `ParquetReader`, `Mp4Reader`, `ViewerClient` stay in `rerun.experimental` |
+| `rerun.experimental.RrdReader` (also `Chunk`, `LazyChunkStream`, `LazyStore`, lenses, `McapReader`; the aliases are gone in 0.46) | `rerun.chunk.<Name>`; `ParquetReader`, `Mp4Reader`, `LeRobotReader`, `Hdf5Reader` stay in `rerun.experimental` |
 | `rerun.experimental.send_chunks` | `rr.send_chunks` |
-| `rerun.datatypes` | `rerun.encodings` |
+| `rerun.experimental.ViewerClient` (warns) | `rerun.Viewer`, same methods |
+| `rrb.TimePanel(play_state=...)` (removed) | `rerun.Viewer.connect().set_time(play_state=...)` on a running viewer; `PreviewsConfig(play_state=)` is unchanged |
+| `rr.Clear(recursive=True)`, `rr.Clear.recursive()`, Rust `Clear::recursive()` (warn) | a flat `rr.Clear()` (now the default) on each child entity |
+| `rr.serve_grpc()` on a fixed 9876 | it picks a free port when 9876 is taken: `uri = rr.serve_grpc()`, then `rr.serve_web_viewer(connect_to=uri)` |
+| `rerun.datatypes` (Python and Rust `rerun::datatypes::{Blob, UVec3D, ...}`) | `rerun.encodings` / `rerun::encodings` |
+| Rust crate `re_server`; Cargo feature `oss_server` of `rerun`/`rerun-cli` | `re_db_local`; feature `db_local` |
+| `REDAP_TOKEN`, `RERUN_REDAP_*` env vars | `RERUN_DB_TOKEN`, `RERUN_DB_*` |
 | `rerun.catalog.DatasetView` | `rerun.catalog.DatasetSelection` |
 | `rerun.catalog.RegistrationHandle` | `rerun.catalog.RegistrationOperation` |
 | `rr.recording.load_recording(path)` (removed) | `rerun.chunk.RrdReader(path).store()` (a `LazyStore`) or `.stream()` |
@@ -353,11 +359,15 @@ treat that warning as a bug in new code.
 | MCP viewer tools `rerun_*` (`mcp__rerun__rerun_get_state`) | `viewer_*` (`mcp__rerun__viewer_get_state`) |
 | JS web viewer snake_case (`set_time({ play_state })`, `get_state().active_store_id`) | camelCase (`setTime({ playState })`, `getState().activeStoreId`) |
 
+Behaviour changes with no rename: a static `Clear` also hides rows in dataframe queries (0.46); `rerun server` and
+`rr.server.Server` register only the first recording of a multi-recording `.rrd` (0.45); the dataloader needs
+torch >= 2.11, and its `ImageDecoder` decodes with TorchCodec (falls back to Pillow with a warning).
+
 The npm `@rerun-io/web-viewer` sends usage data by default since 0.44: pages we publish pass
 `{ analytics: "off" }` to `WebViewer.start` (iframes: `&analytics=off`).
 
 Check `rerun --version` first. Each release lists its breaking changes in the changeset at
-<https://rerun.io/docs/changelog> (for example `changeset-0-44`).
+<https://rerun.io/docs/changelog> (for example `changeset-0-46`).
 
 ### OSS catalog file-descriptor limits
 
@@ -405,7 +415,7 @@ re-registers from disk on start (then `Restart=on-failure` becomes safe).
 
 **The conda-forge `rerun-sdk` pin is the source of truth.** Every environment takes
 `rerun-sdk` from conda-forge as a conda dependency with a named channel,
-`rerun-sdk = { version = "==0.44.0", channel = "https://prefix.dev/conda-forge" }`: the
+`rerun-sdk = { version = "0.46.*", channel = "https://prefix.dev/conda-forge" }`: the
 `ai-demos` channel carries its own rerun-sdk builds, and channel priority would pick
 those. pixi-build packages (the slam-rs recipe) declare it as a normal conda run
 dependency and resolve against the same package.
@@ -414,13 +424,14 @@ The primary workspace lane is `[feature.common.dependencies]`; `rerun-prerelease
 it for the catalog/stream environments. The PyPI extras are spelled out beside each pin
 as packages: `catalog` = conda `pandas` + PyPI `datafusion ==54.0.0` (its conda build pins
 `libprotobuf`/`libabseil` against the opencv/ffmpeg/torchcodec stack), `dataloader` = conda
-`torchvision` + `av` + `pillow` (torch comes from the environment). Lanes that also carry
-simplecv hold `python-dateutil <3` beside the pin: the conda rerun-sdk (ipykernel →
-jupyter_client) would pull 4.x, and PyPI `s3fs` → `aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
+`torchvision` + `av` + `pillow` (torch >= 2.11 comes from the environment; TorchCodec from `[feature.torchcodec]`).
+Lanes that also carry simplecv hold `python-dateutil <3` beside the pin: pandas would pull 4.x, and PyPI `s3fs` →
+`aiobotocore` needs <3. prefix.dev's conda-to-PyPI hash
 mapping gives the conda `rerun-sdk` its PyPI name, so uv treats it as installed and adds no second copy (check a re-lock
 for zero PyPI `rerun-sdk` entries); the same holds for `gradio`. gradio-rerun is the canonical viewer's build, not
 PyPI's: ai-demos' conda `gradio-rerun-canonical`, which ai-demos builds from `recipes/gradio-rerun-src` (the canonical
-web viewer embedded) at a pinned commit of this repository, at the same version as `rerun-sdk`.
+web viewer embedded) at a pinned commit of this repository, at the same version as `rerun-sdk`; its exact
+`rerun-sdk ==<version>` run dependency is what fixes the patch level the `X.Y.*` pins resolve to.
 `conda-pypi-map-ai-demos.json` maps it to the PyPI name `gradio-rerun`, so a PyPI requirement on gradio-rerun resolves
 to it. `[feature.common]` and `[feature.fdanyone-rerun]` pin its version and build; `ci/tests/test_one_rerun_viewer.py`
 fails on a PyPI gradio-rerun, a `gradio-rerun-src` env dependency, or two different pins.
@@ -435,7 +446,7 @@ To bump, in one change:
    `rerun-canonical` and `gradio-rerun-canonical` recipes to that commit (ai-demos README, "Canonical viewer"), and once
    they are published a pull request here pins the new `gradio-rerun-canonical` version and build in `[feature.common]`
    and `[feature.fdanyone-rerun]` — never separately;
-3. the Rust `rerun`/`re_*` crates to match exactly (matching that release's egui family):
+3. the Rust `rerun`/`re_*` crates to the same series, from crates.io (`version = "0.46"`):
    `packages/robocap-live`, `packages/slam-rs`, the gsplat custom viewer
    (`packages/gsplat-rust-renderer/crates/*/Cargo.toml`), the depth-video viewer
    (`packages/depth-video-viewer/Cargo.toml`, whose `[patch]` paths name the canonical checkout's `rerun-<tag>` and
@@ -443,23 +454,24 @@ To bump, in one change:
    its `[patch]` paths, and `RERUN_TAG`/`RERUN_COMMIT` with regenerated patches in
    `canonical_viewer/apis/prepare_rerun.py`, and `rerun_version` in its conda `recipe/recipe.yaml`); re-lock their Cargo with
    `cargo update -p <crate>@<old>` for the re_* family, not a blanket update, or the viewer
-   silently loses protocol/tooling parity. 0.44.0 is not on crates.io (its egui is unreleased):
-   the crates are git dependencies on rerun-io/rerun tag `0.44.0`, with a `[patch.crates-io]` for
-   egui, the egui crates and re_mp4 at the revisions in that tag's `Cargo.lock`;
+   silently loses protocol/tooling parity. egui, egui_crates and re_mp4 also come from crates.io at the versions
+   in that tag's `Cargo.lock` (egui 0.38, re_mp4 0.6 for 0.46.1); a release whose egui is unreleased needs git
+   dependencies on the rerun-io/rerun tag plus a `[patch.crates-io]` for egui at that tag's revisions again.
+   The canonical checkout (`RERUN_TAG`) stays one exact tag; `ci/tests/test_rerun_pins.py` checks every pin, recipe,
+   manifest and patch path against the series;
 4. re-lock Pixi on linux-64 and Cargo.
 
 The gsplat custom viewer pins its own lane: `[feature.gsplat-rust-renderer.dependencies]`
 and `[feature.hexels.dependencies]` (hexels logs recordings for that viewer). It moves with
 the viewer's Rust port. Brush stays on its own glam; the viewer converts at the gsplat-core boundary.
 
-Several lanes restate the exact pin rather than composing `common`:
+Several lanes restate the pin rather than composing `common`:
 `[feature.mv-api-catalog-register-mac]` and `[feature.slam-rs-osx]` (macOS), `[feature.fdanyone-rerun]` (gradio and
 `gradio-rerun-canonical` only: its envs do not compose `common`),
 `[feature.agent-traces]` (torch-free), `[feature.selfcap-soma]`, `[feature.depth-video-viewer]`
 (moves with its viewer's `re_*` crates) and `[feature.canonical-viewer]` (the stock viewer its parity golden
-compares against). They are tagged
-`# pin-bump: hold`; a bump that misses one leaves that lane a release behind, and for
-the Mac lanes no linux gate and no `pixi lock --check` can see it.
+compares against). `ci/tests/test_rerun_pins.py` fails when one differs from `[feature.common]`'s: for the Mac
+lanes no linux gate and no `pixi lock --check` would see a missed bump.
 
 To test an **unreleased** Rerun build, go back to PyPI for that test only: replace the
 lane's conda `rerun-sdk` pin with `rerun-sdk = { version = "==<ver>", extras = [...] }` in

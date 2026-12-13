@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 canonical-viewer = { path = "../app" }
 # `default_web` = the stock web viewer's views (map, audio) without analytics, as gsplat's web build used.
 re_viewer = { workspace = true, features = ["default_web"] }
-wasm-bindgen = "=0.2.129"
+wasm-bindgen = "=0.2.130"
 
 [lints]
 workspace = true

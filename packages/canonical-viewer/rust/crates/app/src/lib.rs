@@ -1,6 +1,6 @@
 //! The canonical Rerun viewer: stock Rerun plus every extension in [`EXTENSIONS`].
 //!
-//! The patched `re_viewer` (`patches/re_viewer-0.44.0-extension-hooks.patch`) calls two hooks that every viewer goes
+//! The patched `re_viewer` (`patches/re_viewer-0.46.1-extension-hooks.patch`) calls two hooks that every viewer goes
 //! through, native, headless and web: one adjusts the device request, one runs on each new `App`. A third one, in
 //! `re_viewer_context`, lets the fallbacks an extension declares in `replaces_fallbacks` be replaced without a warning.
 //! [`install_hooks`] points them at [`EXTENSIONS`].

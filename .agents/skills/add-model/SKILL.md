@@ -38,7 +38,7 @@ Worked examples with every gotcha hit so far: [references/example-liteanystereo.
   frame and the predicted depth with the same maps — that remapped z-depth *is* the twin's pinhole depth) as rig sensors
   `cam_1i` (`log_rig_static`, never children of `cam_0i`); TSDF runs on the twins. (b) No per-frame `Points3D` clouds in catalog
   tools (X-Lens: 60 s at 5 fps = 3.4 GB); the viewer unprojects the twin's depth. (c) Per-id entities (`world/people/<id>/…`)
-  persist as latest-at after a track ends → `rr.Clear(recursive=True)` at the id path when the tracker removes it. (d) People
+  persist as latest-at after a track ends → a flat `rr.Clear(recursive=False)` on each entity under the id path when the tracker removes it (recursive clears are deprecated since Rerun 0.45; `lamptrack.rerun_logging.LivePeopleLogger`). (d) People
   render like posekit's body apps (`posekit.body_rerun`): `posekit.rerun_logging` helpers + `person_color(id)` for 2D, joints as
   `rr.Points3D(keypoint_ids=…, class_ids=0)` under an `rr.AnnotationContext` with the skeleton's connections (the viewer draws
   the edges), meshes as `rr.Mesh3D(vertex_normals=…, albedo_factor=(r, g, b, 0.5))`. (e) Sensors that are out of distribution

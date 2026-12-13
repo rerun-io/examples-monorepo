@@ -3,7 +3,6 @@
 Every stream logs on ``video_time`` = frame / fps from the sequence's own rate, beside the release ``frame_index``.
 """
 
-import io
 import tarfile
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +16,6 @@ import pyarrow as pa
 import rerun as rr
 from jaxtyping import Bool, Float32, Float64, Int64, UInt8
 from numpy import ndarray
-from PIL import Image
 from simplecv.camera_parameters import Extrinsics, Intrinsics, PinholeParameters
 from simplecv.sensors.camera.vicon_radial import VICON_RADIAL_MODEL
 
@@ -46,6 +44,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import MASK_OPACITY, palette_png
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, MAX_STORED_PIXELS, halvings, mp4_frame_count, parallel_clips, transcode_mp4, work_dir
 
@@ -74,9 +73,6 @@ MASK_WORKERS: int = 16
 12 MP) and OpenCV releases the GIL for it: 16 threads cut it 6.6x. Processes lose to their start-up (each imports torch). The
 pools run OpenCV single-threaded (``cv2.setNumThreads(1)``): otherwise each worker's ``cv2.resize`` starts an OpenMP team of
 its own, and the threads spin in system time (2.3x slower on MammaSyn masks, the same bytes)."""
-MASK_OPACITY: float = 0.5
-"""Opacity the viewer draws a mask with; its background palette entry is transparent. Set explicitly: at the default (1.0)
-Rerun 0.38 can draw a translucent PNG's transparent pixels black."""
 MARKER_COLOURS: dict[str, tuple[int, int, int]] = {"vicon": (40, 220, 40), "mosh_baseline": (255, 150, 0)}
 SEEN_COLOUR: tuple[int, int, int] = (255, 220, 0)
 """A landmark the camera sees (yellow); neither landmark colour is a ``hands.PERSON_COLOURS`` mask colour."""
@@ -351,23 +347,6 @@ def write_projections(
             frame_indices=clock.frames,
             confidence=None,  # 1 where the lens put the point, 0 where it is NaN
         )
-
-
-def palette_png(gray: ndarray, size: tuple[int, int], colour: tuple[int, int, int]) -> bytes:
-    """A 0/255 mask as a two-colour palette PNG at ``size``: index 1 inside (``colour``), index 0 transparent outside.
-
-    A pixel is inside when most of the source pixels it covers are. The palette indices are the mask; a viewer draws the colours.
-    """
-    # No jaxtyping annotations on these locals: this runs on MASK_WORKERS threads, and the dev env's per-call check of a fresh
-    # jaxtyping hint grows beartype's cache from every thread at once ("dictionary changed size during iteration").
-    if gray.shape[::-1] != size:
-        gray = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
-    ids = (gray >= 128).astype(np.uint8)
-    paletted: Image.Image = Image.frombuffer("P", size, ids, "raw", "P", 0, 1)
-    paletted.putpalette([0, 0, 0, *colour])
-    buffer = io.BytesIO()
-    paletted.save(buffer, format="PNG", transparency=bytes([0, 255]))
-    return buffer.getvalue()
 
 
 def decode_gray(source: bytes) -> ndarray:

@@ -467,10 +467,10 @@ index 9c5c7ec..c506190 100644
      #[test]
      fn test_rrd_chunk_provider_round_trip() {
          let dir = tempfile::tempdir().unwrap();
-diff --git a/crates/store_app/re_server/src/store/source.rs b/crates/store_app/re_server/src/store/source.rs
+diff --git a/crates/store_app/re_db_local/src/store/source.rs b/crates/store_app/re_db_local/src/store/source.rs
 index af5e3e9..195d940 100644
---- a/crates/store_app/re_server/src/store/source.rs
-+++ b/crates/store_app/re_server/src/store/source.rs
+--- a/crates/store_app/re_db_local/src/store/source.rs
++++ b/crates/store_app/re_db_local/src/store/source.rs
 @@ -167,7 +167,10 @@ impl Source {
          &self,
          lazy: &Arc<re_chunk_store::LazyStore>,

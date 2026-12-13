@@ -318,8 +318,8 @@ def test_the_depth_streams_log_a_colormap_range_that_fits_indoor_hand_work(monke
     monkeypatch.setattr(depth, "log_depth_node", lambda recording, **_: None)
     monkeypatch.setattr(depth, "send_depth_property", lambda recording, **_: None)
     monkeypatch.setattr(depth, "depth_codes", lambda frame, info: np.zeros((2, 3), dtype=np.uint16))
-    monkeypatch.setattr(depth, "encode_depth_av1", lambda codes, **_: [b"x"] * len(codes))
-    monkeypatch.setattr(depth, "log_depth_video", lambda recording, entity, samples, **kwargs: logged.append(kwargs))
+    monkeypatch.setattr("simplecv.depth_video.encode_depth_av1", lambda codes, **_: [b"x"] * len(codes))  # inside encode_depth_batches
+    monkeypatch.setattr("simplecv.depth_video.log_depth_video", lambda recording, entity, samples, **kwargs: logged.append(kwargs))
     from dataforge.das_ego.source import EpisodeClock
 
     _, info, calibration = depth_fixture()

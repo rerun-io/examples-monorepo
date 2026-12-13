@@ -165,8 +165,7 @@ fn draw_splat_entity(
     let components = GaussianSplats3D::all_component_identifiers()
         .chain([render_mode_descriptor().component])
         .chain(crate::payload::components());
-    let query_results =
-        data.query_components_with_history(ctx, query, components, instruction, None);
+    let query_results = data.query_components_with_history(ctx, query, components, instruction);
     let results = VisualizerInstructionQueryResults::new(instruction, &query_results, output);
     let centers = results.iter_required(GaussianSplats3D::descriptor_centers().component);
     let scales = results.iter_optional(GaussianSplats3D::descriptor_scales().component);

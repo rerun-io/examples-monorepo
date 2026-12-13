@@ -8,8 +8,10 @@ at ``<parent of the video entity>/people_mask`` on the stream's timeline with th
 """
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from os import PathLike
 from pathlib import Path
 from typing import Literal
 
@@ -240,7 +242,8 @@ def decode_selected(decoder: ChunkedVideoDecoder, indices: list[int]) -> tuple[l
 def main(config: PeopleMasksConfig) -> None:
     """Write the people-mask layer and print speed and GPU memory."""
     torch.cuda.reset_peak_memory_stats()
-    with rr.server.Server(datasets={f"in{i}": [str(path)] for i, path in enumerate(config.rrds)}) as server:
+    datasets: dict[str, str | PathLike[str] | Sequence[str | PathLike[str]]] = {f"in{i}": [str(path)] for i, path in enumerate(config.rrds)}
+    with rr.server.Server(datasets=datasets) as server:
         client = server.client()
         sources: dict[str, VideoSource] = {}
         segment_ids: set[str] = set()

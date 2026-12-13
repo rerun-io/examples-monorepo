@@ -29,6 +29,13 @@ def test_mhr70_matches_upstream() -> None:
     assert MHR_70.links == tuple((index_of[a], index_of[b]) for a, b in (info["link"] for info in mhr70.pose_info["skeleton_info"].values()))
 
 
+def test_mhr70_is_simplecv_skeleton() -> None:
+    """Catches posekit's MHR_70 drifting from the shared simplecv tuples that dataforge's FORM-HOI mhr layer draws with."""
+    from simplecv.data.skeleton.mhr70 import MHR70_LINKS, MHR70_NAMES
+
+    assert (MHR_70.keypoint_names, MHR_70.links) == (MHR70_NAMES, MHR70_LINKS)
+
+
 def test_mhr70_names_body_hands_and_links() -> None:
     """70 named joints (both 21-joint hands included) whose links stay inside the skeleton."""
     assert MHR_70.num_keypoints == 70

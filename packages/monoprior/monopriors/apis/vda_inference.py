@@ -76,7 +76,7 @@ def vda_inference(config: VDAConfig) -> None:
                     # clear out all previously logged depth images
                     for i in range(frame_idx):
                         rr.set_time("frame", sequence=i)
-                        rr.log("depth", rr.Clear(recursive=True))
+                        rr.log("depth", rr.Clear(recursive=False))
                     # Final result: update visualization with the final aligned depths.
                     print("Final aligned depth result received.")
                     # Example: iterate over the final aligned depth predictions and log them.

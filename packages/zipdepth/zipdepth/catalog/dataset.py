@@ -48,6 +48,7 @@ from simplecv.depth_video import (
     read_catalog_depth_meters,
     read_catalog_depth_video,
 )
+from simplecv.segmentation_media import decode_segmentation_png
 from torch import Tensor
 from torch.utils.data import IterableDataset, get_worker_info
 from torchvision.io import ImageReadMode, decode_jpeg
@@ -67,8 +68,10 @@ PROMPT_SAMPLE_COLUMN: str = f"/{DEPTH}:DepthVideoStream:sample"
 """Catalog column containing the ARKit LiDAR prompt depth video's AV1 samples."""
 TARGET_DECODE_THREADS: int = 2
 """Threads ``depth_png`` uses for one ultrawide target PNG; each producer thread decodes its own sample."""
+CONFIDENCE_ENCODED_COLUMN: str = f"/{CONFIDENCE}:EncodedSegmentationImage:blob"
+"""Catalog column containing indexed-PNG ARKit depth confidence."""
 CONFIDENCE_COLUMN: str = f"/{CONFIDENCE}:SegmentationImage:buffer"
-"""Catalog column containing flattened uint8 ARKit depth confidence."""
+"""Legacy catalog column containing flattened uint8 ARKit depth confidence."""
 ULTRAWIDE_DEPTH_BLOB_COLUMN: str = f"/{DEPTH_ULTRAWIDE_RECT}:EncodedDepthImage:blob"
 """Catalog column containing uint16 millimetre rectified-ultrawide depth PNG blobs."""
 ULTRAWIDE_RGB_BLOB_COLUMN: str = f"/{RGB_ULTRAWIDE_RECT}:EncodedImage:blob"
@@ -232,22 +235,91 @@ def component_bytes_views(column: pa.ChunkedArray, column_name: str) -> list[UIn
     return views
 
 
-def _drop_null_payload_rows(table: pa.Table, payload_columns: list[str]) -> pa.Table:
-    """Keep only rows whose every payload column carries a value.
+def _confidence_columns(available: set[str], segment_id: str) -> list[str]:
+    """Return available ARKit confidence columns for a segment, preferring encoded PNGs."""
+    found: list[str] = [col_name for col_name in (CONFIDENCE_ENCODED_COLUMN, CONFIDENCE_COLUMN) if col_name in available]
+    if not found:
+        raise ValueError(f"segment {segment_id}: no confidence column on /{CONFIDENCE}")
+    return found
+
+
+def select_confidence_row[T](encoded: T | None, legacy: T | None) -> T | None:
+    """Select one row's confidence payload, preferring encoded PNG when populated."""
+    if encoded is not None and (not isinstance(encoded, Tensor) or encoded.numel() > 0):
+        return encoded
+    return legacy
+
+
+def _single_row_payload(column: pa.ChunkedArray | None, row: int, column_name: str) -> object | None:
+    """Extract the single confidence payload from one Arrow row, or None when null."""
+    if column is None or not column[row].is_valid:
+        return None
+    items = column[row].as_py()
+    if len(items) != 1 or items[0] is None:
+        raise ValueError(f"{column_name}: row {row} must contain one instance")
+    return items[0]
+
+
+def _extract_confidences(
+    table: pa.Table,
+    confidence_columns: Sequence[str],
+    stride: int,
+) -> list[UInt8[ndarray, "confidence_n_values"] | None]:
+    """Decode strided flattened uint8 ARKit confidence maps from PNG or raw buffer columns."""
+    encoded_col: pa.ChunkedArray | None = (
+        table.column(CONFIDENCE_ENCODED_COLUMN) if CONFIDENCE_ENCODED_COLUMN in confidence_columns else None
+    )
+    raw_col: pa.ChunkedArray | None = (
+        table.column(CONFIDENCE_COLUMN) if CONFIDENCE_COLUMN in confidence_columns else None
+    )
+    if encoded_col is not None and encoded_col.null_count == 0:
+        blobs: list[UInt8[ndarray, "n_bytes"]] = component_bytes_views(encoded_col, CONFIDENCE_ENCODED_COLUMN)[::stride]
+        return [decode_segmentation_png(bytes(blob)).reshape(-1) for blob in blobs]
+    if raw_col is not None and raw_col.null_count == 0 and (encoded_col is None or encoded_col.null_count == table.num_rows):
+        return list(component_bytes_views(raw_col, CONFIDENCE_COLUMN)[::stride])
+    out: list[UInt8[ndarray, "confidence_n_values"] | None] = []
+    for row in range(0, table.num_rows, stride):
+        encoded_item: object | None = _single_row_payload(encoded_col, row, CONFIDENCE_ENCODED_COLUMN)
+        legacy_item: object | None = _single_row_payload(raw_col, row, CONFIDENCE_COLUMN)
+        chosen: object | None = select_confidence_row(encoded_item, legacy_item)
+        if chosen is None:
+            raise ValueError(f"/{CONFIDENCE}: row {row} has no confidence payload")
+        if chosen is encoded_item:
+            assert isinstance(chosen, (bytes, bytearray, memoryview, list))
+            out.append(decode_segmentation_png(bytes(chosen)).reshape(-1))
+        else:
+            out.append(np.asarray(chosen, dtype=np.uint8))
+    return out
+
+
+def _drop_null_payload_rows(
+    table: pa.Table,
+    payload_columns: list[str],
+    any_of_columns: Sequence[str] = (),
+) -> pa.Table:
+    """Keep only rows whose every payload column (and at least one optional fallback column) carries a value.
 
     Args:
         table: Query result whose rows may be missing a payload column.
         payload_columns: Columns that must be non-null on a usable row.
+        any_of_columns: Columns of which at least one must be non-null when non-empty.
 
     Returns:
         The input table when nothing is null, otherwise a filtered copy.
     """
-    if all(table.column(column_name).null_count == 0 for column_name in payload_columns):
+    has_required: bool = all(table.column(column_name).null_count == 0 for column_name in payload_columns)
+    has_any: bool = not any_of_columns or any(table.column(column_name).null_count == 0 for column_name in any_of_columns)
+    if has_required and has_any:
         return table
     keep_n: Bool[ndarray, "n_rows"] = np.ones(table.num_rows, dtype=bool)
     column_name: str
     for column_name in payload_columns:
         keep_n &= table.column(column_name).is_valid().to_numpy(zero_copy_only=False).astype(bool)
+    if any_of_columns:
+        any_valid_n: Bool[ndarray, "n_rows"] = np.zeros(table.num_rows, dtype=bool)
+        for column_name in any_of_columns:
+            any_valid_n |= table.column(column_name).is_valid().to_numpy(zero_copy_only=False).astype(bool)
+        keep_n &= any_valid_n
     return table.filter(pa.array(keep_n))
 
 
@@ -406,29 +478,33 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         columns: list[str] = [TIMELINE, PROMPTDA_SAMPLE_COLUMN]
         if self._load_confidence:
             contents.append(f"/{CONFIDENCE}")
-            columns.append(CONFIDENCE_COLUMN)
         # The depth query is independent of the video index query; both block in native
         # code with the GIL released, so overlapping them takes ~30% off the per-segment
         # stall. The depth query goes to the worker thread (pure datafusion/gRPC); the
         # decoder stays on this thread because NVDEC creation needs the producer's CUDA
         # context. The depth query does not sort client-side — the reader's row order is
         # trusted, and the guard below fails loudly if that server contract ever breaks.
-        def _query_depth_tables() -> tuple[pa.Table, DepthVideo, float]:
-            promptda: pa.Table = (
+        def _query_depth_tables() -> tuple[pa.Table, list[str], DepthVideo, float]:
+            reader = (
                 self._dataset_entry.filter_segments(segment_id)
                 .filter_contents(contents)
                 .reader(index=TIMELINE, fill_latest_at=True)
-                .filter(col(f'"{PROMPTDA_SAMPLE_COLUMN}"').is_not_null())
-                .select(*columns)
+            )
+            confidence_columns: list[str] = (
+                _confidence_columns(set(reader.schema().names), segment_id) if self._load_confidence else []
+            )
+            promptda: pa.Table = (
+                reader.filter(col(f'"{PROMPTDA_SAMPLE_COLUMN}"').is_not_null())
+                .select(*columns, *confidence_columns)
                 .to_arrow_table()
             )
             target_meter: float = read_catalog_depth_meters(self._dataset_entry.filter_segments(segment_id), DEPTH_PROMPTDA, [segment_id])[segment_id]
-            return promptda, self._query_prompt_depth(segment_id), target_meter
+            return promptda, confidence_columns, self._query_prompt_depth(segment_id), target_meter
 
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="segment-depth-query") as pool:
             tables_future = pool.submit(_query_depth_tables)
             decoder: ChunkedVideoDecoder = open_decoders(self._dataset_entry, segment_id, [VIDEO_WIDE], TIMELINE, self._device)[0]
-            table, prompt_depth, target_meter = tables_future.result()
+            table, confidence_columns, prompt_depth, target_meter = tables_future.result()
         stats.segment_query += perf_counter() - started
         if table.num_rows == 0:
             return None
@@ -440,13 +516,13 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             segment_id, prompt_depth, chosen_times_n.astype(np.int64)
         )
         stats.blob_decode += perf_counter() - started
-        confidences: list[UInt8[ndarray, "confidence_n_values"] | None]
-        if self._load_confidence:
-            confidences = list(component_bytes_views(table.column(CONFIDENCE_COLUMN), CONFIDENCE_COLUMN)[:: self._frame_stride])
-        else:
-            # Not fetched: the builder stands in an all-trusted mask once it knows the
-            # decoded prompt shape. The model range-gates the prompt itself.
-            confidences = [None] * len(prompts_mm)
+        # Not fetched: the builder stands in an all-trusted mask once it knows the
+        # decoded prompt shape. The model range-gates the prompt itself.
+        confidences: list[UInt8[ndarray, "confidence_n_values"] | None] = (
+            _extract_confidences(table, confidence_columns, self._frame_stride)
+            if self._load_confidence
+            else [None] * len(prompts_mm)
+        )
 
         packet_indices_n: Int64[ndarray, "n_chosen"] = match_exact_timestamps(decoder.index.times, chosen_times_n)
         return _WideSegment(
@@ -553,7 +629,6 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         columns: list[str] = [TIMELINE, ULTRAWIDE_DEPTH_BLOB_COLUMN, ULTRAWIDE_RGB_BLOB_COLUMN]
         if self._load_confidence:
             contents.append(f"/{CONFIDENCE}")
-            columns.append(CONFIDENCE_COLUMN)
         # Every payload column must be present on a kept row, and the prompt depth
         # must have started. The ultrawide track has its own drop_leading and its
         # own 10 Hz selection, so a chosen frame can precede the first ARKit lowres
@@ -561,17 +636,22 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         # component_bytes_views rejects a null outer row. A null row carries no
         # payload bytes, so dropping these client-side costs the same transfer as a
         # server-side filter and still yields the count.
-        chosen: pa.Table = (
+        reader = (
             self._dataset_entry.filter_segments(segment_id)
             .filter_contents(contents)
             .reader(index=TIMELINE, fill_latest_at=True)
-            .filter(col(f'"{ULTRAWIDE_DEPTH_BLOB_COLUMN}"').is_not_null())
-            .select(*columns)
+        )
+        confidence_columns: list[str] = (
+            _confidence_columns(set(reader.schema().names), segment_id) if self._load_confidence else []
+        )
+        chosen: pa.Table = (
+            reader.filter(col(f'"{ULTRAWIDE_DEPTH_BLOB_COLUMN}"').is_not_null())
+            .select(*columns, *confidence_columns)
             .to_arrow_table()
         )
         prompt_depth: DepthVideo = self._query_prompt_depth(segment_id)
         stats.segment_query += perf_counter() - started
-        table: pa.Table = _drop_null_payload_rows(chosen, columns[1:])
+        table: pa.Table = _drop_null_payload_rows(chosen, columns[1:], any_of_columns=confidence_columns)
         if not prompt_depth.samples:
             table = table.slice(0, 0)
         elif table.num_rows:
@@ -588,11 +668,11 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         target_blobs: list[UInt8[ndarray, "target_n_bytes"]] = component_bytes_views(
             table.column(ULTRAWIDE_DEPTH_BLOB_COLUMN), ULTRAWIDE_DEPTH_BLOB_COLUMN
         )[:: self._frame_stride]
-        confidences: list[UInt8[ndarray, "confidence_n_values"] | None]
-        if self._load_confidence:
-            confidences = list(component_bytes_views(table.column(CONFIDENCE_COLUMN), CONFIDENCE_COLUMN)[:: self._frame_stride])
-        else:
-            confidences = [None] * len(target_blobs)
+        confidences: list[UInt8[ndarray, "confidence_n_values"] | None] = (
+            _extract_confidences(table, confidence_columns, self._frame_stride)
+            if self._load_confidence
+            else [None] * len(target_blobs)
+        )
 
         segment_seed: int = self._segment_seed(segment_id)
         if frame_limit is not None:

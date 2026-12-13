@@ -140,7 +140,7 @@ def read_rrd_trajectory(rrd_path: Path, entity: str, timeline: str) -> tuple[Int
     Raises:
         ValueError: When the entity carries no temporal pose on `timeline`.
     """
-    from rerun.experimental import RrdReader
+    from rerun.chunk import RrdReader
     from scipy.spatial.transform import Rotation
 
     times: list[int] = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -228,14 +229,15 @@ def _log_camera_observations(
     boxes: BoxDetections,
     keypoints: Keypoints2d,
     keypoint_conf_min: float,
-) -> None:
-    """Log one camera's per-track COCO-17 boxes and joints over its relayed video frame.
+    drawn: Collection[int] = (),
+) -> set[int]:
+    """Log one camera's per-track COCO-17 boxes and joints over its relayed video frame; clear the tracks in
+    ``drawn`` (the previous call's return) that this frame lacks, and return the track IDs drawn now.
 
     The overlays share the pinhole's space with the relayed ``VideoStream``, so
     they stay in the detector's own full-resolution pixel coordinates.
     """
     detections_root: str = f"{RIG}/{cam}/pinhole/detections"
-    rr.log(detections_root, rr.Clear(recursive=True))
     boxes_xyxy: Float32[ndarray, "n 4"] = boxes.xyxy_numpy().astype(np.float32, copy=False)
     points_xy: Float32[ndarray, "n k 2"] = keypoints.xy_numpy().astype(np.float32, copy=False)
     scores: Float32[ndarray, "n k"] = keypoints.scores_numpy()
@@ -245,6 +247,10 @@ def _log_camera_observations(
         else np.full(len(boxes_xyxy), -1, dtype=np.int64)
     )
     keypoint_ids: UInt16[ndarray, "k"] = np.arange(points_xy.shape[1], dtype=np.uint16)
+    current: set[int] = {int(track_id) for track_id in track_ids}
+    for track_id in sorted(set(drawn) - current):
+        rr.log(f"{detections_root}/person_{track_id}/bbox", rr.Clear(recursive=False))
+        rr.log(f"{detections_root}/person_{track_id}/keypoints", rr.Clear(recursive=False))
     for row, track_id_raw in enumerate(track_ids):
         track_id = int(track_id_raw)
         log_person_bbox(boxes_xyxy[row], track_id, entity_path=detections_root)
@@ -256,6 +262,7 @@ def _log_camera_observations(
             keypoint_ids=keypoint_ids,
             class_ids=0,
         )
+    return current
 
 
 def _log_person(
@@ -358,6 +365,7 @@ def run(config: Config) -> RunMetrics:
     faces: Int[ndarray, "faces 3"] = tracker.faces
     trails: dict[int, list[Float32[ndarray, "3"]]] = {}
     people_logger = LivePeopleLogger()
+    drawn: dict[str, set[int]] = {cam: set() for cam in config.cams}
     timing_rows: list[Float64[ndarray, "6"]] = []
     unique_people: set[int] = set()
     frames_with_people = 0
@@ -375,7 +383,7 @@ def run(config: Config) -> RunMetrics:
         for camera_index, (cam, camera) in enumerate(zip(config.cams, cameras, strict=True)):
             boxes = step.boxes_by_camera[camera_index]
             keypoints = step.keypoints_by_camera[camera_index]
-            _log_camera_observations(cam, boxes, keypoints, tracker_config.keypoint_conf_min)
+            drawn[cam] = _log_camera_observations(cam, boxes, keypoints, tracker_config.keypoint_conf_min, drawn[cam])
             if config.log_rays:
                 _log_rays(cam, camera, world_T_rig, boxes, keypoints, tracker_config.keypoint_conf_min)
         if current_people:

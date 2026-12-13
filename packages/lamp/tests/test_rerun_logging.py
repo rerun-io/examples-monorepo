@@ -3,7 +3,7 @@
 import pytest
 import rerun as rr
 
-from lamptrack.rerun_logging import LivePeopleLogger, log_smpl_annotation_context
+from lamptrack.rerun_logging import PERSON_CHILDREN, LivePeopleLogger, log_smpl_annotation_context
 from lamptrack.third_party.lamp.core.types import SMPL_JOINT_NAMES, SMPL_SKELETON_EDGES
 
 
@@ -22,14 +22,13 @@ def test_ended_track_is_cleared_once_on_the_next_frame(monkeypatch: pytest.Monke
     assert logged == []
 
     people.update(set())
-    assert len(logged) == 1
-    entity_path, archetype = logged[0]
-    assert entity_path == "world/people/17"
-    assert isinstance(archetype, rr.Clear)
-    assert archetype.is_recursive.as_arrow_array().to_pylist() == [True]
+    assert [entity_path for entity_path, _ in logged] == [f"world/people/17/{child}" for child in PERSON_CHILDREN]
+    for _, archetype in logged:
+        assert isinstance(archetype, rr.Clear)
+        assert archetype.is_recursive.as_arrow_array().to_pylist() == [False]
 
     people.update(set())
-    assert len(logged) == 1
+    assert len(logged) == len(PERSON_CHILDREN)
 
 
 def test_smpl_annotation_context_names_all_24_joints_and_their_connections(monkeypatch: pytest.MonkeyPatch) -> None:

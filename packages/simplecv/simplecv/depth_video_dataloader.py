@@ -11,6 +11,8 @@ a stream logged without those markers is refused when the dataset is built (``Fi
 the dataset schema: '<entity>:DepthVideoStream:is_keyframe'``).
 """
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 import torch
 from av import VideoFrame
@@ -20,6 +22,9 @@ from rerun.experimental.dataloader import VideoFrameDecoder
 from torch import Tensor
 
 from simplecv.depth_video import depth_meters, luma_codes
+
+if TYPE_CHECKING:
+    from torchcodec.decoders import RawFrame
 
 
 class DepthVideoDecoder(VideoFrameDecoder):
@@ -50,8 +55,11 @@ class DepthVideoDecoder(VideoFrameDecoder):
     def __repr__(self) -> str:
         return f"DepthVideoDecoder(meter={self.meter!r})"
 
-    def _frame_to_tensor(self, frame: VideoFrame) -> Tensor:
+    def _frame_to_tensor(self, frame: "VideoFrame | RawFrame") -> Tensor:
         """Depth in place of upstream's RGB: both the default capture and the view-mode frame bank call this."""
+        # Since Rerun 0.46 the parent also takes torchcodec frames; this decoder keeps the default PyAV backend.
+        if not isinstance(frame, VideoFrame):
+            raise TypeError(f"DepthVideoDecoder decodes with PyAV; got {type(frame).__name__}")
         codes: UInt16[ndarray, "h w"] = luma_codes(frame)
         if self.meter is None:
             return torch.from_numpy(codes[None])

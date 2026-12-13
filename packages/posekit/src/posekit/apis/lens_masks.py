@@ -325,6 +325,7 @@ def write_masks(config: LensMasksConfig, dataset: DatasetEntry, segment_id: str,
         debug.log("synthetic/mask", rr.AnnotationContext([(0, "keep", (0, 0, 0, 0)), (MASKED_CLASS_ID, "operator", (255, 0, 0, 160))]), static=True)
         debug.log("people", rr.AnnotationContext([(0, "keep", (0, 0, 0, 0)), (MASKED_CLASS_ID, "bystander", (255, 200, 0, 160))]), static=True)
     bystander_framesets: int = 0
+    debug_faces: set[int] = set()  # faces drawn in the debug recording's previous debug frameset
     # Each tracked frameset once, flagged at its chunk's end, with the one redetect_every later for SAM 3's lookahead.
     framesets_iter: Iterator[tuple[int, int, list[UInt8[Tensor, "h w 3"]], bool]] = (
         (position, index, lens_frames, column == len(chunk) - 1)
@@ -366,7 +367,11 @@ def write_masks(config: LensMasksConfig, dataset: DatasetEntry, segment_id: str,
                 debug.log("synthetic/mask", rr.SegmentationImage(result.synthetic_mask.to(torch.uint8).cpu().numpy()))
                 debug.log("operator_direction", rr.Arrows3D(vectors=[filled[position]], colors=(255, 0, 0)))
                 if bystanders is not None:
-                    debug.log("people", rr.Clear(recursive=True))
+                    faces: set[int] = {int(face) for face in bystanders.faces}
+                    for face in sorted(debug_faces - faces):
+                        for path in (f"people/face_{face}", f"people/face_{face}/mask", f"people/face_{face}/candidates"):
+                            debug.log(path, rr.Clear(recursive=False))
+                    debug_faces = faces
                     scale: float = config.people.face_size / config.masker.face_size
                     for face, image, face_mask in zip(bystanders.faces, bystanders.face_images, bystanders.face_masks, strict=True):
                         debug.log(f"people/face_{face}", rr.Image(image.cpu().numpy()).compress(90))

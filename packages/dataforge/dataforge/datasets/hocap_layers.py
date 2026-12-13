@@ -10,7 +10,7 @@ from zipfile import ZipFile
 import numpy as np
 import pyarrow as pa
 import rerun as rr
-from jaxtyping import Bool, Float32, Float64, Int64, UInt8, UInt16, UInt32
+from jaxtyping import Bool, Float32, Float64, UInt8, UInt16, UInt32
 from numpy import ndarray
 from simplecv.camera_parameters import BrownConradyDistortion, Extrinsics, Intrinsics, PinholeParameters
 from simplecv.depth_video import encode_depth_av1, log_depth_video
@@ -51,6 +51,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import CLASS_ID_ENCODE_THREADS, write_class_id_masks
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_CQ, AV1_GOP, FrameSource, encode_frames_to_mp4, parallel_clips, work_dir
 
@@ -58,10 +59,6 @@ DEPTH_WORKERS: int = 2
 """Cameras of a sequence decoded at once; bounds memory at two cameras' codes (614 KB a frame, 1.5 GB for 2,457 frames)."""
 DEPTH_DECODE_THREADS: int = 4
 """PNG-decoding threads per depth camera."""
-MASK_CHUNK_FRAMES: int = 16
-"""Masks per chunk: 16 x 307 KB uncompressed, so showing one frame fetches 16 masks, not the camera's whole sequence."""
-MASK_OPACITY: float = 0.6
-"""Segmentation drawn over the camera image, which stays visible."""
 
 MANO_BATCH: int = 64
 """Frames per MANO forward pass; bounds the vertex buffer of one call."""
@@ -191,62 +188,12 @@ def write_depth(recording: rr.RecordingStream, scene: SequenceData, subject: Mem
             )
 
 
-def write_masks(
-    recording: rr.RecordingStream, scene: SequenceData, labels: MemberReader, key: str, *, members: frozenset[str], classes: Sequence[str]
-) -> None:
-    """Each label file's ``seg_mask`` as a ``SegmentationImage`` over its RealSense camera, in dataset-wide class ids.
-
-    Each segmentation entity carries the classes itself (a static ``AnnotationContext``), so the layer draws over any base.
-    The masks stay 640x480: they are renderings of the fitted meshes, so no smaller exact version exists. A frame without a
-    label file gets a non-recursive ``Clear`` after a mask (as the mesh writers hide a lost hand), so latest-at does not
-    keep the previous mask over it. One thread per camera reads and sends its masks ``MASK_CHUNK_FRAMES`` at a time, so
-    memory stays at a chunk per camera.
-    """
+def write_masks(recording: rr.RecordingStream, scene: SequenceData, labels: MemberReader, key: str, *, members: frozenset[str], classes: Sequence[str]) -> None:
     slots: dict[int, str] = mask_slots(scene.meta.object_ids)
     lut: UInt8[ndarray, "256"] = mask_class_lut(slots, classes)
     context: rr.AnnotationContext = rr.AnnotationContext(segmentation_class_descriptions(classes))
-
-    def send(entity: str, rows: list[int], buffers: list[bytes], image_format: rr.components.ImageFormat) -> None:
-        selected: Int64[ndarray, "c"] = np.asarray(rows, dtype=np.int64)
-        rr.send_columns(
-            entity,
-            indexes=[time_column(scene.times_ns[selected]), frame_index_column(scene.frame_indices[selected])],
-            columns=rr.SegmentationImage.columns(buffer=buffers, format=[image_format] * len(buffers)),
-            recording=recording,
-        )
-
-    def write_camera(camera: HocapCamera) -> None:
-        entity: str = schema.segmentation_path(camera.rig, 0)
-        rr.log(entity, context, rr.SegmentationImage.from_fields(opacity=MASK_OPACITY), static=True, recording=recording)
-        image_format = rr.components.ImageFormat(scene.meta.realsense.width, scene.meta.realsense.height, channel_datatype=rr.encodings.ChannelDatatype.U8)
-        rows: list[int] = []
-        buffers: list[bytes] = []
-        gaps: list[int] = []  # the first frame without a label after each run of masks
-        previous: int | None = None
-        for index, mask in read_masks(labels, key, camera.serial, scene.count, members=members, slots=slots, lut=lut):
-            if previous is not None and index > previous + 1:
-                gaps.append(previous + 1)
-            previous = index
-            rows.append(index)
-            buffers.append(mask.tobytes())
-            if len(rows) == MASK_CHUNK_FRAMES:
-                send(entity, rows, buffers, image_format)
-                rows, buffers = [], []
-        if rows:
-            send(entity, rows, buffers, image_format)
-        if previous is not None and previous + 1 < scene.count:
-            gaps.append(previous + 1)
-        if gaps:
-            cleared: Int64[ndarray, "g"] = np.asarray(gaps, dtype=np.int64)
-            rr.send_columns(
-                entity,
-                indexes=[time_column(scene.times_ns[cleared]), frame_index_column(scene.frame_indices[cleared])],
-                columns=rr.Clear.columns(is_recursive=[False] * len(gaps)),
-                recording=recording,
-            )
-
-    with ThreadPoolExecutor(max_workers=len(scene.exo)) as pool:
-        list(pool.map(write_camera, scene.exo))
+    with ThreadPoolExecutor(max_workers=CLASS_ID_ENCODE_THREADS) as encoders, ThreadPoolExecutor(max_workers=len(scene.exo)) as cameras:
+        list(cameras.map(lambda cam: write_class_id_masks(recording, schema.segmentation_path(cam.rig, 0), context, read_masks(labels, key, cam.serial, scene.count, members=members, slots=slots, lut=lut), times_ns=scene.times_ns, frame_indices=scene.frame_indices, pool=encoders), scene.exo))
 
 
 def write_hands(recording: rr.RecordingStream, scene: SequenceData, archive: ZipFile, key: str, *, members: frozenset[str]) -> None:

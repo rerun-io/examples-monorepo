@@ -125,13 +125,12 @@ def test_skeleton_links_have_their_own_colour_and_the_sides_keep_theirs(monkeypa
     assert all(not by_id[class_id]["keypoint_connections"] for class_id in by_id if class_id != JOINT_CLASS)
 
 
-def test_the_viewer_plays_the_video_from_the_start(monkeypatch: pytest.MonkeyPatch) -> None:
-    # A streamed viewer follows the newest data; the blueprint makes it play video_time from 0 while the hands arrive.
+def test_the_viewer_shows_the_video_timeline(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[Any] = []
     monkeypatch.setattr(rr, "send_blueprint", lambda blueprint, **_: sent.append(blueprint))
     send_blueprint()
     time_panel = sent[0].time_panel
-    assert (time_panel.timeline, time_panel.play_state) == ("video_time", "playing")
+    assert time_panel.timeline == "video_time"
     assert time_panel.state is None  # the app's panel_states keeps deciding whether the time panel shows
     view_3d = sent[0].root_container.contents[1]
     assert view_3d.properties["EyeControls3D"].spin_speed.as_arrow_array().to_pylist() == [0.1]  # a slow orbit around the hands

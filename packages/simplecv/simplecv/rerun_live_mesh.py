@@ -4,7 +4,8 @@ Every package that grows a TSDF mesh logs it this way (mast3r-slam, MetricTrail,
 changed TSDF block is merged into its super-block (``group`` blocks per edge) and that super-block is logged again as
 its own ``Mesh3D`` at the current time point: scrubbing back shows the reconstruction grow, and an update costs only
 what changed. At the run's last time point the block subtree is cleared and the whole surface is logged once as a
-single mesh, so the end of the recording draws one mesh entity instead of hundreds.
+single mesh, so the end of the recording draws one mesh entity instead of hundreds. Clears are flat, one per entity:
+Rerun 0.45 deprecated recursive clears.
 
 Meshes are ``tsdf_rs`` tuples (``TsdfVolume.extract_mesh`` / ``extract_dirty_block_meshes``); this module does not
 import ``tsdf_rs``. The caller sets the time point before each call, as for any ``rr.log``.
@@ -83,6 +84,11 @@ class LiveMeshLog:
     """Latest non-empty mesh of every block, by super-block, to rebuild a super-block when one of its blocks changes."""
     _finished: bool = field(default=False, init=False, repr=False)
     """Set by :meth:`finish`: the run is over."""
+    _logged: set[str] = field(default_factory=set, init=False, repr=False)
+    """Every entity this log wrote, for :meth:`hide` (recursive clears are deprecated since Rerun 0.45)."""
+
+    def _path(self, group_key: BlockKey) -> str:
+        return f"{self.root}/{BLOCKS}/{group_key[0]}_{group_key[1]}_{group_key[2]}"
 
     def _check_open(self) -> None:
         if self._finished:
@@ -101,10 +107,11 @@ class LiveMeshLog:
                 blocks[key] = mesh
             dirty.add(group_key)
         for group_key in sorted(dirty):
-            path: str = f"{self.root}/{BLOCKS}/{group_key[0]}_{group_key[1]}_{group_key[2]}"
+            path: str = self._path(group_key)
             parts: list[MeshArrays] = [mesh for _, mesh in sorted(self._groups[group_key].items())]
             if parts:
                 rr.log(path, front_faced_mesh(merge_meshes(parts)), recording=self.recording)
+                self._logged.add(path)
             else:
                 rr.log(path, rr.Clear(recursive=False), recording=self.recording)
                 del self._groups[group_key]
@@ -113,7 +120,8 @@ class LiveMeshLog:
         """Clear every block from this time point on, which must not precede the last logged one (a re-fusion that
         logs all of its blocks again follows)."""
         self._check_open()
-        rr.log(f"{self.root}/{BLOCKS}", rr.Clear(recursive=True), recording=self.recording)
+        for group_key in sorted(self._groups):  # a super-block whose surface vanished was cleared when it did
+            rr.log(self._path(group_key), rr.Clear(recursive=False), recording=self.recording)
         self._groups = {}
 
     def finish(self, mesh: MeshArrays) -> None:
@@ -122,3 +130,10 @@ class LiveMeshLog:
         self._finished = True
         if mesh[1].shape[0] > 0:
             rr.log(f"{self.root}/{FULL}", front_faced_mesh(mesh), recording=self.recording)
+            self._logged.add(f"{self.root}/{FULL}")
+
+    def hide(self) -> None:
+        """Clear every entity this log wrote statically, which hides the surface at every time point; works on a
+        finished log too (a later run that starts again at an earlier time point replaces this one)."""
+        for path in sorted(self._logged):
+            rr.log(path, rr.Clear(recursive=False), static=True, recording=self.recording)

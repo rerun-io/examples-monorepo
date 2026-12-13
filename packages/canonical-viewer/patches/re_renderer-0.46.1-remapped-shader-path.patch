@@ -1,0 +1,12 @@
+--- a/crates/ui_tools/re_renderer/src/file_server.rs
++++ b/crates/ui_tools/re_renderer/src/file_server.rs
+@@ -87,6 +87,9 @@
+                 .map(|(_, in_crate)| in_crate)
+         })
+         .or_else(|| file.strip_prefix(&format!("{crate_dir_name}/")))
++        // Canonical viewer: a compiler cache (kache) remaps the crate root itself to `/proc/self/cwd`, so `file!()`
++        // loses the crate's directory name.
++        .or_else(|| file.strip_prefix("/proc/self/cwd/"))
+         // A relative path is relative to the workspace root, so without the crate's directory
+         // name in it, the crate is the workspace root.
+         .or_else(|| (!is_absolute).then_some(file.as_str()))?;

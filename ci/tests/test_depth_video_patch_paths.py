@@ -1,9 +1,9 @@
 """depth-video-viewer's standalone Cargo workspace builds against the same patched Rerun as the canonical viewer.
 
-Its `[patch]` sections repeat the canonical workspace's: the prepared trees under packages/canonical-viewer/target/patch/
-(the Rerun checkout, re_rav1d) and the git revisions of the egui family. A Rerun bump or a new re_rav1d revision that
-updates only the canonical manifest would leave depth-video-viewer pointing at a directory `canonical-viewer-prepare` no
-longer writes, or at another egui. This test reads both manifests as TOML, so it needs neither crate built.
+Its `[patch.crates-io]` repeats the canonical workspace's: the prepared trees under packages/canonical-viewer/target/patch/
+(the Rerun checkout, re_rav1d), and any git revision both patch. A Rerun bump or a new re_rav1d revision that updates
+only the canonical manifest would leave depth-video-viewer pointing at a directory `canonical-viewer-prepare` no longer
+writes. This test reads both manifests as TOML, so it needs neither crate built.
 """
 
 from pathlib import Path

@@ -1,6 +1,6 @@
 # WebKit: iPad, iPhone, Safari
 
-Rerun 0.44 picks the web backend by user agent and sends every WebKit browser to WebGL, and iPadOS Safari sends the
+Rerun (0.44 through 0.46) picks the web backend by user agent and sends every WebKit browser to WebGL, and iPadOS Safari sends the
 Mac user agent. On WebGL gsplat falls back to its non-compute renderer: the console warns "Gaussian compute fallback:
 ... requires eight storage buffers ...", the view says "using the native Gaussian renderer", and ASOG draws speckled.
 The canonical `webkit-webgpu` patch (README "Rerun patches", PR #876) gives WebGPU back to iPadOS and iOS by testing

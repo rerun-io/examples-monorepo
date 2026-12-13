@@ -160,13 +160,13 @@ def create_blueprint(paths: EntityPaths, *, variant: Variant, source_cams: int =
     if variant == "phone":
         return rrb.Blueprint(
             rrb.Vertical(world, rrb.Horizontal(current, depth), row_shares=[5.0, 3.0]),
-            rrb.TimePanel(state="hidden", timeline=TIMELINE, play_state="playing"),
+            rrb.TimePanel(state="hidden", timeline=TIMELINE),
             collapse_panels=True,
         )
     if variant == "phone-landscape":
         return rrb.Blueprint(
             rrb.Horizontal(world, rrb.Vertical(current, depth), column_shares=[3.0, 2.0]),
-            rrb.TimePanel(state="hidden", timeline=TIMELINE, play_state="playing"),
+            rrb.TimePanel(state="hidden", timeline=TIMELINE),
             collapse_panels=True,
         )
     sources: rrb.Horizontal = rrb.Horizontal(
@@ -186,4 +186,4 @@ def create_blueprint(paths: EntityPaths, *, variant: Variant, source_cams: int =
         rows.append(rrb.TimeSeriesView(origin=paths.timings, name="Stage timings (ms)"))
         shares.append(1.8)
     layout: rrb.Container = rrb.Horizontal(world, rrb.Vertical(*rows, row_shares=shares), column_shares=[3.0, 2.0])
-    return rrb.Blueprint(layout, rrb.TimePanel(state="collapsed", timeline=TIMELINE, play_state="playing"), collapse_panels=True)
+    return rrb.Blueprint(layout, rrb.TimePanel(state="collapsed", timeline=TIMELINE), collapse_panels=True)

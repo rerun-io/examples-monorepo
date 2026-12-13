@@ -25,6 +25,10 @@ def log_smpl_annotation_context() -> None:
     )
 
 
+PERSON_CHILDREN: tuple[str, ...] = ("joints", "pelvis_trail", "mesh")
+"""Entities under ``world/people/<track_id>`` that the replay and catalog tools log."""
+
+
 @dataclass(slots=True)
 class LivePeopleLogger:
     """Clear people from latest-at views exactly once when their tracks end."""
@@ -32,7 +36,7 @@ class LivePeopleLogger:
     _visible_track_ids: set[int] = field(default_factory=set, init=False)
 
     def update(self, live_track_ids: Collection[int]) -> None:
-        """Record the current live set and recursively clear tracks that ended.
+        """Record the current live set and clear every entity of the tracks that ended.
 
         Call this after setting the current Rerun time and before logging the
         current people.
@@ -43,8 +47,9 @@ class LivePeopleLogger:
         """
         live_ids = set(live_track_ids)
         for track_id in sorted(self._visible_track_ids - live_ids):
-            rr.log(f"world/people/{track_id}", rr.Clear(recursive=True))
+            for child in PERSON_CHILDREN:
+                rr.log(f"world/people/{track_id}/{child}", rr.Clear(recursive=False))
         self._visible_track_ids = live_ids
 
 
-__all__ = ("LivePeopleLogger", "log_smpl_annotation_context")
+__all__ = ("PERSON_CHILDREN", "LivePeopleLogger", "log_smpl_annotation_context")

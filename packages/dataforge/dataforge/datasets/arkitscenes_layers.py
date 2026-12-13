@@ -4,9 +4,11 @@
 Moved from the layer half of ``arkitscenes_download.ingest.cli.ingest_sequence``; entity paths follow exoego:v2.
 """
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
+from itertools import batched
 from pathlib import Path
 
 import numpy as np
@@ -50,7 +52,6 @@ from dataforge.logging_toolkit import (
     IDENTITY_TRANSFORM,
     ImuChannel,
     annotation_context,
-    frame_index_column,
     log_camera_source,
     log_imu,
     log_pose_track,
@@ -58,6 +59,7 @@ from dataforge.logging_toolkit import (
     log_video_stream,
     time_column,
 )
+from dataforge.masks import write_class_id_masks
 from dataforge.timing import SequenceTimer
 from dataforge.video_encoding import AV1_GOP, encode_concurrently
 
@@ -79,11 +81,9 @@ video is most of the bytes and rarely changes, so rewrites of the base's metadat
 IMAGE_PLANE_DISTANCE: float = 0.1
 """Frustum length in metres: a room-scale capture."""
 CONFIDENCE: str = f"/{contract.CONFIDENCE}"
-"""The ARKit confidence maps (a SegmentationImage; the layouts drop its plane from the 3D views)."""
+"""The ARKit confidence maps (an EncodedSegmentationImage; the layouts drop its plane from the 3D views)."""
 DECODE_THREADS: int = 8
 """PNG-decoding threads for depth and confidence."""
-CONFIDENCE_CHUNK_FRAMES: int = 1000
-"""Confidence images per ``send_columns`` call (49 KB each)."""
 CLOCK_SOURCE: str = "ARKit uptime: MOV PTS + per-camera offset recovered from mebx timestamps; video_time 0 = first instant both cameras have a frame"
 """``property:capture:clock_source``."""
 SOURCE_REVISION: str = "ARKitScenes v1 raw (docs-assets.developer.apple.com/ml-research/datasets/arkitscenes/v1)"
@@ -407,7 +407,7 @@ def kept_after_epoch(paths: list[Path], epoch: float) -> tuple[list[Path], Float
 
 def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
     """The ARKit depth camera ``cam_02``: its calibration, the depth maps as a 10-bit AV1 ``DepthVideoStream`` and the
-    confidence maps as a ``SegmentationImage``.
+    confidence maps as an ``EncodedSegmentationImage`` (lossless indexed PNG).
 
     Depth is codes at ``DEPTH_METER`` (6 mm), clamped at the last code; the 3D cloud takes its colour from the wide video.
     ``frame_index`` is the nearest wide video frame.
@@ -440,33 +440,20 @@ def write_depth(recording: rr.RecordingStream, capture: Capture) -> None:
         color_reference=schema.video_path(RIG, WIDE),
         depth_range=DEPTH_RANGE_CODES,
     )
-    recording.log(
-        CONFIDENCE,
-        rr.AnnotationContext(
-            [
-                rr.AnnotationInfo(id=ArkitDepthConfidence.LOW, label="low", color=(255, 0, 0)),
-                rr.AnnotationInfo(id=ArkitDepthConfidence.MEDIUM, label="medium", color=(255, 255, 0)),
-                rr.AnnotationInfo(id=ArkitDepthConfidence.HIGH, label="high", color=(0, 255, 0)),
-            ]
-        ),
-        static=True,
-    )
-    confidence_paths, confidence_times_s = kept_after_epoch(capture.confidence_paths, epoch)
-    confidence_ns: Int64[ndarray, "c"] = times_ns(confidence_times_s, epoch)
-    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool:
-        for start in range(0, len(confidence_paths), CONFIDENCE_CHUNK_FRAMES):
-            rows: slice = slice(start, start + CONFIDENCE_CHUNK_FRAMES)
-            labels: list[UInt8[ndarray, "h w"]] = list(pool.map(read_confidence, [(path, capture.quarter_turns) for path in confidence_paths[rows]]))
-            # Raw buffers carry no shape: without an explicit ImageFormat column the viewer cannot interpret the pixels.
-            formats: list[rr.components.ImageFormat] = [
-                rr.components.ImageFormat(width=label.shape[1], height=label.shape[0], channel_datatype=rr.encodings.ChannelDatatype.U8) for label in labels
-            ]
-            rr.send_columns(
-                CONFIDENCE,
-                indexes=[time_column(confidence_ns[rows]), frame_index_column(nearest_framesets(wide_ns, confidence_ns[rows]))],
-                columns=rr.SegmentationImage.columns(buffer=[label.tobytes() for label in labels], format=formats),
-                recording=recording,
-            )
+    conf_paths, conf_times_s = kept_after_epoch(capture.confidence_paths, epoch)
+    conf_ns: Int64[ndarray, "c"] = times_ns(conf_times_s, epoch)
+    ctx = rr.AnnotationContext([rr.AnnotationInfo(id=ArkitDepthConfidence.LOW, label="low", color=(255, 0, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.MEDIUM, label="medium", color=(255, 255, 0)), rr.AnnotationInfo(id=ArkitDepthConfidence.HIGH, label="high", color=(0, 255, 0))])
+    decode_batch: int = 1000  # bound decoded confidence arrays held while PNG encoding catches up
+
+    def _decoded_confidence(pool: ThreadPoolExecutor) -> Iterator[tuple[int, UInt8[ndarray, "h w"]]]:
+        offset: int = 0
+        for batch in batched(conf_paths, decode_batch):
+            for labels in pool.map(read_confidence, [(p, capture.quarter_turns) for p in batch]):
+                yield offset, labels
+                offset += 1
+
+    with ThreadPoolExecutor(max_workers=DECODE_THREADS) as pool, ThreadPoolExecutor(max_workers=DECODE_THREADS) as enc:
+        write_class_id_masks(recording, CONFIDENCE, ctx, _decoded_confidence(pool), times_ns=conf_ns, frame_indices=nearest_framesets(wide_ns, conf_ns), pool=enc)
 
 
 def write_gt(recording: rr.RecordingStream, capture: Capture) -> None:

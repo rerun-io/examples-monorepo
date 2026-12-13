@@ -58,7 +58,9 @@ class RawCleanup:
     """Deletes each converted sequence's raw files, a file shared by several selected sequences after the last of them."""
 
     def __init__(self, dataset: DataforgeDataset, selected: list[tuple[SequenceIdentity, object]], *, keep: bool) -> None:
-        self.files: dict[str, set[Path]] = {} if keep else {identity.recording_id: set(dataset.raw_files(identity, source)) for identity, source in selected}
+        self.files: dict[str, tuple[Path, ...]] = (
+            {} if keep else {identity.recording_id: tuple(dict.fromkeys(dataset.raw_files(identity, source))) for identity, source in selected}
+        )
         self.users: Counter[Path] = Counter(path for files in self.files.values() for path in files)
         self.root: Path | None = dataset.raw_root if self.users else None
         for path in self.users:  # refused before anything converts
@@ -74,10 +76,15 @@ class RawCleanup:
         Empty parent directories are deferred until :meth:`prune` (or a caller's end-of-run ``paths.remove_raw`` sweep)
         so concurrent downloads never collide with a pruned parent directory. Returns the paths (files, or whole folders) unlinked by this call.
         """
-        if record.error is not None or self.root is None:
+        if record.error is not None:
+            return []
+        return self.remove(record.recording_id)
+
+    def remove(self, recording_id: str) -> list[Path]:
+        if self.root is None:
             return []
         finished: list[Path] = []
-        for path in self.files[record.recording_id]:
+        for path in self.files[recording_id]:
             self.users[path] -= 1
             if self.users[path] == 0:
                 finished.append(path)
@@ -87,25 +94,26 @@ class RawCleanup:
         unlinked: list[Path] = []
         for directory, members in by_directory.items():
             # A folder convert read whole (ARKitScenes' thousands of depth PNGs) goes in one call: per-file unlinks
-            # resolve every path, which over NFS took 22-120 s a capture (2026-12-13).
+            # over NFS took 22-120 s a capture (2026-12-13).
             if len(members) > 1 and directory.is_dir() and set(directory.iterdir()) == members:
                 unlinked.append(paths.remove_raw_tree(directory, root=self.root))
                 self.deleted += len(members)
                 self.unlinked.add(directory)
                 continue
             for path in sorted(members):
-                paths.unlink_raw(path, root=self.root)
+                paths.check_confined(path, root=self.root)
+                path.unlink(missing_ok=True)
                 self.deleted += 1
                 self.unlinked.add(path)
                 unlinked.append(path)
         return unlinked
 
     def prune(self) -> None:
-        """Prune empty parent directories left behind by :meth:`converted`."""
+        """Prune empty parent directories left behind by :meth:`converted` without re-unlinking files."""
         if self.root is None:
             return
         for path in sorted(self.unlinked):
-            paths.remove_raw(path, root=self.root)
+            paths.prune_raw_parents(path, root=self.root)
         self.unlinked.clear()
 
 
@@ -124,7 +132,9 @@ def main(config: Config) -> None:
     run_start: RunStart = start_run(config, source=Path(__file__), environment=RUN_ENVIRONMENT)
     dataset.run = run_start
     selected: list[tuple[SequenceIdentity, object]] = dataset.selected()[: config.max_sequences]
-    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw)
+    cleanup: RawCleanup = RawCleanup(dataset, selected, keep=config.keep_raw or dataset.gpu_reads_raw)
+    if dataset.gpu_reads_raw and not config.keep_raw:
+        print(f"keeping the raw: the GPU step ({dataset.gpu_step}) reads it; dataforge-tier deletes it after that step")
     print(f"converting {len(selected)} sequence(s), {max(config.jobs, config.processes)} at once")
     failed: list[str] = []
     source_version: str = converter_version()

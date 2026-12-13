@@ -66,8 +66,9 @@ def test_blocks_are_temporal_super_blocks_and_the_end_is_one_mesh(tmp_path: Path
     # Blocks 0 and 1 share super-block 0_0_0; block 2 is super-block 1_0_0, cleared when its surface vanished.
     assert {path for path, _, _ in block_rows} == {f"/world/mesh/{BLOCKS}/0_0_0", f"/world/mesh/{BLOCKS}/1_0_0"}
     assert any(path.endswith("1_0_0") and frames == [2] and any("Clear" in c for c in cols) for path, frames, cols in block_rows)
-    # The end: a recursive clear of the blocks and the full mesh, both at the last time point.
-    assert any(path == f"/world/mesh/{BLOCKS}" and frames == [3] and any("Clear" in c for c in cols) for path, _, frames, cols in rows)
+    # The end: a flat clear of each live super-block and the full mesh, both at the last time point.
+    assert any(path == f"/world/mesh/{BLOCKS}/0_0_0" and frames == [3] and any("Clear" in c for c in cols) for path, frames, cols in block_rows)
+    assert not any(path.endswith("1_0_0") and frames == [3] for path, frames, _ in block_rows), "already cleared at frame 2"
     assert any(path == f"/world/mesh/{FULL}" and frames == [3] and any("Mesh3D:vertex_positions" in c for c in cols) for path, _, frames, cols in rows)
 
 
@@ -86,6 +87,23 @@ def test_a_finished_log_refuses_reuse() -> None:
     for call in (lambda: log.log_changed([((0, 0, 0), _triangle(1.0))]), log.restart, lambda: log.finish(_triangle(1.0))):
         with pytest.raises(RuntimeError, match="finished"):
             call()
+
+
+def test_hide_clears_every_entity_it_wrote_statically(tmp_path: Path) -> None:
+    rrd: Path = tmp_path / "hidden.rrd"
+    rec = rr.RecordingStream("live-mesh-test", recording_id="hide")
+    rec.save(rrd)
+    log = LiveMeshLog("world/mesh", rec, group=1)
+    rec.set_time("frame", sequence=1)
+    log.log_changed([((0, 0, 0), _triangle(0.0)), ((1, 0, 0), _triangle(1.0))])
+    rec.set_time("frame", sequence=2)
+    log.log_changed([((1, 0, 0), EMPTY)])
+    log.finish(_triangle(0.0))
+    log.hide()
+    rec.flush()
+    rec.disconnect()
+    static_clears = {path for path, static, _, cols in _rows(rrd) if static and any("Clear" in c for c in cols)}
+    assert static_clears == {f"/world/mesh/{BLOCKS}/0_0_0", f"/world/mesh/{BLOCKS}/1_0_0", f"/world/mesh/{FULL}"}
 
 
 def test_a_super_block_whose_surface_vanished_is_forgotten() -> None:

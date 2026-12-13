@@ -211,9 +211,9 @@ def send_blueprint() -> None:
     The 3D eye is dataforge's headset chase view (``blueprints.headset_eye_controls``): behind and
     above the head, looking down past the camera at the hands.
 
-    The time panel plays ``video_time`` from the start: a streamed viewer would otherwise follow the
-    newest data and sit at the end. The whole video is logged before the hands, so playback starts at
-    once and the hands appear as their chunks arrive.
+    The time panel shows ``video_time``. Since Rerun 0.45 a blueprint holds no play state, so the
+    viewer host (``posekit.hands_app_ui.layout.run_hands``) sends a one-time ``set_time`` command
+    after the video chunk loads to seek to 0 and start playback while hand predictions arrive.
     """
     rr.send_blueprint(
         rrb.Blueprint(
@@ -228,7 +228,7 @@ def send_blueprint() -> None:
                     ),
                 ),
             ),
-            rrb.TimePanel(timeline="video_time", play_state="playing"),
+            rrb.TimePanel(timeline="video_time"),
         )
     )
 
@@ -370,7 +370,7 @@ def run_video_hands(settings: VideoHandsSettings, pipeline: HandPose3dPipeline |
         video_timestamps_ns: Int64[ndarray, "frames"] = log_video(
             as_mp4(settings.video_path, Path(scratch)), Path(VIDEO_PATH), timeline="video_time"
         )
-    send_blueprint()  # after the video: "playing" starts the cursor at the start of the logged video
+    send_blueprint()
     log_hand_annotation_context(pipeline.pose.skeleton)
     warning: str = f"WARNING: NVDEC cannot decode this video, the CPU decodes it (slower): {decoder.cpu_fallback}" if decoder.cpu_fallback else ""
     yield VideoHandsProgress("video", 0, num_frames, 0, camera_note, warning)  # the app streams the video out before the first chunk runs

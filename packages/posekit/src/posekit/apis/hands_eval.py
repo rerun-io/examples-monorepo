@@ -446,7 +446,8 @@ def evaluate_segment(
 def log_segment_frames(
     model: ModelName, protocol: Protocol, dataset: GtDataset, segment: HandGtSegment, scored: list[ScoredHand], boxes: HandDetections, frame_offset: int
 ) -> None:
-    """Predictions next to ground truth on the ``eval_frame`` timeline, and per-frame mean errors as scalars."""
+    """Predictions next to ground truth on the ``eval_frame`` timeline, and per-frame mean errors as scalars; cleared
+    once the segment ends, as :func:`log_segment_ground_truth` clears its ground truth."""
     root: str = f"{dataset}/{segment.segment_id}"
     for frame in range(len(segment.sample_indices)):
         rr.set_time("eval_frame", sequence=frame_offset + frame)
@@ -474,6 +475,11 @@ def log_segment_frames(
             values: list[float] = [getattr(hand.errors, metric) for hand in rows if np.isfinite(getattr(hand.errors, metric))]
             if values:
                 rr.log(f"metrics/{model}/{protocol}/{dataset}/{metric}", rr.Scalars(float(np.mean(values))))
+    rr.set_time("eval_frame", sequence=frame_offset + len(segment.sample_indices))
+    rr.log(f"{root}/camera/image/{model}/{protocol}/boxes", rr.Clear(recursive=False))
+    for side in SIDES:
+        rr.log(f"{root}/camera/image/{model}/{protocol}/{side}", rr.Clear(recursive=False))
+        rr.log(f"{root}/camera/{model}/{protocol}/{side}", rr.Clear(recursive=False))
 
 
 def log_segment_ground_truth(dataset: GtDataset, segment: HandGtSegment, frames: UInt8[Tensor, "f h w 3"], frame_offset: int) -> None:
@@ -492,8 +498,12 @@ def log_segment_ground_truth(dataset: GtDataset, segment: HandGtSegment, frames:
             xyz: Float32[ndarray, "21 3"] = np.where(valid[:, None], segment.xyz_camera[frame, side_index], np.nan).astype(np.float32)
             rr.log(f"{root}/camera/image/gt/{side}", rr.Points2D(uv, keypoint_ids=np.arange(21, dtype=np.uint16), class_ids=0, radii=-2.0, show_labels=False))
             rr.log(f"{root}/camera/gt/{side}", rr.Points3D(xyz, keypoint_ids=np.arange(21, dtype=np.uint16), class_ids=0, radii=0.003, show_labels=False))
+    # The next segment follows on eval_frame: clear this one's entities, flat (recursive clears are deprecated since Rerun 0.45).
     rr.set_time("eval_frame", sequence=frame_offset + len(segment.sample_indices))
-    rr.log(root, rr.Clear(recursive=True))
+    rr.log(f"{root}/camera/image", rr.Clear(recursive=False))
+    for side in SIDES:
+        rr.log(f"{root}/camera/image/gt/{side}", rr.Clear(recursive=False))
+        rr.log(f"{root}/camera/gt/{side}", rr.Clear(recursive=False))
 
 
 def log_context() -> None:
