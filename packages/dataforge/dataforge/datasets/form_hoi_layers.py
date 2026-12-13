@@ -17,7 +17,6 @@ from rerun.experimental import Hdf5Reader
 from simplecv import depth_video as dv
 from simplecv.camera_parameters import PinholeParameters
 from simplecv.rerun_log_utils import floor_mesh
-from simplecv.segmentation_media import encode_segmentation_png, log_encoded_segmentation_images
 
 from dataforge import logging_toolkit as lt
 from dataforge import paths, schema, writing
@@ -26,10 +25,11 @@ from dataforge.datasets.form_hoi_source import CLOCK_SOURCE, DEPTH_SCALE, SOURCE
 from dataforge.identity import SequenceIdentity
 from dataforge.layer_validation import LayerSpec, layer_problem
 from dataforge.logging_toolkit import log_video_stream
+from dataforge.masks import CLASS_ID_ENCODE_THREADS, write_class_id_masks
 from dataforge.video_encoding import AV1_GOP
 
 QUALITY_PATH, GROUND_PATH, FLOOR_LAYER, FLOOR_PATH = "/world/gt/quality/failure", "/world/gt/ground_plane", "floor", "/world/gt/floor"
-DEPTH_LAYER, DEPTH_CAM, MM_PER_CODE, MASK_BATCH_FRAMES, MASK_ENCODE_THREADS = paths.DEPTH_LAYER, 1, 10.0, 64, 8
+DEPTH_LAYER, DEPTH_CAM, MM_PER_CODE = paths.DEPTH_LAYER, 1, 10.0
 DEPTH_METER: float = 1000.0 / MM_PER_CODE
 MASK_CLASSES: dict[str, tuple[int, tuple[int, int, int]]] = {"human": (1, (60, 140, 255)), "object": (2, (255, 170, 40))}
 
@@ -177,16 +177,11 @@ def masks_entity(camera: FormHoiCamera) -> str: return schema.segmentation_path(
 def write_masks_layer(recording: rr.RecordingStream, episode: FormHoiEpisode) -> int:
     context = rr.AnnotationContext([rr.AnnotationInfo(id=0, label="background", color=(0, 0, 0, 0)), *(rr.AnnotationInfo(id=cid, label=k, color=col) for k, (cid, col) in MASK_CLASSES.items())])
     total = 0
-    with ThreadPoolExecutor(max_workers=MASK_ENCODE_THREADS) as pool:
+    with ThreadPoolExecutor(max_workers=CLASS_ID_ENCODE_THREADS) as pool:
         for cam in episode.cameras:
-            entity, size, written = masks_entity(cam), (cam.width, cam.height), 0
-            recording.log(entity, context, static=True)
-            for batch in batched(zip(mask_frames(episode.human_mask_path(cam.view), size), mask_frames(episode.object_mask_path(cam.view), size), strict=True), MASK_BATCH_FRAMES):
-                rows = slice(written, written + len(batch))
-                if rows.stop > episode.count:
-                    raise ValueError(f"{episode.sequence_id}: {cam.view} has more than {episode.count} mask frames")
-                log_encoded_segmentation_images(recording, entity, list(pool.map(encode_segmentation_png, [class_ids(h, o) for h, o in batch])), indexes=[lt.time_column(episode.times_ns[rows]), lt.frame_index_column(episode.frame_indices[rows])])
-                written = rows.stop
+            size = (cam.width, cam.height)
+            pairs = zip(mask_frames(episode.human_mask_path(cam.view), size), mask_frames(episode.object_mask_path(cam.view), size), strict=True)
+            written = write_class_id_masks(recording, masks_entity(cam), context, ((i, class_ids(h, o)) for i, (h, o) in enumerate(pairs)), times_ns=episode.times_ns, frame_indices=episode.frame_indices, pool=pool)
             if written != episode.count:
                 raise ValueError(f"{episode.sequence_id}: {cam.view} has {written} mask frames, expected {episode.count}")
             total += written
