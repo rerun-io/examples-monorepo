@@ -76,70 +76,36 @@ pub enum AccumulateError {
 pub fn accumulate_to<S: Scalar>(
     measurement: &mut IntegratedImuMeasurement<S>,
     pending: Option<Popped<S>>,
-    mut pop: impl FnMut() -> Option<Popped<S>>,
+    pop: impl FnMut() -> Option<Popped<S>>,
     skip_past_ns: i64,
     until_ns: i64,
     noise: &ImuNoise<S>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
-    // the frame gap is what the measurement integrates over, so
-    // an empty or reversed one has no measurement.
-    if until_ns <= skip_past_ns {
-        return Err(AccumulateError::NonMonotonicFrames {
-            t0_ns: skip_past_ns,
-            t1_ns: until_ns,
-        });
-    }
-    //  builds the measurement with `prev_frame->t_ns` and
-    // skips past that same variable. Any other origin times every sample
-    // against a start the measurement does not have.
-    if skip_past_ns != measurement.start_timestamp_ns() {
-        return Err(AccumulateError::StartTimeMismatch {
-            start_timestamp_ns: measurement.start_timestamp_ns(),
-            t0_ns: skip_past_ns,
-        });
-    }
-
-    let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
-
-    // discard everything at or before the previous frameset.
-    while let Some((t_ns, _, _)) = pending {
-        if t_ns > skip_past_ns {
-            break;
-        }
-        pending = pop();
-    }
-    // integrate everything up to and including the frameset.
-    while let Some((t_ns, gyro, accel)) = pending {
-        if t_ns > until_ns {
-            break;
-        }
-        measurement.integrate_calibrated(t_ns, &accel, &gyro, noise)?;
-        pending = pop();
-    }
-    // A measurement stopping before the frame is invalid; require a closing sample.
-    if measurement.start_timestamp_ns() + measurement.dt_ns() < until_ns {
-        let Some((_, gyro, accel)) = pending else {
-            return Err(AccumulateError::MissingSampleAfterFrame { t1_ns: until_ns });
-        };
-        measurement.integrate_calibrated(until_ns, &accel, &gyro, noise)?;
-    }
-    Ok(pending)
+    accumulate_inner(measurement, pending, pop, skip_past_ns, until_ns, Some(noise))
 }
 
 /// Kinematic-only counterpart to [`accumulate_to`] for frontend pose prediction,
-/// skipping 9x9 covariance and bias-Jacobian updates while remaining bit-identical in `predict_state`.
+/// skipping 9x9 covariance and bias-Jacobian updates.
 pub fn accumulate_state_to<S: Scalar>(
+    measurement: &mut IntegratedImuMeasurement<S>,
+    pending: Option<Popped<S>>,
+    pop: impl FnMut() -> Option<Popped<S>>,
+    skip_past_ns: i64,
+    until_ns: i64,
+) -> Result<Option<Popped<S>>, AccumulateError> {
+    accumulate_inner(measurement, pending, pop, skip_past_ns, until_ns, None)
+}
+
+fn accumulate_inner<S: Scalar>(
     measurement: &mut IntegratedImuMeasurement<S>,
     pending: Option<Popped<S>>,
     mut pop: impl FnMut() -> Option<Popped<S>>,
     skip_past_ns: i64,
     until_ns: i64,
+    noise: Option<&ImuNoise<S>>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
     if until_ns <= skip_past_ns {
-        return Err(AccumulateError::NonMonotonicFrames {
-            t0_ns: skip_past_ns,
-            t1_ns: until_ns,
-        });
+        return Err(AccumulateError::NonMonotonicFrames { t0_ns: skip_past_ns, t1_ns: until_ns });
     }
     if skip_past_ns != measurement.start_timestamp_ns() {
         return Err(AccumulateError::StartTimeMismatch {
@@ -147,26 +113,27 @@ pub fn accumulate_state_to<S: Scalar>(
             t0_ns: skip_past_ns,
         });
     }
-
+    let step = |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| {
+        match noise {
+            Some(n) => m.integrate_calibrated(t, a, g, n),
+            None => m.integrate_calibrated_state_only(t, a, g),
+        }
+    };
     let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
     while let Some((t_ns, _, _)) = pending {
-        if t_ns > skip_past_ns {
-            break;
-        }
+        if t_ns > skip_past_ns { break; }
         pending = pop();
     }
     while let Some((t_ns, gyro, accel)) = pending {
-        if t_ns > until_ns {
-            break;
-        }
-        measurement.integrate_calibrated_state_only(t_ns, &accel, &gyro)?;
+        if t_ns > until_ns { break; }
+        step(measurement, t_ns, &accel, &gyro)?;
         pending = pop();
     }
     if measurement.start_timestamp_ns() + measurement.dt_ns() < until_ns {
         let Some((_, gyro, accel)) = pending else {
             return Err(AccumulateError::MissingSampleAfterFrame { t1_ns: until_ns });
         };
-        measurement.integrate_calibrated_state_only(until_ns, &accel, &gyro)?;
+        step(measurement, until_ns, &accel, &gyro)?;
     }
     Ok(pending)
 }

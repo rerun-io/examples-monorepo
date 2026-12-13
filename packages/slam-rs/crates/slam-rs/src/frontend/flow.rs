@@ -431,23 +431,15 @@ impl<
             Vec<kornia_staging_imgproc::features::MaskRect>,
         )> = (0..num_cams).map(|_| (None, Vec::new())).collect();
         if num_cams > 1 {
-            let half: usize = cell / 2;
-            let x_first: usize = occupancy_grid.x_start + half;
-            let y_first: usize = occupancy_grid.y_start + half;
-            let x_last: usize = occupancy_grid.x_stop + half;
-            let y_last: usize = occupancy_grid.y_stop + half;
+            let half = cell / 2;
             for camera in 1..num_cams {
                 // Match `append_cam0_overlap_masks`'s exact `(t_ci_c0).inverse()` arithmetic.
-                let t_ci_c0: Se3<f32> = calib.t_i_c[camera].inverse() * calib.t_i_c[0];
-                overlap_t_c0_ci[camera] = t_ci_c0.inverse();
+                overlap_t_c0_ci[camera] = (calib.t_i_c[camera].inverse() * calib.t_i_c[0]).inverse();
                 let mut rays = Vec::with_capacity(occupancy_grid.rows * occupancy_grid.columns);
-                let mut y: usize = y_first;
-                while y <= y_last {
-                    let mut x: usize = x_first;
-                    while x <= x_last {
-                        let ci_uv = nalgebra::Vector2::new(x as f32, y as f32);
-                        let mut ci_xyzw = nalgebra::Vector4::zeros();
-                        if cameras[camera].model.unproject(&ci_uv, &mut ci_xyzw) {
+                for y in (occupancy_grid.y_start + half..=occupancy_grid.y_stop + half).step_by(cell) {
+                    for x in (occupancy_grid.x_start + half..=occupancy_grid.x_stop + half).step_by(cell) {
+                        let mut xyzw = nalgebra::Vector4::zeros();
+                        if cameras[camera].model.unproject(&nalgebra::Vector2::new(x as f32, y as f32), &mut xyzw) {
                             rays.push((
                                 kornia_staging_imgproc::features::MaskRect {
                                     x: (x - half) as f32,
@@ -455,12 +447,10 @@ impl<
                                     w: cell as f32,
                                     h: cell as f32,
                                 },
-                                nalgebra::Vector3::new(ci_xyzw.x, ci_xyzw.y, ci_xyzw.z),
+                                xyzw.xyz(),
                             ));
                         }
-                        x += cell;
                     }
-                    y += cell;
                 }
                 overlap_mask_cache[camera].1.reserve(rays.len());
                 overlap_rays[camera] = rays;
