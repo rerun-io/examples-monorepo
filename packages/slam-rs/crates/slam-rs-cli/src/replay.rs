@@ -236,7 +236,11 @@ pub(super) fn replay(
         }
         frame += 1;
     }
-    if let Some(result) = vio.flush().map_err(|error| format!("flush: {error}"))?
+    if let Some(mut result) = vio.flush().map_err(|error| format!("flush: {error}"))?
+        && recovery
+            .as_mut()
+            .and_then(|g| g.inspect(&mut result))
+            .is_none()
         && let Some(estimate) = &result.pose
     {
         tracked += 1;

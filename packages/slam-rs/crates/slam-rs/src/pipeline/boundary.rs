@@ -370,6 +370,36 @@ mod tests {
 mod recovery_tests {
     use super::*;
     #[test]
+    fn quiet_imu_does_not_hide_steady_translation() {
+        let mut guard = MonoRecovery::default();
+        let mut report = |t_ns, x, speed| {
+            guard.push_imu(t_ns, [0.; 3], [0., 0., 9.81]);
+            let mut result = VioResult {
+                status: VioStatus::Tracking,
+                t_ns,
+                pose: Some(VioPose {
+                    world_from_rig: [x, 0., 0., 0., 0., 0., 1.],
+                    velocity: [speed, 0., 0.],
+                    accel_bias: [0.; 3],
+                    gyro_bias: [0.; 3],
+                }),
+            };
+            assert_eq!(guard.inspect(&mut result), None);
+            result.pose.map(|pose| pose.world_from_rig[0])
+        };
+        for i in 0..=50 {
+            report(i * 10_000_000, 0., 0.);
+        }
+        assert_eq!(report(510_000_000, 0.0001, 0.01), Some(0.));
+        assert_eq!(report(520_000_000, 0.001, 0.1), Some(0.001));
+        for i in 1..=150 {
+            let x = 0.001 + 0.0003 * i as f64;
+            let published = report(520_000_000 + 10_000_000 * i, x, 0.03);
+            assert!(published.is_some_and(|p| (p - x).abs() <= 0.025));
+        }
+    }
+
+    #[test]
     fn recovery_anchors_a_new_world_at_the_last_good_pose() {
         let mut guard = MonoRecovery::default();
         let mut p = VioPose {
@@ -477,18 +507,26 @@ impl MonoRecovery {
                 result.status = VioStatus::NoVisualFeatures;
                 return None;
             }
-            if rate > 0.5 || std > 0.5 || nalgebra::Vector3::from(pose.velocity).norm() > 0.25 {
+            // The IMU cannot distinguish a steady glide from rest. Bound hidden
+            // motion by one half-second window at the motion onset speed.
+            const MOTION_MPS: f64 = 0.05;
+            let position = nalgebra::Vector3::from_row_slice(&pose.world_from_rig[..3]);
+            let moved = self.hold.is_some_and(|held| {
+                (position - nalgebra::Vector3::from(held)).norm() > MOTION_MPS * 0.5
+            });
+            if rate > 0.5
+                || std > 0.5
+                || moved
+                || nalgebra::Vector3::from(pose.velocity).norm() > MOTION_MPS
+            {
                 self.hold = None;
             } else if rate < 0.1 && std < 0.15 && self.hold.is_none() {
-                self.hold = Some([
-                    pose.world_from_rig[0],
-                    pose.world_from_rig[1],
-                    pose.world_from_rig[2],
-                ]);
+                self.hold = Some(position.into());
             }
             if let Some(position) = self.hold {
                 pose.world_from_rig[..3].copy_from_slice(&position);
                 pose.velocity = [0.; 3];
+                self.last_world = pose_from_xyzw(&pose.world_from_rig);
             }
         }
         None
