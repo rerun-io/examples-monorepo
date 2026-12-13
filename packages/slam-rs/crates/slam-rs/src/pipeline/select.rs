@@ -161,6 +161,18 @@ type ProcessSelector = Selector<ProbeError, fn() -> Result<(), ProbeError>, fn(&
 /// The process's selector over the real device probe.
 static SELECTOR: ProcessSelector = Selector::new(device_probe, write_fallback_notice);
 
+/// Adapter name and graphics backend discovered by the GPU probe, if available.
+pub fn gpu_adapter_name() -> Option<&'static str> {
+    #[cfg(feature = "gpu-wgpu")]
+    {
+        kornia_staging_gpu::runtime::default_adapter_name()
+    }
+    #[cfg(not(feature = "gpu-wgpu"))]
+    {
+        None
+    }
+}
+
 /// Check that the GPU frontend can run on this host.
 ///
 /// Reads the default device's cached capability validation (storage and

@@ -10,7 +10,7 @@ pub use pipeline::bootstrap;
 pub use pipeline::{
     Backend, BackendRequest, Divergence, DivergenceLimits, FrontendLane, FrontendTimings, ImageView, OverlapTimings,
     PreparedTrack, RollingShutter, Vio, VioError, VioPose, VioResult, VioStatus, check_imu_sample, device_probes_run,
-    gpu_probe, pose_from_xyzw, pose_to_xyzw, select_backend,
+    gpu_adapter_name, gpu_probe, pose_from_xyzw, pose_to_xyzw, select_backend,
 };
 
 pub mod ba_base;

@@ -111,6 +111,16 @@ fn initialize_client<T>(mut create: impl FnMut() -> Result<T, GpuError>) -> Resu
 #[cfg(feature = "wgpu")]
 pub const BACKEND_NAME: &str = "wgpu";
 
+/// Cached adapter description populated by the initial wgpu adapter probe.
+#[cfg(feature = "wgpu")]
+static ADAPTER_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Adapter name and graphics backend discovered by the process's default wgpu probe, if any.
+#[cfg(feature = "wgpu")]
+pub fn default_adapter_name() -> Option<&'static str> {
+    ADAPTER_NAME.get().map(String::as_str)
+}
+
 /// Probe the same graphics backend and power preference used by CubeCL.
 #[cfg(feature = "wgpu")]
 fn probe_availability() -> Result<(), GpuError> {
@@ -130,7 +140,11 @@ fn probe_availability() -> Result<(), GpuError> {
         apply_limit_buckets: false,
     });
     match cubecl::future::block_on(request) {
-        Ok(_) => Ok(()),
+        Ok(adapter) => {
+            let info = adapter.get_info();
+            let _ = ADAPTER_NAME.set(format!("{} ({})", info.name, info.backend.to_str()));
+            Ok(())
+        }
         Err(error) => {
             log::warn!("wgpu found no {backend} adapter: {error}");
             Err(GpuError::NoAdapter {

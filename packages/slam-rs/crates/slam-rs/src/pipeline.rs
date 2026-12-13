@@ -17,7 +17,7 @@ pub use boundary::{
 pub use lane::FrontendLane;
 use lane::build_frontend;
 pub use rolling_shutter::RollingShutter;
-pub use select::{BackendRequest, device_probes_run, gpu_probe, select_backend};
+pub use select::{BackendRequest, device_probes_run, gpu_adapter_name, gpu_probe, select_backend};
 
 use crate::{calib, config, duration_ns, estimator, frontend, imu, types};
 use nalgebra::{Isometry3, UnitQuaternion, Vector3};

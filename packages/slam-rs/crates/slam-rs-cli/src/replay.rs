@@ -138,6 +138,7 @@ pub(super) fn replay(
         (0usize, 0, 0, 0);
     let (mut pyramid_ns, mut detect_ns, mut track_ns, mut stereo_ns, mut imu_ns) =
         (0u64, 0, 0, 0, 0);
+    let (mut gpu_lookahead_frames, mut gpu_one_wait_frames) = (0usize, 0usize);
     let pace_period_s: Option<f64> = pacing.fps.filter(|&fps| fps > 0.0).map(|fps| 1.0 / fps);
     let mut cursor: usize = 0;
     let started: Instant = Instant::now();
@@ -207,6 +208,8 @@ pub(super) fn replay(
         track_ns += timings.flow.track_ns;
         stereo_ns += timings.flow.stereo_ns;
         imu_ns += timings.imu_ns;
+        gpu_lookahead_frames += usize::from(timings.flow.gpu_lookahead);
+        gpu_one_wait_frames += usize::from(timings.flow.gpu_one_wait);
         if let Some(estimate) = &result.pose {
             tracked += 1;
             raw.push((result.t_ns, estimate.world_from_rig));
@@ -264,6 +267,12 @@ pub(super) fn replay(
     let report = serde_json::json!({
         "segment_id": clip.segment_id,
         "lane": backend.name(),
+        "gpu_adapter": (backend == Backend::Gpu).then(slam_rs::gpu_adapter_name).flatten(),
+        "gpu_path_frames": {
+            "total": if backend == Backend::Gpu { processed_frames } else { 0 },
+            "lookahead": gpu_lookahead_frames,
+            "one_wait": gpu_one_wait_frames,
+        },
         "threads": threads,
         "framesets": framesets,
         "processed_frames": processed_frames,
