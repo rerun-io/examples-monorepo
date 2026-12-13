@@ -53,7 +53,8 @@ fn fast_score_kernel(
 
     let center = if comptime!(packed_u8) {
         let idx = y * width + x;
-        (u32::cast_from(frame[frame_base + idx / 2usize]) >> u32::cast_from(8usize * (idx & 1usize)))
+        (u32::cast_from(frame[frame_base + idx / 2usize])
+            >> u32::cast_from(8usize * (idx & 1usize)))
             & 255u32
     } else {
         u32::cast_from(frame[frame_base + y * width + x]) >> 8u32

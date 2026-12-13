@@ -174,7 +174,9 @@ impl Vio {
     /// time; `None` when no camera states a readout.
     #[getter]
     fn rolling_shutter_frames(&self) -> Option<(usize, usize)> {
-        self.inner.rolling_shutter().map(slam_rs::RollingShutter::counts)
+        self.inner
+            .rolling_shutter()
+            .map(slam_rs::RollingShutter::counts)
     }
 
     /// `(width, height)` of the frames each camera is tracked on: the calibration's, or half of it when every
@@ -460,7 +462,8 @@ impl Vio {
     /// (a superset of what changed since ``since``), and the call asks for a
     /// new one from ``since``; ``flush`` makes it current.
     fn map_delta(&self, py: Python<'_>, since: u64) -> Option<map::MapDelta> {
-        py.detach(|| self.inner.map_delta(since)).map(map::MapDelta::new)
+        py.detach(|| self.inner.map_delta(since))
+            .map(map::MapDelta::new)
     }
 
     /// A copy of the persistent keyframe map and the back end's counters at the

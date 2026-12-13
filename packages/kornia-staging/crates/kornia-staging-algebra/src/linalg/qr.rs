@@ -174,10 +174,22 @@ unsafe fn apply_householder_neon_f32(
             let mut j = 0usize;
             while j + 4 <= rows {
                 let xv = vld1q_f32(ax.add(j));
-                vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
-                vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
-                vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
-                vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
+                vst1q_f32(
+                    c0.add(j),
+                    vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)),
+                );
+                vst1q_f32(
+                    c1.add(j),
+                    vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)),
+                );
+                vst1q_f32(
+                    c2.add(j),
+                    vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)),
+                );
+                vst1q_f32(
+                    c3.add(j),
+                    vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)),
+                );
                 j += 4;
             }
             while j < rows {
@@ -283,18 +295,42 @@ unsafe fn apply_householder_avx2_f32(
             let mut j = 0usize;
             while j + 8 <= rows {
                 let xv = _mm256_loadu_ps(ax.add(j));
-                _mm256_storeu_ps(c0.add(j), _mm256_add_ps(_mm256_loadu_ps(c0.add(j)), _mm256_mul_ps(vf0, xv)));
-                _mm256_storeu_ps(c1.add(j), _mm256_add_ps(_mm256_loadu_ps(c1.add(j)), _mm256_mul_ps(vf1, xv)));
-                _mm256_storeu_ps(c2.add(j), _mm256_add_ps(_mm256_loadu_ps(c2.add(j)), _mm256_mul_ps(vf2, xv)));
-                _mm256_storeu_ps(c3.add(j), _mm256_add_ps(_mm256_loadu_ps(c3.add(j)), _mm256_mul_ps(vf3, xv)));
+                _mm256_storeu_ps(
+                    c0.add(j),
+                    _mm256_add_ps(_mm256_loadu_ps(c0.add(j)), _mm256_mul_ps(vf0, xv)),
+                );
+                _mm256_storeu_ps(
+                    c1.add(j),
+                    _mm256_add_ps(_mm256_loadu_ps(c1.add(j)), _mm256_mul_ps(vf1, xv)),
+                );
+                _mm256_storeu_ps(
+                    c2.add(j),
+                    _mm256_add_ps(_mm256_loadu_ps(c2.add(j)), _mm256_mul_ps(vf2, xv)),
+                );
+                _mm256_storeu_ps(
+                    c3.add(j),
+                    _mm256_add_ps(_mm256_loadu_ps(c3.add(j)), _mm256_mul_ps(vf3, xv)),
+                );
                 j += 8;
             }
             if j + 4 <= rows {
                 let xv = _mm_loadu_ps(ax.add(j));
-                _mm_storeu_ps(c0.add(j), _mm_add_ps(_mm_loadu_ps(c0.add(j)), _mm_mul_ps(_mm_set1_ps(f0), xv)));
-                _mm_storeu_ps(c1.add(j), _mm_add_ps(_mm_loadu_ps(c1.add(j)), _mm_mul_ps(_mm_set1_ps(f1), xv)));
-                _mm_storeu_ps(c2.add(j), _mm_add_ps(_mm_loadu_ps(c2.add(j)), _mm_mul_ps(_mm_set1_ps(f2), xv)));
-                _mm_storeu_ps(c3.add(j), _mm_add_ps(_mm_loadu_ps(c3.add(j)), _mm_mul_ps(_mm_set1_ps(f3), xv)));
+                _mm_storeu_ps(
+                    c0.add(j),
+                    _mm_add_ps(_mm_loadu_ps(c0.add(j)), _mm_mul_ps(_mm_set1_ps(f0), xv)),
+                );
+                _mm_storeu_ps(
+                    c1.add(j),
+                    _mm_add_ps(_mm_loadu_ps(c1.add(j)), _mm_mul_ps(_mm_set1_ps(f1), xv)),
+                );
+                _mm_storeu_ps(
+                    c2.add(j),
+                    _mm_add_ps(_mm_loadu_ps(c2.add(j)), _mm_mul_ps(_mm_set1_ps(f2), xv)),
+                );
+                _mm_storeu_ps(
+                    c3.add(j),
+                    _mm_add_ps(_mm_loadu_ps(c3.add(j)), _mm_mul_ps(_mm_set1_ps(f3), xv)),
+                );
                 j += 4;
             }
             while j < rows {
@@ -313,11 +349,23 @@ unsafe fn apply_householder_avx2_f32(
                 let vf8 = _mm256_set1_ps(f);
                 let mut j = 0usize;
                 while j + 8 <= rows {
-                    _mm256_storeu_ps(cptr.add(j), _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j)))));
+                    _mm256_storeu_ps(
+                        cptr.add(j),
+                        _mm256_add_ps(
+                            _mm256_loadu_ps(cptr.add(j)),
+                            _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))),
+                        ),
+                    );
                     j += 8;
                 }
                 if j + 4 <= rows {
-                    _mm_storeu_ps(cptr.add(j), _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(_mm_set1_ps(f), _mm_loadu_ps(ax.add(j)))));
+                    _mm_storeu_ps(
+                        cptr.add(j),
+                        _mm_add_ps(
+                            _mm_loadu_ps(cptr.add(j)),
+                            _mm_mul_ps(_mm_set1_ps(f), _mm_loadu_ps(ax.add(j))),
+                        ),
+                    );
                     j += 4;
                 }
                 while j < rows {
@@ -333,7 +381,10 @@ unsafe fn apply_householder_avx2_f32(
         let mut i = 0usize;
         let mut acc8 = _mm256_setzero_ps();
         while i + 8 <= rows {
-            acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(ax.add(i)), _mm256_loadu_ps(cptr.add(i))));
+            acc8 = _mm256_add_ps(
+                acc8,
+                _mm256_mul_ps(_mm256_loadu_ps(ax.add(i)), _mm256_loadu_ps(cptr.add(i))),
+            );
             i += 8;
         }
         let mut dot = fold8(acc8);
@@ -346,13 +397,19 @@ unsafe fn apply_householder_avx2_f32(
             let vf8 = _mm256_set1_ps(factor);
             let mut j = 0usize;
             while j + 8 <= rows {
-                let v = _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))));
+                let v = _mm256_add_ps(
+                    _mm256_loadu_ps(cptr.add(j)),
+                    _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))),
+                );
                 _mm256_storeu_ps(cptr.add(j), v);
                 j += 8;
             }
             if j + 4 <= rows {
                 let vf4 = _mm_set1_ps(factor);
-                let v = _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax.add(j))));
+                let v = _mm_add_ps(
+                    _mm_loadu_ps(cptr.add(j)),
+                    _mm_mul_ps(vf4, _mm_loadu_ps(ax.add(j))),
+                );
                 _mm_storeu_ps(cptr.add(j), v);
                 j += 4;
             }

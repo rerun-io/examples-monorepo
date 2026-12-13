@@ -478,8 +478,12 @@ impl<R: Runtime> GpuCornerScan<R> {
         self.words = self.width.div_ceil(MASK_BITS);
         let mask_len: usize = self.words * self.height;
 
-        let (handle, handle_len, frame_base, packed_u8): (cubecl::server::Handle, usize, usize, bool) =
-            self.frame(camera, image)?;
+        let (handle, handle_len, frame_base, packed_u8): (
+            cubecl::server::Handle,
+            usize,
+            usize,
+            bool,
+        ) = self.frame(camera, image)?;
         if self.cameras.len() <= camera {
             self.cameras
                 .resize_with(camera + 1, CameraWorkspace::default);

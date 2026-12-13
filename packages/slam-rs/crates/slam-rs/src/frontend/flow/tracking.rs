@@ -81,8 +81,9 @@ impl<
                     }
                     pass.ids.push(id.0);
                     pass.positions.push(position);
-                    pass.guesses
-                        .push(&predict(camera, camera, position, transform, &pose_inv, true));
+                    pass.guesses.push(&predict(
+                        camera, camera, position, transform, &pose_inv, true,
+                    ));
                 }
             };
             if host_pool

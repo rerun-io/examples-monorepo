@@ -223,20 +223,19 @@ impl<S: Scalar> Vio<S> {
                 )
             }
         };
-        let lag_worker: Option<rayon::ThreadPool> = if config.port_frontend_lag
-            || config.port_keyframe_solve_deferred
-        {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
-                    .thread_name(|_| "slam-rs-estimator".to_owned())
-                    .start_handler(|_| crate::sched::tune_worker_thread())
-                    .build()
-                    .map_err(|error| VioError::EstimatorThread(error.to_string()))?,
-            )
-        } else {
-            None
-        };
+        let lag_worker: Option<rayon::ThreadPool> =
+            if config.port_frontend_lag || config.port_keyframe_solve_deferred {
+                Some(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(1)
+                        .thread_name(|_| "slam-rs-estimator".to_owned())
+                        .start_handler(|_| crate::sched::tune_worker_thread())
+                        .build()
+                        .map_err(|error| VioError::EstimatorThread(error.to_string()))?,
+                )
+            } else {
+                None
+            };
         let rolling_shutter: Option<RollingShutter> = RollingShutter::for_calibration(&calibration)
             .map_err(frontend::flow::FrontendError::from)?;
         let calib_f32: calib::Calibration<f32> = calibration.cast();
@@ -805,7 +804,9 @@ impl<S: Scalar> Vio<S> {
             let shift = usize::from(self.half);
             self.frontend.check_frameset(
                 next_t_ns,
-                next_images.iter().map(|image| (image.width >> shift, image.height >> shift)),
+                next_images
+                    .iter()
+                    .map(|image| (image.width >> shift, image.height >> shift)),
             )?;
             if next_t_ns <= t_ns {
                 return Err(frontend::flow::FrontendError::NonMonotonicFrameset {
@@ -872,7 +873,9 @@ impl<S: Scalar> Vio<S> {
         let shift = usize::from(self.half);
         self.frontend.check_frameset(
             t_ns,
-            images.iter().map(|image| (image.width >> shift, image.height >> shift)),
+            images
+                .iter()
+                .map(|image| (image.width >> shift, image.height >> shift)),
         )?;
         if !self.bootstrap.imu_covers_frame(&self.estimator, t_ns) {
             return Ok(PreparedTrack {

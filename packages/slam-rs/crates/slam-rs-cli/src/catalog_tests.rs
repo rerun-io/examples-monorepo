@@ -93,7 +93,10 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
         assert!(xz.wait()?.success());
     }
     if reference.segment_id.starts_with("msd-g2__") {
-        assert_eq!(counts, [0; 4], "G2 decoded pixels must match the Python fixture");
+        assert_eq!(
+            counts, [0; 4],
+            "G2 decoded pixels must match the Python fixture"
+        );
     }
     let per_camera: Vec<_> = (0..4)
         .map(|camera| {
@@ -118,17 +121,11 @@ fn catalog_inputs_match_python_fixture() -> anyhow::Result<()> {
 /// its framesets are matched; `slam.toml` states both and the Python readers take them from there).
 #[test]
 fn a_euroc_segment_is_refused_not_read_as_msd() {
-    let Err(error) = catalog::load(
-        "rerun+http://127.0.0.1:1",
-        "euroc__MH_01_easy",
-        None,
-    ) else {
+    let Err(error) = catalog::load("rerun+http://127.0.0.1:1", "euroc__MH_01_easy", None) else {
         panic!("a EuRoC segment was accepted");
     };
     assert!(
-        error
-            .to_string()
-            .contains("unsupported dataset \"euroc\""),
+        error.to_string().contains("unsupported dataset \"euroc\""),
         "{error}"
     );
 }

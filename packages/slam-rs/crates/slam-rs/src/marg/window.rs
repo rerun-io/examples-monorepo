@@ -379,8 +379,14 @@ pub fn marginalize_with_pool<S: Scalar>(
             .collect(),
     });
 
-    let live: LinearizedWindow<S> =
-        linearize_for_marginalization(estimator, &aom, marg_data, imu_input.as_ref(), inputs, pool)?;
+    let live: LinearizedWindow<S> = linearize_for_marginalization(
+        estimator,
+        &aom,
+        marg_data,
+        imu_input.as_ref(),
+        inputs,
+        pool,
+    )?;
 
     let (idx_to_keep, idx_to_marg) = split_indices(&aom, schedule)?;
 

@@ -38,7 +38,13 @@ fn dot<S: Scalar>(a: &[S], b: &[S]) -> S {
 /// zeroing trailing padding lanes so row-major SIMD preserves exact `k = 0..k_end` non-FMA order.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[inline]
-fn transpose_prior_f32(j_slice: &[f32], nrows: usize, ncols: usize, stride: usize, jt: &mut Vec<f32>) {
+fn transpose_prior_f32(
+    j_slice: &[f32],
+    nrows: usize,
+    ncols: usize,
+    stride: usize,
+    jt: &mut Vec<f32>,
+) {
     let total = nrows * stride;
     jt.clear();
     jt.resize(total, 0.0f32);
@@ -343,7 +349,10 @@ unsafe fn add_dense_syrk_avx2_f32(
             let mut acc = _mm256_setzero_ps();
             let mut row_p = jtp.add(c);
             for k in 0..k_lim {
-                acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(row_p), _mm256_set1_ps(*rp.add(k))));
+                acc = _mm256_add_ps(
+                    acc,
+                    _mm256_mul_ps(_mm256_loadu_ps(row_p), _mm256_set1_ps(*rp.add(k))),
+                );
                 row_p = row_p.add(stride);
             }
             _mm256_storeu_ps(bp.add(c), _mm256_add_ps(_mm256_loadu_ps(bp.add(c)), acc));
@@ -429,22 +438,35 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                         let c = &j_slice[col * nrows..(col + 1) * nrows];
                         *nz = c.iter().rposition(|&v| v != S::zero()).map_or(0, |k| k + 1);
                     }
-                    let (h_rows, h_slice, b_slice) = (h.nrows(), h.as_mut_slice(), b.as_mut_slice());
+                    let (h_rows, h_slice, b_slice) =
+                        (h.nrows(), h.as_mut_slice(), b.as_mut_slice());
                     #[cfg(target_arch = "aarch64")]
                     #[allow(unsafe_code)]
                     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
                         // SAFETY: TypeId guarantees `S == f32`, caller guarantees `h` and `b` cover `ncols`.
                         unsafe {
                             add_dense_syrk_neon_f32(
-                                std::slice::from_raw_parts(j_slice.as_ptr().cast::<f32>(), j_slice.len()),
-                                std::slice::from_raw_parts(rhs_term.as_ptr().cast::<f32>(), rhs_term.len()),
+                                std::slice::from_raw_parts(
+                                    j_slice.as_ptr().cast::<f32>(),
+                                    j_slice.len(),
+                                ),
+                                std::slice::from_raw_parts(
+                                    rhs_term.as_ptr().cast::<f32>(),
+                                    rhs_term.len(),
+                                ),
                                 col_nz,
                                 nrows,
                                 ncols,
                                 rhs_finite,
                                 h_rows,
-                                std::slice::from_raw_parts_mut(h_slice.as_mut_ptr().cast::<f32>(), h_slice.len()),
-                                std::slice::from_raw_parts_mut(b_slice.as_mut_ptr().cast::<f32>(), b_slice.len()),
+                                std::slice::from_raw_parts_mut(
+                                    h_slice.as_mut_ptr().cast::<f32>(),
+                                    h_slice.len(),
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    b_slice.as_mut_ptr().cast::<f32>(),
+                                    b_slice.len(),
+                                ),
                             );
                         }
                         return;
@@ -457,15 +479,27 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
                         // SAFETY: TypeId guarantees `S == f32`, runtime feature check confirmed AVX2.
                         unsafe {
                             add_dense_syrk_avx2_f32(
-                                std::slice::from_raw_parts(j_slice.as_ptr().cast::<f32>(), j_slice.len()),
-                                std::slice::from_raw_parts(rhs_term.as_ptr().cast::<f32>(), rhs_term.len()),
+                                std::slice::from_raw_parts(
+                                    j_slice.as_ptr().cast::<f32>(),
+                                    j_slice.len(),
+                                ),
+                                std::slice::from_raw_parts(
+                                    rhs_term.as_ptr().cast::<f32>(),
+                                    rhs_term.len(),
+                                ),
                                 col_nz,
                                 nrows,
                                 ncols,
                                 rhs_finite,
                                 h_rows,
-                                std::slice::from_raw_parts_mut(h_slice.as_mut_ptr().cast::<f32>(), h_slice.len()),
-                                std::slice::from_raw_parts_mut(b_slice.as_mut_ptr().cast::<f32>(), b_slice.len()),
+                                std::slice::from_raw_parts_mut(
+                                    h_slice.as_mut_ptr().cast::<f32>(),
+                                    h_slice.len(),
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    b_slice.as_mut_ptr().cast::<f32>(),
+                                    b_slice.len(),
+                                ),
                             );
                         }
                         return;
@@ -493,7 +527,8 @@ impl<'a, S: Scalar> PriorLinearization<'a, S> {
     /// `start + j.nrows()` in both outputs.
     pub fn write_stacked(&self, output: &mut DMatrix<S>, residual: &mut DVector<S>, start: usize) {
         let (nrows, ncols) = self.j.shape();
-        let (out_rows, j_slice, out_slice) = (output.nrows(), self.j.as_slice(), output.as_mut_slice());
+        let (out_rows, j_slice, out_slice) =
+            (output.nrows(), self.j.as_slice(), output.as_mut_slice());
         for col in 0..ncols {
             out_slice[col * out_rows + start..col * out_rows + start + nrows]
                 .copy_from_slice(&j_slice[col * nrows..(col + 1) * nrows]);

@@ -4,7 +4,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-
 use kornia_image::{Image, ImageSize};
 use nalgebra::{Vector2, Vector3, Vector4};
 
@@ -289,9 +288,8 @@ fn scene_with(setup: Setup) -> Scene {
     let calib = calibration(cameras);
     let mut rng = Rng::new(7 + cameras as u64);
     let views: Vec<View> = (0..cameras).map(|_| view(&mut rng)).collect();
-    let images = KeyframeImages::from_u16_images(
-        &views.iter().map(|v| v.image.clone()).collect::<Vec<_>>(),
-    );
+    let images =
+        KeyframeImages::from_u16_images(&views.iter().map(|v| v.image.clone()).collect::<Vec<_>>());
     let config = VioConfig {
         backend_loop_closing: loops,
         ..VioConfig::default()
@@ -1159,13 +1157,7 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
     loops.index(C, &keypoints, images.len(), &prepared);
     let validate = |backend: &MapBackend| {
         let loops = backend.loops.as_ref().unwrap();
-        let mut query = LoopQuery::new(
-            C,
-            &loops.descriptors[&C],
-            &keypoints,
-            &images,
-            &prepared,
-        );
+        let mut query = LoopQuery::new(C, &loops.descriptors[&C], &keypoints, &images, &prepared);
         let initial = loops.initial_matches(&query, A).unwrap();
         let island: Vec<FrameId> = std::iter::once(A)
             .chain(backend.graph.top_covisible(A, loops.config.island_size))
@@ -1184,7 +1176,9 @@ fn an_island_landmark_its_keyframe_never_described_matches_nothing() {
                         )
                     })
                     .collect();
-                query.island_matches.insert(kf, match_cameras(ours, &sets, matching));
+                query
+                    .island_matches
+                    .insert(kf, match_cameras(ours, &sets, matching));
             }
         }
         backend
@@ -1251,9 +1245,8 @@ fn a_candidate_that_failed_after_its_reprojection_pass_leaves_the_next_one_as_it
 #[test]
 fn queued_stamps_past_the_query_cap_lose_their_images_before_the_back_end_takes_them() {
     // Realtime, behind: only the newest `cap` stamps keep their images.
-    let image = || {
-        KeyframeImages::from_u16_images(&[Image::from_size_val([4, 4].into(), 0u16).unwrap()])
-    };
+    let image =
+        || KeyframeImages::from_u16_images(&[Image::from_size_val([4, 4].into(), 0u16).unwrap()]);
     let mut slots = crate::estimator::ImageSlots::new(2);
     let queued: Vec<ImageSlot> = (0..4).map(|_| slots.hold(image())).collect();
     let taken: Vec<bool> = queued.iter().map(|slot| slot.take().is_some()).collect();

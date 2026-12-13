@@ -74,7 +74,10 @@ fn nz_span<S: Scalar>(slice: &[S]) -> (usize, usize) {
     match slice.iter().position(|&v| v != S::zero()) {
         None => (slice.len(), 0),
         Some(first) => {
-            let last = slice.iter().rposition(|&v| v != S::zero()).map_or(0, |i| i + 1);
+            let last = slice
+                .iter()
+                .rposition(|&v| v != S::zero())
+                .map_or(0, |i| i + 1);
             (first, last)
         }
     }
@@ -179,7 +182,10 @@ unsafe fn reflect_cols_avx2_f32(
         let mut i = 0usize;
         let mut acc8 = _mm256_setzero_ps();
         while i + 8 <= n {
-            acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(a_ptr.add(i)), _mm256_loadu_ps(c_ptr.add(i))));
+            acc8 = _mm256_add_ps(
+                acc8,
+                _mm256_mul_ps(_mm256_loadu_ps(a_ptr.add(i)), _mm256_loadu_ps(c_ptr.add(i))),
+            );
             i += 8;
         }
         let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
@@ -203,13 +209,19 @@ unsafe fn reflect_cols_avx2_f32(
         let len = axis.len();
         let mut j = 0usize;
         while j + 8 <= len {
-            let v = _mm256_add_ps(_mm256_loadu_ps(dst.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax_base.add(j))));
+            let v = _mm256_add_ps(
+                _mm256_loadu_ps(dst.add(j)),
+                _mm256_mul_ps(vf8, _mm256_loadu_ps(ax_base.add(j))),
+            );
             _mm256_storeu_ps(dst.add(j), v);
             j += 8;
         }
         if j + 4 <= len {
             let vf4 = _mm_set1_ps(factor);
-            let v = _mm_add_ps(_mm_loadu_ps(dst.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax_base.add(j))));
+            let v = _mm_add_ps(
+                _mm_loadu_ps(dst.add(j)),
+                _mm_mul_ps(vf4, _mm_loadu_ps(ax_base.add(j))),
+            );
             _mm_storeu_ps(dst.add(j), v);
             j += 4;
         }
@@ -315,10 +327,22 @@ unsafe fn reflect_cols_neon_f32(
             let mut j = 0usize;
             while j + 4 <= len {
                 let xv = vld1q_f32(ax_base.add(j));
-                vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
-                vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
-                vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
-                vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
+                vst1q_f32(
+                    c0.add(j),
+                    vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)),
+                );
+                vst1q_f32(
+                    c1.add(j),
+                    vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)),
+                );
+                vst1q_f32(
+                    c2.add(j),
+                    vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)),
+                );
+                vst1q_f32(
+                    c3.add(j),
+                    vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)),
+                );
                 j += 4;
             }
             while j < len {
@@ -371,7 +395,8 @@ fn reflect_cols<S: Scalar>(
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
         // SAFETY: TypeId guarantees `S == f32`.
         unsafe {
-            let data_f32 = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
+            let data_f32 =
+                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
             let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
             reflect_cols_neon_f32(data_f32, rows, start_row, axis_f32, spans);
         }
@@ -384,14 +409,20 @@ fn reflect_cols<S: Scalar>(
     {
         // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2.
         unsafe {
-            let data_f32 = std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
+            let data_f32 =
+                std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), data.len());
             let axis_f32 = std::slice::from_raw_parts(axis.as_ptr().cast::<f32>(), axis.len());
             reflect_cols_avx2_f32(data_f32, rows, start_row, axis_f32, spans);
         }
         return;
     }
     for (c, col) in data.chunks_exact_mut(rows).enumerate() {
-        reflect_col(col, start_row, axis, spans.as_deref_mut().map(|s| &mut s[c]));
+        reflect_col(
+            col,
+            start_row,
+            axis,
+            spans.as_deref_mut().map(|s| &mut s[c]),
+        );
     }
 }
 
@@ -536,7 +567,8 @@ pub fn marginalize_with_pool<S: Scalar>(
             if total_rank >= rows {
                 break;
             }
-            let (base, remaining_rows, remaining_cols) = (total_rank, rows - total_rank, cols - k - 1);
+            let (base, remaining_rows, remaining_cols) =
+                (total_rank, rows - total_rank, cols - k - 1);
 
             if all_finite && col_spans[k].1 <= base {
                 if k + 1 == marg_size {
@@ -575,7 +607,9 @@ pub fn marginalize_with_pool<S: Scalar>(
                             if all_finite {
                                 tail.par_chunks_mut(cc * rows)
                                     .zip(col_spans[k + 1..cols].par_chunks_mut(cc))
-                                    .for_each(|(c, s)| reflect_cols(c, rows, start_row, axis, Some(s)));
+                                    .for_each(|(c, s)| {
+                                        reflect_cols(c, rows, start_row, axis, Some(s))
+                                    });
                             } else {
                                 tail.par_chunks_mut(cc * rows)
                                     .for_each(|c| reflect_cols(c, rows, start_row, axis, None));

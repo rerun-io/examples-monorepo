@@ -160,7 +160,12 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         }
     }
 
-    fn submit_lookahead(next: &mut Option<GpuFrame<R>>, levels: usize, client: &ComputeClient<R>, launches: &submission::LaunchList) -> Result<(), FrontendError> {
+    fn submit_lookahead(
+        next: &mut Option<GpuFrame<R>>,
+        levels: usize,
+        client: &ComputeClient<R>,
+        launches: &submission::LaunchList,
+    ) -> Result<(), FrontendError> {
         let Some(next) = next else {
             return Ok(());
         };
@@ -198,28 +203,46 @@ impl<P: Pattern, R: Runtime> GpuStages<P, R> {
         timings: &mut FlowTimings,
         overlap_lookahead: bool,
     ) -> Result<(), FrontendError> {
-        let stereo_read = self.one_wait.as_ref().is_some_and(|state| matches!(state.phase, onewait::Phase::Submitted));
+        let stereo_read = self
+            .one_wait
+            .as_ref()
+            .is_some_and(|state| matches!(state.phase, onewait::Phase::Submitted));
         let mut reads = Vec::new();
-        if let Some(state) = self.one_wait.as_ref().filter(|_| stereo_read) { reads.push(state.io.clone()); }
+        if let Some(state) = self.one_wait.as_ref().filter(|_| stereo_read) {
+            reads.push(state.io.clone());
+        }
         let mut staged = self.current.detector.scanner_mut().inner.take_staged();
-        if let Some(selection) = &mut staged { reads.extend(selection.take_handles()); }
+        if let Some(selection) = &mut staged {
+            reads.extend(selection.take_handles());
+        }
         let levels = self.tracker.num_levels() - 1;
         let mut bytes = self.tracker.collect_with(reads, || {
             if stereo_read || overlap_lookahead {
-                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches).map_err(|error| {
-                    log::warn!("lookahead preparation failed: {error}");
-                    GpuError::DeviceLost { what: "lookahead preparation" }
-                })?;
+                Self::submit_lookahead(&mut self.next, levels, &self.client, &self.launches)
+                    .map_err(|error| {
+                        log::warn!("lookahead preparation failed: {error}");
+                        GpuError::DeviceLost {
+                            what: "lookahead preparation",
+                        }
+                    })?;
             }
             Ok(())
         })?;
         let outputs = usize::from(stereo_read);
         if let Some(selection) = staged.filter(|_| bytes.len() >= outputs) {
-            self.current.detector.scanner_mut().inner.deliver(selection, bytes.split_off(outputs))?;
+            self.current
+                .detector
+                .scanner_mut()
+                .inner
+                .deliver(selection, bytes.split_off(outputs))?;
         }
         if stereo_read && bytes.len() == outputs {
             timings.gpu_one_wait = true;
-            if let Some(state) = &mut self.one_wait && let Some(bytes) = bytes.pop() { state.phase = onewait::Phase::Ready(bytes); }
+            if let Some(state) = &mut self.one_wait
+                && let Some(bytes) = bytes.pop()
+            {
+                state.phase = onewait::Phase::Ready(bytes);
+            }
         }
         Ok(())
     }
@@ -369,7 +392,12 @@ impl<P: Pattern, R: Runtime> FrameStages for GpuStages<P, R> {
         if let Some(guard) = self.guard.take() {
             guard.finish(&self.client)?;
         }
-        Self::submit_lookahead(&mut self.next, self.tracker.num_levels() - 1, &self.client, &self.launches)?;
+        Self::submit_lookahead(
+            &mut self.next,
+            self.tracker.num_levels() - 1,
+            &self.client,
+            &self.launches,
+        )?;
         std::mem::swap(&mut self.previous, &mut self.current.pyramids);
         // Keep the completed hint in current while the next call queues its successor.
         if let Some(next) = &mut self.next
@@ -407,7 +435,14 @@ fn rebuilding_a_frame_discards_unused_detector_results() {
     let client = kornia_staging_gpu::runtime::gpu_client().unwrap();
     let launches = submission::LaunchList::default();
     let mut frame = GpuFrame::new(client, &launches).unwrap();
-    let images = [Image::from_size_val(ImageSize { width: 64, height: 64 }, 0u16).unwrap()];
+    let images = [Image::from_size_val(
+        ImageSize {
+            width: 64,
+            height: 64,
+        },
+        0u16,
+    )
+    .unwrap()];
     let selects = [Some(CellSelect {
         grid: CellGrid::new(64, 64, 16).unwrap(),
         threshold: 5,
@@ -415,7 +450,11 @@ fn rebuilding_a_frame_discards_unused_detector_results() {
     })];
     for _ in 0..2 {
         frame.build(FrameImages::Dense(&images), 3).unwrap();
-        frame.detector.scanner_mut().submit_cells(FrameImages::Dense(&images), &selects).unwrap();
+        frame
+            .detector
+            .scanner_mut()
+            .submit_cells(FrameImages::Dense(&images), &selects)
+            .unwrap();
         frame.detector.scanner_mut().take_cells().unwrap();
         // A full occupancy grid can leave these results unused until this frame slot is rebuilt.
     }

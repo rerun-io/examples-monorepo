@@ -305,8 +305,8 @@ impl<S: Scalar> SqrtKeypointVio<S> {
             // When this is the final allowed iteration or `step_norminf` already guarantees
             // convergence on acceptance, neither an accepted nor a rejected trial will ever
             // solve with `(h_trial, b_trial)` again — evaluate only the scalar objective.
-            let skip_hessian: bool = it == max_iterations
-                || step_norminf < S::from_literal(STEP_TOLERANCE);
+            let skip_hessian: bool =
+                it == max_iterations || step_norminf < S::from_literal(STEP_TOLERANCE);
             let (error_after, imu_after): (S, S) = linearize_state(
                 ba,
                 meas,
@@ -480,7 +480,14 @@ fn linearize_state<S: Scalar>(
         let (t_i_c_h, t_i_c_t) = (cam_extrinsic(tcid_h.cam_id)?, cam_extrinsic(cam_id)?);
         let mut d_rel_d_t: Matrix6<S> = Matrix6::zeros();
         let rel: Se3<S> = if want_jac {
-            linearize_relative_pose(&state_h, &state_t, t_i_c_h, t_i_c_t, None, Some(&mut d_rel_d_t))
+            linearize_relative_pose(
+                &state_h,
+                &state_t,
+                t_i_c_h,
+                t_i_c_t,
+                None,
+                Some(&mut d_rel_d_t),
+            )
         } else {
             kornia_staging_slam::factors::compute_rel_pose(
                 state_h.pose(),
@@ -536,7 +543,8 @@ fn linearize_state<S: Scalar>(
         if options.use_valid_projections_only && !valid {
             continue;
         }
-        let (weighted_error, weight) = compute_error_weight(res[0] * res[0] + res[1] * res[1], options);
+        let (weighted_error, weight) =
+            compute_error_weight(res[0] * res[0] + res[1] * res[1], options);
         error += weighted_error / std2;
         if !need_obs_jac {
             continue;

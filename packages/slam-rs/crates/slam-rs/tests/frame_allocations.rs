@@ -393,7 +393,9 @@ fn cell_selection_allocates_nothing_once_warm() {
     let mut scanner = CpuCornerScan::with_cell_selection(true);
     let mut out: Vec<Option<FastCorner>> = Vec::new();
     assert_eq!(
-        scanner.select_cells(0, &image, &select, None, &mut out).unwrap(),
+        scanner
+            .select_cells(0, &image, &select, None, &mut out)
+            .unwrap(),
         SelectionStatus::Selected
     );
     assert!(out.iter().any(Option::is_some));

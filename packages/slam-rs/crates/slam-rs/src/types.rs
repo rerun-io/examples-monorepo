@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nalgebra::{DMatrix, DVector, SVector, Vector3, Vector6};
 
-use crate::lie::{Se3};
+use crate::lie::Se3;
 
 /// Degrees of freedom of a pose block.
 pub const POSE_SIZE: usize = 6;

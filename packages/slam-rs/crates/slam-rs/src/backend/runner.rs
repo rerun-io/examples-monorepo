@@ -320,19 +320,23 @@ impl<B: BackendWork> BackendRunner<B> {
         let (sender, handle) = if mode == BackendMode::Realtime {
             let (tx, rx) = mpsc::channel::<Message>();
             let (s, p, b) = (Arc::clone(&state), Arc::clone(&pending), Arc::clone(&board));
-            let h = std::thread::Builder::new().name("slam-rs-backend".into()).spawn(move || {
-                crate::sched::tune_little_worker_thread();
-                run_realtime(&s, &b, &rx, &p, max_queued_queries)
-            })?;
+            let h = std::thread::Builder::new()
+                .name("slam-rs-backend".into())
+                .spawn(move || {
+                    crate::sched::tune_little_worker_thread();
+                    run_realtime(&s, &b, &rx, &p, max_queued_queries)
+                })?;
             (QueueSender::Unbounded(tx), h)
         } else {
             // Bounded zero-drop worker: preserves Offline determinism and bounds RAM without evicting images.
             let (tx, rx) = mpsc::sync_channel::<Message>(OFFLINE_QUEUE_BOUND);
             let s = Arc::clone(&state);
-            let h = std::thread::Builder::new().name("slam-rs-backend-offline".into()).spawn(move || {
-                crate::sched::tune_little_worker_thread();
-                run_offline(&s, &rx)
-            })?;
+            let h = std::thread::Builder::new()
+                .name("slam-rs-backend-offline".into())
+                .spawn(move || {
+                    crate::sched::tune_little_worker_thread();
+                    run_offline(&s, &rx)
+                })?;
             (QueueSender::Bounded(tx), h)
         };
         let thread = Some(Thread {
@@ -1011,9 +1015,10 @@ mod tests {
         let submitted_bg = Arc::clone(&submitted);
         let producer = std::thread::spawn(move || {
             for i in 0..total {
-                let images = KeyframeImages::from_u16_images(&[
-                    Image::from_size_val([4, 4].into(), 1u16).unwrap(),
-                ]);
+                let images =
+                    KeyframeImages::from_u16_images(&[
+                        Image::from_size_val([4, 4].into(), 1u16).unwrap()
+                    ]);
                 let kf = MapStamp::Keyframe(Box::new(KeyframeStamp {
                     t_ns: i as i64,
                     keyframe_poses: BTreeMap::from([(i as i64, Se3::identity())]),

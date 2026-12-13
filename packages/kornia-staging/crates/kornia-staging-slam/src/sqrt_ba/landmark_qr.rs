@@ -276,13 +276,7 @@ impl<S: Scalar> LandmarkQr<S> {
             qj_heap.resize(active_rows, S::zero());
             &mut qj_heap
         };
-        accumulate_compact_qj(
-            compact,
-            self.num_rows,
-            &self.active_cols,
-            pose_inc,
-            qj_buf,
-        );
+        accumulate_compact_qj(compact, self.num_rows, &self.active_cols, pose_inc, qj_buf);
         let mut rhs: Vector3<S> = Vector3::zeros();
         for r in 0..3 {
             rhs[r] = compact[res_col * self.num_rows + r] + qj_buf[r];

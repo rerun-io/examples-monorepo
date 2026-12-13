@@ -70,7 +70,8 @@ fn current_affinity_cpus() -> Option<Vec<usize>> {
 #[cfg(any(target_os = "linux", test))]
 fn partition_by_capacity(caps: &[(usize, u32)]) -> Option<CoreLayout> {
     let max = caps.iter().map(|&(_, c)| c).max()?;
-    let (big, little): (Vec<_>, Vec<_>) = caps.iter().copied().partition(|&(_, c)| 4 * c >= 3 * max);
+    let (big, little): (Vec<_>, Vec<_>) =
+        caps.iter().copied().partition(|&(_, c)| 4 * c >= 3 * max);
     let big: Vec<usize> = big.into_iter().map(|(c, _)| c).collect();
     let little: Vec<usize> = little.into_iter().map(|(c, _)| c).collect();
     (!big.is_empty() && !little.is_empty()).then_some(CoreLayout { big, little })
@@ -82,7 +83,13 @@ fn detect_uncached() -> Option<CoreLayout> {
     for cpu in 0..256 {
         match std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity")) {
             Ok(t) => caps.push((cpu, t.trim().parse::<u32>().ok()?)),
-            Err(_) if cpu > 0 && !std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}")).exists() => break,
+            Err(_)
+                if cpu > 0
+                    && !std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}"))
+                        .exists() =>
+            {
+                break;
+            }
             Err(_) => return None,
         }
     }

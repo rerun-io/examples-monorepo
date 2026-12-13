@@ -46,13 +46,22 @@ fn arc_max(diff: &Array<i32>, #[comptime] sign: i32) -> i32 {
     for k in 0..16usize {
         m4[k] = min(
             min(sign * diff[k], sign * diff[(k + 1usize) % 16usize]),
-            min(sign * diff[(k + 2usize) % 16usize], sign * diff[(k + 3usize) % 16usize]),
+            min(
+                sign * diff[(k + 2usize) % 16usize],
+                sign * diff[(k + 3usize) % 16usize],
+            ),
         );
     }
     let mut best = 0i32;
     #[unroll]
     for k in 0..16usize {
-        best = max(best, min(min(m4[k], m4[(k + 4usize) % 16usize]), sign * diff[(k + 8usize) % 16usize]));
+        best = max(
+            best,
+            min(
+                min(m4[k], m4[(k + 4usize) % 16usize]),
+                sign * diff[(k + 8usize) % 16usize],
+            ),
+        );
     }
     best
 }
@@ -95,9 +104,10 @@ fn score_tile(
                 let dx =
                     comptime!(kornia_staging_imgproc::features::backend::FAST_RING_COLUMN[k] + 3)
                         as usize;
-                diff[k] =
-                    i32::cast_from(tile_pixel(tile, (y + dy - 3usize) * tile_w + x + dx - 3usize))
-                        - center;
+                diff[k] = i32::cast_from(tile_pixel(
+                    tile,
+                    (y + dy - 3usize) * tile_w + x + dx - 3usize,
+                )) - center;
             }
         }
         let mut best = 0i32;
@@ -154,9 +164,17 @@ fn fast_cell_kernel(
     let score_w = comptime!(cell - 2 * BORDER + 2 * halo);
     // Split score tile into two strips for cell > 48 to stay <= 4 KiB on Mali-G610.
     let side_ct = comptime!(cell - 2 * BORDER);
-    let strip_rows = comptime!(if cell <= 48 { side_ct } else { side_ct.div_ceil(2) });
+    let strip_rows = comptime!(if cell <= 48 {
+        side_ct
+    } else {
+        side_ct.div_ceil(2)
+    });
     let num_strips = comptime!(side_ct.div_ceil(strip_rows));
-    let score_buf_rows = comptime!(if num_strips == 1 { side_ct } else { strip_rows + 1 });
+    let score_buf_rows = comptime!(if num_strips == 1 {
+        side_ct
+    } else {
+        strip_rows + 1
+    });
     let mut tile = Shared::<[u32]>::new_slice((tile_w * cell).div_ceil(4).max(UNITS));
     let mut scores = Shared::<[u32]>::new_slice((score_buf_rows * score_w).div_ceil(4).max(UNITS));
     for word in range_stepped(unit, (tile_w * cell).div_ceil(4), UNITS) {
@@ -293,11 +311,11 @@ fn fast_cell_kernel(
                                                             && ny > 0usize
                                                             && ny <= side
                                                         {
-                                                            let n_row = (local_y + dy - 1usize)
-                                                                * score_w;
+                                                            let n_row =
+                                                                (local_y + dy - 1usize) * score_w;
                                                             let n_cx = nx - 1usize + halo;
-                                                            let n_px = origin_x + nx + BORDER
-                                                                - 1usize;
+                                                            let n_px =
+                                                                origin_x + nx + BORDER - 1usize;
                                                             rival = max(
                                                                 rival,
                                                                 kept_score(

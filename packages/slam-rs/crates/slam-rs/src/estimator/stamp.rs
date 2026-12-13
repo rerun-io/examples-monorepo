@@ -100,7 +100,10 @@ impl KeyframeImages {
     /// Share packed 8-bit images with zero copy or widening.
     #[must_use]
     pub fn packed(bytes: bytes::Bytes, frames: Vec<(kornia_image::ImageSize, usize)>) -> Self {
-        Self { bytes, frames: std::sync::Arc::new(frames) }
+        Self {
+            bytes,
+            frames: std::sync::Arc::new(frames),
+        }
     }
 
     /// Pack dense 16-bit (`u8 << 8`) images into 8-bit grayscale bytes for loop closing.
@@ -118,18 +121,26 @@ impl KeyframeImages {
 
     /// Number of camera images held.
     #[must_use]
-    pub fn len(&self) -> usize { self.frames.len() }
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
 
     /// True when no camera images are held.
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.frames.is_empty() }
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
 
     /// Borrow one camera's 8-bit image.
     #[must_use]
     pub fn get(&self, cam: usize) -> Option<KeyframeImageRef<'_>> {
         let &(size, offset) = self.frames.get(cam)?;
         let pixels = self.bytes.get(offset..offset + size.width * size.height)?;
-        Some(KeyframeImageRef { pixels, width: size.width, height: size.height })
+        Some(KeyframeImageRef {
+            pixels,
+            width: size.width,
+            height: size.height,
+        })
     }
 }
 

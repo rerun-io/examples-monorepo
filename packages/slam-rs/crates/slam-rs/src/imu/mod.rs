@@ -81,7 +81,14 @@ pub fn accumulate_to<S: Scalar>(
     until_ns: i64,
     noise: &ImuNoise<S>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
-    accumulate_inner(measurement, pending, pop, skip_past_ns, until_ns, Some(noise))
+    accumulate_inner(
+        measurement,
+        pending,
+        pop,
+        skip_past_ns,
+        until_ns,
+        Some(noise),
+    )
 }
 
 /// Kinematic-only counterpart to [`accumulate_to`] for frontend pose prediction,
@@ -105,7 +112,10 @@ fn accumulate_inner<S: Scalar>(
     noise: Option<&ImuNoise<S>>,
 ) -> Result<Option<Popped<S>>, AccumulateError> {
     if until_ns <= skip_past_ns {
-        return Err(AccumulateError::NonMonotonicFrames { t0_ns: skip_past_ns, t1_ns: until_ns });
+        return Err(AccumulateError::NonMonotonicFrames {
+            t0_ns: skip_past_ns,
+            t1_ns: until_ns,
+        });
     }
     if skip_past_ns != measurement.start_timestamp_ns() {
         return Err(AccumulateError::StartTimeMismatch {
@@ -113,19 +123,22 @@ fn accumulate_inner<S: Scalar>(
             t0_ns: skip_past_ns,
         });
     }
-    let step = |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| {
-        match noise {
+    let step =
+        |m: &mut IntegratedImuMeasurement<S>, t: i64, a: &Vector3<S>, g: &Vector3<S>| match noise {
             Some(n) => m.integrate_calibrated(t, a, g, n),
             None => m.integrate_calibrated_state_only(t, a, g),
-        }
-    };
+        };
     let mut pending: Option<Popped<S>> = pending.or_else(&mut pop);
     while let Some((t_ns, _, _)) = pending {
-        if t_ns > skip_past_ns { break; }
+        if t_ns > skip_past_ns {
+            break;
+        }
         pending = pop();
     }
     while let Some((t_ns, gyro, accel)) = pending {
-        if t_ns > until_ns { break; }
+        if t_ns > until_ns {
+            break;
+        }
         step(measurement, t_ns, &accel, &gyro)?;
         pending = pop();
     }
@@ -139,7 +152,11 @@ fn accumulate_inner<S: Scalar>(
 }
 
 fn eigen_dummy_precision<S: Scalar>() -> S {
-    S::from_literal(if std::mem::size_of::<S>() == 4 { 1e-5 } else { 1e-12 })
+    S::from_literal(if std::mem::size_of::<S>() == 4 {
+        1e-5
+    } else {
+        1e-12
+    })
 }
 
 /// Fires the near-antiparallel warning in [`gravity_from_first_accel`] once per

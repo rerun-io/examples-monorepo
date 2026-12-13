@@ -330,7 +330,12 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
                 b_ns: self.start_timestamp_ns,
             })?;
         let (accel, gyro) = (accel - self.bias_accel_lin, gyro - self.bias_gyro_lin);
-        if !accel.as_slice().iter().chain(gyro.as_slice()).all(|v| v.is_finite()) {
+        if !accel
+            .as_slice()
+            .iter()
+            .chain(gyro.as_slice())
+            .all(|v| v.is_finite())
+        {
             return Err(SensorError::NonFiniteInput);
         }
         let Some(noise) = noise else {
@@ -352,8 +357,12 @@ impl<S: Scalar> IntegratedImuMeasurement<S> {
         };
         let (new_state, j) = Self::propagate_step(&self.delta_state, timestamp_ns, &accel, &gyro)?;
         let cov = &j.d_next_d_curr * &self.cov * j.d_next_d_curr.transpose()
-            + &j.d_next_d_accel * Matrix3::from_diagonal(&noise.accel_cov) * j.d_next_d_accel.transpose()
-            + &j.d_next_d_gyro * Matrix3::from_diagonal(&noise.gyro_cov) * j.d_next_d_gyro.transpose();
+            + &j.d_next_d_accel
+                * Matrix3::from_diagonal(&noise.accel_cov)
+                * j.d_next_d_accel.transpose()
+            + &j.d_next_d_gyro
+                * Matrix3::from_diagonal(&noise.gyro_cov)
+                * j.d_next_d_gyro.transpose();
         let d_state_d_ba = -j.d_next_d_accel + &j.d_next_d_curr * &self.d_state_d_ba;
         let d_state_d_bg = -j.d_next_d_gyro + &j.d_next_d_curr * &self.d_state_d_bg;
         if !all_finite(&new_state, &cov, &d_state_d_ba, &d_state_d_bg) {

@@ -8,7 +8,7 @@ use nalgebra::{DMatrix, DVector, Matrix2x3, Matrix2x6, Vector2};
 
 use crate::camera::SlamCamera;
 use crate::landmark::Landmark;
-use crate::lie::{c};
+use crate::lie::c;
 use crate::linearize::{LinearizeError, RelPoseLin};
 use crate::types::{AbsOrderMap, LandmarkId, POSE_SIZE, TimeCamId};
 use kornia_staging_slam::factors::LinearizePointOut;
@@ -573,8 +573,7 @@ impl<S: Scalar> LandmarkBlock<S> {
         pose_inc_is_finite: bool,
         l_diff: &mut S,
     ) -> Result<(), LinearizeError> {
-        let Some((inc, cost_term)) =
-            self.compute_back_substitute(pose_inc, pose_inc_is_finite)?
+        let Some((inc, cost_term)) = self.compute_back_substitute(pose_inc, pose_inc_is_finite)?
         else {
             return Ok(());
         };
@@ -748,10 +747,7 @@ mod tests {
             let storage = block.storage();
             for row in 0..rows {
                 for col in 0..aom.total_size() {
-                    assert_eq!(
-                        j[(row, col)].to_bits(),
-                        storage[(row + 3, col)].to_bits()
-                    );
+                    assert_eq!(j[(row, col)].to_bits(), storage[(row + 3, col)].to_bits());
                 }
                 assert_eq!(
                     r[row].to_bits(),
@@ -856,8 +852,7 @@ mod tests {
             }
             let mut acc: f64 = 0.0;
             for r in 0..rows {
-                acc +=
-                    storage[(3 + r, i)] * storage[(3 + r, block.qr.residual_column())];
+                acc += storage[(3 + r, i)] * storage[(3 + r, block.qr.residual_column())];
             }
             assert_eq!(b[i].to_bits(), acc.to_bits(), "b({i})");
         }

@@ -99,7 +99,8 @@ impl<S: Scalar> Vio<S> {
             let mut wait_mark = None;
             worker_pool.in_place_scope(|scope| {
                 scope.spawn(|_| {
-                    if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est)) {
+                    if let Ok(run) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_est))
+                    {
                         estimated = Some(run);
                     }
                 });
@@ -162,7 +163,11 @@ impl<S: Scalar> Vio<S> {
             crate::imu::accumulate_state_to(
                 &mut pim,
                 None,
-                || samples.next().map(|s| super::calibrated(&self.calib_f32, s)),
+                || {
+                    samples
+                        .next()
+                        .map(|s| super::calibrated(&self.calib_f32, s))
+                },
                 latest.t_ns,
                 target,
             )?;

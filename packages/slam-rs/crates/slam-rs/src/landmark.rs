@@ -13,7 +13,7 @@ use std::marker::PhantomData;
 
 use nalgebra::{Matrix2x4, Matrix4x2, Vector2, Vector4};
 
-use crate::lie::{c};
+use crate::lie::c;
 use crate::types::{FrameId, LandmarkId, TimeCamId};
 
 /// Two-parameter stereographic chart on the unit sphere.

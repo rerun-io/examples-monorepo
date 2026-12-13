@@ -9,4 +9,6 @@ mod damped_solve;
 pub use damped_solve::{solve_scaled_damped, DampedSolveError};
 
 mod marginalization;
-pub use marginalization::{marginalize, marginalize_with_pool, MarginalizationError, ReducedSystem};
+pub use marginalization::{
+    marginalize, marginalize_with_pool, MarginalizationError, ReducedSystem,
+};

@@ -71,9 +71,7 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
             // exact non-FMA left-to-right `((s0*l0 + s1*l1) + s2*l2) + s3*l3` rounding.
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                use std::arch::aarch64::{
-                    vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64, vsubq_f64,
-                };
+                use std::arch::aarch64::{vdupq_n_f64, vld1q_f64, vmulq_f64, vst1q_f64, vsubq_f64};
                 let (vl0, vl1, vl2, vl3) = (
                     vdupq_n_f64(l0),
                     vdupq_n_f64(l1),
@@ -108,8 +106,7 @@ fn cholesky_solve_body<const USE_AVX2: bool>(a: &mut [f64], rhs: &mut [f64], n: 
             #[cfg(target_arch = "x86_64")]
             if USE_AVX2 {
                 use std::arch::x86_64::{
-                    _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
-                    _mm256_storeu_pd, _mm256_sub_pd,
+                    _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
                 };
                 unsafe {
                     let (vl0, vl1, vl2, vl3) = (
@@ -294,20 +291,47 @@ pub fn solve_scaled_damped<S: Scalar>(
     let (h_slice, b_slice) = (h.as_slice(), b.as_slice());
     if size == 1 {
         let v = S::from_literal(b_slice[0].to_f64() / damped_diag(h_slice[0], lambda, min_lambda));
-        return if v.is_finite() { increment[0] = v; Ok(()) } else { Err(DampedSolveError::NonFinite) };
+        return if v.is_finite() {
+            increment[0] = v;
+            Ok(())
+        } else {
+            Err(DampedSolveError::NonFinite)
+        };
     }
     // Stack path for frame-update systems (15x15); larger keyframe systems reuse per-thread buffers.
     let solved = if size <= 16 {
         let (mut lower, mut scales, mut rhs) = ([0.0f64; 256], [1.0f64; 16], [0.0f64; 16]);
-        scaled_cholesky(h_slice, b_slice, (lambda, min_lambda), &mut lower[..size * size], &mut scales[..size], &mut rhs[..size], increment)
+        scaled_cholesky(
+            h_slice,
+            b_slice,
+            (lambda, min_lambda),
+            &mut lower[..size * size],
+            &mut scales[..size],
+            &mut rhs[..size],
+            increment,
+        )
     } else {
         DAMPED_SCRATCH.with(|cell| {
             let sc = &mut *cell.borrow_mut();
             let nn = size * size;
-            if sc.lower.len() < nn { sc.lower.resize(nn, 0.0); }
-            if sc.scales.len() < size { sc.scales.resize(size, 1.0); }
-            if sc.rhs.len() < size { sc.rhs.resize(size, 0.0); }
-            scaled_cholesky(h_slice, b_slice, (lambda, min_lambda), &mut sc.lower[..nn], &mut sc.scales[..size], &mut sc.rhs[..size], increment)
+            if sc.lower.len() < nn {
+                sc.lower.resize(nn, 0.0);
+            }
+            if sc.scales.len() < size {
+                sc.scales.resize(size, 1.0);
+            }
+            if sc.rhs.len() < size {
+                sc.rhs.resize(size, 0.0);
+            }
+            scaled_cholesky(
+                h_slice,
+                b_slice,
+                (lambda, min_lambda),
+                &mut sc.lower[..nn],
+                &mut sc.scales[..size],
+                &mut sc.rhs[..size],
+                increment,
+            )
         })
     };
     if solved {
@@ -315,19 +339,32 @@ pub fn solve_scaled_damped<S: Scalar>(
     }
     // Fallback to FullPivLU for rounded indefinite or rank-deficient systems.
     let mut working = h.map(|value| value.to_f64());
-    for i in 0..size { working[(i, i)] = damped_diag(h[(i, i)], lambda, min_lambda); }
-    let scales = DVector::from_iterator(size, (0..size).map(|i| {
-        let s = working[(i, i)].abs().sqrt();
-        if s > 0.0 { s } else { 1.0 }
-    }));
+    for i in 0..size {
+        working[(i, i)] = damped_diag(h[(i, i)], lambda, min_lambda);
+    }
+    let scales = DVector::from_iterator(
+        size,
+        (0..size).map(|i| {
+            let s = working[(i, i)].abs().sqrt();
+            if s > 0.0 {
+                s
+            } else {
+                1.0
+            }
+        }),
+    );
     for col in 0..size {
-        for row in 0..size { working[(row, col)] /= scales[row] * scales[col]; }
+        for row in 0..size {
+            working[(row, col)] /= scales[row] * scales[col];
+        }
     }
     let factor = nalgebra::linalg::FullPivLU::new(working);
     let mut solution = b.map(|value| value.to_f64());
     solution.component_div_assign(&scales);
     if factor.solve_mut(&mut solution) {
-        for i in 0..size { increment[i] = S::from_literal(solution[i] / scales[i]); }
+        for i in 0..size {
+            increment[i] = S::from_literal(solution[i] / scales[i]);
+        }
     } else {
         increment.fill(S::from_literal(f64::NAN));
     }

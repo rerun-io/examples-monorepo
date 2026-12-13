@@ -390,10 +390,7 @@ impl CellSelectGeometry {
     }
 }
 
-pub(crate) fn uses_cell_kernel<R: Runtime>(
-    cell: usize,
-    client: &ComputeClient<R>,
-) -> bool {
+pub(crate) fn uses_cell_kernel<R: Runtime>(cell: usize, client: &ComputeClient<R>) -> bool {
     (12..=64).contains(&cell)
         && super::cell_shared_bytes(cell) <= client.properties().hardware.max_shared_memory_size
 }

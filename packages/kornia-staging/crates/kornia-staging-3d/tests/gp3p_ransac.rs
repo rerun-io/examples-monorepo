@@ -472,7 +472,9 @@ fn parity_ransac_recovers_a_clean_central_scene() {
 #[cfg(feature = "kornia-3d-interop")]
 #[test]
 fn the_local_driver_equals_upstreams_serial_driver() {
-    use kornia_3d::ransac::{run as upstream_run, RansacConfig, ThresholdConsensus, UniformSampler};
+    use kornia_3d::ransac::{
+        run as upstream_run, RansacConfig, ThresholdConsensus, UniformSampler,
+    };
     use kornia_staging_3d::pose::gp3p::ransac::interop::{FourRays, ThreeRays};
     use rand::rngs::ChaCha8Rng;
     use rand::SeedableRng;

@@ -37,17 +37,18 @@ pub fn compute_rel_pose<S: Scalar>(
 
     // Ad(T) * blkdiag(R, R) = [[R_t * R, ([t_t]_x * R_t) * R], [0, R_t * R]].
     // Keep the `([t_t]_x * R_t) * R` grouping so rounding matches `Ad(T) * blkdiag(R, R)` bit-for-bit.
-    let fill_adj_blkdiag = |tf: &RigidTransform<S>, r_inv: &Matrix3<S>, sign: S, out: &mut Matrix6<S>| {
-        let r_tf = tf.rotation.matrix();
-        let m00 = r_tf * r_inv;
-        let m01 = (Rotation3::hat(&tf.translation) * r_tf) * r_inv;
-        let m00_s = if sign == S::one() { m00 } else { -m00 };
-        let m01_s = if sign == S::one() { m01 } else { -m01 };
-        *out = Matrix6::zeros();
-        out.fixed_view_mut::<3, 3>(0, 0).copy_from(&m00_s);
-        out.fixed_view_mut::<3, 3>(0, 3).copy_from(&m01_s);
-        out.fixed_view_mut::<3, 3>(3, 3).copy_from(&m00_s);
-    };
+    let fill_adj_blkdiag =
+        |tf: &RigidTransform<S>, r_inv: &Matrix3<S>, sign: S, out: &mut Matrix6<S>| {
+            let r_tf = tf.rotation.matrix();
+            let m00 = r_tf * r_inv;
+            let m01 = (Rotation3::hat(&tf.translation) * r_tf) * r_inv;
+            let m00_s = if sign == S::one() { m00 } else { -m00 };
+            let m01_s = if sign == S::one() { m01 } else { -m01 };
+            *out = Matrix6::zeros();
+            out.fixed_view_mut::<3, 3>(0, 0).copy_from(&m00_s);
+            out.fixed_view_mut::<3, 3>(0, 3).copy_from(&m01_s);
+            out.fixed_view_mut::<3, 3>(3, 3).copy_from(&m00_s);
+        };
 
     if let Some(out) = d_rel_d_h {
         let r: Matrix3<S> = t_w_i_h.rotation.inverse().matrix();

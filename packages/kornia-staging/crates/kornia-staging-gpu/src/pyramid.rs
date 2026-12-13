@@ -545,7 +545,9 @@ impl<R: Runtime> GpuPyramid<R> {
                 if let Some(arena) = packed_even {
                     if level == 0 {
                         let start = self.arena_camera * n;
-                        for (dst, &src) in out.as_slice_mut().iter_mut().zip(&bytes[start..start + n]) {
+                        for (dst, &src) in
+                            out.as_slice_mut().iter_mut().zip(&bytes[start..start + n])
+                        {
                             *dst = u16::from(src) << 8;
                         }
                     } else {
@@ -691,7 +693,11 @@ impl PyramidLaunch {
             );
         }
         let level0_pixels = levels[0].width * levels[0].height;
-        let even_stride = if arena.packed_level0 { arena.tail_stride } else { strides[0] };
+        let even_stride = if arena.packed_level0 {
+            arena.tail_stride
+        } else {
+            strides[0]
+        };
         let start_pair = match &ingest {
             Ingest::Packed { unused_level0 } => {
                 let (l0_buf, write_l0) = if arena.packed_level0 {
@@ -700,8 +706,15 @@ impl PyramidLaunch {
                     (buffers[0], true)
                 };
                 kernels::launch_ingest(
-                    client, (handle, *len), l0_buf, buffers[1],
-                    levels[0].width, levels[0].height, write_l0, strides[1], cameras,
+                    client,
+                    (handle, *len),
+                    l0_buf,
+                    buffers[1],
+                    levels[0].width,
+                    levels[0].height,
+                    write_l0,
+                    strides[1],
+                    cameras,
                 );
                 1
             }
@@ -710,7 +723,10 @@ impl PyramidLaunch {
         for pair in levels[start_pair..].windows(2) {
             let adj = |lvl: Level| {
                 if arena.packed_level0 && !lvl.odd {
-                    Level { base: arena.tail_base + (lvl.base - level0_pixels), ..lvl }
+                    Level {
+                        base: arena.tail_base + (lvl.base - level0_pixels),
+                        ..lvl
+                    }
                 } else {
                     lvl
                 }
@@ -1038,7 +1054,8 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
                 let bytes = packed.len();
                 let (upload_handle, lease) = if packed_level0 {
                     // Upload gray8 directly into front of `arena.even` (skipping staging + widen).
-                    let tail_bytes = ((even_len - level0_stride_u16 * cameras) * size_of::<u16>()) as u64;
+                    let tail_bytes =
+                        ((even_len - level0_stride_u16 * cameras) * size_of::<u16>()) as u64;
                     let prefix = if tail_bytes > 0 {
                         arena.even.clone().offset_end(tail_bytes)
                     } else {
@@ -1069,11 +1086,18 @@ impl<R: Runtime> GpuPyramidBuilder<R> {
                 for (camera, pyramid) in out.iter().enumerate() {
                     let level = pyramid.levels[0];
                     let (handle, handle_len, frame_base) = if packed_level0 {
-                        (arena.even.clone(), arena.even_len, camera * arena.level0_stride_u16)
+                        (
+                            arena.even.clone(),
+                            arena.even_len,
+                            camera * arena.level0_stride_u16,
+                        )
                     } else {
                         let px = level.width * level.height;
                         (
-                            pyramid.even.clone().offset_end(((pyramid.even_len - px) * size_of::<u16>()) as u64),
+                            pyramid
+                                .even
+                                .clone()
+                                .offset_end(((pyramid.even_len - px) * size_of::<u16>()) as u64),
                             px,
                             0,
                         )

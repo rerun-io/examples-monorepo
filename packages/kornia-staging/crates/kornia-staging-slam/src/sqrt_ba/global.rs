@@ -553,13 +553,7 @@ impl<S: Scalar> Block<S> {
         };
         for s in 0..self.keyframes.len() {
             let xk = &self.x_red[6 * s..6 * s + 6];
-            axpy6_strided(
-                qj_buf,
-                &self.storage[6 * s * rows..],
-                rows,
-                xk,
-                active_rows,
-            );
+            axpy6_strided(qj_buf, &self.storage[6 * s * rows..], rows, xk, active_rows);
         }
         let mut l_diff = 0.0f64;
         for (r, &qj_pose) in qj_buf.iter().enumerate() {
@@ -584,13 +578,7 @@ impl<S: Scalar> Block<S> {
 
 /// `dst[i] += sum_{j=0..6} cols[j * col_stride + i] * xk[j]` for `i in 0..len`.
 #[inline]
-fn axpy6_strided<S: Scalar>(
-    dst: &mut [S],
-    cols: &[S],
-    col_stride: usize,
-    xk: &[S],
-    len: usize,
-) {
+fn axpy6_strided<S: Scalar>(dst: &mut [S], cols: &[S], col_stride: usize, xk: &[S], len: usize) {
     debug_assert_eq!(dst.len(), len);
     debug_assert_eq!(xk.len(), 6);
     debug_assert!(cols.len() >= 5 * col_stride + len);
@@ -646,7 +634,10 @@ fn axpy6_strided<S: Scalar>(
     }
     for (j, &xc) in xk.iter().enumerate() {
         if xc != S::zero() {
-            for (tr, &v) in dst.iter_mut().zip(&cols[j * col_stride..j * col_stride + len]) {
+            for (tr, &v) in dst
+                .iter_mut()
+                .zip(&cols[j * col_stride..j * col_stride + len])
+            {
                 *tr += v * xc;
             }
         }
@@ -667,7 +658,14 @@ unsafe fn axpy6_strided_avx2_f32(
         _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm_fmadd_ps,
         _mm_loadu_ps, _mm_set1_ps, _mm_storeu_ps,
     };
-    let xs: [f32; 6] = [*xk, *xk.add(1), *xk.add(2), *xk.add(3), *xk.add(4), *xk.add(5)];
+    let xs: [f32; 6] = [
+        *xk,
+        *xk.add(1),
+        *xk.add(2),
+        *xk.add(3),
+        *xk.add(4),
+        *xk.add(5),
+    ];
     if xs == [0.0; 6] {
         return;
     }
@@ -718,9 +716,7 @@ unsafe fn eval_arena_chunk_neon_f32(
     c_base: usize,
     out_chunk: &mut [f32],
 ) {
-    use std::arch::aarch64::{
-        vaddq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32,
-    };
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
     let mut t_stack = [0.0f32; 64];
     let mut t_heap: Vec<f32> = Vec::new();
     for &mb in meta {
@@ -941,10 +937,15 @@ unsafe fn eval_arena_chunk_avx2_f32(
                     i += 8;
                 }
                 let has_tail4 = i + 4 <= m;
-                let vt4 = if has_tail4 { Some(_mm_loadu_ps(tp_ro.add(i))) } else { None };
+                let vt4 = if has_tail4 {
+                    Some(_mm_loadu_ps(tp_ro.add(i)))
+                } else {
+                    None
+                };
                 let tail_start = if has_tail4 { i + 4 } else { i };
                 for (j, a) in acc.iter().enumerate() {
-                    let mut s4 = _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
+                    let mut s4 =
+                        _mm_add_ps(_mm256_castps256_ps128(*a), _mm256_extractf128_ps(*a, 1));
                     if let Some(v4) = vt4 {
                         s4 = _mm_fmadd_ps(_mm_loadu_ps(c.add(j * m + i)), v4, s4);
                     }
@@ -1600,7 +1601,8 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
                 // SAFETY: TypeId guarantees `S == f32`, and slice lengths match arena metadata.
                 unsafe {
-                    let q2_f32 = std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
+                    let q2_f32 =
+                        std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
                     let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
                     let out_f32 = std::slice::from_raw_parts_mut(
                         out_chunk.as_mut_ptr().cast::<f32>(),
@@ -1625,7 +1627,8 @@ impl<'a, S: Scalar, C: GbaCamera<S>> Solver<'a, S, C> {
             {
                 // SAFETY: TypeId guarantees `S == f32`, and runtime detection confirmed AVX2+FMA.
                 unsafe {
-                    let q2_f32 = std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
+                    let q2_f32 =
+                        std::slice::from_raw_parts(q2_vals.as_ptr().cast::<f32>(), q2_vals.len());
                     let x_f32 = std::slice::from_raw_parts(x.as_ptr().cast::<f32>(), x.len());
                     let out_f32 = std::slice::from_raw_parts_mut(
                         out_chunk.as_mut_ptr().cast::<f32>(),

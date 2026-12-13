@@ -24,7 +24,7 @@ use super::{
 use crate::duration_ns;
 use crate::frontend::parallel::WorkPool;
 use crate::imu::ImuLinData;
-use crate::lie::{eigen_maxi};
+use crate::lie::eigen_maxi;
 use crate::linearize::{
     DenseSystem, ImuInput, LinearizationAbsQR, LinearizationInputs, LinearizationOptions,
 };
@@ -409,8 +409,7 @@ impl<S: Scalar> SqrtKeypointVio<S> {
 
                     let stationary_v2: S =
                         S::from_literal(STATIONARY_SPEED_M_S * STATIONARY_SPEED_M_S);
-                    let stationary_d2: S =
-                        S::from_literal(STATIONARY_SPAN_M * STATIONARY_SPAN_M);
+                    let stationary_d2: S = S::from_literal(STATIONARY_SPAN_M * STATIONARY_SPAN_M);
                     let stationary: bool = ba.frame_poses.len() >= 2
                         && ba.frame_states.values().next_back().is_some_and(|latest| {
                             let anchor = latest.state().t_w_i.translation;

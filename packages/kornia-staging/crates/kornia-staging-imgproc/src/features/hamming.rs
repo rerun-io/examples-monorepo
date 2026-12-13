@@ -156,9 +156,8 @@ unsafe fn scan_two_rows_neon(
     b_nearest: &mut [Nearest],
 ) -> (Nearest, Nearest) {
     use std::arch::aarch64::{
-        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64,
-        vld1q_u8, vmovn_u32, vorrq_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16,
-        vst1q_u32,
+        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64, vld1q_u8,
+        vmovn_u32, vorrq_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16, vst1q_u32,
     };
     let qa_ptr = q_a.0.as_ptr().cast::<u8>();
     let qb_ptr = q_b.0.as_ptr().cast::<u8>();
@@ -193,8 +192,14 @@ unsafe fn scan_two_rows_neon(
         let sb2 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b20)), vcntq_u8(veorq_u8(qb1, b21)));
         let sa3 = vaddq_u8(vcntq_u8(veorq_u8(qa0, b30)), vcntq_u8(veorq_u8(qa1, b31)));
         let sb3 = vaddq_u8(vcntq_u8(veorq_u8(qb0, b30)), vcntq_u8(veorq_u8(qb1, b31)));
-        let da4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(sa0, sa1), vpaddq_u8(sa2, sa3))));
-        let db4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(vpaddq_u8(sb0, sb1), vpaddq_u8(sb2, sb3))));
+        let da4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(
+            vpaddq_u8(sa0, sa1),
+            vpaddq_u8(sa2, sa3),
+        )));
+        let db4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(
+            vpaddq_u8(sb0, sb1),
+            vpaddq_u8(sb2, sb3),
+        )));
         let ma = vcleq_u32(da4, vlimit);
         let mb = vcleq_u32(db4, vlimit);
         if vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(vorrq_u32(ma, mb))), 0) != 0 {
@@ -250,8 +255,8 @@ unsafe fn scan_row_neon(
     b_nearest: &mut [Nearest],
 ) -> Nearest {
     use std::arch::aarch64::{
-        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64,
-        vld1q_u8, vmovn_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16, vst1q_u32,
+        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64, vld1q_u8,
+        vmovn_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16, vst1q_u32,
     };
     let q_ptr = query.0.as_ptr().cast::<u8>();
     let q0 = vld1q_u8(q_ptr);
@@ -375,7 +380,8 @@ pub fn match_mutual(
         let mut i = 0usize;
         while i + 2 <= a.len() {
             // SAFETY: NEON is mandatory on aarch64 and `i + 1 < a.len()`.
-            let (na, nb) = unsafe { scan_two_rows_neon(i, &a[i], &a[i + 1], b, limit, &mut b_nearest) };
+            let (na, nb) =
+                unsafe { scan_two_rows_neon(i, &a[i], &a[i + 1], b, limit, &mut b_nearest) };
             a_nearest.push(na);
             a_nearest.push(nb);
             i += 2;

@@ -126,7 +126,12 @@ pub struct FrameToFrameOpticalFlow<
     /// Precomputed grid-cell overlap rays `(mask_rect, unprojected_xyz)` per camera (empty for cam 0),
     /// plus `(t_c0_ci, last_depth_bits, cached_rects)` so `append_cam0_overlap_masks` never repeats
     /// iterative Brown8 unprojection across frames and reuses masks when `depth_guess` is unchanged.
-    overlap_rays: Vec<Vec<(kornia_staging_imgproc::features::MaskRect, nalgebra::Vector3<f32>)>>,
+    overlap_rays: Vec<
+        Vec<(
+            kornia_staging_imgproc::features::MaskRect,
+            nalgebra::Vector3<f32>,
+        )>,
+    >,
     overlap_t_c0_ci: Vec<Se3<f32>>,
     overlap_mask_cache: Vec<(Option<u32>, Vec<kornia_staging_imgproc::features::MaskRect>)>,
     /// Per camera, the pixels where a tracked keypoint is dropped; `None`
@@ -423,7 +428,10 @@ impl<
         // Precompute grid-cell center unprojected unit rays once per side camera so
         // `append_cam0_overlap_masks` avoids 324 iterative Brown8 Newton solves every frame.
         let mut overlap_rays: Vec<
-            Vec<(kornia_staging_imgproc::features::MaskRect, nalgebra::Vector3<f32>)>,
+            Vec<(
+                kornia_staging_imgproc::features::MaskRect,
+                nalgebra::Vector3<f32>,
+            )>,
         > = vec![Vec::new(); num_cams];
         let mut overlap_t_c0_ci: Vec<Se3<f32>> = vec![Se3::identity(); num_cams];
         let mut overlap_mask_cache: Vec<(
@@ -434,12 +442,20 @@ impl<
             let half = cell / 2;
             for camera in 1..num_cams {
                 // Match `append_cam0_overlap_masks`'s exact `(t_ci_c0).inverse()` arithmetic.
-                overlap_t_c0_ci[camera] = (calib.t_i_c[camera].inverse() * calib.t_i_c[0]).inverse();
+                overlap_t_c0_ci[camera] =
+                    (calib.t_i_c[camera].inverse() * calib.t_i_c[0]).inverse();
                 let mut rays = Vec::with_capacity(occupancy_grid.rows * occupancy_grid.columns);
-                for y in (occupancy_grid.y_start + half..=occupancy_grid.y_stop + half).step_by(cell) {
-                    for x in (occupancy_grid.x_start + half..=occupancy_grid.x_stop + half).step_by(cell) {
+                for y in
+                    (occupancy_grid.y_start + half..=occupancy_grid.y_stop + half).step_by(cell)
+                {
+                    for x in
+                        (occupancy_grid.x_start + half..=occupancy_grid.x_stop + half).step_by(cell)
+                    {
                         let mut xyzw = nalgebra::Vector4::zeros();
-                        if cameras[camera].model.unproject(&nalgebra::Vector2::new(x as f32, y as f32), &mut xyzw) {
+                        if cameras[camera]
+                            .model
+                            .unproject(&nalgebra::Vector2::new(x as f32, y as f32), &mut xyzw)
+                        {
                             rays.push((
                                 kornia_staging_imgproc::features::MaskRect {
                                     x: (x - half) as f32,

@@ -1,12 +1,12 @@
 //! Initialize landmarks from unconnected observations in the window.
 
-use kornia_staging_algebra::Scalar;
 use super::{EstimatorError, FlowObservations, SqrtKeypointVio, cast_pixel};
 use crate::camera::SlamCamera;
-use kornia_staging_3d::pose::triangulate_bearing as triangulate;
 use crate::landmark::{Landmark, StereographicParam};
-use crate::lie::{Se3};
+use crate::lie::Se3;
 use crate::types::{KeypointId, LandmarkId, TimeCamId};
+use kornia_staging_3d::pose::triangulate_bearing as triangulate;
+use kornia_staging_algebra::Scalar;
 use nalgebra::{Vector2, Vector3, Vector4};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,8 +88,10 @@ impl<S: Scalar> SqrtKeypointVio<S> {
                 (other, rel)
             })
             .collect();
-        let mut kp_obs: Vec<(TimeCamId, usize, Vector2<S>)> = Vec::with_capacity(flow_frames.len() * num_cams);
-        let mut t_0_1_cache: Vec<Option<(Se3<S>, bool)>> = Vec::with_capacity(flow_frames.len() * num_cams);
+        let mut kp_obs: Vec<(TimeCamId, usize, Vector2<S>)> =
+            Vec::with_capacity(flow_frames.len() * num_cams);
+        let mut t_0_1_cache: Vec<Option<(Se3<S>, bool)>> =
+            Vec::with_capacity(flow_frames.len() * num_cams);
 
         for (cam_id, ids) in unconnected_obs.iter().enumerate() {
             let tcidl: TimeCamId = TimeCamId::new(frame.t_ns, cam_id);

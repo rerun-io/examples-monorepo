@@ -269,7 +269,10 @@ impl<S: Scalar> LinearizationAbsQR<S> {
                     }
                     target_list.push((tcid_t, obs_list));
                 }
-                error_hosts.push(ErrorHost { tcid_h, targets: target_list });
+                error_hosts.push(ErrorHost {
+                    tcid_h,
+                    targets: target_list,
+                });
             }
         }
 
@@ -378,9 +381,8 @@ impl<S: Scalar> LinearizationAbsQR<S> {
 
             // When both endpoints have frozen linearization points and no dynamic fixed-frame
             // override is active, `d_rel_d_h`/`d_rel_d_t` are invariant across LM iterations.
-            let both_frozen = state_h.is_linearized()
-                && state_t.is_linearized()
-                && inputs.fixed_frames.is_none();
+            let both_frozen =
+                state_h.is_linearized() && state_t.is_linearized() && inputs.fixed_frames.is_none();
             if both_frozen && self.rel_pose_jac_cached[i] {
                 rpl.t_t_h = kornia_staging_slam::factors::compute_rel_pose(
                     state_h.pose(),

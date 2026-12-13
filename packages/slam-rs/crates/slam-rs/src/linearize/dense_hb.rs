@@ -300,7 +300,9 @@ mod tests {
         );
 
         let mut partial = DenseSystem::default();
-        let (actual_h, actual_b) = partial.reduce(n, std::slice::from_ref(&block), None).unwrap();
+        let (actual_h, actual_b) = partial
+            .reduce(n, std::slice::from_ref(&block), None)
+            .unwrap();
         for (actual, expected) in actual_h
             .iter()
             .chain(actual_b.iter())

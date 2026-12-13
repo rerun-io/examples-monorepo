@@ -6,7 +6,7 @@ use kornia_staging_sensors::imu::{ImuResidualJacobians, IntegratedImuMeasurement
 use nalgebra::SMatrix;
 type Matrix9<S> = SMatrix<S, 9, 9>;
 type Matrix15x30<S> = SMatrix<S, 15, 30>;
-use crate::lie::{c};
+use crate::lie::c;
 use crate::types::{POSE_VEL_BIAS_SIZE, POSE_VEL_SIZE, PoseVelBiasStateWithLin, Vector9, Vector15};
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
 

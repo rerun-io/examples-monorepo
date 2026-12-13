@@ -7,11 +7,17 @@ use kornia_staging_imgproc::features::{
 
 /// Frame scheduling and image ownership remain in the application.
 pub trait FrameCornerScan: CornerScan<Error: Into<FrontendError>> {
-    fn fork_frame(&self) -> Option<Box<Self>> where Self: Sized { None }
+    fn fork_frame(&self) -> Option<Box<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn scan_frame(&mut self, camera: usize, image: FrameImage<'_>) -> Result<(), FrontendError> {
         image
             .with_dense(|image| self.scan(camera, image))
-            .map_err(FrontendError::Image)?.map_err(Into::into)
+            .map_err(FrontendError::Image)?
+            .map_err(Into::into)
     }
     fn select_frame(
         &mut self,
@@ -23,7 +29,8 @@ pub trait FrameCornerScan: CornerScan<Error: Into<FrontendError>> {
     ) -> Result<SelectionStatus, FrontendError> {
         image
             .with_dense(|image| self.select_cells(camera, image, select, eligibility, out))
-            .map_err(FrontendError::Image)?.map_err(Into::into)
+            .map_err(FrontendError::Image)?
+            .map_err(Into::into)
     }
     fn submit_cells(
         &mut self,
@@ -38,7 +45,9 @@ pub trait FrameCornerScan: CornerScan<Error: Into<FrontendError>> {
 }
 
 impl FrameCornerScan for kornia_staging_imgproc::features::CpuCornerScan {
-    fn fork_frame(&self) -> Option<Box<Self>> { Some(Box::new(self.fresh())) }
+    fn fork_frame(&self) -> Option<Box<Self>> {
+        Some(Box::new(self.fresh()))
+    }
     fn select_frame(
         &mut self,
         camera: usize,

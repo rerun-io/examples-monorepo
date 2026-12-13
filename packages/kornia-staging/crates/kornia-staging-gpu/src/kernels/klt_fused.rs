@@ -626,9 +626,29 @@ fn fused_kernel(
                         if in_bounds(x, y, PATCH_BORDER, sw, sh) {
                             let mut val_grad = Array::<f32>::new(3usize);
                             if pass == 0usize {
-                                gradient_pair(prev_a, prev_b, sb, sw, sp, x, y, &mut val_grad, packed_level0);
+                                gradient_pair(
+                                    prev_a,
+                                    prev_b,
+                                    sb,
+                                    sw,
+                                    sp,
+                                    x,
+                                    y,
+                                    &mut val_grad,
+                                    packed_level0,
+                                );
                             } else {
-                                gradient_pair(next_a, next_b, sb, sw, sp, x, y, &mut val_grad, packed_level0);
+                                gradient_pair(
+                                    next_a,
+                                    next_b,
+                                    sb,
+                                    sw,
+                                    sp,
+                                    x,
+                                    y,
+                                    &mut val_grad,
+                                    packed_level0,
+                                );
                             }
                             let v = val_grad[0usize];
                             let gx = val_grad[1usize];
@@ -684,7 +704,9 @@ fn fused_kernel(
                 let h20 = reduce_16(h20_l, plane_is_16);
                 let h21 = reduce_16(h21_l, plane_is_16);
                 let h22 = reduce_16(h22_l, plane_is_16);
-                precondition(h00, h10, h11, h20, h21, h22, &mut j0, &mut j1, &mut j2, slots);
+                precondition(
+                    h00, h10, h11, h20, h21, h22, &mut j0, &mut j1, &mut j2, slots,
+                );
                 let mut bad_l = 0.0f32;
                 #[unroll]
                 for slot in 0..slots {
@@ -697,7 +719,8 @@ fn fused_kernel(
                         bad_l += 1.0f32;
                     }
                 }
-                alive = sum > points * f32::new(f32::EPSILON) && reduce_16(bad_l, plane_is_16) == 0.0f32;
+                alive = sum > points * f32::new(f32::EPSILON)
+                    && reduce_16(bad_l, plane_is_16) == 0.0f32;
                 for _iteration in 0..iterations {
                     if alive {
                         let mut sampled = Array::<f32>::new(slots);

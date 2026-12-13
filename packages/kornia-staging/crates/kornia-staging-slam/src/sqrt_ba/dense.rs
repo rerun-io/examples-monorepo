@@ -98,7 +98,9 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
                 let src_base = self.storage.as_ptr().cast::<f32>().add(3);
                 let dst_base = rows.as_mut_ptr().cast::<f32>();
                 let res_col = self.qr.compact_residual_column();
-                fill_compact_f32_transpose(src_base, dst_base, nrows, live, col_stride, stride, res_col)
+                fill_compact_f32_transpose(
+                    src_base, dst_base, nrows, live, col_stride, stride, res_col,
+                )
             };
             return ok.then_some(stride);
         }
@@ -238,9 +240,7 @@ impl<'a, S: Scalar> DenseBlock<'a, S> {
             }
         }
         // The residual column, the other factor of `b`.
-        (0..rows).all(|r| {
-            self.storage[3 + r + self.qr.residual_column() * stride].is_finite()
-        })
+        (0..rows).all(|r| self.storage[3 + r + self.qr.residual_column() * stride].is_finite())
     }
 
     /// Add every pose column, preserving non-finite propagation.
@@ -344,12 +344,7 @@ fn accumulate_chunk_body<S: Scalar>(
                 columns[slot + 2],
                 columns[slot + 3],
             ];
-            let bases4 = [
-                cols4[0] * n,
-                cols4[1] * n,
-                cols4[2] * n,
-                cols4[3] * n,
-            ];
+            let bases4 = [cols4[0] * n, cols4[1] * n, cols4[2] * n, cols4[3] * n];
             for lo in ((slot / LANES * LANES)..stride).step_by(LANES) {
                 let partials = contract4(rows, stride, slot, lo);
                 let end = (live + 1 - lo).min(LANES);
@@ -460,8 +455,14 @@ unsafe fn fill_compact_f32_transpose(
                 let dp = dst_base.add(r * stride + slot);
                 vst1q_f32(dp, vreinterpretq_f32_f64(vzip1q_f64(t0, t2)));
                 vst1q_f32(dp.add(stride), vreinterpretq_f32_f64(vzip1q_f64(t1, t3)));
-                vst1q_f32(dp.add(2 * stride), vreinterpretq_f32_f64(vzip2q_f64(t0, t2)));
-                vst1q_f32(dp.add(3 * stride), vreinterpretq_f32_f64(vzip2q_f64(t1, t3)));
+                vst1q_f32(
+                    dp.add(2 * stride),
+                    vreinterpretq_f32_f64(vzip2q_f64(t0, t2)),
+                );
+                vst1q_f32(
+                    dp.add(3 * stride),
+                    vreinterpretq_f32_f64(vzip2q_f64(t1, t3)),
+                );
                 r += 4;
             }
             while r < nrows {
@@ -545,10 +546,22 @@ unsafe fn fill_compact_f32_transpose(
                 let v1 = _mm_loadu_ps(c1.add(r));
                 let v2 = _mm_loadu_ps(c2.add(r));
                 let v3 = _mm_loadu_ps(c3.add(r));
-                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v0), exp), exp));
-                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v1), exp), exp));
-                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v2), exp), exp));
-                nf_acc = _mm_or_si128(nf_acc, _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v3), exp), exp));
+                nf_acc = _mm_or_si128(
+                    nf_acc,
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v0), exp), exp),
+                );
+                nf_acc = _mm_or_si128(
+                    nf_acc,
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v1), exp), exp),
+                );
+                nf_acc = _mm_or_si128(
+                    nf_acc,
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v2), exp), exp),
+                );
+                nf_acc = _mm_or_si128(
+                    nf_acc,
+                    _mm_cmpeq_epi32(_mm_and_si128(_mm_castps_si128(v3), exp), exp),
+                );
                 let t0 = _mm_unpacklo_ps(v0, v1);
                 let t1 = _mm_unpackhi_ps(v0, v1);
                 let t2 = _mm_unpacklo_ps(v2, v3);
@@ -667,7 +680,10 @@ unsafe fn accumulate_pose6_neon_f32(
             d2[1] = vaddq_f32(d2[1], vmulq_f32(vi1_q, vzip2q_f32(vi0, vi0)));
             d2[2] = vaddq_f32(d2[2], vmulq_f32(vi1_q, vzip1q_f32(vi1_q, vi1_q)));
         }
-        vst1q_f32(b_ptr.add(base_i), vaddq_f32(vld1q_f32(b_ptr.add(base_i)), b4));
+        vst1q_f32(
+            b_ptr.add(base_i),
+            vaddq_f32(vld1q_f32(b_ptr.add(base_i)), b4),
+        );
         vst1_f32(
             b_ptr.add(base_i + 4),
             vadd_f32(vld1_f32(b_ptr.add(base_i + 4)), b2),
@@ -855,8 +871,8 @@ unsafe fn accumulate_pose6_avx2_f32(
     b: &mut [f32],
 ) {
     use std::arch::x86_64::{
-        _mm256_broadcast_ss, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_add_ps, _mm256_mul_ps,
-        _mm256_loadu_ps, _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
+        _mm256_add_ps, _mm256_broadcast_ss, _mm256_castps256_ps128, _mm256_extractf128_ps,
+        _mm256_loadu_ps, _mm256_mul_ps, _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
         _mm_movehdup_ps, _mm_storeu_ps,
     };
     let live = columns.len();
@@ -873,16 +889,37 @@ unsafe fn accumulate_pose6_avx2_f32(
             let rp = row.as_ptr();
             let vi = _mm256_loadu_ps(rp.add(off_i));
             ab = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(live)), vi), ab);
-            diag[0] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vi), diag[0]);
-            diag[1] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vi), diag[1]);
-            diag[2] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vi), diag[2]);
-            diag[3] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vi), diag[3]);
-            diag[4] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vi), diag[4]);
-            diag[5] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vi), diag[5]);
+            diag[0] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vi),
+                diag[0],
+            );
+            diag[1] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vi),
+                diag[1],
+            );
+            diag[2] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vi),
+                diag[2],
+            );
+            diag[3] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vi),
+                diag[3],
+            );
+            diag[4] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vi),
+                diag[4],
+            );
+            diag[5] = _mm256_add_ps(
+                _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vi),
+                diag[5],
+            );
         }
         let b_lo = _mm256_castps256_ps128(ab);
         let b_hi = _mm256_extractf128_ps(ab, 1);
-        _mm_storeu_ps(b_ptr.add(base_i), _mm_add_ps(_mm_loadu_ps(b_ptr.add(base_i)), b_lo));
+        _mm_storeu_ps(
+            b_ptr.add(base_i),
+            _mm_add_ps(_mm_loadu_ps(b_ptr.add(base_i)), b_lo),
+        );
         *b_ptr.add(base_i + 4) += _mm_cvtss_f32(b_hi);
         *b_ptr.add(base_i + 5) += _mm_cvtss_f32(_mm_movehdup_ps(b_hi));
         let mut tmp = [0.0f32; 8];
@@ -939,12 +976,30 @@ unsafe fn accumulate_pose6_avx2_f32(
             for row in rows.chunks_exact(stride) {
                 let rp = row.as_ptr();
                 let vj = _mm256_loadu_ps(rp.add(off_j));
-                acc[0] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vj), acc[0]);
-                acc[1] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vj), acc[1]);
-                acc[2] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vj), acc[2]);
-                acc[3] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vj), acc[3]);
-                acc[4] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vj), acc[4]);
-                acc[5] = _mm256_add_ps(_mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vj), acc[5]);
+                acc[0] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vj),
+                    acc[0],
+                );
+                acc[1] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vj),
+                    acc[1],
+                );
+                acc[2] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vj),
+                    acc[2],
+                );
+                acc[3] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vj),
+                    acc[3],
+                );
+                acc[4] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vj),
+                    acc[4],
+                );
+                acc[5] = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vj),
+                    acc[5],
+                );
             }
             for (k, &ak) in acc.iter().enumerate() {
                 let hp = h_ptr.add((base_i + k) * n + base_j);
@@ -969,7 +1024,10 @@ unsafe fn accumulate_chunk_avx2_f32(
     h: &mut [f32],
     b: &mut [f32],
 ) -> bool {
-    use std::arch::x86_64::{_mm256_add_ps, _mm256_mul_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps};
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
     for block in chunk {
         let columns = block.qr.active_columns();
         let Some(stride) = block.fill_rows_checked(columns, rows) else {
@@ -991,10 +1049,22 @@ unsafe fn accumulate_chunk_avx2_f32(
                     let mut a3 = _mm256_setzero_ps();
                     for row in rows.chunks_exact(stride) {
                         let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                        a0 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v), a0);
-                        a1 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v), a1);
-                        a2 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v), a2);
-                        a3 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v), a3);
+                        a0 = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v),
+                            a0,
+                        );
+                        a1 = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v),
+                            a1,
+                        );
+                        a2 = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v),
+                            a2,
+                        );
+                        a3 = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v),
+                            a3,
+                        );
                     }
                     let mut out = [[0.0f32; LANES]; 4];
                     _mm256_storeu_ps(out[0].as_mut_ptr(), a0);
@@ -1007,7 +1077,10 @@ unsafe fn accumulate_chunk_avx2_f32(
                     let mut a0 = _mm256_setzero_ps();
                     for row in rows.chunks_exact(stride) {
                         let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                        a0 = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v), a0);
+                        a0 = _mm256_add_ps(
+                            _mm256_mul_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v),
+                            a0,
+                        );
                     }
                     let mut out = [0.0f32; LANES];
                     _mm256_storeu_ps(out.as_mut_ptr(), a0);
@@ -1019,7 +1092,11 @@ unsafe fn accumulate_chunk_avx2_f32(
     true
 }
 
-fn accumulate_chunk<S: Scalar>(chunk: &[DenseBlock<'_, S>], n: usize, scratch: &mut ChunkScratch<S>) {
+fn accumulate_chunk<S: Scalar>(
+    chunk: &[DenseBlock<'_, S>],
+    n: usize,
+    scratch: &mut ChunkScratch<S>,
+) {
     scratch.h.clear();
     scratch.h.resize(n * n, S::zero());
     scratch.b.clear();
@@ -1134,7 +1211,8 @@ impl<S: Scalar> DenseHbWorkspace<S> {
         let chunk_size = blocks.len().div_ceil(n_chunks);
         let actual_chunks = blocks.len().div_ceil(chunk_size);
         if self.chunks.len() < actual_chunks {
-            self.chunks.resize_with(actual_chunks, ChunkScratch::default);
+            self.chunks
+                .resize_with(actual_chunks, ChunkScratch::default);
         }
         let active_chunks = &mut self.chunks[..actual_chunks];
         if let Some(tp) = pool.filter(|tp| tp.current_num_threads() > 1) {
@@ -1294,7 +1372,7 @@ fn contract_rows_k<const K: usize, S: Scalar>(
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
         // SAFETY: TypeId guarantees S == f32; chunks_exact(stride), slot + K <= stride, and lo + 8 <= stride hold.
         unsafe {
-            use std::arch::aarch64::{vdupq_n_f32, vaddq_f32, vmulq_f32, vld1q_f32, vst1q_f32};
+            use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32};
             let rows_f32 = std::slice::from_raw_parts(rows.as_ptr().cast::<f32>(), rows.len());
             let mut acc = [[vdupq_n_f32(0.0); 2]; K];
             for row in rows_f32.chunks_exact(stride) {
@@ -1411,7 +1489,11 @@ mod tests {
         let mut qrs = Vec::new();
         let mut datas = Vec::new();
         for idx in 0..48usize {
-            let active: Vec<usize> = (0..12).map(|k| (idx * 3 + k) % 30).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            let active: Vec<usize> = (0..12)
+                .map(|k| (idx * 3 + k) % 30)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
             let qr = LandmarkQr::<f32>::new(3 + (idx % 3), width, active.clone()).unwrap();
             let mut data = vec![0.0f32; qr.rows() * qr.columns()];
             for r in 3..qr.rows() {

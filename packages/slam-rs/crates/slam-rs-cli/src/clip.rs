@@ -143,7 +143,10 @@ impl PixelSource {
                         .then(|| bufs[f % 2].as_slice())
                         .ok_or_else(|| format!("stream buffer missed frameset {f}"))
                 };
-                Ok((slot(frame)?, need_next.then(|| slot(frame + 1)).transpose()?))
+                Ok((
+                    slot(frame)?,
+                    need_next.then(|| slot(frame + 1)).transpose()?,
+                ))
             }
         }
     }

@@ -193,7 +193,11 @@ impl CpuCornerScan {
         }
     }
 
-    fn ensure_gray(&mut self, width: usize, height: usize) -> Result<&mut Image<u8, 1>, CenteredCellError> {
+    fn ensure_gray(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<&mut Image<u8, 1>, CenteredCellError> {
         self.width = width;
         self.height = height;
         let fits: bool = self

@@ -75,7 +75,10 @@ fn a_rig_wider_than_the_full_resolution_limit_tracks_at_half_resolution() {
     );
     let full: Vec<u8> = vec![0; 3840 * 3840];
     let views = [image(&full, 3840, 3840), image(&full, 3840, 3840)];
-    assert_eq!(vio.track(1_000, &views).unwrap().status, VioStatus::NeedMoreImu);
+    assert_eq!(
+        vio.track(1_000, &views).unwrap().status,
+        VioStatus::NeedMoreImu
+    );
     let half: Vec<u8> = vec![0; 1920 * 1920];
     let views = [image(&half, 1920, 1920), image(&half, 1920, 1920)];
     assert!(vio.track(2_000, &views).is_err());
@@ -419,8 +422,8 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
                     .map(|pixel| {
                         let x = (pixel % 640 + frame + camera * 2) as u32;
                         let y = (pixel / 640) as u32;
-                        let value = (x / 3).wrapping_mul(374_761_393)
-                            ^ (y / 3).wrapping_mul(668_265_263);
+                        let value =
+                            (x / 3).wrapping_mul(374_761_393) ^ (y / 3).wrapping_mul(668_265_263);
                         (value.wrapping_mul(1_274_126_177) >> 24) as u8
                     })
                     .collect()
@@ -437,7 +440,10 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
             .collect();
         vio.track((frame as i64 + 1) * 50_000_000, &views).unwrap();
         let flow = vio.frontend_timings().flow;
-        assert!(frame > 0 || !flow.gpu_one_wait, "the first frameset has no temporal pass");
+        assert!(
+            frame > 0 || !flow.gpu_one_wait,
+            "the first frameset has no temporal pass"
+        );
         one_wait += usize::from(flow.gpu_one_wait);
     }
     one_wait
@@ -448,7 +454,10 @@ fn kb4_rig_one_wait_framesets(any_model: bool) -> usize {
 #[test]
 #[ignore = "requires a GPU; run explicitly on the RTX validation host"]
 fn gpu_kb4_rig_takes_one_wait() {
-    assert!(kb4_rig_one_wait_framesets(true) > 0, "KB4 one-wait never ran");
+    assert!(
+        kb4_rig_one_wait_framesets(true) > 0,
+        "KB4 one-wait never ran"
+    );
 }
 
 /// With `optical_flow_gpu_one_wait_any_model` explicitly disabled, a RoboCap
@@ -457,7 +466,11 @@ fn gpu_kb4_rig_takes_one_wait() {
 #[test]
 #[ignore = "requires a GPU; run explicitly on the RTX validation host"]
 fn gpu_kb4_rig_skips_one_wait_when_disabled() {
-    assert_eq!(kb4_rig_one_wait_framesets(false), 0, "KB4 took one-wait when disabled");
+    assert_eq!(
+        kb4_rig_one_wait_framesets(false),
+        0,
+        "KB4 took one-wait when disabled"
+    );
 }
 
 #[cfg(feature = "backend")]
