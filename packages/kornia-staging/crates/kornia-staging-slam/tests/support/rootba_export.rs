@@ -11,11 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use kornia_staging_3d::camera::{formats::BasaltCamera, CameraModelKind};
-use kornia_staging_algebra::{
-    lie::{RigidTransform, Rotation3},
-    Scalar,
-};
+use kornia_staging_3d::camera::CameraModelKind;
+use kornia_staging_algebra::Scalar;
+
+use kornia_staging_3d::camera::formats::BasaltCamera;
+use kornia_staging_algebra::lie::{RigidTransform, Rotation3};
 use kornia_staging_slam::sqrt_ba::{
     GbaCamera, GbaLandmark, GbaObservation, GbaProblem, GbaRigCamera, RelPoseConstraint,
 };
