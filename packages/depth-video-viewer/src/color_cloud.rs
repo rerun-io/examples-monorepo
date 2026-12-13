@@ -138,21 +138,20 @@ impl ColorDepthCloudDrawData {
                 });
             create_and_fill_uniform_buffer_batch(ctx, "color_depth_cloud_ubos".into(), iter)
         };
-        let (outline_ubos, opaque_ubos) = (make_ubos(outline_boost), make_ubos(0.0));
         let mut instances = Vec::with_capacity(clouds.len());
         for (((entry, &sample_type), ubo_outline), ubo_opaque) in clouds
             .iter()
             .zip(&sample_types)
-            .zip(outline_ubos)
-            .zip(opaque_ubos)
+            .zip(make_ubos(outline_boost))
+            .zip(make_ubos(0.0))
         {
-            let ColorDepthCloud {
-                cloud,
-                color_texture,
-            } = entry;
-            let mut tf = ctx.texture_manager_2d.zeroed_texture_float().handle;
-            let mut ts = ctx.texture_manager_2d.zeroed_texture_sint().handle;
-            let mut tu = ctx.texture_manager_2d.zeroed_texture_uint().handle;
+            let (cloud, color_texture) = (&entry.cloud, &entry.color_texture);
+            let tm = &ctx.texture_manager_2d;
+            let (mut tf, mut ts, mut tu) = (
+                tm.zeroed_texture_float().handle,
+                tm.zeroed_texture_sint().handle,
+                tm.zeroed_texture_uint().handle,
+            );
             match sample_type {
                 SAMPLE_TYPE_FLOAT => tf = cloud.depth_texture.handle,
                 SAMPLE_TYPE_SINT => ts = cloud.depth_texture.handle,

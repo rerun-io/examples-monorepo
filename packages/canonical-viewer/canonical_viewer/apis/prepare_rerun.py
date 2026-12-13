@@ -1,10 +1,4 @@
-"""Prepare the patched source trees that the canonical viewer's Cargo workspace builds against.
-
-The workspace's ``[patch."https://github.com/rerun-io/rerun"]`` points at ``target/patch/rerun-<tag>/``: the tag's
-source with every patch in ``RERUN_PATCHES`` applied, in order. Its ``[patch.crates-io]`` points at
-``target/patch/<crate>-<version>/`` for each crate in ``PATCHED_CRATES``: the verified crates.io archive with its patch.
-A tree is rebuilt only when its source or a patch changes (a fingerprint file records both).
-"""
+"""Prepare patched Rerun and crates.io trees under ``target/patch/`` for canonical-viewer's Cargo workspace."""
 
 from __future__ import annotations
 
@@ -22,89 +16,55 @@ from pathlib import Path
 
 from canonical_viewer import PACKAGE_DIR
 
-RERUN_URL: str = "https://github.com/rerun-io/rerun"
+RERUN_URL, RERUN_COMMIT = "https://github.com/rerun-io/rerun", "cbc4c16f4af28891557a228e0148ec82b38386c0"
 RERUN_TAG: str = "0.46.1"
-RERUN_COMMIT: str = "cbc4c16f4af28891557a228e0148ec82b38386c0"
-"""The tag's commit, checked after a fetch."""
 RERUN_PATCHES: tuple[str, ...] = (
     "patches/re_viewer-0.46.1-extension-hooks.patch",
-    # Embedded shaders resolve when a compiler cache (kache) remaps re_renderer's root to /proc/self/cwd: Rerun's
-    # crate_relative_path finds the crate by its directory name, which that remap removes from file!().
-    "patches/re_renderer-0.46.1-remapped-shader-path.patch",
-    # iPadOS and iOS WebKit on WebGPU again (Rerun sends every WebKit browser to WebGL; gsplat's kernels need WebGPU).
-    "patches/re_renderer-0.46.1-webkit-webgpu.patch",
-    # A stalled live-proxy reader no longer blocks the logger and every other viewer (from ai-demos
-    # .github/rerun-source-build/, main acaa65f).
-    "patches/rerun-0.46.1-proxy-slow-reader.patch",
-    # Catalog index memory, upstream proposals (README "Rerun patches"); each applies on top of the ones before it:
-    # the time index keeps a time's single chunk id inline instead of in a 192 B B-tree node,
-    "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",
-    # the parsed footer manifest owns compact copies of its columns and the raw one stays LZ4-compressed,
-    "patches/rerun-0.46.1-footer-manifest-compact.patch",
-    # and files with equal schemas share the schemas' Arrow fields.
-    "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",
-    # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
-    "patches/rerun-0.46.1-headless-render-every-step.patch",
-    # Extension visualizers attach stock pickable rects (2D hover readout, click selection, bounds); depth-video uses it.
-    "patches/re_view_spatial-0.46.1-pickable-rect-exports.patch",
+    "patches/re_renderer-0.46.1-remapped-shader-path.patch",  # kache remaps crate root to /proc/self/cwd
+    "patches/re_renderer-0.46.1-webkit-webgpu.patch",  # iPadOS/iOS WebKit WebGPU for gsplat compute kernels
+    "patches/rerun-0.46.1-proxy-slow-reader.patch",  # stalled live-proxy reader skips oldest messages instead of blocking
+    "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",  # catalog index memory: inline single chunk id
+    "patches/rerun-0.46.1-footer-manifest-compact.patch",  # catalog index memory: compact footer manifest
+    "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",  # catalog index memory: share equal schema Arrow fields
+    "patches/rerun-0.46.1-headless-render-every-step.patch",  # headless viewer draws every step so GPU picks never read stale slots
+    "patches/re_view_spatial-0.46.1-pickable-rect-exports.patch",  # extension visualizers attach stock pickable rects
 )
-"""Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (
     "patches/rerun-0.46.1-proxy-slow-reader.patch",
     "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",
     "patches/rerun-0.46.1-footer-manifest-compact.patch",
     "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",
 )
-"""Patches Pablo approved over the 100-line rule (README "Kinds of viewer change"); any other patch adds 100 lines or fewer."""
 FINGERPRINT_FILE: str = ".prepared-sha256"
 
 
 @dataclass(frozen=True, slots=True)
 class PatchedCrate:
-    """A pinned crates.io archive and the patch applied to it."""
-
     name: str
     version: str
     sha256: str
-    """Archive digest, as in Cargo.lock."""
     patch: str
-    """Patch path relative to the package directory, applied at the crate's root."""
 
 
 PATCHED_CRATES: tuple[PatchedCrate, ...] = (
-    # Maps Features::SUBGROUP to WebGPU "subgroups" (the web backend only), so the splat kernels can use subgroups in browsers.
     PatchedCrate("wgpu", "30.0.0", "6d8f4bd44d92da5270f03409dba9f952dab24f128e05d6a554926101d1bf9114", "patches/wgpu-30.0.0-webgpu-subgroups.patch"),
-    # Builds re_rav1d for wasm32, so the web viewer decodes depth video with the same decoder as native: libc has none
-    # of the C types and errno values rav1d names there. The workspace's [patch.crates-io] gives Rerun's re_video and
-    # depth-video-viewer this one copy.
     PatchedCrate("re_rav1d", "0.1.3", "e5eb64c43c68024d96d99d52ef0525030d17bdcc6a6b4ddba048ec8f713c91fc", "patches/re_rav1d-0.1.3-wasm-libc.patch"),
 )
 
 
 def prepare_tree(destination: Path, archive: Callable[[], bytes], *, source_id: str, patches: list[Path]) -> bool:
-    """Extract a tar archive whose entries start with ``destination.name``, apply the patches and swap the tree in.
-
-    Args:
-        destination: The prepared tree; the archive's top-level directory has its name.
-        archive: Fetches the tar archive; only called when the tree is missing or stale.
-        source_id: Commit or digest that, with the patches' digests, fingerprints the tree.
-        patches: Patch files applied in order at the tree's root.
-
-    Returns:
-        True when the tree was (re)built, False when an identical tree was already there.
-    """
-    fingerprint: str = "\n".join([source_id, *(hashlib.sha256(patch.read_bytes()).hexdigest() for patch in patches)]) + "\n"
+    fingerprint: str = "\n".join([source_id, *(hashlib.sha256(p.read_bytes()).hexdigest() for p in patches)]) + "\n"
     marker: Path = destination / FINGERPRINT_FILE
     if marker.is_file() and marker.read_text() == fingerprint:
         return False
     data: bytes = archive()
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as temporary:
-        staging: Path = Path(temporary)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as tmp:
+        staging: Path = Path(tmp)
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             tar.extractall(staging, filter="data")
         tree: Path = staging / destination.name
-        # The ceiling keeps git from discovering an enclosing worktree, which would skip paths under its ignored target/.
+        # Ceiling keeps git from discovering an enclosing worktree, which would skip paths under ignored target/.
         git_env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=str(staging))
         for patch in patches:
             subprocess.run(["git", "apply", "-p1", str(patch)], cwd=tree, env=git_env, check=True)
@@ -115,51 +75,28 @@ def prepare_tree(destination: Path, archive: Callable[[], bytes], *, source_id: 
     return True
 
 
-def git_archive(url: str, commit: str, ref: str, prefix: str, cargo_home: Path, cargo_db: str) -> bytes:
-    """A tar of `commit` with entries under ``<prefix>/``, from Cargo's clone (`cargo_db`, a glob under git/db) when it
-    has the commit, else from a shallow fetch of `ref` from `url`, checked to be `commit`."""
-    with tempfile.TemporaryDirectory(prefix="git-fetch-") as temporary:
-        # Rerun keeps test snapshots in LFS; git archive would download them through the smudge filter.
-        git_env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=temporary, GIT_LFS_SKIP_SMUDGE="1")
-        repository: Path | None = next(
-            (
-                database
-                for database in sorted((cargo_home / "git/db").glob(cargo_db))
-                if subprocess.run(["git", f"--git-dir={database}", "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode == 0
-            ),
-            None,
-        )
-        if repository is None:
-            repository = Path(temporary) / "repository.git"
-            subprocess.run(["git", "init", "-q", "--bare", str(repository)], env=git_env, check=True)
-            subprocess.run(["git", f"--git-dir={repository}", "fetch", "-q", "--depth", "1", url, ref], env=git_env, check=True)
-            fetched: str = subprocess.run(
-                ["git", f"--git-dir={repository}", "rev-parse", "FETCH_HEAD^{commit}"], env=git_env, check=True, capture_output=True, text=True
-            ).stdout.strip()
-            if fetched != commit:
-                raise ValueError(f"{url} {ref} is {fetched}, expected {commit}")
-        return subprocess.run(
-            ["git", f"--git-dir={repository}", "archive", "--format=tar", f"--prefix={prefix}/", commit],
-            env=git_env,
-            check=True,
-            capture_output=True,
-        ).stdout
-
-
 def rerun_archive(cargo_home: Path) -> bytes:
-    """A tar of the Rerun tag's commit with entries under ``rerun-<tag>/``."""
-    return git_archive(RERUN_URL, RERUN_COMMIT, f"refs/tags/{RERUN_TAG}", f"rerun-{RERUN_TAG}", cargo_home, "rerun-*")
+    with tempfile.TemporaryDirectory(prefix="git-fetch-") as tmp:
+        # Rerun keeps test snapshots in LFS; skip smudge so git archive never fetches them.
+        env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=tmp, GIT_LFS_SKIP_SMUDGE="1")
+        repo: Path | None = next((db for db in sorted((cargo_home / "git/db").glob("rerun-*")) if subprocess.run(["git", f"--git-dir={db}", "cat-file", "-e", f"{RERUN_COMMIT}^{{commit}}"], capture_output=True).returncode == 0), None)
+        if repo is None:
+            repo = Path(tmp) / "repository.git"
+            subprocess.run(["git", "init", "-q", "--bare", str(repo)], env=env, check=True)
+            subprocess.run(["git", f"--git-dir={repo}", "fetch", "-q", "--depth", "1", RERUN_URL, f"refs/tags/{RERUN_TAG}"], env=env, check=True)
+            fetched: str = subprocess.run(["git", f"--git-dir={repo}", "rev-parse", "FETCH_HEAD^{commit}"], env=env, check=True, capture_output=True, text=True).stdout.strip()
+            if fetched != RERUN_COMMIT:
+                raise ValueError(f"{RERUN_URL} refs/tags/{RERUN_TAG} is {fetched}, expected {RERUN_COMMIT}")
+        return subprocess.run(["git", f"--git-dir={repo}", "archive", "--format=tar", f"--prefix=rerun-{RERUN_TAG}/", RERUN_COMMIT], env=env, check=True, capture_output=True).stdout
 
 
 def crate_archive(crate: PatchedCrate, cargo_home: Path) -> bytes:
-    """The crate's .crate archive (entries under ``<name>-<version>/``), from Cargo's cache or crates.io, digest checked."""
     stem: str = f"{crate.name}-{crate.version}"
-    cached: Path | None = next((cargo_home / "registry/cache").glob(f"*/{stem}.crate"), None)
-    if cached is not None:
+    if (cached := next((cargo_home / "registry/cache").glob(f"*/{stem}.crate"), None)) is not None:
         archive: bytes = cached.read_bytes()
     else:
-        with urllib.request.urlopen(f"https://static.crates.io/crates/{crate.name}/{stem}.crate", timeout=60) as response:
-            archive = response.read()
+        with urllib.request.urlopen(f"https://static.crates.io/crates/{crate.name}/{stem}.crate", timeout=60) as r:
+            archive = r.read()
     if hashlib.sha256(archive).hexdigest() != crate.sha256:
         raise ValueError(f"{stem}: archive SHA256 mismatch")
     return archive
@@ -167,30 +104,13 @@ def crate_archive(crate: PatchedCrate, cargo_home: Path) -> bytes:
 
 @dataclass
 class PrepareRerunConfig:
-    """Prepare target/patch/rerun-<tag>/ and the patched crates for the canonical viewer's Cargo workspace."""
-
     cargo_home: Path = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
-    """Cargo home whose git clones may already hold the tag's commit."""
     target_dir: Path = PACKAGE_DIR / "target"
-    """Directory that holds patch/ (the paths the workspace's [patch] sections name)."""
 
 
 def main(config: PrepareRerunConfig) -> None:
-    """Prepare the patched Rerun checkout and each patched crate, unless an identical tree is already there."""
-    destination: Path = config.target_dir / "patch" / f"rerun-{RERUN_TAG}"
-    built: bool = prepare_tree(
-        destination,
-        lambda: rerun_archive(config.cargo_home),
-        source_id=RERUN_COMMIT,
-        patches=[PACKAGE_DIR / patch for patch in RERUN_PATCHES],
-    )
-    print(f"{destination}: {'prepared' if built else 'unchanged'}")
-    for crate in PATCHED_CRATES:
-        destination = config.target_dir / "patch" / f"{crate.name}-{crate.version}"
-        built = prepare_tree(
-            destination,
-            partial(crate_archive, crate, config.cargo_home),
-            source_id=crate.sha256,
-            patches=[PACKAGE_DIR / crate.patch],
-        )
-        print(f"{destination}: {'prepared' if built else 'unchanged'}")
+    for dest, archive, source_id, patches in [
+        (config.target_dir / "patch" / f"rerun-{RERUN_TAG}", lambda: rerun_archive(config.cargo_home), RERUN_COMMIT, [PACKAGE_DIR / p for p in RERUN_PATCHES]),
+        *((config.target_dir / "patch" / f"{c.name}-{c.version}", partial(crate_archive, c, config.cargo_home), c.sha256, [PACKAGE_DIR / c.patch]) for c in PATCHED_CRATES),
+    ]:
+        print(f"{dest}: {'prepared' if prepare_tree(dest, archive, source_id=source_id, patches=patches) else 'unchanged'}")
