@@ -294,6 +294,10 @@ class MappingOptions:
     The default is Ceres with no polish, which is what a caller who says nothing
     about bundle adjustment means. See the module docstring for the robust loss
     CASPAR does not apply."""
+    triangulation_min_gain_ratio: float = 0.0
+    """Stop after a pass adds less than this fraction of the first pass's observations."""
+    ba_rounds: int | None = None
+    """Override the profile's outer bundle adjustment round count."""
     verbose: bool = True
     """Print one line per triangulation pass and per outer round, as cuSFM does."""
     inlier_overrides: Mapping[tuple[int, int], UInt32[ndarray, "n_inliers 2"]] = MappingProxyType({})
@@ -308,6 +312,16 @@ class MappingOptions:
     scraping `verbose` output. It runs *before* the early-exit check, so the last
     round is always reported. Nothing in the mapper reads what it returns, and a
     callback that raises aborts the mapping — it is a plain call, not a try/except."""
+
+    def __post_init__(self) -> None:
+        if self.ba_rounds is not None and self.ba_rounds < 1:
+            raise ValueError("ba_rounds must be positive")
+        if not 0.0 <= self.triangulation_min_gain_ratio <= 1.0:
+            raise ValueError("triangulation_min_gain_ratio must be in [0, 1]")
+
+    def continue_triangulation(self, first: int, added: int) -> bool:
+        """Keep the pass crossing the floor, then stop."""
+        return added > 0 and added >= self.triangulation_min_gain_ratio * first
 
 
 def pixel_error_schedule(mapping_config: VisionMappingConfig) -> tuple[float, ...]:
@@ -437,7 +451,7 @@ def _triangulate(
     image_ids: Sequence[int],
     mapping_config: VisionMappingConfig,
     max_pixel_error: float,
-    verbose: bool,
+    mapping: MappingOptions,
 ) -> int:
     """Run the inner triangulation loop until a pass adds nothing (§5.3).
 
@@ -449,19 +463,22 @@ def _triangulate(
         image_ids: Registered images to triangulate, in ascending id order.
         mapping_config: The mapping configuration.
         max_pixel_error: The first round's gate, in pixels.
-        verbose: Print one line per pass.
+        mapping: Pass stopping rule and verbosity.
 
     Returns:
         Total observations triangulated.
     """
     options: pycolmap.IncrementalTriangulatorOptions = triangulator_options(mapping_config, max_pixel_error)
     total: int = 0
+    first: int = 0
     for pass_index in range(max(mapping_config.iterative_triangulation_times, 1)):
         added: int = sum(triangulator.triangulate_image(options, image_id) for image_id in image_ids)
         total += added
-        if verbose:
+        if pass_index == 0:
+            first = added
+        if mapping.verbose:
             print(f"[colsfm] triangulation pass {pass_index}: {added} observations")
-        if added == 0:
+        if not mapping.continue_triangulation(first, added):
             break
     return total
 
@@ -558,10 +575,17 @@ def solve_bundle_adjustment(
         fixed_sensor: pycolmap.sensor_t = camera_sensor_id(fixed_camera_params_id)
         if not reconstruction.rig(RIG_ID).is_ref_sensor(fixed_sensor):
             config.set_constant_sensor_from_rig_pose(fixed_sensor)
+    # Ceres normalizes even constant sensor quaternions when constructing the problem.
+    fixed: list[tuple[pycolmap.Rig, pycolmap.sensor_t, pycolmap.Rigid3d]] = []
+    if ba_options.backend == BUNDLE_ADJUSTMENT_BACKEND["ceres"] and not ba_options.refine_sensor_from_rig:
+        for rig in reconstruction.rigs.values():
+            fixed.extend((rig, sensor, copy(pose)) for sensor, pose in rig.non_ref_sensors.items() if pose is not None)
     adjuster: pycolmap.BundleAdjuster = pycolmap.create_default_bundle_adjuster(ba_options, config, reconstruction)
     started: float = time.perf_counter()
     summary: pycolmap.BundleAdjustmentSummary = adjuster.solve()
     seconds: float = time.perf_counter() - started
+    for rig, sensor, pose in fixed:
+        rig.set_sensor_from_rig(sensor, pose)
     if not summary.is_solution_usable():
         raise SolverFailure(f"bundle adjustment ended {summary.termination_type.name} without a usable solution")
     num_diverged: int = filter_degenerate_points(observation_manager, reconstruction, depth_threshold) + filter_projection_failures(
@@ -575,17 +599,10 @@ def solve_bundle_adjustment(
         num_diverged=num_diverged,
         num_past_pole_before=num_past_pole_before,
         num_past_pole_after=num_past_pole_after,
-    # Ceres normalizes even constant sensor quaternions when constructing the problem.
-    fixed: list[tuple[pycolmap.Rig, pycolmap.sensor_t, pycolmap.Rigid3d]] = []
-    if ba_options.backend == BUNDLE_ADJUSTMENT_BACKEND["ceres"] and not ba_options.refine_sensor_from_rig:
-        for rig in reconstruction.rigs.values():
-            fixed.extend((rig, sensor, copy(pose)) for sensor, pose in rig.non_ref_sensors.items() if pose is not None)
     )
 
 
 def rig_camera_models(reconstruction: pycolmap.Reconstruction) -> tuple[frozenset[str], ...]:
-    for rig, sensor, pose in fixed:
-        rig.set_sensor_from_rig(sensor, pose)
     """The camera model names of each rig's cameras, one set per rig.
 
     Args:
@@ -797,9 +814,11 @@ def run_mapping(
     triangulator: pycolmap.IncrementalTriangulator = pycolmap.IncrementalTriangulator(
         correspondences.graph, reconstruction, correspondences.observation_manager
     )
+    if resolved_options.ba_rounds is not None:
+        mapping_config = replace(mapping_config, num_ba_iterations=resolved_options.ba_rounds)
     schedule: tuple[float, ...] = pixel_error_schedule(mapping_config)
     triangulation_started: float = time.perf_counter()
-    _triangulate(triangulator, image_ids, mapping_config, schedule[0], resolved_options.verbose)
+    _triangulate(triangulator, image_ids, mapping_config, schedule[0], resolved_options)
     triangulation_seconds: float = time.perf_counter() - triangulation_started
     # Round 0's gate would drop these anyway; doing it here only makes the line below
     # mean something. Without it RoboCap's triangulation reports 8.9e152 px, because a

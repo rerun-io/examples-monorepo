@@ -231,6 +231,10 @@ class PipelineOptions:
     cameras against their input poses (`colsfm.prior_alignment`): `sparse/`, `kpmap/`, the TUM files and the catalog
     layer. For a metric prior (visual-inertial SLAM) whose frame the rest of a pipeline lives in; bundle adjustment
     itself lets scale and heading drift (scale 0.80 on an Insta360 walk-through)."""
+    triangulation_min_gain_ratio: float = 0.0
+    """Stop after a pass adds less than this fraction of the first pass's observations."""
+    ba_rounds: int | None = None
+    """Override the profile's outer bundle adjustment round count."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
     group's batch ceiling and so its execution context's memory (about 1.2 GB per million pixels on the 5090). None keeps
@@ -444,6 +448,8 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
         # The mapper receives the plan itself, not the knobs it was made from: there is
         # one decision about bundle adjustment in a run, and this is it.
         mapping=MappingOptions(
+            triangulation_min_gain_ratio=options.triangulation_min_gain_ratio,
+            ba_rounds=options.ba_rounds,
             num_threads=options.ba_num_threads,
             use_gpu=options.ba_use_gpu,
             ba_plan=ba_plan,

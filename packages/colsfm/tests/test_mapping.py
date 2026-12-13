@@ -413,3 +413,21 @@ def test_a_caspar_plan_that_cannot_free_the_rig_refuses_a_free_rig_request(isaac
     assert plan.capability.refines_sensor_from_rig is False
     with pytest.raises(ValueError, match="sensor_from_rig"):
         bundle_adjustment_options(isaac_config.vision_mapping.bundle_adjustment, quiet_options(ba_plan=plan, optimize_extrinsics=True))
+
+
+def test_round_override_keeps_both_gates(synthetic_rig: SyntheticRig, synthetic_database: Path, isaac_config: CusfmConfig) -> None:
+    options = dataclasses.replace(quiet_options(), ba_rounds=3, triangulation_min_gain_ratio=1e-4)
+    mapped = run_mapping(build_reconstruction(synthetic_rig.frames_meta), synthetic_database, every_round(isaac_config.vision_mapping), options)
+    assert [r.max_pixel_error for r in mapped.rounds] == [25, 15, 5]
+
+
+def test_gain_floor_is_strict_and_relative_to_first_pass() -> None:
+    options = dataclasses.replace(quiet_options(), triangulation_min_gain_ratio=1e-4)
+    assert options.continue_triangulation(100_000, 10)
+    assert not options.continue_triangulation(100_000, 9)
+    assert quiet_options().continue_triangulation(100_000, 1)
+    assert not quiet_options().continue_triangulation(100_000, 0)
+    with pytest.raises(ValueError):
+        dataclasses.replace(options, ba_rounds=0)
+    with pytest.raises(ValueError):
+        dataclasses.replace(options, triangulation_min_gain_ratio=-1.0)
