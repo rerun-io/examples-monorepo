@@ -296,7 +296,7 @@ pub(super) fn replay(
         "first_tracking_t_ns":raw.first().map(|p|p.0),
         "bootstrap":{"attempts":report.map_or(0,|r|r.attempts.len()),"rejected":rejected,
             "accepted_window_start_t_ns":report.and_then(|r|r.start_t_ns),"accept_solve_ms":report.and_then(|r|r.accept_solve_ms)},
-        "resets":[], "scale_corrections":[],
+        "resets":[], "scale_corrections":vio.scale_corrections().iter().map(|(t,s,sigma)|serde_json::json!({"t_ns":t,"s":s,"sigma":sigma})).collect::<Vec<_>>(),
         "wall_s": wall_s,
         "total_wall_s": total_wall_s,
         "real_time_factor": if wall_s > 0.0 { clip_duration_s / wall_s } else { 0.0 },
