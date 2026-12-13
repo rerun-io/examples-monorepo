@@ -87,7 +87,7 @@ pub(super) fn read_imu(path: &Path) -> Result<Vec<ImuRow>, String> {
         .collect()
 }
 
-/// Source of frameset pixels: either preloaded in RAM or streamed on demand from a raw frames file.
+/// Source of frameset pixels: preloaded in RAM or streamed on demand from a raw frames file.
 pub(super) enum PixelSource {
     Memory(Vec<u8>),
     Stream {
@@ -100,16 +100,6 @@ pub(super) enum PixelSource {
 }
 
 impl PixelSource {
-    pub(super) fn from_stream(reader: Box<dyn std::io::Read>, frameset_bytes: usize) -> Self {
-        Self::Stream {
-            reader,
-            bufs: [vec![0u8; frameset_bytes], vec![0u8; frameset_bytes]],
-            loaded: [None, None],
-            next_frame: 0,
-            read_ns: 0,
-        }
-    }
-
     pub(super) fn read_s(&self) -> f64 {
         match self {
             Self::Memory(_) => 0.0,
@@ -126,15 +116,9 @@ impl PixelSource {
     ) -> Result<(&[u8], Option<&[u8]>), String> {
         match self {
             Self::Memory(pixels) => {
-                let start = frame * frameset_bytes;
-                let cur = &pixels[start..start + frameset_bytes];
-                let next = if need_next {
-                    let ns = (frame + 1) * frameset_bytes;
-                    Some(&pixels[ns..ns + frameset_bytes])
-                } else {
-                    None
-                };
-                Ok((cur, next))
+                let s = frame * frameset_bytes;
+                let next = need_next.then(|| &pixels[s + frameset_bytes..s + 2 * frameset_bytes]);
+                Ok((&pixels[s..s + frameset_bytes], next))
             }
             Self::Stream {
                 reader,
@@ -143,35 +127,23 @@ impl PixelSource {
                 next_frame,
                 read_ns,
             } => {
-                let target_end = if need_next { frame + 1 } else { frame };
+                let target_end = frame + usize::from(need_next);
                 let started = std::time::Instant::now();
                 while *next_frame <= target_end {
                     let f = *next_frame;
-                    let slot = f % 2;
                     reader
-                        .read_exact(&mut bufs[slot])
+                        .read_exact(&mut bufs[f % 2])
                         .map_err(|e| format!("stream frameset {f}: {e}"))?;
-                    loaded[slot] = Some(f);
+                    loaded[f % 2] = Some(f);
                     *next_frame += 1;
                 }
                 *read_ns += started.elapsed().as_nanos() as u64;
-                debug_assert_eq!(bufs[0].len(), frameset_bytes);
-                let cur_slot = frame % 2;
-                let cur: &[u8] = (loaded[cur_slot] == Some(frame))
-                    .then(|| bufs[cur_slot].as_slice())
-                    .ok_or_else(|| format!("stream buffer missed frameset {frame}"))?;
-                let next = if need_next {
-                    let nf = frame + 1;
-                    let next_slot = nf % 2;
-                    Some(
-                        (loaded[next_slot] == Some(nf))
-                            .then(|| bufs[next_slot].as_slice())
-                            .ok_or_else(|| format!("stream buffer missed lookahead frameset {nf}"))?,
-                    )
-                } else {
-                    None
+                let slot = |f: usize| -> Result<&[u8], String> {
+                    (loaded[f % 2] == Some(f))
+                        .then(|| bufs[f % 2].as_slice())
+                        .ok_or_else(|| format!("stream buffer missed frameset {f}"))
                 };
-                Ok((cur, next))
+                Ok((slot(frame)?, need_next.then(|| slot(frame + 1)).transpose()?))
             }
         }
     }
@@ -221,20 +193,24 @@ pub(super) fn load_clip(
     let pixels: PixelSource = match frames {
         Some(path) => {
             use std::io::Read as _;
-            let mut reader: Box<dyn std::io::Read> = if path == Path::new("-") {
-                Box::new(std::io::BufReader::with_capacity(
-                    frameset_bytes * 2,
-                    std::io::stdin(),
-                ))
+            let raw: Box<dyn std::io::Read> = if path == Path::new("-") {
+                Box::new(std::io::stdin())
             } else {
-                Box::new(std::io::BufReader::with_capacity(
-                    frameset_bytes * 2,
+                Box::new(
                     std::fs::File::open(path)
                         .map_err(|error| format!("{}: {error}", path.display()))?,
-                ))
+                )
             };
+            let mut reader: Box<dyn std::io::Read> =
+                Box::new(std::io::BufReader::with_capacity(frameset_bytes * 2, raw));
             if stream_frames {
-                PixelSource::from_stream(reader, frameset_bytes)
+                PixelSource::Stream {
+                    reader,
+                    bufs: [vec![0u8; frameset_bytes], vec![0u8; frameset_bytes]],
+                    loaded: [None, None],
+                    next_frame: 0,
+                    read_ns: 0,
+                }
             } else {
                 let mut buf: Vec<u8> = vec![0; framesets * frameset_bytes];
                 reader
