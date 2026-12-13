@@ -425,12 +425,15 @@ unsafe fn fill_compact_f32_transpose(
     #[cfg(target_arch = "aarch64")]
     {
         use std::arch::aarch64::{
-            vceqq_u32, vdupq_n_u32, vget_lane_u64, vld1q_f32, vmovn_u32, vorrq_u32,
-            vreinterpret_u64_u16, vreinterpretq_u32_f32, vst1q_f32, vtrn1q_f32, vtrn2q_f32,
-            vandq_u32, vzip1q_f64, vzip2q_f64, vreinterpretq_f64_f32, vreinterpretq_f32_f64,
+            vandq_u32, vceqq_u32, vdupq_n_u32, vget_high_f32, vget_lane_u64, vget_low_f32,
+            vld1q_f32, vmaxq_u32, vmovn_u32, vreinterpret_u64_u16, vreinterpretq_f32_f64,
+            vreinterpretq_f64_f32, vreinterpretq_u32_f32, vst1_f32, vst1q_f32, vtrn1q_f32,
+            vtrn2q_f32, vzip1q_f64, vzip2q_f64,
         };
         let exp = vdupq_n_u32(EXP_MASK);
-        let mut nf_acc = vdupq_n_u32(0);
+        // Every finite f32 has `(bits & EXP_MASK) < EXP_MASK`, while NaN/Inf have `== EXP_MASK`,
+        // so unsigned lane-wise max equals `EXP_MASK` iff any entry was non-finite.
+        let mut exp_max = vdupq_n_u32(0);
         let mut slot = 0usize;
         while slot + 4 <= live {
             let c0 = src_base.add(slot * col_stride);
@@ -443,10 +446,15 @@ unsafe fn fill_compact_f32_transpose(
                 let v1 = vld1q_f32(c1.add(r));
                 let v2 = vld1q_f32(c2.add(r));
                 let v3 = vld1q_f32(c3.add(r));
-                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), exp), exp));
-                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), exp), exp));
-                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), exp), exp));
-                nf_acc = vorrq_u32(nf_acc, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), exp), exp));
+                let e01 = vmaxq_u32(
+                    vandq_u32(vreinterpretq_u32_f32(v0), exp),
+                    vandq_u32(vreinterpretq_u32_f32(v1), exp),
+                );
+                let e23 = vmaxq_u32(
+                    vandq_u32(vreinterpretq_u32_f32(v2), exp),
+                    vandq_u32(vreinterpretq_u32_f32(v3), exp),
+                );
+                exp_max = vmaxq_u32(exp_max, vmaxq_u32(e01, e23));
                 let t0 = vreinterpretq_f64_f32(vtrn1q_f32(v0, v1));
                 let t1 = vreinterpretq_f64_f32(vtrn2q_f32(v0, v1));
                 let t2 = vreinterpretq_f64_f32(vtrn1q_f32(v2, v3));
@@ -473,6 +481,38 @@ unsafe fn fill_compact_f32_transpose(
             }
             slot += 4;
         }
+        if slot + 2 <= live {
+            let c0 = src_base.add(slot * col_stride);
+            let c1 = src_base.add((slot + 1) * col_stride);
+            let mut r = 0usize;
+            while r + 4 <= nrows {
+                let v0 = vld1q_f32(c0.add(r));
+                let v1 = vld1q_f32(c1.add(r));
+                let e01 = vmaxq_u32(
+                    vandq_u32(vreinterpretq_u32_f32(v0), exp),
+                    vandq_u32(vreinterpretq_u32_f32(v1), exp),
+                );
+                exp_max = vmaxq_u32(exp_max, e01);
+                let t0 = vtrn1q_f32(v0, v1);
+                let t1 = vtrn2q_f32(v0, v1);
+                let dp = dst_base.add(r * stride + slot);
+                vst1_f32(dp, vget_low_f32(t0));
+                vst1_f32(dp.add(stride), vget_low_f32(t1));
+                vst1_f32(dp.add(2 * stride), vget_high_f32(t0));
+                vst1_f32(dp.add(3 * stride), vget_high_f32(t1));
+                r += 4;
+            }
+            while r < nrows {
+                let (x0, x1) = (*c0.add(r), *c1.add(r));
+                nonfinite |= ((x0.to_bits() & EXP_MASK) == EXP_MASK)
+                    | ((x1.to_bits() & EXP_MASK) == EXP_MASK);
+                let dp = dst_base.add(r * stride + slot);
+                *dp = x0;
+                *dp.add(1) = x1;
+                r += 1;
+            }
+            slot += 2;
+        }
         while slot < live {
             let c = src_base.add(slot * col_stride);
             for r in 0..nrows {
@@ -482,6 +522,7 @@ unsafe fn fill_compact_f32_transpose(
             }
             slot += 1;
         }
+        let nf_acc = vceqq_u32(exp_max, exp);
         nonfinite |= vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(nf_acc)), 0) != 0;
     }
 
@@ -658,7 +699,81 @@ unsafe fn accumulate_pose6_neon_f32(
         *h_ptr.add((base_i + 5) * n + base_i + 5) += tmp2[1];
 
         // Off-diagonal 6x6 tiles: all 36 entries lie strictly in the lower triangle (base_i < base_j).
-        for pj in (pi + 1)..num_poses {
+        // Pair two pj tiles (18 accum + 5 vi + 4 vj = 27/32 NEON regs) to halve vi loads/zips and
+        // saturate wide Apple/X925 NEON FMA pipelines with bit-identical row-order accumulation.
+        let mut pj = pi + 1;
+        while pj + 2 <= num_poses {
+            let base_ja = *columns.get_unchecked(pj * 6);
+            let base_jb = *columns.get_unchecked((pj + 1) * 6);
+            let off_ja = pj * 6;
+            let off_jb = (pj + 1) * 6;
+            let mut a4 = [vdupq_n_f32(0.0); 6];
+            let mut a2 = [vdupq_n_f32(0.0); 3];
+            let mut b4 = [vdupq_n_f32(0.0); 6];
+            let mut b2 = [vdupq_n_f32(0.0); 3];
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let vi0 = vld1q_f32(rp.add(off_i));
+                let vi1 = vld1_f32(rp.add(off_i + 4));
+                let vi1_q = vcombine_f32(vi1, vi1);
+                let vz0 = vzip1q_f32(vi0, vi0);
+                let vz1 = vzip2q_f32(vi0, vi0);
+                let vz2 = vzip1q_f32(vi1_q, vi1_q);
+
+                let vja0 = vld1q_f32(rp.add(off_ja));
+                let vja1 = vld1_f32(rp.add(off_ja + 4));
+                let vja1_q = vcombine_f32(vja1, vja1);
+                let vjb0 = vld1q_f32(rp.add(off_jb));
+                let vjb1 = vld1_f32(rp.add(off_jb + 4));
+                let vjb1_q = vcombine_f32(vjb1, vjb1);
+
+                a4[0] = vfmaq_laneq_f32(a4[0], vja0, vi0, 0);
+                b4[0] = vfmaq_laneq_f32(b4[0], vjb0, vi0, 0);
+                a4[1] = vfmaq_laneq_f32(a4[1], vja0, vi0, 1);
+                b4[1] = vfmaq_laneq_f32(b4[1], vjb0, vi0, 1);
+                a4[2] = vfmaq_laneq_f32(a4[2], vja0, vi0, 2);
+                b4[2] = vfmaq_laneq_f32(b4[2], vjb0, vi0, 2);
+                a4[3] = vfmaq_laneq_f32(a4[3], vja0, vi0, 3);
+                b4[3] = vfmaq_laneq_f32(b4[3], vjb0, vi0, 3);
+                a4[4] = vfmaq_lane_f32(a4[4], vja0, vi1, 0);
+                b4[4] = vfmaq_lane_f32(b4[4], vjb0, vi1, 0);
+                a4[5] = vfmaq_lane_f32(a4[5], vja0, vi1, 1);
+                b4[5] = vfmaq_lane_f32(b4[5], vjb0, vi1, 1);
+                a2[0] = vfmaq_f32(a2[0], vja1_q, vz0);
+                b2[0] = vfmaq_f32(b2[0], vjb1_q, vz0);
+                a2[1] = vfmaq_f32(a2[1], vja1_q, vz1);
+                b2[1] = vfmaq_f32(b2[1], vjb1_q, vz1);
+                a2[2] = vfmaq_f32(a2[2], vja1_q, vz2);
+                b2[2] = vfmaq_f32(b2[2], vjb1_q, vz2);
+            }
+            let a2_rows = [
+                vget_low_f32(a2[0]),
+                vget_high_f32(a2[0]),
+                vget_low_f32(a2[1]),
+                vget_high_f32(a2[1]),
+                vget_low_f32(a2[2]),
+                vget_high_f32(a2[2]),
+            ];
+            let b2_rows = [
+                vget_low_f32(b2[0]),
+                vget_high_f32(b2[0]),
+                vget_low_f32(b2[1]),
+                vget_high_f32(b2[1]),
+                vget_low_f32(b2[2]),
+                vget_high_f32(b2[2]),
+            ];
+            for k in 0..6 {
+                let hpa = h_ptr.add((base_i + k) * n + base_ja);
+                vst1q_f32(hpa, vaddq_f32(vld1q_f32(hpa), a4[k]));
+                vst1_f32(hpa.add(4), vadd_f32(vld1_f32(hpa.add(4)), a2_rows[k]));
+
+                let hpb = h_ptr.add((base_i + k) * n + base_jb);
+                vst1q_f32(hpb, vaddq_f32(vld1q_f32(hpb), b4[k]));
+                vst1_f32(hpb.add(4), vadd_f32(vld1_f32(hpb.add(4)), b2_rows[k]));
+            }
+            pj += 2;
+        }
+        while pj < num_poses {
             let base_j = *columns.get_unchecked(pj * 6);
             let off_j = pj * 6;
             let mut a4 = [vdupq_n_f32(0.0); 6];
@@ -694,6 +809,7 @@ unsafe fn accumulate_pose6_neon_f32(
                 vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
                 vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2_rows[k]));
             }
+            pj += 1;
         }
     }
 }
