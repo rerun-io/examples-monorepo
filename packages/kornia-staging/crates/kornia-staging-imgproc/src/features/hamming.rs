@@ -92,75 +92,155 @@ impl Nearest {
     }
 }
 
-// Hoist SIMD dispatch outside the O(N) candidate loop: calling
-// `kornia_imgproc::features::hamming_distance` per pair re-checks CPU features
-// and blocks inlining across its `#[target_feature]` boundary.
+// Hoist SIMD dispatch and threshold filtering outside the O(N) candidate loop:
+// avoids per-pair CPU feature checks, eliminates the intermediate distance row,
+// and skips `b_nearest` updates for >95% of non-matching pairs.
 #[allow(unsafe_code)]
-fn fill_distances(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+fn scan_row(
+    i: usize,
+    query: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> Nearest {
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: NEON is mandatory on aarch64; `Descriptor256` is `[u64; 4]` = 32 contiguous bytes.
-        unsafe { fill_distances_neon(query, candidates, row) };
-        return;
+        return unsafe { scan_row_neon(i, query, candidates, limit, b_nearest) };
     }
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx512f,avx512vpopcntdq")]
-        unsafe fn avx512(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-            fill_distances_body(query, candidates, row);
+        unsafe fn avx512(
+            i: usize,
+            query: &Descriptor256,
+            candidates: &[Descriptor256],
+            limit: u32,
+            b_nearest: &mut [Nearest],
+        ) -> Nearest {
+            scan_row_body(i, query, candidates, limit, b_nearest)
         }
         #[target_feature(enable = "popcnt")]
-        unsafe fn popcnt(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
-            fill_distances_body(query, candidates, row);
+        unsafe fn popcnt(
+            i: usize,
+            query: &Descriptor256,
+            candidates: &[Descriptor256],
+            limit: u32,
+            b_nearest: &mut [Nearest],
+        ) -> Nearest {
+            scan_row_body(i, query, candidates, limit, b_nearest)
         }
         if std::is_x86_feature_detected!("avx512f")
             && std::is_x86_feature_detected!("avx512vpopcntdq")
         {
             // SAFETY: AVX-512F and VPOPCNTDQ were checked above.
-            unsafe { avx512(query, candidates, row) };
-            return;
+            return unsafe { avx512(i, query, candidates, limit, b_nearest) };
         }
         if std::is_x86_feature_detected!("popcnt") {
             // SAFETY: POPCNT was checked above.
-            unsafe { popcnt(query, candidates, row) };
-            return;
+            return unsafe { popcnt(i, query, candidates, limit, b_nearest) };
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    fill_distances_body(query, candidates, row);
+    scan_row_body(i, query, candidates, limit, b_nearest)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[allow(unsafe_code)]
-unsafe fn fill_distances_neon(
+unsafe fn scan_row_neon(
+    i: usize,
     query: &Descriptor256,
     candidates: &[Descriptor256],
-    row: &mut [u32],
-) {
-    use std::arch::aarch64::{vaddq_u8, vaddvq_u16, vcntq_u8, veorq_u8, vld1q_u8, vpaddlq_u8};
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> Nearest {
+    use std::arch::aarch64::{
+        vaddq_u8, vaddvq_u16, vcleq_u32, vcntq_u8, vdupq_n_u32, veorq_u8, vget_lane_u64,
+        vld1q_u8, vmovn_u32, vpaddlq_u16, vpaddlq_u8, vpaddq_u8, vreinterpret_u64_u16, vst1q_u32,
+    };
     let q_ptr = query.0.as_ptr().cast::<u8>();
     let q0 = vld1q_u8(q_ptr);
     let q1 = vld1q_u8(q_ptr.add(16));
-    for (out, candidate) in row.iter_mut().zip(candidates) {
-        let c_ptr = candidate.0.as_ptr().cast::<u8>();
-        let x0 = vcntq_u8(veorq_u8(q0, vld1q_u8(c_ptr)));
-        let x1 = vcntq_u8(veorq_u8(q1, vld1q_u8(c_ptr.add(16))));
-        // Each byte lane of `x0 + x1` is in `0..=16`, so pairwise widen to `u16` and sum cannot overflow (max 256).
-        *out = u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(x0, x1))));
+    let vlimit = vdupq_n_u32(limit);
+    let mut nearest = Nearest::EMPTY;
+    let n = candidates.len();
+    let mut j = 0usize;
+    while j + 4 <= n {
+        let c0 = candidates.get_unchecked(j).0.as_ptr().cast::<u8>();
+        let c1 = candidates.get_unchecked(j + 1).0.as_ptr().cast::<u8>();
+        let c2 = candidates.get_unchecked(j + 2).0.as_ptr().cast::<u8>();
+        let c3 = candidates.get_unchecked(j + 3).0.as_ptr().cast::<u8>();
+        // Pairwise byte/halfword/word reductions pack 4 popcounts into one `uint32x4_t`
+        // without scalar cross-lane `vaddvq` stalls.
+        let s0 = vaddq_u8(
+            vcntq_u8(veorq_u8(q0, vld1q_u8(c0))),
+            vcntq_u8(veorq_u8(q1, vld1q_u8(c0.add(16)))),
+        );
+        let s1 = vaddq_u8(
+            vcntq_u8(veorq_u8(q0, vld1q_u8(c1))),
+            vcntq_u8(veorq_u8(q1, vld1q_u8(c1.add(16)))),
+        );
+        let s2 = vaddq_u8(
+            vcntq_u8(veorq_u8(q0, vld1q_u8(c2))),
+            vcntq_u8(veorq_u8(q1, vld1q_u8(c2.add(16)))),
+        );
+        let s3 = vaddq_u8(
+            vcntq_u8(veorq_u8(q0, vld1q_u8(c3))),
+            vcntq_u8(veorq_u8(q1, vld1q_u8(c3.add(16)))),
+        );
+        let p01 = vpaddq_u8(s0, s1);
+        let p23 = vpaddq_u8(s2, s3);
+        let d4 = vpaddlq_u16(vpaddlq_u8(vpaddq_u8(p01, p23)));
+        let mask = vcleq_u32(d4, vlimit);
+        if vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(mask)), 0) != 0 {
+            let mut dists = [0u32; 4];
+            vst1q_u32(dists.as_mut_ptr(), d4);
+            for (k, &d) in dists.iter().enumerate() {
+                if d <= limit {
+                    nearest.insert(j + k, d);
+                    b_nearest.get_unchecked_mut(j + k).insert(i, d);
+                }
+            }
+        }
+        j += 4;
     }
+    while j < n {
+        let c = candidates.get_unchecked(j).0.as_ptr().cast::<u8>();
+        let x0 = vcntq_u8(veorq_u8(q0, vld1q_u8(c)));
+        let x1 = vcntq_u8(veorq_u8(q1, vld1q_u8(c.add(16))));
+        let d = u32::from(vaddvq_u16(vpaddlq_u8(vaddq_u8(x0, x1))));
+        if d <= limit {
+            nearest.insert(j, d);
+            b_nearest.get_unchecked_mut(j).insert(i, d);
+        }
+        j += 1;
+    }
+    nearest
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
-fn fill_distances_body(query: &Descriptor256, candidates: &[Descriptor256], row: &mut [u32]) {
+fn scan_row_body(
+    i: usize,
+    query: &Descriptor256,
+    candidates: &[Descriptor256],
+    limit: u32,
+    b_nearest: &mut [Nearest],
+) -> Nearest {
     let [q0, q1, q2, q3] = query.0;
-    for (out, candidate) in row.iter_mut().zip(candidates) {
+    let mut nearest = Nearest::EMPTY;
+    for (j, (candidate, reverse)) in candidates.iter().zip(b_nearest).enumerate() {
         let [c0, c1, c2, c3] = candidate.0;
-        *out = (q0 ^ c0).count_ones()
+        let distance = (q0 ^ c0).count_ones()
             + (q1 ^ c1).count_ones()
             + (q2 ^ c2).count_ones()
             + (q3 ^ c3).count_ones();
+        if distance <= limit {
+            nearest.insert(j, distance);
+            reverse.insert(i, distance);
+        }
     }
+    nearest
 }
 
 /// Mutual nearest-neighbour matches between two descriptor sets, as Basalt's `matchDescriptors`, ordered by `a`
@@ -194,17 +274,8 @@ pub fn match_mutual(
     let limit = best_limit.max(ratio_limit as u32).min(NO_DISTANCE - 1);
     let mut a_nearest = Vec::with_capacity(a.len());
     let mut b_nearest = vec![Nearest::EMPTY; b.len()];
-    let mut row = vec![0; b.len()];
     for (i, query) in a.iter().enumerate() {
-        fill_distances(query, b, &mut row);
-        let mut nearest = Nearest::EMPTY;
-        for (j, (&distance, reverse)) in row.iter().zip(&mut b_nearest).enumerate() {
-            if distance <= limit {
-                nearest.insert(j, distance);
-                reverse.insert(i, distance);
-            }
-        }
-        a_nearest.push(nearest);
+        a_nearest.push(scan_row(i, query, b, limit, &mut b_nearest));
     }
 
     a_nearest

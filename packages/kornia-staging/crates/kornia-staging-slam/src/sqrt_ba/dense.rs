@@ -385,6 +385,222 @@ fn accumulate_chunk_body<S: Scalar>(
     true
 }
 
+/// True when `columns` is a sequence of contiguous 6-column pose blocks (all VIO landmarks).
+#[inline]
+fn is_pose6_blocked(columns: &[usize]) -> bool {
+    let live = columns.len();
+    live >= 6
+        && live.is_multiple_of(6)
+        && (0..live / 6).all(|p| columns[p * 6 + 5] == columns[p * 6] + 5)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn accumulate_pose6_neon_f32(
+    rows: &[f32],
+    stride: usize,
+    columns: &[usize],
+    n: usize,
+    h: &mut [f32],
+    b: &mut [f32],
+) {
+    use std::arch::aarch64::{
+        vadd_f32, vaddq_f32, vdup_n_f32, vdupq_n_f32, vfma_f32, vfma_lane_f32, vfma_laneq_f32,
+        vfmaq_lane_f32, vfmaq_laneq_f32, vfmaq_n_f32, vld1_f32, vld1q_f32, vst1_f32, vst1q_f32,
+    };
+    let live = columns.len();
+    let num_poses = live / 6;
+    let h_ptr = h.as_mut_ptr();
+    let b_ptr = b.as_mut_ptr();
+    for pi in 0..num_poses {
+        let base_i = *columns.get_unchecked(pi * 6);
+        let off_i = pi * 6;
+        // Accumulate b[base_i..base_i+6] and diagonal 6x6 tile (pj == pi) in one pass.
+        let mut b4 = vdupq_n_f32(0.0);
+        let mut b2 = vdup_n_f32(0.0);
+        let mut d4 = [vdupq_n_f32(0.0); 4];
+        let mut d2 = [vdup_n_f32(0.0); 6];
+        for row in rows.chunks_exact(stride) {
+            let rp = row.as_ptr();
+            let vi0 = vld1q_f32(rp.add(off_i));
+            let vi1 = vld1_f32(rp.add(off_i + 4));
+            let rv = *rp.add(live);
+            b4 = vfmaq_n_f32(b4, vi0, rv);
+            b2 = vfma_f32(b2, vi1, vdup_n_f32(rv));
+            d4[0] = vfmaq_laneq_f32(d4[0], vi0, vi0, 0);
+            d4[1] = vfmaq_laneq_f32(d4[1], vi0, vi0, 1);
+            d4[2] = vfmaq_laneq_f32(d4[2], vi0, vi0, 2);
+            d4[3] = vfmaq_laneq_f32(d4[3], vi0, vi0, 3);
+            d2[0] = vfma_laneq_f32(d2[0], vi1, vi0, 0);
+            d2[1] = vfma_laneq_f32(d2[1], vi1, vi0, 1);
+            d2[2] = vfma_laneq_f32(d2[2], vi1, vi0, 2);
+            d2[3] = vfma_laneq_f32(d2[3], vi1, vi0, 3);
+            d2[4] = vfma_lane_f32(d2[4], vi1, vi1, 0);
+            d2[5] = vfma_lane_f32(d2[5], vi1, vi1, 1);
+        }
+        vst1q_f32(b_ptr.add(base_i), vaddq_f32(vld1q_f32(b_ptr.add(base_i)), b4));
+        vst1_f32(
+            b_ptr.add(base_i + 4),
+            vadd_f32(vld1_f32(b_ptr.add(base_i + 4)), b2),
+        );
+        // Diagonal tile writeback (only lower triangle col <= row: l >= k).
+        let mut tmp4 = [0.0f32; 4];
+        let mut tmp2 = [0.0f32; 2];
+        for k in 0..4 {
+            vst1q_f32(tmp4.as_mut_ptr(), d4[k]);
+            let hp = h_ptr.add((base_i + k) * n + base_i);
+            for l in k..4 {
+                *hp.add(l) += tmp4[l];
+            }
+            vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), d2[k]));
+        }
+        let hp4 = h_ptr.add((base_i + 4) * n + base_i + 4);
+        vst1_f32(hp4, vadd_f32(vld1_f32(hp4), d2[4]));
+        vst1_f32(tmp2.as_mut_ptr(), d2[5]);
+        *h_ptr.add((base_i + 5) * n + base_i + 5) += tmp2[1];
+
+        // Off-diagonal 6x6 tiles: all 36 entries lie strictly in the lower triangle (base_i < base_j).
+        for pj in (pi + 1)..num_poses {
+            let base_j = *columns.get_unchecked(pj * 6);
+            let off_j = pj * 6;
+            let mut a4 = [vdupq_n_f32(0.0); 6];
+            let mut a2 = [vdup_n_f32(0.0); 6];
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let vi0 = vld1q_f32(rp.add(off_i));
+                let vi1 = vld1_f32(rp.add(off_i + 4));
+                let vj0 = vld1q_f32(rp.add(off_j));
+                let vj1 = vld1_f32(rp.add(off_j + 4));
+                a4[0] = vfmaq_laneq_f32(a4[0], vj0, vi0, 0);
+                a2[0] = vfma_laneq_f32(a2[0], vj1, vi0, 0);
+                a4[1] = vfmaq_laneq_f32(a4[1], vj0, vi0, 1);
+                a2[1] = vfma_laneq_f32(a2[1], vj1, vi0, 1);
+                a4[2] = vfmaq_laneq_f32(a4[2], vj0, vi0, 2);
+                a2[2] = vfma_laneq_f32(a2[2], vj1, vi0, 2);
+                a4[3] = vfmaq_laneq_f32(a4[3], vj0, vi0, 3);
+                a2[3] = vfma_laneq_f32(a2[3], vj1, vi0, 3);
+                a4[4] = vfmaq_lane_f32(a4[4], vj0, vi1, 0);
+                a2[4] = vfma_lane_f32(a2[4], vj1, vi1, 0);
+                a4[5] = vfmaq_lane_f32(a4[5], vj0, vi1, 1);
+                a2[5] = vfma_lane_f32(a2[5], vj1, vi1, 1);
+            }
+            for k in 0..6 {
+                let hp = h_ptr.add((base_i + k) * n + base_j);
+                vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a4[k]));
+                vst1_f32(hp.add(4), vadd_f32(vld1_f32(hp.add(4)), a2[k]));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn accumulate_chunk_neon_f32(
+    chunk: &[DenseBlock<'_, f32>],
+    n: usize,
+    rows: &mut Vec<f32>,
+    h: &mut [f32],
+    b: &mut [f32],
+) -> bool {
+    for block in chunk {
+        let columns = block.qr.active_columns();
+        let Some(stride) = block.fill_rows_checked(columns, rows) else {
+            return false;
+        };
+        if is_pose6_blocked(columns) {
+            accumulate_pose6_neon_f32(rows, stride, columns, n, h, b);
+        } else {
+            accumulate_chunk_body(
+                std::slice::from_ref(block),
+                n,
+                rows,
+                h,
+                b,
+                contract_rows_k::<4, f32>,
+                contract_rows::<f32>,
+            );
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_pose6_avx2_f32(
+    rows: &[f32],
+    stride: usize,
+    columns: &[usize],
+    n: usize,
+    h: &mut [f32],
+    b: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_broadcast_ss, _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_loadu_ps,
+        _mm_movehdup_ps, _mm_storeu_ps,
+    };
+    let live = columns.len();
+    let num_poses = live / 6;
+    let h_ptr = h.as_mut_ptr();
+    let b_ptr = b.as_mut_ptr();
+    for pi in 0..num_poses {
+        let base_i = *columns.get_unchecked(pi * 6);
+        let off_i = pi * 6;
+        debug_assert!(off_i + 8 <= stride);
+        let mut ab = _mm256_setzero_ps();
+        let mut diag = [_mm256_setzero_ps(); 6];
+        for row in rows.chunks_exact(stride) {
+            let rp = row.as_ptr();
+            let vi = _mm256_loadu_ps(rp.add(off_i));
+            ab = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(live)), vi, ab);
+            diag[0] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vi, diag[0]);
+            diag[1] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vi, diag[1]);
+            diag[2] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vi, diag[2]);
+            diag[3] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vi, diag[3]);
+            diag[4] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vi, diag[4]);
+            diag[5] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vi, diag[5]);
+        }
+        let b_lo = _mm256_castps256_ps128(ab);
+        let b_hi = _mm256_extractf128_ps(ab, 1);
+        _mm_storeu_ps(b_ptr.add(base_i), _mm_add_ps(_mm_loadu_ps(b_ptr.add(base_i)), b_lo));
+        *b_ptr.add(base_i + 4) += _mm_cvtss_f32(b_hi);
+        *b_ptr.add(base_i + 5) += _mm_cvtss_f32(_mm_movehdup_ps(b_hi));
+        let mut tmp = [0.0f32; 8];
+        for k in 0..6 {
+            std::arch::x86_64::_mm256_storeu_ps(tmp.as_mut_ptr(), diag[k]);
+            let hp = h_ptr.add((base_i + k) * n + base_i);
+            for l in k..6 {
+                *hp.add(l) += tmp[l];
+            }
+        }
+        for pj in (pi + 1)..num_poses {
+            let base_j = *columns.get_unchecked(pj * 6);
+            let off_j = pj * 6;
+            debug_assert!(off_j + 8 <= stride);
+            let mut acc = [_mm256_setzero_ps(); 6];
+            for row in rows.chunks_exact(stride) {
+                let rp = row.as_ptr();
+                let vj = _mm256_loadu_ps(rp.add(off_j));
+                acc[0] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i)), vj, acc[0]);
+                acc[1] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 1)), vj, acc[1]);
+                acc[2] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 2)), vj, acc[2]);
+                acc[3] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 3)), vj, acc[3]);
+                acc[4] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 4)), vj, acc[4]);
+                acc[5] = _mm256_fmadd_ps(_mm256_broadcast_ss(&*rp.add(off_i + 5)), vj, acc[5]);
+            }
+            for k in 0..6 {
+                let hp = h_ptr.add((base_i + k) * n + base_j);
+                let lo = _mm256_castps256_ps128(acc[k]);
+                let hi = _mm256_extractf128_ps(acc[k], 1);
+                _mm_storeu_ps(hp, _mm_add_ps(_mm_loadu_ps(hp), lo));
+                *hp.add(4) += _mm_cvtss_f32(hi);
+                *hp.add(5) += _mm_cvtss_f32(_mm_movehdup_ps(hi));
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2,fma")]
@@ -396,42 +612,53 @@ unsafe fn accumulate_chunk_avx2_f32(
     b: &mut [f32],
 ) -> bool {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps};
-    accumulate_chunk_body(
-        chunk,
-        n,
-        rows,
-        h,
-        b,
-        |rows, stride, slot, lo| unsafe {
-            let mut a0 = _mm256_setzero_ps();
-            let mut a1 = _mm256_setzero_ps();
-            let mut a2 = _mm256_setzero_ps();
-            let mut a3 = _mm256_setzero_ps();
-            for row in rows.chunks_exact(stride) {
-                let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
-                a1 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v, a1);
-                a2 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v, a2);
-                a3 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v, a3);
-            }
-            let mut out = [[0.0f32; LANES]; 4];
-            _mm256_storeu_ps(out[0].as_mut_ptr(), a0);
-            _mm256_storeu_ps(out[1].as_mut_ptr(), a1);
-            _mm256_storeu_ps(out[2].as_mut_ptr(), a2);
-            _mm256_storeu_ps(out[3].as_mut_ptr(), a3);
-            out
-        },
-        |rows, stride, slot, lo| unsafe {
-            let mut a0 = _mm256_setzero_ps();
-            for row in rows.chunks_exact(stride) {
-                let v = _mm256_loadu_ps(row.as_ptr().add(lo));
-                a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
-            }
-            let mut out = [0.0f32; LANES];
-            _mm256_storeu_ps(out.as_mut_ptr(), a0);
-            out
-        },
-    )
+    for block in chunk {
+        let columns = block.qr.active_columns();
+        let Some(stride) = block.fill_rows_checked(columns, rows) else {
+            return false;
+        };
+        if is_pose6_blocked(columns) {
+            accumulate_pose6_avx2_f32(rows, stride, columns, n, h, b);
+        } else {
+            accumulate_chunk_body(
+                std::slice::from_ref(block),
+                n,
+                rows,
+                h,
+                b,
+                |rows, stride, slot, lo| unsafe {
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    let mut a2 = _mm256_setzero_ps();
+                    let mut a3 = _mm256_setzero_ps();
+                    for row in rows.chunks_exact(stride) {
+                        let v = _mm256_loadu_ps(row.as_ptr().add(lo));
+                        a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
+                        a1 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 1)), v, a1);
+                        a2 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 2)), v, a2);
+                        a3 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot + 3)), v, a3);
+                    }
+                    let mut out = [[0.0f32; LANES]; 4];
+                    _mm256_storeu_ps(out[0].as_mut_ptr(), a0);
+                    _mm256_storeu_ps(out[1].as_mut_ptr(), a1);
+                    _mm256_storeu_ps(out[2].as_mut_ptr(), a2);
+                    _mm256_storeu_ps(out[3].as_mut_ptr(), a3);
+                    out
+                },
+                |rows, stride, slot, lo| unsafe {
+                    let mut a0 = _mm256_setzero_ps();
+                    for row in rows.chunks_exact(stride) {
+                        let v = _mm256_loadu_ps(row.as_ptr().add(lo));
+                        a0 = _mm256_fmadd_ps(_mm256_set1_ps(*row.get_unchecked(slot)), v, a0);
+                    }
+                    let mut out = [0.0f32; LANES];
+                    _mm256_storeu_ps(out.as_mut_ptr(), a0);
+                    out
+                },
+            );
+        }
+    }
+    true
 }
 
 fn accumulate_chunk<S: Scalar>(chunk: &[DenseBlock<'_, S>], n: usize, scratch: &mut ChunkScratch<S>) {
@@ -439,6 +666,26 @@ fn accumulate_chunk<S: Scalar>(chunk: &[DenseBlock<'_, S>], n: usize, scratch: &
     scratch.h.resize(n * n, S::zero());
     scratch.b.clear();
     scratch.b.resize(n, S::zero());
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>() {
+        // SAFETY: TypeId guarantees `S == f32`, and NEON is mandatory on aarch64.
+        let ok = unsafe {
+            let chunk_f32: &[DenseBlock<'_, f32>] = std::mem::transmute(chunk);
+            let rows_f32: &mut Vec<f32> = &mut *std::ptr::from_mut(&mut scratch.rows).cast();
+            let h_f32: &mut [f32] = std::slice::from_raw_parts_mut(
+                scratch.h.as_mut_ptr().cast::<f32>(),
+                scratch.h.len(),
+            );
+            let b_f32: &mut [f32] = std::slice::from_raw_parts_mut(
+                scratch.b.as_mut_ptr().cast::<f32>(),
+                scratch.b.len(),
+            );
+            accumulate_chunk_neon_f32(chunk_f32, n, rows_f32, h_f32, b_f32)
+        };
+        scratch.has_nonexact = !ok;
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
     if std::any::TypeId::of::<S>() == std::any::TypeId::of::<f32>()
@@ -792,6 +1039,65 @@ mod tests {
             .iter()
             .zip(&datas)
             .map(|(qr, data)| DenseBlock::new(qr, data))
+            .collect();
+        let mut ser_h = DMatrix::zeros(width, width);
+        let mut ser_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_blocks_into(&blocks, &mut ser_h, &mut ser_b, None)
+            .unwrap();
+        let mut par_h = DMatrix::zeros(width, width);
+        let mut par_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_blocks_into(&blocks, &mut par_h, &mut par_b, Some(&pool))
+            .unwrap();
+        for (a, b) in par_h.iter().chain(&par_b).zip(ser_h.iter().chain(&ser_b)) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        let mut ref_h = DMatrix::zeros(width, width);
+        let mut ref_b = DVector::zeros(width);
+        DenseHbWorkspace::default()
+            .reduce_into(blocks.iter().copied(), &mut ref_h, &mut ref_b)
+            .unwrap();
+        for (a, b) in par_h.iter().chain(&par_b).zip(ref_h.iter().chain(&ref_b)) {
+            assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "got {a}, want {b}");
+        }
+    }
+
+    #[test]
+    fn reduce_blocks_into_pose6_matches_reference() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let width = 48usize;
+        let mut qrs = Vec::new();
+        let mut datas = Vec::new();
+        for idx in 0..48usize {
+            let mut active = Vec::new();
+            for p in 0..3 {
+                let pose = ((idx + p * 2) % 8) * 6;
+                active.extend(pose..pose + 6);
+            }
+            active.sort_unstable();
+            active.dedup();
+            assert!(is_pose6_blocked(&active));
+            let qr = LandmarkQr::<f32>::new(3 + (idx % 4), width, active.clone()).unwrap();
+            let mut data = vec![0.0f32; qr.rows() * qr.compact_columns()];
+            for r in 3..qr.rows() {
+                for slot in 0..active.len() {
+                    let seed = ((idx * 29 + r * 17 + slot * 11) % 97) as f32;
+                    data[r + slot * qr.rows()] = (seed - 48.0) * 0.05;
+                }
+                let rc = qr.compact_residual_column();
+                data[r + rc * qr.rows()] = ((idx * 13 + r * 7) % 41) as f32 * 0.02;
+            }
+            qrs.push(qr);
+            datas.push(data);
+        }
+        let blocks: Vec<_> = qrs
+            .iter()
+            .zip(&datas)
+            .map(|(qr, data)| DenseBlock::new_compact(qr, data))
             .collect();
         let mut ser_h = DMatrix::zeros(width, width);
         let mut ser_b = DVector::zeros(width);

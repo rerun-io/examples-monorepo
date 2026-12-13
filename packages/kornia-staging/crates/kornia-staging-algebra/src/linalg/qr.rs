@@ -99,6 +99,117 @@ pub(crate) unsafe fn axpy4_f32(dst: *mut f32, a: *const f32, factor: f32, n: usi
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+unsafe fn apply_householder_neon_f32(
+    mat: *mut f32,
+    ax: *const f32,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vdupq_n_f32, vgetq_lane_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+    };
+    let mut col = 0usize;
+    while col + 4 <= cols {
+        let c0 = mat.add(col * stride);
+        let c1 = mat.add((col + 1) * stride);
+        let c2 = mat.add((col + 2) * stride);
+        let c3 = mat.add((col + 3) * stride);
+        let (mut a0_0, mut a0_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a1_0, mut a1_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a2_0, mut a2_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let (mut a3_0, mut a3_1) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let mut i = 0usize;
+        while i + 8 <= rows {
+            let x0 = vld1q_f32(ax.add(i));
+            let x1 = vld1q_f32(ax.add(i + 4));
+            a0_0 = vaddq_f32(a0_0, vmulq_f32(x0, vld1q_f32(c0.add(i))));
+            a0_1 = vaddq_f32(a0_1, vmulq_f32(x1, vld1q_f32(c0.add(i + 4))));
+            a1_0 = vaddq_f32(a1_0, vmulq_f32(x0, vld1q_f32(c1.add(i))));
+            a1_1 = vaddq_f32(a1_1, vmulq_f32(x1, vld1q_f32(c1.add(i + 4))));
+            a2_0 = vaddq_f32(a2_0, vmulq_f32(x0, vld1q_f32(c2.add(i))));
+            a2_1 = vaddq_f32(a2_1, vmulq_f32(x1, vld1q_f32(c2.add(i + 4))));
+            a3_0 = vaddq_f32(a3_0, vmulq_f32(x0, vld1q_f32(c3.add(i))));
+            a3_1 = vaddq_f32(a3_1, vmulq_f32(x1, vld1q_f32(c3.add(i + 4))));
+            i += 8;
+        }
+        let fold = |v0, v1| {
+            let s = vaddq_f32(v0, v1);
+            let mut d = 0.0f32;
+            d += vgetq_lane_f32(s, 0);
+            d += vgetq_lane_f32(s, 1);
+            d += vgetq_lane_f32(s, 2);
+            d += vgetq_lane_f32(s, 3);
+            d
+        };
+        let mut d0 = fold(a0_0, a0_1);
+        let mut d1 = fold(a1_0, a1_1);
+        let mut d2 = fold(a2_0, a2_1);
+        let mut d3 = fold(a3_0, a3_1);
+        while i < rows {
+            let xv = *ax.add(i);
+            d0 += xv * *c0.add(i);
+            d1 += xv * *c1.add(i);
+            d2 += xv * *c2.add(i);
+            d3 += xv * *c3.add(i);
+            i += 1;
+        }
+        let (f0, f1, f2, f3) = (d0 * -2.0f32, d1 * -2.0f32, d2 * -2.0f32, d3 * -2.0f32);
+        if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+            let (vf0, vf1, vf2, vf3) = (
+                vdupq_n_f32(f0),
+                vdupq_n_f32(f1),
+                vdupq_n_f32(f2),
+                vdupq_n_f32(f3),
+            );
+            let mut j = 0usize;
+            while j + 4 <= rows {
+                let xv = vld1q_f32(ax.add(j));
+                if f0 != 0.0 {
+                    vst1q_f32(c0.add(j), vaddq_f32(vld1q_f32(c0.add(j)), vmulq_f32(vf0, xv)));
+                }
+                if f1 != 0.0 {
+                    vst1q_f32(c1.add(j), vaddq_f32(vld1q_f32(c1.add(j)), vmulq_f32(vf1, xv)));
+                }
+                if f2 != 0.0 {
+                    vst1q_f32(c2.add(j), vaddq_f32(vld1q_f32(c2.add(j)), vmulq_f32(vf2, xv)));
+                }
+                if f3 != 0.0 {
+                    vst1q_f32(c3.add(j), vaddq_f32(vld1q_f32(c3.add(j)), vmulq_f32(vf3, xv)));
+                }
+                j += 4;
+            }
+            while j < rows {
+                let xv = *ax.add(j);
+                if f0 != 0.0 {
+                    *c0.add(j) += f0 * xv;
+                }
+                if f1 != 0.0 {
+                    *c1.add(j) += f1 * xv;
+                }
+                if f2 != 0.0 {
+                    *c2.add(j) += f2 * xv;
+                }
+                if f3 != 0.0 {
+                    *c3.add(j) += f3 * xv;
+                }
+                j += 1;
+            }
+        }
+        col += 4;
+    }
+    while col < cols {
+        let cptr = mat.add(col * stride);
+        let dot = dot8_f32(ax, cptr, rows);
+        if dot != 0.0f32 {
+            axpy4_f32(cptr, ax, dot * -2.0f32, rows);
+        }
+        col += 1;
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
@@ -114,7 +225,101 @@ unsafe fn apply_householder_avx2_f32(
         _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm_add_ps,
         _mm_loadu_ps, _mm_mul_ps, _mm_set1_ps, _mm_storeu_ps,
     };
-    for col in 0..cols {
+    let fold8 = |acc8| {
+        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
+        let mut lanes = [0.0f32; 4];
+        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
+        let mut d = 0.0f32;
+        d += lanes[0];
+        d += lanes[1];
+        d += lanes[2];
+        d += lanes[3];
+        d
+    };
+    let mut col = 0usize;
+    while col + 4 <= cols {
+        let c0 = mat.add(col * stride);
+        let c1 = mat.add((col + 1) * stride);
+        let c2 = mat.add((col + 2) * stride);
+        let c3 = mat.add((col + 3) * stride);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 8 <= rows {
+            let xv = _mm256_loadu_ps(ax.add(i));
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(xv, _mm256_loadu_ps(c0.add(i))));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(xv, _mm256_loadu_ps(c1.add(i))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(xv, _mm256_loadu_ps(c2.add(i))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(xv, _mm256_loadu_ps(c3.add(i))));
+            i += 8;
+        }
+        let mut d0 = fold8(a0);
+        let mut d1 = fold8(a1);
+        let mut d2 = fold8(a2);
+        let mut d3 = fold8(a3);
+        while i < rows {
+            let xv = *ax.add(i);
+            d0 += xv * *c0.add(i);
+            d1 += xv * *c1.add(i);
+            d2 += xv * *c2.add(i);
+            d3 += xv * *c3.add(i);
+            i += 1;
+        }
+        let (f0, f1, f2, f3) = (d0 * -2.0f32, d1 * -2.0f32, d2 * -2.0f32, d3 * -2.0f32);
+        if f0 != 0.0 || f1 != 0.0 || f2 != 0.0 || f3 != 0.0 {
+            let (vf0, vf1, vf2, vf3) = (
+                _mm256_set1_ps(f0),
+                _mm256_set1_ps(f1),
+                _mm256_set1_ps(f2),
+                _mm256_set1_ps(f3),
+            );
+            let mut j = 0usize;
+            while j + 8 <= rows {
+                let xv = _mm256_loadu_ps(ax.add(j));
+                if f0 != 0.0 {
+                    _mm256_storeu_ps(c0.add(j), _mm256_add_ps(_mm256_loadu_ps(c0.add(j)), _mm256_mul_ps(vf0, xv)));
+                }
+                if f1 != 0.0 {
+                    _mm256_storeu_ps(c1.add(j), _mm256_add_ps(_mm256_loadu_ps(c1.add(j)), _mm256_mul_ps(vf1, xv)));
+                }
+                if f2 != 0.0 {
+                    _mm256_storeu_ps(c2.add(j), _mm256_add_ps(_mm256_loadu_ps(c2.add(j)), _mm256_mul_ps(vf2, xv)));
+                }
+                if f3 != 0.0 {
+                    _mm256_storeu_ps(c3.add(j), _mm256_add_ps(_mm256_loadu_ps(c3.add(j)), _mm256_mul_ps(vf3, xv)));
+                }
+                j += 8;
+            }
+            if j + 4 <= rows {
+                let xv = _mm_loadu_ps(ax.add(j));
+                if f0 != 0.0 {
+                    _mm_storeu_ps(c0.add(j), _mm_add_ps(_mm_loadu_ps(c0.add(j)), _mm_mul_ps(_mm_set1_ps(f0), xv)));
+                }
+                if f1 != 0.0 {
+                    _mm_storeu_ps(c1.add(j), _mm_add_ps(_mm_loadu_ps(c1.add(j)), _mm_mul_ps(_mm_set1_ps(f1), xv)));
+                }
+                if f2 != 0.0 {
+                    _mm_storeu_ps(c2.add(j), _mm_add_ps(_mm_loadu_ps(c2.add(j)), _mm_mul_ps(_mm_set1_ps(f2), xv)));
+                }
+                if f3 != 0.0 {
+                    _mm_storeu_ps(c3.add(j), _mm_add_ps(_mm_loadu_ps(c3.add(j)), _mm_mul_ps(_mm_set1_ps(f3), xv)));
+                }
+                j += 4;
+            }
+            while j < rows {
+                let xv = *ax.add(j);
+                if f0 != 0.0 { *c0.add(j) += f0 * xv; }
+                if f1 != 0.0 { *c1.add(j) += f1 * xv; }
+                if f2 != 0.0 { *c2.add(j) += f2 * xv; }
+                if f3 != 0.0 { *c3.add(j) += f3 * xv; }
+                j += 1;
+            }
+        }
+        col += 4;
+    }
+    while col < cols {
         let cptr = mat.add(col * stride);
         let mut i = 0usize;
         let mut acc8 = _mm256_setzero_ps();
@@ -122,40 +327,32 @@ unsafe fn apply_householder_avx2_f32(
             acc8 = _mm256_add_ps(acc8, _mm256_mul_ps(_mm256_loadu_ps(ax.add(i)), _mm256_loadu_ps(cptr.add(i))));
             i += 8;
         }
-        // Match `nalgebra::dotx`'s 8-way accumulator fold order bit-for-bit.
-        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc8), _mm256_extractf128_ps(acc8, 1));
-        let mut lanes = [0.0f32; 4];
-        _mm_storeu_ps(lanes.as_mut_ptr(), s4);
-        let mut dot = 0.0f32;
-        dot += lanes[0];
-        dot += lanes[1];
-        dot += lanes[2];
-        dot += lanes[3];
+        let mut dot = fold8(acc8);
         while i < rows {
             dot += *ax.add(i) * *cptr.add(i);
             i += 1;
         }
-        if dot == 0.0f32 {
-            continue;
+        if dot != 0.0f32 {
+            let factor = dot * -2.0f32;
+            let vf8 = _mm256_set1_ps(factor);
+            let mut j = 0usize;
+            while j + 8 <= rows {
+                let v = _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))));
+                _mm256_storeu_ps(cptr.add(j), v);
+                j += 8;
+            }
+            if j + 4 <= rows {
+                let vf4 = _mm_set1_ps(factor);
+                let v = _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax.add(j))));
+                _mm_storeu_ps(cptr.add(j), v);
+                j += 4;
+            }
+            while j < rows {
+                *cptr.add(j) += factor * *ax.add(j);
+                j += 1;
+            }
         }
-        let factor = dot * -2.0f32;
-        let vf8 = _mm256_set1_ps(factor);
-        let mut j = 0usize;
-        while j + 8 <= rows {
-            let v = _mm256_add_ps(_mm256_loadu_ps(cptr.add(j)), _mm256_mul_ps(vf8, _mm256_loadu_ps(ax.add(j))));
-            _mm256_storeu_ps(cptr.add(j), v);
-            j += 8;
-        }
-        if j + 4 <= rows {
-            let vf4 = _mm_set1_ps(factor);
-            let v = _mm_add_ps(_mm_loadu_ps(cptr.add(j)), _mm_mul_ps(vf4, _mm_loadu_ps(ax.add(j))));
-            _mm_storeu_ps(cptr.add(j), v);
-            j += 4;
-        }
-        while j < rows {
-            *cptr.add(j) += factor * *ax.add(j);
-            j += 1;
-        }
+        col += 1;
     }
 }
 
@@ -195,16 +392,13 @@ pub fn apply_householder_unchecked<S: Scalar>(
         );
         // SAFETY: TypeId guarantees S == f32; assertion above verifies all slice bounds.
         unsafe {
-            let mat = matrix.as_mut_ptr().cast::<f32>();
-            let ax = axis.as_ptr().cast::<f32>();
-            for col in 0..cols {
-                let cptr = mat.add(col * stride);
-                let dot = dot8_f32(ax, cptr, rows);
-                if dot == 0.0f32 {
-                    continue;
-                }
-                axpy4_f32(cptr, ax, dot * -2.0f32, rows);
-            }
+            apply_householder_neon_f32(
+                matrix.as_mut_ptr().cast::<f32>(),
+                axis.as_ptr().cast::<f32>(),
+                rows,
+                cols,
+                stride,
+            );
             return;
         }
     }

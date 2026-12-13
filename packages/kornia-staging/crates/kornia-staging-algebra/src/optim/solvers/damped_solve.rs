@@ -25,63 +25,97 @@ pub enum DampedSolveError {
     NonFinite,
 }
 
+#[allow(unsafe_code)]
 #[inline(always)]
 fn cholesky_solve_body(a: &mut [f64], rhs: &mut [f64], n: usize) -> bool {
+    assert!(a.len() >= n * n && rhs.len() >= n);
+    let ap = a.as_mut_ptr();
+    let rp = rhs.as_mut_ptr();
     for j in 0..n {
         let col_j = j * n;
-        let mut diag = a[col_j + j];
+        let mut diag = unsafe { *ap.add(col_j + j) };
         for k in 0..j {
-            let l_jk = a[k * n + j];
+            let l_jk = unsafe { *ap.add(k * n + j) };
             diag -= l_jk * l_jk;
         }
         if !diag.is_finite() || diag <= 1e-10 {
             return false;
         }
         let l_jj = diag.sqrt();
-        a[col_j + j] = l_jj;
+        unsafe { *ap.add(col_j + j) = l_jj };
         let inv_l_jj = 1.0 / l_jj;
-        // 4-column unrolled left-looking update reduces load/store-forwarding traffic on `col_j` by 4x.
+        let rem = n - (j + 1);
+        let dst = unsafe { ap.add(col_j + j + 1) };
+        // 4-column unrolled left-looking update with explicit bounds-free pointers so LLVM
+        // emits 2-wide NEON / 4-wide AVX2 FMA loops without bounds checks.
         let mut k = 0usize;
         while k + 4 <= j {
-            let (l0, l1, l2, l3) = (
-                a[k * n + j],
-                a[(k + 1) * n + j],
-                a[(k + 2) * n + j],
-                a[(k + 3) * n + j],
-            );
-            let (c0, c1, c2, c3) = (k * n, (k + 1) * n, (k + 2) * n, (k + 3) * n);
-            for i in (j + 1)..n {
-                a[col_j + i] -=
-                    a[c0 + i] * l0 + a[c1 + i] * l1 + a[c2 + i] * l2 + a[c3 + i] * l3;
+            let (l0, l1, l2, l3) = unsafe {
+                (
+                    *ap.add(k * n + j),
+                    *ap.add((k + 1) * n + j),
+                    *ap.add((k + 2) * n + j),
+                    *ap.add((k + 3) * n + j),
+                )
+            };
+            let (s0, s1, s2, s3) = unsafe {
+                (
+                    ap.add(k * n + j + 1),
+                    ap.add((k + 1) * n + j + 1),
+                    ap.add((k + 2) * n + j + 1),
+                    ap.add((k + 3) * n + j + 1),
+                )
+            };
+            for i in 0..rem {
+                unsafe {
+                    let v = *dst.add(i)
+                        - (*s0.add(i) * l0 + *s1.add(i) * l1 + *s2.add(i) * l2 + *s3.add(i) * l3);
+                    *dst.add(i) = v;
+                }
             }
             k += 4;
         }
         while k < j {
-            let (l_jk, col_k) = (a[k * n + j], k * n);
-            for i in (j + 1)..n {
-                a[col_j + i] -= a[col_k + i] * l_jk;
+            let l_jk = unsafe { *ap.add(k * n + j) };
+            let sk = unsafe { ap.add(k * n + j + 1) };
+            for i in 0..rem {
+                unsafe {
+                    *dst.add(i) -= *sk.add(i) * l_jk;
+                }
             }
             k += 1;
         }
-        for i in (j + 1)..n {
-            a[col_j + i] *= inv_l_jj;
+        for i in 0..rem {
+            unsafe {
+                *dst.add(i) *= inv_l_jj;
+            }
         }
     }
     for j in 0..n {
         let col_j = j * n;
-        let yj = rhs[j] / a[col_j + j];
-        rhs[j] = yj;
-        for i in (j + 1)..n {
-            rhs[i] -= a[col_j + i] * yj;
+        let yj = unsafe { *rp.add(j) / *ap.add(col_j + j) };
+        unsafe { *rp.add(j) = yj };
+        let rem = n - (j + 1);
+        let col = unsafe { ap.add(col_j + j + 1) };
+        let r_dst = unsafe { rp.add(j + 1) };
+        for i in 0..rem {
+            unsafe {
+                *r_dst.add(i) -= *col.add(i) * yj;
+            }
         }
     }
     for j in (0..n).rev() {
         let col_j = j * n;
-        let mut sum = rhs[j];
-        for i in (j + 1)..n {
-            sum -= a[col_j + i] * rhs[i];
+        let mut sum = unsafe { *rp.add(j) };
+        let rem = n - (j + 1);
+        let col = unsafe { ap.add(col_j + j + 1) };
+        let r_src = unsafe { rp.add(j + 1) };
+        for i in 0..rem {
+            unsafe {
+                sum -= *col.add(i) * *r_src.add(i);
+            }
         }
-        rhs[j] = sum / a[col_j + j];
+        unsafe { *rp.add(j) = sum / *ap.add(col_j + j) };
     }
     true
 }
