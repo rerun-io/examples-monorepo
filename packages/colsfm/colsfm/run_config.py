@@ -264,15 +264,15 @@ class PipelineOptions:
     itself lets scale and heading drift (scale 0.80 on an Insta360 walk-through)."""
     export_format: ExportFormat = "text"
     """COLMAP sparse model format."""
-    triangulation_min_gain_ratio: float = 0.0
+    triangulation_min_gain_ratio: float = 1e-4
     """Stop after a pass adds less than this fraction of the first pass's observations."""
-    ba_rounds: int | None = None
+    ba_rounds: int | None = 3
     """Override the profile's outer bundle adjustment round count."""
-    raco_precision: RacoPrecision = "fp32"
+    raco_precision: RacoPrecision = "fp16"
     """Convolution precision for RaCo on TensorRT."""
     skip_descriptor_db_write: bool = False
     """Store only keypoints when FlexGlue runs without loop closure."""
-    raco_pinhole_max_side: int | None = field(default=None, skip_if_none=True)
+    raco_pinhole_max_side: int | None = field(default=416, skip_if_none=True)
     """Limit the long edge of non-fisheye RaCo inputs in pixels. Keep the original keypoint coordinate system."""
     raco_batch_pixels: int | None = None
     """On `raco` only: pixels (batch x height x width) one shape-dynamic RaCo execution may hold, which sets each size
@@ -291,14 +291,14 @@ class PipelineOptions:
     See `colsfm.features.FeatureBackend`."""
     guided: GuidedOptions = GuidedOptions()
     """Geometry gates and hybrid fallback for GPU matching."""
-    matching_backend: MatchingBackend = "flexglue"
-    """Which matcher runs: COLMAP's FlexGlue, LightGlue+ on TensorRT (`colsfm.matching_trt`), or COLMAP's own ONNX
-    LightGlue. See `colsfm.matching.MatchingBackend`.
+    matching_backend: MatchingBackend = "hybrid"
+    """Which matcher runs: GPU-resident pose-guided MNN with batched LightGlue+ on high-roll pairs (`hybrid`),
+    COLMAP's FlexGlue, LightGlue+ on TensorRT (`colsfm.matching_trt`), or COLMAP's own ONNX LightGlue.
+    See `colsfm.matching.MatchingBackend`.
 
-    `flexglue` by default since 2026-11-15: on RaCo-ALIKED keypoints it beat LightGlue+ on both datasets measured
-    (MSD MGO07 SE(3) ATE 1.33 vs 2.08 cm with twice the points; Galileo 4.48 vs 5.17 mm, 226 vs 224 registered) at
-    about 1.4x LightGlue+'s per-pair time (20.9 vs 14.6 ms on the 5090). `raco` (LightGlue+) remains the matcher
-    trained on these descriptors and the one with per-match scores for SSC."""
+    `hybrid` by default: beats FlexGlue on TartanAir V2 dual-fisheye GT (-33%/-34% ATE) and EuRoC MH_01 (-2.5% ATE),
+    passes the Mission office 30k Spirula splat litmus (cap SSIM 0.878 vs e2e-final 0.883; headphones beats e2e-final on
+    all five ROI metrics), and runs 39x faster matching (12x end-to-end) on GB10."""
     use_imu: bool = field(default=False, skip_if_false=True)
     """Add a closing Ceres visual-inertial solve when both IMU streams are available."""
     vi_ba: ViBaOptions = field(default=ViBaOptions(), skip_if_default=True)
@@ -307,13 +307,11 @@ class PipelineOptions:
     provider, with the frames decoded on the CPU: a run (or a test lane) with no GPU and no engine."""
 
     def __post_init__(self) -> None:
-        if self.raco_pinhole_max_side is not None and (
-            self.features_backend != "raco" or self.raco_pinhole_max_side < 256 or self.raco_pinhole_max_side % 32
-        ):
-            raise ValueError("RaCo pinhole maximum side requires raco and a multiple of 32 of at least 256")
+        if self.raco_pinhole_max_side is not None and (self.raco_pinhole_max_side < 256 or self.raco_pinhole_max_side % 32):
+            raise ValueError("RaCo pinhole maximum side requires a multiple of 32 of at least 256")
         if self.skip_descriptor_db_write and (self.features_backend != "raco" or self.loop_closure or self.matching_backend != "flexglue"):
             raise ValueError("Skipping descriptors requires raco, flexglue and no loop closure")
-        if self.raco_precision == "fp16" and (self.features_backend != "raco" or self.inference_runtime != "tensorrt"):
+        if self.features_backend == "raco" and self.raco_precision == "fp16" and self.inference_runtime != "tensorrt":
             raise ValueError("FP16 requires raco with tensorrt")
 
     @property
@@ -502,9 +500,9 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             backend=options.features_backend,
             num_threads=options.num_threads,
             device=options.device,
-            raco_precision=options.raco_precision,
+            raco_precision=options.raco_precision if options.features_backend == "raco" else "fp32",
             skip_descriptor_db_write=options.skip_descriptor_db_write,
-            raco_pinhole_max_side=options.raco_pinhole_max_side,
+            raco_pinhole_max_side=options.raco_pinhole_max_side if options.features_backend == "raco" else None,
             raco_batch_pixels=options.raco_batch_pixels,
             inference_runtime=options.inference_runtime,
         ),

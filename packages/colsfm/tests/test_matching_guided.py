@@ -49,7 +49,7 @@ def test_guided_rejects_cpu_runtime(tmp_path: Path) -> None:
     from colsfm.run_config import PipelineOptions, resolve_run
 
     with pytest.raises(ValueError, match="TensorRT"):
-        resolve_run(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path, matching_backend="hybrid", inference_runtime="onnxruntime"))
+        resolve_run(PipelineOptions(input_dir=tmp_path, output_dir=tmp_path, raco_precision="fp32", matching_backend="hybrid", inference_runtime="onnxruntime"))
 
 
 def test_single_candidate_ties_and_squared_ratio() -> None:

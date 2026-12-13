@@ -339,7 +339,7 @@ class GuidedOptions:
     """Hybrid uses the learned matcher above this absolute in-plane rotation."""
     high_roll_backend: Literal["raco_batched","flexglue"] = "raco_batched"
     """Learned matcher for high-roll pairs in hybrid mode."""
-    high_roll_top_k: int = serde_field(default=1024, skip_if_default=True)
+    high_roll_top_k: int = serde_field(default=512, skip_if_default=True)
     """Strongest RaCo features per image for hybrid LightGlue+."""
     tolerance_deg: float = 3.0
     """Angular distance from the epipolar plane or rotation prediction."""

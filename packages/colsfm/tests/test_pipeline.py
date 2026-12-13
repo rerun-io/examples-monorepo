@@ -83,6 +83,7 @@ ENGINE_FREE_RUN: Final[PipelineOptions] = PipelineOptions(
     min_inter_frame_distance=SMOKE_MIN_INTER_FRAME_DISTANCE_M,
     min_inter_frame_rotation_degrees=SMOKE_MIN_INTER_FRAME_ROTATION_DEGREES,
     features_backend="raco",
+    raco_precision="fp32",
     matching_backend="flexglue",
     inference_runtime="onnxruntime",
     ba_backend="ceres",
@@ -464,7 +465,13 @@ def test_the_default_run_is_the_fast_full_pipeline() -> None:
     """
     default: PipelineOptions = PipelineOptions(input_dir=Path("in"), output_dir=Path("out"))
     assert default.features_backend == "raco"
-    assert default.matching_backend == "flexglue"
+    assert default.matching_backend == "hybrid"
+    assert default.raco_precision == "fp16"
+    assert default.raco_pinhole_max_side == 416
+    assert default.guided.high_roll_top_k == 512
+    assert default.ba_rounds == 3
+    assert default.triangulation_min_gain_ratio == 1e-4
+    assert default.use_imu is False
     assert default.ba_backend == "caspar"
     assert default.caspar_ceres_polish is False
     assert default.optimize_extrinsics is True
@@ -570,7 +577,7 @@ def test_the_default_resolves_to_raco_features_and_flexglue_matching(galileo_inp
     """
     resolved: ResolvedRun = resolve_run(PipelineOptions(input_dir=galileo_input_dir, output_dir=tmp_path / "cusfm"))
     assert resolved.features.backend == "raco"
-    assert resolved.matching_backend == "flexglue"
+    assert resolved.matching_backend == "hybrid"
 
 
 def test_the_raco_default_needs_two_graphs_and_the_ablation_needs_none() -> None:
