@@ -1,6 +1,6 @@
 # canonical-viewer
 
-`rerun-canonical` is stock Rerun 0.44 with our viewer extensions and patches built in. Native, headless, web, Gradio
+`rerun-canonical` is stock Rerun 0.46 with our viewer extensions and patches built in. Native, headless, web, Gradio
 apps, pages and agents all open this one build.
 
 <table>
@@ -18,8 +18,8 @@ apps, pages and agents all open this one build.
   </tr>
   <tr>
     <td><b>Animated SOG</b> (Pexels clip 2785536): the clip plays, where stock shows one pose; 121 frames in a <b>12.3 MB</b> payload.</td>
-    <td><b>AV1 on Linux arm64</b> (DGX Spark, ARKitScenes 47115416): canonical decodes AV1, where stock fails
-    (<a href="https://github.com/rerun-io/rerun/issues/7755">rerun#7755</a>).</td>
+    <td><b>AV1 on Linux arm64</b> (DGX Spark, ARKitScenes 47115416): canonical decoded AV1 where stock 0.44 failed
+    (<a href="https://github.com/rerun-io/rerun/issues/7755">rerun#7755</a>); stock decodes it too since 0.46.</td>
   </tr>
   <tr>
     <td><img src="media/sog-lod.gif" alt="PlayCanvas Skatepark pulling back to a wide view, LOD off and LOD on side by side, same picture"></td>
@@ -38,7 +38,7 @@ apps, pages and agents all open this one build.
   </tr>
 </table>
 
-## What it adds over stock Rerun 0.44
+## What it adds over stock Rerun 0.46
 
 Beyond the GIFs:
 
@@ -51,7 +51,7 @@ Beyond the GIFs:
 - **Depth step.** Codes are linear with a step per capture (maximum depth / 1023): 9.48 mm in the GIF's recording, so
   up to 4.74 mm from the source millimetres. The decoded codes are exact. Sizes and decode times:
   [depth-video-viewer, Measurements](../depth-video-viewer/README.md#measurements).
-- **iPad and iPhone.** WebGPU when WebKit offers it, so splats use the compute renderer; stock 0.44 sends every WebKit
+- **iPad and iPhone.** WebGPU when WebKit offers it, so splats use the compute renderer; stock 0.46 sends every WebKit
   browser to WebGL. Desktop Safari stays on WebGL.
 - **Live proxy.** A stalled reader (a background tab, a sleeping iPad) no longer blocks the logger and every other
   viewer; after 1 s it skips its oldest messages ([limits](#rerun-patches)).
@@ -108,8 +108,8 @@ From the repository root:
 ```bash
 pixi run -e canonical-viewer --frozen canonical-viewer-build                 # patched Rerun checkout, then cargo
 pixi run -e canonical-viewer --frozen rerun-canonical -- recording.rrd       # any `rerun` arguments follow
-# Web viewer in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock 0.44.0 web viewer):
-pixi run -e canonical-viewer-web --frozen canonical-viewer-web-build <stock-0.44.0-dir> <out-dir>
+# Web viewer in the stock /rerun-viewer/<version>/ layout (shell files copied from a stock 0.46.1 web viewer):
+pixi run -e canonical-viewer-web --frozen canonical-viewer-web-build <stock-0.46.1-dir> <out-dir>
 ```
 
 <details>
@@ -145,7 +145,7 @@ against 10.59 MB for the stock 0.44.0 web viewer ([#835](https://github.com/reru
 | Extension | Crate | Device needs, replaced fallbacks | Goldens |
 |---|---|---|---|
 | `gsplat` | `packages/gsplat-rust-renderer/crates/gsplat-viewer` (`setup::EXTENSION`) | `SUBGROUP` when offered (not with `GSPLAT_NO_SUBGROUPS=1`), raised compute limits; replaces the stock 3D view's `EyeControls3D` position and look-target fallbacks (default framing on splat and hexel bounds) | `packages/gsplat-rust-renderer/tests/test_viewer_pixels.py` on `rerun-canonical` |
-| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none; needs `re_view_spatial-0.44.0-pickable-rect-exports.patch` (2D hover readout, selection, bounds) | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats; `tests/test_viewer_hover.py` (2D hover tooltip) |
+| `depth-video` | `packages/depth-video-viewer` (`EXTENSION`) | none; needs `re_view_spatial-0.46.1-pickable-rect-exports.patch` (2D hover readout, selection, bounds) | `packages/depth-video-viewer/tests/test_viewer_pixels.py` on `rerun-canonical`, including the scene with gsplat splats; `tests/test_viewer_hover.py` (2D hover tooltip) |
 
 ## Kinds of viewer change
 
@@ -162,7 +162,7 @@ Design notes: `canonical-viewer/DESIGN.md` in the shared scratch area, outside t
 <details>
 <summary>Hooks, device needs and the patched checkout</summary>
 
-`patches/re_viewer-0.44.0-extension-hooks.patch` adds two hooks to `re_viewer`, at the two places every viewer
+`patches/re_viewer-0.46.1-extension-hooks.patch` adds two hooks to `re_viewer`, at the two places every viewer
 (native, headless, web) passes through: the device request in `wgpu_options()` (it receives the adapter and Rerun's
 device descriptor) and the end of `App::with_commands` (every new `App`). `canonical_viewer::install_hooks` points them
 at `EXTENSIONS`, and `rerun-canonical` then runs the stock `rerun::run`. The patch also makes `wgpu_options()` public,
@@ -178,7 +178,9 @@ register logs an error, and the other extensions still load.
 
 `tools/prepare_rerun.py` checks out the Rerun tag into `target/patch/rerun-<tag>/` and applies the patches, and prepares
 each patched crates.io crate (`PATCHED_CRATES`: wgpu with the WebGPU subgroups patch, web backend only) into
-`target/patch/<crate>-<version>/`. The Cargo workspace (`rust/`) redirects every Rerun crate there. The checkout sits
+`target/patch/<crate>-<version>/`, and re_rav1d 0.1.4 from its git revision (`PATCHED_GIT_CRATES`) into
+`target/patch/re_rav1d-<commit>/`. The Cargo workspace (`rust/`) takes the Rerun crates from crates.io and redirects
+each one, and re_rav1d, there with `[patch.crates-io]`. The checkout sits
 outside `rust/` because, inside it, cargo passes re_renderer's sources as relative paths and re_renderer's embedded
 shader lookup breaks.
 </details>
@@ -198,18 +200,17 @@ server, `rerun-canonical server`) or `both`. A `viewer` patch is proven by the s
 
 | Patch | Surface | What | Upstream | Proof | Drop when |
 |---|---|---|---|---|---|
-| `re_viewer-0.44.0-extension-hooks.patch` | viewer | the device and `App::new` hooks (native, headless, web), the declared-fallback hook, and a public `wgpu_options()` for `viewer-probe` | none: Pablo wants no upstream PRs, issues or proposal drafts | `canonical-viewer-rust-check`; the extension goldens ("Extensions") | upstream has extension hooks |
-| `re_renderer-0.44.0-remapped-shader-path.patch` | viewer | embedded shaders resolve when the compiler remaps a dependency's root to `/proc/self/cwd` in `file!()` (kache does this for crates outside the workspace; the web build crashed on its first shader) | none | `tests/test_shader_paths.py` | Rerun's `include_file!` strips a remapped root |
-| `re_renderer-0.44.0-webkit-webgpu.patch` | viewer | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 sent every WebKit browser to WebGL, so gsplat fell back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | rerun-io/rerun#12788 | `tests/test_webkit_backend.py`; iPad screenshots (#876) | Rerun enables WebGPU on WebKit |
-| `rerun-0.44.0-av1-arm64.patch` | viewer | native AV1 decoding on Linux arm64: `re_rav1d` 0.1.4 from a pinned git revision, whose arm64 assembly tables are hidden (the workspace's `[patch.crates-io]` gives depth-video-viewer the same `re_rav1d`) | rerun-io/rerun#7755 | AV1 decode on a DGX Spark (the GIF above) | a Rerun release fixes #7755 and `re_rav1d` 0.1.4 is on crates.io |
-| `rerun-0.44.0-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
-| `re_chunk_store-0.44.0-time-index-inline-ids.patch` | both | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | none filed: an upstream proposal | `tests/test_server_parity.py`, `tests/test_stock_parity.py`; `tools/server_ab.py` (below) | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
-| `rerun-0.44.0-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
-| `re_log_encoding-0.44.0-shared-schema-fields.patch` | both | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
-| `rerun-0.44.0-headless-render-every-step.patch` | viewer | the headless viewer draws every step, as a window does; without it a GPU pick reads a readback slot no draw wrote, so a hover or click in a 2D or 3D view picks nothing or another entity | an upstream fix is in review | the measured repro: hover, then click, through the headless MCP viewer, 40 of 40 wrong without the patch, 0 of 40 with it (patch header); the upstream fix carries a regression test | the headless harness renders every step upstream |
-| `re_view_spatial-0.44.0-pickable-rect-exports.patch` | viewer | exports `PickableTexturedRect`, `PickableRectSourceData` and `SpatialViewVisualizerData`, so an extension visualizer attaches the data the spatial views read for the 2D hover tooltip, click selection and scene bounds (depth-video: the depth readout a PNG depth image has) | none | `packages/depth-video-viewer/tests/test_viewer_hover.py` (golden): headless MCP hover on a depth-only 2D view, the video's Position, Depth and Val equal the PNG's in two GOPs; it fails on the released `canonical_015a91b_8` (no tooltip, "No data available."). `tests/test_stock_parity.py` checks that views without extension data are unchanged (its 2D view flakes on pablo-dl-server with and without this patch) | Rerun exports these types or ships `DepthVideoStream` |
+| `re_viewer-0.46.1-extension-hooks.patch` | viewer | the device and `App::new` hooks (native, headless, web), the declared-fallback hook, and a public `wgpu_options()` for `viewer-probe` | none: Pablo wants no upstream PRs, issues or proposal drafts | `canonical-viewer-rust-check`; the extension goldens ("Extensions") | upstream has extension hooks |
+| `re_renderer-0.46.1-remapped-shader-path.patch` | viewer | embedded shaders resolve when the compiler remaps a dependency's root to `/proc/self/cwd` in `file!()` (kache does this for crates outside the workspace; the web build crashed on its first shader). Rerun 0.46's `crate_relative_path` handles remaps that keep the crate's directory name, not this one | none | `tests/test_shader_paths.py` | Rerun's `crate_relative_path` resolves a crate root remapped to `/proc/self/cwd` |
+| `re_renderer-0.46.1-webkit-webgpu.patch` | viewer | iPadOS and iOS WebKit get WebGPU when they offer it (0.44 to 0.46 send every WebKit browser to WebGL, so gsplat falls back to its non-compute renderer on the iPad); desktop Safari stays on WebGL, as in 0.42 (`window.safari`) | rerun-io/rerun#12788 | `tests/test_webkit_backend.py`; iPad screenshots (#876) | Rerun enables WebGPU on WebKit |
+| `rerun-0.46.1-proxy-slow-reader.patch` | viewer | the live proxy (`--serve-grpc`, and every viewer's own proxy) no longer lets one stalled reader block the logger and every other viewer: after one second of backpressure the sender overflows instead of waiting. Over the 100-line rule, kept by Pablo's decision (design question 8). Limits below | none | `tests/test_proxy_slow_reader.py` | upstream stops blocking on a stalled broadcast receiver |
+| `re_chunk_store-0.46.1-time-index-inline-ids.patch` | both | catalog index memory 1 of 3: the time index keeps the chunk id of a time that has only one chunk inline, not in a B-tree node of its own | none filed: an upstream proposal | `tests/test_server_parity.py`, `tests/test_stock_parity.py`; `tools/server_ab.py` (below) | an equivalent change lands in rerun-io/rerun, or Rerun removes the `ChunkStore` from `LazyStore` (then the patch helps only the viewer) |
+| `rerun-0.46.1-footer-manifest-compact.patch` | both | catalog index memory 2 of 3: the parsed footer manifest keeps compact copies of its columns, and the raw manifest stays LZ4-compressed until a client asks for it (its schema stays decoded, so a GetRrdManifest decodes only the record batch) | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
+| `re_log_encoding-0.46.1-shared-schema-fields.patch` | both | catalog index memory 3 of 3: files with equal schemas share the schemas' Arrow fields | none filed: an upstream proposal | as above | an equivalent change lands in rerun-io/rerun |
+| `rerun-0.46.1-headless-render-every-step.patch` | viewer | the headless viewer draws every step, as a window does; without it a GPU pick reads a readback slot no draw wrote, so a hover or click in a 2D or 3D view picks nothing or another entity | an upstream fix is in review | the measured repro: hover, then click, through the headless MCP viewer, 40 of 40 wrong without the patch, 0 of 40 with it (patch header); the upstream fix carries a regression test | the headless harness renders every step upstream |
+| `re_view_spatial-0.46.1-pickable-rect-exports.patch` | viewer | exports `PickableTexturedRect`, `PickableRectSourceData` and `SpatialViewVisualizerData`, so an extension visualizer attaches the data the spatial views read for the 2D hover tooltip, click selection and scene bounds (depth-video: the depth readout a PNG depth image has) | none | `packages/depth-video-viewer/tests/test_viewer_hover.py` (golden): headless MCP hover on a depth-only 2D view, the video's Position, Depth and Val equal the PNG's in two GOPs; it fails on the released `canonical_015a91b_8` (no tooltip, "No data available."). `tests/test_stock_parity.py` checks that views without extension data are unchanged (its 2D view flakes on pablo-dl-server with and without this patch) | Rerun exports these types or ships `DepthVideoStream` |
 | `wgpu-30.0.0-webgpu-subgroups.patch` (`PATCHED_CRATES`) | viewer | maps `Features::SUBGROUP` to WebGPU "subgroups" (web backend only), so the splat kernels use subgroups in browsers | none | the web build in GPU Chrome: gsplat's compute renderer ("Web build") | wgpu maps the feature on its web backend |
-| `re_rav1d-0.1.4-wasm-libc.patch` (`PATCHED_GIT_CRATES`) | viewer | the AV1 patch's `re_rav1d` builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there | none | the web viewer decodes depth video to the native codes (#847) | rav1d builds for wasm32 upstream |
+| `re_rav1d-0.1.4-wasm-libc.patch` (`PATCHED_GIT_CRATES`) | viewer | `re_rav1d` 0.1.4 (pablo-rerun/re_rav1d, whose arm64 assembly probes `.arch_extension` and hides its Rust-defined tables; crates.io has 0.1.3, which Rerun 0.46.1 takes) builds for wasm32: `libc` has none of the C types and errno values rav1d names on wasm32-unknown-unknown, so a 15-line shim crate stands in for it there. `[patch.crates-io]` gives Rerun's re_video and depth-video-viewer this one copy | none | the web viewer decodes depth video to the native codes (#847); AV1 decode on a DGX Spark | a Spark build with crates.io re_rav1d 0.1.3 decodes AV1 (then rebase this patch onto the 0.1.3 archive as a `PATCHED_CRATES` entry), and rav1d builds for wasm32 upstream |
 
 The three catalog index memory patches cut the heap of `rerun-canonical server` against stock `rerun server` after
 registration by 58 % (1,350 files: 6,461 to 2,729 B per chunk), with identical query results. Costs, measured on the same
@@ -299,8 +300,8 @@ For pages, run `canonical-viewer-web-build`, then agent-fleet
   decodes both SOG layers from the catalog segment and draws more than twice the stock viewer's splat pixels.
   `canonical_viewer.pixels.spawn_viewer` gives every viewer its own state (XDG directories; on macOS also `HOME`, where
   eframe keeps it), so a saved blueprint or source never leaks in.
-- `tests/test_shader_paths.py` (integration): the patched `include_file!` finds an embedded shader with and without a
-  crate root remapped to `/proc/self/cwd`.
+- `tests/test_shader_paths.py` (integration): the patched `include_file!` and `crate_relative_path` find an embedded
+  shader with and without a crate root remapped to `/proc/self/cwd`.
 - `tests/test_server_parity.py` (integration): stock `rerun server` and `rerun-canonical server` register the same
   synthetic recordings and give identical results for every query of the server A/B's battery (`server_ab`).
 - `tests/test_stock_parity.py` (golden): a 2D + 3D recording with no extension data renders pixel-identical in

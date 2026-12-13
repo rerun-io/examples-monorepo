@@ -126,7 +126,7 @@ class BuildWebConfig:
     """A stock Rerun web viewer of the same release to copy the shell files from: a viewer directory (index.html,
     npm/index.js, ...) or only its npm/ package (the npm tarball's files, as recipes/gradio-rerun-src lays it out)."""
     out_dir: Path
-    """Output viewer directory, e.g. .../rerun-viewer/0.44.0-canonical-<sha7>; replaced if it exists."""
+    """Output viewer directory, e.g. .../rerun-viewer/0.46.1-canonical-<sha7>; replaced if it exists."""
     cargo_home: Path = Path(os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")))
     """Cargo home with the crates.io archive cache and Cargo's git clones."""
     wasm_opt: bool = True

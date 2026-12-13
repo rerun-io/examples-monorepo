@@ -1,8 +1,10 @@
-"""Rerun pin guards: the Rust crates, their egui patches and the patched Rerun checkouts follow the conda rerun-sdk pin.
+"""Rerun pin guards: the Rust crates and the patched Rerun checkout follow the conda rerun-sdk pin.
 
-Rerun 0.44.0 is not on crates.io, so every Rust package takes the `re_*` crates from the rerun-io/rerun release tag
-and patches the egui family, egui_crates and re_mp4 to the revisions in that tag's Cargo.lock. A bump that misses one
-manifest builds a second egui or a viewer a release behind, and nothing else in CI compiles Rust to notice.
+Every Rust package takes the Rerun crates (`rerun`, `re_*`) from crates.io at the conda pin's release series; the
+canonical viewer and depth-video-viewer redirect them through `[patch.crates-io]` to the patched checkout of one exact
+tag (`RERUN_TAG` in canonical_viewer/apis/prepare_rerun.py), which the conda package rerun-canonical carries as its
+version. A bump that misses one manifest builds a second Rerun or a viewer a release behind, and nothing else in CI
+compiles Rust to notice.
 """
 
 import re
@@ -14,13 +16,17 @@ import tomllib
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 RERUN_GIT: str = "https://github.com/rerun-io/rerun"
-PATCHED_GIT: tuple[str, ...] = (
+# Crates named re_* that Rerun publishes outside its main repository, or (re_workspace_hack) as an empty crates.io stub.
+NOT_IN_RERUN_REPO: frozenset[str] = frozenset({"re_cdr", "re_math", "re_mp4", "re_rav1d", "re_walkers", "re_workspace_hack"})
+# Rerun 0.46 builds against released egui, egui_crates and re_mp4; a git patch of them would build a second egui.
+EGUI_GIT: tuple[str, ...] = (
     "https://github.com/emilk/egui.git",
     "https://github.com/rerun-io/egui_crates.git",
     "https://github.com/rerun-io/re_mp4.git",
 )
 CANONICAL_PREPARE: Path = REPO_ROOT / "packages/canonical-viewer/canonical_viewer/apis/prepare_rerun.py"
 CANONICAL_RECIPE: Path = REPO_ROOT / "packages/canonical-viewer/recipe/recipe.yaml"
+CANONICAL_LOCK: Path = REPO_ROOT / "packages/canonical-viewer/rust/Cargo.lock"
 
 
 def _cargo_manifests() -> list[Path]:
@@ -31,44 +37,31 @@ def _cargo_manifests() -> list[Path]:
     return [REPO_ROOT / name for name in listed.split("\0") if name.endswith("/Cargo.toml")]
 
 
-def _git_sources(table: dict[str, Any], where: str) -> list[tuple[str, dict[str, Any]]]:
-    """(location, entry) for every inline table with a `git` key, at any depth."""
-    found: list[tuple[str, dict[str, Any]]] = []
+def _is_rerun_crate(name: str) -> bool:
+    return name == "rerun" or (name.startswith("re_") and name not in NOT_IN_RERUN_REPO)
+
+
+def _rerun_dependencies(table: dict[str, Any], where: str) -> list[tuple[str, str | dict[str, Any]]]:
+    """(location, spec) for every Rerun crate in a dependency table, at any depth (workspace, target, dev, build)."""
+    found: list[tuple[str, str | dict[str, Any]]] = []
     for key, value in table.items():
-        if isinstance(value, dict):
-            found += [(f"{where}.{key}", value)] if "git" in value else _git_sources(value, f"{where}.{key}")
+        if key == "patch":
+            continue
+        if key.endswith("dependencies") and isinstance(value, dict):
+            for name, spec in value.items():
+                crate: str = spec.get("package", name) if isinstance(spec, dict) else name
+                if _is_rerun_crate(crate):
+                    found.append((f"{where}.{key}.{name}", spec))
+        elif isinstance(value, dict):
+            found += _rerun_dependencies(value, f"{where}.{key}")
     return found
 
 
-def _conda_rerun_version() -> str:
+def _conda_rerun_series() -> str:
     pin: dict[str, Any] = tomllib.loads((REPO_ROOT / "pixi.toml").read_text())["feature"]["common"]["dependencies"]["rerun-sdk"]
-    match: re.Match[str] | None = re.fullmatch(r"==(\d+\.\d+\.\d+)", pin["version"])
-    assert match is not None, f"[feature.common.dependencies] rerun-sdk: expected an exact ==X.Y.Z pin, got {pin['version']!r}"
+    match: re.Match[str] | None = re.fullmatch(r"(\d+\.\d+)\.\*", pin["version"])
+    assert match is not None, f"[feature.common.dependencies] rerun-sdk: expected an X.Y.* pin, got {pin['version']!r}"
     return match.group(1)
-
-
-def test_rust_rerun_crates_use_the_conda_pin_tag() -> None:
-    version: str = _conda_rerun_version()
-    tags: dict[str, set[str]] = {}
-    for manifest in _cargo_manifests():
-        relative: str = str(manifest.relative_to(REPO_ROOT))
-        for where, entry in _git_sources(tomllib.loads(manifest.read_text()), relative):
-            if entry["git"].removesuffix(".git") == RERUN_GIT:
-                tags.setdefault(str(entry.get("tag")), set()).add(where)
-    assert tags, "no Cargo.toml takes crates from the rerun-io/rerun git tag"
-    assert set(tags) == {version}, f"rerun-io/rerun git deps must all use tag {version!r} (the conda rerun-sdk pin): {tags}"
-
-
-def test_patched_egui_family_uses_one_rev_per_repository() -> None:
-    revs: dict[str, dict[str, set[str]]] = {url: {} for url in PATCHED_GIT}
-    for manifest in _cargo_manifests():
-        relative: str = str(manifest.relative_to(REPO_ROOT))
-        for where, entry in _git_sources(tomllib.loads(manifest.read_text()).get("patch", {}).get("crates-io", {}), f"{relative}:patch.crates-io"):
-            if entry["git"] in revs:
-                revs[entry["git"]].setdefault(str(entry.get("rev")), set()).add(where)
-    problems: list[str] = [f"{url}: {by_rev}" for url, by_rev in revs.items() if len(by_rev) > 1 or "None" in by_rev]
-    assert not problems, "each patched egui repository needs one `rev` across all manifests:\n" + "\n".join(problems)
-    assert revs[PATCHED_GIT[0]], "no [patch.crates-io] entry pins the egui family"
 
 
 def _constant(script: Path, name: str) -> str:
@@ -77,33 +70,79 @@ def _constant(script: Path, name: str) -> str:
     return match.group(1)
 
 
-def test_patched_rerun_checkout_uses_the_conda_pin_tag() -> None:
-    tag: str = _constant(CANONICAL_PREPARE, "RERUN_TAG")
-    assert tag == _conda_rerun_version(), f"canonical_viewer/apis/prepare_rerun.py RERUN_TAG {tag!r} must be the conda rerun-sdk pin"
+def _rerun_tag() -> str:
+    return _constant(CANONICAL_PREPARE, "RERUN_TAG")
 
 
-def test_canonical_recipe_version_is_the_conda_pin() -> None:
+def test_patched_rerun_checkout_is_in_the_conda_pin_series() -> None:
+    tag: str = _rerun_tag()
+    series: str = _conda_rerun_series()
+    assert re.fullmatch(rf"{re.escape(series)}\.\d+", tag), (
+        f"prepare_rerun.py RERUN_TAG {tag!r} must be a {series}.x release (the conda rerun-sdk pin)"
+    )
+
+
+def test_rust_rerun_crates_use_the_conda_pin_series() -> None:
+    series: str = _conda_rerun_series()
+    found: dict[str, str] = {}
+    for manifest in _cargo_manifests():
+        relative: str = str(manifest.relative_to(REPO_ROOT))
+        for where, spec in _rerun_dependencies(tomllib.loads(manifest.read_text()), relative):
+            if isinstance(spec, dict) and spec.get("workspace") is True:
+                continue
+            if isinstance(spec, dict) and "git" in spec:
+                found[where] = f"git {spec['git']}"
+                continue
+            version: str = spec if isinstance(spec, str) else str(spec.get("version"))
+            found[where] = version
+    assert found, "no Cargo.toml depends on a Rerun crate"
+    wrong: dict[str, str] = {where: req for where, req in found.items() if not re.fullmatch(rf"[=^~]?{re.escape(series)}(\.\d+)?", req)}
+    assert not wrong, f"Rerun crates must come from crates.io at version {series!r} (the conda rerun-sdk pin): {wrong}"
+
+
+def test_no_manifest_patches_the_egui_family_from_git() -> None:
+    stale: list[str] = []
+    for manifest in _cargo_manifests():
+        relative: str = str(manifest.relative_to(REPO_ROOT))
+        for name, spec in tomllib.loads(manifest.read_text()).get("patch", {}).get("crates-io", {}).items():
+            if isinstance(spec, dict) and spec.get("git") in EGUI_GIT:
+                stale.append(f"{relative}:{name}")
+    assert not stale, "Rerun takes egui, egui_crates and re_mp4 from crates.io; remove these git patches: " + ", ".join(stale)
+
+
+def test_canonical_recipe_version_is_the_rerun_tag() -> None:
     # The conda package's version is the Rerun tag it builds, which the SDK's spawn compares with its own version.
     match: re.Match[str] | None = re.search(r'^  rerun_version: "([^"]+)"$', CANONICAL_RECIPE.read_text(), flags=re.MULTILINE)
     assert match is not None, "packages/canonical-viewer/recipe/recipe.yaml: context.rerun_version not found"
-    assert match.group(1) == _conda_rerun_version(), f"recipe/recipe.yaml rerun_version {match.group(1)!r} must be the conda rerun-sdk pin"
+    assert match.group(1) == _rerun_tag(), f"recipe/recipe.yaml rerun_version {match.group(1)!r} must be prepare_rerun.py's RERUN_TAG"
 
 
-def test_rerun_patch_paths_name_the_conda_pin_tag() -> None:
-    # cargo accepts a path patch of any version for a git dependency, so a stale checkout left on disk would still build.
-    checkout: str = f"/rerun-{_conda_rerun_version()}/"
+def test_rerun_patch_paths_name_the_rerun_tag() -> None:
+    # cargo accepts a path patch of any compatible version, so a stale checkout left on disk would still build.
+    checkout: str = f"/rerun-{_rerun_tag()}/"
     paths: dict[str, str] = {}
     for manifest in _cargo_manifests():
         relative: str = str(manifest.relative_to(REPO_ROOT))
-        patches: dict[str, Any] = tomllib.loads(manifest.read_text()).get("patch", {}).get(RERUN_GIT, {})
-        paths |= {f"{relative}:{name}": entry["path"] for name, entry in patches.items() if "path" in entry}
-    assert paths, f"no Cargo.toml patches {RERUN_GIT} to a prepared checkout"
+        for source, crates in tomllib.loads(manifest.read_text()).get("patch", {}).items():
+            paths |= {
+                f"{relative}:patch.{source}.{name}": spec.get("path", f"git {spec.get('git')}")
+                for name, spec in crates.items()
+                if _is_rerun_crate(name)
+            }
+    assert paths, "no Cargo.toml patches a Rerun crate to a prepared checkout"
     stale: dict[str, str] = {where: path for where, path in paths.items() if checkout not in path}
-    assert not stale, f"[patch.{RERUN_GIT!r}] paths must point into a {checkout} checkout: {stale}"
+    assert not stale, f"Rerun crate patches must point into a {checkout} checkout: {stale}"
 
 
 def test_canonical_viewer_builds_one_patched_rerun() -> None:
-    # A Rerun crate an extension names but the [patch] list misses comes from the unpatched tag: a second copy of Rerun.
-    lock: Path = REPO_ROOT / "packages/canonical-viewer/rust/Cargo.lock"
-    unpatched: list[str] = [package["name"] for package in tomllib.loads(lock.read_text())["package"] if package.get("source", "").startswith(f"git+{RERUN_GIT}")]
-    assert not unpatched, f"add these to [patch.{RERUN_GIT!r}] in packages/canonical-viewer/rust/Cargo.toml: {unpatched}"
+    # A Rerun crate an extension names but [patch.crates-io] misses comes from crates.io unpatched: a second Rerun.
+    lock: dict[str, Any] = tomllib.loads(CANONICAL_LOCK.read_text())
+    unpatched: list[str] = sorted(
+        f"{package['name']} {package['version']} ({package['source']})"
+        for package in lock["package"]
+        if _is_rerun_crate(package["name"]) and "source" in package
+    )
+    assert not unpatched, (
+        "add these to [patch.crates-io] in packages/canonical-viewer/rust/Cargo.toml (or, if Rerun publishes them "
+        f"outside its repository, to NOT_IN_RERUN_REPO): {unpatched}"
+    )

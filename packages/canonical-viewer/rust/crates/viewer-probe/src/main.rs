@@ -425,10 +425,11 @@ fn run(cli: Args) -> anyhow::Result<()> {
     re_log::setup_logging();
     canonical_viewer::install_hooks();
     let (rx, _server) = re_grpc_server::spawn_with_recv(
-        re_grpc_server::ServerListener::bind(std::net::SocketAddr::from((
-            [127, 0, 0, 1],
-            cli.port,
-        )))?,
+        // The caller connects to --port, so a busy port is an error, not a silent move.
+        re_grpc_server::ServerListener::bind(
+            std::net::SocketAddr::from(([127, 0, 0, 1], cli.port)),
+            re_grpc_server::IfPortInUse::Fail,
+        )?,
         re_grpc_server::ServerOptions::default(),
         re_grpc_server::shutdown::never(),
     );

@@ -23,37 +23,37 @@ from pathlib import Path
 from canonical_viewer import PACKAGE_DIR
 
 RERUN_URL: str = "https://github.com/rerun-io/rerun"
-RERUN_TAG: str = "0.44.0"
-RERUN_COMMIT: str = "f346ba2728b9f55afdfd5afdb2b976fecb98dcdd"
+RERUN_TAG: str = "0.46.1"
+RERUN_COMMIT: str = "cbc4c16f4af28891557a228e0148ec82b38386c0"
 """The tag's commit, checked after a fetch."""
 RERUN_PATCHES: tuple[str, ...] = (
-    "patches/re_viewer-0.44.0-extension-hooks.patch",
-    "patches/re_renderer-0.44.0-remapped-shader-path.patch",
-    # iPadOS and iOS WebKit on WebGPU again (0.44 sent every WebKit browser to WebGL; gsplat's kernels need WebGPU).
-    "patches/re_renderer-0.44.0-webkit-webgpu.patch",
-    # From ai-demos .github/rerun-source-build/ (main acaa65f), which builds the same fixes into its rerun-sdk wheels:
-    # native AV1 decoding on Linux arm64 (rerun-io/rerun#7755; re_rav1d 0.1.4 from a pinned git revision) and a stalled
-    # live-proxy reader that no longer blocks the logger and every other viewer.
-    "patches/rerun-0.44.0-av1-arm64.patch",
-    "patches/rerun-0.44.0-proxy-slow-reader.patch",
+    "patches/re_viewer-0.46.1-extension-hooks.patch",
+    # Embedded shaders resolve when a compiler cache (kache) remaps re_renderer's root to /proc/self/cwd: Rerun's
+    # crate_relative_path finds the crate by its directory name, which that remap removes from file!().
+    "patches/re_renderer-0.46.1-remapped-shader-path.patch",
+    # iPadOS and iOS WebKit on WebGPU again (Rerun sends every WebKit browser to WebGL; gsplat's kernels need WebGPU).
+    "patches/re_renderer-0.46.1-webkit-webgpu.patch",
+    # A stalled live-proxy reader no longer blocks the logger and every other viewer (from ai-demos
+    # .github/rerun-source-build/, main acaa65f).
+    "patches/rerun-0.46.1-proxy-slow-reader.patch",
     # Catalog index memory, upstream proposals (README "Rerun patches"); each applies on top of the ones before it:
     # the time index keeps a time's single chunk id inline instead of in a 192 B B-tree node,
-    "patches/re_chunk_store-0.44.0-time-index-inline-ids.patch",
+    "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",
     # the parsed footer manifest owns compact copies of its columns and the raw one stays LZ4-compressed,
-    "patches/rerun-0.44.0-footer-manifest-compact.patch",
+    "patches/rerun-0.46.1-footer-manifest-compact.patch",
     # and files with equal schemas share the schemas' Arrow fields.
-    "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
+    "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",
     # The headless viewer draws every step, so GPU picks never read an unwritten readback slot (header has the evidence).
-    "patches/rerun-0.44.0-headless-render-every-step.patch",
+    "patches/rerun-0.46.1-headless-render-every-step.patch",
     # Extension visualizers attach stock pickable rects (2D hover readout, click selection, bounds); depth-video uses it.
-    "patches/re_view_spatial-0.44.0-pickable-rect-exports.patch",
+    "patches/re_view_spatial-0.46.1-pickable-rect-exports.patch",
 )
 """Patches relative to the package directory, applied in order with ``git apply -p1`` at the checkout's root."""
 APPROVED_LARGE_PATCHES: tuple[str, ...] = (
-    "patches/rerun-0.44.0-proxy-slow-reader.patch",
-    "patches/re_chunk_store-0.44.0-time-index-inline-ids.patch",
-    "patches/rerun-0.44.0-footer-manifest-compact.patch",
-    "patches/re_log_encoding-0.44.0-shared-schema-fields.patch",
+    "patches/rerun-0.46.1-proxy-slow-reader.patch",
+    "patches/re_chunk_store-0.46.1-time-index-inline-ids.patch",
+    "patches/rerun-0.46.1-footer-manifest-compact.patch",
+    "patches/re_log_encoding-0.46.1-shared-schema-fields.patch",
 )
 """Patches Pablo approved over the 100-line rule (README "Kinds of viewer change"); any other patch adds 100 lines or fewer."""
 FINGERPRINT_FILE: str = ".prepared-sha256"
@@ -87,8 +87,10 @@ class PatchedGitCrate:
 
 
 PATCHED_GIT_CRATES: tuple[PatchedGitCrate, ...] = (
-    # The AV1 patch's re_rav1d (rerun-io/rerun#7755), made to build for wasm32 so the web viewer decodes depth video with
-    # the same decoder as native: libc has none of the C types and errno values rav1d names there.
+    # re_rav1d 0.1.4 from our fork (crates.io has 0.1.3; Rerun 0.46.1 asks for ^0.1.3, so the workspace's
+    # [patch.crates-io] reaches it): its arm64 assembly probes `.arch_extension` and hides the Rust-defined tables. The
+    # patch makes it build for wasm32, so the web viewer decodes depth video with the same decoder as native: libc has
+    # none of the C types and errno values rav1d names there.
     PatchedGitCrate(
         "re_rav1d",
         "https://github.com/pablo-rerun/re_rav1d.git",

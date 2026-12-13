@@ -39,7 +39,7 @@ rerun = { workspace = true, features = [
   "map_view",
   "native_viewer",
   "nasm",
-  "oss_server",
+  "db_local",
   "run",
   "server",
   "video",
