@@ -13,6 +13,7 @@ from typing import Any
 
 import onnx
 import torch
+from jaxtyping import Bool, Float, Float32, Int32, Int64
 from lightglue_dynamo.config import Extractor, RankerMode
 from lightglue_dynamo.models import LightGlue, RaCoALIKED
 from onnxscript import opset20 as onnx_op
@@ -404,3 +405,53 @@ def export_matcher(config: ExportConfig, output_path: Path) -> None:
         optimize=False,
     )
     _stamp_model(output_path, "cusfm-raco-lightglue-matcher")
+
+
+class BatchedLightGlue(CusfmLightGlue):
+    """Dense target-indexed output keeps batch boundaries and avoids a dynamic NonZero."""
+
+    def forward(
+        self,
+        kpts0: Float32[torch.Tensor, "b n 2"],
+        kpts1: Float32[torch.Tensor, "b n 2"],
+        desc0: Float[torch.Tensor, "b n 128"],
+        desc1: Float[torch.Tensor, "b n 128"],
+    ) -> tuple[Int32[torch.Tensor, "b n"], Float32[torch.Tensor, "b n"]]:
+        points: Float[torch.Tensor, "images n 2"] = torch.stack((kpts0, kpts1), dim=1).flatten(0, 1)
+        descriptors: Float[torch.Tensor, "images n 128"] = torch.stack((desc0, desc1), dim=1).flatten(0, 1)
+        encoding: Float[torch.Tensor, "2 images 1 n d"] = self.matcher.posenc(points * self.long_edge_scale_xy).to(descriptors.dtype)
+        hidden: Float[torch.Tensor, "images n d"] = self.matcher.input_proj(descriptors)
+        for layer in self.matcher.transformers:
+            hidden = layer(hidden, encoding)
+        scores: Float[torch.Tensor, "b n n"] = self.matcher.log_assignment[-1](hidden.float())
+        return dense_assignment(scores, self.matcher.filter_threshold)
+
+
+def dense_assignment(scores: Float32[torch.Tensor, "b n m"], threshold: float) -> tuple[Int32[torch.Tensor, "b m"], Float32[torch.Tensor, "b m"]]:
+    """Return one source index and mutual-match confidence per target, with zero for rejected targets."""
+    best, source = scores.max(dim=1)
+    target: Int64[torch.Tensor, "b m"] = scores.argmax(dim=2).gather(1, source)
+    mutual: Bool[torch.Tensor, "b m"] = target == torch.arange(scores.shape[2], device=scores.device)
+    confidence: Float32[torch.Tensor, "b m"] = best.exp()
+    return source.int(), torch.where(mutual & (confidence > threshold), confidence, 0.0)
+
+
+def export_batched_matcher(config: ExportConfig, output_path: Path) -> None:
+    """Export pairs in batches of 1–32, keeping Fourier features and log assignment in float32."""
+    module: BatchedLightGlue = BatchedLightGlue(config).eval()
+    module.matcher.input_proj.half()
+    module.matcher.transformers.half()
+    batch: torch.export.Dim = torch.export.Dim("batch", min=1, max=32)
+    torch.onnx.export(
+        module,
+        tuple(torch.zeros(2, config.num_keypoints, d, dtype=torch.float16 if d == 128 else torch.float32) for d in (2, 2, 128, 128)),
+        str(output_path),
+        input_names=["kpts0", "kpts1", "desc0", "desc1"],
+        output_names=["source", "scores"],
+        opset_version=config.opset,
+        dynamic_shapes=({0: batch},) * 4,
+        dynamo=True,
+        external_data=False,
+        optimize=False,
+    )
+    _stamp_model(output_path, "raco-lightglue-batched")

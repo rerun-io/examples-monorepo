@@ -192,7 +192,7 @@ def gpu_has_fp8() -> bool:
 MatcherVariant: TypeAlias = Literal["ALIKED_LIGHTGLUE", "ALIKED_BRUTEFORCE"]
 """The ALIKED matchers COLMAP 4.2 offers; the pipeline uses LightGlue."""
 
-MatchingBackend: TypeAlias = Literal["pycolmap", "raco", "flexglue", "flexglue_ort"]
+MatchingBackend: TypeAlias = Literal["pycolmap", "raco", "flexglue", "flexglue_ort", "guided_mnn", "hybrid", "raco_batched"]
 """Which matcher runs: COLMAP's own ONNX LightGlue, LightGlue+ on a TensorRT engine, or COLMAP's FlexGlue.
 
 `flexglue` is COLMAP's FlexGlue graphs run from colsfm's own matching loop (`colsfm.flexglue_trt`): TensorRT engines, or
@@ -203,6 +203,9 @@ kept as its parity reference. All ignore the descriptors.
 `raco` is `colsfm.matching_trt`, the LightGlue+ that fabio-sim trained against RaCo-ALIKED. It has the per-match
 score COLMAP's bindings hide and therefore runs the blob's real SSC spatial NMS rather than
 `subsample_matches_by_coverage`'s score-free stand-in.
+
+`guided_mnn` and `hybrid` gate RaCo descriptors with prior camera poses. Hybrid routes high-roll pairs to
+`raco_batched` (batched LightGlue+) or FlexGlue. All three resident modes use the post-verification spatial cap.
 
 A run asks for `flexglue` by default (`colsfm.run_config.PipelineOptions`); `raco` is the matcher trained against the
 default extractor and keeps per-match scores for SSC. `pycolmap` is the ablation, and the default of `MatchingOptions`
@@ -327,6 +330,28 @@ DEFAULT_MATCH_LIMIT: Final[MatchLimitPolicy] = MatchLimitPolicy(kind="fixed", ma
 
 
 @dataclass(frozen=True, slots=True)
+class GuidedOptions:
+    """Selection and angular gates for GPU matching with a pose prior."""
+
+    roll_threshold_deg: float = 30.0
+    """Hybrid uses the learned matcher above this absolute in-plane rotation."""
+    high_roll_backend: Literal["raco_batched","flexglue"] = "raco_batched"
+    """Learned matcher for high-roll pairs in hybrid mode."""
+    tolerance_deg: float = 3.0
+    """Angular distance from the epipolar plane or rotation prediction."""
+    ratio: float = 0.85
+    """Lowe ratio of the two smallest Euclidean descriptor distances."""
+    min_cosine: float = 0.75
+    """Reject weak matches even when the mask leaves only one candidate."""
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.roll_threshold_deg <= 180 or not 0 < self.tolerance_deg <= 90:
+            raise ValueError("roll threshold must be in [0,180] and tolerance in (0,90] degrees")
+        if not 0 < self.ratio <= 1 or not 0 <= self.min_cosine <= 1:
+            raise ValueError("ratio must be in (0,1] and min_cosine in [0,1]")
+
+
+@dataclass(frozen=True, slots=True)
 class MatchingOptions:
     """How LightGlue and the two-view verifier run over a pair list."""
 
@@ -345,6 +370,8 @@ class MatchingOptions:
     runs on CUDA device 0 or not at all. Verification is the same
     `colsfm.verification` path on every backend, so `min_num_inliers`,
     `max_error_px`, `confidence` and `verify` still apply."""
+    guided: GuidedOptions = GuidedOptions()
+    """Pose-guided matching settings."""
     variant: MatcherVariant = "ALIKED_LIGHTGLUE"
     """Matcher COLMAP runs; LightGlue is what the blob uses."""
     min_score: float = DEFAULT_MIN_SCORE
@@ -895,6 +922,10 @@ def match_pairs(
         ImportError: When `options.backend` is `raco` on TensorRT and TensorRT or
             `cuda-python` is not importable.
     """
+    if options.backend in ("guided_mnn", "hybrid", "raco_batched"):
+        from colsfm.matching_raco_batched import match_resident
+
+        return match_resident(database_path, list(pairs), options, frames)
     if options.backend == "raco":
         # Imported here, not at module scope: TensorRT and `cuda-python` are only needed by this branch.
         from colsfm.matching_trt import LIGHTGLUE_PROFILE, match_pairs_tensorrt, normalize_keypoints_raco

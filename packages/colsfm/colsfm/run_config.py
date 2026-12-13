@@ -37,6 +37,7 @@ from colsfm.inference import InferenceRuntime
 from colsfm.mapping import MappingOptions
 from colsfm.matching import (
     BLOB_MATCH_TOP_K,
+    GuidedOptions,
     MatchCapMode,
     MatchingBackend,
     MatchingOptions,
@@ -257,6 +258,8 @@ class PipelineOptions:
     is told to export them or to ask for `--features-backend pycolmap`
     (`colsfm.model_assets`), never quietly given another extractor.
     See `colsfm.features.FeatureBackend`."""
+    guided: GuidedOptions = GuidedOptions()
+    """Geometry gates and hybrid fallback for GPU matching."""
     matching_backend: MatchingBackend = "flexglue"
     """Which matcher runs: COLMAP's FlexGlue, LightGlue+ on TensorRT (`colsfm.matching_trt`), or COLMAP's own ONNX
     LightGlue. See `colsfm.matching.MatchingBackend`.
@@ -347,6 +350,8 @@ class ResolvedRun:
     """Stage 2: which ALIKED runs, on what device, with how many threads."""
     matching_backend: MatchingBackend
     """Stage 4: which LightGlue runs."""
+    guided: GuidedOptions
+    """Prior-guided matching settings."""
     match_limit: MatchLimitPolicy
     """Stages 4 and 5: how many verified matches one pair may keep, as one policy."""
     mapping: MappingOptions
@@ -374,6 +379,7 @@ class ResolvedRun:
         """
         return MatchingOptions(
             backend=self.matching_backend,
+            guided=self.guided,
             max_error_px=config.matching_task_worker.verification.max_pixel_error,
             confidence=config.matching_task_worker.verification.min_ransac_confidence,
             num_threads=self.num_threads,
@@ -416,7 +422,12 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             that is not a settable numeric CASPAR knob, or gives an integer knob a
             fractional value; or when a catalog input asks for a backend that reads image files.
     """
-    check_raco_graphs(options.features_backend, options.matching_backend, options.inference_runtime)
+    if options.matching_backend in ("guided_mnn", "hybrid", "raco_batched") and (
+        options.inference_runtime != "tensorrt" or options.features_backend != "raco"
+    ):
+        raise ValueError("GPU-resident matching requires TensorRT and RaCo features")
+    backend: MatchingBackend = options.guided.high_roll_backend if options.matching_backend == "hybrid" else options.matching_backend
+    check_raco_graphs(options.features_backend, backend, options.inference_runtime)
     if is_catalog_input(options.input_dir):
         # COLMAP's own extractor and its ONNX Runtime FlexGlue read image files; a catalog input has none.
         file_readers: list[str] = [
@@ -459,6 +470,7 @@ def resolve_run(options: PipelineOptions) -> ResolvedRun:
             inference_runtime=options.inference_runtime,
         ),
         matching_backend=options.matching_backend,
+        guided=options.guided,
         match_limit=MatchLimitPolicy.of(options.match_cap_mode, options.max_matches_per_pair),
         # The mapper receives the plan itself, not the knobs it was made from: there is
         # one decision about bundle adjustment in a run, and this is it.

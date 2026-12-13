@@ -38,7 +38,7 @@ framesets are every `cube_stride`-th video frame, every second frameset): half t
 | Knob | Default | Ablation |
 |---|---|---|
 | `--features-backend` | `raco` (RaCo-ALIKED, TensorRT) | `pycolmap` (COLMAP's ALIKED through ONNX Runtime; no engine) |
-| `--matching-backend` | `flexglue` (FlexGlue on TensorRT, covisibility gate) | `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
+| `--matching-backend` | `flexglue` (FlexGlue on TensorRT, covisibility gate) | `guided_mnn`, `hybrid`, `raco_batched` (GPU options below), `raco` (LightGlue+, TensorRT, real SSC); `pycolmap` (COLMAP's LightGlue); `flexglue_ort` (COLMAP's ONNX Runtime FlexGlue, parity reference, image folders only) |
 | `--ba-backend` | `caspar` (COLMAP's GPU bundle adjuster; reduced camera system, no closing Ceres solve) | `ceres`; `--caspar-ceres-polish` adds one Ceres global bundle adjustment after CASPAR; `--caspar-option reduced_camera_system=false` runs CASPAR's full-system PCG |
 | `--optimize-extrinsics` | on (regularised, cuSFM's priors) | `--no-optimize-extrinsics`, `--no-regularised-extrinsics` |
 | `--loop-closure` | on | `--no-loop-closure` |
@@ -66,6 +66,32 @@ The CASPAR probe caches successful results under `~/.cache/colsfm` for each bina
 | `--options.triangulation-min-gain-ratio` | 0 | Stop after a pass adds fewer observations than this fraction of pass zero. Zero retains the original stopping rule. |
 | `--options.ba-rounds` | profile value | Change the number of outer BA rounds. This also changes the intermediate reprojection gates. |
 | `--options.export-format` | `text` | Use `binary` for faster COLMAP output or `both` for readers that require text. |
+
+## GPU matching with RaCo features
+
+For a catalog run, set `--options.matching-backend` to one of the values below.
+For a folder run, omit `options.` from the flags. These modes use CUDA and the
+TensorRT pipeline. They keep up to 2,048 descriptors per image in GPU memory
+(0.5 MiB per image plus keypoints, rays and workspace). Each mode sends matches
+to COLMAP for verification and applies the same spatial cap as FlexGlue.
+
+* `guided_mnn` uses the initial camera poses for every pair, including high
+  roll. It compares unit rays from the calibrated camera model. For baselines
+  up to 0.1 mm it checks rotation alone. The default 3° gate allows prior error.
+  Matches must be mutual, have cosine similarity of at least 0.75 and pass a
+  Lowe distance ratio of 0.85. A single candidate still has to pass the cosine
+  gate. Adjust `--options.guided.tolerance-deg`, `--options.guided.min-cosine`
+  and `--options.guided.ratio` for different priors or descriptor noise.
+  Large roll or drift can leave few matches, particularly on loop candidates.
+* `hybrid` uses that rule up to `--options.guided.roll-threshold-deg 30`.
+  Above it, `--options.guided.high-roll-backend` selects `raco_batched`
+  (default) or `flexglue`.
+* `raco_batched` runs LightGlue+ without pose guidance in batches of 16
+  pairs and keeps scores above 0.3. The first use exports a separate ONNX
+  graph using the RaCo LightGlue+ checkpoint from the torch hub cache
+  (downloaded if absent). TensorRT builds a batch 1–32 engine from it.
+  Attention uses FP16. Position encoding and final assignment use FP32.
+  Padding participates in attention, but padded indices cannot reach COLMAP.
 
 ## What it is built on
 
