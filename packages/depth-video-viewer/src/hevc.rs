@@ -79,13 +79,19 @@ impl Drop for ChildGuard {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_SPAWN_AT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static LAST_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn spawn_pipe<'scope, 'env>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
-    index: u8,
-    fail_at: Option<u8>,
+    #[cfg_attr(not(test), expect(unused_variables))] index: u8,
     f: impl FnOnce() + Send + 'scope,
 ) -> io::Result<()> {
-    if fail_at == Some(index) {
+    #[cfg(test)]
+    if FAIL_SPAWN_AT.get() == Some(index) {
         return Err(io::Error::other(format!(
             "injected pipe spawn failure #{index}"
         )));
@@ -100,17 +106,6 @@ fn run(
     timeout: Duration,
     limit: usize,
 ) -> Result<Vec<u8>, DecodeError> {
-    run_inner(cmd, input, timeout, limit, None, None)
-}
-
-fn run_inner(
-    cmd: &mut Command,
-    input: Vec<&[u8]>,
-    timeout: Duration,
-    limit: usize,
-    fail_spawn_at: Option<u8>,
-    pid_out: Option<&mut u32>,
-) -> Result<Vec<u8>, DecodeError> {
     let (mut output, mut diag, start) = (Vec::new(), Vec::new(), Instant::now());
     let timed_out = || DecodeError::Ffmpeg("decode timed out".into());
     let status = std::thread::scope(|scope| -> Result<_, DecodeError> {
@@ -121,18 +116,17 @@ fn run_inner(
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
-        if let Some(slot) = pid_out {
-            *slot = child.0.id();
-        }
+        #[cfg(test)]
+        LAST_PID.set(child.0.id());
         let mut stdin = child.0.stdin.take().expect("piped stdin");
         let stdout = child.0.stdout.take().expect("piped stdout");
         let mut stderr = child.0.stderr.take().expect("piped stderr");
         let (tx, rx) = mpsc::sync_channel::<io::Result<()>>(3);
         let (t1, t2, out_ref, diag_ref) = (tx.clone(), tx.clone(), &mut output, &mut diag);
-        spawn_pipe(scope, 0, fail_spawn_at, move || {
+        spawn_pipe(scope, 0, move || {
             drop(t1.send(input.into_iter().try_for_each(|u| stdin.write_all(u))));
         })?;
-        spawn_pipe(scope, 1, fail_spawn_at, move || {
+        spawn_pipe(scope, 1, move || {
             let res = stdout
                 .take(limit as u64 + 1)
                 .read_to_end(out_ref)
@@ -143,7 +137,7 @@ fn run_inner(
                 });
             drop(t2.send(res));
         })?;
-        spawn_pipe(scope, 2, fail_spawn_at, move || {
+        spawn_pipe(scope, 2, move || {
             let res = stderr
                 .by_ref()
                 .take(65536)
@@ -253,16 +247,11 @@ mod tests {
         let big = vec![0; 1024 * 1024];
         let mut cmd = Command::new("sleep");
         cmd.arg("30");
-        let mut pid = 0;
-        let err = run_inner(
-            &mut cmd,
-            vec![big.as_slice()],
-            Duration::from_secs(5),
-            32,
-            Some(1),
-            Some(&mut pid),
-        )
-        .unwrap_err();
+        LAST_PID.set(0);
+        FAIL_SPAWN_AT.set(Some(1));
+        let err = run(&mut cmd, vec![big.as_slice()], Duration::from_secs(5), 32).unwrap_err();
+        FAIL_SPAWN_AT.set(None);
+        let pid = LAST_PID.get();
         assert!(matches!(err, DecodeError::Io(_)), "{err}");
         let proc_dir = format!("/proc/{pid}");
         assert!(pid != 0 && !std::path::Path::new(&proc_dir).exists());

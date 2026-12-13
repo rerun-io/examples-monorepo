@@ -134,42 +134,47 @@ def _confidence_masks() -> list[UInt8[ndarray, "4 5"]]:
     return [first, second]
 
 
-def _confidence_arrow(
-    masks: list[UInt8[ndarray, "4 5"]],
-    fmt: str,
-) -> dict[str, pa.Array]:
+def _confidence_case(fmt: str) -> tuple[dict[str, pa.Array], list[UInt8[ndarray, "4 5"]]]:
+    masks: list[UInt8[ndarray, "4 5"]] = _confidence_masks()
     list_u8 = pa.list_(pa.list_(pa.uint8()))
     if fmt == "encoded":
-        return {CONFIDENCE_ENCODED_COLUMN: pa.array([[list(encode_segmentation_png(m))] for m in masks], type=list_u8)}
+        return {CONFIDENCE_ENCODED_COLUMN: pa.array([[list(encode_segmentation_png(m))] for m in masks], type=list_u8)}, masks
     if fmt == "legacy":
-        return {CONFIDENCE_COLUMN: pa.array([[m.reshape(-1).tolist()] for m in masks], type=list_u8)}
+        return {CONFIDENCE_COLUMN: pa.array([[m.reshape(-1).tolist()] for m in masks], type=list_u8)}, masks
     if fmt == "mixed_encoded":
         return {
             CONFIDENCE_ENCODED_COLUMN: pa.array([[list(encode_segmentation_png(m))] for m in masks], type=list_u8),
             CONFIDENCE_COLUMN: pa.array([None for _ in masks], type=list_u8),
-        }
+        }, masks
     if fmt == "mixed_legacy":
         return {
             CONFIDENCE_ENCODED_COLUMN: pa.array([None for _ in masks], type=list_u8),
             CONFIDENCE_COLUMN: pa.array([[m.reshape(-1).tolist()] for m in masks], type=list_u8),
-        }
+        }, masks
+    if fmt == "mixed_per_row":
+        zeros: UInt8[ndarray, "4 5"] = np.zeros((4, 5), dtype=np.uint8)
+        twos: UInt8[ndarray, "4 5"] = np.full((4, 5), 2, dtype=np.uint8)
+        return {
+            CONFIDENCE_ENCODED_COLUMN: pa.array([None, [list(encode_segmentation_png(twos))]], type=list_u8),
+            CONFIDENCE_COLUMN: pa.array([[zeros.reshape(-1).tolist()], [zeros.reshape(-1).tolist()]], type=list_u8),
+        }, [zeros, twos]
     raise AssertionError(fmt)
 
 
-@pytest.mark.parametrize("fmt", ["encoded", "legacy", "mixed_encoded", "mixed_legacy"])
+@pytest.mark.parametrize("fmt", ["encoded", "legacy", "mixed_encoded", "mixed_legacy", "mixed_per_row"])
 def test_catalog_dataset_reads_wide_and_ultrawide_confidence_in_both_formats(
     fmt: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CatalogPromptDepthDataset decodes exact class IDs for encoded PNG and legacy buffer layers."""
-    masks: list[UInt8[ndarray, "4 5"]] = _confidence_masks()
+    conf_cols, masks = _confidence_case(fmt)
     times_ns: Int64[ndarray, "2"] = np.array([100, 200], dtype=np.int64)
     list_u8 = pa.list_(pa.list_(pa.uint8()))
     wide_table: pa.Table = pa.table(
         {
             TIMELINE: pa.array(times_ns, type=pa.duration("ns")),
             PROMPTDA_SAMPLE_COLUMN: pa.array([[[1, 2]], [[3, 4]]], type=list_u8),
-            **_confidence_arrow(masks, fmt),
+            **conf_cols,
         }
     )
     ultrawide_table: pa.Table = pa.table(
@@ -177,7 +182,7 @@ def test_catalog_dataset_reads_wide_and_ultrawide_confidence_in_both_formats(
             TIMELINE: pa.array(times_ns, type=pa.duration("ns")),
             ULTRAWIDE_DEPTH_BLOB_COLUMN: pa.array([[[9, 9]], [[8, 8]]], type=list_u8),
             ULTRAWIDE_RGB_BLOB_COLUMN: pa.array([[[7, 7]], [[6, 6]]], type=list_u8),
-            **_confidence_arrow(masks, fmt),
+            **conf_cols,
         }
     )
     fake_entry: Any = _FakeSelection(
@@ -239,15 +244,15 @@ def test_encoded_segmentation_decoder_restores_exact_class_ids(arrow_kind: str) 
     assert_array_equal(decoded[2].numpy(), masks[1].reshape(-1), strict=True)
 
 
-@pytest.mark.parametrize("fmt", ["encoded", "legacy", "mixed_encoded", "mixed_legacy"])
+@pytest.mark.parametrize("fmt", ["encoded", "legacy", "mixed_encoded", "mixed_legacy", "mixed_per_row"])
 def test_rerun_dataloader_dataset_selects_and_decodes_both_confidence_formats(
     fmt: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RerunPromptDepthDataset wires the available confidence column(s) and passes exact IDs to the builder."""
-    masks: list[UInt8[ndarray, "4 5"]] = _confidence_masks()
+    conf_cols, masks = _confidence_case(fmt)
     times_ns: Int64[ndarray, "2"] = np.array([100, 200], dtype=np.int64)
-    conf_table: pa.Table = pa.table(_confidence_arrow(masks, fmt))
+    conf_table: pa.Table = pa.table(conf_cols)
     fake_entry: Any = _FakeSelection({(f"/{CONFIDENCE}",): conf_table})
     row_by_id: dict[str, SegmentRow] = {
         "seg-0": SegmentRow(id="seg-0", orientation="landscape", orientation_quarter_turns_ccw=0, layer_names=("promptda",))
@@ -313,11 +318,11 @@ def test_rerun_dataloader_dataset_selects_and_decodes_both_confidence_formats(
         load_confidence=True,
     )
 
-    if fmt in ("encoded", "mixed_encoded", "mixed_legacy"):
+    if fmt in ("encoded", "mixed_encoded", "mixed_legacy", "mixed_per_row"):
         assert "confidence_encoded" in captured_fields
         assert captured_fields["confidence_encoded"].path == CONFIDENCE_ENCODED_COLUMN
         assert isinstance(captured_fields["confidence_encoded"].decode, EncodedSegmentationDecoder)
-    if fmt in ("legacy", "mixed_encoded", "mixed_legacy"):
+    if fmt in ("legacy", "mixed_encoded", "mixed_legacy", "mixed_per_row"):
         assert "confidence" in captured_fields
         assert captured_fields["confidence"].path == CONFIDENCE_COLUMN
         assert isinstance(captured_fields["confidence"].decode, NumericDecoder)

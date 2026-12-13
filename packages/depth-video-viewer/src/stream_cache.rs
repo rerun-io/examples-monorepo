@@ -41,7 +41,7 @@ pub enum Shown<T> {
 
 struct Stream {
     keyframes: Vec<SampleKey>,
-    last_key: Option<SampleKey>,
+    last_time: Option<TimeInt>,
     decoder: StreamDecoder<SampleKey>,
     metres: Metres,
     idle: u8,
@@ -131,9 +131,9 @@ impl StreamCache {
                     ChunkTrackingMode::Ignore,
                 );
                 let mut keyframes = Vec::new();
-                let mut last_key: Option<SampleKey> = None;
+                let mut last_time: Option<TimeInt> = None;
                 for s in loaded {
-                    last_key = Some(last_key.map_or(s.key, |prev| prev.max(s.key)));
+                    last_time = Some(last_time.map_or(s.key.0, |prev| prev.max(s.key.0)));
                     if is_keyframe(codec, &s.data) {
                         keyframes.push(s.key);
                     }
@@ -142,7 +142,7 @@ impl StreamCache {
                 e.insert(Stream {
                     decoder,
                     keyframes,
-                    last_key,
+                    last_time,
                     metres: None,
                     idle: 0,
                 })
@@ -317,20 +317,18 @@ impl re_viewer::external::re_viewer_context::Cache for StreamCache {
                 self.streams.retain(|&(e, _), _| e != entity);
                 continue;
             }
-            let mut invalidate = Vec::new();
-            for (&(e, tl), stream) in &mut self.streams {
+            self.streams.retain(|&(e, tl), stream| {
                 if e != entity || !chunk.timelines().contains_key(&tl) {
-                    continue;
+                    return true;
                 }
-                let mut min_key: Option<SampleKey> = None;
-                let mut max_key: Option<SampleKey> = None;
+                let (mut min_t, mut max_t) = (None::<TimeInt>, None::<TimeInt>);
                 let mut added_kf = Vec::new();
                 let it = chunk
                     .iter_component_indices(tl, comp)
                     .zip(chunk.iter_component::<VideoSample>(comp));
                 for (key, batch) in it {
-                    min_key = Some(min_key.map_or(key, |prev| prev.min(key)));
-                    max_key = Some(max_key.map_or(key, |prev| prev.max(key)));
+                    min_t = Some(min_t.map_or(key.0, |prev| prev.min(key.0)));
+                    max_t = Some(max_t.map_or(key.0, |prev| prev.max(key.0)));
                     if batch
                         .first()
                         .is_some_and(|s| is_keyframe(stream.decoder.codec, &s.0.0))
@@ -338,20 +336,18 @@ impl re_viewer::external::re_viewer_context::Cache for StreamCache {
                         added_kf.push(key);
                     }
                 }
-                let Some(min_k) = min_key else {
-                    continue;
+                let Some(min_t) = min_t else {
+                    return true;
                 };
-                if stream.last_key.is_some_and(|prev| min_k.0 > prev.0) {
+                if stream.last_time.is_some_and(|prev| min_t > prev) {
                     added_kf.sort_unstable();
                     stream.keyframes.extend(added_kf);
-                    stream.last_key = max_key;
+                    stream.last_time = max_t;
+                    true
                 } else {
-                    invalidate.push((e, tl));
+                    false
                 }
-            }
-            for key in invalidate {
-                self.streams.remove(&key);
-            }
+            });
         }
     }
 }

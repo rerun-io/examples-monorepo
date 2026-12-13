@@ -47,15 +47,6 @@ class Metadata:
 
 
 @dataclass(frozen=True, slots=True)
-class _DepthFeatureInfo:
-    depth_min: float
-    depth_max: float
-    shift: float
-    use_log: bool
-    fps: float | None
-
-
-@dataclass(frozen=True, slots=True)
 class _PreparedMedia:
     codes: UInt16[ndarray, "n h w"]
     samples: list[bytes]
@@ -64,52 +55,32 @@ class _PreparedMedia:
     times: Int64[ndarray, "n"]
 
 
-def _require_number(mapping: dict[str, object], key: str) -> float:
-    value: object = mapping[key]
+def _number(value: object, label: str) -> float:
     if type(value) not in (int, float):
-        raise ValueError(f"{key} must be numeric")
+        raise ValueError(f"{label} must be numeric")
     assert isinstance(value, (int, float))
     return float(value)
-
-
-def _parse_feature_info(info: dict[str, object]) -> _DepthFeatureInfo:
-    use_log: object = info["video.use_log"]
-    if info["is_depth_map"] is not True or not isinstance(use_log, bool):
-        raise ValueError("expected a depth map with boolean video.use_log")
-    fps_raw: object = info.get("video.fps")
-    fps: float | None = None
-    if fps_raw is not None:
-        if type(fps_raw) not in (int, float):
-            raise ValueError("video.fps must be numeric")
-        assert isinstance(fps_raw, (int, float))
-        fps = float(fps_raw)
-    return _DepthFeatureInfo(
-        depth_min=_require_number(info, "video.depth_min"),
-        depth_max=_require_number(info, "video.depth_max"),
-        shift=_require_number(info, "video.shift"),
-        use_log=use_log,
-        fps=fps,
-    )
 
 
 def load_metadata(path: Path, feature: str) -> Metadata:
     try:
         root: object = json.loads(path.read_text())
-        if not isinstance(root, dict):
-            raise ValueError("expected JSON object")
-        features: object = root["features"]
-        if not isinstance(features, dict):
-            raise ValueError("expected features object")
-        entry: object = features[feature]
+        if not isinstance(root, dict) or not isinstance(root["features"], dict):
+            raise ValueError("expected JSON metadata object with features")
+        entry: object = root["features"][feature]
         if not isinstance(entry, dict) or not isinstance(entry["info"], dict):
             raise ValueError("expected feature info object")
-        parsed: _DepthFeatureInfo = _parse_feature_info(entry["info"])
-        codes: LeRobotCodes = LeRobotCodes(parsed.depth_min, parsed.depth_max, parsed.shift, parsed.use_log)
-        fps_obj: object = parsed.fps if parsed.fps is not None else root.get("fps")
-        if type(fps_obj) not in (int, float):
-            raise ValueError("invalid fps or frame period")
-        assert isinstance(fps_obj, (int, float))
-        fps: float = float(fps_obj)
+        info: dict[str, object] = entry["info"]
+        use_log: object = info["video.use_log"]
+        if info["is_depth_map"] is not True or not isinstance(use_log, bool):
+            raise ValueError("expected a depth map with boolean video.use_log")
+        codes: LeRobotCodes = LeRobotCodes(
+            _number(info["video.depth_min"], "video.depth_min"),
+            _number(info["video.depth_max"], "video.depth_max"),
+            _number(info["video.shift"], "video.shift"),
+            use_log,
+        )
+        fps: float = _number(info.get("video.fps", root.get("fps")), "fps")
         require(0 < fps <= 1_000_000 and 1e9 / fps < 2**62, "invalid fps or frame period")
         video_path: object = root.get("video_path", _DEFAULT_VIDEO_PATH)
         if not isinstance(video_path, str):

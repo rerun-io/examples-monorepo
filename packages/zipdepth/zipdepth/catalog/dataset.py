@@ -243,39 +243,52 @@ def _confidence_columns(available: set[str], segment_id: str) -> list[str]:
     return found
 
 
+def select_confidence_row[T](encoded: T | None, legacy: T | None) -> T | None:
+    """Select one row's confidence payload, preferring encoded PNG when populated."""
+    if encoded is not None and (not isinstance(encoded, Tensor) or encoded.numel() > 0):
+        return encoded
+    return legacy
+
+
+def _single_row_payload(column: pa.ChunkedArray | None, row: int, column_name: str) -> object | None:
+    """Extract the single confidence payload from one Arrow row, or None when null."""
+    if column is None or not column[row].is_valid:
+        return None
+    items = column[row].as_py()
+    if len(items) != 1 or items[0] is None:
+        raise ValueError(f"{column_name}: row {row} must contain one instance")
+    return items[0]
+
+
 def _extract_confidences(
     table: pa.Table,
     confidence_columns: Sequence[str],
     stride: int,
-) -> list[UInt8[ndarray, "confidence_n_values"]]:
+) -> list[UInt8[ndarray, "confidence_n_values"] | None]:
     """Decode strided flattened uint8 ARKit confidence maps from PNG or raw buffer columns."""
-    if CONFIDENCE_ENCODED_COLUMN in confidence_columns and table.column(CONFIDENCE_ENCODED_COLUMN).null_count == 0:
-        blobs: list[UInt8[ndarray, "n_bytes"]] = component_bytes_views(
-            table.column(CONFIDENCE_ENCODED_COLUMN), CONFIDENCE_ENCODED_COLUMN
-        )[::stride]
-        return [decode_segmentation_png(bytes(blob)).reshape(-1) for blob in blobs]
-    if CONFIDENCE_COLUMN in confidence_columns and table.column(CONFIDENCE_COLUMN).null_count == 0:
-        return component_bytes_views(table.column(CONFIDENCE_COLUMN), CONFIDENCE_COLUMN)[::stride]
     encoded_col: pa.ChunkedArray | None = (
         table.column(CONFIDENCE_ENCODED_COLUMN) if CONFIDENCE_ENCODED_COLUMN in confidence_columns else None
     )
     raw_col: pa.ChunkedArray | None = (
         table.column(CONFIDENCE_COLUMN) if CONFIDENCE_COLUMN in confidence_columns else None
     )
-    out: list[UInt8[ndarray, "confidence_n_values"]] = []
+    if encoded_col is not None and encoded_col.null_count == 0:
+        blobs: list[UInt8[ndarray, "n_bytes"]] = component_bytes_views(encoded_col, CONFIDENCE_ENCODED_COLUMN)[::stride]
+        return [decode_segmentation_png(bytes(blob)).reshape(-1) for blob in blobs]
+    if raw_col is not None and raw_col.null_count == 0 and (encoded_col is None or encoded_col.null_count == table.num_rows):
+        return list(component_bytes_views(raw_col, CONFIDENCE_COLUMN)[::stride])
+    out: list[UInt8[ndarray, "confidence_n_values"] | None] = []
     for row in range(0, table.num_rows, stride):
-        if encoded_col is not None and encoded_col[row].is_valid:
-            items = encoded_col[row].as_py()
-            if len(items) != 1 or items[0] is None:
-                raise ValueError(f"{CONFIDENCE_ENCODED_COLUMN}: row {row} must contain one instance")
-            out.append(decode_segmentation_png(bytes(items[0])).reshape(-1))
-        elif raw_col is not None and raw_col[row].is_valid:
-            items = raw_col[row].as_py()
-            if len(items) != 1 or items[0] is None:
-                raise ValueError(f"{CONFIDENCE_COLUMN}: row {row} must contain one instance")
-            out.append(np.asarray(items[0], dtype=np.uint8))
-        else:
+        encoded_item: object | None = _single_row_payload(encoded_col, row, CONFIDENCE_ENCODED_COLUMN)
+        legacy_item: object | None = _single_row_payload(raw_col, row, CONFIDENCE_COLUMN)
+        chosen: object | None = select_confidence_row(encoded_item, legacy_item)
+        if chosen is None:
             raise ValueError(f"/{CONFIDENCE}: row {row} has no confidence payload")
+        if chosen is encoded_item:
+            assert isinstance(chosen, (bytes, bytearray, memoryview, list))
+            out.append(decode_segmentation_png(bytes(chosen)).reshape(-1))
+        else:
+            out.append(np.asarray(chosen, dtype=np.uint8))
     return out
 
 
@@ -506,7 +519,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
         # Not fetched: the builder stands in an all-trusted mask once it knows the
         # decoded prompt shape. The model range-gates the prompt itself.
         confidences: list[UInt8[ndarray, "confidence_n_values"] | None] = (
-            list(_extract_confidences(table, confidence_columns, self._frame_stride))
+            _extract_confidences(table, confidence_columns, self._frame_stride)
             if self._load_confidence
             else [None] * len(prompts_mm)
         )
@@ -656,7 +669,7 @@ class CatalogPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             table.column(ULTRAWIDE_DEPTH_BLOB_COLUMN), ULTRAWIDE_DEPTH_BLOB_COLUMN
         )[:: self._frame_stride]
         confidences: list[UInt8[ndarray, "confidence_n_values"] | None] = (
-            list(_extract_confidences(table, confidence_columns, self._frame_stride))
+            _extract_confidences(table, confidence_columns, self._frame_stride)
             if self._load_confidence
             else [None] * len(target_blobs)
         )

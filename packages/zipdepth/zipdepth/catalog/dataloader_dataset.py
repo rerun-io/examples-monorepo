@@ -55,6 +55,7 @@ from zipdepth.catalog.dataset import (
     CONFIDENCE_ENCODED_COLUMN,
     PROMPT_SAMPLE_COLUMN,
     PROMPTDA_SAMPLE_COLUMN,
+    select_confidence_row,
 )
 from zipdepth.catalog.segments import SegmentRow
 from zipdepth.catalog.stats import BuilderStats, CatalogDatasetStats
@@ -173,10 +174,8 @@ class EncodedSegmentationDecoder(ColumnDecoder[Tensor]):
             if raw_blob is None:
                 decoded.append(None)
                 continue
-            if isinstance(raw_blob, (bytes, bytearray, memoryview)):
+            if isinstance(raw_blob, (bytes, bytearray, memoryview, list)):
                 blob_bytes: bytes = bytes(raw_blob)
-            elif isinstance(raw_blob, list):
-                blob_bytes = bytes(int(value) for value in raw_blob)
             else:
                 raise TypeError(f"expected PNG bytes in {CONFIDENCE_ENCODED_COLUMN}, got {type(raw_blob).__name__}")
             labels: UInt8[ndarray, "h w"] = decode_segmentation_png(blob_bytes)
@@ -467,9 +466,7 @@ class RerunPromptDepthDataset(IterableDataset[dict[str, Tensor]]):
             decoded_frame: UInt8[Tensor, "3 h w"] = frame
             target_mm: Int32[Tensor, "h w"] = target
             prompt_mm: Int32[Tensor, "prompt_h prompt_w"] = prompt
-            raw_confidence: RawValue = raw.get("confidence_encoded")
-            if raw_confidence is None or (isinstance(raw_confidence, Tensor) and raw_confidence.numel() == 0):
-                raw_confidence = raw.get("confidence")
+            raw_confidence: RawValue = select_confidence_row(raw.get("confidence_encoded"), raw.get("confidence"))
             if raw_confidence is not None and not isinstance(raw_confidence, Tensor):
                 raise TypeError("Rerun confidence decoder returned a non-tensor value")
             confidence: Tensor | None = raw_confidence

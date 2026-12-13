@@ -212,61 +212,14 @@ struct DecodedDepth {
     sample_time: TimeInt,
 }
 
-struct CloudCamera {
-    world_from_rdf: glam::Affine3A,
-    intrinsics: glam::Mat3,
-    fov_y: f32,
-}
-
-struct ResolvedTransform {
-    world: glam::Affine3A,
-    has_pinhole: bool,
-    shares_2d_pinhole: bool,
-    cloud_camera: Option<CloudCamera>,
-}
-
 fn draw_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> ViewSystemExecutionError {
     ViewSystemExecutionError::DrawDataCreationError(Arc::new(e))
 }
 
-fn resolve_transform(
-    transforms: &TransformTreeContext,
-    path: &EntityPath,
-    mask_archetype: Option<re_sdk_types::ArchetypeName>,
-) -> anyhow::Result<ResolvedTransform> {
-    let tf = transforms
-        .target_from_entity_path(path.hash())
-        .context("No transform to the view origin.")?
+fn resolve_transform<T, E: std::fmt::Display>(res: Option<&Result<T, E>>) -> anyhow::Result<&T> {
+    res.context("No transform to the view origin.")?
         .as_ref()
-        .map_err(|e| anyhow::anyhow!("Invalid transform: {e}"))?;
-    let root = tf.tree_root();
-    let pinhole = transforms.pinhole_tree_root_info(root);
-    let world = match mask_archetype {
-        Some(name) => tf
-            .single_transform_required_for_entity(path, name)
-            .as_affine3a(),
-        None => tf.target_from_instances().first().as_affine3a(),
-    };
-    let cloud_camera =
-        pinhole
-            .zip(transforms.target_from_pinhole_root(root))
-            .map(|(cam, world_from_view)| {
-                let p = &cam.pinhole_projection;
-                CloudCamera {
-                    world_from_rdf: world_from_view.as_affine3a()
-                        * glam::Affine3A::from_mat3(p.view_coordinates.from_rdf()),
-                    intrinsics: p.image_from_camera.0.into(),
-                    fov_y: p
-                        .image_from_camera
-                        .fov_y(p.resolution.unwrap_or_else(|| [1.0, 1.0].into())),
-                }
-            });
-    Ok(ResolvedTransform {
-        world,
-        has_pinhole: pinhole.is_some(),
-        shares_2d_pinhole: transforms.target_frame_pinhole_root() == Some(root),
-        cloud_camera,
-    })
+        .map_err(|e| anyhow::anyhow!("Invalid transform: {e}"))
 }
 
 fn resolve_latest<'a>(
@@ -401,7 +354,9 @@ fn decode_depth_frame(
 fn build_depth_cloud(
     path: &EntityPath,
     depth: &DecodedDepth,
-    cam: &CloudCamera,
+    world_from_rdf: glam::Affine3A,
+    intrinsics: glam::Mat3,
+    fov_y: f32,
     props: &re_view::BlueprintResolvedLatestAtResults<'_>,
     outline: re_renderer::OutlineMaskPreference,
 ) -> DepthCloud {
@@ -413,10 +368,10 @@ fn build_depth_cloud(
         .get_mono_with_fallback::<FillRatio>(Field::PointFillRatio.component())
         .0;
     DepthCloud {
-        world_from_rdf: cam.world_from_rdf,
-        depth_camera_intrinsics: cam.intrinsics,
+        world_from_rdf,
+        depth_camera_intrinsics: intrinsics,
         world_depth_from_texture_depth: scale,
-        point_radius_from_world_depth: fill * (0.5 * cam.fov_y).tan() / (0.5 * dims.y as f32),
+        point_radius_from_world_depth: fill * (0.5 * fov_y).tan() / (0.5 * dims.y as f32),
         min_max_depth_in_world: depth.texture.range.map(|d| scale * d),
         depth_dimensions: dims,
         depth_texture: depth.texture.texture.clone(),
@@ -463,11 +418,21 @@ fn execute_depth(
         let report =
             |msg: String| out.report_unspecified_source(instr.id, ViewerReportSeverity::Error, msg);
         let err = (|| -> anyhow::Result<()> {
-            let tf = resolve_transform(transforms, path, None)?;
+            let tf = resolve_transform(transforms.target_from_entity_path(path.hash()))?;
             let cloud_cam = if is_3d {
-                Some(tf.cloud_camera.as_ref().context(
-                    "Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera.",
-                )?)
+                let root = tf.tree_root();
+                let (cam, world_from_view) = transforms
+                    .pinhole_tree_root_info(root)
+                    .zip(transforms.target_from_pinhole_root(root))
+                    .context("Cannot draw depth video as a 3D point cloud: it is not under a pinhole camera.")?;
+                let p = &cam.pinhole_projection;
+                Some((
+                    world_from_view.as_affine3a()
+                        * glam::Affine3A::from_mat3(p.view_coordinates.from_rdf()),
+                    glam::Mat3::from(p.image_from_camera.0),
+                    p.image_from_camera
+                        .fov_y(p.resolution.unwrap_or_else(|| [1.0, 1.0].into())),
+                ))
             } else {
                 None
             };
@@ -479,8 +444,16 @@ fn execute_depth(
                 return Ok(());
             };
             let outline = query.highlights.entity_outline_mask(path.hash()).overall;
-            if let Some(cam) = cloud_cam {
-                let cloud = build_depth_cloud(path, &depth, cam, &props, outline);
+            if let Some((world_from_rdf, intrinsics, fov_y)) = cloud_cam {
+                let cloud = build_depth_cloud(
+                    path,
+                    &depth,
+                    world_from_rdf,
+                    intrinsics,
+                    fov_y,
+                    &props,
+                    outline,
+                );
                 let comp = Field::ColorReference.component();
                 let color = resolve_latest(ctx, None, &latest, data, instr, &[comp], &out)
                     .and_then(|r| r.get_mono::<EntityPathComp>(comp))
@@ -519,7 +492,7 @@ fn execute_depth(
             spatial.add_pickable_rect(
                 pickable_rect(
                     path,
-                    tf.world,
+                    tf.target_from_instances().first().as_affine3a(),
                     size,
                     depth.texture,
                     opts,
@@ -582,15 +555,20 @@ fn execute_masks(
     for (data, instr) in query.iter_visualizer_instruction_for(PngMaskVisualizer::identifier()) {
         let path = &data.entity_path;
         let err = (|| -> anyhow::Result<()> {
-            let tf = resolve_transform(transforms, path, Some(Mask::name()))?;
+            let tf = resolve_transform(transforms.target_from_entity_path(path.hash()))?;
+            let root = tf.tree_root();
+            let has_pinhole = transforms.pinhole_tree_root_info(root).is_some();
             anyhow::ensure!(
-                !is_3d || tf.has_pinhole,
+                !is_3d || has_pinhole,
                 "A segmentation image in 3D needs a pinhole ancestor."
             );
             anyhow::ensure!(
-                is_3d || !tf.has_pinhole || tf.shares_2d_pinhole,
+                is_3d || !has_pinhole || transforms.target_frame_pinhole_root() == Some(root),
                 "The segmentation image and the 2D view must share a pinhole."
             );
+            let world = tf
+                .single_transform_required_for_entity(path, Mask::name())
+                .as_affine3a();
             let classes = annotations.find(path);
             let Some(props) = resolve_latest(ctx, classes, &latest, data, instr, &components, &out)
             else {
@@ -628,7 +606,7 @@ fn execute_masks(
             layers.push((
                 order,
                 path.clone(),
-                pickable_rect(path, tf.world, size, tex, opts, image, None),
+                pickable_rect(path, world, size, tex, opts, image, None),
             ));
             Ok(())
         })();

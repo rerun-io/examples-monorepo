@@ -149,6 +149,13 @@ def test_invalid_frame_clock(tmp_path: Path, fps: float) -> None:
     )
     with pytest.raises(ValueError, match="info.json.*fps"):
         load_metadata(path, "d")
+    null_fps: Path = tmp_path / "null_fps.json"
+    null_fps.write_text(
+        '{"fps":30,"features":{"d":{"info":{"is_depth_map":true,"video.fps":null,'
+        '"video.depth_min":0,"video.depth_max":4,"video.shift":1,"video.use_log":true}}}}'
+    )
+    with pytest.raises(ValueError, match="null_fps.json.*fps"):
+        load_metadata(null_fps, "d")
 
 
 def test_copy_mode_seek_limit() -> None:

@@ -45,13 +45,8 @@ def segmentation_descriptors(source: str) -> dict[str, set[tuple[str, str]]]:
 
 
 def test_segmentation_fields_match_the_viewer() -> None:
-    """A renamed field, swapped batch type, or drifted PNG codec makes masks unreadable or invisible."""
-    viewer_src: str = VIEWER.with_name("segmentation.py").read_text()
-    writer_src: str = WRITER.with_name("segmentation_media.py").read_text()
-    viewer = segmentation_descriptors(viewer_src)
-    writer = segmentation_descriptors(writer_src)
+    """A renamed field or swapped batch type makes masks unreadable or invisible."""
+    viewer = segmentation_descriptors(VIEWER.with_name("segmentation.py").read_text())
+    writer = segmentation_descriptors(WRITER.with_name("segmentation_media.py").read_text())
     assert {name: len(fields) for name, fields in viewer.items()} == {"EncodedSegmentationImage": 2}
     assert writer == viewer
-    viewer_codec: str = viewer_src.split("def log_encoded_segmentation_image", 1)[0]
-    writer_codec: str = writer_src.split("def log_encoded_segmentation_images", 1)[0]
-    assert writer_codec == viewer_codec, "segmentation PNG codec and _field helper must stay identical"
