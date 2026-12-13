@@ -278,10 +278,10 @@ impl<P: Pattern, R: Runtime> FusedKltPlan<P, R> {
             },
             || {
                 if count != 0 {
-                    self.client.write(
-                        self.buffers.io(),
-                        cubecl::bytes::Bytes::from_elems(self.points.clone()),
-                    );
+                    // Copy directly into one CubeCL aligned buffer without cloning `self.points`.
+                    let mut payload = cubecl::bytes::Bytes::from_elems(Vec::<u8>::new());
+                    payload.extend_from_byte_slice(f32::as_bytes(&self.points));
+                    self.client.write(self.buffers.io(), payload);
                 }
                 Ok::<_, TrackingError>(launch)
             },
