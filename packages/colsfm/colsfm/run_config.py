@@ -267,7 +267,7 @@ class PipelineOptions:
     """COLMAP sparse model format."""
     triangulation_min_gain_ratio: float = 1e-4
     """Stop after a pass adds less than this fraction of the first pass's observations."""
-    ba_rounds: int | None = 3
+    ba_rounds: int | None = None
     """Override the profile's outer bundle adjustment round count."""
     raco_precision: RacoPrecision = "fp16"
     """Convolution precision for RaCo on TensorRT."""
