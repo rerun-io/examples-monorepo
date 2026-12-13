@@ -191,7 +191,7 @@ pub extern "C" fn slam_ios_viewer_replay() -> bool {
             Ok((viz, summary)) => {
                 let line = replay::summary_line(&summary);
                 eprintln!("{line}");
-                viz.readout(&format!("**replay - done**\n\n{}", line.trim_start_matches("SLAMIOS ")));
+                viz.readout(&format!("| replay | done |\n|---|---|\n| summary | {} |", line.trim_start_matches("SLAMIOS ")));
                 viz.summary(&line);
             }
             Err(error) => eprintln!("SLAMIOS error {error}"),

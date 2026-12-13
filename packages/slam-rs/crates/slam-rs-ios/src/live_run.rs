@@ -423,7 +423,7 @@ fn ms(value: f64) -> String {
 /// The markdown of the viewer's readout panel.
 pub fn readout(status: &LiveStatus) -> String {
     let mut text = format!(
-        "**{} - {}**\n\n| | |\n|---|---|\n| adapter | {} |\n| frames | {} processed, {} tracked ({:.0} %), {} dropped busy, {} waiting for IMU |\n| speed | {:.1} fps, track {} / {} ms (p50 / p95) |\n| resets | {} |\n",
+        "| {} | {} |\n|---|---|\n| adapter | {} |\n| frames | {} processed, {} tracked ({:.0} %), {} dropped busy, {} waiting for IMU |\n| speed | {:.1} fps, track {} / {} ms (p50 / p95) |\n| resets | {} |\n",
         status.mode,
         status.state,
         status.adapter,
@@ -463,7 +463,7 @@ mod tests {
             ..LiveStatus::default()
         };
         let text = readout(&status);
-        assert!(text.contains("slam-rs only - tracking") && text.contains("(50 %)"));
+        assert!(text.starts_with("| slam-rs only | tracking |") && text.contains("(50 %)"), "{text}");
         assert!(!text.contains("drift vs ARKit"));
         assert!(text.contains("track - / - ms"), "{text}");
         status.drift = Some(DriftReport {

@@ -2,9 +2,11 @@
 // bar above the viewer starts a replay or a live run on this device's sensors; each run is its own recording in the
 // in-app gRPC server the viewer shows.
 #import <UIKit/UIKit.h>
+#include <crt_externs.h>
 #include <mach/mach.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #import "SlamViewer-Swift.h"
 
@@ -54,14 +56,39 @@ int32_t rerun_ios_thermal_state(void) {
     return (int32_t)[NSProcessInfo processInfo].thermalState;
 }
 
+// The viewer reads its options from the process arguments, and an app opened from the home screen has none: it gets the
+// in-app server's address (without it the viewer shows nothing) and hidden side panels, so the 3D view has the width.
+static void add_viewer_defaults(int argc, char *argv[], uint16_t port) {
+    static char *args[64];
+    static char url_flag[] = "--url";
+    static char url[64];
+    static char hide[] = "--hide-panels";
+    int n = 0;
+    int has_url = 0;
+    for (int i = 0; i < argc && n < 60; i++) {
+        if (strcmp(argv[i], "--url") == 0) {
+            has_url = 1;
+        }
+        args[n++] = argv[i];
+    }
+    if (!has_url && port != 0) {
+        snprintf(url, sizeof url, "rerun+http://127.0.0.1:%u/proxy", port);
+        args[n++] = url_flag;
+        args[n++] = url;
+    }
+    args[n++] = hide;
+    args[n] = NULL;
+    *_NSGetArgc() = n;
+    *_NSGetArgv() = args;
+}
+
 int main(int argc, char *argv[]) {
-    (void)argc;
-    (void)argv;
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication sharedApplication].idleTimerDisabled = YES;
     });
     uint16_t port = slam_ios_start_viewer();
-    fprintf(stderr, "SLAMIOS viewer grpc port=%u (open with --url rerun+http://127.0.0.1:%u/proxy)\n", port, port);
+    add_viewer_defaults(argc, argv, port);
+    fprintf(stderr, "SLAMIOS viewer grpc port=%u\n", port);
     rerun_ios_main();
     return 0;
 }
