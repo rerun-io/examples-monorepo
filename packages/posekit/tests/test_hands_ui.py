@@ -141,3 +141,52 @@ def test_the_viewer_takes_the_height_the_header_leaves() -> None:
     main_row = next(block for block in demo.blocks.values() if isinstance(block, gr.Row) and block.elem_id == "main-row")
     assert demo.fill_height and main_row.scale == 1 and viewer.height == "100%" and viewer.elem_id == "viewer"
     assert "100vh" not in APP_CSS and "footer { display: none !important; }" in APP_CSS
+
+
+def test_run_hands_starts_playback_from_frame_zero_once_and_respects_user_seeks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Emit one seek-and-play command after the video chunk so the cursor advances from 0 before the last prediction
+    arrives, while leaving later user seeks untouched."""
+    from posekit.apis.video_hands import VideoHandsProgress
+    from posekit.hands_app_ui import layout
+
+    monkeypatch.setattr(layout, "PIPELINES", {"wilor": None})
+    streamed = [
+        (b"video-rrd", VideoHandsProgress("video", 0, 64, 0, "assumed pinhole")),
+        (b"hands-1", VideoHandsProgress("hands", 32, 64, 10, "assumed pinhole")),
+        (b"hands-2", VideoHandsProgress("done", 64, 64, 20, "assumed pinhole")),
+    ]
+    monkeypatch.setattr(layout, "stream_hands", lambda settings, stack: iter(streamed))
+
+    updates = list(layout.run_hands("/tmp/clip.mp4", "wilor", 0, None, None, None, None, "xlo"))
+    viewer_outputs = [update[0] for update in updates]
+    assert viewer_outputs[0] == b"video-rrd"
+    assert isinstance(viewer_outputs[1], dict) and viewer_outputs[1].get("__type__") == "update"
+    command = viewer_outputs[1]["_command"]
+    assert command["type"] == "time_ctrl"
+    assert command["timeline"] == "video_time"
+    assert command["kind"] == "duration"
+    assert command["time"] == "0"
+    assert command["play"] is True
+    assert viewer_outputs[2:] == [b"hands-1", b"hands-2"]
+
+    # Simulate gradio-rerun's viewer host loop: chunks arrive, one-time command starts playback from 0,
+    # cursor advances before the final prediction arrives, and a later user seek is not overridden.
+    applied_cmd_id: str | None = None
+    cursor_ns: int = 2_000_000_000  # streaming default follows newest logged video timestamp
+    playing: bool = False
+    cursor_before_last: int | None = None
+    user_seek_ns: int = 1_500_000_000
+    for idx, item in enumerate(viewer_outputs):
+        if isinstance(item, dict) and "_command" in item:
+            cmd = item["_command"]
+            if cmd["id"] != applied_cmd_id:
+                applied_cmd_id = cmd["id"]
+                cursor_ns = int(cmd["time"])
+                playing = bool(cmd["play"])
+        elif idx == 2:
+            if playing:
+                cursor_ns += 500_000_000
+            cursor_before_last = cursor_ns
+            cursor_ns = user_seek_ns  # user manually seeks while predictions are still arriving
+    assert cursor_before_last == 500_000_000, "cursor must advance from frame 0 before the last prediction arrives"
+    assert cursor_ns == user_seek_ns, "subsequent chunks must not override a user seek"

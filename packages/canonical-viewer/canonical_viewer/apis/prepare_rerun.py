@@ -79,7 +79,12 @@ def rerun_archive(cargo_home: Path) -> bytes:
     with tempfile.TemporaryDirectory(prefix="git-fetch-") as tmp:
         # Rerun keeps test snapshots in LFS; skip smudge so git archive never fetches them.
         env: dict[str, str] = dict(os.environ, GIT_CEILING_DIRECTORIES=tmp, GIT_LFS_SKIP_SMUDGE="1")
-        repo: Path | None = next((db for db in sorted((cargo_home / "git/db").glob("rerun-*")) if subprocess.run(["git", f"--git-dir={db}", "cat-file", "-e", f"{RERUN_COMMIT}^{{commit}}"], capture_output=True).returncode == 0), None)
+        repo: Path | None = None
+        for db in sorted((cargo_home / "git/db").glob("rerun-*")):
+            probe = subprocess.run(["git", f"--git-dir={db}", "cat-file", "-e", f"{RERUN_COMMIT}^{{commit}}"], capture_output=True)
+            if probe.returncode == 0:
+                repo = db
+                break
         if repo is None:
             repo = Path(tmp) / "repository.git"
             subprocess.run(["git", "init", "-q", "--bare", str(repo)], env=env, check=True)

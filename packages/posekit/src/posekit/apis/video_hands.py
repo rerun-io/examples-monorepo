@@ -211,8 +211,9 @@ def send_blueprint() -> None:
     The 3D eye is dataforge's headset chase view (``blueprints.headset_eye_controls``): behind and
     above the head, looking down past the camera at the hands.
 
-    The time panel shows ``video_time``. Since Rerun 0.45 a blueprint holds no play state, so a
-    streamed viewer follows the newest data; only a viewer command (``set_time``) can play it from 0.
+    The time panel shows ``video_time``. Since Rerun 0.45 a blueprint holds no play state, so the
+    viewer host (``posekit.hands_app_ui.layout.run_hands``) sends a one-time ``set_time`` command
+    after the video chunk loads to seek to 0 and start playback while hand predictions arrive.
     """
     rr.send_blueprint(
         rrb.Blueprint(

@@ -1,5 +1,6 @@
 """What ``log_people`` sends for a still image versus a frame of a video logged once as a VideoStream (CPU-only)."""
 
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ from numpy import ndarray
 from torch import Tensor
 
 from posekit import body_rerun
-from posekit.body_rerun import log_people
+from posekit.body_rerun import PeopleLogger, log_people
 from posekit.models.sam3d_body import MHR_PARAMETER_WIDTHS, ROOT_INDICES, Sam3dBodyReconstruction
 from posekit.predictions import Keypoints3d
 from posekit.skeletons import MHR_70
@@ -56,7 +57,7 @@ def person_mask() -> Bool[ndarray, "1 h w"]:
 def logged(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Entity path -> last archetype logged there."""
     sent: dict[str, Any] = {}
-    monkeypatch.setattr(body_rerun, "_LOGGED_PEOPLE", {})
+    monkeypatch.setattr(body_rerun, "_RECORDING_LOGGERS", OrderedDict())
     monkeypatch.setattr(rr, "log", lambda entity_path, archetype, **_kwargs: sent.__setitem__(str(entity_path), archetype))
     return sent
 
@@ -115,3 +116,44 @@ def test_another_parent_path_clears_nothing(logged: dict[str, Any]) -> None:
     log_people(one_person(2), (HEIGHT, WIDTH), ROOT)
     log_people(one_person(), (HEIGHT, WIDTH), Path("/other"))
     assert not any(isinstance(archetype, rr.Clear) for archetype in logged.values())
+
+
+def test_twenty_to_zero_to_zero_clears_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After 20 people disappear, a second empty frame emits zero slot clears and zero mask clears."""
+    events: list[tuple[str, Any]] = []
+    monkeypatch.setattr(rr, "log", lambda entity_path, archetype, **_kwargs: events.append((str(entity_path), archetype)))
+    logger: PeopleLogger = PeopleLogger(ROOT)
+
+    masks_20: Bool[ndarray, "20 h w"] = np.repeat(person_mask(), 20, axis=0)
+    logger.log(one_person(20), (HEIGHT, WIDTH), masks=masks_20)
+    assert not any(isinstance(a, rr.Clear) for _, a in events)
+
+    events.clear()
+    logger.log(one_person(0), (HEIGHT, WIDTH))
+    clears_frame_1 = [path for path, a in events if isinstance(a, rr.Clear)]
+    assert len(clears_frame_1) == 20 * 4 + 1
+    assert "/world/cam/pinhole/pred/segmentation_ids" in clears_frame_1
+
+    events.clear()
+    logger.log(one_person(0), (HEIGHT, WIDTH))
+    clears_frame_2 = [path for path, a in events if isinstance(a, rr.Clear)]
+    assert clears_frame_2 == []
+
+
+def test_two_recordings_keep_independent_people_state_and_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Separate recordings never leak clears into each other, and direct log_people cache stays bounded."""
+    events: list[tuple[str, Any]] = []
+    monkeypatch.setattr(body_rerun, "_RECORDING_LOGGERS", OrderedDict())
+    monkeypatch.setattr(rr, "log", lambda entity_path, archetype, **_kwargs: events.append((str(entity_path), archetype)))
+
+    with rr.RecordingStream("rec-a", recording_id="rec-a"):
+        log_people(one_person(3), (HEIGHT, WIDTH), ROOT, masks=np.repeat(person_mask(), 3, axis=0))
+    events.clear()
+    with rr.RecordingStream("rec-b", recording_id="rec-b"):
+        log_people(one_person(0), (HEIGHT, WIDTH), ROOT)
+    assert not any(isinstance(a, rr.Clear) for _, a in events), "recording B must not clear slots logged in recording A"
+
+    for i in range(body_rerun.MAX_TRACKED_RECORDINGS + 10):
+        with rr.RecordingStream(f"rec-{i}", recording_id=f"rec-{i}"):
+            log_people(one_person(1), (HEIGHT, WIDTH), ROOT)
+    assert len(body_rerun._RECORDING_LOGGERS) <= body_rerun.MAX_TRACKED_RECORDINGS

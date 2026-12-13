@@ -547,7 +547,7 @@ def test_an_episode_without_a_footer_converts_to_the_same_layers_through_full_st
     with rr.RecordingStream("gsi-oss-six-view", recording_id=EPISODE, send_properties=False) as recording:
         recording.save(legacy, write_footer=False)
         recording.send_chunks(rrc.RrdReader(footered).stream())
-    with pytest.raises(RuntimeError, match="without footer"):
+    with pytest.raises(RuntimeError, match="no footer/manifest"):
         rrc.RrdReader(legacy).store()
     targets: dict[str, dict[str, Path]] = {}
     for name, rrd in (("footered", footered), ("legacy", legacy)):

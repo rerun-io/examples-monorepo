@@ -371,6 +371,37 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn hevc_decodes_fixed_12bit_fixture() {
+        // Fixed 2-frame lossless gray12le 64x64 Annex B fixture: runs on every native arch,
+        // including ARM64 where conda-forge libx265 only encodes 8-bit.
+        const FIXTURE: &[u8] = include_bytes!("testdata/ramp_64x64_2f_12bit.hevc");
+        const FRAME0_LEN: usize = 4372;
+        let samples = [
+            Sample {
+                key: 0_u32,
+                data: FIXTURE[..FRAME0_LEN].to_vec(),
+            },
+            Sample {
+                key: 1_u32,
+                data: FIXTURE[FRAME0_LEN..].to_vec(),
+            },
+        ];
+        let exp0: Vec<u8> = (0_u16..4096).flat_map(u16::to_le_bytes).collect();
+        let mut exp1 = exp0.clone();
+        exp1[0..2].copy_from_slice(&77_u16.to_le_bytes());
+        exp1[4095 * 2..4096 * 2].copy_from_slice(&1234_u16.to_le_bytes());
+
+        let mut dec = StreamDecoder::new(Codec::H265).unwrap();
+        let f0 = dec.frame(&samples, 0).unwrap();
+        assert_eq!((f0.width, f0.height, f0.bit_depth), (64, 64, 12));
+        assert_eq!(&f0.data[..], &exp0[..]);
+        let f1 = dec.frame(&samples, 1).unwrap();
+        assert_eq!((f1.width, f1.height, f1.bit_depth), (64, 64, 12));
+        assert_eq!(&f1.data[..], &exp1[..]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn hevc_returns_native_luma_and_rejects_bad_y4m() {
         // conda-forge's linux-aarch64 x265 is 8-bit only; test only supported pixel formats.
         let out = std::process::Command::new("ffmpeg")

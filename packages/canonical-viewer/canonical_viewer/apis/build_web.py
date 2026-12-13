@@ -93,9 +93,15 @@ def npm_module(no_modules_js: str) -> str:
         raise ValueError("unexpected wasm-bindgen no-modules layout")
     body: str = no_modules_js[len(head) : no_modules_js.rindex(tail)]
     lazy: dict[str, str] = {n: "undefined" if m.group(2) is None else "null" for m in LAZY_STATE.finditer(body) for n in m.group(1).split(", ")}
-    inst: list[str] = re.findall(r"^\s*(\w+) = ", m.group(1), flags=re.MULTILINE) if (m := FINALIZE_INIT.search(body)) else []
-    if "wasm" not in inst or (missing := [n for n in inst if n not in lazy]):
-        raise ValueError(f"unexpected wasm-bindgen output: deinit() would miss instance state {missing if 'wasm' in inst else ['wasm']}")
+    finalize = FINALIZE_INIT.search(body)
+    if finalize is None:
+        raise ValueError("unexpected wasm-bindgen output: __wbg_finalize_init is missing")
+    inst: list[str] = re.findall(r"^\s*(\w+) = ", finalize.group(1), flags=re.MULTILINE)
+    if "wasm" not in inst:
+        raise ValueError("unexpected wasm-bindgen output: deinit() would miss instance state ['wasm']")
+    missing: list[str] = [n for n in inst if n not in lazy]
+    if missing:
+        raise ValueError(f"unexpected wasm-bindgen output: deinit() would miss instance state {missing}")
     for original, patched in (CLOSURE_DTORS, MAKE_MUT_CLOSURE):
         if original not in body:
             raise ValueError("unexpected wasm-bindgen output: a block Rerun's npm build patches is missing")
